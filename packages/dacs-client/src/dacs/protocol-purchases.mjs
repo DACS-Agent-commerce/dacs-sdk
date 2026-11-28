@@ -4,7 +4,7 @@ import { assertPurchaseActionsAdmitted } from './action-admission.mjs';
 import { purchaseActionsAdmitted, assertWriteWithinFeeCeiling } from '../public-admission.mjs';
 import { bindHostStop, createHostStop, isHostStopRefusal } from '../host-stop.mjs';
 import { commitOnSignatureConfig } from './commit-on-signature.mjs';
-import { observeTransferReadOnly, readIssuedArtifacts, readIssuedWallet } from '../devnet-demo/issued-readback.mjs';
+import { findIssuedNativeTransfer, observeTransferReadOnly, readIssuedArtifacts, readIssuedWallet } from '../devnet-demo/issued-readback.mjs';
 import { deliveryDeadlineView, DELIVERY_TIME_SOURCE, verifiedDelivery } from './delivery-deadline-watch.mjs';
 import { purchaseStore } from '../seams/purchase-store-not-wired.mjs';
 import { projectDiagnostic } from '../diagnostic-projection.mjs';
@@ -1785,6 +1785,14 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
       if(!sourceCapability)return null;
       if(!buyerAccess)assertBuyerAccess(operation.terms.buyer.wallet,operation);
       return readIssuedWallet({sourceCapability,address:operation.terms.buyer.wallet,hash,nativeOnly:true});
+    },
+    // The transfer the wallet issued for a payment handoff's saved coordinates, read from the source's journal only
+    // (findIssuedNativeTransfer): what the recovery step of protocolRecheck attaches. Refuses dacs_protocol_unavailable
+    // without a native payment and source, and payment_recovery_uncertain for any evidence it cannot trust.
+    readIssuedPaymentForHandoff:async(operation,coordinates)=>{
+      if(!nativePayment||!sourceCapability)throw unavailable();
+      if(!buyerAccess)assertBuyerAccess(operation.terms.buyer.wallet,operation);
+      return findIssuedNativeTransfer({sourceCapability,operation,coordinates});
     },
     // A refused buyer's reported pointer, observed without any journal write.
     observeReportedPayment:(hash)=>sourceCapability?observeTransferReadOnly({sourceCapability,hash}):null,

@@ -628,7 +628,7 @@ const MEMBER_TABLE = {
     passive: ['assertBuyerAccess', 'assertSellerReceiptReservation', 'observeReportedPayment', 'readIssued', 'readIssuedPayment', 'readRetainedNativePaymentLane', 'supportsMode'],
     active: ['agreementDelegation', 'assertSellerAdmission', 'cancelNativePayment', 'checkDelivery', 'countersign', 'countersignRequest', 'holdChainReadback', 'identityRequest',
       'nativeIntentsSupersededBy', 'nativePaymentClaimed', 'nativePaymentFailed', 'nativePaymentRefused', 'nativePaymentSuperseded', 'nativePaymentTermsCancelled',
-      'planFlightsRunning', 'planRequest', 'planRunning', 'prepareTerms', 'readNativePaymentLane', 'recheck', 'recheckCommitment', 'runningPlan', 'sessionRenewal',
+      'planFlightsRunning', 'planRequest', 'planRunning', 'prepareTerms', 'readIssuedPaymentForHandoff', 'readNativePaymentLane', 'recheck', 'recheckCommitment', 'runningPlan', 'sessionRenewal',
       'sessionRenewalAccept', 'signRequest', 'submitAgreement', 'withNativePaymentLane'],
     value: ['actionsAdmitted', 'available', 'chainReadback', 'nativePaymentReadbackAvailable'],
   },
