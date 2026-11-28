@@ -61,7 +61,9 @@ export async function observeTransferReadOnly({sourceCapability,hash}) {
 // Whether a native transfer's content pays a payment handoff's saved tuple: payer, nonce, payee and amount.
 const paysHandoff = (content, { from, expectedNonce, target, amountOs }) => content?.type === 'native'
   && content.from === from && content.nonce === expectedNonce && content.to === target && content.amount === amountOs;
-const samePins = (binding, pins) => binding?.network === pins.network && binding.chainIdentity === pins.chainIdentity && binding.pinVersion === pins.pinVersion;
+// A transaction is an object with an object `content`; anything else (`{}`, `null`, a string) names no transfer.
+const isTransaction = (value) => typeof value?.content === 'object' && value.content !== null;
+const samePins =(binding, pins) => binding?.network === pins.network && binding.chainIdentity === pins.chainIdentity && binding.pinVersion === pins.pinVersion;
 
 /**
  * findIssuedNativeTransfer({ sourceCapability, operation, coordinates }) reads, from the source's durable journal only (no
@@ -79,9 +81,10 @@ export async function findIssuedNativeTransfer({ sourceCapability, operation, co
   let rows;
   try { rows = await sourceCapability.journal.entries(); } catch (cause) { throw fail('the journal could not be read', cause); }
   const intentRows = rows.filter(([key]) => key.startsWith(INTENT_PREFIX));
-  if (intentRows.some(([, value]) => typeof value?.signedTransaction?.content !== 'object')) throw fail('an intent row holds no transaction');
+  if (intentRows.some(([, value]) => !isTransaction(value?.signedTransaction))) throw fail('an intent row holds no transaction');
   const intents = intentRows.filter(([, value]) => paysHandoff(value.signedTransaction.content, coordinates));
   const laneRow = rows.find(([key]) => key === laneKey)?.[1];
+  if (laneRow !== undefined && !isTransaction(laneRow?.signedTransaction)) throw fail('the payer lane row holds no transaction');
   const laneMatches = paysHandoff(laneRow?.signedTransaction?.content, coordinates);
   if ([...intents.map(([, value]) => value), ...(laneMatches ? [laneRow] : [])].some((value) => !samePins(value.networkBinding, pins))) {
     throw fail('a row of this transfer was issued under another network or pin version; it is read back only');
@@ -111,8 +114,9 @@ async function assertNothingIssued({ sourceCapability, coordinates, laneKey, fai
   for (const signed of records.filter((record) => record.state === 'signed')) {
     let transaction;
     try { transaction = decodeSignedTransaction(signed.bytes); } catch (cause) { throw fail('a signed record on the payer lane is not a transaction', cause); }
+    if (!isTransaction(transaction)) throw fail('a signed record on the payer lane is not a transaction');
     // Signed bytes of this transfer exist: this lookup cannot show they were never handed on, whatever the history says.
-    if (paysHandoff(transaction?.content, coordinates)) {
+    if (paysHandoff(transaction.content, coordinates)) {
       throw fail('signed bytes of this transfer exist with no intent row', classifyDispatchHistory(records.filter((record) => record.artifactHash === signed.artifactHash)));
     }
   }
