@@ -30,15 +30,18 @@ const dem = (os) => {
   return fraction ? `${value / OS_PER_DEM}.${fraction}` : `${value / OS_PER_DEM}`;
 };
 
-// One session over the fixture chain, recording what the approver was shown and every journal write.
-async function world(t, { postFork = true, networkFee = 2, rpcFee = 3, DemosCtor = Demos } = {}) {
+// One session over the fixture chain, recording what the approver was shown and every journal write. `refusePut`
+// makes a write throw; `readBack` changes what the journal returns.
+async function world(t, { postFork = true, networkFee = 2, rpcFee = 3, DemosCtor = Demos, stopped, refusePut, readBack } = {}) {
   const chain = await startAnchorFixture({ postFork, networkFee, rpcFee });
   t.after(() => chain.close());
   const memory = memoryAnchorJournal();
   const writes = [];
-  const journal = { ...memory, put: (key, value) => { writes.push([key, structuredClone(value)]); memory.put(key, value); } };
+  const journal = { ...memory,
+    put: (key, value) => { writes.push([key, structuredClone(value)]); if (refusePut?.(value)) throw new Error('journal write failed'); memory.put(key, value); },
+    ...(readBack ? { get: (key) => readBack(memory.get(key)) } : {}) };
   const shown = [];
-  const session = createSdkWalletSession({ DemosCtor, validateMnemonic, anchorJournal: journal,
+  const session = createSdkWalletSession({ DemosCtor, validateMnemonic, anchorJournal: journal, stopped,
     transactionTransport: { profile: 'simulated-loopback', network: NETWORK, rpcUrl: `${chain.url}/portal/api/wallet-rpc` },
     approve: async (request) => { shown.push(structuredClone(request.content)); return true; } });
   const account = await session.create();
@@ -133,4 +136,39 @@ test('both stage records carry the same approved debit', async (t) => {
   assert.equal(acceptedLane, startedLane);
   assert.deepEqual(started.approved.debit, accepted.approved.debit);
   assert.deepEqual(started.approved.debit, EXPECTED_DEBIT_2_3);
+});
+
+test('a send stopped after the issued record leaves the approved debit in the fenced lane', async (t) => {
+  let w;
+  w = await world(t, { stopped: () => w.writes.length > 0 });
+  const answer = await w.send();
+  assert.equal(answer.success, false, JSON.stringify(answer));
+  assert.equal(answer.error.code, 'writes_stopped', answer.error.message);
+  assert.equal(w.chain.record.broadcastAttempts.length, 0);
+  const [[, record]] = w.memory.snapshot();
+  assert.equal(record.stage, 'broadcast-started');
+  assert.deepEqual(record.approved.debit, EXPECTED_DEBIT_2_3);
+});
+
+test('a failed accepted write leaves the issued record with the approved debit', async (t) => {
+  const w = await world(t, { refusePut: (value) => value.stage === 'broadcast-accepted' });
+  const answer = await w.send();
+  assert.equal(answer.success, false, JSON.stringify(answer));
+  assert.equal(answer.error.code, 'outcome_unknown', answer.error.message);
+  assert.equal(w.chain.record.broadcastAttempts.length, 1);
+  const [[, record]] = w.memory.snapshot();
+  assert.equal(record.stage, 'broadcast-started');
+  assert.deepEqual(record.approved.debit, EXPECTED_DEBIT_2_3);
+});
+
+test('a journal that does not keep the approved debit stops the send', async (t) => {
+  const withoutDebit = (record) => {
+    if (record?.approved) delete record.approved.debit;
+    return record;
+  };
+  const w = await world(t, { readBack: withoutDebit });
+  const answer = await w.send();
+  assert.equal(answer.success, false, JSON.stringify(answer));
+  assert.equal(answer.error.code, 'journal_error', answer.error.message);
+  assert.equal(w.chain.record.broadcastAttempts.length, 0);
 });
