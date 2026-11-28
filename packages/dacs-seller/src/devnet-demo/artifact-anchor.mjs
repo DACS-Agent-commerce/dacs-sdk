@@ -290,8 +290,9 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
   // is asked synchronously before each RPC-authentication signature and transmission; one that answers asynchronously refuses.
   // The intent is recorded inside that pass, so a refusal before it leaves the one resend unused.
   // The host's stop is read again after the caller's check, with no await before runCreate, and a stop refusal from runCreate
-  // itself (seller_stopped or writes_stopped) ends the resend without a record: the read answers its readback. Any other
-  // runCreate error reaches the caller unchanged.
+  // itself (seller_stopped or writes_stopped) ends the resend, and the read answers its readback. A stop seen before the
+  // intent is recorded leaves no record and the one resend unused; a stop that appears after it keeps the intent row, so
+  // the one resend counts as used. Any other runCreate error reaches the caller unchanged.
   async function recoverExactRetainedCreate({hash,signedTransaction,authorizeResend,currentAuthorization}) {
     const recoveryKey=`demo/recovery/${hash}`;
     await journal.withWalletLock(recoveryKey,async()=>{
