@@ -289,6 +289,21 @@ test('a stopped host refuses the recovery recheck before any journal read', asyn
   assert.equal(ofType(w, p, 'seller_suspended').length, 1);
 });
 
+test('a host stop that lands after the recheck began suspends the purchase once and reads no journal', async (t) => {
+  const { w, p } = await issued(t, 'TEST-stop-during-recheck');
+  await w.sendRecorded(p, { hash: A });
+  const coordinates = w.table('write_coordinates'), { entries, buyerAccess } = w.counters;
+  Object.defineProperty(w, 'stop', { get: () => w.counters.buyerAccess > buyerAccess });
+  await assert.rejects(w.recheck(p), code('writes_stopped'));
+  assert.ok(w.counters.buyerAccess > buyerAccess);
+  assert.equal(w.counters.entries, entries);
+  assert.equal(w.table('write_coordinates'), coordinates);
+  assert.ok(w.operation(p).state.protocol.sellerSuspension);
+  assert.equal(ofType(w, p, 'seller_suspended').length, 1);
+  assert.deepEqual(ofType(w, p, 'broadcast_reported'), []);
+  assert.equal(w.sends(), 0);
+});
+
 test('a hash whose pointer the readback rejected is not attached again by recovery and nothing is written', async (t) => {
   const { w, p } = await reportedPurchase(t, 'TEST-rejected-pointer');
   w.node.answer(A, cannedAnswer(w, p, { observation: { payer: OTHER_PAYER }, content: { from: OTHER_PAYER, from_ed25519_address: OTHER_PAYER } }));
