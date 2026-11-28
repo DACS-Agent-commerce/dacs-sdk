@@ -1,6 +1,7 @@
 // What the Agreement transport's `networkFeeCeilingOnly` option hands the effect boundary's fee check at each gate:
-// zero at the lease holds, where nothing is signed yet, and the exact sum of the three signed fees at signing,
-// confirmation and broadcast. Without it each gate gets what it always did. The real transport, boundary and durable
+// zero at the lease holds, where nothing is signed yet, and the exact sum of the three signed fees plus the SDK's gas
+// charge at signing, confirmation and broadcast. The amount sent is never part of a debit. Without the option the holds
+// are zero too and only the broadcast checks the fees. The real transport, boundary and durable
 // journal run in this process against a scripted TEST node. No network, chain or funds.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
@@ -12,7 +13,8 @@ import { nativePayloadDigest } from '../src/wallet/payload-helpers.mjs';
 const AMOUNT_OS = '2500000000';
 // Three signed fees summing to 2.3 DEM; `rpc_address` reads like a decimal so a sum that took it would show.
 const SIGNED_FEE = { network_fee: '1000000000', rpc_fee: '1000000000', additional_fee: '300000000', rpc_address: '5000000000' };
-const FEE_SUM_OS = '2300000000', AMOUNT_PLUS_FEES_OS = '4800000000';
+// The three signed fees plus the SDK's gas charge: what the boundary records as the debit.
+const FEE_SUM_OS = '3300000000';
 
 // The world's real boundary, with each call's fee input noted in `seen`.
 function spiedBoundary(w, seen) {
@@ -33,7 +35,7 @@ async function sendWithTakeover(t, networkFeeCeilingOnly) {
   const seen = { holds: [], signs: [], dispatches: [] };
   w.open({}, { boundary: spiedBoundary(w, seen), ...(networkFeeCeilingOnly ? { networkFeeCeilingOnly } : {}) });
   const tx = w.signedTransfer(1, AMOUNT_OS, undefined, SIGNED_FEE);
-  // Each lease names the transfer, so its hold has the amount to compare when the option is off.
+  // Each lease names the transfer; its amount is never compared as a fee.
   const transfer = { nonce: 1, to: tx.content.to, amountOs: AMOUNT_OS, payloadDigest: await nativePayloadDigest(tx.content) };
   const lease = async () => w.transport().binding({ phase: 'signature', address: w.address, binding: await w.bind(), transfer });
   const first = await lease();
@@ -50,7 +52,7 @@ async function sendWithTakeover(t, networkFeeCeilingOnly) {
   return { w, tx, seen };
 }
 
-test('the network-fee option gives the lease hold zero and signing, confirm and broadcast the decimal sum of the three signed fees', async t => {
+test('the network-fee option gives the lease hold zero and signing, confirm and broadcast the decimal sum of the three signed fees plus the SDK gas', async t => {
   const { w, tx, seen } = await sendWithTakeover(t, true);
   assert.deepEqual(seen.holds, ['0', '0', '0'], 'two signature leases and the takeover re-hold');
   assert.ok(seen.signs.length > 0);
@@ -58,12 +60,13 @@ test('the network-fee option gives the lease hold zero and signing, confirm and 
   assert.deepEqual(seen.dispatches, [['confirm', FEE_SUM_OS, true], ['confirm', FEE_SUM_OS, true], ['dispatch', FEE_SUM_OS, true]]);
   const records = await w.records(tx);
   assert.ok(records.length > 0);
-  for (const record of records) assert.equal(record.debitOs, AMOUNT_OS, `${record.state} keeps the transfer amount as its debit`);
+  for (const record of records) assert.equal(record.debitOs, FEE_SUM_OS, `${record.state} records the fees and the SDK gas as its debit, not the amount`);
+  assert.notEqual(FEE_SUM_OS, AMOUNT_OS);
 
   const control = await sendWithTakeover(t, false);
-  assert.deepEqual(control.seen.holds, [AMOUNT_OS, AMOUNT_OS, AMOUNT_OS]);
+  assert.deepEqual(control.seen.holds, ['0', '0', '0']);
   for (const options of control.seen.signs) assert.deepEqual(options, [undefined], 'no signing option');
-  assert.deepEqual(control.seen.dispatches, [['confirm', undefined, false], ['confirm', undefined, false], ['dispatch', AMOUNT_PLUS_FEES_OS, true]]);
+  assert.deepEqual(control.seen.dispatches, [['confirm', undefined, false], ['confirm', undefined, false], ['dispatch', FEE_SUM_OS, true]]);
 });
 
 test('only the Agreement transport constructor takes the network-fee and no-repeat options', async t => {

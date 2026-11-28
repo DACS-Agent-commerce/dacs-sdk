@@ -24,8 +24,8 @@ new jobs before admission at `maxJobs` (default 10,000) unless completed work
 can safely retire. Terminal DACS-5 bundle completion is not wired; slot retirement
 needs a terminal session state, which the `contextSessionState` capability or the
 host's own reading of abandoned purchases (described below) supplies.
-The live node2 deployment is unsupported; the pinned node profile is not a
-qualification for a current testnet deployment.
+Native writes refuse unless the serving node's build qualifies (see
+`createSellerNodeWallet` below).
 
 The repository's `engines` require Node.js `^22.22.2 || ^24.15.0`; the
 durable stores use the native `better-sqlite3` module. Use the same version of
@@ -175,8 +175,10 @@ const host = await startSellerHost({
                          // admit must name both participants on the exact
                          // [PROFILE.json](PROFILE.json) profile: standardRevision
                          // d45c0a292006b2fd2e40d2dbe0cd7ed518ad0f20 and documentVersions
-                         // CORE 0.3, DACS-1 0.7, DACS-2 0.6, DACS-3 0.5, DACS-4 0.8, DACS-5 0.5
-  readCommitmentReceipt, // Chain-bound current SR-2 receipt reader, with bounded I/O.
+                         // CORE 0.3, DACS-1 0.7, DACS-2 0.6, DACS-3 0.5, DACS-4 0.8, DACS-5 0.5;
+                         // the wallet-session port's sessionAdmission is one
+  readCommitmentReceipt, // Chain-bound current SR-2 receipt reader, with bounded I/O; the wallet-session
+                         // port's readCommitmentReceipt is one
   receiptFeeCeilings: { payFeeCeilingOs, anchorFeeCeilingOs }, // required, no default: the Pay and anchor fee
                          // ceilings, each canonical decimal OS text (zero allowed); see "Seller receipt"
   walletSession,         // { authority, connectionAuthority, finalize, close? }: the seller's wallet session.
@@ -190,9 +192,10 @@ const host = await startSellerHost({
                          // must be walletSession.artifactAnchor, or the host refuses with a TypeError
   participantImplementations, // { entriesFor(claim) -> [{ claim, profile, modules, evidence, revoked }] }: the
                          // independently approved enrollment of each buyer, read on every request; a buyer
-                         // without exactly one current, unrevoked entry is refused tp1_participant_profile_mismatch
-  reconcilePaymentEvidence: journal.reconcilePaymentEvidence, // the same journal's answer for an evidence
-                         // anchor that was sent or whose outcome is unknown ('unsigned' | 'rebroadcast' | 'pending')
+                         // without exactly one current, unrevoked entry is refused tp1_participant_profile_mismatch;
+                         // openVerifiedEnrollmentReader(...) is the node-signed source (below)
+  reconcilePaymentEvidence: journal.reconcilePaymentEvidence, // the same journal's own answer for an evidence
+                         // anchor ('unsigned' | 'rebroadcast' | 'pending'); the agent checks the pair when it is built
   resumeDeliverableCreate: deliveryJournal.resume, // optional (below); nativeDemDelivery is then
                          // createNativeDemDeliveryCapability({ ..., submitAuthorized: deliveryJournal.submitAuthorized })
 });
@@ -309,7 +312,8 @@ parts the host composes, for operators who compose their own:
 `createSellerContextRoute`,
 `createWireSellerContextRoute` (the context step on the wire),
 `createSellerAuthorityReader` (the host's TP-1 authority reader),
-`createSellerWalletSession` (the host's production `walletSession` port) and the buyer
+`createSellerWalletSession` (the host's production `walletSession` port),
+`openVerifiedEnrollmentReader` (a node-signed enrollment source) and the buyer
 side `createSellerAgentClient`. The host
 answers every route through the wire, under the wire domain with a TP-1
 profile in each request, and refuses a request signed under the transport's
@@ -334,7 +338,7 @@ The package root exports `startSellerHost`, `createOperatorBuyerAccess`,
 `createDeliverableWalletJournal`,
 `createSellerHttpHandler`, `createSellerAgentClient`,
 `createSellerContextRoute`, `createWireSellerContextRoute`,
-`createSellerTransportStore`, `createSellerAuthorityReader` and `createSellerWalletSession`. The kit's other modules are reachable by
+`createSellerTransportStore`, `createSellerAuthorityReader`, `createSellerWalletSession` and `openVerifiedEnrollmentReader`. The kit's other modules are reachable by
 path (`@kynesyslabs/dacs-seller/src/...`); they are not a stable API.
 
 `deliverableProducer` is called repeatedly during preparation, verification and
@@ -401,7 +405,7 @@ transaction's inclusion: a seller intent that holds no hash keeps the hash and
 signed bytes it found in the journals as local values, and a pending or failed
 read leaves every journal row, including `demo/recovery`, as it was. Only an
 authenticated inclusion saves that checkpoint. An active read asks `authorizeResend`
-once, under the recovery lock and after the deployment check, so authority that
+once, under the recovery lock and after the node qualification check, so authority that
 closed during that check sends and records nothing.
 `read` takes the same options. The seller's restart of a submitted Deliverable
 passes them (with the same check) to the native delivery `read`, so a Deliverable
@@ -501,6 +505,13 @@ protects it from one client. Put a proxy with a per-client limiter in front of t
 
 ## What the host does and does not do
 
+- It stops every effect while an entry named `KILL` exists in the data directory
+  (`<dataDirectory>/KILL`; any entry type, contents never read). Effect signatures and
+  transmissions, challenge issuance and attempts, read-time CREATE resends, sweep row
+  visits and every effect route refuse, the routes with a signed `seller_stopped` 503.
+  Signed reads, discovery, refusals and readback stay available. A state read whose answer
+  carries the Agreement co-signature answers the signed `seller_stopped` refusal instead.
+  An entry the host cannot inspect counts as present.
 - It fails closed on configuration: unknown options, a missing capability, a
   malformed `listener` (proxy mode on a non-loopback host, a `publicOrigin` that is not the
   Listing's endpoint), a relative, shared or symlinked data directory, or a
@@ -670,7 +681,8 @@ protects it from one client. Put a proxy with a per-client limiter in front of t
   (`createSellerNodeWallet`, below); `isDevnetDemoTransport`
   (`src/dacs/devnet-source.mjs`, the client's own check) refuses any other
   value. Every write it makes is still held by the kit operation guard and the
-  client's purchase hold. It also needs `runCreate` from
+  client's purchase hold. `publish` and the recovery resend run the wallet's `qualify`
+  as a preflight; the effect gate runs it again. It also needs `runCreate` from
   `createSellerCreatePass` (`src/devnet-demo/create-pass.mjs`): each wallet
   CREATE, and the one resend of a retained CREATE, runs after the kit effect
   boundary's checks, under its fence, inside one effect pass of the wallet
@@ -738,22 +750,21 @@ protects it from one client. Put a proxy with a per-client limiter in front of t
   It also needs a readback that finds nothing: at most once per request,
   never in the request of the first attempt, and never once a readback has
   authenticated it. A name-index miss is no proof that nothing landed
-  (CORE §5.1). After any other answer, a throw, or a crash during the call
-  (`anchorOutcome: "sent"` or `"unknown"`), a readback that finds nothing asks
-  `reconcilePaymentEvidence`, once per claim. It is the wallet's own journal
-  for this exact evidence, and the host does not start without it, so a paid
-  order whose anchor outcome is unknown always has a way on. It is called with
-  `{ logicalAddress, artifact, writer, artifactKind, jobId, receiptContentHash,
-  attempt: { outcome, answer } }`:
-  - `{ status: "unsigned" }` must mean that no transaction the wallet signed for
-    this address is or can still be executed; only this answer lets the agent
-    send the same bytes again;
-  - `{ status: "rebroadcast" | "pending", txHash }` means the one signed
-    transaction was broadcast again unchanged (a dropped submission), or is
-    still pending; the agent waits for its readback and never asks for a new
-    signature;
-  - any other answer or a throw keeps the claim held (`reconcileError` keeps
-    the cause).
+  (CORE §5.1), and a readback miss alone allows no new signature or send.
+  After any other answer, a throw, or a crash during the call
+  (`anchorOutcome: "sent"` or `"unknown"`), the buyer's next claim asks the
+  journal's `ensureEvidence` under that claim's current authorization: it
+  sends the one kept CREATE again unchanged, or finds it applied, and signs
+  anew only when no kept CREATE can still land. The agent does not call
+  `reconcilePaymentEvidence`; it only checks that the function comes from the
+  same journal. Asked with `{ logicalAddress, artifact, writer, artifactKind,
+  jobId, receiptContentHash, attempt: { outcome, answer } }`, the journal answers:
+  - `{ status: "unsigned" }`: no transaction the wallet signed for this address
+    is or can still be executed;
+  - `{ status: "rebroadcast" | "pending", txHash }`: the one signed transaction
+    was broadcast again unchanged (a dropped submission), or is still pending.
+    A journal that approves ahead (below) answers `pending` for a resend no
+    authorization check guards, and sends nothing.
 
   `createPaymentEvidenceWalletJournal({ path, signCreate, broadcast,
   readAccountNonce, readTransactionState, readNetworkInfo })` gives both functions from the
@@ -805,6 +816,7 @@ protects it from one client. Put a proxy with a per-client limiter in front of t
   OS strings after it), must not be above 50 DEM, and a fee that cannot be
   summed exactly is refused. Below the ceiling the fee is not compared with any
   expected amount.
+
   Anything else is refused (`wallet_sign_invalid`), and nothing is kept or
   sent. A kept CREATE whose whole debit is above the ceiling is never
   broadcast again, and until the operator clears it (below)
@@ -815,7 +827,12 @@ protects it from one client. Put a proxy with a per-client limiter in front of t
   returns the held write.
   The operator sees a held write as the `write-fee-cap` reason with the hash
   and cost of the write. On the payment evidence path it is `anchorError`
-  (`code` and `message`) on the held answer of the seller agent. On the
+  (`code` and `message`) on the held answer of the seller agent. The same code
+  with the effect gate's message, "the effect gate refused; nothing was signed
+  or sent", and no hash or cost is not a held write: a release on the seller's
+  approval ledger (the approval withdrawn) ended the payment-evidence approval
+  before the signature. Nothing was signed or kept, there is nothing to clear,
+  and the buyer's next claim asks for the approval again. On the
   Deliverable path it is the `reason` of the held, pending or indeterminate
   delivery outcome, which starts with `write-fee-cap:`.
   To clear a held write, call `clearHeldWrite({ logicalAddress, txHash })` on
@@ -843,6 +860,18 @@ protects it from one client. Put a proxy with a per-client limiter in front of t
   Clearing the same write again answers the same result without reading the
   chain.
   `broadcast({ signedTransaction, txHash })` sends exactly those bytes.
+  The options also take `approveAhead` and `approveSendAhead` (both or neither;
+  a `TypeError` otherwise) and `approvalSignal` (an `AbortSignal`):
+  - with the two approve options, every new signature and every send asks the
+    operator's approval before the writer lock and outside the journal's
+    deadline, uses it once in the effect pass, and releases an unused one;
+  - a call with no authorization check signs, sends and asks nothing;
+  - `approvalSignal`, like the journal's `close()`, ends every approval the
+    journal waits for. Later asks and new signatures are refused with its
+    reason; a kept CREATE not yet sent is refused `operator_closing` and stays
+    unsent; a send whose approval is held still runs;
+  - with your own such journal behind a host, abort its `approvalSignal` before
+    `host.close()`: the host does not end the waits itself.
   `readAccountNonce()` reads a non-negative account nonce or an authenticated
   `{ nonce, blockHeight }` snapshot. `readTransactionState({ txHash })` answers
   `'applied'`, `'pending'`, or `'absent'`; the journal also passes the kept
@@ -869,7 +898,8 @@ protects it from one client. Put a proxy with a per-client limiter in front of t
   CREATE; restore the file to resolve it. The journal also refuses
   (`wallet_journal_unknown_attempt`) an attempt whose `txHash` it never kept. While that CREATE can still be executed, the journal
   broadcasts the same signed bytes again (`rebroadcast`, or `pending` when the
-  broadcast fails). The node never executes a transaction whose nonce the
+  broadcast fails; a journal that approves ahead does this only through an
+  authorized `ensureEvidence`). The node never executes a transaction whose nonce the
   account has reached: it refuses it, or includes it as failed. So once the
   account nonce has reached the kept nonce (read first), and a complete
   authenticated index proves non-execution through that snapshot height, the
@@ -878,6 +908,12 @@ protects it from one client. Put a proxy with a per-client limiter in front of t
   10 s by default) or answers anything else never supersedes it. Timeouts and malformed
   replies stay held. A complete name/native-address miss can ask only the
   retained owning journal; the miss alone never authorizes a send.
+
+  SR-2 readback and the core Demos write-evidence checks support only the
+  program name returned by `logicalToStorageProgramName(logicalAddress)`.
+  For a correctly signed CREATE using another native program name:
+  A read supplied with an exact native address, a signed projection, or an address the journal retained is refused (`invalid`) with `only SDK-derived program names are supported`. A read with none of these returns `indeterminate` with `name-index visibility does not establish authenticated absence`. `createNativePaymentEvidenceConsumer().readEvidence` answers `disposition: 'indeterminate'` in both cases; its `reason` carries the naming message when a signed projection is given.
+
 - It never uses the simulated fixture substrate. Native Agreement readback and
   native artifact publication are required together, and the agent refuses a
   fixture fallback (`fixture_substrate_disabled`). `createSellerAgent` takes
@@ -1230,8 +1266,8 @@ protects it from one client. Put a proxy with a per-client limiter in front of t
   `POST /dacs/v1/agreements/context/challenge` through the SDK's `./wire` when the
   `wire` context (`createWireContext`, from
   `@kynesyslabs/dacs-seller/src/dacs/seller-wire-requests.mjs`) carries the host's
-  `stopped` predicate; without
-  one the handler refuses construction. No Agreement exists yet and the wire journal is never
+  `stopped` predicate. Every handler needs it, with or without a context route:
+  without it the handler refuses construction. No Agreement exists yet and the wire journal is never
   written. The seller refuses in this order: the body (64 KiB, one JSON value, no duplicate
   members or lossy numbers: `body_too_large`, `bad_json`; unsigned, like the envelope's
   refusals); the envelope (the wire's refusals); the signed path (`peer_request_mismatch`) and
@@ -1254,8 +1290,9 @@ protects it from one client. Put a proxy with a per-client limiter in front of t
   (`src/devnet-demo/seller-node-wallet.mjs`) takes the seller state lock it
   must hold, the opened seller key and the key record, the composed seller
   approval and a node connection, and returns the wallet factory, the held
-  source capability, the read-only observer, the payment-evidence journal
-  over the client's payment-evidence adapter, and a bounded balance read.
+  source capability, the read-only observer, the client's payment-evidence
+  adapter, with the kit operation guard checked at each effect call, and a
+  bounded balance read.
   Before any effect it removes the lock rows a dead holder left in the client
   journals it opens. The source capability is the only value the devnet
   artifact anchor, issued-write readback and the source mode of native
@@ -1269,17 +1306,43 @@ protects it from one client. Put a proxy with a per-client limiter in front of t
   operation guard is off or the client's purchase hold is held, which is how
   both ship. `start` does not build the wallet. The delivery constructors take a `TEST-` label or a TP-1 token with
   the composition's own `binding`; a token is refused in that same state, and a `TP1-` label string grants nothing.
-  Native writes also need a
-  qualified node deployment (`QUALIFIED_NODE_COMMITS`).
+  `createSellerNodeWallet` requires `readDeploymentEvidence({ signal })` (a TypeError before anything
+  opens) and returns `qualify({ phase, signal })`, which the effect gate runs first before each signature
+  and transmission: the evidence must match a reviewed `QUALIFIED_NODE_BUILDS` entry, the bound endpoint
+  and chain and its 30-day bound, and the node's `getNetworkInfo` version must be the entry's, else
+  `deployment_unqualified`. The one reviewed build is the approved testnet's (`dirty: true`, accepted only
+  there); its record in `vectors/testnet-records/` is signed by a testnet-only key that proves nothing about mainnet.
 - `createSellerWalletSession` (`src/devnet-demo/seller-wallet-session.mjs`) is
   the host's production `walletSession` port. It takes the node connection
   (`endpoint`, `transportAuthority`, `fetchImpl`), the seller `signer`,
   `loadKeyRecord()`, and the `approve`, `approvalMode`, `journalMode`,
-  `publications` and `diagnostics` it passes unchanged to
+  `publications`, `diagnostics` and `readDeploymentEvidence` (required, no default: a
+  TypeError before the connection opens) it passes unchanged to
   `createSellerNodeWallet`, a wall `clock` (`Date.now` by default) and the
   anchor's `buyerAccess` (`null` by default, which refuses every job's write
-  and read with `buyer_access_closed`); any other option is a TypeError. The
-  `endpoint` is an https root (plain http refuses `transport_mismatch`). Its read-only pair comes from `createNodeAuthorityReader({ owner, claim })`.
+  and read with `buyer_access_closed`), and three optional inputs of its chain readers:
+  `participantImplementations` (`{ entriesFor }`, the host's enrollment source),
+  `sessionOf(jobId)` (the seller's durable session view; `observePayment` answers `absent` only for a view with `settlementBound: false`, which the seller's own `durableSessionOf` carries) and `trustedFinality` (a plain
+  object, the operator's pinned finality checkpoint); any other option, or one of
+  these three of another type, is a TypeError. The
+  `endpoint` is an https root (plain http refuses `transport_mismatch`). Its readers come from
+  `createNodeAuthorityReader({ owner, claim, chain, participantImplementations, sessionOf, trustedFinality })`:
+  the read-only connection pair and three chain readers the host passes on, `sessionAdmission`,
+  `readCommitmentReceipt` and `observePayment`. They read through the finalized session on every
+  call and keep nothing: before finalization they refuse `wallet_session_not_finalized`, after a
+  close `wallet_session_closed`, and without the option they read `reader_input_missing`.
+  `sessionAdmission` reads seller-owned Vet records and receipts back through the bound artifact
+  anchor, and reads the Listing's revocation marker through a read-only SR-2 adapter; a marker
+  read that cannot be authenticated, or a missing marker, is unavailable, so admission refuses
+  `session_admission_unavailable`. With `trustedFinality`, an authenticated marker's storage
+  address is also asked for its storage proof and the node for its finalized head, each reply at
+  most 64 KiB and both within 1.5 seconds. The reader does not verify the replies, and they change
+  nothing: a revoked marker still refuses and a missing one stays unavailable. Without `trustedFinality`
+  neither read is sent. `observePayment` answers `verified` only for the retained
+  payment transfer observed again on this call, `absent` only when the session records no payment
+  and the connection reads as the bound chain, and otherwise refuses `payment_unverified`.
+  A buyer with more than one enrollment entry for this seller and Listing, for example a revoked
+  entry and a later re-enrollment, is refused; re-enrollment is planned for a later release.
   At finalize a publication naming the binding's own `TP1-` label gets a token for that binding; the anchor keeps the label. Its
   `artifactAnchor` is the one handle the operator gives the host, the Vet
   provider and the delivery capability. Until the host finalizes the port
@@ -1297,8 +1360,15 @@ protects it from one client. Put a proxy with a per-client limiter in front of t
   session has `effectPass`, `runInEffectPass`,
   `walletFactory`, `transport` (with `recoverStorageWrite`),
   `acquireConnectionFence` (the fence its passes need), `address`,
-  `observer`, `artifactJournal`, `paymentEvidence`, `readBalance` and
-  `close`. A second finalization refuses `wallet_session_finalize_once`, and
+  `observer`, `artifactJournal`, `paymentEvidence`, `nativePaymentEvidence`,
+  `endApprovalWaits`, `readBalance` and `close`. `paymentEvidence` is the
+  session's payment-evidence journal, which signs and sends only in the
+  session's passes and asks the operator's approval before each pass;
+  `nativePaymentEvidence` is the payment-evidence consumer that anchors
+  through it. `endApprovalWaits()` ends every approval that journal waits for
+  and refuses later ones and every new signature (`operator_closing`); a kept
+  CREATE not yet sent stays unsent, and its call says so. `close()` closes the
+  journal and the wallet once. A second finalization refuses `wallet_session_finalize_once`, and
   after a close the handle, the fence and finalization refuse
   `wallet_session_closed`.
 - The port's `runCreate` is the one pass finalization builds, the same one the
@@ -1319,6 +1389,23 @@ protects it from one client. Put a proxy with a per-client limiter in front of t
   The provider's `resolveBuyer`, `recoverBuyer` and `resolveSeller` and each
   method of the kit client `createSellerAgentClient` check the kit operation
   guard at each call.
+- `openVerifiedEnrollmentReader` (`src/devnet-demo/seller-enrollment-reader.mjs`,
+  a root export) is a `participantImplementations` source that the operator's node
+  signs. It takes the node connection (`endpoint`, `transportAuthority`,
+  `fetchImpl`), the seller `claim`, the Listing's full `listingPin`, the required
+  `trustedNode` pin `{chainIdentity, publicKey}` (the node's 32-byte Ed25519 key in
+  43 base64url characters, no default) and an optional `clock`. Each
+  `entriesFor(participantClaim, {sessionId, signal})` call sends the node method
+  `getParticipantEnrollmentProof` with a fresh nonce. It checks the chain identity
+  before and after, reads the signed block, and returns every entry the pinned key
+  signed for that request, revoked ones included. A signed complete empty set
+  returns `[]`. Calls run one at a time, each inside its own 10 s deadline, and the reply is
+  limited to 1 MiB, 16 entries, 1,024 members per list and 32 levels. Refusals are
+  `OperationError`s with the original error as `cause`:
+  `enrollment_unverified`, `enrollment_invalid`, `enrollment_timeout`,
+  `enrollment_too_large`, `enrollment_connection_changed` (also after `close()`)
+  and `enrollment_unavailable`. No reviewed node build serves the node method, so
+  a live read refuses `enrollment_unavailable`.
 - Each job read calls the seller reader's `readParticipantEvidence({ claim, sessionId, signal })`, which reads
   `participantImplementations.entriesFor(claim, { sessionId, signal })` for a buyer the job relates to this seller
   and Listing, before the connection; the stages abort `signal` when the read ends or times out.

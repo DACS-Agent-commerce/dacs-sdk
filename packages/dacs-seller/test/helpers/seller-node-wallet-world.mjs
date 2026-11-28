@@ -10,6 +10,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { bindTp1Profile, TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/wire';
 import { agreementRequest, api, finalization, mnemonicBytes, ok, scriptedNode, setPurchaseAdmission, T0 } from '../../../dacs-client/test/helpers/tp1-node-fixture.mjs';
+import { RECORDED_REVIEWED_BUILD, shippedEvidenceReader } from './shipped-build-evidence.mjs';
 
 const { createAuthorityFixture } = await import('../../../dacs-client/test/fixtures/tp1-authority-reader.mjs');
 const { recordingApproval } = await import('../../../dacs-client/test/helpers/payment-evidence-approval-double.mjs');
@@ -59,8 +60,18 @@ const answer = value => new Response(JSON.stringify(value), { headers: { 'conten
 const confirmation = tx => ok({ data: { valid: true, reference_block: 1, message: 'TEST-valid', gas_operation: null, transaction: tx },
   signature: { type: 'ed25519', data: `0x${'5'.repeat(128)}` }, rpc_public_key: { type: 'ed25519', data: `0x${'6'.repeat(64)}` } });
 
+// The client's scripted node answers getNetworkInfo without a build; the serving node also reports the reviewed build's version.
+// An answer that already carries nodeVersion (a test's own reply) is left as it is.
+async function withReviewedVersion(init, response) {
+  if (JSON.parse(init?.body ?? 'null')?.params?.[0]?.message !== 'getNetworkInfo') return response;
+  const reply = await response.clone().json().catch(() => null);
+  if (reply?.result !== 200 || reply.response?.nodeVersion !== undefined) return response;
+  return answer({ ...reply, response: { ...reply.response, nodeVersion: { version: RECORDED_REVIEWED_BUILD.reportedVersion } } });
+}
+
 /**
- * The client's scripted node, answering confirmTx as the serving node does and applying each broadcast. `node.reply(row)`, when
+ * The client's scripted node, answering confirmTx as the serving node does and applying each broadcast, and getNetworkInfo with
+ * the reviewed build's `nodeVersion`. `node.reply(row)`, when
  * set, answers a request first (a Response, or a promise of one); `node.reads` lists each nodeCall message and execute stage in order.
  * With `stateFile`, the chain (nonce, applied transactions, confirmations and broadcasts) is read from it first and written to it
  * after each confirmation, broadcast and application, so a process killed at any request leaves what it sent.
@@ -77,7 +88,7 @@ export function replayNode(stateFile) {
   // The scripted node calls intercept in the same step as fetch, so the signal recorded here is that request's.
   const fetch = node.fetch;
   let signal;
-  node.fetch = (url, init) => { signal = init?.signal; return fetch(url, init); };
+  node.fetch = async (url, init) => { signal = init?.signal; return withReviewedVersion(init, await fetch(url, init)); };
   node.intercept = async row => {
     row.signal = signal;
     const call = row.body?.params[0];
@@ -117,24 +128,40 @@ export function persistedApproval(stateFile) {
 /**
  * Counts the inner transaction signatures of every Node composition built after the call, through `mocker` (a test's `t.mock`
  * or node:test's `mock`): the result lists the nonce of each transaction a composition's Demos signed. `onSigned(transaction)`
- * runs after each one.
+ * runs after each one. With `onInnerSign`, the SDK crypto's own `sign` (beneath the client gate) calls `onInnerSign({ inTransaction })`
+ * synchronously before each inner signature; `inTransaction` is true while a spied transaction signature runs.
  */
-export async function spyTransactionSignatures(mocker, onSigned = () => {}) {
+export async function spyTransactionSignatures(mocker, onSigned = () => {}, { onInnerSign } = {}) {
   const { Demos } = await (await import('../../../dacs-client/src/wallet/node-demos-loading.mjs')).loadNodeDemos();
   const spied = new WeakSet(), signatures = [], connectWallet = Demos.prototype.connectWallet;
+  let inTransaction = 0, cryptoSpied = false;
+  // The session's crypto is a proxy over the SDK's crypto, so its prototype is the SDK's own.
+  const spyInnerSigns = (demos) => {
+    if (cryptoSpied || !demos.crypto) return;
+    cryptoSpied = true;
+    const sdkCrypto = Object.getPrototypeOf(demos.crypto), innerSign = sdkCrypto.sign;
+    mocker.method(sdkCrypto, 'sign', function spyInnerSign(...signArgs) {
+      onInnerSign({ inTransaction: inTransaction > 0 });
+      return Reflect.apply(innerSign, this, signArgs);
+    });
+  };
   mocker.method(Demos.prototype, 'connectWallet', function spyConnectWallet(...args) {
     const prototype = Object.getPrototypeOf(this);
     if (prototype !== Demos.prototype && !spied.has(prototype)) {
       spied.add(prototype);
       const sign = prototype.sign;
       prototype.sign = async function spySign(transaction, ...rest) {
-        const signed = await Reflect.apply(sign, this, [transaction, ...rest]);
+        inTransaction++;
+        let signed;
+        try { signed = await Reflect.apply(sign, this, [transaction, ...rest]); } finally { inTransaction--; }
         signatures.push(transaction.content.nonce);
         await onSigned(transaction);
         return signed;
       };
     }
-    return Reflect.apply(connectWallet, this, args);
+    const connected = Reflect.apply(connectWallet, this, args);
+    if (onInnerSign) Promise.resolve(connected).then(() => spyInnerSigns(this), () => {});
+    return connected;
   });
   return signatures;
 }
@@ -160,10 +187,14 @@ export function sellerApproval(retained = recordingApproval()) {
   return approve;
 }
 
-/** The options of a first start over `connection` in `directory`, holding `stateLock`; `overrides` replace any of them. */
+/**
+ * The options of a first start over `connection` in `directory`, holding `stateLock`; `overrides` replace any of them. The
+ * deployment evidence is the reviewed build's for the binding's endpoint, observed now on the options' clock.
+ */
 export async function walletOptions({ connection, directory, stateLock, ...overrides }) {
-  return { admission: connection.admission, owner: connection.owner, dataDirectory: directory, journalMode: 'create', stateLock, signer: { claim: await fixtureClaim() },
+  const options = { admission: connection.admission, owner: connection.owner, dataDirectory: directory, journalMode: 'create', stateLock, signer: { claim: await fixtureClaim() },
     keyRecord: keyRecordBytes(), approve: sellerApproval(), approvalMode: 'policy', clock: { now: () => T0 }, publications: sellerPublications(), ...finalization, ...overrides };
+  return { readDeploymentEvidence: shippedEvidenceReader({ endpoint: connection.admission.binding.local.endpoint, clock: options.clock }), ...options };
 }
 
 /**
@@ -175,13 +206,15 @@ export async function sellerWalletWorld(t, { held = false, directory = privateDa
   setPurchaseAdmission(held ? 'held' : 'testnet-tp1');
   const connection = await nodeConnection(node), stateLock = await acquireSellerStateLock(directory), diagnostics = [];
   const built = await walletOptions({ connection, directory, stateLock, diagnostics: entry => diagnostics.push(entry), ...options });
-  const world = { ...connection, directory, stateLock, diagnostics, options: built, approve: built.approve, approval: built.approve.retained };
+  const world = { ...connection, directory, stateLock, diagnostics, options: built, approve: built.approve, approval: built.approve.retained, journals: [] };
   world.wallet = await createSellerNodeWallet(built);
+  // The payment-evidence journals built over the wallet (payment-evidence-test-journals.mjs) close with it.
+  const closeWallet = async () => { for (const journal of world.journals.splice(0)) journal.close(); await world.wallet.close(); };
   world.restart = async () => {
-    await world.wallet.close();
+    await closeWallet();
     world.wallet = await createSellerNodeWallet({ ...built, journalMode: 'open', keyRecord: keyRecordBytes() });
   };
-  t.after(async () => { setPurchaseAdmission('held'); await world.wallet.close(); await connection.owner.close(); stateLock.release(); });
+  t.after(async () => { setPurchaseAdmission('held'); await closeWallet(); await connection.owner.close(); stateLock.release(); });
   return world;
 }
 
@@ -200,11 +233,13 @@ const CHILD_TIMEOUT_MS = 120_000;
 
 /**
  * Runs seller-node-wallet-child.mjs in MODE and resolves `{code, signal, stdout, stderr}` once it exits. With `killWhenReady`,
- * the child is killed (SIGKILL) once it prints `ready`. Rejects when the child neither exits nor gets ready in time.
+ * the child is killed (SIGKILL) once it prints `ready`. With `child` (`{ url, args }`), that module runs with those arguments
+ * instead. Rejects when the child neither exits nor gets ready in time.
  */
-export function runWalletChild(mode, directory, stateDirectory, { journalMode = 'create', killWhenReady = false } = {}) {
+export function runWalletChild(mode, directory, stateDirectory, { journalMode = 'create', killWhenReady = false, child: script = null } = {}) {
+  const [url, args] = script === null ? [CHILD, [mode, directory, stateDirectory, journalMode]] : [script.url, script.args];
   return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, [fileURLToPath(CHILD), mode, directory, stateDirectory, journalMode], { stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn(process.execPath, [fileURLToPath(url), ...args], { stdio: ['ignore', 'pipe', 'pipe'] });
     let stdout = '', stderr = '';
     const timer = setTimeout(() => { child.kill('SIGKILL'); reject(new Error(`the child ${mode} did not finish\n${stderr}`)); }, CHILD_TIMEOUT_MS);
     child.stdout.on('data', chunk => { stdout += chunk; if (killWhenReady && stdout.includes('ready\n')) child.kill('SIGKILL'); });

@@ -12,7 +12,7 @@ import { createDemosNetworkBinder } from '../dacs/network-binding.mjs';
 import { chainIdentityRead } from './chain-identity-read.mjs';
 import { fetchBoundedJson, observeWithDeadline, settleOnAbort } from '../util/http.mjs';
 import { verifyDemosSignature } from '../signatures.mjs';
-import { createEffectHistory } from './effect-history.mjs';
+import { canonicalChainIdentity, createEffectHistory, nativeWalletLaneKey } from './effect-history.mjs';
 import { assertCurrentAuthorization, currentPassContext, insideEffectPass, runInPassContext } from './pass-context.mjs';
 import { classifyDispatchHistory, nothingSent } from './native-dispatch-history.mjs';
 import { signerReservationKey } from './signer-reservation.mjs';
@@ -85,6 +85,10 @@ const PASSIVE_TRANSFER_TIMEOUT_MS = 10_000;
 // `maxBytes` (readRpc) can only lower it. The binder accepts a read up to a minute old.
 const SOURCE_READ_MAX_BYTES = 4 * 1024 * 1024;
 const IDENTITY_MAX_AGE_MS = 60000;
+// The node calls a source read may make: preparation and inclusion reads, and the storage-proof and finalized-head reads of the
+// pinned node contract (`getStorageProof` with `{ storageAddresses }`, `getFinalizedHead` with no data).
+const SOURCE_READ_MESSAGES = Object.freeze(['getBlockByNumber', 'getTxByHash', 'getTransactionStatus', 'getAddressNonce', 'getAddressInfo', 'getTransactionHistory',
+  'searchStoragePrograms', 'getNetworkInfo', 'getNetworkParameters', 'getStorageProof', 'getFinalizedHead']);
 // What a transaction signature covers once the node's signatureDomain fork is active: this prefix, the node's chain id and the hash.
 const SIGNATURE_DOMAIN_PREFIX = 'demos-tx:v1:';
 // An answer that the fork is not active is reused for this long; an active fork never goes back.
@@ -134,6 +138,8 @@ export const BOUNDARY_METHODS = ['holdFence', 'withOperation', 'signPass', 'disp
 const LEASE_EXPIRY_MARGIN_MS = 1;
 // The fee members of a confirmation's gas operation, each a canonical decimal OS string.
 const FEE_MEMBERS = ['network_fee', 'rpc_fee', 'additional_fee'];
+// The SDK debits 1 DEM of gas on every write, beside the fees its transaction signs.
+const SDK_GAS_OS = 1_000_000_000n;
 // The only own keys of a wallet nonce lane's scope.
 const NONCE_LANE_SCOPE_KEYS = ['owner', 'network', 'chainIdentity'];
 const fail = (code, message) => { throw Object.assign(new Error(message), { code }); };
@@ -162,11 +168,6 @@ export function registerHeldTransportFacade(facade, inner) {
   set.add(facade);
 }
 
-const BARE_CHAIN_IDENTITY = /^(?:0x)?([0-9a-f]{64})$/;
-// A lower-case 64-hex chain identity, with or without 0x, is returned bare. Any
-// other value is returned unchanged, never lower-cased or trimmed, so the
-// network binder refuses it with its own cause.
-const canonicalChainIdentity = (chainIdentity) => (typeof chainIdentity === 'string' ? BARE_CHAIN_IDENTITY.exec(chainIdentity)?.[1] ?? chainIdentity : chainIdentity);
 const pinnedFrom = (expected) => Object.freeze({ ...expected, chainIdentity:canonicalChainIdentity(expected.chainIdentity) });
 
 // The declaration a transport signs into its terms and the profile it publishes. Both are built here, so a transport and a
@@ -187,8 +188,8 @@ export function agreementProfileFor(expected, publicOrigin) {
   return transportProfile({ pinned, publicOrigin, declaration:transportDeclaration(pinned, {}), publications:{}, agreement:true, settlement:false, delivery:false, demo:false });
 }
 
-/** Returns the journal key of the native write lane for `address` on the pinned network and chain. The chain identity is keyed in its bare lower-case form, with or without a 0x prefix. */
-export const nativeWalletLaneKey = ({ network, chainIdentity }, address) => `devnet/native-wallet/${JSON.stringify([network, canonicalChainIdentity(chainIdentity), address])}`;
+/** nativeWalletLaneKey(pins, address) returns the journal key of the native write lane every native write of `address` takes (effect-history.mjs). */
+export { nativeWalletLaneKey };
 
 // transportOwner owns the ACTUAL endpoint/connection. acquireConnectionFence()
 // returns { context, release() }, holding that connection until release; its
@@ -209,8 +210,8 @@ export const nativeWalletLaneKey = ({ network, chainIdentity }, address) => `dev
 // The seller policy, if any, is asked after the acknowledgement is retained; its refusal
 // leaves the acknowledgement and nothing is broadcast.
 // The broadcast then carries that retained confirmation, byte for byte with its gas, as the
-// boundary's dispatch stage: its whole debit (the amount plus every fee, from the node's fee
-// view or else from the confirmed transaction) is checked against the fee ceiling first, and a
+// boundary's dispatch stage: its fees (the amount it sends is not counted; the SDK gas and the signed fees of the confirmed
+// transaction) are checked against the fee ceiling first, and a
 // refusal leaves `dispatch-withheld`. A refusal at the last check, after the lane record is written and
 // before the request, finishes the lane as `failed` (withheld): nothing was sent, and a new lease may confirm
 // and broadcast the same bytes. CREATE recovery holds the boundary's fence for the
@@ -237,7 +238,7 @@ export const nativeWalletLaneKey = ({ network, chainIdentity }, address) => `dev
 // same refusals, and takes no work; the held facade does not carry it.
 //
 // Two options belong to the Agreement constructor alone (every other constructor refuses them), for a relay of a wallet's own
-// signed bytes. `networkFeeCeilingOnly` compares the fee ceiling with the sum of the three signed fees at signing, confirmation
+// signed bytes. `networkFeeCeilingOnly` compares the fee ceiling with the sum of the three signed fees plus the SDK's gas charge at signing, confirmation
 // and broadcast, and with zero at the lease holds, never with the amount. `noRepeatUnknownConfirm` refuses `eb_readback_required`
 // for bytes whose confirmation may have reached the node unanswered, also after a restart, and serializes confirmations on the
 // wallet's lane. Both default to false.
@@ -434,7 +435,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
     return sourceRead(signal,async()=>{
       await makeBinder(false,signal).bind();
       if(path !== '/' && !/^\/storage-program\/stor-[0-9a-f]{40}$/.test(path)) fail('readonly_only','only bounded native storage reads are supported');
-      if(body !== undefined && (path !== '/' || body?.method !== 'nodeCall' || !['getBlockByNumber','getTxByHash','getTransactionStatus','getAddressNonce','getAddressInfo','searchStoragePrograms','getNetworkInfo','getNetworkParameters'].includes(body?.params?.[0]?.message))) fail('readonly_only','only source-bound preparation/inclusion reads are supported');
+      if(body !== undefined && (path !== '/' || body?.method !== 'nodeCall' || !SOURCE_READ_MESSAGES.includes(body?.params?.[0]?.message))) fail('readonly_only','only source-bound preparation/inclusion reads and bounded proof/finality reads are supported');
       return fetchBoundedJson(path==='/'?pinned.endpoint:`${new URL(pinned.endpoint).origin}${path}`,{method:body===undefined?'GET':'POST',body,fetchImpl,timeoutMs,signal,maxBytes,expectedOrigin:new URL(pinned.endpoint).origin});
     });
   };
@@ -816,10 +817,10 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
   }
   // The signature lease's connection fence. With a boundary it is the boundary's hold on the
   // owner's fence: admission, stop, fee and binding are checked before the wait and again once
-  // it is held, and the lease's confirmation passes run inside the hold. With `networkFeeCeilingOnly` nothing is signed yet, so
-  // the hold's fee check reads zero; the declared amount is never compared with the ceiling.
-  const acquireLeaseFence = async (address, operationId, transfer) => {
-    const hold = await boundary.holdFence({ operationId, lane:lane(address), kind:'native', paidWrite:true, debitOs:networkFeeCeilingOnly ? '0' : transfer?.amountOs ?? '0', pinVersion:pinned.pinVersion });
+  // it is held, and the lease's confirmation passes run inside the hold. No fee is known yet, and the amount sent is
+  // not a fee, so the hold checks no debit; the fees are checked at confirmation and at broadcast.
+  const acquireLeaseFence = async (address, operationId) => {
+    const hold = await boundary.holdFence({ operationId, lane:lane(address), kind:'native', paidWrite:true, debitOs:'0', pinVersion:pinned.pinVersion });
     try { return { hold, context:await context(), release:() => hold.release() }; }
     catch (error) { await hold.release().catch(() => {}); throw error; }
   };
@@ -923,7 +924,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
   };
   // The boundary's operation for a lease's transaction: the lease's operation, on the sender's lane.
   const operationOf = (lease, tx) => ({ operationId:lease.operationId, lane:lane(tx.content.from), kind:tx.content.type === 'native' ? 'native' : 'create', paidWrite:true,
-    debitOs:tx.content.type === 'native' ? transferOf(tx.content)?.amountOs : '0', pinVersion:pinned.pinVersion });
+    debitOs:tx.content.type === 'native' ? signedFeesOs(tx.content.transaction_fee) : '0', pinVersion:pinned.pinVersion });
   // Runs `confirmOnce(bytes, final)` as the boundary's confirm stage inside the lease's hold: the signed
   // bytes, `confirm-started` before the node sees them, then `confirm-acknowledged` with the
   // node's answer and gas when `accepted()`, or `confirm-unknown` with the cause.
@@ -950,7 +951,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
     const connection=lease.fence.context;
     await lease.fence.release();
     lease.operationId=earlier.operationId;
-    lease.fence=await acquireLeaseFence(lease.address,earlier.operationId,transferOf(tx.content));
+    lease.fence=await acquireLeaseFence(lease.address,earlier.operationId);
     if (!sameContext(lease.fence.context,connection)) fail('connection_changed','the connection changed before the signed bytes were confirmed');
   };
   // The artifact's records in the boundary's dispatch history, in commit order.
@@ -968,16 +969,18 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
   };
   // A storage write's kept reference block for a caller, or nothing for a native transfer, which keeps none.
   const keptReferenceBlock = (row) => row.signedTransaction.content.type === 'storageProgram' ? { referenceBlock:row.storageWriteReferenceBlock ?? null } : {};
-  // The whole debit a signed transaction commits the sender to, in OS: the declared amount plus the three fees of its
-  // own signed `transaction_fee` (each a decimal OS string, or a whole-DEM number as an amount is read). The node's fee
-  // view never enters it. `null` when any fee cannot be read, which refuses the broadcast or the recovery resend.
-  const signedDebitOs = (declaredOs, transactionFee) => {
+  // The fees a signed transaction commits the sender to, in OS: the SDK's fixed gas charge plus the three fees of its
+  // own signed `transaction_fee` (each a decimal OS string, or a whole-DEM number as an amount is read). The amount it
+  // sends is not a fee and is not counted, and the node's fee view never enters it. `null` when any fee cannot be
+  // read, which refuses the broadcast or the recovery resend.
+  const signedFeesOs = (transactionFee) => {
     const fees = FEE_MEMBERS.map((member) => signedFeeOs(transactionFee?.[member]));
-    return canonicalDecimal(declaredOs) && fees.every(canonicalDecimal) ? String(fees.reduce((sum, fee) => sum + BigInt(fee), BigInt(declaredOs))) : null;
+    return fees.every(canonicalDecimal) ? String(fees.reduce((sum, fee) => sum + BigInt(fee), SDK_GAS_OS)) : null;
   };
   const signedFeeOs = (fee) => (canonicalDecimal(fee) ? fee : Number.isSafeInteger(fee) && fee >= 0 ? String(BigInt(fee) * 1_000_000_000n) : null);
-  // The fee view `networkFeeCeilingOnly` compares with the ceiling: the sum of the three signed fees alone, or `null` (refused).
-  const feeCeilingDebitOs = (tx) => signedDebitOs('0', tx.content.transaction_fee);
+  // The fee view `networkFeeCeilingOnly` compares with the ceiling: the three signed fees plus the SDK's gas charge, which
+  // is the debit the boundary records, or `null` (refused). The amount sent is never part of it.
+  const feeCeilingDebitOs = (tx) => signedFeesOs(tx.content.transaction_fee);
   // Whether the history may hold a confirmation the node received without its answer being kept: a confirm-unknown after the
   // last acknowledgement, or a confirm-started after it whose pass was not withheld (refused before its request).
   const confirmUnsure = (records) => {
@@ -1271,7 +1274,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
           };
           // The resend's fee ceiling reads the debit of the signed transaction it resends, as the broadcast's does;
           // a refusal there comes before the attempt is reserved, and nothing is sent.
-          const answer=await boundary.dispatchPass(signed,resendOnce,{ explicit:true,stage:'recovery-dispatch',confirmedDebitOs:signedDebitOs(signed.debitOs,tx.content.transaction_fee) });
+          const answer=await boundary.dispatchPass(signed,resendOnce,{ explicit:true,stage:'recovery-dispatch',confirmedDebitOs:signedFeesOs(tx.content.transaction_fee) });
           r={...r,storageWriteSubmission:classifyStorageWriteSubmission(answer,hash)};
           await retain(intent(hash),r); await retain(lane(address),r);
           return pending;
@@ -1304,7 +1307,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
         const transfer=declaredTransfer(request.transfer);
         if (await cancelledTransfer(address,transfer)) await refuseCancelled(address,transfer,'signature');
         // A seller job's pass names the job's own operation id; any other lease is its own operation.
-        const leaseId=randomBytes(16).toString('hex'), operationId=currentPassContext().operationId ?? leaseId, fence=await acquireLeaseFence(address,operationId,transfer);
+        const leaseId=randomBytes(16).toString('hex'), operationId=currentPassContext().operationId ?? leaseId, fence=await acquireLeaseFence(address,operationId);
         let l;
         try {
           if (!fence || typeof fence.release !== 'function' || !sameContext(await context(),fence.context)) fail('invalid_transport_owner','actual signature connection fence is unavailable');
@@ -1479,8 +1482,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
             };
             // The wallet's broadcast is a fresh request of its own: a dispatch an earlier lease withheld before its send goes on.
             // The pass's authority is checked before the lane and intent are retained, so a job withdrawn by now leaves the lane free.
-            const confirmedDebitOs=networkFeeCeilingOnly ? feeCeilingDebitOs(tx) : signedDebitOs(artifact.debitOs,tx.content.transaction_fee);
-            return l.fence.hold.run(() => boundary.dispatchPass(artifact,dispatch,{ explicit:true,stage:'dispatch',confirmedDebitOs,authorize:() => assertCurrentAuthorization(pass) }));
+            return l.fence.hold.run(() => boundary.dispatchPass(artifact,dispatch,{ explicit:true,stage:'dispatch',confirmedDebitOs:signedFeesOs(tx.content.transaction_fee),authorize:() => assertCurrentAuthorization(pass) }));
           });
         });
         if (accepted?.result === 200) {

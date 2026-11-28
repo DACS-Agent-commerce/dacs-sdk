@@ -19,6 +19,13 @@ test('the packaged readers\' authority claim names the TEST- label and the bound
   assert.match(readme, /`broadcast` is the operator's own callback/);
 });
 
+test('the README and ADMISSION.md warn operators that a buyer with several enrollment entries for the seller and Listing is refused until re-enrollment is supported', () => {
+  const admission = readFileSync(new URL('ADMISSION.md', packageUrl), 'utf8');
+  for (const text of [readme, admission]) {
+    assert.match(text, /A buyer with more than one enrollment entry for this seller\s+and Listing, for example a revoked\s+entry and a later re-enrollment, is refused; re-enrollment is planned for a later release\./);
+  }
+});
+
 test('the required-capability bullet does not claim the host cannot start against a real node', () => {
   assert.doesNotMatch(readme, /so the host does not start against a real node/);
   const bullet = readme.match(/It starts only with the whole chain to delivery:[\s\S]*?\n- It signs no completed DACS-5 bundle/)?.[0] ?? '';
@@ -86,4 +93,10 @@ test('the sessionAdmission option states the exact PROFILE.json revision and tup
   for (const [document, version] of Object.entries(profile.documentVersions)) {
     assert.match(block, new RegExp(`${document.replace('-', '-')} ${version.replace('.', '\\.')}`), `the README states ${document} ${version}`);
   }
+});
+
+test('PROFILE.json keeps the profile unsupported with its production blockers listed, and no longer names deployment qualification as pending', () => {
+  assert.match(profile.qualification, /^unsupported /);
+  assert.doesNotMatch(profile.qualification, /deployment qualification/);
+  assert.ok(Array.isArray(profile.qualificationBlockers) && profile.qualificationBlockers.length > 0);
 });
