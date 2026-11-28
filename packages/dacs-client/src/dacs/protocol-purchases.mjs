@@ -1400,11 +1400,15 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     return usesSellerSr2Commitment(anchored) ? continueSellerSr2Commitment(anchored) : anchored;
   }
 
-  // Opt-in only: the seller reads the buyer's native SR-2 Agreement itself and
-  // commits; the buyer trusts only its own readback of the finalized commitment
-  // (fixture substrate). Default operations stop at `seller-committed` and
-  // remain agreement_pending/payment held. Explicitly prepared native payment
-  // terms alone progress to the normal awaiting_approval path.
+  // Runs once the buyer's native SR-2 Agreement is anchored, for every purchase
+  // whose terms use the seller SR-2 commitment; prepareTerms gives a protocol
+  // purchase those terms only with native payment and a declared seller
+  // transport. The seller reads the Agreement itself and commits; the buyer
+  // trusts only its own readback of the finalized commitment. A verified
+  // commitment records stage `seller-committed` and moves a native payment
+  // purchase to awaiting_approval. An authenticated rejection moves it to
+  // agreement_rejected. Any other answer records the attempt and leaves the
+  // purchase where it was, with payment held.
   async function continueSellerSr2Commitment(operation) {
     let current = operation, commitAnswer;
     try {
