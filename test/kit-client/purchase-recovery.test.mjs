@@ -167,7 +167,7 @@ test('competing recovery pointers keep the first attached hash', async (t) => {
     const entries = w.counters.entries;
     const hold = w.holdEntries();
     const recheck = w.recheck(p);
-    await hold.reached;
+    await Promise.race([hold.reached, recheck.then(() => assert.fail('the recheck finished without reading the journal'))]);
     assert.equal(w.counters.entries, entries + 1, mode);
     assert.equal(w.coordinates.get(p.operationId).reportedTxHash, null, mode);
     assert.equal(w.operation(p).status, 'payment_handoff', mode);

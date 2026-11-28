@@ -178,7 +178,7 @@ test('a recheck whose readback finishes after the saved hash was replaced record
   const history = w.history(p);
   const hold = w.holdNodeRead();
   const recheck = w.recheck(p);
-  await hold.reached;
+  await Promise.race([hold.reached, recheck.then(() => assert.fail('the recheck finished without reading the node'))]);
   assert.equal(w.coordinates.replaceUnobservedHash(p.operationId, B), true);
   hold.release();
   const { verification } = await recheck;
