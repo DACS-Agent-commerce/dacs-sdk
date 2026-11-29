@@ -332,7 +332,7 @@ test('a canonical HTTPS root reaches the observer and Listing readback; plain ht
   assert.deepEqual(refusedNode.calls, []);
 });
 
-test('an HTTP root with a missing or wrong pinned chain identity at the direct owner, a non-root path, credentials, query, fragment, noncanonical spelling, or a redirect refuses before any read; HTTP without the approved pin is never admitted', async (t) => {
+test('an endpoint that is not a canonical HTTPS root, or a redirect, refuses before any read', async (t) => {
   for (const chainIdentity of [undefined, 'd'.repeat(64)]) {
     for (const endpoint of [HTTP_ROOT, 'http://localhost:53550/']) {
       assert.throws(() => createNodeTransportOwner({ endpoint, transportAuthority: 'TEST-direct-owner', fetchImpl: async () => assert.fail('no read'), chainIdentity }),
