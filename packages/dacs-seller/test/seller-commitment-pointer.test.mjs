@@ -44,7 +44,7 @@ test('the commit answer of the real seller host carries the exact signed CREATE 
   assert.deepEqual(withoutEntry, stored, 'the sent answer is the stored answer plus the entry');
 });
 
-test('the buyer\'s commitment readback confirms the commitment from the bytes in the commit answer', async (t) => {
+test("the buyer's commitment readback confirms the commitment from the bytes in the commit answer", async (t) => {
   const world = await nativePaymentWorld(t);
   const p = await world.purchase();
   const offered = signedCreateFor(commitmentAddress(p), { answer: p.committed });
@@ -73,7 +73,7 @@ test('a commit answer sent again, also after a restart, carries the same signed 
   assert.deepEqual(unchanged(world.snapshot(p)), unchanged(before));
 });
 
-test('a commit answer omits the entry when the seller holds no signed CREATE for the address and the buyer\'s readback stays indeterminate', async (t) => {
+test("a commit answer omits the entry when the seller holds no signed CREATE for the address and the buyer's readback stays indeterminate", async (t) => {
   const world = await nativePaymentWorld(t);
   world.lookupWith(async () => null);
   const p = await world.purchase();
@@ -85,7 +85,7 @@ test('a commit answer omits the entry when the seller holds no signed CREATE for
   assert.equal(result.status, 'indeterminate', result.reason);
 });
 
-test('a commit answer is refused with its own code when the seller\'s store cannot be read, and the same request is answered with the bytes once the store reads again', async (t) => {
+test("a commit answer is refused with its own code when the seller's store cannot be read, and the same request is answered with the bytes once the store reads again", async (t) => {
   const world = await nativePaymentWorld(t);
   const p = await world.purchase({ commit: false });
   const address = commitmentAddress(p);
