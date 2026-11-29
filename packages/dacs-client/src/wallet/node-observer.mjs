@@ -24,9 +24,9 @@ export async function withinAuthorityDeadline(read, signal) {
 /**
  * Returns the fence-free, read-only observer for a node owner: {observe({signal}),
  * readNodeInfo(message, {signal}), provenance()}. Its expected identity and block-one fallback
- * come only from TP1_APPROVED_IDENTITY_RECORD, and it reads the node's replies under the
- * transport's reviewed Node2 policy: the four-field block-zero error, the block-one layout and the
- * reviewed block-two hash. It acquires no connection fence, takes no
+ * come only from TP1_APPROVED_IDENTITY_RECORD. With `reviewedNodeReplies: true` (default false) it reads the node's
+ * replies under the transport's reviewed Node2 policy: the four-field block-zero error, the block-one layout and the
+ * reviewed block-two hash. Without it the observer applies no such policy. It acquires no connection fence, takes no
  * journal lock and signs nothing, so it works while a fence is held and before any journal or
  * custody is opened. observe resolves {local, chainIdentity, provenance} for the owner's current
  * connection once the node's chain matches the record; readNodeInfo resolves the node's answer
@@ -37,9 +37,11 @@ export async function withinAuthorityDeadline(read, signal) {
  * generation (the owner's connectionId) and throws transport_closed after close.
  * Throws TypeError for an owner without currentLocal, getContext and fetchImpl.
  */
-export function createNodeObserver({ owner, clock = { now: () => Date.now() } } = {}) {
-  const source = createSourceObserver({ record: TP1_APPROVED_IDENTITY_RECORD, owner, now: () => clock.now(), timeoutMs: AUTHORITY_READ_DEADLINE_MS,
-    blockZeroErrorEnvelope: DEVNET_NODE2_BLOCK_ZERO_ERROR_ENVELOPE, blockOneLayout: DEVNET_NODE2_BLOCK_LAYOUT, reviewedBlockTwoHash: TP1_REVIEWED_BLOCK_TWO_HASH });
+export function createNodeObserver({ owner, clock = { now: () => Date.now() }, reviewedNodeReplies = false } = {}) {
+  const nodeReplyPolicy = reviewedNodeReplies === true
+    ? { blockZeroErrorEnvelope: DEVNET_NODE2_BLOCK_ZERO_ERROR_ENVELOPE, blockOneLayout: DEVNET_NODE2_BLOCK_LAYOUT, reviewedBlockTwoHash: TP1_REVIEWED_BLOCK_TWO_HASH }
+    : {};
+  const source = createSourceObserver({ record: TP1_APPROVED_IDENTITY_RECORD, owner, now: () => clock.now(), timeoutMs: AUTHORITY_READ_DEADLINE_MS, ...nodeReplyPolicy });
   const provenanceOf = connectionId => `${OBSERVER_PROVENANCE_PREFIX}:${connectionId}`;
   return Object.freeze({
     provenance: () => provenanceOf(owner.currentLocal().connectionId),

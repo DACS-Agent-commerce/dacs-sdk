@@ -28,7 +28,7 @@ export function createPassiveListingReader({ endpoint, fetchImpl } = {}) {
     : null;
   // No chain identity is pinned on the owner: without one it admits an https root only.
   const owner = createNodeTransportOwner({ endpoint, transportAuthority: PASSIVE_LISTING_READER_AUTHORITY, fetchImpl: readFetch });
-  const observer = createNodeObserver({ owner });
+  const observer = createNodeObserver({ owner, reviewedNodeReplies: true });
   const adapter = createDemosSr2Adapter({ rpcUrl: endpoint, journal: createInMemoryDemosSr2Journal(), fetchImpl: owner.fetchImpl,
     identityRecord: TP1_APPROVED_IDENTITY_RECORD, observeIdentity: async ({ signal }) => (await observer.observe({ signal })).chainIdentity });
 

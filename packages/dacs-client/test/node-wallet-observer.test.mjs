@@ -29,7 +29,7 @@ const flushLateWork = () => new Promise(resolve => setImmediate(resolve));
 function observerWorld(options = {}) {
   const node = scriptedNode(), signals = [];
   const owner = queuedOwner({ fetchImpl: (url, init) => { signals.push(init.signal); return node.fetch(url, init); } });
-  const observer = api.createNodeObserver({ owner, clock: { now: () => T0 }, ...options });
+  const observer = api.createNodeObserver({ owner, clock: { now: () => T0 }, reviewedNodeReplies: true, ...options });
   return { node, owner, observer, signals };
 }
 // Numeric 0 and string "0" share an object key, so string zero is answered with the recorded genesis projection before the table.
@@ -133,6 +133,18 @@ test('the expected identity and block-one fallback come from TP1_APPROVED_IDENTI
   const supplied = observerWorld({ record: { ...TP1_APPROVED_IDENTITY_RECORD, chainIdentity: OTHER_CHAIN }, expected: { chainIdentity: OTHER_CHAIN } });
   answerWith(supplied, { 0: () => jsonResponse(JSON.stringify(ok(blockZero(OTHER_CHAIN)))) });
   await assert.rejects(supplied.observer.observe({}), { code: 'identity_mismatch' }, 'a caller-supplied identity is ignored');
+});
+
+test('without reviewedNodeReplies the observer applies no Node2 reply policy: a two-field block-zero error and a block one on the approved chain are accepted; with it they are refused', async () => {
+  const twoField = { 0: () => jsonResponse(JSON.stringify({ result: 400, response: 'error' })),
+    1: () => jsonResponse(JSON.stringify(ok({ number: 1, status: 'confirmed', hash: 'b'.repeat(64), content: { previousHash: CHAIN } }))) };
+  const plain = observerWorld({ reviewedNodeReplies: false });
+  answerWith(plain, twoField);
+  assert.equal((await plain.observer.observe({})).chainIdentity, CHAIN);
+  assert.deepEqual(plain.node.calls.map(heightOf), [0, '0', 1], 'no block-two read without the policy');
+  const reviewed = observerWorld();
+  answerWith(reviewed, twoField);
+  await assert.rejects(reviewed.observer.observe({}), error => error.code === 'malformed_observation' || error.cause?.code === 'malformed_observation');
 });
 
 test('readNodeInfo admits only getNetworkInfo and getNetworkParameters, bounded the same way', async () => {
