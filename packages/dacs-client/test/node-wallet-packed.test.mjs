@@ -38,12 +38,12 @@ test('the packed client, dacs-node and core installed outside the checkout with 
   for (const name of ['createNodeSellerComposition', 'createHeldTransportFacade', 'createNodeObserver', 'isDevnetDemoTransport']) assert.ok(child.result.exports.includes(name));
 });
 
-test('the packed client resolves the delivery transport entry with only createDevnetDeliveryTransport and refuses the private source paths', t => {
+test('the packed client resolves the delivery transport entry with only createDevnetDeliveryTransport and its source options and refuses the private source paths', t => {
   const child = runFreshChild(t, `
     import assert from 'node:assert/strict';
     import {writeFileSync} from 'node:fs';
     const entry = await import('@kynesyslabs/dacs-client/wallet/devnet-delivery-transport');
-    assert.deepEqual(Object.keys(entry), ['createDevnetDeliveryTransport']);
+    assert.deepEqual(Object.keys(entry), ['TP1_DELIVERY_SOURCE_OPTIONS', 'createDevnetDeliveryTransport']);
     const refused = [];
     for (const path of ['src/wallet/devnet-native-transport.mjs', 'src/wallet/devnet-delivery-transport.mjs', 'wallet/devnet-native-transport']) {
       await assert.rejects(import('@kynesyslabs/dacs-client/' + path), {code: 'ERR_PACKAGE_PATH_NOT_EXPORTED'}, path);
