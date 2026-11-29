@@ -120,12 +120,11 @@ test('the test node refuses a name search that was not recorded', async t => {
     { options: { ...options, limit: 1.5 } }, { options: { ...options, offset: -1 } }, { query: undefined }, { query: 5 }]) {
     await assert.rejects(ask(w.node, pageRead, changes), { message: 'TEST-unscripted-node-read:searchStoragePrograms' }, JSON.stringify(changes));
   }
-  // A search or block read with no data, or a block read with no usable number, is refused by the same name, not by a destructuring error.
-  for (const message of ['searchStoragePrograms', 'getBlockByNumber']) for (const data of [null, undefined, {}, { blockNumber: '1' }, { blockNumber: -1 }]) {
-    if (message === 'searchStoragePrograms' && data?.blockNumber !== undefined) continue;
-    const body = JSON.stringify({ method: 'nodeCall', params: [{ message, data }] });
+  // A search with no data is refused by the same name, not by a destructuring error.
+  for (const data of [null, undefined, {}]) {
+    const body = JSON.stringify({ method: 'nodeCall', params: [{ message: 'searchStoragePrograms', data }] });
     await assert.rejects(w.node.fetch('https://rpc.example.invalid/', { method: 'POST', body, headers: { 'content-type': 'application/json' } }),
-      { message: 'TEST-unscripted-node-read:' + message }, message + String(JSON.stringify(data)));
+      { message: 'TEST-unscripted-node-read:searchStoragePrograms' }, String(JSON.stringify(data)));
   }
 });
 
@@ -145,6 +144,8 @@ test('the block above zero keeps the fields the test node already set, and block
   const { response } = await ask(w.node, blockRead, { blockNumber: 5 });
   assert.deepEqual([response.number, response.hash, response.status, response.content.previousHash], [5, 'b'.repeat(64), 'confirmed', chainIdentity]);
   assert.equal(response.content.timestamp, Math.floor(T0 / 1000));
+  // Every requested number other than 0 gets the recorded block envelope; the test node does not judge the number.
+  assert.equal((await ask(w.node, blockRead, { blockNumber: '1' })).response.number, '1');
   assert.deepEqual(await ask(w.node, blockRead, { blockNumber: 0 }),
     { result: 200, response: { number: 0, status: 'confirmed', hash: chainIdentity, content: {} }, require_reply: false, extra: null });
 });

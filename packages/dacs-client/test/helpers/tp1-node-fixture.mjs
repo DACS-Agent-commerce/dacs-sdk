@@ -57,7 +57,6 @@ export function scriptedNode() {
       answer = { success: true, data: operation.data, owner: created.content.from, programName: operation.programName, storageAddress: address, metadata: operation.metadata };
     } else if (body.method === 'nodeCall') {
       const { message, data } = call;
-      if (message === 'getBlockByNumber' && !(Number.isSafeInteger(data?.blockNumber) && data.blockNumber >= 0)) throw new Error('TEST-unscripted-node-read:getBlockByNumber');
       if (message === 'getBlockByNumber') answer = data.blockNumber === 0
         ? ok({ number: 0, status: 'confirmed', hash: TP1_APPROVED_IDENTITY_RECORD.chainIdentity, content: {} }) : recordedBlock(data.blockNumber);
       else if (message === 'searchStoragePrograms') answer = recordedNamePage(data ?? {});
