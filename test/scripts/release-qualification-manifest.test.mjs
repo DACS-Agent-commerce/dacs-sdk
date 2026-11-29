@@ -766,3 +766,57 @@ test("the loopback registry refuses an upstream version document above its 8 MiB
     await registry.close();
   }
 });
+
+test("the loopback registry serves a version document only when it matches every integrity the lock pins for that name and version", async () => {
+  const name = "example-dual";
+  const base = "https://registry.npmjs.org/";
+  const sha512 = `sha512-${"A".repeat(86)}==`;
+  const sha1 = `sha1-${Buffer.alloc(20, 1).toString("base64")}`;
+  const sha1Hex = "01".repeat(20);
+  const resolved = `${base}${name}/-/${name}-1.0.0.tgz`;
+  const realFetch = globalThis.fetch;
+  let dist;
+  globalThis.fetch = async (url, options) => (String(url).startsWith(base)
+    ? new Response(JSON.stringify({ name, version: "1.0.0", dist }))
+    : realFetch(url, options));
+  const answerFor = async (integrities) => {
+    const registry = await startLoopbackNpmRegistry({ upstream: integrities.map((integrity) => ({ name, version: "1.0.0", resolved, integrity })) });
+    try {
+      return { status: (await realFetch(`${registry.url}${name}`)).status, failures: [...registry.failures] };
+    } finally {
+      await registry.close();
+    }
+  };
+  try {
+    dist = { integrity: sha512, shasum: sha1Hex };
+    assert.deepEqual(await answerFor([sha512, sha1]), { status: 200, failures: [] });
+    assert.deepEqual(await answerFor([sha1]), { status: 200, failures: [] });
+    dist = { integrity: sha512, shasum: "02".repeat(20) };
+    assert.equal((await answerFor([sha512, sha1])).status, 502);
+    assert.equal((await answerFor([sha1])).status, 502);
+    assert.equal((await answerFor([sha512])).status, 200);
+    dist = { integrity: `sha512-${"B".repeat(86)}==`, shasum: sha1Hex };
+    assert.equal((await answerFor([sha512, sha1])).status, 502);
+    dist = { integrity: sha512 };
+    const missing = await answerFor([sha512, sha1]);
+    assert.equal(missing.status, 502);
+    assert.deepEqual(missing.failures, [`${name}@1.0.0: registry integrity differs from the lock`]);
+    assert.equal((await answerFor([`sha256-${"C".repeat(43)}=`])).status, 502);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
+
+test("the loopback registry answers a path with an invalid percent-escape 404, not 502", async () => {
+  const registry = await startLoopbackNpmRegistry({ upstream: [{ name: "example-pinned", version: "1.0.0", resolved: "https://registry.npmjs.org/example-pinned/-/example-pinned-1.0.0.tgz", integrity: `sha512-${"A".repeat(86)}==` }] });
+  try {
+    for (const path of ["%", "example%ZZ", "%E0%A4%A", "%2/-/1.0.0.tgz", "example-pinned%/-/1.0.0.tgz"]) {
+      const answer = await fetch(`${registry.url}${path}`);
+      assert.equal(answer.status, 404, path);
+      await answer.arrayBuffer();
+    }
+    assert.deepEqual(registry.failures, []);
+  } finally {
+    await registry.close();
+  }
+});
