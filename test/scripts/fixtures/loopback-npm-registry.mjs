@@ -45,6 +45,25 @@ async function fetchBounded(url, maxBytes, headers = {}) {
   return Buffer.concat(chunks, length);
 }
 
+// A registry document states a sha512 as `integrity` and a sha1 as hex `shasum`; a lock may pin either.
+function documentCarries(dist, integrity) {
+  if (typeof integrity !== "string") return false;
+  const split = integrity.indexOf("-");
+  const [algorithm, digest] = [integrity.slice(0, split), integrity.slice(split + 1)];
+  if (algorithm === "sha512") return dist?.integrity === integrity;
+  if (algorithm === "sha1") return typeof dist?.shasum === "string" && dist.shasum === Buffer.from(digest, "base64").toString("hex");
+  return false;
+}
+
+function decodeSegment(text) {
+  try {
+    return decodeURIComponent(text);
+  } catch (error) {
+    if (error instanceof URIError) return undefined;
+    throw error;
+  }
+}
+
 // Pinned versions per package name: version -> { resolved, integrities }.
 function pinnedVersions(upstream) {
   const pinned = new Map();
@@ -82,7 +101,7 @@ export async function startLoopbackNpmRegistry({ requiredToken, archives = [], u
       const body = await fetchBounded(`${UPSTREAM_REGISTRY}${encodeURIComponent(name).replace(/^%40/, "@")}/${version}`, VERSION_MANIFEST_MAX_BYTES);
       const manifest = JSON.parse(body.toString("utf8"));
       if (manifest.name !== name || manifest.version !== version) throw new Error(`${name}@${version}: registry answered another package`);
-      if (!integrities.has(manifest.dist?.integrity)) throw new Error(`${name}@${version}: registry integrity differs from the lock`);
+      if (![...integrities].every((integrity) => documentCarries(manifest.dist, integrity))) throw new Error(`${name}@${version}: registry integrity differs from the lock`);
       served[version] = { ...manifest, dist: { ...manifest.dist, tarball: tarballUrl(name, version) } };
     }));
     return Buffer.from(JSON.stringify({ name, "dist-tags": { latest: semver.rsort([...versions.keys()])[0] }, versions: served }));
@@ -106,12 +125,14 @@ export async function startLoopbackNpmRegistry({ requiredToken, archives = [], u
   async function answerGet(path) {
     const tarball = TARBALL_PATH.exec(path);
     if (tarball) {
-      const [name, version] = [decodeURIComponent(tarball[1]), tarball[2]];
+      const [name, version] = [decodeSegment(tarball[1]), tarball[2]];
+      if (name === undefined) return undefined;
       if (local.has(name)) return local.get(name).manifest.version === version ? [local.get(name).bytes, "application/octet-stream"] : undefined;
       if (!pinned.get(name)?.has(version)) return undefined;
       return [await once(`tarball:${name}@${version}`, () => upstreamTarball(name, version)), "application/octet-stream"];
     }
-    const name = decodeURIComponent(path.slice(1));
+    const name = decodeSegment(path.slice(1));
+    if (name === undefined) return undefined;
     if (local.has(name)) return [localPackument(local.get(name)), "application/json"];
     if (!pinned.has(name)) return undefined;
     return [await once(`packument:${name}`, () => upstreamPackument(name)), "application/json"];
