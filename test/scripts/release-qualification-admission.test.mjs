@@ -312,7 +312,7 @@ test("a node read that fails or passes its deadline is refused with its cause", 
   assertRefusal(await lateOpenRead, "qualification_node_timeout");
   allowOpen();
   await lateOpen.closed;
-  assert.deepEqual([observations.length, lateOpen.doctors.map(({ closes }) => closes)], [0, [1]]);
+  assert.deepEqual([observations.length, lateOpen.node.reads, lateOpen.doctors.map(({ closes }) => closes)], [0, [], [1]]);
 });
 
 test("a result produced under fixture authority is refused", async () => {
