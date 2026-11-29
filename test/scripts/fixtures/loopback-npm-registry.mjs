@@ -5,9 +5,9 @@
 // For installs it also answers GET requests. `archives` are local package archives,
 // served as a one-version packument and the archive bytes. `upstream` is a pinned
 // list of public registry tarballs ({ name, version, resolved, integrity }, usually
-// taken from a lock with `registryClosureOf`): their packuments are the public
-// registry's abbreviated packument, cut down to the pinned versions, checked against
-// the pinned integrity and pointed at this origin; their tarballs are fetched from the pinned URL and
+// taken from a lock with `registryClosureOf`): their packuments hold only the pinned
+// versions, each read from the public registry, checked against the pinned integrity
+// and pointed at this origin; their tarballs are fetched from the pinned URL and
 // served only once the bytes match every pinned integrity. Each upstream read has a
 // byte limit and a deadline, and each answer is fetched once and reused. A local
 // archive replaces an upstream package of the same name. Anything else is 404.
@@ -16,9 +16,7 @@ import { createServer } from "node:http";
 import semver from "semver";
 
 const UPSTREAM_REGISTRY = "https://registry.npmjs.org/";
-// The abbreviated packuments of the largest packages in the repo's lock (typescript, rubic-sdk) are about 8.8 MB.
-const PACKUMENT_MAX_BYTES = 16 * 1024 * 1024;
-const ABBREVIATED_PACKUMENT = "application/vnd.npm.install-v1+json";
+const VERSION_MANIFEST_MAX_BYTES = 8 * 1024 * 1024;
 const TARBALL_MAX_BYTES = 64 * 1024 * 1024;
 const UPSTREAM_DEADLINE_MS = 15_000;
 const TARBALL_PATH = /^\/(.+)\/-\/(.+)\.tgz$/;
@@ -76,19 +74,17 @@ export async function startLoopbackNpmRegistry({ requiredToken, archives = [], u
     return cache.get(key);
   };
 
-  // One abbreviated packument read per package, cut down to the pinned versions.
+  // Built from each pinned version's own registry document, which stays small where a whole packument does not.
   async function upstreamPackument(name) {
     const versions = pinned.get(name);
-    const body = await fetchBounded(`${UPSTREAM_REGISTRY}${encodeURIComponent(name).replace(/^%40/, "@")}`, PACKUMENT_MAX_BYTES, { accept: ABBREVIATED_PACKUMENT });
-    const packument = JSON.parse(body.toString("utf8"));
-    if (packument.name !== name) throw new Error(`${name}: registry answered another package`);
     const served = {};
-    for (const [version, { integrities }] of versions) {
-      const manifest = packument.versions?.[version];
-      if (manifest?.name !== name || manifest.version !== version) throw new Error(`${name}@${version}: registry answered another package`);
+    await Promise.all([...versions].map(async ([version, { integrities }]) => {
+      const body = await fetchBounded(`${UPSTREAM_REGISTRY}${encodeURIComponent(name).replace(/^%40/, "@")}/${version}`, VERSION_MANIFEST_MAX_BYTES);
+      const manifest = JSON.parse(body.toString("utf8"));
+      if (manifest.name !== name || manifest.version !== version) throw new Error(`${name}@${version}: registry answered another package`);
       if (!integrities.has(manifest.dist?.integrity)) throw new Error(`${name}@${version}: registry integrity differs from the lock`);
       served[version] = { ...manifest, dist: { ...manifest.dist, tarball: tarballUrl(name, version) } };
-    }
+    }));
     return Buffer.from(JSON.stringify({ name, "dist-tags": { latest: semver.rsort([...versions.keys()])[0] }, versions: served }));
   }
 
