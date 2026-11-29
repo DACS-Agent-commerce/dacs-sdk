@@ -28,9 +28,10 @@
     {
       "name": "@kynesyslabs/dacs-client", "directory": "packages/dacs-client",
       "preparationBlockers": ["private package is not releasable"],
-      "preparationManifestSha256": "d79038bb5185d57d0fe7b0cfe4f572d9090a407063112349a9801664ac539ff5",
+      "preparationManifestSha256": "87894580f82c28ec2741c420d69c0377dd2759e95f712891eb3cb66a01e6785e",
       "preparationSnapshotBlockers": ["@kynesyslabs/dacs-client: release identity or publish policy is invalid"],
-      "requiredExports": [".", "./wallet/durable-journal", "./substrate/demos", "./rpc-endpoint", "./purchase/wallet-bridge", "./listing/read-only"],
+      "requiredExports": [".", "./wallet/durable-journal", "./substrate/demos", "./rpc-endpoint", "./purchase/wallet-bridge", "./wallet/devnet-delivery-transport", "./listing/read-only"],
+
       "allow": ["package.json", "README.md", "LICENSE", "src/**/*.mjs"]
     },
     {
