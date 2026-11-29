@@ -729,3 +729,39 @@ test("the loopback registry answers a pinned upstream package from one abbreviat
     await registry.close();
   }
 });
+
+test("the loopback registry refuses an upstream packument above its 16 MiB limit and serves one just below it", async () => {
+  const name = "example-large";
+  const base = "https://registry.npmjs.org/";
+  const limit = 16 * 1024 * 1024;
+  const integrity = `sha512-${"A".repeat(86)}==`;
+  const stream = (bytes) => new ReadableStream({
+    start(controller) {
+      for (let sent = 0; sent < bytes; sent += 1024 * 1024) controller.enqueue(new Uint8Array(Math.min(1024 * 1024, bytes - sent)).fill(32));
+      controller.close();
+    },
+  });
+  const document = JSON.stringify({ name, versions: { "1.0.0": { name, version: "1.0.0", dist: { integrity, tarball: `${base}${name}/-/${name}-1.0.0.tgz` } } } });
+  const padded = Buffer.concat([Buffer.from(document), Buffer.alloc(limit - document.length, 32)]);
+  const realFetch = globalThis.fetch;
+  let answerBytes;
+  globalThis.fetch = async (url, options) => (String(url).startsWith(base) ? new Response(answerBytes) : realFetch(url, options));
+  const registry = await startLoopbackNpmRegistry({ upstream: [{ name, version: "1.0.0", resolved: `${base}${name}/-/${name}-1.0.0.tgz`, integrity }] });
+  try {
+    answerBytes = stream(limit + 1);
+    assert.equal((await realFetch(`${registry.url}${name}`)).status, 502);
+    assert.deepEqual(registry.failures, [`${base}${name} is over ${limit} bytes`]);
+    answerBytes = padded;
+    // A packument of exactly the limit is served; a new registry reads it afresh.
+    const second = await startLoopbackNpmRegistry({ upstream: [{ name, version: "1.0.0", resolved: `${base}${name}/-/${name}-1.0.0.tgz`, integrity }] });
+    try {
+      assert.equal((await realFetch(`${second.url}${name}`)).status, 200);
+      assert.deepEqual(second.failures, []);
+    } finally {
+      await second.close();
+    }
+  } finally {
+    globalThis.fetch = realFetch;
+    await registry.close();
+  }
+});

@@ -16,8 +16,8 @@ import { createServer } from "node:http";
 import semver from "semver";
 
 const UPSTREAM_REGISTRY = "https://registry.npmjs.org/";
-// The abbreviated packument of the largest package in the repo's lock (typescript) is about 8.8 MB.
-const PACKUMENT_MAX_BYTES = 32 * 1024 * 1024;
+// The abbreviated packuments of the largest packages in the repo's lock (typescript, rubic-sdk) are about 8.8 MB.
+const PACKUMENT_MAX_BYTES = 16 * 1024 * 1024;
 const ABBREVIATED_PACKUMENT = "application/vnd.npm.install-v1+json";
 const TARBALL_MAX_BYTES = 64 * 1024 * 1024;
 const UPSTREAM_DEADLINE_MS = 15_000;
