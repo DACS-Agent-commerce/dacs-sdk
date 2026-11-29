@@ -7,7 +7,6 @@ import { createDevnetAgreementTransport, registerHeldTransportFacade } from './d
 import { createHeldTransportFacade } from './held-transport-facade.mjs';
 import { JOURNAL_METHODS } from './keystore-wallet-opener.mjs';
 import { relayPassContext } from './pass-context.mjs';
-import { hasKeys } from './payload-helpers.mjs';
 import { finalizeEffectBoundary } from './shared-wallet-effect-boundary.mjs';
 
 const RELAY_OPTION_NAMES = ['admission', 'owner', 'journal', 'stopped', 'feeCeilingOs'];
@@ -24,7 +23,7 @@ const WRITE_REFUSED = 'keyless_relay_write_refused';
 
 // The construction checks after the admission shape, in order; none of them calls the owner or the journal.
 function checkRelayOptions(options) {
-  if (!hasKeys(options, RELAY_OPTION_NAMES)) throw new TypeError('keyless_relay_options_invalid');
+  if (!hasOnlyDataMembers(options, RELAY_OPTION_NAMES)) throw new TypeError('keyless_relay_options_invalid');
   const { owner, journal, stopped, feeCeilingOs } = options;
   if (typeof feeCeilingOs !== 'string' || !POSITIVE_OS_AMOUNT.test(feeCeilingOs)) throw new TypeError('keyless_relay_fee_ceiling_invalid');
   if (typeof stopped !== 'function') throw new TypeError('keyless_relay_stop_invalid');

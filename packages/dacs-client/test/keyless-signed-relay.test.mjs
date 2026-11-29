@@ -142,6 +142,13 @@ test('a keyless signed relay rejects every secret-bearing option and exposes no 
   const construct = extra => api.createKeylessSignedRelayTransport({ ...watchedOptions(), ...extra });
   const secrets = { key: new Uint8Array(32), mnemonic: 'TEST words', signer: () => {}, signRpc: () => {}, fetchImpl: () => {}, expected: {}, boundary: {}, secondOwner: watch.owner };
   for (const [name, value] of Object.entries(secrets)) await assert.rejects(construct({ [name]: value }), isTypeError('keyless_relay_options_invalid'), name);
+  // A member a loop over the enumerable names does not see is counted too: hidden, symbol-keyed, accessor and inherited ones.
+  const hidden = Object.defineProperty(watchedOptions(), 'key', { value: new Uint8Array(32), enumerable: false });
+  await assert.rejects(api.createKeylessSignedRelayTransport(hidden), isTypeError('keyless_relay_options_invalid'), 'hidden key');
+  await assert.rejects(construct({ [Symbol('TEST-option')]: 1 }), isTypeError('keyless_relay_options_invalid'), 'symbol option');
+  await assert.rejects(api.createKeylessSignedRelayTransport(Object.defineProperty(watchedOptions(), 'stopped', { get: () => () => false, enumerable: true })),
+    isTypeError('keyless_relay_options_invalid'), 'accessor option');
+  await assert.rejects(api.createKeylessSignedRelayTransport(Object.assign(Object.create({ key: 1 }), watchedOptions())), isTypeError('keyless_relay_options_invalid'), 'inherited member');
   for (const name of ['owner', 'journal', 'stopped', 'feeCeilingOs']) {
     const without = watchedOptions();
     delete without[name];
@@ -239,7 +246,9 @@ test('a held keyless signed relay refuses effects and requires a synchronous per
 
   const lease = await flow.lease(), tx = wallet.signed(wallet.transferContent(nonce())), unsent = posts(w);
   await assert.rejects(relay.rpc(execute('confirmTx', tx), wallet.headers()), isTypeError('relay_authorization_invalid'), 'missing');
-  const malformed = [null, {}, { currentAuthorization: true }, { currentAuthorization: () => true, extra: 1 }, Object.assign(Object.create({ inherited: true }), { currentAuthorization: () => true })];
+  const malformed = [null, {}, { currentAuthorization: true }, { currentAuthorization: () => true, extra: 1 }, Object.assign(Object.create({ inherited: true }), { currentAuthorization: () => true }),
+    Object.defineProperty({ currentAuthorization: () => true }, 'extra', { value: 1, enumerable: false }), { currentAuthorization: () => true, [Symbol('TEST-member')]: 1 },
+    Object.defineProperty({}, 'currentAuthorization', { get: () => () => true, enumerable: true })];
   for (const relayAuth of malformed) await assert.rejects(flow.confirm(tx, relayAuth), isTypeError('relay_authorization_invalid'), JSON.stringify(relayAuth));
   await assert.rejects(flow.confirm(tx, { currentAuthorization: () => false }), isCode('context_authorization_refused'));
   await assert.rejects(flow.confirm(tx, { currentAuthorization: async () => true }), isCode('context_authorization_refused'));
@@ -378,6 +387,50 @@ test('an uncertain keyless relay outcome is durable and readback only after rest
   }
   assert.equal(posted(w, 'broadcastTx'), broadcasts, 'no second broadcast');
 
+  // A broadcast cut inside its writes, before the request: nothing is sent, and a second relay over the same journal neither signs over the
+  // lane, confirms the bytes again nor broadcasts them. The cut is the lane row, the intent write after it, or the dispatch record.
+  const cutHistory = hookedJournal(w, { put: (key, value) => { if (cutKey.on && key.startsWith(cutKey.prefix) && value?.stage === 'broadcast-started') { cutKey.on = false; throw new Error('TEST-journal-cut'); } } });
+  const cutKey = { on: false, prefix: '' };
+  const cutRelay = await rw.open({ owner: restarted.owner, admission: restarted.admission, journal: cutHistory });
+  const brokenAt = async (name, arm, expectedAfter) => {
+    const cutWallet = buyerWallet(), cutFlow = walletFlow(cutRelay, cutWallet), otherFlow = walletFlow(relay, cutWallet);
+    const tx = cutWallet.signed(cutWallet.transferContent(nonce())), cutLease = await cutFlow.lease(), confirmation = await cutFlow.confirm(tx);
+    await cutFlow.claim(cutLease.leaseId, tx.hash);
+    const before = posts(w);
+    arm();
+    await assert.rejects(cutFlow.broadcast(confirmation), error => /TEST-journal-cut/.test(`${error.message} ${error.cause?.message}`), `${name}: the cut`);
+    await assert.rejects(cutFlow.broadcast(confirmation), `${name}: a repeat in the same lease`);
+    assert.deepEqual(posts(w), before, `${name}: nothing was sent`);
+    await cutFlow.release(cutLease.leaseId);
+    await expectedAfter(otherFlow, tx, before);
+    assert.deepEqual(posts(w), before, `${name}: nothing was sent through the second relay`);
+  };
+  await brokenAt('cut at the lane row', () => { cutKey.on = true; cutKey.prefix = 'devnet/native-wallet/'; }, async (otherFlow, tx) => {
+    const again = await otherFlow.lease();
+    await assert.rejects(otherFlow.confirm(tx), isCode('eb_readback_required'), 'the acknowledged bytes are read back, never confirmed again');
+    await otherFlow.release(again.leaseId);
+  });
+  await brokenAt('cut at the intent write', () => { cutKey.on = true; cutKey.prefix = 'devnet/native-transfer/'; }, async otherFlow => {
+    await assert.rejects(otherFlow.lease(), isCode('outcome_unknown'), 'the lane row refuses a new lease');
+  });
+  const dispatchCut = await rw.open({ owner: restarted.owner, admission: restarted.admission, journal: cutOn('dispatch-started') });
+  {
+    const cutWallet = buyerWallet(), cutFlow = walletFlow(dispatchCut, cutWallet), otherFlow = walletFlow(relay, cutWallet);
+    const tx = cutWallet.signed(cutWallet.transferContent(nonce())), cutLease = await cutFlow.lease(), confirmation = await cutFlow.confirm(tx);
+    await cutFlow.claim(cutLease.leaseId, tx.hash);
+    const before = posts(w);
+    await assert.rejects(cutFlow.broadcast(confirmation), 'cut at the dispatch record');
+    await assert.rejects(cutFlow.broadcast(confirmation), 'a repeat in the same lease');
+    await cutFlow.release(cutLease.leaseId);
+    const again = await otherFlow.lease();
+    // Nothing was dispatched, so the retained acknowledgement answers a new lease; the node is not asked again.
+    assert.equal((await otherFlow.confirm(tx)).response.data.valid, true);
+    await otherFlow.release(again.leaseId);
+    assert.deepEqual(posts(w), before, 'cut at the dispatch record: nothing was sent');
+  }
+  await dispatchCut.close();
+  await cutRelay.close();
+
   // An unreadable or corrupt history refuses; it is never read as empty.
   await relay.close();
   const corruptWallet = buyerWallet(), unreadable = { on: false };
@@ -444,12 +497,15 @@ test('a keyless relay bounds source replies and leaves keyed and passive transpo
 test('a keyless relay rechecks authorization after waits at every execute byte', async t => {
   const rw = await relayWorld(t), { w, wallet, state, nonce } = rw;
   // The owner's context read and the journal's writes can each be held once a record of `armedAfter` is appended.
-  const hooks = { armedAfter: null, contextGate: null, local: null, putGate: null };
+  const hooks = { armedAfter: null, contextGate: null, local: null, putGate: null, appendGate: null, appendState: null };
   const owner = { currentLocal: () => hooks.local ?? w.owner.currentLocal(), acquireConnectionFence: (...args) => w.owner.acquireConnectionFence(...args),
     fetchImpl: (...args) => w.owner.fetchImpl(...args),
     getContext: async () => { await hooks.contextGate?.pass(); return w.owner.getContext(); } };
   const journal = hookedJournal(w, {
-    appendUnderLock: (_lane, key) => { if (hooks.armedAfter && key.endsWith(`/${hooks.armedAfter}`)) { hooks.contextGate.armed = true; hooks.armedAfter = null; } },
+    appendUnderLock: async (_lane, key) => {
+      if (hooks.armedAfter && key.endsWith(`/${hooks.armedAfter}`)) { hooks.contextGate.armed = true; hooks.armedAfter = null; }
+      if (hooks.appendGate && key.endsWith(`/${hooks.appendState}`)) { const gate = hooks.appendGate; hooks.appendGate = null; await gate.pass(); }
+    },
     put: async key => { if (key.startsWith('devnet/native-transfer/')) await hooks.putGate?.pass(); },
   });
   const relay = await rw.open({ owner, journal, admission: { binding: w.admission.binding, currentLocal: () => owner.currentLocal() } });
@@ -494,16 +550,40 @@ test('a keyless relay rechecks authorization after waits at every execute byte',
     await flow.release(lease.leaseId);
     assert.equal((await flow.readback(tx.hash)).disposition, 'failed', `${name}: read back as never sent`);
   }
-  const journalWait = await prepared(), beforeJournal = posts(w);
-  hooks.putGate = oneShotGate(); hooks.putGate.armed = true;
-  const held = flow.broadcast(journalWait.confirmation, granted).then(value => ({ value }), error => ({ error }));
-  await hooks.putGate.reached;
-  grant = false;
-  hooks.putGate.release();
-  assert.equal((await held).error?.code, 'context_authorization_refused');
-  restore();
-  assert.deepEqual(posts(w), beforeJournal, 'a grant withdrawn during the intent write sends nothing');
-  await flow.release(journalWait.lease.leaseId);
+  // Holds one journal write (`arm` installs the gate), applies `change` while it waits, then lets it go on.
+  async function changedDuringJournal(arm, change, run) {
+    const gate = oneShotGate();
+    gate.armed = true;
+    arm(gate);
+    const outcome = run().then(value => ({ value }), error => ({ error }));
+    await gate.reached;
+    change();
+    gate.release();
+    const settled = await outcome;
+    restore();
+    return settled;
+  }
+  // A journal write the request waits on: the confirm's signed-bytes record, and at broadcast the dispatch record and the intent write.
+  for (const [name, change, expected] of changes) {
+    const tx = wallet.signed(wallet.transferContent(nonce())), lease = await flow.lease(), before = posts(w);
+    const { error, value } = await changedDuringJournal(gate => { hooks.appendGate = gate; hooks.appendState = 'confirm-started'; }, change, () => flow.confirm(tx, granted));
+    assert.equal(error?.code, expected, `${name} during the confirm record write: ${JSON.stringify(value)}`);
+    assert.deepEqual(posts(w), before, `${name}: no confirmation was sent after the confirm record write`);
+    await flow.release(lease.leaseId);
+  }
+  const journalWaits = [['dispatch record', gate => { hooks.appendGate = gate; hooks.appendState = 'dispatch-started'; }], ['intent write', gate => { hooks.putGate = gate; }]];
+  for (const [wait, arm] of journalWaits) {
+    for (const [name, change, expected] of changes) {
+      const { tx, lease, confirmation } = await prepared(), before = posts(w);
+      const { error, value } = await changedDuringJournal(arm, change, () => flow.broadcast(confirmation, granted));
+      assert.equal(error?.code, expected, `${name} during the ${wait}: ${JSON.stringify(value)}`);
+      assert.deepEqual(posts(w), before, `${name}: no broadcast was sent after the ${wait}`);
+      await flow.release(lease.leaseId);
+      // Refused before the lane and intent rows exist, nothing is retained; refused at the intent write, the withheld send is read back as failed.
+      const read = await flow.readback(tx.hash).then(answer => answer.disposition, error => error.code);
+      assert.equal(read, wait === 'intent write' ? 'failed' : 'not_issued', `${name} during the ${wait}: read back as never sent`);
+    }
+  }
 
   // A send that already began stays sent: its answer returns and readback shows it.
   const began = await prepared(), requestGate = oneShotGate();
@@ -714,6 +794,8 @@ test('a keyless relay refuses a wallet request with a hidden, symbol or accessor
     ['symbol member', base => ({ ...base, [Symbol('TEST-member')]: 1 })],
     ['symbol member on the transfer', base => (base.transfer ? { ...base, transfer: { ...base.transfer, [Symbol('TEST-member')]: 1 } } : null)],
     ['accessor phase', base => Object.defineProperty({ ...base }, 'phase', { get: () => base.phase, enumerable: true })],
+    ['class instance request', base => Object.assign(new (class Request {})(), base)],
+    ['class instance transfer', base => (base.transfer ? { ...base, transfer: Object.assign(new (class Transfer {})(), base.transfer) } : null)],
     ['accessor transfer member', base => (base.transfer ? { ...base, transfer: Object.defineProperty({ ...base.transfer }, 'amountOs', { get: () => AMOUNT_OS, enumerable: true }) } : null)],
   ];
   const before = w.node.calls.length;
