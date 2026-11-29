@@ -137,33 +137,24 @@ function parseReply(reply) {
   return { anchor: { ...anchor, round, signedMessage, signatures }, parent, storageRoot, entry };
 }
 
-/** Identities (as pinned) of validators with active status whose `validAt` is at or below `height`. */
+/** The set of identities (as pinned) of validators with active status whose `validAt` is at or below `height`. */
 function activeIdentities(validators, height) {
-  return validators
+  return new Set(validators
     .filter((row) => row.status === ACTIVE_STATUS && row.validAt !== null && row.validAt <= height)
-    .map((row) => row.identity);
+    .map((row) => row.identity));
 }
 
-const distinctKeys = (identities) => [...new Set(identities.map(decodeIdentity))];
-
 /**
- * The signer pool as identities without `0x`: the committee's active members when the pin names a committee;
- * otherwise the active validators in the parent's peerlist, or every active validator when the peerlist is missing,
- * empty or holds fewer active validators than the shard's quorum. Null when the peerlist is present but not a list.
+ * The identities the anchor's committee is drawn from, spelled as pinned: the active validators in the parent's
+ * peerlist, or every active validator when the peerlist names nobody or fewer active validators than the shard's
+ * quorum while more are active.
  */
 function signerPool(parentContent, rules, active) {
-  if (rules.committee) {
-    const activeKeys = new Set(distinctKeys(active));
-    return rules.committee.filter((key) => activeKeys.has(key));
-  }
-  const peerlist = parentContent.peerlist ?? [];
-  if (!Array.isArray(peerlist)) return null;
-  const listed = new Set(peerlist.filter((entry) => typeof entry === 'string' && entry.length > 0).map((entry) => entry.toLowerCase()));
-  const listedActive = distinctKeys(active.filter((identity) => listed.has(identity)));
-  const everyActive = distinctKeys(active);
-  if (listed.size === 0) return everyActive;
-  const fallback = listedActive.length < quorumThreshold(rules.shardSize) && everyActive.length > listedActive.length;
-  return fallback ? everyActive : listedActive;
+  const peerlist = Array.isArray(parentContent.peerlist) ? parentContent.peerlist : [];
+  const listed = peerlist.filter((entry) => typeof entry === 'string' && entry.length > 0).map((entry) => entry.toLowerCase());
+  const eligible = listed.length > 0 ? [...new Set(listed.filter((identity) => active.has(identity)))] : [...active];
+  const undersized = eligible.length < quorumThreshold(rules.shardSize) && active.size > eligible.length;
+  return undersized ? [...active] : eligible;
 }
 
 function signatureValid(message, key, signature) {
@@ -176,13 +167,15 @@ function signatureValid(message, key, signature) {
   return ed25519Verify(message, Buffer.from(signature, 'hex'), publicKey);
 }
 
-/** Whether distinct pool members' valid signatures over the anchor's expected message reach the shard's quorum. */
-function countQuorum(anchor, pool, rules) {
-  if (rules.commitLock && anchor.round === null) return false;
+/**
+ * Whether valid signatures of distinct `members` (identities without `0x`) over the anchor's expected message reach
+ * the shard's quorum. Under the commit lock the message is the round's precommit, which needs a positive round.
+ */
+function countQuorum(anchor, members, rules) {
+  if (rules.commitLock && !(Number.isSafeInteger(anchor.round) && anchor.round > 0)) return false;
   const message = rules.commitLock ? `demos-precommit:${anchor.number}:${anchor.round}:${anchor.hash}` : anchor.hash;
   if (anchor.signedMessage !== message) return false;
   const bytes = Buffer.from(message, 'utf8');
-  const members = new Set(pool);
   const signers = new Set();
   for (const [key, signature] of anchor.signatures) {
     if (members.has(key) && !signers.has(key) && signatureValid(bytes, key, signature)) signers.add(key);
@@ -210,14 +203,15 @@ function verifyRevocationFinality(proof, pin) {
   const trustedBlockHash = (height) => (height === checkpoint.height ? checkpoint.blockHash : undefined);
   if (parent.content.validator_set_hash !== validatorSetHash(validators)) return INVALID;
   const active = activeIdentities(validators, Math.max(parent.number - 1, 0));
-  const pool = signerPool(parent.content, rules, active);
-  if (pool === null) return INVALID;
-  if (!rules.committee) {
-    const parentTrusted = trustedBlockHash(parent.number) === parent.hash;
-    if (distinctKeys(active).length > rules.shardSize && !parentTrusted) return INDETERMINATE;
-    if (pool.length > rules.shardSize) return INDETERMINATE;
+  if (rules.committee) {
+    const activeKeys = new Set([...active].map(decodeIdentity));
+    return countQuorum(anchor, new Set(rules.committee.filter((key) => activeKeys.has(key))), rules) ? FINAL : INVALID;
   }
-  return countQuorum(anchor, pool, rules) ? FINAL : INVALID;
+  const parentTrusted = trustedBlockHash(parent.number) === parent.hash;
+  if (active.size > rules.shardSize && !parentTrusted) return INDETERMINATE;
+  const pool = signerPool(parent.content, rules, active);
+  if (pool.length > rules.shardSize) return INDETERMINATE;
+  return countQuorum(anchor, new Set(pool.map(decodeIdentity)), rules) ? FINAL : INVALID;
 }
 
 /** Whether the node's finalized head is synced and is exactly the quorum-verified anchor. */
