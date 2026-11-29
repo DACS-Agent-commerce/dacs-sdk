@@ -420,6 +420,8 @@ test('the stage reader refuses a gap, a link, an oversized or malformed stage fi
   await refusedRead(withFiles(t, { '5-published.json': (path) => mkdirSync(path) }), 'not a regular file');
   assert.deepEqual(await readListingPublication(recordDirectory(t), LISTING_ID), [], 'no stages is an empty publication');
   assert.throws(() => validateListingStageRecord({ format: 'dacs-seller-listing-stage/v1', stage: 4, listingId: LISTING_ID, signature: { ...built.signature, extra: true } }));
+  assert.throws(() => validateListingStageRecord({ format: 'dacs-seller-listing-stage/v1', stage: '4', listingId: LISTING_ID, signature: built.signature }), 'a stage is a number');
+  assert.equal(validateListingStageRecord({ format: 'dacs-seller-listing-stage/v1', stage: 4, listingId: LISTING_ID, signature: built.signature }).stage, 4);
 
   const local = (overrides) => {
     const stages = { 1: built.intent, 2: { presentationSignature: built.presentationSignature }, 3: { draft: built.draft }, 4: { signature: built.signature },
