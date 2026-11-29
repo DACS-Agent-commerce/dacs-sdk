@@ -113,7 +113,7 @@ async function releaseReaderWorld(override = () => ({})) {
 // Ports that record their name and refuse when called.
 function refusingPorts() {
   const called = [];
-  const port = (name) => (..._args) => { called.push(name); throw new Error(`TEST-port-called:${name}`); };
+  const port = (name) => () => { called.push(name); throw new Error(`TEST-port-called:${name}`); };
   const ports = Object.fromEntries(["openDoctorNode", "readPackagedDeploymentRecord", "createVerifiedDeploymentEvidenceReader", "createQualificationObserverSource",
     "readQualificationObservation", "assertReleaseQualification", "fetchImpl"].map((name) => [name, port(name)]));
   return { called, ports: { ...ports, builds: qualification.QUALIFIED_NODE_BUILDS, clock: { now: () => 0 } } };
@@ -121,7 +121,8 @@ function refusingPorts() {
 
 test("an absent or empty manifest is refused", async () => {
   const { environment } = admissionFixture();
-  const { DACS_QUALIFICATION_MANIFEST: _manifest, ...withoutManifest } = environment;
+  const withoutManifest = { ...environment };
+  delete withoutManifest.DACS_QUALIFICATION_MANIFEST;
   assertRefusal(await rejection(readAdmittedManifestFromEnvironment(withoutManifest)), "qualification_manifest_digest_missing");
   assertRefusal(await rejection(readAdmittedManifestFromEnvironment({ ...environment, DACS_QUALIFICATION_MANIFEST: "" })), "qualification_manifest_digest_missing");
 });
