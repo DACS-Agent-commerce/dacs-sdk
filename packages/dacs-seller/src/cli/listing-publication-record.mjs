@@ -20,9 +20,9 @@ const TERMS_KEYS = ['category', 'deadlineSecAfterCommit', 'description', 'displa
 const HASH = /^[0-9a-f]{64}$/;
 const BASE64URL = /^[A-Za-z0-9_-]+$/;
 
-/** Largest stage file read or written, in bytes: a 16 KiB Listing and a signed CREATE projection of 4 x 16 KiB + 1 KiB fit. */
-export const LISTING_STAGE_MAX_BYTES = 131_072;
-/** Most Listing versions a history check considers: the lane filter here and the history scan. */
+// Largest stage file read, in bytes: a 16 KiB Listing and a signed CREATE projection of 4 x 16 KiB + 1 KiB fit.
+const LISTING_STAGE_MAX_BYTES = 131_072;
+/** Most Listing versions a history check considers: `listing publish` looks for wallet CREATEs of versions 1 to this bound. */
 export const LISTING_HISTORY_SCAN_LIMIT = 50;
 
 /** An OperationError coded `code`, with own `detail` and `cause` properties when given, as the dispatcher's refusal report reads them. */
@@ -35,7 +35,7 @@ export function listingRefusal(code, { detail, cause } = {}) {
 
 const isPlainRecord = (value) => value !== null && typeof value === 'object' && Object.getPrototypeOf(value) === Object.prototype;
 const hasKeys = (value, keys) => isPlainRecord(value) && canonicalize(Object.keys(value).sort()) === canonicalize([...keys].sort());
-const withoutSignature = ({ signature, ...body }) => body;
+const withoutSignature = (listing) => Object.fromEntries(Object.entries(listing).filter(([key]) => key !== 'signature'));
 
 // Stage 1's message must be the presentation message the kit builds for its bundle; a bundle the kit would not build throws.
 function intentValid(record) {

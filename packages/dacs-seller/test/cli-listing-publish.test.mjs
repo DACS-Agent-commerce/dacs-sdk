@@ -15,14 +15,14 @@ import { fileURLToPath } from 'node:url';
 import { registerListingConfirmationTraps, trappedCalls } from './helpers/listing-confirmation-trap.mjs';
 
 registerListingConfirmationTraps();
-const { canonicalize, contentHash, listingAddress, sha256Hex } = await import('@kynesyslabs/dacs');
+const { contentHash, listingAddress, sha256Hex } = await import('@kynesyslabs/dacs');
 const { TP1_APPROVED_IDENTITY_RECORD } = await import('@kynesyslabs/dacs/wire');
 const world = await import('./helpers/listing-publish-world.mjs');
 const { LISTING_ID, NOW, RPC_URL, adoptedStageFields, directorySnapshot, installNodeFetch, publishedCreate, scriptedNode, sellerDataDirectory, signedListing, sink, writeConfig } = world;
 const { buyer, seller } = await import('./helpers/protocol-fixture.mjs');
 const { identityDouble } = await import('./helpers/init-identity-fixture.mjs');
 const { anchorFixture } = await import('./helpers/anchor-isolated-fixture.mjs');
-const { LISTING_STAGE_MAX_BYTES, publishListingStage, readListingPublication, validateListingStageRecord } = await import('../src/cli/listing-publication-record.mjs');
+const { publishListingStage, readListingPublication, validateListingStageRecord } = await import('../src/cli/listing-publication-record.mjs');
 const { runListingPublish } = await import('../src/cli/listing-publish.mjs');
 const { main } = await import('../src/cli/main.mjs');
 const { authenticatedListingReadback, signedListingValid } = await import('../src/devnet-demo/listing.mjs');
@@ -37,6 +37,8 @@ const binPath = fileURLToPath(new URL('../bin/dacs-seller.mjs', import.meta.url)
 const refuseOpensUrl = new URL('./helpers/refuse-data-directory-opens.mjs', import.meta.url).href;
 const closeFailsChild = fileURLToPath(new URL('./helpers/listing-publish-close-fails-child.mjs', import.meta.url));
 const CHILD_TIMEOUT_MS = 60_000;
+// The stage reader's byte bound: one byte more is an oversized stage file.
+const STAGE_MAX_BYTES = 131_072;
 // The reads the passive reader makes; anything else (a broadcast, a confirm, a nonce read) would be a send or a write path.
 const READ_MESSAGES = new Set(['getBlockByNumber', 'getNetworkInfo', 'getTxByHash', 'searchStoragePrograms']);
 const RECORD = TP1_APPROVED_IDENTITY_RECORD;
@@ -414,7 +416,7 @@ test('the stage reader refuses a gap, a link, an oversized or malformed stage fi
   const intentText = text(1, built.intent);
   await refusedRead(withFiles(t, { '1-intent.json': intentText, '3-draft.json': text(3, { draft: built.draft }) }), 'gap');
   await refusedRead(withFiles(t, { 'target.json': intentText, '1-intent.json': (path) => symlinkSync(join(dirname(path), 'target.json'), path) }), 'link');
-  await refusedRead(withFiles(t, { '5-published.json': `${' '.repeat(LISTING_STAGE_MAX_BYTES)}${text(5, adopted)}` }), 'oversized');
+  await refusedRead(withFiles(t, { '5-published.json': `${' '.repeat(STAGE_MAX_BYTES)}${text(5, adopted)}` }), 'oversized');
   await refusedRead(withFiles(t, { '5-published.json': '{"format":' }), 'malformed');
   await refusedRead(withFiles(t, { '5-published.json': text(5, adopted, 'TEST-another') }), 'another listingId');
   await refusedRead(withFiles(t, { '5-published.json': (path) => mkdirSync(path) }), 'not a regular file');

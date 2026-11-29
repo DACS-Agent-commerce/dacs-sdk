@@ -4,7 +4,7 @@
 import { chmodSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { canonicalize, contentHash, listingAddress, sha256Hex } from '@kynesyslabs/dacs';
+import { contentHash, listingAddress, sha256Hex } from '@kynesyslabs/dacs';
 import { TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/wire';
 import { identityDouble } from './init-identity-fixture.mjs';
 import { NOW, seller } from './protocol-fixture.mjs';
@@ -153,9 +153,6 @@ export function directorySnapshot(directory) {
   });
 }
 
-/** The canonical text of a stored stage file. */
-export const stageText = (dataDirectory, name) => readFileSync(join(dataDirectory, 'listing', LISTING_ID, name), 'utf8');
-
 /** A writable sink that keeps what it is given. */
 export function sink() {
   const out = { text: '' };
@@ -163,4 +160,4 @@ export function sink() {
   return out;
 }
 
-export { canonicalize, seller, NOW };
+export { NOW };
