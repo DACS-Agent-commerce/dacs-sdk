@@ -1,13 +1,17 @@
-// The qualification manifest's schema and validation, and the dependency graph identity that release
-// checks compare. The module reads its inputs, writes nothing and keeps no state; a function returns its
-// value or throws QualificationManifestError.
+// The qualification manifest's schema and validation, the dependency graph identity that release checks
+// compare, and release admission: the reviewed manifest against the rebuilt archives, their SBOMs, the
+// source checkout and one fresh read of the serving node. The module reads its inputs, writes nothing and
+// keeps no state; a function returns its value or throws QualificationManifestError.
+import { createHash } from "node:crypto";
 import { lstat } from "node:fs/promises";
 import { join } from "node:path";
 import { admitRawJson, canonicalize, sha256Hex } from "@kynesyslabs/dacs/canonical";
+import { canonicalDemosAgentPublicKey, demosAgentClaimRef } from "@kynesyslabs/dacs/identity";
+import { bindTp1Profile, TP1_APPROVED_IDENTITY_RECORD } from "@kynesyslabs/dacs/wire";
 import semver from "semver";
 import { QUALIFICATION_OPERATIONS } from "../packages/dacs-seller/src/devnet-demo/qualification-operations.mjs";
 import { nodeEvidenceFs } from "./produce-qualification-manifest.mjs";
-import { packages } from "./release-checks.mjs";
+import { packages, plannedVersion, RELEASE_PACKAGE_LABELS } from "./release-checks.mjs";
 
 /** The manifest's `schema` value. */
 export const QUALIFICATION_MANIFEST_SCHEMA = "dacs-qualification-manifest/v1";
@@ -380,4 +384,275 @@ export async function admitConsumedGraphs({ manifest, receiptsDirectory }) {
     refuse("qualification_dependency_graph_changed", `dependency graph changed: ${changed.map(({ graph }) => graph).join(", ")}`, { detail: changed[0] });
   }
   return identities;
+}
+
+/**
+ * The observer DID the release node reader opens its read-only connection with. It is a public testnet identity with no
+ * key in this repository: not a signing key and not release authority.
+ */
+export const RELEASE_OBSERVER_CLAIM = "did:demos:agent:4401feab4dfc36e1166ad0dc1c4987dd0c728a57616fa496c25ca2a260651808";
+
+const MANIFEST_VARIABLE = "DACS_QUALIFICATION_MANIFEST";
+const DIGEST_VARIABLES = ["DACS_QUALIFICATION_MANIFEST_INPUT_SHA256", "DACS_QUALIFICATION_MANIFEST_REVIEWED_SHA256"];
+const RELEASE_SET_SCHEMA = "dacs-release-set/v1";
+const STRICT_ADMISSION = "strict-five";
+// The longest one release node read may take, in milliseconds.
+const NODE_READ_MAX_MS = 10_000;
+// The packaged deployment record's age bound, 30 days: the one value the verified record reader accepts.
+const PACKAGED_RECORD_MAX_AGE_MS = 2_592_000_000;
+const NODE_FIELDS = ["version", "buildIdentity", "chainIdentity", "recordSha256"];
+const HEX_SHA512 = /^[0-9a-f]{128}$/;
+const SYSTEM_CLOCK = Object.freeze({ now: () => Date.now() });
+const PACKAGE_MISMATCH = "qualification_package_mismatch";
+const ARCHIVE_CHANGED = "qualification_archive_changed";
+const SBOM_CHANGED = "qualification_sbom_changed";
+const NODE_TIMEOUT = "qualification_node_timeout";
+const NODE_UNAVAILABLE = "qualification_node_unavailable";
+const NODE_UNVERIFIED = "qualification_node_unverified";
+// The seller kit's node build refusal details, each with its admission code.
+const NODE_REFUSAL_CODES = new Map([
+  ["node_build_unverified", NODE_UNVERIFIED],
+  ["node_build_drift", "qualification_node_drift"],
+  ["node_build_unavailable", NODE_UNAVAILABLE],
+  ["node_build_timeout", NODE_TIMEOUT],
+  ["node_build_fixture", "qualification_node_fixture"],
+]);
+
+const isText = (value) => typeof value === "string" && value !== "";
+const isDeadline = (value) => Number.isSafeInteger(value) && value > 0;
+// True when `first` is a non-empty string and every other value equals it, so a value absent on every side never matches.
+const same = (first, ...others) => isText(first) && others.every((value) => value === first);
+const sameList = (list, expected) => Array.isArray(list) && list.length === expected.length && list.every((item, index) => item === expected[index]);
+const sha512Integrity = (bytes) => `sha512-${createHash("sha512").update(bytes).digest("base64")}`;
+// `error` when it is a refusal already, otherwise a `code` refusal with `error` as its cause.
+const asRefusal = (error, code) => (error instanceof QualificationManifestError ? error
+  : new QualificationManifestError(code, `the release node read failed: ${error?.message ?? String(error)}`, { cause: error }));
+
+/**
+ * Reads the reviewed manifest from `env`: its text in DACS_QUALIFICATION_MANIFEST, and the dispatch and protected digests
+ * DACS_QUALIFICATION_MANIFEST_INPUT_SHA256 and DACS_QUALIFICATION_MANIFEST_REVIEWED_SHA256, each of which must be the
+ * lower-case hex SHA-256 of the text's exact UTF-8 bytes. Resolves `{manifest, manifestSha256}`. Rejects
+ * QualificationManifestError: qualification_manifest_digest_missing, qualification_manifest_digest_mismatch, then the
+ * validator's codes.
+ */
+export async function readAdmittedManifestFromEnvironment(env) {
+  const text = env[MANIFEST_VARIABLE], digests = DIGEST_VARIABLES.map((name) => env[name]);
+  if (![text, ...digests].every(isText)) refuse("qualification_manifest_digest_missing", "the manifest and both of its digests must be set");
+  const bytes = Buffer.from(text, "utf8"), manifestSha256 = sha256Hex(bytes);
+  if (!digests.every((digest) => digest === manifestSha256)) refuse("qualification_manifest_digest_mismatch", "a manifest digest is not the SHA-256 of the manifest bytes");
+  return { manifest: validateQualificationManifest(bytes), manifestSha256 };
+}
+
+function sourceCodes(manifest, provenance, source) {
+  const codes = [], recorded = provenance?.source;
+  if (provenance?.schema !== RELEASE_SET_SCHEMA || provenance?.admission !== STRICT_ADMISSION || recorded?.clean !== true
+    || !same(manifest.source.commit, source.workflowCommit, source.commit, recorded?.commit) || !same(manifest.source.tree, source.tree, recorded?.tree)) {
+    codes.push("qualification_source_mismatch");
+  }
+  if (!same(manifest.source.lockfileSha256, source.lockfileSha256, recorded?.lockfileSha256)) codes.push("qualification_lockfile_changed");
+  return codes;
+}
+
+function packageCodes(manifest, provenance, archives) {
+  const codes = [], recorded = provenance?.packages;
+  if (!sameList(provenance?.order, POLICY_NAMES) || !isPlainObject(recorded) || !sameList(Object.keys(recorded), POLICY_NAMES)) codes.push(PACKAGE_MISMATCH);
+  POLICY_NAMES.forEach((name, index) => {
+    const entry = manifest.packages[index], archive = archives[name], record = recorded?.[name], bytes = archive?.bytes;
+    if (!same(entry.name, archive?.packedManifest?.name, name) || !same(entry.version, archive?.packedManifest?.version, provenance?.version, plannedVersion)) {
+      codes.push(PACKAGE_MISMATCH);
+    }
+    if (!(bytes instanceof Uint8Array) || !same(sha256Hex(bytes), record?.sha256, entry.sha256) || !same(sha512Integrity(bytes), record?.integrity, entry.integrity)) {
+      codes.push(ARCHIVE_CHANGED);
+    }
+  });
+  return codes;
+}
+
+// Why `bytes` is not the recorded SBOM of the manifest's package `entry`, as an Error, or undefined when it is.
+function sbomProblem(entry, bytes, record) {
+  const label = RELEASE_PACKAGE_LABELS[entry.name];
+  const problem = (what, cause) => new Error(`the ${label} SBOM ${what}`, cause === undefined ? undefined : { cause });
+  if (!(bytes instanceof Uint8Array) || record?.sbom !== `${label}.cdx.json` || !same(sha256Hex(bytes), record?.sbomSha256, entry.sbomSha256)) {
+    return problem("file is not the recorded one");
+  }
+  let sbom;
+  try { sbom = JSON.parse(Buffer.from(bytes).toString("utf8")); } catch (cause) { return problem("is not JSON", cause); }
+  const root = sbom?.metadata?.component;
+  if (root?.name !== `sbom-${label}`) return problem("root is not named for its label");
+  if (root.version !== entry.version) return problem("root is not at the release version");
+  const own = Array.isArray(sbom.components) ? sbom.components.find((component) => component?.name === entry.name) : undefined;
+  if (own === undefined) return problem("lists no component for its own package");
+  if (own.version !== entry.version) return problem("own component is not at the release version");
+  const [hash, ...others] = Array.isArray(own.hashes) ? own.hashes.filter((item) => item?.alg === "SHA-512") : [];
+  const integrity = Buffer.from(entry.integrity.slice("sha512-".length), "base64");
+  if (others.length > 0 || typeof hash?.content !== "string" || !HEX_SHA512.test(hash.content) || !Buffer.from(hash.content, "hex").equals(integrity)) {
+    return problem("own component does not carry one SHA-512 equal to the archive integrity");
+  }
+  return undefined;
+}
+
+function resultCodes(manifest) {
+  const codes = [];
+  for (const kind of REQUIRED_QUALIFICATION_RESULTS) {
+    const found = manifest.results.filter(({ record }) => record.kind === kind);
+    if (found.length !== 1) {
+      codes.push("qualification_result_missing");
+      continue;
+    }
+    const [{ record }] = found, plugin = PLUGINS.find((name) => kind === `plugin-regression:${name}`);
+    if (record.status !== "passed") codes.push("qualification_result_failed");
+    if (record.authority !== "production") codes.push("qualification_result_fixture");
+    if (plugin !== undefined && !Object.hasOwn(record.bindings.graphs, `plugin:${plugin}`)) codes.push("qualification_result_binding_mismatch");
+  }
+  return codes;
+}
+
+/**
+ * Decides whether the rebuilt release set is the one `manifest` (a validateQualificationManifest answer) qualified: the
+ * measured `toolchain`, the checkout `source` with the independent `workflowCommit`, the strict `provenance`, the actual
+ * `archives` bytes and packed names, the `sbomFiles` bytes, one passed production result per required kind, the approved
+ * chain and, only when all of those agree, one node read through `readNodeBuild` within `deadlineMs`. Resolves `{ok: true}`
+ * or `{ok: false, codes, causes}`: the refusal codes once each in check order, and the underlying error of a code that has
+ * one. Reads and writes no file and keeps no state.
+ */
+export async function admitQualifiedRelease({ manifest, provenance, archives, sbomFiles, source, toolchain, readNodeBuild, deadlineMs }) {
+  if (!isDeadline(deadlineMs)) return { ok: false, codes: [NODE_TIMEOUT], causes: {} };
+  if (!same(manifest.toolchain.node, provenance?.toolchain?.node, toolchain.node) || !same(manifest.toolchain.npm, provenance?.toolchain?.npm, toolchain.npm)) {
+    return { ok: false, codes: ["qualification_toolchain_mismatch"], causes: {} };
+  }
+  const causes = {};
+  const codes = [...sourceCodes(manifest, provenance, source), ...packageCodes(manifest, provenance, archives)];
+  for (const entry of manifest.packages) {
+    const problem = sbomProblem(entry, sbomFiles[entry.name], provenance?.packages?.[entry.name]);
+    if (problem !== undefined) {
+      codes.push(SBOM_CHANGED);
+      causes[SBOM_CHANGED] ??= problem;
+    }
+  }
+  codes.push(...resultCodes(manifest));
+  if (manifest.node.chainIdentity !== TP1_APPROVED_IDENTITY_RECORD.chainIdentity) codes.push("qualification_chain_mismatch");
+  if (codes.length === 0) {
+    try { await assertNodeCurrentForPublication({ manifest, readNodeBuild, deadlineMs }); } catch (error) {
+      const refusal = asRefusal(error, NODE_UNAVAILABLE);
+      codes.push(refusal.code);
+      causes[refusal.code] = refusal.cause ?? refusal;
+    }
+  }
+  return codes.length === 0 ? { ok: true } : { ok: false, codes: [...new Set(codes)], causes };
+}
+
+const isObserverClaim = (claim) => {
+  const key = canonicalDemosAgentPublicKey(claim);
+  return key !== null && demosAgentClaimRef(key) === claim;
+};
+
+// A promise that rejects with `signal`'s reason once it aborts.
+const abortedBy = (signal) => new Promise((_resolve, reject) => {
+  signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+});
+
+// The one reviewed build the observation is of, as the release pin of that entry's own fields.
+function reviewedPinOf(builds, observation) {
+  const matches = builds.filter((entry) => entry.reportedVersion === observation.reportedVersion
+    && entry.artifactSha256 === observation.artifactSha256 && entry.chainIdentity === observation.chainIdentity);
+  if (matches.length !== 1) refuse(NODE_UNVERIFIED, `the serving node matches ${matches.length} reviewed builds, not one`);
+  const [{ commit, artifactSha256, dirty, reportedVersion, chainIdentity, qualifiedOperations }] = matches;
+  return { commit, artifactSha256, dirty, reportedVersion, chainIdentity, qualifiedOperations };
+}
+
+// The serving node's build, read from the endpoint the packaged signed record names and checked against one reviewed build.
+async function readServingNode(ports, signal) {
+  const { clock, sellerClaim, fetchImpl } = ports;
+  const recordBytes = await ports.readPackagedDeploymentRecord({ signal });
+  signal.throwIfAborted();
+  const readDeploymentEvidence = ports.createVerifiedDeploymentEvidenceReader({ recordBytes, evidenceMaxAgeMs: PACKAGED_RECORD_MAX_AGE_MS, clock });
+  const { endpoint } = await readDeploymentEvidence({ signal });
+  signal.throwIfAborted();
+  const node = await ports.openDoctorNode({ rpcUrl: endpoint, sellerClaim, fetchImpl });
+  try {
+    signal.throwIfAborted();
+    const binding = await bindTp1Profile({ record: TP1_APPROVED_IDENTITY_RECORD, local: node.owner.currentLocal(), readAuthority: node.readAuthority });
+    signal.throwIfAborted();
+    const { observer, source, currentLocal } = await ports.createQualificationObserverSource({ owner: node.owner, binding, clock });
+    signal.throwIfAborted();
+    const observation = await ports.readQualificationObservation({ binding, currentLocal, observer, readDeploymentEvidence, source, clock, signal });
+    signal.throwIfAborted();
+    ports.assertReleaseQualification(observation, reviewedPinOf(ports.builds, observation), { clock });
+    return { version: observation.reportedVersion, buildIdentity: observation.artifactSha256, chainIdentity: observation.chainIdentity, recordSha256: observation.evidence.digest };
+  } finally { await node.close(); }
+}
+
+/**
+ * Builds a release node reader from its ports: the seller kit's `openDoctorNode`, `readPackagedDeploymentRecord`,
+ * `createVerifiedDeploymentEvidenceReader`, `readQualificationObservation` and `assertReleaseQualification`, the client's
+ * `createQualificationObserverSource`, the reviewed `builds`, a `clock`, the observer `sellerClaim` and `fetchImpl`. Returns
+ * `{readNodeBuild({deadlineMs})}`: one read of the node the packaged signed record names, within `deadlineMs` (at most
+ * 10 s), resolving `{version, buildIdentity, chainIdentity, recordSha256}` once one reviewed build's release check passed;
+ * the node connection is closed on every path. Rejects QualificationManifestError qualification_node_* with the cause kept.
+ */
+export function createReleaseNodeReaderWithPorts(ports) {
+  return Object.freeze({
+    async readNodeBuild({ deadlineMs } = {}) {
+      if (!isDeadline(deadlineMs)) refuse(NODE_TIMEOUT, "the node read needs a positive whole-millisecond deadline");
+      if (!isObserverClaim(ports.sellerClaim)) refuse(NODE_UNAVAILABLE, "the node observer claim is not one exact Demos agent DID");
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(new QualificationManifestError(NODE_TIMEOUT, "the node read passed its deadline")),
+        Math.min(deadlineMs, NODE_READ_MAX_MS));
+      const read = readServingNode(ports, controller.signal);
+      read.catch(() => {});
+      try {
+        return await Promise.race([read, abortedBy(controller.signal)]);
+      } catch (error) {
+        throw asRefusal(error, controller.signal.aborted ? NODE_TIMEOUT : NODE_REFUSAL_CODES.get(error?.details) ?? NODE_UNAVAILABLE);
+      } finally { clearTimeout(timer); }
+    },
+  });
+}
+
+// The production ports, imported on the first read so that importing this module does not load the node wallet.
+async function releaseNodePorts() {
+  const [doctor, qualification, wallet] = await Promise.all([
+    import("../packages/dacs-seller/src/devnet-demo/doctor-node.mjs"),
+    import("../packages/dacs-seller/src/devnet-demo/deployment-qualification.mjs"),
+    import("@kynesyslabs/dacs-client/node-wallet"),
+  ]);
+  return {
+    openDoctorNode: doctor.openDoctorNode, createQualificationObserverSource: wallet.createQualificationObserverSource,
+    readPackagedDeploymentRecord: qualification.readPackagedDeploymentRecord, createVerifiedDeploymentEvidenceReader: qualification.createVerifiedDeploymentEvidenceReader,
+    readQualificationObservation: qualification.readQualificationObservation, assertReleaseQualification: qualification.assertReleaseQualification,
+    builds: qualification.QUALIFIED_NODE_BUILDS,
+  };
+}
+
+/**
+ * The release node reader: `{readNodeBuild({deadlineMs})}` as createReleaseNodeReaderWithPorts gives it, over the seller kit's
+ * production ports, the reviewed node builds, the system clock, RELEASE_OBSERVER_CLAIM and the global fetch. Takes no
+ * argument. A port that cannot be loaded rejects qualification_node_unavailable with the cause kept.
+ */
+export function createReleaseNodeReader() {
+  return Object.freeze({
+    async readNodeBuild(options) {
+      let ports;
+      try { ports = await releaseNodePorts(); } catch (cause) { refuse(NODE_UNAVAILABLE, "the release node read ports cannot be loaded", { cause }); }
+      return createReleaseNodeReaderWithPorts({ ...ports, clock: SYSTEM_CLOCK, sellerClaim: RELEASE_OBSERVER_CLAIM }).readNodeBuild(options);
+    },
+  });
+}
+
+/**
+ * Reads the serving node once through `readNodeBuild` within `deadlineMs` (at most 10 s) and checks that its version, build
+ * identity, chain identity and record digest are `manifest.node`'s. Resolves undefined. Rejects QualificationManifestError:
+ * qualification_node_timeout (no usable deadline, or a read that took longer), qualification_node_unverified (an answer
+ * without the four strings), qualification_node_drift (a field differs), the reader's own refusal unchanged, or
+ * qualification_node_unavailable with any other reader error as its cause.
+ */
+export async function assertNodeCurrentForPublication({ manifest, readNodeBuild, deadlineMs }) {
+  if (!isDeadline(deadlineMs)) refuse(NODE_TIMEOUT, "the node read needs a positive whole-millisecond deadline");
+  const budget = Math.min(deadlineMs, NODE_READ_MAX_MS), started = performance.now();
+  let answer;
+  try { answer = await readNodeBuild({ deadlineMs: budget }); } catch (error) { throw asRefusal(error, NODE_UNAVAILABLE); }
+  if (performance.now() - started > budget) refuse(NODE_TIMEOUT, `the node read took longer than ${budget} ms`);
+  if (!isPlainObject(answer) || !NODE_FIELDS.every((field) => typeof answer[field] === "string")) refuse(NODE_UNVERIFIED, "the node read gave no build record");
+  const drifted = NODE_FIELDS.filter((field) => answer[field] !== manifest.node[field]);
+  if (drifted.length > 0) refuse("qualification_node_drift", `the serving node differs from the manifest in ${drifted.join(", ")}`, { detail: { fields: drifted } });
 }

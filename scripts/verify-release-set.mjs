@@ -12,16 +12,17 @@ import {
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { packages as policyPackages, validateArtifactSet, validateFiles } from "./release-checks.mjs";
+import {
+  RELEASE_PACKAGE_LABELS, packages as policyPackages, validateArtifactSet, validateFiles,
+} from "./release-checks.mjs";
 import { validateReleaseIdentity } from "./release-identity.mjs";
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-// Label and compiled-package file checks per policy package. Client and kit have
-// no compiled output; their packed files are checked against the policy's allow-list.
+// Compiled-package file checks per policy package. Client and kit have no
+// compiled output; their packed files are checked against the policy's allow-list.
 const packageDetails = Object.freeze({
-  "@kynesyslabs/dacs": { label: "core", requiredFiles: ["dist/index.js", "dist/index.d.ts", "LICENSE"] },
+  "@kynesyslabs/dacs": { requiredFiles: ["dist/index.js", "dist/index.d.ts", "LICENSE"] },
   "@kynesyslabs/dacs-node": {
-    label: "host",
     requiredFiles: [
       "dist/index.js",
       "dist/index.d.ts",
@@ -31,18 +32,17 @@ const packageDetails = Object.freeze({
       "LICENSE",
     ],
   },
-  "@kynesyslabs/dacs-client": { label: "client" },
-  "@kynesyslabs/dacs-seller": { label: "seller" },
   "create-dacs-agent": {
-    label: "generator",
     requiredFiles: ["dist/index.js", "dist/index.d.ts", "dist/bin.js", "LICENSE"],
   },
 });
 const packageDefinitions = Object.freeze(policyPackages.map((policy) => {
-  const details = packageDetails[policy.name];
-  if (details === undefined) throw new Error(`release policy names unknown package ${policy.name}`);
+  if (!Object.hasOwn(RELEASE_PACKAGE_LABELS, policy.name)) {
+    throw new Error(`release policy names unknown package ${policy.name}`);
+  }
   return Object.freeze({
-    ...details, name: policy.name, policy, directory: resolve(repoRoot, policy.directory),
+    ...packageDetails[policy.name], label: RELEASE_PACKAGE_LABELS[policy.name], name: policy.name, policy,
+    directory: resolve(repoRoot, policy.directory),
   });
 }));
 const INTERNAL_DEPENDENCY_SECTIONS = ["dependencies", "peerDependencies", "optionalDependencies"];
@@ -302,6 +302,7 @@ try {
         integrity: item.artifact.metadata.integrity,
         reproduciblePackCount: 2,
         sbom: `${definition.label}.cdx.json`,
+        sbomSha256: sha256(sboms[definition.label].raw),
       })];
     }))),
   });
