@@ -46,10 +46,12 @@
 //  - Separately declared dacs-storage-anchor-create requests are offline-only:
 //    literal loopback relay, synthetic fixture identity, exact SDK signed-scope
 //    and CF-1 envelope hashes, independent owner, immutable CREATE, full debit,
-//    and an injected atomic journal. Signed network fields label fixture scope;
-//    they are not authenticated real-chain identity or finality. Production
-//    durable journaling, arbitrary normative receipt hashes and purchase/adapter
-//    integration remain held. Existing Listing validation is unchanged.
+//    and an injected atomic journal. The issued journal record keeps the approved
+//    debit part by part as OS strings (`approved.debit`). Signed network fields
+//    label fixture scope; they are not authenticated real-chain identity or
+//    finality. Production durable journaling, arbitrary normative receipt
+//    hashes and purchase/adapter integration remain held. Existing Listing
+//    validation is unchanged.
 
 const ADDRESS = /^0x[0-9a-f]{64}$/;
 const SIGNATURE_HEX = /^(0x)?[0-9a-f]{128}$/;
@@ -1266,6 +1268,8 @@ export function createSdkWalletSession({ DemosCtor, IdentitiesCtor, approve, pai
       const fee = await nodeRead(demos, started, 'getNetworkParameters', {}, (v) => typeof v?.networkFee === 'number' && typeof v?.rpcFee === 'number');
       const debit = nativeDebit({ amountOs: plan.storageFeeOs }, fee);
       if (!debit) throw new EmbeddedWalletError('unsupported', 'the anchor fees cannot be shown exactly before signing');
+      // The debit the buyer approves, as OS decimal strings, kept in the issued record; never read back from what was signed.
+      const approvedDebitRecord = Object.freeze({ storageFeeOs: debit.amountOs.toString(), gasOs: debit.gasOs.toString(), networkFeeOs: debit.networkFeeOs.toString(), rpcFeeOs: debit.rpcFeeOs.toString(), additionalFeeOs: debit.additionalFeeOs.toString(), totalOs: debit.totalOs.toString() });
       // The live nonce was compared with the planned one above.
       const { callback } = await projectPaidWrite({ request: { method: 'sendTransaction', params: [request] }, transaction: request, address, binding, fee, postFork, chainNonce: plan.nonce, transactionTransport, relayOrigin, scopedPaidWrite: Boolean(paidApprovalCheck) });
       stillCurrent(started);
@@ -1306,7 +1310,7 @@ export function createSdkWalletSession({ DemosCtor, IdentitiesCtor, approve, pai
       assertProviderStopOpen();
       // A failed/ambiguous persistence operation prevents sending. Preserve
       // the issued lane even when the broadcast answer is lost or refused.
-      const issued = { lane, stage: 'broadcast-started', nonce: plan.nonce, hash: signed.hash, signedTransaction: structuredClone(signed), approved: { ...structuredClone(plan), storageFeeOs: plan.storageFeeOs.toString() } };
+      const issued = { lane, stage: 'broadcast-started', nonce: plan.nonce, hash: signed.hash, signedTransaction: structuredClone(signed), approved: { ...structuredClone(plan), storageFeeOs: plan.storageFeeOs.toString(), debit: approvedDebitRecord } };
       await journal.put(lane, issued);
       const retained = await journal.get(lane);
       if (JSON.stringify(retained) !== JSON.stringify(issued)) throw new EmbeddedWalletError('journal_error', 'the issued anchor was not retained exactly; nothing was sent');

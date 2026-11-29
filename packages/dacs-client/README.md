@@ -211,6 +211,10 @@ It returns `rpcUrl` unchanged when the URL is a canonical root: exactly its orig
 
 Anything else throws `NetworkBindingError` `rpc_endpoint_invalid`, synchronously and with no URL or credential in the message. The check reads nothing from the network and grants no payment: a purchase still binds to the chain's live identity before any signature or send.
 
+## Delivery transport
+
+`@kynesyslabs/dacs-client/wallet/devnet-delivery-transport` exports only `createDevnetDeliveryTransport({admission, ...transportOptions})`. It requires `admission: {binding, currentLocal}` of the transport owner's connection (`TypeError('admission_required')` before anything is built, and `TypeError('admission_owner_mismatch')` when its current connection or binding is not the transport owner's connection or the `authorityBinding`) and the exact SettlementEvidence and Deliverable publication policies with a TEST or token authority (`DEVNET_SETTLEMENT_POLICY` and `DEVNET_DELIVERY_POLICY` are on `./node-wallet`). It returns only the held transport facade described under the node wallet session below: its active members reject `profile_not_admitted` until purchase actions are admitted, and it passes `isDevnetSettlementTransport`.
+
 ## Read-only Listing verifier
 
 `@kynesyslabs/dacs-client/listing/read-only` exports `createReadOnlyListingVerifier` and `ReadOnlyListingError`. It shows one Listing; it cannot purchase. It holds no key, opens no store, signs nothing and sends only Directory reads and read-only chain reads. It runs on Node 20.19 as well as on the purchase floor; the purchase entries keep their floor. The claim is about runtime only: the packages declare engines Node ^22.22.2 or ^24.15.0, so installing on Node 20 makes npm warn and Yarn 1 refuse unless you pass `--ignore-engines`.
