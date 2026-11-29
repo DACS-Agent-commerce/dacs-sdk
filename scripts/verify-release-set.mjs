@@ -12,14 +12,12 @@ import {
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import {
-  RELEASE_PACKAGE_LABELS, packages as policyPackages, validateArtifactSet, validateFiles,
-} from "./release-checks.mjs";
+import { RELEASE_PACKAGE_LABELS, packages as policyPackages, validateArtifactSet, validateFiles } from "./release-checks.mjs";
 import { validateReleaseIdentity } from "./release-identity.mjs";
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-// Compiled-package file checks per policy package. Client and kit have no
-// compiled output; their packed files are checked against the policy's allow-list.
+// Compiled-package file checks per policy package. Client and kit have
+// no compiled output; their packed files are checked against the policy's allow-list.
 const packageDetails = Object.freeze({
   "@kynesyslabs/dacs": { requiredFiles: ["dist/index.js", "dist/index.d.ts", "LICENSE"] },
   "@kynesyslabs/dacs-node": {
@@ -37,9 +35,7 @@ const packageDetails = Object.freeze({
   },
 });
 const packageDefinitions = Object.freeze(policyPackages.map((policy) => {
-  if (!Object.hasOwn(RELEASE_PACKAGE_LABELS, policy.name)) {
-    throw new Error(`release policy names unknown package ${policy.name}`);
-  }
+  if (!Object.hasOwn(RELEASE_PACKAGE_LABELS, policy.name)) throw new Error(`release policy names unknown package ${policy.name}`);
   return Object.freeze({
     ...packageDetails[policy.name], label: RELEASE_PACKAGE_LABELS[policy.name], name: policy.name, policy,
     directory: resolve(repoRoot, policy.directory),

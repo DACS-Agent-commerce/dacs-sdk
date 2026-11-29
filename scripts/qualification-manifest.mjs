@@ -394,15 +394,12 @@ export const RELEASE_OBSERVER_CLAIM = "did:demos:agent:4401feab4dfc36e1166ad0dc1
 
 const MANIFEST_VARIABLE = "DACS_QUALIFICATION_MANIFEST";
 const DIGEST_VARIABLES = ["DACS_QUALIFICATION_MANIFEST_INPUT_SHA256", "DACS_QUALIFICATION_MANIFEST_REVIEWED_SHA256"];
-const RELEASE_SET_SCHEMA = "dacs-release-set/v1";
-const STRICT_ADMISSION = "strict-five";
 // The longest one release node read may take, in milliseconds.
 const NODE_READ_MAX_MS = 10_000;
 // The packaged deployment record's age bound, 30 days: the one value the verified record reader accepts.
 const PACKAGED_RECORD_MAX_AGE_MS = 2_592_000_000;
 const NODE_FIELDS = ["version", "buildIdentity", "chainIdentity", "recordSha256"];
 const HEX_SHA512 = /^[0-9a-f]{128}$/;
-const SYSTEM_CLOCK = Object.freeze({ now: () => Date.now() });
 const PACKAGE_MISMATCH = "qualification_package_mismatch";
 const ARCHIVE_CHANGED = "qualification_archive_changed";
 const SBOM_CHANGED = "qualification_sbom_changed";
@@ -445,7 +442,7 @@ export async function readAdmittedManifestFromEnvironment(env) {
 
 function sourceCodes(manifest, provenance, source) {
   const codes = [], recorded = provenance?.source;
-  if (provenance?.schema !== RELEASE_SET_SCHEMA || provenance?.admission !== STRICT_ADMISSION || recorded?.clean !== true
+  if (provenance?.schema !== "dacs-release-set/v1" || provenance?.admission !== "strict-five" || recorded?.clean !== true
     || !same(manifest.source.commit, source.workflowCommit, source.commit, recorded?.commit) || !same(manifest.source.tree, source.tree, recorded?.tree)) {
     codes.push("qualification_source_mismatch");
   }
@@ -495,10 +492,7 @@ function resultCodes(manifest) {
   const codes = [];
   for (const kind of REQUIRED_QUALIFICATION_RESULTS) {
     const found = manifest.results.filter(({ record }) => record.kind === kind);
-    if (found.length !== 1) {
-      codes.push("qualification_result_missing");
-      continue;
-    }
+    if (found.length !== 1) { codes.push("qualification_result_missing"); continue; }
     const [{ record }] = found, plugin = PLUGINS.find((name) => kind === `plugin-regression:${name}`);
     if (record.status !== "passed") codes.push("qualification_result_failed");
     if (record.authority !== "production") codes.push("qualification_result_fixture");
@@ -547,9 +541,7 @@ const isObserverClaim = (claim) => {
 };
 
 // A promise that rejects with `signal`'s reason once it aborts.
-const abortedBy = (signal) => new Promise((_resolve, reject) => {
-  signal.addEventListener("abort", () => reject(signal.reason), { once: true });
-});
+const abortedBy = (signal) => new Promise((_resolve, reject) => { signal.addEventListener("abort", () => reject(signal.reason), { once: true }); });
 
 // The one reviewed build the observation is of, as the release pin of that entry's own fields.
 function reviewedPinOf(builds, observation) {
@@ -634,7 +626,7 @@ export function createReleaseNodeReader() {
     async readNodeBuild(options) {
       let ports;
       try { ports = await releaseNodePorts(); } catch (cause) { refuse(NODE_UNAVAILABLE, "the release node read ports cannot be loaded", { cause }); }
-      return createReleaseNodeReaderWithPorts({ ...ports, clock: SYSTEM_CLOCK, sellerClaim: RELEASE_OBSERVER_CLAIM }).readNodeBuild(options);
+      return createReleaseNodeReaderWithPorts({ ...ports, clock: { now: () => Date.now() }, sellerClaim: RELEASE_OBSERVER_CLAIM }).readNodeBuild(options);
     },
   });
 }
