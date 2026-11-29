@@ -171,6 +171,7 @@ test('the public source reader refuses an unregistered source and a mismatched e
 
 test('the public source reader enforces one MiB before decoding and a thirty second operation deadline', async t => {
   const read = w => w.reader().read(f.logical, { expectedWriter: w.writer, signedProjection: w.projection });
+  for (const timeoutMs of [0, 10001, 1.5, '10000']) assert.throws(() => world().reader({ timeoutMs }), refusal('invalid'), `timeoutMs ${timeoutMs}`);
   const atLimit = world();
   atLimit.state.nativeBytes = 1048576;
   assert.equal((await read(atLimit)).status, 'present');
@@ -260,6 +261,7 @@ test('the public source reader refuses unbounded pages records and artifacts', a
 test('the public source reader cannot write through its journal or source capability', async t => {
   const w = world(), log = [], journalCalls = [];
   const journal = { records: () => [], ...Object.fromEntries(['get', 'put', 'withWalletLock'].map(name => [name, () => { journalCalls.push(name); throw new Error('TEST-journal-write'); }])) };
+  assert.throws(() => w.reader({ journal: { put() {} } }), refusal('journal-required'), 'a journal is read through records() only');
   const reader = w.reader({ sourceCapability: recordingSource(w.source, log), journal });
   assert.deepEqual(Object.keys(reader).sort(), ['read', 'verifyReceipt']);
   assert.ok(Object.isFrozen(reader));
