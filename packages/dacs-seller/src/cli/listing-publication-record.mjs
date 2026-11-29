@@ -1,0 +1,175 @@
+// The seller's Listing publication record: up to five immutable stage files under <dataDirectory>/listing/<listingId>/.
+// Stages 1 to 4 keep a publication in progress (its intent, presentation signature, draft and Listing signature); stage 5
+// keeps the published Listing's exact signed bytes, its logical address and the reference of its CREATE. Each file is
+// published once and never replaced, and every reader checks the files alone and together before using any of them.
+import { dirname, join } from 'node:path';
+import { admitRawJson, canonicalize, contentHash, isListingDraft } from '@kynesyslabs/dacs';
+import { initHistory } from '../dacs/effect-history.mjs';
+import { addressForClaim } from '../dacs/demos-claims.mjs';
+import { attachIdentityPresentation, buildUnsignedIdentityBundle, logicalListingAddress } from '../dacs/listing.mjs';
+import { publishFileExclusive, readFileUpTo, syncDirectory } from '../devnet-demo/durable-file.mjs';
+import { OperationError } from '../operations.mjs';
+import { listingTermsFromListing } from './config.mjs';
+
+const LISTING_DIRECTORY = 'listing';
+const STAGE_FORMAT = 'dacs-seller-listing-stage/v1';
+const STAGE_FILES = Object.freeze({ 1: '1-intent.json', 2: '2-presentation.json', 3: '3-draft.json', 4: '4-listing-signature.json', 5: '5-published.json' });
+const STAGES = [1, 2, 3, 4, 5];
+const PUBLISHED_STAGE = 5;
+const STAGE_ORIGINS = ['adopted', 'local-stages'];
+// The keys of listingTermsFromConfig's terms.
+const TERMS_KEYS = ['category', 'deadlineSecAfterCommit', 'description', 'displayName', 'listingId', 'priceDem', 'publicEndpoint', 'seller', 'tags', 'title'];
+const HASH = /^[0-9a-f]{64}$/;
+const BASE64URL = /^[A-Za-z0-9_-]+$/;
+
+/** Largest stage file read or written, in bytes: a 16 KiB Listing and a signed CREATE projection of 4 x 16 KiB + 1 KiB fit. */
+export const LISTING_STAGE_MAX_BYTES = 131_072;
+/** Most Listing versions a history check considers: the lane filter here and the history scan. */
+export const LISTING_HISTORY_SCAN_LIMIT = 50;
+
+/** An OperationError coded `code`, with own `detail` and `cause` properties when given, as the dispatcher's refusal report reads them. */
+export function listingRefusal(code, { detail, cause } = {}) {
+  const error = new OperationError(code, detail === undefined ? code : `${code}{${detail}}`);
+  if (detail !== undefined) error.detail = detail;
+  if (cause !== undefined) error.cause = cause;
+  return error;
+}
+
+const isPlainRecord = (value) => value !== null && typeof value === 'object' && Object.getPrototypeOf(value) === Object.prototype;
+const hasKeys = (value, keys) => isPlainRecord(value) && canonicalize(Object.keys(value).sort()) === canonicalize([...keys].sort());
+const positiveVersion = (value) => Number.isSafeInteger(value) && value > 0;
+const withoutSignature = ({ signature, ...body }) => body;
+
+// Stage 1's message must be the presentation message the kit builds for its bundle; a bundle the kit would not build throws.
+function intentValid(record) {
+  const bundle = record.unsignedIdentityBundle;
+  if (!positiveVersion(record.listingVersion) || !hasKeys(record.terms, TERMS_KEYS) || !isPlainRecord(bundle) || !HASH.test(record.bundleHash)
+      || ![record.presentedAt, record.notBefore, record.notAfter].every(Number.isSafeInteger) || bundle.presentedAt !== record.presentedAt) return false;
+  const rebuilt = buildUnsignedIdentityBundle({ address: addressForClaim(bundle.presentedBy), presentedAt: bundle.presentedAt, sessionNonce: bundle.sessionNonce });
+  return canonicalize(rebuilt.bundle) === canonicalize(bundle) && rebuilt.bundleHash === record.bundleHash && rebuilt.message === record.message;
+}
+
+const referenceValid = (reference) => hasKeys(reference, ['nativeAddress', 'transactionRef']) && typeof reference.nativeAddress === 'string'
+  && reference.nativeAddress.length > 0 && isPlainRecord(reference.transactionRef) && typeof reference.transactionRef.value === 'string' && HASH.test(reference.transactionRef.value);
+
+// Stage 5 is not checked with isListing: a missing or bad component signature is kept as untrusted expected bytes, which the
+// readback refuses before any chain answer counts.
+const publishedValid = (record) => STAGE_ORIGINS.includes(record.origin) && isPlainRecord(record.listing) && isListingDraft(withoutSignature(record.listing))
+  && record.logicalAddress === logicalListingAddress(record.listing) && record.listingVersion === record.listing.listingVersion
+  && referenceValid(record.reference) && (record.origin === 'adopted' ? record.signedProjection === null : isPlainRecord(record.signedProjection))
+  && record.contentHash === contentHash(record.listing) && Number.isSafeInteger(record.observedAt) && record.observedAt >= 0;
+
+const STAGE_CHECKS = Object.freeze({
+  1: { fields: ['listingVersion', 'terms', 'presentedAt', 'notBefore', 'notAfter', 'unsignedIdentityBundle', 'bundleHash', 'message'], valid: intentValid },
+  2: { fields: ['presentationSignature'], valid: (record) => typeof record.presentationSignature === 'string' && BASE64URL.test(record.presentationSignature) },
+  3: { fields: ['draft'], valid: (record) => isListingDraft(record.draft) },
+  4: { fields: ['signature'], valid: ({ signature }) => hasKeys(signature, ['algorithm', 'signer', 'value']) && signature.algorithm === 'ed25519'
+    && typeof signature.signer === 'string' && typeof signature.value === 'string' },
+  5: { fields: ['origin', 'listing', 'logicalAddress', 'listingVersion', 'reference', 'signedProjection', 'contentHash', 'observedAt'], valid: publishedValid },
+});
+
+/**
+ * Checks one stage record: its format, a stage of 1 to 5, a listingId, and exactly that stage's fields with their values.
+ * Returns the record; throws a TypeError naming what is wrong.
+ */
+export function validateListingStageRecord(record) {
+  const checks = STAGE_CHECKS[record?.stage];
+  if (checks === undefined || !hasKeys(record, ['format', 'stage', 'listingId', ...checks.fields]) || record.format !== STAGE_FORMAT || typeof record.listingId !== 'string') {
+    throw new TypeError('a Listing stage record must be a closed record of its stage\'s fields');
+  }
+  let valid;
+  try { valid = checks.valid(record); } catch (cause) { throw new TypeError(`Listing stage ${record.stage} holds values its builders never produce`, { cause }); }
+  if (!valid) throw new TypeError(`Listing stage ${record.stage} holds invalid values`);
+  return record;
+}
+
+const stagesDirectory = (dataDirectory, listingId) => join(dataDirectory, LISTING_DIRECTORY, listingId);
+const disagree = (cause) => listingRefusal('listing_records_disagree', { cause });
+
+// The checked record in one stage file, or null when there is none.
+async function readStage(dataDirectory, listingId, stage) {
+  let bytes;
+  try { bytes = await readFileUpTo(join(stagesDirectory(dataDirectory, listingId), STAGE_FILES[stage]), LISTING_STAGE_MAX_BYTES); } catch (cause) {
+    if (cause?.code === 'ENOENT') return null;
+    if (cause?.code === 'ELOOP' || cause?.code === 'listing_stage_not_regular') throw disagree(cause);
+    throw listingRefusal('seller_data_directory_unavailable', { cause });
+  }
+  try {
+    const record = validateListingStageRecord(admitRawJson(bytes, { maxBytes: LISTING_STAGE_MAX_BYTES }));
+    if (record.stage !== stage || record.listingId !== listingId) throw new TypeError(`${STAGE_FILES[stage]} holds another stage or Listing`);
+    return Object.freeze(record);
+  } catch (cause) { throw disagree(cause); }
+}
+
+// Stages 1 to 4 must be the very steps that produced stage 5's Listing.
+function localStagesAgree([intent, presentation, draft, signature, published]) {
+  const identity = attachIdentityPresentation({ bundle: intent.unsignedIdentityBundle, bundleHash: intent.bundleHash }, presentation.presentationSignature);
+  return intent.listingVersion === published.listingVersion && canonicalize(intent.terms) === canonicalize(listingTermsFromListing(published.listing))
+    && canonicalize(identity) === canonicalize(draft.draft.seller.identity)
+    && canonicalize({ ...draft.draft, signature: signature.signature }) === canonicalize(published.listing);
+}
+
+function assertCombination(stages) {
+  const numbers = stages.map((record) => record.stage), published = stages.at(-1);
+  if (numbers.every((stage, index) => stage === index + 1) && !numbers.includes(PUBLISHED_STAGE)) return;
+  if (numbers.length === 1 && published.stage === PUBLISHED_STAGE && published.origin === 'adopted') return;
+  if (numbers.length !== STAGES.length || !numbers.every((stage, index) => stage === index + 1) || published.origin !== 'local-stages') {
+    throw disagree(new TypeError(`Listing stages ${numbers.join(', ')} are not a publication`));
+  }
+  let agree;
+  try { agree = localStagesAgree(stages); } catch (cause) { throw disagree(cause); }
+  if (!agree) throw disagree(new TypeError('Listing stages 1 to 4 did not produce stage 5\'s Listing'));
+}
+
+/**
+ * Reads the stored stages of `listingId` in stage order and checks each and all of them together. Resolves to a frozen array
+ * (empty when there is no stage). Accepted: none; stages 1 to k (k at most 4); stage 5 alone with origin `adopted`; stages 1
+ * to 5 with origin `local-stages` whose first four produced stage 5's Listing. Throws `listing_records_disagree` (with the
+ * cause) for anything else, a link, a non-regular file or an invalid record, and `seller_data_directory_unavailable` (with
+ * the cause) for any other filesystem failure. It creates, syncs and repairs nothing.
+ */
+export async function readListingPublication(dataDirectory, listingId) {
+  const stages = [];
+  for (const stage of STAGES) {
+    const record = await readStage(dataDirectory, listingId, stage);
+    if (record !== null) stages.push(record);
+  }
+  if (stages.length > 0) assertCombination(stages);
+  return Object.freeze(stages);
+}
+
+/**
+ * Publishes stage `stage` of `listingId` as `{ format, stage, listingId, ...fields }`, once: the record is checked, the
+ * directories are created (mode 0700) and synced, and the file is synced before it is linked into place. The file keeps the
+ * record's own key order, because a signed CREATE projection is signed over its JSON text in that order; records are
+ * compared canonically. Returns the stored record; when the stage is already stored with the same record, returns it
+ * without writing. Throws
+ * `listing_records_disagree` for an invalid record, `listing_stage_conflict` when another record is stored there (left as
+ * it is), and `listing_durability_failed` (with the cause) when a directory, the file or a sync fails.
+ */
+export async function publishListingStage(dataDirectory, listingId, stage, fields) {
+  const record = { format: STAGE_FORMAT, stage, listingId, ...fields };
+  try { validateListingStageRecord(record); } catch (cause) { throw disagree(cause); }
+  const directory = stagesDirectory(dataDirectory, listingId);
+  let published;
+  try {
+    await initHistory(join(dataDirectory, LISTING_DIRECTORY));
+    await initHistory(directory);
+    published = await publishFileExclusive(join(directory, STAGE_FILES[stage]), `${JSON.stringify(record)}\n`);
+  } catch (cause) { throw listingRefusal('listing_durability_failed', { cause }); }
+  if (published) return Object.freeze(record);
+  const stored = await readStage(dataDirectory, listingId, stage);
+  if (stored === null || canonicalize(stored) !== canonicalize(record)) throw listingRefusal('listing_stage_conflict');
+  return stored;
+}
+
+/**
+ * Syncs the Listing's stage directory, then `listing/`, the data directory and its parent, so that a stage file that is
+ * read is also durable before anything is reported or done on its strength: a crash after a link can leave a complete
+ * file in a directory that was never synced. Throws `listing_durability_failed` with the sync error as `cause`.
+ */
+export async function syncListingStages(dataDirectory, listingId) {
+  try {
+    for (const directory of [stagesDirectory(dataDirectory, listingId), join(dataDirectory, LISTING_DIRECTORY), dataDirectory, dirname(dataDirectory)]) await syncDirectory(directory);
+  } catch (cause) { throw listingRefusal('listing_durability_failed', { cause }); }
+}

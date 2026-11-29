@@ -16,10 +16,14 @@ const DIAGNOSTIC_CODES = new Set([
   'tp1_local_binding_changed', 'tp1_fence_timeout', 'context_admission_closed', 'effect_pass_invalid', 'eb_sign_timeout',
   // A change in what the KILL check observed (kill-switch.mjs).
   'seller_stop_observed',
+  // The Listing publication command and its records (cli/listing-publish.mjs), and the effect history it reads.
+  'seller_state_locked', 'listing_publication_unconfirmed', 'listing_already_published', 'listing_records_disagree', 'listing_stage_conflict',
+  'listing_durability_failed', 'listing_publication_unresolved', 'eb_history_unavailable', 'eb_persist_failed',
 ]);
 const CONTEXT_VALUES = Object.freeze({
   role: ['buyer', 'seller'],
-  detail: ['owner-permissions', 'not-private', 'not-canonical'],
+  detail: ['owner-permissions', 'not-private', 'not-canonical',
+    'listing-invalid', 'read-failed', 'absent', 'not-final', 'mismatch', 'reference-differs', 'history-unavailable'],
   operation: ['release', 'deletion'],
   category: ['transient', 'permanent', 'counterparty', 'substrate'],
   writerCause: ['conflict', 'binding-changed', 'denied', 'rejected', 'indeterminate', 'invalid', 'closed', 'not-pending', 'capacity', 'busy', 'failed'],
