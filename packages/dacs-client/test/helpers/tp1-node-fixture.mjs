@@ -59,7 +59,7 @@ export function scriptedNode() {
       const { message, data } = call;
       if (message === 'getBlockByNumber') answer = data.blockNumber === 0
         ? ok({ number: 0, status: 'confirmed', hash: TP1_APPROVED_IDENTITY_RECORD.chainIdentity, content: {} }) : recordedBlock(data.blockNumber);
-      else if (message === 'searchStoragePrograms') answer = recordedNamePage(data);
+      else if (message === 'searchStoragePrograms') answer = recordedNamePage(data ?? {});
       else if (message === 'getAddressNonce') answer = ok(node.nonce);
       else if (message === 'getNetworkParameters') answer = ok({ networkFee: 1, rpcFee: 0, additionalFee: 0 });
       else if (message === 'getNetworkInfo') answer = ok({ forks: { osDenomination: { activated: true }, signatureDomain: { activated: false } }, chainId: 1 });
