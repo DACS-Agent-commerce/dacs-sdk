@@ -734,6 +734,13 @@ describe("release admission in the gated publish workflow", () => {
     }
   });
 
+  it("the publisher step receives all reviewed manifest values through env", () => {
+    const publish = required(publishSteps.find((step) => step.name === PUBLISH_STEP), "publish step");
+    for (const [name, value] of Object.entries(STEP_ENVIRONMENT)) expect(publish.env?.[name], name).toBe(value);
+    expect(publish.run).toMatch(/^node scripts\/publish-release-set\.mjs /mu);
+    expect(publish.run).not.toContain("${{");
+  });
+
   it("admission, strict consume and publish run in this order with no if: or continue-on-error", () => {
     const names = publishSteps.map((step) => step.name);
     const at = names.indexOf(QUALIFIED_ADMISSION_STEP);

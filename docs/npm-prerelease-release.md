@@ -159,7 +159,18 @@ version, and publishes the rest. It never retries `npm publish` and never moves 
 tag. After a failed or timed-out publish it reads the registry back: an exact
 version counts as published, an absent one stops the run. Every read is bounded,
 and the run ends 40 minutes after it starts or 2 minutes before the job's
-45-minute limit; a publish starts only with 6 minutes left. Errors:
+45-minute limit; a publish starts only with 6 minutes left.
+
+The publisher repeats two checks of its own. It reads the manifest and its two
+digests again on every run. When a package is still missing, it then reads the
+serving node once more, right before its first `npm publish`, and nothing else
+is read in between. Once publication has started the run completes the set. After
+the last readback it installs the five versions from the registry once, without
+credentials and into an empty directory and cache. The whole graph of that
+install's lock must equal the manifest's `consume:with-native` graph. A run that
+finds every version already published skips the node read but still repeats the
+install and the comparison. The success line is printed only after both pass.
+Errors:
 
 - `publish_outcome_unknown`: the version is not visible after a failed publish;
   the cause holds npm's message. Check npm, then use "Re-run failed jobs".
@@ -172,6 +183,22 @@ and the run ends 40 minutes after it starts or 2 minutes before the job's
   (not "Re-run all jobs"), so the `verify` job's result stays.
 - `registry_*`: a read stopped; the cause says why. After a timeout or
   `registry_unavailable`, use "Re-run failed jobs". Investigate the others first.
+- `qualification_node_*`, `qualification_manifest_digest_*`, `manifest_*`: the
+  node changed since admission, could not be read in time, or the manifest
+  inputs are wrong. This run published nothing. Qualify against the serving
+  node again, or fix the inputs, and dispatch again.
+- `final_install_failed`, `graph_receipt_*`, `graph_lock_malformed`,
+  `final_install_lock_invalid`: the final install failed, or its lock is not a
+  readable install of exactly the five published versions. The five versions
+  are published. Investigate, then use "Re-run failed jobs": the rerun publishes
+  nothing and repeats the install.
+- `qualification_dependency_graph_changed` after publication: the final install
+  resolved another dependency graph than the qualified one. The error prints the
+  qualified and the observed graph identity. The five versions are already
+  published, and npm's publish-time `--tag next` may already point at them;
+  versions cannot be replaced, so the publisher runs no tag command and
+  unpublishes nothing. The release is not complete: repeat the affected
+  qualification against the changed graph before treating it as complete.
 
 Only `npm publish` gets credentials: the job's setup-node configuration with the
 first-release token or, later, trusted publishing. Every other release npm

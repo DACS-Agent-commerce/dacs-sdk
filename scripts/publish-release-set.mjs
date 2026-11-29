@@ -1,15 +1,22 @@
 import { createHash } from "node:crypto";
-import { lstat, readFile } from "node:fs/promises";
-import { resolve } from "node:path";
+import { lstat, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { readPackedManifest } from "./publish-exact-local-registry.mjs";
+import {
+  assertFinalInstallGraph, assertNodeCurrentForPublication, createReleaseNodeReader, readAdmittedManifestFromEnvironment, readQualificationLock,
+} from "./qualification-manifest.mjs";
 import { ReleaseError, readRegistryDistTags, readRegistryRelease, REGISTRY_ORIGIN, sleep } from "./registry-release-reader.mjs";
 import { packages as policyPackages } from "./release-checks.mjs";
-import { publishNpmEnvironment, runReleaseCommand } from "./release-command.mjs";
+import { credentialFreeNpmEnvironment, publishNpmEnvironment, runReleaseCommand } from "./release-command.mjs";
+import { assertFinalInstallLock, finalInstallRecipe } from "./release-install-recipe.mjs";
 
 const PUBLISH_DEADLINE_MS = 40 * 60 * 1000;
 // Must equal `timeout-minutes` of the workflow's publish job.
 const PUBLISH_JOB_TIMEOUT_MS = 45 * 60 * 1000;
 const PUBLISH_JOB_RESERVE_MS = 2 * 60 * 1000;
 const PUBLISH_COMMAND_TIMEOUT_SECONDS = 300;
+const FINAL_INSTALL_TIMEOUT_SECONDS = 300;
 const REGISTRY_PROPAGATION_WINDOW_MS = 60_000;
 const REGISTRY_POLL_INTERVAL_MS = 2000;
 const NPM_ERROR_EXCERPT_CHARS = 2000;
@@ -65,6 +72,15 @@ function assertStrictFivePackageProvenance({ admission, packages: recorded }) {
 }
 
 const sha256 = (bytes) => createHash("sha256").update(bytes).digest("hex");
+const sha512Integrity = (bytes) => `sha512-${createHash("sha512").update(bytes).digest("base64")}`;
+
+// How a finished npm command failed, or undefined when it succeeded.
+function commandFailure({ exitCode, signal, timedOut, cause }) {
+  if (timedOut) return "timed out";
+  if (cause !== undefined) return "could not finish";
+  if (signal) return `was ended by ${signal}`;
+  return exitCode === 0 ? undefined : `exited with ${exitCode}`;
+}
 
 // Reads the registry's release: undefined when absent; another integrity is refused with `conflictCode`.
 async function readExactRelease({ name, receipt }, conflictCode) {
@@ -112,8 +128,7 @@ async function publishAndReconcile(plan) {
   });
   process.stdout.write(result.stdout);
   process.stderr.write(result.stderr);
-  const failed = result.exitCode !== 0 || result.timedOut || result.cause !== undefined;
-  const how = result.timedOut ? "timed out" : result.cause ? "could not finish" : `exited with ${result.exitCode}`;
+  const how = commandFailure(result), failed = how !== undefined;
   const failure = failed ? new Error(`npm publish ${how}: ${result.stderr.trim().slice(-NPM_ERROR_EXCERPT_CHARS)}`, { cause: result.cause }) : undefined;
   const release = await pollWithinWindow(() => readExactRelease(plan, "published_integrity_conflict"), plan.name).catch((error) => {
     if (failed && error.code?.startsWith("registry_")) throw new ReleaseError("publish_outcome_unknown", plan.name, "npm publish failed and the readback failed", error);
@@ -142,10 +157,25 @@ for (const name of packages) {
   if (sha256(bytes) !== receipt.sha256) {
     throw new Error(`release artifact checksum differs for ${name}`);
   }
-  const plan = { name, receipt, artifactPath };
+  if (sha512Integrity(bytes) !== receipt.integrity) {
+    throw new Error(`release artifact integrity differs for ${name}`);
+  }
+  const packed = readPackedManifest(bytes);
+  if (packed.name !== name || packed.version !== provenance.version) {
+    throw new Error(`release artifact for ${name} packs ${packed.name}@${packed.version}`);
+  }
+  const plan = { name, receipt, artifactPath, packed };
   const existing = await readExactRelease(plan, "existing_release_conflict");
   if (existing !== undefined) await requireNextTag(name);
   plans.push(Object.freeze({ ...plan, status: existing === undefined ? "publish" : "existing" }));
+}
+
+// The reviewed manifest, read from the same step inputs admission read, on every run. Its node is checked just before the
+// first publish, so a node that changed since admission refuses with nothing published; nothing outside is read between
+// that answer and the publish. Once publication starts the set completes, and a rerun checks again before its own first one.
+const { manifest } = await readAdmittedManifestFromEnvironment(process.env);
+if (plans.some(({ status }) => status === "publish")) {
+  await assertNodeCurrentForPublication({ manifest, readNodeBuild: createReleaseNodeReader().readNodeBuild, deadlineMs: Math.max(0, Math.floor(timeLeft())) });
 }
 
 for (const plan of plans) {
@@ -166,4 +196,30 @@ for (const plan of plans) {
   }
   await requireNextTag(plan.name);
 }
+
+// One fresh install of the five published releases, without credentials, whose whole lock must be the graph strict consume
+// qualified. The versions are already published and cannot be replaced, so a refusal here moves no tag: the run is
+// incomplete until the affected qualification is repeated.
+async function checkFinalRegistryInstall(directory) {
+  const consumer = join(directory, "consumer");
+  await mkdir(consumer);
+  await writeFile(join(consumer, "package.json"), JSON.stringify({ name: "dacs-final-install", version: "1.0.0", private: true }));
+  const recipe = finalInstallRecipe(plans.map(({ packed }) => packed), plans.map(({ name }) => `${name}@${provenance.version}`),
+    { cache: join(directory, "npm-cache-with-native"), source: "registry" });
+  const seconds = Math.min(FINAL_INSTALL_TIMEOUT_SECONDS, Math.floor(timeLeft() / 1000));
+  if (seconds <= 0) throw new ReleaseError("final_install_failed", "the final install", "no time is left for it");
+  const result = await runReleaseCommand("npm", recipe.args, { cwd: consumer, env: credentialFreeNpmEnvironment(process.env), seconds });
+  const how = commandFailure(result);
+  if (how !== undefined) {
+    throw new ReleaseError("final_install_failed", "the final install", `npm install ${how}: ${result.stderr.trim().slice(-NPM_ERROR_EXCERPT_CHARS)}`, result.cause);
+  }
+  const lockBytes = await readQualificationLock(join(consumer, "package-lock.json"));
+  assertFinalInstallGraph({ manifest, lockBytes });
+  assertFinalInstallLock({ lockBytes, recipe, archives: plans.map(({ name, receipt }) => ({ name, version: provenance.version, integrity: receipt.integrity })) });
+}
+
+const finalInstallDirectory = await mkdtemp(join(tmpdir(), "dacs-final-install-"));
+try {
+  await checkFinalRegistryInstall(finalInstallDirectory);
+} finally { await rm(finalInstallDirectory, { recursive: true, force: true }); }
 process.stdout.write(`all five packages are at ${provenance.version} with next\n`);
