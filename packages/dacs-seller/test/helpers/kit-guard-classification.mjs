@@ -6,7 +6,8 @@
 export const EXPORT_CLASSIFICATION = Object.freeze({
   'src/cli/config.mjs': { effect: {}, pure: ['SellerConfigError', 'assertConfigBindsDirectory', 'assertSellerConfigComplete', 'listingTermsFromConfig', 'listingTermsFromListing', 'parseSellerConfig'] },
   'src/cli/init.mjs': { effect: {}, pure: ['readConfigBytes', 'readStoredIdentity', 'runInit'] },
-  'src/cli/listing-publication-record.mjs': { effect: {}, pure: ['listingRefusal', 'publishListingStage', 'readListingPublication', 'syncListingStages', 'validateListingStageRecord'] },
+  'src/cli/listing-history-scan.mjs': { effect: {}, pure: ['createListingHistoryScanner', 'scanListingHistory'] },
+  'src/cli/listing-publication-record.mjs': { effect: {}, pure: ['isListingBody', 'listingRefusal', 'publishListingStage', 'readListingPublication', 'syncListingStages', 'validateListingStageRecord'] },
   'src/cli/listing-publish.mjs': { effect: { runListingPublish: ['runListingPublish'] }, pure: [] },
   'src/cli/main.mjs': { effect: {}, pure: ['main', 'parseCliArguments'] },
   'src/cli/node-identity.mjs': { effect: {}, pure: ['deriveWalletIdentity', 'generateWalletMnemonic', 'validateMnemonic'] },
@@ -291,6 +292,7 @@ export const RETURNED_CLASSIFICATION = Object.freeze({
     pure: ['close', 'readAuthority', 'owner.acquireConnectionFence', 'owner.close', 'owner.currentLocal', 'owner.fetchImpl', 'owner.getContext', 'observer.observe',
       'observer.provenance', 'observer.readNodeInfo'] },
   'src/devnet-demo/passive-listing-reader.mjs#createPassiveListingReader': { role: [], effect: {}, pure: ['close', 'readPublishedListing'] },
+  'src/cli/listing-history-scan.mjs#createListingHistoryScanner': { role: [], effect: {}, pure: ['()'] },
   'src/devnet-demo/listing.mjs#createDevnetDemoListingPublisher': { role: [], effect: { '()': ['createDevnetDemoListingPublisher', 'effectBoundary'] }, pure: [] },
   'src/devnet-demo/create-pass.mjs#createSellerCreatePass': { role: [], effect: { runCreate: ['effectBoundary'] }, pure: [] },
   'src/devnet-demo/create-pass.mjs#lateSellerCreatePass': { role: [], effect: { '()': ['effectBoundary'] }, pure: [] },

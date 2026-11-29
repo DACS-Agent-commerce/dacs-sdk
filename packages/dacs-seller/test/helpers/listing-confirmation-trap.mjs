@@ -1,7 +1,8 @@
 // Registers listing-confirmation-trap-hook.mjs for this process. Imported before any kit module loads, it turns the seller
 // wallet session, the durable wallet journal and the artifact anchor factories into traps, so a Listing confirmation that
 // reaches a wallet, a journal or the anchor's reads (which can write its journal and run recovery) fails and is recorded.
-// With `closeFails`, the passive Listing reader's `close()` closes it and then rejects.
+// With `closeFails`, the passive Listing reader's `close()` closes it and then rejects; with `crashAfterStage5`, the process
+// ends with status 86 as soon as a Listing's stage 5 file is published.
 import { register } from 'node:module';
 
 const source = (path) => new URL(`../../src/${path}`, import.meta.url).href;
@@ -12,10 +13,11 @@ const TRAPPED = {
   [new URL('./durable-journal.mjs', clientWallet).href]: { openDurableWalletJournal: 'trap' },
 };
 
-/** Registers the traps; with `closeFails`, also the failing reader close. */
-export function registerListingConfirmationTraps({ closeFails = false } = {}) {
+/** Registers the traps; with `closeFails`, also the failing reader close; with `crashAfterStage5`, also the crash after stage 5. */
+export function registerListingConfirmationTraps({ closeFails = false, crashAfterStage5 = false } = {}) {
   const substitutes = { ...TRAPPED };
   if (closeFails) substitutes[source('devnet-demo/passive-listing-reader.mjs')] = { createPassiveListingReader: 'close-fails' };
+  if (crashAfterStage5) substitutes[source('devnet-demo/durable-file.mjs')] = { publishFileExclusive: 'crash-after-stage-5' };
   register('./listing-confirmation-trap-hook.mjs', import.meta.url, { data: { substitutes } });
 }
 

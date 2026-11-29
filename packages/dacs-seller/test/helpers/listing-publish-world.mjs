@@ -101,25 +101,35 @@ export function publishedCreate(artifact, { logicalAddress } = {}) {
   return { logicalAddress, projection: structuredClone(f.signed), tx, native, block, rows: f.rows, networkInfo: f.networkInfo };
 }
 
+/** The search page size of the history scan: its bound of 50 programs and one more to see a longer history. */
+export const SCAN_PAGE_LIMIT = 51;
+
 /**
  * A scripted TP-1 node holding `published` (or nothing when it is null). `calls` lists each read (`GET <path>` or the nodeCall
- * message); `gate`, when set, is awaited before each answer. A message the passive reader never sends fails the read.
+ * message); `gate`, when set, is awaited before each answer. The history scan's prefix search (exactMatch false, limit 51)
+ * answers `scanRows` when set, else the held CREATE's rows. `answer(message, { url, init, call })`, when set, may return a
+ * Response that replaces the scripted one. A message neither reader sends fails the read.
  */
 export function scriptedNode(published) {
-  const node = { calls: [], gate: null, published };
+  const node = { calls: [], gate: null, published, scanRows: null, answer: null };
   node.fetch = async (url, init = {}) => {
     const { pathname } = new URL(url);
     const call = init.body === undefined ? null : JSON.parse(init.body).params[0];
     const message = call?.message ?? `GET ${pathname}`;
     node.calls.push(message);
     await node.gate;
+    const replaced = await node.answer?.(message, { url, init, call });
+    if (replaced !== undefined) return replaced;
     const held = node.published;
     if (call === null) {
       return held && pathname === `/storage-program/${held.native.storageAddress}` ? json(held.native)
         : new Response('{}', { status: 404, headers: { 'content-type': 'application/json' } });
     }
     if (message === 'getBlockByNumber') return reply(call.data.blockNumber === 0 ? { number: 0, status: 'confirmed', hash: RECORD.chainIdentity, content: {} } : held?.block ?? null);
-    const answers = { getTxByHash: held?.tx ?? null, searchStoragePrograms: held?.rows ?? [], getNetworkInfo: held?.networkInfo ?? null };
+    const prefixSearch = message === 'searchStoragePrograms' && call.data.options.exactMatch === false;
+    if (prefixSearch && call.data.options.limit !== SCAN_PAGE_LIMIT) throw new Error(`TEST-unscripted-scan-limit:${call.data.options.limit}`);
+    const answers = { getTxByHash: held?.tx ?? null, searchStoragePrograms: prefixSearch ? node.scanRows ?? held?.rows ?? [] : held?.rows ?? [],
+      getNetworkInfo: held?.networkInfo ?? null, getChainIdentity: { chainId: null, genesisHash: RECORD.chainIdentity, genesisDataHash: sha256Hex('TEST genesis data') } };
     if (!Object.hasOwn(answers, message)) throw new Error(`TEST-unscripted-node-read:${message}`);
     return reply(answers[message]);
   };

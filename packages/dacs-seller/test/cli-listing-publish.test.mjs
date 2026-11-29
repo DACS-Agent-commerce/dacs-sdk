@@ -5,7 +5,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, existsSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync, chmodSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, existsSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync, chmodSync } from 'node:fs';
 import fsp from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -15,14 +15,15 @@ import { fileURLToPath } from 'node:url';
 import { registerListingConfirmationTraps, trappedCalls } from './helpers/listing-confirmation-trap.mjs';
 
 registerListingConfirmationTraps();
-const { contentHash, listingAddress, sha256Hex } = await import('@kynesyslabs/dacs');
+const { contentHash, listingAddress, logicalToStorageProgramName, sha256Hex } = await import('@kynesyslabs/dacs');
 const { TP1_APPROVED_IDENTITY_RECORD } = await import('@kynesyslabs/dacs/wire');
 const world = await import('./helpers/listing-publish-world.mjs');
-const { LISTING_ID, NOW, RPC_URL, adoptedStageFields, directorySnapshot, installNodeFetch, publishedCreate, scriptedNode, sellerDataDirectory, signedListing, sink, writeConfig } = world;
+const { LISTING_ID, NOW, RPC_URL, SCAN_PAGE_LIMIT, adoptedStageFields, completeConfig, directorySnapshot, installNodeFetch, publishedCreate, scriptedNode, sellerDataDirectory, signedListing, sink, writeConfig } = world;
 const { buyer, seller } = await import('./helpers/protocol-fixture.mjs');
 const { identityDouble } = await import('./helpers/init-identity-fixture.mjs');
 const { anchorFixture } = await import('./helpers/anchor-isolated-fixture.mjs');
 const { publishListingStage, readListingPublication, validateListingStageRecord } = await import('../src/cli/listing-publication-record.mjs');
+const { scanListingHistory } = await import('../src/cli/listing-history-scan.mjs');
 const { runListingPublish } = await import('../src/cli/listing-publish.mjs');
 const { main } = await import('../src/cli/main.mjs');
 const { authenticatedListingReadback, signedListingValid } = await import('../src/devnet-demo/listing.mjs');
@@ -36,11 +37,13 @@ const packageDirectory = fileURLToPath(new URL('..', import.meta.url));
 const binPath = fileURLToPath(new URL('../bin/dacs-seller.mjs', import.meta.url));
 const refuseOpensUrl = new URL('./helpers/refuse-data-directory-opens.mjs', import.meta.url).href;
 const closeFailsChild = fileURLToPath(new URL('./helpers/listing-publish-close-fails-child.mjs', import.meta.url));
+const crashChild = fileURLToPath(new URL('./helpers/listing-publish-crash-child.mjs', import.meta.url));
 const CHILD_TIMEOUT_MS = 60_000;
 // The stage reader's byte bound: one byte more is an oversized stage file.
 const STAGE_MAX_BYTES = 131_072;
-// The reads the passive reader makes; anything else (a broadcast, a confirm, a nonce read) would be a send or a write path.
-const READ_MESSAGES = new Set(['getBlockByNumber', 'getNetworkInfo', 'getTxByHash', 'searchStoragePrograms']);
+// The reads the passive reader and the history scan make; anything else (a broadcast, a confirm, a nonce read) would be a
+// send or a write path.
+const READ_MESSAGES = new Set(['getBlockByNumber', 'getChainIdentity', 'getNetworkInfo', 'getTxByHash', 'searchStoragePrograms']);
 const RECORD = TP1_APPROVED_IDENTITY_RECORD;
 const identity = identityDouble(world.SELLER_SEED);
 
@@ -100,22 +103,24 @@ function assertSentNothing(w) {
 }
 
 /**
- * Records each `fs/promises` open and each sync made through a handle it returned, as `open <path>` and `sync <path>`, in
- * `events`; `failSync(path)` may throw to fail a sync. The kit's directory syncs open through `fs/promises`. `events.restore()`
- * (also run after the test) puts `open` back.
+ * Records each `fs/promises` open, each sync made through a handle it returned and each link, as `open <path>`,
+ * `sync <path>` and `link <new path>`, in `events`; `failSync(path)` and `failLink(newPath)` may throw to fail one. The kit's
+ * directory syncs and file publication go through `fs/promises`. `events.restore()` (also run after the test) puts `open` and
+ * `link` back.
  */
-function recordFileHandles(t, { failSync = () => {} } = {}) {
-  const events = [], original = fsp.open;
+function recordFileHandles(t, { failSync = () => {}, failLink = () => {} } = {}) {
+  const events = [], original = { open: fsp.open, link: fsp.link };
   const recording = async (path, ...rest) => {
-    const handle = await original(path, ...rest);
+    const handle = await original.open(path, ...rest);
     events.push(`open ${path}`);
     const sync = handle.sync.bind(handle);
     handle.sync = async () => { events.push(`sync ${path}`); failSync(path); return sync(); };
     return handle;
   };
-  fsp.open = recording;
+  const linking = async (existing, newPath) => { events.push(`link ${newPath}`); failLink(newPath); return original.link(existing, newPath); };
+  Object.assign(fsp, { open: recording, link: linking });
   syncBuiltinESMExports();
-  Object.defineProperty(events, 'restore', { value: () => { if (fsp.open === recording) { fsp.open = original; syncBuiltinESMExports(); } } });
+  Object.defineProperty(events, 'restore', { value: () => { if (fsp.open === recording) { Object.assign(fsp, original); syncBuiltinESMExports(); } } });
   t.after(events.restore);
   return events;
 }
@@ -241,7 +246,7 @@ test('a seller.json naming another data directory is refused before the state lo
   assert.equal(existsSync(join(w.dataDirectory, 'holders')), false, 'no process lease was taken');
 });
 
-test('every stage-5 reader refuses an on-chain Listing with another seller, changed terms, a reference that differs from the retained one, a retained signedProjection the chain does not match, an adopted stage 5 beside earlier stages, and local stages whose Listing differs from stage 5; a direct checker double with a matching Listing and receipt but differing signed transaction pins the projection comparison', async (t) => {
+test('adoption and every stage-5 reader refuse an on-chain Listing with another seller, changed terms, a reference that differs from the retained one, a retained signedProjection the chain does not match, an adopted stage 5 beside earlier stages, and local stages whose Listing differs from stage 5; the two adoption terms variants refuse listing_already_published before readback and leave stage 5 absent; a direct checker double with a matching Listing and receipt but differing signed transaction pins the projection comparison', async (t) => {
   const refusedRun = async (w, expected) => {
     const before = directorySnapshot(w.dataDirectory);
     const { stdout, error } = await publish(w);
@@ -293,6 +298,20 @@ test('every stage-5 reader refuses an on-chain Listing with another seller, chan
   await storeLocalStages(differentListing, differentListing.built, { stage5Listing: changed });
   await refusedRun(differentListing, { code: 'listing_records_disagree', detail: undefined });
 
+  // Adoption: the scanned Listing has another seller, or terms other than the config's, and nothing is read back.
+  const scanned = {
+    'another seller': (w) => { w.node.published = publishedCreate(signedListing(w.config, { signer: buyer }).listing, { logicalAddress: w.logicalAddress }); },
+    'changed terms': (w) => writeConfig(w.dataDirectory, { ...w.config, listing: { ...w.config.listing, title: 'TEST changed title' } }),
+  };
+  for (const [label, change] of Object.entries(scanned)) {
+    const w = await publishWorld(t);
+    change(w);
+    await refusedRun(w, { code: 'listing_already_published', detail: undefined });
+    assert.ok(w.node.calls.includes('searchStoragePrograms'), `${label}: the history was scanned`);
+    assert.equal(w.node.calls.includes('getTxByHash'), false, `${label}: nothing was read back`);
+    assert.equal(existsSync(stagePath(w.dataDirectory, '5-published.json')), false, `${label}: stage 5 is absent`);
+  }
+
   // The checker itself: a reader double answers the authenticated Listing and receipt with another signed transaction.
   const real = await publishWorld(t);
   const reader = createPassiveListingReader({ endpoint: RPC_URL, fetchImpl: real.node.fetch });
@@ -305,7 +324,7 @@ test('every stage-5 reader refuses an on-chain Listing with another seller, chan
   assert.deepEqual({ code: differing.code, detail: differing.detail }, { code: 'listing_publication_unconfirmed', detail: 'mismatch' });
 });
 
-test('a Listing whose component signature is missing, malformed, by another signer or cryptographically invalid, inside an authentically signed CREATE served through the production passive reader\'s fixture transport, is refused listing_publication_unconfirmed by a repeat over a stage 5 that holds it with stage 5 left unchanged; the CREATE receipt itself authenticates in each variant, and the valid control reports published', async (t) => {
+test('a Listing whose component signature is missing, malformed, by another signer or cryptographically invalid, inside an authentically signed CREATE served through the production passive reader\'s fixture transport, is refused listing_publication_unconfirmed by adoption with stage 5 left absent, and by a repeat over a stage 5 that holds it with stage 5 left unchanged; the CREATE receipt itself authenticates in each variant, and the valid control adopts', async (t) => {
   const variants = {
     missing: (listing) => { delete listing.signature; },
     malformed: (listing) => { listing.signature = { algorithm: 'ed25519', signer: seller.claim, value: 'TEST-not-a-signature' }; },
@@ -326,6 +345,11 @@ test('a Listing whose component signature is missing, malformed, by another sign
     const outer = await reader.readPublishedListing({ logicalAddress: w.logicalAddress, writer: seller.claim });
     await reader.close();
     assert.deepEqual({ status: outer.status, state: outer.receipt.state, disposition: outer.receipt.observationDisposition }, { status: 'present', state: 'finalized', disposition: 'established' }, `${name}: the CREATE authenticates`);
+    const adoption = await publish(w);
+    assert.deepEqual({ code: adoption.error?.code, detail: adoption.error?.detail }, { code: 'listing_publication_unconfirmed', detail: 'listing-invalid' }, `${name}: adoption`);
+    assert.equal(adoption.stdout, '');
+    assert.equal(existsSync(stagePath(w.dataDirectory, '5-published.json')), false, `${name}: stage 5 is absent`);
+    assertSentNothing(w);
     await storeAdopted(w, listing);
     const stored = readFileSync(stagePath(w.dataDirectory, '5-published.json'), 'utf8');
     const { stdout, error } = await publish(w);
@@ -336,8 +360,9 @@ test('a Listing whose component signature is missing, malformed, by another sign
   }
   const control = await publishWorld(t);
   assert.equal(signedListingValid(control.built.listing, seller.claim), true);
-  await storeAdopted(control);
   assert.equal((await publish(control)).stdout, report(control.logicalAddress));
+  assert.equal((await readListingPublication(control.dataDirectory, LISTING_ID)).at(-1).origin, 'adopted');
+  assert.equal((await publish(control)).stdout, report(control.logicalAddress), 'the repeat over that stage 5 reports it too');
 });
 
 test('with no stage files, a fixture CREATE recorded through the anchor\'s runCreate path for this Listing address in the seller-wallet lane refuses listing_records_disagree; an unreadable lane refuses with its own cause', async (t) => {
@@ -476,6 +501,8 @@ test('with no stages, no lane record for this Listing and no Listing on chain, o
   const none = await publish(empty);
   assert.deepEqual({ code: none.error?.code, detail: none.error?.detail }, { code: 'listing_publication_unresolved', detail: undefined });
   assert.equal(none.stdout, '');
+  assert.ok(empty.node.calls.includes('searchStoragePrograms'), 'the stop follows a complete scan of an empty history');
+  assert.equal(empty.node.calls.includes('getTxByHash'), false);
   assert.deepEqual(directorySnapshot(empty.dataDirectory), before);
   assertSentNothing(empty);
 
@@ -632,4 +659,188 @@ test('a repeat over an adopted stage 5 syncs the Listing directory, the listing 
     assert.equal(error.cause?.code, 'EIO');
     assert.equal(reported, '', `${path}: nothing was reported`);
   }
+});
+
+/** A run that must refuse listing_publication_unresolved{history-unavailable} without reading back or writing anything. */
+async function assertHistoryUnavailable(w, label, running = publish(w)) {
+  const before = directorySnapshot(w.dataDirectory);
+  const { stdout, error } = await running;
+  assert.deepEqual({ code: error?.code, detail: error?.detail }, { code: 'listing_publication_unresolved', detail: 'history-unavailable' }, label);
+  assert.equal(stdout, '');
+  assert.equal(w.node.calls.includes('getTxByHash'), false, `${label}: no version was chosen and read back`);
+  assert.deepEqual(directorySnapshot(w.dataDirectory), before, `${label}: nothing was written`);
+  assertSentNothing(w);
+}
+
+const isCandidateRead = (message) => message.startsWith('GET /storage-program/');
+
+test('an oversized, truncated or indeterminate history scan, and a late, oversized or redirected candidate GET, refuse listing_publication_unresolved with history-unavailable instead of choosing a version', async (t) => {
+  const scanAnswers = {
+    'oversized scan': (w) => { w.node.scanRows = [...w.published.rows, ...Array.from({ length: SCAN_PAGE_LIMIT - 1 }, (_, index) => ({ ...w.published.rows[0], storageAddress: `0x${sha256Hex(`TEST foreign ${index}`)}` }))]; },
+    'truncated scan': (w) => { w.node.answer = (message, { call }) => call?.data?.options?.exactMatch === false ? new Response('{"result":200,"response":[{') : undefined; },
+    'indeterminate scan': (w) => { w.node.answer = (message, { call }) => call?.data?.options?.exactMatch === false ? new Response('{}', { status: 500 }) : undefined; },
+    'chain pin mismatch': (w) => { w.node.answer = (message) => message === 'getChainIdentity' ? Response.json({ result: 200, response: { chainId: null, genesisHash: 'f'.repeat(64), genesisDataHash: 'e'.repeat(64) } }) : undefined; },
+    'unreadable candidate': (w) => { w.node.answer = (message) => isCandidateRead(message) ? new Response('{}', { status: 404 }) : undefined; },
+    'oversized candidate GET': (w) => { w.node.answer = (message) => isCandidateRead(message) ? Response.json({ ...w.published.native, padding: 'a'.repeat(1024 * 1024) }) : undefined; },
+    // The node redirects the candidate read: fetch would follow it unless the request refuses redirects.
+    'redirected candidate GET': (w) => { w.node.answer = (message, { init }) => isCandidateRead(message) ? (init.redirect === 'error' ? Promise.reject(new TypeError('fetch failed: redirect')) : Response.json(w.published.native)) : undefined; },
+  };
+  for (const [label, answer] of Object.entries(scanAnswers)) {
+    const w = await publishWorld(t);
+    answer(w);
+    await assertHistoryUnavailable(w, label);
+    if (label === 'oversized scan') assert.equal(w.node.calls.some(isCandidateRead), false, 'the 51st entry refuses before any candidate is read');
+  }
+
+  const late = await publishWorld(t);
+  late.node.answer = (message) => isCandidateRead(message) ? new Promise(() => {}) : undefined;
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const running = publish(late);
+  while (!late.node.calls.some(isCandidateRead)) await nextTurn();
+  t.mock.timers.tick(15_000);
+  await assertHistoryUnavailable(late, 'late candidate GET', running);
+  t.mock.timers.reset();
+
+  // A foreign-owned candidate is skipped: the history it alone answers is complete and empty, which is the build-order stop.
+  const foreign = await publishWorld(t);
+  foreign.node.answer = (message) => isCandidateRead(message) ? Response.json({ ...foreign.published.native, owner: buyer.address }) : undefined;
+  const skipped = await publish(foreign);
+  assert.deepEqual({ code: skipped.error?.code, detail: skipped.error?.detail }, { code: 'listing_publication_unresolved', detail: undefined });
+
+  // The history rules themselves, over answers the adapter would pass on.
+  const claim = seller.claim, owner = seller.address;
+  const name = (version) => `${logicalToStorageProgramName(listingAddress(claim, LISTING_ID, 0).slice(0, -1))}${version}`;
+  const body = (version, changes = {}) => ({ ...signedListing(completeConfig('/TEST'), { version }).listing, ...changes });
+  const anchor = (version, value = body(version)) => ({ address: `0x${sha256Hex(`TEST anchor ${version}`)}`, programName: name(version), value });
+  const answers = {
+    indeterminate: { status: 'indeterminate', reason: 'TEST lookup failed' },
+    'no anchor list': { status: 'ok' },
+    'over the bound': { status: 'ok', anchors: Array.from({ length: SCAN_PAGE_LIMIT }, (_, index) => anchor(index + 1)) },
+    duplicate: { status: 'ok', anchors: [anchor(1), anchor(1)] },
+    gap: { status: 'ok', anchors: [anchor(1), anchor(3)] },
+    'nonnumeric suffix': { status: 'ok', anchors: [anchor(1), { ...anchor(2), programName: name('2a') }] },
+    'another prefix': { status: 'ok', anchors: [{ ...anchor(1), programName: `x${name(1)}` }] },
+    'empty address': { status: 'ok', anchors: [{ ...anchor(1), address: '' }] },
+    'another listingId': { status: 'ok', anchors: [anchor(1, body(1, { listingId: 'TEST-other' }))] },
+    'another version': { status: 'ok', anchors: [anchor(1, body(2))] },
+    'not a Listing': { status: 'ok', anchors: [anchor(1, { listingId: LISTING_ID, listingVersion: 1 })] },
+  };
+  for (const [label, scan] of Object.entries(answers)) {
+    const refused = await refusal(scanListingHistory({ scanOwnedListings: async () => scan, owner, claim, listingId: LISTING_ID }));
+    assert.deepEqual({ code: refused.code, detail: refused.detail }, { code: 'listing_publication_unresolved', detail: 'history-unavailable' }, label);
+  }
+  const prefixes = [];
+  const complete = await scanListingHistory({ scanOwnedListings: async ({ prefix }) => { prefixes.push(prefix); return { status: 'ok', anchors: [anchor(2), anchor(1)] }; }, owner, claim, listingId: LISTING_ID });
+  assert.deepEqual(complete, { size: 2, highest: { listing: body(2), logicalAddress: listingAddress(claim, LISTING_ID, 2) } });
+  assert.deepEqual(prefixes, [listingAddress(claim, LISTING_ID, 0).slice(0, -1)]);
+  assert.ok(Object.isFrozen(complete) && Object.isFrozen(complete.highest));
+});
+
+test('an authenticated equal Listing already on chain, with no local stages, no lane records and every local anchor, source and wallet journal empty, is adopted through the production passive reader: zero presentation, Listing and CREATE signatures, zero transmissions, no journal written, and a complete stage 5 tagged adopted with the Listing, its version, the authenticated reference and a null signedProjection', async (t) => {
+  const w = await publishWorld(t);
+  const expected = await adoptedStageFields(w.node, w.built.listing);
+  w.node.calls.length = 0;
+  const before = directorySnapshot(w.dataDirectory);
+  assert.equal(before.some(([name]) => name.startsWith('effects') || name.startsWith('listing')), false, 'no lane record and no stage');
+  const { stdout, error } = await publish(w);
+  assert.equal(error, null, error?.stack);
+  assert.equal(stdout, report(w.logicalAddress));
+  const stages = await readListingPublication(w.dataDirectory, LISTING_ID);
+  // The receipt's observation time is when this read observed the CREATE, so only its form is fixed.
+  assert.ok(Number.isSafeInteger(stages[0]?.observedAt) && stages[0].observedAt >= expected.observedAt);
+  assert.deepEqual(stages, [{ format: 'dacs-seller-listing-stage/v1', stage: 5, listingId: LISTING_ID, ...expected, observedAt: stages[0].observedAt }]);
+  assert.deepEqual({ origin: stages[0].origin, signedProjection: stages[0].signedProjection, listingVersion: stages[0].listingVersion }, { origin: 'adopted', signedProjection: null, listingVersion: 1 });
+  const listingEntries = ['listing', `listing/${LISTING_ID}`, `listing/${LISTING_ID}/5-published.json`];
+  assert.deepEqual(directorySnapshot(w.dataDirectory).filter(([name]) => !listingEntries.includes(name)), before, 'every journal and record but the new stage is unchanged');
+  assert.ok(w.node.calls.includes('getTxByHash'), 'the Listing was read back');
+  assertSentNothing(w);
+});
+
+test('a crash after the adopted stage 5 is published, then a rerun and a repeat publish with those journals still empty, each re-read it freshly through the passive reader against its retained Listing and reference, report published, sign and send nothing, and leave the journals and data directory unchanged', async (t) => {
+  const w = await publishWorld(t);
+  const crashed = spawnSync(process.execPath, [crashChild, w.dataDirectory], { cwd: packageDirectory, encoding: 'utf8', timeout: CHILD_TIMEOUT_MS });
+  assert.equal(crashed.status, 86, crashed.stderr);
+  assert.equal(crashed.stdout, '', 'the crashed run reported nothing');
+  const [stored] = await readListingPublication(w.dataDirectory, LISTING_ID);
+  assert.equal(stored.origin, 'adopted');
+  const before = directorySnapshot(w.dataDirectory);
+  for (const run of ['rerun', 'repeat']) {
+    w.node.calls.length = 0;
+    const { stdout, error } = await publish(w);
+    assert.equal(error, null, error?.stack);
+    assert.equal(stdout, report(w.logicalAddress), run);
+    assert.ok(w.node.calls.includes('getTxByHash'), `${run}: the CREATE was read again`);
+    assert.ok(w.node.calls.includes(`GET /storage-program/${stored.reference.nativeAddress}`), `${run}: at the retained reference`);
+    assertSentNothing(w);
+    assert.deepEqual(directorySnapshot(w.dataDirectory), before, `${run}: nothing changed`);
+  }
+});
+
+test('an unrelated CREATE in that lane alongside a valid on-chain Listing is adopted', async (t) => {
+  const w = await publishWorld(t);
+  const other = signedListing(w.config, { listing: { listingId: 'TEST-other' } }).listing;
+  const fixture = await anchorFixture({ artifactKinds: ['Listing'], pins: { network: RECORD.network, chainIdentity: RECORD.chainIdentity } });
+  const operations = [];
+  fixture.controls.runCreate = async (operation) => { operations.push(operation); throw new Error('TEST capture the CREATE operation only'); };
+  await fixture.open().publish({ logicalAddress: listingAddress(seller.claim, 'TEST-other', 1), artifact: other, artifactKind: 'Listing', writer: seller.claim }).catch(() => {});
+  assert.equal(operations.length, 1, 'the anchor reached its runCreate');
+  await createEffectHistory({ dataDirectory: w.dataDirectory }).append(SELLER_WALLET_LANE, { state: 'dispatch-started', operationId: operations[0].operationId, pinVersion: RECORD.pinVersion, artifactHash: sha256Hex('TEST dispatch') });
+  const { stdout, error } = await publish(w);
+  assert.equal(error, null, error?.stack);
+  assert.equal(stdout, report(w.logicalAddress));
+  assert.equal((await readListingPublication(w.dataDirectory, LISTING_ID))[0].origin, 'adopted');
+  assertSentNothing(w);
+});
+
+test('a rerun that finds an empty Listing directory and no stage syncs that directory and its ancestors before it publishes the adopted stage 5', async (t) => {
+  const w = await publishWorld(t);
+  const listingDirectory = join(w.dataDirectory, 'listing'), stageDirectory = join(listingDirectory, LISTING_ID);
+  mkdirSync(stageDirectory, { recursive: true, mode: 0o700 });
+  const events = recordFileHandles(t);
+  const stdout = { write: (text) => { events.push(`report ${text}`); return true; } };
+  await runListingPublish({ dataDirectory: w.dataDirectory, stdout, identity });
+  const directories = new Set([stageDirectory, listingDirectory, w.dataDirectory, w.parent]);
+  const order = events.filter((event) => event.startsWith('link ') || event.startsWith('report ') || (event.startsWith('sync ') && directories.has(event.slice('sync '.length))));
+  assert.deepEqual(order, [`sync ${listingDirectory}`, `sync ${w.dataDirectory}`, `sync ${stageDirectory}`, `sync ${listingDirectory}`,
+    `link ${join(stageDirectory, '5-published.json')}`, `sync ${stageDirectory}`,
+    `sync ${stageDirectory}`, `sync ${listingDirectory}`, `sync ${w.dataDirectory}`, `sync ${w.parent}`, `report ${report(w.logicalAddress)}`]);
+});
+
+test('an adoption whose stage 5 publication fails leaves no stage 5, and the next run adopts again with no signature, CREATE or journal write', async (t) => {
+  const w = await publishWorld(t);
+  const stage5 = stagePath(w.dataDirectory, '5-published.json');
+  let failures = 0;
+  const events = recordFileHandles(t, { failLink: (path) => { if (path === stage5 && failures++ === 0) throw Object.assign(new Error('TEST link failed'), { code: 'EIO' }); } });
+  const failed = await publish(w);
+  assert.equal(failed.error?.code, 'listing_durability_failed');
+  assert.equal(failed.error.cause?.code, 'EIO');
+  assert.equal(failed.stdout, '');
+  assert.deepEqual(readdirSync(dirname(stage5)), [], 'no stage 5 and no temporary file is left');
+  const before = directorySnapshot(w.dataDirectory);
+  const again = await publish(w);
+  assert.equal(again.error, null, again.error?.stack);
+  assert.equal(again.stdout, report(w.logicalAddress));
+  assert.equal(events.filter((event) => event === `link ${stage5}`).length, 2);
+  assert.equal((await readListingPublication(w.dataDirectory, LISTING_ID))[0].origin, 'adopted');
+  assert.deepEqual(directorySnapshot(w.dataDirectory).filter(([name]) => !name.endsWith('5-published.json')), before, 'only stage 5 was added');
+  assertSentNothing(w);
+});
+
+test('a history-unavailable refusal reaches stderr with its detail', (t) => {
+  // The bin makes the data directory with its own identity module, then publishes against a node that answers every request
+  // with HTTP 500, so the scan cannot finish. Loading the chain SDK resets the exit code as it starts; the bin still exits 1.
+  const parent = realpathSync(mkdtempSync(join(tmpdir(), 'TEST-listing-publish-bin-')));
+  chmodSync(parent, 0o700);
+  t.after(() => rmSync(parent, { recursive: true, force: true }));
+  const dataDirectory = join(parent, 'seller');
+  const bin = (argv, imports = []) => spawnSync(process.execPath, [...imports.map((url) => `--import=${url}`), binPath, ...argv, '--data-dir', dataDirectory],
+    { cwd: packageDirectory, encoding: 'utf8', timeout: CHILD_TIMEOUT_MS });
+  const init = bin(['init']);
+  assert.equal(init.status, 0, init.stderr);
+  writeConfig(dataDirectory, completeConfig(dataDirectory));
+  const failingNode = `data:text/javascript,${encodeURIComponent("globalThis.fetch = async () => new Response('{}', { status: 500 });")}`;
+  const refused = bin(['listing', 'publish'], [failingNode]);
+  assert.equal(refused.status, 1, refused.stderr);
+  assert.equal(refused.stdout, '');
+  assert.deepEqual(JSON.parse(refused.stderr), { code: 'listing_publication_unresolved', detail: 'history-unavailable' });
 });
