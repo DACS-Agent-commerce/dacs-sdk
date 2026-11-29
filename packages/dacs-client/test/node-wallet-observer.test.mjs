@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/wire';
 import { AUTHORITY_READ_DEADLINE_MS } from '../src/public-admission.mjs';
 import { runFreshChild } from './helpers/fresh-node-child.mjs';
@@ -128,6 +129,27 @@ test('the expected identity and block-one fallback come from TP1_APPROVED_IDENTI
   const supplied = observerWorld({ record: { ...TP1_APPROVED_IDENTITY_RECORD, chainIdentity: OTHER_CHAIN }, expected: { chainIdentity: OTHER_CHAIN } });
   answerWith(supplied, { 0: () => jsonResponse(JSON.stringify(ok(blockZero(OTHER_CHAIN)))) });
   await assert.rejects(supplied.observer.observe({}), { code: 'identity_mismatch' }, 'a caller-supplied identity is ignored');
+});
+
+// The approved testnet node's recorded answers to the identity reads: its four-field block-zero error, its string "0" genesis,
+// and blocks one and two.
+const recordedBody = file => () => jsonResponse(JSON.parse(readFileSync(new URL(`../../../conformance/${file}`, import.meta.url), 'utf8')).body);
+const RECORDED_IDENTITY_ANSWERS = { 0: recordedBody('tp1-node-observations/block0-2026-10-20.json'), 1: recordedBody('tp1-node-observations/block1-2026-10-20.json'),
+  2: recordedBody('tp1-node-observations-2026-11-08/block2-2026-11-08.json') };
+const recordedGenesis = recordedBody('tp1-node-observations/genesis-string-zero-2026-10-20.json');
+const answerRecorded = (w, byHeight) => { w.node.intercept = row => (heightOf(row) === '0' ? recordedGenesis() : byHeight[heightOf(row)]?.(row)); };
+
+test('with reviewedNodeReplies the observer reads the approved node from its four-field block-zero error and the reviewed blocks one and two, and refuses the two-field error', async () => {
+  const reviewed = observerWorld({ reviewedNodeReplies: true });
+  answerRecorded(reviewed, RECORDED_IDENTITY_ANSWERS);
+  assert.equal((await reviewed.observer.observe({})).chainIdentity, CHAIN, 'the recorded answers give the approved chain');
+  const older = observerWorld();
+  answerRecorded(older, RECORDED_IDENTITY_ANSWERS);
+  await assert.rejects(older.observer.observe({}), 'without the option the four-field error is not read as the block-zero error');
+  const twoField = observerWorld({ reviewedNodeReplies: true });
+  answerRecorded(twoField, { ...RECORDED_IDENTITY_ANSWERS, 0: literalError });
+  await assert.rejects(twoField.observer.observe({}), error => error.code === 'unavailable' && error.cause?.code === 'malformed_observation',
+    'the reviewed policy refuses the two-field error');
 });
 
 test('readNodeInfo admits only getNetworkInfo and getNetworkParameters, bounded the same way', async () => {

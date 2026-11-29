@@ -3,6 +3,8 @@
 //
 // The record is a witness of a check this process made, not a signature. Anyone who can write the evidence directory can
 // change it, so it authorizes no publication, write or payment: a publication makes its own fresh observation and comparison.
+// The command never measures the serving binary. The record's `reviewedRebuildSha256` is the digest of the reviewed rebuild of
+// the node's commit, as the reviewed build entry holds it; it does not say the node runs those bytes.
 //
 // After `npm run build`:
 //   node scripts/node-qualification-record.mjs --evidence-directory <absolute-dir> --rpc-url <node-root> --seller-claim <claim>
@@ -31,7 +33,7 @@ export const NODE_QUALIFICATION_RECORD_NAME = "node-record.json";
 
 const RECORD_SCHEMA = "dacs-node-qualification-record/v1";
 const PROOF_KIND = "live-node-qualification-observation/v1";
-const RECORD_KEYS = Object.freeze(["buildIdentity", "chainIdentity", "liveProof", "schema", "version"]);
+const RECORD_KEYS = Object.freeze(["chainIdentity", "liveProof", "reviewedRebuildSha256", "schema", "version"]);
 const PROOF_KEYS = Object.freeze(["authorityClass", "commit", "evidenceDigest", "evidenceObservedAt", "kind", "observedAt", "qualifiedOperations"]);
 // The deployment evidence bound every reviewed build and the verified reader use: 30 days.
 const EVIDENCE_MAX_AGE_MS = 2_592_000_000;
@@ -62,14 +64,14 @@ const reviewedEntries = (build, fields) => QUALIFIED_NODE_BUILDS.filter((entry) 
 // Why `record` is not a V1 live node record of exactly one reviewed build, or undefined when it is one.
 function recordProblem(record) {
   if (!keysAre(record, RECORD_KEYS) || !keysAre(record.liveProof, PROOF_KEYS)) return "the node record does not have exactly the V1 keys";
-  const { schema, version, buildIdentity, chainIdentity, liveProof: proof } = record;
+  const { schema, version, reviewedRebuildSha256, chainIdentity, liveProof: proof } = record;
   if (schema !== RECORD_SCHEMA || proof.kind !== PROOF_KIND) return "the node record is not a V1 live node observation";
   if (proof.authorityClass !== "live") return "the node record is not of a live observation";
   if (typeof version !== "string" || version.length < 1 || version.length > MAX_VERSION_LENGTH) return "the node record's version is out of bounds";
-  if (!isHex(buildIdentity, 64) || !isHex(chainIdentity, 64) || !isHex(proof.evidenceDigest, 64) || !isHex(proof.commit, 40)) return "the node record's identities are not lowercase hex";
+  if (!isHex(reviewedRebuildSha256, 64) || !isHex(chainIdentity, 64) || !isHex(proof.evidenceDigest, 64) || !isHex(proof.commit, 40)) return "the node record's identities are not lowercase hex";
   if (!isEpochMs(proof.evidenceObservedAt) || !isEpochMs(proof.observedAt)) return "the node record's times are not epoch milliseconds";
   if (!sameList(proof.qualifiedOperations, QUALIFICATION_OPERATIONS)) return "the node record does not list exactly the qualification operations, in order";
-  const build = { commit: proof.commit, artifactSha256: buildIdentity, reportedVersion: version, chainIdentity, qualifiedOperations: proof.qualifiedOperations };
+  const build = { commit: proof.commit, artifactSha256: reviewedRebuildSha256, reportedVersion: version, chainIdentity, qualifiedOperations: proof.qualifiedOperations };
   if (reviewedEntries(build, RECORD_IDENTITY).length !== 1) return "the node record does not name exactly one reviewed node build";
   return undefined;
 }
@@ -164,7 +166,7 @@ async function checkedRecordBytes(readObservation, clock) {
     const pinned = Object.freeze({ commit: entry.commit, artifactSha256: entry.artifactSha256, dirty: entry.dirty, reportedVersion: entry.reportedVersion,
       chainIdentity: entry.chainIdentity, qualifiedOperations: entry.qualifiedOperations });
     assertReleaseQualification(observation, pinned, { clock });
-    return encodeNodeQualificationRecord({ schema: RECORD_SCHEMA, version: observation.reportedVersion, buildIdentity: observation.artifactSha256,
+    return encodeNodeQualificationRecord({ schema: RECORD_SCHEMA, version: observation.reportedVersion, reviewedRebuildSha256: entry.artifactSha256,
       chainIdentity: observation.chainIdentity, liveProof: { kind: PROOF_KIND, authorityClass: observation.authorityClass, commit: entry.commit,
         qualifiedOperations: [...QUALIFICATION_OPERATIONS], evidenceDigest: observation.evidence.digest, evidenceObservedAt: observation.evidence.observedAt,
         observedAt: observation.observedAt } });
