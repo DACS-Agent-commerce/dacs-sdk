@@ -1,7 +1,6 @@
-// The seller's Listing publication record: up to five immutable stage files under <dataDirectory>/listing/<listingId>/.
-// Stages 1 to 4 keep a publication in progress (its intent, presentation signature, draft and Listing signature); stage 5
-// keeps the published Listing's exact signed bytes, its logical address and the reference of its CREATE. Each file is
-// published once and never replaced, and every reader checks the files alone and together before using any of them.
+// The seller's Listing publication record: up to five stage files under <dataDirectory>/listing/<listingId>/, each published
+// once and never replaced. Stages 1 to 4 keep a publication in progress (intent, presentation signature, draft, Listing
+// signature); stage 5 keeps the published Listing's exact signed bytes, its logical address and its CREATE's reference.
 import { dirname, join } from 'node:path';
 import { admitRawJson, canonicalize, contentHash, isListingDraft } from '@kynesyslabs/dacs';
 import { initHistory } from '../dacs/effect-history.mjs';
@@ -16,7 +15,6 @@ const STAGE_FORMAT = 'dacs-seller-listing-stage/v1';
 const STAGE_FILES = Object.freeze({ 1: '1-intent.json', 2: '2-presentation.json', 3: '3-draft.json', 4: '4-listing-signature.json', 5: '5-published.json' });
 const STAGES = [1, 2, 3, 4, 5];
 const PUBLISHED_STAGE = 5;
-const STAGE_ORIGINS = ['adopted', 'local-stages'];
 // The keys of listingTermsFromConfig's terms.
 const TERMS_KEYS = ['category', 'deadlineSecAfterCommit', 'description', 'displayName', 'listingId', 'priceDem', 'publicEndpoint', 'seller', 'tags', 'title'];
 const HASH = /^[0-9a-f]{64}$/;
@@ -37,13 +35,12 @@ export function listingRefusal(code, { detail, cause } = {}) {
 
 const isPlainRecord = (value) => value !== null && typeof value === 'object' && Object.getPrototypeOf(value) === Object.prototype;
 const hasKeys = (value, keys) => isPlainRecord(value) && canonicalize(Object.keys(value).sort()) === canonicalize([...keys].sort());
-const positiveVersion = (value) => Number.isSafeInteger(value) && value > 0;
 const withoutSignature = ({ signature, ...body }) => body;
 
 // Stage 1's message must be the presentation message the kit builds for its bundle; a bundle the kit would not build throws.
 function intentValid(record) {
   const bundle = record.unsignedIdentityBundle;
-  if (!positiveVersion(record.listingVersion) || !hasKeys(record.terms, TERMS_KEYS) || !isPlainRecord(bundle) || !HASH.test(record.bundleHash)
+  if (!Number.isSafeInteger(record.listingVersion) || record.listingVersion < 1 || !hasKeys(record.terms, TERMS_KEYS) || !isPlainRecord(bundle) || !HASH.test(record.bundleHash)
       || ![record.presentedAt, record.notBefore, record.notAfter].every(Number.isSafeInteger) || bundle.presentedAt !== record.presentedAt) return false;
   const rebuilt = buildUnsignedIdentityBundle({ address: addressForClaim(bundle.presentedBy), presentedAt: bundle.presentedAt, sessionNonce: bundle.sessionNonce });
   return canonicalize(rebuilt.bundle) === canonicalize(bundle) && rebuilt.bundleHash === record.bundleHash && rebuilt.message === record.message;
@@ -54,7 +51,7 @@ const referenceValid = (reference) => hasKeys(reference, ['nativeAddress', 'tran
 
 // Stage 5 is not checked with isListing: a missing or bad component signature is kept as untrusted expected bytes, which the
 // readback refuses before any chain answer counts.
-const publishedValid = (record) => STAGE_ORIGINS.includes(record.origin) && isPlainRecord(record.listing) && isListingDraft(withoutSignature(record.listing))
+const publishedValid = (record) => ['adopted', 'local-stages'].includes(record.origin) && isPlainRecord(record.listing) && isListingDraft(withoutSignature(record.listing))
   && record.logicalAddress === logicalListingAddress(record.listing) && record.listingVersion === record.listing.listingVersion
   && referenceValid(record.reference) && (record.origin === 'adopted' ? record.signedProjection === null : isPlainRecord(record.signedProjection))
   && record.contentHash === contentHash(record.listing) && Number.isSafeInteger(record.observedAt) && record.observedAt >= 0;
@@ -73,7 +70,7 @@ const STAGE_CHECKS = Object.freeze({
  * Returns the record; throws a TypeError naming what is wrong.
  */
 export function validateListingStageRecord(record) {
-  const checks = STAGE_CHECKS[record?.stage];
+  const checks = STAGES.includes(record?.stage) ? STAGE_CHECKS[record.stage] : undefined;
   if (checks === undefined || !hasKeys(record, ['format', 'stage', 'listingId', ...checks.fields]) || record.format !== STAGE_FORMAT || typeof record.listingId !== 'string') {
     throw new TypeError('a Listing stage record must be a closed record of its stage\'s fields');
   }

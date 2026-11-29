@@ -12,10 +12,8 @@ const REPORTED_FILESYSTEM_CODES = ['ENOENT', 'ENOTDIR', 'EACCES', 'EPERM', 'ELOO
 // Refusals whose filesystem cause is reported beside their code.
 const FILESYSTEM_REFUSAL_CODES = ['seller_data_directory_unavailable', 'init_durability_failed', 'listing_durability_failed'];
 // The closed command table, { name: { run({ dataDirectory, stdout, identity }), effect } }; a name is one or two words.
-const COMMANDS = Object.freeze({
-  init: Object.freeze({ run: runInit, effect: false }),
-  'listing publish': Object.freeze({ run: runListingPublish, effect: true }),
-});
+const COMMANDS = Object.freeze({ init: Object.freeze({ run: runInit, effect: false }),
+  'listing publish': Object.freeze({ run: runListingPublish, effect: true }) });
 const MAX_COMMAND_WORDS = 2;
 const USAGE = 'Usage: dacs-seller <command> --data-dir <absolute canonical path>\n'
   + '       dacs-seller --help\nCommands:\n'

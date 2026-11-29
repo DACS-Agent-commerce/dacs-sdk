@@ -76,10 +76,8 @@ async function publishIfAbsent(path, textOf) {
   if (await lstatOrNull(path) === null) await publish(path, await textOf());
 }
 
-/**
- * Reads at most CONFIG_MAX_BYTES + 1 bytes of a regular file that is not a symbolic link; parseSellerConfig refuses an oversized result.
- * Throws SellerConfigError `seller_config_invalid` (field `$`) for a non-file and `seller_data_directory_unavailable` with the cause otherwise.
- */
+/** Reads at most CONFIG_MAX_BYTES + 1 bytes of a regular file that is not a symbolic link; parseSellerConfig refuses an oversized result.
+ * Throws SellerConfigError `seller_config_invalid` (field `$`) for a non-file and `seller_data_directory_unavailable` with the cause otherwise. */
 export async function readConfigBytes(path) {
   let handle;
   try {
@@ -93,10 +91,8 @@ export async function readConfigBytes(path) {
   } finally { await handle?.close(); }
 }
 
-/**
- * Loads the key file that is now stored, whoever published it, and derives its identity through `identity.deriveWalletIdentity`.
- * Copies of the secret are zeroed. Returns `{ claim, address }`; throws SellerKeyError (`seller_key_*`).
- */
+/** Loads the key file that is now stored, whoever published it, and derives its identity through `identity.deriveWalletIdentity`.
+ * Copies of the secret are zeroed. Returns `{ claim, address }`; throws SellerKeyError (`seller_key_*`). */
 export async function readStoredIdentity(keyPath, identity) {
   const loader = await loadKeyFile(keyPath);
   let recordBytes, derived;

@@ -1,7 +1,6 @@
-// `dacs-seller listing publish`: confirms the seller's stored Listing publication from the chain and reports it. A stored
-// stage 5 is read back freshly through the passive Listing reader against its exact Listing, CREATE reference and signed
-// projection; nothing is signed, sent or written. Every other state is refused: records that disagree, a wallet CREATE for
-// this Listing without stage records, and a publication that is not finished, which this command cannot yet resolve.
+// `dacs-seller listing publish`: reads a stored stage 5 back freshly through the passive Listing reader against its exact
+// Listing, CREATE reference and signed projection, and reports it; nothing is signed, sent or written. Every other state is
+// refused: records that disagree, a wallet CREATE for this Listing without stage records, and an unfinished publication.
 import { join } from 'node:path';
 import { canonicalize, listingAddress, sha256Hex } from '@kynesyslabs/dacs';
 import { TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/wire';
@@ -34,12 +33,10 @@ async function laneHoldsListingCreate(dataDirectory, claim, listingId) {
 
 // True when `listing` has the seller `claim` and the terms the config gives; a Listing the kit would not build differs.
 function sameTerms(listing, config, claim) {
-  let terms;
-  try { terms = listingTermsFromListing(listing); } catch (error) {
+  try { return canonicalize(listingTermsFromListing(listing)) === canonicalize(listingTermsFromConfig(config, claim)); } catch (error) {
     if (error?.code === 'listing_terms_unrecognized') return false;
     throw error;
   }
-  return canonicalize(terms) === canonicalize(listingTermsFromConfig(config, claim));
 }
 
 // The stored publication's stage 5 after a fresh authenticated readback and the stage barrier; refuses every other state.
