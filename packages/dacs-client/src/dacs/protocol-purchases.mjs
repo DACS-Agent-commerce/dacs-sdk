@@ -105,9 +105,6 @@ export const DEM_DELIVERY_CONTEXT_LIMITS = Object.freeze({
   bundleFinalization: 'delivery evidence publication and DACS-5 finalization deferred',
   finality: 'native source is one-node fixture view; loopback SR-2 records have fixture finality only',
 });
-// Prepared while `dacsProtocol.sellerSr2Commitment` was configured
-// (seller-sr2-agreement-consumer.mjs): after the native Agreement anchors, the
-// seller commitment is requested and read back; payment stays held.
 // The authenticated source seller signs native CREATEs only after its exact
 // interactive approval and then waits for Node2 inclusion; 15s is too short.
 // A composition may set dacsProtocol.sellerRequestTimeoutMs (1-300s).
@@ -586,7 +583,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
   const demDeliveryContext = demDeliveryContextConfig(dacsProtocol?.demDeliveryContext);
   const nativeDemDelivery = nativeDemDeliveryConfig(dacsProtocol?.nativeDemDelivery);
   if (agreementContext && demDeliveryContext) throw new TypeError('configure one Agreement context capability');
-  // Optional operator capability (seller-sr2-agreement-consumer.mjs).
+  // The fixture seller commitment is refused; the native seller commitment below replaces it.
   if (dacsProtocol?.sellerSr2Commitment) throw new TypeError('fixture seller commitments are not supported');
   const nativeSellerCommitment = devnetNativeCommitmentConfig(dacsProtocol?.nativeSellerCommitment);
   const sellerCommitmentConfig=nativeSellerCommitment;
