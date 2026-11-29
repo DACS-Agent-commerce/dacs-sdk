@@ -327,7 +327,7 @@ test('a canonical HTTPS root reaches the observer and Listing readback; plain ht
   const refusedNode = scriptedNode(publishedListing());
   for (const endpoint of [HTTP_ROOT, 'http://localhost:53550/']) {
     assert.throws(() => createPassiveListingReader({ endpoint, fetchImpl: refusedNode.fetch }), { code: 'transport_mismatch' }, endpoint);
-    assert.throws(() => passiveAdapter(refusedNode, { rpcUrl: endpoint }), { code: 'offline-only', message: 'passive SR-2 requires a canonical approved endpoint' }, endpoint);
+    assert.throws(() => passiveAdapter(refusedNode, { rpcUrl: endpoint }), { code: 'offline-only', message: 'passive SR-2 requires a canonical HTTPS root endpoint' }, endpoint);
   }
   assert.deepEqual(refusedNode.calls, []);
 });
@@ -343,7 +343,7 @@ test('an HTTP root with a missing or wrong pinned chain identity at the direct o
   for (const endpoint of ['https://rpc.example.invalid/rpc', 'https://u:p@rpc.example.invalid/', 'https://rpc.example.invalid/?q=1', 'https://rpc.example.invalid/#f',
     'https://RPC.example.invalid/', 'https://rpc.example.invalid', 'http://203.0.113.7:53550/rpc']) {
     assert.throws(() => createPassiveListingReader({ endpoint, fetchImpl: node.fetch }), { code: 'transport_mismatch' }, endpoint);
-    assert.throws(() => passiveAdapter(node, { rpcUrl: endpoint }), { code: 'offline-only', message: 'passive SR-2 requires a canonical approved endpoint' }, endpoint);
+    assert.throws(() => passiveAdapter(node, { rpcUrl: endpoint }), { code: 'offline-only', message: 'passive SR-2 requires a canonical HTTPS root endpoint' }, endpoint);
   }
   assert.throws(() => createPassiveListingReader({ endpoint: HTTPS_ROOT, fetchImpl: 'TEST-not-a-function' }), { code: 'transport_mismatch' });
   assert.deepEqual(node.calls, []);

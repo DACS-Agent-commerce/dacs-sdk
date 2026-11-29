@@ -178,7 +178,7 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl: suppliedFetc
   if (passive && typeof suppliedFetch !== 'function') throw new TypeError('a passive adapter needs fetchImpl');
   const fetchImpl = suppliedFetch ?? globalThis.fetch;
   const passiveIdentity = passive ? passiveExpectedIdentity(identityRecord) : null;
-  if (passive && canonicalNodeEndpoint(rpcUrl) === null) reject('offline-only', 'passive SR-2 requires a canonical approved endpoint');
+  if (passive && canonicalNodeEndpoint(rpcUrl) === null) reject('offline-only', 'passive SR-2 requires a canonical HTTPS root endpoint');
   const endpoint = new URL(rpcUrl);
   if (!passive && (sourceCapability ? rpcUrl !== sourceCapability.pins.endpoint : (endpoint.protocol !== 'http:' || !LITERAL_LOOPBACK.has(endpoint.hostname) || endpoint.username || endpoint.password || endpoint.search || endpoint.hash || endpoint.pathname !== '/'))) {
     reject('offline-only', 'Demos SR-2 requires a literal HTTP loopback root endpoint');
