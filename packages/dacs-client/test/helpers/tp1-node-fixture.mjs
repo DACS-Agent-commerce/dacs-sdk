@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { entropyToMnemonic } from '@scure/bip39';
@@ -18,8 +18,29 @@ export const T0 = 1793102400000;
 export const finalization = Object.freeze({ stopped: () => false, feeCeilingOs: '50000000000' });
 export const mnemonicBytes = () => new TextEncoder().encode(entropyToMnemonic(new Uint8Array(32).fill(3), wordlist));
 export const ok = response => ({ result: 200, response, require_reply: false, extra: null });
+/** One answer of the public testnet node to each of the exact-name search and a block read, recorded once and kept as is. */
+export const recordedReads = JSON.parse(readFileSync(new URL('./tp1-node-recorded-reads.json', import.meta.url), 'utf8'));
 export function scriptedNode() {
   const node = { calls: [], broadcasts: [], confirms: [], applied: new Map(), mode: 'accept', nonce: 0, intercept: null };
+  // The recorded answers, with only the world's own values put in: its block number, hash, chain identity, clock and applied
+  // transactions, and for the name page one recorded row per applied storage CREATE of that name.
+  const recordedAnswer = message => JSON.parse(recordedReads.reads.find(read => read.message === message).rawAnswer);
+  const recordedBlock = number => {
+    const answer = recordedAnswer('getBlockByNumber');
+    Object.assign(answer.response, { number, hash: 'b'.repeat(64) });
+    Object.assign(answer.response.content, { timestamp: Math.floor(T0 / 1000), previousHash: TP1_APPROVED_IDENTITY_RECORD.chainIdentity, ordered_transactions: [...node.applied.keys()] });
+    return answer;
+  };
+  const recordedNamePage = ({ query, options } = {}) => {
+    // Only the exact-name search the production reader sends was recorded; nothing is guessed for any other search.
+    if (typeof query !== 'string' || options?.exactMatch !== true || !Number.isSafeInteger(options.limit) || options.limit < 1
+      || !Number.isSafeInteger(options.offset) || options.offset < 0) throw new Error('TEST-unscripted-node-read:searchStoragePrograms');
+    const answer = recordedAnswer('searchStoragePrograms'), [row] = answer.response;
+    answer.response = [...node.applied.values()]
+      .filter(tx => tx.content.data?.[0] === 'storageProgram' && tx.content.data[1]?.operation === 'CREATE_STORAGE_PROGRAM' && tx.content.data[1].programName === query)
+      .slice(options.offset, options.offset + options.limit).map(tx => ({ ...row, programName: query, storageAddress: tx.content.to }));
+    return answer;
+  };
   node.fetch = async (url, init) => {
     const body = init.body === undefined ? null : JSON.parse(init.body), call = body?.params[0];
     const row = { url: String(url), body, headers: { ...init.headers }, redirect: init.redirect };
@@ -36,9 +57,9 @@ export function scriptedNode() {
       answer = { success: true, data: operation.data, owner: created.content.from, programName: operation.programName, storageAddress: address, metadata: operation.metadata };
     } else if (body.method === 'nodeCall') {
       const { message, data } = call;
-      if (message === 'getBlockByNumber') answer = ok(data.blockNumber === 0
-        ? { number: 0, status: 'confirmed', hash: TP1_APPROVED_IDENTITY_RECORD.chainIdentity, content: {} }
-        : { number: data.blockNumber, status: 'confirmed', hash: 'b'.repeat(64), content: { previousHash: TP1_APPROVED_IDENTITY_RECORD.chainIdentity, ordered_transactions: [...node.applied.keys()] } });
+      if (message === 'getBlockByNumber') answer = data.blockNumber === 0
+        ? ok({ number: 0, status: 'confirmed', hash: TP1_APPROVED_IDENTITY_RECORD.chainIdentity, content: {} }) : recordedBlock(data.blockNumber);
+      else if (message === 'searchStoragePrograms') answer = recordedNamePage(data);
       else if (message === 'getAddressNonce') answer = ok(node.nonce);
       else if (message === 'getNetworkParameters') answer = ok({ networkFee: 1, rpcFee: 0, additionalFee: 0 });
       else if (message === 'getNetworkInfo') answer = ok({ forks: { osDenomination: { activated: true }, signatureDomain: { activated: false } }, chainId: 1 });

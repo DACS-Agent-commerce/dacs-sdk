@@ -62,6 +62,7 @@ test('in a fresh child in the consumer directory, the packed node-wallet entry c
   for (const name of ['purchase-admission-hook.mjs', 'purchase-admission-double.mjs']) cpSync(new URL('./helpers/' + name, import.meta.url), join(app, name));
   const fixture = readFileSync(new URL('./helpers/tp1-node-fixture.mjs', import.meta.url), 'utf8');
   const nodeSource = fixture.slice(fixture.indexOf('export function scriptedNode()'), fixture.indexOf('export async function world')).replace('export ', '');
+  const recordedReads = readFileSync(new URL('./helpers/tp1-node-recorded-reads.json', import.meta.url), 'utf8');
   const child = runFreshChild(t, `
     import assert from 'node:assert/strict';
     import {writeFileSync} from 'node:fs';
@@ -73,6 +74,7 @@ test('in a fresh child in the consumer directory, the packed node-wallet entry c
     const api = await import('@kynesyslabs/dacs-client/node-wallet');
     const {bindTp1Profile, TP1_APPROVED_IDENTITY_RECORD} = await import('@kynesyslabs/dacs/wire');
     const T0=1793102400000, ok=response=>({result:200,response,require_reply:false,extra:null});
+    const recordedReads=${recordedReads};
     ${nodeSource}
     const node=scriptedNode(), owner=api.createNodeTransportOwner({endpoint:'https://rpc.example.invalid/',transportAuthority:'vector-authority',fetchImpl:node.fetch});
     const binding=await bindTp1Profile({record:TP1_APPROVED_IDENTITY_RECORD,local:owner.local,readAuthority:async scope=>({local:scope.local,chainIdentity:TP1_APPROVED_IDENTITY_RECORD.chainIdentity,provenance:'TEST-packed-authority',sessionId:scope.sessionId,participants:[]})});
