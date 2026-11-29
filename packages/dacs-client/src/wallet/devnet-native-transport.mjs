@@ -238,7 +238,7 @@ export { nativeWalletLaneKey };
 // same refusals, and takes no work; the held facade does not carry it.
 //
 // Two options belong to the Agreement constructor alone (every other constructor refuses them), for a relay of a wallet's own
-// signed bytes. `networkFeeCeilingOnly` compares the fee ceiling with the sum of the three signed fees plus the SDK's gas charge at signing, confirmation
+// signed bytes. `networkFeeCeilingOnly` compares the fee ceiling with the sum of the three signed fees at signing, confirmation
 // and broadcast, and with zero at the lease holds, never with the amount. `noRepeatUnknownConfirm` refuses `eb_readback_required`
 // for bytes whose confirmation may have reached the node unanswered, also after a restart, and serializes confirmations on the
 // wallet's lane. Both default to false.
@@ -973,14 +973,14 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
   // own signed `transaction_fee` (each a decimal OS string, or a whole-DEM number as an amount is read). The amount it
   // sends is not a fee and is not counted, and the node's fee view never enters it. `null` when any fee cannot be
   // read, which refuses the broadcast or the recovery resend.
-  const signedFeesOs = (transactionFee) => {
+  const signedFeesOs = (transactionFee, gasOs = SDK_GAS_OS) => {
     const fees = FEE_MEMBERS.map((member) => signedFeeOs(transactionFee?.[member]));
-    return fees.every(canonicalDecimal) ? String(fees.reduce((sum, fee) => sum + BigInt(fee), SDK_GAS_OS)) : null;
+    return fees.every(canonicalDecimal) ? String(fees.reduce((sum, fee) => sum + BigInt(fee), gasOs)) : null;
   };
   const signedFeeOs = (fee) => (canonicalDecimal(fee) ? fee : Number.isSafeInteger(fee) && fee >= 0 ? String(BigInt(fee) * 1_000_000_000n) : null);
-  // The fee view `networkFeeCeilingOnly` compares with the ceiling: the three signed fees plus the SDK's gas charge, which
-  // is the debit the boundary records, or `null` (refused). The amount sent is never part of it.
-  const feeCeilingDebitOs = (tx) => signedFeesOs(tx.content.transaction_fee);
+  // The fee view `networkFeeCeilingOnly` compares with the ceiling: the sum of the three signed fees alone, or `null`
+  // (refused). Neither the amount sent nor the SDK's gas charge is part of it.
+  const feeCeilingDebitOs = (tx) => signedFeesOs(tx.content.transaction_fee, 0n);
   // Whether the history may hold a confirmation the node received without its answer being kept: a confirm-unknown after the
   // last acknowledgement, or a confirm-started after it whose pass was not withheld (refused before its request).
   const confirmUnsure = (records) => {
@@ -1482,7 +1482,8 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
             };
             // The wallet's broadcast is a fresh request of its own: a dispatch an earlier lease withheld before its send goes on.
             // The pass's authority is checked before the lane and intent are retained, so a job withdrawn by now leaves the lane free.
-            return l.fence.hold.run(() => boundary.dispatchPass(artifact,dispatch,{ explicit:true,stage:'dispatch',confirmedDebitOs:signedFeesOs(tx.content.transaction_fee),authorize:() => assertCurrentAuthorization(pass) }));
+            const confirmedDebitOs=networkFeeCeilingOnly ? feeCeilingDebitOs(tx) : signedFeesOs(tx.content.transaction_fee);
+            return l.fence.hold.run(() => boundary.dispatchPass(artifact,dispatch,{ explicit:true,stage:'dispatch',confirmedDebitOs,authorize:() => assertCurrentAuthorization(pass) }));
           });
         });
         if (accepted?.result === 200) {
