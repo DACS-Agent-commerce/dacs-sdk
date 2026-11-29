@@ -163,9 +163,8 @@ export function demosSr2TxRef(receipt) {
  * `ownWriter` every record is held to the exact binding.
  *
  * With an `identityRecord` and no `sourceCapability` the adapter is passive: it reads a published record over a node it neither
- * writes to nor recovers through. `identityRecord` must be an SDK-approved TP-1 identity record, `rpcUrl` a canonical root that
- * `canonicalNodeEndpoint` admits under the record's chain identity (https, or plain http only on the approved TP-1 testnet identity;
- * any other root is refused `offline-only` before a read), and `observeIdentity` as above. Its reads refuse an answer that carries
+ * writes to nor recovers through. `identityRecord` must be an SDK-approved TP-1 identity record, `rpcUrl` a canonical https root
+ * (plain http and any other root are refused `offline-only` before a read), and `observeIdentity` as above. Its reads refuse an answer that carries
  * the simulation marker, an authenticated result carries `finality: 'not-established'`, and its receipts keep the Demos labels.
  * Throws TypeError for a `signatureChainId` option, for a passive adapter without a `fetchImpl` function (it has no default), or for a
  * live or passive adapter without `observeIdentity` or a live one without `binding`, and an error with code `tp1_identity_fixture` or `invalid-chain` when the source's pin is a fixture chain or disagrees
@@ -179,7 +178,7 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl: suppliedFetc
   if (passive && typeof suppliedFetch !== 'function') throw new TypeError('a passive adapter needs fetchImpl');
   const fetchImpl = suppliedFetch ?? globalThis.fetch;
   const passiveIdentity = passive ? passiveExpectedIdentity(identityRecord) : null;
-  if (passive && canonicalNodeEndpoint(rpcUrl, { chainIdentity: passiveIdentity }) === null) reject('offline-only', 'passive SR-2 requires a canonical approved endpoint');
+  if (passive && canonicalNodeEndpoint(rpcUrl) === null) reject('offline-only', 'passive SR-2 requires a canonical approved endpoint');
   const endpoint = new URL(rpcUrl);
   if (!passive && (sourceCapability ? rpcUrl !== sourceCapability.pins.endpoint : (endpoint.protocol !== 'http:' || !LITERAL_LOOPBACK.has(endpoint.hostname) || endpoint.username || endpoint.password || endpoint.search || endpoint.hash || endpoint.pathname !== '/'))) {
     reject('offline-only', 'Demos SR-2 requires a literal HTTP loopback root endpoint');
