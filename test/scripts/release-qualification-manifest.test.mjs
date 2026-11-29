@@ -218,19 +218,19 @@ test("non-canonical bytes, unknown keys, duplicate result ids or a manifest abov
   }
 
   const unknownMember = [
-    [(m) => { m.extra = 1; }, "manifest"],
-    [(m) => { m.source.extra = 1; }, "source"],
-    [(m) => { m.toolchain.extra = 1; }, "toolchain"],
-    [(m) => { m.packages[0].extra = 1; }, "packages[0]"],
-    [(m) => { m.pluginRevisions.extra = 1; }, "pluginRevisions"],
-    [(m) => { m.node.extra = 1; }, "node"],
-    [(m) => { m.results[0].extra = 1; }, "results[0]"],
-    [(m) => { m.results[0].record.extra = 1; }, "results[0].record"],
-    [(m) => { m.results[0].record.bindings.extra = 1; }, "results[0].record.bindings"],
-    [(m) => { m.results[0].record.bindings.archives[0].extra = 1; }, "results[0].record.bindings.archives[0]"],
-    [(m) => { m.results[0].record.bindings.pluginRevisions.extra = 1; }, "results[0].record.bindings.pluginRevisions"],
-    [(m) => { m.results[0].record.evidence[0].extra = 1; }, "results[0].record.evidence[0]"],
-    [(m) => { delete m.source.repository; }, "source"],
+    [(m) => { m.extra = 1; }, "manifest.extra"],
+    [(m) => { m.source.extra = 1; }, "source.extra"],
+    [(m) => { m.toolchain.extra = 1; }, "toolchain.extra"],
+    [(m) => { m.packages[0].extra = 1; }, "packages[0].extra"],
+    [(m) => { m.pluginRevisions.extra = 1; }, "pluginRevisions.extra"],
+    [(m) => { m.node.extra = 1; }, "node.extra"],
+    [(m) => { m.results[0].extra = 1; }, "results[0].extra"],
+    [(m) => { m.results[0].record.extra = 1; }, "results[0].record.extra"],
+    [(m) => { m.results[0].record.bindings.extra = 1; }, "results[0].record.bindings.extra"],
+    [(m) => { m.results[0].record.bindings.archives[0].extra = 1; }, "results[0].record.bindings.archives[0].extra"],
+    [(m) => { m.results[0].record.bindings.pluginRevisions.extra = 1; }, "results[0].record.bindings.pluginRevisions.extra"],
+    [(m) => { m.results[0].record.evidence[0].extra = 1; }, "results[0].record.evidence[0].extra"],
+    [(m) => { delete m.source.repository; }, "source.repository"],
     [(m) => { m.packages.reverse(); }, "packages[0].name"],
     [(m) => { m.results.reverse(); }, "results"],
     [(m) => { m.packages = Object.fromEntries(m.packages.map((entry) => [entry.name, entry])); }, "packages"],
@@ -251,8 +251,8 @@ test("non-canonical bytes, unknown keys, duplicate result ids or a manifest abov
 
 test("a manifest cannot name the node to read; an extra endpoint key is refused as unknown", () => {
   for (const key of ["endpoint", "url", "rpcUrl", "host"]) {
-    assertManifestRefused(mutatedBytes((m) => { m.node[key] = "https://node.example"; }), "manifest_malformed", "node");
-    assertManifestRefused(mutatedBytes((m) => { m[key] = "https://node.example"; }), "manifest_malformed", "manifest");
+    assertManifestRefused(mutatedBytes((m) => { m.node[key] = "https://node.example"; }), "manifest_malformed", `node.${key}`);
+    assertManifestRefused(mutatedBytes((m) => { m[key] = "https://node.example"; }), "manifest_malformed", `manifest.${key}`);
   }
 });
 
@@ -439,6 +439,21 @@ test("lockEntryName keeps an alias's explicit name, derives scoped and unscoped 
   assert.throws(() => dependencyGraphIdentity(onlyCore, [{ name: "@kynesyslabs/dacs" }]), TypeError);
 });
 
+test("a missing or unknown member of a record or its testRun is reported at the member's own path", () => {
+  const at = (manifest, kind) => `results[${manifest.results.indexOf(resultOf(manifest, kind))}].record`;
+  for (const kind of REQUIRED_QUALIFICATION_RESULTS) {
+    const probe = validManifest();
+    const path = at(probe, kind);
+    assertManifestRefused(mutatedBytes((m) => { delete resultOf(m, kind).record.cause; }), "manifest_malformed", `${path}.cause`, kind);
+    assertManifestRefused(mutatedBytes((m) => { resultOf(m, kind).record.extra = 1; }), "manifest_malformed", `${path}.extra`, kind);
+  }
+  for (const kind of TEST_RUN_KINDS) {
+    const path = `${at(validManifest(), kind)}.testRun`;
+    assertManifestRefused(mutatedBytes((m) => { resultOf(m, kind).record.testRun.extra = 1; }), "manifest_test_run_invalid", `${path}.extra`, kind);
+    assertManifestRefused(mutatedBytes((m) => { delete resultOf(m, kind).record.testRun.reportSha256; }), "manifest_test_run_invalid", `${path}.reportSha256`, kind);
+  }
+});
+
 test("an r1, r2 or plugin-regression record without its testRun binding, with unknown testRun keys, or passed with zero required checks or fewer passed than required, is refused", () => {
   for (const kind of TEST_RUN_KINDS) {
     const testRun = (m) => resultOf(m, kind).record.testRun;
@@ -469,13 +484,13 @@ test("the validator admits the shared producer shape and refuses missing or misp
   const twoProcess = (m) => resultOf(m, "two-process-run").record;
   const emptyDirectory = (m) => resultOf(m, "empty-directory-install").record;
   const cases = [
-    [(m) => { delete twoProcess(m).scope; }, `results[${indexOf(produced, "two-process-run")}].record`],
-    [(m) => { delete twoProcess(m).skipped; }, `results[${indexOf(produced, "two-process-run")}].record`],
+    [(m) => { delete twoProcess(m).scope; }, `results[${indexOf(produced, "two-process-run")}].record.scope`],
+    [(m) => { delete twoProcess(m).skipped; }, `results[${indexOf(produced, "two-process-run")}].record.skipped`],
     [(m) => { twoProcess(m).scope = "partial"; }, `results[${indexOf(produced, "two-process-run")}].record.scope`],
-    [(m) => { twoProcess(m).nodeVersions = ["v22.22.2", "v24.15.0"]; }, `results[${indexOf(produced, "two-process-run")}].record`],
-    [(m) => { delete emptyDirectory(m).nodeVersions; }, `results[${indexOf(produced, "empty-directory-install")}].record`],
-    [(m) => { Object.assign(emptyDirectory(m), { scope: "full", skipped: 0 }); }, `results[${indexOf(produced, "empty-directory-install")}].record`],
-    [(m) => { resultOf(m, "node-operation:fee").record.testRun = clone(resultOf(m, "r1").record.testRun); }, `results[${indexOf(produced, "node-operation:fee")}].record`],
+    [(m) => { twoProcess(m).nodeVersions = ["v22.22.2", "v24.15.0"]; }, `results[${indexOf(produced, "two-process-run")}].record.nodeVersions`],
+    [(m) => { delete emptyDirectory(m).nodeVersions; }, `results[${indexOf(produced, "empty-directory-install")}].record.nodeVersions`],
+    [(m) => { Object.assign(emptyDirectory(m), { scope: "full", skipped: 0 }); }, `results[${indexOf(produced, "empty-directory-install")}].record.scope`],
+    [(m) => { resultOf(m, "node-operation:fee").record.testRun = clone(resultOf(m, "r1").record.testRun); }, `results[${indexOf(produced, "node-operation:fee")}].record.testRun`],
   ];
   for (const [change, path] of cases) assertManifestRefused(mutatedBytes(change), "manifest_malformed", path);
 });
@@ -685,4 +700,32 @@ test("the module writes no file", async () => {
   await admitConsumedGraphs({ manifest, receiptsDirectory });
   await assertRejected(admitConsumedGraphs({ manifest, receiptsDirectory: join(receiptsDirectory, "absent") }), "graph_receipt_unreadable");
   assert.deepEqual(await Promise.all(watched.map(snapshot)), before);
+});
+
+test("the loopback registry answers a pinned upstream package from one abbreviated packument read, cut down to the pinned versions", async () => {
+  const name = "example-upstream";
+  const base = "https://registry.npmjs.org/";
+  const pinnedIntegrity = `sha512-${"A".repeat(86)}==`;
+  const version = (number, integrity) => ({ name, version: number, dist: { integrity, tarball: `${base}${name}/-/${name}-${number}.tgz` } });
+  const document = { name, versions: { "1.0.0": version("1.0.0", pinnedIntegrity), "2.0.0": version("2.0.0", `sha512-${"B".repeat(86)}==`) } };
+  const realFetch = globalThis.fetch;
+  const upstreamReads = [];
+  globalThis.fetch = async (url, options) => {
+    if (!String(url).startsWith(base)) return realFetch(url, options);
+    upstreamReads.push({ url: String(url), accept: options?.headers?.accept });
+    return String(url) === `${base}${name}` ? new Response(JSON.stringify(document)) : new Response("{}", { status: 404 });
+  };
+  const registry = await startLoopbackNpmRegistry({ upstream: [{ name, version: "1.0.0", resolved: `${base}${name}/-/${name}-1.0.0.tgz`, integrity: pinnedIntegrity }] });
+  try {
+    const answer = await realFetch(`${registry.url}${name}`);
+    assert.equal(answer.status, 200);
+    const served = await answer.json();
+    assert.deepEqual(Object.keys(served.versions), ["1.0.0"]);
+    assert.equal(served.versions["1.0.0"].dist.tarball, `${registry.url}${name}/-/1.0.0.tgz`);
+    assert.deepEqual(upstreamReads, [{ url: `${base}${name}`, accept: "application/vnd.npm.install-v1+json" }]);
+    assert.deepEqual(registry.failures, []);
+  } finally {
+    globalThis.fetch = realFetch;
+    await registry.close();
+  }
 });

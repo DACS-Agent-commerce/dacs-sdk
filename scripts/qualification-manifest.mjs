@@ -76,10 +76,10 @@ const isPlainObject = (value) => value !== null && typeof value === "object" && 
 const malformed = (path, problem) => refuse("manifest_malformed", `${path} ${problem}`, { detail: { path } });
 
 function expectObject(value, path, keys, code = "manifest_malformed") {
-  const fail = (problem) => refuse(code, `${path} ${problem}`, { detail: { path } });
-  if (!isPlainObject(value)) fail("must be an object");
-  for (const key of Object.keys(value)) if (!keys.includes(key)) fail(`has unknown member ${key}`);
-  for (const key of keys) if (!Object.hasOwn(value, key)) fail(`is missing ${key}`);
+  const fail = (at, problem) => refuse(code, `${at} ${problem}`, { detail: { path: at } });
+  if (!isPlainObject(value)) fail(path, "must be an object");
+  for (const key of Object.keys(value)) if (!keys.includes(key)) fail(`${path}.${key}`, "is not a member of its object");
+  for (const key of keys) if (!Object.hasOwn(value, key)) fail(`${path}.${key}`, "is missing");
   return value;
 }
 
@@ -164,8 +164,8 @@ function checkRecord(record, path) {
   if (!isPlainObject(record)) malformed(path, "must be an object");
   expectOneOf(record.kind, `${path}.kind`, REQUIRED_QUALIFICATION_RESULTS);
   const keys = [...RECORD_KEYS, ...(TEST_RUN_KINDS.has(record.kind) ? ["testRun"] : []), ...(KIND_KEYS[record.kind] ?? [])];
-  for (const key of Object.keys(record)) if (!keys.includes(key)) malformed(path, `has unknown member ${key}`);
-  for (const key of RECORD_KEYS.concat(KIND_KEYS[record.kind] ?? [])) if (!Object.hasOwn(record, key)) malformed(path, `is missing ${key}`);
+  for (const key of Object.keys(record)) if (!keys.includes(key)) malformed(`${path}.${key}`, "is not a member of its object");
+  for (const key of RECORD_KEYS.concat(KIND_KEYS[record.kind] ?? [])) if (!Object.hasOwn(record, key)) malformed(`${path}.${key}`, "is missing");
   expectString(record.id, `${path}.id`, RECORD_ID);
   expectOneOf(record.status, `${path}.status`, ["passed", "failed"]);
   expectOneOf(record.authority, `${path}.authority`, ["production", "fixture"]);
