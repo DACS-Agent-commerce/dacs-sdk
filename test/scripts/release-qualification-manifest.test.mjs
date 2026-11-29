@@ -702,18 +702,19 @@ test("the module writes no file", async () => {
   assert.deepEqual(await Promise.all(watched.map(snapshot)), before);
 });
 
-test("the loopback registry answers a pinned upstream package from one abbreviated packument read, cut down to the pinned versions", async () => {
+test("the loopback registry answers a pinned upstream package from the pinned version's own document only", async () => {
   const name = "example-upstream";
   const base = "https://registry.npmjs.org/";
   const pinnedIntegrity = `sha512-${"A".repeat(86)}==`;
   const version = (number, integrity) => ({ name, version: number, dist: { integrity, tarball: `${base}${name}/-/${name}-${number}.tgz` } });
-  const document = { name, versions: { "1.0.0": version("1.0.0", pinnedIntegrity), "2.0.0": version("2.0.0", `sha512-${"B".repeat(86)}==`) } };
+  const documents = { "1.0.0": version("1.0.0", pinnedIntegrity), "2.0.0": version("2.0.0", `sha512-${"B".repeat(86)}==`) };
   const realFetch = globalThis.fetch;
   const upstreamReads = [];
   globalThis.fetch = async (url, options) => {
     if (!String(url).startsWith(base)) return realFetch(url, options);
-    upstreamReads.push({ url: String(url), accept: options?.headers?.accept });
-    return String(url) === `${base}${name}` ? new Response(JSON.stringify(document)) : new Response("{}", { status: 404 });
+    upstreamReads.push(String(url));
+    const document = documents[String(url).slice(`${base}${name}/`.length)];
+    return document ? new Response(JSON.stringify(document)) : new Response("{}", { status: 404 });
   };
   const registry = await startLoopbackNpmRegistry({ upstream: [{ name, version: "1.0.0", resolved: `${base}${name}/-/${name}-1.0.0.tgz`, integrity: pinnedIntegrity }] });
   try {
@@ -722,7 +723,7 @@ test("the loopback registry answers a pinned upstream package from one abbreviat
     const served = await answer.json();
     assert.deepEqual(Object.keys(served.versions), ["1.0.0"]);
     assert.equal(served.versions["1.0.0"].dist.tarball, `${registry.url}${name}/-/1.0.0.tgz`);
-    assert.deepEqual(upstreamReads, [{ url: `${base}${name}`, accept: "application/vnd.npm.install-v1+json" }]);
+    assert.deepEqual(upstreamReads, [`${base}${name}/1.0.0`]);
     assert.deepEqual(registry.failures, []);
   } finally {
     globalThis.fetch = realFetch;
@@ -730,10 +731,10 @@ test("the loopback registry answers a pinned upstream package from one abbreviat
   }
 });
 
-test("the loopback registry refuses an upstream packument above its 16 MiB limit and serves one just below it", async () => {
+test("the loopback registry refuses an upstream version document above its 8 MiB limit and serves one of exactly the limit", async () => {
   const name = "example-large";
   const base = "https://registry.npmjs.org/";
-  const limit = 16 * 1024 * 1024;
+  const limit = 8 * 1024 * 1024;
   const integrity = `sha512-${"A".repeat(86)}==`;
   const stream = (bytes) => new ReadableStream({
     start(controller) {
@@ -741,7 +742,7 @@ test("the loopback registry refuses an upstream packument above its 16 MiB limit
       controller.close();
     },
   });
-  const document = JSON.stringify({ name, versions: { "1.0.0": { name, version: "1.0.0", dist: { integrity, tarball: `${base}${name}/-/${name}-1.0.0.tgz` } } } });
+  const document = JSON.stringify({ name, version: "1.0.0", dist: { integrity, tarball: `${base}${name}/-/${name}-1.0.0.tgz` } });
   const padded = Buffer.concat([Buffer.from(document), Buffer.alloc(limit - document.length, 32)]);
   const realFetch = globalThis.fetch;
   let answerBytes;
@@ -750,9 +751,9 @@ test("the loopback registry refuses an upstream packument above its 16 MiB limit
   try {
     answerBytes = stream(limit + 1);
     assert.equal((await realFetch(`${registry.url}${name}`)).status, 502);
-    assert.deepEqual(registry.failures, [`${base}${name} is over ${limit} bytes`]);
+    assert.deepEqual(registry.failures, [`${base}${name}/1.0.0 is over ${limit} bytes`]);
     answerBytes = padded;
-    // A packument of exactly the limit is served; a new registry reads it afresh.
+    // A document of exactly the limit is served; a new registry reads it afresh.
     const second = await startLoopbackNpmRegistry({ upstream: [{ name, version: "1.0.0", resolved: `${base}${name}/-/${name}-1.0.0.tgz`, integrity }] });
     try {
       assert.equal((await realFetch(`${second.url}${name}`)).status, 200);
