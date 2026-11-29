@@ -5,6 +5,7 @@ import test, { mock } from 'node:test';
 import assert from 'node:assert/strict';
 import dns from 'node:dns';
 import { spawnSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
 import { setImmediate as nextTurn } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { listingAddress, sha256Hex } from '@kynesyslabs/dacs';
@@ -99,6 +100,22 @@ function readerWorld(t, { endpoint = HTTPS_ROOT, ...listingOptions } = {}) {
 const passiveAdapter = (node, options = {}) => createDemosSr2Adapter({ rpcUrl: HTTPS_ROOT, journal: createInMemoryDemosSr2Journal(), fetchImpl: node.fetch,
   identityRecord: RECORD, observeIdentity: async () => CHAIN, ...options });
 
+// The approved node's recorded identity answers: block zero is its four-field error; the string "0" read, block one and block two follow.
+const recordedBody = (file) => JSON.parse(JSON.parse(readFileSync(new URL(`../../../conformance/${file}`, import.meta.url))).body);
+const RECORDED = Object.freeze({ 0: recordedBody('tp1-node-observations/block0-2026-10-20.json'), 1: recordedBody('tp1-node-observations/block1-2026-10-20.json'),
+  2: recordedBody('tp1-node-observations-2026-11-08/block2-2026-11-08.json'), genesis: recordedBody('tp1-node-observations/genesis-string-zero-2026-10-20.json') });
+// Answers the identity reads with the recorded bodies until block two has been served, then leaves the node's other answers alone.
+function recordIdentityReads(node, change = () => {}) {
+  let done = false;
+  node.respond = ({ message, call }) => {
+    if (done || message !== 'getBlockByNumber') return undefined;
+    const height = call.data.blockNumber, body = structuredClone(height === '0' ? RECORDED.genesis : RECORDED[height]);
+    change(body, height);
+    done = height === 2;
+    return json(body);
+  };
+}
+
 const refusal = (promise) => promise.then(() => assert.fail('expected a refusal'), (error) => error);
 
 test('a Listing published on the bound chain reads back with its receipt, and the reader opens no journal, wallet or anchor', async (t) => {
@@ -134,6 +151,28 @@ test('a Listing published on the bound chain reads back with its receipt, and th
   const closure = JSON.parse(child.stdout.trim().split('\n').at(-1));
   assert.ok(closure.some((url) => url.endsWith('/demos-sr2-adapter.mjs')), 'the hook saw the reader\'s own imports');
   assert.deepEqual(closure.filter((url) => /node:sqlite|better-sqlite3|durable-journal\.mjs|seller-node-wallet\.mjs|seller-wallet-session\.mjs|artifact-anchor\.mjs|seller-key\.mjs/.test(url)), []);
+});
+
+test('the approved node\'s recorded four-field block-zero error, block one and block two authenticate the chain, and the Listing then reads back', async (t) => {
+  const { published, node, read } = readerWorld(t);
+  recordIdentityReads(node);
+  const result = await read();
+  assert.deepEqual(result.listing, published.listing);
+  assert.equal(result.demosEvidence.chainIdentity, CHAIN);
+  assert.equal(RECORDED[1].response.content.previousHash, CHAIN);
+  const heights = node.calls.filter((message) => message === 'getBlockByNumber').length;
+  assert.ok(heights >= 4, 'block zero, the string zero read, block one and block two were read');
+
+  // The earlier two-field answer is not the recorded one: it, a changed block one and a changed block two each refuse before any Listing read.
+  for (const [change, label] of [[(body, height) => { if (height === 0) for (const key of ['require_reply', 'extra']) delete body[key]; }, 'two-field block zero'],
+    [(body, height) => { if (height === 1) body.response.content.previousHash = 'd'.repeat(64); }, 'block one of another chain'],
+    [(body, height) => { if (height === 2) body.response.hash = 'd'.repeat(64); }, 'block two of another hash']]) {
+    const refused = readerWorld(t);
+    recordIdentityReads(refused.node, change);
+    const error = await refusal(refused.read());
+    assert.equal(error.code, 'indeterminate', label);
+    assert.ok(!refused.node.calls.some((message) => message !== 'getBlockByNumber'), `${label}: nothing but identity reads`);
+  }
 });
 
 test('with the signed Listing CREATE projection retaining the approved `network` and `chainIdentity`, Node2\'s confirmed executed CREATE omitting both, and the native read and inclusion otherwise valid, the public passive reader authenticates the Listing and receipt; removing the passive comparison restoration makes this test fail `invalid`', async (t) => {

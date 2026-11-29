@@ -213,7 +213,7 @@ Anything else throws `NetworkBindingError` `rpc_endpoint_invalid`, synchronously
 
 ## Delivery transport
 
-`@kynesyslabs/dacs-client/wallet/devnet-delivery-transport` exports only `createDevnetDeliveryTransport({admission, ...transportOptions})`. It requires `admission: {binding, currentLocal}` of the transport owner's connection (`TypeError('admission_required')` before anything is built) and the exact SettlementEvidence and Deliverable publication policies with a TEST or token authority (`DEVNET_SETTLEMENT_POLICY` and `DEVNET_DELIVERY_POLICY` are on `./node-wallet`). It returns only the held transport facade described under the node wallet session below: its active members reject `profile_not_admitted` until purchase actions are admitted, and it passes `isDevnetSettlementTransport`.
+`@kynesyslabs/dacs-client/wallet/devnet-delivery-transport` exports only `createDevnetDeliveryTransport({admission, ...transportOptions})`. It requires `admission: {binding, currentLocal}` of the transport owner's connection (`TypeError('admission_required')` before anything is built, and `TypeError('admission_owner_mismatch')` when its current connection or binding is not the transport owner's connection or the `authorityBinding`) and the exact SettlementEvidence and Deliverable publication policies with a TEST or token authority (`DEVNET_SETTLEMENT_POLICY` and `DEVNET_DELIVERY_POLICY` are on `./node-wallet`). It returns only the held transport facade described under the node wallet session below: its active members reject `profile_not_admitted` until purchase actions are admitted, and it passes `isDevnetSettlementTransport`.
 
 ## Read-only Listing verifier
 
