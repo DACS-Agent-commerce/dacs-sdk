@@ -313,8 +313,10 @@ npm run dacs:down
 ## The record
 
 `record` observes the run as it is now and writes `<run>/record.json` (mode `0600`, replaced on a
-rerun). It removes any earlier `record.json` before it reads the run state, so a rerun that fails
-leaves no record behind. It also prints the record as one JSON line. It makes no Demos, EVM or
+rerun). After it accepts the run directory, it removes any earlier `record.json` before it reads the
+run state, so a rerun that fails after that removal leaves no record behind. A rerun refused for an
+argument or for the run directory stops before the removal and leaves the earlier file in place. It
+also prints the record as one JSON line. It makes no Demos, EVM or
 payment write, and writes no readiness record or doctor report.
 
 - **What it reads.** The public values in `project/.env`; the tarball hashes against the ones `init`
