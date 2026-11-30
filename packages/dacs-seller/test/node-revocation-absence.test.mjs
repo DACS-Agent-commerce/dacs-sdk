@@ -1,15 +1,18 @@
 // The optional storage-proof and finalized-head reads of the seller's revocation surface reader. With an operator's trusted finality,
 // a marker the SR-2 adapter authenticated has its native address asked for a storage proof and the node for its finalized head,
-// through the bound source; the replies are discarded, so no reply can turn a revoked or unavailable surface into an admission.
+// through the bound source; the proof verifier's verdict on the replies goes to the diagnostics sink and changes no surface, so no
+// reply can turn a revoked or unavailable surface into an admission.
 // The marker is served by the SR-2 readback fixture; the optional reads go to a scripted answer or through the real source
 // transport to the client's scripted node.
 import test, { mock } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/wire';
 import { jsonResponse, ok, replayNode } from './helpers/seller-node-wallet-world.mjs';
 
 const { canonicalize, contentHash, encodeAddressSegment, logicalToStorageProgramName, sha256Hex, signComponentArtifact } = await import('@kynesyslabs/dacs');
 const { markerWorld } = await import('./helpers/revocation-marker-world.mjs');
+const { pinOf, vectorWorld } = await import('./helpers/revocation-vector-world.mjs');
 const { walletSessionWorld, LISTING_PIN } = await import('./helpers/seller-wallet-session-world.mjs');
 const { enrollment } = await import('./helpers/kit-wallet-session.mjs');
 const { NOW, JOB } = await import('./helpers/protocol-fixture.mjs');
@@ -279,8 +282,8 @@ test('one-address non-membership after authenticated positive read never admits 
 });
 
 // A finalized production port whose node serves the port seller's own revocation marker, written by the port's key in a CREATE
-// the SR-2 adapter authenticates, and answers the optional reads; `options` are added to the port's options.
-async function markerPort(t, options) {
+// the SR-2 adapter authenticates, and answers the optional reads with `answers`; `options` are added to the port's options.
+async function markerPort(t, options, answers = answeredPair) {
   const node = replayNode(), relay = node.fetch;
   let fixture = null;
   node.fetch = (url, init) => (fixture && new URL(url).pathname.startsWith('/storage-program/') ? fixture.fetchImpl(url, init) : relay(url, init));
@@ -304,7 +307,7 @@ async function markerPort(t, options) {
     if (message === 'searchStoragePrograms') return jsonResponse(ok(fixture.state.rows));
     if (message === 'getTxByHash') return jsonResponse(ok(fixture.tx));
     if (message === 'getBlockByNumber' && data.blockNumber === 1) return jsonResponse(ok(fixture.block));
-    return answeredPair[message]?.(row);
+    return answers[message]?.(row);
   };
   return Object.assign(world, { storageAddress });
 }
@@ -329,4 +332,151 @@ test('missing production trust sends no proof or head RPC and keeps revoked 409 
     const sent = world.node.calls.filter((row) => PROOF_MESSAGES.includes(messageOf(row.body))).map((row) => row.body);
     assert.deepEqual(sent, trustedFinality === undefined ? [] : [proofRequest(world.storageAddress), HEAD_REQUEST]);
   }
+});
+
+// The stored vector whose membership proof, finalized head and pin all agree, and the non-membership vector with a head built
+// from its own anchor (the stored non-membership vectors carry no head).
+const MATCHING = VECTORS['head-matching'], ABSENT = VECTORS['nonmembership-other-leaf'];
+const ABSENT_HEAD = Object.freeze({ number: ABSENT.reply.anchor.number, hash: ABSENT.reply.anchor.hash, nodeSynced: true, checkedThroughBlock: ABSENT.reply.anchor.number });
+// The node answers the two optional reads as 200 envelopes of `proof` and `head`.
+const servedPair = (proof, head) => ({ getStorageProof: () => jsonResponse(ok(proof)), getFinalizedHead: () => jsonResponse(ok(head)) });
+// A diagnostics sink that keeps every entry it receives in `seen`.
+function recordingSink() {
+  const seen = [];
+  return Object.assign((entry) => { seen.push(entry); }, { seen });
+}
+const unprovenBecause = (proofCause) => [{ code: 'revocation_proof_unproven', proofCause }];
+
+test('a verified membership proof is reported and the Listing stays revoked', async (t) => {
+  const world = await vectorWorld(t), sink = recordingSink();
+  const unpinned = await surfacesOf(world.readers(), world);
+  const outcomes = throughSourceTransport(world, servedPair(MATCHING.reply, MATCHING.head));
+  const pinned = await surfacesOf(world.readers({ trustedFinality: pinOf(MATCHING, world.chainIdentity), diagnostics: sink }), world);
+  assert.deepEqual(outcomes, ['ok', 'ok'], 'both replies came through the real source transport');
+  assertExactPair(world, world.fixture.native.storageAddress);
+  assert.equal(pinned[0].status, 'revoked');
+  assert.deepEqual(pinned, unpinned, 'the verdict changes nothing in the surface');
+  assert.deepEqual(sink.seen, [{ code: 'revocation_proof_present' }]);
+});
+
+test('no pinned finality means no proof read, no head read and no verifier call', async (t) => {
+  for (const [name, change] of [['revoked', () => {}], ['unavailable', (f) => { f.state.rows = []; }]]) {
+    const world = await vectorWorld(t, { change }), sink = recordingSink();
+    throughSourceTransport(world, servedPair(MATCHING.reply, MATCHING.head));
+    const [surface] = await surfacesOf(world.readers({ diagnostics: sink }), world);
+    assert.equal(name === 'revoked' ? surface.status : surface.readStatus, name);
+    assert.deepEqual([optionalReads(world).length, world.node.reads.filter((message) => PROOF_MESSAGES.includes(message)).length], [0, 0], name);
+    assert.deepEqual(sink.seen, [], `${name}: no verdict was formed`);
+  }
+});
+
+test('an unproven proof is reported with its cause and never weakens a revoked Listing', async (t) => {
+  const withoutParent = structuredClone(MATCHING.reply);
+  delete withoutParent.anchorParent;
+  const otherChain = sha256Hex('TEST another chain');
+  const legs = [
+    ['chain_mismatch', () => pinOf(MATCHING, otherChain), MATCHING.reply, MATCHING.head],
+    ['checkpoint_mismatch', (chain) => { const pin = pinOf(MATCHING, chain); pin.checkpoint.height += 1; return pin; }, MATCHING.reply, MATCHING.head],
+    ['head_mismatch', (chain) => pinOf(MATCHING, chain), MATCHING.reply, NEWER_HEAD],
+    ['proof_malformed', (chain) => pinOf(MATCHING, chain), withoutParent, MATCHING.head],
+    ['marker_address_determinism_unresolved', (chain) => pinOf(ABSENT, chain), ABSENT.reply, ABSENT_HEAD],
+  ];
+  for (const [cause, pin, proof, head] of legs) {
+    const world = await vectorWorld(t), sink = recordingSink();
+    throughSourceTransport(world, servedPair(proof, head));
+    const [surface] = await surfacesOf(world.readers({ trustedFinality: pin(world.chainIdentity), diagnostics: sink }), world);
+    assert.deepEqual([surface.status, surface.readStatus], ['revoked', 'ok'], cause);
+    assert.deepEqual(sink.seen, unprovenBecause(cause), cause);
+  }
+});
+
+test('a marker that does not read back is never admitted, whatever the node says about its address', async (t) => {
+  // Each miss: the node would answer the optional reads with a non-membership proof of the stored address.
+  const nodeSays = (world, otherPath = () => undefined) => {
+    world.answer = (path, body) => (PROOF_MESSAGES.includes(messageOf(body)) ? ok(messageOf(body) === 'getStorageProof' ? ABSENT.reply : ABSENT_HEAD) : otherPath(path));
+  };
+  const duplicateOwner = (f) => { f.state.rows = [...f.state.rows, { programName: f.native.programName, storageAddress: OTHER_ADDRESS }]; };
+  const misses = [['name-index-miss', { change: (f) => { f.state.rows = []; } }], ['native-address-miss', { storageMiss: true }], ['indeterminate', { change: duplicateOwner }]];
+  for (const [reason, options] of misses) {
+    const world = await vectorWorld(t, options), sink = recordingSink();
+    nodeSays(world, (path) => (path === `/storage-program/${OTHER_ADDRESS}` ? { ...structuredClone(world.fixture.native), storageAddress: OTHER_ADDRESS } : undefined));
+    assert.deepEqual(await surfacesOf(world.readers({ trustedFinality: pinOf(ABSENT, world.chainIdentity), diagnostics: sink }), world), UNAVAILABLE(reason), reason);
+    assert.deepEqual([optionalReads(world).length, sink.seen], [0, []], reason);
+  }
+  // A marker that reads back, with the node proving the address empty, stays revoked: no non-membership proof admits.
+  const world = await vectorWorld(t), sink = recordingSink();
+  nodeSays(world);
+  const [surface] = await surfacesOf(world.readers({ trustedFinality: pinOf(ABSENT, world.chainIdentity), diagnostics: sink }), world);
+  assert.equal(surface.status, 'revoked');
+  assert.deepEqual(sink.seen, unprovenBecause('marker_address_determinism_unresolved'));
+});
+
+test('failed proof reads report nothing and keep the revoked surface in time', async (t) => {
+  const pinned = async (world, sink) => surfacesOf(world.readers({ trustedFinality: pinOf(MATCHING, world.chainIdentity), diagnostics: sink }), world);
+  const failed = await vectorWorld(t), failedSink = recordingSink();
+  scripted(failed, { getStorageProof: () => { throw Object.assign(new Error('TEST proof read failed'), { code: 'TEST_TRANSPORT' }); } });
+  assert.equal((await pinned(failed, failedSink))[0].status, 'revoked');
+  const oversized = await vectorWorld(t), oversizedSink = recordingSink();
+  const sized = throughSourceTransport(oversized, { ...servedPair(MATCHING.reply, MATCHING.head), getStorageProof: () => sizedReply(PROOF_READ_MAX_BYTES + 1) });
+  assert.equal((await pinned(oversized, oversizedSink))[0].status, 'revoked');
+  assert.ok(sized.length === 1 && /exceeds byte limit/.test(sized[0].message), 'the reply over 64 KiB was refused before decoding');
+  assert.deepEqual([failedSink.seen, oversizedSink.seen], [[], []]);
+
+  const held = await vectorWorld(t), heldSink = recordingSink();
+  scripted(held, { getStorageProof: () => new Promise(() => {}) });
+  mock.timers.enable({ apis: ['setTimeout'] });
+  t.after(() => mock.timers.reset());
+  const surfaces = watched(pinned(held, heldSink));
+  await flush();
+  mock.timers.tick(1_499); await flush();
+  assert.equal(surfaces.done, false, 'the pair still has time before 1,500 ms');
+  mock.timers.tick(1); await flush();
+  assert.equal(surfaces.value?.[0].status, 'revoked', 'the timed-out pair ends inside the surface cap');
+  assert.deepEqual(heldSink.seen, []);
+});
+
+test('a diagnostics sink that throws changes nothing', async (t) => {
+  const world = await vectorWorld(t);
+  const unpinned = await surfacesOf(world.readers(), world);
+  throughSourceTransport(world, servedPair(MATCHING.reply, MATCHING.head));
+  let reports = 0;
+  const throwing = () => { reports += 1; throw new Error('TEST sink failed'); };
+  assert.deepEqual(await surfacesOf(world.readers({ trustedFinality: pinOf(MATCHING, world.chainIdentity), diagnostics: throwing }), world), unpinned);
+  assert.equal(reports, 1);
+});
+
+test('a reply that is not a successful node envelope ends the pair and reports nothing', async (t) => {
+  const answer = (envelope) => () => jsonResponse(envelope);
+  const legs = {
+    'a 403 proof envelope': { getStorageProof: answer({ result: 403, response: MATCHING.reply }), getFinalizedHead: answer(ok(MATCHING.head)) },
+    'a 500 head envelope': { getStorageProof: answer(ok(MATCHING.reply)), getFinalizedHead: answer({ result: 500, response: MATCHING.head }) },
+    'a 200 envelope with no response': { getStorageProof: answer({ result: 200 }), getFinalizedHead: answer(ok(MATCHING.head)) },
+    'a string response': { getStorageProof: answer(ok('TEST not a proof')), getFinalizedHead: answer(ok(MATCHING.head)) },
+    'an array response': { getStorageProof: answer(ok([MATCHING.reply])), getFinalizedHead: answer(ok(MATCHING.head)) },
+    'a null response': { getStorageProof: answer(ok(null)), getFinalizedHead: answer(ok(MATCHING.head)) },
+    'a bare proof with no envelope': { getStorageProof: answer(MATCHING.reply), getFinalizedHead: answer(ok(MATCHING.head)) },
+  };
+  for (const [name, answers] of Object.entries(legs)) {
+    const world = await vectorWorld(t), sink = recordingSink();
+    throughSourceTransport(world, answers);
+    const [surface] = await surfacesOf(world.readers({ trustedFinality: pinOf(MATCHING, world.chainIdentity), diagnostics: sink }), world);
+    assert.deepEqual([surface.status, sink.seen], ['revoked', []], name);
+    const heads = optionalReads(world).filter(({ body }) => messageOf(body) === 'getFinalizedHead').length;
+    assert.equal(heads, name === 'a 500 head envelope' ? 1 : 0, `${name}: a refused proof leg sends no head read`);
+  }
+});
+
+test('the wallet session passes its diagnostics sink and pin to the reader', async (t) => {
+  // The port's own seller wrote the served marker, so the stored proof commits another writer's record.
+  const trustedFinality = pinOf(MATCHING, TP1_APPROVED_IDENTITY_RECORD.chainIdentity), bindings = [];
+  for (const withSink of [true, false]) {
+    const sink = recordingSink();
+    const world = await markerPort(t, { trustedFinality, ...(withSink ? { diagnostics: sink } : {}) }, servedPair(MATCHING.reply, MATCHING.head));
+    const reported = sink.seen.length;
+    const [surface] = await world.port.sessionAdmission.readRevocationSurfaces({ jobId: JOB, listingPin: LISTING_PIN }, LIMITS);
+    assert.deepEqual([surface.status, surface.readStatus], ['revoked', 'ok']);
+    assert.deepEqual(sink.seen.slice(reported), withSink ? unprovenBecause('marker_mismatch') : []);
+    bindings.push(surface.binding);
+  }
+  assert.deepEqual(bindings[0], bindings[1], 'the reported verdict changes nothing in the surface');
 });

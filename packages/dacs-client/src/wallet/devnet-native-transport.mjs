@@ -191,6 +191,9 @@ export function agreementProfileFor(expected, publicOrigin) {
 /** nativeWalletLaneKey(pins, address) returns the journal key of the native write lane every native write of `address` takes (effect-history.mjs). */
 export { nativeWalletLaneKey };
 
+/** decodeSignedTransaction(bytes) returns the transaction a dispatch history `signed` record holds: its base64 bytes as UTF-8 JSON. Throws for bytes that are not. Package-internal. */
+export const decodeSignedTransaction = (bytes) => JSON.parse(Buffer.from(bytes, 'base64').toString('utf8'));
+
 // transportOwner owns the ACTUAL endpoint/connection. acquireConnectionFence()
 // returns { context, release() }, holding that connection until release; its
 // { address } argument names the wallet the fence is for, if any. The
@@ -532,7 +535,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
     const signed=records.find((record) => record.state === 'signed');
     if(!signed) return unavailable('the history holds no signed record of this operation on this lane');
     let tx;
-    try { tx=JSON.parse(Buffer.from(signed.bytes,'base64').toString('utf8')); } catch(cause) { return unavailable('the signed record is not a transaction',cause); }
+    try { tx=decodeSignedTransaction(signed.bytes); } catch(cause) { return unavailable('the signed record is not a transaction',cause); }
     if(tx?.hash !== hash || !ADDRESS.test(tx.content?.from ?? '') || lane(tx.content.from) !== laneKey) fail('reopen_scope_invalid','the capability names no retained native transaction of this operation and lane');
     const artifactHash=sha(JSON.stringify(tx));
     if(records.some((record) => record.artifactHash !== artifactHash)) return unavailable('the operation holds more than one artifact on this lane');
