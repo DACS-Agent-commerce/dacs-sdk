@@ -2,10 +2,9 @@
 // journal: the construction checks, the binding check, the approved pins, the client's effect boundary and the inner
 // native transport. It holds no key, signs nothing and loads no demosdk. Not in the package `exports` map.
 import { POSITIVE_OS_AMOUNT } from '../public-admission.mjs';
-import { approvedSourcePolicy, checkAdmission, checkConstruction, readExpectedPins } from './approved-record-pins.mjs';
+import { approvedSourcePolicy, checkAdmission, checkConstruction, hasOnlyDataMembers, readExpectedPins } from './approved-record-pins.mjs';
 import { createDevnetAgreementTransport } from './devnet-native-transport.mjs';
 import { JOURNAL_METHODS } from './keystore-wallet-opener.mjs';
-import { hasKeys } from './payload-helpers.mjs';
 import { finalizeEffectBoundary } from './shared-wallet-effect-boundary.mjs';
 
 const KEYLESS_OPTION_NAMES = ['admission', 'owner', 'journal', 'stopped', 'feeCeilingOs'];
@@ -13,7 +12,7 @@ const KEYLESS_OWNER_METHODS = ['currentLocal', 'getContext', 'acquireConnectionF
 
 // The construction checks after the admission shape, in order; none of them calls the owner or the journal.
 function checkKeylessOptions(options) {
-  if (!hasKeys(options, KEYLESS_OPTION_NAMES)) throw new TypeError('keyless_relay_options_invalid');
+  if (!hasOnlyDataMembers(options, KEYLESS_OPTION_NAMES)) throw new TypeError('keyless_relay_options_invalid');
   const { owner, journal, stopped, feeCeilingOs } = options;
   if (typeof feeCeilingOs !== 'string' || !POSITIVE_OS_AMOUNT.test(feeCeilingOs)) throw new TypeError('keyless_relay_fee_ceiling_invalid');
   if (typeof stopped !== 'function') throw new TypeError('keyless_relay_stop_invalid');
