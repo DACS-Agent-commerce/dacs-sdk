@@ -300,7 +300,8 @@ function retainedListingApproval(tx, totalOs) {
  * (amount plus the three signed fees) must read; `approve(request)` must answer exactly true for the exact request of those bytes;
  * then, on the session's wallet nonce lane, `runCreate` opens one paid pass (`debitOs` that debit, with `currentAuthorization`)
  * in which the client's one-use reopen is registered for the operation and sends the bytes: it reads their whole history again,
- * refuses outcome_unknown unless nothing can have been sent, asks the node for one fresh confirmation and broadcasts it. No
+ * refuses outcome_unknown unless nothing can have been sent, then broadcasts the confirmation the node already acknowledged for
+ * the bytes or, when it acknowledged none, the one it gives when asked once. No
  * transaction is signed; `signer` signs only RPC authentication. Resolves the broadcast answer. Throws TypeError for a session no
  * port finalized. Rejects listing_publication_unresolved{history-unavailable} for no retained CREATE or an unreadable debit,
  * not-authorized for any other approval answer (nothing registered or sent), or the pass's or reopen's first refusal.

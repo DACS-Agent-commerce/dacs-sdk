@@ -62,8 +62,8 @@ function signedScope(envelope) {
 /**
  * Returns `{enter(header), current(jobId)}`: the bootstrap scopes of one seller and Listing, at most `maxConcurrent` live.
  * `enter(header)`, called once per request before any wire call, reads the envelope header within the wire's limit and
- * verifies the buyer's signature (the buyer wallet's on a delegation, else the buyer's on the request). When the signed payload
- * names this seller and Listing and the job's row (`retainedJob(jobId)`) is not `compensating` or `aborted`, it registers
+ * verifies the buyer's signature (the buyer wallet's on a delegation, else the buyer's on the request). When the Listing pin has
+ * a content hash, the signed payload names this seller and Listing and the job's row (`retainedJob(jobId)`) is not `compensating` or `aborted`, it registers
  * `{jobId, buyer, seller, listingPin}` for the calling request and returns a handle whose `end()` ends it. Anything else registers
  * nothing, and the wire refuses the request with its own code. Throws WireError `peer_delegation_signature_invalid` or
  * `peer_signature_invalid` (401) when the signature does not verify. `current(jobId)` returns the calling request's live scope
@@ -80,7 +80,8 @@ export function createBootstrapScopes({ sellerClaim, listingPin, retainedJob, ma
     enter(header) {
       const envelope = readEnvelope(header);
       const signed = envelope === null ? null : signedScope(envelope);
-      if (signed === null || signed.seller !== sellerClaim || canonicalize(signed.listingPin ?? null) !== pinText || live.size >= maxConcurrent
+      // A pin without a content hash names a Listing not yet published: no buyer's delegation opens a scope under it.
+      if (signed === null || signed.seller !== sellerClaim || typeof listingPin.contentHash !== 'string' || canonicalize(signed.listingPin ?? null) !== pinText || live.size >= maxConcurrent
         || REVOKED_STATES.includes(retainedJob(signed.jobId)?.state)) return NO_SCOPE;
       const handle = Object.freeze({ scope: Object.freeze({ jobId: signed.jobId, buyer: signed.buyer, seller: signed.seller, listingPin }), end: () => { live.delete(handle); } });
       live.add(handle);

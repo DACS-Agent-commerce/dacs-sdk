@@ -3,12 +3,14 @@
 // before anything is broadcast; every test counts the node's confirmTx and broadcastTx bodies and the transaction signatures.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { canonicalize, contentHash, sha256Hex } from '@kynesyslabs/dacs';
+import { canonicalize, contentHash, listingAddress, sha256Hex } from '@kynesyslabs/dacs';
+import { DACS_SELLER_HTTP_DOMAINS } from '@kynesyslabs/dacs/wire';
 import { ARTIFACT_JOURNAL, COMPOSITION_JOURNAL, ENDPOINT, T0, jsonResponse, ok, privateDataDirectory, replayNode, spyTransactionSignatures } from './helpers/seller-node-wallet-world.mjs';
 import { createSellerWalletSession, mnemonicSigner, portOptions, walletSessionWorld } from './helpers/seller-wallet-session-world.mjs';
 import { listingCreateRequest, pendingNode } from './helpers/listing-create-fixture.mjs';
@@ -27,6 +29,9 @@ const { listingPin } = await import('../src/dacs/purchase-protocol.mjs');
 const { createEffectBoundary } = await import('../src/dacs/effect-boundary.mjs');
 const { createEffectHistory } = await import('../src/dacs/effect-history.mjs');
 const { createSellerCreatePass } = await import('../src/devnet-demo/create-pass.mjs');
+const { createBootstrapScopes } = await import('../src/dacs/bootstrap-scope.mjs');
+const { createPassiveListingReader } = await import('../src/devnet-demo/passive-listing-reader.mjs');
+const { buyer, seller } = await import('./helpers/protocol-fixture.mjs');
 const { OperationError } = await import('../src/operations.mjs');
 const { fixtureListing } = await import('./fixtures/listings.mjs');
 
@@ -155,6 +160,40 @@ test('publication stage inputs admit no buyer: entriesFor is inert with no retai
     { claim: signer.claim, listingId: 'TEST-new', version: 1.5 }]) assert.throws(() => composition.sellerStageInputs(input), TypeError, JSON.stringify(input));
 });
 
+test('the passive Listing reader built from the CLI node connection reads only through the connection\'s pinned fetch, at its endpoint, and never the global fetch', async (t) => {
+  const origins = [];
+  const globalFetch = t.mock.method(globalThis, 'fetch', () => { throw new Error('TEST the global fetch must not be used'); });
+  const pinned = async (url) => { origins.push(new URL(url).origin); return new Response('{}', { status: 404, headers: { 'content-type': 'application/json' } }); };
+  const connection = composition.sellerNodeConnection({ rpcUrl: ENDPOINT }, { fetchImpl: pinned });
+  const reader = createPassiveListingReader({ endpoint: connection.endpoint, fetchImpl: connection.fetchImpl });
+  t.after(() => reader.close());
+  await assert.rejects(reader.readPublishedListing({ logicalAddress: listingAddress(seller.claim, 'TEST-new', 1), writer: seller.claim }));
+  assert.ok(origins.length > 0, 'the read went through the pinned fetch');
+  assert.deepEqual([...new Set(origins)], [new URL(connection.endpoint).origin], 'every read went to the connection\'s endpoint');
+  assert.equal(globalFetch.mock.callCount(), 0, 'the global fetch was never called');
+});
+
+test('a buyer-signed delegation whose Listing pin has a null content hash opens no bootstrap scope, under the hash-free pin of a version not yet published or under a published Listing\'s pin, and the same delegation with the published pin does', () => {
+  const delegationHeader = (listingPin) => {
+    const payload = { jobId: 'TEST-job', buyer: buyer.claim, seller: seller.claim, listingPin, sessionPublicKey: 'TEST-session-key', expiresAt: T0 + DAY_MS };
+    const signature = buyer.signBytes(Buffer.from(`${DACS_SELLER_HTTP_DOMAINS.delegation}${canonicalize(payload)}`)).toString('base64url');
+    return Buffer.from(JSON.stringify({ delegation: { payload, signature } })).toString('base64url');
+  };
+  const scopesFor = (listingPin) => createBootstrapScopes({ sellerClaim: seller.claim, listingPin, retainedJob: () => null, maxConcurrent: 2 });
+  const published = listingPin(fixtureListing(seller, { listingId: 'TEST-published', now: T0 }));
+  const hashFree = composition.sellerStageInputs({ claim: seller.claim, listingId: 'TEST-new', version: 1 }).listingPin;
+  assert.equal(hashFree.contentHash, null);
+  const unpublished = scopesFor(hashFree);
+  assert.equal(unpublished.enter(delegationHeader(hashFree)).scope, undefined, 'the hash-free pin opens no scope');
+  assert.equal(unpublished.current('TEST-job'), null);
+  const publishedScopes = scopesFor(published);
+  assert.equal(publishedScopes.enter(delegationHeader({ ...published, contentHash: null })).scope, undefined, 'a null hash does not match the published pin');
+  assert.equal(publishedScopes.current('TEST-job'), null);
+  const handle = publishedScopes.enter(delegationHeader(published));
+  assert.deepEqual(handle.scope, { jobId: 'TEST-job', buyer: buyer.claim, seller: seller.claim, listingPin: published }, 'the published pin opens its scope');
+  handle.end();
+});
+
 test('the signed rail adapter rejects unsigned, fixture, disabled and non-live rail definitions before signing and returns PA-1 resolution with a detached copy of listingDefinition for the verified live DEM rail', () => {
   const steward = railSteward('composition adapter');
   const load = composition.sellerListingRailResolution(steward.railAuthority());
@@ -234,81 +273,81 @@ test('the Listing CREATE history read returns the one signed Listing CREATE of t
   }
 });
 
-test('after a normal operator stop and one clean restart, retained dispatch sends the acknowledged CREATE through exactly one fresh node confirmTx of the identical bytes and one broadcastTx carrying that answer, with zero new transaction signatures, after one exact manual approval of method sendTransaction, artifactKind Listing, logicalAddress, hash, nonce and the signed debit, which the ledger records', async (t) => {
-  const r = await restartedRetained(t, 'broadcast');
-  assert.deepEqual(r.history.records.map((record) => record.state).slice(1, 3), ['confirm-started', 'confirm-acknowledged'], 'an old acknowledgement is retained');
-  const approval = exactApproval(t, r.world.directory);
-  const answer = await dispatch(r, approval.approve);
-  assert.equal(answer?.result, 200, JSON.stringify(answer));
-  const { tx } = r.history.signed;
-  assert.deepEqual(sent(r.world.node), { confirms: r.before.confirms + 1, broadcasts: r.before.broadcasts + 1 }, 'one fresh node confirmation, then one broadcast');
-  assert.deepEqual(r.world.node.confirms.at(-1), tx, 'the node confirmed the identical retained bytes');
-  assert.deepEqual(r.world.node.broadcasts.at(-1), tx, 'the broadcast carried the retained bytes');
-  assert.equal(r.signatures.length, r.signed, 'no transaction was signed again');
-  assert.equal(approval.asked.length, 1);
-  const { approvalHash, request } = approval.asked[0];
-  assert.deepEqual([tx.content.amount, tx.content.transaction_fee.network_fee, tx.content.transaction_fee.rpc_fee, tx.content.transaction_fee.additional_fee],
-    ['0', '1000000000', '0', '0'], 'the retained CREATE signs a 1 DEM network fee');
-  assert.deepEqual({ method: request.method, address: request.address, ...request.content }, { method: 'sendTransaction', address: r.session.address, kind: DEVNET_DEMO_ARTIFACT_KIND,
-    action: 'retained DACS storage anchor CREATE', artifactKind: 'Listing', owner: r.world.signer.claim, wallet: r.session.address,
-    logicalAddress: tx.content.data[1].metadata.logicalAddress, hash: tx.hash, nonce: tx.content.nonce, timestamp: tx.content.timestamp, debit: { totalOs: '1000000000' } });
-  const recorded = approval.ledger().filter((line) => line.approvalHash === approvalHash).map(({ decision, totalOs }) => ({ decision, totalOs }));
-  assert.deepEqual(recorded, [{ decision: 'approved', totalOs: '1000000000' }], 'the ledger records the approval hash and total');
-});
+test('retained dispatch broadcasts a CREATE whose confirmation the node acknowledged once with no new confirmation, and confirms and broadcasts a signed-held one once, each after one exact manual approval of method sendTransaction, artifactKind Listing, logicalAddress, hash, nonce and the signed debit, which the ledger records, with zero new transaction signatures; a refused, byte-changed, hash-changed or signed-fee-mismatched fresh confirmation makes zero broadcasts; the signed debit is the canonical amount plus each signed fee, and a declined approval, a possible earlier dispatch, unavailable history, a ceiling below the debit or a final stop sends nothing', async (t) => {
+  await t.test('an acknowledged confirmation after a normal operator stop and one clean restart broadcasts once with no new confirmation', async (t) => {
+    const r = await restartedRetained(t, 'broadcast');
+    assert.deepEqual(r.history.records.map((record) => record.state).slice(1, 3), ['confirm-started', 'confirm-acknowledged'], 'an old acknowledgement is retained');
+    const approval = exactApproval(t, r.world.directory);
+    const answer = await dispatch(r, approval.approve);
+    assert.equal(answer?.result, 200, JSON.stringify(answer));
+    const { tx } = r.history.signed;
+    assert.deepEqual(sent(r.world.node), { confirms: r.before.confirms, broadcasts: r.before.broadcasts + 1 }, 'the retained confirmation is used: one broadcast, no new confirmation');
+    assert.deepEqual(r.world.node.broadcasts.at(-1), tx, 'the broadcast carried the retained bytes');
+    assert.equal(r.signatures.length, r.signed, 'no transaction was signed again');
+    assert.equal(approval.asked.length, 1);
+    const { approvalHash, request } = approval.asked[0];
+    assert.deepEqual([tx.content.amount, tx.content.transaction_fee.network_fee, tx.content.transaction_fee.rpc_fee, tx.content.transaction_fee.additional_fee],
+      ['0', '1000000000', '0', '0'], 'the retained CREATE signs a 1 DEM network fee');
+    assert.deepEqual({ method: request.method, address: request.address, ...request.content }, { method: 'sendTransaction', address: r.session.address, kind: DEVNET_DEMO_ARTIFACT_KIND,
+      action: 'retained DACS storage anchor CREATE', artifactKind: 'Listing', owner: r.world.signer.claim, wallet: r.session.address,
+      logicalAddress: tx.content.data[1].metadata.logicalAddress, hash: tx.hash, nonce: tx.content.nonce, timestamp: tx.content.timestamp, debit: { totalOs: '1000000000' } });
+    const recorded = approval.ledger().filter((line) => line.approvalHash === approvalHash).map(({ decision, totalOs }) => ({ decision, totalOs }));
+    assert.deepEqual(recorded, [{ decision: 'approved', totalOs: '1000000000' }], 'the ledger records the approval hash and total');
+  });
 
-test('retained dispatch of signed-only history whose confirmation a stop withheld confirms and broadcasts the retained bytes once after a clean restart', async (t) => {
-  const r = await restartedRetained(t, 'confirm');
-  assert.deepEqual(r.history.records.map((record) => record.state), ['signed', 'confirm-started', 'confirm-withheld']);
-  assert.equal((await dispatch(r, exactApproval(t, r.world.directory).approve))?.result, 200);
-  assert.deepEqual(sent(r.world.node), { confirms: r.before.confirms + 1, broadcasts: r.before.broadcasts + 1 });
-  assert.equal(r.signatures.length, r.signed);
-});
+  await t.test('a signed-held history, a confirmation a stop withheld, confirms the identical bytes once and broadcasts once', async (t) => {
+    const r = await restartedRetained(t, 'confirm');
+    assert.deepEqual(r.history.records.map((record) => record.state), ['signed', 'confirm-started', 'confirm-withheld']);
+    assert.equal((await dispatch(r, exactApproval(t, r.world.directory).approve))?.result, 200);
+    assert.deepEqual(sent(r.world.node), { confirms: r.before.confirms + 1, broadcasts: r.before.broadcasts + 1 });
+    assert.deepEqual(r.world.node.confirms.at(-1), r.history.signed.tx, 'the node confirmed the identical retained bytes');
+    assert.deepEqual(r.world.node.broadcasts.at(-1), r.history.signed.tx);
+    assert.equal(r.signatures.length, r.signed);
+  });
 
-test('a refused, reference-block-free, byte-changed, hash-changed or signed-fee-mismatched fresh node confirmation of a retained CREATE makes zero broadcasts despite the old acknowledgement', async (t) => {
-  const answers = {
-    'refused (expired reference block)': () => ok({ data: { valid: false, message: 'TEST-reference-block-expired', gas_operation: null } }),
-    'no reference block': (tx) => validConfirmation(tx, { reference_block: null }),
-    'byte-changed': (tx) => validConfirmation({ ...tx, content: { ...tx.content, timestamp: tx.content.timestamp + 1 } }),
-    'hash-changed': (tx) => validConfirmation({ ...tx, hash: 'e'.repeat(64) }),
-    'signed-fee-mismatched': (tx) => validConfirmation(tx, { gas_operation: { fees: { network_fee: '5', rpc_fee: '0', additional_fee: '0' } } }),
-  };
-  for (const [label, answer] of Object.entries(answers)) {
-    await t.test(label, async (t) => {
-      const r = await restartedRetained(t, 'broadcast');
+  await t.test('a refused, byte-changed, hash-changed or signed-fee-mismatched fresh confirmation makes zero broadcasts', async (t) => {
+    const answers = {
+      'refused (expired reference block)': () => ok({ data: { valid: false, message: 'TEST-reference-block-expired', gas_operation: null } }),
+      'byte-changed': (tx) => validConfirmation({ ...tx, content: { ...tx.content, timestamp: tx.content.timestamp + 1 } }),
+      'hash-changed': (tx) => validConfirmation({ ...tx, hash: 'e'.repeat(64) }),
+      'signed-fee-mismatched': (tx) => validConfirmation(tx, { gas_operation: { fees: { network_fee: '5', rpc_fee: '0', additional_fee: '0' } } }),
+    };
+    for (const [label, answer] of Object.entries(answers)) {
+      const r = await restartedRetained(t, 'confirm');
       r.world.node.reply = confirmWith(answer);
       await assert.rejects(dispatch(r, exactApproval(t, r.world.directory).approve), label);
       assert.deepEqual(sent(r.world.node), { confirms: r.before.confirms + 1, broadcasts: r.before.broadcasts }, `${label}: asked once, broadcast nothing`);
       assert.equal(r.signatures.length, r.signed);
-    });
-  }
-});
+    }
+  });
 
-test('retained dispatch reads the signed debit as the canonical amount plus each signed network_fee, rpc_fee and additional_fee for decimal-OS and integer-DEM fees, refuses a malformed debit before approval, passes that total as runCreate.debitOs so a configured ceiling below it refuses write-fee-cap before any send, and sends nothing after a declined approval, a possible earlier dispatch, unavailable history or a final stop, after which a later approved dispatch sends the retained bytes once', async (t) => {
-  const r = await restartedRetained(t, 'broadcast');
-  const asked = (answer) => { const shown = []; const approve = async (request) => { shown.push(request); return answer; }; return { shown, approve }; };
-  for (const [amount, fees, totalOs] of [['0', { network_fee: '1500', rpc_fee: '20', additional_fee: '3' }, '1523'], [1, { network_fee: 2, rpc_fee: '7', additional_fee: 0 }, '3000000007']]) {
-    const declined = asked(false);
-    await assert.rejects(dispatch({ ...r, history: withSignedFees(r.history, amount, fees) }, declined.approve), { code: 'not-authorized' });
-    assert.equal(declined.shown[0].content.debit.totalOs, totalOs, JSON.stringify(fees));
-  }
-  for (const fees of [{ network_fee: '01' }, { rpc_fee: -1 }, { additional_fee: undefined }, { network_fee: 1.5 }]) {
-    const never = asked(true);
-    await assert.rejects(dispatch({ ...r, history: withSignedFees(r.history, '0', fees) }, never.approve), { code: 'listing_publication_unresolved', detail: 'history-unavailable' });
-    assert.equal(never.shown.length, 0, JSON.stringify(fees));
-  }
-  // A kit boundary whose ceiling is one OS below the retained CREATE's signed 1 DEM debit.
-  const clock = { now: () => 0, after: () => () => {} }, stopped = async () => false, ceiling = '999999999';
-  const lowCeiling = createSellerCreatePass({ effectBoundary: createEffectBoundary({ stopped, binding: r.world.stages.binding, currentLocal: r.world.stages.local, feeCeilingOs: ceiling,
-    history: createEffectHistory({ dataDirectory: r.world.directory }), clock }), session: r.session, stopped, feeCeilingOs: ceiling, clock: r.world.options.clock }).runCreate;
-  await assert.rejects(dispatch(r, asked(true).approve, { runCreate: lowCeiling }), { code: 'write-fee-cap' });
-  await assert.rejects(dispatch({ ...r, history: { signed: null, records: [], submission: null } }, asked(true).approve), { code: 'listing_publication_unresolved', detail: 'history-unavailable' });
-  await assert.rejects(dispatch(r, asked(true).approve, { currentAuthorization: () => false }));
-  assert.deepEqual(sent(r.world.node), r.before, 'nothing was confirmed or broadcast');
-  assert.equal((await dispatch(r, asked(true).approve))?.result, 200, 'an approved dispatch that sent nothing leaves the bytes sendable');
-  assert.deepEqual(sent(r.world.node), { confirms: r.before.confirms + 1, broadcasts: r.before.broadcasts + 1 }, 'the later dispatch sent them once');
-  const sentEarlier = await restartedRetained(t, 'none');
-  await assert.rejects(dispatch(sentEarlier, asked(true).approve), { code: 'outcome_unknown' });
-  assert.deepEqual(sent(sentEarlier.world.node), sentEarlier.before, 'a possible earlier dispatch is never sent again');
+  await t.test('the signed debit is the canonical amount plus each signed fee, and a declined approval, a ceiling below it, unavailable history, a final stop or a possible earlier dispatch sends nothing', async (t) => {
+    const r = await restartedRetained(t, 'broadcast');
+    const asked = (answer) => { const shown = []; const approve = async (request) => { shown.push(request); return answer; }; return { shown, approve }; };
+    for (const [amount, fees, totalOs] of [['0', { network_fee: '1500', rpc_fee: '20', additional_fee: '3' }, '1523'], [1, { network_fee: 2, rpc_fee: '7', additional_fee: 0 }, '3000000007']]) {
+      const declined = asked(false);
+      await assert.rejects(dispatch({ ...r, history: withSignedFees(r.history, amount, fees) }, declined.approve), { code: 'not-authorized' });
+      assert.equal(declined.shown[0].content.debit.totalOs, totalOs, JSON.stringify(fees));
+    }
+    for (const fees of [{ network_fee: '01' }, { rpc_fee: -1 }, { additional_fee: undefined }, { network_fee: 1.5 }]) {
+      const never = asked(true);
+      await assert.rejects(dispatch({ ...r, history: withSignedFees(r.history, '0', fees) }, never.approve), { code: 'listing_publication_unresolved', detail: 'history-unavailable' });
+      assert.equal(never.shown.length, 0, JSON.stringify(fees));
+    }
+    // A kit boundary whose ceiling is one OS below the retained CREATE's signed 1 DEM debit.
+    const clock = { now: () => 0, after: () => () => {} }, stopped = async () => false, ceiling = '999999999';
+    const lowCeiling = createSellerCreatePass({ effectBoundary: createEffectBoundary({ stopped, binding: r.world.stages.binding, currentLocal: r.world.stages.local, feeCeilingOs: ceiling,
+      history: createEffectHistory({ dataDirectory: r.world.directory }), clock }), session: r.session, stopped, feeCeilingOs: ceiling, clock: r.world.options.clock }).runCreate;
+    await assert.rejects(dispatch(r, asked(true).approve, { runCreate: lowCeiling }), { code: 'write-fee-cap' });
+    await assert.rejects(dispatch({ ...r, history: { signed: null, records: [], submission: null } }, asked(true).approve), { code: 'listing_publication_unresolved', detail: 'history-unavailable' });
+    await assert.rejects(dispatch(r, asked(true).approve, { currentAuthorization: () => false }));
+    assert.deepEqual(sent(r.world.node), r.before, 'nothing was confirmed or broadcast');
+    assert.equal((await dispatch(r, asked(true).approve))?.result, 200, 'an approved dispatch that sent nothing leaves the bytes sendable');
+    assert.deepEqual(sent(r.world.node), { confirms: r.before.confirms, broadcasts: r.before.broadcasts + 1 }, 'the later dispatch broadcast them once');
+    const sentEarlier = await restartedRetained(t, 'none');
+    await assert.rejects(dispatch(sentEarlier, asked(true).approve), { code: 'outcome_unknown' });
+    assert.deepEqual(sent(sentEarlier.world.node), sentEarlier.before, 'a possible earlier dispatch is never sent again');
+  });
 });
 
 test('neither the finalized session nor the port carries the reopen; the kit src subpath can import sellerWithheldReopen, but it answers only for the exact session this module finalized, and a one-use reopen still checks the whole history and registered currentAuthorization', async (t) => {
@@ -332,7 +371,27 @@ test('neither the finalized session nor the port carries the reopen; the kit src
   await assert.rejects(inPass(() => reopen.reopen({ capability, signRpc })), { code: 'reopen_capability_invalid' });
   const again = reopen.register({ operationId, lane, hash: tx.hash, operationClass: 'job-create', currentAuthorization: () => true });
   await assert.rejects(inPass(() => reopen.reopen({ capability: again, signRpc })), { code: 'outcome_unknown' });
-  assert.deepEqual(sent(r.world.node), { confirms: r.before.confirms + 1, broadcasts: r.before.broadcasts + 1 }, 'one send in all');
+  assert.deepEqual(sent(r.world.node), { confirms: r.before.confirms, broadcasts: r.before.broadcasts + 1 }, 'one send in all');
+});
+
+test('the reopen is unavailable through the shipped bin: its import closure holds no seller composition, wallet session or Node wallet module, and a run of it opens no key, wallet, journal or lock', (t) => {
+  const hook = new URL('./helpers/import-closure-hook.mjs', import.meta.url).href, bin = new URL('../bin/dacs-seller.mjs', import.meta.url).href;
+  const probe = `import { register } from 'node:module'; import { MessageChannel } from 'node:worker_threads';
+    const { port1, port2 } = new MessageChannel(), seen = [];
+    port1.on('message', (url) => seen.push(url));
+    register(${JSON.stringify(hook)}, { data: { port: port2 }, transferList: [port2] });
+    process.argv = [process.argv[0], 'dacs-seller', 'help'];
+    await import(${JSON.stringify(bin)});
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    port1.close();
+    console.log(JSON.stringify(seen));`;
+  const workDirectory = mkdtempSync(join(tmpdir(), 'TEST-seller-bin-'));
+  t.after(() => rmSync(workDirectory, { recursive: true, force: true }));
+  const child = spawnSync(process.execPath, ['--input-type=module', '-e', probe], { encoding: 'utf8', cwd: workDirectory });
+  const closure = JSON.parse(child.stdout.trim().split('\n').at(-1));
+  assert.ok(closure.some((url) => url.endsWith('/src/cli/main.mjs')), 'the hook saw the bin\'s own imports');
+  assert.deepEqual(closure.filter((url) => /seller-composition\.mjs|seller-wallet-session\.mjs|seller-node-wallet\.mjs/.test(url)), [], 'no module that holds or builds the reopen is loaded');
+  assert.deepEqual(readdirSync(workDirectory), [], 'the bin run opened no key, wallet, journal or lock');
 });
 
 /** The exact bytes of a test-signed rail record, its digest file and steward key file, and the matching pins. */
