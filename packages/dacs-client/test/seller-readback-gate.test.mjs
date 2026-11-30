@@ -148,7 +148,8 @@ function readbackOf(s, record, { writer = party(2).claim } = {}) {
 }
 // A commitment record that `signer` signs after `change` is made to the seller's own record for this purchase.
 function commitmentBy(s, signer, change) {
-  const { signature, ...unsigned } = s.made.anchored.record, changed = { ...unsigned, ...change };
+  const unsigned = { ...s.made.anchored.record }; delete unsigned.signature;
+  const changed = { ...unsigned, ...change };
   return { ...changed, signature: { algorithm: 'ed25519', signer: signer.claim, value: signer.sign(Buffer.from(`dacs-finality-commitment:v1:${contentHash(changed)}`)).toString('base64url') } };
 }
 
