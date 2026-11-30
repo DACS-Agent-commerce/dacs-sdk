@@ -42,20 +42,20 @@ export function classifyStorageWriteSubmission(answer, hash) {
   const hashes=['hash','txHash'].filter(key=>Object.hasOwn(response ?? {},key));
   const hashBound=rpcEnvelope(answer,200,null) && response!==null && typeof response==='object' && !Array.isArray(response)
     && hashes.length>0 && Object.keys(response).length===hashes.length && hashes.every(key=>response[key]===hash);
-  // Node 61b8e75 echoes no storage hash. Only its positively accepted relay
-  // reply qualifies without one; direct null replies and parked relays do not.
+  // An older node that relays writes echoes no storage hash. Only its positively
+  // accepted relay reply qualifies without one; direct null replies and parked relays do not.
   const relayAccepted=response?.message==='Transaction relayed to validators'
     && Object.keys(response).length===1 && rpcEnvelope(answer,200,extra=>
       extra!==null && typeof extra==='object' && !Array.isArray(extra)
       && Object.keys(extra).length===1 && Object.hasOwn(extra,'confirmationBlock')
       && Number.isSafeInteger(extra.confirmationBlock) && extra.confirmationBlock>=0);
-  // Node e6af8f40 admits the write to its own mempool and names the hash it took.
+  // A current node admits the write to its own mempool and names the hash it took.
   const mempoolAccepted=response===null && rpcEnvelope(answer,200,extra=>
     exactFields(extra,['confirmationBlock','lastBlockNumber','published','hash','disposition'])
     && extra.disposition==='mempool' && typeof hash==='string' && extra.hash===hash
     && blockNumber(extra.confirmationBlock) && blockNumber(extra.lastBlockNumber) && typeof extra.published==='boolean');
-  // Node e6af8f40 refuses on a node that is not a staked validator before its
-  // mempool and publication: nothing was submitted, and this node takes no writes.
+  // In production mode a current node that is not a staked validator refuses
+  // before its mempool and publication: nothing was submitted, and this node takes no writes.
   if(rpcEnvelope(answer,400,extra=>exactFields(extra,['error']) && extra.error==='NOT_A_VALIDATOR')
     && exactFields(response,['message']) && typeof response.message==='string') return 'refused-not-validator';
   return response?.success!==false
@@ -64,8 +64,8 @@ export function classifyStorageWriteSubmission(answer, hash) {
 
 // `referenceBlock` is the reference block R of the write's kept confirmation. The
 // node executes such a write only in block R+1 or R+2 (later it can only record
-// it as failed), so node e6af8f40's not-found answer proves absence only once it
-// has searched through R+2. Node 61b8e75's not-found answer names no block. A
+// it as failed), so a current node's not-found answer proves absence only once it
+// has searched through R+2. An older relay node's not-found answer names no block. A
 // failed lookup never proves absence.
 export function storageWriteAbsent(status, transaction, referenceBlock) {
   const notFound=(rpcEnvelope(transaction,400,null) && transaction.response==='error')
