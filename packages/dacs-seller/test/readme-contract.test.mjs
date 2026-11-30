@@ -74,9 +74,14 @@ test('the inline payload bound matches the storage CREATE cap the host enforces'
 });
 
 test('the host option example documents every option the host accepts', () => {
-  // host.mjs:33-35 is the authority for the accepted option names.
+  // The REQUIRED and OPTIONAL lists in host.mjs are the authority for the accepted option names.
   const hostSource = readFileSync(new URL('src/host.mjs', packageUrl), 'utf8');
-  const list = (name) => JSON.parse(hostSource.match(new RegExp(`const ${name} = Object\\.freeze\\((\\[[^\\]]*\\])\\)`))[1].replace(/'/g, '"'));
+  // A list holds quoted names and `...OTHER` spreads of another frozen list in the same file.
+  const list = (name) => {
+    const body = hostSource.match(new RegExp(`const ${name} = Object\\.freeze\\(\\[([^\\]]*)\\]\\)`))[1];
+    return [...body.matchAll(/'([^']+)'|\.\.\.(\w+)/g)].flatMap((entry) => (entry[1] === undefined ? list(entry[2]) : [entry[1]]));
+  };
+  assert.ok(list('OPTIONAL').includes('reconcilePaymentEvidence'), 'spread entries are resolved');
   const start = readme.indexOf('const host = await startSellerHost({');
   const block = readme.slice(start, readme.indexOf('```', start));
   for (const name of [...list('REQUIRED'), ...list('OPTIONAL')]) {
