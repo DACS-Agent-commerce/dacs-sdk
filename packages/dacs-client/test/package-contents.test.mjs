@@ -68,6 +68,25 @@ test('the packed source reader and delivery options are recorded by the client r
   assert.throws(() => validateFiles(client, manifest, files.filter(path => path !== 'src/dacs/sr2-receipts.mjs')), /missing packed target: \.\/src\/dacs\/sr2-receipts\.mjs/);
 });
 
+test('the packed client ships the private keyless brand module, and its installed root exposes neither the registrations nor the internal registry factory', t => {
+  const manifest = JSON.parse(readFileSync(join(packageDir, 'package.json'), 'utf8'));
+  assert.ok(entryPointClosure().includes('src/dacs/keyless-brands.mjs'));
+  assert.ok(manifest.files.includes('src/dacs/keyless-brands.mjs'));
+  const { app, run } = installPackedPair(t);
+  writeFileSync(join(app, 'keyless-brands.mjs'), `
+    import assert from 'node:assert/strict';
+    import { existsSync } from 'node:fs';
+    const client = await import('@kynesyslabs/dacs-client');
+    for (const name of ['registerApprovalPort', 'registerBoundaryStop', 'createSellerSessionKeysInternal']) assert.equal(name in client, false, name);
+    assert.equal(typeof client.createSellerSessionKeys, 'function');
+    assert.ok(existsSync(new URL('./node_modules/@kynesyslabs/dacs-client/src/dacs/keyless-brands.mjs', import.meta.url)));
+    for (const path of ['src/dacs/keyless-brands.mjs', 'src/dacs/seller-session-keys.mjs']) {
+      assert.throws(() => import.meta.resolve('@kynesyslabs/dacs-client/' + path), { code: 'ERR_PACKAGE_PATH_NOT_EXPORTED' });
+    }
+  `);
+  run(process.execPath, ['keyless-brands.mjs'], app);
+});
+
 test('packed client contains the wallet history entry and its reachable closure', t => {
   const manifest = JSON.parse(readFileSync(join(packageDir, 'package.json'), 'utf8'));
   assert.equal(manifest.exports['./wallet/effect-history'], './src/wallet/effect-history-public.mjs');
