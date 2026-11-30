@@ -287,18 +287,24 @@ test('binding readback snapshots its phase before the transport queues it', asyn
   assert.deepEqual(await w.journal().entries(), []);
 });
 
-test('the client delivery-transport subpath exposes the held createDevnetDeliveryTransport; while held, active rpc and recovery reject profile_not_admitted with node calls 0; missing admission or wrong SettlementEvidence or Deliverable policy and authority refuses before any write; the broad private source path remains unexported', async t => {
-  const entry = await import('@kynesyslabs/dacs-client/wallet/devnet-delivery-transport');
-  assert.deepEqual(Object.keys(entry), ['createDevnetDeliveryTransport']);
-  const w = await seller(t, { held: true }), journal = w.journal();
+// The delivery transport's options, without admission, over the held seller world `w`.
+function deliveryOptions(w) {
+  const journal = w.journal();
   const boundary = writingBoundary({ owner: w.owner, journal });
   // The boundary helper admits purchase actions for its own writes; the package is held again for the delivery capability.
   setPurchaseAdmission('held');
   const { profile, local } = w.admission.binding;
   const { settlementPublication, deliveryPublication } = publications();
-  const options = { expected: { network: TP1_APPROVED_IDENTITY_RECORD.network, chainIdentity: profile.chainIdentity, pinVersion: profile.pinVersion,
+  return { expected: { network: TP1_APPROVED_IDENTITY_RECORD.network, chainIdentity: profile.chainIdentity, pinVersion: profile.pinVersion,
     endpoint: local.endpoint, transportAuthority: local.transportAuthority }, transportOwner: w.owner, journal, boundary, fetchImpl: w.owner.fetchImpl,
   settlementPublication, deliveryPublication, authorityBinding: w.admission.binding };
+}
+
+test('the client delivery-transport subpath exposes the held createDevnetDeliveryTransport; while held, active rpc and recovery reject profile_not_admitted with node calls 0; missing admission or wrong SettlementEvidence or Deliverable policy and authority refuses before any write; the broad private source path remains unexported', async t => {
+  const entry = await import('@kynesyslabs/dacs-client/wallet/devnet-delivery-transport');
+  assert.deepEqual(Object.keys(entry), ['TP1_DELIVERY_SOURCE_OPTIONS', 'createDevnetDeliveryTransport']);
+  const w = await seller(t, { held: true }), options = deliveryOptions(w), { journal } = options;
+  const { settlementPublication, deliveryPublication } = options;
   const other = await seller(t, { held: true });
   const before = { calls: w.node.calls.length, entries: await journal.entries() };
 
@@ -327,6 +333,48 @@ test('the client delivery-transport subpath exposes the held createDevnetDeliver
   for (const path of ['src/wallet/devnet-native-transport.mjs', 'src/wallet/devnet-delivery-transport.mjs', 'wallet/devnet-native-transport']) {
     await assert.rejects(import(`@kynesyslabs/dacs-client/${path}`), { code: 'ERR_PACKAGE_PATH_NOT_EXPORTED' }, path);
   }
+});
+
+test('the installed delivery subpath exports exact frozen TP-1 source options', async () => {
+  const { TP1_DELIVERY_SOURCE_OPTIONS: options } = await import('@kynesyslabs/dacs-client/wallet/devnet-delivery-transport');
+  assert.deepEqual(options, {
+    fallback: { blockZeroUnavailable: 'literal-error', documentation: TP1_APPROVED_IDENTITY_RECORD.provenance.documentation },
+    blockZeroErrorEnvelope: 'node2-result-400-error-require-reply-false-block-number-not-provided/v1',
+    blockOneLayout: 'node2-number-id-plus-one-empty-extra/v1',
+    reviewedBlockTwoHash: 'ee41ad17448a9723b1040b41a4d375ab9071f5a9bcdd363bc22dba150faf1bd5',
+  });
+  assert.ok(Object.isFrozen(options), 'the options are frozen');
+  assert.ok(Object.isFrozen(options.fallback), 'the fallback is frozen');
+});
+
+// The recorded Node2 answers: the four-field block-zero error, the string "0" genesis read, and blocks one and two.
+const observations = new URL('../../../conformance/', import.meta.url);
+const NODE2_BLOCKS = new Map([[0, 'tp1-node-observations/block0-2026-10-20.json'], ['0', 'tp1-node-observations/genesis-string-zero-2026-10-20.json'],
+  [1, 'tp1-node-observations/block1-2026-10-20.json'], [2, 'tp1-node-observations-2026-11-08/block2-2026-11-08.json']]
+  .map(([height, file]) => [height, JSON.parse(readFileSync(new URL(file, observations), 'utf8')).body]));
+
+test('the delivery source refuses an omitted or changed Node2 option', async t => {
+  const { TP1_DELIVERY_SOURCE_OPTIONS: reviewed, createDevnetDeliveryTransport } = await import('@kynesyslabs/dacs-client/wallet/devnet-delivery-transport');
+  const w = await seller(t, { held: true }), options = deliveryOptions(w);
+  w.node.intercept = row => {
+    const call = row.body?.params[0];
+    if (call?.message !== 'getBlockByNumber') return undefined;
+    return new Response(NODE2_BLOCKS.get(call.data.blockNumber), { headers: { 'content-type': 'application/json' } });
+  };
+  const observe = async sourceOptions => {
+    const delivery = createDevnetDeliveryTransport({ admission: w.admission, ...options, ...sourceOptions });
+    try { return await delivery.observeBinding(); } finally { await delivery.close(); }
+  };
+  assert.equal((await observe(reviewed)).chainIdentity, TP1_APPROVED_IDENTITY_RECORD.chainIdentity);
+  const changed = { fallback: { ...reviewed.fallback, blockZeroUnavailable: 'TEST-other-fallback' }, blockZeroErrorEnvelope: 'TEST-other-envelope/v1',
+    blockOneLayout: 'TEST-other-layout/v1', reviewedBlockTwoHash: 'f'.repeat(64) };
+  for (const name of Object.keys(reviewed)) {
+    const omitted = Object.fromEntries(Object.entries(reviewed).filter(([key]) => key !== name));
+    for (const [label, sourceOptions] of [[`omitted ${name}`, omitted], [`changed ${name}`, { ...reviewed, [name]: changed[name] }]]) {
+      await assert.rejects(observe(sourceOptions), error => error instanceof TypeError || typeof error?.code === 'string', label);
+    }
+  }
+  assert.deepEqual({ confirms: w.node.confirms.length, broadcasts: w.node.broadcasts.length }, { confirms: 0, broadcasts: 0 });
 });
 
 test('no socket or DNS lookup leaves the process in the seller-parts and observer suites', async t => {
