@@ -112,7 +112,7 @@ test("keepChainPointers, holdChainReadback, note and save keep every stored requ
   assert.ok(replay.result.state.protocol.sellerRequests[PATHS.commitments]);
 });
 
-test("a context-shaped body keeps generatedAt when a readback replay sends it again (K5-C3)", async (t) => {
+test("a context-shaped body keeps generatedAt when a readback replay sends it again", async (t) => {
   const s = await storedWorld(t, { accepted: false });
   await assert.rejects(s.client({ respond: init => s.reply(init, 503, { error: 'context_attempt_pending' }) }).request(PATHS.context, bodyFor(PATHS.context)), e => e.answerClass === 'unknown');
   await s.client({ readbackReplay: true }).request(PATHS.context, bodyFor(PATHS.context));
