@@ -79,9 +79,10 @@ test('over the registered production seller port, a second payment claim reaches
   const hold = world.holdAuthority({ logicalAddress: evidenceA, calibration: calibration.evidence });
   assert.equal(hold.controlRan, false, 'the hold uses the calibration measured in the other world');
   const payingA = a.runTo('deliverable'), answeredA = settledFlag(payingA);
-  const reached = await hold.reached;
-  assert.deepEqual(world.settlementRow(shared.settlementId), { job: a.jobId, contested: false, claims: [{ jobId: a.jobId, phaseIndex: 2, hasClaimBody: true }] },
-    'parked with B unbound: A reached its held CREATE while B waits at its barrier with no claim');
+  const parkedWithBUnbound = 'parked with B unbound: A reached its held CREATE while B waits at its barrier with no claim';
+  const reached = await Promise.race([hold.reached,
+    payingA.then((answer) => assert.fail(`${parkedWithBUnbound}; A's payment ended unparked instead: ${JSON.stringify(answer.body)}`))]);
+  assert.deepEqual(world.settlementRow(shared.settlementId), { job: a.jobId, contested: false, claims: [{ jobId: a.jobId, phaseIndex: 2, hasClaimBody: true }] }, parkedWithBUnbound);
   assert.equal(answeredB.settled, false, 'B\'s payment request is still waiting at its barrier');
 
   // B binds the shared settlement while A stays parked. B's answer waits for A's CREATE pass, so it is read after A's release.
