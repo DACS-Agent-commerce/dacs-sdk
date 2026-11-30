@@ -206,9 +206,10 @@ test('a node reply over four mebibytes is refused and the purchase stays unresol
   assert.equal(result.operation.status, 'broadcast_reported');
   const status = protocolStatus(world, purchase);
   assert.equal(Object.hasOwn(status, 'payment'), false, 'no receipt');
-  const cause = JSON.stringify(result.verification);
-  assert.notEqual(result.verification?.outcome, 'verified', cause);
-  assert.match(cause, /limit|bytes|too large/i, `the read error is kept as the cause: ${cause}`);
+  assert.equal(result.verification.outcome, 'chain_unavailable');
+  assert.deepEqual(result.verification.observation, { status: 'unavailable', reason: 'transaction status read failed' }, 'the failed read is the recorded cause');
+  const later = await world.service.protocolRecheck({ operationId: purchase.operationId, token: purchase.token });
+  assert.notEqual(later.operation.status, 'broadcast_reported', 'control: the same transfer verifies once the node answers within the bound');
 });
 
 test('the event append call accepts the four kinds, readBuyerEvents returns them in order and the next append after a torn tail replaces the tail', async (t) => {

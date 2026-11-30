@@ -270,9 +270,12 @@ test('the endpoint proof is signed by the test seller, and a replaced, missing o
     assert.equal(context.signed, true);
   });
   await t.test('a replaced signer', async (run) => {
-    // The proof then names a seller that is not the Listing's enrolled seller, so signing the first seller request refuses.
-    const { node, world } = await completedWorld(run, { changes: { endpointSigner: rawSeedSeller } });
-    await stopped(world, node, 'tp1_participant_profile_mismatch');
+    // The proof would name a seller that is not the Listing's enrolled seller: signing it under the buyer's binding refuses, so the
+    // world does not open and no seller request can be made.
+    const onClose = [];
+    const opened = completedWorld(run, { changes: { endpointSigner: rawSeedSeller }, onClose });
+    await assert.rejects(opened, { code: 'tp1_participant_profile_mismatch' });
+    assert.deepEqual(onClose, ['wallet', 'host', 'journal', 'database'], 'the world closed what it opened');
   });
   await t.test('a missing signer', async (run) => {
     const { node, world } = await completedWorld(run, { changes: { endpointSigner: null } });

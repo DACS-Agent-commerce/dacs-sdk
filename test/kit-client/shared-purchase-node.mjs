@@ -183,7 +183,7 @@ export function sharedPurchaseNode({ clock = { now: () => NOW }, sellerAuthority
     const started = host.url.startsWith('http://127.0.0.1:') ? Object.freeze({ url: host.url, publicOrigin: host.publicOrigin }) : null;
     route = started;
     t.after(() => { if (route === started) route = null; });
-    return { host, dataDirectory, seller: { claim: seller.claim, listing, listingPin: host.listingPin } };
+    return { host, dataDirectory: hostChanges.dataDirectory ?? dataDirectory, seller: { claim: seller.claim, listing, listingPin: host.listingPin } };
   }
 
   /** An HTTPS listener on 127.0.0.1 that answers every request through this node; `seen` counts requests and TLS client errors. */
