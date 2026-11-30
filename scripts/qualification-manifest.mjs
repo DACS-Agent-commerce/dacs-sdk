@@ -348,19 +348,31 @@ export function admittedArchivesOf(manifest) {
   return manifest.packages.map(({ name, version, integrity }) => ({ name, version, integrity }));
 }
 
-async function readReceiptLock(path) {
+/**
+ * Reads the npm lock at `path`, which must be a regular file (not a symbolic link) of at most
+ * CONSUME_RECEIPT_LOCK_MAX_BYTES. Resolves its bytes. Throws `graph_receipt_unreadable` (missing, linked or unreadable,
+ * with the cause) or `graph_receipt_oversized`.
+ */
+export async function readQualificationLock(path) {
   let bytes;
   try {
     if (!(await lstat(path)).isFile()) throw new Error(`${path} is not a regular file`);
     bytes = await nodeEvidenceFs.readFile(path, CONSUME_RECEIPT_LOCK_MAX_BYTES + 1);
   } catch (cause) {
-    refuse("graph_receipt_unreadable", `cannot read receipt lock ${path}: ${cause.message}`, { detail: { path }, cause });
+    refuse("graph_receipt_unreadable", `cannot read lock ${path}: ${cause.message}`, { detail: { path }, cause });
   }
-  if (bytes.length > CONSUME_RECEIPT_LOCK_MAX_BYTES) refuse("graph_receipt_oversized", `receipt lock ${path} is over ${CONSUME_RECEIPT_LOCK_MAX_BYTES} bytes`, { detail: { path } });
+  if (bytes.length > CONSUME_RECEIPT_LOCK_MAX_BYTES) refuse("graph_receipt_oversized", `lock ${path} is over ${CONSUME_RECEIPT_LOCK_MAX_BYTES} bytes`, { detail: { path } });
+  return bytes;
+}
+
+// The parsed lock of raw `bytes`; JSON that core's raw admission refuses is `graph_lock_malformed` with that cause.
+function admitLock(bytes, label, detail) {
   try { return admitRawJson(bytes, { maxBytes: CONSUME_RECEIPT_LOCK_MAX_BYTES }); } catch (cause) {
-    refuse("graph_lock_malformed", `receipt lock ${path} is not admissible JSON: ${cause.message}`, { detail: { path }, cause });
+    refuse("graph_lock_malformed", `${label} is not admissible JSON: ${cause.message}`, { detail, cause });
   }
 }
+
+const readReceiptLock = async (path) => admitLock(await readQualificationLock(path), `receipt lock ${path}`, { path });
 
 /**
  * Reads both strict-consume receipt locks, `<receiptsDirectory>/<phase>/package-lock.json`, and compares each graph
@@ -384,6 +396,23 @@ export async function admitConsumedGraphs({ manifest, receiptsDirectory }) {
     refuse("qualification_dependency_graph_changed", `dependency graph changed: ${changed.map(({ graph }) => graph).join(", ")}`, { detail: changed[0] });
   }
   return identities;
+}
+
+/**
+ * Compares the graph of the final registry install's raw lock `lockBytes` with `manifest`'s `consume:with-native`, the graph
+ * strict consume qualified for the same five archives. Returns the observed identity. Throws
+ * `qualification_dependency_graph_changed` (detail `{graph, expected, observed}`, both identities in the message), or
+ * `graph_lock_malformed` for missing, malformed, empty or root-only lock bytes. Reads no file.
+ */
+export function assertFinalInstallGraph({ manifest, lockBytes }) {
+  const graph = "consume:with-native", expected = manifest.dependencyGraphs[graph];
+  if (!(lockBytes instanceof Uint8Array)) refuse("graph_lock_malformed", "the final install lock is missing");
+  const observed = dependencyGraphIdentity(admitLock(lockBytes, "the final install lock"), admittedArchivesOf(manifest));
+  if (observed !== expected) {
+    refuse("qualification_dependency_graph_changed", `qualification_dependency_graph_changed: the final install graph ${observed} is not the qualified ${graph} ${expected}`,
+      { detail: { graph, expected, observed } });
+  }
+  return observed;
 }
 
 /**

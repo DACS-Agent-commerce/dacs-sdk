@@ -10,7 +10,7 @@ import { QUALIFICATION_OPERATIONS } from "../../packages/dacs-seller/src/devnet-
 import { PINNED_ACCEPTANCE_NPM_VERSION } from "../../scripts/publish-exact-local-registry.mjs";
 import {
   CONSUME_RECEIPT_LOCK_MAX_BYTES, QUALIFICATION_GRAPH_NAMES, QUALIFICATION_MANIFEST_MAX_BYTES, QualificationManifestError,
-  REQUIRED_QUALIFICATION_RESULTS, admitConsumedGraphs, admittedArchivesOf, dependencyGraphIdentity, lockEntryName,
+  REQUIRED_QUALIFICATION_RESULTS, admitConsumedGraphs, admittedArchivesOf, assertFinalInstallGraph, dependencyGraphIdentity, lockEntryName,
   validateQualificationManifest,
 } from "../../scripts/qualification-manifest.mjs";
 import { runReleaseCommand, withoutCredentials } from "../../scripts/release-command.mjs";
@@ -353,10 +353,12 @@ test("npm-generated locks with name absent have one identity across forms and pa
   assert.equal(dependencyGraphIdentity(otherParent, admitted), identity);
 });
 
-test("table-driven identity mutations change one retained field at a time: location, effective name, version, resolved, integrity, dependency/optional/peer edge maps, and optional/peer flags; each changes dependencyGraphIdentity. For each edge map, add and remove an edge while every version and integrity stays fixed. An SDK entry with another version or integrity keeps its raw resolution; one changed external resolution also differs", async () => {
+test("table-driven identity mutations change one retained field at a time: location, effective name, version, resolved, integrity, dependency/optional/peer edge maps, and optional/peer flags; each changes dependencyGraphIdentity and assertFinalInstallGraph refuses qualification_dependency_graph_changed with no success line. For each edge map, add and remove an edge while every version and integrity stays fixed. An SDK entry with another version or integrity keeps its raw resolution; one changed external resolution also differs", async () => {
   const { archiveForm, registryForm, admitted } = await npmGeneratedLocks();
   const base = dependencyGraphIdentity(archiveForm, admitted);
   const manifest = await manifestForLocks({ withoutNative: archiveForm, withNative: registryForm });
+  const finalGraph = (lock) => assertFinalInstallGraph({ manifest, lockBytes: Buffer.from(JSON.stringify(lock)) });
+  assert.equal(finalGraph(archiveForm), base, "the unchanged archive-form graph is the qualified with-native graph");
   const external = externalLocation(archiveForm);
   const mutations = {
     location: (lock) => {
@@ -384,7 +386,13 @@ test("table-driven identity mutations change one retained field at a time: locat
   for (const [name, mutate] of Object.entries(mutations)) {
     const lock = clone(archiveForm);
     mutate(lock);
-    assert.notEqual(dependencyGraphIdentity(lock, admitted), base, name);
+    const observed = dependencyGraphIdentity(lock, admitted);
+    assert.notEqual(observed, base, name);
+    assert.throws(() => finalGraph(lock), (error) => {
+      assert.ok(error instanceof QualificationManifestError && error.code === "qualification_dependency_graph_changed", `${name}: ${error}`);
+      assert.deepEqual(error.detail, { graph: "consume:with-native", expected: base, observed }, name);
+      return error.message.includes(base) && error.message.includes(observed);
+    }, name);
     const receiptsDirectory = await writeReceipts({ "without-native": lock, "with-native": registryForm });
     await assertRejected(admitConsumedGraphs({ manifest, receiptsDirectory }), "qualification_dependency_graph_changed",
       (error) => assert.equal(error.detail.graph, "consume:without-native", name));
