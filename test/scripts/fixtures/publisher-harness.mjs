@@ -85,24 +85,42 @@ export function packedArchive(manifest) {
 
 const registryTarball = (name, version = PLANNED) => `https://registry.npmjs.org/${name}/-/${basename(name)}-${version}.tgz`;
 
-/** The lock npm writes for the registry install of `receipts`' five releases and one external dependency. */
+/** The host's optional native dependency, which every install here omits. */
+export const NATIVE = "node_modules/test-native";
+
+/**
+ * The lock npm writes for the registry install of `receipts`' five releases with optional dependencies omitted: one
+ * external dependency, and the host's native dependency kept in the lock with its optional flag.
+ */
 export function registryLock(receipts) {
   const packages = { "": { name: "dacs-final-install", version: "1.0.0", dependencies: Object.fromEntries(FIVE.map((name) => [name, PLANNED])) } };
   for (const name of FIVE) packages[`node_modules/${name}`] = { version: PLANNED, resolved: registryTarball(name), integrity: receipts[name].integrity };
+  packages[`node_modules/${HOST}`].optionalDependencies = { "test-native": "1.0.0" };
   packages[EXTERNAL] = { version: "1.0.0", resolved: registryTarball("test-external", "1.0.0"), integrity: integrityOf("TEST-external 1.0.0") };
+  packages[NATIVE] = { version: "1.0.0", resolved: registryTarball("test-native", "1.0.0"), integrity: integrityOf("TEST-native 1.0.0"), optional: true };
   return { name: "dacs-final-install", version: "1.0.0", lockfileVersion: 3, requires: true, packages };
+}
+
+/** `lock` after strict consume's native step: the native dependency is a root dependency, so npm drops its optional flag. */
+export function withNativeLock(lock) {
+  const copy = structuredClone(lock);
+  copy.packages[""].dependencies = { ...copy.packages[""].dependencies, "test-native": "1.0.0" };
+  delete copy.packages[NATIVE].optional;
+  return copy;
 }
 
 const lockFileBytes = (lock) => (typeof lock === "string" || Buffer.isBuffer(lock) ? lock : JSON.stringify(lock, null, 2));
 
-// The qualified manifest for `bytesOf` (name to archive bytes) whose node is the fixture node and whose consume:with-native
-// is the graph of `qualifiedLock`; returns the environment that carries it.
+// The qualified manifest for `bytesOf` (name to archive bytes) whose node is the fixture node, whose consume:without-native
+// is the graph of `qualifiedLock` and whose consume:with-native is that graph after the native step; returns the
+// environment that carries it.
 function qualifiedEnvironment(bytesOf, qualifiedLock) {
   const archives = FIVE.map((name) => ({ name, version: PLANNED, integrity: integrityOf(bytesOf[name]) }));
   return admissionFixture({ edit: (pieces) => {
     for (const name of FIVE) pieces.archives[name].bytes = bytesOf[name];
     pieces.manifest.node = { ...NODE.expectedNode };
-    pieces.manifest.dependencyGraphs["consume:with-native"] = dependencyGraphIdentity(qualifiedLock, archives);
+    pieces.manifest.dependencyGraphs["consume:without-native"] = dependencyGraphIdentity(qualifiedLock, archives);
+    pieces.manifest.dependencyGraphs["consume:with-native"] = dependencyGraphIdentity(withNativeLock(qualifiedLock), archives);
   } }).environment;
 }
 

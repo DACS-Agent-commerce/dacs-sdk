@@ -8,7 +8,8 @@ import { canonicalize, sha256Hex } from "@kynesyslabs/dacs/canonical";
 import { CONSUME_RECEIPT_LOCK_MAX_BYTES, admittedArchivesOf, dependencyGraphIdentity } from "../../scripts/qualification-manifest.mjs";
 import { REGISTRY_ORIGIN } from "../../scripts/registry-release-reader.mjs";
 import {
-  CLIENT, CLOCK_START_MS, CORE, EXTERNAL, FIVE, GENERATOR, HOST, PLANNED, SELLER, admitNodeInProcess, packedArchive, publish, publisherFixture, updateRegistry,
+  CLIENT, CLOCK_START_MS, CORE, EXTERNAL, FIVE, GENERATOR, HOST, NATIVE, PLANNED, SELLER, admitNodeInProcess, packedArchive, publish, publisherFixture, updateRegistry,
+  withNativeLock,
 } from "./fixtures/publisher-harness.mjs";
 
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "../..");
@@ -314,13 +315,13 @@ test("a nonpositive publication-time node budget refuses without publishing", ()
   assert.equal(result.events.filter((line) => line.startsWith("node ")).length, 0, "no node request");
 });
 
-test("after publication, a final install that differs from the manifest's consume:with-native only in one external resolution, with the five SDK identities fixed, exits nonzero with qualification_dependency_graph_changed, prints no success line, and runs no tag command; a resumed run repeats the comparison and refuses again", () => {
+test("after publication, a final install that differs from the manifest's consume:without-native only in one external resolution, with the five SDK identities fixed, exits nonzero with qualification_dependency_graph_changed, prints no success line, and runs no tag command; a resumed run repeats the comparison and refuses again", () => {
   const fixture = publisherFixture({ finalLock: (lock) => {
     lock.packages[EXTERNAL].resolved = `${REGISTRY_ORIGIN}/test-external/-/test-external-1.0.1.tgz`;
     return lock;
   } });
   const manifest = manifestOf(fixture);
-  const expected = manifest.dependencyGraphs["consume:with-native"];
+  const expected = manifest.dependencyGraphs["consume:without-native"];
   const observed = dependencyGraphIdentity(finalLockOf(fixture), admittedArchivesOf(manifest));
   assert.notEqual(observed, expected);
   const first = publish(fixture);
@@ -343,6 +344,21 @@ test("a matching final registry install lock reaches publisher success after a p
   assert.equal(result.nodeReads, 1);
   assert.equal(result.installCalls.length, 1);
   assert.deepEqual(result.publishedNames, FIVE);
+});
+
+test("a final install with optional dependencies omitted is held to consume:without-native: it reaches success although the native step of strict consume gave consume:with-native another graph", () => {
+  const fixture = publisherFixture();
+  const manifest = manifestOf(fixture);
+  const archives = admittedArchivesOf(manifest);
+  const finalLock = finalLockOf(fixture);
+  assert.equal(finalLock.packages[NATIVE].optional, true);
+  assert.equal(dependencyGraphIdentity(finalLock, archives), manifest.dependencyGraphs["consume:without-native"]);
+  assert.equal(dependencyGraphIdentity(withNativeLock(finalLock), archives), manifest.dependencyGraphs["consume:with-native"]);
+  assert.notEqual(manifest.dependencyGraphs["consume:with-native"], manifest.dependencyGraphs["consume:without-native"]);
+  const result = publish(fixture);
+  assert.equal(result.status, 0, result.output);
+  assert.match(result.output, new RegExp(`${SUCCESS_LINE}\n$`));
+  assert.doesNotMatch(result.output, /qualification_dependency_graph_changed/);
 });
 
 test("the final install lock must be bounded and regular", () => {
@@ -370,7 +386,7 @@ test("the publisher refuses a final install lock whose graph matches the manifes
   for (const [label, edit] of Object.entries(edits)) {
     const fixture = publisherFixture({ existing: ALL_EXISTING, finalLock: edit, qualifiedLock: edit });
     const manifest = manifestOf(fixture);
-    assert.equal(dependencyGraphIdentity(finalLockOf(fixture), admittedArchivesOf(manifest)), manifest.dependencyGraphs["consume:with-native"], label);
+    assert.equal(dependencyGraphIdentity(finalLockOf(fixture), admittedArchivesOf(manifest)), manifest.dependencyGraphs["consume:without-native"], label);
     const result = publish(fixture);
     assertRefusedFinalSuccess(result, "final_install_lock_invalid", label);
     assert.doesNotMatch(result.output, /qualification_dependency_graph_changed/, label);
@@ -385,7 +401,7 @@ test("final registry install runs once after five readbacks and fails closed", (
     assert.deepEqual(result.events.slice(-2 * FIVE.length - 1, -1).every((line) => line.startsWith(REGISTRY_ORIGIN)), true);
     assert.equal(result.installCalls.length, 1);
     const [call] = result.installCalls;
-    assert.match(call, /^install --ignore-scripts --no-audit --no-fund --omit=optional --cache \S+\/npm-cache-with-native /);
+    assert.match(call, /^install --ignore-scripts --no-audit --no-fund --omit=optional --cache \S+\/npm-cache /);
     for (const name of FIVE) assert.ok(call.includes(` ${name}@${PLANNED}`), name);
     assert.match(call, / userconfig=\/dev\/null credential=none$/);
   }

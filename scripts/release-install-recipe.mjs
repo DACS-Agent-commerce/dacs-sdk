@@ -1,6 +1,7 @@
-// The one install composition shared by the archive-form strict consume and the publisher's final registry install, and the
-// check that the final install's lock holds exactly the five published registry releases. Nothing here runs npm or reads
-// a file.
+// The publisher's final registry install: the five packages and their external peers with optional dependencies omitted,
+// the composition of strict consume's install without the native dependency (in archive form, from the five archives).
+// Also the check that the final install's lock holds exactly the five published registry releases. Nothing here runs npm
+// or reads a file.
 import { admitRawJson } from "@kynesyslabs/dacs/canonical";
 import { CONSUME_RECEIPT_LOCK_MAX_BYTES, dependencyGraphIdentity, lockEntryName } from "./qualification-manifest.mjs";
 import { REGISTRY_ORIGIN, ReleaseError } from "./registry-release-reader.mjs";

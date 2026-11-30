@@ -197,15 +197,15 @@ for (const plan of plans) {
   await requireNextTag(plan.name);
 }
 
-// One fresh install of the five published releases, without credentials, whose whole lock must be the graph strict consume
-// qualified. The versions are already published and cannot be replaced, so a refusal here moves no tag: the run is
+// One fresh install of the five published releases, without credentials, whose whole lock must be the graph of strict
+// consume's install without the native dependency, the same composition. The versions are already published and cannot be replaced, so a refusal here moves no tag: the run is
 // incomplete until the affected qualification is repeated.
 async function checkFinalRegistryInstall(directory) {
   const consumer = join(directory, "consumer");
   await mkdir(consumer);
   await writeFile(join(consumer, "package.json"), JSON.stringify({ name: "dacs-final-install", version: "1.0.0", private: true }));
   const recipe = finalInstallRecipe(plans.map(({ packed }) => packed), plans.map(({ name }) => `${name}@${provenance.version}`),
-    { cache: join(directory, "npm-cache-with-native"), source: "registry" });
+    { cache: join(directory, "npm-cache"), source: "registry" });
   const seconds = Math.min(FINAL_INSTALL_TIMEOUT_SECONDS, Math.floor(timeLeft() / 1000));
   if (seconds <= 0) throw new ReleaseError("final_install_failed", "the final install", "no time is left for it");
   const result = await runReleaseCommand("npm", recipe.args, { cwd: consumer, env: credentialFreeNpmEnvironment(process.env), seconds });
