@@ -283,7 +283,7 @@ test('a refused, reference-block-free, byte-changed, hash-changed or signed-fee-
   }
 });
 
-test('retained dispatch reads the signed debit as the canonical amount plus each signed network_fee, rpc_fee and additional_fee for decimal-OS and integer-DEM fees, refuses a malformed debit before approval, passes that total as runCreate.debitOs so a configured ceiling below it refuses write-fee-cap before any send, and sends nothing after a declined approval, a possible earlier dispatch, unavailable history or a final stop', async (t) => {
+test('retained dispatch reads the signed debit as the canonical amount plus each signed network_fee, rpc_fee and additional_fee for decimal-OS and integer-DEM fees, refuses a malformed debit before approval, passes that total as runCreate.debitOs so a configured ceiling below it refuses write-fee-cap before any send, and sends nothing after a declined approval, a possible earlier dispatch, unavailable history or a final stop, after which a later approved dispatch sends the retained bytes once', async (t) => {
   const r = await restartedRetained(t, 'broadcast');
   const asked = (answer) => { const shown = []; const approve = async (request) => { shown.push(request); return answer; }; return { shown, approve }; };
   for (const [amount, fees, totalOs] of [['0', { network_fee: '1500', rpc_fee: '20', additional_fee: '3' }, '1523'], [1, { network_fee: 2, rpc_fee: '7', additional_fee: 0 }, '3000000007']]) {
@@ -304,6 +304,8 @@ test('retained dispatch reads the signed debit as the canonical amount plus each
   await assert.rejects(dispatch({ ...r, history: { signed: null, records: [], submission: null } }, asked(true).approve), { code: 'listing_publication_unresolved', detail: 'history-unavailable' });
   await assert.rejects(dispatch(r, asked(true).approve, { currentAuthorization: () => false }));
   assert.deepEqual(sent(r.world.node), r.before, 'nothing was confirmed or broadcast');
+  assert.equal((await dispatch(r, asked(true).approve))?.result, 200, 'an approved dispatch that sent nothing leaves the bytes sendable');
+  assert.deepEqual(sent(r.world.node), { confirms: r.before.confirms + 1, broadcasts: r.before.broadcasts + 1 }, 'the later dispatch sent them once');
   const sentEarlier = await restartedRetained(t, 'none');
   await assert.rejects(dispatch(sentEarlier, asked(true).approve), { code: 'outcome_unknown' });
   assert.deepEqual(sent(sentEarlier.world.node), sentEarlier.before, 'a possible earlier dispatch is never sent again');
