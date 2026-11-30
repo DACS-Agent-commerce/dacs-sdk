@@ -52,21 +52,19 @@ export function createSellerWireAuthentication({ admission, sessionSigner, deleg
   // The session signer for one route. The wire awaits its binding and proof checks before it calls sign, so admission, the connection
   // and the delegation's expiry (readback routes excepted, except on a keyless boundary) are read again in the same step as the signature.
   // A caller's deadline stops the signer from being called, and a signature that arrives after it is dropped.
-  const signerFor = (path, localDigest, retainedDelegation, { signal, checkDeadline }) => {
-    const signer = { claim: sessionSigner.claim, async sign(bytes) {
-      signal?.throwIfAborted(); checkDeadline();
-      assertPurchaseActionsAdmitted();
-      assertNotStopped(path);
-      if (canonicalize(currentLocal()) !== localDigest) throw new OperationError('tp1_local_binding_changed', 'the actor connection changed before signing');
-      if ((keyless || !isReadRoute(path)) && now() >= retainedDelegation.payload.expiresAt) throw new WireError('peer_delegation_expired', 500);
-      signal?.throwIfAborted(); checkDeadline();
-      const signature = await sessionSigner.sign(bytes);
-      signal?.throwIfAborted(); checkDeadline();
-      return signature;
-    } };
-    // A keyless boundary takes only a signer the wire branded over a key of its own guarded registry.
-    return keyless ? brandWireWrapper(signer, sessionSigner) : signer;
-  };
+  // A keyless boundary takes only a signer the wire branded over a key of its own guarded registry.
+  const branded = (signer) => (keyless ? brandWireWrapper(signer, sessionSigner) : signer);
+  const signerFor = (path, localDigest, retainedDelegation, { signal, checkDeadline }) => branded({ claim: sessionSigner.claim, async sign(bytes) {
+    signal?.throwIfAborted(); checkDeadline();
+    assertPurchaseActionsAdmitted();
+    assertNotStopped(path);
+    if (canonicalize(currentLocal()) !== localDigest) throw new OperationError('tp1_local_binding_changed', 'the actor connection changed before signing');
+    if ((keyless || !isReadRoute(path)) && now() >= retainedDelegation.payload.expiresAt) throw new WireError('peer_delegation_expired', 500);
+    signal?.throwIfAborted(); checkDeadline();
+    const signature = await sessionSigner.sign(bytes);
+    signal?.throwIfAborted(); checkDeadline();
+    return signature;
+  } });
   return Object.freeze({
     async request(path, body, text, { signal, checkDeadline = () => {} } = {}) {
       signal?.throwIfAborted(); checkDeadline();
