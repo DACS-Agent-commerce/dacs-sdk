@@ -161,7 +161,7 @@ test('the CLI\'s full node connection, signing key, loadKeyRecord, exact approva
   assert.equal(globalFetch.mock.callCount(), 0, 'the global fetch was never called');
 });
 
-test('publication stage inputs admit no buyer: entriesFor is inert with no retained job, a not-yet-published version has a pin without a content hash, and a published Listing uses listingPin(listing); malformed claim, listingId or version throws TypeError', async () => {
+test('publication stage inputs admit no buyer: entriesFor is inert with no retained job, a not-yet-published version has a pin without a content hash, and a published Listing uses listingPin(listing); malformed claim, listingId or version throws TypeError; a signed null-hash delegation cannot reach bootstrap.enter on this publication path', async (t) => {
   const signer = await mnemonicSigner(), listing = fixtureListing(signer, { listingId: 'TEST-published', now: T0 });
   const unpublished = composition.sellerStageInputs({ claim: signer.claim, listingId: 'TEST-new', version: 2 });
   assert.deepEqual(Object.keys(unpublished).sort(), ['listingPin', 'participantImplementations', 'sellerClaim']);
@@ -172,10 +172,7 @@ test('publication stage inputs admit no buyer: entriesFor is inert with no retai
   assert.deepEqual(published.listingPin, listingPin(listing));
   for (const input of [{ claim: null, listingId: 'TEST-new', version: 1 }, { claim: signer.claim, listingId: 7, version: 1 }, { claim: signer.claim, listingId: 'TEST-new', version: 0 },
     { claim: signer.claim, listingId: 'TEST-new', version: 1.5 }]) assert.throws(() => composition.sellerStageInputs(input), TypeError, JSON.stringify(input));
-});
-
-test('the stages a publication opens from its stage inputs, for a version not yet published and for a published Listing, answer no buyer: with no request scope entered and no retained job, the production authority reader finds no participant for a buyer', async (t) => {
-  const signer = await mnemonicSigner(), listing = fixtureListing(signer, { listingId: 'TEST-published', now: T0 });
+  // The stages a publication opens from these inputs answer no buyer, for an unpublished version and for a published Listing.
   const jobId = generateCanonicalJobId({ timestamp: T0, entropy: Buffer.alloc(10, 7) });
   for (const [label, inputs] of [['unpublished', composition.sellerStageInputs({ claim: seller.claim, listingId: 'TEST-new', version: 1 })],
     ['published', composition.sellerStageInputs({ claim: signer.claim, listingId: listing.listingId, version: listing.listingVersion, listing })]]) {
