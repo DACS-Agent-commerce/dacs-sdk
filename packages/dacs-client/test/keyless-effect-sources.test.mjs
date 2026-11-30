@@ -51,7 +51,7 @@ test('the source constructor returns its own binding, and a history built over t
   const again = sourcesFor(buyerA, reopened, owner), other = sourcesFor(buyerB, reopened, owner);
   assert.notEqual(again.history, sources.history);
   const read = await again.history.readOperation({ lane: 'TEST-lane-a', operationId: 'TEST-operation' });
-  assert.deepEqual(read.map(({ seq, ...record }) => record), [historyRecord('TEST-lane-a')]);
+  assert.deepEqual(read, [historyRecord('TEST-lane-a')]);
   // The same reopened journal holds another buyer's lane beside it.
   await other.history.append(historyRecord('TEST-lane-b'));
   assert.equal((await other.history.readLane({ lane: 'TEST-lane-b' })).length, 1);

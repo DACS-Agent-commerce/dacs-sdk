@@ -156,7 +156,7 @@ test('the packed client offers the keyless effect sources at their own subpath, 
     const reopened = openDurableWalletJournal({ path, mode: 'open', expectedJournalId: first.journalId });
     const again = subpath.createKeylessEffectSources({ binding, journal: reopened, ...owner });
     const read = await again.history.readOperation({ lane: 'TEST-lane', operationId: 'TEST-operation' });
-    assert.deepEqual(read.map(({ seq, ...kept }) => kept), [record]);
+    assert.deepEqual(read, [record]);
     assert.throws(() => subpath.createKeylessEffectSources({ binding, journal: { ...reopened }, ...owner }), { code: 'keyless_sources_invalid' });
     reopened.close();
     rmSync(directory, { recursive: true, force: true });
