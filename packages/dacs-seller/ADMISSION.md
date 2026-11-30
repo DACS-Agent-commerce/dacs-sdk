@@ -262,7 +262,10 @@ without the option they read (`participantImplementations` for `admit`, `session
 or unauthenticated marker is unavailable and refuses `session_admission_unavailable`, so an unrevoked Listing is not admitted until revocation
 absence can be proven. A name-index search or a 404 is never taken as absence. With the operator's pinned finality checkpoint
 (`trustedFinality`), the reader also asks the node for the storage proof of an authenticated marker's address and for its finalized head,
-through the bound connection, each reply at most 64 KiB and both within 1.5 seconds; it verifies neither, so no proof reply can admit a Listing. Without
+through the bound connection, each reply at most 64 KiB and both within 1.5 seconds. It checks the proof and head against the pinned
+checkpoint and reports the verdict through the port's `diagnostics` sink (`revocation_proof_present`, or `revocation_proof_unproven` with its
+cause). The verdict changes no surface, so no proof reply can admit a Listing, and an absent marker is still never admitted. A verdict is
+reported only when the caller of `createSellerWalletSession` passes both the pin and the sink. Without
 the pin, or on a node without the proof method, neither read admits anything either: a missing marker refuses 503, and a revoked marker
 that reads back and verifies refuses 409. `observePayment` refuses `payment_unverified` whenever it cannot prove the payment verified or absent.
 
