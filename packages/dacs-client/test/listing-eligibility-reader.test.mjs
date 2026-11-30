@@ -13,6 +13,7 @@ const HOUR_MS = 3_600_000;
 const ineligible = (checkName) => (error) => error instanceof ListingIneligibleError && error.code === 'listing_ineligible' && error.checks.some((check) => check.name === checkName && check.ok === false);
 const deferred = () => { let resolve; const promise = new Promise((done) => { resolve = done; }); return { promise, resolve }; };
 const rejection = (promise) => promise.then(() => assert.fail('expected a refusal'), (error) => error);
+const omit = (record, key) => Object.fromEntries(Object.entries(record).filter(([name]) => name !== key));
 
 /** A world whose seller serves a valid ready document, and a proof obtained through `reader`. */
 async function provenWorld(t, service = FIXED_TEXT) {
@@ -40,8 +41,7 @@ test('the reader derives its decision from the verified chain Listing and never 
     commitPhase: wire.TP1_COMMIT_PHASE, rail: 'pay-dem', delivery: wire.TP1_CAPABILITIES.delivery, service: FIXED_TEXT, output: wire.TP1_CAPABILITIES.output,
     buyerRequestInput: false, notBefore: chainListing.validity.notBefore, expiresAt: chainListing.validity.notAfter,
   });
-  const { notAfter: _ended, ...openEnded } = chainListing.validity;
-  world.verifier.answer = async () => transactableResult({ ...chainListing, validity: openEnded });
+  world.verifier.answer = async () => transactableResult({ ...chainListing, listingVersion: chainListing.listingVersion + 1 });
   await assert.rejects(reader({ ...listing, now: T0 }), ineligible('chain-listing-pin'));
   world.verifier.answer = async () => transactableResult({ ...chainListing, seller: { ...chainListing.seller, publicEndpoint: 'https://elsewhere.example.test' } });
   await assert.rejects(reader({ ...listing, now: T0 }), ineligible('chain-listing-endpoint'));
@@ -51,8 +51,7 @@ test('the reader derives its decision from the verified chain Listing and never 
 
 test('a chain Listing without notAfter gives a decision open until the largest safe time', async () => {
   const world = await discoveryWorld();
-  const { notAfter: _ended, ...openEnded } = world.chainListing.validity;
-  const chainListing = { ...world.chainListing, validity: openEnded };
+  const chainListing = { ...world.chainListing, validity: omit(world.chainListing.validity, 'notAfter') };
   const pin = { listingId: chainListing.listingId, version: chainListing.listingVersion, contentHash: transactableResult(chainListing).contentHash };
   world.verifier.answer = async () => transactableResult(chainListing);
   const decision = await createListingEligibilityReader({ verifier: world.verifier, service: FIXED_TEXT })({ ...world.listing, listingPin: pin, now: T0 });
@@ -64,8 +63,7 @@ test('constructing the reader with the pure synchronous text module service retu
   assert.equal(proof.ready, true);
   assert.deepEqual((await reader({ ...world.listing, now: T0 })).service, MODULE_SERVICE);
   for (const flag of ['configured', 'pure', 'deterministic', 'synchronous']) {
-    const { [flag]: _dropped, ...missing } = MODULE_SERVICE;
-    for (const service of [{ ...MODULE_SERVICE, [flag]: false }, { ...MODULE_SERVICE, [flag]: 'true' }, missing]) {
+    for (const service of [{ ...MODULE_SERVICE, [flag]: false }, { ...MODULE_SERVICE, [flag]: 'true' }, omit(MODULE_SERVICE, flag)]) {
       assert.throws(() => createListingEligibilityReader({ verifier: world.verifier, service }), TypeError, flag);
     }
   }
