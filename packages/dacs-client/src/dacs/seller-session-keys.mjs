@@ -9,8 +9,8 @@
 // for it, and a key lives no longer than the approval deadline, the retained delegation's expiry and the purchase's
 // seller session. Every refusal that ends the key zero-fills its seed before it throws.
 import { createPrivateKey, createPublicKey, randomFillSync, sign } from 'node:crypto';
-import { canonicalize } from '@kynesyslabs/dacs';
 import { OperationError } from '../client-errors.mjs';
+import { approvalScope, closedCode, hasOnlyDataKeys } from './approval-answer.mjs';
 import { brandRegistrySigner, isRegisteredApprovalPort, registerRegistry } from './keyless-brands.mjs';
 
 const CLAIM_PREFIX = 'did:demos:agent:';
@@ -19,8 +19,6 @@ const PKCS8_ED25519_PREFIX = Buffer.from('302e020100300506032b657004220420', 'he
 const PUBLIC_KEY_BYTES = 32;
 // The longest delay setTimeout honours; a later deadline re-arms when the timer fires.
 const MAX_TIMER_DELAY_MS = 2 ** 31 - 1;
-// Closed approval codes passed through as they are; any other closed code is approval_unreadable.
-const CLOSED_APPROVAL_CODES = new Set(['approval_missing', 'approval_withdrawn', 'approval_terminal']);
 
 const privateKeyOf = (seed) => createPrivateKey({ key: Buffer.concat([PKCS8_ED25519_PREFIX, seed]), format: 'der', type: 'pkcs8' });
 const claimOf = (seed) => `${CLAIM_PREFIX}${createPublicKey(privateKeyOf(seed)).export({ format: 'der', type: 'spki' }).subarray(-PUBLIC_KEY_BYTES).toString('hex')}`;
@@ -29,20 +27,7 @@ const notLive = (operation) => operation.state?.protocol?.sessionDelegation
   ? gone() : new OperationError('session_not_started', 'no seller session key was started for this purchase');
 const refusal = (code, cause) => new OperationError(code, `the seller session key refused: ${code}`, undefined, cause === undefined ? undefined : { cause });
 
-// Whether `value` is a plain object whose own properties are exactly `keys`, each a data property.
-function hasOnlyDataKeys(value, keys) {
-  if (typeof value !== 'object' || value === null || ![Object.prototype, null].includes(Object.getPrototypeOf(value))) return false;
-  const descriptors = Object.getOwnPropertyDescriptors(value);
-  return Reflect.ownKeys(descriptors).length === keys.length && keys.every((key) => Object.hasOwn(descriptors[key] ?? {}, 'value'));
-}
-// The purchase, buyer and canonical binding of an approval answer, or null when one is missing or malformed.
-function approvalScope(answer) {
-  if (typeof answer?.purchaseId !== 'string' || typeof answer.buyer !== 'string' || answer.buyer === '' || answer.terminal !== false) return null;
-  if (typeof answer.binding !== 'object' || answer.binding === null) return null;
-  try { return { purchaseId: answer.purchaseId, buyer: answer.buyer, binding: canonicalize(answer.binding) }; } catch { return null; }
-}
 const sameScope = (left, right) => left.purchaseId === right.purchaseId && left.buyer === right.buyer && left.binding === right.binding;
-const closedCode = (code) => CLOSED_APPROVAL_CODES.has(code) ? code : 'approval_unreadable';
 
 /**
  * Returns `{start, stop, stopAll, state, signerFor, boundaryStop}` over a registry of random ed25519 session keys held in memory only.
