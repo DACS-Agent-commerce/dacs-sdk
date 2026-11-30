@@ -1318,15 +1318,15 @@ protects it from one client. Put a proxy with a per-client limiter in front of t
   `loadKeyRecord()`, and the `approve`, `approvalMode`, `journalMode`,
   `publications`, `diagnostics` and `readDeploymentEvidence` (required, no default: a
   TypeError before the connection opens) it passes unchanged to
-  `createSellerNodeWallet`, a wall `clock` (`Date.now` by default) and the
+  `createSellerNodeWallet` (`diagnostics`, a function, also goes to its chain readers), a wall `clock` (`Date.now` by default) and the
   anchor's `buyerAccess` (`null` by default, which refuses every job's write
   and read with `buyer_access_closed`), and three optional inputs of its chain readers:
   `participantImplementations` (`{ entriesFor }`, the host's enrollment source),
   `sessionOf(jobId)` (the seller's durable session view; `observePayment` answers `absent` only for a view with `settlementBound: false`, which the seller's own `durableSessionOf` carries) and `trustedFinality` (a plain
   object, the operator's pinned finality checkpoint); any other option, or one of
   these three of another type, is a TypeError. The
-  `endpoint` is a canonical root over https, or over plain http only for the approved TP-1 testnet chain identity; any other root refuses `transport_mismatch`. Its readers come from
-  `createNodeAuthorityReader({ owner, claim, chain, participantImplementations, sessionOf, trustedFinality })`:
+  `endpoint` is an https root (plain http refuses `transport_mismatch`). Its readers come from
+  `createNodeAuthorityReader({ owner, claim, chain, participantImplementations, sessionOf, trustedFinality, diagnostics })`:
   the read-only connection pair and three chain readers the host passes on, `sessionAdmission`,
   `readCommitmentReceipt` and `observePayment`. They read through the finalized session on every
   call and keep nothing: before finalization they refuse `wallet_session_not_finalized`, after a
@@ -1336,9 +1336,10 @@ protects it from one client. Put a proxy with a per-client limiter in front of t
   read that cannot be authenticated, or a missing marker, is unavailable, so admission refuses
   `session_admission_unavailable`. With `trustedFinality`, an authenticated marker's storage
   address is also asked for its storage proof and the node for its finalized head, each reply at
-  most 64 KiB and both within 1.5 seconds. The reader does not verify the replies, and they change
-  nothing: a revoked marker still refuses and a missing one stays unavailable. Without `trustedFinality`
-  neither read is sent. `observePayment` answers `verified` only for the retained
+  most 64 KiB and both within 1.5 seconds. The reader checks the two answers against the pinned
+  checkpoint and reports the verdict to `diagnostics` as `revocation_proof_present` or
+  `revocation_proof_unproven` with its `proofCause`. The verdict changes nothing: a revoked marker
+  still refuses and a missing one stays unavailable. Without `trustedFinality` neither read is sent. `observePayment` answers `verified` only for the retained
   payment transfer observed again on this call, `absent` only when the session records no payment
   and the connection reads as the bound chain, and otherwise refuses `payment_unverified`.
   A buyer with more than one enrollment entry for this seller and Listing, for example a revoked
@@ -1416,8 +1417,7 @@ protects it from one client. Put a proxy with a per-client limiter in front of t
   65,536 bytes and 10,000 ms. Neither opens a wallet, key or journal.
 - `createPassiveListingReader({ endpoint, fetchImpl })`
   (`src/devnet-demo/passive-listing-reader.mjs`) opens one read-only connection
-  (a canonical root: https, or plain http only on the approved TP-1 testnet
-  identity) and returns `{ readPublishedListing, close() }`. `readPublishedListing({ logicalAddress,
+  (a canonical https root; plain http is refused `transport_mismatch`) and returns `{ readPublishedListing, close() }`. `readPublishedListing({ logicalAddress,
   writer, signedProjection, nativeAddress, signal })` checks the node's chain
   against the approved identity record, then reads the writer's Listing CREATE
   and authenticates it against the included transaction and the signed

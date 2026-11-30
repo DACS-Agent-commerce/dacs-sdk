@@ -4,7 +4,7 @@ import { assertPurchaseActionsAdmitted } from './action-admission.mjs';
 import { purchaseActionsAdmitted, assertWriteWithinFeeCeiling } from '../public-admission.mjs';
 import { bindHostStop, createHostStop, isHostStopRefusal } from '../host-stop.mjs';
 import { commitOnSignatureConfig } from './commit-on-signature.mjs';
-import { observeTransferReadOnly, readIssuedArtifacts, readIssuedWallet } from '../devnet-demo/issued-readback.mjs';
+import { findIssuedNativeTransfer, observeTransferReadOnly, readIssuedArtifacts, readIssuedWallet } from '../devnet-demo/issued-readback.mjs';
 import { deliveryDeadlineView, DELIVERY_TIME_SOURCE, verifiedDelivery } from './delivery-deadline-watch.mjs';
 import { purchaseStore } from '../seams/purchase-store-not-wired.mjs';
 import { projectDiagnostic } from '../diagnostic-projection.mjs';
@@ -31,7 +31,7 @@ import { verifyDemosSignature, claimForAddress, decodeSignature } from '../signa
 import { attachIdentityPresentation, buildUnsignedIdentityBundle, verifyComponent } from './listing.mjs';
 import { createSellerHttpsClient, sellerEndpointOrigin, SELLER_REQUEST_POLICY, SellerRefusedError, SellerTlsUnusableError, SellerUnavailableError, sellerFailureCause, sellerFailureAttempt } from './seller-http.mjs';
 import { createSellerHttpsConnector } from './seller-https-connector.mjs';
-import { createDemosSr2WalletBridge, SR2_WALLET_KIND } from './demos-sr2-wallet-bridge.mjs';
+import { createDemosSr2WalletBridge, DemosSr2BridgeError, PAID_WRITE_NOT_ISSUED_CODES, SR2_WALLET_KIND } from './demos-sr2-wallet-bridge.mjs';
 import { DemosSr2Error } from './demos-sr2-adapter.mjs';
 import {
   agreementTerms,
@@ -1346,6 +1346,12 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
       && !boundTermsMismatch(current, retained.artifact) && contentHash(retained.artifact) === agreementHash;
     const bridgeError = (error) => ({ disposition: ['invalid', 'wrong-writer', 'conflict', 'hash-profile-held'].includes(error?.code) ? 'rejected' : 'indeterminate',
       reason: `wallet anchor: ${error?.code ?? 'unavailable'}: ${String(error?.message ?? error).slice(0, 180)}` });
+    // The bridge proves no wallet handoff was issued, so nothing was signed or sent: drop the retained intent, and the next
+    // submission passes the fee check and anchors with a fresh host approval instead of reading back a CREATE that never existed.
+    const dropUnissuedIntent = (error) => {
+      if (!(error instanceof DemosSr2BridgeError && PAID_WRITE_NOT_ISSUED_CODES.includes(error.code))) return;
+      current = save(current, { walletAnchor: null }, { event: 'protocol_wallet_anchor_not_issued', data: { logicalAddress, agreementHash, reason: error.code } });
+    };
     function nativeResult(result) {
       if (result.status !== ('native-read-visible')) return { disposition: result.status === 'rejected' ? 'rejected' : 'indeterminate', reason: result.code ?? 'native readback is unavailable' };
       return { disposition: 'present', value: { artifact: result.artifact, ref: { anchor: { kind: 'storage-program', locator: logicalAddress }, contentHash: result.receipt.contentHash }, anchorReceipt: result.receipt } };
@@ -1363,13 +1369,15 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
         let result;
         try { result = previous ? await walletBridgeForOperation.resume(expected) : await walletBridgeForOperation.anchor(expected); }
         catch (error) {
-          // In the pinned adapter this exact exception precedes any new
-          // plan/handoff/wallet request. Only our fresh, provably unsent intent
-          // can be discarded. Any pre-existing intent stays readback-only,
-          // including missing/issued/unknown handoffs and wallet rejections.
+          // In the pinned adapter `wallet-fenced` precedes any new
+          // plan/handoff/wallet request, so a fresh intent is discarded for it.
+          // A bridge code that proves no handoff was issued discards any intent.
+          // Every other pre-existing intent stays readback-only, including
+          // issued/unknown handoffs and wallet rejections.
           if (!previous && error instanceof DemosSr2Error && error.code === 'wallet-fenced') {
             current = save(current, { walletAnchor: null }, { event: 'protocol_wallet_anchor_not_issued', data: { logicalAddress, agreementHash, reason: 'wallet-fenced' } });
           }
+          dropUnissuedIntent(error);
           return bridgeError(error);
         }
         return result.status === ('native-read-visible') ? { disposition: 'submitted' } : { disposition: result.status === 'rejected' ? 'rejected' : 'indeterminate', reason: result.code ?? 'wallet CREATE outcome is unknown' };
@@ -1380,7 +1388,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
         if (!retained) return { disposition: 'absent', reason: 'this operation has not issued a wallet CREATE intent' };
         if (!sameRetainedScope(retained)) return { disposition: 'rejected', reason: 'retained wallet CREATE owner or Agreement scope changed' };
         try { return nativeResult(await walletBridgeForOperation.resume(retained)); }
-        catch (error) { return bridgeError(error); }
+        catch (error) { dropUnissuedIntent(error); return bridgeError(error); }
       },
       verifyAnchorReceipt: async ({ expectedWriter, ref, receipt }) => {
         const retained = retainedInput();
@@ -1785,6 +1793,14 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
       if(!sourceCapability)return null;
       if(!buyerAccess)assertBuyerAccess(operation.terms.buyer.wallet,operation);
       return readIssuedWallet({sourceCapability,address:operation.terms.buyer.wallet,hash,nativeOnly:true});
+    },
+    // The transfer the wallet issued for a payment handoff's saved coordinates, read from the source's journal only
+    // (findIssuedNativeTransfer): what the recovery step of protocolRecheck attaches. Refuses dacs_protocol_unavailable
+    // without a native payment and source, and payment_recovery_uncertain for any evidence it cannot trust.
+    readIssuedPaymentForHandoff:async(operation,coordinates)=>{
+      if(!nativePayment||!sourceCapability)throw unavailable();
+      if(!buyerAccess)assertBuyerAccess(operation.terms.buyer.wallet,operation);
+      return findIssuedNativeTransfer({sourceCapability,operation,coordinates});
     },
     // A refused buyer's reported pointer, observed without any journal write.
     observeReportedPayment:(hash)=>sourceCapability?observeTransferReadOnly({sourceCapability,hash}):null,
