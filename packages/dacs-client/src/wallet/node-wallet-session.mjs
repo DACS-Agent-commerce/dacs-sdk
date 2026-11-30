@@ -243,7 +243,8 @@ export async function admitTp1Authority({ binding, currentLocal } = {}) {
 
 /**
  * Resolves a frozen `{observer, source, currentLocal}` for a read-only qualification read over `owner`, an open owner from
- * `createNodeTransportOwner`, once `admitTp1Authority` admits `binding` on its connection. `observer` is `createNodeObserver({owner, clock})`,
+ * `createNodeTransportOwner`, once `admitTp1Authority` admits `binding` on its connection. `observer` is
+ * `createNodeObserver({owner, clock, reviewedNodeReplies: true})`, which reads the node's replies under the same Node2 policy as the binding,
  * `currentLocal` is `owner.currentLocal`, and `source` is a frozen declaration of the three publications, each `{authority}` with the
  * admitted token's TP-1 label, registered for `isQualificationObserverSource`. The token goes to no effect capability, and nothing here loads
  * a key, opens a wallet or journal, takes a lock or sends a write, so it works while purchase actions are held. Rejects transport_mismatch
@@ -254,7 +255,7 @@ export async function createQualificationObserverSource({ owner, binding, clock 
   if (!transportOwners.has(owner)) fail('transport_mismatch');
   const { currentLocal } = owner;
   const { label } = await admitTp1Authority({ binding, currentLocal });
-  const observer = createNodeObserver({ owner, clock });
+  const observer = createNodeObserver({ owner, clock, reviewedNodeReplies: true });
   const source = Object.freeze(Object.fromEntries(QUALIFICATION_PUBLICATIONS.map(name => [name, Object.freeze({ authority: label })])));
   qualificationSources.set(source, Object.freeze({ binding, currentLocal, observer }));
   return Object.freeze({ observer, source, currentLocal });
