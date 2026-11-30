@@ -4,14 +4,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, createPrivateKey, createPublicKey, sign } from 'node:crypto';
 import fs, { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { canonicalize, contentHash, generateCanonicalJobId, listingAddress, sha256Hex } from '@kynesyslabs/dacs';
-import { assertTp1Authority } from '@kynesyslabs/dacs/wire';
+import { DACS_SELLER_HTTP_DOMAINS, assertTp1Authority } from '@kynesyslabs/dacs/wire';
 import { ARTIFACT_JOURNAL, COMPOSITION_JOURNAL, ENDPOINT, T0, jsonResponse, ok, privateDataDirectory, replayNode, spyTransactionSignatures } from './helpers/seller-node-wallet-world.mjs';
 import { createSellerWalletSession, mnemonicSigner, portOptions, walletSessionWorld } from './helpers/seller-wallet-session-world.mjs';
 import { listingCreateRequest, pendingNode } from './helpers/listing-create-fixture.mjs';
@@ -32,7 +32,7 @@ const { createEffectHistory } = await import('../src/dacs/effect-history.mjs');
 const { createSellerCreatePass } = await import('../src/devnet-demo/create-pass.mjs');
 const { createEffectHistory: createClientEffectHistory } = await import('../../dacs-client/src/wallet/effect-history.mjs');
 const { openSellerStages } = await import('../src/dacs/host-stages.mjs');
-const { testWalletSession } = await import('./helpers/kit-wallet-session.mjs');
+const { TP1_PROFILE, testWalletSession } = await import('./helpers/kit-wallet-session.mjs');
 const { createPassiveListingReader } = await import('../src/devnet-demo/passive-listing-reader.mjs');
 const { buyer, seller } = await import('./helpers/protocol-fixture.mjs');
 const { OperationError } = await import('../src/operations.mjs');
@@ -183,8 +183,26 @@ test('the stages a publication opens from its stage inputs, for a version not ye
     t.after(() => stages.close());
     assert.equal(stages.bootstrap.current(jobId), null, `${label}: the publication enters no scope`);
     await assert.rejects(assertTp1Authority(stages.binding, stages.local(), [buyer.claim, inputs.sellerClaim], jobId), { code: 'tp1_participant_profile_mismatch' }, label);
+    // A buyer-signed delegation naming the stage's own pin, a null content hash included, may open a scope; it still enrolls no buyer.
+    const delegated = party(1), delegatedJob = generateCanonicalJobId({ timestamp: T0, entropy: Buffer.alloc(10, 9) });
+    const payload = { version: '1', kind: 'seller-session-delegation', buyer: delegated.claim, sessionPublicKey: party(3).raw, seller: inputs.sellerClaim, listingPin: inputs.listingPin,
+      jobId: delegatedJob, notBefore: T0 - 30000, expiresAt: T0 + 3600000, profile: TP1_PROFILE };
+    const signature = delegated.signBytes(Buffer.from(DACS_SELLER_HTTP_DOMAINS.delegation + canonicalize(payload))).toString('base64url');
+    const header = Buffer.from(canonicalize({ payload: {}, signature: 'A'.repeat(86), delegation: { payload, signature } })).toString('base64url');
+    const handle = stages.bootstrap.enter(header);
+    try {
+      assert.equal(handle.scope?.jobId, delegatedJob, `${label}: the signed delegation opens its scope`);
+      await assert.rejects(assertTp1Authority(stages.binding, stages.local(), [delegated.claim, inputs.sellerClaim], delegatedJob), { code: 'tp1_participant_profile_mismatch' }, `${label}: the delegated buyer is still refused`);
+    } finally { handle.end(); }
   }
 });
+
+// An Ed25519 party from a one-byte seed: its claim, raw public key and signer.
+function party(seed) {
+  const key = createPrivateKey({ key: Buffer.concat([Buffer.from('302e020100300506032b657004220420', 'hex'), Buffer.alloc(32, seed)]), format: 'der', type: 'pkcs8' });
+  const raw = createPublicKey(key).export({ format: 'der', type: 'spki' }).subarray(-32).toString('hex');
+  return { claim: `did:demos:agent:${raw}`, raw, signBytes: (bytes) => sign(null, bytes, key) };
+}
 
 test('the signed rail adapter rejects unsigned, fixture, disabled and non-live rail definitions before signing and returns PA-1 resolution with a detached copy of listingDefinition for the verified live DEM rail', () => {
   const steward = railSteward('composition adapter');
@@ -301,7 +319,8 @@ test('retained dispatch broadcasts a CREATE whose confirmation the node acknowle
     const r = await restartedRetained(t, 'confirm');
     const [signedRecord] = r.history.records;
     // No stop point of the pass writes the hold after a confirmation was refused, so the client's own appender adds it.
-    const { bytes, ...held } = signedRecord;
+    const held = { ...signedRecord };
+    delete held.bytes;
     await createClientEffectHistory({ journal: r.session.transport.journal }).append({ ...held, state: 'signed-held', cause: 'seller_stopped' });
     const history = await composition.readListingCreateHistory({ transport: r.session.transport, address: r.session.address, logicalAddress: r.history.signed.tx.content.data[1].metadata.logicalAddress });
     assert.deepEqual(history.records.map((record) => record.state), ['signed', 'confirm-started', 'confirm-withheld', 'signed-held']);
