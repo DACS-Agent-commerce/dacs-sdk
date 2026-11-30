@@ -19,6 +19,8 @@ const DIAGNOSTIC_CODES = new Set([
   // The Listing publication command and its records (cli/listing-publish.mjs), and the effect history it reads.
   'seller_state_locked', 'listing_publication_unconfirmed', 'listing_already_published', 'listing_records_disagree', 'listing_stage_conflict',
   'listing_durability_failed', 'listing_publication_unresolved', 'eb_history_unavailable', 'eb_persist_failed',
+  // The revocation proof verifier's verdict on a node's storage proof of an authenticated marker (node-chain-readers.mjs).
+  'revocation_proof_present', 'revocation_proof_unproven',
 ]);
 const CONTEXT_VALUES = Object.freeze({
   role: ['buyer', 'seller'],
@@ -29,6 +31,8 @@ const CONTEXT_VALUES = Object.freeze({
   writerCause: ['conflict', 'binding-changed', 'denied', 'rejected', 'indeterminate', 'invalid', 'closed', 'not-pending', 'capacity', 'busy', 'failed'],
   stopCause: ['kill-present', 'kill-unreadable', 'data-directory-not-directory', 'data-directory-unreadable'],
   fsCode: ['EACCES', 'EPERM', 'EIO', 'ELOOP', 'ENAMETOOLONG', 'ENOTDIR', 'ENOENT', 'other'],
+  proofCause: ['input_invalid', 'trust_pin_invalid', 'chain_mismatch', 'proof_malformed', 'checkpoint_mismatch', 'finality_unproven', 'head_mismatch',
+    'proof_invalid', 'marker_address_determinism_unresolved', 'marker_mismatch'],
 });
 
 /**

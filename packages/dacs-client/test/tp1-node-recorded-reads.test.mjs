@@ -44,6 +44,12 @@ async function appliedAgreement(t) {
   return { w, programName: created[0].content.data[1].programName, to: created[0].content.to, hash: created[0].hash };
 }
 
+// Reads the wallet's applied CREATE back through the source transport, which ends the wallet's wait on it.
+async function readBackIncluded(w, hash) {
+  const read = await w.session.transport.binding({ phase: 'readback', address: w.session.wallet.getPublicAccount().address, hash });
+  assert.equal(read.disposition, 'included', JSON.stringify(read));
+}
+
 // The production Agreement anchor and readback over the test node, with no answer replaced by the test.
 async function productionReadback(t) {
   const w = await finalizedWorld(t);
@@ -93,10 +99,15 @@ test('the exact-name page lists the applied programs of that name and honours of
   assert.deepEqual((await ask(w.node, pageRead, { query: programName, options: options({ offset: 1 }) })).response, []);
   assert.deepEqual(await ask(w.node, pageRead, { query: 'dacs3%3Aagreement%3ATEST-no-such-job' }), { ...recordedPage, response: [] });
   assert.deepEqual((await ask(w.node, pageRead, { query: programName, options: options({ limit: 1, offset: 0 }) })).response, [row(to)]);
-  // A second applied CREATE of the same name at the next nonce. The wallet sends no second CREATE while the first awaits its
-  // readback, so the node is given a copy of the first with its own address and hash.
-  const first = w.node.applied.get(hash), second = 'stor-' + '1'.repeat(40);
-  w.node.applied.set('c'.repeat(64), { ...structuredClone(first), hash: 'c'.repeat(64), content: { ...structuredClone(first.content), to: second, nonce: first.content.nonce + 1 } });
+  // A second signed CREATE of the same name at the next nonce. The wallet refuses it while the first awaits its readback, so the
+  // first is read back included first.
+  await readBackIncluded(w, hash);
+  await w.session.wallet.request(await agreementRequest(w));
+  const created = [...w.node.applied.values()].filter(tx => tx.content.data?.[0] === 'storageProgram');
+  assert.equal(created.length, 2, 'the node applied a second storage CREATE');
+  assert.deepEqual(created.map(tx => tx.content.data[1].programName), [programName, programName]);
+  const second = created[1].content.to;
+  assert.notEqual(second, to);
   assert.deepEqual((await ask(w.node, pageRead, { query: programName })).response, [row(to), row(second)]);
   assert.deepEqual((await ask(w.node, pageRead, { query: programName, options: options({ limit: 1, offset: 0 }) })).response, [row(to)]);
   assert.deepEqual((await ask(w.node, pageRead, { query: programName, options: options({ limit: 1, offset: 1 }) })).response, [row(second)]);
@@ -108,6 +119,12 @@ test('the test node refuses a name search that was not recorded', async t => {
   for (const changes of [{ options: { ...options, exactMatch: false } }, { options: undefined }, { options: { ...options, limit: 0 } },
     { options: { ...options, limit: 1.5 } }, { options: { ...options, offset: -1 } }, { query: undefined }, { query: 5 }]) {
     await assert.rejects(ask(w.node, pageRead, changes), { message: 'TEST-unscripted-node-read:searchStoragePrograms' }, JSON.stringify(changes));
+  }
+  // A search with no data is refused by the same name, not by a destructuring error.
+  for (const data of [null, undefined, {}]) {
+    const body = JSON.stringify({ method: 'nodeCall', params: [{ message: 'searchStoragePrograms', data }] });
+    await assert.rejects(w.node.fetch('https://rpc.example.invalid/', { method: 'POST', body, headers: { 'content-type': 'application/json' } }),
+      { message: 'TEST-unscripted-node-read:searchStoragePrograms' }, String(JSON.stringify(data)));
   }
 });
 
@@ -127,6 +144,8 @@ test('the block above zero keeps the fields the test node already set, and block
   const { response } = await ask(w.node, blockRead, { blockNumber: 5 });
   assert.deepEqual([response.number, response.hash, response.status, response.content.previousHash], [5, 'b'.repeat(64), 'confirmed', chainIdentity]);
   assert.equal(response.content.timestamp, Math.floor(T0 / 1000));
+  // Every requested number other than 0 gets the recorded block envelope; the test node does not judge the number.
+  assert.equal((await ask(w.node, blockRead, { blockNumber: '1' })).response.number, '1');
   assert.deepEqual(await ask(w.node, blockRead, { blockNumber: 0 }),
     { result: 200, response: { number: 0, status: 'confirmed', hash: chainIdentity, content: {} }, require_reply: false, extra: null });
 });

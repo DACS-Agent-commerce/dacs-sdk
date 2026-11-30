@@ -299,6 +299,7 @@ test('the client delivery-transport subpath exposes the held createDevnetDeliver
   const options = { expected: { network: TP1_APPROVED_IDENTITY_RECORD.network, chainIdentity: profile.chainIdentity, pinVersion: profile.pinVersion,
     endpoint: local.endpoint, transportAuthority: local.transportAuthority }, transportOwner: w.owner, journal, boundary, fetchImpl: w.owner.fetchImpl,
   settlementPublication, deliveryPublication, authorityBinding: w.admission.binding };
+  const other = await seller(t, { held: true });
   const before = { calls: w.node.calls.length, entries: await journal.entries() };
 
   const delivery = entry.createDevnetDeliveryTransport({ admission: w.admission, ...options });
@@ -316,6 +317,10 @@ test('the client delivery-transport subpath exposes the held createDevnetDeliver
     [{ admission: w.admission, ...options, settlementPublication: { ...settlementPublication, authority: 'unlabelled-settlement-authority' } }, /SettlementEvidence publication policy/],
     [{ admission: w.admission, ...options, deliveryPublication: { ...deliveryPublication, policy: 'TEST-other-policy' } }, /Deliverable publication policy/],
     [{ admission: w.admission, ...options, deliveryPublication: { ...deliveryPublication, authority: 'unlabelled-delivery-authority' } }, /Deliverable publication policy/],
+    // An admission of another owner is refused whether its connection or only its binding differs from the transport's.
+    [{ admission: other.admission, ...options }, /admission_owner_mismatch/],
+    [{ admission: { binding: other.admission.binding, currentLocal: w.admission.currentLocal }, ...options }, /admission_owner_mismatch/],
+    [{ admission: w.admission, ...options, authorityBinding: other.admission.binding }, /admission_owner_mismatch/],
   ];
   for (const [input, message] of refusedBeforeWrite) assert.throws(() => entry.createDevnetDeliveryTransport(input), { name: 'TypeError', message });
   assert.deepEqual({ calls: w.node.calls.length, entries: await journal.entries() }, before);
