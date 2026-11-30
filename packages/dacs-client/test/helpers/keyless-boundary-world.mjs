@@ -1,10 +1,9 @@
 // A keyless effect boundary from the public factory over the real seller wire, a guarded session-key registry,
-// a real durable history and actor fence, a controlled boundary clock and an approval port double.
+// the durable history and actor fence of the public source constructor, a controlled boundary clock and an approval port double.
 // `k.signatures` counts the session signatures the registry made and `k.bytes` the requests that passed their
 // last checks before the first byte. `k.patch` changes fields of the port's current answer, and `k.read(answer, id)`
 // replaces the answer. `k.stopped` is the host's stop answer, or a function returning it. `k.beforeSign()` and
 // `k.afterSign()`, when set, run around each signature, and `k.onBoundaryLocal()` whenever the boundary reads the connection.
-import { createHash } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -15,11 +14,10 @@ import { controlledClock } from './effect-boundary-fixture.mjs';
 import { committedPurchase } from './wire-committed-purchase.mjs';
 // The fixtures install the admission double, so the modules that read admission state load after them.
 const { openDurableWalletJournal } = await import('../../src/wallet/durable-journal.mjs');
-const { createEffectFence } = await import('../../src/wallet/effect-fence.mjs');
-const { createEffectHistory } = await import('../../src/wallet/effect-history.mjs');
 const { createSellerSessionKeys } = await import('../../src/dacs/seller-session-keys.mjs');
 export const { sessionDelegationRev } = await import('../../src/dacs/session-delegation-revision.mjs');
 export const { createKeylessEffectBoundary } = await import('@kynesyslabs/dacs-client/effect-boundary');
+export const { createKeylessEffectSources } = await import('@kynesyslabs/dacs-client/effect-sources');
 
 // Inside the fixture endpoint proof's two-minute window, so a request at the deadline is refused only by the key end.
 export const DEADLINE = T0 + 60_000;
@@ -34,13 +32,13 @@ export async function signedDelegation(w, claim, expiresAt) {
   return { payload, signature: w.buyer.sign(await wire.sellerSessionDelegationSigningBytes(payload, w.binding, w.local)).toString('base64url') };
 }
 
-// The durable history and actor fence the boundary is given, over a fresh journal.
-function boundarySources(t, currentLocal) {
+// The durable history and actor fence the boundary is given, built for `binding` over a fresh journal.
+function boundarySources(t, binding, currentLocal) {
   const directory = mkdtempSync(join(tmpdir(), 'keyless-boundary-'));
   const journal = openDurableWalletJournal({ path: join(directory, 'journal.sqlite'), mode: 'create' });
   t.after(() => { journal.close(); rmSync(directory, { recursive: true, force: true }); });
-  const fence = createEffectFence({ currentLocal: () => createHash('sha256').update(canonicalize(currentLocal())).digest('hex'), acquire: async () => ({ release() {} }) });
-  return { journal, history: createEffectHistory({ journal }), fence };
+  const { history, fence } = createKeylessEffectSources({ binding, journal, acquire: async () => ({ release() {} }), currentLocal });
+  return { journal, history, fence };
 }
 
 /**
@@ -53,7 +51,7 @@ export async function keylessWorld(t, { purchaseId = 'TEST-purchase', approvedAt
   const w = base ?? await world(t, { pin: made.pin, agreementHash: made.agreementHash });
   const k = { w, clock: controlledClock(), stopped: false, stopCalls: 0, signatures: 0, bytes: 0, patch: {}, read: null,
     evidence: made && { commitment: canonicalBytes(made.anchored), agreement: canonicalBytes(made.agreement), signedListing: canonicalBytes(made.listing) },
-    ...boundarySources(t, w.admission.currentLocal), registry: createSellerSessionKeys({ guarded: true }) };
+    ...boundarySources(t, w.binding, w.admission.currentLocal), registry: createSellerSessionKeys({ guarded: true }) };
   t.after(() => k.registry.stopAll());
   const scope = () => ({ purchaseId: k.purchaseId, buyer: w.buyer.claim, binding: w.binding });
   const current = () => ({ current: true, ...scope(), signedDelegation: k.delegation, rev: sessionDelegationRev(k.delegation), originalDeadline: deadline,
