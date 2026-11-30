@@ -2,7 +2,9 @@
 // reply bound, the one test seller on the qualified port, the seller request route and the seller authority it carries.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import { appendFileSync, existsSync, readdirSync, readlinkSync, statSync, writeFileSync } from 'node:fs';
+import { createInterface } from 'node:readline';
 import { join } from 'node:path';
 import { ARTIFACT_SEPARATORS, canonicalize, sha256Hex, signComponentArtifact } from '@kynesyslabs/dacs';
 import { isTp1AuthorityToken, tp1AuthorityLabel } from '../../packages/dacs-client/src/wallet/node-wallet-session.mjs';
@@ -327,6 +329,115 @@ test('a seller request for the public address reaches the started host with the 
   await node.close();
   assert.equal(node.sellerRoute, null, 'the route is cleared by the node\'s close');
   await assert.rejects(reach(`${fixture.sellerPublicEndpoint}/TEST-no-route`, init), { name: 'TypeError', message: 'the buyer world has no seller host' });
+});
+
+const CLIENT_PURCHASE = new URL('./client-purchase.mjs', import.meta.url).href, SHARED_NODE = new URL('./shared-purchase-node.mjs', import.meta.url).href;
+const LISTENER_HOST = new URL('../../packages/dacs-seller/test/helpers/listener-host.mjs', import.meta.url).href;
+const LOADER_OPTION = `--import=${new URL('./test-loader.mjs', import.meta.url).href}`;
+const CHILD_DEADLINE_MS = 240_000;
+// Each child uses the Base child pattern: a `t` whose cleanups run in reverse at the end, stdout for its protocol lines only.
+const CHILD_FRAME = (body) => `import { createInterface } from 'node:readline';
+import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
+const cp = await import(${JSON.stringify(CLIENT_PURCHASE)});
+const { sharedPurchaseNode } = await import(${JSON.stringify(SHARED_NODE)});
+Date.now = () => cp.NOW;
+const cleanups = [], t = { after: (cleanup) => cleanups.push(cleanup) };
+const say = (value) => process.stdout.write(JSON.stringify(value) + '\\n');
+const plainFixture = ({ listing, listingPin, sellerClaim, sellerPublicEndpoint, buyerClaim }) => ({ listing, listingPin, sellerClaim, sellerPublicEndpoint, buyerClaim });
+const digest = (fixture) => sha256Hex(canonicalize(plainFixture(fixture)));
+const [dbPath, journalPath, buyerEventsPath, extra] = process.argv.slice(1);
+try { ${body} } catch (error) { process.stderr.write(String(error?.stack ?? error)); process.exitCode = 1; }
+finally { for (const cleanup of cleanups.reverse()) await cleanup(); }`;
+const SERVING_CHILD = CHILD_FRAME(`
+  const { key, cert } = JSON.parse((await import('node:fs')).readFileSync(extra, 'utf8'));
+  const node = sharedPurchaseNode();
+  t.after(() => node.close());
+  const started = await node.startSellerHost(t);
+  const served = await node.serve({ key, cert });
+  t.after(() => served.close());
+  const fixture = cp.completedWorldFixture(started, await cp.completedWorldBuyer());
+  const world = await cp.openCompletedBuyerWorld({ dbPath, journalPath, buyerEventsPath, fixture, now: () => cp.NOW, node, buyerRpcEndpoint: served.endpoint });
+  t.after(() => world.close());
+  const result = await cp.driveCompletedPurchase(world);
+  const { payment, paymentRecovery } = cp.protocolStatus(world, result);
+  const pins = { buyer: cp.sellerAuthorityOf(world).built.settlement.pins.endpoint };
+  await world.close();
+  say({ endpoint: served.endpoint, operationId: result.operationId, token: result.token, status: result.status, paymentHash: result.paymentHash, receipts: { payment, paymentRecovery },
+    pins, sellerAuthority: node.sellerAuthority, fixture: plainFixture(fixture), fixtureDigest: digest(fixture) });
+  for await (const line of createInterface({ input: process.stdin })) if (line === 'counts') say({ broadcasts: node.broadcasts.length, requests: served.seen.requests, tlsClientErrors: served.seen.tlsClientErrors });`);
+const RESUMING_CHILD = CHILD_FRAME(`
+  const { fetchAsHost } = await import(${JSON.stringify(LISTENER_HOST)});
+  const line = JSON.parse(extra), buyer = await cp.completedWorldBuyer();
+  const fixture = { ...line.fixture, buyerFixtureIdentity: buyer.buyerFixtureIdentity, profileBinding: buyer.profileBinding, currentLocal: buyer.currentLocal, fetchAsHost };
+  if (buyer.buyerClaim !== line.fixture.buyerClaim) { process.stderr.write('fixture_mismatch'); process.exit(2); }
+  say({ fixtureDigest: digest(fixture), buyerClaim: buyer.buyerClaim });
+  try {
+    const world = await cp.openCompletedBuyerWorld({ dbPath, journalPath, buyerEventsPath, fixture, now: () => cp.NOW, buyerRpcEndpoint: line.endpoint, sellerAuthority: line.sellerAuthority });
+    t.after(() => world.close());
+    const resumed = await cp.resumeCompletedPurchase(world, line.operationId, line.token);
+    const { payment, paymentRecovery } = cp.protocolStatus(world, line);
+    say({ failed: false, resumed, receipts: { payment, paymentRecovery } });
+  } catch (error) {
+    const codes = [];
+    for (let cause = error; cause; cause = cause.cause) codes.push(cause.code ?? null);
+    say({ failed: true, codes });
+  }`);
+
+// Runs `entry` as a child process with `args`; resolves its stdout lines as they come, a writer to its stdin and its exit.
+function startChild(entry, args, env) {
+  const child = spawn(process.execPath, [LOADER_OPTION, '--input-type=module', '--eval', entry, ...args], { env, stdio: ['pipe', 'pipe', 'pipe'] });
+  let stderr = '';
+  child.stderr.on('data', (chunk) => { stderr += chunk; });
+  const timer = setTimeout(() => child.kill('SIGKILL'), CHILD_DEADLINE_MS);
+  const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+  const exited = new Promise((resolve) => child.on('exit', (code) => { clearTimeout(timer); resolve({ code, stderr }); }));
+  const next = async () => { const { value, done } = await lines.next(); if (done) throw new Error(`the child ended early: ${(await exited).stderr}`); return JSON.parse(value); };
+  return { next, send: (line) => child.stdin.write(`${line}\n`), end: () => child.stdin.end(), exited };
+}
+
+test('the world opens in a second process over the same three paths through the endpoint alone and resumes a finished purchase with no send', async (t) => {
+  const { createLoopbackTestCa } = await import('../../packages/dacs-client/test/helpers/loopback-test-ca.mjs');
+  const paths = worldPaths(t), pki = createLoopbackTestCa(paths.directory), leaf = pki.issue(Date.now() + 3_600_000);
+  const caPath = join(paths.directory, 'ca.pem'), leafPath = join(paths.directory, 'leaf.json');
+  writeFileSync(caPath, pki.ca, { mode: 0o600 });
+  writeFileSync(leafPath, JSON.stringify({ key: leaf.key, cert: leaf.cert }), { mode: 0o600 });
+  // The loader is passed to each child once, on its command line.
+  const nodeOptions = (process.env.NODE_OPTIONS ?? '').split(' ').filter((option) => option && option !== LOADER_OPTION).join(' ');
+  const trusted = { ...process.env, NODE_OPTIONS: nodeOptions, NODE_EXTRA_CA_CERTS: caPath };
+  assert.equal(trusted.NODE_TLS_REJECT_UNAUTHORIZED, undefined, 'TLS verification stays on');
+  const files = [paths.dbPath, paths.journalPath, paths.buyerEventsPath];
+
+  const serving = startChild(SERVING_CHILD, [...files, leafPath], trusted);
+  const line = await serving.next();
+  const counts = async () => { serving.send('counts'); return serving.next(); };
+  assert.equal(line.status, 'settled_verified');
+  assert.equal(line.pins.buyer, line.endpoint, 'the serving world read through the served root');
+  const beforeResume = await counts();
+  assert.ok(beforeResume.requests > 0);
+
+  const resuming = startChild(RESUMING_CHILD, [...files, JSON.stringify(line)], trusted);
+  const resumeDigest = await resuming.next(), resumed = await resuming.next();
+  assert.equal((await resuming.exited).code, 0);
+  const afterResume = await counts();
+  assert.deepEqual(resumeDigest, { fixtureDigest: line.fixtureDigest, buyerClaim: line.fixture.buyerClaim }, 'the resuming child rebuilt the same fixture');
+  assert.equal(resumed.failed, false);
+  assert.deepEqual({ status: resumed.resumed.status, paymentHash: resumed.resumed.paymentHash, receipts: resumed.receipts },
+    { status: line.status, paymentHash: line.paymentHash, receipts: line.receipts });
+  assert.ok(afterResume.requests > beforeResume.requests, 'the resume read the node through the served root');
+  assert.equal(afterResume.broadcasts, beforeResume.broadcasts, 'the resume sent nothing');
+
+  const { NODE_EXTRA_CA_CERTS, ...untrustedEnv } = trusted;
+  const untrusted = startChild(RESUMING_CHILD, [...files, JSON.stringify(line)], untrustedEnv);
+  const untrustedDigest = await untrusted.next(), refused = await untrusted.next();
+  assert.equal((await untrusted.exited).code, 0);
+  const afterUntrusted = await counts();
+  assert.equal(untrustedDigest.fixtureDigest, line.fixtureDigest);
+  assert.equal(refused.failed, true);
+  assert.ok(refused.codes.includes('SELF_SIGNED_CERT_IN_CHAIN'), `the untrusted root is refused: ${refused.codes}`);
+  assert.equal(afterUntrusted.requests, afterResume.requests, 'no request reached the listener');
+  assert.ok(afterUntrusted.tlsClientErrors > afterResume.tlsClientErrors, 'the handshake failed');
+  serving.end();
+  assert.equal((await serving.exited).code, 0);
 });
 
 test('a TP-1 seller authority of another binding is refused before anything opens', async (t) => {
