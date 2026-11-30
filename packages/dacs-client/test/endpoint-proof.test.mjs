@@ -105,7 +105,7 @@ test('a redirect on discovery is refused and never followed', async (t) => {
   assert.deepEqual({ connections: seen.connections, requests: seen.requests.length, reads: world.verifier.queries.length }, { connections: 1, requests: 1, reads: 0 });
 });
 
-test('direct obtainEndpointProof calls receiving 201, 404 and 503 from the HTTPS rig each throw WireError discovery_status_invalid 503 before wire decode, with no second request; replacing the status check makes the signed 201 fixture pass', async (t) => {
+test('direct `obtainEndpointProof` calls receiving 201, 404 and 503 from the HTTPS rig each throw `WireError(\'discovery_status_invalid\',503)` before wire decode, with no second request; replacing the status check makes the signed 201 fixture pass', async (t) => {
   const world = await discoveryWorld();
   const signed = await world.document();
   let status;

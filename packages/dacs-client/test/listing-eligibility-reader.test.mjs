@@ -58,7 +58,7 @@ test('a chain Listing without notAfter gives a decision open until the largest s
   assert.deepEqual([decision.notBefore, decision.expiresAt], [chainListing.validity.notBefore, Number.MAX_SAFE_INTEGER]);
 });
 
-test('constructing the reader with the pure synchronous text module service returns that exact service in a valid eligibility decision accepted by real verifyEndpointProof; replacing any true flag or removing the admitted module branch refuses', async (t) => {
+test('constructing the reader with `{kind:\'pure-synchronous-text-module\',configured:true,pure:true,deterministic:true,synchronous:true}` returns that exact service in a valid eligibility decision accepted by real `verifyEndpointProof`; replacing any true flag or removing the admitted module branch refuses', async (t) => {
   const { world, reader, proof } = await provenWorld(t, MODULE_SERVICE);
   assert.equal(proof.ready, true);
   assert.deepEqual((await reader({ ...world.listing, now: T0 })).service, MODULE_SERVICE);
@@ -130,7 +130,7 @@ test('a service option outside the two TP-1 shapes is refused at construction', 
   assert.throws(() => createListingEligibilityReader({ verifier: {}, service: FIXED_TEXT }), TypeError);
 });
 
-test('the shipped Listing verifier\'s non-transactable result throws ListingIneligibleError retaining failed checks', async () => {
+test('the Base verifier\'s non-transactable result throws ListingIneligibleError retaining failed checks', async () => {
   const world = await discoveryWorld();
   const { chainListing } = world;
   const locator = fixtureLocator('eligibility-reader');
