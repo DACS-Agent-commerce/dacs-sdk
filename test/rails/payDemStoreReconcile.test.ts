@@ -112,6 +112,22 @@ describe("the store's recovery of an expired pay-dem intent", () => {
     await expect(outcomeOf(request)).resolves.toMatchObject({ networkFeeOs: NODE_DEBIT_FEE, recordFeeOs: "2000000000" });
   });
 
+  it("a checked recovered success whose outcome write fails is checked again on the next recovery and nothing is sent", async () => {
+    const request = requestFor("expired-write-lost");
+    await payAndLoseOutcome(request);
+    const first = await restartedBridge({ reconcile: reconcileByKey });
+    vi.mocked(log.putOutcome).mockRejectedValueOnce(new Error("process died before the recovered outcome was recorded"));
+
+    await expect(first.bridge(request)).rejects.toThrow(/process died/);
+    await expect(outcomeOf(request)).resolves.toBeNull();
+
+    const second = await restartedBridge({ reconcile: reconcileByKey, restartNumber: 2 });
+    expectPublicSuccess(await second.bridge(request));
+    expect(second.readPreparedTransfers).toHaveBeenCalled();
+    expect(second.effects()).toMatchObject({ signed: 1, broadcastCalls: 1 });
+    await expect(outcomeOf(request)).resolves.toMatchObject({ ok: true, networkFeeOs: NODE_DEBIT_FEE });
+  });
+
   it("absence and a permanent failure from the reconciler behave as before", async () => {
     recordFailedSends();
     const request = requestFor("expired-failed");
