@@ -128,6 +128,8 @@ async function main(args, env) {
   if (args.length !== 2 || args[0] !== "--artifact-dir" || args[1] === "" || typeof env.RUNNER_TEMP !== "string" || !isAbsolute(env.RUNNER_TEMP)) {
     return refusal(INPUT_INVALID);
   }
+  // A spent budget refuses before the checkout is read or any scratch directory is made.
+  if (remainingMs(env) <= 0) return refusal(NODE_TIMEOUT);
   let checkout;
   try { checkout = await measureCheckout(env); } catch (cause) { return refusal(INPUT_INVALID, cause); }
   const scratch = await mkdtemp(join(env.RUNNER_TEMP, "dacs-admission-"));

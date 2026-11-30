@@ -126,9 +126,12 @@ graphs against the manifest. The node endpoint and the observer identity are in
 source, never dispatch inputs. Each refusal prints `qualification refused:
 <code>` and stops the job before the upload and the publish:
 
-- `qualification_node_*`, `qualification_chain_mismatch`: the serving node or
-  chain is not the one qualified. An expired packaged node record also refuses
-  here: refresh it, review it and qualify a new release.
+- `qualification_node_timeout`: the node did not answer in time, or the job's
+  time budget was already spent. Use "Re-run failed jobs"; qualify again only
+  if the node itself has changed.
+- Other `qualification_node_*`, `qualification_chain_mismatch`: the serving
+  node or chain is not the one qualified. An expired packaged node record also
+  refuses here: refresh it, review it and qualify a new release.
 - `qualification_dependency_graph_changed`, `graph_*`, `qualification_sbom_changed`,
   `qualification_archive_changed`, `qualification_package_mismatch`,
   `qualification_source_mismatch`, `qualification_lockfile_changed`,
