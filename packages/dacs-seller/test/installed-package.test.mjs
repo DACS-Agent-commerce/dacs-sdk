@@ -524,6 +524,7 @@ function consumerWalletPrelude(app) {
   }
   const fixture = readFileSync(new URL('../../dacs-client/test/helpers/tp1-node-fixture.mjs', import.meta.url), 'utf8');
   const scriptedNode = fixture.slice(fixture.indexOf('export function scriptedNode()'), fixture.indexOf('export async function world')).replace('export ', '');
+  const recordedReads = readFileSync(new URL('../../dacs-client/test/helpers/tp1-node-recorded-reads.json', import.meta.url), 'utf8');
   return `import assert from 'node:assert/strict';
     import { createRequire } from 'node:module';
     import { realpathSync } from 'node:fs';
@@ -535,6 +536,7 @@ function consumerWalletPrelude(app) {
     const client = await import(pathToFileURL(clientEntry).href);
     const { bindTp1Profile, TP1_APPROVED_IDENTITY_RECORD } = await import('@kynesyslabs/dacs/wire');
     const T0 = 1793102400000, ok = response => ({ result: 200, response, require_reply: false, extra: null });
+    const recordedReads = ${recordedReads};
     ${scriptedNode}
     const node = scriptedNode(), owner = client.createNodeTransportOwner({ endpoint: 'https://rpc.example.invalid/', transportAuthority: 'vector-authority', fetchImpl: node.fetch });
     const binding = await bindTp1Profile({ record: TP1_APPROVED_IDENTITY_RECORD, local: owner.currentLocal(), readAuthority: async scope => ({ local: scope.local,
