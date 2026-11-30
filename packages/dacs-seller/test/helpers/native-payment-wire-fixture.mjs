@@ -103,6 +103,7 @@ let jobSequence = 0;
 export async function nativePaymentWorld(t, worldOptions = {}) {
   const { directories = null, retained = null, onEvent = () => {}, contextSessionState = null } = worldOptions;
   const publishSignedCreates = Object.hasOwn(worldOptions, 'publishSignedCreates') ? worldOptions.publishSignedCreates : true;
+  let afterPaymentObservation = worldOptions.afterPaymentObservation ?? null;
   const sellerKey = walletOf(17), buyerKey = walletOf(12);
   const sessionKey = walletOf(3);
   let wallClock = T0, advancedMs = 0;
@@ -316,7 +317,8 @@ export async function nativePaymentWorld(t, worldOptions = {}) {
     reconcilePaymentEvidence: wallet.reconcilePaymentEvidence, demDeliveryContext,
     nativeDemDelivery: createDevnetDemoDeliveryCapability({ authority: AUTHORITY, anchor: { ...artifactAnchor, authority: AUTHORITY }, deliveryEvidenceEnabled: true }),
     railAuthority: rails.authority, sessionAdmission: admission.sessionAdmission, ...hostAuthority(), listener: proxyListener({ publicOrigin: listing.seller.publicEndpoint }), now: clock, artifactAnchor: hostAnchor(), dataDirectory,
-    receiptFeeCeilings: RECEIPT_FEE_CEILINGS, ...(publishSignedCreates === undefined ? {} : { publishSignedCreates }) });
+    receiptFeeCeilings: RECEIPT_FEE_CEILINGS, ...(publishSignedCreates === undefined ? {} : { publishSignedCreates }),
+    ...(afterPaymentObservation === null ? {} : { afterPaymentObservation }) });
   const start = async () => { const running = await startSellerHost(capabilities()); hosts.push(running); return running; };
   let host = await start();
   // The commitment the buyer attaches to a request: the seller's CREATE as the node and its finality reader show it.
@@ -448,6 +450,8 @@ export async function nativePaymentWorld(t, worldOptions = {}) {
   return { node, anchors, artifactAnchor, purchase, restart, closeJob, closure, retain, faults, counts, dataDirectory, listing, sellerKey, buyerKey, advance, host: () => host,
     hold, steps, lockedJobs, snapshot, leaseMs: JOURNAL_LEASE_MS, leaseUntil: openLeaseUntil, clock, grantedReceipts,
     answers, buyerReader, createsAt, lookupWith: (replacement) => { lookup = replacement; },
+    /** Sets the host's post-observation callback from the next start; `null` removes it. */
+    observeWith: (callback) => { afterPaymentObservation = callback; },
     /** For each payment request sent so far, the jobs whose durable lock was held at each read of the transfer the seller made for it. */
     transferReads: () => steps.reduce((requests, entry) => {
       if (entry.step === 'request') requests.push([]);

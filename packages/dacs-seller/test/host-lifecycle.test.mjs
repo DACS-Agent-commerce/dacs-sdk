@@ -361,6 +361,14 @@ test('a Listing member naming another Vet mode leaves the host in the kit Vet mo
  // An agent in another mode than the host's kit DEM context cannot be created, so a started host is in the kit mode.
  await f.start({listing});
 });
+test('the host refuses a post-observation callback that is not a function with a TypeError before the lock',async t=>{
+ const f=await fixture(t);
+ for(const value of ['x',{},0]){
+  await assert.rejects(f.start({afterPaymentObservation:value}),{name:'TypeError',message:'afterPaymentObservation must be a function'},`refuses ${JSON.stringify(value)}`);
+  assert.deepEqual(await readdir(f.dataDirectory),[]);
+ }
+ for(const value of [null,undefined,async()=>{}])await (await f.start({afterPaymentObservation:value})).close();
+});
 test('no host option selects or changes the kit Vet mode',async t=>{
  const f=await fixture(t);
  for(const mode of ['counterparty',KIT_TP1_VET_MODE,undefined])await assert.rejects(f.start({vetMode:mode}),/unknown seller host option: vetMode/);
