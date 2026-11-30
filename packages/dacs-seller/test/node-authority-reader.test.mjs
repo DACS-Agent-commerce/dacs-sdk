@@ -68,29 +68,35 @@ function mockedDeadlines(t) {
   t.after(() => { mock.timers.reset(); heldClock.mock.restore(); });
 }
 
-test('createNodeAuthorityReader returns exactly the frozen five members, accepts exactly owner, claim, chain, participantImplementations, sessionOf and trustedFinality, forwards trustedFinality to its chain readers and refuses any other input', async (t) => {
+test('createNodeAuthorityReader returns exactly the frozen five members, accepts exactly owner, claim, chain, participantImplementations, sessionOf, trustedFinality and diagnostics, forwards trustedFinality and diagnostics to its chain readers and refuses any other input', async (t) => {
   const node = replayNode();
   const owner = (await import('@kynesyslabs/dacs-client/node-wallet')).createNodeTransportOwner({ endpoint: 'https://rpc.example.invalid/', transportAuthority: 'vector-authority', fetchImpl: node.fetch });
   t.after(() => owner.close());
   const inputs = { owner, claim: () => 'TEST-claim', chain: () => assert.fail('building reads no chain'), participantImplementations: { entriesFor: () => assert.fail('building reads no enrollment') },
-    sessionOf: () => assert.fail('building reads no session'), trustedFinality: {} };
+    sessionOf: () => assert.fail('building reads no session'), trustedFinality: {}, diagnostics: () => assert.fail('building reports nothing') };
   for (const given of [{ owner, claim: inputs.claim }, inputs]) {
     const pair = createNodeAuthorityReader(given);
     assert.deepEqual(Object.keys(pair).sort(), ['authority', 'connectionAuthority', 'observePayment', 'readCommitmentReceipt', 'sessionAdmission']);
     assert.ok(Object.isFrozen(pair) && typeof pair.connectionAuthority === 'function' && typeof pair.authority.authorityRpc === 'function');
   }
-  for (const extra of [{ clock: { now: () => 0 } }, { verifyProof: () => 'present' }]) {
+  for (const extra of [{ clock: { now: () => 0 } }, { verifyProof: () => 'present' }, { diagnostics: 'TEST-sink' }, { diagnostics: {} }, { diagnostics: null }]) {
     assert.throws(() => createNodeAuthorityReader({ ...inputs, ...extra }), (error) => error instanceof TypeError && error.message.includes(Object.keys(extra)[0]));
   }
-  // The chain readers ask for the marker's storage proof and the finalized head only with the forwarded trusted finality.
-  for (const [trustedFinality, optionalReads] of [[undefined, []], [{ TEST: 'operator pin' }, ['getStorageProof', 'getFinalizedHead']]]) {
-    const markers = await markerWorld(t);
-    markers.answer = (_path, body) => (['getStorageProof', 'getFinalizedHead'].includes(body?.params?.[0]?.message) ? ok({ TEST: 'discarded' }) : undefined);
-    const { sessionAdmission } = createNodeAuthorityReader({ owner: markers.owner, claim: () => markerWriter.claim, chain: markers.chain(), ...(trustedFinality ? { trustedFinality } : {}) });
+  // The chain readers ask for the marker's storage proof and the finalized head only with the forwarded trusted finality, and
+  // report the verdict on them to the forwarded sink.
+  for (const [trustedFinality, optionalReads, reports] of [[undefined, [], []], [{ TEST: 'operator pin' }, ['getStorageProof', 'getFinalizedHead'], [{ code: 'revocation_proof_unproven', proofCause: 'trust_pin_invalid' }]]]) {
+    const markers = await markerWorld(t), seen = [];
+    markers.answer = (_path, body) => (['getStorageProof', 'getFinalizedHead'].includes(body?.params?.[0]?.message) ? ok({ TEST: 'not a proof' }) : undefined);
+    const { sessionAdmission } = createNodeAuthorityReader({ owner: markers.owner, claim: () => markerWriter.claim, chain: markers.chain(), ...(trustedFinality ? { trustedFinality } : {}),
+      diagnostics: (entry) => seen.push(entry) });
     assert.equal((await sessionAdmission.readRevocationSurfaces({ jobId: JOB_A, listingPin: markers.listingPin }, { timeoutMs: DEADLINE_MS }))[0].status, 'revoked');
     const asked = markers.rpc.map(({ body }) => body?.params?.[0]?.message).filter((message) => ['getStorageProof', 'getFinalizedHead'].includes(message));
-    assert.deepEqual(asked, optionalReads);
+    assert.deepEqual([asked, seen], [optionalReads, reports]);
   }
+  // The port refuses a sink that is not a function before it opens the connection.
+  const portNode = replayNode(), portInputs = await portOptions(portNode, async () => keyRecordBytes());
+  assert.throws(() => createSellerWalletSession({ ...portInputs, diagnostics: 'TEST-sink' }), { name: 'TypeError', message: 'diagnostics must be a function' });
+  assert.equal(portNode.calls.length, 0, 'no connection read');
   const pair = createNodeAuthorityReader({ owner, claim: () => 'TEST-claim' });
   const decision = await pair.connectionAuthority({ local: owner.currentLocal(), sessionId: JOB_A, participants: [buyer.claim, 'TEST-other'] });
   assert.deepEqual(decision.participants, [], 'the pair answers the connection scope only');
@@ -103,11 +109,14 @@ test('createNodeAuthorityReader returns exactly the frozen five members, accepts
   assert.deepEqual({ keyLoads: world.keyLoads, files: readdirSync(world.directory) }, { keyLoads: 0, files: [] });
 });
 
-test('the chain reader accepts its five named inputs and refuses a sixth', () => {
+test('the chain reader accepts its six named inputs and refuses a seventh', () => {
   const unread = (name) => () => assert.fail(`building reads no ${name}`);
-  const inputs = { claim: unread('claim'), chain: unread('chain'), participantImplementations: { entriesFor: unread('enrollment') }, sessionOf: unread('session'), trustedFinality: {} };
-  assert.deepEqual(Object.keys(createNodeChainReaders(inputs)).sort(), ['observePayment', 'readCommitmentReceipt', 'sessionAdmission']);
-  for (const extra of [{ clock: { now: () => 0 } }, { verifyProof: () => 'present' }]) {
+  const inputs = { claim: unread('claim'), chain: unread('chain'), participantImplementations: { entriesFor: unread('enrollment') }, sessionOf: unread('session'), trustedFinality: {},
+    diagnostics: unread('diagnostics') };
+  for (const given of [inputs, { ...inputs, diagnostics: undefined }]) {
+    assert.deepEqual(Object.keys(createNodeChainReaders(given)).sort(), ['observePayment', 'readCommitmentReceipt', 'sessionAdmission']);
+  }
+  for (const extra of [{ clock: { now: () => 0 } }, { verifyProof: () => 'present' }, { diagnostics: 'TEST-sink' }, { diagnostics: {} }, { diagnostics: null }]) {
     assert.throws(() => createNodeChainReaders({ ...inputs, ...extra }), (error) => error instanceof TypeError && error.message.includes(Object.keys(extra)[0]));
   }
 });
