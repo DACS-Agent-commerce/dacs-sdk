@@ -207,9 +207,10 @@ export const decodeSignedTransaction = (bytes) => JSON.parse(Buffer.from(bytes, 
 // lease to the broadcast, and each confirmation is retained as its own stage in the
 // dispatch history (the exact signed bytes, `confirm-started`, then
 // `confirm-acknowledged` or `confirm-unknown`) before and after the node sees it. An
-// acknowledged confirmation is final for its bytes: the node is not asked to confirm them again.
-// While nothing may have sent the bytes, a new lease for them continues their operation and is
-// answered from that retained confirmation; after a possible send they are read back only.
+// acknowledged confirmation is final for its bytes: the node is not asked to confirm them again,
+// except by the explicit reopen of a storage write below. While nothing may have sent the bytes, a new lease for them
+// continues their operation and is answered from that retained confirmation; after a possible send
+// they are read back only.
 // The seller policy, if any, is asked after the acknowledgement is retained; its refusal
 // leaves the acknowledgement and nothing is broadcast.
 // The broadcast then carries that retained confirmation, byte for byte with its gas, as the
@@ -229,7 +230,8 @@ export const decodeSignedTransaction = (bytes) => JSON.parse(Buffer.from(bytes, 
 // capabilities (withheld-reopen-grants.mjs). With it the transport has `reopenWithheldBroadcast({ capability, signRpc })`, the
 // one explicit send of a broadcast whose whole dispatch history shows it never reached the node (a withheld pass,
 // not an acknowledged, unknown or unpaired one): the lease, the retained confirmation (or a new one) and the broadcast of the
-// retained bytes, under the retained operation's id. Every other issued native hash stays readback-only.
+// retained bytes, under the retained operation's id. A storage write always gets one new node confirmation that names a
+// reference block, since an earlier answer's block may have expired. Every other issued native hash stays readback-only.
 //
 // A demo transport also has `withWalletNonceLock({owner, network, chainIdentity}, work)`, the wallet nonce lane: it runs `work`
 // holding the lock row of `nativeWalletLaneKey(pins, owner)` in this journal, the row every native write of that wallet takes,
@@ -1159,7 +1161,9 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
       const { leaseId }=await implementation.binding({ phase:'signature',address,binding });
       try {
         const confirmation=await implementation.rpc({ method:'execute',params:[{ extra:'confirmTx',data:clone(tx) }] },await authenticate());
-        if(confirmation?.result !== 200 || confirmation.response?.data?.valid !== true) fail('native_confirmation_required','the node did not confirm the retained transaction');
+        if(confirmation?.result !== 200 || confirmation.response?.data?.valid !== true || (tx.content.type === 'storageProgram' && referenceBlockOf(confirmation) === null)) {
+          fail('native_confirmation_required','the node did not confirm the retained transaction with a reference block');
+        }
         await implementation.binding({ phase:'broadcast',address,leaseId,hash });
         return await implementation.rpc({ method:'execute',params:[{ extra:'broadcastTx',data:confirmation }] },await authenticate());
       } finally { await implementation.binding({ phase:'release',address,leaseId }); }
@@ -1366,8 +1370,10 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
         // signature-domain check, made only when the kept answer is older than a minute.
         if(create)l.binding=await binder.beforeBroadcast(l.binding);
         // An acknowledged confirmation is final for its bytes: in the operation that holds it, a repeated
-        // confirmation is answered from the retained record and the node is not asked again.
-        const retained=await retainedConfirmation({ lane:lane(tx.content.from),artifactHash:sha(JSON.stringify(tx)) },{ current:reopen?.hash === tx.hash });
+        // confirmation is answered from the retained record and the node is not asked again. The explicit reopen
+        // of a storage write always asks the node, since the reference block of an earlier answer may have expired.
+        const reopened=reopen?.hash === tx.hash;
+        const retained=create && reopened ? undefined : await retainedConfirmation({ lane:lane(tx.content.from),artifactHash:sha(JSON.stringify(tx)) },{ current:reopened });
         if(retained?.operationId === l.operationId) {
           await approveConfirmation(retained.confirmation);
           l.confirmed=clone(tx);
