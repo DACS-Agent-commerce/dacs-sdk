@@ -23,7 +23,8 @@ Before approving the workflow:
 3. verify that the manifests of all five packages (core, host, client, kit and
    generator) carry one exact version and the publish policy;
 4. create the matching tag on that exact `main` commit; and
-5. enter the exact version in the workflow dispatch form.
+5. enter the exact version, the reviewed qualification manifest and its SHA-256
+   in the workflow dispatch form (see "Admitting the qualified release").
 
 The `publish-environment` job checks the dispatch first, before the `verify`
 job starts: the entered version must equal the version in `package.json`, the
@@ -105,6 +106,47 @@ provenance on npm. Generate a clean project from the registry packages and run
 the clean-VPS restart, replay and capped funded acceptance before promoting a
 prerelease or changing the stable `latest` tag.
 
+## Admitting the qualified release
+
+Every dispatch carries the reviewed qualification manifest. After reviewing it,
+the owner sets the variable `DACS_QUALIFICATION_MANIFEST_SHA256` on the
+`npm-prerelease-gated` environment to the SHA-256 of the manifest's canonical
+JSON text, in lower-case hex. The operator then dispatches the workflow with
+that exact text in `qualification_manifest` (at most 32 KiB) and the same
+SHA-256 in `qualification_manifest_sha256`.
+
+The `publish` job admits the release in its `Admit qualified release` step,
+after it builds the release set and before it uploads anything. The text and
+both digests must agree. The manifest must then name the checkout's commit,
+tree and lock, the measured Node and npm versions, the five rebuilt archives
+and their SBOMs, and one passed production result of each required kind. The
+step reads the serving node once and compares it with the manifest. It then
+runs strict consume on those five archives and checks both consumed dependency
+graphs against the manifest. The node endpoint and the observer identity are in
+source, never dispatch inputs. Each refusal prints `qualification refused:
+<code>` and stops the job before the upload and the publish:
+
+- `qualification_node_timeout`: the node did not answer in time, or the job's
+  time budget was already spent. Use "Re-run failed jobs"; qualify again only
+  if the node itself has changed.
+- Other `qualification_node_*`, `qualification_chain_mismatch`: the serving
+  node or chain is not the one qualified. An expired packaged node record also
+  refuses here: refresh it, review it and qualify a new release.
+- `qualification_dependency_graph_changed`, `graph_*`, `qualification_sbom_changed`,
+  `qualification_archive_changed`, `qualification_package_mismatch`,
+  `qualification_source_mismatch`, `qualification_lockfile_changed`,
+  `qualification_toolchain_mismatch`: what was built differs from what was
+  qualified. Qualify again and dispatch the new manifest.
+- `qualification_result_*`, `manifest_*`, `qualification_manifest_digest_*`: the
+  manifest or its digests are wrong. Fix the manifest or the recorded digest.
+- `qualification_consume_failed`, `qualification_evidence_unreadable`,
+  `qualification_input_invalid`, `qualification_admission_failed`: an archive
+  failed the strict checks or install, or the release set or job is not as the
+  workflow left it. Investigate before running again.
+
+A rerun runs the whole admission again, with a new node read and a new strict
+consume, and never reuses an earlier result.
+
 ## Rerunning an interrupted or timed-out publication
 
 Rerun the same workflow for the same tag. Every error below is raised by the
@@ -113,7 +155,8 @@ Rerun the same workflow for the same tag. Every error below is raised by the
 and `verify` results stay. "Re-run all jobs" and a new dispatch of the same tag
 also repeat the acceptance and `verify` jobs. Every artifact upload in the
 workflow, including the acceptance workflow's, carries the run attempt in its
-name, so both kinds of rerun can upload again. The publisher skips each version whose
+name, so both kinds of rerun can upload again. "Re-run failed jobs" repeats the
+release admission before the publisher runs. The publisher skips each version whose
 registry integrity equals the reviewed receipt and whose `next` is the release
 version, and publishes the rest. It never retries `npm publish` and never moves a
 tag. After a failed or timed-out publish it reads the registry back: an exact

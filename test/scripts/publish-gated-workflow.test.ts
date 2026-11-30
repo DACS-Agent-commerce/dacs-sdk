@@ -1,9 +1,20 @@
-import { copyFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync, spawnSync } from "node:child_process";
+import {
+  appendFileSync, copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync,
+  symlinkSync, unlinkSync, writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { gzipSync } from "node:zlib";
 import { parse } from "yaml";
-import { afterEach, describe, expect, it } from "vitest";
-import { runBash, stubBin, workflowStepScript } from "./helpers/workflow.js";
+import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { canonicalize, sha256Hex } from "../../src/canonical/index.js";
+import {
+  buildQualificationManifest, buildReleaseSet, type ManifestOptions, type NodeFields, type PackageManifest, type Provenance,
+  type QualificationManifest, type ReleaseSetOptions, type ReleaseSource, type ResultRecord, type Sbom,
+} from "./helpers/release-admission-fixture.js";
+import { runBash, shellQuote, stubBin, workflowStepScript } from "./helpers/workflow.js";
+import { tarArchive } from "./npm-archive-fixtures.js";
 
 const repoRoot = resolve(import.meta.dirname, "../..");
 const workflowsDirectory = join(repoRoot, ".github/workflows");
@@ -12,12 +23,18 @@ const POLICY_PACKAGES = (JSON.parse(readFileSync(join(repoRoot, "scripts/release
   { packages: { name: string; directory: string }[] }).packages;
 const VERSION = "0.1.0-alpha.1";
 
-type Step = { name?: string; run?: string; if?: string; uses?: string; with?: Record<string, unknown> };
+type Step = {
+  name?: string; run?: string; if?: string; uses?: string; with?: Record<string, unknown>; env?: Record<string, string>;
+  "continue-on-error"?: unknown;
+};
 type Job = {
   steps?: Step[]; uses?: string; needs?: string[]; environment?: string; permissions?: Record<string, string>;
   "timeout-minutes"?: number; strategy?: { matrix?: { "node-version"?: string[] } }; env?: Record<string, string>;
 };
-type Workflow = { concurrency?: unknown; jobs: Record<string, Job> };
+type Workflow = {
+  concurrency?: unknown; jobs: Record<string, Job>;
+  on?: { workflow_dispatch?: { inputs?: Record<string, { required?: boolean; type?: string }> } };
+};
 const readWorkflow = (path: string) => parse(readFileSync(path, "utf8")) as Workflow;
 const gated = readWorkflow(gatedPath);
 const publishSteps = gated.jobs.publish?.steps ?? [];
@@ -248,6 +265,11 @@ describe("code ownership", () => {
       expect(owners, path).toContain(`/${path} @randomblocker`);
     }
   });
+
+  it("CODEOWNERS covers the release admission script", () => {
+    const owners = readFileSync(join(repoRoot, ".github/CODEOWNERS"), "utf8").split("\n");
+    expect(owners).toContain("/scripts/admit-qualified-release.mjs @randomblocker");
+  });
 });
 
 // The release suite is run either through its npm script or by `node --test` over the release test glob. Words may be
@@ -355,4 +377,530 @@ describe("every workflow", () => {
       expect(source, name).not.toMatch(/assert\.(?:match|ok|equal)\([^\n]*run: node[^\n]*dacs-seller\/test/u);
     }
   });
+});
+
+// Release admission in the publish job. The `Admit qualified release` step runs the real command in a checkout that is its own
+// git repository, on a fresh copy of a release set built with real archives, as a re-run job gets a fresh runner. The test hook
+// (helpers/admission-hook.mjs) replaces the node reader, strict consume and graph admission as each run's plan says, and
+// records every call. A step that passes is followed by stand-ins for the upload and publish steps, recorded by name.
+const QUALIFIED_ADMISSION_STEP = "Admit qualified release";
+const VERIFY_STEP = "Verify package lifecycle and exact release set";
+const UPLOAD_STEP = "Upload exact reviewed release set";
+const PUBLISH_STEP = "Publish or safely resume the exact release set";
+const ADMISSION_COMMAND = "node scripts/admit-qualified-release.mjs --artifact-dir package-artifacts/release-set";
+const STEP_ENVIRONMENT = {
+  DACS_QUALIFICATION_MANIFEST: "${{ inputs.qualification_manifest }}",
+  DACS_QUALIFICATION_MANIFEST_INPUT_SHA256: "${{ inputs.qualification_manifest_sha256 }}",
+  DACS_QUALIFICATION_MANIFEST_REVIEWED_SHA256: "${{ vars.DACS_QUALIFICATION_MANIFEST_SHA256 }}",
+};
+const HOOK_REGISTER = join(repoRoot, "test/scripts/helpers/admission-hook-register.mjs");
+const PINNED_NPM = "11.19.0";
+const MEASURED_TOOLCHAIN = { node: process.version, npm: PINNED_NPM };
+const EVIDENCE_LIMIT = 8 * 1024 * 1024;
+const ARCHIVE_LIMIT = 16 * 1024 * 1024;
+const NODE_READ_LIMIT_MS = 10_000;
+// Each run is one cold child process; the refusal table makes about a hundred runs.
+const RUN_TIMEOUT_MS = 60_000;
+const TABLE_TIMEOUT_MS = 300_000;
+const CORE = POLICY_PACKAGES[0]?.name ?? "";
+const NO_CALLS = [0, 0, 0];
+const NODE_READ_ONLY = [1, 0, 0];
+const EXPRESSION = /^\$\{\{\s*(inputs|vars)\.([A-Za-z0-9_]+)\s*\}\}$/u;
+const EVIDENCE_UNREADABLE = "qualification_evidence_unreadable";
+const SOURCE_MISMATCH = "qualification_source_mismatch";
+const SBOM_CHANGED = "qualification_sbom_changed";
+
+type HookPlan = { node?: string; consume?: string; graphs?: string; receipts?: Record<string, unknown> };
+type ConsumedArchive = { name: string; tarball: string; files: string[]; releasable: boolean };
+type HookEntry = { phase: string; deadlineMs?: number; outputDirectory?: string; receiptsDirectory?: string; archives?: ConsumedArchive[] };
+type JobOptions = {
+  hook?: HookPlan | false; inputs?: Record<string, string>; vars?: Record<string, string | undefined>;
+  runner?: Record<string, string | undefined>; npmVersion?: string; npmFails?: boolean; prepare?: (releaseSet: string) => void;
+};
+type JobRun = {
+  status: number | null; stderr: string; codes: string[]; admitted: string[]; recorded: string[]; hook: HookEntry[]; scratchLeft: string[]; npmCalls: number;
+};
+type World = { releaseSet: string; manifest: QualificationManifest; archives: { name: string; filename: string }[] };
+type Checkout = { root: string; head: string; source: ReleaseSource };
+type AdmissionResult = { ok: boolean; codes?: string[]; manifestSha256?: string };
+type DirectArtifact = { definition: { name: string }; manifest: { name: string }; tarball: string; files: string[]; releasable: boolean };
+type AdmissionModule = { admitDispatchedRelease(input: Record<string, unknown>): Promise<AdmissionResult> };
+type QualificationModule = { admitQualifiedRelease(input: Record<string, unknown>): Promise<AdmissionResult> };
+type NodeFixtureModule = { createReleaseNodeFixture(): Promise<{ expectedNode: NodeFields }> };
+type RefusalRow = {
+  label: string; code: string; calls?: number[]; set?: Partial<ReleaseSetOptions>; mutate?: ManifestOptions["mutate"];
+  job?: (world: World) => JobOptions;
+};
+
+// The scripts are plain JavaScript, which the strict TypeScript project loads by path rather than by a static import.
+const admissionModulePath = "../../scripts/admit-qualified-release.mjs";
+const qualificationModulePath = "../../scripts/qualification-manifest.mjs";
+const nodeFixturePath = "../helpers/release-node-fixture.mjs";
+const loadAdmission = async (): Promise<AdmissionModule> => import(admissionModulePath);
+
+let admissionRoot: string;
+let checkout: Checkout;
+let expectedNode: NodeFields;
+let reviewed: World;
+let worldCount = 0;
+
+function required<T>(value: T | undefined, what: string): T {
+  if (value === undefined) throw new Error(`the fixture has no ${what}`);
+  return value;
+}
+
+function git(cwd: string, ...args: string[]) {
+  return execFileSync("git", ["-c", "user.name=Release test", "-c", "user.email=release-test@example.invalid", "-c", "commit.gpgsign=false", ...args],
+    { cwd, encoding: "utf8", env: { PATH: process.env.PATH ?? "", HOME: cwd, GIT_CONFIG_NOSYSTEM: "1" } }).trim();
+}
+
+const measuredSource = (root: string): ReleaseSource => ({ commit: git(root, "rev-parse", "HEAD"), tree: git(root, "rev-parse", "HEAD^{tree}"),
+  lockfileSha256: sha256Hex(readFileSync(join(root, "package-lock.json"))) });
+
+// A git repository holding the real scripts, package.json and lock, committed once; dist, packages and node_modules are links.
+function isolatedCheckout(root: string): Checkout {
+  mkdirSync(root);
+  cpSync(join(repoRoot, "scripts"), join(root, "scripts"), { recursive: true });
+  for (const file of ["package.json", "package-lock.json"]) copyFileSync(join(repoRoot, file), join(root, file));
+  for (const link of ["dist", "packages", "node_modules"]) symlinkSync(join(repoRoot, link), join(root, link));
+  writeFileSync(join(root, ".gitignore"), "/dist\n/packages\n/node_modules\n/package-artifacts/\n");
+  git(root, "init", "--quiet");
+  git(root, "add", "--all");
+  git(root, "commit", "--quiet", "--message", "release admission checkout");
+  return { root, head: git(root, "rev-parse", "HEAD"), source: measuredSource(root) };
+}
+
+function buildWorld(options: { set?: Partial<ReleaseSetOptions>; mutate?: ManifestOptions["mutate"]; source?: ReleaseSource } = {}): World {
+  worldCount += 1;
+  const source = options.source ?? checkout.source;
+  const set = buildReleaseSet(join(admissionRoot, `release-set-${worldCount}`), { source, toolchain: MEASURED_TOOLCHAIN, ...options.set });
+  const manifest = buildQualificationManifest(set, { node: expectedNode, source, toolchain: MEASURED_TOOLCHAIN, mutate: options.mutate });
+  return { releaseSet: set.directory, manifest, archives: set.archives.map(({ name, filename }) => ({ name, filename })) };
+}
+
+const releaseSetCopy = () => join(checkout.root, "package-artifacts/release-set");
+const admissionStep = () => required(publishSteps.find((step) => step.name === QUALIFIED_ADMISSION_STEP), "admission step");
+const coreArchive = (world: World) => required(world.archives[0], "core archive").filename;
+const manifestEnvironment = ({ manifest }: World) => ({ DACS_QUALIFICATION_MANIFEST: manifest.text,
+  DACS_QUALIFICATION_MANIFEST_INPUT_SHA256: manifest.sha256, DACS_QUALIFICATION_MANIFEST_REVIEWED_SHA256: manifest.sha256 });
+const dispatchOf = (text: string, sha256 = sha256Hex(text)) => ({
+  inputs: { qualification_manifest: text, qualification_manifest_sha256: sha256 }, vars: { DACS_QUALIFICATION_MANIFEST_SHA256: sha256 },
+});
+const startedRecently = () => String(Date.now() - 1000);
+
+// The step's `env:` with each `${{ inputs.* }}` and `${{ vars.* }}` replaced as GitHub does: an unset one is empty.
+function stepEnvironment(step: Step, inputs: Record<string, string>, vars: Record<string, string | undefined>) {
+  return Object.fromEntries(Object.entries(step.env ?? {}).map(([name, value]) => {
+    const match = EXPRESSION.exec(value);
+    if (match === null) throw new Error(`${name} is not one dispatch input or variable`);
+    const key = match[2] ?? "";
+    return [name, (match[1] === "inputs" ? inputs[key] : vars[key]) ?? ""];
+  }));
+}
+
+// The steps that run after a passing admission step; none has a condition (checked below), so a failing one runs none.
+const stepsAfterAdmission = () => publishSteps.slice(publishSteps.indexOf(admissionStep()) + 1).map((step) => step.name ?? "");
+
+function runPublishJob(world: World, options: JobOptions = {}): JobRun {
+  const run = realpathSync(mkdtempSync(join(tmpdir(), "dacs-admission-run-")));
+  scratch.push(run);
+  rmSync(join(checkout.root, "package-artifacts"), { recursive: true, force: true });
+  cpSync(world.releaseSet, releaseSetCopy(), { recursive: true });
+  options.prepare?.(releaseSetCopy());
+  const runnerTemp = join(run, "runner-temp"), log = join(run, "hook.log"), plan = join(run, "plan.json");
+  mkdirSync(runnerTemp);
+  writeFileSync(log, "");
+  writeFileSync(plan, JSON.stringify({ node: "fixture", consume: "write-receipts", graphs: "real", receipts: world.manifest.receiptLocks, log,
+    ...(options.hook || {}) }));
+  const npmLog = join(run, "npm.log");
+  const stubs: Record<string, string> = { npm: `echo call >> ${shellQuote(npmLog)}\n${options.npmFails ? "exit 1" : `echo ${options.npmVersion ?? PINNED_NPM}`}` };
+  if (options.hook !== false) stubs.node = `exec ${shellQuote(process.execPath)} --import ${shellQuote(HOOK_REGISTER)} "$@"`;
+  const dispatch = dispatchOf(world.manifest.text, world.manifest.sha256);
+  const environment = {
+    ...stepEnvironment(admissionStep(), { ...dispatch.inputs, ...options.inputs }, { ...dispatch.vars, ...options.vars }),
+    PATH: stubBin(run, stubs), GITHUB_SHA: checkout.head, RUNNER_TEMP: runnerTemp,
+    DACS_PUBLISH_JOB_STARTED_AT: startedRecently(), DACS_ADMISSION_HOOK_PLAN: plan, ...options.runner,
+  };
+  const env = Object.fromEntries(Object.entries(environment).filter((entry): entry is [string, string] => entry[1] !== undefined));
+  const result = runBash(["-e", "-c", workflowStepScript(QUALIFIED_ADMISSION_STEP, gatedPath)], { cwd: checkout.root, env });
+  const lines = (text: string, prefix: string) => text.split("\n").filter((line) => line.startsWith(prefix));
+  return {
+    status: result.status, stderr: result.stderr,
+    codes: lines(result.stderr, "qualification refused: ").map((line) => line.split(" ")[2] ?? ""),
+    admitted: lines(result.stdout, "qualification admitted: "),
+    recorded: result.status === 0 ? stepsAfterAdmission() : [],
+    hook: readFileSync(log, "utf8").split("\n").filter((line) => line !== "").map((line): HookEntry => JSON.parse(line)),
+    scratchLeft: readdirSync(runnerTemp),
+    npmCalls: existsSync(npmLog) ? readFileSync(npmLog, "utf8").split("\n").filter((line) => line !== "").length : 0,
+  };
+}
+
+const phaseCounts = (run: JobRun) => ["node", "consume", "graphs"].map((phase) => run.hook.filter((entry) => entry.phase === phase).length);
+
+function expectAdmitted(run: JobRun, world: World, label: string) {
+  expect(run.admitted, `${label}\n${run.stderr}`).toEqual([`qualification admitted: manifest ${world.manifest.sha256}`]);
+  expect(run.recorded, label).toEqual([UPLOAD_STEP, PUBLISH_STEP]);
+  expect(run.scratchLeft, label).toEqual([]);
+}
+
+function expectRefusedBeforeUpload(run: JobRun, code: string, label: string) {
+  expect(run.status, label).not.toBe(0);
+  expect(run.codes, `${label}\n${run.stderr}`).toEqual([code]);
+  expect(run.admitted, label).toEqual([]);
+  expect(run.recorded, label).toEqual([]);
+  expect(run.scratchLeft, label).toEqual([]);
+}
+
+const packedFiles = (tarball: string) => execFileSync("tar", ["-tzf", tarball], { encoding: "utf8" }).trim().split("\n")
+  .map((path) => path.slice("package/".length));
+const consumedArchives = (world: World, directory: string): ConsumedArchive[] => world.archives.map(({ name, filename }) => (
+  { name, tarball: join(directory, filename), files: packedFiles(join(directory, filename)), releasable: true }));
+const recordOf = (records: ResultRecord[], kind: string) => required(records.find((record) => record.kind === kind), `${kind} result`);
+const coreEntry = (provenance: Provenance) => required(provenance.packages[CORE], "core provenance");
+const onCorePackage = (edit: (manifest: PackageManifest, files: Record<string, string>) => void): ReleaseSetOptions["editPackage"] =>
+  (name, manifest, files) => { if (name === CORE) edit(manifest, files); };
+const onCoreSbom = (edit: (sbom: Sbom) => void): ReleaseSetOptions["editSbom"] => (name, sbom) => { if (name === CORE) edit(sbom); };
+
+// The manifest text with its first result bound to another core archive integrity, its content hash recomputed.
+function withOtherArchiveBinding(text: string) {
+  const manifest: { results: { record: { bindings: { archives: { integrity: string }[] } }; contentSha256: string }[] } = JSON.parse(text);
+  const result = required(manifest.results[0], "result");
+  required(result.record.bindings.archives[0], "bound archive").integrity = `sha512-${Buffer.alloc(64, 7).toString("base64")}`;
+  result.contentSha256 = sha256Hex(canonicalize(result.record));
+  return canonicalize(manifest);
+}
+
+const SBOM_IDENTITY_EDITS: [string, (sbom: Sbom) => void][] = [
+  ["another root name", (sbom) => { sbom.metadata.component.name = "sbom-other"; }],
+  ["another root version", (sbom) => { sbom.metadata.component.version = "0.0.1"; }],
+  ["another name on its own component", (sbom) => { required(sbom.components[0], "own component").name = "@kynesyslabs/dacs-other"; }],
+  ["another version on its own component", (sbom) => { required(sbom.components[0], "own component").version = "0.0.1"; }],
+  ["its own component removed", (sbom) => { sbom.components = []; }],
+];
+const NODE_REFUSALS = ["qualification_node_unverified", "qualification_node_unavailable", "qualification_node_timeout", "qualification_node_fixture"];
+
+// One row per refusal the command can print, each from one change to the reviewed world or the job.
+const refusalRows = (): RefusalRow[] => [
+  { label: "an absent job start time", code: "qualification_node_timeout", job: () => ({ runner: { DACS_PUBLISH_JOB_STARTED_AT: undefined } }) },
+  { label: "a job start time that is not decimal", code: "qualification_node_timeout", job: () => ({ runner: { DACS_PUBLISH_JOB_STARTED_AT: "17e11" } }) },
+  { label: "a job start time in the future", code: "qualification_node_timeout",
+    job: () => ({ runner: { DACS_PUBLISH_JOB_STARTED_AT: String(Date.now() + 60 * 60_000) } }) },
+  { label: "a job start time whose budget is spent", code: "qualification_node_timeout",
+    job: () => ({ runner: { DACS_PUBLISH_JOB_STARTED_AT: String(Date.now() - 50 * 60_000) } }) },
+  { label: "no RUNNER_TEMP", code: "qualification_input_invalid", job: () => ({ runner: { RUNNER_TEMP: undefined } }) },
+  { label: "a consumer-receipts directory already in the release set", code: "qualification_input_invalid", calls: NODE_READ_ONLY,
+    job: () => ({ prepare: (set) => mkdirSync(join(set, "consumer-receipts")) }) },
+  { label: "no protected manifest digest", code: "qualification_manifest_digest_missing",
+    job: () => ({ vars: { DACS_QUALIFICATION_MANIFEST_SHA256: undefined } }) },
+  { label: "a protected digest of other bytes", code: "qualification_manifest_digest_mismatch",
+    job: () => ({ vars: { DACS_QUALIFICATION_MANIFEST_SHA256: sha256Hex("TEST-other manifest") } }) },
+  { label: "a manifest outside the schema with matching digests", code: "manifest_malformed", job: () => dispatchOf("{}") },
+  { label: "a result bound to other archive integrity with coherent hashes", code: "manifest_result_binding_mismatch",
+    job: (world) => dispatchOf(withOtherArchiveBinding(world.manifest.text)) },
+  { label: "a linked provenance file", code: EVIDENCE_UNREADABLE, job: () => ({ prepare: (set) => {
+    renameSync(join(set, "release-provenance.json"), join(set, "../provenance-target.json"));
+    symlinkSync(join(set, "../provenance-target.json"), join(set, "release-provenance.json"));
+  } }) },
+  { label: "a missing SBOM file", code: EVIDENCE_UNREADABLE, job: () => ({ prepare: (set) => unlinkSync(join(set, "core.cdx.json")) }) },
+  { label: "an oversized provenance file", code: EVIDENCE_UNREADABLE,
+    job: () => ({ prepare: (set) => writeFileSync(join(set, "release-provenance.json"), Buffer.alloc(EVIDENCE_LIMIT + 1, " ")) }) },
+  { label: "an oversized SBOM file", code: EVIDENCE_UNREADABLE,
+    job: () => ({ prepare: (set) => writeFileSync(join(set, "core.cdx.json"), Buffer.alloc(EVIDENCE_LIMIT + 1, " ")) }) },
+  { label: "an oversized archive", code: EVIDENCE_UNREADABLE,
+    job: (world) => ({ prepare: (set) => writeFileSync(join(set, coreArchive(world)), Buffer.alloc(ARCHIVE_LIMIT + 1)) }) },
+  { label: "a provenance file that is not JSON", code: EVIDENCE_UNREADABLE,
+    job: () => ({ prepare: (set) => writeFileSync(join(set, "release-provenance.json"), "not json\n") }) },
+  { label: "an archive with a member outside package/", code: EVIDENCE_UNREADABLE, job: (world) => ({ prepare: (set) =>
+    writeFileSync(join(set, coreArchive(world)), gzipSync(tarArchive([{ name: "other/package.json", body: "{}" }]))) }) },
+  { label: "an archive named with ../", code: EVIDENCE_UNREADABLE,
+    set: { editProvenance: (provenance) => { coreEntry(provenance).filename = `../${coreEntry(provenance).filename}`; } } },
+  { label: "a packed manifest the strict validator refuses", code: "qualification_consume_failed", calls: NODE_READ_ONLY,
+    set: { editPackage: onCorePackage((manifest) => { delete manifest.exports["./wire"]; }) } },
+  { label: "a strict consume failure", code: "qualification_consume_failed", calls: [1, 1, 0], job: () => ({ hook: { consume: "throw" } }) },
+  { label: "another workflow commit", code: SOURCE_MISMATCH, job: () => ({ runner: { GITHUB_SHA: sha256Hex("TEST-other commit").slice(0, 40) } }) },
+  { label: "provenance of another lock", code: "qualification_lockfile_changed",
+    set: { editProvenance: (provenance) => { provenance.source.lockfileSha256 = sha256Hex("TEST-other lock"); } } },
+  { label: "another measured npm", code: "qualification_toolchain_mismatch", job: () => ({ npmVersion: "11.18.0" }) },
+  { label: "a readable archive whose recorded digests are stale", code: "qualification_archive_changed", job: (world) => {
+    const rebuilt = buildWorld({ set: { editPackage: onCorePackage((_, files) => { files["README.md"] = "rebuilt\n"; }) } });
+    return { prepare: (set) => copyFileSync(join(rebuilt.releaseSet, coreArchive(world)), join(set, coreArchive(world))) };
+  } },
+  { label: "a packed manifest with another name", code: "qualification_package_mismatch",
+    set: { editPackage: onCorePackage((manifest) => { manifest.name = "@kynesyslabs/dacs-renamed"; }) } },
+  { label: "a changed SBOM file", code: SBOM_CHANGED, job: () => ({ prepare: (set) => appendFileSync(join(set, "core.cdx.json"), "\n") }) },
+  { label: "a removed required result", code: "qualification_result_missing",
+    mutate: (_, records) => { records.splice(records.indexOf(recordOf(records, "r1")), 1); } },
+  { label: "a failed required result", code: "qualification_result_failed",
+    mutate: (_, records) => { Object.assign(recordOf(records, "r1"), { status: "failed", cause: "TEST-failed run" }); } },
+  { label: "a plugin result bound to no plugin graph", code: "qualification_result_binding_mismatch",
+    mutate: (_, records) => { delete recordOf(records, "plugin-regression:http-mcp").bindings.graphs["plugin:http-mcp"]; } },
+  { label: "a result under fixture authority", code: "qualification_result_fixture",
+    mutate: (_, records) => { recordOf(records, "r2").authority = "fixture"; } },
+  { label: "another chain identity", code: "qualification_chain_mismatch", mutate: (manifest) => { manifest.node.chainIdentity = "TEST-other chain"; } },
+  ...NODE_REFUSALS.map((code): RefusalRow => ({ label: `a node read refused with ${code}`, code, calls: NODE_READ_ONLY,
+    job: () => ({ hook: { node: `throws:${code}` } }) })),
+  { label: "a serving node that drifted from the manifest", code: "qualification_node_drift", calls: NODE_READ_ONLY, job: () => ({ hook: { node: "drift" } }) },
+  { label: "a consumed graph that differs from the manifest", code: "qualification_dependency_graph_changed", calls: [1, 1, 1], job: (world) => {
+    const native = required(world.manifest.receiptLocks["with-native"], "native receipt");
+    return { hook: { receipts: { "without-native": native, "with-native": native } } };
+  } },
+  { label: "a receipt lock with no installed entry", code: "graph_lock_malformed", calls: [1, 1, 1],
+    job: (world) => ({ hook: { receipts: { ...world.manifest.receiptLocks, "without-native": { packages: {} } } } }) },
+  { label: "two results of one kind and none of another", code: "qualification_result_missing",
+    mutate: (_, records) => { recordOf(records, "r2").kind = "r1"; } },
+  ...SBOM_IDENTITY_EDITS.map(([label, edit]): RefusalRow => ({ label: `an SBOM with ${label}`, code: SBOM_CHANGED,
+    set: { editSbom: onCoreSbom(edit) } })),
+  { label: "provenance from a preparation run", code: SOURCE_MISMATCH, set: { editProvenance: (provenance) => { provenance.admission = "preparation"; } } },
+  { label: "provenance of an unclean source", code: SOURCE_MISMATCH, set: { editProvenance: (provenance) => { provenance.source.clean = false; } } },
+];
+
+describe("release admission in the gated publish workflow", () => {
+  beforeAll(async () => {
+    admissionRoot = realpathSync(mkdtempSync(join(tmpdir(), "dacs-admission-")));
+    checkout = isolatedCheckout(join(admissionRoot, "checkout"));
+    const { createReleaseNodeFixture }: NodeFixtureModule = await import(nodeFixturePath);
+    expectedNode = (await createReleaseNodeFixture()).expectedNode;
+    reviewed = buildWorld();
+  }, RUN_TIMEOUT_MS);
+  afterAll(() => { rmSync(admissionRoot, { recursive: true, force: true }); });
+
+  it("every admission refusal stops the job before upload and publish; the publisher stub is never called", () => {
+    for (const row of refusalRows()) {
+      expectAdmitted(runPublishJob(reviewed), reviewed, `${row.label}: unmutated control`);
+      const world = row.set === undefined && row.mutate === undefined ? reviewed : buildWorld({ set: row.set, mutate: row.mutate });
+      const run = runPublishJob(world, row.job?.(world));
+      expectRefusedBeforeUpload(run, row.code, row.label);
+      expect(phaseCounts(run), row.label).toEqual(row.calls ?? NO_CALLS);
+    }
+  }, TABLE_TIMEOUT_MS);
+
+  it("a spent job budget or an unusable start time refuses with the timeout code before the checkout is read, whatever the checkout is", () => {
+    const starts: [string, string | undefined][] = [
+      ["an absent start time", undefined], ["a start time that is not decimal", "17e11"],
+      ["a start time in the future", String(Date.now() + 60 * 60_000)], ["a spent budget", String(Date.now() - 50 * 60_000)],
+      ["a budget spent by one second", String(Date.now() - 43 * 60_000 - 1000)],
+    ];
+    const settings: [string, JobOptions][] = [
+      ["a healthy checkout", {}], ["a failing npm", { npmFails: true }],
+      ["a runner temp that cannot be written", { runner: { RUNNER_TEMP: "/dacs-admission-no-such-runner-temp" } }],
+    ];
+    for (const [label, startedAt] of starts) {
+      for (const [setting, options] of settings) {
+        const name = `${label}, ${setting}`;
+        const run = runPublishJob(reviewed, { ...options, runner: { ...options.runner, DACS_PUBLISH_JOB_STARTED_AT: startedAt } });
+        expectRefusedBeforeUpload(run, "qualification_node_timeout", name);
+        expect(run.npmCalls, name).toBe(0);
+        expect(phaseCounts(run), name).toEqual(NO_CALLS);
+      }
+    }
+    for (const [mark, startedAt] of [["a recent start", startedRecently()], ["two minutes of budget left", String(Date.now() - 41 * 60_000)]]) {
+      const run = runPublishJob(reviewed, { runner: { DACS_PUBLISH_JOB_STARTED_AT: startedAt } });
+      expectAdmitted(run, reviewed, mark ?? "");
+      expect(run.npmCalls, mark).toBe(1);
+    }
+  }, TABLE_TIMEOUT_MS);
+
+  it("strict release admission runs on the exact five archives in the release set, not on a second build", async () => {
+    const { admitDispatchedRelease } = await loadAdmission();
+    const directory = realpathSync(mkdtempSync(join(tmpdir(), "dacs-admission-direct-")));
+    scratch.push(directory);
+    const releaseSet = join(directory, "release-set"), workspace = join(directory, "scratch"), receipts = join(releaseSet, "consumer-receipts");
+    cpSync(reviewed.releaseSet, releaseSet, { recursive: true });
+    mkdirSync(workspace);
+    const calls: string[] = [], deadlines: number[] = [], consumed: { artifacts: DirectArtifact[]; outputDirectory?: string }[] = [];
+    const result = await admitDispatchedRelease({
+      env: { ...manifestEnvironment(reviewed), DACS_PUBLISH_JOB_STARTED_AT: startedRecently() }, artifactDir: releaseSet,
+      source: { ...checkout.source, workflowCommit: checkout.head }, toolchain: MEASURED_TOOLCHAIN, scratch: workspace, log: () => undefined,
+      readNodeBuild: async ({ deadlineMs }: { deadlineMs: number }) => { calls.push("node"); deadlines.push(deadlineMs); return expectedNode; },
+      consume: async (artifacts: DirectArtifact[], scratchPath: string, log: unknown, options: { outputDirectory?: string }) => {
+        calls.push("consume");
+        consumed.push({ artifacts, outputDirectory: options.outputDirectory });
+      },
+      admitGraphs: async ({ receiptsDirectory }: { receiptsDirectory: string }) => { calls.push(`graphs ${receiptsDirectory}`); return {}; },
+    });
+    expect(result).toEqual({ ok: true, manifestSha256: reviewed.manifest.sha256, graphs: {} });
+    expect(calls).toEqual(["node", "consume", `graphs ${receipts}`]);
+    expect(consumed.map(({ outputDirectory }) => outputDirectory)).toEqual([receipts]);
+    expect(consumed[0]?.artifacts.map(({ definition, manifest, tarball, files, releasable }) => ({ name: definition.name, packedName: manifest.name,
+      tarball, files, releasable }))).toEqual(consumedArchives(reviewed, releaseSet).map((archive) => ({ ...archive, packedName: archive.name })));
+    expect(readdirSync(workspace)).toEqual([]);
+    expect(readdirSync(releaseSet).sort()).toEqual([...readdirSync(reviewed.releaseSet), "consumer-receipts"].sort());
+    expect(deadlines).toHaveLength(1);
+    expect(Number.isSafeInteger(deadlines[0]) && (deadlines[0] ?? 0) > 0 && (deadlines[0] ?? 0) <= NODE_READ_LIMIT_MS).toBe(true);
+
+    const { admitQualifiedRelease }: QualificationModule = await import(qualificationModulePath);
+    for (const deadlineMs of [undefined, 0, -1]) {
+      const reads: unknown[] = [];
+      const refused = await admitQualifiedRelease({ manifest: reviewed.manifest.manifest, provenance: {}, archives: {}, sbomFiles: {},
+        source: { ...checkout.source, workflowCommit: checkout.head }, toolchain: MEASURED_TOOLCHAIN, deadlineMs,
+        readNodeBuild: async (options: unknown) => { reads.push(options); return expectedNode; } });
+      expect(refused, String(deadlineMs)).toEqual({ ok: false, codes: ["qualification_node_timeout"], causes: {} });
+      expect(reads, String(deadlineMs)).toEqual([]);
+    }
+  }, RUN_TIMEOUT_MS);
+
+  it("the manifest input reaches the script through the environment; quotes and `$(…)` in it run nothing", () => {
+    const directory = realpathSync(mkdtempSync(join(tmpdir(), "dacs-admission-quoting-")));
+    scratch.push(directory);
+    const marker = join(directory, "marker"), received = join(directory, "received");
+    const value = `{"q":"\\"'\`touch ${marker}\`"} $(touch ${marker}) ; touch ${marker}`;
+    const PATH = stubBin(directory, { node: `printf '%s' "$DACS_QUALIFICATION_MANIFEST" > ${shellQuote(received)}` });
+    const env = { ...stepEnvironment(admissionStep(), { qualification_manifest: value, qualification_manifest_sha256: "TEST-digest" }, {}), PATH };
+    const result = runBash(["-e", "-c", workflowStepScript(QUALIFIED_ADMISSION_STEP, gatedPath)], { cwd: directory, env });
+    expect(result.status, result.stderr).toBe(0);
+    expect(existsSync(marker)).toBe(false);
+    expect(readFileSync(received, "utf8")).toBe(value);
+
+    const publish = required(publishSteps.find((step) => step.name === PUBLISH_STEP), "publish step");
+    for (const step of [admissionStep(), publish]) {
+      expect(step.run, step.name).not.toMatch(/inputs\.qualification_manifest|vars\.DACS_QUALIFICATION_MANIFEST_SHA256/u);
+    }
+    expect(publish.env).toMatchObject(STEP_ENVIRONMENT);
+    expect(JSON.stringify(publish.env)).not.toMatch(/rpc|endpoint|observer|claim|did:/iu);
+    for (const input of ["qualification_manifest", "qualification_manifest_sha256"]) {
+      expect(gated.on?.workflow_dispatch?.inputs?.[input], input).toMatchObject({ required: true, type: "string" });
+    }
+  });
+
+  it("admission, strict consume and publish run in this order with no if: or continue-on-error", () => {
+    const names = publishSteps.map((step) => step.name);
+    const at = names.indexOf(QUALIFIED_ADMISSION_STEP);
+    expect(names.filter((name) => name === QUALIFIED_ADMISSION_STEP)).toHaveLength(1);
+    expect(names.slice(at - 1, at + 3)).toEqual([VERIFY_STEP, QUALIFIED_ADMISSION_STEP, UPLOAD_STEP, PUBLISH_STEP]);
+    expect(Object.keys(admissionStep()).sort()).toEqual(["env", "name", "run"]);
+    expect(admissionStep().env).toEqual(STEP_ENVIRONMENT);
+    expect(admissionStep().run?.trim()).toBe(ADMISSION_COMMAND);
+    for (const step of publishSteps.slice(at)) {
+      expect(step.if, step.name).toBeUndefined();
+      expect(step["continue-on-error"], step.name).toBeUndefined();
+    }
+    const run = runPublishJob(reviewed);
+    expectAdmitted(run, reviewed, "the reviewed release set");
+    expect([...run.hook.map((entry) => entry.phase), ...run.recorded]).toEqual(["node", "consume", "graphs", UPLOAD_STEP, PUBLISH_STEP]);
+    for (const phase of ["without-native", "with-native"]) {
+      expect(existsSync(join(releaseSetCopy(), "consumer-receipts", phase, "package-lock.json")), phase).toBe(true);
+    }
+  }, RUN_TIMEOUT_MS);
+
+  it("a missing reviewed-digest environment variable refuses", () => {
+    const cases: [string, string | undefined, string][] = [
+      ["no protected variable", undefined, "qualification_manifest_digest_missing"],
+      ["a protected variable for other bytes", sha256Hex("TEST-other reviewed manifest"), "qualification_manifest_digest_mismatch"],
+    ];
+    for (const [label, reviewedDigest, code] of cases) {
+      const run = runPublishJob(reviewed, { vars: { DACS_QUALIFICATION_MANIFEST_SHA256: reviewedDigest } });
+      expectRefusedBeforeUpload(run, code, label);
+      expect(phaseCounts(run), label).toEqual(NO_CALLS);
+    }
+  }, RUN_TIMEOUT_MS);
+
+  it("a rerun with the same inputs after an interrupted publish admits identically", () => {
+    const first = runPublishJob(reviewed);
+    expectAdmitted(first, reviewed, "first run, whose publish step is the one interrupted");
+    expect(existsSync(join(releaseSetCopy(), "consumer-receipts"))).toBe(true);
+    let receiptsBeforeRerun = true;
+    const rerun = runPublishJob(reviewed, { prepare: (set) => { receiptsBeforeRerun = existsSync(join(set, "consumer-receipts")); } });
+    expect(receiptsBeforeRerun).toBe(false);
+    expectAdmitted(rerun, reviewed, "rerun");
+    expect(rerun.admitted).toEqual(first.admitted);
+    expect(rerun.hook.map((entry) => entry.phase)).toEqual(["node", "consume", "graphs"]);
+  }, RUN_TIMEOUT_MS);
+
+  it("the parsed workflow admission command runs the real CLI and refuses a missing reviewed digest before upload and publish", () => {
+    const run = runPublishJob(reviewed, { hook: false, vars: { DACS_QUALIFICATION_MANIFEST_SHA256: undefined } });
+    expectRefusedBeforeUpload(run, "qualification_manifest_digest_missing", "the real command without the hook");
+    expect(run.stderr).toBe("qualification refused: qualification_manifest_digest_missing cause=QualificationManifestError\n");
+  }, RUN_TIMEOUT_MS);
+
+  it("the real CLI guard rejects invalid arguments and carries an export refusal to a nonzero exit without an admitted summary", async () => {
+    const directory = realpathSync(mkdtempSync(join(tmpdir(), "dacs-admission-cli-")));
+    scratch.push(directory);
+    const runnerTemp = join(directory, "runner-temp");
+    mkdirSync(runnerTemp);
+    rmSync(join(checkout.root, "package-artifacts"), { recursive: true, force: true });
+    cpSync(reviewed.releaseSet, releaseSetCopy(), { recursive: true });
+    const withoutReviewed = { ...manifestEnvironment(reviewed), DACS_QUALIFICATION_MANIFEST_REVIEWED_SHA256: "", DACS_PUBLISH_JOB_STARTED_AT: startedRecently() };
+    const command = (args: string[]) => spawnSync(process.execPath, ["scripts/admit-qualified-release.mjs", ...args], { cwd: checkout.root, encoding: "utf8",
+      env: { PATH: stubBin(directory, { npm: `echo ${PINNED_NPM}` }), HOME: directory, RUNNER_TEMP: runnerTemp, GITHUB_SHA: checkout.head, ...withoutReviewed } });
+    for (const args of [["--artifact-dir"], ["--artifact-dir", ""], ["--release-set", "package-artifacts/release-set"],
+      ["--artifact-dir", "package-artifacts/release-set", "--strict"], ["--artifact-dir", "package-artifacts/release-set", "--artifact-dir", "other"]]) {
+      const refused = command(args);
+      expect(refused.status, args.join(" ")).toBe(1);
+      expect(refused.stderr, args.join(" ")).toBe("qualification refused: qualification_input_invalid\n");
+      expect(refused.stdout, args.join(" ")).toBe("");
+    }
+
+    const { admitDispatchedRelease } = await loadAdmission();
+    const ports: string[] = [];
+    const result = await admitDispatchedRelease({ env: withoutReviewed, artifactDir: releaseSetCopy(),
+      source: { ...checkout.source, workflowCommit: checkout.head }, toolchain: MEASURED_TOOLCHAIN, scratch: directory, log: () => undefined,
+      readNodeBuild: async () => { ports.push("node"); return expectedNode; }, consume: async () => { ports.push("consume"); },
+      admitGraphs: async () => { ports.push("graphs"); return {}; } });
+    expect(result).toMatchObject({ ok: false, codes: ["qualification_manifest_digest_missing"] });
+    expect(ports).toEqual([]);
+    const refused = command(["--artifact-dir", "package-artifacts/release-set"]);
+    expect(refused.status).toBe(1);
+    expect(refused.stderr).toBe("qualification refused: qualification_manifest_digest_missing cause=QualificationManifestError\n");
+    expect(refused.stdout).toBe("");
+  }, RUN_TIMEOUT_MS);
+
+  it("the parsed workflow admission command runs the real CLI through successful admission, consume and graph gates before upload and publish", () => {
+    const run = runPublishJob(reviewed, { hook: { node: "fixture", consume: "record", graphs: "record" } });
+    expect(run.status, run.stderr).toBe(0);
+    expectAdmitted(run, reviewed, "the reviewed release set");
+    const receipts = join(releaseSetCopy(), "consumer-receipts");
+    expect(run.hook.map((entry) => entry.phase)).toEqual(["node", "consume", "graphs"]);
+    const [node, consumed, graphs] = run.hook;
+    expect(node?.deadlineMs).toBeGreaterThan(0);
+    expect(node?.deadlineMs).toBeLessThanOrEqual(NODE_READ_LIMIT_MS);
+    expect(consumed).toEqual({ phase: "consume", outputDirectory: receipts, archives: consumedArchives(reviewed, releaseSetCopy()) });
+    expect(graphs).toEqual({ phase: "graphs", receiptsDirectory: receipts });
+  }, RUN_TIMEOUT_MS);
+
+  it("the real CLI refuses independently changed workflow SHA, checkout commit, checkout tree, source lock and measured npm before upload and publish", () => {
+    const { root } = checkout;
+    const reset = () => {
+      git(root, "reset", "--quiet", "--hard", checkout.head);
+      git(root, "clean", "--quiet", "--force");
+    };
+    const cases: { label: string; code: string; arrange: () => { world: World; job: JobOptions } }[] = [
+      { label: "workflow SHA", code: SOURCE_MISMATCH,
+        arrange: () => ({ world: reviewed, job: { runner: { GITHUB_SHA: sha256Hex("TEST-other workflow commit").slice(0, 40) } } }) },
+      { label: "checkout commit", code: SOURCE_MISMATCH, arrange: () => {
+        git(root, "commit", "--quiet", "--allow-empty", "--message", "empty commit");
+        return { world: reviewed, job: {} };
+      } },
+      { label: "checkout tree", code: SOURCE_MISMATCH, arrange: () => {
+        writeFileSync(join(root, "tree-change.txt"), "changed\n");
+        git(root, "add", "tree-change.txt");
+        git(root, "commit", "--quiet", "--message", "tree change");
+        const head = git(root, "rev-parse", "HEAD");
+        return { world: buildWorld({ source: { ...checkout.source, commit: head } }), job: { runner: { GITHUB_SHA: head } } };
+      } },
+      { label: "source lock", code: "qualification_lockfile_changed", arrange: () => {
+        appendFileSync(join(root, "package-lock.json"), "\n");
+        return { world: reviewed, job: {} };
+      } },
+      { label: "measured npm", code: "qualification_toolchain_mismatch", arrange: () => ({ world: reviewed, job: { npmVersion: "11.18.0" } }) },
+    ];
+    try {
+      for (const { label, code, arrange } of cases) {
+        reset();
+        expectAdmitted(runPublishJob(reviewed), reviewed, `${label}: unmutated control`);
+        const { world, job } = arrange();
+        const run = runPublishJob(world, job);
+        expectRefusedBeforeUpload(run, code, label);
+        expect(phaseCounts(run).slice(1), label).toEqual([0, 0]);
+      }
+    } finally { reset(); }
+  }, RUN_TIMEOUT_MS);
+
+  it("a provenance file that names a different SBOM file is refused by the admission core and nothing is uploaded or published", () => {
+    expectAdmitted(runPublishJob(reviewed), reviewed, "unmutated control");
+    const world = buildWorld({ set: { editProvenance: (provenance) => { coreEntry(provenance).sbom = "renamed.cdx.json"; } } });
+    const run = runPublishJob(world);
+    expectRefusedBeforeUpload(run, SBOM_CHANGED, "a provenance SBOM name other than the label's");
+    expect(existsSync(join(releaseSetCopy(), "core.cdx.json"))).toBe(true);
+    expect(phaseCounts(run)).toEqual(NO_CALLS);
+  }, RUN_TIMEOUT_MS);
 });
