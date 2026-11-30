@@ -435,12 +435,10 @@ test('a closed keyless evidence source refuses reads, keeps its data members, an
   release();
   await closing;
   assert.equal((await reading).value?.result, 200);
-  // The chain reader turns a failed read into an observation, so its two transfer reads answer unavailable instead of rejecting.
   const before = w.node.calls.length;
   for (const [name, read] of nodeReads(source, 'a'.repeat(64))) {
     const answer = await outcome(read());
-    if (['observeTransfer', 'observePurchaseTransfer'].includes(name)) assert.equal(answer.value?.status, 'unavailable', name);
-    else assert.equal(answer.code, 'transport_closed', name);
+    assert.equal(answer.code, 'transport_closed', name);
   }
   assert.equal(w.node.calls.length, before, 'no read reached the node after close');
   await source.close();

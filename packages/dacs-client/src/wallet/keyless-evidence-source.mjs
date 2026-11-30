@@ -26,8 +26,8 @@ const READER_MEMBERS = ['observeTransfer', 'observePurchaseTransfer', 'observePa
  * `createKeylessPurchaseSource`; the caller owns `owner` and `journal` and closes them. Every node read calls `stopped()` first
  * and rejects OperationError(writes_stopped | stop_check_failed (cause kept) | stop_check_invalid) unless it answers `false`
  * synchronously. Reads run while purchase actions are held. `pins`, `transportBinding`, the `chainReader()` call and `close()`
- * do not check the stop. `close()` closes only the source's own transport; after it `readRpc`, `observeBinding` and
- * `observePassiveTransfer` reject `transport_closed`, and the reader's other two reads answer `unavailable` without a request.
+ * do not check the stop. `close()` closes only the source's own transport; after it every read rejects `transport_closed` without a request
+ * unless the stop check refuses it first.
  *
  * Rejects at construction with the codes of `createKeylessPurchaseSource`: TypeError(admission_required |
  * admission_input_untrusted | keyless_relay_options_invalid | keyless_relay_fee_ceiling_invalid | keyless_relay_stop_invalid |
@@ -39,8 +39,11 @@ export async function createKeylessEvidenceSource(options) {
   const { inner } = await openKeylessInnerTransport(options, { construct: createDevnetSettlementTransport, innerOptions: { settlementPublication: KEYLESS_EVIDENCE_PUBLICATION } });
   // The arrow keeps an async `stopped` accepted here, as the purchase source accepts it; the stop check refuses it at use.
   const hostStop = createHostStop(() => stopped());
+  // The chain reader turns a failed read into an observation, so the source refuses every read itself once it is closed.
+  let closed = false;
   const gated = read => (...args) => {
     try { hostStop.assert(); } catch (refused) { return Promise.reject(refused); }
+    if (closed) return Promise.reject(Object.assign(new Error('the native transport is closed'), { code: 'transport_closed' }));
     return read(...args);
   };
   const gatedReader = reader => Object.freeze(Object.fromEntries(READER_MEMBERS.map(name => [name, gated((...args) => reader[name](...args))])));
@@ -50,7 +53,7 @@ export async function createKeylessEvidenceSource(options) {
     observeBinding: gated(inner.observeBinding),
     readRpc: gated(inner.readRpc),
     chainReader: () => gatedReader(inner.chainReader()),
-    close: () => inner.close(),
+    close: () => { closed = true; return inner.close(); },
   });
   registerHeldTransportFacade(evidenceSourceCapability, inner);
   return Object.freeze({ evidenceSourceCapability });
