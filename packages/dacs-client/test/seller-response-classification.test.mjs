@@ -310,22 +310,28 @@ test('an unavailable error from signing keeps the client-sign cause and is not t
 const sealed = (s, status, error) => init => s.reply(init, status, { error });
 const NEW_PURCHASE_PATHS = [PATHS.contextChallenge, PATHS.context];
 
-test('signed 409 peer_request_replayed on payments is unknown and retried with the stored bytes, and the stage is unchanged (K5-C1)', async (t) => {
+test('signed 409 peer_request_replayed on payments is unknown and sent once, a readback replay sends the stored bytes again, and the stage is unchanged (K5-C1)', async (t) => {
   const s = await storedWorld(t);
   await assert.rejects(s.client({ respond: sealed(s, 409, 'peer_request_replayed') }).submitPayment(bodyFor(PATHS.payments)), e => e.answerClass === 'unknown');
-  sameBodies(s.fetches); assert.equal(s.fetches.length, 3); assert.equal(s.p.get().state.protocol.stage, 'agreement-signing');
+  assert.equal(s.fetches.length, 1);
+  await assert.rejects(s.client({ respond: sealed(s, 409, 'peer_request_replayed'), readbackReplay: true }).submitPayment(bodyFor(PATHS.payments)), e => e.answerClass === 'unknown');
+  sameBodies(s.fetches); assert.equal(s.fetches.length, 2); assert.equal(s.p.get().state.protocol.stage, 'agreement-signing');
 });
 
-test('signed 503 seller_effect_pending within the deadline is retried with a fresh nonce (K5-C2)', async (t) => {
-  const s = await storedWorld(t); let first = true;
-  await s.client({ respond: init => { if (!first) return s.reply(init); first = false; return s.reply(init, 503, { error: 'seller_effect_pending' }); } }).propose(bodyFor(PATHS.proposals));
+test('signed 503 seller_effect_pending is unknown and sent once, and a readback replay sends the stored bytes with a fresh nonce (K5-C2)', async (t) => {
+  const s = await storedWorld(t);
+  await assert.rejects(s.client({ respond: sealed(s, 503, 'seller_effect_pending') }).propose(bodyFor(PATHS.proposals)), e => e.answerClass === 'unknown');
+  assert.equal(s.fetches.length, 1); s.advance(5000);
+  await s.client({ readbackReplay: true }).propose(bodyFor(PATHS.proposals));
   sameBodies(s.fetches); assert.equal(s.fetches.length, 2); assert.ok(nonce(s.fetches[1]).expiresAt > nonce(s.fetches[0]).expiresAt);
 });
 
-test('signed 503 context_attempt_pending is unknown and retried with the stored bytes (K5-C7)', async (t) => {
+test('signed 503 context_attempt_pending is unknown and sent once, and a readback replay sends the stored bytes (K5-C7)', async (t) => {
   const s = await storedWorld(t, { accepted: false });
   await assert.rejects(s.client({ respond: sealed(s, 503, 'context_attempt_pending') }).request(PATHS.context, bodyFor(PATHS.context)), e => e.answerClass === 'unknown');
-  sameBodies(s.fetches); assert.equal(s.record(PATHS.context).attempts, 3);
+  assert.equal(s.fetches.length, 1); assert.equal(s.record(PATHS.context).attempts, 1);
+  await assert.rejects(s.client({ respond: sealed(s, 503, 'context_attempt_pending'), readbackReplay: true }).request(PATHS.context, bodyFor(PATHS.context)), e => e.answerClass === 'unknown');
+  sameBodies(s.fetches); assert.equal(s.record(PATHS.context).attempts, 2);
 });
 
 test('a verified 503 seller_not_ready answering a request the adapter established as a new-purchase request (the challenge, or a first context request with no earlier possible dispatch), with no continuation capability, is not started for that attempt; the class comes from the request route and the durable purchase and dispatch records, continuation false alone is insufficient, and every earlier dispatch and retained outcome is preserved (round 4, attack C3)', async (t) => {
@@ -348,7 +354,7 @@ test("a capability claim or a new-purchase claim in the response body, or a call
   const claims = { error: 'seller_not_ready', newPurchase: true, continuation: false };
   assert.throws(() => s.client({ newPurchase: true, continuation: false }), { name: 'TypeError' });
   await assert.rejects(s.client({ respond: init => s.reply(init, 503, claims) }).submitPayment(bodyFor(PATHS.payments)), e => e.answerClass === 'unknown');
-  assert.equal(s.fetches.length, 3); assert.equal(s.record(PATHS.payments).clearAttempts, 0);
+  assert.equal(s.fetches.length, 1); assert.equal(s.record(PATHS.payments).clearAttempts, 0);
   const fresh = await storedWorld(t, { accepted: false });
   assert.throws(() => fresh.client({ continuation: true }), { name: 'TypeError' });
   await assert.rejects(fresh.client({ respond: init => fresh.reply(init, 503, { error: 'seller_not_ready', continuation: true, newPurchase: false }) }).request(PATHS.context, bodyFor(PATHS.context)), e => e.answerClass === 'not-started');
@@ -375,7 +381,7 @@ test('a signed 503 seller_not_ready with no capability on each client route (cha
   }
   for (const path of NEW_PURCHASE_PATHS) {
     const s = await storedWorld(t, { accepted: false }); s.records().start(path, bodyFor(path)); s.restart();
-    await assert.rejects(s.client({ respond: sealed(s, 503, 'seller_not_ready') }).request(path, bodyFor(path)), e => e.answerClass === 'unknown');
+    await assert.rejects(s.client({ respond: sealed(s, 503, 'seller_not_ready'), readbackReplay: true }).request(path, bodyFor(path)), e => e.answerClass === 'unknown');
     assert.equal(s.record(path).clearAttempts, 0);
   }
   const accepted = await storedWorld(t);
@@ -398,7 +404,7 @@ test('a restart with a re-ordered or changed caller scope sends the stored bytes
     };
     if (mode === 'restart') { s.records().start(path, body); s.restart(); } else await s.client({ respond }).request(path, body).catch(() => {});
     lose = false;
-    await s.client({ respond }).request(path, reorderKeys(body)); assert.equal(s.fetches.at(-1).body, original);
+    await s.client({ respond, readbackReplay: true }).request(path, reorderKeys(body)); assert.equal(s.fetches.at(-1).body, original);
     const sent = s.fetches.length, scoped = body.scope !== undefined;
     for (const member of Object.keys(scoped ? body.scope : body)) {
       const changed = scoped ? { ...body, scope: changeMember(body.scope, member) } : changeMember(body, member);
