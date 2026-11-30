@@ -130,6 +130,31 @@ test('a held commit request is settled by recheck: a verified readback after the
   }
 });
 
+// What the buyer's chain readback answers for a record that is not this purchase's commitment: an authenticated contradiction when
+// the record's Agreement hash or job differs, an indeterminate answer when the writer is not the Listing's seller.
+test('a held commit request whose readback finds another Agreement hash, job or seller keeps the hold; only an authenticated mismatch ends the purchase as rejected', async (t) => {
+  const mismatches = [
+    ['another Agreement hash', { status: 'rejected', authenticated: true, reason: 'TEST-agreement-hash-differs' }, 'agreement-rejected'],
+    ['another job', { status: 'rejected', authenticated: true, reason: 'TEST-job-differs' }, 'agreement-rejected'],
+    ['another seller', { status: 'indeterminate', reason: 'TEST-writer-is-not-the-listing-seller', sellerAnswerDiagnostic: 'TEST-writer-is-not-the-listing-seller' }, 'agreement-anchored'],
+    ['an unauthenticated mismatch', { status: 'rejected', reason: 'TEST-unauthenticated-mismatch' }, 'agreement-anchored'],
+  ];
+  for (const [name, readback, stage] of mismatches) {
+    const { s, service } = await sellerFlow(t, 'commit', (world, state) => {
+      state.fetch = async (_url, init) => { world.fetches.push(init); return world.reply(init, 503, { error: 'seller_effect_pending' }); };
+    });
+    flowState().chain.readCommitment = async () => readback;
+    const saved = s.p.get().state.protocol.commitment;
+    await service.recheck(s.p.get());
+    const after = s.p.get();
+    assert.equal(s.fetches.length, 2, name); sameBodies(s.fetches);
+    assert.equal(after.state.protocol.stage, stage, name);
+    assert.equal(after.status, stage === 'agreement-rejected' ? 'agreement_rejected' : after.status, name);
+    assert.deepEqual(after.state.protocol.commitment, saved, name);
+    assert.equal(after.state.protocol.sellerRequests[PATHS.commitments].lastClass, 'unknown', name);
+  }
+});
+
 test('on a keyless transport, recheck naming a suspension is refused before the suspension is cleared, and a plain recheck then sends nothing', async (t) => {
   const k = await keylessWorld(t, { purchaseId: null, base: await sellerWorld(t) });
   k.w.options.effectBoundary = k.boundary;
