@@ -49,7 +49,7 @@ const ROOT = {
     'SellerRefusedError', 'SellerUnavailableError', 'SellerTlsUnusableError', 'DemosSr2BridgeError', 'DemosSr2Error', 'NetworkBindingError', 'BuyerChainReadbackUnsupported', 'WalletFormatError'],
   values: ['PURCHASE_STATE_SCHEMA', 'PURCHASE_STATUS_HELP', 'DEM_DECIMAL', 'OS_INTEGER', 'vetNotPerformedRef', 'AGREEMENT_CONTEXT_SOURCE', 'DEM_DELIVERY_CONTEXT_SOURCE',
     'SR2_WALLET_KIND', 'DEVNET_AGREEMENT_KIND', 'DEVNET_AGREEMENT_PROFILE', 'DEVNET_NATIVE_BINDING_PATH', 'DEVNET_NATIVE_RPC_PATH', 'SDK_PROVENANCE',
-    'OFFLINE_AGREEMENT_MODE', 'DEVNET_NATIVE_COMMITMENT_MARKER', 'PAID_WRITE_FEE_CEILING_OS', 'CREATE_STORAGE_RESERVE_OS'],
+    'OFFLINE_AGREEMENT_MODE', 'DEVNET_NATIVE_COMMITMENT_MARKER', 'PAID_WRITE_FEE_CEILING_OS', 'CREATE_STORAGE_RESERVE_OS', 'PURCHASE_CREATE_CHECKPOINTS'],
 };
 const GUIDANCE_NAMES = ['purchaseNext', 'PURCHASE_STATUS_HELP', 'protocolView'];
 const modules = {
@@ -90,6 +90,7 @@ const modules = {
   "host/purchase-challenges.mjs": "createPurchaseChallenges purchaseApprovalChallengeText",
   "host/local-account.mjs": "createLocalPurchaseAccount",
   "wallet/effect-history.mjs": "withCheckedOperationHistory",
+  "dacs/purchase-completion.mjs": "PURCHASE_CREATE_CHECKPOINTS",
   "index.mjs": "PAID_WRITE_FEE_CEILING_OS verifyDealPassive"
 };
 
@@ -117,6 +118,28 @@ test('the root exports the testnet per-write fee ceiling as the positive decimal
   assert.equal(typeof PAID_WRITE_FEE_CEILING_OS, 'string');
   assert.equal(PAID_WRITE_FEE_CEILING_OS, '18000000000');
   assert.match(PAID_WRITE_FEE_CEILING_OS, /^[1-9][0-9]*$/);
+});
+
+test('the root exports the purchase create checkpoints as one deeply frozen two-stage literal', async () => {
+  const { PURCHASE_CREATE_CHECKPOINTS: checkpoints } = await import('@kynesyslabs/dacs-client');
+  const verification = [{ role: 'buyer-verification', artifactKind: 'CompositeVerificationRecord' }, { role: 'seller-verification', artifactKind: 'CompositeVerificationRecord' },
+    { role: 'agreement', artifactKind: 'Agreement' }, { role: 'finality-commitment', artifactKind: 'FinalityCommitmentRecord' }];
+  assert.deepEqual(checkpoints, { 'delivery-ready': [...verification, { role: 'payment-settlement', artifactKind: 'SettlementEvidence' }, { role: 'deliverable', artifactKind: 'Deliverable' }],
+    'post-issue-pre-observation': verification });
+  assert.deepEqual(Object.keys(checkpoints), ['delivery-ready', 'post-issue-pre-observation']);
+  assert.ok(Object.isFrozen(checkpoints));
+  for (const entries of Object.values(checkpoints)) {
+    assert.ok(Object.isFrozen(entries));
+    assert.equal(new Set(entries.map(({ role }) => role)).size, entries.length, 'each role once per stage');
+    for (const entry of entries) {
+      assert.deepEqual(Object.keys(entry), ['role', 'artifactKind']);
+      assert.ok(Object.isFrozen(entry));
+    }
+  }
+  const stage = checkpoints['delivery-ready'];
+  assert.throws(() => { checkpoints.extra = []; }, TypeError);
+  assert.throws(() => { stage[0] = null; }, TypeError);
+  assert.throws(() => { stage[0].role = 'deliverable'; }, TypeError);
 });
 
 test('evidence recorder subpath exports exactly its factory', async () => {
