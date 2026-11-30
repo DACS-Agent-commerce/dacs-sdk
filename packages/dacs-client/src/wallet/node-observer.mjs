@@ -3,9 +3,13 @@ import { TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/wire';
 import { OperationError } from '../client-errors.mjs';
 import { AUTHORITY_READ_DEADLINE_MS } from '../public-admission.mjs';
 import { observeWithDeadline, OutboundError } from '../util/http.mjs';
-import { createSourceObserver } from './devnet-native-transport.mjs';
+import { createSourceObserver, DEVNET_NODE2_BLOCK_LAYOUT, DEVNET_NODE2_BLOCK_ZERO_ERROR_ENVELOPE, TP1_REVIEWED_BLOCK_TWO_HASH } from './devnet-native-transport.mjs';
 
 const NODE_INFO_MESSAGES = Object.freeze(['getNetworkInfo', 'getNetworkParameters']);
+// The approved record's node answers block zero with its four-field error, so its identity is read from blocks one and two,
+// as the node wallet transport and the authority reader read it.
+const REVIEWED_NODE2_REPLIES = Object.freeze({ blockZeroErrorEnvelope: DEVNET_NODE2_BLOCK_ZERO_ERROR_ENVELOPE, blockOneLayout: DEVNET_NODE2_BLOCK_LAYOUT,
+  reviewedBlockTwoHash: TP1_REVIEWED_BLOCK_TWO_HASH });
 const OBSERVER_PROVENANCE_PREFIX = `dacs-node-observer:${TP1_APPROVED_IDENTITY_RECORD.recordId}`;
 const refuse = code => { throw new OperationError(code, code); };
 
@@ -33,10 +37,14 @@ export async function withinAuthorityDeadline(read, signal) {
  * (tp1_authority_timeout, cause kept); a caller's abort rejects with its own reason and starts
  * no further read. A reader failure keeps its original error. provenance() names the connection
  * generation (the owner's connectionId) and throws transport_closed after close.
+ * With `reviewedNodeReplies: true`, observe reads the node's identity under the reviewed Node2 reply policy the node wallet
+ * transport and the authority reader use: a block-zero error counts only in its four-field form, and is followed by the
+ * reviewed block-one layout and block-two hash. Without it, a block-zero error counts only in its two-field form.
  * Throws TypeError for an owner without currentLocal, getContext and fetchImpl.
  */
-export function createNodeObserver({ owner, clock = { now: () => Date.now() } } = {}) {
-  const source = createSourceObserver({ record: TP1_APPROVED_IDENTITY_RECORD, owner, now: () => clock.now(), timeoutMs: AUTHORITY_READ_DEADLINE_MS });
+export function createNodeObserver({ owner, clock = { now: () => Date.now() }, reviewedNodeReplies = false } = {}) {
+  const source = createSourceObserver({ record: TP1_APPROVED_IDENTITY_RECORD, owner, now: () => clock.now(), timeoutMs: AUTHORITY_READ_DEADLINE_MS,
+    ...(reviewedNodeReplies ? REVIEWED_NODE2_REPLIES : {}) });
   const provenanceOf = connectionId => `${OBSERVER_PROVENANCE_PREFIX}:${connectionId}`;
   return Object.freeze({
     provenance: () => provenanceOf(owner.currentLocal().connectionId),
