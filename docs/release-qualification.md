@@ -15,8 +15,8 @@ the qualification scripts write.
 
 ## The node record
 
-The node record says which node build served the testnet when the release was qualified. Make it once per
-evidence directory, after `npm run build`:
+The node record says which reviewed node build the testnet node reported when the release was qualified. It
+does not measure the binary the node runs. Make it once per evidence directory, after `npm run build`:
 
 ```sh
 node scripts/node-qualification-record.mjs --evidence-directory <absolute-dir> --rpc-url <node-root> --seller-claim <claim>
@@ -34,10 +34,12 @@ node scripts/node-qualification-record.mjs --evidence-directory <absolute-dir> -
   node, the packaged record or the file system did not answer), `node_record_conflict` or
   `node_record_sync_failed`. Bad options print `node_record_usage` and exit 2 before any node is contacted.
 - The file is canonical JSON (no byte order mark, no trailing newline) of at most 4096 bytes:
-  `{schema, version, buildIdentity, chainIdentity, liveProof}`, with `liveProof` holding `kind`,
+  `{schema, version, reviewedRebuildSha256, chainIdentity, liveProof}`, with `liveProof` holding `kind`,
   `authorityClass` (`live`), `commit`, `qualifiedOperations`, `evidenceDigest`, `evidenceObservedAt` and
   `observedAt`. A reader refuses any other key, a non-canonical byte, a link at the file name, and a file that
   changes while it is read.
+- `reviewedRebuildSha256` is the digest of the reviewed rebuild of `commit`, copied from the reviewed build
+  entry. Nothing ties it to the deployed binary, so the record does not name the serving build's own digest.
 - The file is never replaced. A rerun makes a new observation with a new time, so it is refused as
   `node_record_conflict` and the saved file stays as it was. Only a rerun that makes exactly the same bytes
   succeeds, and it synchronizes the directory again. If a run died after it linked the file, check that file
