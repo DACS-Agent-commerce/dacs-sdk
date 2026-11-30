@@ -45,7 +45,7 @@ test('the packed client subpath exposes the held createDevnetDeliveryTransport; 
     import assert from 'node:assert/strict';
     import {writeFileSync} from 'node:fs';
     const entry = await import('@kynesyslabs/dacs-client/wallet/devnet-delivery-transport');
-    assert.deepEqual(Object.keys(entry), ['createDevnetDeliveryTransport']);
+    assert.deepEqual(Object.keys(entry), ['TP1_DELIVERY_SOURCE_OPTIONS', 'createDevnetDeliveryTransport']);
     const api = await import('@kynesyslabs/dacs-client/node-wallet');
     const {bindTp1Profile, TP1_APPROVED_IDENTITY_RECORD} = await import('@kynesyslabs/dacs/wire');
     const T0=1793102400000, ok=response=>({result:200,response,require_reply:false,extra:null});

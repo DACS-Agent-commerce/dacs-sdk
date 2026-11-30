@@ -114,17 +114,18 @@ unresolved and must not be paid again. A history with no success entry still
 gets the bound permanent failure.
 
 The same check runs outside the history audit. A repeat call for a success this
-bridge already returned, and a durable success the bridge re-authenticates after
-a restart, are returned only after the same journal read and node read. A fresh
-payment is not checked again. So a bridge built without `readPreparedTransfers`,
-or around a rail built without a journal (`allowUnjournaled: true`), throws on a
-repeat of a settled payment instead of returning the success. The same holds for
+bridge already returned, a durable success the bridge re-authenticates after a
+restart, and a call that finds an unfinished payment whose lease has expired
+(including a recovery request without history, `recoveryOnly: true`) are
+returned only after the same journal read and node read. In the last case the
+settlement store records the reconciled success only after those reads pass;
+when they refuse it, the store records nothing and the payment stays unresolved.
+A fresh payment is not checked again. So a bridge built without
+`readPreparedTransfers`, or around a rail built without a journal
+(`allowUnjournaled: true`), throws on a repeat of a settled payment or on an
+expired unfinished one instead of returning the success. The same holds for
 every `settleFromRail` retry of a settled key, because `settleFromRail` builds a
-new bridge for each call. Nothing is paid again either way. One path does not
-get this check: a call that finds an unfinished payment whose lease has
-expired, including a recovery request without history (`recoveryOnly: true`),
-is settled by the store's own reconcile and returns the reconciled success
-without the journal read and node read.
+new bridge for each call. Nothing is paid again either way.
 
 Repeated calls audit again without relying on an in-memory success cache. Once
 this bridge has retained an audit identity, later calls for the same key remain

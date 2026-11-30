@@ -57,6 +57,8 @@ import { NATIVE_AGREEMENT_PAYMENT, usesNativeAgreementPayment, nativeAgreementPa
 import { NATIVE_PAYMENT_EVIDENCE, nativePaymentEvidenceConfig, usesNativePaymentEvidence } from './native-payment-evidence-consumer.mjs';
 import { assertRetainedProofUnchanged, readRetainedNativeLaneProof } from './retained-native-lane-proof.mjs';
 import { sourceDemoSellerTransportConfig } from './source-demo-seller-transport.mjs';
+import { stopSessionOfBoundary } from './keyless-brands.mjs';
+import { sessionDelegationRev } from './session-delegation-revision.mjs';
 import { verifySellerSessionDelegation, sellerSessionDelegationSigningBytes, DACS_SELLER_HTTP_LIMITS, DACS_SELLER_HTTP_PATHS, DACS_SELLER_HTTP_ROUTES } from '@kynesyslabs/dacs/wire';
 import { SELLER_ANSWER_CLASS } from './seller-response-class.mjs';
 import { createSellerWireAuthentication } from './seller-wire-authentication.mjs';
@@ -602,6 +604,9 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
   const nativePayment = nativeAgreementPaymentConfig(dacsProtocol?.nativeAgreementPayment, { walletConfig, sellerSr2Commitment:sellerCommitmentConfig, coordinates, fetchImpl, now, readbackCache });
   const nativeEvidence = nativePaymentEvidenceConfig(dacsProtocol?.nativePaymentEvidence);
   const sellerTransport = sourceDemoSellerTransportConfig(dacsProtocol?.sellerTransport);
+  // A keyless boundary's session key is stopped, and its seed zero-filled, once the purchase's seller session ends.
+  const stopKeylessSession = stopSessionOfBoundary(sellerTransport?.effectBoundary);
+  if (stopKeylessSession) ops.onTransition?.((changed) => { if (changed.state?.protocol?.sellerSessionFinalAt !== undefined) stopKeylessSession(changed.id); });
   if (nativeEvidence && !nativePayment) throw new TypeError('native payment evidence requires the existing native Agreement/payment capability');
   if (nativeDemDelivery && (!demDeliveryContext || !nativeEvidence)) throw new TypeError('native DEM delivery requires DEM context and native payment evidence');
   if (nativeEvidence && nativeEvidence.rpcOrigin !== new URL(walletConfig.rpcUrl).origin) throw new TypeError('native evidence and the approved native wallet must use the same owned fixture origin');
@@ -653,7 +658,9 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     const p = operation.state.protocol, agreement = p.agreement?.artifact ?? p.planned?.draft;
     const sessionSigner = sellerTransport.sessionSignerFor(operation);
     assertDelegationNamesKey(p.sessionDelegation, sessionSigner);
-    const authentication = createSellerWireAuthentication({ admission, effectBoundary: sellerTransport.effectBoundary, sessionSigner, delegation: p.sessionDelegation,
+    // A keyless boundary checks every request against the approval of the retained signed delegation it names.
+    const approvalRef = stopKeylessSession && p.sessionDelegation?.signature !== undefined ? { purchaseId: operation.id, rev: sessionDelegationRev(p.sessionDelegation) } : undefined;
+    const authentication = createSellerWireAuthentication({ admission, effectBoundary: sellerTransport.effectBoundary, sessionSigner, delegation: p.sessionDelegation, approvalRef,
       seller: operation.terms.seller.claim, publicEndpoint: url, endpointProof: sellerTransport.endpointProofFor(operation), now, evidence: () => continuationEvidence(holder.get()),
       assertNotStopped: requestRecords.assertNotStopped,
       job: { jobId: operation.terms.protocol.jobId, listingPin: listingPinFor(operation), profile: operation.terms.protocol.wireProfile,
@@ -978,6 +985,8 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     const notBefore = now() - DACS_SELLER_HTTP_LIMITS.maxClockSkewMs;
     const expiresAt = sellerTransport.sessionPolicyFor(operation)?.expiresAt;
     if (!Number.isSafeInteger(expiresAt) || expiresAt <= notBefore || expiresAt - notBefore > DACS_SELLER_HTTP_LIMITS.maxDelegationLifetimeMs) throw new OperationError('seller_delegation_invalid', 'the seller session expiry policy is invalid');
+    // A keyless session key ends by the purchase's approval deadline, so its delegation may not name a later expiry.
+    if (stopKeylessSession && !(expiresAt <= Date.parse(operation.expiresAt))) throw new OperationError('seller_delegation_invalid', 'the seller session expiry is later than the purchase approval deadline');
     return { version: '1', kind: 'seller-session-delegation', buyer: buyerClaim(operation), sessionPublicKey: signer.claim.slice(SESSION_CLAIM_PREFIX.length),
       seller: operation.terms.seller.claim, listingPin: listingPinFor(operation), jobId: operation.terms.protocol.jobId, notBefore, expiresAt, profile: operation.terms.protocol.wireProfile };
   }

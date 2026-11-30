@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { createServer } from "node:http";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
@@ -7,7 +8,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { prepare } from "../../scripts/release-checks.mjs";
+import { RELEASE_PACKAGE_LABELS, packages as policyPackages, prepare } from "../../scripts/release-checks.mjs";
 import { discoverTests } from "../../packages/dacs-client/scripts/test.mjs";
 import { CLIENT, CORE, FIVE, GENERATOR, HOST, PLANNED, SELLER, publish, publisherFixture } from "./fixtures/publisher-harness.mjs";
 
@@ -294,6 +295,52 @@ test("the host SBOM resolves better-sqlite3 from the pin in the host's packed ma
   } finally {
     await registry.close();
   }
+});
+
+test("the release package label map has one label per policy package and names the SBOM files the strict release set writes", { timeout: 150_000 }, () => {
+  assert.deepEqual(Object.keys(RELEASE_PACKAGE_LABELS), policyPackages.map(({ name }) => name));
+  assert.equal(new Set(Object.values(RELEASE_PACKAGE_LABELS)).size, FIVE.length);
+  const run = strictRunOnFiveReleasablePackages();
+  assert.equal(run.status, 0, run.output);
+  const written = readdirSync(run.outputDirectory).filter((file) => file.endsWith(".cdx.json")).sort();
+  assert.deepEqual(written, FIVE.map((name) => `${RELEASE_PACKAGE_LABELS[name]}.cdx.json`).sort());
+  for (const name of FIVE) assert.equal(run.provenance.packages[name].sbom, `${RELEASE_PACKAGE_LABELS[name]}.cdx.json`, name);
+});
+
+test("each strict release SBOM matches its provenance digest, names its subject by label and carries the archive's SHA-512 in hex", { timeout: 150_000 }, () => {
+  const run = strictRunOnFiveReleasablePackages();
+  assert.equal(run.status, 0, run.output);
+  for (const name of FIVE) {
+    const label = RELEASE_PACKAGE_LABELS[name], recorded = run.provenance.packages[name];
+    const bytes = readFileSync(join(run.outputDirectory, `${label}.cdx.json`));
+    assert.equal(createHash("sha256").update(bytes).digest("hex"), recorded.sbomSha256, name);
+    const sbom = JSON.parse(bytes.toString("utf8"));
+    assert.deepEqual([sbom.metadata.component.name, sbom.metadata.component.version], [`sbom-${label}`, run.provenance.version], name);
+    const own = sbom.components.find((component) => component.name === name);
+    const sha512 = own.hashes.filter((hash) => hash.alg === "SHA-512");
+    assert.equal(sha512.length, 1, name);
+    assert.match(sha512[0].content, /^[0-9a-f]{128}$/, name);
+    assert.ok(Buffer.from(sha512[0].content, "hex").equals(Buffer.from(recorded.integrity.slice("sha512-".length), "base64")), name);
+  }
+});
+
+test("the release set script takes its package labels from the shared release checks module", () => {
+  const source = readFileSync(join(repoRoot, "scripts/verify-release-set.mjs"), "utf8");
+  assert.match(source, /^import \{[^}]*\bRELEASE_PACKAGE_LABELS\b[^}]*\} from "\.\/release-checks\.mjs";$/m);
+  assert.doesNotMatch(source, /\blabel:\s*["'`]/);
+});
+
+test("a policy package without a label is refused by the release set script before anything is built", { timeout: 150_000 }, () => {
+  const build = "node -e \"require('node:fs').writeFileSync('build-ran', '')\"";
+  const root = releaseFixture({ changes: { [CORE]: { scripts: { build, "host:build": "node -e 0", "generator:build": "node -e 0" } } } });
+  const policyPath = join(root, "scripts/release-policy.json"), policy = JSON.parse(readFileSync(policyPath, "utf8"));
+  policy.packages.push({ ...policy.packages[0], name: "TEST-sixth-package", directory: "packages/sixth" });
+  writeFileSync(policyPath, JSON.stringify(policy));
+  const run = releaseSet(root, { strict: true });
+  assert.notEqual(run.status, 0);
+  assert.match(run.output, /release policy names unknown package TEST-sixth-package/);
+  assert.equal(existsSync(join(root, "build-ran")), false);
+  assert.equal(run.provenance, undefined);
 });
 
 // ---- Existing checks that make up the phase-0 integration receipt (O1) ----

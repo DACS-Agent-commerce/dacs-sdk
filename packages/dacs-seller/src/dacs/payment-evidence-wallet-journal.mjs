@@ -119,7 +119,8 @@
 //  decide, write and sign. A read is used only for the CREATE it was made for.
 // Returns { anchorEvidence, reconcilePaymentEvidence, readSignedProjection,
 // clearHeldWrite, journalId, close }: the first goes into createNativePaymentEvidenceConsumer,
-// the second is the host option. createSellerAgent (and so startSellerHost)
+// the second is the host option (with the production wallet session the host
+// takes it from the session). createSellerAgent (and so startSellerHost)
 // takes the two only from one journal (isPaymentEvidenceWalletJournalPair):
 // their answers are the only authority for a second signature of the same
 // evidence. readSignedProjection({ logicalAddress }) answers the live kept

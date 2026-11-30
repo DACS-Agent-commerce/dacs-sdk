@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
 import { installPackedPair } from './helpers/packed-install.mjs';
 import { LOADING_MODULES, entryPointClosure, packageDir } from './helpers/entry-point-closure.mjs';
+import { validateFiles } from '../../../scripts/release-checks.mjs';
 
 test('npm pack ships every package entry point, their reviewed import closure and the quiet loading hook', t => {
   const directory = mkdtempSync(join(tmpdir(), 'dacs-client-pack-'));
@@ -46,6 +47,72 @@ test('the packed client ships the purchase wallet bridge entry and its reviewed 
   const client = policy.packages.find(entry => entry.name === manifest.name);
   assert.ok(client.requiredExports.includes('./purchase/wallet-bridge'));
   assert.ok(client.allow.includes('src/**/*.mjs'));
+});
+
+test('the packed source reader and delivery options are recorded by the client release policy', t => {
+  const manifest = JSON.parse(readFileSync(join(packageDir, 'package.json'), 'utf8'));
+  const policy = JSON.parse(readFileSync(join(packageDir, '../../scripts/release-policy.json'), 'utf8'));
+  const client = policy.packages.find(entry => entry.name === manifest.name);
+  for (const [entry, target] of [['./dacs/sr2-receipts', './src/dacs/sr2-receipts.mjs'], ['./wallet/devnet-delivery-transport', './src/wallet/devnet-delivery-transport.mjs']]) {
+    assert.equal(manifest.exports[entry], target);
+    assert.ok(manifest.files.includes(target.slice(2)), `${target} ships`);
+    assert.ok(client.requiredExports.includes(entry), `${entry} is a required release export`);
+  }
+  const cache = mkdtempSync(join(tmpdir(), 'dacs-client-pack-cache-'));
+  t.after(() => rmSync(cache, { recursive: true, force: true }));
+  const result = spawnSync('npm', ['pack', '--dry-run', '--json', '--ignore-scripts'], { cwd: packageDir, encoding: 'utf8', maxBuffer: 4 << 20,
+    env: { ...process.env, npm_config_cache: cache } });
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  const files = JSON.parse(result.stdout)[0].files.map(file => file.path);
+  validateFiles(client, manifest, files);
+  assert.throws(() => validateFiles(client, manifest, files.filter(path => path !== 'src/dacs/sr2-receipts.mjs')), /missing packed target: \.\/src\/dacs\/sr2-receipts\.mjs/);
+});
+
+test('the packed client ships the private keyless brand module, and its installed root exposes neither the registrations nor the internal registry factory', t => {
+  const manifest = JSON.parse(readFileSync(join(packageDir, 'package.json'), 'utf8'));
+  assert.ok(entryPointClosure().includes('src/dacs/keyless-brands.mjs'));
+  assert.ok(manifest.files.includes('src/dacs/keyless-brands.mjs'));
+  const { app, run } = installPackedPair(t);
+  writeFileSync(join(app, 'keyless-brands.mjs'), `
+    import assert from 'node:assert/strict';
+    import { existsSync } from 'node:fs';
+    const client = await import('@kynesyslabs/dacs-client');
+    for (const name of ['registerApprovalPort', 'registerBoundaryStop', 'createSellerSessionKeysInternal']) assert.equal(name in client, false, name);
+    assert.equal(typeof client.createSellerSessionKeys, 'function');
+    assert.ok(existsSync(new URL('./node_modules/@kynesyslabs/dacs-client/src/dacs/keyless-brands.mjs', import.meta.url)));
+    for (const path of ['src/dacs/keyless-brands.mjs', 'src/dacs/seller-session-keys.mjs']) {
+      assert.throws(() => import.meta.resolve('@kynesyslabs/dacs-client/' + path), { code: 'ERR_PACKAGE_PATH_NOT_EXPORTED' });
+    }
+  `);
+  run(process.execPath, ['keyless-brands.mjs'], app);
+});
+
+test('the packed client offers the keyless boundary factory at its own subpath only', t => {
+  const manifest = JSON.parse(readFileSync(join(packageDir, 'package.json'), 'utf8'));
+  assert.equal(manifest.exports['./effect-boundary'], './src/wallet/keyless-effect-boundary.mjs');
+  for (const path of ['src/wallet/keyless-effect-boundary.mjs', 'src/dacs/session-delegation-revision.mjs']) {
+    assert.ok(manifest.files.includes(path), `${path} ships`);
+    assert.ok(entryPointClosure().includes(path), `${path} is reached from an entry point`);
+  }
+  const { app, run } = installPackedPair(t);
+  writeFileSync(join(app, 'keyless-boundary.mjs'), `
+    import assert from 'node:assert/strict';
+    import { readFileSync } from 'node:fs';
+    import { createSellerSessionKeys } from '@kynesyslabs/dacs-client';
+    const subpath = await import('@kynesyslabs/dacs-client/effect-boundary');
+    assert.deepEqual(Object.keys(subpath), ['createKeylessEffectBoundary']);
+    const registry = createSellerSessionKeys({ guarded: true });
+    const boundary = subpath.createKeylessEffectBoundary({ binding: {}, currentLocal: () => ({}), stopped: () => false, now: () => 0, stopSession: registry.boundaryStop,
+      history: { append: async () => ({ status: 'appended' }), readOperation: async () => [] }, fence: { withFence: async () => {}, replaceConnection: async () => {}, connectionGeneration: 0 },
+      approval: { read: () => ({ current: false, code: 'approval_missing' }), readForStart: () => ({ current: false, code: 'approval_missing' }) } });
+    assert.deepEqual(Object.keys(boundary).sort(), ['dispatchPass', 'holdFence', 'replaceConnection', 'signAuthentication', 'signPass', 'signerFor', 'withOperation']);
+    const pkg = JSON.parse(readFileSync(new URL('./node_modules/@kynesyslabs/dacs-client/package.json', import.meta.url), 'utf8'));
+    assert.deepEqual(Object.values(pkg.exports).filter((target) => target.includes('effect-boundary')), ['./src/wallet/keyless-effect-boundary.mjs']);
+    for (const path of ['src/dacs/session-delegation-revision.mjs', 'src/wallet/effect-boundary.mjs']) {
+      assert.throws(() => import.meta.resolve('@kynesyslabs/dacs-client/' + path), { code: 'ERR_PACKAGE_PATH_NOT_EXPORTED' });
+    }
+  `);
+  run(process.execPath, ['keyless-boundary.mjs'], app);
 });
 
 test('packed client contains the wallet history entry and its reachable closure', t => {
@@ -325,7 +392,7 @@ test("no test double or authority fixture is in the client's files or exports", 
     assert.ok(files.includes('src/wallet/effect-boundary.mjs'));
     for (const file of files) assert.doesNotMatch(file, /fixture|double|test\\//);
     const pkg = JSON.parse(readFileSync(new URL('package.json', root), 'utf8'));
-    assert.doesNotMatch(JSON.stringify(pkg.exports), /effect-boundary/);
+    assert.equal(Object.values(pkg.exports).includes('./src/wallet/effect-boundary.mjs'), false);
     const { createEffectBoundary } = await import(new URL('src/wallet/effect-boundary.mjs', root));
     assert.equal(typeof createEffectBoundary, 'function');
   `);

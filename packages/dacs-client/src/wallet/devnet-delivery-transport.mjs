@@ -1,8 +1,23 @@
 // The installed delivery-transport entry: the Deliverable publication transport, handed out only behind the held facade.
 import { canonicalize } from '@kynesyslabs/dacs';
+import { TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/wire';
 import { readAdmission } from '../public-admission.mjs';
-import { createDevnetDeliveryTransport as constructDeliveryTransport } from './devnet-native-transport.mjs';
+import { createDevnetDeliveryTransport as constructDeliveryTransport, DEVNET_NODE2_BLOCK_LAYOUT, DEVNET_NODE2_BLOCK_ZERO_ERROR_ENVELOPE,
+  TP1_REVIEWED_BLOCK_TWO_HASH } from './devnet-native-transport.mjs';
 import { createHeldTransportFacade } from './node-wallet-session.mjs';
+
+/**
+ * The reviewed TP-1 Node2 source options, deep-frozen, to spread into `createDevnetDeliveryTransport`: the literal-error
+ * block-zero fallback with the approved record's documentation, the four-field block-zero error envelope, the block-one
+ * layout and the reviewed block-two hash. They admit nothing alone: the transport still binds only when the node's answers
+ * match them, and refuses a missing or changed option.
+ */
+export const TP1_DELIVERY_SOURCE_OPTIONS = Object.freeze({
+  fallback: Object.freeze({ blockZeroUnavailable: 'literal-error', documentation: TP1_APPROVED_IDENTITY_RECORD.provenance.documentation }),
+  blockZeroErrorEnvelope: DEVNET_NODE2_BLOCK_ZERO_ERROR_ENVELOPE,
+  blockOneLayout: DEVNET_NODE2_BLOCK_LAYOUT,
+  reviewedBlockTwoHash: TP1_REVIEWED_BLOCK_TWO_HASH,
+});
 
 /**
  * Builds the Deliverable publication transport from `transportOptions` (the transport owner, journal, effect boundary, pins and
