@@ -64,6 +64,7 @@ export type {
   CandidateOutcome,
   OwnedAnchor,
   OwnedAnchorScan,
+  OwnedAnchorScanOptions,
 } from "./anchorResolution.js";
 export { classifyAnchorResolution } from "./anchorResolution.js";
 

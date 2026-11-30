@@ -1,9 +1,13 @@
 // `dacs-seller listing publish`: reads a stored stage 5 back freshly through the passive Listing reader against its exact
-// Listing, CREATE reference and signed projection, and reports it; nothing is signed, sent or written. Every other state is
-// refused: records that disagree, a wallet CREATE for this Listing without stage records, and an unfinished publication.
+// Listing, CREATE reference and signed projection, and reports it. With no stage and no wallet CREATE for this Listing, it
+// scans the seller's complete Listing history on the node and adopts the highest version as stage 5 once it reads back. It
+// signs and sends nothing, and writes only an adopted stage 5. Every other state is refused: records that disagree, a wallet
+// CREATE for this Listing without stage records, a history it cannot read whole, an empty history and an unfinished
+// publication.
 import { join } from 'node:path';
-import { canonicalize, listingAddress, sha256Hex } from '@kynesyslabs/dacs';
+import { canonicalize, contentHash, listingAddress, sha256Hex } from '@kynesyslabs/dacs';
 import { TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/wire';
+import { addressForClaim } from '../dacs/demos-claims.mjs';
 import { createEffectHistory } from '../dacs/effect-history.mjs';
 import { SELLER_WALLET_LANE } from '../devnet-demo/artifact-anchor.mjs';
 import { authenticatedListingReadback } from '../devnet-demo/listing.mjs';
@@ -13,7 +17,8 @@ import { assertKitOperationAdmitted } from '../kit-operation-guard.mjs';
 import { runtimeSupported } from '../seller-key.mjs';
 import { SELLER_CONFIG_FILE, assertConfigBindsDirectory, assertSellerConfigComplete, listingTermsFromConfig, listingTermsFromListing, parseSellerConfig } from './config.mjs';
 import { readConfigBytes, readStoredIdentity } from './init.mjs';
-import { LISTING_HISTORY_SCAN_LIMIT, listingRefusal, readListingPublication, syncListingStages } from './listing-publication-record.mjs';
+import { createListingHistoryScanner, scanListingHistory } from './listing-history-scan.mjs';
+import { LISTING_HISTORY_SCAN_LIMIT, listingRefusal, publishListingStage, readListingPublication, syncListingStages } from './listing-publication-record.mjs';
 
 const PUBLISHED_STAGE = 5;
 
@@ -39,15 +44,34 @@ function sameTerms(listing, config, claim) {
   }
 }
 
-// The stored publication's stage 5 after a fresh authenticated readback and the stage barrier; refuses every other state.
+// Adopts the highest version of the seller's complete on-chain history: its seller and terms must be the config's, and a fresh
+// authenticated readback yields the reference that stage 5 keeps. A history with no version stops: new publication is not
+// built here. Returns the published stage 5 after the stage barrier.
+async function adoptPublishedListing({ dataDirectory, config, claim, reader }) {
+  const { listingId } = config.listing;
+  const scanOwnedListings = createListingHistoryScanner({ endpoint: config.rpcUrl });
+  const { highest } = await scanListingHistory({ scanOwnedListings, owner: addressForClaim(claim), claim, listingId });
+  if (highest === null) throw listingRefusal('listing_publication_unresolved');
+  const { listing, logicalAddress } = highest;
+  if (!sameTerms(listing, config, claim)) throw listingRefusal('listing_already_published');
+  const { reference, receipt } = await authenticatedListingReadback({ reader, logicalAddress, listing, expectedReference: null, signedProjection: null });
+  const published = await publishListingStage(dataDirectory, listingId, PUBLISHED_STAGE, { origin: 'adopted', listing, logicalAddress,
+    listingVersion: listing.listingVersion, reference, signedProjection: null, contentHash: contentHash(listing), observedAt: receipt.observedAt });
+  await syncListingStages(dataDirectory, listingId);
+  return published;
+}
+
+// The stored publication's stage 5 after a fresh authenticated readback and the stage barrier, or an adopted one when there
+// is no stage and no wallet CREATE for this Listing; refuses every other state.
 async function confirmStoredPublication({ dataDirectory, config, claim, reader }) {
   const { listingId } = config.listing;
   const stages = await readListingPublication(dataDirectory, listingId);
   const laneHoldsCreate = await laneHoldsListingCreate(dataDirectory, claim, listingId);
   const published = stages.find((record) => record.stage === PUBLISHED_STAGE);
   if (published === undefined) {
-    if (stages.length === 0 && laneHoldsCreate) throw listingRefusal('listing_records_disagree');
-    throw listingRefusal('listing_publication_unresolved');
+    if (stages.length > 0) throw listingRefusal('listing_publication_unresolved');
+    if (laneHoldsCreate) throw listingRefusal('listing_records_disagree');
+    return adoptPublishedListing({ dataDirectory, config, claim, reader });
   }
   if (!sameTerms(published.listing, config, claim)) throw listingRefusal('listing_already_published');
   await authenticatedListingReadback({ reader, logicalAddress: published.logicalAddress, listing: published.listing,
@@ -57,13 +81,14 @@ async function confirmStoredPublication({ dataDirectory, config, claim, reader }
 }
 
 /**
- * Confirms the Listing publication stored in `dataDirectory` for its seller.json and writes `listing: <logical address>` and
- * `version: <listing version>` to `stdout`. It reads seller.json and checks it before it takes the seller state lock, then
- * holds the lock until the passive reader has closed; a reader that fails to close keeps the lock until this process exits.
- * `identity` supplies `validateMnemonic` and `deriveWalletIdentity`. It signs and sends nothing. Throws, among others,
- * kit_operation_guard_off, runtime_unsupported, SellerConfigError refusals, seller_state_locked, seller_identity_unavailable,
- * seller_key_*, listing_records_disagree, listing_already_published, listing_publication_unconfirmed{detail},
- * listing_publication_unresolved, listing_durability_failed and eb_history_unavailable.
+ * Confirms the Listing publication stored in `dataDirectory` for its seller.json, or adopts the seller's Listing already on
+ * chain when nothing is stored, and writes `listing: <logical address>` and `version: <listing version>` to `stdout`. It reads
+ * seller.json and checks it before it takes the seller state lock, then holds the lock until the passive reader has closed; a
+ * reader that fails to close keeps the lock until this process exits. `identity` supplies `validateMnemonic` and
+ * `deriveWalletIdentity`. It signs and sends nothing. Throws, among others, kit_operation_guard_off, runtime_unsupported,
+ * SellerConfigError refusals, seller_state_locked, seller_identity_unavailable, seller_key_*, listing_records_disagree,
+ * listing_already_published, listing_publication_unconfirmed{detail}, listing_publication_unresolved (with detail
+ * history-unavailable when the history cannot be read whole), listing_durability_failed and eb_history_unavailable.
  */
 export async function runListingPublish({ dataDirectory, stdout, identity }) {
   assertKitOperationAdmitted('runListingPublish');

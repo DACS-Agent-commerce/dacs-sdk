@@ -397,7 +397,24 @@ Payment and bundle requests (the wire's continuing routes) and the two ordinary 
 
 ### Seller session keys
 
-`createSellerSessionKeys()` returns `{start, stop, stopAll, state, signerFor}`, a registry of random ed25519 session keys for the seller transport. Pass `signerFor` as `sessionSignerFor` to `createSourceDemoSellerTransport`, and call `start(operationId)` before the purchase's identity request. `start` returns only the key's `claim`.
+`createSellerSessionKeys()` returns `{start, stop, stopAll, state, signerFor, boundaryStop}`, a registry of random ed25519 session keys for the seller transport. Pass `signerFor` as `sessionSignerFor` to `createSourceDemoSellerTransport`, and call `start(operationId)` before the purchase's identity request. `start` returns only the key's `claim`. `boundaryStop(operationId)` does what `stop` does.
+
+#### Guarded registry
+
+`createSellerSessionKeys({ guarded: true })` makes the registry for the keyless seller path. Any other options throw `TypeError('session_options_invalid')`. A guarded registry takes no one-argument `start`; it needs `start(purchaseId, { approval, now })`:
+
+- `approval` is the purchase's approval port, registered for this registry by the SDK. Any other object, even a copy of a registered port, throws `TypeError('session_start_approval_unregistered')`. A call without options throws `TypeError('session_start_guard_required')`, and options other than exactly `approval` and a `now` function throw `TypeError('session_start_options_invalid')`.
+- Before any key exists, `start` reads the approval. It refuses with `OperationError` `approval_unreadable` (a reader that throws is kept as the `cause`), `approval_missing`, `approval_withdrawn`, `approval_terminal`, `approval_scope_changed` (an answer for another purchase), or `session_start_deadline_passed` at or after the approval deadline. A refused `start` makes no key.
+- A second `start` for the same purchase and scope returns the live claim; another buyer, binding or deadline throws `session_start_scope_conflict` and leaves the live key as it was.
+
+A guarded key signs only while all of these hold. Otherwise `sign` refuses, and every refusal except the delegation one zero-fills the seed first:
+
+- the time is before the earliest of the approval deadline, the expiry of the delegation `signerFor` last saw, and the deadline the approval reports (`session_key_expired`); a later expiry never extends it;
+- the purchase's saved delegation names this key and is current (`session_delegation_unavailable`; the key stays);
+- the approval, read again before each signature, is current for the same purchase, buyer and binding (`approval_withdrawn`, `approval_terminal`, `approval_unreadable`, `approval_scope_changed`);
+- the purchase's seller session has not ended (`signerFor` throws `approval_terminal`).
+
+`signerFor` still returns the claim before any delegation exists, so the delegation can name the key. An unref'd timer stops the key at its deadline. When the purchase's seller session ends, the protocol service stops the key of the keyless seller boundary in the next microtask, also when a paid purchase delivers without a status change. The key holder calls `stopAll` on shutdown.
 
 The keys live in process memory and nowhere else. No key is written to a file, a database, a journal, an event or a log, and none is derived from the wallet's recovery phrase. Memory hygiene is partial: the registry zero-fills its own seed on `stop`, but Node keeps a copy inside each private-key object it builds to sign, which the registry cannot clear.
 

@@ -7,18 +7,12 @@ import { mkdtempSync, readdirSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { nativePaymentWorld } from './helpers/native-payment-wire-fixture.mjs';
+import { buyerSourceCapability as sourceCapability } from './helpers/buyer-source-capability.mjs';
 import { createBuyerChainReadback, signedCreateBytes, signedCreateFor } from '../../dacs-client/src/dacs/buyer-chain-readback.mjs';
-import { createDevnetAgreementTransport } from '../../dacs-client/src/wallet/devnet-native-transport.mjs';
-import { readOnlyBoundary } from '../../dacs-client/test/helpers/read-only-boundary.mjs';
 
 const COMMIT_PATH = '/dacs/v1/commitments';
 const COMMITMENT_KIND = 'FinalityCommitmentRecord';
 const REFUSAL = 'signed_create_unavailable';
-// The buyer's own pinned source transport; the readback reads through the world's finalized reader and never calls it.
-const sourceCapability = createDevnetAgreementTransport({ boundary: readOnlyBoundary,
-  expected: { network: 'testnet', chainIdentity: 'f'.repeat(64), pinVersion: 'TEST-1', endpoint: 'https://rpc.invalid/', transportAuthority: 'TEST-owner' },
-  transportOwner: { getContext() { throw new Error('unused'); }, acquireConnectionFence() { throw new Error('unused'); } },
-  journal: { get: async () => null, put: async () => { throw new Error('read only'); }, entries: async () => [], withWalletLock: (_key, work) => work() } });
 
 const commitmentAddress = (p) => `dacs3:commit:${p.jobId}`;
 const retainedCreate = (world, p) => world.artifactAnchor.retainedSignedCreate({ logicalAddress: commitmentAddress(p), artifactKind: COMMITMENT_KIND });
@@ -146,12 +140,12 @@ for (const [part, { change, status }] of Object.entries(ONE_BYTE_CHANGES)) {
   });
 }
 
-test('a payment answer from the real seller host carries no signed CREATE entry', async (t) => {
+test("a payment answer from the real seller host carries its Deliverable's signed CREATE and not the commitment's", async (t) => {
   const world = await nativePaymentWorld(t);
   const p = await world.purchase();
   const paid = await p.send(p.pay());
   assert.equal(paid.status, 200, paid.text);
-  assert.equal(Object.hasOwn(paid.body, 'publicSignedCreates'), false);
+  assert.deepEqual(Object.keys(paid.body.publicSignedCreates ?? {}), [`dacs4:deliverable:${p.jobId}`]);
 });
 
 test('a seller host started without the signed CREATE option answers without the entry, also over an artifact anchor that has no lookup', async (t) => {
