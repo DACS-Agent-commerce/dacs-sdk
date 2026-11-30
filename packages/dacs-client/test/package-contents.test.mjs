@@ -87,6 +87,34 @@ test('the packed client ships the private keyless brand module, and its installe
   run(process.execPath, ['keyless-brands.mjs'], app);
 });
 
+test('the packed client offers the keyless boundary factory at its own subpath only', t => {
+  const manifest = JSON.parse(readFileSync(join(packageDir, 'package.json'), 'utf8'));
+  assert.equal(manifest.exports['./effect-boundary'], './src/wallet/keyless-effect-boundary.mjs');
+  for (const path of ['src/wallet/keyless-effect-boundary.mjs', 'src/dacs/session-delegation-revision.mjs']) {
+    assert.ok(manifest.files.includes(path), `${path} ships`);
+    assert.ok(entryPointClosure().includes(path), `${path} is reached from an entry point`);
+  }
+  const { app, run } = installPackedPair(t);
+  writeFileSync(join(app, 'keyless-boundary.mjs'), `
+    import assert from 'node:assert/strict';
+    import { readFileSync } from 'node:fs';
+    import { createSellerSessionKeys } from '@kynesyslabs/dacs-client';
+    const subpath = await import('@kynesyslabs/dacs-client/effect-boundary');
+    assert.deepEqual(Object.keys(subpath), ['createKeylessEffectBoundary']);
+    const registry = createSellerSessionKeys({ guarded: true });
+    const boundary = subpath.createKeylessEffectBoundary({ binding: {}, currentLocal: () => ({}), stopped: () => false, now: () => 0, stopSession: registry.boundaryStop,
+      history: { append: async () => ({ status: 'appended' }), readOperation: async () => [] }, fence: { withFence: async () => {}, replaceConnection: async () => {}, connectionGeneration: 0 },
+      approval: { read: () => ({ current: false, code: 'approval_missing' }), readForStart: () => ({ current: false, code: 'approval_missing' }) } });
+    assert.deepEqual(Object.keys(boundary).sort(), ['dispatchPass', 'holdFence', 'replaceConnection', 'signAuthentication', 'signPass', 'signerFor', 'withOperation']);
+    const pkg = JSON.parse(readFileSync(new URL('./node_modules/@kynesyslabs/dacs-client/package.json', import.meta.url), 'utf8'));
+    assert.deepEqual(Object.values(pkg.exports).filter((target) => target.includes('effect-boundary')), ['./src/wallet/keyless-effect-boundary.mjs']);
+    for (const path of ['src/dacs/session-delegation-revision.mjs', 'src/wallet/effect-boundary.mjs']) {
+      assert.throws(() => import.meta.resolve('@kynesyslabs/dacs-client/' + path), { code: 'ERR_PACKAGE_PATH_NOT_EXPORTED' });
+    }
+  `);
+  run(process.execPath, ['keyless-boundary.mjs'], app);
+});
+
 test('packed client contains the wallet history entry and its reachable closure', t => {
   const manifest = JSON.parse(readFileSync(join(packageDir, 'package.json'), 'utf8'));
   assert.equal(manifest.exports['./wallet/effect-history'], './src/wallet/effect-history-public.mjs');
@@ -364,7 +392,7 @@ test("no test double or authority fixture is in the client's files or exports", 
     assert.ok(files.includes('src/wallet/effect-boundary.mjs'));
     for (const file of files) assert.doesNotMatch(file, /fixture|double|test\\//);
     const pkg = JSON.parse(readFileSync(new URL('package.json', root), 'utf8'));
-    assert.doesNotMatch(JSON.stringify(pkg.exports), /effect-boundary/);
+    assert.equal(Object.values(pkg.exports).includes('./src/wallet/effect-boundary.mjs'), false);
     const { createEffectBoundary } = await import(new URL('src/wallet/effect-boundary.mjs', root));
     assert.equal(typeof createEffectBoundary, 'function');
   `);
