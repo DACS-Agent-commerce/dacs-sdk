@@ -399,13 +399,15 @@ export async function admitConsumedGraphs({ manifest, receiptsDirectory }) {
 }
 
 /**
- * Compares the graph of the final registry install's raw lock `lockBytes` with `manifest`'s `consume:with-native`, the graph
- * strict consume qualified for the same five archives. Returns the observed identity. Throws
+ * Compares the graph of the final registry install's raw lock `lockBytes` with `manifest`'s `consume:without-native`. Both
+ * installs omit optional dependencies and add nothing else, so their locks agree entry for entry, optional flags included.
+ * The with-native receipt differs: its added root dependency clears `optional` on the native subtree. Returns the observed
+ * identity. Throws
  * `qualification_dependency_graph_changed` (detail `{graph, expected, observed}`, both identities in the message), or
  * `graph_lock_malformed` for missing, malformed, empty or root-only lock bytes. Reads no file.
  */
 export function assertFinalInstallGraph({ manifest, lockBytes }) {
-  const graph = "consume:with-native", expected = manifest.dependencyGraphs[graph];
+  const graph = "consume:without-native", expected = manifest.dependencyGraphs[graph];
   if (!(lockBytes instanceof Uint8Array)) refuse("graph_lock_malformed", "the final install lock is missing");
   const observed = dependencyGraphIdentity(admitLock(lockBytes, "the final install lock"), admittedArchivesOf(manifest));
   if (observed !== expected) {
