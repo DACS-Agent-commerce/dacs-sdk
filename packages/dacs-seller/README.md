@@ -154,9 +154,14 @@ const host = await startSellerHost({
                          // publicOrigin is the Listing's seller.publicEndpoint, byte for byte (see "Listener modes")
   now,                   // optional () -> epoch milliseconds; default Date.now
   observeDemosTransfer, // optional compatibility option; native intake uses nativePaymentEvidence's observer
+  afterPaymentObservation, // optional async ({ jobId, txHash, observation }), default none: a payment claim waits
+                         // for it after its transfer observation and before its settlement claim; one that
+                         // rejects makes the claim answer indeterminate. There is no deadline: a callback that
+                         // never settles holds its claim, and host.close() waits for it
   nativePaymentEvidence, // createNativePaymentEvidenceConsumer({ ..., anchorEvidence: journal.anchorEvidence }):
                          // payment evidence anchored by the wallet journal (below), and its readback; the
-                         // agent reads the signed CREATE's projection from the same journal
+                         // agent reads the signed CREATE's projection from the same journal. Left out with
+                         // the production walletSession, which builds the journal and consumer itself
   demDeliveryContext,    // createDemDeliveryContext({ ..., vetMode: KIT_TP1_VET_MODE, recoverBuyer, resumableBuyer,
                          // bindRetainedScope }): the Vet context the Agreement derives from; the host runs in
                          // that one mode (see the Vet paragraph) and refuses at startup, before the lock and any
@@ -198,16 +203,25 @@ const host = await startSellerHost({
                          // without exactly one current, unrevoked entry is refused tp1_participant_profile_mismatch;
                          // openVerifiedEnrollmentReader(...) is the node-signed source (below)
   reconcilePaymentEvidence: journal.reconcilePaymentEvidence, // the same journal's own answer for an evidence
-                         // anchor ('unsigned' | 'rebroadcast' | 'pending'); the agent checks the pair when it is built
+                         // anchor ('unsigned' | 'rebroadcast' | 'pending'); the agent checks the pair when it is built.
+                         // Left out with the production walletSession, which builds the journal and consumer itself
   resumeDeliverableCreate: deliveryJournal.resume, // optional (below); nativeDemDelivery is then
                          // createNativeDemDeliveryCapability({ ..., submitAuthorized: deliveryJournal.submitAuthorized })
 });
-// journal = createPaymentEvidenceWalletJournal(...) (below); the host refuses any other pair.
+// journal = createPaymentEvidenceWalletJournal(...) (below): with another walletSession both payment-evidence
+// options come from that one journal and the host refuses any other pair; with the production walletSession
+// the host takes them from the finalized session and refuses either option with a TypeError.
 // deliveryJournal = createDeliverableWalletJournal(...) (below); the host refuses any other pair.
 // host.url is the local listener (http://127.0.0.1:<port>, or https://<host>:<port> in tls mode) and host.publicOrigin
-// the origin the Listing advertises; host.close() drains requests and closes the state. A context step
-// already admitted runs to its own outcome (or its 240-second deadline) before the state closes; after a
-// crash during a step, the next start ends that step or marks it uncertain.
+// the origin the Listing advertises. With the production walletSession, host.close() first ends the
+// payment-evidence approvals the operator has not answered (operator_closing: nothing is signed or kept for
+// them, and the next start asks again) and makes no new payment-evidence signature; a send whose approval is
+// held still runs. Rarely a claim's evidence is signed just before the close: that claim does not send the
+// signed CREATE, its error says so (operator_closing, "this call did not send the signed, kept evidence
+// CREATE"), and the kept CREATE holds the seller wallet (other jobs' evidence and native sends are refused
+// until then) until that buyer sends the claim again. Then host.close() drains requests and closes the state.
+// A context step already admitted runs to its own outcome (or its 240-second deadline) before the state
+// closes; after a crash during a step, the next start ends that step or marks it uncertain.
 // A buyer gets its challenge from the host's signed challenge route and presents it on the context route.
 ```
 
@@ -303,7 +317,7 @@ builds its presentation with `buildUnsignedIdentityBundle({ address,
 presentedAt, sessionNonce })`, where `sessionNonce` is the challenge the
 seller issued. `createPaymentEvidenceWalletJournal` composes the payment
 evidence anchor and `reconcilePaymentEvidence` from the operator's wallet
-(below).
+(below), or, with the production wallet session, from the session.
 `validateListing` reads a Listing through the core SDK and resolves its rail
 from a `railAuthority` (or, for tests only, `simulatedFixture: true`).
 `agreementInput`, `listingPin` and `contributionVerifier` are the Agreement
@@ -761,7 +775,9 @@ protects it from one client. Put a proxy with a per-client limiter in front of t
   `anchorEvidence` inside the consumer, and its `reconcilePaymentEvidence`):
   any other pair, a wrapper or two journals included, is refused when it is
   constructed (and by the host at start), so the answers that allow a second
-  signature come only from the journal's own records.
+  signature come only from the journal's own records. With the production
+  wallet session the host takes both from the session, whose journal and
+  consumer are such a pair.
   The agent keeps each attempt before it calls the wallet. It sends the same
   evidence again on the buyer's next claim (or after a restart) only when no
   attempt can have written it: the last attempt never reached the wallet
@@ -890,8 +906,10 @@ protects it from one client. Put a proxy with a per-client limiter in front of t
     journal waits for. Later asks and new signatures are refused with its
     reason; a kept CREATE not yet sent is refused `operator_closing` and stays
     unsent; a send whose approval is held still runs;
-  - with your own such journal behind a host, abort its `approvalSignal` before
-    `host.close()`: the host does not end the waits itself.
+  - with your own such journal behind a host over another `walletSession`, abort
+    its `approvalSignal` before `host.close()`: that host does not end the waits
+    itself. Over the production wallet session, `host.close()` ends the session
+    journal's waits first.
   `readAccountNonce()` reads a non-negative account nonce or an authenticated
   `{ nonce, blockHeight }` snapshot. `readTransactionState({ txHash })` answers
   `'applied'`, `'pending'`, or `'absent'`; the journal also passes the kept
@@ -1388,8 +1406,9 @@ protects it from one client. Put a proxy with a per-client limiter in front of t
   `nativePaymentEvidence` is the payment-evidence consumer that anchors
   through it. `endApprovalWaits()` ends every approval that journal waits for
   and refuses later ones and every new signature (`operator_closing`); a kept
-  CREATE not yet sent stays unsent, and its call says so. `close()` closes the
-  journal and the wallet once. A second finalization refuses `wallet_session_finalize_once`, and
+  CREATE not yet sent stays unsent, and its call says so. `startSellerHost`
+  takes both from there and calls `endApprovalWaits()` first when it closes.
+  `close()` closes the journal and the wallet once. A second finalization refuses `wallet_session_finalize_once`, and
   after a close the handle, the fence and finalization refuse
   `wallet_session_closed`.
 - The port's `runCreate` is the one pass finalization builds, the same one the
