@@ -33,6 +33,7 @@ export function entryPointClosure() {
   visit('src/wallet/effect-history-public.mjs');
   visit('src/wallet/devnet-delivery-transport.mjs');
   visit('src/dacs/sr2-receipts.mjs');
+  visit('src/listing/read-only-verifier.mjs');
   for (const path of PACKED_UNREACHED_MODULES) files.add(path);
   return [...files].sort();
 }

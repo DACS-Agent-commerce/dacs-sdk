@@ -8,8 +8,8 @@ import { createDemosSr2Adapter, createInMemoryDemosSr2Journal, refuseSimulatedRe
 const PASSIVE_LISTING_READER_AUTHORITY = 'dacs-passive-listing-reader';
 
 /**
- * Opens one read-only connection to `endpoint` (a canonical root: https, or plain http only on the approved TP-1 testnet identity) and returns
- * frozen `{ readPublishedListing, close }`. `fetchImpl` is required and has no default. Throws OperationError(transport_mismatch) for another endpoint or a `fetchImpl` that is
+ * Opens one read-only connection to `endpoint` (a canonical https root) and returns
+ * frozen `{ readPublishedListing, close }`. `fetchImpl` is required and has no default. Throws OperationError(transport_mismatch) for another endpoint, including plain http, or a `fetchImpl` that is
  * missing or not a function, before any read.
  *
  * `readPublishedListing({ logicalAddress, writer, signedProjection, nativeAddress, signal })` first checks the node's chain against
@@ -26,9 +26,9 @@ export function createPassiveListingReader({ endpoint, fetchImpl } = {}) {
   const readFetch = typeof fetchImpl === 'function'
     ? async (url, options) => { const response = await fetchImpl(url, options); await refuseSimulatedReply(response); return response; }
     : null;
-  const owner = createNodeTransportOwner({ endpoint, transportAuthority: PASSIVE_LISTING_READER_AUTHORITY, fetchImpl: readFetch,
-    chainIdentity: TP1_APPROVED_IDENTITY_RECORD.chainIdentity });
-  const observer = createNodeObserver({ owner });
+  // No chain identity is pinned on the owner: without one it admits an https root only.
+  const owner = createNodeTransportOwner({ endpoint, transportAuthority: PASSIVE_LISTING_READER_AUTHORITY, fetchImpl: readFetch });
+  const observer = createNodeObserver({ owner, reviewedNodeReplies: true });
   const adapter = createDemosSr2Adapter({ rpcUrl: endpoint, journal: createInMemoryDemosSr2Journal(), fetchImpl: owner.fetchImpl,
     identityRecord: TP1_APPROVED_IDENTITY_RECORD, observeIdentity: async ({ signal }) => (await observer.observe({ signal })).chainIdentity });
 
