@@ -61,7 +61,7 @@ test('a live module-made qualification observation is saved once and reads back 
   assert.equal(reads, 1, 'one observation read');
   assert.deepEqual({ path: saved.path, outcome: saved.outcome }, { path: RECORD_PATH, outcome: 'created' });
   const evidenceDigest = sha256Hex(canonicalize(shippedBuildEvidence({ endpoint: ENDPOINT, observedAt: T0 })));
-  const expected = { schema: 'dacs-node-qualification-record/v1', version: RECORDED_REVIEWED_BUILD.reportedVersion, buildIdentity: RECORDED_REVIEWED_BUILD.artifactSha256,
+  const expected = { schema: 'dacs-node-qualification-record/v1', version: RECORDED_REVIEWED_BUILD.reportedVersion, reviewedRebuildSha256: RECORDED_REVIEWED_BUILD.artifactSha256,
     chainIdentity: RECORDED_REVIEWED_BUILD.chainIdentity, liveProof: { kind: 'live-node-qualification-observation/v1', authorityClass: 'live',
       commit: RECORDED_REVIEWED_BUILD.commit, qualifiedOperations: ['fee', 'nonce', 'broadcast', 'confirmation'], evidenceDigest, evidenceObservedAt: T0, observedAt: T0 } };
   const bytes = model.read(RECORD_PATH);
@@ -272,6 +272,44 @@ test('the operator command reads the reviewed live node once and records it thro
   assertRefused(authority, 'node_record_unavailable', 'the authority read failed');
   assert.ok(authority.error.cause instanceof NetworkBindingError && authority.error.cause.code === 'unavailable');
   assert.equal(authority.calls.includes('getNetworkInfo'), false, 'no build read');
+});
+
+// The approved testnet node's recorded answers to the identity reads, by requested height: its four-field block-zero error,
+// its string "0" genesis, and blocks one and two.
+const RECORDED_IDENTITY_FILES = [[0, 'tp1-node-observations/block0-2026-10-20.json'], ['0', 'tp1-node-observations/genesis-string-zero-2026-10-20.json'],
+  [1, 'tp1-node-observations/block1-2026-10-20.json'], [2, 'tp1-node-observations-2026-11-08/block2-2026-11-08.json']];
+const RECORDED_IDENTITY_BODIES = new Map(RECORDED_IDENTITY_FILES.map(([height, file]) =>
+  [height, JSON.parse(readFileSync(new URL(`../../../conformance/${file}`, import.meta.url), 'utf8')).body]));
+
+// The command's node, answering every identity read with the approved testnet node's recorded answer.
+function recordedIdentityNode() {
+  const node = commandNode();
+  node.blocks = (call) => {
+    const body = RECORDED_IDENTITY_BODIES.get(call.data.blockNumber);
+    if (body === undefined) throw new Error(`TEST-unrecorded-height:${call.data.blockNumber}`);
+    return jsonResponse(body);
+  };
+  return node;
+}
+
+test('the operator command records the approved testnet node from its recorded identity answers, the four-field block-zero error included', async () => {
+  assert.equal(JSON.parse(RECORDED_IDENTITY_BODIES.get(0)).response, 'error', 'the recorded block-zero answer is the error, not a block');
+  const recorded = await runCommand(argvFor(RECORD_ROOT), { node: recordedIdentityNode() });
+  assert.deepEqual({ exitCode: recorded.exitCode, error: recorded.error, stderr: recorded.stderr }, { exitCode: 0, error: null, stderr: '' });
+  const { record } = parseNodeQualificationRecord(recorded.model.read(RECORD_PATH));
+  assert.deepEqual([record.chainIdentity, record.liveProof.commit], [RECORDED_REVIEWED_BUILD.chainIdentity, RECORDED_REVIEWED_BUILD.commit]);
+  assert.equal(recorded.calls.filter((call) => call === 'getNetworkInfo').length, 1, 'one build read');
+});
+
+test('the node record names the digest as the reviewed rebuild of the commit, never as the serving build identity', async () => {
+  const recorded = await runCommand(argvFor(RECORD_ROOT), { node: recordedIdentityNode() });
+  const { record } = parseNodeQualificationRecord(recorded.model.read(RECORD_PATH));
+  assert.deepEqual(Object.keys(record).sort(), ['chainIdentity', 'liveProof', 'reviewedRebuildSha256', 'schema', 'version']);
+  assert.equal(record.reviewedRebuildSha256, RECORDED_REVIEWED_BUILD.artifactSha256);
+  const { reviewedRebuildSha256, ...rest } = record;
+  const claimed = Buffer.from(canonicalize({ ...rest, buildIdentity: reviewedRebuildSha256 }), 'utf8');
+  assert.throws(() => parseNodeQualificationRecord(claimed), { name: 'QualificationEvidenceError', code: 'node_record_invalid' },
+    'a record that names the digest as the build identity is refused');
 });
 
 test('bad operator options refuse with usage exit 2 before any node contact or file write', async () => {
