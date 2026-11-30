@@ -5,11 +5,14 @@ import { canonicalize, compositeVerificationAddress, contentHash, encodeAddressS
 import { canonicalNodeEndpoint, TESTNET_PROFILE_TP1, TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/wire';
 import { currentEnrollment } from '../dacs/authority-reader.mjs';
 import { boundedCall } from '../dacs/bounded-call.mjs';
+import { addressForClaim } from '../dacs/demos-claims.mjs';
 import { createDemosSr2Adapter, createInMemoryDemosSr2Journal } from '../dacs/demos-sr2-adapter.mjs';
 import { observedTransferMatches } from '../dacs/native-payment-evidence-consumer.mjs';
 import { agreementTerms } from '../dacs/purchase-protocol.mjs';
+import { verifyRevocationMarkerProof } from '../dacs/revocation-absence-proof.mjs';
 import { REPLY_LIMIT_CODE, SELLER_PROFILE } from '../dacs/session-admission.mjs';
 import { OperationError } from '../operations.mjs';
+import { sellerDiagnostic } from '../seller-diagnostics.mjs';
 
 // Every chain read ends within this many milliseconds, or the caller's shorter `timeoutMs`.
 const READ_TIMEOUT_MS = 10_000;
@@ -19,7 +22,7 @@ const SURFACE_TIMEOUT_MS = 7_500;
 const PROOF_READS_TIMEOUT_MS = 1_500;
 // Each optional proof or head reply is refused above this many bytes, before it is decoded.
 const PROOF_READ_MAX_BYTES = 64 * 1024;
-const CHAIN_READER_INPUTS = Object.freeze(['claim', 'chain', 'participantImplementations', 'sessionOf', 'trustedFinality']);
+const CHAIN_READER_INPUTS = Object.freeze(['claim', 'chain', 'participantImplementations', 'sessionOf', 'trustedFinality', 'diagnostics']);
 const VET_KIND = 'CompositeVerificationRecord';
 const VET_VERDICTS = Object.freeze(['valid', 'invalid', 'indeterminate']);
 // Session members that show a payment or settlement was recorded for the job.
@@ -76,24 +79,36 @@ function withinBytes(value, maxBytes, tooLarge) {
 }
 const admissionTooLarge = () => Object.assign(new RangeError('the admission answer exceeds its byte limit'), { code: REPLY_LIMIT_CODE });
 
+// The node's answer inside the reply envelope `{ result, response, ... }` a node read returns: its own `response` when the reply
+// is a plain object whose `result` is 200 and whose `response` is a non-null, non-array object, else null.
+function nodeAnswer(reply) {
+  if (reply === null || typeof reply !== 'object' || Object.getPrototypeOf(reply) !== Object.prototype || reply.result !== 200) return null;
+  const answer = Object.hasOwn(reply, 'response') ? reply.response : null;
+  return answer !== null && typeof answer === 'object' && !Array.isArray(answer) ? answer : null;
+}
+
 /**
  * Builds the seller's chain readers. `claim()` reads the seller's claim; `chain()` returns the finalized session
  * `{ anchor, transport, binding, observeIdentity, clock }` or throws the port's wallet_session_not_finalized or wallet_session_closed;
  * `participantImplementations.entriesFor` is the host's enrollment source and `sessionOf(jobId)` its durable session view. Nothing
  * is read at construction. The optional `trustedFinality` is the operator's pinned finality checkpoint from the seller's
- * configuration; it is forwarded as given and only its presence is read here. Returns frozen `{ sessionAdmission,
+ * configuration, passed as given to the revocation proof verifier, which checks its shape; the optional `diagnostics(entry)` sink
+ * receives the verifier's verdicts as seller diagnostics, and a sink that throws changes nothing. Returns frozen `{ sessionAdmission,
  * readCommitmentReceipt, observePayment }`; a reader whose input is missing rejects reader_input_missing naming it. Every read
  * also rejects with `chain()`'s refusal, an aborted signal's reason, or the deadline's timeout error. The Vet reads reject
  * vet_record_unverified, readRevocationMarker revocation_marker_unverified (or the SR-2 adapter's own refusal), and
  * observePayment payment_unverified, each keeping its cause. readRevocationSurfaces ends within 7,500 ms and answers a failed
  * marker read as one unavailable surface (node_endpoint_refused for a bound endpoint that is not a canonical node root). With
  * `trustedFinality`, an authenticated marker's native address is then asked for its storage proof and the node for its finalized
- * head, through the bound transport; their replies change no surface. Throws TypeError for an input other than these five.
+ * head, through the bound transport; the verifier's verdict on the two answers goes to `diagnostics` as revocation_proof_present
+ * or revocation_proof_unproven with its `proofCause`, and changes no surface. Throws TypeError for an input other than these six,
+ * or a `diagnostics` that is not a function.
  */
 export function createNodeChainReaders(inputs) {
   const extra = Object.keys(inputs ?? {}).filter((name) => !CHAIN_READER_INPUTS.includes(name));
   if (extra.length) throw new TypeError(`unknown createNodeChainReaders input: ${extra.join(', ')}`);
-  const { claim, chain, participantImplementations, sessionOf, trustedFinality } = inputs;
+  const { claim, chain, participantImplementations, sessionOf, trustedFinality, diagnostics } = inputs;
+  if (diagnostics !== undefined && typeof diagnostics !== 'function') throw new TypeError('diagnostics must be a function');
   const adapters = new WeakMap();
   const bound = () => {
     if (typeof chain !== 'function') throw readerInputMissing('chain');
@@ -155,20 +170,33 @@ export function createNodeChainReaders(inputs) {
   const failureReason = (error) => [error?.observation, error?.code].find((reason) => typeof reason === 'string' && reason !== '') ?? 'marker-read-failed';
 
   // Asks the bound transport for the storage proof of `storageAddress`, then for the finalized head, each reply at most
-  // PROOF_READ_MAX_BYTES and both within PROOF_READS_TIMEOUT_MS or until `ends` aborts. A failed read ends the pair. Nothing read
-  // is kept or returned: no reply can change a revocation surface.
+  // PROOF_READ_MAX_BYTES and both within PROOF_READS_TIMEOUT_MS or until `ends` aborts. Returns the node's two answers
+  // `{ proof, head }`, or null when a read failed, was late or was not a successful node envelope; a refused proof read ends
+  // the pair before the head read. Nothing read is kept.
   async function readProofAndHead(transport, storageAddress, ends) {
     const pair = expiringSignal(PROOF_READS_TIMEOUT_MS, 'the storage proof reads');
     const signal = AbortSignal.any([ends, pair.signal]);
-    const nodeRead = (call) => transport.readRpc('/', { method: 'nodeCall', params: [call] }, { signal, maxBytes: PROOF_READ_MAX_BYTES });
+    const nodeRead = async (call) => nodeAnswer(await transport.readRpc('/', { method: 'nodeCall', params: [call] }, { signal, maxBytes: PROOF_READ_MAX_BYTES }));
     try {
-      await untilAborted(async () => {
-        await nodeRead({ message: 'getStorageProof', data: { storageAddresses: [storageAddress] } });
-        await nodeRead({ message: 'getFinalizedHead' });
+      return await untilAborted(async () => {
+        const proof = await nodeRead({ message: 'getStorageProof', data: { storageAddresses: [storageAddress] } });
+        const head = proof === null ? null : await nodeRead({ message: 'getFinalizedHead' });
+        return head === null ? null : { proof, head };
       }, signal);
     } catch {
-      // The replies are not verified here, so a failed, refused or late read is the same as a discarded answer.
+      return null;
     } finally { pair.clear(); }
+  }
+
+  // Verifies the node's proof and head for the seller's marker at `logicalAddress` against the pinned finality and reports the
+  // verdict to `diagnostics`. The verdict changes no surface; a verifier or sink that throws reaches no caller.
+  function reportProofVerdict({ proof, head }, chainIdentity, seller, logicalAddress) {
+    let verdict;
+    try {
+      verdict = verifyRevocationMarkerProof(proof, { chainIdentity, writer: addressForClaim(seller), logicalAddress, trustedFinality, currentHead: head });
+    } catch { verdict = { disposition: 'unproven', cause: 'input_invalid' }; }
+    const entry = verdict.disposition === 'present' ? sellerDiagnostic('revocation_proof_present') : sellerDiagnostic('revocation_proof_unproven', { proofCause: verdict.cause });
+    try { diagnostics?.(entry); } catch { /* the revocation surface is the outcome; the sink only observes it */ }
   }
 
   // The one revocation surface for `listingPin`: revoked when the SR-2 adapter authenticates the seller's marker, else unavailable.
@@ -180,7 +208,10 @@ export function createNodeChainReaders(inputs) {
       if (ends.aborted && error === ends.reason) throw error;
       return [{ kind: 'catalog', status: 'active', readStatus: 'unavailable', readFailureReason: failureReason(error) }];
     }
-    if (trustedFinality !== undefined) await readProofAndHead(session.transport, read.demosEvidence.nativeAddress, ends);
+    if (trustedFinality !== undefined) {
+      const answers = await readProofAndHead(session.transport, read.demosEvidence.nativeAddress, ends);
+      if (answers !== null) reportProofVerdict(answers, session.binding.profile.chainIdentity, seller, logicalAddress);
+    }
     return [{ kind: 'catalog', status: 'revoked', readStatus: 'ok', catalogObservedAt: session.clock.now(), binding: { sellerPrimaryClaim: seller, listingId: listingPin.listingId,
       listingVersion: listingPin.version, listingContentHash: listingPin.contentHash, logicalAddress, markerAnchor: { kind: 'storage-program', locator: logicalAddress },
       markerContentHash: contentHash(read.artifact) } }];
