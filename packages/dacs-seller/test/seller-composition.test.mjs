@@ -116,7 +116,7 @@ const confirmWith = (answer) => (row) => {
 };
 const validConfirmation = (tx, data = {}) => ok({ data: { valid: true, reference_block: 7, message: 'TEST-valid', gas_operation: null, transaction: tx, ...data } });
 
-test('the CLI\'s full node connection, signing key, loadKeyRecord, exact approval, shared two-journal mode and three publication policies build a production port and stages over the fixture node; sellerNodeConnection imports the sole SELLER_TRANSPORT_AUTHORITY export from connection-authority.mjs and passes that identical value to the port; two port openings over the same directory select create then open with both journals kept and preserved; one missing journal or an existing seller-wallet.sqlite refuses seller_capability_unavailable; a non-function fetchImpl throws TypeError; its authority equals tp1AuthorityLabel of the binding, a missing readDeploymentEvidence function is refused before the connection opens, and a non-root rpcUrl is refused transport_mismatch before any wallet or journal file opens; and the passive Listing reader built from that connection reads only through its pinned fetch, at its endpoint, and never the global fetch', async (t) => {
+test('the CLI\'s full node connection, signing key, loadKeyRecord, exact approval, shared two-journal mode and three publication policies build a production port and stages over the fixture node; sellerNodeConnection imports the sole SELLER_TRANSPORT_AUTHORITY export from connection-authority.mjs and passes that identical value to the port; two port openings over the same directory select create then open with both journals kept and preserved; one missing journal or an existing seller-wallet.sqlite refuses seller_capability_unavailable; a non-function fetchImpl throws TypeError; its authority equals tp1AuthorityLabel of the binding, a missing readDeploymentEvidence function is refused before the connection opens, and a non-root rpcUrl is refused transport_mismatch before any wallet or journal file opens, while its passive reader shares the connection\'s endpoint and pinned fetch', async (t) => {
   const directory = privateDataDirectory(t), node = replayNode();
   assert.throws(() => composition.sellerNodeConnection({ rpcUrl: `${ENDPOINT}rpc` }, { fetchImpl: node.fetch }), { code: 'transport_mismatch' });
   assert.throws(() => composition.sellerNodeConnection({ rpcUrl: ENDPOINT }, { fetchImpl: 'TEST-fetch' }), TypeError);
@@ -280,7 +280,7 @@ test('the Listing CREATE history read returns the one signed Listing CREATE of t
   }
 });
 
-test('retained dispatch broadcasts a CREATE whose confirmation the node acknowledged once with no new confirmation, and confirms and broadcasts a signed-held one once, each after one exact manual approval of method sendTransaction, artifactKind Listing, logicalAddress, hash, nonce and the signed debit, which the ledger records, with zero new transaction signatures; a refused, byte-changed, hash-changed or signed-fee-mismatched fresh confirmation makes zero broadcasts; the signed debit is the canonical amount plus each signed fee, and a declined approval, a signed-held history, a possible earlier dispatch, unavailable history, a ceiling below the debit or a final stop sends nothing', async (t) => {
+test('retained dispatch broadcasts a CREATE whose confirmation the node acknowledged once with no new confirmation, and confirms the identical bytes of a signed-only history and of one whose confirmation a stop withheld once and broadcasts them once, each after one exact manual approval of method sendTransaction, artifactKind Listing, logicalAddress, hash, nonce and the signed debit, which the ledger records, with zero new transaction signatures; a refused, byte-changed, hash-changed or signed-fee-mismatched fresh confirmation makes zero broadcasts; the signed debit is the canonical amount plus each signed fee, and a declined approval, a signed-held history, a possible earlier dispatch, unavailable history, a ceiling below the debit or a final stop sends nothing', async (t) => {
   await t.test('an acknowledged confirmation after a normal operator stop and one clean restart broadcasts once with no new confirmation', async (t) => {
     const r = await restartedRetained(t, 'broadcast');
     assert.deepEqual(r.history.records.map((record) => record.state).slice(1, 3), ['confirm-started', 'confirm-acknowledged'], 'an old acknowledgement is retained');
@@ -325,6 +325,29 @@ test('retained dispatch broadcasts a CREATE whose confirmation the node acknowle
     await assert.rejects(dispatch({ ...r, history }, approval.approve), { code: 'outcome_unknown' });
     assert.deepEqual(sent(r.world.node), r.before, 'nothing was confirmed or broadcast');
     assert.equal(r.signatures.length, r.signed, 'no transaction was signed');
+  });
+
+  await t.test('a history holding only the signed record takes one exact approval, one fresh confirmation and one broadcast of the identical bytes with zero new signatures', async (t) => {
+    const stopped = await retainedCreate(t, 'confirm');
+    const [signedRecord] = (await composition.readListingCreateHistory({ transport: stopped.session.transport, address: stopped.session.address, logicalAddress: stopped.logicalAddress })).records;
+    // No stop leaves the signed record alone, so a second world's journal gets only that record through the client's own appender.
+    const world = await walletSessionWorld(t);
+    const { session } = await world.finalize();
+    await createClientEffectHistory({ journal: session.transport.journal }).append(signedRecord);
+    const history = await composition.readListingCreateHistory({ transport: session.transport, address: session.address, logicalAddress: stopped.logicalAddress });
+    assert.deepEqual(history.records.map((record) => record.state), ['signed']);
+    const before = sent(world.node), signed = stopped.signatures.length;
+    const approval = exactApproval(t, world.directory);
+    const answer = await dispatch({ world, session, history }, approval.approve);
+    assert.equal(answer?.result, 200, JSON.stringify(answer));
+    const { tx } = history.signed;
+    assert.equal(approval.asked.length, 1, 'one approval');
+    assert.deepEqual(approval.asked[0].request.content.debit, { totalOs: '1000000000' });
+    assert.deepEqual(approval.ledger().map(({ decision, totalOs }) => ({ decision, totalOs })), [{ decision: 'approved', totalOs: '1000000000' }], 'the ledger records the signed debit');
+    assert.deepEqual(sent(world.node), { confirms: before.confirms + 1, broadcasts: before.broadcasts + 1 }, 'one confirmation and one broadcast');
+    assert.deepEqual(world.node.confirms.at(-1), tx, 'the confirmation carried the retained bytes');
+    assert.deepEqual(world.node.broadcasts.at(-1), tx, 'the broadcast carried the retained bytes');
+    assert.equal(stopped.signatures.length, signed, 'no transaction was signed again');
   });
 
   await t.test('a refused, byte-changed, hash-changed or signed-fee-mismatched fresh confirmation makes zero broadcasts', async (t) => {
@@ -396,7 +419,8 @@ test('neither the finalized session nor the port carries the reopen; the kit src
   assert.deepEqual(sent(r.world.node), { confirms: r.before.confirms, broadcasts: r.before.broadcasts + 1 }, 'one send in all');
 });
 
-test('the reopen is unavailable through the shipped bin: its import closure holds no seller composition, wallet session or Node wallet module, and a run of it opens no key, wallet, journal or lock', (t) => {
+// The modules a `help` run of the shipped bin imports, and what that run left in its working directory.
+function shippedBinRun(t) {
   const hook = new URL('./helpers/import-closure-hook.mjs', import.meta.url).href, bin = new URL('../bin/dacs-seller.mjs', import.meta.url).href;
   const probe = `import { register } from 'node:module'; import { MessageChannel } from 'node:worker_threads';
     const { port1, port2 } = new MessageChannel(), seen = [];
@@ -412,8 +436,13 @@ test('the reopen is unavailable through the shipped bin: its import closure hold
   const child = spawnSync(process.execPath, ['--input-type=module', '-e', probe], { encoding: 'utf8', cwd: workDirectory });
   const closure = JSON.parse(child.stdout.trim().split('\n').at(-1));
   assert.ok(closure.some((url) => url.endsWith('/src/cli/main.mjs')), 'the hook saw the bin\'s own imports');
+  return { closure, left: readdirSync(workDirectory) };
+}
+
+test('the reopen is unavailable through the shipped bin: its import closure holds no seller composition, wallet session or Node wallet module, and a run of it opens no key, wallet, journal or lock', (t) => {
+  const { closure, left } = shippedBinRun(t);
   assert.deepEqual(closure.filter((url) => /seller-composition\.mjs|seller-wallet-session\.mjs|seller-node-wallet\.mjs/.test(url)), [], 'no module that holds or builds the reopen is loaded');
-  assert.deepEqual(readdirSync(workDirectory), [], 'the bin run opened no key, wallet, journal or lock');
+  assert.deepEqual(left, [], 'the bin run opened no key, wallet, journal or lock');
 });
 
 /** The exact bytes of a test-signed rail record, its digest file and steward key file, and the matching pins. */
@@ -439,7 +468,7 @@ function pinnedPackageCopy(t, evidence) {
   return { records, load: () => import(pathToFileURL(module).href) };
 }
 
-test('readPackagedListingEvidence refuses listing_evidence_unavailable with no installed rail files or unset production pins; test-signed bytes and test pins through the internal byte seam verify the rail, require evaluate(config.pin(), \'new\').decision === \'pass\' before return, construct the verified deployment reader, await its read before return, and return that same reader; a correctly re-signed disabled rail and a correctly re-signed gated rail, each with matching digest and pin, refuse listing_evidence_invalid; a missing deployment package and each node_build_* refusal map to deployment_unqualified with the original code in details and the original error as cause; changed digest, key, signature or rail state refuses listing_evidence_invalid; symlink and over-4-MiB fixed-path files refuse at the bounded loader read', async (t) => {
+test('readPackagedListingEvidence refuses listing_evidence_unavailable with no installed rail files or unset production pins; test-signed bytes and test pins through the internal byte seam verify the rail, require evaluate(config.pin(), \'new\').decision === \'pass\' before return, construct the verified deployment reader, await its read before return, and return that same reader; a correctly re-signed disabled rail and a correctly re-signed gated rail, each with matching digest and pin, refuse listing_evidence_invalid; a missing deployment package and each node_build_* refusal map to deployment_unqualified with the original code in details and the original error as cause, with zero key, wallet and effect opens; changed digest, key, signature or rail state refuses listing_evidence_invalid; symlink and over-4-MiB fixed-path files refuse at the bounded loader read; and the seam is unavailable through the shipped bin', async (t) => {
   await assert.rejects(composition.readPackagedListingEvidence(), { code: 'listing_evidence_unavailable' });
   const steward = railSteward('composition evidence'), record = steward.railAuthority();
   let now = DEPLOYMENT_OBSERVED_AT + DAY_MS;
@@ -495,4 +524,8 @@ test('readPackagedListingEvidence refuses listing_evidence_unavailable with no i
   rmSync(railFile);
   writeFileSync(railFile, Buffer.alloc(4 * 1024 * 1024 + 1, 0x20));
   await assert.rejects(loader.readPackagedListingEvidence(), { code: 'listing_evidence_invalid' }, 'over 4 MiB');
+  // The byte seam and the packaged reader live in the composition module, which the shipped bin never loads.
+  const bin = shippedBinRun(t);
+  assert.deepEqual(bin.closure.filter((url) => /seller-composition\.mjs/.test(url)), [], 'the shipped bin loads no module that holds the seam');
+  assert.deepEqual(bin.left, [], 'the bin run opened no key, wallet or effect store');
 });
