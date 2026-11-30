@@ -64,6 +64,11 @@ const PROPOSAL_PATH = '/dacs/v1/agreements/proposals';
 const PAYMENT_PATH = '/dacs/v1/payments';
 const COMMITMENT_PATH = '/dacs/v1/commitments';
 const COMMITMENT_SIGNATURE_PATH = '/dacs/v1/commitments/signature';
+// The refusal of an answer whose signed CREATE pointer cannot be looked up because the seller's store cannot be read.
+const SIGNED_CREATE_UNAVAILABLE = 'signed_create_unavailable';
+// What a concluded attempt whose answer was not written sends.
+const unsentAnswer = (error) => (error instanceof SellerTransportError && error.code === SIGNED_CREATE_UNAVAILABLE
+  ? { status: 503, value: { error: error.code, message: error.message } } : { status: 503, value: UNCERTAIN });
 const retainsPayment = (agent, jobId) => { try { return agent.retainsPaymentWork?.(jobId) !== false; } catch { return true; } };
 // A proposal effect is released only on the agent's proof that it signed and kept nothing.
 const retainsProposal = (agent, jobId) => { try { return agent.retainsProposalWork?.(jobId) !== false; } catch { return true; } };
@@ -101,11 +106,12 @@ const ROUTES = {
   '/dacs/v1/bundles/countersignature': (agent, body, options) => agent.countersign(body, options),
   '/dacs/v1/bundles/buyer-copy': (agent, body, options) => agent.confirmBuyerCopy(body, options),
 };
-// The routes whose successful answers carry publicSignedCreates (chain readback on).
-// The buyer takes pointers only from these answers. It never reads the answer to
-// /dacs/v1/commitments/signature (DACS_COMMIT_ON_SIGNATURE=on sends it without
-// waiting); its commitment pointer comes with the ordinary commit answer that
-// follows its own Agreement readback, so the early route is not pointed.
+// The routes whose successful answers may carry publicSignedCreates. The buyer
+// takes pointers only from these answers, and the host's callback adds one only
+// to the commit answer (public-signed-creates.mjs). The buyer never reads the
+// answer to /dacs/v1/commitments/signature (DACS_COMMIT_ON_SIGNATURE=on sends it
+// without waiting); its commitment pointer comes with the ordinary commit answer
+// that follows its own Agreement readback, so the early route is not pointed.
 const POINTED_ROUTES = new Set(['/dacs/v1/commitments', '/dacs/v1/payments']);
 // Registered only with DACS_COMMIT_ON_SIGNATURE=on; off keeps main's route table.
 const SIGNATURE_ROUTES = { ...ROUTES, '/dacs/v1/commitments/signature': (agent, body, options) => agent.commitOnSignature(body, options) };
@@ -254,21 +260,23 @@ export function createSellerHttpHandler(agent, { authentication, bodyTimeoutMs =
   if (context !== null && (context?.path !== DACS_SELLER_HTTP_PATHS.context || context?.challengePath !== DACS_SELLER_HTTP_PATHS.contextChallenge || typeof context.challengeOnWire !== 'function' || (context.handleContext !== undefined && typeof context.handleContext !== 'function'))) throw new TypeError('the seller context route needs its paths and its wire challenge (challengeOnWire), and its context step (handleContext) must be a function when given');
   if (typeof wire.stopped !== 'function') throw new TypeError('the wire routes need the host\'s stop predicate (wire.stopped)');
   if (publicSignedCreates !== null && typeof publicSignedCreates !== 'function') throw new Error('publicSignedCreates must be the seller\'s signed CREATE pointer function');
-  // DACS_BUYER_CHAIN_READBACK=on: a successful commit or payment answer (the
-  // only answers the buyer takes pointers from) also names the seller's
-  // current verified signed CREATEs for its job, including an answer replayed
-  // from the effect cache. The retained effect and its bytes are unchanged; a
-  // pointer that cannot be looked up, or that would make the answer too large
-  // to send, is left out, never an error. Other routes are sent as they are,
-  // and never run the seller's in-answer readback.
+  // With `publicSignedCreates`, a successful commit or payment answer (the
+  // only answers the buyer takes pointers from) is offered to the callback,
+  // `(jobId, answer, path)`, which may add the seller's current verified
+  // signed CREATEs for its job, also to an answer replayed from the effect
+  // cache. Only the sent text carries them; the stored answer is unchanged. A
+  // record the callback does not find is left out, and so is an entry that
+  // would make the answer too large to send. A callback that throws (the
+  // seller's store cannot be read) refuses the answer with
+  // `signed_create_unavailable`. Other routes are sent as they are.
   const pointed = async (status, text, jobId, path) => {
     if (!publicSignedCreates || status !== 200 || !POINTED_ROUTES.has(path)) return text;
-    try {
-      const answer = JSON.parse(text), decorated = await publicSignedCreates(jobId, answer);
-      if (decorated === answer) return text;
-      const pointedText = JSON.stringify(decorated);
-      return Buffer.byteLength(pointedText) > DACS_SELLER_HTTP_LIMITS.maxResponseBodyBytes ? text : pointedText;
-    } catch { return text; }
+    const answer = JSON.parse(text);
+    let decorated;
+    try { decorated = await publicSignedCreates(jobId, answer, path); } catch (cause) { throw new SellerTransportError(SIGNED_CREATE_UNAVAILABLE, 503, { cause }); }
+    if (decorated === answer) return text;
+    const pointedText = JSON.stringify(decorated);
+    return Buffer.byteLength(pointedText) > DACS_SELLER_HTTP_LIMITS.maxResponseBodyBytes ? text : pointedText;
   };
   const servedHosts = listener === undefined ? null : new Set([listener.expectedHost, ...(new URL(`https://${listener.expectedHost}`).port === '' ? [`${listener.expectedHost}:${DEFAULT_HTTPS_PORT}`] : [])]);
   // `headersDistinct` keeps every copy of a header; `headers.host` keeps only the first.
@@ -477,8 +485,9 @@ export function createSellerHttpHandler(agent, { authentication, bodyTimeoutMs =
       // refusal to store an unsignable answer and a source that cannot confirm a final answer do; any other error leaves the effect uncertain.
       const refusal = !concluded && (error instanceof SellerTransportError || error instanceof WireError) && (beforeEffect || ['outgoing_body_rejected', 'seller_source_unavailable'].includes(error.code));
       // An attempt whose answer failed before it was written (a superseded attempt, a failed signer or credit check) never sends that
-      // answer: its outcome is uncertain.
-      const outcome = concluded ? { status: 503, value: UNCERTAIN } : (refusal ? { status: error.status, value: { error: error.code, message: refusalMessage(error.message, CAUSE_ANSWERED_REFUSALS.has(error.code) && typeof error.cause === 'string' ? error.cause : undefined) } }
+      // answer: its outcome is uncertain. An answer whose signed CREATE could not be looked up is refused with that code instead; it is
+      // not stored either, and the attempt stays open.
+      const outcome = concluded ? unsentAnswer(error) : (refusal ? { status: error.status, value: { error: error.code, message: refusalMessage(error.message, CAUSE_ANSWERED_REFUSALS.has(error.code) && typeof error.cause === 'string' ? error.cause : undefined) } }
         : transportOutcome(req.url, { error }, { retained: retainedBy(agent, req.url, request?.jobId ?? body?.jobId) }));
       let { status, value: answer } = outcome;
       if (reservation?.disposition === 'perform' && !concluded) {

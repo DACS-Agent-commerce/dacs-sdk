@@ -73,6 +73,7 @@ import { openSellerStages } from './dacs/host-stages.mjs';
 import { assertKitDataFormat } from './dacs/kit-data-format.mjs';
 import { PASSIVE_RETAINED_READ, isDeadRefusedCreate, isProvenUnsignedAbsence } from './dacs/native-dem-delivery-consumer.mjs';
 import { isPaymentEvidenceWalletJournalPair } from './dacs/payment-evidence-wallet-journal.mjs';
+import { publicSignedCreatesFor } from './dacs/public-signed-creates.mjs';
 import { listingPin } from './dacs/purchase-protocol.mjs';
 import { createContextAdmissionTransaction } from './dacs/seller-admission-transaction.mjs';
 import { createSellerAgent, receiptFeeCeilingsConfig } from './dacs/seller-agent.mjs';
@@ -98,7 +99,7 @@ import { isPrivateDirectory } from './private-directory.mjs';
 export const KIT_TP1_VET_MODE = SELLER_FULFILMENT_VET_MODES.tp1G3Orchestrator;
 const REQUIRED = Object.freeze(['signer', 'listing', 'listener', 'dataDirectory', 'buyerAccess', 'agreementAnchor', 'artifactAnchor', 'deliverableProducer',
   'nativePaymentEvidence', 'reconcilePaymentEvidence', 'demDeliveryContext', 'nativeDemDelivery', 'railAuthority', 'sessionAdmission', 'walletSession', 'participantImplementations', 'readCommitmentReceipt', 'receiptFeeCeilings']);
-const OPTIONAL = Object.freeze(['observeDemosTransfer', 'resumeDeliverableCreate', 'deliveryEvidenceEnabled', 'deliverySchemaVerifier', 'maxJobs', 'maxRecords', 'maxReservationUnits', 'now', 'contextSessionState']);
+const OPTIONAL = Object.freeze(['observeDemosTransfer', 'resumeDeliverableCreate', 'deliveryEvidenceEnabled', 'deliverySchemaVerifier', 'maxJobs', 'maxRecords', 'maxReservationUnits', 'now', 'contextSessionState', 'publishSignedCreates']);
 // One journal for every seller route; its lease must exceed the 240 s context step.
 const KIT_JOURNAL_LEASE_MS = 300000;
 // The reservation budget of the wire accounting rows that still count.
@@ -287,6 +288,10 @@ function admitListener(listener, listing) {
 // startup error as `cause` when that error cannot carry the property).
 // The host runs in KIT_TP1_VET_MODE only: a `demDeliveryContext` made in another
 // mode is refused with a TypeError (code `vet_mode_mismatch`) before the lock.
+// `publishSignedCreates: true` (default false) puts the seller's own retained signed
+// CREATE of a job's commitment, read from `artifactAnchor.retainedSignedCreate`, in
+// the commit answer. A value that is not a boolean, and `true` over an anchor without
+// `retainedSignedCreate`, are refused with a TypeError before the lock.
 // The startup errors include the binding's own (`tp1_*`, with the reader's
 // error kept as the cause; `tp1_authority_timeout` after 10,000 ms), which come
 // before the state lock and any file; the effect history's or the wallet
@@ -312,7 +317,7 @@ export async function startSellerHost(options) {
   if (missing.length) throw new TypeError(`the seller host requires ${missing.join(', ')}`);
   const { signer, listing, dataDirectory, buyerAccess, agreementAnchor, artifactAnchor, deliverableProducer, observeDemosTransfer,
     nativePaymentEvidence, reconcilePaymentEvidence, resumeDeliverableCreate = null, demDeliveryContext, nativeDemDelivery, railAuthority, sessionAdmission, walletSession, participantImplementations, readCommitmentReceipt, deliveryEvidenceEnabled = false, deliverySchemaVerifier = null, maxJobs = DEFAULT_SELLER_MAX_JOBS, maxRecords = DEFAULT_MAX_RECORDS,
-    maxReservationUnits = maxRecords, now = () => Date.now(), contextSessionState = null } = options;
+    maxReservationUnits = maxRecords, now = () => Date.now(), contextSessionState = null, publishSignedCreates = false } = options;
   if (typeof signer.sign !== 'function' || typeof signer.integritySigner?.sign !== 'function' || typeof signer.readOnlyAnswerSigner !== 'function') {
     throw new TypeError('signer must be the seller key\'s signing roles (sign, integritySigner and readOnlyAnswerSigner)');
   }
@@ -320,6 +325,8 @@ export async function startSellerHost(options) {
   // The ceilings every committed answer's seller receipt adds to the Agreement price; there is no default.
   const receiptFeeCeilings = receiptFeeCeilingsConfig(options.receiptFeeCeilings);
   if (contextSessionState !== null && typeof contextSessionState !== 'function') throw new TypeError('contextSessionState must be a function');
+  if (typeof publishSignedCreates !== 'boolean') throw new TypeError('publishSignedCreates must be boolean');
+  if (publishSignedCreates && typeof artifactAnchor.retainedSignedCreate !== 'function') throw new TypeError('publishSignedCreates needs an artifactAnchor with retainedSignedCreate');
   // The wire accepts the Listing of a continuing request only as its own admission returned it: admitted once per start.
   const signedListing = admitWireArtifact(Buffer.from(JSON.stringify(listing), 'utf8'));
   const listenerPolicy = admitListener(options.listener, listing);
@@ -463,7 +470,9 @@ export async function startSellerHost(options) {
     // parent entry has been synced yet.
     await DURABLE_SYNC.directory(transport);
     await DURABLE_SYNC.directory(dataDirectory);
-    const handler = createSellerHttpHandler(agent, { wire, context, listener: { mode: listenerPolicy.mode, expectedHost: listenerPolicy.expectedHost }, now });
+    // The commit answer's signed CREATE comes only from the seller's own anchor journal, never from the caller.
+    const publicSignedCreates = publishSignedCreates ? publicSignedCreatesFor(artifact.anchor) : null;
+    const handler = createSellerHttpHandler(agent, { wire, context, listener: { mode: listenerPolicy.mode, expectedHost: listenerPolicy.expectedHost }, publicSignedCreates, now });
     const active = new Set();
     // Connections with no dispatched request cannot be drained: a buyer that
     // stops after a partial request line (or, in tls mode, never finishes its
