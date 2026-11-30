@@ -135,6 +135,27 @@ test('the expected identity and block-one fallback come from TP1_APPROVED_IDENTI
   await assert.rejects(supplied.observer.observe({}), { code: 'identity_mismatch' }, 'a caller-supplied identity is ignored');
 });
 
+// The approved testnet node's recorded answers to the identity reads: its four-field block-zero error, its string "0" genesis,
+// and blocks one and two.
+const recordedBody = file => () => jsonResponse(JSON.parse(readFileSync(new URL(`../../../conformance/${file}`, import.meta.url), 'utf8')).body);
+const RECORDED_IDENTITY_ANSWERS = { 0: recordedBody('tp1-node-observations/block0-2026-10-20.json'), 1: recordedBody('tp1-node-observations/block1-2026-10-20.json'),
+  2: recordedBody('tp1-node-observations-2026-11-08/block2-2026-11-08.json') };
+const recordedGenesis = recordedBody('tp1-node-observations/genesis-string-zero-2026-10-20.json');
+const answerRecorded = (w, byHeight) => { w.node.intercept = row => (heightOf(row) === '0' ? recordedGenesis() : byHeight[heightOf(row)]?.(row)); };
+
+test('with reviewedNodeReplies the observer reads the approved node from its four-field block-zero error and the reviewed blocks one and two, and refuses the two-field error', async () => {
+  const reviewed = observerWorld({ reviewedNodeReplies: true });
+  answerRecorded(reviewed, RECORDED_IDENTITY_ANSWERS);
+  assert.equal((await reviewed.observer.observe({})).chainIdentity, CHAIN, 'the recorded answers give the approved chain');
+  const older = observerWorld({ reviewedNodeReplies: false });
+  answerRecorded(older, RECORDED_IDENTITY_ANSWERS);
+  await assert.rejects(older.observer.observe({}), 'without the option the four-field error is not read as the block-zero error');
+  const twoField = observerWorld({ reviewedNodeReplies: true });
+  answerRecorded(twoField, { ...RECORDED_IDENTITY_ANSWERS, 0: () => jsonResponse(JSON.stringify({ result: 400, response: 'error' })) });
+  await assert.rejects(twoField.observer.observe({}), error => error.code === 'unavailable' && error.cause?.code === 'malformed_observation',
+    'the reviewed policy refuses the two-field error');
+});
+
 test('without reviewedNodeReplies the observer applies no Node2 reply policy: a two-field block-zero error and a block one on the approved chain are accepted; with it they are refused', async () => {
   const twoField = { 0: () => jsonResponse(JSON.stringify({ result: 400, response: 'error' })),
     1: () => jsonResponse(JSON.stringify(ok({ number: 1, status: 'confirmed', hash: 'b'.repeat(64), content: { previousHash: CHAIN } }))) };
