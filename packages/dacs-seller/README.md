@@ -139,8 +139,9 @@ const host = await startSellerHost({
   }),
   agreementAnchor,      // { source, readAgreement(input) }: native Agreement readback
   artifactAnchor,       // { writer, publish, readRetained, verifyReceipt, optional retainedSignedCreate }: native artifact publication
-  publishSignedCreates, // optional boolean (default false): put the seller's signed CREATE of a job's commitment
-                        // in the commit answer; true needs an artifactAnchor with retainedSignedCreate
+  publishSignedCreates, // optional boolean (default false): put the seller's signed CREATEs of a job's commitment
+                        // (commit answer) and Deliverable (payments answer that reports its delivery) in the
+                        // answers; true needs an artifactAnchor with retainedSignedCreate
   deliverableProducer,  // synchronous, deterministic (input) -> JSON bound to the Agreement and settlement
   deliverySchemaVerifier, // { schemaUrl, verify({ schemaUrl, cleartextPayload }) -> { disposition } }
                           // required when the Listing names a schema; implements that exact schema
@@ -420,12 +421,17 @@ anchor's own journal, or `null`; it reads nothing from the node and writes
 nothing. The stock devnet anchor and the wallet-session anchor have it. A host
 started with `publishSignedCreates: true` puts that CREATE for the job's
 commitment in the commit answer, under `publicSignedCreates[logicalAddress]`.
+A payments answer that reports its delivery `delivery-ready` or `delivered`
+carries the job's Deliverable CREATE the same way.
 The buyer authenticates those bytes on chain itself and can then confirm the
-commitment without asking the seller again. Without the option no answer
-carries the entry, and a buyer cannot confirm the commitment through that host.
+commitment, and read the Deliverable, without asking the seller again. Without
+the option no answer carries an entry, and a buyer can neither confirm the
+commitment nor read the Deliverable through that host.
 When the anchor holds no such record the entry is left out. When the lookup
-throws, the commit answer is refused with `503 signed_create_unavailable` and
-nothing is stored; the buyer sends the request again.
+throws, the commit or payments answer is refused with
+`503 signed_create_unavailable` and nothing is stored; the buyer sends the
+request again after the attempt's lease ends. The host does not offer the
+delivery evidence (`dacs4:evidence:<job>`) this way.
 After that, a plain `absent` or `indeterminate` read holds the commitment. Only
 the actual object returned by `provenUnsignedAbsence(reason)` (from
 `src/dacs/native-dem-delivery-consumer.mjs`) authorizes another call to publish:

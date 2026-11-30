@@ -94,7 +94,8 @@ let jobSequence = 0;
  * `undefined` leaves the host option out. `answers` logs every host answer as `{ path, status, text }`. `purchase({ commit: false })` stops
  * after the Agreement; `p.commit({ lapse })` sends one signed commit request (after the open attempt's lease unless `lapse: false`) and
  * returns `{ status, text, body }`; `p.committed` is the commit answer the client parsed in `purchase()`; `p.storedCommitAnswer()` is the
- * text the wire journal keeps as the job's completed commit answer, or `null`. `lookupWith(fn)` answers the host anchor's
+ * text the wire journal keeps as the job's completed commit answer, or `null`, and `p.storedPaymentAnswer()` the same for its payments
+ * answer. `lookupWith(fn)` answers the host anchor's
  * `retainedSignedCreate` with `fn` from now on, `lookupWith(false)` leaves the method off the anchor from the next start, and
  * `lookupWith(null)` gives back the real one; the world's own reads keep the real anchor. `buyerReader` is the finalized reader a buyer's
  * commitment readback can use, and `createsAt(address)` counts the CREATEs the node applied at an address.
@@ -392,7 +393,7 @@ export async function nativePaymentWorld(t, worldOptions = {}) {
       return postTo(COMMITMENTS_PATH, await buyerWire.signRequest(COMMITMENTS_PATH, body, { jobId, agreementHash: plan.agreementHash, text }));
     };
     return { jobId, agreement, agreementHash: plan.agreementHash, payout, amountOs, sign, post, send: async (txHash, options) => post(await sign(txHash, options)),
-      commit: commitRequest, committed, storedCommitAnswer: () => storedAnswer(jobId, COMMITMENTS_PATH),
+      commit: commitRequest, committed, storedCommitAnswer: () => storedAnswer(jobId, COMMITMENTS_PATH), storedPaymentAnswer: () => storedAnswer(jobId, PAYMENTS_PATH),
       pay: () => node.pay({ from: buyerKey.address, to: payout.payeeAddress, amountOs }),
       claim: async (txHash) => { retrySeam.beforeRetry(); steps.push({ step: 'request' }); try { return await client().submitPayment({ jobId, txHash, payerPayingKey: buyerKey.claim, nativePaymentEvidence: NATIVE_PAYMENT_EVIDENCE }); }
         catch (error) { return { error: error.code, status: error.status, causeCode: error.causeCode }; } } };
