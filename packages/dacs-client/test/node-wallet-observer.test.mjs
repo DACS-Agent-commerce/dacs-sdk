@@ -17,15 +17,19 @@ const NODE_PATH = new URL('../src/wallet/node-wallet-session.mjs', import.meta.u
 const WIRE_PATH = import.meta.resolve('@kynesyslabs/dacs/wire');
 const heightOf = row => row.body.params[0].data.blockNumber;
 const blockZero = hash => ({ number: 0, status: 'confirmed', hash, content: {} });
-const blockOne = previousHash => ({ number: 1, status: 'confirmed', hash: 'b'.repeat(64), content: { previousHash } });
-const literalError = () => jsonResponse(JSON.stringify({ result: 400, response: 'error' }));
+// The node's recorded answers: block zero is its four-field error, then block one and block two.
+const recorded = ['tp1-node-observations/block0-2026-10-20.json', 'tp1-node-observations/block1-2026-10-20.json', 'tp1-node-observations-2026-11-08/block2-2026-11-08.json']
+  .map(file => JSON.parse(JSON.parse(readFileSync(new URL(`../../../conformance/${file}`, import.meta.url))).body));
+const literalError = () => jsonResponse(JSON.stringify(recorded[0]));
+const recordedBlock = (index, change = body => body) => () => jsonResponse(JSON.stringify(change(structuredClone(recorded[index]))));
+const recordedAnswers = { 0: literalError, 1: recordedBlock(1), 2: recordedBlock(2) };
 const flushLateWork = () => new Promise(resolve => setImmediate(resolve));
 
 // An observer over a queued owner and the scripted node; `signals` has each request's AbortSignal.
 function observerWorld(options = {}) {
   const node = scriptedNode(), signals = [];
   const owner = queuedOwner({ fetchImpl: (url, init) => { signals.push(init.signal); return node.fetch(url, init); } });
-  const observer = api.createNodeObserver({ owner, clock: { now: () => T0 }, ...options });
+  const observer = api.createNodeObserver({ owner, clock: { now: () => T0 }, reviewedNodeReplies: true, ...options });
   return { node, owner, observer, signals };
 }
 // Numeric 0 and string "0" share an object key, so string zero is answered with the recorded genesis projection before the table.
@@ -55,7 +59,7 @@ test('the observer is built from an unopened transport owner and bindTp1Profile 
 test('with a non-reentrant queued owner whose fence is held, a full observation completes with zero fence acquisitions', async t => {
   const w = observerWorld(), lease = await w.owner.acquireConnectionFence(), acquired = w.owner.acquisitions();
   t.after(() => lease.release());
-  for (const answers of [{}, { 0: literalError, 1: () => jsonResponse(JSON.stringify(ok(blockOne(CHAIN)))) }]) {
+  for (const answers of [{}, recordedAnswers]) {
     answerWith(w, answers);
     const decision = await w.observer.observe({});
     assert.equal(decision.chainIdentity, CHAIN);
@@ -63,7 +67,7 @@ test('with a non-reentrant queued owner whose fence is held, a full observation 
   }
   assert.equal(w.owner.acquisitions(), acquired, 'the observer acquired the fence');
   assert.equal(w.owner.held(), true);
-  assert.deepEqual(w.node.calls.map(heightOf), [0, 0, '0', 1], 'numeric block zero, then numeric zero, string zero and block one');
+  assert.deepEqual(w.node.calls.map(heightOf), [0, 0, '0', 1, 2], 'numeric block zero, then numeric zero, string zero, block one and block two');
 });
 
 test('a connection replacement during an observation refuses; provenance is stable across observations on one generation and changes with it', async () => {
@@ -92,7 +96,7 @@ test('one aggregate deadline covers every read of an observation; past it the ob
   const error = await outcome;
   assert.equal(error.code, 'tp1_authority_timeout');
   assert.equal(error.cause.kind, 'timeout');
-  blockOneStalled.resolve(jsonResponse(JSON.stringify(ok(blockOne(CHAIN)))));
+  blockOneStalled.resolve(recordedBlock(1)());
   await flushLateWork();
   assert.deepEqual(w.node.calls.map(heightOf), [0, '0', 1], 'the late answer started nothing');
 });
@@ -115,7 +119,7 @@ test('a cancelled observation aborts its in-flight read, starts no queued read a
 test('the expected identity and block-one fallback come from TP1_APPROVED_IDENTITY_RECORD; a node answering another chain or an oversized block is refused with its cause', async () => {
   const refusals = [
     [{ 0: () => jsonResponse(JSON.stringify(ok(blockZero(OTHER_CHAIN)))) }, error => error.code === 'identity_mismatch'],
-    [{ 0: literalError, 1: () => jsonResponse(JSON.stringify(ok(blockOne(OTHER_CHAIN)))) }, error => error.code === 'conflicting_identity'],
+    [{ ...recordedAnswers, 1: recordedBlock(1, body => { body.response.content.previousHash = OTHER_CHAIN; return body; }) }, error => error.code === 'unavailable' && error.cause.code === 'identity_mismatch'],
     ...[true, false].map(declared => [{ 0: () => sizedReply(4 * MIB + 1, { declared }) }, error => error.code === 'unavailable' && error.cause.kind === 'invalid' && /exceeds byte limit/.test(error.cause.message)]),
   ];
   for (const [answers, refused] of refusals) {
@@ -124,7 +128,7 @@ test('the expected identity and block-one fallback come from TP1_APPROVED_IDENTI
     await assert.rejects(w.observer.observe({}), refused);
   }
   const fallback = observerWorld();
-  answerWith(fallback, { 0: literalError, 1: () => jsonResponse(JSON.stringify(ok(blockOne(CHAIN)))) });
+  answerWith(fallback, recordedAnswers);
   assert.equal((await fallback.observer.observe({})).chainIdentity, CHAIN, 'the record supplies the block-one fallback');
   const supplied = observerWorld({ record: { ...TP1_APPROVED_IDENTITY_RECORD, chainIdentity: OTHER_CHAIN }, expected: { chainIdentity: OTHER_CHAIN } });
   answerWith(supplied, { 0: () => jsonResponse(JSON.stringify(ok(blockZero(OTHER_CHAIN)))) });
@@ -143,13 +147,25 @@ test('with reviewedNodeReplies the observer reads the approved node from its fou
   const reviewed = observerWorld({ reviewedNodeReplies: true });
   answerRecorded(reviewed, RECORDED_IDENTITY_ANSWERS);
   assert.equal((await reviewed.observer.observe({})).chainIdentity, CHAIN, 'the recorded answers give the approved chain');
-  const older = observerWorld();
+  const older = observerWorld({ reviewedNodeReplies: false });
   answerRecorded(older, RECORDED_IDENTITY_ANSWERS);
   await assert.rejects(older.observer.observe({}), 'without the option the four-field error is not read as the block-zero error');
   const twoField = observerWorld({ reviewedNodeReplies: true });
-  answerRecorded(twoField, { ...RECORDED_IDENTITY_ANSWERS, 0: literalError });
+  answerRecorded(twoField, { ...RECORDED_IDENTITY_ANSWERS, 0: () => jsonResponse(JSON.stringify({ result: 400, response: 'error' })) });
   await assert.rejects(twoField.observer.observe({}), error => error.code === 'unavailable' && error.cause?.code === 'malformed_observation',
     'the reviewed policy refuses the two-field error');
+});
+
+test('without reviewedNodeReplies the observer applies no Node2 reply policy: a two-field block-zero error and a block one on the approved chain are accepted; with it they are refused', async () => {
+  const twoField = { 0: () => jsonResponse(JSON.stringify({ result: 400, response: 'error' })),
+    1: () => jsonResponse(JSON.stringify(ok({ number: 1, status: 'confirmed', hash: 'b'.repeat(64), content: { previousHash: CHAIN } }))) };
+  const plain = observerWorld({ reviewedNodeReplies: false });
+  answerWith(plain, twoField);
+  assert.equal((await plain.observer.observe({})).chainIdentity, CHAIN);
+  assert.deepEqual(plain.node.calls.map(heightOf), [0, '0', 1], 'no block-two read without the policy');
+  const reviewed = observerWorld();
+  answerWith(reviewed, twoField);
+  await assert.rejects(reviewed.observer.observe({}), error => error.code === 'malformed_observation' || error.cause?.code === 'malformed_observation');
 });
 
 test('readNodeInfo admits only getNetworkInfo and getNetworkParameters, bounded the same way', async () => {

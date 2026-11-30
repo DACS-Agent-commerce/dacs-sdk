@@ -639,7 +639,12 @@ missing or conflicting. The bridge does not rely on the reconciler alone: it
 returns a retained success only when the journal entry it reads through
 `readPreparedTransfers` binds this job, payer, payee and amount, and its own
 rail's read of the node finds that transaction `confirmed` at the reconciled
-block. Without `readPreparedTransfers` it withholds every retained success. A
+block with balance edits that show the payer's debit. The same check applies to
+a repeat of a success the bridge remembers and to a durable success it
+re-authenticates after a restart. Without `readPreparedTransfers` it withholds
+every such success. A call that finds an unfinished payment whose lease has
+expired, including a recovery request without history, is settled by the
+store's own reconcile and does not get this check. A
 history that records a success while reconciliation reports a permanent failure
 leaves the payment unresolved (an error, not a failure result), so it is never
 paid again. Retained recovery also requires `readOutcome(key, binding)`
@@ -1115,6 +1120,8 @@ used without pulling in `demosdk`:
 | `@kynesyslabs/dacs/crypto` | no | Ed25519 + §7.7 domain-separated signing |
 | `@kynesyslabs/dacs/artifacts` | no | spine artifact types + validators |
 | `@kynesyslabs/dacs/identity` | no | CCI parsing + canonical Demos agent ClaimReference helpers |
+| `@kynesyslabs/dacs/listing/read-only` | no | signed Listing validation and Ed25519 verification, with no signing helpers |
+| `@kynesyslabs/dacs/seller/pay-dem-observer` | no | the read-only pay-dem transfer observer alone |
 
 The commerce coordinator is an explicit production x402 profile, not a generic
 `pay-*` dispatcher. It binds the supported Standard revision plus the verified
