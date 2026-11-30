@@ -38,6 +38,7 @@ function externalPeersOf(manifests) {
 
 function checkTargets(manifests, targets, source) {
   if (!Array.isArray(targets) || targets.length !== POLICY_NAMES.length) throw recipeRefusal(`it needs ${POLICY_NAMES.length} targets`);
+  if (new Set(targets).size !== targets.length) throw recipeRefusal("two targets are the same");
   manifests.forEach(({ name, version }, index) => {
     const target = targets[index];
     const fits = source === "registry" ? target === `${name}@${version}` : typeof target === "string" && target.startsWith("/") && target.endsWith(".tgz");
@@ -73,11 +74,10 @@ function lockRefusal(problem, cause) {
   return new ReleaseError("final_install_lock_invalid", "the final install lock", problem, cause);
 }
 
-// Each non-root entry is a registry release: no link, and a canonical registry resolution unless npm bundled it.
+// Each non-root entry is a registry release: no link, and a canonical registry resolution.
 function checkResolutions(entries) {
   for (const [location, entry] of entries) {
     if (entry.link !== undefined && entry.link !== false) throw lockRefusal(`${location} is a link`);
-    if (entry.inBundle === true && entry.resolved === undefined) continue;
     if (typeof entry.resolved !== "string" || !entry.resolved.startsWith(`${REGISTRY_ORIGIN}/`)) {
       throw lockRefusal(`${location} resolves to ${entry.resolved ?? "nothing"}, not the registry`);
     }
