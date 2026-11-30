@@ -1296,4 +1296,112 @@ describe("DemosAdapter", () => {
         });
     });
   });
+
+  describe("keyless scan for an explicit owner", () => {
+    const OWNER = "ab".repeat(32);
+    const OPTIONS = { expectedOwner: `0x${OWNER}`, maxCandidates: 3 };
+    const candidate = (index: number) => ({
+      storageAddress: `stor-${index}`,
+      programName: `listing-prefix-v${index}`,
+    });
+    const program = (address: string, owner = OWNER.toUpperCase()) =>
+      new Response(JSON.stringify({
+        success: true,
+        owner,
+        programName: `listing-prefix-v${address.slice("stor-".length)}`,
+        data: { listingVersion: 1 },
+      }));
+    // A node answering the search with `page` and each GET through `read`; it records every request.
+    const node = (
+      page: unknown[],
+      read: (address: string) => Promise<Response> = async (address) => program(address),
+    ) => {
+      const requests: { url: string; init: RequestInit }[] = [];
+      vi.stubGlobal("fetch", vi.fn(async (url: string, init: RequestInit) => {
+        requests.push({ url, init });
+        return init.method === "POST"
+          ? searchReply(page)
+          : read(decodeURIComponent(url.slice(`${RPC}/storage-program/`.length)));
+      }));
+      return requests;
+    };
+
+    it("scans without a connection or wallet and keeps only candidates of the given owner, whatever their 0x and hex case", async () => {
+      const adapter = new DemosAdapter({ rpc: RPC });
+      const connect = vi.spyOn(adapter.raw, "connect");
+      const walletRead = vi.spyOn(adapter.raw.storagePrograms, "read");
+      const requests = node([candidate(1), candidate(2)], async (address) =>
+        program(address, address === "stor-1" ? OWNER.toUpperCase() : "cd".repeat(32)));
+
+      await expect(adapter.scanOwnAnchorsByNamePrefix("listing-prefix-v", OPTIONS))
+        .resolves.toEqual({
+          status: "ok",
+          anchors: [{ address: "stor-1", programName: "listing-prefix-v1", value: { listingVersion: 1 } }],
+        });
+      expect(connect).not.toHaveBeenCalled();
+      expect(walletRead).not.toHaveBeenCalled();
+      const search = JSON.parse(String(requests[0]!.init.body)).params[0].data;
+      expect(search).toEqual({ query: "listing-prefix-v", options: { exactMatch: false, limit: 4, offset: 0 } });
+      expect(requests.map(({ url, init }) => `${init.method} ${url}`)).toEqual([
+        `POST ${RPC}`, `GET ${RPC}/storage-program/stor-1`, `GET ${RPC}/storage-program/stor-2`,
+      ]);
+    });
+
+    it("is indeterminate when the search page holds one candidate more than the bound, before any candidate is read", async () => {
+      const adapter = new DemosAdapter({ rpc: RPC });
+      const requests = node([1, 2, 3, 4].map(candidate));
+
+      await expect(adapter.scanOwnAnchorsByNamePrefix("listing-prefix-v", OPTIONS))
+        .resolves.toEqual({ status: "indeterminate", reason: expect.stringMatching(/more than 3 candidates/) });
+      expect(requests).toHaveLength(1);
+    });
+
+    it("is indeterminate when a candidate read answers after its deadline", async () => {
+      const adapter = new DemosAdapter({ rpc: RPC });
+      vi.useFakeTimers();
+      try {
+        node([candidate(1)], () => new Promise<Response>(() => undefined));
+        const scan = adapter.scanOwnAnchorsByNamePrefix("listing-prefix-v", OPTIONS);
+        await vi.advanceTimersByTimeAsync(STORAGE_SEARCH_TIMEOUT_MS);
+
+        await expect(scan).resolves.toEqual({ status: "indeterminate", reason: expect.stringMatching(/storage-program read timed out/) });
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("is indeterminate when a candidate read is larger than the byte limit", async () => {
+      const adapter = new DemosAdapter({ rpc: RPC });
+      node([candidate(1)], async () => new Response(JSON.stringify({
+        success: true, owner: OWNER, programName: "listing-prefix-v1", data: { padding: "a".repeat(STORAGE_SEARCH_MAX_RESPONSE_BYTES) },
+      })));
+
+      await expect(adapter.scanOwnAnchorsByNamePrefix("listing-prefix-v", OPTIONS))
+        .resolves.toEqual({ status: "indeterminate", reason: expect.stringMatching(/exceeds maxResponseBytes/) });
+    });
+
+    it("refuses redirects on the search and every candidate read, so a redirected read is indeterminate", async () => {
+      const adapter = new DemosAdapter({ rpc: RPC });
+      // A node whose candidate read redirects: fetch follows it unless the request refuses redirects.
+      const requests = node([candidate(1)], async () => {
+        if (requests.at(-1)!.init.redirect === "error") throw new TypeError("fetch failed: redirect");
+        return program("stor-1");
+      });
+
+      await expect(adapter.scanOwnAnchorsByNamePrefix("listing-prefix-v", OPTIONS))
+        .resolves.toEqual({ status: "indeterminate", reason: expect.stringMatching(/redirect/) });
+      expect(requests.map(({ init }) => init.redirect)).toEqual(["error", "error"]);
+    });
+
+    it("is indeterminate for an unreadable candidate or an owned candidate without object data", async () => {
+      const adapter = new DemosAdapter({ rpc: RPC });
+      node([candidate(1)], async () => new Response("{}", { status: 404 }));
+      await expect(adapter.scanOwnAnchorsByNamePrefix("listing-prefix-v", OPTIONS))
+        .resolves.toEqual({ status: "indeterminate", reason: expect.stringMatching(/HTTP 404/) });
+
+      node([candidate(1)], async () => new Response(JSON.stringify({ success: true, owner: OWNER, programName: "listing-prefix-v1", data: [] })));
+      await expect(adapter.scanOwnAnchorsByNamePrefix("listing-prefix-v", OPTIONS))
+        .resolves.toEqual({ status: "indeterminate", reason: expect.stringMatching(/malformed metadata\/data/) });
+    });
+  });
 });

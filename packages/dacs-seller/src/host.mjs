@@ -18,7 +18,10 @@
 // chain to delivery (native payment evidence anchored by one
 // createPaymentEvidenceWalletJournal, with that journal's
 // `reconcilePaymentEvidence`, so an anchor whose outcome is unknown always has
-// a way to land and is never signed twice; any other pair is refused; the DEM
+// a way to land and is never signed twice: with the production wallet session
+// the host takes that journal and its consumer from the finalized session and
+// refuses operator-supplied ones, and with any other `walletSession` the
+// operator passes both and any other pair is refused; the DEM
 // delivery context, whose Vet references the Agreement carries, and native DEM
 // delivery) and the steward-signed rail authority each session pins, so it
 // never commits an Agreement it cannot settle or holds a paid order with no
@@ -27,6 +30,9 @@
 // the delivery capability must be made with): with it a signed Deliverable
 // CREATE whose answer was lost is sent again, unchanged and only while the order
 // is still authorized, instead of holding the paid order for good.
+// The optional `afterPaymentObservation({ jobId, txHash, observation })` is
+// awaited after a payment claim's transfer observation and before its
+// settlement claim; one that rejects makes the claim answer indeterminate.
 // Each new session is opened only for a presentation that carries a
 // challenge this host issued for its job and buyer (through the signed
 // challenge route; the first attempt, on the context route, consumes it) into
@@ -98,8 +104,11 @@ import { isPrivateDirectory } from './private-directory.mjs';
  * variable, Listing member or request field selects another. */
 export const KIT_TP1_VET_MODE = SELLER_FULFILMENT_VET_MODES.tp1G3Orchestrator;
 const REQUIRED = Object.freeze(['signer', 'listing', 'listener', 'dataDirectory', 'buyerAccess', 'agreementAnchor', 'artifactAnchor', 'deliverableProducer',
-  'nativePaymentEvidence', 'reconcilePaymentEvidence', 'demDeliveryContext', 'nativeDemDelivery', 'railAuthority', 'sessionAdmission', 'walletSession', 'participantImplementations', 'readCommitmentReceipt', 'receiptFeeCeilings']);
-const OPTIONAL = Object.freeze(['observeDemosTransfer', 'resumeDeliverableCreate', 'deliveryEvidenceEnabled', 'deliverySchemaVerifier', 'maxJobs', 'maxRecords', 'maxReservationUnits', 'now', 'contextSessionState', 'publishSignedCreates']);
+  'demDeliveryContext', 'nativeDemDelivery', 'railAuthority', 'sessionAdmission', 'walletSession', 'participantImplementations', 'readCommitmentReceipt', 'receiptFeeCeilings']);
+// The production wallet session builds the payment-evidence pair itself; any other walletSession needs both from the operator.
+const PAYMENT_EVIDENCE_PAIR = Object.freeze(['nativePaymentEvidence', 'reconcilePaymentEvidence']);
+const OPTIONAL = Object.freeze([...PAYMENT_EVIDENCE_PAIR, 'afterPaymentObservation', 'observeDemosTransfer', 'resumeDeliverableCreate', 'deliveryEvidenceEnabled', 'deliverySchemaVerifier', 'maxJobs', 'maxRecords',
+  'maxReservationUnits', 'now', 'contextSessionState', 'publishSignedCreates']);
 // One journal for every seller route; its lease must exceed the 240 s context step.
 const KIT_JOURNAL_LEASE_MS = 300000;
 // The reservation budget of the wire accounting rows that still count.
@@ -289,8 +298,9 @@ function admitListener(listener, listing) {
 // The host runs in KIT_TP1_VET_MODE only: a `demDeliveryContext` made in another
 // mode is refused with a TypeError (code `vet_mode_mismatch`) before the lock.
 // `publishSignedCreates: true` (default false) puts the seller's own retained signed
-// CREATE of a job's commitment, read from `artifactAnchor.retainedSignedCreate`, in
-// the commit answer. A value that is not a boolean, and `true` over an anchor without
+// CREATEs, read from `artifactAnchor.retainedSignedCreate`, in its answers: the job's
+// commitment in the commit answer, and the job's Deliverable in a payments answer
+// that reports its delivery ready. A value that is not a boolean, and `true` over an anchor without
 // `retainedSignedCreate`, are refused with a TypeError before the lock.
 // The startup errors include the binding's own (`tp1_*`, with the reader's
 // error kept as the cause; `tp1_authority_timeout` after 10,000 ms), which come
@@ -313,9 +323,10 @@ export async function startSellerHost(options) {
   if (options === null || typeof options !== 'object' || Array.isArray(options)) throw new TypeError('seller host options must be an object');
   const unknown = Object.keys(options).filter((key) => !REQUIRED.includes(key) && !OPTIONAL.includes(key));
   if (unknown.length) throw new TypeError(`unknown seller host option: ${unknown.join(', ')}`);
-  const missing = REQUIRED.filter((key) => options[key] == null);
+  const productionPort = isSellerWalletSession(options.walletSession);
+  const missing = [...REQUIRED, ...(productionPort ? [] : PAYMENT_EVIDENCE_PAIR)].filter((key) => options[key] == null);
   if (missing.length) throw new TypeError(`the seller host requires ${missing.join(', ')}`);
-  const { signer, listing, dataDirectory, buyerAccess, agreementAnchor, artifactAnchor, deliverableProducer, observeDemosTransfer,
+  const { signer, listing, dataDirectory, buyerAccess, agreementAnchor, artifactAnchor, deliverableProducer, observeDemosTransfer, afterPaymentObservation = null,
     nativePaymentEvidence, reconcilePaymentEvidence, resumeDeliverableCreate = null, demDeliveryContext, nativeDemDelivery, railAuthority, sessionAdmission, walletSession, participantImplementations, readCommitmentReceipt, deliveryEvidenceEnabled = false, deliverySchemaVerifier = null, maxJobs = DEFAULT_SELLER_MAX_JOBS, maxRecords = DEFAULT_MAX_RECORDS,
     maxReservationUnits = maxRecords, now = () => Date.now(), contextSessionState = null, publishSignedCreates = false } = options;
   if (typeof signer.sign !== 'function' || typeof signer.integritySigner?.sign !== 'function' || typeof signer.readOnlyAnswerSigner !== 'function') {
@@ -337,10 +348,11 @@ export async function startSellerHost(options) {
   // The process stop flag or `<dataDirectory>/KILL`, read again at every boundary that makes or admits an effect.
   const isStopped = createStopCheck(dataDirectory);
   if ((observeDemosTransfer !== undefined && typeof observeDemosTransfer !== 'function') || typeof now !== 'function') throw new TypeError('now and any supplied observeDemosTransfer must be functions');
+  if (afterPaymentObservation !== null && typeof afterPaymentObservation !== 'function') throw new TypeError('afterPaymentObservation must be a function');
   // DACS-4 PC-7(b): the answers that let the agent sign the same evidence
   // again (`unsigned`) come only from the package's wallet journal,
   // which keeps every signed CREATE and reads its fate from the chain.
-  if (!isPaymentEvidenceWalletJournalPair(nativePaymentEvidence?.anchorEvidence, reconcilePaymentEvidence)) {
+  if (!productionPort && !isPaymentEvidenceWalletJournalPair(nativePaymentEvidence?.anchorEvidence, reconcilePaymentEvidence)) {
     throw new TypeError('the seller host takes the payment-evidence anchor and reconcilePaymentEvidence only from one createPaymentEvidenceWalletJournal: nativePaymentEvidence must anchor with its anchorEvidence');
   }
   // CORE §5.1: the Deliverable resume, when there is one, comes only from the journal whose guarded submit the capability is.
@@ -351,8 +363,11 @@ export async function startSellerHost(options) {
   // The context route's provider handoff: a copied or incomplete capability is refused here, before the lock and any file.
   const provider = demDeliveryContextHost(demDeliveryContext);
   // The production port's anchor handle is bound when the port is finalized; no other anchor can stand in for it.
-  if (isSellerWalletSession(walletSession) && artifactAnchor !== walletSession.artifactAnchor) {
+  if (productionPort && artifactAnchor !== walletSession.artifactAnchor) {
     throw new TypeError('with the production walletSession, artifactAnchor must be walletSession.artifactAnchor');
+  }
+  if (productionPort && PAYMENT_EVIDENCE_PAIR.some((key) => options[key] != null)) {
+    throw new TypeError('with the production walletSession, the payment-evidence journal is the session\'s: do not pass nativePaymentEvidence or reconcilePaymentEvidence');
   }
   const sellerClaim = listing.seller.identity.presentedBy;
   // The production reader reads a job's context admission row; the transaction that keeps those rows exists only under
@@ -377,7 +392,8 @@ export async function startSellerHost(options) {
     const generation = randomBytes(16).toString('hex');
     await assertKitDataFormat(dataDirectory, DURABLE_SYNC);
     // Stages four and five: the effect history, the host's one effect boundary and the finalized wallet session, under the lock.
-    const { effectBoundary } = await stages.finalize({ dataDirectory, stopped: isStopped, stateLock: lock });
+    // The stages close the finalized session; the host only reads its payment-evidence members, and only for the production port.
+    const { effectBoundary, session } = await stages.finalize({ dataDirectory, stopped: isStopped, stateLock: lock });
     const transport = join(dataDirectory, 'transport');
     const journalDirectory = join(dataDirectory, JOURNAL_DIRECTORY);
     if (!existsSync(join(dataDirectory, TRANSPORT_STORE_FILE))) assertJournalHoldsNoAccounting(journalDirectory);
@@ -401,8 +417,12 @@ export async function startSellerHost(options) {
     const records = createSellerContextRecords({ listing, admission: (jobId) => admission.admissionRecord(jobId), contextOutcome: (jobId) => completedContextOutcome(journal, sellerClaim)(jobId) });
     // One gate, registered with the coordinator and asked by the agent: a purchase starts only from a successful context admission.
     const closedBootstrapGate = createClosedBootstrapGate({ admission: (jobId) => admission.admissionRecord(jobId), purchaseProfile: (jobId) => store.purchaseProfile(jobId), profile: binding.profile });
-    const agent = await createSellerAgent({ effectSigner: signer, integritySigner: signer.integritySigner, readOnlyAnswerSigner: signer.readOnlyAnswerSigner, effectBoundary, listing, observeDemosTransfer, now, durableDirectory: join(dataDirectory, 'seller'), jobSlotReleased: store.jobSlotReleased, closedBootstrapGate,
-      agreementAnchor, nativeArtifactAnchor: artifact.anchor, deliverableProducer, buyerAccess, nativePaymentEvidence, demDeliveryContext, nativeDemDelivery, railAuthority, sessionAdmission, challengeLedger: store.challenges, reconcilePaymentEvidence, resumeDeliverableCreate, deliveryEvidenceEnabled, deliverySchemaVerifier, maxJobs, vetMode: KIT_TP1_VET_MODE,
+    const evidencePair = productionPort
+      ? { nativePaymentEvidence: session.nativePaymentEvidence, reconcilePaymentEvidence: session.paymentEvidence.reconcilePaymentEvidence }
+      : { nativePaymentEvidence, reconcilePaymentEvidence };
+    const agent = await createSellerAgent({ effectSigner: signer, integritySigner: signer.integritySigner, readOnlyAnswerSigner: signer.readOnlyAnswerSigner, effectBoundary, listing, observeDemosTransfer,
+      afterPaymentObservation, now, durableDirectory: join(dataDirectory, 'seller'), jobSlotReleased: store.jobSlotReleased, closedBootstrapGate, agreementAnchor, nativeArtifactAnchor: artifact.anchor, deliverableProducer, buyerAccess,
+      ...evidencePair, demDeliveryContext, nativeDemDelivery, railAuthority, sessionAdmission, challengeLedger: store.challenges, resumeDeliverableCreate, deliveryEvidenceEnabled, deliverySchemaVerifier, maxJobs, vetMode: KIT_TP1_VET_MODE,
       contextRequest: records.exactRequest, receiptFeeCeilings });
     opened.push(() => agent.close());
     // This host holds the state lock, so a job lock row left by an earlier process has no holder: release it.
@@ -537,8 +557,14 @@ export async function startSellerHost(options) {
     // work and the sweep still running, then closes the journal and the agent
     // state they write to and releases the state lock. A context step already
     // admitted runs to its own outcome or deadline; stopping refuses only new ones.
+    // With the production wallet session it first ends the payment-evidence
+    // approvals the operator has not answered and refuses new payment-evidence
+    // signatures, then drains requests.
     const close = () => closing ??= (async () => {
       stopping = true;
+      // A payment-evidence approval the operator has not answered would hold the request drain below; it ends here, and from now
+      // on no new payment-evidence signature is made. A send whose approval is held still runs.
+      if (productionPort) session.endApprovalWaits();
       clearInterval(sweepTimer);
       const socketsClosed = new Promise((resolve) => server.close(resolve));
       server.closeIdleConnections();

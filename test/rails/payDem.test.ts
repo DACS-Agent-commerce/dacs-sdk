@@ -858,7 +858,7 @@ describe("payDemSettle (settlement bridge — §9.5.9 DEM→OS conversion and pa
     expect(rail.settle).not.toHaveBeenCalled();
   });
 
-  test("durably recovers intent → journal → ambiguity → restart under the same exact tuple", async () => {
+  test("an expired intent recovered on a bridge without the reader stays unresolved after a restart", async () => {
     const backing = createInMemorySettlementLog();
     const lifecycle: string[] = [];
     const log: SettlementLog = {
@@ -939,19 +939,12 @@ describe("payDemSettle (settlement bridge — §9.5.9 DEM→OS conversion and pa
       leaseDurationMs: 10_000,
       now: () => now,
     });
-    const recovered = await payDemSettle(restartedRail, { network: "demos" }, {
+    await expect(payDemSettle(restartedRail, { network: "demos" }, {
       store: restartedStore,
       reconcile,
-    })(request);
+    })(request)).rejects.toThrow("pay-dem retained success cannot be confirmed without a prepared-transfer reader");
 
     const key = "demos-native:DEM:job-restart:3";
-    expect(recovered).toMatchObject({
-      ok: true,
-      txHash: TX_HASH,
-      blockNumber: 95563,
-      txRefKind: "demos",
-    });
-    expect(recovered).not.toHaveProperty("execution");
     expect(transfers).toBe(1);
     expect(restartedRail.settle).not.toHaveBeenCalled();
     expect(reconcile).toHaveBeenCalledTimes(1);
@@ -972,7 +965,7 @@ describe("payDemSettle (settlement bridge — §9.5.9 DEM→OS conversion and pa
     expect(lifecycle.indexOf(`intent:${key}`)).toBeLessThan(
       lifecycle.indexOf(`journal:${key}`),
     );
-    expect(lifecycle).toContain(`outcome:${key}`);
+    expect(lifecycle).not.toContain(`outcome:${key}`);
   });
 
   test("a non-final reconciliation cannot authorize rebroadcast", async () => {

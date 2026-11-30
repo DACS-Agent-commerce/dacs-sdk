@@ -22,7 +22,10 @@ const BASE64URL = /^[A-Za-z0-9_-]+$/;
 
 // Largest stage file read, in bytes: a 16 KiB Listing and a signed CREATE projection of 4 x 16 KiB + 1 KiB fit.
 const LISTING_STAGE_MAX_BYTES = 131_072;
-/** Most Listing versions a history check considers: `listing publish` looks for wallet CREATEs of versions 1 to this bound. */
+/**
+ * Most Listing versions a history check considers: `listing publish` looks for wallet CREATEs of versions 1 to this bound,
+ * and a history scan that finds more programs is refused.
+ */
 export const LISTING_HISTORY_SCAN_LIMIT = 50;
 
 /** An OperationError coded `code`, with own `detail` and `cause` properties when given, as the dispatcher's refusal report reads them. */
@@ -36,6 +39,12 @@ export function listingRefusal(code, { detail, cause } = {}) {
 const isPlainRecord = (value) => value !== null && typeof value === 'object' && Object.getPrototypeOf(value) === Object.prototype;
 const hasKeys = (value, keys) => isPlainRecord(value) && canonicalize(Object.keys(value).sort()) === canonicalize([...keys].sort());
 const withoutSignature = (listing) => Object.fromEntries(Object.entries(listing).filter(([key]) => key !== 'signature'));
+
+/**
+ * True when `value` is a plain record that is a Listing draft once its `signature` is removed. The signature itself is left
+ * to the readback, so a Listing with a missing or bad component signature still reaches it and is refused there.
+ */
+export const isListingBody = (value) => isPlainRecord(value) && isListingDraft(withoutSignature(value));
 
 // Stage 1's message must be the presentation message the kit builds for its bundle; a bundle the kit would not build throws.
 function intentValid(record) {
@@ -51,7 +60,7 @@ const referenceValid = (reference) => hasKeys(reference, ['nativeAddress', 'tran
 
 // Stage 5 is not checked with isListing: a missing or bad component signature is kept as untrusted expected bytes, which the
 // readback refuses before any chain answer counts.
-const publishedValid = (record) => ['adopted', 'local-stages'].includes(record.origin) && isPlainRecord(record.listing) && isListingDraft(withoutSignature(record.listing))
+const publishedValid = (record) => ['adopted', 'local-stages'].includes(record.origin) && isListingBody(record.listing)
   && record.logicalAddress === logicalListingAddress(record.listing) && record.listingVersion === record.listing.listingVersion
   && referenceValid(record.reference) && (record.origin === 'adopted' ? record.signedProjection === null : isPlainRecord(record.signedProjection))
   && record.contentHash === contentHash(record.listing) && Number.isSafeInteger(record.observedAt) && record.observedAt >= 0;

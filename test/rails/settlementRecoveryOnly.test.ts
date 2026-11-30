@@ -460,7 +460,7 @@ describe("a recovery request reconciles an unresolved intent", () => {
     expect(restarted.submits()).toBe(0);
   });
 
-  test("pay-dem returns the reconciled payment and submits nothing", async () => {
+  test("pay-dem leaves a reconciled payment unresolved when the bridge has no prepared-transfer reader", async () => {
     const executed = {
       ok: true as const, txHash: hash, payer, payee, chainId: "demos", amountOs: "1000000000",
       blockNumber: 42, txRefKind: "demos", finality: { model: "bft-final" as const },
@@ -475,7 +475,7 @@ describe("a recovery request reconciles an unresolved intent", () => {
     const reconcile = vi.fn(async () => executed);
     const store = storeAt(log, 1_000 + 2 * LEASE_MS);
     await expect(payDemSettle({ address: payer, settle: resubmit }, {}, { store, reconcile })({ ...demRequest, recoveryOnly: true }))
-      .resolves.toMatchObject({ ok: true, txHash: hash });
+      .rejects.toThrow("pay-dem retained success cannot be confirmed without a prepared-transfer reader");
     expect(resubmit).not.toHaveBeenCalled();
     expect(reconcile).toHaveBeenCalled();
   });

@@ -94,7 +94,8 @@ let jobSequence = 0;
  * `undefined` leaves the host option out. `answers` logs every host answer as `{ path, status, text }`. `purchase({ commit: false })` stops
  * after the Agreement; `p.commit({ lapse })` sends one signed commit request (after the open attempt's lease unless `lapse: false`) and
  * returns `{ status, text, body }`; `p.committed` is the commit answer the client parsed in `purchase()`; `p.storedCommitAnswer()` is the
- * text the wire journal keeps as the job's completed commit answer, or `null`. `lookupWith(fn)` answers the host anchor's
+ * text the wire journal keeps as the job's completed commit answer, or `null`, and `p.storedPaymentAnswer()` the same for its payments
+ * answer. `lookupWith(fn)` answers the host anchor's
  * `retainedSignedCreate` with `fn` from now on, `lookupWith(false)` leaves the method off the anchor from the next start, and
  * `lookupWith(null)` gives back the real one; the world's own reads keep the real anchor. `buyerReader` is the finalized reader a buyer's
  * commitment readback can use, and `createsAt(address)` counts the CREATEs the node applied at an address.
@@ -102,6 +103,7 @@ let jobSequence = 0;
 export async function nativePaymentWorld(t, worldOptions = {}) {
   const { directories = null, retained = null, onEvent = () => {}, contextSessionState = null } = worldOptions;
   const publishSignedCreates = Object.hasOwn(worldOptions, 'publishSignedCreates') ? worldOptions.publishSignedCreates : true;
+  let afterPaymentObservation = worldOptions.afterPaymentObservation ?? null;
   const sellerKey = walletOf(17), buyerKey = walletOf(12);
   const sessionKey = walletOf(3);
   let wallClock = T0, advancedMs = 0;
@@ -315,7 +317,8 @@ export async function nativePaymentWorld(t, worldOptions = {}) {
     reconcilePaymentEvidence: wallet.reconcilePaymentEvidence, demDeliveryContext,
     nativeDemDelivery: createDevnetDemoDeliveryCapability({ authority: AUTHORITY, anchor: { ...artifactAnchor, authority: AUTHORITY }, deliveryEvidenceEnabled: true }),
     railAuthority: rails.authority, sessionAdmission: admission.sessionAdmission, ...hostAuthority(), listener: proxyListener({ publicOrigin: listing.seller.publicEndpoint }), now: clock, artifactAnchor: hostAnchor(), dataDirectory,
-    receiptFeeCeilings: RECEIPT_FEE_CEILINGS, ...(publishSignedCreates === undefined ? {} : { publishSignedCreates }) });
+    receiptFeeCeilings: RECEIPT_FEE_CEILINGS, ...(publishSignedCreates === undefined ? {} : { publishSignedCreates }),
+    ...(afterPaymentObservation === null ? {} : { afterPaymentObservation }) });
   const start = async () => { const running = await startSellerHost(capabilities()); hosts.push(running); return running; };
   let host = await start();
   // The commitment the buyer attaches to a request: the seller's CREATE as the node and its finality reader show it.
@@ -392,7 +395,7 @@ export async function nativePaymentWorld(t, worldOptions = {}) {
       return postTo(COMMITMENTS_PATH, await buyerWire.signRequest(COMMITMENTS_PATH, body, { jobId, agreementHash: plan.agreementHash, text }));
     };
     return { jobId, agreement, agreementHash: plan.agreementHash, payout, amountOs, sign, post, send: async (txHash, options) => post(await sign(txHash, options)),
-      commit: commitRequest, committed, storedCommitAnswer: () => storedAnswer(jobId, COMMITMENTS_PATH),
+      commit: commitRequest, committed, storedCommitAnswer: () => storedAnswer(jobId, COMMITMENTS_PATH), storedPaymentAnswer: () => storedAnswer(jobId, PAYMENTS_PATH),
       pay: () => node.pay({ from: buyerKey.address, to: payout.payeeAddress, amountOs }),
       claim: async (txHash) => { retrySeam.beforeRetry(); steps.push({ step: 'request' }); try { return await client().submitPayment({ jobId, txHash, payerPayingKey: buyerKey.claim, nativePaymentEvidence: NATIVE_PAYMENT_EVIDENCE }); }
         catch (error) { return { error: error.code, status: error.status, causeCode: error.causeCode }; } } };
@@ -447,6 +450,8 @@ export async function nativePaymentWorld(t, worldOptions = {}) {
   return { node, anchors, artifactAnchor, purchase, restart, closeJob, closure, retain, faults, counts, dataDirectory, listing, sellerKey, buyerKey, advance, host: () => host,
     hold, steps, lockedJobs, snapshot, leaseMs: JOURNAL_LEASE_MS, leaseUntil: openLeaseUntil, clock, grantedReceipts,
     answers, buyerReader, createsAt, lookupWith: (replacement) => { lookup = replacement; },
+    /** Sets the host's post-observation callback from the next start; `null` removes it. */
+    observeWith: (callback) => { afterPaymentObservation = callback; },
     /** For each payment request sent so far, the jobs whose durable lock was held at each read of the transfer the seller made for it. */
     transferReads: () => steps.reduce((requests, entry) => {
       if (entry.step === 'request') requests.push([]);
