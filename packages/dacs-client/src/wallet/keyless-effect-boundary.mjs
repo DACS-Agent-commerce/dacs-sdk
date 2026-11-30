@@ -5,7 +5,7 @@ import { canonicalize } from '@kynesyslabs/dacs';
 import { OperationError } from '../client-errors.mjs';
 import { createEffectBoundary } from './effect-boundary.mjs';
 import { brandBinding, isGuardedRegistry, registerApprovalPort, registerBoundaryStop, registryOfBoundaryStop } from '../dacs/keyless-brands.mjs';
-import { approvalScope, closedCode, hasOnlyDataKeys } from '../dacs/seller-session-keys.mjs';
+import { approvalScope, closedCode, hasOnlyDataKeys } from '../dacs/approval-answer.mjs';
 import { sessionDelegationRev } from '../dacs/session-delegation-revision.mjs';
 
 const REQUIRED_OPTIONS = ['binding', 'currentLocal', 'stopped', 'history', 'fence', 'approval', 'now', 'stopSession'];
@@ -87,7 +87,7 @@ function createApprovalCheck({ bindingText, approval, now, stopSession }) {
  * Returns the full effect boundary of a keyless seller transport, built synchronously from exactly `binding` (from bindTp1Profile),
  * `currentLocal()`, `stopped()` (answers a boolean synchronously; a throw or any other answer refuses), the dispatch `history`, the
  * actor `fence`, the purchase `approval` port `{ read(purchaseId), readForStart(purchaseId) }`, `now()` (Unix milliseconds), the
- * `stopSession` of a registry from `createSellerSessionKeys({ guarded: true })` (its `boundaryStop`), and optionally `clock`.
+ * `stopSession` (the `boundaryStop` of a guarded session-key registry), and optionally `clock`.
  * The boundary signs only through `signerFor` with a transient seller-wire signer over a key of that registry; any other signer or
  * method that takes a signing callback refuses `keyless_operation_forbidden` before calling it. Before each signature and before the
  * first byte it reads the approval again and refuses `approval_missing`, `approval_unreadable`, `approval_withdrawn`, `approval_terminal`,
