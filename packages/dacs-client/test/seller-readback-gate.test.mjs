@@ -4,13 +4,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { canonicalize, contentHash, generateCanonicalJobId } from '@kynesyslabs/dacs';
+import { DACS_SELLER_RESUME_HEADER } from '@kynesyslabs/dacs/wire';
 import { storedWorld, PATHS, bodyFor, errorCode, nonce, sameBodies } from './helpers/stored-request-fixture.mjs';
-import { keylessWorld } from './helpers/keyless-boundary-world.mjs';
+import { keylessWorld, DEADLINE } from './helpers/keyless-boundary-world.mjs';
 import { readOnlyBoundary } from './helpers/read-only-boundary.mjs';
 import { sellerWorld, purchase, party, JOB, T0 } from './helpers/wire-client-fixture.mjs';
 const { sellerFlow } = await import('./helpers/stored-request-flows.mjs');
 const { createBuyerChainReadback } = await import('../src/dacs/buyer-chain-readback.mjs');
 const { createDevnetAgreementTransport } = await import('../src/wallet/devnet-native-transport.mjs');
+const { createSourceDemoSellerTransport } = await import('../src/dacs/source-demo-seller-transport.mjs');
 const OTHER_JOB = generateCanonicalJobId({ timestamp: T0, entropy: Buffer.alloc(10, 0x22) });
 const P = PATHS.proposals;
 const HELD = 'seller_request_readback_required';
@@ -188,21 +190,40 @@ test('a held commit request is settled by the real readback: a matching record m
   }
 });
 
-test('on a keyless transport, recheck naming a suspension is refused before the suspension is cleared, and a plain recheck then sends nothing', async (t) => {
+// A host stop seen by verifyDeal records a suspension with no route, so its resume has no request to carry a proof.
+test('on a keyless transport, recheck naming a host-stop suspension clears it, and nothing is signed or sent', async (t) => {
   const k = await keylessWorld(t, { purchaseId: null, base: await sellerWorld(t) });
   k.w.options.effectBoundary = k.boundary;
   const p = await purchase(t, k.w, { sessionSignerFor: (operation) => k.signer(operation) });
   await k.start(p.op.id);
   const row = p.get(), protocol = row.state.protocol;
-  const sellerSuspension = { id: 'TEST-suspension', cause: 'seller_stopped', path: PATHS.payments, at: new Date(T0).toISOString() };
-  const sellerRequests = { [PATHS.payments]: { path: PATHS.payments, attemptId: 'TEST-attempt', attempts: 1, clearAttempts: 0, lastClass: 'suspended' } };
-  p.ops.transition(row.id, row.status, row.status, { state: { protocol: { ...protocol, sellerSuspension, sellerRequests, revision: (protocol.revision ?? 0) + 1 } }, event: 'test_suspension', data: {} });
-  const before = p.get().state.protocol;
-  await assert.rejects(p.service.recheck(p.get(), null, { resumeSuspensionId: sellerSuspension.id }), errorCode('keyless_explicit_resume_forbidden'));
-  assert.deepEqual(p.get().state.protocol, before, 'the suspension, the record and its attempts stand');
-  const plain = await p.service.recheck(p.get());
-  assert.deepEqual(plain.state.protocol.sellerSuspension, sellerSuspension);
+  const sellerSuspension = { id: 'TEST-suspension', cause: 'writes_stopped', path: null, at: new Date(T0).toISOString() };
+  p.ops.transition(row.id, row.status, row.status, { state: { protocol: { ...protocol, sellerSuspension, revision: (protocol.revision ?? 0) + 1 } }, event: 'test_suspension', data: {} });
+  await p.service.recheck(p.get(), null, { resumeSuspensionId: sellerSuspension.id });
+  assert.equal(p.get().state.protocol.sellerSuspension, undefined);
   assert.deepEqual([k.signatures, k.bytes], [0, 0]);
+});
+
+// A keyless boundary signs no resume proof, so the explicit resume replays the held route's stored bytes without one.
+test('on a keyless transport, recheck naming the suspension of a payment answered seller_stopped clears it and sends the stored payment once more with no resume proof', async (t) => {
+  let sends = 0, k;
+  const keylessTransport = async (s) => {
+    k = await keylessWorld(t, { purchaseId: null, base: s.w });
+    await k.start(s.p.op.id);
+    return { sellerTransport: createSourceDemoSellerTransport({ authority: 'TEST-wire', sessionSignerFor: (operation) => k.signer(operation),
+      sessionPolicyFor: () => ({ expiresAt: DEADLINE }), endpointProofFor: () => s.w.endpointProof, effectBoundary: k.boundary }) };
+  };
+  const { s, service } = await sellerFlow(t, 'payment', (world, state) => {
+    world.patch({ sessionDelegation: k.delegation });
+    state.fetch = async (_url, init) => { world.fetches.push(init); return ++sends === 1 ? world.reply(init, 503, { error: 'seller_stopped' }) : world.reply(init); };
+  }, keylessTransport);
+  const held = s.p.get().state.protocol.sellerSuspension;
+  assert.deepEqual([s.record(PATHS.payments).lastClass, held.cause, held.path], ['suspended', 'seller_stopped', PATHS.payments]);
+  await service.recheck(s.p.get(), COORDINATES, { resumeSuspensionId: held.id });
+  assert.equal(s.p.get().state.protocol.sellerSuspension, undefined);
+  assert.equal(s.fetches.length, 2); sameBodies(s.fetches);
+  assert.deepEqual(s.fetches.map(init => init.headers[DACS_SELLER_RESUME_HEADER]), [undefined, undefined]);
+  assert.equal(s.record(PATHS.payments).lastClass, 'result');
 });
 
 test('on a keyless transport, a readback replay of an unknown payment route sends the stored bytes once through the guarded signer with a fresh nonce', async (t) => {

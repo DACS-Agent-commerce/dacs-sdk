@@ -1762,10 +1762,6 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     return explicitResumeScope.run(resume, () => asReadbackReplay(() => recheckOnce(operation, coords, options, resume)));
   }
   async function recheckOnce(operation, coords, { resumeSuspensionId } = {}, resume = null) {
-    // A keyless seller transport signs no explicit resume: refused before the suspension is cleared, so it still stands.
-    if (resumeSuspensionId && isKeylessBoundary(sellerTransport?.effectBoundary)) {
-      throw new OperationError('keyless_explicit_resume_forbidden', 'a keyless seller transport signs no explicit resume; the suspension stands and nothing was signed or sent');
-    }
     assertPurchaseOpen();
     try{assertBuyerAccess(operation.terms.buyer.wallet, operation);}
     catch(error){
@@ -1778,7 +1774,9 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     if (resumeSuspensionId) {
       const suspension = ops.get(operation.accountId, operation.id)?.state?.protocol?.sellerSuspension;
       createSellerRequestRecords({ db, ops, transaction, holder: { get: () => operation, set: (row) => { operation = row; } }, now, hostStop }).resume(resumeSuspensionId);
-      if (suspension?.id === resumeSuspensionId && EFFECT_ROUTE_PATHS.has(suspension.path)) resume.path = suspension.path;
+      // A keyless seller transport signs no resume proof: its held route is replayed with the stored bytes and no proof.
+      const proofSigned = !isKeylessBoundary(sellerTransport?.effectBoundary);
+      if (proofSigned && suspension?.id === resumeSuspensionId && EFFECT_ROUTE_PATHS.has(suspension.path)) resume.path = suspension.path;
     } else {
       const stored = ops.get(operation.accountId, operation.id);
       if (stored?.state?.protocol?.sellerSuspension) return stored;
