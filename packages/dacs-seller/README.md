@@ -138,7 +138,9 @@ const host = await startSellerHost({
     buyerLookupReady,   // synchronous () -> true only after the operator's purchase lookup is attached
   }),
   agreementAnchor,      // { source, readAgreement(input) }: native Agreement readback
-  artifactAnchor,       // { writer, publish, readRetained, verifyReceipt }: native artifact publication
+  artifactAnchor,       // { writer, publish, readRetained, verifyReceipt, optional retainedSignedCreate }: native artifact publication
+  publishSignedCreates, // optional boolean (default false): put the seller's signed CREATE of a job's commitment
+                        // in the commit answer; true needs an artifactAnchor with retainedSignedCreate
   deliverableProducer,  // synchronous, deterministic (input) -> JSON bound to the Agreement and settlement
   deliverySchemaVerifier, // { schemaUrl, verify({ schemaUrl, cleartextPayload }) -> { disposition } }
                           // required when the Listing names a schema; implements that exact schema
@@ -411,6 +413,19 @@ closed during that check sends and records nothing.
 passes them (with the same check) to the native delivery `read`, so a Deliverable
 CREATE kept before a crash that is still pending is sent again once; every other
 read of it is passive. The agent durably records `commitmentPublishAsked` before calling `publish`.
+
+`retainedSignedCreate({ logicalAddress, artifactKind })` is optional. It returns
+the original signed CREATE of one of the seller's own verified writes from the
+anchor's own journal, or `null`; it reads nothing from the node and writes
+nothing. The stock devnet anchor and the wallet-session anchor have it. A host
+started with `publishSignedCreates: true` puts that CREATE for the job's
+commitment in the commit answer, under `publicSignedCreates[logicalAddress]`.
+The buyer authenticates those bytes on chain itself and can then confirm the
+commitment without asking the seller again. Without the option no answer
+carries the entry, and a buyer cannot confirm the commitment through that host.
+When the anchor holds no such record the entry is left out. When the lookup
+throws, the commit answer is refused with `503 signed_create_unavailable` and
+nothing is stored; the buyer sends the request again.
 After that, a plain `absent` or `indeterminate` read holds the commitment. Only
 the actual object returned by `provenUnsignedAbsence(reason)` (from
 `src/dacs/native-dem-delivery-consumer.mjs`) authorizes another call to publish:

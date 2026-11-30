@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
 import { installPackedPair } from './helpers/packed-install.mjs';
 import { LOADING_MODULES, entryPointClosure, packageDir } from './helpers/entry-point-closure.mjs';
+import { validateFiles } from '../../../scripts/release-checks.mjs';
 
 test('npm pack ships every package entry point, their reviewed import closure and the quiet loading hook', t => {
   const directory = mkdtempSync(join(tmpdir(), 'dacs-client-pack-'));
@@ -46,6 +47,25 @@ test('the packed client ships the purchase wallet bridge entry and its reviewed 
   const client = policy.packages.find(entry => entry.name === manifest.name);
   assert.ok(client.requiredExports.includes('./purchase/wallet-bridge'));
   assert.ok(client.allow.includes('src/**/*.mjs'));
+});
+
+test('the packed source reader and delivery options are recorded by the client release policy', t => {
+  const manifest = JSON.parse(readFileSync(join(packageDir, 'package.json'), 'utf8'));
+  const policy = JSON.parse(readFileSync(join(packageDir, '../../scripts/release-policy.json'), 'utf8'));
+  const client = policy.packages.find(entry => entry.name === manifest.name);
+  for (const [entry, target] of [['./dacs/sr2-receipts', './src/dacs/sr2-receipts.mjs'], ['./wallet/devnet-delivery-transport', './src/wallet/devnet-delivery-transport.mjs']]) {
+    assert.equal(manifest.exports[entry], target);
+    assert.ok(manifest.files.includes(target.slice(2)), `${target} ships`);
+    assert.ok(client.requiredExports.includes(entry), `${entry} is a required release export`);
+  }
+  const cache = mkdtempSync(join(tmpdir(), 'dacs-client-pack-cache-'));
+  t.after(() => rmSync(cache, { recursive: true, force: true }));
+  const result = spawnSync('npm', ['pack', '--dry-run', '--json', '--ignore-scripts'], { cwd: packageDir, encoding: 'utf8', maxBuffer: 4 << 20,
+    env: { ...process.env, npm_config_cache: cache } });
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  const files = JSON.parse(result.stdout)[0].files.map(file => file.path);
+  validateFiles(client, manifest, files);
+  assert.throws(() => validateFiles(client, manifest, files.filter(path => path !== 'src/dacs/sr2-receipts.mjs')), /missing packed target: \.\/src\/dacs\/sr2-receipts\.mjs/);
 });
 
 test('packed client contains the wallet history entry and its reachable closure', t => {

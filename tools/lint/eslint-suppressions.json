@@ -11,7 +11,7 @@
   },
   "packages/dacs-client/src/dacs/demos-sr2-adapter.mjs": {
     "no-unused-vars": {
-      "count": 3
+      "count": 2
     }
   },
   "packages/dacs-client/src/dacs/protocol-purchases.mjs": {

@@ -4,7 +4,7 @@
 // unavailable, never an empty or "never dispatched" one. Records carry no clock, so a
 // record written again by the same step is byte-identical.
 import { createHash } from 'node:crypto';
-import { lstat, mkdir, open, readdir } from 'node:fs/promises';
+import { chmod, lstat, mkdir, open, readdir } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { canonicalize } from '@kynesyslabs/dacs';
 import { WireError } from '@kynesyslabs/dacs/wire';
@@ -47,21 +47,25 @@ async function readBounded(path) {
 
 /** The filesystem steps the history takes; a test passes its own to observe or fail them. */
 export const DEFAULT_HISTORY_IO = Object.freeze({
-  mkdir: (path) => mkdir(path, { mode: PRIVATE_DIRECTORY_MODE }), lstat, list: readdir, read: readBounded, sync: DURABLE_SYNC, publish: publishFileExclusive,
+  mkdir: (path) => mkdir(path, { mode: PRIVATE_DIRECTORY_MODE }), chmod: (path) => chmod(path, PRIVATE_DIRECTORY_MODE),
+  lstat, list: readdir, read: readBounded, sync: DURABLE_SYNC, publish: publishFileExclusive,
 });
 
 /**
  * Creates the private directory `path` when missing, then syncs it and its parent, every time, so a
  * sync that failed on an earlier call is retried even though the directory exists. Every directory the
- * kit creates under dataDirectory goes through this helper; the parent must exist. Returns after both
- * syncs. A failed sync throws an error naming the directory, with the filesystem error as `cause` and
- * its `code`. A failed mkdir throws the filesystem's error, or the existing entry's EEXIST when it is
- * not a real directory.
+ * kit creates under dataDirectory goes through this helper; the parent must exist. A directory this
+ * call's own mkdir created is set to mode 0700 whatever the umask; an existing one is left as it is.
+ * Returns after both syncs. A failed sync throws an error naming the directory, with the filesystem
+ * error as `cause` and its `code`. A failed mkdir or chmod throws the filesystem's error, or the
+ * existing entry's EEXIST when it is not a real directory.
  */
 export async function initHistory(path, io = DEFAULT_HISTORY_IO) {
-  try { await io.mkdir(path); } catch (error) {
+  let created = false;
+  try { await io.mkdir(path); created = true; } catch (error) {
     if (error?.code !== 'EEXIST' || !(await io.lstat(path)).isDirectory()) throw error;
   }
+  if (created) await io.chmod(path);
   await io.sync.directory(path);
   await io.sync.directory(dirname(path));
 }

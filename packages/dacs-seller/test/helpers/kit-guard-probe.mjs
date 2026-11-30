@@ -131,6 +131,8 @@ async function effectEntries() {
     inspectOperation: never('the inspection') });
 
   await attempt('startSellerHost', () => startSellerHost({}));
+  const { runListingPublish } = await import('../../src/cli/listing-publish.mjs');
+  await attempt('runListingPublish', () => runListingPublish({ dataDirectory: directory, stdout: { write: () => { effects.sends++; } } }));
   await attempt('createSellerAgent', () => createSellerAgent({}));
   await attempt('issue', () => ledger.issue());
   ledgerDb.close();
