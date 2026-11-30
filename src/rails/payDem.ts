@@ -3125,6 +3125,10 @@ export function payDemSettle(
         authenticatedResults.set(key, { context, result: captured });
         return captured;
       };
+      // The store calls this for an expired intent whose outcome was never
+      // written, and persists what it returns. A success is bound to the job's
+      // prepared transfer and the node's debit first; a refused binding throws,
+      // so the store persists nothing and the payment stays unresolved.
       const reconcileForStore: SettlementReconcile | undefined = reconcile === undefined
         ? undefined
         : async (reconcileKey) => {
@@ -3135,7 +3139,7 @@ export function payDemSettle(
             }
             const found = await reconcile(context);
             if (found === null) return null;
-            const captured = capturePayDemReconciliation(found, context);
+            const captured = await authenticateRetained(capturePayDemReconciliation(found, context), context);
             authenticatedResults.set(key, { context, result: captured });
             return captured;
           };
