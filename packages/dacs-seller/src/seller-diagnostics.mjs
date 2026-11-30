@@ -16,6 +16,8 @@ const DIAGNOSTIC_CODES = new Set([
   'tp1_local_binding_changed', 'tp1_fence_timeout', 'context_admission_closed', 'effect_pass_invalid', 'eb_sign_timeout',
   // A change in what the KILL check observed (kill-switch.mjs).
   'seller_stop_observed',
+  // The revocation proof verifier's verdict on a node's storage proof of an authenticated marker (node-chain-readers.mjs).
+  'revocation_proof_present', 'revocation_proof_unproven',
 ]);
 const CONTEXT_VALUES = Object.freeze({
   role: ['buyer', 'seller'],
@@ -25,6 +27,8 @@ const CONTEXT_VALUES = Object.freeze({
   writerCause: ['conflict', 'binding-changed', 'denied', 'rejected', 'indeterminate', 'invalid', 'closed', 'not-pending', 'capacity', 'busy', 'failed'],
   stopCause: ['kill-present', 'kill-unreadable', 'data-directory-not-directory', 'data-directory-unreadable'],
   fsCode: ['EACCES', 'EPERM', 'EIO', 'ELOOP', 'ENAMETOOLONG', 'ENOTDIR', 'ENOENT', 'other'],
+  proofCause: ['input_invalid', 'trust_pin_invalid', 'chain_mismatch', 'proof_malformed', 'checkpoint_mismatch', 'finality_unproven', 'head_mismatch',
+    'proof_invalid', 'marker_address_determinism_unresolved', 'marker_mismatch'],
 });
 
 /**

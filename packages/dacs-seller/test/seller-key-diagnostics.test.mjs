@@ -209,6 +209,20 @@ test('closed seller diagnostics refuse unknown codes and hostile context without
   assert.equal(inspected, 0);
 });
 
+test('the seller diagnostic projection keeps only the proof cause list', async () => {
+  const { sellerDiagnostic } = await import('../src/seller-diagnostics.mjs');
+  const causes = ['input_invalid', 'trust_pin_invalid', 'chain_mismatch', 'proof_malformed', 'checkpoint_mismatch', 'finality_unproven', 'head_mismatch',
+    'proof_invalid', 'marker_address_determinism_unresolved', 'marker_mismatch'];
+  assert.deepEqual(sellerDiagnostic('revocation_proof_present'), { code: 'revocation_proof_present' });
+  for (const proofCause of causes) {
+    assert.deepEqual(sellerDiagnostic('revocation_proof_unproven', { proofCause }), { code: 'revocation_proof_unproven', proofCause });
+  }
+  for (const proofCause of ['proven-absent', 'present', 'INPUT_INVALID', '', 7, null, { toString: () => 'input_invalid' }]) {
+    assert.deepEqual(sellerDiagnostic('revocation_proof_unproven', { proofCause }), { code: 'revocation_proof_unproven' });
+  }
+  assert.equal(sellerDiagnostic('revocation_proof_absent', { proofCause: 'input_invalid' }).code, 'seller_diagnostic_unknown');
+});
+
 test('no environment variable turns message output on in the approval module', async () => {
   const source = await readFile(new URL('../src/devnet-demo/operator-approval.mjs', import.meta.url), 'utf8');
   assert.ok(!source.includes('DACS_TEST_TRACE'));
