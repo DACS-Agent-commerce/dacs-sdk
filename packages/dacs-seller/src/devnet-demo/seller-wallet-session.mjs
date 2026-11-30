@@ -23,7 +23,7 @@ import { createSellerNodeWallet } from './seller-node-wallet.mjs';
 
 const OPTIONS = Object.freeze(['endpoint', 'transportAuthority', 'fetchImpl', 'signer', 'loadKeyRecord', 'approve', 'approvalMode', 'journalMode', 'publications',
   'diagnostics', 'clock', 'buyerAccess', 'participantImplementations', 'sessionOf', 'trustedFinality', 'readDeploymentEvidence']);
-const NODE_AUTHORITY_READER_INPUTS = Object.freeze(['owner', 'claim', 'chain', 'participantImplementations', 'sessionOf', 'trustedFinality']);
+const NODE_AUTHORITY_READER_INPUTS = Object.freeze(['owner', 'claim', 'chain', 'participantImplementations', 'sessionOf', 'trustedFinality', 'diagnostics']);
 const ANCHOR_METHODS = Object.freeze(['publish', 'read', 'readRetained', 'retainedSignedCreate', 'hasIntent', 'verifyReceipt']);
 const ARTIFACT_SOURCE = 'dacs-devnet-demo-native-artifacts/v1';
 // The kit host's one Vet mode (KIT_TP1_VET_MODE in host.mjs).
@@ -47,8 +47,9 @@ function checkOptions(options) {
   if (options === null || typeof options !== 'object') throw new TypeError('createSellerWalletSession options must be an object');
   const unknown = Object.keys(options).filter((name) => !OPTIONS.includes(name));
   if (unknown.length) throw new TypeError(`unknown createSellerWalletSession option: ${unknown.join(', ')}`);
-  const { signer, loadKeyRecord, publications, participantImplementations, sessionOf, trustedFinality, readDeploymentEvidence } = options;
+  const { signer, loadKeyRecord, publications, diagnostics, participantImplementations, sessionOf, trustedFinality, readDeploymentEvidence } = options;
   if (typeof signer?.claim !== 'string' || typeof signer.sign !== 'function') throw new TypeError('signer must be { claim: string, sign: function }');
+  if (diagnostics !== undefined && typeof diagnostics !== 'function') throw new TypeError('diagnostics must be a function');
   if (typeof loadKeyRecord !== 'function') throw new TypeError('loadKeyRecord must be a function');
   if (typeof readDeploymentEvidence !== 'function') throw new TypeError('readDeploymentEvidence must be a function');
   if (typeof publications?.demoArtifactPublication?.authority !== 'string') throw new TypeError('publications.demoArtifactPublication.authority must be a string');
@@ -63,16 +64,17 @@ function checkOptions(options) {
  * Returns frozen `{ authority, connectionAuthority, sessionAdmission, readCommitmentReceipt, observePayment }` over a node
  * transport owner. The first two are the read-only pair createConnectionAuthorityReader builds (`claim` is the capability's claim
  * reader); they answer the connection scope only. The other three are createNodeChainReaders' over `claim`, the late-bound
- * `chain()` thunk, `participantImplementations`, `sessionOf` and `trustedFinality`, each optional: a reader whose input is missing
- * rejects reader_input_missing. Building reads, signs and opens nothing.
- * Throws TypeError for an input other than these six, and the client's TypeError for a refused owner or claim.
+ * `chain()` thunk, `participantImplementations`, `sessionOf`, `trustedFinality` and `diagnostics` (the sink of the revocation
+ * proof verdicts), each optional: a reader whose input is missing rejects reader_input_missing. Building reads, signs and opens nothing.
+ * Throws TypeError for an input other than these seven or a `diagnostics` that is not a function, and the client's TypeError for
+ * a refused owner or claim.
  */
 export function createNodeAuthorityReader(inputs) {
   const extra = Object.keys(inputs ?? {}).filter((name) => !NODE_AUTHORITY_READER_INPUTS.includes(name));
   if (extra.length) throw new TypeError(`unknown createNodeAuthorityReader input: ${extra.join(', ')}`);
-  const { owner, claim, chain, participantImplementations, sessionOf, trustedFinality } = inputs;
+  const { owner, claim, chain, participantImplementations, sessionOf, trustedFinality, diagnostics } = inputs;
   return Object.freeze({ ...createConnectionAuthorityReader({ owner, claim }),
-    ...createNodeChainReaders({ claim, chain, participantImplementations, sessionOf, trustedFinality }) });
+    ...createNodeChainReaders({ claim, chain, participantImplementations, sessionOf, trustedFinality, diagnostics }) });
 }
 
 // The one place the kit builds the artifact anchor over a finalized session, with the host's binding and connection reader.
@@ -112,7 +114,8 @@ function withPaymentEvidence(finalized, { journal, nativePaymentEvidence, endApp
  * Builds the seller's production wallet-session port. The guard is checked first; then the options, a closed set: `endpoint`,
  * `transportAuthority`, `fetchImpl` (the node connection), `signer` `{ claim, sign }` (the seller signer the host takes),
  * `loadKeyRecord()` (resolves fresh `dacs-seller-key/v1` bytes), `approve`, `approvalMode`, `journalMode`, `publications` and
- * `diagnostics` (passed to the seller Node wallet; see finalize for a `TP1-` label), `clock` (wall-clock milliseconds, `Date.now` by default),
+ * `diagnostics` (a function, passed to the seller Node wallet and to the chain readers, which report the revocation proof verdicts
+ * to it; see finalize for a `TP1-` label), `clock` (wall-clock milliseconds, `Date.now` by default),
  * `buyerAccess` (the anchor's, `null` by default), and the chain readers' optional host inputs `participantImplementations`
  * `{ entriesFor(claim, { sessionId, signal }) }` (the host's enrollment source), `sessionOf(jobId)` (the seller's durable session view)
  * and `trustedFinality` (a plain object: the operator's pinned finality checkpoint from the seller's configuration; without it the
@@ -172,7 +175,7 @@ export function createSellerWalletSession(options) {
     if (closed) throw sessionClosed();
     if (anchor === null) throw notFinalized();
     return signer.claim;
-  }, chain, participantImplementations, sessionOf, trustedFinality });
+  }, chain, participantImplementations, sessionOf, trustedFinality, diagnostics });
   // The anchor readback's observeIdentity({ signal, timeoutMs }): the chain identity of the connection decision, which the readback
   // compares with the binding, or undefined for a connection the reader cannot authenticate. An aborted signal refuses before the read;
   // the wait ends at the readback's remaining time, at most AUTHORITY_READ_TIMEOUT_MS. Any other read error is the reader's own.

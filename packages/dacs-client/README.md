@@ -89,7 +89,7 @@ The Agreement CREATE reserve and the anchor write record:
 
 ### createProtocolPurchases
 
-Active: `holdChainReadback`, `prepareTerms`, `assertSellerAdmission`, `identityRequest`, `agreementDelegation`, `sessionRenewal`, `sessionRenewalAccept`, `planRequest`, `runningPlan`, `planRunning`, `planFlightsRunning`, `signRequest`, `submitAgreement`, `recheckCommitment`, `nativePaymentClaimed`, `nativePaymentTermsCancelled`, `nativePaymentRefused`, `cancelNativePayment`, `nativePaymentFailed`, `nativePaymentSuperseded`, `nativeIntentsSupersededBy`, `withNativePaymentLane`, `readNativePaymentLane`, `checkDelivery`, `recheck`, `countersignRequest`, `countersign`
+Active: `holdChainReadback`, `prepareTerms`, `assertSellerAdmission`, `identityRequest`, `agreementDelegation`, `sessionRenewal`, `sessionRenewalAccept`, `planRequest`, `runningPlan`, `planRunning`, `planFlightsRunning`, `signRequest`, `submitAgreement`, `recheckCommitment`, `nativePaymentClaimed`, `nativePaymentTermsCancelled`, `nativePaymentRefused`, `cancelNativePayment`, `nativePaymentFailed`, `nativePaymentSuperseded`, `nativeIntentsSupersededBy`, `withNativePaymentLane`, `readNativePaymentLane`, `readIssuedPaymentForHandoff`, `checkDelivery`, `recheck`, `countersignRequest`, `countersign`
 
 `prepareTerms` does not return `terms.jobId`; the create path adds it.
 
@@ -121,6 +121,18 @@ The native payment lane readback: `nativePaymentLaneRead({ operationId, token, k
 - It needs an unexpired handoff token and buyer access. It reads back only a lane whose guard was issued once after an approved handoff; before that it rejects `native_payment_lane_held`.
 - It re-reads the stored approval, coordinates, handoff and guard events, retained Agreement receipt and seller commitment, and requires them to still match. Any mismatch, missing record or change while the lane is read rejects `native_payment_lane_unverified`; nothing is refreshed. The service also requires its configured chain to be the purchase's declared binding and reads the RPC's chain identity once (`network_identity_mismatch`).
 - It resolves `{ record: { readback: true, retained: { stage, hash, nonce } } }`: the retained Agreement CREATE's lane, with no top-level `stage`, `hash` or `nonce`, so a wallet guard reader does not take it as a second send. `nonce` is the CREATE's own nonce, not the payment's. A lane that no longer holds that CREATE rejects `wallet_fenced`; another lane key rejects `wallet_lane_mismatch`. It says nothing about the chain's current state or the payment.
+
+Payment recovery: `protocolRecheck` on a native protocol purchase at `payment_handoff`, `payment_uncertain` or `broadcast_reported` that is not yet verified first recovers its payment from the buyer's own records, then continues as before. It reads the wallet journal and the chain only; it never signs, sends, approves or issues a wallet guard.
+- A saved transaction hash with a stored report of it (`broadcast_reported` or `reported_hash_replaced`) is verified as it is.
+- With no saved hash, the protocol's `readIssuedPaymentForHandoff(operation, coordinates)` reads the wallet journal for the transfer the handoff saved (payer, nonce, payee, amount). An issued transfer is attached with the source `retained-native-journal`, only where no hash is saved yet; a hash saved meanwhile wins and is the one verified. Nothing issued answers `no_transaction_reported` and changes nothing.
+- A saved hash with no stored report (a stop between saving it and the status move) is completed only when the journal holds that same issued transfer.
+- Conflicting, malformed or unreadable journal rows, a claim on the transfer, signed bytes of it with no intent row, or a hash the readback already rejected reject `OperationError('payment_recovery_uncertain')`, and nothing is written.
+
+Payment receipts: `status().protocol` of a `settled_verified` native protocol purchase carries two frozen receipts, outside diagnostic mode, read from the stored rows on each call.
+- `payment`: `{ txHash, nonce, payer, payee, amount, blockNumber }`, the verified hash with the handoff's saved tuple and the block of the saved transfer.
+- `paymentRecovery`: `{ txHash, nonce, source }`, where `source` is how the hash was first attached: `portal` (the portal's report), `portal-wallet-error` (the portal's report with a wallet error) or `retained-native-journal` (the recovery above).
+- A hash first attached through `verify_deal` or the source readback gives `payment` only.
+- Neither shows unless the verified hash, its stored observation, the saved transfer and a stored report all name the same transaction. `status` shows saved state: call `protocolRecheck` first for fresh evidence. The root `protocolView(operation)` carries neither.
 
 The passive stage read: `verifyDealPassive({ accountId, operationId, stage, signal })` on the service, or the root `verifyDealPassive({ service, accountId, operationId, stage, signal })` for a service `createPurchaseService` built (any other object rejects `TypeError('passive_service_invalid')`). It saves, moves, signs and sends nothing. `operationId` is the purchase's own `pur_` id and `stage` is `'anchor'` or `'payment'`; another member, stage or signal rejects `TypeError('passive_request_invalid')`.
 - It authenticates by the service's `accounts`, which must be the one `createLocalPurchaseAccount` returned for this `accountId` and the purchase's buyer wallet; anything else, or an unknown purchase, rejects `not_found`. A protocol buyer-access refusal rejects with that refusal.
