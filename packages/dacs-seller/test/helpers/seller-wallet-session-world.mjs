@@ -8,6 +8,7 @@ import { join } from 'node:path';
 import { ARTIFACT_JOURNAL, COMPOSITION_JOURNAL, ENDPOINT, FIXTURE_MNEMONIC, T0, keyRecordBytes, privateDataDirectory, replayNode, sellerApproval,
   sellerPublications, setPurchaseAdmission } from './seller-node-wallet-world.mjs';
 import { shippedEvidenceReader } from './shipped-build-evidence.mjs';
+import { createPublishTrace } from './seller-publish-trace.mjs';
 
 const { createSellerWalletSession } = await import('../../src/devnet-demo/seller-wallet-session.mjs');
 const { openSellerStages } = await import('../../src/dacs/host-stages.mjs');
@@ -60,12 +61,23 @@ export async function portOptions(node, loadKeyRecord, overrides = {}) {
  * `createPort(options)` builds the port (`createSellerWalletSession` by default). With `countAuthority`, the stages are opened over
  * a frozen delegate of the port whose `connectionAuthority` adds one to `world.authorityReads` on each call, so every authority
  * read through the stages' binding is counted.
+ * `stopped` is the synchronous stop check `finalize()` passes by default (`() => false` when omitted), kept as `world.stopped`.
+ * `approve` is the port's approval double in place of `sellerApproval()`. With `trace`, `world.trace` is a new publish trace that
+ * watches the node and the transaction signatures from before the port is built, wraps the approval double (`trace.approval`),
+ * the signer's `sign` (`trace.wrapSigner`, so `world.signer.sign` is the wrapped one) and the stop check `finalize` passes
+ * (`trace.wrapStop`), and opens the stages over `trace.delegate` of the counting delegate.
  * `t.after` closes the stages and releases the lock.
  */
 export async function walletSessionWorld(t, { directory = privateDataDirectory(t), node = replayNode(), keyBytes = () => keyRecordBytes(), gateKeyLoad = false,
-  closeInsideWalletBuild = false, nodeScript = null, options = {}, createPort = createSellerWalletSession, countAuthority = false } = {}) {
+  closeInsideWalletBuild = false, nodeScript = null, options = {}, createPort = createSellerWalletSession, countAuthority = false, stopped = () => false,
+  approve = undefined, trace = false } = {}) {
   setPurchaseAdmission('testnet-tp1');
-  const world = { node, directory, returnedKeys: [], keyLoads: 0 };
+  const world = { node, directory, returnedKeys: [], keyLoads: 0, stopped, trace: null };
+  if (trace) {
+    world.trace = createPublishTrace({ after: (release) => t.after(release) });
+    world.trace.watchNode(node);
+    await world.trace.spySignatures(t.mock);
+  }
   let keyReturned = false, closedInBuild = false, started;
   world.keyLoadStarted = new Promise((resolve) => { started = resolve; });
   const gate = gateKeyLoad ? new Promise((resolve) => { world.releaseKeyLoad = resolve; }) : null;
@@ -78,13 +90,18 @@ export async function walletSessionWorld(t, { directory = privateDataDirectory(t
     keyReturned = true;
     return bytes;
   };
-  world.options = await portOptions(node, loadKeyRecord, options);
+  world.options = await portOptions(node, loadKeyRecord, { ...(approve === undefined ? {} : { approve }), ...options });
+  if (world.trace) {
+    const { signer, approve: approval } = world.options;
+    Object.assign(world.options, { signer: { ...signer, sign: world.trace.wrapSigner(signer.sign) }, approve: world.trace.approval(approval) });
+  }
   world.signer = world.options.signer;
   world.port = createPort(world.options);
   world.authorityReads = 0;
   const { authority, connectionAuthority, artifactAnchor, finalize, close } = world.port;
-  const walletSession = !countAuthority ? world.port : Object.freeze({ authority, artifactAnchor, finalize, close,
+  const counted = Object.freeze({ authority, artifactAnchor, finalize, close,
     connectionAuthority: (...args) => { world.authorityReads += 1; return connectionAuthority(...args); } });
+  const walletSession = world.trace ? world.trace.delegate(counted) : countAuthority ? counted : world.port;
   world.stages = await openSellerStages({ walletSession, participantImplementations: enrollment(), sellerClaim: world.signer.claim, listingPin: LISTING_PIN,
     retainedJob: () => null, maxConcurrent: 1 });
   if (nodeScript) node.reply = nodeScript;
@@ -96,7 +113,8 @@ export async function walletSessionWorld(t, { directory = privateDataDirectory(t
     return lock.held();
   } };
   // The stop check is synchronous: the session's payment-evidence adapter reads it before each approval ask.
-  world.finalize = (stopped = () => false) => world.stages.finalize({ dataDirectory: directory, stopped, stateLock: world.stateLock });
+  world.finalize = (stop = world.stopped) => world.stages.finalize({ dataDirectory: directory, stopped: world.trace ? world.trace.wrapStop(stop) : stop,
+    stateLock: world.stateLock });
   world.issuanceJournals = () => [COMPOSITION_JOURNAL, ARTIFACT_JOURNAL].filter((name) => existsSync(join(directory, name)));
   world.executeStages = () => node.reads.filter((read) => EXECUTE_STAGES.includes(read)).length;
   return world;
