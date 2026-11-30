@@ -36,6 +36,7 @@
 /scripts/release-checks.mjs @randomblocker
 /scripts/release-policy.json @randomblocker
 /scripts/release-identity.mjs @randomblocker
+/scripts/node-qualification-record.mjs @randomblocker
 /scripts/verify-package-lifecycle.mjs @randomblocker
 /scripts/verify-package.mjs @randomblocker
 /scripts/check-npm-advisories.mjs @randomblocker

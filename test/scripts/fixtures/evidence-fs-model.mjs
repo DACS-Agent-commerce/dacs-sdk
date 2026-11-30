@@ -3,15 +3,36 @@
 // Every directory has a visible namespace (what a running process sees) and a durable one (what
 // survives power loss). `link`, `unlink` and `mkdir` change only the visible namespace; a directory
 // `fsync` copies it to the durable one. A file `fsync` makes the file's content durable. A file whose
-// name is durable but whose content was never synchronized comes back empty.
+// name is durable but whose content was never synchronized comes back empty. Every node has a device,
+// an inode and a modification time, so a reader can tell a replaced or changed file from the one it
+// opened; a symbolic link is a node of its own that `lstat` reports and `O_NOFOLLOW` refuses to open.
+import { constants } from "node:fs";
 import { posix } from "node:path";
 
+const DEVICE = 1;
+let lastInode = 0;
+let lastChange = 0;
+const stamp = (node) => Object.assign(node, { ino: ++lastInode, mtimeMs: ++lastChange });
+
 function fileNode() {
-  return { kind: "file", content: Buffer.alloc(0), durableContent: Buffer.alloc(0) };
+  return stamp({ kind: "file", content: Buffer.alloc(0), durableContent: Buffer.alloc(0) });
 }
 
 function directoryNode() {
-  return { kind: "dir", visible: new Map(), durable: new Map() };
+  return stamp({ kind: "dir", visible: new Map(), durable: new Map() });
+}
+
+function linkNode(target) {
+  return stamp({ kind: "link", target });
+}
+
+// The metadata `lstat` and a handle's `stat()` report for `node`.
+function statsOf(node) {
+  const size = node.kind === "file" ? node.content.length : 0;
+  return {
+    dev: DEVICE, ino: node.ino, size, mtimeMs: node.mtimeMs,
+    isFile: () => node.kind === "file", isSymbolicLink: () => node.kind === "link",
+  };
 }
 
 function failure(code, path) {
@@ -24,6 +45,7 @@ export function createEvidenceFsModel() {
   const root = directoryNode();
   const operations = [];
   let dead;
+  let pause;
   const model = { operations, intercept: undefined };
 
   function resolveDirectory(path) {
@@ -50,6 +72,11 @@ export function createEvidenceFsModel() {
 
   async function operation(name, path, run, details = {}) {
     if (dead) throw dead;
+    if (pause?.read) {
+      const { gate } = pause;
+      pause = undefined;
+      await gate;
+    }
     operations.push({ operation: name, path, ...details });
     if (model.intercept !== undefined) await model.intercept(name, path, details);
     if (dead) throw dead;
@@ -66,7 +93,7 @@ export function createEvidenceFsModel() {
       directory.visible = new Map(directory.durable);
       for (const node of directory.visible.values()) {
         if (node.kind === "dir") keepDurable(node);
-        else node.content = Buffer.from(node.durableContent);
+        else if (node.kind === "file") node.content = Buffer.from(node.durableContent);
       }
     };
     keepDurable(root);
@@ -99,6 +126,51 @@ export function createEvidenceFsModel() {
     directory.visible.set(name, node);
     directory.durable.set(name, node);
   };
+  /** Makes `path` a symbolic link to `target`, visible and durable. */
+  model.symlink = (path, target) => {
+    const { directory, name } = split(path);
+    const node = linkNode(target);
+    directory.visible.set(name, node);
+    directory.durable.set(name, node);
+  };
+  /** Points `path` at a new file (a new inode) holding `bytes`; a handle already open keeps the old file. */
+  model.replaceLeaf = (path, bytes) => model.seedFile(path, bytes);
+  /**
+   * Pauses the next file operation after the next handle `read` of `path`. `reached` resolves once that
+   * read is done; the paused operation runs after `resume()`.
+   */
+  model.pauseAfterRead = (path) => {
+    let reach, resume;
+    const reached = new Promise((resolve) => { reach = resolve; });
+    const gate = new Promise((resolve) => { resume = resolve; });
+    pause = { path, reach, gate, read: false };
+    return { reached, resume };
+  };
+
+  // A handle on `node`: its `stat()`, a positioned `read` and `close()`.
+  function handleOn(path, node) {
+    return {
+      path, node,
+      stat: () => operation("stat", path, () => statsOf(node)),
+      read: (buffer, offset, length, position) => operation("read", path, () => {
+        const bytesRead = node.content.copy(buffer, offset, position, position + length);
+        if (pause?.path === path && !pause.read) {
+          pause.read = true;
+          pause.reach();
+        }
+        return { bytesRead };
+      }),
+      close: async () => {},
+    };
+  }
+
+  // The node `path` names, following a symbolic link at the leaf unless `flags` holds O_NOFOLLOW.
+  function openedNode(path, flags) {
+    const node = lookup(path);
+    if (node.kind !== "link") return node;
+    if (typeof flags === "number" && (flags & constants.O_NOFOLLOW) !== 0) throw failure("ELOOP", path);
+    return lookup(node.target);
+  }
 
   model.fs = {
     open: (path, flags) => operation("open", path, () => {
@@ -107,12 +179,14 @@ export function createEvidenceFsModel() {
         if (directory.visible.has(name)) throw failure("EEXIST", path);
         const node = fileNode();
         directory.visible.set(name, node);
-        return { path, node, close: async () => {} };
+        return handleOn(path, node);
       }
-      return { path, node: lookup(path), close: async () => {} };
+      return handleOn(path, openedNode(path, flags));
     }, { flags }),
+    lstat: (path) => operation("lstat", path, () => statsOf(lookup(path))),
     write: (handle, bytes) => operation("write", handle.path, () => {
       handle.node.content = Buffer.concat([handle.node.content, bytes]);
+      handle.node.mtimeMs = ++lastChange;
     }),
     fsync: (handle) => operation("fsync", handle.path, () => {
       if (handle.node.kind === "dir") handle.node.durable = new Map(handle.node.visible);
