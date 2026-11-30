@@ -415,10 +415,10 @@ type ConsumedArchive = { name: string; tarball: string; files: string[]; releasa
 type HookEntry = { phase: string; deadlineMs?: number; outputDirectory?: string; receiptsDirectory?: string; archives?: ConsumedArchive[] };
 type JobOptions = {
   hook?: HookPlan | false; inputs?: Record<string, string>; vars?: Record<string, string | undefined>;
-  runner?: Record<string, string | undefined>; npmVersion?: string; prepare?: (releaseSet: string) => void;
+  runner?: Record<string, string | undefined>; npmVersion?: string; npmFails?: boolean; prepare?: (releaseSet: string) => void;
 };
 type JobRun = {
-  status: number | null; stderr: string; codes: string[]; admitted: string[]; recorded: string[]; hook: HookEntry[]; scratchLeft: string[];
+  status: number | null; stderr: string; codes: string[]; admitted: string[]; recorded: string[]; hook: HookEntry[]; scratchLeft: string[]; npmCalls: number;
 };
 type World = { releaseSet: string; manifest: QualificationManifest; archives: { name: string; filename: string }[] };
 type Checkout = { root: string; head: string; source: ReleaseSource };
@@ -512,7 +512,8 @@ function runPublishJob(world: World, options: JobOptions = {}): JobRun {
   writeFileSync(log, "");
   writeFileSync(plan, JSON.stringify({ node: "fixture", consume: "write-receipts", graphs: "real", receipts: world.manifest.receiptLocks, log,
     ...(options.hook || {}) }));
-  const stubs: Record<string, string> = { npm: `echo ${options.npmVersion ?? PINNED_NPM}` };
+  const npmLog = join(run, "npm.log");
+  const stubs: Record<string, string> = { npm: `echo call >> ${shellQuote(npmLog)}\n${options.npmFails ? "exit 1" : `echo ${options.npmVersion ?? PINNED_NPM}`}` };
   if (options.hook !== false) stubs.node = `exec ${shellQuote(process.execPath)} --import ${shellQuote(HOOK_REGISTER)} "$@"`;
   const dispatch = dispatchOf(world.manifest.text, world.manifest.sha256);
   const environment = {
@@ -530,6 +531,7 @@ function runPublishJob(world: World, options: JobOptions = {}): JobRun {
     recorded: result.status === 0 ? stepsAfterAdmission() : [],
     hook: readFileSync(log, "utf8").split("\n").filter((line) => line !== "").map((line): HookEntry => JSON.parse(line)),
     scratchLeft: readdirSync(runnerTemp),
+    npmCalls: existsSync(npmLog) ? readFileSync(npmLog, "utf8").split("\n").filter((line) => line !== "").length : 0,
   };
 }
 
@@ -669,6 +671,32 @@ describe("release admission in the gated publish workflow", () => {
       const run = runPublishJob(world, row.job?.(world));
       expectRefusedBeforeUpload(run, row.code, row.label);
       expect(phaseCounts(run), row.label).toEqual(row.calls ?? NO_CALLS);
+    }
+  }, TABLE_TIMEOUT_MS);
+
+  it("a spent job budget or an unusable start time refuses with the timeout code before the checkout is read, whatever the checkout is", () => {
+    const starts: [string, string | undefined][] = [
+      ["an absent start time", undefined], ["a start time that is not decimal", "17e11"],
+      ["a start time in the future", String(Date.now() + 60 * 60_000)], ["a spent budget", String(Date.now() - 50 * 60_000)],
+      ["a budget spent by one second", String(Date.now() - 43 * 60_000 - 1000)],
+    ];
+    const settings: [string, JobOptions][] = [
+      ["a healthy checkout", {}], ["a failing npm", { npmFails: true }],
+      ["a runner temp that cannot be written", { runner: { RUNNER_TEMP: "/dacs-admission-no-such-runner-temp" } }],
+    ];
+    for (const [label, startedAt] of starts) {
+      for (const [setting, options] of settings) {
+        const name = `${label}, ${setting}`;
+        const run = runPublishJob(reviewed, { ...options, runner: { ...options.runner, DACS_PUBLISH_JOB_STARTED_AT: startedAt } });
+        expectRefusedBeforeUpload(run, "qualification_node_timeout", name);
+        expect(run.npmCalls, name).toBe(0);
+        expect(phaseCounts(run), name).toEqual(NO_CALLS);
+      }
+    }
+    for (const [mark, startedAt] of [["a recent start", startedRecently()], ["two minutes of budget left", String(Date.now() - 41 * 60_000)]]) {
+      const run = runPublishJob(reviewed, { runner: { DACS_PUBLISH_JOB_STARTED_AT: startedAt } });
+      expectAdmitted(run, reviewed, mark ?? "");
+      expect(run.npmCalls, mark).toBe(1);
     }
   }, TABLE_TIMEOUT_MS);
 
