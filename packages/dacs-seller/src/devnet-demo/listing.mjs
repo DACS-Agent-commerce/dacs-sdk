@@ -1,9 +1,52 @@
-import { canonicalize, contentHash, isAnchorReceipt, publishListingCore, sha256Hex } from '@kynesyslabs/dacs';
-import { verifyComponent } from '../dacs/listing.mjs';
+import { ARTIFACT_SEPARATORS, canonicalize, contentHash, isAnchorReceipt, isListing, publishListingCore, sameCanonicalClaimIdentity, sha256Hex, signedBytes } from '@kynesyslabs/dacs';
+import { logicalListingAddress, verifyComponent } from '../dacs/listing.mjs';
 import { assertKitOperationAdmitted } from '../kit-operation-guard.mjs';
+import { OperationError } from '../operations.mjs';
 import { isSellerCreatePass } from './create-pass.mjs';
 import { stopRequested, stopSignal } from './stop-request.mjs';
 import { signRetainedInPass } from './wallet-signature-pass.mjs';
+
+const unconfirmed = (detail, cause) => Object.assign(new OperationError('listing_publication_unconfirmed', `the published Listing is not confirmed: ${detail}`),
+  cause === undefined ? { detail } : { detail, cause });
+
+/**
+ * True when `listing` is a Standard Listing whose seller presents as `writer` and whose component signature is `writer`'s and
+ * verifies over its content hash. Pure: it reads nothing and calls no anchor, reader or wallet.
+ */
+export function signedListingValid(listing, writer) {
+  return isListing(listing) && sameCanonicalClaimIdentity(listing.seller?.identity?.presentedBy, writer) && sameCanonicalClaimIdentity(listing.signature?.signer, writer)
+    && verifyComponent({ signedBytes: signedBytes(ARTIFACT_SEPARATORS.Listing, contentHash(listing)), signature: listing.signature });
+}
+
+// True when the evidence's signed transaction text parses to `signedProjection`, canonically.
+function sameSignedTransaction(signedTransaction, signedProjection) {
+  try { return typeof signedTransaction === 'string' && canonicalize(JSON.parse(signedTransaction)) === canonicalize(signedProjection); } catch { return false; }
+}
+
+/**
+ * Reads `listing` back at `logicalAddress` through `reader` (a passive Listing reader) and accepts it only as the same signed
+ * Listing in its seller's finalized, established CREATE. `expectedReference` (`{ nativeAddress, transactionRef }`) and
+ * `signedProjection`, when not null, must match what the chain holds. Returns `{ reference, receipt, signedProjection }`.
+ * Throws OperationError `listing_publication_unconfirmed` with `detail` `listing-invalid`, `read-failed` (the read's error as
+ * `cause`), `absent`, `not-final`, `mismatch` or `reference-differs`. It writes nothing and never runs recovery.
+ */
+export async function authenticatedListingReadback({ reader, logicalAddress, listing, expectedReference, signedProjection }) {
+  const writer = listing?.seller?.identity?.presentedBy;
+  if (!signedListingValid(listing, writer) || logicalAddress !== logicalListingAddress(listing)) throw unconfirmed('listing-invalid');
+  let answer;
+  try {
+    answer = await reader.readPublishedListing({ logicalAddress, writer, signedProjection: signedProjection ?? undefined, nativeAddress: expectedReference?.nativeAddress });
+  } catch (cause) { throw unconfirmed('read-failed', cause); }
+  const receipt = answer?.receipt;
+  if (answer?.status !== 'present' || !isAnchorReceipt(receipt)) throw unconfirmed('absent');
+  if (receipt.state !== 'finalized' || receipt.observationDisposition !== 'established') throw unconfirmed('not-final');
+  if (receipt.logicalAddress !== logicalAddress || receipt.writer !== writer || receipt.contentHash !== contentHash(listing)
+      || !signedListingValid(answer.listing, writer) || canonicalize(answer.listing) !== canonicalize(listing)) throw unconfirmed('mismatch');
+  if (expectedReference !== null && (receipt.nativeAddress !== expectedReference.nativeAddress
+      || canonicalize(receipt.transactionRef) !== canonicalize(expectedReference.transactionRef))) throw unconfirmed('reference-differs');
+  if (signedProjection !== null && !sameSignedTransaction(answer.demosEvidence?.signedTransaction, signedProjection)) throw unconfirmed('mismatch');
+  return { reference: { nativeAddress: receipt.nativeAddress, transactionRef: receipt.transactionRef }, receipt, signedProjection };
+}
 
 /**
  * Publish a signed Listing only after its signature verifies for the seller and fresh authenticated final readback; sign receives
