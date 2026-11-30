@@ -107,8 +107,10 @@ const ROUTES = {
   '/dacs/v1/bundles/buyer-copy': (agent, body, options) => agent.confirmBuyerCopy(body, options),
 };
 // The routes whose successful answers may carry publicSignedCreates. The buyer
-// takes pointers only from these answers, and the host's callback adds one only
-// to the commit answer (public-signed-creates.mjs). The buyer never reads the
+// takes pointers only from these answers. The host's callback adds the
+// commitment's signed CREATE to the commit answer, and the Deliverable's to a
+// payments answer that reports its delivery ready (public-signed-creates.mjs).
+// The buyer never reads the
 // answer to /dacs/v1/commitments/signature (DACS_COMMIT_ON_SIGNATURE=on sends it
 // without waiting); its commitment pointer comes with the ordinary commit answer
 // that follows its own Agreement readback, so the early route is not pointed.

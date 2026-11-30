@@ -289,8 +289,9 @@ function admitListener(listener, listing) {
 // The host runs in KIT_TP1_VET_MODE only: a `demDeliveryContext` made in another
 // mode is refused with a TypeError (code `vet_mode_mismatch`) before the lock.
 // `publishSignedCreates: true` (default false) puts the seller's own retained signed
-// CREATE of a job's commitment, read from `artifactAnchor.retainedSignedCreate`, in
-// the commit answer. A value that is not a boolean, and `true` over an anchor without
+// CREATEs, read from `artifactAnchor.retainedSignedCreate`, in its answers: the job's
+// commitment in the commit answer, and the job's Deliverable in a payments answer
+// that reports its delivery ready. A value that is not a boolean, and `true` over an anchor without
 // `retainedSignedCreate`, are refused with a TypeError before the lock.
 // The startup errors include the binding's own (`tp1_*`, with the reader's
 // error kept as the cause; `tp1_authority_timeout` after 10,000 ms), which come
