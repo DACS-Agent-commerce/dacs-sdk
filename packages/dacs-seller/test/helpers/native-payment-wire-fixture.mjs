@@ -42,6 +42,7 @@ import { SELLER_REQUIREMENT } from '../../src/devnet-demo/agreement-context.mjs'
 
 const AUTHORITY = 'TEST-native-payment-wire';
 const PAYMENTS_PATH = '/dacs/v1/payments';
+const COMMITMENTS_PATH = '/dacs/v1/commitments';
 const CLIENT_TIMEOUT_MS = 60_000;
 const JOURNAL_LEASE_MS = 300_000;
 const DELEGATION_MS = 21_600_000;
@@ -88,8 +89,21 @@ let jobSequence = 0;
  * `contextSessionState`, when given, is the host's session-state capability (by default the host has none). `closeJob(p, state)` stops the
  * host, has the transport store observe `state` for the job through its own reader, which writes the job's terminal closure, and starts
  * the host again; it returns the store's answer. `closure(p)` is the closure the store keeps for the job, or `null`.
+ *
+ * `publishSignedCreates` is passed to the host as given; a world that does not name it starts the host with `true`, and a named
+ * `undefined` leaves the host option out. `answers` logs every host answer as `{ path, status, text }`. `purchase({ commit: false })` stops
+ * after the Agreement; `p.commit({ lapse })` sends one signed commit request (after the open attempt's lease unless `lapse: false`) and
+ * returns `{ status, text, body }`; `p.committed` is the commit answer the client parsed in `purchase()`; `p.storedCommitAnswer()` is the
+ * text the wire journal keeps as the job's completed commit answer, or `null`, and `p.storedPaymentAnswer()` the same for its payments
+ * answer. `lookupWith(fn)` answers the host anchor's
+ * `retainedSignedCreate` with `fn` from now on, `lookupWith(false)` leaves the method off the anchor from the next start, and
+ * `lookupWith(null)` gives back the real one; the world's own reads keep the real anchor. `buyerReader` is the finalized reader a buyer's
+ * commitment readback can use, and `createsAt(address)` counts the CREATEs the node applied at an address.
  */
-export async function nativePaymentWorld(t, { directories = null, retained = null, onEvent = () => {}, contextSessionState = null } = {}) {
+export async function nativePaymentWorld(t, worldOptions = {}) {
+  const { directories = null, retained = null, onEvent = () => {}, contextSessionState = null } = worldOptions;
+  const publishSignedCreates = Object.hasOwn(worldOptions, 'publishSignedCreates') ? worldOptions.publishSignedCreates : true;
+  let afterPaymentObservation = worldOptions.afterPaymentObservation ?? null;
   const sellerKey = walletOf(17), buyerKey = walletOf(12);
   const sessionKey = walletOf(3);
   let wallClock = T0, advancedMs = 0;
@@ -187,6 +201,15 @@ export async function nativePaymentWorld(t, { directories = null, retained = nul
     counts.resends++;
     node.receive(JSON.stringify(signedTransaction));
   };
+  // A buyer offers only the signed fields of a CREATE (hash, content and signatures); the finality oracle keeps the whole projection the
+  // seller's anchor retained, unsigned extras included. The buyer's reader reads with that projection when the signed fields are the same.
+  const signedFields = ({ hash, content, signature, ed25519_signature: dual }) => core.canonicalize({ hash, content, signature, dual: dual === undefined || dual === '' ? null : dual });
+  const observedAs = (logicalAddress, offered) => {
+    const row = new Map(finalized.retain()).get(logicalAddress);
+    return row !== undefined && signedFields(row.signedProjection) === signedFields(offered) ? row.signedProjection : offered;
+  };
+  const buyerReader = { read: (address, options) => finalized.read(address, { ...options, signedProjection: observedAs(address, options.signedProjection) }),
+    verifyReceipt: (input) => finalized.verifyReceipt({ ...input, signedProjection: observedAs(input.logicalAddress, input.signedProjection) }) };
   const readerFor = (kind) => (kind === 'FinalityCommitmentRecord' ? finalized : node.reader);
   anchors.controls.reader = { read: (address, options) => readerFor(options?.expectedArtifactKind).read(address, options),
     verifyReceipt: (input) => readerFor(input.artifactKind).verifyReceipt(input) };
@@ -266,8 +289,22 @@ export async function nativePaymentWorld(t, { directories = null, retained = nul
   const lockedJobs = () => readStore(join('seller', 'seller-state.sqlite'), [], (db) => db.prepare('SELECT job FROM seller_locks ORDER BY job').all().map((row) => row.job));
   const rails = { authority: railSteward().railAuthority() };
   const hosts = [];
-  // Every request reaches the host under the Host its Listing's endpoint names.
-  const hostFetch = fetchAsHost({ authority: new URL(listing.seller.publicEndpoint).host });
+  // Every request reaches the host under the Host its Listing's endpoint names, and every answer is logged.
+  const listingFetch = fetchAsHost({ authority: new URL(listing.seller.publicEndpoint).host });
+  const answers = [];
+  const hostFetch = async (input, init) => {
+    const response = await listingFetch(input, init);
+    answers.push({ path: new URL(input).pathname, status: response.status, text: await response.clone().text() });
+    return response;
+  };
+  // The anchor the host is given: the real one, except for its `retainedSignedCreate` while a test replaces or removes it.
+  let lookup = null;
+  const hostAnchor = () => {
+    const real = artifactAnchor;
+    const { retainedSignedCreate, ...rest } = real;
+    if (lookup === false) return Object.freeze(rest);
+    return Object.freeze({ ...rest, retainedSignedCreate: (input) => (typeof lookup === 'function' ? lookup(input) : retainedSignedCreate(input)) });
+  };
   t.after(async () => {
     try { for (const running of hosts) await running.close(); } finally {
       wallet.close();
@@ -279,8 +316,9 @@ export async function nativePaymentWorld(t, { directories = null, retained = nul
     nativePaymentEvidence: createNativePaymentEvidenceConsumer({ rpcUrl: node.rpcUrl, fetchImpl: node.fetchImpl, anchorEvidence: wallet.anchorEvidence, now: clock }),
     reconcilePaymentEvidence: wallet.reconcilePaymentEvidence, demDeliveryContext,
     nativeDemDelivery: createDevnetDemoDeliveryCapability({ authority: AUTHORITY, anchor: { ...artifactAnchor, authority: AUTHORITY }, deliveryEvidenceEnabled: true }),
-    railAuthority: rails.authority, sessionAdmission: admission.sessionAdmission, ...hostAuthority(), listener: proxyListener({ publicOrigin: listing.seller.publicEndpoint }), now: clock, artifactAnchor, dataDirectory,
-    receiptFeeCeilings: RECEIPT_FEE_CEILINGS });
+    railAuthority: rails.authority, sessionAdmission: admission.sessionAdmission, ...hostAuthority(), listener: proxyListener({ publicOrigin: listing.seller.publicEndpoint }), now: clock, artifactAnchor: hostAnchor(), dataDirectory,
+    receiptFeeCeilings: RECEIPT_FEE_CEILINGS, ...(publishSignedCreates === undefined ? {} : { publishSignedCreates }),
+    ...(afterPaymentObservation === null ? {} : { afterPaymentObservation }) });
   const start = async () => { const running = await startSellerHost(capabilities()); hosts.push(running); return running; };
   let host = await start();
   // The commitment the buyer attaches to a request: the seller's CREATE as the node and its finality reader show it.
@@ -306,11 +344,23 @@ export async function nativePaymentWorld(t, { directories = null, retained = nul
       notBefore: T0 - SESSION_NOT_BEFORE_SKEW_MS, expiresAt: T0 + DELEGATION_MS, profile };
     return { payload, signature: buyerKey.sign(Buffer.from(DACS_SELLER_HTTP_DOMAINS.delegation + core.canonicalize(payload))).toString('base64url') };
   };
-  const purchase = async ({ resume = null } = {}) => {
+  // The text the wire journal keeps as the completed answer of the job's operation at `path`, or null.
+  const storedAnswer = (jobId, path) => {
+    const view = inspectWireOperation(openWireRequestJournal(join(dataDirectory, 'wire-journal'), { leaseMs: JOURNAL_LEASE_MS, clock }), { seller: sellerKey.claim, jobId, path });
+    return view.state === 'completed' ? view.outcome.text : null;
+  };
+  // Sends the exact bytes of a signed request to `path` and returns the status and the body the seller signed.
+  const postTo = async (path, { header, text }) => {
+    const response = await hostFetch(`${host.url}${path}`, { method: 'POST', headers: { 'content-type': 'application/json', [DACS_SELLER_HTTP_HEADER]: header }, body: text });
+    const answerText = await response.text();
+    return { status: response.status, text: answerText, body: JSON.parse(answerText) };
+  };
+  const purchase = async ({ resume = null, commit = true } = {}) => {
     const jobId = resume ?? `01J8N4YV7YVYQ4DB7M8T${String(++jobSequence).padStart(6, '0')}`;
     const plan = core.createFixedPriceAgreementSigningPlan(core.deriveFixedPriceAgreement(await vettedInput(jobId)));
     const client = () => signedBuyerClient({ url: host.url, timeoutMs: CLIENT_TIMEOUT_MS, fetchImpl: hostFetch, authentication: wireAuthentication(
       { buyer: buyerKey, seller: sellerKey, listingPin: pin, clock, evidenceFor, readCommitmentReceipt, publicEndpoint: listing.seller.publicEndpoint }, () => plan.agreementHash) });
+    let committed;
     if (resume === null) {
       const buyerContribution = await core.createFixedPriceAgreementSignatureContribution(plan, 'buyer', { party: buyerKey.claim, algorithm: 'ed25519', sign: buyerKey.sign });
       const material = { proposalVersion: '1', plan, buyerContribution }, proposal = { ...material, proposalHash: core.sha256Hex(core.canonicalize(material)) };
@@ -318,7 +368,10 @@ export async function nativePaymentWorld(t, { directories = null, retained = nul
       const answer = await client().propose({ proposal, transportIdentity, buyerIdentityBundle: await buyerBundleFor(jobId) });
       assert.equal(answer.disposition, 'complete', `the seller signs the vetted Agreement: ${JSON.stringify(answer)}`);
       agreements.set(core.fixedPriceAgreementLogicalAddress(jobId), await core.finalizeFixedPriceAgreementContributions(plan, [buyerContribution, answer.contribution], seller.contributionVerifier));
-      assert.equal((await client().commit(jobId)).status, 'committed');
+      if (commit) {
+        committed = await client().commit(jobId);
+        assert.equal(committed.status, 'committed');
+      }
     }
     const agreement = agreements.get(core.fixedPriceAgreementLogicalAddress(jobId));
     const payout = agreement.terms.payoutBindings[0], amountOs = demToOs(agreement.terms.price.amount);
@@ -333,13 +386,16 @@ export async function nativePaymentWorld(t, { directories = null, retained = nul
       return { header, text, delegation };
     };
     // Sends the exact bytes of a signed request, as often as it is called, and returns the status and the body the seller signed.
-    const post = async ({ header, text }) => {
-      steps.push({ step: 'request' });
-      const response = await hostFetch(`${host.url}${PAYMENTS_PATH}`, { method: 'POST', headers: { 'content-type': 'application/json', [DACS_SELLER_HTTP_HEADER]: header }, body: text });
-      const answerText = await response.text();
-      return { status: response.status, text: answerText, body: JSON.parse(answerText) };
+    const post = (signed) => { steps.push({ step: 'request' }); return postTo(PAYMENTS_PATH, signed); };
+    // One signed commit request, by default after the open attempt's lease.
+    const commitRequest = async ({ lapse = true } = {}) => {
+      if (lapse) retrySeam.beforeRetry();
+      const body = { jobId }, text = JSON.stringify(body);
+      const buyerWire = await wireBuyer({ buyer: buyerKey, seller: sellerKey, listingPin: pin, clock, evidenceFor, readCommitmentReceipt, publicEndpoint: listing.seller.publicEndpoint });
+      return postTo(COMMITMENTS_PATH, await buyerWire.signRequest(COMMITMENTS_PATH, body, { jobId, agreementHash: plan.agreementHash, text }));
     };
     return { jobId, agreement, agreementHash: plan.agreementHash, payout, amountOs, sign, post, send: async (txHash, options) => post(await sign(txHash, options)),
+      commit: commitRequest, committed, storedCommitAnswer: () => storedAnswer(jobId, COMMITMENTS_PATH), storedPaymentAnswer: () => storedAnswer(jobId, PAYMENTS_PATH),
       pay: () => node.pay({ from: buyerKey.address, to: payout.payeeAddress, amountOs }),
       claim: async (txHash) => { retrySeam.beforeRetry(); steps.push({ step: 'request' }); try { return await client().submitPayment({ jobId, txHash, payerPayingKey: buyerKey.claim, nativePaymentEvidence: NATIVE_PAYMENT_EVIDENCE }); }
         catch (error) { return { error: error.code, status: error.status, causeCode: error.causeCode }; } } };
@@ -393,6 +449,9 @@ export async function nativePaymentWorld(t, { directories = null, retained = nul
     agreements: [...agreements], inputs: [...inputs], buyerBundles: [...buyerBundles] });
   return { node, anchors, artifactAnchor, purchase, restart, closeJob, closure, retain, faults, counts, dataDirectory, listing, sellerKey, buyerKey, advance, host: () => host,
     hold, steps, lockedJobs, snapshot, leaseMs: JOURNAL_LEASE_MS, leaseUntil: openLeaseUntil, clock, grantedReceipts,
+    answers, buyerReader, createsAt, lookupWith: (replacement) => { lookup = replacement; },
+    /** Sets the host's post-observation callback from the next start; `null` removes it. */
+    observeWith: (callback) => { afterPaymentObservation = callback; },
     /** For each payment request sent so far, the jobs whose durable lock was held at each read of the transfer the seller made for it. */
     transferReads: () => steps.reduce((requests, entry) => {
       if (entry.step === 'request') requests.push([]);

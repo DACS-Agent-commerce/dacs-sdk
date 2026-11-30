@@ -40,6 +40,7 @@ const SEPARATELY_PROBED_GUARD_ENTRIES = ['complete', 'terminalSession', 'sellerW
 // The entries each module guards, named as the error's `entry` (51-2, 51-3).
 const GUARD_SITES = {
   'src/host.mjs': ['startSellerHost'],
+  'src/cli/listing-publish.mjs': ['runListingPublish'],
   'src/dacs/seller-agent.mjs': ['createSellerAgent'],
   'src/dacs/seller-admission-transaction.mjs': ['begin', 'runningCheck', 'reserveContext', 'complete', 'compensate'],
   'src/dacs/seller-challenge-ledger.mjs': ['issue'],

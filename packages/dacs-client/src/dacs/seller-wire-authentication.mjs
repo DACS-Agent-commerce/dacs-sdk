@@ -3,6 +3,7 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
 import { signWireRequest, signExplicitCreateResume, verifyWireResponse, wireRequestHash, WireError, isPublicEndpoint, isReadRoute, DACS_SELLER_HTTP_LIMITS, DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
 import { assertPurchaseActionsAdmitted } from './action-admission.mjs';
+import { brandWireWrapper, isBrandedBinding, isKeylessBoundary } from './keyless-brands.mjs';
 import { OperationError } from '../client-errors.mjs';
 const CLAIM = /^did:demos:agent:[0-9a-f]{64}$/;
 // The wire's CONTINUING_PATHS (discovery.ts) is not a public export; the wire-continuation-evidence test compares this set with it.
@@ -14,10 +15,12 @@ const PROOF_NONCE_BYTES = 32;
 const EVIDENCE_MEMBERS = ['commitment', 'agreement', 'signedListing'];
 const evidenceMembers = (kept) => Object.fromEntries(EVIDENCE_MEMBERS.filter((member) => kept?.[member] !== undefined).map((member) => [member, kept[member]]));
 // Each signature is an effect of its own: every request is signed again with a fresh nonce, so it gets its own operation and lane.
-function requestOperation(binding) {
+// `approval` holds a keyless request's approval reference and whether it carries payment evidence.
+function requestOperation(binding, approval) {
   const operationId = `seller-request:${randomUUID()}`;
-  return { operationId, lane: operationId, kind: 'wire', paidWrite: false, pinVersion: binding.profile.pinVersion };
+  return { operationId, lane: operationId, kind: 'wire', paidWrite: false, pinVersion: binding.profile.pinVersion, ...approval };
 }
+const resumeForbidden = () => new OperationError('keyless_explicit_resume_forbidden', 'a keyless seller transport signs no explicit resume; nothing was signed or sent');
 
 /**
  * Returns a wire request signer and async response verifier using the kept job and current admission.
@@ -30,23 +33,33 @@ function requestOperation(binding) {
  * `assertNotStopped(path)` (optional) is the host stop check: it runs after each hold check, at request entry and in the step that ends at the session signature, and throws to refuse.
  * Rejects with wire errors, profile_not_admitted or the host stop's refusal (writes_stopped, stop_check_failed, stop_check_invalid); malformed configuration throws TypeError, and a missing delegation throws OperationError(seller_delegation_unavailable). No transport is invoked.
  * `request` takes optional `{ signal, checkDeadline }` guards for one absolute deadline: once it aborts, the session signer is not called and a late signature is dropped.
+ * On a keyless effect boundary (one from `createKeylessEffectBoundary`) the wire also needs `approvalRef` `{ purchaseId, rev }`, the retained signed delegation's
+ * revision, and `admission.binding` must be the binding object that boundary was built with: without them it throws OperationError(approval_missing) or
+ * TypeError(admission_required). Every request then carries `approvalRef` and `needsApproval` (true when it is signed with commitment evidence), `sessionSigner`
+ * must come from the boundary's guarded registry, read routes are refused too once the delegation expired, and no explicit resume is signed
+ * (`assertResumeAllowed` and `resumeProof` refuse with OperationError(keyless_explicit_resume_forbidden)).
  */
-export function createSellerWireAuthentication({ admission, sessionSigner, delegation, seller, publicEndpoint, endpointProof, job, evidence, effectBoundary, assertNotStopped = () => {}, now = () => Date.now() }) {
+export function createSellerWireAuthentication({ admission, sessionSigner, delegation, seller, publicEndpoint, endpointProof, job, evidence, effectBoundary, approvalRef, assertNotStopped = () => {}, now = () => Date.now() }) {
   if (typeof effectBoundary?.signerFor !== 'function') throw new TypeError('effect_boundary_required');
   if (!admission?.binding || typeof admission.currentLocal !== 'function') throw new TypeError('admission_required');
   if (!CLAIM.test(sessionSigner?.claim) || typeof sessionSigner?.sign !== 'function' || !CLAIM.test(seller)
     || !isPublicEndpoint(publicEndpoint) || !job?.jobId || !job.listingPin || !job.profile || typeof now !== 'function') throw new TypeError('seller_wire_configuration_invalid');
   if (!delegation?.payload || typeof delegation.signature !== 'string') throw new OperationError('seller_delegation_unavailable', 'a retained wallet-signed session delegation is required');
+  const keyless = isKeylessBoundary(effectBoundary);
+  if (keyless && !isBrandedBinding(admission.binding)) throw new TypeError('admission_required');
+  if (keyless && approvalRef === undefined) throw new OperationError('approval_missing', 'a keyless seller request needs the approval reference of its retained delegation; nothing was signed');
   const { binding, currentLocal } = admission;
   // The session signer for one route. The wire awaits its binding and proof checks before it calls sign, so admission, the connection
-  // and the delegation's expiry (readback routes excepted) are read again in the same step as the signature.
+  // and the delegation's expiry (readback routes excepted, except on a keyless boundary) are read again in the same step as the signature.
   // A caller's deadline stops the signer from being called, and a signature that arrives after it is dropped.
-  const signerFor = (path, localDigest, retainedDelegation, { signal, checkDeadline }) => ({ claim: sessionSigner.claim, async sign(bytes) {
+  // A keyless boundary takes only a signer the wire branded over a key of its own guarded registry.
+  const branded = (signer) => (keyless ? brandWireWrapper(signer, sessionSigner) : signer);
+  const signerFor = (path, localDigest, retainedDelegation, { signal, checkDeadline }) => branded({ claim: sessionSigner.claim, async sign(bytes) {
     signal?.throwIfAborted(); checkDeadline();
     assertPurchaseActionsAdmitted();
     assertNotStopped(path);
     if (canonicalize(currentLocal()) !== localDigest) throw new OperationError('tp1_local_binding_changed', 'the actor connection changed before signing');
-    if (!isReadRoute(path) && now() >= retainedDelegation.payload.expiresAt) throw new WireError('peer_delegation_expired', 500);
+    if ((keyless || !isReadRoute(path)) && now() >= retainedDelegation.payload.expiresAt) throw new WireError('peer_delegation_expired', 500);
     signal?.throwIfAborted(); checkDeadline();
     const signature = await sessionSigner.sign(bytes);
     signal?.throwIfAborted(); checkDeadline();
@@ -68,7 +81,8 @@ export function createSellerWireAuthentication({ admission, sessionSigner, deleg
       signal?.throwIfAborted(); checkDeadline();
       const local = currentLocal(), retainedDelegation = JSON.parse(JSON.stringify(delegation));
       // The effect boundary's signer runs the final stop check, then admission and the connection, before it calls the route's session signer.
-      const signer = effectBoundary.signerFor(requestOperation(binding), signerFor(path, canonicalize(local), retainedDelegation, { signal, checkDeadline }), { transient: true });
+      const approval = keyless ? { approvalRef, needsApproval: kept !== undefined } : {};
+      const signer = effectBoundary.signerFor(requestOperation(binding, approval), signerFor(path, canonicalize(local), retainedDelegation, { signal, checkDeadline }), { transient: true });
       const signed = await signWireRequest({ binding, local, signer, delegation: retainedDelegation, endpointProof, publicEndpoint, path, jobId, text, seller, ...evidenceMembers(kept),
         job: { listingPin: job.listingPin, agreementHash, profile: job.profile, ...(bootstrap || job.deadline === undefined ? {} : { deadline: job.deadline }) }, now: now() });
       // The wire builds the expiry from the clock read above, before its awaited authority reads; a slow read can leave the request already expired.
@@ -80,8 +94,10 @@ export function createSellerWireAuthentication({ admission, sessionSigner, deleg
      * `x-dacs-seller-resume` header. The proof names that request's hash and lives no longer than the request or the wire's
      * signed lifetime. Rejects with the wire's `explicit_resume_invalid` for a route that is not an effect route, with
      * `profile_not_admitted` while purchases are held, and with the signer's own refusals. It takes the same deadline guards as `request`.
+     * On a keyless boundary it rejects with OperationError(keyless_explicit_resume_forbidden) before anything is signed.
      */
     async resumeProof({ payload }, { signal, checkDeadline = () => {} } = {}) {
+      if (keyless) throw resumeForbidden();
       signal?.throwIfAborted(); checkDeadline();
       assertPurchaseActionsAdmitted();
       assertNotStopped(payload.path);
@@ -91,6 +107,10 @@ export function createSellerWireAuthentication({ admission, sessionSigner, deleg
         expiresAt: Math.min(payload.expiresAt, time + DACS_SELLER_HTTP_LIMITS.maxSignedLifetimeMs), profile: payload.profile },
       // The session key signs for the buyer the request names; the wire checks the proof's signer is that buyer.
       { signer: { ...signerFor(payload.path, canonicalize(local), retainedDelegation, { signal, checkDeadline }), claim: payload.buyer }, binding, local, now: time });
+    },
+    /** Throws OperationError(keyless_explicit_resume_forbidden) on a keyless boundary, which signs no explicit resume; returns nothing otherwise. */
+    assertResumeAllowed() {
+      if (keyless) throw resumeForbidden();
     },
     async verifyResponse(payload, { header, status, body }) {
       return verifyWireResponse(payload, { binding, local: currentLocal(), header, status, body, now: now() });

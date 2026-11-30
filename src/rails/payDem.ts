@@ -2733,9 +2733,10 @@ export function requireUnjournaledOptOut(allowUnjournaled: boolean | undefined):
  * and the rail's own read of the node's transaction record agree with the
  * reconciled success. When history records a success and reconciliation
  * reports a permanent failure, it throws and the payment stays unresolved.
- * A repeat of a success this bridge returned before, and a durable success it
- * re-authenticates after a restart, get the same two reads before they are
- * returned; without `opts.readPreparedTransfers` they are withheld.
+ * A repeat of a success this bridge returned before, a durable success it
+ * re-authenticates after a restart, and a success the store reconciles for an
+ * expired unfinished intent get the same two reads before they are returned;
+ * without `opts.readPreparedTransfers` they are withheld.
  *
  * The rail must be built with `journalPreparedTransfer`, so a crash after the
  * broadcast leaves the signed hash to recover from. A rail without one is
@@ -2773,11 +2774,12 @@ export function payDemSettle(
     /**
      * Returns the entries the rail's `journalPreparedTransfer` stored for a
      * settlement key. A request carrying `priorAttempts`, a repeat of a success
-     * this bridge remembers, and a durable success the bridge re-authenticates
-     * after a restart each get a success only when one entry for the hash binds
-     * this job and the rail's own node read confirms it with the payer's debit;
-     * without this reader every such success is withheld. A fresh payment does
-     * not need it.
+     * this bridge remembers, a durable success the bridge re-authenticates
+     * after a restart, and the store's reconcile of an expired unfinished
+     * intent each get a success only when one entry for the hash binds this job
+     * and the rail's own node read confirms it with the payer's debit; without
+     * this reader every such success is withheld. A fresh payment does not
+     * need it.
      */
     readPreparedTransfers?: (settlementKey: string) => Promise<readonly PayDemPreparedTransfer[]>;
   },
@@ -3125,6 +3127,10 @@ export function payDemSettle(
         authenticatedResults.set(key, { context, result: captured });
         return captured;
       };
+      // The store calls this for an expired intent whose outcome was never
+      // written, and persists what it returns. A success is bound to the job's
+      // prepared transfer and the node's debit first; a refused binding throws,
+      // so the store persists nothing and the payment stays unresolved.
       const reconcileForStore: SettlementReconcile | undefined = reconcile === undefined
         ? undefined
         : async (reconcileKey) => {
@@ -3135,7 +3141,7 @@ export function payDemSettle(
             }
             const found = await reconcile(context);
             if (found === null) return null;
-            const captured = capturePayDemReconciliation(found, context);
+            const captured = await authenticateRetained(capturePayDemReconciliation(found, context), context);
             authenticatedResults.set(key, { context, result: captured });
             return captured;
           };

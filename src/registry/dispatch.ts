@@ -79,7 +79,8 @@ export interface RailDispatchOptions {
     reconcile?: PayDemSettlementReconcile;
     /**
      * The journal entries `journalPreparedTransfer` stored for a settlement
-     * key. Without it, a recovery that carries history never reports success.
+     * key. Without it, no recovered payment reports success: neither a recovery
+     * that carries history nor an expired unfinished intent.
      */
     readPreparedTransfers?: (settlementKey: string) => Promise<readonly PayDemPreparedTransfer[]>;
     inclusionTimeoutMs?: number;

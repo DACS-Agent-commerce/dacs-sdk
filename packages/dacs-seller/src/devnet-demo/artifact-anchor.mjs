@@ -1,5 +1,6 @@
 import { verifyComponent } from '../dacs/listing.mjs';
 import { isDevnetPurchasedReport } from './deliverable.mjs';
+import { signedListingValid } from './listing.mjs';
 import { boundedResolutionValue, resolveWithDeadline } from '../util/bounded-resolution.mjs';
 import { createImmutableReadbacks } from '../util/immutable-readbacks.mjs';
 import { reportNativeRefusal } from '../dacs/native-observation-evidence.mjs';
@@ -32,7 +33,6 @@ import {
   contentHash,
   isCompositeVerificationRecord,
   isFinalityCommitmentRecord,
-  isListing,
   isCanonicalJobId,
   logicalToStorageProgramName,
   sha256Hex,
@@ -84,8 +84,8 @@ const RESEND_UNAUTHORIZED=Object.freeze({status:'rejected',reason:'a resend need
 const UNSENT_RECOVERY_STAGE='unsent';
 // The codes a stop gives inside runCreate: the kit boundary and the pass (seller_stopped), the client boundary (writes_stopped).
 const STOP_REFUSALS=new Set(['seller_stopped','writes_stopped']);
-// The kit effect boundary's lane of every wallet CREATE and resend this anchor runs through runCreate.
-const SELLER_WALLET_LANE='seller-wallet';
+/** The kit effect boundary's lane of every wallet CREATE and resend this anchor runs through runCreate. */
+export const SELLER_WALLET_LANE='seller-wallet';
 // The refusal of a read's resend options, or null when they are usable.
 const resendOptionsRefusal=({resend,authorizeResend})=>typeof resend!=='boolean'?RESEND_OPTION_REFUSED:resend&&typeof authorizeResend!=='function'?RESEND_UNAUTHORIZED:null;
 // The nonce reply has a byte cap before decoding in the source, and a
@@ -116,7 +116,7 @@ function artifactValid(kind,value,writer,expectedSigner=writer,vetMode=SELLER_FU
   if(kind!=='Listing' && !isCanonicalJobId(value?.jobId)) return false;
   const signed=(separator,signer)=>sameCanonicalClaimIdentity(value?.signature?.signer,signer)
     && verifyComponent({signedBytes:signedBytes(separator,contentHash(value)),signature:value.signature});
-  if(kind==='Listing') return isListing(value) && sameCanonicalClaimIdentity(value.seller?.identity?.presentedBy,writer) && signed(ARTIFACT_SEPARATORS.Listing,writer);
+  if(kind==='Listing') return signedListingValid(value,writer);
   if(kind==='CompositeVerificationRecord') return isCompositeVerificationRecord(value)
     && (vetMode===SELLER_FULFILMENT_VET_MODES.tp1G3Orchestrator||!sameCanonicalClaimIdentity(value.evaluatedParty,writer)
       ? sameCanonicalClaimIdentity(expectedSigner,writer) : !sameCanonicalClaimIdentity(expectedSigner,writer))

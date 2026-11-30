@@ -38,6 +38,26 @@ export type OwnedAnchorScan =
   | { status: "indeterminate"; reason: string };
 
 /**
+ * A read-only scan for an explicit owner: no connected wallet is needed. A
+ * search that finds more than `maxCandidates` programs is `indeterminate`.
+ */
+export interface OwnedAnchorScanOptions {
+  /** The owner whose anchors are kept, in any 0x and hex-case spelling. */
+  expectedOwner: string;
+  /** The most candidates a complete scan may hold, from 1 to 99. */
+  maxCandidates: number;
+}
+
+/**
+ * @internal An owner address in one spelling. Demos APIs are inconsistent
+ * about the cosmetic 0x prefix; ownership is a byte identity, so owners are
+ * compared by their lowercase hex payload rather than their wire spelling.
+ */
+export function normalizeAnchorOwner(owner: string): string {
+  return owner.trim().toLowerCase().replace(/^0x/, "");
+}
+
+/**
  * Classify a name resolution from the per-candidate owner-confirmation outcomes.
  *
  *  - `present`       — a candidate is confirmed owned by `expectedOwner`.
@@ -53,17 +73,12 @@ export function classifyAnchorResolution(
   outcomes: CandidateOutcome[],
   expectedOwner: string,
 ): AnchorResolution {
-  // Demos APIs are inconsistent about the cosmetic 0x prefix. Ownership is a
-  // byte identity, so compare the canonical hex payload rather than its wire
-  // spelling while retaining fail-closed behavior for unreadable candidates.
-  const normalizeOwner = (owner: string) =>
-    owner.trim().toLowerCase().replace(/^0x/, "");
-  const want = normalizeOwner(expectedOwner);
+  const want = normalizeAnchorOwner(expectedOwner);
   const matches = outcomes.filter(
     (o) =>
       !o.error &&
       o.owner != null &&
-      normalizeOwner(o.owner) === want,
+      normalizeAnchorOwner(o.owner) === want,
   );
   if (matches.length > 1) {
     return {

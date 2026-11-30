@@ -42,10 +42,12 @@ import {
 } from "./demosWriteEvidence.js";
 import {
   classifyAnchorResolution,
+  normalizeAnchorOwner,
   type AnchorResolution,
   type CandidateOutcome,
   type OwnedAnchor,
   type OwnedAnchorScan,
+  type OwnedAnchorScanOptions,
 } from "./anchorResolution.js";
 import type {
   AnchorAttemptReceipt,
@@ -835,7 +837,7 @@ export class DemosAdapter implements SubstrateAdapter {
    * genuine absence. Immutable publication must fail closed, so this adapter
    * uses the same public nodeCall request while preserving failures. Each
    * page reply is byte-bounded before decode, limited to one page of items and
-   * given a deadline (see requestStorageSearchPage).
+   * given a deadline (see searchStorageProgramsPage).
    */
   private async searchStorageProgramsByName(
     query: string,
@@ -843,56 +845,13 @@ export class DemosAdapter implements SubstrateAdapter {
   ): Promise<StorageProgramListItem[]> {
     const found = new Map<string, StorageProgramListItem>();
     for (let page = 0; page < STORAGE_SEARCH_MAX_PAGES; page += 1) {
-      const offset = page * STORAGE_SEARCH_PAGE_SIZE;
-      const payload = await this.requestStorageSearchPage(
-        JSON.stringify({
-          method: "nodeCall",
-          params: [
-            {
-              message: "searchStoragePrograms",
-              data: {
-                query,
-                options: {
-                  exactMatch,
-                  limit: STORAGE_SEARCH_PAGE_SIZE,
-                  offset,
-                },
-              },
-              muid: `dacs-storage-search-${Date.now()}-${offset}`,
-            },
-          ],
-        }),
+      const pageItems = await this.searchStorageProgramsPage(
+        query,
+        exactMatch,
+        STORAGE_SEARCH_PAGE_SIZE,
+        page * STORAGE_SEARCH_PAGE_SIZE,
       );
-      if (
-        !isRecord(payload) ||
-        payload.result !== 200 ||
-        !Array.isArray(payload.response)
-      ) {
-        throw new SubstrateError(
-          `storage-program search returned an invalid RPC response (result=${
-            isRecord(payload) ? String(payload.result) : "none"
-          })`,
-        );
-      }
-
-      const pageItems = payload.response as StorageProgramListItem[];
-      if (pageItems.length > STORAGE_SEARCH_PAGE_SIZE) {
-        throw new SubstrateError(
-          `storage-program search returned more items than requested (${pageItems.length} > ${STORAGE_SEARCH_PAGE_SIZE})`,
-        );
-      }
-      for (const item of pageItems) {
-        if (
-          !item ||
-          typeof item.storageAddress !== "string" ||
-          typeof item.programName !== "string"
-        ) {
-          throw new SubstrateError(
-            "storage-program search returned a malformed candidate",
-          );
-        }
-        found.set(item.storageAddress, item);
-      }
+      for (const item of pageItems) found.set(item.storageAddress, item);
       if (pageItems.length < STORAGE_SEARCH_PAGE_SIZE) {
         return [...found.values()];
       }
@@ -903,18 +862,101 @@ export class DemosAdapter implements SubstrateAdapter {
   }
 
   /**
-   * POST one search request and decode its reply. The reply is limited to
-   * STORAGE_SEARCH_MAX_RESPONSE_BYTES before it is decoded, and the whole
-   * request, body included, must finish within STORAGE_SEARCH_TIMEOUT_MS.
-   * Rejects on HTTP failure, byte excess, invalid JSON or timeout; the caller
-   * checks the RPC envelope.
+   * Request one search page of at most `limit` items from `offset` and check
+   * it: an RPC envelope with result 200, at most `limit` items, and each item
+   * with a string storageAddress and programName. Throws SubstrateError
+   * otherwise, and on any failure of the bounded request.
    */
-  private async requestStorageSearchPage(requestBody: string): Promise<unknown> {
+  private async searchStorageProgramsPage(
+    query: string,
+    exactMatch: boolean,
+    limit: number,
+    offset: number,
+  ): Promise<StorageProgramListItem[]> {
+    const payload = await this.requestBoundedJson(
+      this.config.rpc,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          method: "nodeCall",
+          params: [
+            {
+              message: "searchStoragePrograms",
+              data: { query, options: { exactMatch, limit, offset } },
+              muid: `dacs-storage-search-${Date.now()}-${offset}`,
+            },
+          ],
+        }),
+      },
+      "storage-program search",
+    );
+    if (
+      !isRecord(payload) ||
+      payload.result !== 200 ||
+      !Array.isArray(payload.response)
+    ) {
+      throw new SubstrateError(
+        `storage-program search returned an invalid RPC response (result=${
+          isRecord(payload) ? String(payload.result) : "none"
+        })`,
+      );
+    }
+
+    const pageItems = payload.response as StorageProgramListItem[];
+    if (pageItems.length > limit) {
+      throw new SubstrateError(
+        `storage-program search returned more items than requested (${pageItems.length} > ${limit})`,
+      );
+    }
+    for (const item of pageItems) {
+      if (
+        !item ||
+        typeof item.storageAddress !== "string" ||
+        typeof item.programName !== "string"
+      ) {
+        throw new SubstrateError(
+          "storage-program search returned a malformed candidate",
+        );
+      }
+    }
+    return pageItems;
+  }
+
+  /**
+   * GET the storage program at `address` from the node's REST route, the
+   * request demosdk's `storagePrograms.read` makes, through the bounded
+   * request. Rejects as requestBoundedJson does.
+   */
+  private readStorageProgram(address: string): Promise<unknown> {
+    const root = this.config.rpc.endsWith("/")
+      ? this.config.rpc
+      : `${this.config.rpc}/`;
+    return this.requestBoundedJson(
+      new URL(`storage-program/${encodeURIComponent(address)}`, root).href,
+      { method: "GET" },
+      "storage-program read",
+    );
+  }
+
+  /**
+   * Send one request to the node and decode its JSON reply. Redirects are
+   * refused, the reply is limited to STORAGE_SEARCH_MAX_RESPONSE_BYTES before
+   * it is decoded, and the whole request, body included, must finish within
+   * STORAGE_SEARCH_TIMEOUT_MS. Rejects on a redirect, HTTP failure, byte
+   * excess, invalid JSON or timeout, naming `label`; the caller checks the
+   * decoded value.
+   */
+  private async requestBoundedJson(
+    url: string,
+    init: RequestInit,
+    label: string,
+  ): Promise<unknown> {
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
     const timedOut = new Promise<never>((_resolve, reject) => {
       timer = setTimeout(() => {
-        const cause = new SubstrateError("storage-program search timed out");
+        const cause = new SubstrateError(`${label} timed out`);
         controller.abort(cause);
         reject(cause);
       }, STORAGE_SEARCH_TIMEOUT_MS);
@@ -922,16 +964,15 @@ export class DemosAdapter implements SubstrateAdapter {
     try {
       return await Promise.race([
         (async () => {
-          const response = await fetch(this.config.rpc, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: requestBody,
+          const response = await fetch(url, {
+            ...init,
+            redirect: "error",
             signal: controller.signal,
           });
           if (!response.ok) {
             void response.body?.cancel().catch(() => undefined);
             throw new SubstrateError(
-              `storage-program search failed with HTTP ${response.status}`,
+              `${label} failed with HTTP ${response.status}`,
             );
           }
           return await readBoundedDemosJson(
@@ -4107,14 +4148,42 @@ export class DemosAdapter implements SubstrateAdapter {
     );
   }
 
-  async scanOwnAnchorsByNamePrefix(prefix: string): Promise<OwnedAnchorScan> {
-    if (!this.connected) {
+  /**
+   * Scan the anchors whose program names begin with the storage form of
+   * `prefix` and that the owner holds. Without `options` the owner is the
+   * connected wallet and the search pages through every match. With
+   * `options` the scan is read-only and needs no connection: the owner is
+   * `options.expectedOwner`, one search page of `maxCandidates + 1` is read,
+   * more than `maxCandidates` matches is `indeterminate`, and each candidate
+   * is read through the bounded request. Any failed read is `indeterminate`.
+   * Throws only when no connection is open without `options`, or for
+   * `options` out of range.
+   */
+  async scanOwnAnchorsByNamePrefix(
+    prefix: string,
+    options?: OwnedAnchorScanOptions,
+  ): Promise<OwnedAnchorScan> {
+    if (options === undefined && !this.connected) {
       throw new Error("DemosAdapter not connected — call connect() first");
+    }
+    if (options !== undefined && (typeof options.expectedOwner !== "string" ||
+        options.expectedOwner.length === 0 || !Number.isSafeInteger(options.maxCandidates) ||
+        options.maxCandidates < 1 || options.maxCandidates >= STORAGE_SEARCH_PAGE_SIZE)) {
+      throw new DacsError(
+        `a keyless scan needs an owner and from 1 to ${STORAGE_SEARCH_PAGE_SIZE - 1} candidates`,
+      );
     }
     const programPrefix = logicalToStorageProgramName(prefix);
     let candidates: StorageProgramListItem[];
     try {
-      candidates = await this.searchStorageProgramsByName(programPrefix, false);
+      if (options === undefined) {
+        candidates = await this.searchStorageProgramsByName(programPrefix, false);
+      } else {
+        candidates = await this.searchStorageProgramsPage(programPrefix, false, options.maxCandidates + 1, 0);
+        if (candidates.length > options.maxCandidates) {
+          throw new SubstrateError(`storage-program search found more than ${options.maxCandidates} candidates`);
+        }
+      }
     } catch (error) {
       return {
         status: "indeterminate",
@@ -4124,14 +4193,14 @@ export class DemosAdapter implements SubstrateAdapter {
       };
     }
 
-    const owner = this.#demos.getAddress().trim().toLowerCase();
+    const owner = normalizeAnchorOwner(options?.expectedOwner ?? this.#demos.getAddress());
     const anchors: OwnedAnchor[] = [];
     for (const candidate of candidates) {
       if (!candidate.programName.startsWith(programPrefix)) continue;
       try {
-        const result = (await this.#demos.storagePrograms.read(
-          candidate.storageAddress,
-        )) as {
+        const result = (options === undefined
+          ? await this.#demos.storagePrograms.read(candidate.storageAddress)
+          : await this.readStorageProgram(candidate.storageAddress)) as {
           success?: boolean;
           owner?: string;
           programName?: string;
@@ -4143,7 +4212,7 @@ export class DemosAdapter implements SubstrateAdapter {
             reason: `candidate ${candidate.storageAddress} was not readable with an owner`,
           };
         }
-        if (result.owner.trim().toLowerCase() !== owner) continue;
+        if (normalizeAnchorOwner(result.owner) !== owner) continue;
         if (
           (result.programName !== undefined &&
             result.programName !== candidate.programName) ||

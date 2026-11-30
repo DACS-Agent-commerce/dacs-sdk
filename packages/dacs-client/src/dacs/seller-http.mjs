@@ -152,7 +152,8 @@ export const sellerEndpointOrigin = (publicEndpoint) => parsePublicEndpoint(publ
  * clock supplies `now()` and `sleep(ms)` so a test injects time. connector is `{send(options)}` from createSellerHttpsConnector.
  * `explicitResume(path)` (optional) is the caller's one-shot taker: it answers true at most once, for the route a buyer's explicit
  * resume named. The first attempt of that call then carries a fresh proof of the resume (see `authentication.resumeProof`) in the `x-dacs-seller-resume` header.
- * No automatic retry of the call, and no other call, sends one; the proof is never kept.
+ * No automatic retry of the call, and no other call, sends one; the proof is never kept. When the authentication has `assertResumeAllowed()`, it runs
+ * first, before the attempt is started, and its refusal rejects the call as it is.
  * The authentication returns each signed request with its `transmitGuards`, the signature's own last checks. The connector runs
  * them right before the first byte, and a request they refuse is not written. `request(path, body, {prepareTransmit, beforeTransmit})`
  * adds the effect boundary's two callbacks after them; neither the construction options nor the named methods accept them.
@@ -182,6 +183,8 @@ export function createSellerHttpsClient(options) {
   // One absolute deadline includes storage, authority reads, signing, delays and transport.
   async function post(path, body, transmit = {}) {
     const resumeProof = explicitResume?.(path) === true;
+    // An authentication that signs no explicit resume refuses it here, before an attempt is written or anything is signed.
+    if (resumeProof) authentication.assertResumeAllowed?.();
     const deadline = clock.now() + routeDeadlineMs(path);
     let unknown, unknownCause;
     for (let retry = 0; ; retry++) {

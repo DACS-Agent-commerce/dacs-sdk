@@ -9,6 +9,17 @@ import { validateReleaseIdentity } from "./release-identity.mjs";
 
 const policy = JSON.parse(readFileSync(new URL("./release-policy.json", import.meta.url)));
 export const { packages, plannedVersion } = policy;
+/**
+ * The release label of each policy package, in policy order. A package's SBOM is written as `<label>.cdx.json` and made in
+ * a directory named `sbom-<label>`, which npm names as the SBOM's root component.
+ */
+export const RELEASE_PACKAGE_LABELS = Object.freeze({
+  "@kynesyslabs/dacs": "core",
+  "@kynesyslabs/dacs-node": "host",
+  "@kynesyslabs/dacs-client": "client",
+  "@kynesyslabs/dacs-seller": "seller",
+  "create-dacs-agent": "generator",
+});
 const sections = ["dependencies", "devDependencies", "peerDependencies", "optionalDependencies", "overrides", "resolutions"];
 function registrySpec(value) {
   if (typeof value !== "string") return false;
