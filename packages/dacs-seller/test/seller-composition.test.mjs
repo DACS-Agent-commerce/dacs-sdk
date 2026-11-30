@@ -5,12 +5,13 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import fs, { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { canonicalize, contentHash, listingAddress, sha256Hex } from '@kynesyslabs/dacs';
-import { DACS_SELLER_HTTP_DOMAINS } from '@kynesyslabs/dacs/wire';
+import { canonicalize, contentHash, generateCanonicalJobId, listingAddress, sha256Hex } from '@kynesyslabs/dacs';
+import { assertTp1Authority } from '@kynesyslabs/dacs/wire';
 import { ARTIFACT_JOURNAL, COMPOSITION_JOURNAL, ENDPOINT, T0, jsonResponse, ok, privateDataDirectory, replayNode, spyTransactionSignatures } from './helpers/seller-node-wallet-world.mjs';
 import { createSellerWalletSession, mnemonicSigner, portOptions, walletSessionWorld } from './helpers/seller-wallet-session-world.mjs';
 import { listingCreateRequest, pendingNode } from './helpers/listing-create-fixture.mjs';
@@ -29,7 +30,9 @@ const { listingPin } = await import('../src/dacs/purchase-protocol.mjs');
 const { createEffectBoundary } = await import('../src/dacs/effect-boundary.mjs');
 const { createEffectHistory } = await import('../src/dacs/effect-history.mjs');
 const { createSellerCreatePass } = await import('../src/devnet-demo/create-pass.mjs');
-const { createBootstrapScopes } = await import('../src/dacs/bootstrap-scope.mjs');
+const { createEffectHistory: createClientEffectHistory } = await import('../../dacs-client/src/wallet/effect-history.mjs');
+const { openSellerStages } = await import('../src/dacs/host-stages.mjs');
+const { testWalletSession } = await import('./helpers/kit-wallet-session.mjs');
 const { createPassiveListingReader } = await import('../src/devnet-demo/passive-listing-reader.mjs');
 const { buyer, seller } = await import('./helpers/protocol-fixture.mjs');
 const { OperationError } = await import('../src/operations.mjs');
@@ -113,7 +116,7 @@ const confirmWith = (answer) => (row) => {
 };
 const validConfirmation = (tx, data = {}) => ok({ data: { valid: true, reference_block: 7, message: 'TEST-valid', gas_operation: null, transaction: tx, ...data } });
 
-test('the CLI\'s full node connection, signing key, loadKeyRecord, exact approval, shared two-journal mode and three publication policies build a production port and stages over the fixture node; sellerNodeConnection imports the sole SELLER_TRANSPORT_AUTHORITY export from connection-authority.mjs and passes that identical value to the port; two port openings over the same directory select create then open with both journals kept and preserved; one missing journal or an existing seller-wallet.sqlite refuses seller_capability_unavailable; a non-function fetchImpl throws TypeError; its authority equals tp1AuthorityLabel of the binding, a missing readDeploymentEvidence function is refused before the connection opens, and a non-root rpcUrl is refused transport_mismatch before any wallet or journal file opens', async (t) => {
+test('the CLI\'s full node connection, signing key, loadKeyRecord, exact approval, shared two-journal mode and three publication policies build a production port and stages over the fixture node; sellerNodeConnection imports the sole SELLER_TRANSPORT_AUTHORITY export from connection-authority.mjs and passes that identical value to the port; two port openings over the same directory select create then open with both journals kept and preserved; one missing journal or an existing seller-wallet.sqlite refuses seller_capability_unavailable; a non-function fetchImpl throws TypeError; its authority equals tp1AuthorityLabel of the binding, a missing readDeploymentEvidence function is refused before the connection opens, and a non-root rpcUrl is refused transport_mismatch before any wallet or journal file opens; and the passive Listing reader built from that connection reads only through its pinned fetch, at its endpoint, and never the global fetch', async (t) => {
   const directory = privateDataDirectory(t), node = replayNode();
   assert.throws(() => composition.sellerNodeConnection({ rpcUrl: `${ENDPOINT}rpc` }, { fetchImpl: node.fetch }), { code: 'transport_mismatch' });
   assert.throws(() => composition.sellerNodeConnection({ rpcUrl: ENDPOINT }, { fetchImpl: 'TEST-fetch' }), TypeError);
@@ -145,6 +148,17 @@ test('the CLI\'s full node connection, signing key, loadKeyRecord, exact approva
     for (const name of present) writeFileSync(join(other, name), '');
     assert.throws(() => composition.sellerJournalMode(other), { code: 'seller_capability_unavailable', detail: 'walletSession' }, present.join(', '));
   }
+  // The passive reader takes the connection's endpoint and pinned fetch, never the global fetch.
+  const origins = [];
+  const globalFetch = t.mock.method(globalThis, 'fetch', () => { throw new Error('TEST the global fetch must not be used'); });
+  const pinned = async (url) => { origins.push(new URL(url).origin); return new Response('{}', { status: 404, headers: { 'content-type': 'application/json' } }); };
+  const readerConnection = composition.sellerNodeConnection({ rpcUrl: ENDPOINT }, { fetchImpl: pinned });
+  const reader = createPassiveListingReader({ endpoint: readerConnection.endpoint, fetchImpl: readerConnection.fetchImpl });
+  t.after(() => reader.close());
+  await assert.rejects(reader.readPublishedListing({ logicalAddress: listingAddress(seller.claim, 'TEST-new', 1), writer: seller.claim }));
+  assert.ok(origins.length > 0, 'the read went through the pinned fetch');
+  assert.deepEqual([...new Set(origins)], [new URL(readerConnection.endpoint).origin], 'every read went to the connection\'s endpoint');
+  assert.equal(globalFetch.mock.callCount(), 0, 'the global fetch was never called');
 });
 
 test('publication stage inputs admit no buyer: entriesFor is inert with no retained job, a not-yet-published version has a pin without a content hash, and a published Listing uses listingPin(listing); malformed claim, listingId or version throws TypeError', async () => {
@@ -160,38 +174,16 @@ test('publication stage inputs admit no buyer: entriesFor is inert with no retai
     { claim: signer.claim, listingId: 'TEST-new', version: 1.5 }]) assert.throws(() => composition.sellerStageInputs(input), TypeError, JSON.stringify(input));
 });
 
-test('the passive Listing reader built from the CLI node connection reads only through the connection\'s pinned fetch, at its endpoint, and never the global fetch', async (t) => {
-  const origins = [];
-  const globalFetch = t.mock.method(globalThis, 'fetch', () => { throw new Error('TEST the global fetch must not be used'); });
-  const pinned = async (url) => { origins.push(new URL(url).origin); return new Response('{}', { status: 404, headers: { 'content-type': 'application/json' } }); };
-  const connection = composition.sellerNodeConnection({ rpcUrl: ENDPOINT }, { fetchImpl: pinned });
-  const reader = createPassiveListingReader({ endpoint: connection.endpoint, fetchImpl: connection.fetchImpl });
-  t.after(() => reader.close());
-  await assert.rejects(reader.readPublishedListing({ logicalAddress: listingAddress(seller.claim, 'TEST-new', 1), writer: seller.claim }));
-  assert.ok(origins.length > 0, 'the read went through the pinned fetch');
-  assert.deepEqual([...new Set(origins)], [new URL(connection.endpoint).origin], 'every read went to the connection\'s endpoint');
-  assert.equal(globalFetch.mock.callCount(), 0, 'the global fetch was never called');
-});
-
-test('a buyer-signed delegation whose Listing pin has a null content hash opens no bootstrap scope, under the hash-free pin of a version not yet published or under a published Listing\'s pin, and the same delegation with the published pin does', () => {
-  const delegationHeader = (listingPin) => {
-    const payload = { jobId: 'TEST-job', buyer: buyer.claim, seller: seller.claim, listingPin, sessionPublicKey: 'TEST-session-key', expiresAt: T0 + DAY_MS };
-    const signature = buyer.signBytes(Buffer.from(`${DACS_SELLER_HTTP_DOMAINS.delegation}${canonicalize(payload)}`)).toString('base64url');
-    return Buffer.from(JSON.stringify({ delegation: { payload, signature } })).toString('base64url');
-  };
-  const scopesFor = (listingPin) => createBootstrapScopes({ sellerClaim: seller.claim, listingPin, retainedJob: () => null, maxConcurrent: 2 });
-  const published = listingPin(fixtureListing(seller, { listingId: 'TEST-published', now: T0 }));
-  const hashFree = composition.sellerStageInputs({ claim: seller.claim, listingId: 'TEST-new', version: 1 }).listingPin;
-  assert.equal(hashFree.contentHash, null);
-  const unpublished = scopesFor(hashFree);
-  assert.equal(unpublished.enter(delegationHeader(hashFree)).scope, undefined, 'the hash-free pin opens no scope');
-  assert.equal(unpublished.current('TEST-job'), null);
-  const publishedScopes = scopesFor(published);
-  assert.equal(publishedScopes.enter(delegationHeader({ ...published, contentHash: null })).scope, undefined, 'a null hash does not match the published pin');
-  assert.equal(publishedScopes.current('TEST-job'), null);
-  const handle = publishedScopes.enter(delegationHeader(published));
-  assert.deepEqual(handle.scope, { jobId: 'TEST-job', buyer: buyer.claim, seller: seller.claim, listingPin: published }, 'the published pin opens its scope');
-  handle.end();
+test('the stages a publication opens from its stage inputs, for a version not yet published and for a published Listing, answer no buyer: with no request scope entered and no retained job, the production authority reader finds no participant for a buyer', async (t) => {
+  const signer = await mnemonicSigner(), listing = fixtureListing(signer, { listingId: 'TEST-published', now: T0 });
+  const jobId = generateCanonicalJobId({ timestamp: T0, entropy: Buffer.alloc(10, 7) });
+  for (const [label, inputs] of [['unpublished', composition.sellerStageInputs({ claim: seller.claim, listingId: 'TEST-new', version: 1 })],
+    ['published', composition.sellerStageInputs({ claim: signer.claim, listingId: listing.listingId, version: listing.listingVersion, listing })]]) {
+    const stages = await openSellerStages({ walletSession: testWalletSession().walletSession, ...inputs, retainedJob: () => null, maxConcurrent: 1 });
+    t.after(() => stages.close());
+    assert.equal(stages.bootstrap.current(jobId), null, `${label}: the publication enters no scope`);
+    await assert.rejects(assertTp1Authority(stages.binding, stages.local(), [buyer.claim, inputs.sellerClaim], jobId), { code: 'tp1_participant_profile_mismatch' }, label);
+  }
 });
 
 test('the signed rail adapter rejects unsigned, fixture, disabled and non-live rail definitions before signing and returns PA-1 resolution with a detached copy of listingDefinition for the verified live DEM rail', () => {
@@ -273,7 +265,7 @@ test('the Listing CREATE history read returns the one signed Listing CREATE of t
   }
 });
 
-test('retained dispatch broadcasts a CREATE whose confirmation the node acknowledged once with no new confirmation, and confirms and broadcasts a signed-held one once, each after one exact manual approval of method sendTransaction, artifactKind Listing, logicalAddress, hash, nonce and the signed debit, which the ledger records, with zero new transaction signatures; a refused, byte-changed, hash-changed or signed-fee-mismatched fresh confirmation makes zero broadcasts; the signed debit is the canonical amount plus each signed fee, and a declined approval, a possible earlier dispatch, unavailable history, a ceiling below the debit or a final stop sends nothing', async (t) => {
+test('retained dispatch broadcasts a CREATE whose confirmation the node acknowledged once with no new confirmation, and confirms and broadcasts a signed-held one once, each after one exact manual approval of method sendTransaction, artifactKind Listing, logicalAddress, hash, nonce and the signed debit, which the ledger records, with zero new transaction signatures; a refused, byte-changed, hash-changed or signed-fee-mismatched fresh confirmation makes zero broadcasts; the signed debit is the canonical amount plus each signed fee, and a declined approval, a signed-held history, a possible earlier dispatch, unavailable history, a ceiling below the debit or a final stop sends nothing', async (t) => {
   await t.test('an acknowledged confirmation after a normal operator stop and one clean restart broadcasts once with no new confirmation', async (t) => {
     const r = await restartedRetained(t, 'broadcast');
     assert.deepEqual(r.history.records.map((record) => record.state).slice(1, 3), ['confirm-started', 'confirm-acknowledged'], 'an old acknowledgement is retained');
@@ -295,7 +287,7 @@ test('retained dispatch broadcasts a CREATE whose confirmation the node acknowle
     assert.deepEqual(recorded, [{ decision: 'approved', totalOs: '1000000000' }], 'the ledger records the approval hash and total');
   });
 
-  await t.test('a signed-held history, a confirmation a stop withheld, confirms the identical bytes once and broadcasts once', async (t) => {
+  await t.test('a confirmation a stop withheld confirms the identical bytes once and broadcasts once', async (t) => {
     const r = await restartedRetained(t, 'confirm');
     assert.deepEqual(r.history.records.map((record) => record.state), ['signed', 'confirm-started', 'confirm-withheld']);
     assert.equal((await dispatch(r, exactApproval(t, r.world.directory).approve))?.result, 200);
@@ -303,6 +295,20 @@ test('retained dispatch broadcasts a CREATE whose confirmation the node acknowle
     assert.deepEqual(r.world.node.confirms.at(-1), r.history.signed.tx, 'the node confirmed the identical retained bytes');
     assert.deepEqual(r.world.node.broadcasts.at(-1), r.history.signed.tx);
     assert.equal(r.signatures.length, r.signed);
+  });
+
+  await t.test('a history holding a signed-held record, the hold the client keeps for a signature it refused to release, confirms and broadcasts nothing', async (t) => {
+    const r = await restartedRetained(t, 'confirm');
+    const [signedRecord] = r.history.records;
+    // No stop point of the pass writes the hold after a confirmation was refused, so the client's own appender adds it.
+    const { bytes, ...held } = signedRecord;
+    await createClientEffectHistory({ journal: r.session.transport.journal }).append({ ...held, state: 'signed-held', cause: 'seller_stopped' });
+    const history = await composition.readListingCreateHistory({ transport: r.session.transport, address: r.session.address, logicalAddress: r.history.signed.tx.content.data[1].metadata.logicalAddress });
+    assert.deepEqual(history.records.map((record) => record.state), ['signed', 'confirm-started', 'confirm-withheld', 'signed-held']);
+    const approval = exactApproval(t, r.world.directory);
+    await assert.rejects(dispatch({ ...r, history }, approval.approve), { code: 'outcome_unknown' });
+    assert.deepEqual(sent(r.world.node), r.before, 'nothing was confirmed or broadcast');
+    assert.equal(r.signatures.length, r.signed, 'no transaction was signed');
   });
 
   await t.test('a refused, byte-changed, hash-changed or signed-fee-mismatched fresh confirmation makes zero broadcasts', async (t) => {
@@ -434,12 +440,24 @@ test('readPackagedListingEvidence refuses listing_evidence_unavailable with no i
   for (const availability of ['disabled', 'gated']) {
     await assert.rejects(verify(railEvidence(steward.railAuthority({ changes: { availability } }))), { code: 'listing_evidence_invalid' }, availability);
   }
-  for (const code of BUILD_CODES) {
-    for (const thrown of [new OperationError('deployment_unqualified', 'TEST', code), new OperationError(code, 'TEST')]) {
-      await assert.rejects(verify(railEvidence(record), { readDeploymentRecord: async () => { throw thrown; } }),
-        (error) => error.code === 'deployment_unqualified' && error.details === code && error.cause === thrown, code);
+  // A refusal opens no key, wallet or effect store: no file is opened, read, written or made through any fs entry point, and an empty data directory stays empty.
+  const dataDirectory = privateDataDirectory(t), opens = [];
+  const spied = [[fs, ['openSync', 'readFileSync', 'writeFileSync', 'mkdirSync', 'open', 'readFile', 'writeFile', 'mkdir']], [fs.promises, ['open', 'readFile', 'writeFile', 'mkdir']]];
+  for (const [target, names] of spied) for (const name of names) t.mock.method(target, name, (...args) => { opens.push(`${name} ${String(args[0])}`); throw new Error(`TEST unexpected ${name}`); });
+  syncBuiltinESMExports();
+  try {
+    for (const code of BUILD_CODES) {
+      for (const thrown of [new OperationError('deployment_unqualified', 'TEST', code), new OperationError(code, 'TEST')]) {
+        await assert.rejects(verify(railEvidence(record), { readDeploymentRecord: async () => { throw thrown; } }),
+          (error) => error.code === 'deployment_unqualified' && error.details === code && error.cause === thrown, code);
+      }
     }
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
   }
+  assert.deepEqual(opens, [], 'no key, wallet or effect store was opened');
+  assert.deepEqual(readdirSync(dataDirectory), [], 'the data directory is untouched');
   const good = railEvidence(record), otherSteward = railSteward('composition other steward');
   const tamperedSignature = { ...record, rail: { ...record.rail, signature: { ...record.rail.signature, value: otherSteward.railAuthority().rail.signature.value } } };
   const changed = {
