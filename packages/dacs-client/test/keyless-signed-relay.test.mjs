@@ -709,6 +709,30 @@ test('two keyless relay facades serialize confirmation of the same signed bytes'
   for (const [index, lease] of leases.entries()) await flows[index].release(lease.leaseId);
 });
 
+test('two overlapping confirmations under one keyless relay lease send once and both get the retained answer', async t => {
+  const rw = await relayWorld(t), { w, wallet, nonce } = rw;
+  // The first lane acquisition waits until the second call reaches one too, so both have passed the retained-answer read.
+  let armed = false, arrivals = 0, bothArrived;
+  const arrived = new Promise(resolve => { bothArrived = resolve; });
+  const journal = hookedJournal(w, { withOwnedOrAcquiredLane: async () => {
+    if (!armed) return;
+    if (++arrivals === 2) { armed = false; bothArrived(); }
+    await arrived;
+  } });
+  const flow = walletFlow(await rw.open({ journal }), wallet);
+  const tx = wallet.signed(wallet.transferContent(nonce()));
+  const lease = await flow.lease();
+  armed = true;
+  const settled = await Promise.all([flow.confirm(tx), flow.confirm(tx)].map(call => call.then(value => ({ value }), error => ({ error }))));
+  assert.deepEqual(settled.map(({ error }) => error?.code), [undefined, undefined], 'neither call is refused');
+  assert.equal(posted(w, 'confirmTx'), 1, 'one confirmation request');
+  assert.equal(settled[0].value.response.data.valid, true);
+  assert.deepEqual(settled[1].value, settled[0].value);
+  assert.deepEqual((await historyStates(w, wallet, tx)).filter(state => state === 'confirm-acknowledged'), ['confirm-acknowledged']);
+  await flush();
+  await flow.release(lease.leaseId);
+});
+
 test('a keyless relay fee ceiling bounds the signed network fee only and the price stays bound to the approved amount', async t => {
   const { w, wallet, open, nonce } = await relayWorld(t);
   // One relay per ceiling; each sends or refuses one transfer and is closed before the next takes the owner's fence.

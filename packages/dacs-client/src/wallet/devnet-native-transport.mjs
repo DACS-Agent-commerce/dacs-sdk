@@ -933,12 +933,20 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
   // node's answer and gas when `accepted()`, or `confirm-unknown` with the cause.
   // With `networkFeeCeilingOnly` signing and the confirmation check the fee view of the signed bytes against the ceiling. With
   // `noRepeatUnknownConfirm` the history is read again under the wallet's lane, held until the stage's record is written, so two
-  // transports over one journal confirm the same bytes at most once; an acknowledgement found there is another operation's.
-  const confirmAsStage = async (lease, tx, confirmOnce, accepted) => {
+  // transports over one journal confirm the same bytes at most once: an acknowledgement `ownRetained()` finds there for the
+  // lease's own operation is the answer (`{retained}`), and any other refuses. Resolves `{answer}` with the node's answer otherwise.
+  const confirmAsStage = async (lease, tx, confirmOnce, accepted, ownRetained) => {
     const feeView = networkFeeCeilingOnly ? { confirmedDebitOs:feeCeilingDebitOs(tx) } : undefined;
-    const confirm = () => lease.fence.hold.run(async () => boundary.dispatchPass(await retainSigned(operationOf(lease, tx), Buffer.from(JSON.stringify(tx)), feeView), confirmOnce,
-      { explicit:true, stage:'confirm', ...feeView, material:(answer) => accepted() ? { confirmation:answer, gasOperation:answer.response.data.gas_operation ?? null } : undefined }));
-    return noRepeatUnknownConfirm ? laneLock(tx.content.from, async () => { await refuseUnsureConfirm(tx, { acknowledged:true }); return confirm(); }) : confirm();
+    const confirm = async () => ({ answer:await lease.fence.hold.run(async () => boundary.dispatchPass(await retainSigned(operationOf(lease, tx), Buffer.from(JSON.stringify(tx)), feeView), confirmOnce,
+      { explicit:true, stage:'confirm', ...feeView, material:(answer) => accepted() ? { confirmation:answer, gasOperation:answer.response.data.gas_operation ?? null } : undefined })) });
+    if (!noRepeatUnknownConfirm) return confirm();
+    return laneLock(tx.content.from, async () => {
+      await refuseUnsureConfirm(tx);
+      const retained = await ownRetained();
+      if (retained) return { retained };
+      await refuseUnsureConfirm(tx, { acknowledged:true });
+      return confirm();
+    });
   };
   // Every record of one signed artifact names the same operation. When an earlier lease signed these exact bytes and
   // nothing in their history may have sent them (then the same request again), the lease takes over that operation: its
@@ -1401,12 +1409,17 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
         if(create)l.binding=await binder.beforeBroadcast(l.binding);
         // An acknowledged confirmation is final for its bytes: in the operation that holds it, a repeated
         // confirmation is answered from the retained record and the node is not asked again.
-        const retained=await retainedConfirmation({ lane:lane(tx.content.from),artifactHash:sha(JSON.stringify(tx)) },{ current:reopen?.hash === tx.hash });
-        if(retained?.operationId === l.operationId) {
-          await approveConfirmation(retained.confirmation);
+        const ownRetained=async() => {
+          const found=await retainedConfirmation({ lane:lane(tx.content.from),artifactHash:sha(JSON.stringify(tx)) },{ current:reopen?.hash === tx.hash });
+          return found?.operationId === l.operationId ? found : undefined;
+        };
+        const answerRetained=async(found) => {
+          await approveConfirmation(found.confirmation);
           l.confirmed=clone(tx);
-          return retained.confirmation;
-        }
+          return found.confirmation;
+        };
+        const retained=await ownRetained();
+        if(retained) return answerRetained(retained);
         const started=monotonicNow();
         let accepted=false;
         const confirmOnce=async(bytes,final)=>{
@@ -1415,7 +1428,9 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
           accepted=acceptsConfirmation(answer,tx);
           return answer;
         };
-        const answer=await confirmAsStage(l,tx,confirmOnce,() => accepted);
+        const staged=await confirmAsStage(l,tx,confirmOnce,() => accepted,ownRetained);
+        if(staged.retained) return answerRetained(staged.retained);
+        const { answer }=staged;
         // The node's acknowledgement is retained first, so a refusal here never sends the bytes to the node again.
         if(accepted) { await approveConfirmation(answer); l.confirmed=clone(tx); }
         return answer;
