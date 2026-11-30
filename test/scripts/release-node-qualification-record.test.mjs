@@ -23,7 +23,7 @@ const sha256 = (bytes) => createHash("sha256").update(bytes).digest("hex");
 // A V1 live record of the reviewed build; `change` edits a fresh copy.
 function liveRecord(change = () => {}) {
   const record = {
-    schema: "dacs-node-qualification-record/v1", version: BUILD.reportedVersion, buildIdentity: BUILD.artifactSha256, chainIdentity: BUILD.chainIdentity,
+    schema: "dacs-node-qualification-record/v1", version: BUILD.reportedVersion, reviewedRebuildSha256: BUILD.artifactSha256, chainIdentity: BUILD.chainIdentity,
     liveProof: { kind: "live-node-qualification-observation/v1", authorityClass: "live", commit: BUILD.commit, qualifiedOperations: ["fee", "nonce", "broadcast", "confirmation"],
       evidenceDigest: EVIDENCE_DIGEST, evidenceObservedAt: 1795759768000, observedAt: 1795759828000 },
   };
@@ -52,7 +52,7 @@ test("extra, missing or renamed node record keys are refused before consumption"
   const cases = {
     "an extra record key": (record) => { record.note = "TEST"; },
     "a missing record key": (record) => { delete record.version; },
-    "a renamed record key": (record) => { record.buildDigest = record.buildIdentity; delete record.buildIdentity; },
+    "a renamed record key": (record) => { record.buildIdentity = record.reviewedRebuildSha256; delete record.reviewedRebuildSha256; },
     "an extra proof key": (record) => { record.liveProof.endpoint = "https://rpc.example.invalid/"; },
     "a missing proof key": (record) => { delete record.liveProof.observedAt; },
     "a renamed proof key": (record) => { record.liveProof.digest = record.liveProof.evidenceDigest; delete record.liveProof.evidenceDigest; },
@@ -62,7 +62,7 @@ test("extra, missing or renamed node record keys are refused before consumption"
     "an unknown operation": (record) => { record.liveProof.qualifiedOperations[3] = "TEST-operation"; },
     "a duplicate operation": (record) => { record.liveProof.qualifiedOperations[3] = "fee"; },
     "a commit that is not reviewed": (record) => { record.liveProof.commit = "c".repeat(40); },
-    "a build that is not reviewed": (record) => { record.buildIdentity = "b".repeat(64); },
+    "a build that is not reviewed": (record) => { record.reviewedRebuildSha256 = "b".repeat(64); },
     "an identity in upper case": (record) => { record.chainIdentity = record.chainIdentity.toUpperCase(); },
     "a negative time": (record) => { record.liveProof.observedAt = -1; },
   };
@@ -132,7 +132,7 @@ test("a symlink at the node record leaf and a changed leaf during read are refus
 // build identities from the record, and writes its index entry only after the record is admitted.
 async function manifestIdentities(model) {
   const { record, bytes, sha256: fileSha256 } = await readNodeQualificationRecord(RECORD_PATH, { fs: model.fs });
-  const identities = { recordSha256: record.liveProof.evidenceDigest, version: record.version, buildIdentity: record.buildIdentity, chainIdentity: record.chainIdentity };
+  const identities = { recordSha256: record.liveProof.evidenceDigest, version: record.version, reviewedRebuildSha256: record.reviewedRebuildSha256, chainIdentity: record.chainIdentity };
   const publisher = createEvidencePublisher(model.fs, "TEST-producer");
   await publisher.ensureDirectories(DIRECTORY);
   await publisher.publishIndexAssociation(DIRECTORY, "node-record", identities.recordSha256);
@@ -142,7 +142,7 @@ async function manifestIdentities(model) {
 test("the node-record reader gives the manifest producer exact raw bytes, digest and frozen identities", async () => {
   const model = modelWith(LIVE_BYTES);
   const { identities, bytes, fileSha256 } = await manifestIdentities(model);
-  assert.deepEqual(identities, { recordSha256: EVIDENCE_DIGEST, version: BUILD.reportedVersion, buildIdentity: BUILD.artifactSha256, chainIdentity: BUILD.chainIdentity });
+  assert.deepEqual(identities, { recordSha256: EVIDENCE_DIGEST, version: BUILD.reportedVersion, reviewedRebuildSha256: BUILD.artifactSha256, chainIdentity: BUILD.chainIdentity });
   assert.deepEqual([bytes, fileSha256], [LIVE_BYTES, sha256(LIVE_BYTES)], "the raw bytes and their digest");
   assert.notEqual(identities.recordSha256, fileSha256, "the file digest is the file's identity only");
 
