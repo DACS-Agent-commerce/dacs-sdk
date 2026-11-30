@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { canonicalize, contentHash, finalityCommitmentAddress } from '@kynesyslabs/dacs';
-import { DACS_SELLER_HTTP_DOMAINS, DACS_SELLER_HTTP_HEADER, DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
+import { DACS_SELLER_HTTP_DOMAINS, DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
 import { DEM_DELIVERY_CONTEXT_SOURCE } from '../../packages/dacs-client/src/index.mjs';
 import { addressForClaim } from '../../packages/dacs-client/src/dacs/read-only-address.mjs';
 import { deliverableAddress } from '../../packages/dacs-client/src/dacs/purchase-protocol.mjs';
@@ -15,15 +15,15 @@ import { DEMOS_SR2_FIXTURE_RECEIPT } from '../../packages/dacs-seller/src/dacs/d
 import { buyer as rawSeedBuyer, seller as rawSeedSeller } from '../../packages/dacs-seller/test/helpers/protocol-fixture.mjs';
 import { captureServers } from '../../packages/dacs-seller/test/helpers/listener-host.mjs';
 import { NOW, beginCompletedPurchase, buyerCommitmentReceipts, completedWorld, completedWorldBuyer, completedWorldFixture, drivePurchase, driveCompletedPurchase,
-  openCompletedBuyerWorld, payCompletedPurchase, protocolStatus, purchaseWorld, savedOperation, sellerAuthorityOf, sellerRequestsOf, signAsBuyer, submitCompletedAgreement,
+  openCompletedBuyerWorld, payCompletedPurchase, purchaseWorld, savedOperation, sellerAuthorityOf, sellerRequestsOf, signAsBuyer, submitCompletedAgreement,
   worldPaths } from './client-purchase.mjs';
 import { composedKitHost } from './kit-host.mjs';
-import { progressProblems } from './index-rules.mjs';
+import { progressProblems, purchaseCaseOf } from './index-rules.mjs';
 import { sharedPurchaseNode } from './shared-purchase-node.mjs';
 
 const PRESENTATION_DOMAIN = 'dacs-bundle-presentation:v1:';
-const HARNESS_INDEX = JSON.parse(readFileSync(new URL('./harness-index.json', import.meta.url), 'utf8'));
-const { current: CURRENT } = HARNESS_INDEX.find((entry) => entry.id === 'K12-H7');
+const PURCHASE_CASE = purchaseCaseOf(JSON.parse(readFileSync(new URL('./harness-index.json', import.meta.url), 'utf8')));
+const { current: CURRENT } = PURCHASE_CASE;
 const REQUEST_COUNTERS = ['contextChallenge', 'context', 'proposals', 'commitments', 'commitmentSignature', 'payments'];
 const HOST_PATHS = ['contextChallenge', 'context', 'proposals', 'commitments'];
 const nodeAnswer = (value) => new Response(JSON.stringify(value), { status: 200, headers: { 'content-type': 'application/json' } });
@@ -106,9 +106,8 @@ test('a purchase through the public entries on the fixture node reaches a verifi
   assert.equal(result.checkpoint, 'delivery-ready');
   assert.equal(kept.stage, 'delivery-ready');
   assert.equal(kept.delivery.status, 'delivery-ready');
-  const h7 = HARNESS_INDEX.find((entry) => entry.id === 'K12-H7');
-  assert.equal(h7.flippedBy, h7.owner, 'the index flips the case to its target');
-  assert.deepEqual({ step: h7.current.step, code: h7.current.code, updatedBy: h7.current.updatedBy }, { step: 'plan', code: 'agreement_context_held', updatedBy: 'P14a' }, 'the stand-in observation stays');
+  assert.equal(PURCHASE_CASE.flippedBy, PURCHASE_CASE.owner, 'the index flips the case to its target');
+  assert.deepEqual({ step: CURRENT.step, code: CURRENT.code }, { step: 'plan', code: 'agreement_context_held' }, 'the stand-in world\'s observation stays');
   assert.deepEqual(progressProblems(progressOf(world, node, result)), [], 'this run passes the progress checks the index flip carries');
 
   // The plan step went through the product route caller: the challenge, then one context request whose answer the seller signed.

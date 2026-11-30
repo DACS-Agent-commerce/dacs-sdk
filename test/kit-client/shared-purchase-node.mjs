@@ -60,7 +60,8 @@ export function agreementAnchorOver(node) {
 
 // The seller's Listing for `signer`, at the kit's public endpoint, declaring the exact size of the report `produce` makes.
 async function oneSellerListing(signer, produce) {
-  const { signature, ...draft } = fixtureListing(signer, { now: NOW });
+  const draft = fixtureListing(signer, { now: NOW });
+  delete draft.signature;
   draft.seller.publicEndpoint = FIXTURE_ENDPOINT;
   const pin = { listingId: draft.listingId, version: draft.listingVersion, contentHash: contentHash(draft) };
   const sample = produce({ agreement: { jobId: SAMPLE_JOB, listingRef: pin }, listing: draft, settlementId: SAMPLE_SETTLEMENT });

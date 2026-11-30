@@ -281,7 +281,8 @@ test('the one test seller starts the host on the qualified seller port and publi
   await t.test('the kit fixture\'s raw-seed Listing and signer refuse the start at the agent\'s writer check', async (control) => {
     const other = sharedPurchaseNode();
     control.after(() => other.close());
-    const { signature, ...draft } = fixtureListing(rawSeedSeller, { now: NOW });
+    const draft = fixtureListing(rawSeedSeller, { now: NOW });
+    delete draft.signature;
     draft.seller.publicEndpoint = FIXTURE_ENDPOINT;
     draft.offering.deliverable.expectedSizeBytes = started.seller.listing.offering.deliverable.expectedSizeBytes;
     const listing = await signComponentArtifact(draft, ARTIFACT_SEPARATORS.Listing, { signer: rawSeedSeller.claim, algorithm: 'ed25519', sign: rawSeedSeller.signBytes });
@@ -426,7 +427,8 @@ test('the world opens in a second process over the same three paths through the 
   assert.ok(afterResume.requests > beforeResume.requests, 'the resume read the node through the served root');
   assert.equal(afterResume.broadcasts, beforeResume.broadcasts, 'the resume sent nothing');
 
-  const { NODE_EXTRA_CA_CERTS, ...untrustedEnv } = trusted;
+  const untrustedEnv = { ...trusted };
+  delete untrustedEnv.NODE_EXTRA_CA_CERTS;
   const untrusted = startChild(RESUMING_CHILD, [...files, JSON.stringify(line)], untrustedEnv);
   const untrustedDigest = await untrusted.next(), refused = await untrusted.next();
   assert.equal((await untrusted.exited).code, 0);

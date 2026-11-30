@@ -93,6 +93,9 @@ function entryProblems(entry) {
   return [...problems, ...currentProblems(entry), ...(flippedH7 ? progressProblems(entry.progress) : [])];
 }
 
+/** The index record of the purchase through the public entries: the one case with a current observation and, once flipped, progress rows. */
+export const purchaseCaseOf = (index) => index.find((entry) => entry.id === H7);
+
 /** Every way `index` breaks the protocol: unknown, repeated or missing case ids, and each entry's own problems. Empty when it holds. */
 export function indexProblems(index, expectedIds = CASE_IDS) {
   const ids = index.map((entry) => entry.id);

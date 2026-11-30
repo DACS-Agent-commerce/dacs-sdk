@@ -335,8 +335,8 @@ export function completedWorldVerifier(fixture) {
     : { transactable: false, checks: ['not the fixture Listing'] }) };
 }
 
-/** The one seller authority: a TEST-RUN- label as it is, or the token admitted for `binding` for the approved TP-1 label. */
-export async function resolveSellerAuthority({ sellerAuthority, binding, currentLocal }) {
+// The one seller authority: a TEST-RUN- label as it is, or the token admitted for `binding` for the approved TP-1 label.
+async function resolveSellerAuthority({ sellerAuthority, binding, currentLocal }) {
   if (TEST_RUN_LABEL.test(sellerAuthority)) return sellerAuthority;
   if (tp1AuthorityLabel(binding) !== APPROVED_TP1_SELLER_LABEL) throw new TypeError('composition binding differs from the approved record');
   return admitTp1Authority({ binding, currentLocal });

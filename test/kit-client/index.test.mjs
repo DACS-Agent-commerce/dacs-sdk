@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, readdirSync } from 'node:fs';
-import { CASE_IDS, indexProblems, progressProblems } from './index-rules.mjs';
+import { CASE_IDS, indexProblems, progressProblems, purchaseCaseOf } from './index-rules.mjs';
 
 const HARNESS_DIRECTORY = new URL('./', import.meta.url);
 const TITLE = /^test\((['"])(K12-.+?)\1,/gm;
@@ -51,11 +51,11 @@ test('K12 index: every case id has exactly one harness test, every harness test 
     parsed.push(plain);
   }
   assert.deepEqual(indexProblems(index), []);
-  const { progress } = index.find((entry) => entry.id === 'K12-H7');
+  const purchaseCase = purchaseCaseOf(index), { progress } = purchaseCase;
   for (const [label, rows, problem] of progressBreaks(progress)) assert.match(progressProblems(rows).join(), problem, `the progress check refuses ${label}`);
-  assert.match(indexProblems(index.map((entry) => (entry.id === 'K12-H7' ? { ...entry, progress: undefined } : entry))).join(), /flipped with no progress rows/);
-  assert.match(indexProblems(index.map((entry) => (entry.id === 'K12-H7' ? { ...entry, progress: [{ ...progress[0], counters: { sellerRoutes: -1 } }, ...progress.slice(1)] } : entry))).join(),
-    /counters are non-negative integers/, 'a malformed row is refused');
+  const withProgress = (rows) => index.map((entry) => (entry === purchaseCase ? { ...entry, progress: rows } : entry));
+  assert.match(indexProblems(withProgress(undefined)).join(), /flipped with no progress rows/);
+  assert.match(indexProblems(withProgress([{ ...progress[0], counters: { sellerRoutes: -1 } }, ...progress.slice(1)])).join(), /counters are non-negative integers/, 'a malformed row is refused');
   assert.deepEqual(parsed.filter((entry) => entry.id === undefined).map((entry) => entry.title), [], 'every K12 test title names its case and kind');
   assert.equal(new Set(harnessTitles).size, harnessTitles.length, 'no test title repeats');
   const indexed = new Set(CASE_IDS.map((id) => id.replace(/^K12-/, '')));

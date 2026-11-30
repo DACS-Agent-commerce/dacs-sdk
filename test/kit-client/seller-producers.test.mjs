@@ -12,7 +12,7 @@ import { mnemonicSigner } from '../../packages/dacs-seller/test/helpers/seller-w
 import { fixtureIdentityBundle, fixtureListing } from '../../packages/dacs-seller/test/fixtures/listings.mjs';
 import { beginCompletedPurchase, completedWorld, driveCompletedPurchase, reachSellerHost, recordHostRequests, savedOperation, sellerRequestsOf, submitCompletedAgreement } from './client-purchase.mjs';
 import { HELD_CONTEXT, sellerContextProducer } from './seller-context-producer.mjs';
-import { agreementAnchorOver, sharedPurchaseNode } from './shared-purchase-node.mjs';
+import { agreementAnchorOver } from './shared-purchase-node.mjs';
 
 const walletB = testWallet(13);
 const posts = (world, name) => sellerRequestsOf(world).filter((entry) => entry.path === DACS_SELLER_HTTP_PATHS[name]);
