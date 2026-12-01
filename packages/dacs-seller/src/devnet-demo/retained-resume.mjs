@@ -80,7 +80,6 @@ async function signedCreateOf(anchor, retained, scope) {
   const signed = records.filter((record) => record.state === 'signed');
   if (signed.length === 0) refuse('not_resumable', 'the retained CREATE signed nothing or was refused before signing');
   if (new Set(signed.map((record) => record.bytes)).size !== 1) refuse('indeterminate', 'the history holds more than one signed CREATE for this operation; nothing was sent');
-  let projection;
-  try { projection = JSON.parse(Buffer.from(signed[0].bytes, 'base64').toString('utf8')); } catch (cause) { refuse('indeterminate', 'the history\'s signed record is not a transaction; nothing was sent', {}, cause); }
+  const projection = JSON.parse(Buffer.from(signed[0].bytes, 'base64').toString('utf8'));
   return { hash: projection?.hash, projection };
 }
