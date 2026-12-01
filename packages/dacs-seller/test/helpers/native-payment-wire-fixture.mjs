@@ -108,26 +108,30 @@ let jobSequence = 0;
  * request, resend }` once the buyer has authenticated the answer: `code` is the refusal code or null, `request` the one signed request,
  * and `resend()` posts its exact bytes again. `onSigned({ request, expiresAt })` runs once after signing and before the POST.
  * `delegationEndsAt` ends the claim's delegation there in place of `DELEGATION_MS` after the start; `lifetimeMs` is the request's life.
- * `startAt` (default `T0`) is the clock's first reading and the time the Listing and the session delegation start from.
+ * `startAt` (default `T0`) is the clock's first reading and the time the Listing and the session delegation start from; with
+ * `ticking` the clock also moves with real time from the world's start.
  *
- * With `walletSession` (`{ signer, roles, open, pay, startHost }`) the seller is the production wallet-session port: `signer` is the
- * port's key for the purchase side and `roles` that key's roles for the host. Each host start awaits `open({ buyerAccess, now,
+ * With `walletSession` (`{ signer, roles, open, pay, startHost, buyer }`) the seller is the production wallet-session port: `signer`
+ * is the port's key for the purchase side and `roles` that key's roles for the host. Each host start awaits `open({ buyerAccess, now,
  * hostAdvancedMs })` for a new port and starts the host with `startHost`, the port and its own artifact anchor, and no payment-evidence
  * pair, so the host takes the session's. The world then has no wallet journal or anchor of its own, `pay()` is `walletSession.pay`,
- * and `lookupWith` throws.
+ * and `lookupWith` throws. `buyer` (`{ claim, signBytes }`, optional) replaces the fixture's buyer key.
  */
 export async function nativePaymentWorld(t, worldOptions = {}) {
-  const { directories = null, retained = null, onEvent = () => {}, contextSessionState = null, walletSession = null, startAt = T0 } = worldOptions;
+  const { directories = null, retained = null, onEvent = () => {}, contextSessionState = null, walletSession = null, startAt = T0, ticking = false } = worldOptions;
   const publishSignedCreates = Object.hasOwn(worldOptions, 'publishSignedCreates') ? worldOptions.publishSignedCreates : true;
   let afterPaymentObservation = worldOptions.afterPaymentObservation ?? null;
-  const sellerKey = walletSession === null ? walletOf(17) : keyOf(walletSession.signer), buyerKey = walletOf(12);
+  const sellerKey = walletSession === null ? walletOf(17) : keyOf(walletSession.signer);
+  const buyerKey = walletSession?.buyer ? keyOf(walletSession.buyer) : walletOf(12);
   const sessionKey = walletOf(3);
   let wallClock = startAt, advancedMs = 0;
-  // The host's clock is wall time and never behind the node's latest block, which the node stamps two seconds apart.
+  // The host's clock is wall time and never behind the node's latest block, which the node stamps two seconds apart. A ticking clock
+  // also moves with real time from the world's start.
   let node = null;
-  const clock = () => Math.max(wallClock, node?.latestBlockMs() ?? 0);
+  const realStart = Date.now(), elapsed = () => (ticking ? Date.now() - realStart : 0);
+  const clock = () => Math.max(wallClock + elapsed(), node?.latestBlockMs() ?? 0);
   node = scriptedDemosNode(clock, { onApply: (entry, bytes) => onEvent('write', { address: entry.logicalAddress, ...(bytes === null ? {} : { bytesHash: core.sha256Hex(bytes) }) }) });
-  const advance = (milliseconds) => { wallClock = clock() + milliseconds; advancedMs += milliseconds; };
+  const advance = (milliseconds) => { wallClock = clock() - elapsed() + milliseconds; advancedMs += milliseconds; };
   // The wire times an admission with `performance.now`, which moves forward with the world's clock.
   const monotonicNow = performance.now.bind(performance);
   mock.method(performance, 'now', () => monotonicNow() + advancedMs);

@@ -5,8 +5,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { setPurchaseAdmission } from './helpers/seller-node-wallet-world.mjs';
 
-const { paymentEvidenceHostWorld, evidenceCut } = await import('./helpers/payment-evidence-host-world.mjs');
-const { jsonResponse, ok } = await import('./helpers/seller-node-wallet-world.mjs');
+const { paymentEvidenceHostWorld, evidenceCut, otherChainAnswer: otherChain, within } = await import('./helpers/payment-evidence-host-world.mjs');
 setPurchaseAdmission('held');
 
 const ROW_TIMEOUT_MS = 240_000;
@@ -18,9 +17,7 @@ const APPROVAL_WAIT_MS = 30_000;
 const ANSWER_BOUND_MS = 10_000;
 const GATE_REFUSED = 'the effect gate refused; nothing was signed or sent';
 const NOTHING = { transactionSignatures: 0, rpcSignatures: 0, rpcUncarried: 0, confirms: 0, broadcasts: 0, resends: 0, evidenceRows: 0 };
-// A block-0 answer naming another chain: the authority reader no longer approves the bound connection.
-const otherChain = () => jsonResponse(ok({ number: 0, status: 'confirmed', hash: 'f'.repeat(64), content: {} }));
-const bounded = (promise, what) => Promise.race([promise, new Promise((resolve, reject) => { setTimeout(() => reject(new Error(`${what} did not arrive`)), ANSWER_BOUND_MS).unref(); })]);
+const bounded = (promise, what) => within(promise, ANSWER_BOUND_MS, what);
 
 // The claim of the world's first job, with every cut of `cuts` held and released in turn; resolves the answer and, per cut, `d`:
 // the host clock's move from just before the request was signed to the moment its cut is held.

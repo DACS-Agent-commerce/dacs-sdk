@@ -896,13 +896,11 @@ const KEPT_UNSENT = 'payment-evidence approvals have ended because the seller ho
   + 'it keeps the seller wallet reserved until it executes, and an authorized claim can send it';
 const GATE_REFUSED = 'the effect gate refused; nothing was signed or sent';
 const PASSIVE_PENDING = 'the original demo CREATE has no authenticated inclusion readback (pending: no reason)';
-// A block-0 answer naming another chain: the authority reader no longer approves the bound connection.
-const otherChain = () => jsonResponse({ result: 200, response: { number: 0, status: 'confirmed', hash: 'f'.repeat(64), content: {} }, require_reply: false, extra: null });
 const lifetimeMargin = 3000, delegationMargin = 4000;
 
 // The payment-evidence leg over the production port, a fresh world per subcase, every count scoped to the job's evidence CREATE.
 async function paymentEvidenceLeg(t) {
-  const { paymentEvidenceHostWorld, evidenceCut } = await import('./helpers/payment-evidence-host-world.mjs');
+  const { paymentEvidenceHostWorld, evidenceCut, otherChainAnswer: otherChain } = await import('./helpers/payment-evidence-host-world.mjs');
   await t.test('issuance and reclamation: an approval taken and spent, and an unused one released', async (t) => {
     await t.test('the claim ends unsigned', async (t) => {
       const world = await paymentEvidenceHostWorld(t, { live: null });
@@ -1043,7 +1041,7 @@ const unsignedRow = (row, error) => { assert.deepEqual([row.stage, row.error], [
 
 // The through-publish CREATE-lane matrix, per kind: an unheld pass measures the kind's cuts, then each row runs in a fresh world.
 async function createLaneMatrix(t) {
-  const { paymentEvidenceHostWorld, createCut } = await import('./helpers/payment-evidence-host-world.mjs');
+  const { paymentEvidenceHostWorld, createCut, otherChainAnswer: otherChain } = await import('./helpers/payment-evidence-host-world.mjs');
   for (const [name, kind] of Object.entries(MATRIX_KINDS)) {
     const fresh = async (t) => { const world = await paymentEvidenceHostWorld(t, { purchases: kind.purchases, live: null }); return { world, create: await kind.build(world) }; };
     const cut = (create, which, pair) => createCut(create.address, { cut: which, pair, startAfter: create.startAfter });

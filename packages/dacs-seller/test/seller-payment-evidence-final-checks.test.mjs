@@ -5,7 +5,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
-import { evidenceInput, jsonResponse, privateDataDirectory, replyTo, sellerWalletWorld, spyTransactionSignatures } from './helpers/seller-node-wallet-world.mjs';
+import { evidenceInput, jsonResponse, privateDataDirectory, replyTo, runWalletChild, sellerWalletWorld, spyTransactionSignatures } from './helpers/seller-node-wallet-world.mjs';
 import { walletSessionWorld } from './helpers/seller-wallet-session-world.mjs';
 import { causeCodes, holdableStop, journalOverPass } from './helpers/payment-evidence-test-journals.mjs';
 
@@ -117,7 +117,6 @@ test('the wallet journal refuses approveAhead without approveSendAhead, the reve
 
 const ANSWER_BOUND_MS = 10_000;
 const STOP_CHILD = new URL('./helpers/payment-evidence-stop-child.mjs', import.meta.url);
-const bounded = (promise, what) => Promise.race([promise, new Promise((resolve, reject) => { setTimeout(() => reject(new Error(`${what} did not arrive`)), ANSWER_BOUND_MS).unref(); })]);
 // What a stop at each check leaves: the job's durable code and the evidence counts. The client adapter answers a gate refusal at a
 // confirmation or a send `outcome_unknown`, and keeps the signed CREATE.
 const STOPPED_AT = Object.freeze({
@@ -127,8 +126,8 @@ const STOPPED_AT = Object.freeze({
 });
 
 test('the payment-evidence signature refuses a collision admitted through real HTTP before its final authority read, signs and sends once without it, and a stop at the signature, confirmation and broadcast checks ends each in its own state', { timeout: 600_000 }, async (t) => {
-  const { paymentEvidenceHostWorld, evidenceCut } = await import('./helpers/payment-evidence-host-world.mjs');
-  const { runWalletChild } = await import('./helpers/seller-node-wallet-world.mjs');
+  const { paymentEvidenceHostWorld, evidenceCut, within } = await import('./helpers/payment-evidence-host-world.mjs');
+  const bounded = (promise, what) => within(promise, ANSWER_BOUND_MS, what);
 
   await t.test('a second job claims the same payment before the signature', async (t) => {
     const world = await paymentEvidenceHostWorld(t, { purchases: 2, observationHolds: true, live: null });

@@ -6,8 +6,8 @@ import { isAbsolute, relative } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { sha256Hex } from '@kynesyslabs/dacs';
 
-/** The environment variable naming the private module of a live run. */
-export const LIVE_NODE_VARIABLE = 'DACS_LIVE_NODE';
+// The environment variable naming the private module of a live run.
+const LIVE_NODE_VARIABLE = 'DACS_LIVE_NODE';
 const LIVE_MEMBERS = Object.freeze(['endpoint', 'sellerMnemonic', 'buyer', 'pay', 'startAt']);
 const PRIVATE_MODE = 0o600;
 // The repository checkout: four directories above this helper.

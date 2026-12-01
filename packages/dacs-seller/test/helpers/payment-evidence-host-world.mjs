@@ -45,15 +45,22 @@ const { startSellerHost: startHost } = await privateModule(new URL('../../src/ho
   (source) => present(source, "from './dacs/host-stages.mjs'", `from '${stagesUrl}'`));
 
 const callOf = (row) => row.body?.params?.[0];
-/** The nodeCall message or execute stage of a node request row, or null. */
-export const stageOf = (row) => { const call = callOf(row); return call ? call.message || call.extra : null; };
-/** The transaction of a confirmTx or broadcastTx request row, or null. */
-export const transactionOf = (row) => {
+// The nodeCall message or execute stage of a node request row, or null.
+const stageOf = (row) => { const call = callOf(row); return call ? call.message || call.extra : null; };
+// The transaction of a confirmTx or broadcastTx request row, or null.
+const transactionOf = (row) => {
   const call = callOf(row);
   return call?.extra === 'confirmTx' ? call.data : call?.extra === 'broadcastTx' ? call.data.response.data.transaction : null;
 };
-/** The logical address of a storage-program transaction, or null. */
-export const addressOf = (transaction) => transaction?.content?.data?.[1]?.metadata?.logicalAddress ?? null;
+// The logical address of a storage-program transaction, or null.
+const addressOf = (transaction) => transaction?.content?.data?.[1]?.metadata?.logicalAddress ?? null;
+
+/** A block-0 answer naming another chain, so the authority reader no longer approves the bound connection. */
+export const otherChainAnswer = () => jsonResponse({ result: 200, response: { number: 0, status: 'confirmed', hash: 'f'.repeat(64), content: {} }, require_reply: false, extra: null });
+
+/** Resolves as `promise` does, or rejects naming `what` once `ms` milliseconds of real time have passed. */
+export const within = (promise, ms, what) => Promise.race([promise,
+  new Promise((resolve, reject) => { setTimeout(() => reject(new Error(`${what} did not finish within ${ms} ms`)), ms).unref(); })]);
 
 // The fixture mnemonic's key roles, opened from a key file as the host's operator opens it.
 async function openKeyRoles(t, signer, mnemonic) {
@@ -64,13 +71,13 @@ async function openKeyRoles(t, signer, mnemonic) {
 }
 
 // The operator of manual approval mode: it holds each payment-evidence ask until `answer(jobId, yes)` and approves the rest at once.
-// `nextAsk(jobId)` resolves the job's next evidence ask; `requests(jobId)` lists the job's asks in order.
+// `nextAsk(jobId)` resolves the job's next evidence ask.
 function heldOperator() {
   const held = [], asks = [], waiting = [];
   const operator = (request) => {
     if (request?.content?.kind !== EVIDENCE_ASK_KIND) return Promise.resolve(true);
     const { jobId } = request.content;
-    asks.push({ jobId, request: structuredClone(request) });
+    asks.push(jobId);
     const answered = new Promise((resolve) => { held.push({ jobId, resolve }); });
     for (const wait of waiting.filter((entry) => entry.jobId === jobId)) { waiting.splice(waiting.indexOf(wait), 1); wait.resolve(request); }
     return answered;
@@ -81,8 +88,7 @@ function heldOperator() {
     held.splice(at, 1)[0].resolve(yes);
   };
   const nextAsk = (jobId) => new Promise((resolve) => { waiting.push({ jobId, resolve }); });
-  return { operator, answer, nextAsk, pending: () => held.map(({ jobId }) => jobId), asked: (jobId) => asks.filter((ask) => ask.jobId === jobId).length,
-    requests: (jobId) => asks.filter((ask) => ask.jobId === jobId).map(({ request }) => request) };
+  return { operator, answer, nextAsk, pending: () => held.map(({ jobId }) => jobId), asked: (jobId) => asks.filter((asker) => asker === jobId).length };
 }
 
 // Where the evidence pass of a claim makes its last authority read before each effect, as a claim's node trace shows it: the
@@ -226,27 +232,37 @@ function readOnly(path, read) {
  * - `host` (the current host), `jobs` (the purchase handles, with `claimOnWire` and `commitOnWire`), `purchase({ commit })` (one more
  *   purchase, appended to `jobs`), `node`, `ledger` (policy mode's one approval ledger), `directory` (the world's own private
  *   directory), `dataDirectory`, `signer` and `roles`;
- * - `operator`, `answer(jobId, yes)`, `pending()` and `asked(jobId)`: manual mode's operator, which holds every payment-evidence ask;
+ * - `operator`, `answer(jobId, yes)`, `pending()`, `asked(jobId)` and `nextAsk(jobId)`: manual mode's operator, which holds every
+ *   payment-evidence ask until it is answered;
  * - `reopen({ afterPaymentObservation })`: closes the host and starts it again over a new port on the same directory, node, key and
- *   approvals (a new manual composition in manual mode); without the option the host keeps its callback, `null` removes it;
+ *   approvals (a new manual composition in manual mode); without the option the host keeps its callback, `null` removes it.
+ *   `nextStartAdds(options)` adds host options to the next start only, and the port of a start the host refuses is closed;
  * - `advanceSession(ms)` moves the port's and the stages' clocks; `advanceHost(ms)` moves the host's clock and `performance.now` and
- *   neither session clock; `clock()` is the host clock's reading and `hostAdvancedMs()` its total advance;
- * - `holdNext(predicate)`: the next node request matching it waits for `release(answer)` and resolves `reached` with its row;
- *   `refuseNext(predicate)`: the next matching broadcastTx is refused and not applied; `holdObservation(jobId)` (with
- *   `observationHolds`) holds that job's next claim after its payment observation until `release()`;
- * - `artifactAnchor()`, `work(job)` (the job's durable `nativeEvidenceWork`; this restarts the host), `settlementRows()`,
- *   `evidenceRows(jobId)`, `ledgerLines(jobId)`, `trace` (every node request row with its stage) and `counts(jobId)`: what the job's
- *   evidence CREATE did, `{ transactionSignatures, rpcSignatures, rpcUncarried, confirms, broadcasts, resends, evidenceRows }`.
+ *   neither session clock; `clock()` is the host clock's reading and `hostAdvancedMs()` its total advance; `lapseAcross(hold,
+ *   endsAt)` waits for the held read, moves the host just past `endsAt` (at most 7 s), then releases the read;
+ * - `holdNext(predicate)`: the next node request matching it waits for `release(answer)`, resolves `reached` with its row, and
+ *   `held()` is true until released; `refuseNext(predicate)`: the next matching broadcastTx is refused and not applied;
+ *   `holdObservation(jobId)` (with `observationHolds`) holds that job's next claim after its payment observation until `release()`;
+ *   `untilClaimedBy(settlementId, jobId)` waits (10 s at most) until the settlement row holds that job's claim;
+ * - `artifactAnchor()`, `work(job)` (the job's durable `nativeEvidenceWork`; this restarts the host), `storedWork(job)` (the same,
+ *   read while the host runs), `settlementRows()`, `evidenceAddress(jobId)`, `evidenceRows(jobId)`, `ledgerLines(jobId)` (the policy
+ *   ledger's lines for the job's evidence), `writeApprovals(address)` (the outcome the wallet settled for each approved write that
+ *   names `address`, null while unsettled), `journalEntries(name)` (a client journal's entries, read on a second handle),
+ *   `lockFree(file)` (no lock is held on that SQLite file), `files()` (the data directory's entries), `trace` (every node request
+ *   row with its stage) and `events` (the signatures and transmissions in order);
+ * - `counts(jobId)`: what the job's evidence CREATE did, `{ transactionSignatures, rpcSignatures, rpcUncarried, confirms, broadcasts,
+ *   resends, evidenceRows }`; `createCounts(address)` the same for any CREATE; `deliveries(jobId)` the job's Deliverable sends;
+ *   `signedNonces(address)` the nonce of each transaction signed at `address`; `calibrate(address, { from, startAfter })` the
+ *   `createCut` pairs an unheld pass from trace index `from` shows.
  * `live` names a live node run (`null` forces the scripted node; absent reads `DACS_LIVE_NODE`).
  */
 export async function paymentEvidenceHostWorld(t, { approvalMode = 'policy', purchases = 1, afterPaymentObservation = null, observationHolds = false, live } = {}) {
   const liveRun = live === undefined ? await liveFromEnvironment() : live;
   setPurchaseAdmission('testnet-tp1');
-  t.after(() => setPurchaseAdmission('held'));
   const directory = privateDataDirectory(t);
   const signer = await mnemonicSigner(liveRun?.sellerMnemonic);
   const roles = await openKeyRoles(t, signer, liveRun?.sellerMnemonic);
-  const node = liveRun ? liveNode({ fetch: globalThis.fetch, endpoint: liveRun.endpoint }) : replayNode(join(directory, 'chain.json'));
+  const node = liveRun ? liveNode({ fetch: globalThis.fetch, endpoint: liveRun.endpoint }) : replayNode();
   const events = [], trace = [];
   let fixture, hostClock = { now: () => 0, hostAdvancedMs: () => 0 }, sessionOffset = 0, ports = 0;
   try {
@@ -295,8 +311,9 @@ export async function paymentEvidenceHostWorld(t, { approvalMode = 'policy', pur
       addedOnce = {};
       try { return await startHost({ ...options, afterPaymentObservation: hostCallback(), ...added }); } catch (error) { await options.walletSession.close(); throw error; }
     };
-    const walletSession = { signer, roles, open, startHost: startWithPort, pay: liveRun ? liveRun.pay : transfers.pay };
-    fixture = await nativePaymentWorld(t, { walletSession, publishSignedCreates: false, ...(liveRun ? { startAt: liveRun.startAt } : {}) });
+    const walletSession = { signer, roles, open, startHost: startWithPort, pay: liveRun ? liveRun.pay : transfers.pay, buyer: liveRun?.buyer ?? null };
+    // A live node checks request stamps against real time, so a live world's clock ticks from the run's start.
+    fixture = await nativePaymentWorld(t, { walletSession, publishSignedCreates: false, ...(liveRun ? { startAt: liveRun.startAt, ticking: true } : {}) });
     const jobs = [];
     const purchase = async ({ commit = true } = {}) => { const handle = await fixture.purchase({ commit }); jobs.push(handle); return handle; };
     for (let made = 0; made < purchases; made += 1) await purchase();
@@ -308,8 +325,8 @@ export async function paymentEvidenceHostWorld(t, { approvalMode = 'policy', pur
     const evidenceRows = (jobId) => readOnly(join(fixture.dataDirectory, PAYMENT_EVIDENCE_JOURNAL), (db) =>
       db.prepare('SELECT tx_hash AS hash, nonce, signed_transaction AS signedTransaction, superseded_at AS supersededAt FROM evidence_creates WHERE logical_address = ?').all(evidenceAddress(jobId)));
     return {
-      get host() { return fixture.host(); }, jobs, purchase, node, ledger, directory, dataDirectory: fixture.dataDirectory, signer, roles, fixture, trace, events,
-      operator: operator.operator, answer: operator.answer, pending: operator.pending, asked: operator.asked, nextAsk: operator.nextAsk, askRequests: operator.requests,
+      get host() { return fixture.host(); }, jobs, purchase, node, ledger, directory, dataDirectory: fixture.dataDirectory, signer, roles, trace, events,
+      operator: operator.operator, answer: operator.answer, pending: operator.pending, asked: operator.asked, nextAsk: operator.nextAsk,
       nextStartAdds: (options) => { addedOnce = options; },
       reopen: async (options = {}) => {
         if (Object.hasOwn(options, 'afterPaymentObservation')) rowCallback.current = options.afterPaymentObservation;
@@ -358,9 +375,9 @@ export async function paymentEvidenceHostWorld(t, { approvalMode = 'policy', pur
         const journal = openDurableWalletJournal({ path: join(fixture.dataDirectory, name), mode: 'open' });
         try { return await journal.entries(); } finally { journal.close(); }
       },
-      counts: (jobId) => evidenceCounts(events, evidenceAddress(jobId), evidenceRows(jobId).length),
-      createCounts: (address) => evidenceCounts(events, address, null),
-      deliveries: (jobId) => evidenceCounts(events, `dacs4:deliverable:${jobId}`, null).broadcasts,
+      counts: (jobId) => effectCounts(events, evidenceAddress(jobId), evidenceRows(jobId).length),
+      createCounts: (address) => effectCounts(events, address, null),
+      deliveries: (jobId) => effectCounts(events, `dacs4:deliverable:${jobId}`, null).broadcasts,
       signedNonces: (address) => events.filter((event) => event.kind === 'sign' && event.address === address).map((event) => event.nonce),
       lockFree: (file = PAYMENT_EVIDENCE_JOURNAL) => {
         const db = new DatabaseSync(join(fixture.dataDirectory, file), { fileMustExist: true, timeout: 0 });
@@ -369,14 +386,15 @@ export async function paymentEvidenceHostWorld(t, { approvalMode = 'policy', pur
       files: () => readdirSync(fixture.dataDirectory).sort(),
     };
   } finally {
-    t.after(() => roles.close());
+    // Registered after the fixture's own cleanup, so the roles close and the client's purchases are held again once every host closed.
+    t.after(() => { roles.close(); setPurchaseAdmission('held'); });
   }
 }
 
 // What the CREATE at `address` signed and sent, from the world's ordered events. An RPC-authentication signature counts for it
 // when one of its requests carries it, or when no request carries it and it was made after the CREATE's transaction signature and
 // before its broadcastTx request.
-function evidenceCounts(events, address, evidenceRows) {
+function effectCounts(events, address, evidenceRows) {
   const requests = events.filter((event) => event.kind === 'request' && event.address === address);
   const carried = new Set(events.filter((event) => event.kind === 'request' && event.signature !== null).map((event) => event.signature));
   const sent = new Set();

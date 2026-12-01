@@ -4,17 +4,16 @@
 // source module loads, so every one of them is imported after it.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { setPurchaseAdmission } from './helpers/seller-node-wallet-world.mjs';
+import { setPurchaseAdmission, spyTransactionSignatures } from './helpers/seller-node-wallet-world.mjs';
 
-const { paymentEvidenceHostWorld, evidenceCut } = await import('./helpers/payment-evidence-host-world.mjs');
-const { spyTransactionSignatures } = await import('./helpers/seller-node-wallet-world.mjs');
+const { paymentEvidenceHostWorld, evidenceCut, within } = await import('./helpers/payment-evidence-host-world.mjs');
 setPurchaseAdmission('held');
 
 const PRODUCTION_PAIR_REFUSAL = 'with the production walletSession, the payment-evidence journal is the session\'s: do not pass nativePaymentEvidence or reconcilePaymentEvidence';
 const ROW_TIMEOUT_MS = 120_000;
 const CLOSE_BOUND_MS = 20_000;
 // A close that waits on the operator's unanswered approval would never resolve; the row ends it here.
-const bounded = (promise, what) => Promise.race([promise, new Promise((resolve, reject) => { setTimeout(() => reject(new Error(`${what} did not finish`)), CLOSE_BOUND_MS).unref(); })]);
+const bounded = (promise, what) => within(promise, CLOSE_BOUND_MS, what);
 const transferStatusReads = (world, txHash) => world.trace.filter((entry) => entry.stage === 'getTransactionStatus' && entry.row.body.params[0].data.hash === txHash).length;
 const deliveredClaim = (answer) => { assert.equal(answer.status, 'payment-evidenced', JSON.stringify(answer)); assert.equal(answer.delivery?.status, 'delivery-ready'); };
 
