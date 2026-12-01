@@ -123,6 +123,22 @@ test('a Listing whose process was killed at its first confirmation and whose dis
   await assertNothingRegistered(w, start, 'unreadable history');
 });
 
+test('a Listing whose process was killed at its first confirmation and whose history holds a second, different signed record of the operation refuses the explicit Listing resume as indeterminate and sends nothing', async (t) => {
+  const pair = newPair(t);
+  await childReport(t, 'kill-at-confirm', pair, '', { killed: true });
+  const w = await reopenedWorld(t, pair);
+  const signed = (await w.history()).find((record) => record.state === 'signed');
+  const { operationId, lane, kind, paidWrite, debitOs, pinVersion } = signed;
+  const other = { ...await w.signedRecord(), nonce: 0 };
+  await createEffectHistory({ journal: w.session.transport.journal }).append({ operationId, lane, kind, paidWrite, debitOs, pinVersion, artifactHash: 'f'.repeat(64),
+    passId: 'TEST-other-pass', state: 'signed', bytes: Buffer.from(JSON.stringify(other)).toString('base64') });
+  const start = await before(w);
+  const outcome = await w.resume();
+  assert.equal(outcome.code, 'indeterminate', outcome.error?.message);
+  assert.match(outcome.error?.message, /more than one signed CREATE/);
+  await assertNothingRegistered(w, start, 'two signed records');
+});
+
 test('in policy approval mode, a Listing CREATE withheld by a re-applied purchase hold is sent once by the explicit Listing resume: its restored confirmation passes without the policy, and the policy is not asked', async (t) => {
   const { w, retained, start, approvals } = await withheldListing(t, { policy: true });
   assert.deepEqual(approvals, { asks: 1, confirmed: 0 }, 'the publication asked the policy once and confirmed through it nothing');
