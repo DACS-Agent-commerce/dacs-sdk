@@ -32,6 +32,14 @@ async function listingWorld(t, { operator = async () => true, approve, stopped, 
   const clock = { offset: 0, now: () => T0 + clock.offset }, stop = { flag: false };
   const world = await walletSessionWorld(t, { directory, node, stopped: stopped ?? (() => stop.flag), options: { clock, journalMode, ...(approve ? { approve, approvalMode: 'manual' } : {}) },
     ...(approve ? {} : { manualOperator: (ask) => operator(ask) }) });
+  // The holds the wallet gives the publication's create passes, in order. The pass is branded and the hold is built inside the
+  // wallet, so each hold is seen where it is frozen.
+  const holds = [], freeze = Object.freeze;
+  t.mock.method(Object, 'freeze', (value) => {
+    const frozen = Reflect.apply(freeze, Object, [value]);
+    if (frozen !== null && typeof frozen === 'object' && ['approvalHash', 'requestText', 'revision', 'release'].every((key) => Object.hasOwn(frozen, key))) holds.push(frozen);
+    return frozen;
+  });
   const { session } = await world.finalize();
   const publish = createDevnetDemoListingPublisher({ anchor: world.port.artifactAnchor, sign: (bytes) => world.signer.signBytes(bytes),
     scanOwnListings: async () => ({ status: 'ok', anchors: [] }), loadRailResolution: railAuthority, runCreate: world.port.runCreate });
@@ -39,7 +47,18 @@ async function listingWorld(t, { operator = async () => true, approve, stopped, 
   const effects = () => ({ signatures: signatures.length, confirmTx: world.node.confirms.length, broadcastTx: world.node.broadcasts.length });
   // The Listing's stored intent: the anchor journal's one Listing publication row.
   const intent = async () => (await session.artifactJournal.entries()).find(([key, row]) => key.startsWith('demo/artifact/') && row?.input?.artifactKind === 'Listing')?.[1] ?? null;
-  return { world, session, clock, stop, signatures, publishListing, effects, intent, manualLines: () => world.ledgerLines().filter((line) => line.decision !== undefined) };
+  return { world, session, clock, stop, signatures, holds, publishListing, effects, intent, manualLines: () => world.ledgerLines().filter((line) => line.decision !== undefined) };
+}
+
+// `hold`, which a publication that has returned gave its pass, is ended: a pass on it refuses write-fee-cap without opening, and
+// nothing more is signed.
+async function assertHoldEnded(w, hold, label) {
+  assert.equal(typeof hold?.revision, 'function', `${label}: the publication gave its pass a hold`);
+  const before = w.effects();
+  const refused = await settled(w.world.port.runCreate({ operationId: 'TEST-returned-hold', lane: 'TEST-returned-hold', operationClass: 'job-create', currentAuthorization: () => true, approvalRef: hold },
+    () => assert.fail('the pass opened')));
+  assert.ok(refused.codes?.includes('write-fee-cap'), `${label}: the hold of a returned publication refuses at withFence: ${refused.text}`);
+  assert.deepEqual(w.effects(), before, `${label}: nothing more was signed or sent`);
 }
 
 for (const approvalMs of [2000, 10001, 30000]) {
@@ -110,16 +129,21 @@ test('an approval is used once by its own publication\'s request: another job\'s
   assert.equal(again?.error?.code, 'not-authorized', `a second use: ${JSON.stringify(again)}`);
   assert.equal(w.world.node.reads.length, readsAfterOther, 'the second use never called the wallet');
   assert.ok(readsAfterOther > reads);
-  const kept = (await wallet.approveAhead(ownRequest)).approval;
-  await kept.release();
-  const refused = await settled(w.world.port.runCreate({ operationId: 'TEST-kept-hold', lane: 'TEST-kept-hold', operationClass: 'job-create', currentAuthorization: () => true, approvalRef: kept },
-    () => assert.fail('the pass opened')));
-  assert.ok(refused.codes?.includes('write-fee-cap'), `a released hold refuses at withFence: ${refused.text}`);
   assert.equal(w.effects().signatures, 0);
-  const asked = approve.accepted.length;
+  const asked = approve.accepted.length, heldBefore = w.holds.length;
   assert.equal((await settled(w.publishListing())).error, undefined);
   assert.equal(approve.accepted.length, asked + 1, 'the Listing publication prompts again');
   assert.equal(w.effects().signatures, 1);
+  // The hold a returned publication gave its pass is ended with it: used again, it refuses and the pass never opens.
+  assert.equal(w.holds.length, heldBefore + 1, 'the publication was given one hold');
+  await assertHoldEnded(w, w.holds.at(-1), 'a publication that signed');
+
+  // The same when the publication returns before its pass, with the hold unused: a wallet nonce taken while the operator decided.
+  const early = await listingWorld(t, { operator: async () => { early.world.node.nonce += 1; return true; } });
+  const refusedEarly = await settled(early.publishListing());
+  assert.match(refusedEarly.text ?? '', /nonce lane changed during CREATE reservation/, refusedEarly.text);
+  assert.equal(early.holds.length, 1, 'the publication was given one hold');
+  await assertHoldEnded(early, early.holds[0], 'a publication that refused before its pass');
 });
 
 test('a shutdown that ends the approval before the pass leaves the intent askable as closing and signs nothing', async (t) => {
