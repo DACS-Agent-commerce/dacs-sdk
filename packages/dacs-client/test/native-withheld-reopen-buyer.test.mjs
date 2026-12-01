@@ -18,14 +18,16 @@ function suspend(s, path) {
   return s.p.ops.transition(row.id, row.status, row.status, { state: { protocol: { ...protocol, sellerSuspension, revision: (protocol.revision ?? 0) + 1 } }, event: 'test_suspension', data: {} });
 }
 
-test('automatic retries omit the resume proof; the explicit public resume alone signs the bound proof, which verifies once and only for its own request; the ordinary retry stays a positive control', async t => {
-  await t.test('an automatic retry of the explicit call omits the proof', async t => {
+test('later calls omit the resume proof; the explicit public resume alone signs the bound proof, which verifies once and only for its own request; the ordinary call stays a positive control', async t => {
+  await t.test('a readback replay after the explicit call omits the proof', async t => {
     t.mock.method(Date, 'now', () => T0);
     const s = await storedWorld(t, { paid: true });
     let armed = true;
     const explicitResume = path => armed && path === PATHS.proposals && !(armed = false);
-    await assert.rejects(s.client({ explicitResume, respond: init => s.reply(init, 503, { error: 'seller_effect_pending' }) }).propose(bodyFor(PATHS.proposals)), error => error.answerClass === 'unknown');
-    assert.deepEqual(s.fetches.map(carriesProof), [true, false, false], 'the first attempt carries the proof, both retries omit it');
+    const respond = init => s.reply(init, 503, { error: 'seller_effect_pending' });
+    await assert.rejects(s.client({ explicitResume, respond }).propose(bodyFor(PATHS.proposals)), error => error.answerClass === 'unknown');
+    await assert.rejects(s.client({ explicitResume, respond, readbackReplay: true }).propose(bodyFor(PATHS.proposals)), error => error.answerClass === 'unknown');
+    assert.deepEqual(s.fetches.map(carriesProof), [true, false], 'the explicit call carries the proof, the replay omits it');
   });
   await t.test('through the purchase service only the explicit recheck sends a proof, once; ordinary rechecks never do', async t => {
     t.mock.method(Date, 'now', () => T0);

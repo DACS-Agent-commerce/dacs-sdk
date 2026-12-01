@@ -95,11 +95,7 @@ export const SELLER_REQUEST_POLICY = Object.freeze(Object.fromEntries([
   [DACS_SELLER_HTTP_PATHS.bundleBuyerCopy, false, false, false, 15000],
 ].map(([path, durable, bootstrap, retained, timeoutMs]) => [path, Object.freeze({ durable, bootstrap, retained, timeoutMs })])));
 const SELLER_MAX_TIMEOUT_MS = 300000;
-/** Extra sends allowed after an authenticated unknown dispatch (DC-CW6). */
-export const SELLER_UNKNOWN_RETRIES = 2;
-/** Milliseconds between sends within one request deadline (DC-CW6). */
-export const SELLER_RETRY_DELAY_MS = 5000;
-const SELLER_CLOCK = Object.freeze({ now: () => performance.now(), sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)) });
+const SELLER_CLOCK = Object.freeze({ now: () => performance.now() });
 // A refusal raised by the request records (stale row, purchase no longer authorizing): not a seller answer.
 const recordRefusals = new WeakSet();
 // A re-hold raised before dispatch reaches the caller as an unsent SellerUnavailableError; this keeps the re-hold behind it.
@@ -144,15 +140,18 @@ export const sellerEndpointOrigin = (publicEndpoint) => parsePublicEndpoint(publ
  * Creates the bounded seller transport. Every call returns a verified answer or throws a classified seller error.
  * requestRecords is the adapter's durable record store (`start(path, body)` returns
  * `{text, stored, continuation, newPurchase, check(), refused(error), finish(answerClass, answerCode)}`; `stored: true` identifies a durably
- * recorded effect attempt, while reads use false, and `failure(error)` records a refusal). Authenticated calls with
- * stored attempts retry unknown dispatches twice; all other calls send once. A suspended answer is recorded and never retried.
- * A host stop raised before the first byte, while signing or by the transmit guards, rejects as the stop's own OperationError and
- * leaves the attempt unfinished; a re-hold there rejects as an unsent SellerUnavailableError. Both are given to the attempt's
- * `refused(error)` first, which records the purchase's suspension.
- * clock supplies `now()` and `sleep(ms)` so a test injects time. connector is `{send(options)}` from createSellerHttpsConnector.
+ * recorded effect attempt, while reads use false, and `failure(error)` records a refusal). Every call sends at most once and
+ * never retries: an unknown outcome stays recorded, and the records refuse a later call on that route with
+ * seller_request_readback_required until a readback replay settles it. A suspended answer is recorded the same way.
+ * A host stop raised before the first byte, while signing or by the transmit guards, rejects as the stop's own OperationError,
+ * and a refusal of the attempt's own `check()` rejects as it is; both finish the attempt `not-sent`. When that write fails the
+ * attempt stays unknown and the refusal carries the write failure as `details.finishWriteError`. A re-hold there rejects as an
+ * unsent SellerUnavailableError. A stop and a re-hold are given to the attempt's `refused(error)` first, which records the
+ * purchase's suspension.
+ * clock supplies `now()` so a test injects time. connector is `{send(options)}` from createSellerHttpsConnector.
  * `explicitResume(path)` (optional) is the caller's one-shot taker: it answers true at most once, for the route a buyer's explicit
- * resume named. The first attempt of that call then carries a fresh proof of the resume (see `authentication.resumeProof`) in the `x-dacs-seller-resume` header.
- * No automatic retry of the call, and no other call, sends one; the proof is never kept. When the authentication has `assertResumeAllowed()`, it runs
+ * resume named. That call then carries a fresh proof of the resume (see `authentication.resumeProof`) in the `x-dacs-seller-resume` header.
+ * No other call sends one; the proof is never kept. When the authentication has `assertResumeAllowed()`, it runs
  * first, before the attempt is started, and its refusal rejects the call as it is.
  * The authentication returns each signed request with its `transmitGuards`, the signature's own last checks. The connector runs
  * them right before the first byte, and a request they refuse is not written. `request(path, body, {prepareTransmit, beforeTransmit})`
@@ -180,42 +179,46 @@ export function createSellerHttpsClient(options) {
     return Math.min(SELLER_MAX_TIMEOUT_MS, Math.max(policy?.timeoutMs === 240000 ? policy.timeoutMs : 0, timeoutMs ?? policy?.timeoutMs ?? 15000));
   };
 
-  // One absolute deadline includes storage, authority reads, signing, delays and transport.
+  // One send per call, under one absolute deadline that includes storage, authority reads, signing and transport.
   async function post(path, body, transmit = {}) {
     const resumeProof = explicitResume?.(path) === true;
     // An authentication that signs no explicit resume refuses it here, before an attempt is written or anything is signed.
     if (resumeProof) authentication.assertResumeAllowed?.();
     const deadline = clock.now() + routeDeadlineMs(path);
-    let unknown, unknownCause;
-    for (let retry = 0; ; retry++) {
-      if (clock.now() >= deadline) {
-        if (unknown) throw unknown;
-        lastFailureCause = 'timeout'; lastFailureDispatched = false;
-        const unsent = new SellerUnavailableError(UNAVAILABLE_ANSWER_MESSAGE, 'timeout', { answerClass: SELLER_ANSWER_CLASS.NOT_SENT });
-        preDispatchFailures.add(unsent);
-        throw unsent;
+    if (clock.now() >= deadline) {
+      lastFailureCause = 'timeout'; lastFailureDispatched = false;
+      const unsent = new SellerUnavailableError(UNAVAILABLE_ANSWER_MESSAGE, 'timeout', { answerClass: SELLER_ANSWER_CLASS.NOT_SENT });
+      preDispatchFailures.add(unsent);
+      throw unsent;
+    }
+    const attempt = requestRecords?.start(path, body);
+    try {
+      const answer = await send(path, body, attempt, deadline, transmit, resumeProof);
+      attempt?.finish(answer.answerClass);
+      return answer.body;
+    } catch (error) {
+      // A host stop or re-hold raised before dispatch is recorded as the purchase's suspension before the attempt's own outcome.
+      const local = isHostStopRefusal(error) ? error : heldBehind.get(error);
+      if (local) attempt?.refused?.(local);
+      if (!(error instanceof SellerUnavailableError) && !(error instanceof SellerRefusedError)) {
+        // `send` rethrows a stop or a record refusal as it is only before the first byte, so the attempt is known not sent.
+        if (isHostStopRefusal(error) || recordRefusals.has(error)) finishUnsent(attempt, error);
+        throw error;
       }
-      const attempt = requestRecords?.start(path, body);
-      try {
-        const answer = await send(path, body, attempt, deadline, transmit, resumeProof && retry === 0);
-        attempt?.finish(answer.answerClass);
-        return answer.body;
-      } catch (error) {
-        // A host stop or re-hold raised before dispatch is recorded as the purchase's suspension before the attempt's own outcome.
-        const local = isHostStopRefusal(error) ? error : heldBehind.get(error);
-        if (local) attempt?.refused?.(local);
-        if (!(error instanceof SellerUnavailableError) && !(error instanceof SellerRefusedError)) throw error;
-        // A suspended answer stops retries even when its suspension write fails; the write failure is kept as its cause.
-        try { attempt?.finish(error.answerClass, error.answerCode); } catch (writeFailure) {
-          if (error.answerClass !== SELLER_ANSWER_CLASS.SUSPENDED) throw writeFailure;
-          error.cause = writeFailure;
-        }
-        // A retry that fails before dispatch is recorded as unsent, but the call still owes the earlier send's unknown outcome.
-        if (unknown && error.answerClass === SELLER_ANSWER_CLASS.NOT_SENT) { lastFailureCause = unknownCause; lastFailureDispatched = undefined; throw unknown; }
-        if (!attempt?.stored || error.answerClass !== SELLER_ANSWER_CLASS.UNKNOWN || retry === SELLER_UNKNOWN_RETRIES || clock.now() + SELLER_RETRY_DELAY_MS >= deadline) throw error;
-        unknown = error; unknownCause = lastFailureCause;
+      // A suspended answer keeps its own error even when its suspension write fails; the write failure is kept as its cause.
+      try { attempt?.finish(error.answerClass, error.answerCode); } catch (writeFailure) {
+        if (error.answerClass !== SELLER_ANSWER_CLASS.SUSPENDED) throw writeFailure;
+        error.cause = writeFailure;
       }
-      await clock.sleep(SELLER_RETRY_DELAY_MS);
+      throw error;
+    }
+  }
+
+  // Records a local refusal before the first byte as not sent, so the route's next request is not held for a readback.
+  // A failed write leaves the attempt unknown and held; the refusal is still what the caller sees, with the write failure kept.
+  function finishUnsent(attempt, refusal) {
+    try { attempt?.finish(SELLER_ANSWER_CLASS.NOT_SENT); } catch (writeFailure) {
+      refusal.details = { ...refusal.details, finishWriteError: writeFailure };
     }
   }
 

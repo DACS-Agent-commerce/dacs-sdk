@@ -9,6 +9,24 @@ export const RECOVERY_SOURCES = Object.freeze(['portal', 'portal-wallet-error', 
 
 const SOURCE_EVENTS = new Set(['broadcast_reported', 'reported_hash_replaced']);
 
+const checkpoint = (role, artifactKind) => Object.freeze({ role, artifactKind });
+const BUYER_VERIFICATION = checkpoint('buyer-verification', 'CompositeVerificationRecord');
+const SELLER_VERIFICATION = checkpoint('seller-verification', 'CompositeVerificationRecord');
+const AGREEMENT = checkpoint('agreement', 'Agreement');
+const FINALITY_COMMITMENT = checkpoint('finality-commitment', 'FinalityCommitmentRecord');
+
+/**
+ * The chain CREATEs a testnet protocol purchase has made at two stages, by named role, each role once per stage. At
+ * `delivery-ready` (a verified Deliverable): six records of five kinds. At `post-issue-pre-observation` (the payment is
+ * issued and the seller has not yet observed it, so no payment evidence or Deliverable exists): four records of three
+ * kinds. Descriptive data for matching observed CREATEs by role; it never authorizes anything. Deeply frozen.
+ */
+export const PURCHASE_CREATE_CHECKPOINTS = Object.freeze({
+  'delivery-ready': Object.freeze([BUYER_VERIFICATION, SELLER_VERIFICATION, AGREEMENT, FINALITY_COMMITMENT,
+    checkpoint('payment-settlement', 'SettlementEvidence'), checkpoint('deliverable', 'Deliverable')]),
+  'post-issue-pre-observation': Object.freeze([BUYER_VERIFICATION, SELLER_VERIFICATION, AGREEMENT, FINALITY_COMMITMENT]),
+});
+
 /**
  * attachSource(history, hash) returns the source of the first `broadcast_reported` or `reported_hash_replaced` event of
  * `history` that names `hash` with a source in PAYMENT_SOURCES, or null. The first attach is the pointer's provenance: a
