@@ -192,7 +192,8 @@ const host = await startSellerHost({
   walletSession,         // { authority, connectionAuthority, finalize, close? }: the seller's wallet session.
                          // authority is its read-only capability (it cannot sign or send); connectionAuthority
                          // is the client's createAuthorityReader over it; finalize({ binding, effectBoundary,
-                         // stopped, feeCeilingOs, stateLock, dataDirectory }) resolves the session, with close().
+                         // stopped, feeCeilingOs, stateLock, dataDirectory }) resolves the session, with close();
+                         // stopped is the host's stop check, answered synchronously (true or false).
                          // Before it opens any state the host binds the SDK's approved TP-1 record (no option,
                          // environment variable or file names one) through its production reader over this
                          // session, each read within 10,000 ms (tp1_authority_timeout). Under the lock it finalizes it.
@@ -724,13 +725,24 @@ protects it from one client. Put a proxy with a per-client limiter in front of t
   session. That pass asks the lane's synchronous `currentAuthorization` check
   last before the signature and before each transmission, so `publish` needs
   `operationClass` and `currentAuthorization` for every artifact kind. The
-  operator's approval of a write runs inside that pass, so a manual approval
-  must finish within the pass's deadline, 10 seconds at most: a slower
-  `APPROVE` answers `tp1_authority_timeout` and nothing is signed. The kit's own fee and approval-hold
-  checks run only when the caller passes `debitOs` or `approvalRef`; the
-  seller's anchor passes neither, so the session pass's fee ceiling is the
-  fee check that applies to these CREATEs. An operator-supplied anchor must
-  enforce the contract itself.
+  operator's approval of a CREATE is taken before that pass, on the exact
+  request the wallet presents, while no wallet lane or fence is held, so a
+  manual `APPROVE` may take as long as the operator needs. The pass uses that
+  approval once, and only for a request with the same bytes; any other request
+  is refused `not-authorized` before it is signed. A fee or fork change between
+  the approval and the pass changes the bytes, so it is refused this way and
+  the next publication asks the operator again. Publications of one seller
+  wallet go one at a time: while one waits for its approval, another `publish`
+  for the same wallet waits up to 2 seconds, then rejects `journal-busy` with
+  nothing stored, asked or sent, and the caller publishes again later. A job's
+  CREATE keeps its job lock while the operator decides, so another operation
+  on that job answers `seller_state_busy` meanwhile. The anchor passes the
+  approval to the kit boundary as `approvalRef`, so a CREATE whose approval is
+  used up or released, or whose stop is first seen by the final synchronous
+  run, is refused (`write-fee-cap`) right before it is signed. A stop before
+  the pass refuses `seller_stopped` at `withFence`. It passes no `debitOs`, so
+  the session pass's fee ceiling is the fee check that applies to these
+  CREATEs. An operator-supplied anchor must enforce the contract itself.
 - Without the next option, a Deliverable CREATE the capability signed but did
   not broadcast (or that the node dropped) reads back as a plain absence, and the
   order stays held: only the capability's own journal could send it again.
@@ -1339,7 +1351,15 @@ protects it from one client. Put a proxy with a per-client limiter in front of t
   `guardsSigning: true`: a request's `authorize` check is asked as its
   approval answer returns and again in the effect gate right before the
   transaction signature, and any answer but an immediate `true` refuses
-  `not-authorized` with nothing signed or sent. A signature or send is also
+  `not-authorized` with nothing signed or sent. `approveAhead(input,
+  { authorize })` takes the approval of a `sendTransaction` before its effect
+  pass: the wallet runs the request up to its approval ask without signing or
+  sending, the composed approval decides on that exact request, and an
+  accepted decision resolves `{ approval }`; any other outcome resolves
+  `{ answer }`. `request(input, { approval })` then runs that request once
+  inside a pass, only when its bytes are the approved ones. `stopped` must
+  answer `true` or `false` synchronously; a stop check that answers a promise
+  makes `approveAhead` refuse `stop_check_invalid`. A signature or send is also
   refused while the kit
   operation guard is off or the client's purchase hold is held, which is how
   both ship. `start` does not build the wallet. The delivery constructors take a `TEST-` label or a TP-1 token with

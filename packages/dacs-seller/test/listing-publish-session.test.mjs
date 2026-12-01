@@ -51,7 +51,7 @@ test('createDevnetDemoListingPublisher with the issued runCreate signs in its ow
   assert.deepEqual({ beforeSignature: kitReadsOf(since, signedAt), afterSignature: kitReadsOf(signedAt, createAdmission) },
     { beforeSignature: [null, signatureId], afterSignature: [signatureId] }, 'the signature pass\'s admission read and gated sign read, then its own read after the signature');
 
-  // The Listing CREATE: a pass of its own after the signature pass, its approval asked inside it, transmitted once, with one
+  // The Listing CREATE: a pass of its own after the signature pass, its approval asked before it opens, transmitted once, with one
   // admission read and one gated read at each phase. The caller's own pass check is not a test check, so it logs no `ca`.
   const operationId = createOperationOf(world.trace, signedAt);
   assert.match(operationId ?? '', /^demo\/artifact\//, 'the CREATE signature ran in the anchor\'s pass');
@@ -59,7 +59,8 @@ test('createDevnetDemoListingPublisher with the issued runCreate signs in its ow
   const windows = world.trace.createWindows(operationId, { since: createAdmission });
   assert.deepEqual(['S', ...GATED_PHASES].map((window) => countOf(windows[window], 'kit-read')), [1, 1, 1, 1], 'S = 1 and F = 1 at each gated phase');
   assert.deepEqual(GATED_PHASES.map((phase) => windows[phase].at(-1)), ['sign', 'node:confirmTx', 'node:broadcastTx'], 'each phase ends at its own effect');
-  assert.equal(countOf(windows.sign, 'approve'), 1, `the CREATE's approval is asked inside its pass, before its signature: ${windows.sign.join(' ')}`);
+  assert.equal(countOf(events.slice(signedAt, createAdmission), 'approve'), 1, 'the CREATE\'s approval is asked once, after the Listing signature and before its pass opens');
+  assert.equal(countOf(windows.sign, 'approve'), 0, `the pass asks no approval of its own: ${windows.sign.join(' ')}`);
   assertTransmittedOnce(world, since);
   assertReadsClassified(world.trace, { since });
 

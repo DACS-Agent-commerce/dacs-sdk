@@ -139,7 +139,7 @@ function withPaymentEvidence(finalized, { journal, nativePaymentEvidence, endApp
  *   the anchor uses too (createSellerCreatePass); it rejects wallet_session_not_finalized before finalize and wallet_session_closed
  *   after a close, each before any read. The Vet provider and the Listing publisher take it as their `runCreate`.
  * - `finalize({ binding, effectBoundary, stopped, feeCeilingOs, stateLock, dataDirectory })`, called once by the host's stages
- *   under the state lock, checks that the boundary was built over `binding` and that `binding` is current on this port's connection,
+ *   under the state lock (`stopped` answers true or false synchronously, as createSellerNodeWallet requires), checks that the boundary was built over `binding` and that `binding` is current on this port's connection,
  *   gives a publication naming `tp1AuthorityLabel(binding)` one token for `binding` in the wallet build's copy (the anchor keeps the label),
  *   then calls `loadKeyRecord` once, zero-fills what it returned on every outcome, builds the seller Node wallet and resolves the
  *   frozen session `{ effectPass, runInEffectPass, walletFactory, transport, acquireConnectionFence, address, observer, artifactJournal,

@@ -131,19 +131,25 @@ for(const method of ['read','readRetained'])test(`${method} waits for an in-flig
  assert.equal((await w.journal.get(key)).stage,'rejected');
  assert.equal((await w.publish(w.open(),JOBS[1])).status,'indeterminate');assert.equal(w.captured.length,2);
 });
-test('a source writer arriving between reservation scan and intent cannot enter the shared wallet lane',async()=>{
- const w=await anchorFixture(),put=w.journal.put;let other,entered=false;
+// The lane is held from the reservation scan until the intent is stored, and released while the operator decides; a writer that
+// took the CREATE's nonce meanwhile refuses it before its pass.
+test('a source writer waiting from the reservation scan enters the shared wallet lane only once the intent is stored, and a CREATE whose nonce it took is refused before it is signed',async()=>{
+ const w=await anchorFixture(),put=w.journal.put;let other,entered=false,enteredBeforeIntent=null;
  w.journal.put=async(key,value)=>{
   if(!other&&key.startsWith('demo/artifact/'))other=w.source.withWalletNonceLock({owner:w.owner,network:'local-only',chainIdentity:'local-only'},async()=>{
    entered=true;
    await w.sourceJournal.put('other',{stage:'observed',signedTransaction:{content:{from:w.owner,nonce:w.controls.nonce+1}}});
   });
-  return put(key,value);
+  const stored=await put(key,value);
+  enteredBeforeIntent??=entered;
+  return stored;
  };
- w.controls.request=async()=>{assert.equal(entered,false);w.controls.nonce=1;return {success:false,error:{code:'internal_error'}};};
- await w.publish(w.open(),JOBS[0]);await other;
- assert.equal(entered,true);assert.equal(w.captured[0].transaction.content.nonce,1);
- assert.equal((await w.sourceJournal.get('other')).signedTransaction.content.nonce,2);
+ w.controls.request=async()=>assert.fail('the CREATE whose nonce was taken reached its pass');
+ await assert.rejects(w.publish(w.open(),JOBS[0]),{code:'indeterminate',message:/nonce lane changed/});await other;
+ assert.deepEqual([enteredBeforeIntent,entered],[false,true],'the writer entered only after the intent was stored');
+ assert.equal(w.captured[0].transaction.content.nonce,1);
+ assert.equal((await w.sourceJournal.get('other')).signedTransaction.content.nonce,1);
+ assert.deepEqual([...w.journal.rows.values()].map(({stage,error})=>[stage,error]),[['unsigned','nonce-lane-changed']]);
 });
 test('a host without a shared source-wallet lane cannot request a new CREATE',async()=>{
  const w=await anchorFixture();delete w.source.withWalletNonceLock;

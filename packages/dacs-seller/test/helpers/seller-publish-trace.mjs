@@ -331,14 +331,16 @@ const isPassEvent = (event) => !(event.startsWith('node:') || event.startsWith('
  * holds exactly one, and the pass events after it (node reads other than the execute stages left out) are exactly `stop`,
  * `ca`, `ca` and the phase's effect event: the gate's final stop check, the kit's synchronous check and the gate's own check,
  * with nothing awaited before the effect. Every other `stop` and `ca` of the phase comes before its kit read. With `phases`,
- * only those phases are asserted.
+ * only those phases are asserted. With `approvalHold` (a pass that carries the anchor's approval hold as its approvalRef), the
+ * kit's synchronous check also reads the stop once, for the hold's revision, right after the gate's final stop check.
  */
-export function assertCalibratedTail(windows, { phases = GATED_PHASES } = {}) {
+export function assertCalibratedTail(windows, { phases = GATED_PHASES, approvalHold = false } = {}) {
   assert.equal(windows.S.filter((event) => event === 'kit-read').length, 1, `S holds one kit read: ${windows.S.join(' ')}`);
+  const tail = approvalHold ? ['stop', 'stop', 'ca', 'ca'] : ['stop', 'ca', 'ca'];
   for (const phase of phases) {
     const events = windows[phase].filter(isPassEvent), read = events.lastIndexOf('kit-read');
     assert.equal(events.filter((event) => event === 'kit-read').length, 1, `F(${phase}) holds one kit read: ${events.join(' ')}`);
-    assert.deepEqual(events.slice(read + 1), ['stop', 'ca', 'ca', PHASE_EFFECT[phase]], `the ${phase} tail after its kit read: ${events.join(' ')}`);
+    assert.deepEqual(events.slice(read + 1), [...tail, PHASE_EFFECT[phase]], `the ${phase} tail after its kit read: ${events.join(' ')}`);
   }
 }
 

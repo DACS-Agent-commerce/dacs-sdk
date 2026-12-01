@@ -2,8 +2,11 @@
 // mnemonic's key and a signer from the same key. The world opens the host's real stages over the port and finalizes them under
 // the real seller state lock in a private directory, which is the host's own call of the port's finalize. The client's purchase
 // hold is lifted through its test hook for the test, as sellerWalletWorld does.
+import assert from 'node:assert/strict';
+import { fork } from 'node:child_process';
 import { createPrivateKey, sign as signWithKey } from 'node:crypto';
-import { existsSync } from 'node:fs';
+import { once } from 'node:events';
+import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { ARTIFACT_JOURNAL, COMPOSITION_JOURNAL, ENDPOINT, FIXTURE_MNEMONIC, T0, keyRecordBytes, privateDataDirectory, replayNode, sellerApproval,
   sellerPublications, setPurchaseAdmission } from './seller-node-wallet-world.mjs';
@@ -15,9 +18,42 @@ const { openSellerStages } = await import('../../src/dacs/host-stages.mjs');
 const { acquireSellerStateLock } = await import('../../src/devnet-demo/seller-state-lock.mjs');
 const { deriveWalletIdentity } = await import('../../src/cli/node-identity.mjs');
 const { enrollment } = await import('./kit-wallet-session.mjs');
+const { composeSellerApproval, createExactOperatorApproval } = await import('../../src/devnet-demo/operator-approval.mjs');
 
 export { createSellerWalletSession };
 const PKCS8_ED25519_PREFIX = Buffer.from('302e020100300506032b657004220420', 'hex');
+const MANUAL_MAX_TOTAL_OS = '50000000000';
+/** The approval ledger file the world's manual approval writes, in the world's directory. */
+export const APPROVAL_LEDGER = 'approvals.jsonl';
+
+/**
+ * The kit's manual approval over the real exact-approval ledger `approvals.jsonl` in `directory`: each ask goes to
+ * `operator({ approvalHash, request })`, whose answer is the operator's; `signal` (optional) gives each ask's AbortSignal, whose
+ * abort ends that ask as a shutdown does. Returns `{ approve, exact }`: the composed seller approval and the ledger's own approval.
+ */
+export function manualApprovalFor({ t, directory, operator, now = () => T0, signal = null }) {
+  const exact = createExactOperatorApproval({ maxTotalOs: MANUAL_MAX_TOTAL_OS, evidencePath: join(directory, APPROVAL_LEDGER), sellerApproval: { mode: 'manual' }, now, authorize: operator, signal });
+  t.after(() => exact.stop());
+  return { approve: composeSellerApproval({ mode: 'manual', policy: exact, manual: exact }), exact };
+}
+
+/**
+ * Forks the test child module `child` with `args` and resolves once it exits by SIGKILL; fails the test with its stderr when it
+ * exits any other way. A child still running when the test ends is killed.
+ */
+export async function forkUntilKilled(t, child, args) {
+  const forked = fork(child, args, { stdio: ['ignore', 'ignore', 'pipe', 'ipc'] });
+  t.after(() => { if (forked.exitCode === null && forked.signalCode === null) forked.kill('SIGKILL'); });
+  let stderr = '';
+  forked.stderr.on('data', (chunk) => { stderr += chunk; });
+  assert.deepEqual(await once(forked, 'exit'), [null, 'SIGKILL'], `the child died at its cut: ${stderr}`);
+}
+
+/** The approval ledger lines in `directory`, parsed; none when the ledger does not exist yet. */
+export function approvalLedgerLines(directory) {
+  const path = join(directory, APPROVAL_LEDGER);
+  return existsSync(path) ? readFileSync(path, 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line)) : [];
+}
 const NODE_AUTHORITY = 'vector-authority';
 /** The Listing pin the world's stages are opened with. */
 export const LISTING_PIN = Object.freeze({ listingId: 'TEST-listing', version: 1, contentHash: 'c'.repeat(64) });
@@ -66,6 +102,8 @@ export async function portOptions(node, loadKeyRecord, overrides = {}) {
  * watches the node and the transaction signatures from before the port is built, wraps the approval double (`trace.approval`),
  * the signer's `sign` (`trace.wrapSigner`, so `world.signer.sign` is the wrapped one) and the stop check `finalize` passes
  * (`trace.wrapStop`), and opens the stages over `trace.delegate` of the counting delegate.
+ * With `manualOperator`, the port's approval is the kit's manual approval (manualApprovalFor) in `directory`, on the port's clock,
+ * in approvalMode 'manual'; `world.manual` is its ledger approval and `world.ledgerLines()` reads the ledger.
  * `restart()` closes the stages (and the port), releases the lock, takes a new lock on the same directory, builds a fresh port
  * over the same node with `journalMode: 'open'`, opens the stages over it as above (the trace's connection is the port's own
  * again) and resolves `finalize()`'s `{ effectBoundary, session }`; it replaces `port`, `stages`, `lock` and `stateLock`, and
@@ -74,9 +112,14 @@ export async function portOptions(node, loadKeyRecord, overrides = {}) {
  */
 export async function walletSessionWorld(t, { directory = privateDataDirectory(t), node = replayNode(), keyBytes = () => keyRecordBytes(), gateKeyLoad = false,
   closeInsideWalletBuild = false, nodeScript = null, options = {}, createPort = createSellerWalletSession, countAuthority = false, stopped = () => false,
-  approve = undefined, trace = false } = {}) {
+  approve = undefined, trace = false, manualOperator = null } = {}) {
   setPurchaseAdmission('testnet-tp1');
-  const world = { node, directory, returnedKeys: [], keyLoads: 0, stopped, trace: null };
+  const world = { node, directory, returnedKeys: [], keyLoads: 0, stopped, trace: null, ledgerLines: () => approvalLedgerLines(directory) };
+  if (manualOperator !== null) {
+    const manual = manualApprovalFor({ t, directory, operator: manualOperator, now: () => (options.clock ?? { now: () => T0 }).now() });
+    world.manual = manual.exact;
+    options = { approvalMode: 'manual', approve: manual.approve, ...options };
+  }
   if (trace) {
     world.trace = createPublishTrace({ after: (release) => t.after(release) });
     world.trace.watchNode(node);
