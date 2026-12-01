@@ -249,7 +249,6 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
   const scopeConflict=(address,retained,input)=>{refusalProof('immutable-scope-conflict',address,retained.inputHash,exactHash(input));fail('conflict','immutable demo artifact intent differs');};
   const snapshot=async()=>publicationSnapshot(await sourceCapability.journal.entries(),await journal.entries());
   const signedNothing=async(address,row)=>(await snapshot()).classify(address,row)==='unsigned';
-  // False for a retained Vet intent kept under the other Vet mode: it is refused, never read, resent or resumed.
   const retainedValidInVetMode=(retained)=>retained.input.artifactKind!=='CompositeVerificationRecord'||artifactValid(retained.input.artifactKind,retained.input.artifact,claim,retained.input.verifier??claim,vetMode);
 
   async function accountNonceSnapshot() {
@@ -721,8 +720,7 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
       if(!retained) return proofOfNoIntent?noIntentAbsence(logicalAddress):{status:'absent',reason:'no seller-owned demo CREATE intent'};
       if(retained.input?.artifactKind!==artifactKind || retained.input?.writer!==writer || retained.input?.logicalAddress!==logicalAddress){refusalProof('immutable-scope-conflict',logicalAddress,retained.inputHash);return {status:'rejected',reason:'retained demo CREATE scope differs'};}
       authorizeRetained(retained);
-      // After the access check and before any proof, readback or recovery send, a retained Vet record is held to
-      // this anchor's own mode: an intent kept under the other mode is refused, never read, resent or proven unsigned.
+      // After the access check, before any proof, readback or send: a Vet intent kept under the other mode is refused, never read, resent, resumed or proven unsigned.
       if(!retainedValidInVetMode(retained)) return {status:'rejected',reason:'retained demo CREATE is not valid in this anchor\'s Vet mode'};
       // As read: only an exact 'closing' row reads as the proven absence (the
       // context route resumes a step a shutdown cut only from that proof).
