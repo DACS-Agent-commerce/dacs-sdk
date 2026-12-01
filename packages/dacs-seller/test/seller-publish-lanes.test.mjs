@@ -381,9 +381,11 @@ test('on the commitment CREATE, a repeated request for the same job and settleme
   const hold = world.holdAuthority({ logicalAddress: address, calibration });
   const first = world.job.runTo('commitment', { jobId: JOB_ONCE });
   await Promise.race([hold.reached, first.then(({ outcome }) => assert.fail(`the first commitment ended without being parked: ${JSON.stringify(outcome.body)}`))]);
-  const parked = world.trace.events().length;
+  const parked = world.trace.events().length, charged = world.reservationCount(JOB_ONCE);
   const repeat = await world.job.repeatCommit(JOB_ONCE);
   assert.deepEqual([repeat.status, repeat.body.error], [503, 'seller_effect_pending'], `the repeated request's named refusal: ${JSON.stringify(repeat.body)}`);
+  // The live attempt's gate refuses before the accounting charges the request; the wire journal's own refusal comes after it.
+  assert.equal(world.reservationCount(JOB_ONCE), charged, 'the repeated request was refused before any reservation');
   assert.deepEqual(effectsIn(world.trace.events().slice(parked)), [], 'the repeated request approved, signed and sent nothing');
   assert.deepEqual(await hold.release({ ending: 'broadcast' }), { ending: 'broadcast', index: calibration.index, length: calibration.length });
   assert.equal((await first).outcome.body.status, 'committed');

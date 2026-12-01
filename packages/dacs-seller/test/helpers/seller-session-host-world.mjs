@@ -324,6 +324,12 @@ function readSettlementRow(dataDirectory, seller, settlementId) {
   } finally { db.close(); }
 }
 
+// The number of `kit_reservations` rows of `jobId` in the host's transport store: one per request the accounting charged.
+function countReservations(dataDirectory, jobId) {
+  const db = new DatabaseSync(join(dataDirectory, 'transport', 'transport.sqlite'), { readonly: true });
+  try { return db.prepare('SELECT count(*) AS rows FROM kit_reservations WHERE jobId = ?').get(jobId).rows; } finally { db.close(); }
+}
+
 // The buyer's jobs over HTTP: `runTo(lane, { jobId })` starts a job and drives it to `lane`, `repeatCommit(jobId)` sends a job's
 // commit request again, `payShared(jobs)` includes one transfer for the jobs, and each job handle's `runTo(lane)` drives it on.
 async function jobDriver({ host, listing, signer, now, port, anchored, payments, addresses }) {
@@ -433,6 +439,8 @@ async function jobDriver({ host, listing, signer, now, port, anchored, payments,
  *   every job's commitment; resolves `{ txHash, settlementId, includedAt }`. Its reads are logged `pay:`;
  * - `settlementRow(settlementId)`: the verified `seller_settlements` row, `{ job, claims: [{ jobId, phaseIndex, hasClaimBody }],
  *   contested }`, or null; one read-only connection per call;
+ * - `reservationCount(jobId)`: how many requests of that job the host's reservation accounting charged (its `kit_reservations`
+ *   rows); one read-only connection per call;
  * - `authorityCalibration(logicalAddress)`: `{ index, length }` of the kit's final authority read in that address's completed unheld
  *   CREATE window (the first read after its last getNetworkInfo, and the reads from it on); a TypeError for an address with no such
  *   window, a held address, or a window without qualification and a kit read;
@@ -493,5 +501,5 @@ export async function createSellerSessionHostWorld(t, { now = () => T0, node = r
   holds = authorityHolds({ addresses, trace: publishTrace, replies });
   const { runTo, repeatCommit, secondJob, payShared } = await jobDriver({ host, listing, signer, now, port, anchored, payments, addresses });
   return { port, node, signer, trace: publishTrace, settlementRow: (settlementId) => readSettlementRow(dataDirectory, signer.claim, settlementId),
-    payShared, job: { runTo, repeatCommit }, secondJob, holdAuthority: holds.holdAuthority, authorityCalibration: holds.authorityCalibration };
+    reservationCount: (jobId) => countReservations(dataDirectory, jobId), payShared, job: { runTo, repeatCommit }, secondJob, holdAuthority: holds.holdAuthority, authorityCalibration: holds.authorityCalibration };
 }
