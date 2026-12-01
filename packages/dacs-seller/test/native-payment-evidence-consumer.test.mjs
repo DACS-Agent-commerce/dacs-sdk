@@ -51,7 +51,7 @@ for (const projectionOnly of [false, true]) test(`a malformed native candidate s
   assert.notEqual(result.authenticated, true);
 });
 
-test('a contradiction in a second native read cannot turn fresh receipt failure into party fault', async () => {
+test('a fresh verifyReceipt invalid is the same terminal rejection as a retained invalid receipt', async () => {
   let reads = 0;
   const f = await consumerFixture({ respond: (url, init, state) => {
     if (new URL(url).pathname.startsWith('/storage-program/') && ++reads === 2) {
@@ -59,8 +59,9 @@ test('a contradiction in a second native read cannot turn fresh receipt failure 
     }
   } });
   const result = await f.consumer.readEvidence(f.input);
-  assert.equal(reads, 2); assert.equal(result.disposition, 'indeterminate');
-  assert.equal(result.nativeReadStatus, 'receipt-invalid'); assert.notEqual(result.authenticated, true);
+  assert.equal(reads, 2); assert.equal(result.disposition, 'rejected');
+  assert.equal(result.nativeReadStatus, 'receipt-invalid'); assert.equal(result.authenticated, true);
+  assert.equal(result.reason, 'native-payment-evidence-receipt-invalid');
 });
 
 for (const [label, transfer] of [['payer', { from: seller.address }], ['payee', { to: buyer.address, data: ['native', { nativeOperation: 'send', args: [buyer.address, '2500000000'] }] }],

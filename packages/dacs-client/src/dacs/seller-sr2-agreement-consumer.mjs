@@ -13,16 +13,21 @@
 // here writes, signs or broadcasts. Evidence mode is an explicit source-pinned
 // single-node observation; independent finality is not established.
 import { contentHash } from '@kynesyslabs/dacs';
-import { demosSr2TxRef, DEMOS_SR2_EVIDENCE_MODE, isDemosSr2Contradiction } from './demos-sr2-adapter.mjs';
+import { WalletFormatError } from '../signatures.mjs';
+import { demosSr2TxRef, DEMOS_SR2_EVIDENCE_MODE, DemosSr2Error, isDemosSr2Contradiction } from './demos-sr2-adapter.mjs';
 
 export const SELLER_SR2_AGREEMENT_SOURCE = 'demos-sr2-storage-create';
 export const SELLER_SR2_PUBLIC_PROJECTION = 'public-signed-create';
 const ARTIFACT_KIND = 'Agreement';
 const held = (disposition, reason) => ({ disposition, reason: String(reason).slice(0, 240) });
 const contradicted = reason => ({ ...held('rejected', reason), authenticated: true });
+// A malformed writer cannot become valid on a later poll. It is a terminal
+// rejection, same as an authenticated contradiction, so the payment gate does
+// not retry it. An unmarked invalid chain answer stays indeterminate.
+const malformedWriter = (error) => error instanceof DemosSr2Error && error.code === 'invalid' && error.cause instanceof WalletFormatError;
 const readError = (error, step) => {
   const reason = `SR-2 Agreement ${step}: ${error?.code ?? 'error'}: ${error?.message ?? error}`;
-  return isDemosSr2Contradiction(error) ? contradicted(reason) : held('indeterminate', reason);
+  return isDemosSr2Contradiction(error) || malformedWriter(error) ? contradicted(reason) : held('indeterminate', reason);
 };
 
 // The caller supplies the existing native read-only adapter.

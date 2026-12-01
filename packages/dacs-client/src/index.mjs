@@ -60,7 +60,7 @@ export { StaleProtocolCheck } from './dacs/protocol-purchases.mjs';
 export { SellerRefusedError, SellerUnavailableError, SellerTlsUnusableError } from './dacs/seller-http.mjs';
 /** DemosSr2BridgeError(code,message) returns an Error for refused wallet bridge input or state; construction neither signs nor submits. */
 export { DemosSr2BridgeError } from './dacs/demos-sr2-wallet-bridge.mjs';
-/** DemosSr2Error(code,message) returns an Error for SR-2 admission/readback failures; construction performs no network or storage work. */
+/** DemosSr2Error(code, message, options) returns an Error for SR-2 admission/readback failures; options.cause is retained when supplied, and construction performs no network or storage work. */
 export { DemosSr2Error } from './dacs/demos-sr2-adapter.mjs';
 /** NetworkBindingError(code,message) returns an Error for a refused network binding; construction performs no reads, writes or binding admission. */
 export { NetworkBindingError } from './dacs/network-binding.mjs';

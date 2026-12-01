@@ -14,7 +14,7 @@ import {
   demosWriteEvidenceToAnchorReceipt,
 } from '@kynesyslabs/dacs';
 import { fetchBoundedJson } from '../util/http.mjs';
-import { addressForClaim, verifyDemosSignature } from './demos-claims.mjs';
+import { addressForClaim, DemosClaimFormatError, verifyDemosSignature } from './demos-claims.mjs';
 import { deriveStorageAddress } from './wallet-transactions.mjs';
 
 // Import the pure signed-to-executed projection from the core public root;
@@ -93,6 +93,16 @@ export class DemosSr2Error extends Error {
   constructor(code, message, options) { super(message, options); this.code = code; if (options?.status !== undefined) this.status = options.status; }
 }
 const reject = (code, message, options) => { throw new DemosSr2Error(code, message, options); };
+// A malformed claim is a definite refusal, not an observation failure. The
+// format error stays on `cause` so callers can tell it from a chain mismatch.
+function writerAddress(claim) {
+  try {
+    return addressForClaim(claim);
+  } catch (error) {
+    if (!(error instanceof DemosClaimFormatError)) throw error;
+    reject('invalid', error.message, { cause: error });
+  }
+}
 
 // Offline journal only. Retaining the same journal across adapter instances,
 // or restoring its serializable snapshot, preserves issued handoffs. A real
@@ -259,7 +269,7 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
   // authenticated is still the answer, and without one the read is
   // indeterminate: foreign programs cannot exhaust the readback budget.
   async function resolve(logicalAddress, expectedWriter, nativeAddress) {
-    const owner = addressForClaim(expectedWriter);
+    const owner = writerAddress(expectedWriter);
     const programName = logicalToStorageProgramName(logicalAddress);
     await chainIdentity();
     if (nativeAddress !== undefined && !NATIVE_ADDRESS.test(nativeAddress)) reject('invalid', 'malformed supplied native address');
@@ -291,7 +301,7 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
     if (!object(tx) || tx.status !== 'confirmed' || !integer(tx.blockNumber) || tx.blockNumber < 1) reject('indeterminate', 'transaction inclusion is not established');
     const c = tx.content;
     const op = c?.data?.[1];
-    const owner = addressForClaim(expectedWriter);
+    const owner = writerAddress(expectedWriter);
     const embedded = saved?.authorizationProfile === 'embedded-storage-anchor-create';
     // Public evidence is data, never a retained wallet authorization. A caller
     // may supply the original signed CREATE when RPC normalizes executed fields;
@@ -346,6 +356,7 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
   async function readCurrent(logicalAddress, { expectedWriter, expectedArtifactKind, expectedDeliveryBinding, signedProjection, nativeAddress } = {}) {
     const projection = signedProjection === undefined ? undefined : clone(signedProjection);
     if (!expectedWriter) reject('writer-required', 'logical readback requires the independently expected writer');
+    writerAddress(expectedWriter);
     const native = await resolve(logicalAddress, expectedWriter, nativeAddress ?? projection?.content?.to);
     if (!native) throw Object.assign(new DemosSr2Error('indeterminate','name-index visibility does not establish authenticated absence'),{observation:'name-index-miss'});
     if (expectedArtifactKind !== undefined && native.metadata.artifactKind !== expectedArtifactKind) reject('invalid', 'native readback binds another artifact kind');
@@ -392,6 +403,7 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
   }
 
   async function recheck(receipt, { expectedWriter, signedProjection } = {}) {
+    writerAddress(expectedWriter);
     return boundedRead(async () => {
       receiptProof(receipt, expectedWriter, signedProjection);
       await reauthenticate(receipt, { expectedWriter, signedProjection });
@@ -408,12 +420,13 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
    */
   async function verifyReceipt({ receipt, logicalAddress, artifact, expectedWriter, artifactKind, deliveryBinding, receiptContentHash, signedProjection }) {
     try {
+      const owner = writerAddress(expectedWriter);
       return await boundedRead(async () => {
         const hash = receiptContentHash === undefined ? artifactContentHash(artifact, artifactKind) : receiptContentHash;
         if (!isAnchorReceipt(receipt) || receipt.logicalAddress !== logicalAddress || receipt.contentHash !== hash
           || hash !== artifactContentHash(artifact, artifactKind)) return 'invalid';
         const proof = receiptProof(receipt, expectedWriter, signedProjection);
-        const derived = deriveStorageAddress(addressForClaim(expectedWriter), logicalToStorageProgramName(logicalAddress), Number(receipt.nonce), '');
+        const derived = deriveStorageAddress(owner, logicalToStorageProgramName(logicalAddress), Number(receipt.nonce), '');
         if (derived !== receipt.nativeAddress || proof.nativeRead.valueHash !== exactHash(artifact)) return 'invalid';
         const fresh = await reauthenticate(receipt, { expectedWriter, signedProjection, expectedArtifactKind: artifactKind, expectedDeliveryBinding: deliveryBinding });
         return exactHash(fresh.artifact) === exactHash(artifact) ? 'valid' : 'invalid';
