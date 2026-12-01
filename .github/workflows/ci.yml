@@ -45,6 +45,9 @@ jobs:
         # install-time audit so it cannot invoke an obsolete endpoint first.
         run: npm ci --no-audit
 
+      - name: Check Node engine ranges and container audit baseline
+        run: node scripts/check-node-engine-baseline.mjs
+
       - name: Test release workflow wiring
         run: node --test test/scripts/release-workflow.test.mjs
 

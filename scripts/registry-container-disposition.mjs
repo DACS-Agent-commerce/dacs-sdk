@@ -10,6 +10,7 @@ import { cachedArchive, packedFileSets } from "./installation-closure.mjs";
 import { referenceInstallation, installationDifferences, npmInstallContract } from "./reference-installation.mjs";
 import { RUNTIME_IMAGE_INVENTORY_SCHEMA } from "./runtime-image-inventory.mjs";
 import { atomicWriteJson, boundedEvidenceText, evidenceLines, readEvidence, readRequiredEvidence } from "./acceptance-evidence-io.mjs";
+import { ACCEPTANCE_NODE, auditBaselineWaiverProblems } from "./audit-baseline-waivers.mjs";
 // Pure classification of observed advisory IDs against the curated baseline.
 export const ACCEPTANCE_SUMMARY_SCHEMA = "dacs-registry-container-acceptance/v1";
 export const RUNTIME_IMAGE_POLICY_SCHEMA = "dacs-runtime-image-policy/v1";
@@ -1473,6 +1474,13 @@ function annotate(result) {
 // The modes that read an acceptance summary; a bare path classifies one.
 const SUMMARY_MODES = ["--record", "--audit-drift"];
 
+// Acceptance and audit classification read the curated baseline. A stale engine
+// waiver or an unattributed finding has to fail before that classification.
+function requireClosedEngineBaseline() {
+  const problems = auditBaselineWaiverProblems(JSON.parse(readFileSync(baselinePath, "utf8")), ACCEPTANCE_NODE, satisfiesEngineRange);
+  if (problems.length) throw new Error(problems.join("\n"));
+}
+
 // Node runs the main module by its real path, or by its linked path under
 // --preserve-symlinks-main, so compare real paths. An entry that is not a file
 // (stdin "-", or none) means this module was imported.
@@ -1484,6 +1492,7 @@ if (entryPath !== null && entryPath === realpathSync(fileURLToPath(import.meta.u
     if (!auditPath || !lockPath || !output) {
       throw new Error("usage: --audit-policy <npm-audit.json> <generated-package-lock.json> <output>");
     }
+    requireClosedEngineBaseline();
     invalidateReport(output, [auditPath, lockPath]);
     const audit = JSON.parse(readRequiredEvidence(auditPath));
     let lock = null;
@@ -1523,6 +1532,7 @@ if (entryPath !== null && entryPath === realpathSync(fileURLToPath(import.meta.u
     const record = mode === "--record";
     const summaryPath = drift || record ? process.argv[3] : mode;
     if (!summaryPath) throw new Error(`usage: ${mode} <acceptance-summary.json>`);
+    requireClosedEngineBaseline();
     const summary = JSON.parse(readRequiredEvidence(summaryPath));
     // Unset means fail closed; only the pull_request acceptance job sets warn.
     const unlistedAdvisories = process.env.DACS_UNLISTED_ADVISORIES || "fail";
