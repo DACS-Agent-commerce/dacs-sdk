@@ -540,6 +540,31 @@ A reverse proxy must therefore pass the public `Host` through.
 In `tls` mode the host has no per-client limiter, and the global limiter described above (120 requests a minute, eight at once) is all that
 protects it from one client. Put a proxy with a per-client limiter in front of the host (proxy mode) for a public deployment.
 
+## Readiness
+
+The host takes a new purchase (a challenge, a first context request, a new proposal or commitment) only while none of
+these causes holds:
+
+- `draining`: `close()` has begun.
+- `kill_present`: `<dataDirectory>/KILL` exists, or the host cannot inspect it.
+- `journal_unavailable`: the wire journal's directory is gone, replaced or unreadable.
+- `kit_admission_cleanup_pending`: a context row has unfinished cleanup: a compensation, a hold release or policy call
+  still pending, or a cause a sweep recorded. A step that is still running under its job lease does not count. This
+  holds for every buyer until the cleanup clears, including the moment between an ordinary completed context and the
+  release of its hold.
+- `kit_journal_accounting_mismatch`: the startup reconciliation found that the journal and the store disagree.
+- `kit_capacity_drain`: a new purchase's whole allotment does not fit.
+- `kit_operation_guard_off`: the operation guard was switched off after the host started.
+
+While one holds, a new purchase is refused `seller_not_ready` (503) and discovery says `ready: false`. Work the host
+already retains goes on: an accepted context, a purchase stage with its allocation, payments and reads. KILL also
+refuses every effect `seller_stopped` (503); drain refuses only new purchases.
+
+`close()` keeps the listener serving while a request it already dispatched is still running or owes its response, for
+at most 15,000 ms, so a retained stage sent meanwhile can finish. An idle host closes at once. This window is for an
+embedder that calls `close()` with requests in flight. SIGINT and SIGTERM set the process stop flag instead, and effect
+stages then refuse `seller_stopped`.
+
 ## What the host does and does not do
 
 - It stops every effect while an entry named `KILL` exists in the data directory

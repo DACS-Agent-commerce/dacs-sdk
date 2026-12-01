@@ -157,6 +157,30 @@ test('the seller-effect-routes module ships: the manifest lists every local runt
   assert.deepEqual(JSON.parse(result.stdout.trim().split('\n').at(-1)), { handler: 'function', rows: 6 });
 });
 
+test('a packed kit installed outside the checkout imports its new modules', (t) => {
+  const modules = ['src/readiness.mjs', 'src/journal-directory-state.mjs'], packed = sellerPackFiles();
+  for (const file of modules) assert.ok(packed.includes(file), `${file} ships`);
+  const preparedPath = process.env.DACS_SELLER_SMOKE_DIR;
+  assert.ok(preparedPath, 'set DACS_SELLER_SMOKE_DIR to a directory made by npm run seller:prepare -- <dir>');
+  const app = realpathSync(preparedPath), installed = join(app, 'node_modules', '@kynesyslabs', 'dacs-seller');
+  const [readinessUrl, journalStateUrl] = modules.map((file) => JSON.stringify(pathToFileURL(join(installed, file)).href));
+  const parent = realpathSync(mkdtempSync(join(tmpdir(), 'TEST-installed-journal-'))), directory = join(parent, 'wire-journal');
+  t.after(() => rmSync(parent, { recursive: true, force: true }));
+  mkdirSync(directory, { mode: 0o700 });
+  // Seven providers that each answer false, and the journal state over a fresh private directory and the wire's own journal.
+  const probe = `const { createHostReadiness } = await import(${readinessUrl});
+    const { wireJournalState } = await import(${journalStateUrl});
+    const { openWireRequestJournal } = await import('@kynesyslabs/dacs/wire');
+    const causes = ['draining', 'kill_present', 'journal_unavailable', 'kit_admission_cleanup_pending', 'kit_journal_accounting_mismatch', 'kit_capacity_drain', 'kit_operation_guard_off'];
+    const readiness = createHostReadiness(Object.fromEntries(causes.map((cause) => [cause, () => false]))).current();
+    const directory = ${JSON.stringify(directory)};
+    const state = wireJournalState(directory, () => openWireRequestJournal(directory, { leaseMs: 300000, clock: () => 0 }));
+    console.log(JSON.stringify({ readiness, journal: state.current() }));`;
+  const result = spawnSync(process.execPath, ['--input-type=module', '-e', probe], { cwd: app, env: { PATH: process.env.PATH }, encoding: 'utf8', timeout: INSTALLED_RUN_TIMEOUT_MS });
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(JSON.parse(result.stdout.trim().split('\n').at(-1)), { readiness: { ready: true, causes: [] }, journal: { usable: true, cause: null } });
+});
+
 test('the packed seller ships the dacs-seller bin, the CLI modules and durable-file.mjs, and the installed bin prints usage', () => {
   const manifest = JSON.parse(readFileSync(join(packageDirectory, 'package.json'), 'utf8'));
   assert.deepEqual(manifest.bin, { 'dacs-seller': './' + SELLER_BIN });

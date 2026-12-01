@@ -17,9 +17,10 @@ import { DACS_SELLER_DISCOVERY_PATH, DACS_SELLER_HTTP_HEADER, DACS_SELLER_HTTP_P
 import { agreementRequest } from '../../dacs-client/test/helpers/tp1-node-fixture.mjs';
 
 const { commitmentFixture } = await import('./helpers/commitment-fixture.mjs');
-const { ORCHESTRATOR_MODE } = await import('./helpers/proposal-admission-fixture.mjs');
+const { ORCHESTRATOR_MODE, proposalForInput } = await import('./helpers/proposal-admission-fixture.mjs');
 const { NOW, buyer, fixtureRecord, seller } = await import('./helpers/protocol-fixture.mjs');
-const { contributionVerifier } = await import('../src/dacs/purchase-protocol.mjs');
+const { agreementInput, contributionVerifier } = await import('../src/dacs/purchase-protocol.mjs');
+const { fixtureIdentityBundle } = await import('./fixtures/listings.mjs');
 const { enrollment, scriptedNode, testWalletSession } = await import('./helpers/kit-wallet-session.mjs');
 const { FIXTURE_ENDPOINT, wireBuyer } = await import('./helpers/wire-buyer.mjs');
 const { LISTING_AUTHORITY, proxyListener } = await import('./helpers/listener-host.mjs');
@@ -163,6 +164,12 @@ async function admittedJob(w, host, label) {
     } };
 }
 const refusalOf = (answer) => JSON.parse(answer.bytes).error;
+// A signed proposal for a job whose context the host never admitted: a new purchase.
+async function newProposal(host, listing, jobId) {
+  const body = await proposalForInput(agreementInput({ jobId, listing, buyerBundle: fixtureIdentityBundle(buyer, NOW), generatedAt: NOW }), seller.claim);
+  const buyerWire = await wireBuyer({ buyer: BUYER, seller: SELLER, listingPin: host.listingPin, clock: () => NOW });
+  return buyerWire.signRequest(PROPOSALS, body, { jobId, agreementHash: body.transportIdentity.agreementHash });
+}
 
 test('KILL before approval: zero signatures and transmissions, and the route answers a signed seller_stopped 503', async (t) => {
   const w = await killHost(t), host = await w.start();
@@ -387,20 +394,32 @@ test('KILL with a committed job in drain blocks its effects; the same drain with
       assert.ok(w.effects() > effects, 'the drain ran the job to its outcome');
     }
   }
-  // A request already served but not yet reserved when close() starts answers a signed seller_stopped 503 and reserves nothing.
-  const w = await killHost(t), host = await w.start();
-  const job = await admittedJob(w, host, 'served-before-close');
-  const parked = gate();
-  w.node.intercept = async () => { w.node.intercept = null; await parked.arrive(); return null; };
-  const answering = postSigned(host, await job.propose());
-  await parked.reached;
-  const closing = host.close();
-  parked.release();
-  const answer = await answering;
-  await closing;
-  assert.deepEqual([answer.status, refusalOf(answer)], [503, 'seller_stopped']);
-  await job.verify(answer);
-  assert.equal(w.reservation(job.jobId), null);
+  // An ordinary close() is not a stop. A retained stage already served but not yet reserved when close() starts keeps the serving
+  // window open and drains to its outcome; a new purchase parked in its envelope's authority read is refused seller_not_ready.
+  for (const retained of [true, false]) {
+    const w = await killHost(t), host = await w.start();
+    const label = `served-before-close-${retained}`;
+    const job = retained ? await admittedJob(w, host, label) : null;
+    const signed = retained ? await job.propose() : await newProposal(host, w.f.listing, jobFor(label));
+    const jobId = signed.payload.jobId;
+    const parked = gate();
+    w.node.intercept = async () => { w.node.intercept = null; await parked.arrive(); return null; };
+    const answering = postSigned(host, signed);
+    await parked.reached;
+    const closing = host.close();
+    parked.release();
+    const answer = await answering;
+    await closing;
+    if (retained) {
+      assert.equal(answer.status, 200, answer.bytes.toString());
+      assert.notEqual(w.reservation(jobId), null, 'the retained stage was reserved and ran');
+    } else {
+      assert.deepEqual([answer.status, refusalOf(answer)], [503, 'seller_not_ready']);
+      assert.equal(w.reservation(jobId), null, 'the new purchase reserved nothing');
+    }
+    await (await wireBuyer({ buyer: BUYER, seller: SELLER, listingPin: host.listingPin, clock: () => NOW })).authentication(() => null)
+      .verifyResponse(answer.payload, { header: answer.header, status: answer.status, responseBytes: answer.bytes });
+  }
 });
 
 // ---------------------------------------------------------------- the challenge ledger
@@ -465,6 +484,19 @@ test('KILL refuses challenge issuance and attempts before any ledger write', asy
   assert.equal(answer.status, 503, answer.text);
   assert.equal(JSON.parse(answer.text).error, 'seller_stopped');
   assert.deepEqual(w.challenges(cut), [], 'the stopped issuance wrote no challenge');
+
+  // KILL created as the ledger's own transaction begins, after every check of the route: only the store's stop check can see it.
+  w.removeKill();
+  const ledgerCut = jobFor('host-ledger-cut'), exec = DatabaseSync.prototype.exec;
+  let armed = true;
+  t.mock.method(DatabaseSync.prototype, 'exec', function (sql) {
+    if (armed && sql === 'BEGIN IMMEDIATE') { armed = false; w.createKill(); }
+    return exec.call(this, sql);
+  });
+  const inLedger = await client.challenge(ledgerCut);
+  assert.equal(armed, false, 'the ledger\'s transaction began');
+  assert.deepEqual([inLedger.status, JSON.parse(inLedger.text).error, inLedger.signed], [503, 'seller_stopped', true], inLedger.text);
+  assert.deepEqual(w.challenges(ledgerCut), [], 'the store\'s stop check refused the issuance');
 });
 
 test('KILL created after the early stop check and before the ledger transaction: issuance and the first attempt commit nothing and answer seller_stopped', (t) => {
@@ -1146,6 +1178,31 @@ test('an observed KILL preserves all prior signed evidence and dispatch records 
   assert.deepEqual(effectFiles(e.dataDirectory), after, 'the restart and the refusal changed no record');
   assert.deepEqual((await restarted.suspensions.latest('op-held')).seq, 1, 'one suspension record, kept');
   assert.deepEqual([e.counts.signer, e.counts.transport], [2, 1]);
+});
+
+test('after restart under KILL prior dispatch uncertainty and suspension remain and removing KILL alone resumes nothing', async (t) => {
+  const e = await ebWorld(t), stop = killDirectory(t);
+  e.control.stopHook = () => stop.isStopped();
+  const first = e.build();
+  // A CREATE signed and held before its dispatch: whether it was ever sent is the uncertainty the records keep.
+  const held = e.op({ operationId: 'op-held', lane: 'lane-held', kind: 'seller-create' });
+  await first.boundary.signPass(held, e.sign(Uint8Array.from([9, 8, 7])));
+  stop.createKill();
+  await assert.rejects(first.boundary.pass(held, e.sign(), e.send()), { code: 'seller_stopped' });
+  const records = effectFiles(e.dataDirectory), suspended = await suspensionRows(e.dataDirectory);
+  assert.deepEqual(suspended, [['op-held', 'suspended', 'seller_stopped', 'EB2', true]]);
+
+  // A restart with KILL still present reads the same records, byte for byte, and the same suspension.
+  const restarted = e.build();
+  assert.deepEqual(effectFiles(e.dataDirectory), records);
+  assert.deepEqual(await suspensionRows(e.dataDirectory), suspended);
+  await assert.rejects(restarted.boundary.pass(held, e.sign(), e.send()), { code: 'seller_stopped' });
+
+  // Removing KILL, with no explicit resume, resumes nothing: the operation stays suspended and nothing is signed or sent.
+  stop.removeKill();
+  await assert.rejects(e.build().boundary.pass(held, e.sign(), e.send()), SUSPENDED);
+  assert.deepEqual(await suspensionRows(e.dataDirectory), suspended);
+  assert.deepEqual([e.counts.signer, e.counts.transport], [1, 0], 'signed once, before KILL, and never sent');
 });
 
 test('a re-hold at the final dispatch check records suspension and refuses the same operation after restart', async (t) => {
