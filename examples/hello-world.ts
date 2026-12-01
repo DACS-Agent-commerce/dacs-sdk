@@ -32,10 +32,10 @@ import {
   createAgent,
   createFsDemosWriteJournal,
   createInMemoryBindingStore,
+  createUnsafeManualAgent,
   createX402Rail,
   ed25519Verify,
   publicKeyFromRaw,
-  vetCore,
   x402Settle,
   type IdentityBundle,
 } from "../src/index.js";
@@ -154,7 +154,9 @@ async function main(): Promise<void> {
   const buyerIdentity = JSON.parse(
     env("BUYER_IDENTITY_BUNDLE_JSON"),
   ) as IdentityBundle;
-  const buyer = await createAgent({
+  // This funded example does not demonstrate seller Vet. Public runSession
+  // refuses that omission; the unsafe/manual surface is the explicit bypass.
+  const buyer = await createUnsafeManualAgent({
     demosRpc: env("DEMOS_RPC"),
     wallet: env("BUYER_WALLET"),
     demosWriteJournal: await createFsDemosWriteJournal({
@@ -202,12 +204,10 @@ async function main(): Promise<void> {
       deliveryFormat: "application/json",
     },
     expectedSettlementPayee: sellerEvm,
-    // A production Vet configuration supplies `vet` (which emits signed,
-    // anchored DACS-2 §7.5/§7.7 records), `verifyVetRecord` (which verifies
-    // their complete caller-held reference closure), and
-    // `authenticateVetFinality` (which authenticates the exact finalized
-    // record/ref/receipt binding). This minimal funded x402 example omits Vet
-    // rather than demonstrating a shape-only trust shortcut.
+    // Production buyers stay on createAgent and supply `vet`,
+    // `verifyVetRecord`, and `authenticateVetFinality`. This example is an
+    // explicit unsafe/manual bypass, not a shape-only trust shortcut.
+    skipVet: true,
     settle: x402Settle(rail, {
       url: env("PAYWALL_URL"),
       network: env("PAY_NETWORK"),

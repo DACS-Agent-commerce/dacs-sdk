@@ -2,7 +2,9 @@ import { describe, expect, test, vi } from "vitest";
 
 import {
   buildAgent,
+  buildUnsafeManualAgent,
   type AuthenticatedListing,
+  type RunSessionOptions,
 } from "../../src/agent/Agent.js";
 import { ARTIFACT_SEPARATORS } from "../../src/artifacts/registry.js";
 import {
@@ -317,6 +319,78 @@ function listingValidationDeps(
   };
 }
 
+function sellerVet(
+  store: Map<string, Record<string, unknown>>,
+): Pick<RunSessionOptions, "vet" | "verifyVetRecord" | "authenticateVetFinality"> {
+  const established = new Map<string, VetProduction["anchorReceipt"]>();
+  const establishedRefs = new Map<string, VetProduction["recordRef"]>();
+  return {
+    vet: async ({ jobId, evaluatedParty }): Promise<VetProduction> => {
+      const record: CompositeVerificationRecord = {
+        recordVersion: "1",
+        jobId,
+        evaluatedParty,
+        bundleHash: "a".repeat(64),
+        requirementHash: "b".repeat(64),
+        freshness: [],
+        supplementary: [],
+        dealSpecific: [],
+        overallDecision: "pass",
+        generatedAt: 1780000000000,
+        signature: {
+          algorithm: "ed25519",
+          signer: buyerDid,
+          value: "AA",
+        },
+      };
+      const logicalAddress =
+        `dacs2:composite:${encodeAddressSegment(jobId)}:` +
+        encodeAddressSegment(evaluatedParty);
+      const nativeAddress = `stor:${logicalAddress}`;
+      const hash = contentHash(record as unknown as Record<string, unknown>);
+      store.set(nativeAddress, structuredClone(record) as unknown as Record<string, unknown>);
+      const recordRef: VetProduction["recordRef"] = {
+        anchor: { kind: "storage-program", locator: nativeAddress },
+        contentHash: hash,
+      };
+      const anchorReceipt: VetProduction["anchorReceipt"] = {
+        receiptVersion: "1",
+        substrate: "test",
+        finalityProfile: "instant",
+        logicalAddress,
+        nativeAddress,
+        contentHash: hash,
+        transactionRef: { kind: "test", value: "tx:vet" },
+        writer: buyerDid,
+        state: "finalized",
+        observationDisposition: "established",
+        observedAt: 1780000000000,
+        blockRef: { id: "block:vet" },
+        evidence: { kind: "test-proof", value: "authenticated" },
+      };
+      establishedRefs.set(logicalAddress, recordRef);
+      established.set(logicalAddress, anchorReceipt);
+      return { record, recordRef, anchorReceipt };
+    },
+    verifyVetRecord: async (record) => ({
+      status: "valid",
+      record: record as CompositeVerificationRecord,
+      freshness: [],
+      dealSpecific: [],
+      freshnessRecipes: [],
+      dealSpecificRecipes: [],
+    }),
+    authenticateVetFinality: async ({ logicalAddress, claimed }) => {
+      if (claimed) return structuredClone(claimed);
+      const recordRef = establishedRefs.get(logicalAddress);
+      const anchorReceipt = established.get(logicalAddress);
+      return recordRef && anchorReceipt
+        ? { ref: structuredClone(recordRef), receipt: structuredClone(anchorReceipt) }
+        : null;
+    },
+  };
+}
+
 describe("Agent.runSession wires the #41 listing verifier (public surface)", () => {
   test("rejects a configured bundle for a different agent at construction", () => {
     const { adapter } = memAdapter();
@@ -394,6 +468,7 @@ describe("Agent.runSession wires the #41 listing verifier (public surface)", () 
     const boundRail = makeRail();
     await expect(
       boundAgent.runSession(boundRef, {
+        ...sellerVet(boundAdapter.store),
         terms: TERMS,
         expectedSettlementPayee: recipientEvm,
         settle: x402Settle(boundRail.rail, {
@@ -418,6 +493,7 @@ describe("Agent.runSession wires the #41 listing verifier (public surface)", () 
     const omittedRail = makeRail();
     await expect(
       omittedAgent.runSession(omittedRef, {
+        ...sellerVet(omittedAdapter.store),
         terms: TERMS,
         settle: x402Settle(omittedRail.rail, {
           url: "https://seller.example/paywall",
@@ -453,7 +529,7 @@ describe("Agent.runSession wires the #41 listing verifier (public surface)", () 
     const anchorsBefore = store.size;
 
     await expect(
-      agent.runSession(ref, { terms: TERMS, settle }),
+      agent.runSession(ref, { ...sellerVet(store), terms: TERMS, settle }),
     ).rejects.toThrow(/presentation could not be authenticated/);
     expect(settle).not.toHaveBeenCalled();
     expect(store.size).toBe(anchorsBefore);
@@ -483,7 +559,7 @@ describe("Agent.runSession wires the #41 listing verifier (public surface)", () 
     const anchorsBefore = store.size;
 
     await expect(
-      agent.runSession(ref, { terms: TERMS, settle }),
+      agent.runSession(ref, { ...sellerVet(store), terms: TERMS, settle }),
     ).rejects.toThrow(/presentation could not be authenticated/);
     expect(settle).not.toHaveBeenCalled();
     expect(store.size).toBe(anchorsBefore);
@@ -545,6 +621,7 @@ describe("Agent.runSession wires the #41 listing verifier (public surface)", () 
 
     await expect(
       agent.runSession(ref, {
+        ...sellerVet(store),
         terms: {
           price: {
             amount: "1",
@@ -587,6 +664,7 @@ describe("Agent.runSession wires the #41 listing verifier (public surface)", () 
 
     let settled = false;
     const res = await agent.runSession(ref, {
+      ...sellerVet(store),
       terms: TERMS,
       settle: async () => {
         settled = true;
@@ -638,17 +716,22 @@ describe("Agent.runSession wires the #41 listing verifier (public surface)", () 
       };
     };
 
-    const first = await agent.runSession(ref, {
+    const retryOptions = {
+      ...sellerVet(store),
       jobId: "completed-bundle-retry",
       terms: TERMS,
       settle,
-    });
-    await expect(
-      agent.runSession(ref, {
-        jobId: "completed-bundle-retry",
-        terms: TERMS,
-        settle,
+      resumeSettlement: async () => ({
+        ok: true,
+        txHash: "0xbundle-retry",
+        chainId: "demos",
+        payer: buyerDid,
+        payee: sellerDid,
       }),
+    };
+    const first = await agent.runSession(ref, retryOptions);
+    await expect(
+      agent.runSession(ref, retryOptions),
     ).resolves.toEqual(first);
     expect(settleCalls).toBe(1);
 
@@ -659,11 +742,7 @@ describe("Agent.runSession wires the #41 listing verifier (public surface)", () 
     signature.value += "=";
     store.set(first.bundleRef, bundle);
     await expect(
-      agent.runSession(ref, {
-        jobId: "completed-bundle-retry",
-        terms: TERMS,
-        settle,
-      }),
+      agent.runSession(ref, retryOptions),
     ).rejects.toThrow(/cryptographic authentication/);
     expect(settleCalls).toBe(1);
   });
@@ -682,6 +761,7 @@ describe("Agent.runSession wires the #41 listing verifier (public surface)", () 
     let settled = false;
     await expect(
       agent.runSession(ref, {
+        ...sellerVet(store),
         terms: TERMS,
         settle: async () => {
           settled = true;
@@ -729,7 +809,7 @@ describe("Agent.runSession wires the #41 listing verifier (public surface)", () 
       listingValidationDeps: listingValidationDeps(),
     });
 
-    await expect(agent.runSession(ref, { terms: TERMS, settle }))
+    await expect(agent.runSession(ref, { ...sellerVet(store), terms: TERMS, settle }))
       .rejects.toThrow(/failed signature verification/i);
     expect(settle).not.toHaveBeenCalled();
   });
@@ -752,7 +832,7 @@ describe("Agent.runSession wires the #41 listing verifier (public surface)", () 
       listingValidationDeps: listingValidationDeps(),
     });
 
-    await expect(agent.runSession(ref, { terms: TERMS, settle }))
+    await expect(agent.runSession(ref, { ...sellerVet(store), terms: TERMS, settle }))
       .rejects.toThrow(/buyer identity does not match.*signing key/i);
     expect(settle).not.toHaveBeenCalled();
   });
@@ -797,6 +877,7 @@ describe("Agent.runSession wires the #41 listing verifier (public surface)", () 
       listingValidationDeps: listingValidationDeps(),
     });
     await expect(supportedAgent.runSession(supportedRef, {
+      ...sellerVet(supported.store),
       terms: TERMS,
       settle: async () => ({
         ok: true,
@@ -828,7 +909,7 @@ describe("Agent.runSession wires the #41 listing verifier (public surface)", () 
       listingValidationDeps: listingValidationDeps(),
     });
 
-    await expect(agent.runSession(ref, { terms: TERMS, settle }))
+    await expect(agent.runSession(ref, { ...sellerVet(store), terms: TERMS, settle }))
       .rejects.toThrow(/cannot use native demos:0x address notation/i);
     expect(resolver).not.toHaveBeenCalled();
     expect(settle).not.toHaveBeenCalled();
@@ -865,8 +946,21 @@ describe("Agent.runSession wires the #41 listing verifier (public surface)", () 
         };
       };
 
+      const sessionOptions = {
+        ...sellerVet(store),
+        jobId: "job-expiry",
+        terms: TERMS,
+        settle,
+        resumeSettlement: async () => ({
+          ok: true,
+          txHash: "0xpaid-once",
+          chainId: "c",
+          payer: buyerDid,
+          payee: sellerDid,
+        }),
+      };
       await expect(
-        agent.runSession(ref, { jobId: "job-expiry", terms: TERMS, settle }),
+        agent.runSession(ref, sessionOptions),
       ).rejects.toThrow(/simulated process failure/);
       expect(settleCalls).toBe(1);
       // Fresh writes now bind the configured identity to the actual signer.
@@ -882,7 +976,7 @@ describe("Agent.runSession wires the #41 listing verifier (public surface)", () 
         "same address, substituted Listing bytes",
       );
       await expect(
-        agent.runSession(ref, { jobId: "job-expiry", terms: TERMS, settle }),
+        agent.runSession(ref, sessionOptions),
       ).rejects.toThrow(/signed Listing pin/i);
       expect(settleCalls).toBe(1);
       expect(getPublicKey).toHaveBeenCalledTimes(1);
@@ -899,7 +993,7 @@ describe("Agent.runSession wires the #41 listing verifier (public surface)", () 
 
       getPublicKey.mockResolvedValueOnce(Uint8Array.from(sellerPublicKey));
       await expect(
-        agent.runSession(ref, { jobId: "job-expiry", terms: TERMS, settle }),
+        agent.runSession(ref, sessionOptions),
       ).rejects.toThrow(/cryptographic Agreement authentication/i);
       expect(settleCalls).toBe(1);
       expect(getPublicKey).toHaveBeenCalledTimes(2);
@@ -910,7 +1004,7 @@ describe("Agent.runSession wires the #41 listing verifier (public surface)", () 
         signature: `${agreementSignature.startsWith("0") ? "1" : "0"}${agreementSignature.slice(1)}`,
       });
       await expect(
-        agent.runSession(ref, { jobId: "job-expiry", terms: TERMS, settle }),
+        agent.runSession(ref, sessionOptions),
       ).rejects.toThrow(/cryptographic Agreement authentication/i);
       expect(settleCalls).toBe(1);
       expect(getPublicKey).toHaveBeenCalledTimes(3);
@@ -925,7 +1019,7 @@ describe("Agent.runSession wires the #41 listing verifier (public surface)", () 
         },
       });
       await expect(
-        agent.runSession(ref, { jobId: "job-expiry", terms: TERMS, settle }),
+        agent.runSession(ref, sessionOptions),
       ).rejects.toThrow(/cryptographic SettlementEvidence authentication/i);
       expect(settleCalls).toBe(1);
       // One key lookup serves both Agreement and evidence checks in this run.
@@ -933,13 +1027,18 @@ describe("Agent.runSession wires the #41 listing verifier (public surface)", () 
       store.set(evidenceAddress, evidence);
 
       await expect(
-        agent.runSession(ref, { jobId: "job-expiry", terms: TERMS, settle }),
+        agent.runSession(ref, sessionOptions),
       ).resolves.toMatchObject({ outcome: "completed", jobId: "job-expiry" });
       expect(settleCalls).toBe(1);
       expect(getPublicKey).toHaveBeenCalledTimes(5);
 
       await expect(
-        agent.runSession(ref, { jobId: "job-arbitrary", terms: TERMS, settle }),
+        agent.runSession(ref, {
+          ...sellerVet(store),
+          jobId: "job-arbitrary",
+          terms: TERMS,
+          settle,
+        }),
       ).rejects.toThrow(/outside.*validity window.*no prior Agreement/i);
       expect(settleCalls).toBe(1);
       // Missing recovery state is rejected before key acquisition or Listing auth.
@@ -996,6 +1095,7 @@ describe("Agent.runSession wires the #41 listing verifier (public surface)", () 
     let settled = false;
     await expect(
       agent.runSession(selected, {
+        ...sellerVet(store),
         terms: TERMS,
         settle: async () => {
           settled = true;
@@ -1106,6 +1206,88 @@ describe("Agent.runSession wires the #41 listing verifier (public surface)", () 
     ).resolves.toMatchObject({ outcome: "completed" });
     expect(finalityCalls).toBe(1);
     expect(settleCalls).toBe(1);
+  });
+
+  test("public runSession refuses a missing Vet and an explicit Vet bypass", async () => {
+    const { adapter, store } = memAdapter();
+    const ref = await anchorListing(store);
+    const settle = vi.fn(async () => ({
+      ok: true,
+      txHash: "0xmust-not-pay",
+      chainId: "c",
+      payer: buyerDid,
+      payee: sellerDid,
+    }));
+    const agent = buildAgent(adapter as never, {
+      demosRpc: "mem",
+      wallet: "x",
+      identity: { agentId: buyerDid, bundle: buyerIdentity },
+      listingValidationDeps: listingValidationDeps(),
+    });
+
+    await expect(agent.runSession(ref, { terms: TERMS, settle }))
+      .rejects.toThrow(/requires seller vetting/);
+    await expect(agent.runSession(ref, {
+      ...sellerVet(store),
+      terms: TERMS,
+      settle,
+      skipVet: true,
+    })).rejects.toThrow(/refuses seller-vet bypass/);
+    expect(settle).not.toHaveBeenCalled();
+  });
+
+  test("unsafe/manual runSession allows an explicit Vet bypass and still requires one", async () => {
+    const skipped = memAdapter();
+    const skippedRef = await anchorListing(skipped.store);
+    let vetCalls = 0;
+    const skippedSettle = vi.fn(async () => ({
+      ok: true,
+      txHash: "0xunvetted",
+      chainId: "c",
+      payer: buyerDid,
+      payee: sellerDid,
+    }));
+    const manual = buildUnsafeManualAgent(skipped.adapter as never, {
+      demosRpc: "mem",
+      wallet: "x",
+      identity: { agentId: buyerDid, bundle: buyerIdentity },
+      listingValidationDeps: listingValidationDeps(),
+    });
+
+    await expect(manual.runSession(skippedRef, {
+      terms: TERMS,
+      settle: skippedSettle,
+    })).rejects.toThrow(/unless skipVet is explicitly true/);
+    await expect(manual.runSession(skippedRef, {
+      ...sellerVet(skipped.store),
+      terms: TERMS,
+      settle: skippedSettle,
+      skipVet: true,
+      vet: async () => {
+        vetCalls += 1;
+        throw new Error("vet must not run");
+      },
+    })).rejects.toThrow(/cannot be combined with vet callbacks/);
+    await expect(manual.runSession(skippedRef, {
+      terms: TERMS,
+      settle: skippedSettle,
+      skipVet: true,
+    })).resolves.toMatchObject({ outcome: "completed" });
+    expect(vetCalls).toBe(0);
+    expect(skippedSettle).toHaveBeenCalledTimes(1);
+
+    const publicAgent = buildAgent(skipped.adapter as never, {
+      demosRpc: "mem",
+      wallet: "x",
+      identity: { agentId: buyerDid, bundle: buyerIdentity },
+      listingValidationDeps: listingValidationDeps(),
+    });
+    await expect(publicAgent.runSession(skippedRef, {
+      terms: TERMS,
+      settle: skippedSettle,
+      skipVet: true,
+    })).rejects.toThrow(/refuses seller-vet bypass/);
+    expect(skippedSettle).toHaveBeenCalledTimes(1);
   });
 
   test("getReputation ignores a structurally plausible but unverified bundle", async () => {

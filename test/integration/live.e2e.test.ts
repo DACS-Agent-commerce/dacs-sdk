@@ -520,6 +520,7 @@ describe("LIVE on-chain lifecycle (publish → settle → verify)", () => {
                 deliveryFormat: "application/json",
               },
               expectedSettlementPayee: sellerEvm,
+              skipVet: true,
               settle,
             }),
         });

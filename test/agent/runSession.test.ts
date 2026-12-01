@@ -20,6 +20,7 @@ import {
   sha256Hex,
 } from "../../src/canonical/index.js";
 import { UnsupportedCapabilityError } from "../../src/errors.js";
+import { deriveX402ReceiptCommitment } from "../../src/seller/x402Receipt.js";
 import { identityBundleHash } from "../../src/identity/index.js";
 import { signedBytes } from "../../src/crypto/index.js";
 import type {
@@ -1432,6 +1433,13 @@ describe("runSession orchestration (T4)", () => {
           payee: request.expectedPayee,
         };
       },
+      resumeSettlement: async (request) => ({
+        ok: true,
+        txHash: "0x",
+        chainId: "c",
+        payer: "p",
+        payee: request.expectedPayee,
+      }),
     });
 
     await runSessionCore("stor-listing", TERMS, deps, "01J8ME0SXKQ4T9V2RC5HJ6WX7J");
@@ -1785,6 +1793,13 @@ describe("runSession orchestration (T4)", () => {
         settleCalls += 1;
         return { ok: true, txHash: "0xabc", chainId: "c", payer: "p", payee: "0xalice" };
       },
+      resumeSettlement: async () => ({
+        ok: true,
+        txHash: "0xabc",
+        chainId: "c",
+        payer: "p",
+        payee: "0xalice",
+      }),
     });
 
     const first = await runSessionCore("stor-listing", TERMS, deps, "job-RESUME");
@@ -1863,6 +1878,13 @@ describe("runSession orchestration (T4)", () => {
           payee: "0xalice",
         };
       },
+      resumeSettlement: async () => ({
+        ok: true,
+        txHash: "0xexpiry",
+        chainId: "eip155:8453",
+        payer: "0xbob",
+        payee: "0xalice",
+      }),
     });
     const terms = {
       ...TERMS,
@@ -2144,6 +2166,13 @@ describe("runSession orchestration (T4)", () => {
           payee: "0xalice",
         };
       },
+      resumeSettlement: async () => ({
+        ok: true,
+        txHash: "0xlisting-snapshot",
+        chainId: "eip155:8453",
+        payer: "0xbob",
+        payee: "0xalice",
+      }),
     });
 
     await expect(
@@ -2646,6 +2675,200 @@ describe("runSession orchestration (T4)", () => {
       /could not determine/,
     );
     expect(settleCalls).toBe(0); // a transient evidence-lookup failure must NOT re-settle
+  });
+
+  test.each(["pay-x402", "pay-evm-erc20"] as const)(
+    "re-verifies resumed %s success evidence and fails closed when it cannot",
+    async (rail) => {
+      const listing = { ...LISTING, supportedPaymentRails: [rail] };
+      const terms = { ...TERMS, price: { ...TERMS.price, rail } };
+      const success = {
+        ok: true,
+        txHash: "0xconfirmed",
+        chainId: "eip155:84532",
+        payer: "0xbob",
+        payee: "0xalice",
+      };
+      const anchored = new Map<string, Record<string, unknown>>();
+      const anchor = async (name: string, value: object) => {
+        const ref = `stor-${name}`;
+        anchored.set(ref, value as Record<string, unknown>);
+        return ref;
+      };
+      const resolveAnchor = async (name: string) => {
+        const ref = `stor-${name}`;
+        const value = anchored.get(ref);
+        return value
+          ? { status: "present" as const, ref, value }
+          : { status: "absent" as const };
+      };
+      let settleCalls = 0;
+      let resumeCalls = 0;
+      const confirmed = makeDeps({
+        readListing: async () => listing,
+        authenticateRecoveredArtifact: () => true,
+        anchor,
+        resolveAnchor,
+        settle: async () => {
+          settleCalls += 1;
+          return success;
+        },
+        resumeSettlement: async () => {
+          resumeCalls += 1;
+          return success;
+        },
+      });
+      const first = await runSessionCore("stor-listing", terms, confirmed, "job-external");
+      expect(first.outcome).toBe("completed");
+      expect(settleCalls).toBe(1);
+      expect(resumeCalls).toBe(0);
+
+      const again = await runSessionCore("stor-listing", terms, confirmed, "job-external");
+      expect(again).toEqual(first);
+      expect(settleCalls).toBe(1);
+      expect(resumeCalls).toBe(1);
+
+      const contradicted = makeDeps({
+        readListing: async () => listing,
+        authenticateRecoveredArtifact: () => true,
+        anchor,
+        resolveAnchor,
+        settle: async () => {
+          settleCalls += 1;
+          throw new Error("must not pay again");
+        },
+        resumeSettlement: async () => ({ ...success, ok: false, txHash: "" }),
+      });
+      await expect(
+        runSessionCore("stor-listing", terms, contradicted, "job-external"),
+      ).rejects.toThrow(/contradicts chain or facilitator state/);
+      expect(settleCalls).toBe(1);
+
+      const unavailable = makeDeps({
+        readListing: async () => listing,
+        authenticateRecoveredArtifact: () => true,
+        anchor,
+        resolveAnchor,
+        settle: async () => {
+          settleCalls += 1;
+          throw new Error("must not pay again");
+        },
+        resumeSettlement: async () => {
+          throw new Error("facilitator timeout");
+        },
+      });
+      await expect(
+        runSessionCore("stor-listing", terms, unavailable, "job-external"),
+      ).rejects.toThrow(/could not be re-verified/);
+      expect(settleCalls).toBe(1);
+
+      const unconfirmed = makeDeps({
+        readListing: async () => listing,
+        authenticateRecoveredArtifact: () => true,
+        anchor,
+        resolveAnchor,
+        settle: async () => {
+          settleCalls += 1;
+          throw new Error("must not pay again");
+        },
+      });
+      await expect(
+        runSessionCore("stor-listing", terms, unconfirmed, "job-external"),
+      ).rejects.toThrow(/resumeSettlement is required to confirm it/);
+      expect(settleCalls).toBe(1);
+    },
+  );
+
+  test("re-verifies a resumed x402 event receipt and rejects a facilitator mismatch", async () => {
+    const txHash = `0x${"ab".repeat(32)}`;
+    const receiptHeader = Buffer.from(JSON.stringify({
+      success: true,
+      transaction: txHash,
+      network: "eip155:84532",
+      payer: "0xbuyer",
+    })).toString("base64");
+    const derived = deriveX402ReceiptCommitment({
+      protocolVersion: "2",
+      responseHeader: { name: "PAYMENT-RESPONSE", value: receiptHeader },
+    });
+    if (derived.disposition !== "pass" || !derived.computedPaymentReceiptHash) {
+      throw new Error("fixture receipt did not verify");
+    }
+    const receiptHash = derived.computedPaymentReceiptHash;
+    const txRef = {
+      kind: "x402-event" as const,
+      httpResource: "https://seller.example/deliver",
+      paymentReceiptHash: receiptHash,
+      settlementTxHash: "ab".repeat(32),
+      chainId: 84532,
+      logIndex: 4,
+      protocolVersion: "2",
+    };
+    const success = {
+      ok: true as const,
+      txHash,
+      chainId: "eip155:84532",
+      payer: "0xbuyer",
+      payee: "0xalice",
+      finality: { model: "block-depth" as const, finalityBlocks: 2 },
+      finalityObservedAt: 1_780_000_000_000,
+      blockNumber: 100,
+      txRef,
+      x402Receipt: {
+        protocolVersion: "2" as const,
+        headerName: "PAYMENT-RESPONSE" as const,
+        headerValue: receiptHeader,
+        paymentReceiptHash: receiptHash,
+      },
+    };
+    const anchored = new Map<string, Record<string, unknown>>();
+    const anchor = async (name: string, value: object) => {
+      const ref = `stor-${name}`;
+      anchored.set(ref, value as Record<string, unknown>);
+      return ref;
+    };
+    const resolveAnchor = async (name: string) => {
+      const ref = `stor-${name}`;
+      const value = anchored.get(ref);
+      return value
+        ? { status: "present" as const, ref, value }
+        : { status: "absent" as const };
+    };
+    let settleCalls = 0;
+    const confirmed = makeDeps({
+      authenticateRecoveredArtifact: () => true,
+      anchor,
+      resolveAnchor,
+      settle: async () => {
+        settleCalls += 1;
+        return success;
+      },
+      resumeSettlement: async () => success,
+    });
+    await expect(
+      runSessionCore("stor-listing", TERMS, confirmed, "job-x402-event"),
+    ).resolves.toMatchObject({ outcome: "completed" });
+    await expect(
+      runSessionCore("stor-listing", TERMS, confirmed, "job-x402-event"),
+    ).resolves.toMatchObject({ outcome: "completed" });
+    expect(settleCalls).toBe(1);
+
+    const mismatched = makeDeps({
+      authenticateRecoveredArtifact: () => true,
+      anchor,
+      resolveAnchor,
+      settle: async () => {
+        throw new Error("must not pay again");
+      },
+      resumeSettlement: async () => ({
+        ...success,
+        txRef: { ...txRef, logIndex: 5 },
+      }),
+    });
+    await expect(
+      runSessionCore("stor-listing", TERMS, mismatched, "job-x402-event"),
+    ).rejects.toThrow(/contradicts chain or facilitator state/);
+    expect(settleCalls).toBe(1);
   });
 
 });
