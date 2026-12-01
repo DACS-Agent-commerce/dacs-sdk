@@ -657,7 +657,7 @@ test('a resume of a retained intent the anchor holds invalid in its Vet mode ref
   const row = { stage: 'intent', input: { artifactKind: 'Listing', writer: 'TEST-claim', logicalAddress: 'TEST-address' } };
   const anchor = {
     kinds: new Set(['Listing']), signRpc: () => 'TEST-signature', claim: 'TEST-claim', owner: 'TEST-owner', pins: {},
-    keyFor: () => 'TEST-key', journal: { get: async () => row }, underPublicationLocks: (address, work) => work(),
+    keyFor: () => 'TEST-key', journal: { get: async () => row }, underPublicationLocks: (address, work) => work(), approvalQueue: (work) => work(),
     authorizeRetained: touched('authorizeRetained', () => undefined), retainedValidInVetMode: touched('retainedValidInVetMode', () => false),
     signedNothing: touched('signedNothing', async () => true), sourceJournal: { entries: touched('history', async () => []) },
     withheldReopen: { eligibility: touched('eligibility', async () => ({ status: 'never-transmitted' })), register: touched('register', () => ({})), reopen: touched('reopen', async () => ({})) },
