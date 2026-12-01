@@ -23,6 +23,11 @@ import { wireContinuationFixture, receiptReader } from './wire-continuation-fixt
 import { readOnlyRoleOf, testEffectBoundary } from './agent-signing.mjs';
 import { createWireContext } from '../../src/dacs/seller-wire-requests.mjs';
 import { createSellerTransportStore as createUnboundStore, sellerStoreInternals } from '../../src/dacs/seller-transport-auth.mjs';
+import { createHostReadiness } from '../../src/readiness.mjs';
+
+/** The host's readiness causes, each of which `w.hold(cause, true)` makes hold. */
+export const READINESS_CAUSES = Object.freeze(['draining', 'kill_present', 'journal_unavailable', 'kit_admission_cleanup_pending', 'kit_journal_accounting_mismatch',
+  'kit_capacity_drain', 'kit_operation_guard_off']);
 
 export const PATHS = DACS_SELLER_HTTP_PATHS;
 export const CONTINUING = [PATHS.payments, PATHS.bundleRequest, PATHS.bundleCountersignature];
@@ -128,6 +133,10 @@ export async function world(t, { maxJobs, maxRecords, maxNoncesPerBuyerPerWindow
   t.after(() => mock.restoreAll());
   const clock = () => state.time;
   const connection = () => ({ ...state.connection });
+  // The host's readiness over one provider per cause: `state.ready = false` holds `draining`, and `hold(cause, value)` sets any cause.
+  const held = Object.fromEntries(READINESS_CAUSES.map((cause) => [cause, false]));
+  const readiness = createHostReadiness(Object.fromEntries(READINESS_CAUSES.map((cause) => [cause, () => held[cause] || (cause === 'draining' && !state.ready)])));
+  const hold = (cause, value) => { assert.ok(READINESS_CAUSES.includes(cause), `TEST unknown readiness cause ${cause}`); held[cause] = value; };
   // `signing.before`, when set, runs once before the next signature, with its bytes.
   const signing = { calls: 0, failures: 0, before: null };
   const sellerSigner = { claim: seller.claim, sign: (bytes) => {
@@ -182,7 +191,7 @@ export async function world(t, { maxJobs, maxRecords, maxNoncesPerBuyerPerWindow
     const reserveCoordinated = reservations.reserveCoordinated.bind(reservations);
     reservations.reserveCoordinated = (...args) => { state.readsAtReserve = state.authorityReads + 1; return reserveCoordinated(...args); };
     const completion = createOrdinaryCompletionPort({ journal, store, capacity });
-    const wire = createWireContext({ binding: buyerWire.binding, tp1Network: { connection, readAuthority: reader }, signer: sellerRoles, effectBoundary: answerBoundary, journal, store, ready: () => state.ready, stopped: () => false, now: clock, agent, requireDelegation: false,
+    const wire = createWireContext({ binding: buyerWire.binding, tp1Network: { connection, readAuthority: reader }, signer: sellerRoles, effectBoundary: answerBoundary, journal, store, ready: () => readiness.current().ready, stopped: () => false, now: clock, agent, requireDelegation: false,
       publicEndpoint: fixture?.listing.seller.publicEndpoint ?? FIXTURE_ENDPOINT, signedListing: fixture?.admittedListing, readCommitmentReceipt: fixture?.readCommitmentReceipt ?? receiptReader(), reservations, completion, ...handle.wireOverrides });
     Object.assign(handle, { store, capacity, wire, handler: createSellerHttpHandler(agent, { wire, commitOnSignature }) });
   };
@@ -219,7 +228,7 @@ export async function world(t, { maxJobs, maxRecords, maxNoncesPerBuyerPerWindow
     return { payload, signature: BUYER.sign(Buffer.from(domain + canonicalize(payload))).toString('base64url') };
   };
   return { directory, leaseMs, state, agent, signing, buyerWire, handle, mount, reopen, withWire, post, send, verified, rows, journalFiles, effects, payloadFor, headerFor, delegationFor, storePath, clock,
-    effectBoundary: answerBoundary };
+    effectBoundary: answerBoundary, readiness, hold };
 }
 
 export const proposeJob = async (w, label) => {

@@ -256,7 +256,7 @@ test('a context request whose step is reserved but not yet started when close be
   assert.equal(admissionState(f.dataDirectory), 'settled');
 });
 
-test('a context row whose cleanup is unfinished keeps its own job refused and does not make the host refuse another buyer\'s challenge', async (t) => {
+test('a context row whose compensation is unfinished keeps its own job refused and holds the host\'s readiness, so another buyer\'s challenge is refused a signed seller_not_ready', async (t) => {
   const f = await contextHostFixture(t);
   const host = await f.start({ demDeliveryContext: contextCapability({ resolveBuyer: async (input, options) => { options.writable(); throw new Error('TEST the Vet readback failed'); } }) });
   const buyer = await f.buyerFor(host);
@@ -264,7 +264,8 @@ test('a context row whose cleanup is unfinished keeps its own job refused and do
   assert.equal(failed.status >= 500, true, failed.text);
   assert.equal(admissionState(f.dataDirectory), 'compensating', 'the row keeps its cleanup open');
   const other = await buyer.challenge(OTHER_JOB);
-  assert.equal(other.status, 200, other.text);
+  assert.deepEqual([other.status, other.signed, other.body.error], [503, true, 'seller_not_ready'], other.text);
+  assert.equal(admissionState(f.dataDirectory, OTHER_JOB), null, 'the refused buyer has no admission row');
   assert.equal((await buyer.challenge(JOB)).status === 200, false, 'the unfinished job itself is not served again');
 });
 
@@ -305,8 +306,14 @@ test('a sweep that cannot take the lease of a running context step records its c
   try { assert.notEqual(cleanup.prepare("SELECT json_extract(record, '$.cleanup.cause') AS cause FROM kit_context_admissions WHERE jobId = ?").get(JOB).cause, null, 'the sweep recorded its cause on the row'); } finally { cleanup.close(); }
   const other = await buyer.challenge(OTHER_JOB);
   assert.equal(other.status, 200, other.text);
+  // The admission transaction reads the same readiness: the other buyer's first context is admitted under the held lease too.
+  const otherContext = buyer.context(OTHER_JOB, other.body.sessionNonce);
+  for (let turn = 0; turn < 200 && admissionState(f.dataDirectory, OTHER_JOB) !== 'running'; turn++) await flush();
+  assert.equal(admissionState(f.dataDirectory, OTHER_JOB), 'running', 'the other buyer\'s context step started');
   provider.gate.resolve();
   await pending;
+  const answered = await otherContext;
+  assert.deepEqual([answered.status, answered.body.disposition], [200, 'present'], answered.text);
 });
 
 test('the host runs one unref\'d 60 second sweep at a time, and close stops the timer and waits for a sweep in flight', async (t) => {

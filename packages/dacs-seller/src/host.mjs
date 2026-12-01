@@ -96,10 +96,12 @@ import { createWireContext } from './dacs/seller-wire-requests.mjs';
 import { operatorBuyerAccessConfig } from './devnet-demo/buyer-access.mjs';
 import { DURABLE_SYNC } from './devnet-demo/durable-file.mjs';
 import { isSellerWalletSession } from './devnet-demo/seller-wallet-session.mjs';
-import { createStopCheck } from './kill-switch.mjs';
+import { createStopCheck, killState } from './kill-switch.mjs';
 import { acquireSellerStateLock } from './devnet-demo/seller-state-lock.mjs';
-import { assertKitOperationAdmitted } from './kit-operation-guard.mjs';
+import { wireJournalState } from './journal-directory-state.mjs';
+import { assertKitOperationAdmitted, kitOperationAdmitted } from './kit-operation-guard.mjs';
 import { isPrivateDirectory } from './private-directory.mjs';
+import { createHostReadiness } from './readiness.mjs';
 
 /** The one Vet mode the kit host runs its agent in: the TP-1 G3 orchestrator mode,
  * in which the seller verifies and signs both Vet records. No option, environment
@@ -318,8 +320,12 @@ function admitListener(listener, listing) {
 // constructed capability (it needs `recoverBuyer`, `resumableBuyer` and
 // `bindRetainedScope`) is refused with a TypeError before the lock, and a startup
 // sweep that cannot record a row it visited refuses startup with its AggregateError.
+// The host takes a new purchase only while none of its readiness causes holds, and its admission transaction, signed routes and
+// discovery document all read that one answer: `draining` (close() has begun), `kill_present`, `journal_unavailable` (the journal
+// directory is gone or replaced), `kit_admission_cleanup_pending`, `kit_journal_accounting_mismatch`, `kit_capacity_drain` and
+// `kit_operation_guard_off`. A new purchase is refused `seller_not_ready` while one holds.
 // While `<dataDirectory>/KILL` exists (any entry, or one the host cannot inspect) every effect refuses `seller_stopped`;
-// signed reads, refusals and readback stay available, and close() drains as before.
+// signed reads, refusals and readback stay available.
 export async function startSellerHost(options) {
   assertKitOperationAdmitted('startSellerHost');
   if (options === null || typeof options !== 'object' || Array.isArray(options)) throw new TypeError('seller host options must be an object');
@@ -437,21 +443,33 @@ export async function startSellerHost(options) {
     // An existing path is left to the journal's own checks, which refuse a symlink, a
     // file or a directory others can write, with their detail.
     try { mkdirSync(journalDirectory, { mode: 0o700 }); } catch (error) { if (error.code !== 'EEXIST') throw error; }
-    // Opened so that a journal the wire refuses stops startup with its detail; the signed routes take the handle.
-    const journal = openWireRequestJournal(journalDirectory, { leaseMs: KIT_JOURNAL_LEASE_MS, clock: now });
+    // Opened so that a journal the wire refuses stops startup with its detail; the signed routes take the handle. The directory's
+    // identity, taken before and after the open, is what readiness compares the path with from now on.
+    const journalState = wireJournalState(journalDirectory, () => openWireRequestJournal(journalDirectory, { leaseMs: KIT_JOURNAL_LEASE_MS, clock: now }));
+    const { journal } = journalState;
     // Before anything is served the store and the journal are reconciled: every nonce key names its accounting row, a charge that
     // never saw its result is told what the journal holds, and a completed operation returns its slot once. A mismatch keeps the host not ready.
     const reconciliation = await createAccountingReconciler({ store, capacity, journal, inspectOperation: target => inspectWireOperation(journal, target) }).reconcileStartup();
     // The cause is otherwise only a row in the store, so the one start that refuses purchases for it says why.
     if (!reconciliation.ready) process.stderr.write(`seller-state: not accepting new purchases: ${reconciliation.code}: ${String(reconciliation.cause?.message ?? '').replace(/\s+/g, ' ').trim()}\n`);
+    // Set first by close(): the host drains and takes no new purchase.
     let stopping = false;
-    // The seller takes new purchases until it stops or the reconciliation found a mismatch. A context row with unfinished cleanup keeps
-    // its own hold and slot, so it needs no refusal of other buyers.
-    const sellerReady = () => !stopping && reconciliation.ready;
-    // Stopped by the process stop flag, by KILL or by this host's own close.
-    const hostStopped = () => stopping || isStopped();
+    // The host's one readiness: the admission transaction, the wire context and the context route all read `hostReady`. The providers
+    // read `admission`, made just below; nothing asks before the routes are mounted. KILL and the process stop flag (`isStopped`) also
+    // refuse effects `seller_stopped` at their own checks; an ordinary close only holds readiness.
+    const readiness = createHostReadiness({
+      draining: () => stopping,
+      kill_present: () => killState(dataDirectory).present,
+      journal_unavailable: () => journalState.current().usable !== true,
+      kit_admission_cleanup_pending: () => admission.readinessCleanupPending(),
+      kit_journal_accounting_mismatch: () => reconciliation.ready !== true,
+      // Runs the slot retirement first, unless a store transaction is open.
+      kit_capacity_drain: () => !admission.fitsNewPurchase(),
+      kit_operation_guard_off: () => !kitOperationAdmitted(),
+    });
+    const hostReady = () => readiness.current().ready;
     const admission = createContextAdmissionTransaction({ store, policy: NO_HOLD_POLICY, capacity, effectEvidence: vetAddressEvidence(artifact.anchor), inspectContextOutcome: contextOperationView(journal, sellerClaim),
-      completeWire: (effect, outcome) => completeWireEffect(journal, effect, outcome), now, ready: sellerReady, stopped: isStopped, deadlines: { policyMs: CONTEXT_POLICY_DEADLINE_MS } });
+      completeWire: (effect, outcome) => completeWireEffect(journal, effect, outcome), now, ready: hostReady, stopped: isStopped, deadlines: { policyMs: CONTEXT_POLICY_DEADLINE_MS } });
     admissionRecord = (jobId) => admission.admissionRecord(jobId);
     abandonedPurchaseState = createAbandonedPurchaseState({ admissionRecord: admission.admissionRecord, now, agreementDeadline: agent.retainedAgreementDeadline,
       operationState: ({ jobId, path }) => inspectWireOperation(journal, { jobId, seller: sellerClaim, path }).state,
@@ -465,19 +483,16 @@ export async function startSellerHost(options) {
     // A retry inside the lease of its operation's unfinished attempt is refused before it is charged or its nonce is published.
     reservations.addPreAccountingGate(createLiveAttemptGate({ accounting: store.reservationAccounting, now }));
     const completion = createOrdinaryCompletionPort({ journal, store, capacity });
-    // The readiness the discovery document publishes and the challenge and stage routes read: also false while a new purchase's whole
-    // allotment does not fit. The context route keeps `sellerReady`, so an accepted context request sent again is still answered.
-    const acceptsNewPurchase = () => sellerReady() && admission.fitsNewPurchase();
     // The one context every signed route on `./wire` uses, with SQL accounting before wire reservation. Each signed request and
     // answer reads the wallet session's current connection again through it, and opens under its own bootstrap scope.
-    const wire = createWireContext({ binding, tp1Network: { connection: stages.local }, bootstrap: stages.bootstrap, signer, effectBoundary, store, journal, ready: acceptsNewPurchase, stopped: hostStopped, now, agent, requireDelegation: false, signedListing, readCommitmentReceipt, capacity, reservations, completion, publicEndpoint: listing.seller.publicEndpoint });
+    const wire = createWireContext({ binding, tp1Network: { connection: stages.local }, bootstrap: stages.bootstrap, signer, effectBoundary, store, journal, ready: hostReady, stopped: isStopped, now, agent, requireDelegation: false, signedListing, readCommitmentReceipt, capacity, reservations, completion, publicEndpoint: listing.seller.publicEndpoint });
     const contextWork = createContextWorkRegistry();
     const buyerWalletAccess = operatorBuyerAccessConfig(buyerAccess);
     const assertBuyerAccess = (buyerClaim) => buyerWalletAccess.assertWallet(addressForClaim(buyerClaim));
     // The route binds the provider's retained-scope reader once, as it is built, before any request or provider work.
     const explicitResume = createExplicitResume({ wire, ledger: resumeProofs });
     const contextRoute = createWireSellerContextRoute({ listing, wire, store, ledger: store.challenges, admissionTransaction: admission, coordinator: reservations, capacity, provider, assertBuyerAccess,
-      knownJob: null, ready: sellerReady, stopped: hostStopped, now, monotonicNow: () => performance.now(), trackContextWork: contextWork.track, explicitResume });
+      knownJob: null, ready: hostReady, stopped: isStopped, now, monotonicNow: () => performance.now(), trackContextWork: contextWork.track, explicitResume });
     // The challenge route serves the challenge on the wire and names the paths; the wire route serves the context step.
     const context = { ...createSellerContextRoute({ listing, now, assertBuyerAccess }), ...contextRoute };
     // A purchase whose session already ended gives its unspent units back before anything is served, unless its job holds a recorded
@@ -513,10 +528,15 @@ export async function startSellerHost(options) {
     const sockets = new Map();
     const owed = new Map();
     const connectionOf = (socket) => `${socket.remoteAddress}|${socket.remotePort}`;
+    // Set by close() once its serving window ends: from then on a request reaches no handler.
+    let closingGate = false;
+    // close()'s serving window, while it is open: called each time dispatched work settles or a connection's last response is handed off.
+    let windowIdle = null;
+    const checkIdle = () => { if (windowIdle !== null && active.size === 0 && owed.size === 0) windowIdle(); };
     const serverOptions = { maxHeaderSize: MAX_HEADER_SIZE, connectionsCheckingInterval: CONNECTIONS_CHECKING_INTERVAL_MS,
       ...(listenerPolicy.tls === undefined ? {} : { ...listenerPolicy.tls, handshakeTimeout: TLS_HANDSHAKE_TIMEOUT_MS }) };
     const server = (listenerPolicy.mode === 'tls' ? createHttpsServer : createHttpServer)(serverOptions, (req, res) => {
-      if (stopping) { res.writeHead(503, { connection: 'close' }); res.end(); return; }
+      if (closingGate) { res.writeHead(503, { connection: 'close' }); res.end(); return; }
       const socket = req.socket;
       const connection = connectionOf(socket);
       owed.set(connection, (owed.get(connection) ?? 0) + 1);
@@ -527,15 +547,16 @@ export async function startSellerHost(options) {
         const remaining = (owed.get(connection) ?? 1) - 1;
         if (remaining > 0) { owed.set(connection, remaining); return; }
         owed.delete(connection);
-        // The response was handed to the operating system; during shutdown
-        // no further request is served on this connection.
-        if (stopping) socket.destroy();
+        // The response was handed to the operating system; once the listener
+        // closes, no further request is served on this connection.
+        if (closingGate) socket.destroy();
+        checkIdle();
       };
       res.once('finish', answered);
       res.once('close', answered);
       const work = Promise.resolve().then(() => handler(req, res));
       active.add(work);
-      work.catch(() => res.destroy()).finally(() => active.delete(work));
+      work.catch(() => res.destroy()).finally(() => { active.delete(work); checkIdle(); });
     });
     server.on('connection', (socket) => {
       const connection = connectionOf(socket);
@@ -558,20 +579,33 @@ export async function startSellerHost(options) {
       sweeping ??= admission.sweep({ startup: false }).catch(() => {}).then(() => capacity.releaseTerminalAllocations(keepPaidJobOpen)).catch(() => {})
         .finally(() => { sweeping = null; });
     }, SWEEP_INTERVAL_MS).unref();
+    // The serving window of close(): resolves at once when no dispatched request is active or owes a response, and otherwise at the first
+    // moment both are empty or after one request deadline, whichever comes first.
+    const servingWindow = () => new Promise((resolve) => {
+      if (active.size === 0 && owed.size === 0) { resolve(); return; }
+      const deadline = setTimeout(() => { windowIdle = null; resolve(); }, TIMEOUTS.requestTimeout);
+      deadline.unref();
+      windowIdle = () => { windowIdle = null; clearTimeout(deadline); resolve(); };
+    });
     let closing = null;
-    // Stops accepting, lets requests in progress finish, waits for the provider
-    // work and the sweep still running, then closes the journal and the agent
-    // state they write to and releases the state lock. A context step already
-    // admitted runs to its own outcome or deadline; stopping refuses only new ones.
-    // With the production wallet session it first ends the payment-evidence
-    // approvals the operator has not answered and refuses new payment-evidence
-    // signatures, then drains requests.
+    // Holds readiness at once, so new purchases are refused `seller_not_ready`
+    // while the listener keeps serving: a retained context or purchase stage
+    // still reaches its outcome while dispatched work holds the serving window
+    // open (at most one request deadline; an idle host closes at once). Then
+    // it stops accepting, waits for the requests in progress, the provider
+    // work and the sweep still running, closes the journal and the agent state
+    // they write to, and releases the state lock. A context step already
+    // admitted runs to its own outcome or deadline. With the production wallet
+    // session it first ends the payment-evidence approvals the operator has
+    // not answered and refuses new payment-evidence signatures.
     const close = () => closing ??= (async () => {
       stopping = true;
       // A payment-evidence approval the operator has not answered would hold the request drain below; it ends here, and from now
       // on no new payment-evidence signature is made. A send whose approval is held still runs.
       if (productionPort) session.endApprovalWaits();
       clearInterval(sweepTimer);
+      await servingWindow();
+      closingGate = true;
       const socketsClosed = new Promise((resolve) => server.close(resolve));
       server.closeIdleConnections();
       destroyUndispatched();
@@ -579,7 +613,8 @@ export async function startSellerHost(options) {
       // capability work they may still depend on: a readback that completes
       // inside its deadline is answered and journaled, not turned into a
       // shutdown-induced uncertain effect. A readback past its deadline has
-      // already answered uncertain, so this wait stays bounded.
+      // already answered uncertain, so this wait stays bounded. No request
+      // joins the set once the gate is closed.
       await Promise.allSettled([...active]);
       // No request is left to start a provider step, so none starts from here on.
       contextWork.stop();

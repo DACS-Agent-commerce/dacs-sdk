@@ -7,7 +7,7 @@ import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
-import { inspectWireOperation, TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/wire';
+import { inspectWireOperation, openWireRequestJournal, TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/wire';
 import { contextWireWorld } from './context-wire-world.mjs';
 import { countedKeyRoles } from './counted-key-roles.mjs';
 import { durableFixture } from './durable-state-fixture.mjs';
@@ -54,6 +54,8 @@ import { createAcceptedContinuation, createContextOutcomeRevalidation, createCon
 import { resumeContext } from '../../src/dacs/seller-context-recovery.mjs';
 import { completedContextOutcome, contextOperationView, createSellerContextRecords, createSellerContextRoute } from '../../src/dacs/seller-context-route.mjs';
 import { createStopCheck } from '../../src/kill-switch.mjs';
+import { createHostReadiness } from '../../src/readiness.mjs';
+import { wireJournalState } from '../../src/journal-directory-state.mjs';
 import { createSellerEffectRoutes } from '../../src/dacs/seller-effect-routes.mjs';
 import { createCompletedOutcomeReader, createOrdinaryCompletionPort, createSellerAgentClient } from '../../src/dacs/seller-http.mjs';
 import { createPlannedAgreementReader } from '../../src/dacs/seller-planned-agreement.mjs';
@@ -141,6 +143,12 @@ export function capabilityBuilders(t) {
     ['src/dacs/seller-context-route.mjs#createSellerContextRoute', (w) => createSellerContextRoute({ listing: w.context.listing, assertBuyerAccess: async () => true })],
     ['src/dacs/seller-context-route.mjs#createSellerContextRecords', (w) => createSellerContextRecords({ listing: w.context.listing, admission: () => null, contextOutcome: () => null })],
     ['src/kill-switch.mjs#createStopCheck', () => createStopCheck('/TEST-missing-data-directory')],
+    ['src/readiness.mjs#createHostReadiness', () => createHostReadiness(Object.fromEntries(['draining', 'kill_present', 'journal_unavailable', 'kit_admission_cleanup_pending',
+      'kit_journal_accounting_mismatch', 'kit_capacity_drain', 'kit_operation_guard_off'].map((cause) => [cause, () => false])))],
+    ['src/journal-directory-state.mjs#wireJournalState', () => {
+      const journalDirectory = directory();
+      return wireJournalState(journalDirectory, () => openWireRequestJournal(journalDirectory, { leaseMs: 300_000, clock: () => 0 }));
+    }],
     ['src/dacs/seller-context-route.mjs#contextOperationView', (w) => contextOperationView(w.context.wire.journal, seller.claim)],
     ['src/dacs/seller-context-route.mjs#completedContextOutcome', (w) => completedContextOutcome(w.context.wire.journal, seller.claim)],
     ['src/dacs/seller-context-recovery.mjs#resumeContext', (w) => resumeContext(w.provider, w.vet.input)],
