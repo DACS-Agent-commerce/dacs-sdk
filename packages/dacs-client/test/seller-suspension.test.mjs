@@ -42,6 +42,23 @@ test('a signed seller_stopped answering a dispatched payment leaves the outcome 
   assert.equal(s.fetches.length, 1); assert.equal(s.delays.length, 0);
 });
 
+test('only a verified seller_stopped answer whose own cause is explicit_resume_required records a withheld CREATE; another cause, the message text or an unsigned answer does not', async t => {
+  const answers = [
+    [{ error: 'seller_stopped', cause: 'explicit_resume_required' }, 'explicit_resume_required'],
+    [{ error: 'seller_stopped', cause: 'TEST-other-cause' }, 'seller_stopped'],
+    [{ error: 'seller_stopped', message: 'explicit_resume_required' }, 'seller_stopped'],
+  ];
+  for (const [answer, cause] of answers) {
+    const s = await storedWorld(t, { status: 'settled_verified', stage: 'payment-observed' });
+    await assert.rejects(s.client({ respond: init => s.reply(init, 503, answer) }).request(PATHS.payments, bodyFor(PATHS.payments)), isSuspended);
+    assert.equal(suspension(s).cause, cause, JSON.stringify(answer));
+  }
+  const s = await storedWorld(t, { status: 'settled_verified', stage: 'payment-observed' });
+  const unsigned = () => new Response(JSON.stringify({ error: 'seller_stopped', cause: 'explicit_resume_required' }), { status: 503, headers: { 'content-type': 'application/json' } });
+  await assert.rejects(s.client({ respond: unsigned }).request(PATHS.payments, bodyFor(PATHS.payments)), error => error.answerClass === 'unknown' && error.causeCode === 'response-auth');
+  assert.equal(suspension(s), undefined, 'an unsigned answer records no suspension');
+});
+
 test('the suspension survives restart, readback works, and only a new explicit request resumes, with fresh admission (K8-G10)', async t => {
   const s = await storedWorld(t, { paid: true });
   await assert.rejects(stopped(s).propose(bodyFor(P)), isSuspended);

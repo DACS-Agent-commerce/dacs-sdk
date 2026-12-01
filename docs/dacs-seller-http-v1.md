@@ -541,11 +541,15 @@ followed by the canonical payload. The verifier also refuses a header that is
 not exactly its canonical encoding (padding, member order, hex signature).
 
 The payload has exactly these members:
-`{version: "1", kind: "explicit-create-resume", buyer, seller, listingPin, jobId, path, agreementHash, requestHash, nonce, expiresAt, profile}`.
-`path` is the lane: one of the signed effect routes. `requestHash` is
-`wireRequestHash` of the request that carries the header. The signer is the
-request's buyer, or the session key of the request's delegation when it has
-one; the other never verifies.
+`{version: "1", kind: "explicit-create-resume", buyer, seller, listingPin, jobId, path, agreementHash, requestHash, nonce, expiresAt, profile, operationId, lane, hash}`.
+`path` is the effect route: one of the signed effect routes. `requestHash` is
+`wireRequestHash` of the request that carries the header. `operationId`,
+`lane` and `hash` name the retained CREATE the buyer asks the seller to
+resume, as the seller reported it: a non-empty operation id, the non-empty
+seller wallet lane and the 64-character lower-case hex transaction hash. The
+verifier checks their form only; the seller compares them with the CREATE it
+retained. The signer is the request's buyer, or the session key of the
+request's delegation when it has one; the other never verifies.
 
 `verifyExplicitCreateResume(header, {binding, local, request, delegation, time, ledger})`
 takes the request and delegation payload `openWireEnvelope` returned (`null`
@@ -553,7 +557,7 @@ for a request without a delegation, never omitted), the verifier's clock and
 an `ExplicitResumeLedger`. It checks, in this order, the binding, the header
 size and encoding, CF-5 admission, the profile, the exact members, the
 signature, the buyer's and seller's authority for the job, that buyer, seller,
-Listing pin, job, lane, Agreement hash, profile and request hash are the
+Listing pin, job, effect route, Agreement hash, profile and request hash are the
 request's (and the delegation's, when there is one), that
 `time < expiresAt <= time + 60,000`, and then claims the proof in the ledger.
 A refused proof is never claimed, so a mismatched request does not use it up;
@@ -563,8 +567,9 @@ cannot record the claim for another reason refuses it (`explicit_resume_ledger_f
 `signExplicitCreateResume` signs one owned copy of a payload for the buyer's own
 signer, under the signer's TP-1 binding and authority (checked before and after
 the signature, as `signWireEnvelope` does), with `expiresAt` after its clock and
-at most 30,000 ms ahead of it. The longest payload the members allow is well
-under the 4,096-character header limit.
+at most 30,000 ms ahead of it. `operationId` and `lane` have no length bound
+of their own, so the signer refuses a header longer than 4,096 characters
+(`explicit_resume_invalid`) instead of returning it.
 
 `ExplicitResumeLedger.claim(key, expiresAt, time)` returns, or resolves to,
 whether the proof was unused; the verifier awaits it. `createExplicitResumeLedger()`
@@ -1078,9 +1083,9 @@ buyer's own delegation in `signWireRequest` (its code kept, such as
 | `peer_delegation_agreement_required`, `peer_delegation_agreement_mismatch` (409) | a delegated request without host-owned Agreement context, or with context naming another job, Listing or party |
 | `peer_agreement_party_mismatch` (409) | a request whose signed buyer or seller is not the party the host retained, or a direct request whose host-owned Agreement context names another job, Listing or party |
 | `peer_envelope_too_large`, `peer_response_too_large`, `body_too_large` (500) | a signer given a header, response body or request body over the limits: its own input, never the peer's fault; nothing is signed |
-| `explicit_resume_invalid` (401; 500 when signing) | a resume header over the limit, not canonical, failing admission, with other than the proof's members, or with an `expiresAt` outside the lifetime bound; when signing, a signer that is not the buyer |
+| `explicit_resume_invalid` (401; 500 when signing) | a resume header over the limit, not canonical, failing admission, with other than the proof's members, or with an `expiresAt` outside the lifetime bound; when signing, a signer that is not the buyer or a header over the limit |
 | `explicit_resume_signature_invalid` (401; 500 when signing) | the resume proof's signature is malformed, under another domain, or not the request's buyer's or delegation's key; when signing, the signer returned a malformed signature |
-| `explicit_resume_mismatch` (409) | a resume proof whose buyer, seller, Listing pin, job, lane, Agreement hash, profile or request hash differs from the request carrying it |
+| `explicit_resume_mismatch` (409) | a resume proof whose buyer, seller, Listing pin, job, effect route, Agreement hash, profile or request hash differs from the request carrying it |
 | `explicit_resume_expired` (408) | a resume proof whose `expiresAt` is not after the verifier's clock, or not after the latest clock any caller has given the in-memory ledger |
 | `explicit_resume_used` (409) | the ledger already holds this proof |
 | `explicit_resume_ledger_full` (503) | the in-memory ledger holds 4,096 live claims; the verifier throws it unchanged |
