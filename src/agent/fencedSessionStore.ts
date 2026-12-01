@@ -1,4 +1,8 @@
 import { DacsError } from "../errors.js";
+import {
+  IllegalDacs5SessionTransitionError,
+  planDacs5SessionPhaseWrite,
+} from "./sessionSemantics.js";
 import { isCanonicalSettlementIdentity } from "./settlementIdentity.js";
 
 /**
@@ -61,6 +65,26 @@ function terminalBundlePhaseProgress(phase: string): TerminalBundlePhaseProgress
   return rank === undefined
     ? null
     : { role, stage, rank, final: stage === "finalised" };
+}
+
+/**
+ * Admit a v2 phase write against the DACS-5 table when either side is a
+ * DACS-5 state. Recipe phases are unchanged. This store does not persist
+ * ST-7/ST-3 guards, so a write that would need `pausedFrom` or a settlement
+ * latch fails closed instead of dropping that guard.
+ */
+export function admitDacs5SessionPhase(
+  fromPhase: string | undefined,
+  toPhase: string | undefined,
+): string {
+  const plan = planDacs5SessionPhaseWrite({
+    ...(fromPhase !== undefined ? { fromPhase } : {}),
+    ...(toPhase !== undefined ? { toPhase } : {}),
+  });
+  if (plan.pausedFrom !== undefined || plan.settlementIrreversible !== undefined) {
+    throw new IllegalDacs5SessionTransitionError(fromPhase, plan.phase);
+  }
+  return plan.phase;
 }
 
 /** Globally sealed phases reject every later lease or mutation. */
@@ -1410,7 +1434,7 @@ export function createInMemoryFencedSessionStore(): FencedSessionStoreV2 {
       const input = snapshotFencedCreateInput(rawInput);
       const jobId = input.jobId;
       const agreementHash = input.agreementHash;
-      const phase = input.phase ?? "created";
+      const phase = admitDacs5SessionPhase(undefined, input.phase ?? "created");
       const now = input.now ?? Date.now();
       if (sessions.has(jobId)) throw new DacsError(`session ${jobId} already exists`);
       if (agreementHash) {
@@ -1490,6 +1514,7 @@ export function createInMemoryFencedSessionStore(): FencedSessionStoreV2 {
       if (sealProblem) {
         return { ok: false, reason: sealProblem, record: clone(current) };
       }
+      const admittedPhase = admitDacs5SessionPhase(current.phase, input.phase);
       if (input.checkpoint) {
         assertCheckpointPayloadShape(input.checkpoint);
         if (!validateCheckpointAppend(current, input.checkpoint)) {
@@ -1507,7 +1532,7 @@ export function createInMemoryFencedSessionStore(): FencedSessionStoreV2 {
       const next = clone(current);
       next.revision += 1;
       next.updatedAt = now;
-      if (input.phase !== undefined) next.phase = input.phase;
+      if (input.phase !== undefined) next.phase = admittedPhase;
       if (input.checkpoint) next.checkpoints.push(clone(input.checkpoint));
       if (input.receipt) {
         const key = sessionReceiptKey(input.receipt);
@@ -1558,6 +1583,7 @@ export function createInMemoryFencedSessionStore(): FencedSessionStoreV2 {
       if (terminalBundlePhaseProgress(input.phase ?? "")?.final === true) {
         return { ok: false, reason: "phase-regression", record: clone(current) };
       }
+      const admittedPhase = admitDacs5SessionPhase(current.phase, input.phase);
       const checkpoint: SessionCheckpoint = {
         key: input.key,
         stage: "intent",
@@ -1567,7 +1593,7 @@ export function createInMemoryFencedSessionStore(): FencedSessionStoreV2 {
       const next = clone(current);
       next.revision += 1;
       next.updatedAt = now;
-      if (input.phase !== undefined) next.phase = input.phase;
+      if (input.phase !== undefined) next.phase = admittedPhase;
       next.checkpoints.push(checkpoint);
       const violation = sessionRecordShapeViolation(next);
       if (violation) throw new DacsError(`invalid checkpoint claim: ${violation}`);

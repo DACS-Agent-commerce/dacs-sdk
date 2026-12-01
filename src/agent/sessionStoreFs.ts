@@ -20,6 +20,8 @@ import {
 import {
   assertCheckpointPayloadShape,
   assertSessionReceiptShape,
+  assignPlannedSessionPhase,
+  planStoredSessionPhase,
   SESSION_STORE_VERSION,
   sessionRecordShapeViolation,
   type CheckpointClaimInput,
@@ -583,12 +585,17 @@ export async function createFsSessionStore(
   }
 
   return {
-    async create({ jobId, agreementHash, phase = "created", now = Date.now() }) {
+    async create({ jobId, agreementHash, phase = "created", now = Date.now(), dacs5 }) {
+      const phasePlan = planStoredSessionPhase(undefined, phase, dacs5);
       const record: SessionRecord = {
         storeVersion: SESSION_STORE_VERSION,
         jobId,
         ...(agreementHash ? { agreementHash } : {}),
-        phase,
+        phase: phasePlan.phase,
+        ...(phasePlan.pausedFrom ? { pausedFrom: phasePlan.pausedFrom } : {}),
+        ...(phasePlan.settlementIrreversible
+          ? { settlementIrreversible: phasePlan.settlementIrreversible }
+          : {}),
         revision: 0,
         checkpoints: [],
         receipts: [],
@@ -688,10 +695,11 @@ export async function createFsSessionStore(
             return { ok: false, reason: "immutable-receipt", record };
           }
         }
+        const phasePlan = planStoredSessionPhase(record, input.phase, input.dacs5);
         const now = input.now ?? Date.now();
         record.revision += 1;
         record.updatedAt = now;
-        if (input.phase !== undefined) record.phase = input.phase;
+        assignPlannedSessionPhase(record, phasePlan);
         if (input.checkpoint) record.checkpoints.push(input.checkpoint);
         if (input.receipt) {
           const exists = record.receipts.some(
@@ -739,9 +747,10 @@ export async function createFsSessionStore(
           ...(input.data ? { data: input.data } : {}),
         };
         assertCheckpointPayloadShape(checkpoint);
+        const phasePlan = planStoredSessionPhase(record, input.phase, input.dacs5);
         record.revision += 1;
         record.updatedAt = now;
-        if (input.phase !== undefined) record.phase = input.phase;
+        assignPlannedSessionPhase(record, phasePlan);
         record.checkpoints.push(checkpoint);
         const violation = sessionRecordShapeViolation(record);
         if (violation) throw new DacsError(`invalid checkpoint claim: ${violation}`);

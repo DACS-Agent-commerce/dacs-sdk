@@ -59,6 +59,7 @@ import {
   type VerifyFinalizedSellerBundleInput,
 } from "../../src/seller/bundleFinalization.js";
 import { isBundleBinding } from "../../src/artifacts/validators.js";
+import { IllegalDacs5SessionTransitionError } from "../../src/agent/sessionSemantics.js";
 
 const NOW = 1_786_000_000_000;
 const JOB_ID = "01J8ME0SXKQ4T9V2RC5HJ6WX7D";
@@ -1293,6 +1294,53 @@ describe("DACS-5 ST-11 seller completed-bundle finalization", () => {
       finalizeCompletedSellerBundleCore(f.input, f.provider),
     ).rejects.toThrow(/must not retain a raw Ed25519 seed/);
     expect(f.sellerSign).not.toHaveBeenCalled();
+  });
+
+  test("rejects an illegal DACS-5 jump into finalised before any bundle write", async () => {
+    const f = fixture();
+    (f.input.session as { state: string }).state = "settle-completed";
+
+    await expect(
+      finalizeCompletedSellerBundleCore(f.input, f.provider),
+    ).rejects.toBeInstanceOf(IllegalDacs5SessionTransitionError);
+    expect(f.provider.submitSellerBundle).not.toHaveBeenCalled();
+    expect(f.sellerSign).not.toHaveBeenCalled();
+  });
+
+  test("rejects finalising a pause whose pausedFrom is not a resumable origin", async () => {
+    const f = fixture();
+    const session = f.input.session as { state: string; pausedFrom?: string };
+    session.state = "substrate-failure-paused";
+    session.pausedFrom = "rate-pending";
+
+    await expect(
+      finalizeCompletedSellerBundleCore(f.input, f.provider),
+    ).rejects.toMatchObject({
+      name: "IllegalDacs5SessionTransitionError",
+      from: "substrate-failure-paused",
+      to: "finalised",
+    });
+    expect(f.provider.submitSellerBundle).not.toHaveBeenCalled();
+  });
+
+  test("rejects finalising a settle-pending session after settlement is irreversible", async () => {
+    const f = fixture();
+    const session = f.input.session as {
+      state: string;
+      settlementIrreversible?: boolean;
+    };
+    session.state = "settle-pending";
+    session.settlementIrreversible = true;
+
+    await expect(
+      finalizeCompletedSellerBundleCore(f.input, f.provider),
+    ).rejects.toMatchObject({
+      name: "IllegalDacs5SessionTransitionError",
+      from: "settle-pending",
+      to: "finalised",
+      context: { settlementIrreversible: true },
+    });
+    expect(f.provider.submitSellerBundle).not.toHaveBeenCalled();
   });
 
   test("exports one transport-neutral signed scope and ingests only buyer-produced signatures", () => {

@@ -46,6 +46,11 @@ import {
 import { ARTIFACT_SEPARATORS } from "../artifacts/registry.js";
 import { ed25519Sign, signedBytes } from "../crypto/index.js";
 import { DacsError, SubstrateError } from "../errors.js";
+import {
+  planDacs5SessionPhaseWrite,
+  readDacs5SessionTransitionContext,
+  type Dacs5ResumableSessionState,
+} from "../agent/sessionSemantics.js";
 import { identityBundleHash } from "../identity/bundle.js";
 import {
   assertNoRawSessionSeed,
@@ -161,6 +166,16 @@ export interface AuditPendingSellerSessionRecord {
   recipeRegistryVersion: number;
   railRegistryVersion: number;
   amendments?: AttestationRef[];
+  /**
+   * ST-7 origin checked by the DACS-5 transition table. Finalization is not a
+   * pause edge, so a present or invalid origin cannot be relabelled `finalised`.
+   */
+  pausedFrom?: Dacs5ResumableSessionState;
+  /**
+   * ST-3 latch supplied to the transition predicate with this write. Once
+   * true, presenting `false` cannot reopen a settle-stage abort.
+   */
+  settlementIrreversible?: boolean;
 }
 
 /**
@@ -978,6 +993,30 @@ function prepareSession(input: FinalizeCompletedSellerBundleInput): PreparedSess
       "completed bundle finalization requires the exact verified payee-bound agreement and finalized commitment",
     );
   }
+  if (!isRecord(session) || typeof session.state !== "string") {
+    throw new DacsError(
+      "bundle facts require one exact audit-pending DACS-5 SessionRecord",
+    );
+  }
+  const sessionTransition = readDacs5SessionTransitionContext(session, {
+    from: session.state,
+    to: "finalised",
+  });
+  // The table, not a hardcoded state equality, admits the only write this
+  // finalizer performs: the current session state → finalised.
+  planDacs5SessionPhaseWrite({
+    fromPhase: session.state,
+    toPhase: "finalised",
+    persisted: {
+      ...(sessionTransition.pausedFrom !== undefined
+        ? { pausedFrom: sessionTransition.pausedFrom }
+        : {}),
+      ...(sessionTransition.settlementIrreversible === true
+        ? { settlementIrreversible: true as const }
+        : {}),
+    },
+    supplied: sessionTransition,
+  });
   if (
     !isRecord(session) ||
     !hasOnlyKeys(session, [
@@ -994,9 +1033,10 @@ function prepareSession(input: FinalizeCompletedSellerBundleInput): PreparedSess
       "recipeRegistryVersion",
       "railRegistryVersion",
       "amendments",
+      "pausedFrom",
+      "settlementIrreversible",
     ]) ||
     session.recordVersion !== "1" ||
-    session.state !== "audit-pending" ||
     session.endedAt !== undefined ||
     session.jobId !== agreement.jobId ||
     !isListingRef(session.listingRef) ||
@@ -4037,6 +4077,10 @@ export async function finalizeCompletedSellerBundleCore(
     anchored.anchored,
     anchored.sellerBundle,
   );
+  // `prepareSession` already admitted this write with `planDacs5SessionPhaseWrite`
+  // (`audit-pending` → `finalised`, including any persisted pause origin or
+  // settlement latch). Re-checking after anchor publication would turn a
+  // rejected transition into an effect that already happened.
   return {
     state: "finalised",
     logicalAddress: legacyBundleAddress(session.jobId, "seller"),

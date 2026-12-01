@@ -18,6 +18,7 @@ import {
   readPrivateFile,
 } from "../filesystem/privateStore.js";
 import {
+  admitDacs5SessionPhase,
   assertCheckpointPayloadShape,
   assertSessionPaymentAuthorizationShape,
   assertSessionReceiptShape,
@@ -987,7 +988,7 @@ export async function createFsFencedSessionStore(
       const input = snapshotFencedCreateInput(rawInput);
       const jobId = input.jobId;
       const agreementHash = input.agreementHash;
-      const phase = input.phase ?? "created";
+      const phase = admitDacs5SessionPhase(undefined, input.phase ?? "created");
       const now = input.now ?? Date.now();
       const record: SessionRecord = {
         storeVersion: FENCED_SESSION_STORE_VERSION,
@@ -1140,9 +1141,10 @@ export async function createFsFencedSessionStore(
             return { ok: false, reason: "immutable-receipt", record };
           }
         }
+        const admittedPhase = admitDacs5SessionPhase(record.phase, input.phase);
         record.revision += 1;
         record.updatedAt = now;
-        if (input.phase !== undefined) record.phase = input.phase;
+        if (input.phase !== undefined) record.phase = admittedPhase;
         if (input.checkpoint) record.checkpoints.push(input.checkpoint);
         if (input.receipt) {
           const key = sessionReceiptKey(input.receipt);
@@ -1201,9 +1203,10 @@ export async function createFsFencedSessionStore(
           ...(input.data ? { data: input.data } : {}),
         };
         assertCheckpointPayloadShape(checkpoint);
+        const admittedPhase = admitDacs5SessionPhase(record.phase, input.phase);
         record.revision += 1;
         record.updatedAt = now;
-        if (input.phase !== undefined) record.phase = input.phase;
+        if (input.phase !== undefined) record.phase = admittedPhase;
         record.checkpoints.push(checkpoint);
         const violation = sessionRecordShapeViolation(record);
         if (violation) throw new DacsError(`invalid checkpoint claim: ${violation}`);

@@ -1,4 +1,12 @@
 import { DacsError } from "../errors.js";
+import {
+  planDacs5SessionPhaseWrite,
+  isDacs5ResumableSessionState,
+  isDacs5SessionState,
+  type Dacs5ResumableSessionState,
+  type Dacs5SessionPhaseWritePlan,
+  type Dacs5SessionTransitionContext,
+} from "./sessionSemantics.js";
 
 /**
  * Durable session store / checkpoint API (#55) — the reusable lifecycle
@@ -27,7 +35,11 @@ import { DacsError } from "../errors.js";
 
 export const SESSION_STORE_VERSION = 1 as const;
 
-/** The lifecycle phase a session is in (free string so recipes can extend it). */
+/**
+ * Lifecycle phase. Recipe stores may use free-form names. A value that is a
+ * DACS-5 §10.3.1 state is recorded as-is on create, and every later write is
+ * admitted only by `planDacs5SessionPhaseWrite`.
+ */
 export type SessionPhase = string;
 
 /** An immutable reference receipt for a recorded session side effect. */
@@ -157,6 +169,16 @@ export interface SessionRecord {
   jobId: string;
   agreementHash?: string;
   phase: SessionPhase;
+  /**
+   * ST-7 origin. Present only while `phase` is `substrate-failure-paused`.
+   * Resume and fail-substrate must name this exact state.
+   */
+  pausedFrom?: Dacs5ResumableSessionState;
+  /**
+   * ST-3 latch. Once payment or delivery is irreversible, a settle-stage abort
+   * stays closed even if a later write passes `settlementIrreversible: false`.
+   */
+  settlementIrreversible?: true;
   /** Monotonic counter bumped on every mutation — the compare-and-set token. */
   revision: number;
   lease?: SessionLease;
@@ -178,6 +200,8 @@ export function sessionRecordShapeViolation(value: unknown): string | null {
     "jobId",
     "agreementHash",
     "phase",
+    "pausedFrom",
+    "settlementIrreversible",
     "revision",
     "lease",
     "checkpoints",
@@ -200,6 +224,25 @@ export function sessionRecordShapeViolation(value: unknown): string | null {
   }
   if (typeof value.phase !== "string" || value.phase.length === 0) {
     return "phase missing or not a non-empty string";
+  }
+  if (value.pausedFrom !== undefined) {
+    if (
+      typeof value.pausedFrom !== "string" ||
+      !isDacs5ResumableSessionState(value.pausedFrom)
+    ) {
+      return "pausedFrom must be a resumable DACS-5 session state";
+    }
+    if (value.phase !== "substrate-failure-paused") {
+      return "pausedFrom is only valid while substrate-failure-paused";
+    }
+  } else if (value.phase === "substrate-failure-paused") {
+    return "substrate-failure-paused requires pausedFrom";
+  }
+  if (value.settlementIrreversible !== undefined && value.settlementIrreversible !== true) {
+    return "settlementIrreversible must be true when present";
+  }
+  if (value.settlementIrreversible === true && !isDacs5SessionState(value.phase)) {
+    return "settlementIrreversible requires a DACS-5 session phase";
   }
   if (
     !Number.isInteger(value.revision) ||
@@ -279,6 +322,8 @@ export interface CheckpointClaimInput {
   /** Primitive intent metadata; callers MUST keep credentials and wallet secrets out. */
   data?: Record<string, CheckpointValue>;
   phase?: SessionPhase;
+  /** ST-7 / ST-3 context for a DACS-5 phase change. Ignored for recipe phases. */
+  dacs5?: Dacs5SessionTransitionContext;
   owner?: string;
   now?: number;
 }
@@ -294,6 +339,8 @@ export interface TransitionInput {
    */
   owner?: string;
   phase?: SessionPhase;
+  /** ST-7 / ST-3 context for a DACS-5 phase change. Ignored for recipe phases. */
+  dacs5?: Dacs5SessionTransitionContext;
   checkpoint?: SessionCheckpoint;
   receipt?: SessionReceipt;
   /** Set/refresh the lease, or pass `null` to release it. */
@@ -308,6 +355,8 @@ export interface SessionStore {
     agreementHash?: string;
     phase?: SessionPhase;
     now?: number;
+    /** ST-7 / ST-3 context when `phase` is a DACS-5 state. */
+    dacs5?: Dacs5SessionTransitionContext;
   }): Promise<SessionRecord>;
 
   /** Load a session, distinguishing missing / corrupt / unsupported / ok. */
@@ -359,6 +408,34 @@ export interface SessionStore {
 
 const clone = <T>(v: T): T => structuredClone(v);
 
+/** Plan a phase write against the persisted DACS-5 guard, throwing if it is illegal. */
+export function planStoredSessionPhase(
+  record: Pick<SessionRecord, "phase" | "pausedFrom" | "settlementIrreversible"> | undefined,
+  toPhase: string | undefined,
+  supplied?: Dacs5SessionTransitionContext,
+): Dacs5SessionPhaseWritePlan {
+  return planDacs5SessionPhaseWrite({
+    ...(record ? { fromPhase: record.phase } : {}),
+    ...(toPhase !== undefined ? { toPhase } : {}),
+    persisted: {
+      ...(record?.pausedFrom ? { pausedFrom: record.pausedFrom } : {}),
+      ...(record?.settlementIrreversible ? { settlementIrreversible: true as const } : {}),
+    },
+    supplied,
+  });
+}
+
+export function assignPlannedSessionPhase(
+  record: SessionRecord,
+  plan: Dacs5SessionPhaseWritePlan,
+): void {
+  record.phase = plan.phase;
+  if (plan.pausedFrom === undefined) delete record.pausedFrom;
+  else record.pausedFrom = plan.pausedFrom;
+  if (plan.settlementIrreversible === undefined) delete record.settlementIrreversible;
+  else record.settlementIrreversible = true;
+}
+
 /**
  * In-memory {@link SessionStore} — the conformance reference used by tests and
  * single-process services. It gives correct compare-and-set, lease, anti-replay,
@@ -374,7 +451,8 @@ export function createInMemorySessionStore(): SessionStore {
     !!rec.lease && rec.lease.expiresAt > now && rec.lease.owner !== owner;
 
   return {
-    async create({ jobId, agreementHash, phase = "created", now = Date.now() }) {
+    async create({ jobId, agreementHash, phase = "created", now = Date.now(), dacs5 }) {
+      const phasePlan = planStoredSessionPhase(undefined, phase, dacs5);
       if (sessions.has(jobId)) {
         throw new DacsError(`session ${jobId} already exists`);
       }
@@ -393,7 +471,11 @@ export function createInMemorySessionStore(): SessionStore {
         storeVersion: SESSION_STORE_VERSION,
         jobId,
         ...(agreementHash ? { agreementHash } : {}),
-        phase,
+        phase: phasePlan.phase,
+        ...(phasePlan.pausedFrom ? { pausedFrom: phasePlan.pausedFrom } : {}),
+        ...(phasePlan.settlementIrreversible
+          ? { settlementIrreversible: phasePlan.settlementIrreversible }
+          : {}),
         revision: 0,
         checkpoints: [],
         receipts: [],
@@ -443,11 +525,12 @@ export function createInMemorySessionStore(): SessionStore {
           return { ok: false, reason: "immutable-receipt", record: clone(record) };
         }
       }
+      const phasePlan = planStoredSessionPhase(record, input.phase, input.dacs5);
       const now = input.now ?? Date.now();
       const next: SessionRecord = clone(record);
       next.revision += 1;
       next.updatedAt = now;
-      if (input.phase !== undefined) next.phase = input.phase;
+      assignPlannedSessionPhase(next, phasePlan);
       if (input.checkpoint) next.checkpoints.push(clone(input.checkpoint));
       if (input.receipt) {
         const exists = next.receipts.some(
@@ -484,10 +567,11 @@ export function createInMemorySessionStore(): SessionStore {
         ...(input.data ? { data: input.data } : {}),
       };
       assertCheckpointPayloadShape(checkpoint);
+      const phasePlan = planStoredSessionPhase(record, input.phase, input.dacs5);
       const next = clone(record);
       next.revision += 1;
       next.updatedAt = now;
-      if (input.phase !== undefined) next.phase = input.phase;
+      assignPlannedSessionPhase(next, phasePlan);
       next.checkpoints.push(clone(checkpoint));
       const violation = sessionRecordShapeViolation(next);
       if (violation) throw new DacsError(`invalid checkpoint claim: ${violation}`);
