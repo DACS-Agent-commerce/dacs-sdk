@@ -1,5 +1,6 @@
 import test, { beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
+import { DACS_SELLER_HTTP_HEADER, DACS_SELLER_RESUME_HEADER } from '@kynesyslabs/dacs/wire';
 import { storedWorld, PATHS, bodyFor, errorCode } from './helpers/stored-request-fixture.mjs';
 import { setPurchaseAdmission, T0, FIXTURE_RECEIPT_LIMITS } from './helpers/wire-client-fixture.mjs';
 beforeEach(t => t.mock.method(Date, 'now', () => T0));
@@ -57,6 +58,25 @@ test('only a verified seller_stopped answer whose own cause is explicit_resume_r
   const unsigned = () => new Response(JSON.stringify({ error: 'seller_stopped', cause: 'explicit_resume_required' }), { status: 503, headers: { 'content-type': 'application/json' } });
   await assert.rejects(s.client({ respond: unsigned }).request(PATHS.payments, bodyFor(PATHS.payments)), error => error.answerClass === 'unknown' && error.causeCode === 'response-auth');
   assert.equal(suspension(s), undefined, 'an unsigned answer records no suspension');
+});
+
+test('a paid payment-stage purchase stopped by KILL with no withheld CREATE resumes by a named bare seller_stopped request without a hint or proof after KILL lifts', async t => {
+  const s = await storedWorld(t, { paid: true, status: 'settled_verified', stage: 'payment-observed' });
+  // The seller under KILL answers a signed bare seller_stopped: no withheld CREATE and no narrower cause.
+  await assert.rejects(stopped(s).request(PATHS.payments, bodyFor(PATHS.payments)), isSuspended);
+  const held = suspension(s);
+  assert.deepEqual([held.cause, held.path], ['seller_stopped', PATHS.payments]);
+  s.restart();
+  const { service, request } = reader(s);
+  await service.protocolRecheck(request);
+  assert.equal(suspension(s), undefined, 'the named resume clears the bare suspension');
+  // KILL has lifted: the seller answers, and the stored request is sent once as an ordinary attempt.
+  await s.client({ readbackReplay: true }).request(PATHS.payments, bodyFor(PATHS.payments));
+  const paths = s.fetches.map(init => JSON.parse(Buffer.from(init.headers[DACS_SELLER_HTTP_HEADER], 'base64url')).payload.path);
+  assert.deepEqual(paths, [PATHS.payments, PATHS.payments], 'no Agreement state (hint) read, and one ordinary attempt after the stop');
+  assert.equal(DACS_SELLER_RESUME_HEADER in s.fetches[1].headers, false, 'no resume proof header');
+  assert.equal(s.fetches[1].body, s.fetches[0].body, 'the stored request bytes');
+  assert.equal(s.p.get().state.protocol.stage, 'payment-observed', 'the paid purchase is unchanged by the stop');
 });
 
 test('the suspension survives restart, readback works, and only the explicit resume followed by a readback replay sends again, with fresh admission', async t => {

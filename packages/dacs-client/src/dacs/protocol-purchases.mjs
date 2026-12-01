@@ -29,7 +29,7 @@ import { isDevnetAgreementTransport, DEVNET_AGREEMENT_KIND } from '../wallet/dev
 import { NotWiredError, OperationError } from '../client-errors.mjs';
 import { verifyDemosSignature, claimForAddress, decodeSignature } from '../signatures.mjs';
 import { attachIdentityPresentation, buildUnsignedIdentityBundle, verifyComponent } from './listing.mjs';
-import { createSellerHttpsClient, EXPLICIT_RESUME_REQUIRED, sellerEndpointOrigin, SELLER_REQUEST_POLICY, SellerRefusedError, SellerTlsUnusableError, SellerUnavailableError, sellerFailureCause, sellerFailureAttempt } from './seller-http.mjs';
+import { createSellerHttpsClient, EXPLICIT_RESUME_REQUIRED, OPERATION_SUSPENDED, sellerEndpointOrigin, SELLER_REQUEST_POLICY, SellerRefusedError, SellerTlsUnusableError, SellerUnavailableError, sellerFailureCause, sellerFailureAttempt } from './seller-http.mjs';
 import { createSellerHttpsConnector } from './seller-https-connector.mjs';
 import { createDemosSr2WalletBridge, DemosSr2BridgeError, PAID_WRITE_NOT_ISSUED_CODES, SR2_WALLET_KIND } from './demos-sr2-wallet-bridge.mjs';
 import { DemosSr2Error } from './demos-sr2-adapter.mjs';
@@ -1812,8 +1812,9 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
       const stored = ops.get(operation.accountId, operation.id), suspension = stored?.state?.protocol?.sellerSuspension;
       // A keyless seller transport signs no resume proof: its held route is replayed with the stored bytes and no proof.
       const proofSigned = !isKeylessBoundary(sellerTransport?.effectBoundary);
-      // Only a withheld CREATE needs the seller's retained scope, read and frozen before the suspension is cleared.
-      const withheld = proofSigned && suspension?.id === resumeSuspensionId && suspension.cause === EXPLICIT_RESUME_REQUIRED;
+      // Only a withheld CREATE or an operation the seller holds suspended needs the seller's retained scope, read and frozen before
+      // the suspension is cleared; a bare seller_stopped resumes with the stored request and no proof.
+      const withheld = proofSigned && suspension?.id === resumeSuspensionId && [EXPLICIT_RESUME_REQUIRED, OPERATION_SUSPENDED].includes(suspension.cause);
       const scope = withheld ? await withheldResumeScope(holder, stored, suspension.path) : null;
       createSellerRequestRecords({ db, ops, transaction, holder, now, hostStop }).resume(resumeSuspensionId);
       if (scope) Object.assign(resume, { path: suspension.path, scope });

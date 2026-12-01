@@ -15,12 +15,27 @@ const MAX_OPERATION_ID_LENGTH = 256;
 // Most root entries suspensionState reads; one item stands for every entry past it.
 const MAX_SUSPENSION_ENTRIES = 4096;
 const SHA256_HEX = /^[0-9a-f]{64}$/;
-const MEMBERS = { suspended: 'boundary,cause,lane,observedAt,operationId,seq,state', resumed: 'lane,of,operationId,requestHash,seq,state' };
+// A `resumed` record names what cleared it: the wire hash of a buyer's explicit request, or the hash of the retained CREATE an
+// operator's command resumed. The member's name says which, so neither is read as the other.
+const RESUME_HASHES = ['requestHash', 'retainedHash'];
+const MEMBERS = { suspended: ['boundary,cause,lane,observedAt,operationId,seq,state'],
+  resumed: RESUME_HASHES.map((hash) => ['lane', 'of', 'operationId', hash, 'seq', 'state'].sort().join()) };
 
 const unavailable = (detail, cause) => new WireError('eb_history_unavailable', 500, detail, cause);
 
 /** Whether `operationId` is one the effect boundary accepts: a non-empty string of at most 256 characters. Never throws. */
 export const isOperationId = (operationId) => typeof operationId === 'string' && operationId !== '' && operationId.length <= MAX_OPERATION_ID_LENGTH;
+
+/**
+ * The one hash member of a resume: `{ requestHash }` (a buyer's explicit request) or `{ retainedHash }` (the retained CREATE an
+ * operator resumed), 64 lower-case hex. Returns null when `value` has neither, both, or a value of another form. Never throws.
+ */
+export function resumeHashOf(value) {
+  const present = RESUME_HASHES.filter((name) => value?.[name] !== undefined);
+  if (present.length !== 1) return null;
+  const [name] = present, hash = value[name];
+  return typeof hash === 'string' && SHA256_HEX.test(hash) ? { [name]: hash } : null;
+}
 
 const laneOf = (operationId) => { if (isOperationId(operationId)) return sha256Hex(operationId); throw new TypeError(`operationId must be a non-empty string of at most ${MAX_OPERATION_ID_LENGTH} characters`); };
 
@@ -29,10 +44,10 @@ const laneOf = (operationId) => { if (isOperationId(operationId)) return sha256H
 function parseSuspensionRecord(text, seq, lane, previous) {
   let record;
   try { record = JSON.parse(text); } catch (cause) { throw unavailable(`suspension record ${seq} of lane ${lane} is not valid JSON`, cause); }
-  const valid = record !== null && typeof record === 'object' && `${canonicalize(record)}\n` === text && Object.keys(record).sort().join() === MEMBERS[record.state]
-    && record.seq === seq && record.lane === lane && isOperationId(record.operationId) && (record.state === 'suspended'
+  const valid = record !== null && typeof record === 'object' && `${canonicalize(record)}\n` === text && Object.hasOwn(MEMBERS, record.state)
+    && MEMBERS[record.state].includes(Object.keys(record).sort().join()) && record.seq === seq && record.lane === lane && isOperationId(record.operationId) && (record.state === 'suspended'
       ? SUSPENSION_CAUSES.includes(record.cause) && SUSPENSION_BOUNDARIES.includes(record.boundary) && Number.isSafeInteger(record.observedAt) && record.observedAt >= 0
-      : record.of === seq - 1 && previous?.state === 'suspended' && typeof record.requestHash === 'string' && SHA256_HEX.test(record.requestHash));
+      : record.of === seq - 1 && previous?.state === 'suspended' && resumeHashOf(record) !== null);
   if (!valid) throw unavailable(`suspension record ${seq} of lane ${lane} is not a valid record`);
   if (sha256Hex(record.operationId) !== lane) throw Object.assign(unavailable(`suspension record ${seq} of lane ${lane} names another operation`), { problem: 'foreign-entry' });
   return Object.freeze(record);
@@ -45,10 +60,11 @@ const lanesOver = (dataDirectory, io) => createAppendOnlyLanes({ dataDirectory, 
  * the effect history's filesystem steps. `latest(operationId)` resolves the last record (null when never suspended) after a
  * sync. `suspend({ operationId, cause, boundary })` appends a `suspended` record `{ seq, lane, operationId, state, cause,
  * boundary, observedAt }` unless the latest already is one, and resolves `{ record, created }` once it and its directories are
- * synced. `resumeIfLatest({ operationId, of, requestHash })`, the compare-and-set run under the boundary's fence, appends
- * `{ seq, lane, operationId, state: 'resumed', of, requestHash }` only while the latest record is suspension `of`, else
- * resolves null. Reads reject `eb_history_unavailable` for an unreadable, gapped, oversized, foreign or out-of-chain lane;
- * `suspend` rejects `eb_persist_failed` with the cause kept; a malformed argument throws TypeError.
+ * synced. `resumeIfLatest({ operationId, of, requestHash })` or `resumeIfLatest({ operationId, of, retainedHash })` (exactly one,
+ * see resumeHashOf), the compare-and-set run under the boundary's fence, appends `{ seq, lane, operationId, state: 'resumed', of }`
+ * with that hash member only while the latest record is suspension `of`, else resolves null. Reads reject `eb_history_unavailable`
+ * for an unreadable, gapped, oversized, foreign or out-of-chain lane; `suspend` rejects `eb_persist_failed` with the cause kept;
+ * a malformed argument throws TypeError and writes nothing.
  */
 export function createOperationSuspensions({ dataDirectory, now, io = DEFAULT_HISTORY_IO }) {
   if (typeof dataDirectory !== 'string' || typeof now !== 'function') throw new TypeError('createOperationSuspensions needs a dataDirectory and now()');
@@ -68,12 +84,12 @@ export function createOperationSuspensions({ dataDirectory, now, io = DEFAULT_HI
         throw error?.code === 'eb_persist_failed' ? error : new WireError('eb_persist_failed', 500, `the suspension of ${operationId} could not be made durable`, error);
       }
     },
-    async resumeIfLatest({ operationId, of, requestHash }) {
-      const lane = laneOf(operationId);
-      if (!Number.isSafeInteger(of) || !SHA256_HEX.test(requestHash ?? '')) throw new TypeError('of must be a sequence number and requestHash 64 lower-case hex');
+    async resumeIfLatest(resume) {
+      const { operationId, of } = resume, lane = laneOf(operationId), hash = resumeHashOf(resume);
+      if (!Number.isSafeInteger(of) || hash === null) throw new TypeError('of must be a sequence number, with exactly one of requestHash and retainedHash in 64 lower-case hex');
       const last = await latest(operationId);
       if (last?.state !== 'suspended' || last.seq !== of) return null;
-      return (await lanes.append(lane, { operationId, state: 'resumed', of, requestHash })).record;
+      return (await lanes.append(lane, { operationId, state: 'resumed', of, ...hash })).record;
     },
   });
 }

@@ -337,3 +337,36 @@ test('later calls omit the resume proof; the explicit public resume alone signs 
     await assert.rejects(w.auth.resumeProof(signed), code('explicit_resume_invalid'), 'a proof without a scope is refused');
   });
 });
+
+test('a signed operation_suspended suspension requires the authenticated retained scope hint and first-attempt resume proof; missing or changed hints leave the suspension and send nothing, while bare seller_stopped resumes without a hint or proof', async t => {
+  const SUSPENDED = 'operation_suspended';
+  await t.test('the named resume reads the hint before clearing and sends one proof over its frozen scope', async t => {
+    const { s, service, held } = await withheldPayment(t, { cause: SUSPENDED });
+    await service.recheck(s.p.get(), COORDINATES, { resumeSuspensionId: held.id });
+    const [read, effect, ...rest] = s.fetches;
+    assert.deepEqual([pathOf(read), pathOf(effect), carriesProof(effect), rest.length], [PATHS.state, PATHS.payments, true, 0]);
+    assert.deepEqual(scopeOf(effect.headers[RESUME]), SCOPE);
+    assert.equal(s.p.get().state.protocol.sellerSuspension, undefined);
+  });
+  for (const [name, hint] of [['no hint', null], ['a hint for another route', { ...HINT, path: PATHS.commitments }], ['a malformed hint hash', { ...HINT, hash: 'E'.repeat(64) }]]) {
+    await t.test(`${name} refuses before clearing, keeps the suspension and sends no effect or proof`, async t => {
+      const { s, service, held } = await withheldPayment(t, { cause: SUSPENDED, state: (flow, init) => flow.reply(init, 200, stateBody(hint)) });
+      await assert.rejects(service.recheck(s.p.get(), COORDINATES, { resumeSuspensionId: held.id }), code('explicit_resume_unavailable'));
+      assert.deepEqual(s.p.get().state.protocol.sellerSuspension, held);
+      assert.deepEqual([sent(s).reads, sent(s).effects, sent(s).proofs], [1, 0, 0]);
+      await service.recheck(s.p.get(), COORDINATES);
+      assert.deepEqual([sent(s).effects, sent(s).proofs], [0, 0], 'an ordinary recheck still sends nothing');
+    });
+  }
+  await t.test('a bare seller_stopped resumes with no hint read or proof; when the seller then signs operation_suspended the purchase keeps that cause and the next named resume needs the hint and proof', async t => {
+    const { s, service, held } = await withheldPayment(t, { cause: 'seller_stopped',
+      effect: (flow, init) => (carriesProof(init) ? flow.reply(init) : flow.reply(init, 503, { error: 'seller_stopped', cause: SUSPENDED })) });
+    await service.recheck(s.p.get(), COORDINATES, { resumeSuspensionId: held.id }).catch(() => {});
+    assert.deepEqual([sent(s).reads, sent(s).effects, sent(s).proofs], [0, 1, 0], 'one ordinary attempt, with no hint read and no proof');
+    const again = s.p.get().state.protocol.sellerSuspension;
+    assert.equal(again?.cause, SUSPENDED, 'the narrower signed cause is stored');
+    await service.recheck(s.p.get(), COORDINATES, { resumeSuspensionId: again.id });
+    assert.deepEqual([sent(s).reads, sent(s).effects, sent(s).proofs], [1, 2, 1], 'the next named resume reads the hint and sends one proof');
+    assert.equal(s.p.get().state.protocol.sellerSuspension, undefined);
+  });
+});
