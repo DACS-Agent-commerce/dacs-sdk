@@ -33,6 +33,8 @@ const AUTHORITY_READ_TIMEOUT_MS = 10000;
 const PAYMENT_EVIDENCE_JOURNAL = 'seller-payment-evidence.sqlite';
 const APPROVALS_ENDED = 'the seller host is closing: no new payment-evidence approval or signature is made, and nothing was signed or kept for this call';
 const ports = new WeakSet();
+// Each session finalize returned, to its wallet's one-use reopen of a withheld broadcast; never a member of the session or the port.
+const withheldReopens = new WeakMap();
 
 const sessionClosed = (cause) => Object.assign(new OperationError('wallet_session_closed', 'the wallet session is closed'), cause === undefined ? {} : { cause });
 const notFinalized = () => new OperationError('wallet_session_not_finalized', 'the wallet session is not finalized yet');
@@ -262,6 +264,7 @@ export function createSellerWalletSession(options) {
         anchor = composedAnchor;
         finalizedRunCreate = runCreate;
         finalizedChain = Object.freeze({ anchor: composedAnchor, transport: finalized.transport, binding, observeIdentity: observeConnectionIdentity, clock });
+        withheldReopens.set(composed, wallet.withheldReopen);
         session = composed;
         return composed;
       } catch (error) {
@@ -287,3 +290,9 @@ export function createSellerWalletSession(options) {
 
 /** True when `value` is a port `createSellerWalletSession` returned. Never throws. */
 export const isSellerWalletSession = (value) => ports.has(value);
+
+/**
+ * Returns `{ register(scope), reopen({ capability, signRpc }) }`, the client composition's one-use reopen of a withheld broadcast,
+ * for the exact session a port's finalize resolved, and null for any other value. Never throws.
+ */
+export const sellerWithheldReopen = (session) => withheldReopens.get(session) ?? null;

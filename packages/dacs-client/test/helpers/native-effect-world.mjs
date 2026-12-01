@@ -74,7 +74,8 @@ function firstComeOwner(fence, gate) {
   return { getContext: async () => { await gate.pass(); return connection(); }, acquireConnectionFence: acquire };
 }
 
-export function nativeWorld(t, { bound } = {}) {
+/** With `agreement`, `open` builds the Agreement transport (which also sends native transfers) instead of the native-only one. */
+export function nativeWorld(t, { bound, agreement = false } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'native-effect-paths-')), path = join(dir, 'journal.sqlite');
   const node = testNode(), fence = { acquired: 0, released: 0 };
   const { publicKey, privateKey } = generateKeyPairSync('ed25519');
@@ -94,20 +95,22 @@ export function nativeWorld(t, { bound } = {}) {
     world.boundary = createEffectBoundary({ binding: bound.binding, currentLocal: bound.currentLocal, stopped: async () => world.stopped, feeCeilingOs: world.feeCeilingOs,
       history: world.history, fence: world.effectFence, clock: world.clock });
   };
-  // `agreement` opens the Agreement transport, which keeps the transfer a lease names.
-  const open = (pins, extra = {}, { agreement = false } = {}) => {
+  // `agreement` opens the Agreement transport, which keeps the transfer a lease names; a call may set it, else the world's applies.
+  const open = (pins, extra = {}, { agreement: agreementTransport = agreement } = {}) => {
     owner = firstComeOwner(fence, gate);
     if (bound) buildBoundary();
-    transport = (agreement ? createDevnetAgreementTransport : createDevnetNativeTransport)({ expected: { ...PINS, ...(bound ? { pinVersion: bound.binding.profile.pinVersion } : {}), ...pins }, journal, fetchImpl: node.fetch, inclusionWaitMs: 0, inclusionPollMs: 1, sleep: async () => {},
+    transport = (agreementTransport ? createDevnetAgreementTransport : createDevnetNativeTransport)({ expected: { ...PINS, ...(bound ? { pinVersion: bound.binding.profile.pinVersion } : {}), ...pins }, journal, fetchImpl: node.fetch, inclusionWaitMs: 0, inclusionPollMs: 1, sleep: async () => {},
       boundary: bound ? world.boundary : writingBoundary({ owner, journal }), ...extra, transportOwner: owner });
     return transport;
   };
   t.after(async () => { await transport?.close(); journal.close(); rmSync(dir, { recursive: true, force: true }); if (bound) setPurchaseAdmission('held'); });
   // `signedOver` maps the hash to the text the signature covers: the hash itself unless a test signs another form.
-  const signedTransfer = (nonce, amountOs = '2500000000', signedOver = hash => hash) => {
+  // `transactionFee` is the signed `transaction_fee` (default 1 DEM network fee and 1 DEM rpc fee).
+  const signedTransfer = (nonce, amountOs = '2500000000', signedOver = hash => hash,
+    transactionFee = { network_fee: '1000000000', rpc_fee: '1000000000', additional_fee: '0', rpc_address: null }) => {
     const payload = buildNativeTransferPayload({ from: address, to: PAYEE, amountOs, nonce, timestamp: Date.now(), encoding: 'os-string' });
     const content = structuredClone(payload.content), edit = (type, operation, account, amount) => ({ type, operation, isRollback: false, account, txhash: '', amount });
-    Object.assign(content, { from: address, from_ed25519_address: address, nonce, transaction_fee: { network_fee: '1000000000', rpc_fee: '1000000000', additional_fee: '0', rpc_address: null },
+    Object.assign(content, { from: address, from_ed25519_address: address, nonce, transaction_fee: transactionFee,
       gcr_edits: [edit('balance', 'remove', address, content.amount), edit('balance', 'add', content.to, content.amount), edit('balance', 'remove', address, '1000000000'), edit('nonce', 'add', address, 1)] });
     const hash = sha(JSON.stringify(content));
     return { content, signature: { type: 'ed25519', data: signText(signedOver(hash)) }, hash, status: '', blockNumber: null };

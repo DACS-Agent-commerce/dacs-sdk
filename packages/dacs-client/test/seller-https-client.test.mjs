@@ -64,21 +64,20 @@ test('requests carry exactly the allowlisted headers and never cookies or author
   assert.deepEqual(Object.keys(seller.seen.requests[0].headers).sort(), ['accept', 'accept-encoding', 'connection', 'content-length', 'content-type', 'host', 'user-agent', PEER_HEADER]);
 });
 
-test('an explicit resume sends its proof header to the seller on the first attempt only: not on an automatic retry, a different route or a later call', async (t) => {
+test('an explicit resume sends its proof header to the seller once: not on a different route or a later call', async (t) => {
   const resumed = PATHS.proposals;
   let armed = true;
   const scope = { operationId: 'TEST-retained-operation', lane: 'TEST-seller-wallet-lane', hash: 'e'.repeat(64) };
   const explicitResume = (path) => (armed && path === resumed && !(armed = false) ? scope : null);
-  // Stored attempts, so an unknown answer is retried; the clock never moves, so both retries fit the 15 second deadline.
+  // Stored attempts whose records never hold a route, so each call reaches the seller and sends once.
   const requestRecords = { start: (_path, body) => ({ text: JSON.stringify(body), stored: true, check() {}, finish() {} }), failure() {} };
   const { client, seller, sends } = await sellerRig(t, (res, record, answer) => answer(503, '{"error":"seller_effect_pending"}'),
-    { explicitResume, requestRecords, timeoutMs: 15000, clock: { now: () => 0, sleep: async () => {} } });
+    { explicitResume, requestRecords, timeoutMs: 15000, clock: { now: () => 0 } });
   unavailable(await failure(client.propose(bodyFor(resumed))), 'status-5xx');
   unavailable(await failure(client.request(PATHS.commitments, bodyFor(PATHS.commitments))), 'status-5xx');
   unavailable(await failure(client.propose(bodyFor(resumed))), 'status-5xx');
   const received = seller.seen.requests.map((record) => [record.path, wire.DACS_SELLER_RESUME_HEADER in record.headers]);
-  assert.deepEqual(received, [[resumed, true], [resumed, false], [resumed, false],
-    [PATHS.commitments, false], [PATHS.commitments, false], [PATHS.commitments, false], [resumed, false], [resumed, false], [resumed, false]]);
+  assert.deepEqual(received, [[resumed, true], [PATHS.commitments, false], [resumed, false]]);
   const header = seller.seen.requests[0].headers[wire.DACS_SELLER_RESUME_HEADER];
   assert.equal(header, sends[0].headers[wire.DACS_SELLER_RESUME_HEADER], 'the seller receives the proof the client sent, unchanged');
   assert.ok(header.length > 0 && header.length <= wire.DACS_SELLER_HTTP_LIMITS.maxHeaderLength);

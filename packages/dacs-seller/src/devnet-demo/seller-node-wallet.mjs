@@ -363,7 +363,8 @@ async function composeWallet(options, opened) {
  * withheldReopen, qualify, readBalance(), close()}`; `effectPass` adds the current request's signing check last to every pass's `synchronousChecks`.
  * `paymentEvidenceAdapter` is the composition's payment-evidence adapter, whose four effect members check the kit operation guard
  * (kit_operation_guard_off) at each call. `withheldReopen` is the composition's `{register, reopen, eligibility}` for the artifact
- * anchor only: `register` and `reopen` check the kit operation guard at each call, and `eligibility` is a read.
+ * anchor only: `register` and `reopen` check the kit operation guard at each call, and `eligibility` is a read. The wallet-session
+ * port keeps it off the session.
  * `readBalance` resolves `{address, balanceOs}`. `close()` closes what this opened; the host keeps `owner`.
  * Throws KitOperationGuardError (kit_operation_guard_off), OperationError (runtime_unsupported, state_ownership_required with its
  * cause), TypeError for a malformed option (`walletFactory` also for a selected `anchorJournal` without `put`), SellerKeyError (seller_key_format_invalid, seller_key_claim_mismatch), a journal's
