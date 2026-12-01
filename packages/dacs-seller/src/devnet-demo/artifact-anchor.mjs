@@ -489,24 +489,20 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
   async function nonceTakenBySource(nonce) {
     return (await liveSourceRows()).some(([,row])=>row?.signedTransaction?.content?.from===owner && row.signedTransaction.content.nonce>=nonce);
   }
-  // publish takes the operator's approval of a CREATE before its create pass, on the exact request the wallet presents
-  // (wallet.approveAhead), while no wallet lane or fence is held, so the operator may take as long as needed. Publications
-  // of this wallet go one at a time under this queue lock, held from before the CREATE is prepared until its pass and
-  // readback end: a second publish waits up to the journal's 2 s lock wait, then rejects journal-busy with nothing stored,
-  // asked or sent, and the caller publishes again later. The pass uses the approval once, only for the same bytes.
+  // publish takes the operator's approval before the create pass (wallet.approveAhead, on the exact request the wallet
+  // presents), with no lane or fence held; the pass uses it once, only for the same bytes. Its rejections (guard off, a
+  // stop, a stop check that is not synchronous) reject publish with the intent askable; a policy refusal for another
+  // write's open sign line on the nonce (sign-authorization-open) keeps it askable as unsigned, never a denial. One
+  // wallet's publications go one at a time under this queue: another waits up to the journal's 2 s lock wait, then
+  // rejects journal-busy with nothing stored, asked or sent, and the caller publishes again later.
   const approvalQueueKey=`demo/approval/${exactHash([network,sourceCapability.pins.chainIdentity,owner])}`;
   // authorize (optional): the caller's own check, called under this address's
-  // lock and awaited immediately before storing the intent, and asked again after
-  // the approval as the last await before the create pass. Anything but true refuses:
-  // nothing is sent, and before the intent nothing is stored. Without it, publish is unchanged.
+  // lock and awaited immediately before storing the intent. Anything but true refuses:
+  // no intent is stored and nothing is sent. Without it, publish is unchanged.
+  // It is asked again after the approval, as the last await before the pass.
   // authorizeSigning (optional): the caller's check that the wallet runs after
   // its approval answer, right before it signs. It needs a wallet that says it
   // runs it (guardsSigning); with any other wallet nothing is stored or sent.
-  // The approval: approveAhead's rejections (the kit operation guard off, a stop,
-  // a stop check that does not answer a boolean synchronously) reject publish with
-  // the intent still askable. A policy refusal because a payment-evidence write
-  // holds an open sign line on the released nonce (sign-authorization-open) is
-  // contention: the intent is kept askable as unsigned, never an operator denial.
   // reaskDenied (optional, a Listing only): a retained intent the packaged
   // wallet refused at its approval (denied: user_rejected, before it signed
   // anything) is replaced under this lock by a fresh intent and asked again.

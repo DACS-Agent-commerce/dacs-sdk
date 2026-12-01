@@ -121,16 +121,15 @@ function decisionAnswer(attempt, failure) {
   return refused('user_rejected', 'the request was not approved; nothing was signed');
 }
 
-// Accounts every wallet request in the approval ledger, as an attempt. `approve` records each request it accepts, then asks the
-// request's own check. A broadcast-started record written to a journal (`issuing`) marks the request sent before the write runs,
-// so a failed write still counts as sent. When the request ends, `settleAttempt` settles each recorded request once: released
-// if nothing was sent; spent if the transport itself proved inclusion or the node refused the broadcast; otherwise unknown,
-// which keeps the hold. A 200 reply alone proves nothing. A shutdown that ended the approval answers OPERATOR_CLOSING, which
-// the caller keeps askable. `signingCheck` asks the current request's check again at every gate phase before transmission.
-// An approval can also be taken before the pass: `capture` runs the request up to its approval ask, where the hook records the
-// exact request and answers false, so nothing is signed; `decide` asks `approve` about that request outside any pass and turns
-// an accepted decision into an approval hold (approval-hold.mjs). `run` with that hold answers the hook from it, once, only for
-// a request with the same bytes and only while the hold is current; the hold's `release()` settles an attempt it never used.
+// Accounts one wallet request in the approval ledger. `approve` records every request it accepts, then asks the request's own
+// check. A broadcast-started record written to a journal (`issuing`) marks the request sent before the write runs, so a failed
+// write still counts as sent. When the request ends, each recorded request is settled: released if nothing was sent; spent if
+// the transport itself proved inclusion or the node refused the broadcast; otherwise unknown, which keeps the hold. A 200 reply
+// alone proves nothing. A shutdown that ended the approval answers the request with OPERATOR_CLOSING, which the caller keeps
+// askable. `signingCheck` asks the current request's check again at every gate phase before transmission.
+// Before a pass, `capture` runs the request up to its approval ask (the hook records it and answers false, so nothing is
+// signed) and `decide` asks `approve` about it, turning acceptance into a hold (approval-hold.mjs); `run` with that hold answers
+// the hook once, only for the same bytes while the hold is current. The hold's `release()` settles an attempt it never used.
 function createApprovalAttempt(approve, diagnostics, stopped) {
   const scope = new AsyncLocalStorage();
   const outcomeOf = (attempt, result) => !attempt.sent ? 'released'
@@ -226,10 +225,10 @@ function soleOption(options, approval) {
   throw new TypeError(approval ? 'a wallet request takes at most { authorize } or { approval }' : 'approveAhead takes at most { authorize }');
 }
 
-// A request's second argument, when given, is exactly { authorize } (a function) or exactly { approval } (a hold approveAhead
-// gave). Only a sendTransaction may carry either: only a transaction signature passes the effect gate, where the check runs
-// right before the key signs. With { approval }, the request runs once on that hold, and only for the approved bytes. The
-// guarded request is passed on as { method, params }, so the method the check was accepted for is the one the session runs.
+// A request's second argument, when given, is exactly { authorize } (a function). Only a sendTransaction may carry it: only a
+// transaction signature passes the effect gate, where the check runs right before the key signs. The guarded request is
+// passed on as { method, params }, so the method the check was accepted for is the one the session runs.
+// It may instead be exactly { approval }, a hold approveAhead gave: the request then runs once on it, only for those bytes.
 function guardedRequest(wallet, approvalAttempt) {
   return async (input, options) => {
     if (options === undefined) return approvalAttempt.run(() => wallet.request(input));
@@ -343,16 +342,13 @@ async function composeWallet(options, opened) {
  * at confirmTx or broadcastTx. Any answer but exactly `true` resolves `not-authorized` with nothing signed or sent, and the
  * accepted request is settled released. Only a sendTransaction may carry `authorize` (any other method resolves `not-authorized`
  * before approval), and a second argument that is not exactly `{ authorize: function }` or `{ approval }` rejects TypeError before
- * approval. Each view's `approveAhead(input, { authorize })` takes the approval of a sendTransaction before its effect pass, with
- * no pass, lane or fence held: it checks the kit operation guard and reads `stopped()` synchronously, runs the request up to its
- * approval ask (its approval hook records the exact request and answers false, so nothing is signed or sent), checks both again,
- * then asks `approve` about that request. It resolves `{ approval }`, a hold (approval-hold.mjs) whose `request(input, { approval })`
- * runs the request once in a pass, only when its bytes are the approved ones (else `not-authorized` before anything is signed),
- * or `{ answer }`: the wallet's own answer before its approval ask, or the refusal (`user_rejected`, `not-authorized`,
- * `operator_closing`, `sign-authorization-open` for a policy refusal because another write's sign line is open on the nonce, or
- * a thrown approval error's own code). It rejects KitOperationGuardError (kit_operation_guard_off), OperationError
- * `seller_stopped`, or `stop_check_invalid` when `stopped` answers anything but true or false synchronously, so with such a stop
- * check every approval ahead is refused before anything is asked, and TypeError for options other than `{ authorize }`.
+ * approval. A view's `approveAhead(input, { authorize })` approves a sendTransaction before its pass, with no pass, lane or fence
+ * held: after the kit guard and a synchronous `stopped()` read it runs the request up to its approval ask (nothing is signed or
+ * sent), checks both again and asks `approve` about that exact request. It resolves `{ approval }`, a hold that
+ * `request(input, { approval })` uses once and only for the same bytes, or `{ answer }` (the wallet's answer before its ask, or
+ * user_rejected, not-authorized, operator_closing, sign-authorization-open, or a thrown approval error's code). It rejects
+ * KitOperationGuardError, OperationError seller_stopped, or stop_check_invalid when `stopped` does not answer a boolean
+ * synchronously (so such a check refuses every CREATE before anything is asked), and TypeError for options but `{ authorize }`.
  * `readDeploymentEvidence({signal})` (required; a TypeError before anything opens) feeds `qualify({phase, signal})`, assertQualifiedDeployment
  * over the composition's observer and transport, which the effect gate awaits first before each signature and confirmTx and broadcastTx.
  * Resolves `{address, walletFactory, sourceCapability, observer, effectPass, runInEffectPass, artifactJournal, paymentEvidenceAdapter,
