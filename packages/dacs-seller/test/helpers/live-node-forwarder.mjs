@@ -48,13 +48,15 @@ function assertPrivateModulePath(path) {
 
 /**
  * The live run's members `{ endpoint, sellerMnemonic, buyer, pay, startAt }` from the private module `DACS_LIVE_NODE` names, or
- * null when the variable is unset. Rejects with a TypeError naming the failed path check or the missing member.
+ * null when the variable is unset. Rejects with a TypeError naming the failed path check, the import that failed (the import's own
+ * error is its `cause`) or the missing member.
  */
 export async function liveFromEnvironment() {
   const path = process.env[LIVE_NODE_VARIABLE];
   if (path === undefined || path === '') return null;
   assertPrivateModulePath(path);
-  const { default: live } = await import(pathToFileURL(path).href);
+  let live;
+  try { ({ default: live } = await import(pathToFileURL(path).href)); } catch (cause) { throw new TypeError(`the module ${LIVE_NODE_VARIABLE} names cannot be imported`, { cause }); }
   for (const member of LIVE_MEMBERS) if (live?.[member] === undefined) throw new TypeError(`the live module has no ${member}`);
   return live;
 }

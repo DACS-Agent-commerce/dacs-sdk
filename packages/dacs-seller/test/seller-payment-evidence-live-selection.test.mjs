@@ -1,0 +1,46 @@
+// The live-node selection of the payment-evidence rows that can run against a real node: each reads the private module the
+// environment names, so a run that names one never reports such a row passed on the scripted node, and a module that cannot be
+// imported is a setup TypeError.
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { chmodSync, mkdirSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { test } from 'node:test';
+import { privateDataDirectory } from './helpers/seller-node-wallet-world.mjs';
+import { liveFromEnvironment } from './helpers/live-node-forwarder.mjs';
+
+const VARIABLE = 'DACS_LIVE_NODE';
+const here = (name) => fileURLToPath(new URL(`./${name}`, import.meta.url));
+// Each live-capable row: its file and a pattern that selects it by name.
+const LIVE_ROWS = Object.freeze([
+  ['seller-payment-evidence-host.test.mjs', 'a host closed while the journal waits for the operator'],
+  ['seller-payment-evidence-host.test.mjs', 'the optional host callback waits after the production payment observation'],
+  ['seller-payment-evidence-authority.test.mjs', 'withdrawn authority prevents the next wallet signature or broadcast'],
+  ['seller-payment-evidence-authority.test.mjs', 'a closed payment authority cannot authorize a later wallet effect'],
+  ['seller-effect-paths.test.mjs', 'the payment-evidence leg'],
+]);
+
+test('every live-capable payment-evidence row reads the live-node module the environment names instead of forcing the scripted node', { timeout: 600_000 }, () => {
+  // The child must run as a test runner of its own, not as a worker of this one.
+  const { NODE_TEST_CONTEXT: _worker, ...environment } = process.env;
+  for (const [file, pattern] of LIVE_ROWS) {
+    const run = spawnSync(process.execPath, ['--experimental-vm-modules', '--test', '--test-concurrency=1', `--test-name-pattern=${pattern}`, here(file)],
+      { env: { ...environment, [VARIABLE]: '/nonexistent/live-node.mjs' }, encoding: 'utf8', timeout: 120_000 });
+    const output = `${run.stdout}${run.stderr}`;
+    assert.notEqual(run.status, 0, `${pattern}: the row ran on the scripted node although ${VARIABLE} named a live module`);
+    assert.match(output, new RegExp(`${VARIABLE} must name a regular file`), `${pattern}: the row did not read ${VARIABLE}`);
+  }
+});
+
+test('a live-node module that cannot be imported is a TypeError that keeps the import error as its cause', async (t) => {
+  const directory = join(privateDataDirectory(t), 'live');
+  mkdirSync(directory, { mode: 0o700 });
+  const path = join(directory, 'broken.mjs');
+  writeFileSync(path, 'export default =\n');
+  chmodSync(path, 0o600);
+  const before = process.env[VARIABLE];
+  process.env[VARIABLE] = path;
+  t.after(() => { if (before === undefined) delete process.env[VARIABLE]; else process.env[VARIABLE] = before; });
+  await assert.rejects(liveFromEnvironment(), (error) => error instanceof TypeError && error.cause instanceof SyntaxError);
+});

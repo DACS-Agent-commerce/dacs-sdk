@@ -57,7 +57,7 @@ async function reopenAndResend(world, job, first) {
 test('withdrawn authority prevents the next wallet signature or broadcast', { timeout: 4 * ROW_TIMEOUT_MS }, async (t) => {
   let reach;
   await t.test('the authorized claim signs and sends its evidence once', async (t) => {
-    const world = await paymentEvidenceHostWorld(t, { live: null });
+    const world = await paymentEvidenceHostWorld(t);
     const control = await controlClaim(world, ['signature', 'broadcast']);
     reach = control.reach;
     t.diagnostic(`host clock moves from signing to the held read: ${JSON.stringify(reach)}`);
@@ -67,7 +67,7 @@ test('withdrawn authority prevents the next wallet signature or broadcast', { ti
   });
 
   await t.test('the request lapses while the signature pass holds its last authority read', async (t) => {
-    const world = await paymentEvidenceHostWorld(t, { live: null });
+    const world = await paymentEvidenceHostWorld(t);
     const [job] = world.jobs, txHash = await job.pay();
     const hold = world.holdNext(evidenceCut('signature', txHash));
     const { endsAt, claim } = lapsingClaim(world, job, txHash, reach.signature);
@@ -83,7 +83,7 @@ test('withdrawn authority prevents the next wallet signature or broadcast', { ti
   });
 
   await t.test('the signature pass\'s last authority read names another chain', async (t) => {
-    const world = await paymentEvidenceHostWorld(t, { live: null });
+    const world = await paymentEvidenceHostWorld(t);
     const [job] = world.jobs, txHash = await job.pay();
     const hold = world.holdNext(evidenceCut('signature', txHash));
     const claim = job.claim(txHash);
@@ -95,7 +95,7 @@ test('withdrawn authority prevents the next wallet signature or broadcast', { ti
   });
 
   await t.test('the request lapses while the send pass holds its read before broadcastTx', async (t) => {
-    const world = await paymentEvidenceHostWorld(t, { live: null });
+    const world = await paymentEvidenceHostWorld(t);
     const [job] = world.jobs, txHash = await job.pay();
     const hold = world.holdNext(evidenceCut('broadcast', txHash));
     const { endsAt, claim } = lapsingClaim(world, job, txHash, reach.broadcast);
@@ -112,7 +112,7 @@ test('withdrawn authority prevents the next wallet signature or broadcast', { ti
   });
 
   await t.test('the send pass\'s read before broadcastTx names another chain', async (t) => {
-    const world = await paymentEvidenceHostWorld(t, { live: null });
+    const world = await paymentEvidenceHostWorld(t);
     const [job] = world.jobs, txHash = await job.pay();
     const hold = world.holdNext(evidenceCut('broadcast', txHash));
     const claim = job.claim(txHash);
@@ -136,7 +136,7 @@ async function approveAfterWait(world, job, asked) {
 test('a closed payment authority cannot authorize a later wallet effect', { timeout: 4 * ROW_TIMEOUT_MS }, async (t) => {
   let d;
   await t.test('an approval given after a 30 s wait signs and sends once', async (t) => {
-    const world = await paymentEvidenceHostWorld(t, { approvalMode: 'manual', live: null });
+    const world = await paymentEvidenceHostWorld(t, { approvalMode: 'manual' });
     const [job] = world.jobs, txHash = await job.pay();
     const hold = world.holdNext(evidenceCut('signature', txHash)), asked = world.nextAsk(job.jobId);
     const signedAt = world.clock(), claim = job.claimOnWire(txHash, { lapse: false });
@@ -151,7 +151,7 @@ test('a closed payment authority cannot authorize a later wallet effect', { time
   });
 
   await t.test('a second job\'s claim of the same payment before the signature', async (t) => {
-    const world = await paymentEvidenceHostWorld(t, { approvalMode: 'manual', purchases: 2, observationHolds: true, live: null });
+    const world = await paymentEvidenceHostWorld(t, { approvalMode: 'manual', purchases: 2, observationHolds: true });
     const [one, two] = world.jobs, txHash = await one.pay();
     // The second job's claim is held after its payment observation, with its connection fence released and nothing claimed, so it
     // is not left waiting behind the first job's held read.
@@ -180,7 +180,7 @@ test('a closed payment authority cannot authorize a later wallet effect', { time
   });
 
   await t.test('the request lapses after the approval, while the signature pass holds its last authority read', async (t) => {
-    const world = await paymentEvidenceHostWorld(t, { approvalMode: 'manual', live: null });
+    const world = await paymentEvidenceHostWorld(t, { approvalMode: 'manual' });
     const [job] = world.jobs, txHash = await job.pay();
     const hold = world.holdNext(evidenceCut('signature', txHash)), asked = world.nextAsk(job.jobId);
     const { endsAt, claim } = lapsingClaim(world, job, txHash, d);

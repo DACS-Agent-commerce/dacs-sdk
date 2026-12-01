@@ -903,7 +903,7 @@ async function paymentEvidenceLeg(t) {
   const { paymentEvidenceHostWorld, evidenceCut, otherChainAnswer: otherChain } = await import('./helpers/payment-evidence-host-world.mjs');
   await t.test('issuance and reclamation: an approval taken and spent, and an unused one released', async (t) => {
     await t.test('the claim ends unsigned', async (t) => {
-      const world = await paymentEvidenceHostWorld(t, { live: null });
+      const world = await paymentEvidenceHostWorld(t);
       const [job] = world.jobs, txHash = await job.pay(), hold = world.holdNext(evidenceCut('signature', txHash));
       const claim = job.claim(txHash);
       await hold.reached;
@@ -912,7 +912,7 @@ async function paymentEvidenceLeg(t) {
       assert.deepEqual(world.ledgerLines(job.jobId).map((line) => line.outcome), ['released']);
     });
     await t.test('the claim signs', async (t) => {
-      const world = await paymentEvidenceHostWorld(t, { purchases: 2, live: null });
+      const world = await paymentEvidenceHostWorld(t, { purchases: 2 });
       const [one, two] = world.jobs;
       assert.equal((await one.claim(await one.pay())).status, 'payment-evidenced');
       // The signer's next reservation ends the executed one, and settles its approval spent.
@@ -922,7 +922,7 @@ async function paymentEvidenceLeg(t) {
   });
 
   await t.test('rollback: the round that needs the operator\'s approval is rolled back and redone after it', async (t) => {
-    const world = await paymentEvidenceHostWorld(t, { approvalMode: 'manual', live: null });
+    const world = await paymentEvidenceHostWorld(t, { approvalMode: 'manual' });
     const [job] = world.jobs, txHash = await job.pay(), asked = world.nextAsk(job.jobId), claim = job.claim(txHash);
     await asked;
     assert.deepEqual([world.counts(job.jobId).transactionSignatures, world.counts(job.jobId).evidenceRows], [0, 0], 'round 1 signed and kept nothing');
@@ -933,7 +933,7 @@ async function paymentEvidenceLeg(t) {
 
   await t.test('closure: a close during the signature pass, during the send pass, and after the signature', async (t) => {
     await t.test('a held signature pass', async (t) => {
-      const world = await paymentEvidenceHostWorld(t, { live: null });
+      const world = await paymentEvidenceHostWorld(t);
       const [job] = world.jobs, txHash = await job.pay(), hold = world.holdNext(evidenceCut('signature', txHash));
       const claim = job.claim(txHash);
       await hold.reached;
@@ -950,7 +950,7 @@ async function paymentEvidenceLeg(t) {
       assert.deepEqual([world.counts(job.jobId).transactionSignatures, world.counts(job.jobId).broadcasts], [1, 1]);
     });
     await t.test('a held send pass', async (t) => {
-      const world = await paymentEvidenceHostWorld(t, { live: null });
+      const world = await paymentEvidenceHostWorld(t);
       const [job] = world.jobs, txHash = await job.pay(), hold = world.holdNext(evidenceCut('confirm', txHash));
       const claim = job.claim(txHash);
       await hold.reached;
@@ -967,7 +967,7 @@ async function paymentEvidenceLeg(t) {
         if (closing === null && world !== undefined && transaction.content.data[1].metadata.logicalAddress === world.evidenceAddress(world.jobs[0].jobId)) closing = world.host.close();
       };
       await spyTransactionSignatures(t.mock, closeAfterSignature);
-      world = await paymentEvidenceHostWorld(t, { purchases: 2, live: null });
+      world = await paymentEvidenceHostWorld(t, { purchases: 2 });
       const [one, two] = world.jobs, txHash = await one.pay();
       assert.equal((await one.claim(txHash)).status, 'held');
       await closing;
@@ -989,7 +989,7 @@ async function paymentEvidenceLeg(t) {
   });
 
   await t.test('restart: a reopen sends nothing new', async (t) => {
-    const world = await paymentEvidenceHostWorld(t, { live: null });
+    const world = await paymentEvidenceHostWorld(t);
     const [job] = world.jobs;
     assert.equal((await job.claim(await job.pay())).status, 'payment-evidenced');
     const effects = () => world.events.filter((event) => event.kind !== 'request' || event.stage === 'broadcastTx').length;

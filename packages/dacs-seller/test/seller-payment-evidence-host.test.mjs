@@ -82,7 +82,7 @@ const claimUntilAsked = async (world, job, txHash) => {
 
 test('a host closed while the journal waits for the operator\'s payment-evidence approval finishes without the operator\'s answer and holds no journal lock: a wait for a new signature signs and keeps nothing, and a wait to send a kept CREATE sends nothing and leaves that CREATE kept; an answer given after the close is not used, and after reopening the same evidence is approved again and signed or sent once', { timeout: 2 * ROW_TIMEOUT_MS }, async (t) => {
   await t.test('a wait for a new signature', async (t) => {
-    const world = await paymentEvidenceHostWorld(t, { approvalMode: 'manual', live: null });
+    const world = await paymentEvidenceHostWorld(t, { approvalMode: 'manual' });
     const [job] = world.jobs, txHash = await job.pay();
     const { claim, ask } = await claimUntilAsked(world, job, txHash);
     await bounded(world.host.close(), 'the host close');
@@ -104,7 +104,7 @@ test('a host closed while the journal waits for the operator\'s payment-evidence
   });
 
   await t.test('a wait to send a kept CREATE', async (t) => {
-    const world = await paymentEvidenceHostWorld(t, { approvalMode: 'manual', live: null });
+    const world = await paymentEvidenceHostWorld(t, { approvalMode: 'manual' });
     const [job] = world.jobs, txHash = await job.pay();
     world.refuseNext(evidenceIsAt(world, job));
     const first = await claimUntilAsked(world, job, txHash);
@@ -171,7 +171,7 @@ test('the optional host callback waits after the production payment observation 
       calls.push({ ...input, statusReads: transferStatusReads(world, txHash) });
       if (input.jobId === world.jobs[1].jobId) { reachedB(); await heldB; }
     };
-    world = await paymentEvidenceHostWorld(t, { purchases: 2, afterPaymentObservation, live: null });
+    world = await paymentEvidenceHostWorld(t, { purchases: 2, afterPaymentObservation });
     const [a, b] = world.jobs;
     txHash = await b.pay();
     const claimB = b.claim(txHash);
@@ -190,7 +190,7 @@ test('the optional host callback waits after the production payment observation 
 
   let controlReads;
   await t.test('without the callback', async (t) => {
-    const world = await paymentEvidenceHostWorld(t, { live: null });
+    const world = await paymentEvidenceHostWorld(t);
     const [job] = world.jobs, txHash = await job.pay();
     deliveredClaim(await job.claim(txHash));
     controlReads = transferStatusReads(world, txHash);
@@ -199,7 +199,7 @@ test('the optional host callback waits after the production payment observation 
   });
   await t.test('with a callback that returns at once', async (t) => {
     const calls = [];
-    const world = await paymentEvidenceHostWorld(t, { afterPaymentObservation: async (input) => { calls.push(input); }, live: null });
+    const world = await paymentEvidenceHostWorld(t, { afterPaymentObservation: async (input) => { calls.push(input); } });
     const [job] = world.jobs, txHash = await job.pay();
     deliveredClaim(await job.claim(txHash));
     assert.equal(transferStatusReads(world, txHash), controlReads, 'the callback adds no read of the transfer');

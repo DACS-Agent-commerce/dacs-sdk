@@ -164,15 +164,24 @@ test('the payment-evidence signature refuses a collision admitted through real H
     assert.deepEqual([counts.transactionSignatures, counts.confirms, counts.broadcasts], [1, 1, 1]);
   });
 
+  const evidenceCounts = (counts) => ({ transactionSignatures: counts.transactionSignatures, confirms: counts.confirms, broadcasts: counts.broadcasts, evidenceRows: counts.evidenceRows });
+  const runStopChild = async (t, mode, ...variant) => {
+    const temporary = privateDataDirectory(t);
+    const child = await runWalletChild(mode, temporary, temporary, { child: { url: STOP_CHILD, args: [mode, temporary, ...variant] } });
+    assert.equal(child.code, 0, child.stderr);
+    return JSON.parse(child.stdout.trim().split('\n').at(-1));
+  };
   for (const [mode, expected] of Object.entries(STOPPED_AT)) {
     await t.test(`a stop at the ${mode} check`, async (t) => {
-      const temporary = privateDataDirectory(t);
-      const child = await runWalletChild(mode, temporary, temporary, { child: { url: STOP_CHILD, args: [mode, temporary] } });
-      assert.equal(child.code, 0, child.stderr);
-      const { code, counts } = JSON.parse(child.stdout.trim().split('\n').at(-1));
+      const { code, counts } = await runStopChild(t, mode);
       assert.equal(code, expected.code);
-      assert.deepEqual({ transactionSignatures: counts.transactionSignatures, confirms: counts.confirms, broadcasts: counts.broadcasts, evidenceRows: counts.evidenceRows },
-        expected.counts, 'nothing is signed or sent past the stop');
+      assert.deepEqual(evidenceCounts(counts), expected.counts, 'nothing is signed or sent past the stop');
+    });
+    // The same held read released with no stop signs and sends once and leaves no error, so the stop is what ended the stopped row.
+    await t.test(`the ${mode} check held and released with no stop`, async (t) => {
+      const { code, counts } = await runStopChild(t, mode, 'control');
+      assert.equal(code, null);
+      assert.deepEqual(evidenceCounts(counts), { transactionSignatures: 1, confirms: 1, broadcasts: 1, evidenceRows: 1 });
     });
   }
 });
