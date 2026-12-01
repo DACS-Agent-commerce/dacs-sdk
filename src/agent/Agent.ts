@@ -413,9 +413,12 @@ export interface RunSessionOptions {
    */
   expectedSettlementPayee?: string;
   /**
-   * Optional Vet step: verify the seller before paying (e.g. resolveRecipe +
-   * vetCore). Returns a finalized VetProduction; the session aborts before
-   * settlement unless the decision is `pass`. Omit to skip vetting.
+   * Vet the seller before paying (for example resolveRecipe + vetCore).
+   * Required on the safe public {@link Agent.runSession} path, together with
+   * `verifyVetRecord` and `authenticateVetFinality`. The session aborts before
+   * settlement unless the decision is `pass`. Omitting it is refused there.
+   * The unsafe/manual agent is the only surface that may skip, and only when
+   * `skipVet` is explicitly `true`.
    */
   vet?: (request: SessionVetRequest) => Promise<VetProduction>;
   /** Required with `vet`; normally calls verifyCompositeVerificationRecord. */
@@ -431,6 +434,13 @@ export interface RunSessionOptions {
   authenticateVetFinality?: NonNullable<
     SessionDeps["authenticateVetFinality"]
   >;
+  /**
+   * Explicit seller-vet bypass. {@link Agent.runSession} always rejects this
+   * flag. {@link UnsafeManualAgent.runSession} honors `true` and then runs
+   * without vet callbacks. Any other use, including combining it with `vet`,
+   * fails closed.
+   */
+  skipVet?: boolean;
   /**
    * Resume an interrupted session by passing the prior run's jobId. Anchored
    * artifacts are reused. Crash-safe no-repayment across processes additionally
@@ -1246,6 +1256,10 @@ function missingAdapterCapability(name: string): never {
   throw new DacsError(`SubstrateAdapter.${name} is unavailable`);
 }
 
+const unsafeManualVetBypass: unique symbol = Symbol(
+  "dacs.unsafe-manual-vet-bypass",
+);
+
 /**
  * Build the Agent surface over an ALREADY-CONNECTED adapter. Split out from
  * {@link createAgent} so the full lifecycle (incl. the `runSession` dep wiring
@@ -1253,11 +1267,17 @@ function missingAdapterCapability(name: string): never {
  * in-memory adapter — the public-Agent path was previously only reachable via a
  * live, environment-skipped test, which let the missing `verifyListing` wiring
  * ship. Not exported from the package barrel; internal test seam.
+ *
+ * Seller-vet bypass is not a caller option. Only {@link buildUnsafeManualAgent}
+ * can pass the unexported authority token, and even then the caller must set
+ * `skipVet: true` on that session.
  */
 export function buildAgent<TAdapter extends SubstrateAdapter>(
   adapter: TAdapter,
   config: AgentConfig,
+  vetBypassAuthority?: typeof unsafeManualVetBypass,
 ): Agent {
+  const allowExplicitVetBypass = vetBypassAuthority === unsafeManualVetBypass;
   if (adapter === null || typeof adapter !== "object" || nodeTypes.isProxy(adapter)) {
     throw new DacsError("SubstrateAdapter must be stable data");
   }
@@ -2605,6 +2625,35 @@ export function buildAgent<TAdapter extends SubstrateAdapter>(
         expectedContentHash = selected.contentHash;
         expectedListingPin = structuredClone(selected.listingPin);
       }
+      const skipVet = stableAgentData(opts, "skipVet", "Agent.runSession skipVet");
+      if (skipVet !== undefined && typeof skipVet !== "boolean") {
+        throw new DacsError("Agent.runSession skipVet must be a boolean when provided");
+      }
+      const vetReady = vet !== undefined &&
+        verifyVetRecord !== undefined &&
+        authenticateVetFinality !== undefined;
+      if (!allowExplicitVetBypass) {
+        if (skipVet !== undefined) {
+          throw new DacsError(
+            "Agent.runSession refuses seller-vet bypass; the unsafe/manual agent is the only surface that accepts skipVet: true",
+          );
+        }
+        if (!vetReady) {
+          throw new DacsError(
+            "Agent.runSession requires seller vetting before settlement (vet, verifyVetRecord, and authenticateVetFinality)",
+          );
+        }
+      } else if (skipVet === true) {
+        if (vet !== undefined || verifyVetRecord !== undefined || authenticateVetFinality !== undefined) {
+          throw new DacsError(
+            "unsafe/manual runSession skipVet: true cannot be combined with vet callbacks",
+          );
+        }
+      } else if (!vetReady) {
+        throw new DacsError(
+          "unsafe/manual runSession requires seller vetting unless skipVet is explicitly true",
+        );
+      }
       return runSessionCore(
         listingRef,
         options.terms,
@@ -2731,15 +2780,40 @@ export function buildAgent<TAdapter extends SubstrateAdapter>(
               );
             }
             if (separator === ARTIFACT_SEPARATORS.AttestationBundle) {
+              const exactBundleParty = (
+                party: unknown,
+                role: "buyer" | "seller",
+              ): party is { role: string; primaryClaim: string; bundleHash: string } => {
+                if (
+                  party === null ||
+                  typeof party !== "object" ||
+                  Array.isArray(party) ||
+                  Object.keys(party).length !== 3
+                ) {
+                  return false;
+                }
+                const candidate = party as Record<string, unknown>;
+                return candidate.role === role &&
+                  typeof candidate.primaryClaim === "string" &&
+                  parseCanonicalClaimReference(candidate.primaryClaim) !== null &&
+                  typeof candidate.bundleHash === "string" &&
+                  /^[0-9a-f]{64}$/.test(candidate.bundleHash);
+              };
               if (
                 !isLegacyMvpAttestationBundle(raw) ||
                 raw.anchoredByRole !== "buyer" ||
                 Object.prototype.hasOwnProperty.call(raw, "signature") ||
-                raw.parties.length !== 1 ||
-                raw.parties[0]?.role !== "buyer" ||
-                !sameCanonicalClaimIdentity(
-                  raw.parties[0]?.primaryClaim,
-                  buyerClaim,
+                !exactBundleParty(raw.parties[0], "buyer") ||
+                !sameCanonicalClaimIdentity(raw.parties[0].primaryClaim, buyerClaim) ||
+                !(
+                  (raw.parties.length === 1 && raw.vetRecords.length === 0) ||
+                  (raw.parties.length === 2 &&
+                    raw.vetRecords.length === 1 &&
+                    exactBundleParty(raw.parties[1], "seller") &&
+                    !sameCanonicalClaimIdentity(
+                      raw.parties[1].primaryClaim,
+                      buyerClaim,
+                    ))
                 )
               ) {
                 return false;
@@ -2878,6 +2952,6 @@ export function buildUnsafeManualAgent<TAdapter extends SubstrateAdapter>(
   adapter: TAdapter,
   config: AgentConfig,
 ): UnsafeManualAgent<TAdapter> {
-  const agent = buildAgent(adapter, config);
+  const agent = buildAgent(adapter, config, unsafeManualVetBypass);
   return Object.freeze({ ...agent, adapter });
 }

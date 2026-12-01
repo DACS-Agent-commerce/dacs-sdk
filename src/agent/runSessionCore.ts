@@ -103,8 +103,10 @@ import {
  * legacy SettlementEvidence and one-sided AttestationBundle records. These
  * pre-#308 shapes are isolated in `artifacts/legacyMvp`; issue #81 owns migration
  * of this producer to normative DACS-4/DACS-5 records. Identify is implicit (the
- * buyer's id) and vet is a seam. Settlement execution is injected (`settle`) so
- * the rail integration is pluggable and this is testable.
+ * buyer's id). Vet is optional only for this internal engine: the safe public
+ * `Agent.runSession` path requires it, and an explicit skip is honored only by
+ * the unsafe/manual agent. Settlement execution is injected (`settle`) so the
+ * rail integration is pluggable and this is testable.
  *
  * Idempotent / crash-safe (T9): every phase anchors at a deterministic address
  * keyed by jobId, so the anchored artifacts ARE the session state. On resume
@@ -311,6 +313,13 @@ export interface SessionDeps {
    * transfer's execution, including its retained signed nonce. Return executed
    * success or a bound permanent failure for that hash; throw on absence or
    * indeterminate observations. Neither outcome authorizes another broadcast.
+   *
+   * Saved ERC-20 and x402 success evidence is the same kind of audit. On every
+   * resume the anchored success is re-checked against chain or facilitator
+   * state through this seam before the session is marked settled. Return the
+   * same successful transaction (and, when the evidence carries one, the same
+   * event reference and x402 receipt hash). A miss, a contradiction, a throw,
+   * or a missing seam fails closed and does not authorize another payment.
    *
    * `runSessionCore` deliberately does not call the ordinary `settle` seam under
    * an unresolved SessionStore intent because it cannot assume every implementation
@@ -2239,6 +2248,28 @@ function sameSavedNativeFee(
 /** A saved native success is a claim to audit, including pre-execution-gate receipts. */
 function isNativeSettlement(binding: Pick<SettlementBinding, "phase" | "asset">): boolean {
   return binding.phase === "pay-dem" && binding.asset === "DEM";
+}
+
+/**
+ * ERC-20 and x402 success evidence must be re-checked against chain or
+ * facilitator state on resume. Match the phase kind and the legacy rail id,
+ * including CAIP-style rail ids such as `evm-erc20:8453:USDC` and `x402:default`.
+ */
+function externalSettlementRail(
+  binding: Pick<SettlementBinding, "phase" | "rail">,
+): "ERC-20" | "x402" | undefined {
+  const markers = [binding.phase, binding.rail];
+  const erc20 = markers.some(
+    (value) => value === "pay-evm-erc20" || value.startsWith("evm-erc20:"),
+  );
+  const x402 = markers.some(
+    (value) =>
+      value === "pay-x402" ||
+      value.startsWith("x402:") ||
+      value.startsWith("pay-x402:"),
+  );
+  if (erc20 === x402) return undefined;
+  return erc20 ? "ERC-20" : "x402";
 }
 
 function canReauthenticateNativeSuccess(
@@ -4717,6 +4748,108 @@ async function runSessionCoreWithFence(
       if (!authenticated.ok || authenticated.blockNumber !== identity.blockNumber ||
           (authenticated.txRefKind ?? "payment") !== identity.kind) {
         throw new CounterpartyError("saved native success evidence contradicts chain execution");
+      }
+    }
+
+    const externalRail = externalSettlementRail(expectedSettlementBinding);
+    if (settledOk && externalRail !== undefined) {
+      const tx = unsignedEvidence.paymentTxRefs?.[0];
+      if (!tx) {
+        throw new CounterpartyError(
+          `saved ${externalRail} success evidence has no transaction reference`,
+        );
+      }
+      const identity = settlementIdentityFromTxRef(tx);
+      if (!deps.resumeSettlement) {
+        throw new CounterpartyError(
+          `saved ${externalRail} success evidence requires chain or facilitator re-verification; ` +
+            "resumeSettlement is required to confirm it",
+        );
+      }
+      let priorAttempts: SettlementRecoveryAttempt[] = [];
+      if (store) {
+        const durable = await store.load(jobId);
+        assertSessionAgreementBinding(
+          durable,
+          jobId,
+          agreementHash,
+          `${externalRail} evidence re-verification history`,
+        );
+        const validated = readSettleOutcome(durable);
+        if (validated.status === "invalid") {
+          throw new CounterpartyError(
+            `saved ${externalRail} success evidence has invalid recovery history: ${validated.reason}`,
+          );
+        }
+        priorAttempts = settlementRecoveryAttempts(durable);
+      }
+      if (priorAttempts.length === 0 && identity.txHash.length > 0) {
+        priorAttempts = [{
+          txHash: identity.txHash,
+          chainId: identity.chainId,
+          ok: true,
+        }];
+      }
+      const recoveryRequest: SettleRequest = {
+        ...settleRequest,
+        ...(priorAttempts.length > 0 ? { priorAttempts } : {}),
+      };
+      let recovered: SettleResult;
+      try {
+        await fence.assertCurrent();
+        recovered = snapshotSettleResult(
+          await deps.resumeSettlement(
+            deepFreezeJson(
+              snapshotCanonicalJson(
+                recoveryRequest,
+                "settlement re-verification request",
+              ),
+            ),
+          ),
+          "settlement re-verification",
+        );
+      } catch (cause) {
+        if (cause instanceof DacsError) throw cause;
+        throw new CounterpartyError(
+          `saved ${externalRail} success evidence could not be re-verified against chain or facilitator state`,
+          { cause },
+        );
+      }
+      validateSettlementResultBinding(
+        recovered,
+        settleRequest,
+        "settlement re-verification",
+      );
+      const outcome = durableSettlementOutcome(
+        recovered,
+        expectedSettlementBinding,
+      );
+      const recoveredRef = settlementTxRefFromDurable(outcome);
+      const recoveredKind = outcome.txRefKind ?? recoveredRef?.kind ?? "payment";
+      const eventBound = isChainTxRef(tx) && (
+        tx.kind === "evm" ||
+        tx.kind === "evm-event" ||
+        tx.kind === "x402" ||
+        tx.kind === "x402-event"
+      );
+      const receiptMismatch = isChainTxRef(tx) &&
+        (tx.kind === "x402" || tx.kind === "x402-event") &&
+        outcome.x402PaymentReceiptHash !== tx.paymentReceiptHash;
+      if (
+        !outcome.ok ||
+        outcome.txHash !== identity.txHash ||
+        outcome.chainId !== identity.chainId ||
+        recoveredKind !== identity.kind ||
+        (identity.blockNumber !== undefined &&
+          outcome.blockNumber !== identity.blockNumber) ||
+        (eventBound &&
+          (recoveredRef === undefined ||
+            canonicalize(recoveredRef) !== canonicalize(tx))) ||
+        receiptMismatch
+      ) {
+        throw new CounterpartyError(
+          `saved ${externalRail} success evidence contradicts chain or facilitator state`,
+        );
       }
     }
 

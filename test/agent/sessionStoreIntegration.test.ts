@@ -1806,7 +1806,14 @@ describe("runSessionCore records to the durable SessionStore (#55 integration)",
     expect(original.settleCalls.n).toBe(1);
 
     const store = createInMemorySessionStore();
-    const migration = await makeDeps(store, { kv });
+    const confirmPaid: NonNullable<SessionDeps["resumeSettlement"]> = async (req) => ({
+      ok: true,
+      txHash: "0xpaid",
+      chainId: "eip155:84532",
+      payer: "0xbuyer",
+      payee: req.expectedPayee,
+    });
+    const migration = await makeDeps(store, { kv, resumeSettlement: confirmPaid });
     await expect(
       runSessionCore(
         migration.listingRef,
@@ -1857,7 +1864,10 @@ describe("runSessionCore records to the durable SessionStore (#55 integration)",
         return { status: "ok" as const, record };
       },
     };
-    const wrongEvidencePhase = await makeDeps(wrongEvidencePhaseStore, { kv });
+    const wrongEvidencePhase = await makeDeps(wrongEvidencePhaseStore, {
+      kv,
+      resumeSettlement: confirmPaid,
+    });
     await expect(
       runSessionCore(
         wrongEvidencePhase.listingRef,
