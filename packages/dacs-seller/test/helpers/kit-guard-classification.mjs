@@ -251,7 +251,7 @@ export const RETURNED_CLASSIFICATION = Object.freeze({
   'src/dacs/agent-effect-signer.mjs#createAgentEffectSigner': { role: [], effect: { '()': ['effectBoundary'] }, pure: [] },
   'src/dacs/effect-boundary.mjs#createEffectBoundary': { role: [],
     effect: Object.fromEntries(['checkNow', 'dispatchPass', 'pass', 'refresh', 'signPass', 'signerFor', 'withFence'].map((name) => [name, ['effectBoundary']])),
-    pure: ['connectionGeneration', 'recordClientStop', 'recordFinalStop', 'recordObserved', 'replaceConnection'] },
+    pure: ['connectionGeneration', 'recordFinalStop', 'recordObserved', 'replaceConnection'] },
   'src/dacs/effect-history.mjs#createEffectHistory': { role: [], effect: {}, pure: ['append', 'read'] },
   'src/dacs/operation-suspension.mjs#createOperationSuspensions': { role: [], effect: {}, pure: ['latest', 'resumeIfLatest', 'suspend'] },
   'src/dacs/effect-history.mjs#createAppendOnlyLanes': { role: [], effect: {}, pure: ['append', 'read', 'readExisting'] },

@@ -549,19 +549,15 @@ protects it from one client. Put a proxy with a per-client limiter in front of t
   Signed reads, discovery, refusals and readback stay available. A state read whose answer
   carries the Agreement co-signature answers the signed `seller_stopped` refusal instead.
   An entry the host cannot inspect counts as present.
-  When an effect pass sees KILL, the operation guard switched off, or a stop check that fails,
-  the operation it was about to act for is recorded as suspended under `<dataDirectory>/effects/suspensions/`.
-  A graceful host close records nothing, and neither does a pass that simply ran out of time.
-  A stop seen while another pass is still running is recorded when that pass ends.
-  Removing KILL, restarting or switching the guard back on resumes nothing: a suspended operation stays suspended.
-  A CREATE withheld because the seller observed a stop or the guard switched off is suspended and is not resumed by this version.
-  Passive readback stays available. An Agreement co-signature read or replay uses the `signature-<h>` pass;
-  if it observes KILL or the guard switched off, that id remains suspended after the stop is removed.
-  This version cannot resume a suspended operation, including an answer or a paid job's CREATE. Leave
-  `effects/suspensions/` as it is: `suspensionState` lists what is suspended, and an edited lane counts as suspended too.
-  Known fault in this version: a paid job's CREATE that is suspended while it waits for its transaction stays suspended,
-  and later publications on the same seller lane wait behind it. Plan for a manual stop and restart of that seller's
-  publishing until resume is supported.
+  When an effect pass sees KILL, the operation guard switched off, or a stop check that fails, the operation it was about to act
+  for is recorded as suspended under `<dataDirectory>/effects/suspensions/`. A graceful host close records nothing, and neither
+  does a pass that simply ran out of time. A stop seen while another pass is still running is recorded when that pass ends.
+  Removing KILL, restarting or switching the guard back on resumes nothing: a suspended operation stays suspended, a withheld
+  CREATE included. Passive readback stays available; an Agreement co-signature read or replay that observed a stop stays refused.
+  This version cannot resume a suspended operation, including an answer or a paid job's CREATE. Leave `effects/suspensions/`
+  as it is: `suspensionState` lists what is suspended, and an edited lane counts as suspended too. Known fault in this version:
+  a paid job's CREATE that is suspended while it waits for its transaction stays suspended, and later publications on the same
+  seller lane wait behind it. Plan for a manual stop and restart of that seller's publishing until resume is supported.
 - It fails closed on configuration: unknown options, a missing capability, a
   malformed `listener` (proxy mode on a non-loopback host, a `publicOrigin` that is not the
   Listing's endpoint), a relative, shared or symlinked data directory, or a

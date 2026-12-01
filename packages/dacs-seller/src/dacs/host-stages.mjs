@@ -42,9 +42,8 @@ function checkWalletSession(walletSession) {
  * `binding` is made through the production reader, each read within 10,000 ms; each read's abort signal, which the reader
  * passes to `participantImplementations.entriesFor`, is aborted when the read ends or times out. `local()` reads the current connection.
  * `finalize({ dataDirectory, stopped, stateLock, now })`, called under the state lock (`stopped` answers true or false synchronously,
- * as the seller Node wallet requires; `now()` is the host's wall clock in milliseconds, which stamps each operation suspension),
- * creates and syncs `<dataDirectory>/effects`, builds the one effect boundary over `binding` and the operation suspensions
- * under `<dataDirectory>/effects/suspensions`, finalizes the session with it and resolves `{ effectBoundary, session }`.
+ * as the seller Node wallet requires), creates and syncs `<dataDirectory>/effects`,
+ * builds the one effect boundary over `binding` (its suspensions stamped by `now()`, the host's wall clock in milliseconds), finalizes the session with it and resolves `{ effectBoundary, session }`.
  * `close()` closes the finalized session, then the port, once. Throws TypeError for a malformed port. Rejects with a missing
  * input's TypeError, the binding's own error (`tp1_*`; `tp1_authority_timeout` after 10,000 ms) or the failing finalize
  * step's error, each after closing what the stages acquired.
