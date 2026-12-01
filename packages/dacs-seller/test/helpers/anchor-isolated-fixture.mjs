@@ -1,3 +1,4 @@
+import assert from 'node:assert/strict';
 import * as core from '@kynesyslabs/dacs';
 import { seller as fixtureSeller, buyer as fixtureBuyer } from './protocol-fixture.mjs';
 import { privateModule } from './private-module.mjs';
@@ -9,6 +10,9 @@ export const passThroughRunCreate=async(op,work)=>work({guardedSigner:sign=>sign
 const WITHDRAWN=Object.freeze({success:false,error:Object.freeze({code:'internal_error',message:'TEST withdrawn after approval'})});
 // The anchor with publish's pass class and check filled in when a test gives none (the isolated wallet never asks the check).
 export const withPassDefaults=anchor=>Object.freeze({...anchor,publish:input=>anchor.publish({operationClass:'job-create',currentAuthorization:()=>true,...input})});
+/** A withheld-broadcast reopen whose three members fail the test when reached: the isolated anchor has no wallet history. */
+export const unreachableReopen=()=>Object.freeze({register:()=>assert.fail('TEST withheldReopen.register reached'),reopen:async()=>assert.fail('TEST withheldReopen.reopen reached'),
+ eligibility:async()=>assert.fail('TEST withheldReopen.eligibility reached')});
 export function memoryJournal(){const rows=new Map(),tails=new Map();return {rows,get:async key=>structuredClone(rows.get(key)??null),put:async(key,value)=>rows.set(key,structuredClone(value)),entries:async()=>[...rows].map(([k,v])=>[k,structuredClone(v)]),withWalletLock:async(key,work)=>{const previous=tails.get(key)??Promise.resolve();let release;const gate=new Promise(r=>release=r);tails.set(key,gate);await previous;try{return await work();}finally{release();if(tails.get(key)===gate)tails.delete(key);}}};}
 // sleep (optional): replaces the anchor's wait between readbacks of a pending CREATE. pins (optional): the source's network and
 // chain identity, which the anchor's wallet network follows.
@@ -22,8 +26,10 @@ export async function anchorFixture({writer,signRpc=null,artifactKinds=['Finalit
  const controls={nonce:0,request:null,qualify:async()=>'TEST-connection-generation',reader:{read:async()=>({status:'absent'}),verifyReceipt:async()=>'indeterminate'}};
  const source={pins:{...pins,endpoint:'https://unused.invalid'},demoArtifactPublication:{authority:'local',artifactKinds},transportBinding:{},journal:sourceJournal,withWalletNonceLock:({owner,network,chainIdentity},work)=>sourceJournal.withWalletLock(`nonce/${network}/${chainIdentity}/${owner}`,work),readRpc:async()=>({result:200,response:controls.nonce,require_reply:false,extra:null})};
  const buyerAccess=createOperatorBuyerAccess({openBuyerAccess:false,custodyBuyer:fixtureBuyer.claim,buyerForJob:()=>controls.accessClosed?null:fixtureBuyer.address});
- // controls.runCreate and controls.stopped (optional): the runCreate and the host stop check of anchors opened after they are set.
- const open=()=>withPassDefaults(assembleArtifactAnchor({runCreate:controls.runCreate??passThroughRunCreate,stopped:controls.stopped??(()=>false),qualify:input=>controls.qualify(input),sourceCapability:source,journal,buyerAccess,walletFactory:()=>({getPublicAccount:()=>({address:owner}),getWriteProfile:()=>({demoArtifactPublication:{policy:DEVNET_DEMO_ARTIFACT_POLICY}}),guardsSigning:controls.guardsSigning!==false,
+ // controls.runCreate, controls.stopped and controls.withheldReopen (optional): the runCreate, the host stop check and the
+ // wallet's withheld-broadcast reopen of anchors opened after they are set.
+ const open=()=>withPassDefaults(assembleArtifactAnchor({runCreate:controls.runCreate??passThroughRunCreate,stopped:controls.stopped??(()=>false),qualify:input=>controls.qualify(input),
+  withheldReopen:Object.hasOwn(controls,'withheldReopen')?controls.withheldReopen:unreachableReopen(),sourceCapability:source,journal,buyerAccess,walletFactory:()=>({getPublicAccount:()=>({address:owner}),getWriteProfile:()=>({demoArtifactPublication:{policy:DEVNET_DEMO_ARTIFACT_POLICY}}),guardsSigning:controls.guardsSigning!==false,
   // As the operator custody wallet: approveAhead captures the request and awaits the operator's approval (controls.approval),
   // then the write's own check runs; a refusal is its answer, an acceptance a hold. The request run on that hold asks the
   // write's check again before anything is signed; a request without a hold is approved and checked in the request.
