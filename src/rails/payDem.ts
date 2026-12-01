@@ -292,9 +292,7 @@ export type PayDemSettlementReconcile = (
   context: Readonly<PayDemSettlementRecoveryContext>,
 ) => Promise<PayDemReconciledSettlement | PayDemReconciledFailure | null>;
 
-/** The result of submitting a native transfer and independently observing finality. */
-export interface DemosTransferResult {
-  ok: boolean;
+interface DemosTransferObservation {
   hash: string;
   /**
    * The terminal transaction state the client observed. DACS-4 §9.5.9 permits
@@ -305,16 +303,6 @@ export interface DemosTransferResult {
    * transfer executed (#338).
    */
   state?: string;
-  /**
-   * `"executed"` when the client read the node's transaction record for the
-   * signed hash and it shows the prepared transfer executed at `blockNumber`
-   * (#338). Inclusion alone is not execution: {@link payDemSettleCore} reports
-   * success only when this is present, so a client that observed only the
-   * status index fails closed.
-   */
-  execution?: "executed";
-  /** Bound terminal failed record; a status-index failure alone cannot issue it. */
-  failureProof?: DemosFailedRecordProof;
   /** The block height the tx landed at — the §9.5.9 finality witness. */
   blockNumber?: number;
   /** Confirmed transfer amount plus the fee the chain debits, in integer OS. */
@@ -325,6 +313,29 @@ export interface DemosTransferResult {
 }
 
 /**
+ * The result of submitting a native transfer and independently observing finality.
+ * Success is not a boolean flag plus an optional execution hint: `ok: true`
+ * requires `execution: "executed"`. A failure must not carry that attestation.
+ */
+export type DemosTransferResult =
+  | (DemosTransferObservation & {
+      ok: true;
+      /**
+       * The client read the node's transaction record for the signed hash and
+       * it shows the prepared transfer executed at `blockNumber` (#338).
+       * Inclusion alone is not execution.
+       */
+      execution: "executed";
+      failureProof?: never;
+    })
+  | (DemosTransferObservation & {
+      ok: false;
+      execution?: never;
+      /** Bound terminal failed record; a status-index failure alone cannot issue it. */
+      failureProof?: DemosFailedRecordProof;
+    });
+
+/**
  * DACS-4 §9.5.9 procedure step 5 and Finality define `included` as the sole
  * terminal Demos state that authorizes `bft-final`. The set-shaped export is
  * retained for API compatibility; normative settlement acceptance below uses an
@@ -332,8 +343,9 @@ export interface DemosTransferResult {
  */
 export const TERMINAL_INCLUDED = new Set([DACS_DEMOS_INCLUDED_STATE]);
 
-/** Factory-internal native-transfer seam, exported for type compatibility; custom clients are refused. */
-export interface DemosNativeClient {
+declare const demosNativeClientBrand: unique symbol;
+
+interface DemosNativeClientShape {
   /** The payer's Demos address. */
   address: string;
   /**
@@ -353,6 +365,21 @@ export interface DemosNativeClient {
     assertCurrentBeforeBroadcast?: () => Promise<void>;
     effectFence?: Readonly<SettlementEffectFence>;
   }): Promise<DemosTransferResult>;
+}
+
+/**
+ * Factory-owned native-transfer capability. `createPayDemRail` is the only
+ * mint; a hand-built object with the same fields is not a `DemosNativeClient`
+ * and cannot reach `transfer` through {@link payDemSettleCore}.
+ */
+export type DemosNativeClient = DemosNativeClientShape & {
+  readonly [demosNativeClientBrand]: true;
+};
+
+function mintDemosNativeClient<T extends DemosNativeClientShape>(
+  client: T,
+): DemosNativeClient & T {
+  return executionAuthority.register(client) as DemosNativeClient & T;
 }
 
 function captureSettlementEffectFence(
@@ -484,23 +511,62 @@ function captureRecoveryContext(
   });
 }
 
+/**
+ * Named options for {@link payDemSettleCore}. `defaultNetwork` and
+ * `effectFence` are separate fields so a fence cannot be read as a network
+ * label, and a network label cannot be read as a fence.
+ */
+export interface PayDemSettleCoreOptions {
+  /**
+   * Network label used when `params.network` is omitted. Defaults to `"demos"`.
+   */
+  defaultNetwork?: string;
+  effectFence?: Readonly<SettlementEffectFence>;
+}
+
+function capturePayDemSettleCoreOptions(
+  value: unknown,
+): { defaultNetwork: string; effectFence?: Readonly<SettlementEffectFence> } {
+  if (value === undefined) return { defaultNetwork: "demos" };
+  if (typeof value === "string") {
+    throw new DacsError(
+      "pay-dem default network must be options.defaultNetwork",
+    );
+  }
+  if (
+    value === null ||
+    typeof value !== "object" ||
+    Array.isArray(value) ||
+    nodeTypes.isProxy(value)
+  ) {
+    throw new DacsError("pay-dem settle options must be stable data");
+  }
+  if (stableDataProperty(value, "assertCurrent", "pay-dem settle options").found) {
+    throw new DacsError("pay-dem effect fence must be options.effectFence");
+  }
+  const defaultNetwork = optionalStableString(
+    value,
+    "defaultNetwork",
+    "pay-dem default network",
+  ) ?? "demos";
+  const fenceProperty = stableDataProperty(
+    value,
+    "effectFence",
+    "pay-dem effect fence",
+  );
+  const effectFence = captureSettlementEffectFence(
+    fenceProperty.found ? fenceProperty.value : undefined,
+  );
+  return effectFence === undefined
+    ? { defaultNetwork }
+    : { defaultNetwork, effectFence };
+}
+
 /** @internal Factory implementation; caller-supplied clients cannot carry SDK authority. */
-export function payDemSettleCore(
-  params: PayDemSettleParams,
-  client: DemosNativeClient,
-  effectFence?: Readonly<SettlementEffectFence>,
-): Promise<PayDemRailResult>;
-export function payDemSettleCore(
-  params: PayDemSettleParams,
-  client: DemosNativeClient,
-  defaultNetwork?: string,
-  effectFence?: Readonly<SettlementEffectFence>,
-): Promise<PayDemRailResult>;
 export async function payDemSettleCore(
   params: PayDemSettleParams,
   client: DemosNativeClient,
-  defaultNetworkOrFence: string | Readonly<SettlementEffectFence> = "demos",
-  effectFenceOverride?: Readonly<SettlementEffectFence>,
+  options?: Readonly<PayDemSettleCoreOptions>,
 ): Promise<PayDemRailResult> {
   // Capture all caller-controlled values and the effect method before the first
   // await. A mutable parameter/client object must not be able to change the
@@ -512,24 +578,7 @@ export async function payDemSettleCore(
     "pay-dem recipient",
   );
   const amount = requiredStableString(params, "amount", "pay-dem amount");
-  const defaultNetwork = typeof defaultNetworkOrFence === "string"
-    ? defaultNetworkOrFence
-    : "demos";
-  if (typeof defaultNetworkOrFence !== "string" &&
-      effectFenceOverride !== undefined) {
-    throw new DacsError(
-      "pay-dem effect fence cannot be supplied in both argument positions",
-    );
-  }
-  const effectFence = captureSettlementEffectFence(
-    typeof defaultNetworkOrFence === "string"
-      ? effectFenceOverride
-      : defaultNetworkOrFence,
-  );
-  if (typeof defaultNetwork !== "string" || defaultNetwork.length === 0 ||
-      defaultNetwork.trim() !== defaultNetwork || defaultNetwork.includes("\0")) {
-    throw new DacsError("pay-dem default network must be stable text");
-  }
+  const { defaultNetwork, effectFence } = capturePayDemSettleCoreOptions(options);
   const network = optionalStableString(params, "network", "pay-dem network") ??
     defaultNetwork;
   const recoveryProperty = stableDataProperty(
@@ -836,11 +885,12 @@ export type PayDemRailResult = SettleResult & (
   | { ok: false; execution?: never }
 );
 
-export interface PayDemRail {
+declare const payDemRailBrand: unique symbol;
+
+interface PayDemRailShape {
   /** The buyer's Demos address. */
   readonly address: string;
   /**
-   * Only rails returned by createPayDemRail are accepted by payDemSettle.
    * Settle one payment. Success requires reading the transaction record and
    * verifying literal `confirmed` status, hash, nonce, inclusion block, payer,
    * payee and amount, then returning `execution: "executed"`. Status-index
@@ -850,6 +900,19 @@ export interface PayDemRail {
     params: PayDemSettleParams,
     effectFence?: Readonly<SettlementEffectFence>,
   ): Promise<PayDemRailResult>;
+}
+
+/**
+ * Native rail minted only by {@link createPayDemRail}. The brand makes a
+ * hand-built `{ address, settle }` fail at the type checker; {@link payDemSettle}
+ * still checks the SDK execution authority before any submission claim.
+ */
+export type PayDemRail = PayDemRailShape & {
+  readonly [payDemRailBrand]: true;
+};
+
+function mintPayDemRail<T extends PayDemRailShape>(rail: T): PayDemRail & T {
+  return executionAuthority.register(rail) as PayDemRail & T;
 }
 
 /**
@@ -1656,7 +1719,7 @@ export async function createPayDemRail(config: PayDemRailConfig): Promise<PayDem
     throw new DacsError("pay-dem wallet returned an invalid payer address");
   }
 
-  const client: DemosNativeClient = {
+  const client = mintDemosNativeClient({
     address,
     transfer: async ({
       to,
@@ -1912,10 +1975,9 @@ export async function createPayDemRail(config: PayDemRailConfig): Promise<PayDem
           }),
       });
     },
-  };
+  });
 
-  executionAuthority.register(client);
-  const rail: PayDemRail = {
+  const rail = mintPayDemRail({
     address: client.address,
     settle: async (params, effectFence) => {
       const invocationJournal = stableDataProperty(
@@ -1929,15 +1991,13 @@ export async function createPayDemRail(config: PayDemRailConfig): Promise<PayDem
           "pay-dem cannot combine configured and per-settlement prepared-transfer journals",
         );
       }
-      return payDemSettleCore(
-        params,
-        client,
-        network ?? "demos",
-        effectFence,
-      );
+      return payDemSettleCore(params, client, {
+        defaultNetwork: network ?? "demos",
+        ...(effectFence === undefined ? {} : { effectFence }),
+      });
     },
-  };
-  return executionAuthority.register(rail);
+  });
+  return rail;
 }
 
 const PAY_DEM_RESULT_KEYS = new Set([

@@ -1,3 +1,4 @@
+import { asPayDemRail } from "../support/payDemCapabilities.js";
 import { describe, expect, test, vi } from "vitest";
 
 import type { SettleRequest, SettleResult } from "../../src/agent/runSessionCore.js";
@@ -58,9 +59,9 @@ describe("pay-dem cross-store transaction identity", () => {
       const reconcile = vi.fn(async () => bExecuted ? executed(hashB) : failed());
       const store = createIdempotencyStore(log);
       const rail = { address: payer, settle: submit };
-      const settle = payDemSettle(rail, {}, { store, reconcile });
+      const settle = payDemSettle(asPayDemRail(rail), {}, { store, reconcile });
       await expect(settle(request)).resolves.toMatchObject({ ok: true, txHash: hashA });
-      const audit = restart ? payDemSettle(rail, {}, { store: createIdempotencyStore(log), reconcile }) : settle;
+      const audit = restart ? payDemSettle(asPayDemRail(rail), {}, { store: createIdempotencyStore(log), reconcile }) : settle;
       let result: SettleResult | undefined;
       try {
         result = await audit({ ...request, priorAttempts: [{ txHash: hashB, chainId: "demos", ok: true }] });
@@ -87,11 +88,11 @@ describe("pay-dem retained identity conflict quarantine", () => {
       });
       const reconcile = vi.fn<PayDemSettlementReconcile>(async () => failed());
       const rail = { address: payer, settle: submit };
-      const settle = payDemSettle(rail, {}, { store, reconcile });
+      const settle = payDemSettle(asPayDemRail(rail), {}, { store, reconcile });
       await settle(request);
       const claimIntent = vi.spyOn(log, "claimIntent");
       const putOutcome = vi.spyOn(log, "putOutcome");
-      const resumed = restart ? payDemSettle(rail, {}, { store: createIdempotencyStore(log), reconcile }) : settle;
+      const resumed = restart ? payDemSettle(asPayDemRail(rail), {}, { store: createIdempotencyStore(log), reconcile }) : settle;
       await expect(resumed(history())).rejects.toThrow(/conflicts with the rail outcome/);
       await expect(resumed(history())).rejects.toThrow(/different.*transaction|conflicts/);
       expect(reconcile).not.toHaveBeenCalled();
@@ -115,10 +116,10 @@ describe("pay-dem retained identity conflict quarantine", () => {
     const submit = vi.fn(async () => freshSuccess());
     const reconcile = vi.fn(async () => ({ ...executed(), blockNumber: 43 }));
     const rail = { address: payer, settle: submit };
-    const first = payDemSettle(rail, {}, { store, reconcile });
+    const first = payDemSettle(asPayDemRail(rail), {}, { store, reconcile });
     await first(request);
     const once = vi.spyOn(store, "once");
-    const after = restart ? payDemSettle(rail, {}, { store, reconcile }) : first;
+    const after = restart ? payDemSettle(asPayDemRail(rail), {}, { store, reconcile }) : first;
     await expect(after(history(hashA))).rejects.toThrow(/block conflicts/);
     expect(once).not.toHaveBeenCalled();
     expect(submit).toHaveBeenCalledTimes(1);
@@ -133,7 +134,7 @@ describe("pay-dem retained identity conflict quarantine", () => {
       if (input.recovery?.phaseIndex === 0) { started(); await gate; }
       return freshSuccess();
     });
-    const settle = payDemSettle({ address: payer, settle: submit });
+    const settle = payDemSettle(asPayDemRail({ address: payer, settle: submit }));
     const first = settle(request);
     await submitting;
     try {
@@ -151,7 +152,7 @@ describe("pay-dem retained identity conflict quarantine", () => {
     await store.once("pay-dem:conflicting-native:0", binding, async () => stored(executed()));
     const submit = vi.fn();
     const reconcile = vi.fn(async () => executed());
-    const settle = payDemSettle({ address: payer, settle: submit }, {}, { store, reconcile });
+    const settle = payDemSettle(asPayDemRail({ address: payer, settle: submit }), {}, { store, reconcile });
     await expect(settle({ ...history(hashA), amount: "2" })).rejects.toThrow(/binding conflicts/);
     expect(reconcile).not.toHaveBeenCalled();
     expect(submit).not.toHaveBeenCalled();
@@ -168,7 +169,7 @@ describe("pay-dem retained identity conflict quarantine", () => {
     const submit = vi.fn();
     const reconcile = vi.fn(async () => reply);
     const putOutcome = vi.spyOn(log, "putOutcome");
-    const settle = payDemSettle({ address: payer, settle: submit }, {}, { store, reconcile });
+    const settle = payDemSettle(asPayDemRail({ address: payer, settle: submit }), {}, { store, reconcile });
     await expect(settle(history(hashA))).rejects.toThrow(/permanent failed-record|block conflicts/);
     expect(putOutcome).not.toHaveBeenCalled();
     expect(submit).not.toHaveBeenCalled();
@@ -179,7 +180,7 @@ describe("pay-dem retained identity conflict quarantine", () => {
     const store = createIdempotencyStore();
     const once = vi.spyOn(store, "once");
     const reconcile = vi.fn<PayDemSettlementReconcile>(async () => failed());
-    const settle = payDemSettle({ address: payer, settle: submit }, {}, { store, reconcile });
+    const settle = payDemSettle(asPayDemRail({ address: payer, settle: submit }), {}, { store, reconcile });
     await expect(settle(request)).resolves.toMatchObject({ ok: false, txHash: hashA });
     await expect(settle(history())).rejects.toThrow(/conflicts with the rail outcome/);
     expect(once).toHaveBeenCalledTimes(1);
@@ -195,7 +196,7 @@ describe("pay-dem retained identity conflict quarantine", () => {
     const reconcile = vi.fn<PayDemSettlementReconcile>(async () => failed());
     const store = createIdempotencyStore();
     const once = vi.spyOn(store, "once");
-    const settle = payDemSettle({ address: payer, settle: submit }, {}, { store, reconcile });
+    const settle = payDemSettle(asPayDemRail({ address: payer, settle: submit }), {}, { store, reconcile });
     const fresh = settle(request);
     await submitted;
     const audit = expect(settle(history())).rejects.toThrow(/conflicts with the rail outcome/);
@@ -217,7 +218,7 @@ describe("pay-dem retained identity conflict quarantine", () => {
       await createIdempotencyStore(log).once("pay-dem:conflicting-native:0", binding, async () => stored(executed()));
       return failed();
     });
-    const settle = payDemSettle({ address: payer, settle: submit }, {}, { store, reconcile });
+    const settle = payDemSettle(asPayDemRail({ address: payer, settle: submit }), {}, { store, reconcile });
     await expect(settle(history())).rejects.toThrow(/conflicts with the rail outcome/);
     expect(once).not.toHaveBeenCalled();
     expect(submit).not.toHaveBeenCalled();
@@ -237,7 +238,7 @@ describe("pay-dem retained identity conflict quarantine", () => {
     const store = { once, ...(mode === "missing" ? {} : { readOutcome }) };
     const reconcile = vi.fn<PayDemSettlementReconcile>(async () => failed());
     const submit = vi.fn();
-    const settle = payDemSettle({ address: payer, settle: submit }, {}, { store: store as never, reconcile });
+    const settle = payDemSettle(asPayDemRail({ address: payer, settle: submit }), {}, { store: store as never, reconcile });
     for (const req of [history(), request]) {
       if (mode === "throws") await expect(settle(req)).rejects.toBe(cause);
       else await expect(settle(req)).rejects.toThrow();

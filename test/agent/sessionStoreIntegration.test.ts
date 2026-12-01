@@ -1,3 +1,4 @@
+import { asPayDemRail } from "../support/payDemCapabilities.js";
 import { describe, expect, test, vi } from "vitest";
 
 import { buildSignedArtifact, type Signer } from "../../src/agent/signedArtifact.js";
@@ -1177,9 +1178,9 @@ describe("runSessionCore records to the durable SessionStore (#55 integration)",
       const railStore = createIdempotencyStore();
       const once = vi.spyOn(railStore, "once");
       let broadcasts = 0;
-      const audit = payDemSettle({ address: payer, settle: async () => {
+      const audit = payDemSettle(asPayDemRail({ address: payer, settle: async () => {
         broadcasts += 1; throw new Error("recovery must never broadcast");
-      } }, {}, {
+      } }), {}, {
         store: railStore,
         reconcile: async (context) => {
           reconciliations += 1;
@@ -1270,7 +1271,7 @@ describe("runSessionCore records to the durable SessionStore (#55 integration)",
       blockNumber: 42, txRefKind: "demos", errorClass: "permanent" as const, amountOs: "1000000000",
       failureProof: { kind: "demos-failed-record" as const, txHash: hashB, payer, payee,
         nonce: 9, blockNumber: 42, amountOs: "1000000000" } }));
-    const audit = payDemSettle({ address: payer, settle: submit }, {}, { store: railStore, reconcile });
+    const audit = payDemSettle(asPayDemRail({ address: payer, settle: submit }), {}, { store: railStore, reconcile });
     const before = await store.load("job-1");
     const beforeEvidence = structuredClone([...kv]);
     const resumed = await makeDeps(store, { kv, resumeSettlement: audit });
@@ -1348,11 +1349,11 @@ describe("runSessionCore records to the durable SessionStore (#55 integration)",
     const payer = "ab".repeat(32);
     const payee = sellerDid.split(":").at(-1)!;
     let transfers = 0;
-    const settle = payDemSettle({ address: payer, settle: async () => {
+    const settle = payDemSettle(asPayDemRail({ address: payer, settle: async () => {
       transfers += 1;
       return { ok: true, execution: "executed", txHash: "cd".repeat(32), chainId: "demos", payer, payee,
         blockNumber: 42, txRefKind: "demos", finality: { model: "bft-final" }, networkFeeOs };
-    } });
+    } }));
     const first = await makeDeps(store, { kv, settle,
       anchor: async (name, value) => {
         if (name === sessionAnchorName.evidence("job-1")) throw new Error("anchor unavailable");

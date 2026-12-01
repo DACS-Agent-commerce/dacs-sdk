@@ -1,3 +1,4 @@
+import { asPayDemRail } from "../support/payDemCapabilities.js";
 import { describe, expect, it, vi } from "vitest";
 import type { SettleResult } from "../../src/agent/runSessionCore.js";
 import { hasDefinitiveDemosFailure } from "../../src/agent/settlementFailure.js";
@@ -65,10 +66,10 @@ describe("terminal failed Demos record", () => {
     const rail = { address: payer, settle: submit };
     const request = { rail: "pay-dem", phase: "pay-dem", amount: "1", asset: "DEM",
       payee: `did:demos:agent:${payee}`, expectedPayee: payee, jobId: "failure-proof", phaseIndex: 0 };
-    await expect(payDemSettle(rail, { network: "demos:testnet" }, {
+    await expect(payDemSettle(asPayDemRail(rail), { network: "demos:testnet" }, {
       store: createIdempotencyStore(log, { owner: "before", now: () => 1, leaseDurationMs: 1 }),
     })(request)).rejects.toThrow("lost response");
-    await expect(payDemSettle(rail, { network: "demos:testnet" }, {
+    await expect(payDemSettle(asPayDemRail(rail), { network: "demos:testnet" }, {
       store: createIdempotencyStore(log, { owner: "after", now: () => 3, leaseDurationMs: 1 }),
       reconcile: async () => ({ ...failure, ok: false as const, errorClass: "permanent" as const,
         amountOs: proof.amountOs, failureProof: proof }),
@@ -94,12 +95,12 @@ describe("terminal failed Demos record", () => {
     const request = { rail: "pay-dem", phase: "pay-dem", amount: "1", asset: "DEM",
       payee: `did:demos:agent:${payee}`, expectedPayee: `did:demos:agent:${payee}`,
       jobId: "failure-proof", phaseIndex: 0 };
-    const first = payDemSettle(rail, { network }, { store: createIdempotencyStore(log,
+    const first = payDemSettle(asPayDemRail(rail), { network }, { store: createIdempotencyStore(log,
       { owner: "before", now: () => 1, leaseDurationMs: 1 }) });
     await expect(first(request)).rejects.toThrow("lost transfer response");
     const reconcile = vi.fn(async () => ({ ...failure, chainId: network, amountOs: proof.amountOs, ok: false as const,
       errorClass: "permanent" as const, failureProof: proof }));
-    const after = payDemSettle(rail, { network }, { store: createIdempotencyStore(log,
+    const after = payDemSettle(asPayDemRail(rail), { network }, { store: createIdempotencyStore(log,
       { owner: "after", now: () => 3, leaseDurationMs: 1 }), reconcile });
     await expect(after(request)).resolves.toEqual({ ...failure, chainId: network, payee: request.expectedPayee });
     await expect(after(request)).resolves.toEqual({ ...failure, chainId: network, payee: request.expectedPayee });
@@ -113,9 +114,9 @@ describe("terminal failed Demos record", () => {
       payee: `did:demos:agent:${payee}`, expectedPayee: payee,
       jobId: "failure-proof", phaseIndex: 0 };
     const submit = vi.fn(async () => failure);
-    await payDemSettle({ address: payer, settle: submit }, {},
+    await payDemSettle(asPayDemRail({ address: payer, settle: submit }), {},
       { store: createIdempotencyStore(log) })(request);
-    const restarted = payDemSettle({ address: payer, settle: submit }, {}, {
+    const restarted = payDemSettle(asPayDemRail({ address: payer, settle: submit }), {}, {
       store: createIdempotencyStore(log),
       reconcile: async () => ({ ok: true, txHash, payer, payee, chainId: "demos",
         execution: "executed", amountOs: proof.amountOs, blockNumber: 42,
@@ -134,9 +135,9 @@ describe("terminal failed Demos record", () => {
       ok: true, execution: "executed", txHash, payer, payee, chainId: "demos",
       blockNumber: 42, finality: { model: "bft-final" }, txRefKind: "demos",
     }));
-    await payDemSettle({ address: payer, settle: submit }, {},
+    await payDemSettle(asPayDemRail({ address: payer, settle: submit }), {},
       { store: createIdempotencyStore(log) })(request);
-    const restarted = payDemSettle({ address: payer, settle: submit }, {}, {
+    const restarted = payDemSettle(asPayDemRail({ address: payer, settle: submit }), {}, {
       store: createIdempotencyStore(log),
       reconcile: async () => ({ ...failure, ok: false, errorClass: "permanent",
         failureProof: proof, amountOs: proof.amountOs }),

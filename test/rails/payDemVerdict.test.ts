@@ -1,3 +1,4 @@
+import { asDemosNativeClient, asPayDemRail } from "../support/payDemCapabilities.js";
 import { expect, it, vi } from "vitest";
 import { createIdempotencyStore, createInMemorySettlementLog } from "../../src/rails/idempotency.js";
 import { payDemSettle, payDemSettleCore, type PayDemRailResult } from "../../src/rails/payDem.js";
@@ -25,7 +26,7 @@ it.each([true, false])("refuses a fresh definitive ok=%s result without a record
         blockNumber: 42, txRefKind: "demos", errorClass: "permanent",
         failureProof: { kind: "demos-failed-record", txHash, payer, payee,
           nonce: 9, blockNumber: 42, amountOs: "1000000000" } };
-  const settle = payDemSettle({ address: payer, settle: async () => result }, {}, {
+  const settle = payDemSettle(asPayDemRail({ address: payer, settle: async () => result }), {}, {
     store: createIdempotencyStore(log),
   });
   await expect(settle({ rail: "pay-dem", phase: "pay-dem", amount: "1", asset: "DEM",
@@ -35,9 +36,9 @@ it.each([true, false])("refuses a fresh definitive ok=%s result without a record
 });
 
 it("refuses an executed client response without an SDK record verdict", async () => {
-  await expect(payDemSettleCore({ recipient: payee, amount: "1000000000" }, {
+  await expect(payDemSettleCore({ recipient: payee, amount: "1000000000" }, asDemosNativeClient({
     address: payer,
-    transfer: async () => ({ ok: true, hash: txHash, state: "included",
-      execution: "executed", blockNumber: 42 }),
-  })).rejects.toThrow(/SDK-owned record verdict/);
+    transfer: async () => ({ ok: true as const, hash: txHash, state: "included",
+      execution: "executed" as const, blockNumber: 42 }),
+  }))).rejects.toThrow(/SDK-owned record verdict/);
 });

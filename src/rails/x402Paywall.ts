@@ -86,8 +86,8 @@ export type X402PaywallSettlementResult =
       headers: Record<string, string>;
       requirements: X402PaywallPaymentRequirements;
       extensions?: Record<string, unknown>;
+      /** Facilitator fields outside the DACS settlement contract. */
       extra?: Record<string, unknown>;
-      [key: string]: unknown;
     }
   | {
       success: false;
@@ -97,7 +97,8 @@ export type X402PaywallSettlementResult =
       errorMessage?: string;
       headers: Record<string, string>;
       response: X402PaywallResponse;
-      [key: string]: unknown;
+      /** Facilitator fields outside the DACS settlement contract. */
+      extra?: Record<string, unknown>;
     };
 
 export interface X402PaywallServerLike {
@@ -848,6 +849,24 @@ interface VerifiedSuccessfulSettlement {
   paymentClaim: Extract<SellerPaymentClaim, { kind: "pay-x402" }>;
 }
 
+function copySuccessfulSettlement(
+  result: X402PaywallSettlementResult & { success: true },
+  headers: Record<string, string>,
+): X402PaywallSettlementResult & { success: true } {
+  const cloned = structuredClone(result);
+  return {
+    success: true,
+    transaction: cloned.transaction,
+    network: cloned.network,
+    ...(cloned.payer === undefined ? {} : { payer: cloned.payer }),
+    ...(cloned.amount === undefined ? {} : { amount: cloned.amount }),
+    headers,
+    requirements: cloned.requirements,
+    ...(cloned.extensions === undefined ? {} : { extensions: cloned.extensions }),
+    ...(cloned.extra === undefined ? {} : { extra: cloned.extra }),
+  };
+}
+
 function verifySuccessfulSettlement(
   result: X402PaywallSettlementResult & { success: true },
   expected: X402PaywallExpectedTerms,
@@ -856,10 +875,7 @@ function verifySuccessfulSettlement(
 ): VerifiedSuccessfulSettlement | null {
   try {
     const protocolHeaders = safeSettlementHeaders(result.headers);
-    const settlement = {
-      ...structuredClone(result),
-      headers: protocolHeaders,
-    } as X402PaywallSettlementResult & { success: true };
+    const settlement = copySuccessfulSettlement(result, protocolHeaders);
     const paymentClaim = settlementClaim(settlement, expected, payer, httpResource);
     return paymentClaim ? { settlement, protocolHeaders, paymentClaim } : null;
   } catch {

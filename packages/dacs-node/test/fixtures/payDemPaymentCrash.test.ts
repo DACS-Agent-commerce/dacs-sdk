@@ -1,3 +1,4 @@
+import { asPayDemRail } from "../../../../test/support/payDemCapabilities.js";
 import { writeFile } from "node:fs/promises";
 
 import type { PayDemRail } from "@kynesyslabs/dacs";
@@ -102,7 +103,7 @@ describe("native DEM payment crash fixture", () => {
       authority: BUYER,
     });
     putDacsLiveOrderInputV1({ database, order: ORDER, application: {} });
-    const rail: PayDemRail = {
+    const rail: PayDemRail = asPayDemRail({
       address: PAYER,
       async settle(input) {
         await input.journalPreparedTransfer!({
@@ -127,7 +128,7 @@ describe("native DEM payment crash fixture", () => {
         const lock = new Int32Array(new SharedArrayBuffer(4));
         while (true) Atomics.wait(lock, 0, 0, 1_000);
       },
-    };
+    });
     const bootstrap = createFixedPricePayDemBuyerCoordinator({
       store: database.createPayDemCoordinatorStore("buyer"),
       workerId: "buyer-coordinator-bootstrap",

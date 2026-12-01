@@ -1,3 +1,4 @@
+import { asPayDemRail } from "../../../test/support/payDemCapabilities.js";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -227,7 +228,7 @@ describe("complete role-owned live runtime", () => {
         ...adapter(),
         getAddress: vi.fn(() => Buffer.from(PUBLIC_KEY).toString("hex")),
       }),
-      createPayDemRail: async () => ({
+      createPayDemRail: async () => asPayDemRail({
         address: Buffer.from(PUBLIC_KEY).toString("hex"),
         settle: vi.fn(),
       }),
@@ -267,7 +268,7 @@ describe("complete role-owned live runtime", () => {
         ...adapter(),
         getAddress: vi.fn(() => wallet),
       }),
-      createPayDemRail: async () => ({ address: wallet, settle: vi.fn() }),
+      createPayDemRail: async () => asPayDemRail({ address: wallet, settle: vi.fn() }),
       createCommerceGraph: async () => Object.freeze({
         role: "buyer" as const,
         availability: Object.freeze({ status: "configured" as const }),
@@ -308,7 +309,7 @@ describe("complete role-owned live runtime", () => {
         ...adapter(),
         getAddress: vi.fn(() => wallet),
       }),
-      createPayDemRail: async () => ({ address: wallet, settle: vi.fn() }),
+      createPayDemRail: async () => asPayDemRail({ address: wallet, settle: vi.fn() }),
       createCommerceGraph: async () => Object.freeze({
         role: "buyer" as const,
         availability: Object.freeze({ status: "configured" as const }),

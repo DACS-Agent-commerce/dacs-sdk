@@ -117,7 +117,10 @@ reconciliation. The attestation is removed before durable settlement storage and
 notice publication; the rail bridge and buyer payment track require fresh
 execution authentication when recovering stored results.
 
-`payDemSettleCore` accepts only the SDK factory's private native client and
+`PayDemRail` and `DemosNativeClient` are branded by `createPayDemRail`. A
+hand-built object with the same fields does not typecheck as either type.
+`payDemSettleCore` takes `defaultNetwork` and `effectFence` as named fields of
+one options object. It accepts only the SDK factory's private native client and
 refuses custom clients before calling `transfer`. Success requires the SDK's own
 verified transaction-record verdict as well as `ok: true`, `state: "included"`,
 a block number and `execution: "executed"`. `createPayDemRail` produces that

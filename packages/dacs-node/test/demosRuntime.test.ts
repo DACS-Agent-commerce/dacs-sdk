@@ -1,3 +1,4 @@
+import { asPayDemRail } from "../../../test/support/payDemCapabilities.js";
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -210,7 +211,7 @@ describe("role-owned Demos runtime", () => {
     const createPayDemRail = vi.fn(async ({ secret: captured }) => {
       expect(captured).toBe("test-only-secret");
       expect(loaded.destroyed).toBe(false);
-      return Object.freeze({ address: wallet, settle });
+      return asPayDemRail(Object.freeze({ address: wallet, settle }));
     });
     const opened = await createDacsDemosActorRuntimeV1({
       config: payDemConfig(directory),
@@ -252,7 +253,7 @@ describe("role-owned Demos runtime", () => {
     expect(Object.isFrozen(opened.payDem!.rail)).toBe(true);
     expect(isDacsSdkPreparedPayDemRailV1(opened.payDem!.rail)).toBe(true);
     expect(isDacsSdkPreparedPayDemRailV1(
-      Object.freeze({ address: wallet, settle, deferWalletReservationUntilPrepared: true }),
+      asPayDemRail(Object.freeze({ address: wallet, settle, deferWalletReservationUntilPrepared: true })),
     )).toBe(false);
   });
 
@@ -274,7 +275,7 @@ describe("role-owned Demos runtime", () => {
       authority: AUTHORITY,
       demosIdentity: loaded,
       createAdapter: async () => mock,
-      createPayDemRail: async () => ({
+      createPayDemRail: async () => asPayDemRail({
         address: wallet,
         async settle() {
           calls.push("settle-native");
@@ -320,7 +321,7 @@ describe("role-owned Demos runtime", () => {
         journal = input.writeJournal;
         return mock;
       },
-      createPayDemRail: async () => ({
+      createPayDemRail: async () => asPayDemRail({
         address: wallet,
         async settle(input) {
           await input.journalPreparedTransfer!({
@@ -402,7 +403,7 @@ describe("role-owned Demos runtime", () => {
       authority: AUTHORITY,
       demosIdentity: loaded,
       createAdapter: async () => adapter({ getAddress: vi.fn(() => wallet) }),
-      createPayDemRail: async () => ({
+      createPayDemRail: async () => asPayDemRail({
         address: "ff".repeat(32),
         settle: vi.fn(),
       }),

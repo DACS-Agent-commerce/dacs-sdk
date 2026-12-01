@@ -3,6 +3,10 @@ import { DacsError } from "../errors.js";
 /**
  * Create an isolated authority for one native rail implementation. Capabilities
  * and record verdicts belong only to this instance; copies carry no authority.
+ *
+ * `register` is the runtime half of the `PayDemRail` / `DemosNativeClient`
+ * brands minted by `createPayDemRail`. A structural copy is not in this set,
+ * so `assertCapability` fails closed even if a caller asserted the brand.
  */
 export function createPayDemExecutionAuthority() {
   const capabilities = new WeakSet<object>();

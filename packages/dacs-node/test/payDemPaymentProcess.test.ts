@@ -1,3 +1,4 @@
+import { asPayDemRail } from "../../../test/support/payDemCapabilities.js";
 import { spawn, type ChildProcess } from "node:child_process";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -250,7 +251,7 @@ describe("native DEM process recovery", () => {
       walletSpendAuthority: createPermissiveTestWalletSpendAuthorityV1(),
       database,
       workerId: "buyer-payment-after-kill",
-      rail: { address: PAYER, settle },
+      rail: asPayDemRail({ address: PAYER, settle }),
       resolveAuthority: () => AUTHORITY,
       reconcile,
       publishNotice,

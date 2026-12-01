@@ -1,3 +1,4 @@
+import { asPayDemRail } from "../support/payDemCapabilities.js";
 import { describe, expect, test, vi } from "vitest";
 
 import type { SettleRequest, SettlementRecoveryAttempt } from "../../src/agent/runSessionCore.js";
@@ -34,7 +35,7 @@ function fixture(reconcile?: PayDemSettlementReconcile) {
   const store = createIdempotencyStore();
   const once = vi.spyOn(store, "once");
   const submit = vi.fn(async () => { throw new Error("must never submit a retained transfer"); });
-  const settle = payDemSettle({ address: payer, settle: submit }, {}, { store, reconcile });
+  const settle = payDemSettle(asPayDemRail({ address: payer, settle: submit }), {}, { store, reconcile });
   return { settle, once, submit };
 }
 
@@ -80,7 +81,7 @@ describe("pay-dem retained transaction recovery is read-only even with an empty 
       expect(context).toMatchObject({ txHash, network });
       return { ...executed(), chainId: network };
     });
-    const settle = payDemSettle({ address: payer, settle: f.submit }, { network },
+    const settle = payDemSettle(asPayDemRail({ address: payer, settle: f.submit }), { network },
       { store: { once: f.once, readOutcome: async () => null }, reconcile });
     const history = Array.from({ length: 256 }, () => ({
       ...prior(), chainId: network, txHash: `0x${txHash.toUpperCase()}`,
@@ -224,7 +225,7 @@ describe("pay-dem retained transaction recovery is read-only even with an empty 
     const reconcile = vi.fn(async () => failed());
     const store = createIdempotencyStore();
     const once = vi.spyOn(store, "once");
-    const settle = payDemSettle({ address: payer, settle: submit }, {}, { store, reconcile });
+    const settle = payDemSettle(asPayDemRail({ address: payer, settle: submit }), {}, { store, reconcile });
     const { priorAttempts: _history, ...fresh } = request();
     await expect(settle(fresh)).resolves.toMatchObject({ ok: true });
     await expect(settle(request())).rejects.toThrow(/contradicted a permanent/);

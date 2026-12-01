@@ -1,3 +1,4 @@
+import { asDemosNativeClient, asPayDemRail } from "../support/payDemCapabilities.js";
 import { describe, expect, test, vi } from "vitest";
 
 import type { SettleResult } from "../../src/agent/runSessionCore.js";
@@ -30,24 +31,23 @@ const OTHER_TX_HASH = "34".repeat(32);
 function fakeClient(
   over: Partial<{ result: DemosTransferResult }> = {},
 ): DemosNativeClient & { sent?: Parameters<DemosNativeClient["transfer"]>[0] } {
-  const self: DemosNativeClient & {
-    sent?: Parameters<DemosNativeClient["transfer"]>[0];
-  } = {
+  const self = {
     address: PAYER,
-    async transfer(args) {
+    sent: undefined as Parameters<DemosNativeClient["transfer"]>[0] | undefined,
+    async transfer(args: Parameters<DemosNativeClient["transfer"]>[0]) {
       self.sent = args;
       return (
         over.result ?? {
-          ok: true,
+          ok: true as const,
           state: "included",
-          execution: "executed",
+          execution: "executed" as const,
           hash: TX_HASH,
           blockNumber: 4242,
         }
       );
     },
   };
-  return self;
+  return asDemosNativeClient(self);
 }
 
 const params = (over: Record<string, unknown> = {}) => ({
@@ -88,13 +88,15 @@ describe("payDemSettleCore (§9.5.9 native DEM)", () => {
       params(),
       client,
       {
-        owner: "worker",
-        generation: 2,
-        settlementKey: "demos-native:DEM:job:0",
-        bindingHash: "a".repeat(64),
-        async assertCurrent() {
-          fenceChecks += 1;
-          throw new Error("stale effect generation");
+        effectFence: {
+          owner: "worker",
+          generation: 2,
+          settlementKey: "demos-native:DEM:job:0",
+          bindingHash: "a".repeat(64),
+          async assertCurrent() {
+            fenceChecks += 1;
+            throw new Error("stale effect generation");
+          },
         },
       },
     )).rejects.toThrow(/stale effect generation/);
@@ -173,17 +175,42 @@ describe("payDemSettleCore (§9.5.9 native DEM)", () => {
     },
   );
 
-  test("defaults the network to demos when an effect fence takes the third argument", async () => {
+  test("rejects a positional network string or bare effect fence", async () => {
     const client = fakeClient();
-    const res = await payDemSettleCore(
-      { recipient: RECIPIENT, amount: "1500000000" },
+    await expect(payDemSettleCore(
+      params(),
+      client,
+      // @ts-expect-error default network is options.defaultNetwork
+      "demos",
+    )).rejects.toThrow(/options\.defaultNetwork/);
+    await expect(payDemSettleCore(
+      params(),
       client,
       {
+        // @ts-expect-error effect fences are options.effectFence
         owner: "worker",
         generation: 1,
         settlementKey: "demos-native:DEM:job:0",
         bindingHash: "a".repeat(64),
         async assertCurrent() {},
+      },
+    )).rejects.toThrow(/options\.effectFence/);
+    expect(client.sent).toBeUndefined();
+  });
+
+  test("defaults the network to demos when options carry only an effect fence", async () => {
+    const client = fakeClient();
+    const res = await payDemSettleCore(
+      { recipient: RECIPIENT, amount: "1500000000" },
+      client,
+      {
+        effectFence: {
+          owner: "worker",
+          generation: 1,
+          settlementKey: "demos-native:DEM:job:0",
+          bindingHash: "a".repeat(64),
+          async assertCurrent() {},
+        },
       },
     );
     expect(res.chainId).toBe("demos");
@@ -272,7 +299,12 @@ describe("payDemSettleCore (§9.5.9 native DEM)", () => {
 
   test("rejects a malformed tx-bearing result so its intent remains held", async () => {
     const client = fakeClient({
-      result: { ok: true, state: "included", hash: "not-a-hash", blockNumber: 1 },
+      result: {
+        ok: true,
+        state: "included",
+        hash: "not-a-hash",
+        blockNumber: 1,
+      } as DemosTransferResult,
     });
     await expect(payDemSettleCore(params(), client)).rejects.toThrow(
       /hash must be a 32-byte hex value/,
@@ -417,10 +449,10 @@ describe("payDemSettleCore (§9.5.9 native DEM)", () => {
     const response = deferred<DemosTransferResult>();
     const originalTransfer = async (_args: { to: string; amountOs: bigint }) =>
       response.promise;
-    const client: DemosNativeClient = {
+    const client = asDemosNativeClient({
       address: PAYER,
       transfer: originalTransfer,
-    };
+    });
     const input = params();
     const settlement = payDemSettleCore(input, client);
 
@@ -432,7 +464,7 @@ describe("payDemSettleCore (§9.5.9 native DEM)", () => {
       state: "included",
       hash: "substituted-hash",
       blockNumber: 99,
-    });
+    } as DemosTransferResult);
     response.resolve({
       ok: true,
       state: "included",
@@ -450,14 +482,14 @@ describe("payDemSettleCore (§9.5.9 native DEM)", () => {
   });
 
   test("ignores a poisoned transfer bind while preserving its receiver", async () => {
-    class ReceiverClient implements DemosNativeClient {
+    class ReceiverClient {
       readonly address = PAYER;
       readonly calls: bigint[] = [];
 
       async transfer(args: { to: string; amountOs: bigint }) {
         this.calls.push(args.amountOs);
         return {
-          ok: true,
+          ok: true as const,
           state: "included",
           execution: "executed" as const,
           hash: TX_HASH,
@@ -465,7 +497,7 @@ describe("payDemSettleCore (§9.5.9 native DEM)", () => {
         };
       }
     }
-    const client = new ReceiverClient();
+    const client = asDemosNativeClient(new ReceiverClient());
     const poison = vi.fn(() => vi.fn(async () => {
       throw new Error("poisoned bind callback executed");
     }));
@@ -511,7 +543,7 @@ describe("payDemSettleCore (§9.5.9 native DEM)", () => {
 
   test("rejects an accessor transfer result without invoking its getters", async () => {
     let reads = 0;
-    const client: DemosNativeClient = {
+    const client = asDemosNativeClient({
       address: PAYER,
       async transfer() {
         return {
@@ -524,7 +556,7 @@ describe("payDemSettleCore (§9.5.9 native DEM)", () => {
           blockNumber: 1,
         } as DemosTransferResult;
       },
-    };
+    });
     await expect(payDemSettleCore(params(), client)).rejects.toThrow(
       /must be stable data/,
     );
@@ -542,7 +574,7 @@ describe("payDemSettle (runSession seam bridge — §9.5.9 DEM→OS conversion, 
     client: ReturnType<typeof fakeClient>,
     cfg: { recipient?: string; network?: string } = { recipient: PAYEE_CLAIM, network: "demos" },
   ) => {
-    const rail: PayDemRail = { address: PAYER, settle: (p) => payDemSettleCore(p, client) };
+    const rail: PayDemRail = asPayDemRail({ address: PAYER, settle: (p) => payDemSettleCore(p, client) });
     return payDemSettle(rail, cfg);
   };
   const req = (over: Record<string, unknown> = {}) => ({
@@ -605,13 +637,13 @@ describe("payDemSettle (runSession seam bridge — §9.5.9 DEM→OS conversion, 
   test("SAFE BY DEFAULT: repeated settlement for one session phase submits once", async () => {
     const client = fakeClient();
     let transfers = 0;
-    const rail: PayDemRail = {
+    const rail: PayDemRail = asPayDemRail({
       address: PAYER,
       settle: async (params) => {
         transfers += 1;
         return payDemSettleCore(params, client);
       },
-    };
+    });
     const settle = payDemSettle(rail, { network: "demos" });
     const first = await settle(req());
     expect(Object.isFrozen(first)).toBe(true);
@@ -657,13 +689,13 @@ describe("payDemSettle (runSession seam bridge — §9.5.9 DEM→OS conversion, 
     const client = fakeClient({
       result: { ok: false, state: "timeout", hash: TX_HASH },
     });
-    const rail: PayDemRail = {
+    const rail: PayDemRail = asPayDemRail({
       address: PAYER,
       settle: async (params) => {
         transfers += 1;
         return payDemSettleCore(params, client);
       },
-    };
+    });
     const settle = payDemSettle(rail, { network: "demos" });
 
     await expect(settle(req())).resolves.toMatchObject({
@@ -677,13 +709,13 @@ describe("payDemSettle (runSession seam bridge — §9.5.9 DEM→OS conversion, 
   test("an injected durable store dedupes across bridge instances after restart", async () => {
     const client = fakeClient();
     let transfers = 0;
-    const rail: PayDemRail = {
+    const rail: PayDemRail = asPayDemRail({
       address: PAYER,
       settle: async (params) => {
         transfers += 1;
         return payDemSettleCore(params, client);
       },
-    };
+    });
     const store = createIdempotencyStore(createInMemorySettlementLog());
     await payDemSettle(rail, { network: "demos" }, { store })(req());
     const reconcile = vi.fn(async (context) => ({
@@ -735,13 +767,13 @@ describe("payDemSettle (runSession seam bridge — §9.5.9 DEM→OS conversion, 
   ])("refuses a restarted durable outcome %s", async (_case, reconciled, message) => {
     const client = fakeClient();
     let transfers = 0;
-    const rail: PayDemRail = {
+    const rail: PayDemRail = asPayDemRail({
       address: PAYER,
       settle: async (params) => {
         transfers += 1;
         return payDemSettleCore(params, client);
       },
-    };
+    });
     const store = createIdempotencyStore(createInMemorySettlementLog());
     await payDemSettle(rail, { network: "demos" }, { store })(req());
     const reconcile = typeof reconciled === "function"
@@ -773,10 +805,10 @@ describe("payDemSettle (runSession seam bridge — §9.5.9 DEM→OS conversion, 
 
   test("refuses a request for another phase or rail before transferring", async () => {
     const client = fakeClient();
-    const rail: PayDemRail = {
+    const rail: PayDemRail = asPayDemRail({
       address: PAYER,
       settle: vi.fn(async (params) => payDemSettleCore(params, client)),
-    };
+    });
 
     await expect(payDemSettle(rail, { network: "demos" })(req({ phase: "deliver" })))
       .rejects.toThrow(/requires phase "pay-dem", got "deliver"/);
@@ -814,7 +846,7 @@ describe("payDemSettle (runSession seam bridge — §9.5.9 DEM→OS conversion, 
     };
     const contexts: unknown[] = [];
     let transfers = 0;
-    const firstRail: PayDemRail = {
+    const firstRail: PayDemRail = asPayDemRail({
       address: PAYER,
       async settle(input) {
         transfers += 1;
@@ -828,7 +860,7 @@ describe("payDemSettle (runSession seam bridge — §9.5.9 DEM→OS conversion, 
           payee: SELLER_HEX,
         };
       },
-    };
+    });
     const request = req({
       rail: "demos-native:DEM",
       jobId: "job-restart",
@@ -845,12 +877,12 @@ describe("payDemSettle (runSession seam bridge — §9.5.9 DEM→OS conversion, 
       store: firstStore,
     })(request)).resolves.toMatchObject({ ok: false, txHash: TX_HASH });
 
-    const restartedRail: PayDemRail = {
+    const restartedRail: PayDemRail = asPayDemRail({
       address: PAYER,
       settle: vi.fn(async () => {
         throw new Error("must not rebroadcast");
       }),
-    };
+    });
     const reconcile = vi.fn(async (context) => ({
       ok: true,
       txHash: TX_HASH,
@@ -913,12 +945,12 @@ describe("payDemSettle (runSession seam bridge — §9.5.9 DEM→OS conversion, 
       phaseIndex: 1,
     });
     await seedExpiredIntent(log, request);
-    const rail: PayDemRail = {
+    const rail: PayDemRail = asPayDemRail({
       address: PAYER,
       settle: vi.fn(async () => {
         throw new Error("must not rebroadcast");
       }),
-    };
+    });
     const reconcile = vi.fn(async (context) => ({
       ok: false,
       txHash: TX_HASH,
@@ -972,12 +1004,12 @@ describe("payDemSettle (runSession seam bridge — §9.5.9 DEM→OS conversion, 
       phaseIndex: 2,
     });
     await seedExpiredIntent(log, request);
-    const rail: PayDemRail = {
+    const rail: PayDemRail = asPayDemRail({
       address: PAYER,
       settle: vi.fn(async () => {
         throw new Error("must not rebroadcast");
       }),
-    };
+    });
     const reconcile = vi.fn(async (context) => {
       const reconciled: Record<string, unknown> = {
         ok: true,
@@ -1020,12 +1052,12 @@ describe("payDemSettle (runSession seam bridge — §9.5.9 DEM→OS conversion, 
       phaseIndex: 6,
     });
     await seedExpiredIntent(log, request);
-    const rail: PayDemRail = {
+    const rail: PayDemRail = asPayDemRail({
       address: PAYER,
       settle: vi.fn(async () => {
         throw new Error("must not rebroadcast");
       }),
-    };
+    });
     const putOutcome = vi.spyOn(log, "putOutcome");
 
     await expect(payDemSettle(rail, { network: "demos" }, {
@@ -1053,12 +1085,12 @@ describe("payDemSettle (runSession seam bridge — §9.5.9 DEM→OS conversion, 
       phaseIndex: 4,
     });
     await seedExpiredIntent(log, request);
-    const rail: PayDemRail = {
+    const rail: PayDemRail = asPayDemRail({
       address: PAYER,
       settle: vi.fn(async () => {
         throw new Error("must not rebroadcast");
       }),
-    };
+    });
     const reconcile = vi.fn(async (context: PayDemSettlementRecoveryContext) => ({
       ok: true,
       txHash: TX_HASH,
@@ -1103,12 +1135,12 @@ describe("payDemSettle (runSession seam bridge — §9.5.9 DEM→OS conversion, 
         blockNumber: 7,
         txRefKind: "demos",
       }));
-    const rail: PayDemRail = {
+    const rail: PayDemRail = asPayDemRail({
       address: PAYER,
       settle: vi.fn(async () => {
         throw new Error("must not rebroadcast");
       }),
-    };
+    });
     const reconcile = vi.fn(async (context) => ({
       ok: true,
       txHash: OTHER_TX_HASH,
@@ -1163,12 +1195,12 @@ describe("payDemSettle (runSession seam bridge — §9.5.9 DEM→OS conversion, 
   });
 
   test("rejects an invalid cached success without invoking submit or reconciliation", async () => {
-    const rail: PayDemRail = {
+    const rail: PayDemRail = asPayDemRail({
       address: PAYER,
       settle: vi.fn(async () => {
         throw new Error("must not rebroadcast");
       }),
-    };
+    });
     const cached = {
       ok: true,
       txHash: TX_HASH,
@@ -1208,7 +1240,7 @@ describe("payDemSettle (runSession seam bridge — §9.5.9 DEM→OS conversion, 
         return submit();
       }
     }
-    const rail: PayDemRail = {
+    const rail: PayDemRail = asPayDemRail({
       address: PAYER,
       async settle(input) {
         return {
@@ -1223,7 +1255,7 @@ describe("payDemSettle (runSession seam bridge — §9.5.9 DEM→OS conversion, 
           txRefKind: "demos",
         };
       },
-    };
+    });
 
     await expect(payDemSettle(rail, { network: "demos" }, {
       store: new ClassStore(),
@@ -1234,10 +1266,10 @@ describe("payDemSettle (runSession seam bridge — §9.5.9 DEM→OS conversion, 
   });
 
   test("cross-checks a configured phaseIndex and never silently supplies it", async () => {
-    const rail: PayDemRail = {
+    const rail: PayDemRail = asPayDemRail({
       address: PAYER,
       settle: vi.fn(),
-    };
+    });
     const settle = payDemSettle(rail, {
       network: "demos",
       railId: "demos-native:DEM",
@@ -1256,10 +1288,10 @@ describe("payDemSettle (runSession seam bridge — §9.5.9 DEM→OS conversion, 
   });
 
   test("rejects a zero DEM amount at the bridge before invoking an injected rail", async () => {
-    const rail: PayDemRail = {
+    const rail: PayDemRail = asPayDemRail({
       address: PAYER,
       settle: vi.fn(),
-    };
+    });
 
     await expect(payDemSettle(rail)(req({ amount: "0" })))
       .rejects.toThrow(/amount must be > 0/);
@@ -1269,13 +1301,13 @@ describe("payDemSettle (runSession seam bridge — §9.5.9 DEM→OS conversion, 
   test("binds the prepared transfer to the exact PC-7 rail/session/phase key", async () => {
     const client = fakeClient();
     let captured: Parameters<PayDemRail["settle"]>[0] | undefined;
-    const rail: PayDemRail = {
+    const rail: PayDemRail = asPayDemRail({
       address: PAYER,
       settle: async (input) => {
         captured = input;
         return payDemSettleCore(input, client);
       },
-    };
+    });
     const settle = payDemSettle(rail, { network: "demos" });
 
     await settle(req({ rail: "demos-native:DEM", jobId: "job-7", phaseIndex: 2 }));

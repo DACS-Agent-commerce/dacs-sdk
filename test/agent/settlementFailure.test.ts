@@ -1,9 +1,10 @@
+import { asDemosNativeClient, asPayDemRail } from "../support/payDemCapabilities.js";
 import { readFileSync } from "node:fs";
 
 import { describe, expect, it, vi } from "vitest";
 
 import { createPayDemExecutionAuthority } from "../../src/rails/payDemExecutionAuthority.js";
-import { payDemSettle, payDemSettleCore } from "../../src/rails/payDem.js";
+import { payDemSettle, payDemSettleCore, type DemosTransferResult } from "../../src/rails/payDem.js";
 
 import type { SettleResult } from "../../src/agent/runSessionCore.js";
 import {
@@ -464,18 +465,20 @@ describe("hasDefinitiveDemosFailure contract limits", () => {
   it.each([true, false])("refuses a custom client before transfer (ok=%s)", async (ok) => {
     const transfer = vi.fn(async () => ({ ok, hash: PROOF.txHash,
       state: ok ? "included" : "failed", execution: "executed" as const,
-      blockNumber: PROOF.blockNumber, failureProof: PROOF }));
+      blockNumber: PROOF.blockNumber, failureProof: PROOF } as unknown as DemosTransferResult));
     await expect(payDemSettleCore({ recipient: PROOF.payee, amount: AMOUNT },
-      { address: PROOF.payer, transfer })).rejects.toThrow(/SDK.*record-verifying/);
+      asDemosNativeClient({ address: PROOF.payer, transfer }))).rejects.toThrow(/SDK.*record-verifying/);
     expect(transfer).not.toHaveBeenCalled();
   });
 
   it("refuses a verdict issued by a separate authority", async () => {
     const authority = createPayDemExecutionAuthority();
-    const transfer = vi.fn(async () => authority.attest({ ok: false,
+    const transfer = vi.fn(async () => authority.attest({
+      ok: false as const,
       hash: PROOF.txHash, state: "failed", failureProof: PROOF,
-      blockNumber: PROOF.blockNumber }));
-    const client = authority.register({ address: PROOF.payer, transfer });
+      blockNumber: PROOF.blockNumber,
+    }));
+    const client = asDemosNativeClient(authority.register({ address: PROOF.payer, transfer }));
     await expect(payDemSettleCore({ recipient: PROOF.payee, amount: AMOUNT }, client))
       .rejects.toThrow(/SDK.*record-verifying/);
     expect(transfer).not.toHaveBeenCalled();
@@ -490,7 +493,7 @@ describe("hasDefinitiveDemosFailure contract limits", () => {
           failureProof: PROOF, blockNumber: PROOF.blockNumber, txRefKind: "demos" as const });
     const once = vi.fn(async () => ({ ok: false, txHash: PROOF.txHash,
       chainId: NETWORK, payer: PROOF.payer, payee: PROOF.payee }));
-    const execute = payDemSettle({ address: PROOF.payer, settle },
+    const execute = payDemSettle(asPayDemRail({ address: PROOF.payer, settle }),
       { network: NETWORK }, { store: { once } });
     await expect(execute({ rail: "pay-dem", phase: "pay-dem", amount: "1",
       asset: "DEM", payee: `did:demos:agent:${PROOF.payee}`,
