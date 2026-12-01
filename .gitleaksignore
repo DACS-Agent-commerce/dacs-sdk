@@ -122,3 +122,7 @@ c84d1d1cc0473191442d6c5c9149f221701c207a:packages/dacs-seller/test/vectors/revoc
 c84d1d1cc0473191442d6c5c9149f221701c207a:packages/dacs-seller/test/vectors/revocation-proof-node.json:generic-api-key:9728
 c84d1d1cc0473191442d6c5c9149f221701c207a:packages/dacs-seller/test/vectors/revocation-proof-node.json:generic-api-key:11588
 c84d1d1cc0473191442d6c5c9149f221701c207a:packages/dacs-seller/test/vectors/revocation-proof-node.json:generic-api-key:11948
+# Diagnostic-map keys in a domain-claim vector test (label-length-63-boundary,
+# label-length-64-rejected). Digits keep them out of the all-letters allowlist.
+f34e08418bfc4316254d04bf9fac534c277118b3:test/identity/domainClaimVerification.test.ts:generic-api-key:78
+f34e08418bfc4316254d04bf9fac534c277118b3:test/identity/domainClaimVerification.test.ts:generic-api-key:79
