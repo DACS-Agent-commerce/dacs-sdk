@@ -35,7 +35,6 @@ import {
   isFinalityCommitmentRecord,
   isCanonicalJobId,
   logicalToStorageProgramName,
-  paymentEvidenceAddress,
   sha256Hex,
   sellerFulfilmentVetModeOf,
   SELLER_FULFILMENT_VET_MODES,
@@ -43,10 +42,10 @@ import {
 import { createDemosSr2Adapter, createInMemoryDemosSr2Journal, demosSr2TxRef } from '../dacs/demos-sr2-adapter.mjs';
 import { buildStorageProgramCreatePayload, deriveStorageAddress, MAX_STORAGE_ARTIFACT_BYTES } from '../dacs/wallet-transactions.mjs';
 import { addressForClaim, verifyDemosSignature } from '../dacs/demos-claims.mjs';
-import { assertKitOperationAdmitted, kitOperationAdmitted } from '../kit-operation-guard.mjs';
+import { assertKitOperationAdmitted } from '../kit-operation-guard.mjs';
 import { resumeRetainedCreate, withheldCreatesOf } from './retained-resume.mjs';
 export { LISTING_RESUME_ACTION, refusedBeforeRegister } from './retained-resume.mjs';
-import { readStopPredicate } from '../kill-switch.mjs';
+import { UNSENT_RECOVERY_STAGE, createRetainedCreateRecovery, recoveryKeyOf } from './retained-create-recovery.mjs';
 import {
   DEVNET_AGREEMENT_PROFILE,
   DEVNET_DEMO_ARTIFACT_KIND,
@@ -83,12 +82,6 @@ const UNSIGNED_ABSENT='the wallet never signed this CREATE (no signed transactio
 const CLOSING_ABSENT='a shutdown ended this CREATE\'s approval before anything was signed; publishing it asks again';
 const RESEND_OPTION_REFUSED=Object.freeze({status:'rejected',reason:'the resend option must be a boolean'});
 const RESEND_UNAUTHORIZED=Object.freeze({status:'rejected',reason:'a resend needs the caller\'s authorization check (authorizeResend)'});
-// The recovery row of a resend the transport reported as never dispatched: its one resend is still unused.
-const UNSENT_RECOVERY_STAGE='unsent';
-// The journal key and kit operation id of the one resend of the retained CREATE `hash`.
-const recoveryKeyOf=(hash)=>`demo/recovery/${hash}`;
-// The codes a stop gives inside runCreate: the kit boundary and the pass (seller_stopped), the client boundary (writes_stopped).
-const STOP_REFUSALS=new Set(['seller_stopped','writes_stopped']);
 /** The kit effect boundary's lane of every wallet CREATE and resend this anchor runs through runCreate. */
 export const SELLER_WALLET_LANE='seller-wallet';
 // The refusal of a read's resend options, or null when they are usable.
@@ -276,84 +269,21 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
   // refused: the CREATE was refused by the node, so an absent readback (not only a
   // pending one) leaves its original bytes eligible for the one resend.
   // A resend is off unless asked for, and then only after authorizeResend (the
-  // caller's own check, asked in recoverExactRetainedCreate, under the recovery
-  // lock, right before the resend is recorded) answers exactly true. Anything else sends nothing and
-  // records nothing; a throw from it reaches the caller with its cause. While the host's
-  // stop check answers stopped, or the kit's guard is off, the read answers its readback and resends nothing.
+  // caller's own check, asked under the recovery lock right before the resend is
+  // recorded) answers exactly true. Anything else sends nothing and records nothing;
+  // a throw from it reaches the caller with its cause. While the host's stop check
+  // answers stopped, or the kit's guard is off, the read answers its readback and
+  // resends nothing, and the resend's recovery id is queued as suspended
+  // (retained-create-recovery.mjs).
   async function observeSource(hash,projection,writeProof,{resend=false,refused=false,authorizeResend,currentAuthorization=authorizeResend}={}) {
     if(resend&&typeof authorizeResend!=='function')fail('invalid','a resend needs the caller\'s authorization check');
-    let observed=await sourceCapability.binding({phase:'readback',address:owner,hash,...(writeProof?{writeProof}:{})});
-    if(resend && (observed.disposition==='pending'||refused&&observed.disposition==='absent') && signRpc && projection?.content?.type==='storageProgram') {
-      // A read that could resend, lane reconcilers included: the stop is checked before the guard, and either one queues the
-      // suspension of the recovery id before the read answers readback only (the record may still be pending at that answer).
-      if(stoppedBeforeRecovery(hash)) return observed;
-      if(!kitOperationAdmitted()) {runCreate.recordStoppedBeforePass({operationId:recoveryKeyOf(hash),cause:'kit_operation_guard_off'});return observed;}
-      await recoverExactRetainedCreate({hash,signedTransaction:projection,authorizeResend,currentAuthorization});
-      observed=await sourceCapability.binding({phase:'readback',address:owner,hash});
-    }
-    return observed;
+    const observed=await sourceCapability.binding({phase:'readback',address:owner,hash,...(writeProof?{writeProof}:{})});
+    if(!await recovery.resendIfEligible(hash,projection,observed,{resend,refused,authorizeResend,currentAuthorization})) return observed;
+    return sourceCapability.binding({phase:'readback',address:owner,hash});
   }
-  // The host's stop check, read before a recovery pass of `hash` would start: a stop queues that recovery's suspension. True when stopped.
-  function stoppedBeforeRecovery(hash) {
-    const stop=readStopPredicate(stopped);
-    if(stop.stopped) runCreate.recordStoppedBeforePass({operationId:recoveryKeyOf(hash),cause:stop.cause ?? 'seller_stopped'});
-    return stop.stopped;
-  }
-  // The operation ids whose suspension also refuses the resend of the retained CREATE `hash` (`signedTransaction`), beside its
-  // recovery id: for a pay-dem SettlementEvidence the payment-evidence adapter signed at this seller's payment address, its sign and
-  // send passes; for a CREATE this anchor published under its own binding (a SettlementEvidence only at its job's dacs4:evidence
-  // address), its publication. A projection that does not authenticate for `hash`, or a CREATE that is neither, fails indeterminate
-  // before anything is asked, recorded or sent.
-  function retainedCreateSuspensionOf(hash,signedTransaction) {
-    if(!projectionAuthentic(signedTransaction,{transactionRef:{value:hash}})) fail('indeterminate','the retained CREATE does not authenticate for its transaction hash; nothing was resent');
-    const {metadata,data}=signedTransaction.content.data?.[1] ?? {},address=metadata?.logicalAddress;
-    if(typeof address!=='string'||address==='') fail('indeterminate','the retained CREATE has no signed logical address; nothing was resent');
-    const binding=metadata.artifactBinding,payment=sourceCapability.settlementPublication;
-    if(binding===undefined&&metadata.artifactKind==='SettlementEvidence'&&data?.phase==='pay-dem'&&payment&&isCanonicalJobId(data.jobId)
-      &&address===paymentEvidenceAddress(data.jobId,payment.railId,payment.phaseIndex)) return [`payment-evidence-sign-${sha256Hex(address)}`,`payment-evidence-send-${hash}`];
-    if(binding?.authority===sourceCapability.demoArtifactPublication.authority&&binding.logicalAddress===address&&binding.writer===claim
-      &&(metadata.artifactKind!=='SettlementEvidence'||address===`dacs4:evidence:${binding.jobId}`)) return [keyFor(address)];
-    fail('indeterminate','the retained CREATE is neither this seller\'s payment evidence nor a publication of this anchor; nothing was resent');
-  }
-
-  // The one place a retained accepted CREATE is sent again: its exact stored bytes, at most once. Only an active read reaches it;
-  // eligibility is decided by observeSource. The caller's check is asked once, under the recovery lock, after the awaited
-  // qualification preflight and right before the intent is recorded, so authority that closed during that check sends and records nothing.
-  // The resend runs in runCreate. Its current-authorization check (publish's own check, or for a read the caller's resend check)
-  // is asked synchronously before each RPC-authentication signature and transmission; one that answers asynchronously refuses.
-  // The intent is recorded inside that pass, so a refusal before it leaves the one resend unused.
-  // Before the caller's check, the retained CREATE must authenticate for `hash` and name the operations it belongs to
-  // (retainedCreateSuspensionOf); the pass consults their suspensions with its own, and a suspended one ends the resend as a stop does.
-  // The host's stop is read again after the caller's check, with no await before runCreate: a stop then queues the recovery's
-  // suspension. A stop refusal from runCreate itself (seller_stopped or writes_stopped) ends the resend without a record: the read
-  // answers its readback. Any other runCreate error reaches the caller unchanged.
-  async function recoverExactRetainedCreate({hash,signedTransaction,authorizeResend,currentAuthorization}) {
-    const recoveryKey=recoveryKeyOf(hash);
-    await journal.withWalletLock(recoveryKey,async()=>{
-      const prior=await journal.get(recoveryKey),projectionHash=exactHash(signedTransaction);
-      if(prior){
-        if(prior.projectionHash!==projectionHash)fail('invalid','retained recovery projection differs');
-        // An interrupted or uncertain resend never authorizes another; one the
-        // transport said it never dispatched left its slot unused.
-        if(prior.stage!==UNSENT_RECOVERY_STAGE)return;
-      }
-      const suspensionOf=retainedCreateSuspensionOf(hash,signedTransaction);
-      await qualify({phase:'recovery'});
-      if(await authorizeResend()!==true)return;
-      if(stoppedBeforeRecovery(hash))return;
-      let answer;
-      try {
-        answer=await runCreate({operationId:recoveryKey,lane:SELLER_WALLET_LANE,operationClass:'job-create',currentAuthorization,suspensionOf},async({guardedSigner})=>{
-          await journal.put(recoveryKey,{stage:'intent',projectionHash});
-          return sourceCapability.recoverStorageWrite({signedTransaction,signRpc:guardedSigner(signRpc)});
-        });
-      } catch(error) {
-        if(STOP_REFUSALS.has(error?.code))return;
-        throw error;
-      }
-      await journal.put(recoveryKey,{stage:answer?.resent===false?UNSENT_RECOVERY_STAGE:'issued',projectionHash});
-    });
-  }
+  // The one place a retained accepted CREATE is sent again: its exact stored bytes, at most once, only from an active read.
+  const recovery=createRetainedCreateRecovery({journal,sourceCapability,runCreate,stopped,qualify,signRpc,claim,keyFor,lane:SELLER_WALLET_LANE,
+    projectionAuthentic:(projection,receipt)=>projectionAuthentic(projection,receipt)});
 
   // The lane reconcilers' own resend of another job's accepted-but-missing write
   // (named exception closed-access-19-resend, below): no caller check applies.

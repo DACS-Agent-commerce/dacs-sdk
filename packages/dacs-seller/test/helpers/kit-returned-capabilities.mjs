@@ -81,6 +81,7 @@ import { sellerRecordsPurchaseResolver } from '../../src/devnet-demo/seller-purc
 import { testOnlyNodeKey, trustedNodeFor } from './enrollment-signing.mjs';
 import { storageWriteRpcSigner } from '../../src/devnet-demo/storage-write-recovery.mjs';
 import { createWriteExclusionRule } from '../../src/devnet-demo/write-exclusion.mjs';
+import { createRetainedCreateRecovery } from '../../src/devnet-demo/retained-create-recovery.mjs';
 import { loadKeyFile } from '../../src/seller-key.mjs';
 import { createImmutableReadbacks } from '../../src/util/immutable-readbacks.mjs';
 
@@ -244,6 +245,8 @@ export function capabilityBuilders(t) {
       now: () => 0, observePayment: never('observePayment') })],
     ['src/devnet-demo/seller-state-lock.mjs#acquireSellerStateLock', (w) => w.nodeWallet.stateLock],
     ['src/devnet-demo/storage-write-recovery.mjs#storageWriteRpcSigner', () => storageWriteRpcSigner(signer, seller.claim)],
+    ['src/devnet-demo/retained-create-recovery.mjs#createRetainedCreateRecovery', () => createRetainedCreateRecovery({ journal: never('journal'), sourceCapability: {}, runCreate: never('runCreate'),
+      stopped: never('stopped'), qualify: never('qualify'), signRpc: never('signRpc'), claim: seller.claim, keyFor: never('keyFor'), projectionAuthentic: never('projectionAuthentic'), lane: 'TEST-lane' })],
     ['src/devnet-demo/write-exclusion.mjs#createWriteExclusionRule', () => createWriteExclusionRule({ hash: 'a'.repeat(64), nonce: 1, readRpc: never('readRpc'), readAccountNonce: never('readAccountNonce') })],
     ['src/util/immutable-readbacks.mjs#createImmutableReadbacks', () => createImmutableReadbacks()],
     ['src/host.mjs#startSellerHost', (w) => w.host],
