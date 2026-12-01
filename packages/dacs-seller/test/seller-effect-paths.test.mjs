@@ -1129,7 +1129,7 @@ async function createLaneMatrix(t) {
   }
 }
 
-// Matrix row L6: a stop at the send pass's last check, then a reopen and two repeats of the same buyer request.
+// A stop at the send pass's last check, then a reopen and two repeats of the same buyer request.
 async function stoppedBeforeBroadcast(t, { fresh, cut, pairs, kind }) {
   const { world, create } = await fresh(t);
   const { address } = create, hold = world.holdNext(cut(create, 'broadcast', pairs.broadcast)), answer = create.send(), kill = join(world.dataDirectory, 'KILL');
