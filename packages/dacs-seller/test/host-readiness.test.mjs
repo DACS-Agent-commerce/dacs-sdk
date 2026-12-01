@@ -8,7 +8,7 @@ import { mkdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
 import { canonicalize, generateCanonicalJobId } from '@kynesyslabs/dacs';
-import { DACS_SELLER_DISCOVERY_PATH, DACS_SELLER_HTTP_PATHS, wireOperationId } from '@kynesyslabs/dacs/wire';
+import { DACS_SELLER_DISCOVERY_PATH, wireOperationId } from '@kynesyslabs/dacs/wire';
 import { fixtureIdentityBundle } from './fixtures/listings.mjs';
 import { challengeWorld } from './helpers/challenge-route-fixture.mjs';
 import { contextCapability, contextHostFixture, presentContextAnswer } from './helpers/host-context-client.mjs';

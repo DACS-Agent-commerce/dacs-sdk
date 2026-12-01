@@ -322,7 +322,7 @@ function admitListener(listener, listing) {
 // sweep that cannot record a row it visited refuses startup with its AggregateError.
 // The host takes a new purchase only while none of its readiness causes holds, and its admission transaction, signed routes and
 // discovery document all read that one answer: `draining` (close() has begun), `kill_present`, `journal_unavailable` (the journal
-// directory is gone or replaced), `kit_admission_cleanup_pending`, `kit_journal_accounting_mismatch`, `kit_capacity_drain` and
+// directory is gone, replaced or unreadable), `kit_admission_cleanup_pending`, `kit_journal_accounting_mismatch`, `kit_capacity_drain` and
 // `kit_operation_guard_off`. A new purchase is refused `seller_not_ready` while one holds.
 // While `<dataDirectory>/KILL` exists (any entry, or one the host cannot inspect) every effect refuses `seller_stopped`;
 // signed reads, refusals and readback stay available.
