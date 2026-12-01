@@ -35,6 +35,8 @@ const DEFAULT_INCLUSION_POLL_INTERVAL_MS = 500;
 const DEFAULT_STATUS_REQUEST_TIMEOUT_MS = 5_000;
 const DEFAULT_NONCE_VISIBILITY_TIMEOUT_MS = 60_000;
 const DEFAULT_TRANSACTION_RECORD_TIMEOUT_MS = 30_000;
+// Node's timers hold at most this many milliseconds; a longer delay fires at once.
+const MAX_TIMER_MS = 2 ** 31 - 1;
 const DACS_DEMOS_INCLUDED_STATE = "included";
 const DEMOS_EXECUTED_RECORD_STATUS = "confirmed";
 const DEMOS_FAILED_RECORD_STATUS = "failed";
@@ -145,10 +147,11 @@ function optionalPositiveInteger(
 ): number {
   const property = stableDataProperty(source, key, label);
   if (!property.found || property.value === undefined) return fallback;
-  if (!Number.isSafeInteger(property.value) || (property.value as number) <= 0) {
-    throw new DacsError(`${label} must be a positive safe integer`);
+  const value = property.value;
+  if (!Number.isSafeInteger(value) || (value as number) < 1 || (value as number) > MAX_TIMER_MS) {
+    throw new DacsError(`${label} must be an integer from 1 to 2^31 - 1`);
   }
-  return property.value as number;
+  return value as number;
 }
 
 function canonicalDemosTxHash(value: unknown): string | null {
@@ -783,13 +786,13 @@ export interface PayDemRailConfig {
   journalPreparedTransfer?: (
     transfer: Readonly<PayDemPreparedTransfer>,
   ) => Promise<void>;
-  /** Overall hash-first inclusion observation budget (default 60 seconds). */
+  /** Overall hash-first inclusion observation budget (default 60 seconds). An integer from 1 to 2^31 - 1. */
   inclusionTimeoutMs?: number;
-  /** Delay between independent transaction-status observations (default 500 ms). */
+  /** Delay between independent transaction-status observations (default 500 ms). An integer from 1 to 2^31 - 1. */
   inclusionPollIntervalMs?: number;
-  /** Bound for each possibly non-cooperative status RPC (default 5 seconds). */
+  /** Bound for each possibly non-cooperative status RPC (default 5 seconds). An integer from 1 to 2^31 - 1. */
   statusRequestTimeoutMs?: number;
-  /** Bound for the post-inclusion account-nonce projection (default 60 seconds). */
+  /** Bound for the post-inclusion account-nonce projection (default 60 seconds). An integer from 1 to 2^31 - 1. */
   nonceVisibilityTimeoutMs?: number;
   /**
    * Overall budget for reading the node's transaction record after inclusion
@@ -800,6 +803,7 @@ export interface PayDemRailConfig {
    * or remaining observation budget. Decoded records also have depth, node
    * and collection limits. Unavailable or malformed records are polled at
    * `inclusionPollIntervalMs`; a stalled read ends observation immediately.
+   * An integer from 1 to 2^31 - 1.
    */
   transactionRecordTimeoutMs?: number;
 }
@@ -1014,6 +1018,13 @@ function boundedPromise<T>(
   operation: Promise<T>,
   timeoutMs: number,
 ): Promise<BoundedPromiseResult<T>> {
+  if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > MAX_TIMER_MS) {
+    // A late result of work that already started must not surface as unhandled.
+    operation.then(() => undefined, () => undefined);
+    return Promise.reject(new DacsError(
+      "pay-dem timeout must be an integer from 1 to 2^31 - 1",
+    ));
+  }
   return new Promise((resolve) => {
     let settled = false;
     const finish = (result: BoundedPromiseResult<T>) => {
@@ -1031,6 +1042,11 @@ function boundedPromise<T>(
 }
 
 function wait(ms: number): Promise<void> {
+  if (!Number.isSafeInteger(ms) || ms < 1 || ms > MAX_TIMER_MS) {
+    return Promise.reject(new DacsError(
+      "pay-dem timeout must be an integer from 1 to 2^31 - 1",
+    ));
+  }
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
