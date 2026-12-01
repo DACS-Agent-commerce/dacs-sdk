@@ -51,7 +51,7 @@ const isEffectEvent = (event) => event === 'sign' || event === 'node:confirmTx' 
 test('the seller session host world starts with explicit receipt fee ceilings and the host refuses a world that omits them', async (t) => {
   const readDeploymentEvidence = shippedEvidenceReader({ endpoint: ENDPOINT, clock: { now: () => T0 } });
   const world = await createSellerSessionHostWorld(t, { readDeploymentEvidence });
-  assert.deepEqual(Object.keys(world).sort(), ['addReply', 'authorityCalibration', 'close', 'driver', 'holdAuthority', 'job', 'node', 'payShared', 'port', 'renewBuyer', 'secondJob', 'settlementRow', 'signer', 'trace']);
+  assert.deepEqual(Object.keys(world).sort(), ['addReply', 'authorityCalibration', 'close', 'driver', 'holdAuthority', 'job', 'listing', 'node', 'payShared', 'port', 'renewBuyer', 'secondJob', 'settlementRow', 'signer', 'trace', 'url']);
   assert.equal(isSellerWalletSession(world.port), true, 'the host was given the registered production port');
   const events = world.trace.events();
   // The host's start signs with the seller key outside any pass and site (signer-other); no other signer class runs.

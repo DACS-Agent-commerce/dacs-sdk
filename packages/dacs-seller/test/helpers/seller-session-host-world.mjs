@@ -475,7 +475,8 @@ async function jobDriver({ host, listing, signer, now, port, anchored, payments,
  *   ('broadcast' by default, or 'refusal') holds, or rejects naming the failed step.
  * - `addReply(reply)`: adds `reply(row)` first to the node's reply chain (a Response it resolves answers the request) and returns
  *   its removal; `driver`: the buyer's `{ http, wire, state(jobId) }`; `renewBuyer()`: starts the buyer again with a fresh
- *   discovery proof (earlier jobs' driven state is not kept); `close()`: what `t.after` does, once.
+ *   discovery proof (earlier jobs' driven state is not kept); `url` (the host's own origin) and `listing` (its signed Listing), for a
+ *   buyer that reaches the host by itself; `close()`: what `t.after` does, once.
  * `now` is the host's and the port's clock; `readDeploymentEvidence` goes to the port; `receiptFeeCeilings` and
  * `afterPaymentObservation` go to the host unchanged, `null` included. `files` (`{ dataDirectory, vetDirectory, journalMode }`)
  * reopens a host over directories an earlier world left, `approval(dataDirectory)` answers `{ approve, approvalMode }` in place of
