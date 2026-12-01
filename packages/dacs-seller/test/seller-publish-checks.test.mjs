@@ -37,7 +37,7 @@ async function authorizedControl(t) {
   assert.match(operationId ?? '', /^demo\/artifact\//, 'the CREATE signature ran in the anchor\'s pass');
   assertReadsClassified(world.trace, { since });
   const windows = world.trace.createWindows(operationId, { since });
-  assertCalibratedTail(windows);
+  assertCalibratedTail(windows, { approvalHold: true });
   assert.deepEqual({ confirms: world.node.confirms.length, broadcasts: world.node.broadcasts.length }, { confirms: 1, broadcasts: 1 });
   return { world, listing, answer, since, windows };
 }
@@ -105,10 +105,11 @@ for (const lane of LANE_BINDINGS) {
       }
       const operationId = createOperationOf(world.trace, since);
       const windows = world.trace.createWindows(operationId, { since });
-      assertCalibratedTail(windows, { phases: ['sign', 'confirmTx'] });
+      assertCalibratedTail(windows, { phases: ['sign', 'confirmTx'], approvalHold: true });
       const broadcastPhase = windows.broadcastTx.filter((event) => !event.startsWith('node:'));
       assert.equal(broadcastPhase.filter((event) => event === 'kit-read').length, 1, 'F(broadcastTx) = 1');
-      assert.deepEqual(broadcastPhase.slice(broadcastPhase.indexOf('kit-read') + 1), ['stop', 'ca'], 'the check right after the final stop check refused');
+      // After the final stop check, the kit's synchronous check reads the stop once for the approval hold, then its own check refuses.
+      assert.deepEqual(broadcastPhase.slice(broadcastPhase.indexOf('kit-read') + 1), ['stop', 'stop', 'ca'], 'the check right after the final stop check refused');
       assert.deepEqual(refusals, [lane.refusal], 'the lane\'s binding refused once, in the broadcast\'s synchronous run');
       // The broadcast phase's refusal reaches the anchor as the client's own code for a dispatch that did not complete.
       assertOwnRefusal(outcome, 'outcome_unknown', { trace: world.trace, since, allow: { sign: 1, 'node:confirmTx': 1 } });

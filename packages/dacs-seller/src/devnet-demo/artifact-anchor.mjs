@@ -619,7 +619,7 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
         return {status:'indeterminate',reason:`sign-authorization-open: ${answer.error.message ?? 'another write holds this wallet nonce'}`.slice(0,240),noResend:true};
       }
       if(ahead.approval) {
-        if(await nextCreateNonce()!==nonce||await nonceTakenBySource(nonce)) {
+        if(await nonceTakenBySource(nonce)||await nextCreateNonce()!==nonce) {
           await journal.put(keyFor(logicalAddress),{...intent,stage:'unsigned',error:'nonce-lane-changed'});
           fail('indeterminate','source wallet nonce lane changed during CREATE reservation');
         }

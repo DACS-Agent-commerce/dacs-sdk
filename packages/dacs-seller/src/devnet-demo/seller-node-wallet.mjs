@@ -342,7 +342,17 @@ async function composeWallet(options, opened) {
  * as the approval answer `true` returns, and again right before each transaction signature of that request; it is not asked
  * at confirmTx or broadcastTx. Any answer but exactly `true` resolves `not-authorized` with nothing signed or sent, and the
  * accepted request is settled released. Only a sendTransaction may carry `authorize` (any other method resolves `not-authorized`
- * before approval), and a second argument that is not exactly `{ authorize: function }` rejects TypeError before approval.
+ * before approval), and a second argument that is not exactly `{ authorize: function }` or `{ approval }` rejects TypeError before
+ * approval. Each view's `approveAhead(input, { authorize })` takes the approval of a sendTransaction before its effect pass, with
+ * no pass, lane or fence held: it checks the kit operation guard and reads `stopped()` synchronously, runs the request up to its
+ * approval ask (its approval hook records the exact request and answers false, so nothing is signed or sent), checks both again,
+ * then asks `approve` about that request. It resolves `{ approval }`, a hold (approval-hold.mjs) whose `request(input, { approval })`
+ * runs the request once in a pass, only when its bytes are the approved ones (else `not-authorized` before anything is signed),
+ * or `{ answer }`: the wallet's own answer before its approval ask, or the refusal (`user_rejected`, `not-authorized`,
+ * `operator_closing`, `sign-authorization-open` for a policy refusal because another write's sign line is open on the nonce, or
+ * a thrown approval error's own code). It rejects KitOperationGuardError (kit_operation_guard_off), OperationError
+ * `seller_stopped`, or `stop_check_invalid` when `stopped` answers anything but true or false synchronously, so with such a stop
+ * check every approval ahead is refused before anything is asked, and TypeError for options other than `{ authorize }`.
  * `readDeploymentEvidence({signal})` (required; a TypeError before anything opens) feeds `qualify({phase, signal})`, assertQualifiedDeployment
  * over the composition's observer and transport, which the effect gate awaits first before each signature and confirmTx and broadcastTx.
  * Resolves `{address, walletFactory, sourceCapability, observer, effectPass, runInEffectPass, artifactJournal, paymentEvidenceAdapter,

@@ -82,6 +82,7 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
   'src/dacs/wallet-transactions.mjs': { effect: {  }, pure: ['assertStorageJsonDepth', 'buildStorageProgramCreatePayload', 'deriveStorageAddress'] },
   'src/devnet-demo/agreement-context.mjs': { effect: { createDevnetDemoAgreementContextProvider: ['createDevnetDemoAgreementContextProvider'] }, pure: [] },
   'src/devnet-demo/approval-ledger-append.mjs': { effect: {  }, pure: ['appendApprovalLedgerLine', 'assertApprovalLedgerDirectoryCreatable', 'syncApprovalLedger'] },
+  'src/devnet-demo/approval-hold.mjs': { effect: {  }, pure: ['assertNotStoppedNow', 'createApprovalHold', 'endApprovalHold', 'takeApprovalHold'] },
   'src/devnet-demo/artifact-anchor.mjs': { effect: { createDevnetDemoArtifactAnchor: ['publish'] }, pure: [] },
   'src/devnet-demo/buyer-access.mjs': { effect: {  }, pure: ['createOperatorBuyerAccess', 'operatorBuyerAccessConfig'] },
   'src/devnet-demo/connection-authority.mjs': { effect: {}, pure: ['createConnectionAuthorityReader'] },
@@ -187,6 +188,8 @@ export const RETURNED_CLASSIFICATION = Object.freeze({
   'src/dacs/host-stages.mjs#openSellerStages': { role: [], effect: { finalize: ['sellerWalletSession.finalize', 'effectBoundary'] }, pure: ['bootstrap.current', 'bootstrap.enter', 'close', 'local'] },
   'src/seller-key.mjs#loadKeyFile': { role: [], effect: {}, pure: ['bytes', 'destroy', 'redact', 'text', 'toJSON'] },
   'src/devnet-demo/create-pass.mjs#currentAuthorizationFor': { role: [], effect: {}, pure: ['()'] },
+  // The hold signs and sends nothing: revision() reads it, release() settles an approval it never used.
+  'src/devnet-demo/approval-hold.mjs#createApprovalHold': { role: [], effect: {}, pure: ['release', 'revision'] },
   'src/dacs/seller-http.mjs#createSellerHttpHandler': { role: [], effect: { '()': ['effectBoundary', 'issue', 'reserveCoordinated'] }, pure: [] },
   'src/dacs/seller-http.mjs#createCompletedOutcomeReader': { role: [], effect: {}, pure: ['completedOutcomeWithoutReservation'] },
   'src/dacs/seller-http.mjs#createOrdinaryCompletionPort': { role: [], effect: {}, pure: ['capture'] },
@@ -326,6 +329,8 @@ export const NO_CAPABILITY = Object.freeze({
   'src/dacs/seller-wire-requests.mjs': ['openWireRequest'],
   // The lease holder's id.
   'src/dacs/process-lease.mjs': ['takeLease'],
+  // The approval attempt record the hold was decided in, or null.
+  'src/devnet-demo/approval-hold.mjs': ['takeApprovalHold'],
   // Whether a late write is still watched.
   'src/devnet-demo/late-write-watch.mjs': ['lateWriteWatchOpen'],
 });
