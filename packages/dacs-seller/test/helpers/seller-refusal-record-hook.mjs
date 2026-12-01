@@ -13,8 +13,8 @@ import { join } from 'node:path';
 
 /** The global symbol of the child's refusal record, an array the child entry creates before it registers this hook. */
 export const REFUSAL_RECORD = 'seller-refusal-record';
-/** The modes: `record`, or a revert that removes the named caller's check, its revision binding, or the K1 fence. */
-export const REFUSAL_MODES = Object.freeze(['record', 'revert-check', 'revert-revision', 'revert-k1']);
+// The modes: `record`, or a revert that removes the named caller's check, its revision binding, or the K1 fence.
+const REFUSAL_MODES = Object.freeze(['record', 'revert-check', 'revert-revision', 'revert-k1']);
 // A child that has not exited this long after it was forked fails its row.
 const CHILD_EXIT_MS = 30_000;
 const source = (path) => new URL(`../../src/${path}`, import.meta.url).href;
