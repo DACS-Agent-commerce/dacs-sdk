@@ -759,8 +759,10 @@ protects it from one client. Put a proxy with a per-client limiter in front of t
   fresh readback checks, in both approval modes. A repeated resume refuses
   `not_resumable` once the Listing is verified, or `resume_not_eligible` once
   a broadcast may have been sent. A process killed while the node held the
-  first confirmation request leaves no signed CREATE the anchor retains, and
-  the resume refuses it `not_resumable`.
+  first confirmation request leaves the signed CREATE only in the client's
+  dispatch history; the resume takes it from there, binds it to the retained
+  intent, and sends it once as above. A retained Vet intent kept under the
+  other Vet mode is refused `rejected`.
 - Without the next option, a Deliverable CREATE the capability signed but did
   not broadcast (or that the node dropped) reads back as a plain absence, and the
   order stays held: only the capability's own journal could send it again.
