@@ -124,3 +124,6 @@ c84d1d1cc0473191442d6c5c9149f221701c207a:packages/dacs-seller/test/vectors/revoc
 c84d1d1cc0473191442d6c5c9149f221701c207a:packages/dacs-seller/test/vectors/revocation-proof-node.json:generic-api-key:11948
 # Seller node qualification: the pinned deployer's ed25519 PUBLIC key (testnet-only test key), not a credential.
 6273881be942506026236aecb53eba7cd1f824e4:packages/dacs-seller/src/devnet-demo/deployment-qualification.mjs:generic-api-key:43
+# Identity domain-claim test: Standard vector names mapped to diagnostic codes (test/identity/domainClaimVerification.test.ts on a contributor branch), not credentials.
+f34e08418bfc4316254d04bf9fac534c277118b3:test/identity/domainClaimVerification.test.ts:generic-api-key:78
+f34e08418bfc4316254d04bf9fac534c277118b3:test/identity/domainClaimVerification.test.ts:generic-api-key:79
