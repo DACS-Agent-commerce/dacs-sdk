@@ -10,7 +10,7 @@ import { TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/wire';
 import { ENDPOINT, T0, privateDataDirectory } from './helpers/seller-node-wallet-world.mjs';
 import { shippedEvidenceReader } from './helpers/shipped-build-evidence.mjs';
 import { buyer } from './helpers/protocol-fixture.mjs';
-import { createPaymentBarrier, createSellerSessionHostWorld } from './helpers/seller-session-host-world.mjs';
+import { createPaymentBarrier, createSellerSessionHostWorld, listingAdmissionOver, recordSellerRefusals } from './helpers/seller-session-host-world.mjs';
 
 const { deliverableAddress, deliveryEvidenceAddress } = await import('../src/dacs/purchase-protocol.mjs');
 const { isSellerWalletSession } = await import('../src/devnet-demo/seller-wallet-session.mjs');
@@ -23,6 +23,7 @@ const JOB_PARKED = '01J8N4YV7YVYQ4DB7M8TPPPPPP';
 const ROW_WAIT_MS = 3000;
 const ROW_POLL_MS = 20;
 const EFFECTS = new Set(['sign', 'approve', 'settle', 'node:confirmTx', 'node:broadcastTx']);
+const UNKNOWN_TRANSACTION = 'f'.repeat(64);
 const NO_WINDOW = /has no completed unheld window in this world; pass a calibration measured on that lane's unchanged control in another fresh world/;
 
 const readDeploymentEvidence = shippedEvidenceReader({ endpoint: ENDPOINT, clock: { now: () => T0 } });
@@ -47,6 +48,22 @@ async function rowWithin(read, done) {
     await new Promise((resolve) => { setTimeout(resolve, ROW_POLL_MS); });
   }
   throw new Error(`TEST no seller-state row matched within ${ROW_WAIT_MS} ms`);
+}
+// Sends one kept node request, a getTxByHash of a transaction the node does not hold, while the first getBlockByNumber after the
+// confirmTx of the CREATE at `logicalAddress` is answered: it lands among that CREATE's qualification reads.
+function sendKeptRequestAmongQualification({ node }, logicalAddress) {
+  const answered = node.reply;
+  let confirmed = false, sent = false;
+  node.reply = async (row) => {
+    const call = row.body?.params?.[0];
+    if (call?.extra === 'confirmTx' && addressOf(call.data) === logicalAddress) confirmed = true;
+    else if (confirmed && !sent && call?.message === 'getBlockByNumber') {
+      sent = true;
+      await null; // after the watchers have logged this request, so the request sent here is logged after it
+      await node.fetch(row.url, { method: 'POST', headers: row.headers, body: JSON.stringify({ method: 'nodeCall', params: [{ message: 'getTxByHash', data: { hash: UNKNOWN_TRANSACTION } }] }) });
+    }
+    return answered?.(row);
+  };
 }
 // Settles to true once `promise` settles; a test reads it to see whether a request has been answered.
 const settledFlag = (promise) => { const flag = { settled: false }; promise.then(() => { flag.settled = true; }, () => { flag.settled = true; }); return flag; };
@@ -176,10 +193,12 @@ test('over the registered production seller port, a second payment claim reaches
   let calibration;
   await t.test('an unchanged job in another fresh world measures the commitment and delivery evidence windows', async (control) => {
     const world = await hostWorld(control);
+    const recording = recordSellerRefusals(control);
     const { job } = await world.job.runTo('commitment');
     await world.payShared([job]);
     const paid = await job.runTo('evidence');
     assert.equal(paid.body.delivery?.evidencePublication, 'native-read-back', `the unchanged delivery evidence is published: ${JSON.stringify(paid.body)}`);
+    assert.deepEqual(recording.stop().filter(({ code }) => code === 'settlement_collision'), [], 'the unchanged job meets no settlement collision');
     calibration = { commitment: world.authorityCalibration(finalityCommitmentAddress(job.jobId)), evidence: world.authorityCalibration(deliveryEvidenceAddress(job.jobId)) };
   });
 
@@ -218,8 +237,13 @@ test('over the registered production seller port, a second payment claim reaches
   assert.equal(answeredA.settled, false, 'A was still parked when B bound');
 
   // A's final check refuses the collided settlement: one signature and one confirmTx, no broadcastTx, no evidence.
+  const recording = recordSellerRefusals(t);
   assert.deepEqual(await hold.release({ ending: 'refusal' }), { ending: 'refusal', index: calibration.evidence.index, length: calibration.evidence.length });
   const [answerA, answerB] = await Promise.all([payingA, payingB]);
+  // The route answers A's refused CREATE as uncertain whatever refused it, so its cause is the code of the refusals the seller built
+  // while A's CREATE ended: all of them settlement_collision, and no other.
+  const refusals = recording.stop();
+  assert.ok(refusals.length > 0 && refusals.every(({ code }) => code === 'settlement_collision'), `A's CREATE was refused for settlement_collision: ${JSON.stringify(refusals)}`);
   const sentA = sentAt(world, evidenceA);
   assert.deepEqual({ confirmed: sentA.confirmed.length, broadcast: sentA.broadcast.length }, { confirmed: 1, broadcast: 0 }, 'A\'s evidence CREATE was confirmed and not sent');
   assert.deepEqual(effectsIn(world.trace.events().slice(whileParked)), [], 'neither B nor A\'s refused CREATE approved, signed or sent anything more');
@@ -452,4 +476,47 @@ test('a repeated commit request is refused with a TypeError for an unknown job a
     await hold.release();
     assert.equal((await parked).outcome.body.status, 'committed', 'the parked commit still completes');
   });
+});
+
+test('a hold counts every kept node request after the confirmTx, so a kept request among the qualification reads moves the index and the hold parks the read the calibration names', LANE_TEST, async (t) => {
+  const address = finalityCommitmentAddress(JOB_PARKED);
+  const calibrate = async (control, { kept }) => {
+    const world = await hostWorld(control);
+    if (kept) sendKeptRequestAmongQualification(world, address);
+    const { outcome } = await world.job.runTo('commitment', { jobId: JOB_PARKED });
+    assert.equal(outcome.body.status, 'committed', JSON.stringify(outcome.body));
+    return world.authorityCalibration(address);
+  };
+  let plain, shifted;
+  await t.test('an unchanged commitment measures its window', async (control) => { plain = await calibrate(control, { kept: false }); });
+  await t.test('the same commitment with a kept request among its qualification reads measures one index further', async (control) => {
+    shifted = await calibrate(control, { kept: true });
+    assert.deepEqual(shifted, { index: plain.index + 1, length: plain.length });
+  });
+  await t.test('a hold calibrated there parks that read and the commitment is then sent once', async (fresh) => {
+    const world = await hostWorld(fresh);
+    sendKeptRequestAmongQualification(world, address);
+    const hold = world.holdAuthority({ logicalAddress: address, calibration: shifted });
+    const first = world.job.runTo('commitment', { jobId: JOB_PARKED });
+    assert.equal((await hold.reached).index, shifted.index);
+    assert.deepEqual(await hold.release(), { ending: 'broadcast', ...shifted });
+    assert.equal((await first).outcome.body.status, 'committed');
+    assert.deepEqual(Object.values(sentAt(world, address)).map((sent) => sent.length), [1, 1]);
+  });
+});
+
+test('the host world runs the port\'s own revocation check and lifts only its answer for a missing marker', async () => {
+  const surface = (status, readStatus, readFailureReason) => ({ kind: 'catalog', status, readStatus, ...(readFailureReason === undefined ? { catalogObservedAt: T0 } : { readFailureReason }) });
+  const query = { jobId: JOB_B, listingPin: { listingId: 'seller-session-host-world', version: 1 } };
+  let seen, answer;
+  const port = { sessionAdmission: { kept: 'unchanged', readRevocationSurfaces: async (...inputs) => { seen = inputs; return structuredClone(answer); } } };
+  const admission = listingAdmissionOver(port, () => T0);
+  assert.equal(admission.kept, 'unchanged', 'the port\'s other admission reads are its own');
+  answer = [surface('active', 'unavailable', 'name-index-miss')];
+  assert.deepEqual(await admission.readRevocationSurfaces(query), [surface('active', 'ok')], 'a missing marker reads as an active Listing');
+  assert.deepEqual(seen, [query], 'the check ran on the query it was given');
+  for (const unchanged of [[surface('revoked', 'ok')], [surface('active', 'unavailable', 'marker-read-failed')]]) {
+    answer = unchanged;
+    assert.deepEqual(await admission.readRevocationSurfaces(query), unchanged);
+  }
 });
