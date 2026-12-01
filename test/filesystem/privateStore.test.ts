@@ -5,6 +5,7 @@ import {
   mkdir,
   mkdtemp,
   readFile,
+  realpath,
   rm,
   symlink,
   writeFile,
@@ -17,6 +18,7 @@ import { afterEach, describe, expect, test } from "vitest";
 import {
   atomicWritePrivateFile,
   exclusiveWritePrivateFile,
+  isPathWithinPrivateRoot,
   preparePrivateStoreDirectory,
   readPrivateFile,
 } from "../../src/filesystem/privateStore.js";
@@ -118,5 +120,29 @@ describe("private durable filesystem boundary", () => {
       .rejects.toThrow(/hard links/);
     expect(await readFile(path, "utf8")).toBe("admitted");
     expect(await readFile(retainedAlias, "utf8")).toBe("admitted");
+  });
+
+  test("isPathWithinPrivateRoot is a lexical containment check", async () => {
+    const root = await temporaryRoot();
+    const store = join(root, "store");
+    const child = join(store, "child");
+    const outside = join(root, "outside");
+    await mkdir(child, { recursive: true, mode: 0o700 });
+    await mkdir(outside, { mode: 0o700 });
+    await mkdir(join(root, "store-extra"), { mode: 0o700 });
+
+    expect(isPathWithinPrivateRoot(store, child)).toBe(true);
+    expect(isPathWithinPrivateRoot(store, join(root, "store-extra"))).toBe(false);
+    expect(isPathWithinPrivateRoot(store, join(store, "..", "outside"))).toBe(false);
+
+    // resolve() keeps a symlink's own path, so a link planted inside the root
+    // still counts as a child. Admission is preparePrivateStoreDirectory, which
+    // rejects that path with lstat. This helper is not a substitute for it.
+    if (process.platform === "win32") return;
+    const link = join(store, "escape");
+    await symlink(outside, link, "dir");
+    expect(isPathWithinPrivateRoot(store, link)).toBe(true);
+    expect(isPathWithinPrivateRoot(store, await realpath(link))).toBe(false);
+    await expect(preparePrivateStoreDirectory(link)).rejects.toThrow(/symbolic link/);
   });
 });

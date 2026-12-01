@@ -54,4 +54,51 @@ describe("public version metadata", () => {
     expect(workflow).not.toContain("ordinary CI never compiles");
     expect(workflow).toContain("update the matrix entry here too");
   });
+
+  it("keeps runtime and template version literals aligned with workspace package versions", async () => {
+    const source = (relativePath: string) =>
+      readFile(new URL(relativePath, import.meta.url), "utf8");
+    const literal = (text: string, declaration: string) => {
+      const matches = [
+        ...text.matchAll(new RegExp(`^${declaration} = "([^"]+)";$`, "gm")),
+      ];
+      expect(matches, declaration).toHaveLength(1);
+      return matches[0]?.[1];
+    };
+    const [sdk, generator, offlineTemplate, liveTemplate] = await Promise.all([
+      source("../src/version.ts").then((text) => literal(text, "export const VERSION")),
+      source("../packages/create-dacs-agent/src/index.ts").then((text) =>
+        literal(text, "export const CREATE_DACS_AGENT_VERSION")),
+      source("../packages/create-dacs-agent/src/templates.ts").then((text) =>
+        literal(text, "const SDK_VERSION")),
+      source("../packages/create-dacs-agent/src/liveTemplates.ts").then((text) =>
+        literal(text, "const SDK_VERSION")),
+    ]);
+    const manifests = await Promise.all(
+      [
+        "../package.json",
+        "../packages/dacs-node/package.json",
+        "../packages/dacs-client/package.json",
+        "../packages/dacs-seller/package.json",
+        "../packages/create-dacs-agent/package.json",
+      ].map(async (relativePath) =>
+        JSON.parse(await source(relativePath)) as { name: string; version: string },
+      ),
+    );
+    const packageVersions = manifests.map((manifest) => manifest.version);
+    const packageVersion = packageVersions[0];
+    expect(packageVersions, manifests.map((manifest) => `${manifest.name}@${manifest.version}`).join(", "))
+      .toEqual(manifests.map(() => packageVersion));
+    expect({
+      "src/version.ts VERSION": sdk,
+      "create-dacs-agent CREATE_DACS_AGENT_VERSION": generator,
+      "templates.ts SDK_VERSION": offlineTemplate,
+      "liveTemplates.ts SDK_VERSION": liveTemplate,
+    }).toEqual({
+      "src/version.ts VERSION": packageVersion,
+      "create-dacs-agent CREATE_DACS_AGENT_VERSION": packageVersion,
+      "templates.ts SDK_VERSION": packageVersion,
+      "liveTemplates.ts SDK_VERSION": packageVersion,
+    });
+  });
 });
