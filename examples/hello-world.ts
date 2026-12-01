@@ -1,10 +1,11 @@
 /**
- * DACS SDK — hello-world (T5)
+ * DACS SDK — legacy buyer settlement path
  *
- * The whole fixed-price + x402 lifecycle through the public API only:
+ * Settlement-only. `buyer.runSession` negotiates and settles on x402; it does
+ * not perform fulfilment or finalisation:
  *   seller publishes a listing  →  buyer resolves/authenticates its logical address
- *   → buyer runs a session
- *   (negotiate → settle on x402 → verify)  →  anyone verifies the bundle.
+ *   → buyer runs the legacy settlement session (negotiate → settle on x402)
+ *   → anyone verifies the resulting bundle.
  *
  * Run against a Demos node with two funded agents. Env:
  *   DEMOS_RPC          Demos node RPC URL (e.g. https://node2.demos.sh)
@@ -150,7 +151,7 @@ async function main(): Promise<void> {
     published.listingPin,
   );
 
-  // ── Buyer: run the session, settling via the x402 rail ──
+  // ── Buyer: legacy settlement path (settlement-only; no fulfilment or finalisation) ──
   const buyerIdentity = JSON.parse(
     env("BUYER_IDENTITY_BUNDLE_JSON"),
   ) as IdentityBundle;

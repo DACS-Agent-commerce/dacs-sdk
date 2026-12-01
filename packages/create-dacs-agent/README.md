@@ -2,10 +2,18 @@
 
 Project generator for the DACS one-click quickstart.
 
-The default remains the single-process offline verifier simulation:
+> **Package availability:** `create-dacs-agent` is not yet published to npm.
+> Use a source checkout until the first release is published, matching the
+> repository root README. The one-click spec's `npm create dacs-agent@latest`
+> form is the command after that publish; it is not a working install today.
+
+The default remains the single-process offline verifier simulation. From a
+checkout of this repository:
 
 ```bash
-npm create dacs-agent@latest my-agent -- --yes --run
+npm ci
+npm run generator:build
+node packages/create-dacs-agent/dist/bin.js my-agent --yes --run
 ```
 
 It generates a small application that calls the reviewed
@@ -19,7 +27,7 @@ Choose `x402`, native `pay-dem`, or `both`; dual-rail listings remain separate
 signed offers and each purchase pins one exact rail:
 
 ```bash
-npm create dacs-agent@latest my-agent -- \
+node packages/create-dacs-agent/dist/bin.js my-agent \
   --yes --mode live-demos \
   --profile dacs-sdk:fixed-price-x402:v1 \
   --rails both \
