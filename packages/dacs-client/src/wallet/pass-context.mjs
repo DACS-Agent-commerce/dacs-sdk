@@ -34,7 +34,8 @@ export function passContext({ operationClass = null, operationId, currentAuthori
  */
 export function relayPassContext(options) {
   const plain = options !== null && typeof options === 'object' && Object.getPrototypeOf(options) === Object.prototype;
-  if (!plain || Object.keys(options).length !== 1 || typeof options.currentAuthorization !== 'function') throw new TypeError('relay_authorization_invalid');
+  const own = plain ? Reflect.ownKeys(options) : [];
+  if (own.length !== 1 || own[0] !== 'currentAuthorization' || typeof Object.getOwnPropertyDescriptor(options, 'currentAuthorization').value !== 'function') throw new TypeError('relay_authorization_invalid');
   return brand({ operationClass: RELAY_CLASS, currentAuthorization: options.currentAuthorization });
 }
 
