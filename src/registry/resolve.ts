@@ -1,5 +1,6 @@
 import { types as nodeTypes } from "node:util";
 
+import { assertNever } from "../assertNever.js";
 import { DacsError, SubstrateError } from "../errors.js";
 import { verifySignedArtifact, type Verifier } from "../agent/signedArtifact.js";
 import {
@@ -853,6 +854,8 @@ function railTypeMatchesAssetAndNetwork(
       return asset.kind === "erc20" && network.kind === "x402-resource";
     case "demos-native":
       return asset.kind === "native-dem" && network.kind === "demos";
+    default:
+      return assertNever(railType, "rail type");
   }
 }
 

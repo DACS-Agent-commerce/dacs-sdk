@@ -31,13 +31,13 @@ describe("termsMatchD402 (§4.1 abort guard, native DEM)", () => {
   test("rejects a recipient mismatch", () => {
     const r = termsMatchD402(expected, { recipient: "demos1someoneelse", amount: "1500000000" });
     expect(r.ok).toBe(false);
-    expect(r.reason).toMatch(/recipient mismatch/);
+    if (!r.ok) expect(r.reason).toMatch(/recipient mismatch/);
   });
 
   test("rejects an amount mismatch", () => {
     const r = termsMatchD402(expected, { recipient: RECIPIENT, amount: "999" });
     expect(r.ok).toBe(false);
-    expect(r.reason).toMatch(/amount mismatch/);
+    if (!r.ok) expect(r.reason).toMatch(/amount mismatch/);
   });
 });
 

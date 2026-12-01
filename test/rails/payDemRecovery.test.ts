@@ -20,12 +20,12 @@ const request = (priorAttempts: readonly SettlementRecoveryAttempt[] = [prior()]
 });
 const executed = () => ({
   ok: true as const, txHash, payer, payee, chainId: "demos", amountOs: "1000000000",
-  blockNumber: 42, txRefKind: "demos", finality: { model: "bft-final" as const },
+  blockNumber: 42, txRefKind: "demos" as const, finality: { model: "bft-final" as const },
   networkFeeOs: "0", execution: "executed" as const,
 });
 const failed = () => ({
   ok: false as const, txHash, payer, payee, chainId: "demos", amountOs: "1000000000",
-  blockNumber: 42, txRefKind: "demos", errorClass: "permanent" as const,
+  blockNumber: 42, txRefKind: "demos" as const, errorClass: "permanent" as const,
   failureProof: { kind: "demos-failed-record" as const, txHash, payer, payee,
     nonce: 9, blockNumber: 42, amountOs: "1000000000" },
 });

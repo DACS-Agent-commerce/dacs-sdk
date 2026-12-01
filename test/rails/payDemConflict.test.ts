@@ -15,7 +15,7 @@ const request: SettleRequest = {
 };
 const executed = (txHash = hashA) => ({
   ok: true as const, txHash, payer, payee, chainId: "demos", amountOs: "1000000000",
-  blockNumber: 42, txRefKind: "demos", finality: { model: "bft-final" as const },
+  blockNumber: 42, txRefKind: "demos" as const, finality: { model: "bft-final" as const },
   execution: "executed" as const,
 });
 const freshSuccess = () => {
@@ -24,7 +24,7 @@ const freshSuccess = () => {
 };
 const failed = (txHash = hashB) => ({
   ok: false as const, txHash, payer, payee, chainId: "demos", amountOs: "1000000000",
-  blockNumber: 42, txRefKind: "demos", errorClass: "permanent" as const,
+  blockNumber: 42, txRefKind: "demos" as const, errorClass: "permanent" as const,
   failureProof: { kind: "demos-failed-record" as const, txHash, payer, payee,
     nonce: 9, blockNumber: 42, amountOs: "1000000000" },
 });

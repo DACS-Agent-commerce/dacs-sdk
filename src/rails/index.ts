@@ -392,4 +392,5 @@ export {
   type PayDemSettleParams,
   type DemosNativeClient,
   type DemosTransferResult,
+  type DemosTransferState,
 } from "./payDem.js";

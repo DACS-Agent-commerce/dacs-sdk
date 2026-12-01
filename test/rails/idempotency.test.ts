@@ -1,6 +1,6 @@
 import { describe, expect, test, vi } from "vitest";
 
-import type { SettleRequest, SettleResult } from "../../src/agent/runSessionCore.js";
+import type { SettleRequest, SettleResult, SettleSuccess } from "../../src/agent/runSessionCore.js";
 import { evmErc20Settle, type EvmErc20Rail } from "../../src/rails/evmErc20.js";
 import {
   createIdempotencyStore,
@@ -13,7 +13,7 @@ import {
   type SettlementLog,
 } from "../../src/rails/idempotency.js";
 
-const ok = (txHash: string): SettleResult => ({
+const ok = (txHash: string): SettleSuccess => ({
   ok: true,
   txHash,
   chainId: "eip155:84532",

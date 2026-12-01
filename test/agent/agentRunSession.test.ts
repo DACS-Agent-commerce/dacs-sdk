@@ -538,7 +538,7 @@ describe("Agent.runSession wires the #41 listing verifier (public surface)", () 
         payee: recipient,
         finality: { model: "bft-final" as const },
         blockNumber: 42,
-        txRefKind: "demos",
+        txRefKind: "demos" as const,
       }),
     );
     const rail: PayDemRail = { address: buyerDid, settle: transfer };

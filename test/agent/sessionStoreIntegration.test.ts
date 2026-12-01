@@ -5,7 +5,9 @@ import {
   runSessionCore,
   sessionAnchorName,
   type SessionDeps,
+  type SettleFailure,
   type SettleResult,
+  type SettleSuccess,
 } from "../../src/agent/runSessionCore.js";
 import { payDemSettle } from "../../src/rails/payDem.js";
 import { createIdempotencyStore } from "../../src/rails/idempotency.js";
@@ -1267,7 +1269,7 @@ describe("runSessionCore records to the durable SessionStore (#55 integration)",
     const once = vi.spyOn(railStore, "once");
     const submit = vi.fn(async () => { throw new Error("must not broadcast"); });
     const reconcile = vi.fn(async () => ({ ok: false as const, txHash: hashB, chainId: "demos", payer, payee,
-      blockNumber: 42, txRefKind: "demos", errorClass: "permanent" as const, amountOs: "1000000000",
+      blockNumber: 42, txRefKind: "demos" as const, errorClass: "permanent" as const, amountOs: "1000000000",
       failureProof: { kind: "demos-failed-record" as const, txHash: hashB, payer, payee,
         nonce: 9, blockNumber: 42, amountOs: "1000000000" } }));
     const audit = payDemSettle({ address: payer, settle: submit }, {}, { store: railStore, reconcile });
@@ -2047,10 +2049,10 @@ async function nativeAuditFixture(anchorCommitted = false, normative = false, om
   const payer = "ab".repeat(32);
   const payee = sellerDid.slice("did:demos:agent:".length);
   const txHash = "cd".repeat(32);
-  const success: SettleResult = { ok: true, txHash, chainId: "demos", payer,
-    payee: sellerDid, blockNumber: 42, ...(omitTxRefKind ? {} : { txRefKind: "demos" }),
+  const success: SettleSuccess = { ok: true, txHash, chainId: "demos", payer,
+    payee: sellerDid, blockNumber: 42, ...(omitTxRefKind ? {} : { txRefKind: "demos" as const }),
     finality: { model: "bft-final" } };
-  const failure: SettleResult = { ok: false, txHash, chainId: "demos", payer,
+  const failure: SettleFailure = { ok: false, txHash, chainId: "demos", payer,
     payee: sellerDid, blockNumber: 42, txRefKind: "demos", errorClass: "permanent",
     failureProof: { kind: "demos-failed-record", txHash, payer, payee,
       nonce: 9, blockNumber: 42, amountOs: "1000000000" } };
@@ -2122,7 +2124,14 @@ test("audits anchored legacy success without persisting a contradictory failure"
 test.each(["block", "kind"])("refuses an anchor-only audit with a conflicting %s", async (change) => {
   const f = await nativeAuditFixture(true);
   const resumed = await makeDeps(undefined, { kv: f.kv, resumeSettlement: async () => ({
-    ...f.success, ...(change === "block" ? { blockNumber: 43 } : { txRefKind: "payment" }),
+    ok: true as const,
+    txHash: f.success.txHash,
+    chainId: f.success.chainId,
+    payer: f.success.payer,
+    payee: f.success.payee,
+    blockNumber: change === "block" ? 43 : f.success.blockNumber,
+    txRefKind: change === "kind" ? "payment" as const : f.success.txRefKind,
+    finality: f.success.finality,
   }) });
   await expect(runSessionCore(resumed.listingRef, f.demTerms, resumed.deps, "job-1"))
     .rejects.toThrow(/success evidence.*execution|execution.*success evidence/);
@@ -2140,7 +2149,7 @@ test("rejects an indeterminate audit of an unbound legacy success before checkpo
   const before = await settlementCheckpoints(f.store);
   const { finality: _finality, ...ambiguous } = f.success;
   const resumed = await makeDeps(legacyNativeStore(f.store, true), { kv: f.kv,
-    resumeSettlement: async () => ({ ...ambiguous, ok: false }) });
+    resumeSettlement: async () => ({ ...ambiguous, ok: false as const }) as SettleResult });
   await expect(runSessionCore(resumed.listingRef, f.demTerms, resumed.deps, "job-1"))
     .rejects.toThrow(/indeterminate|conflicts/);
   expect(await settlementCheckpoints(f.store)).toEqual(before);

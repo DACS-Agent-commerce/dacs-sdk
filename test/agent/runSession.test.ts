@@ -4,6 +4,7 @@ import {
   runSessionCore,
   type SessionDeps,
   type SessionTerms,
+  type SettleResult,
 } from "../../src/agent/runSessionCore.js";
 import type {
   CompositeVerificationRecord,
@@ -1106,7 +1107,7 @@ describe("runSession orchestration (T4)", () => {
             payer: "0xbob",
             payee: "0xalice",
             finality: { model: "bft-final" },
-          }),
+          }) as unknown as SettleResult,
         }),
       ),
     ).rejects.toThrow(/finality/);

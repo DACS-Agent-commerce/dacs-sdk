@@ -817,6 +817,9 @@ export {
   type SessionTerms,
   type SettleRequest,
   type SettleResult,
+  type SettleSuccess,
+  type SettleFailure,
+  type SettlementTxRefKind,
   type SettlementRecoveryAttempt,
   // Legacy v1 session store API. Its public names and behaviour remain stable.
   assertCheckpointPayloadShape,
@@ -1475,6 +1478,7 @@ export {
   type PayDemSettleParams,
   type DemosNativeClient,
   type DemosTransferResult,
+  type DemosTransferState,
 } from "./rails/index.js";
 
 // Transport-independent seller intake (DACS-3 §8.5/§8.6; DACS-4

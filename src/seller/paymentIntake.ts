@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto";
 
+import { assertNever } from "../assertNever.js";
 import type {
   ComponentSignatureAlgorithm,
   IdentityBundle,
@@ -270,6 +271,19 @@ export type X402SessionBinding =
   | { kind: "permit2"; jobId: string }
   | { kind: "absent" }
   | { kind: "unverifiable"; reason: string };
+
+const X402_SESSION_BINDING_KINDS = {
+  eip3009: true,
+  permit2: true,
+  absent: true,
+  unverifiable: true,
+} as const satisfies Record<X402SessionBinding["kind"], true>;
+
+function isX402SessionBindingKind(
+  value: string,
+): value is X402SessionBinding["kind"] {
+  return Object.hasOwn(X402_SESSION_BINDING_KINDS, value);
+}
 
 export type X402TransferObservation =
   | { status: "pending" | "not-found" | "unavailable"; reason?: string }
@@ -2839,7 +2853,11 @@ export async function verifySellerPaymentIntake(
       typeof observed.sessionBinding.kind !== "string") {
     return verifierError("x402-session-binding-malformed");
   }
-  switch (observed.sessionBinding.kind) {
+  if (!isX402SessionBindingKind(observed.sessionBinding.kind)) {
+    return verifierError("x402-session-binding-unsupported");
+  }
+  const sessionBindingKind = observed.sessionBinding.kind;
+  switch (sessionBindingKind) {
     case "eip3009":
       if (!hasExactKeys(observed.sessionBinding, ["kind", "nonce"]) ||
           typeof observed.sessionBinding.nonce !== "string" ||
@@ -2876,7 +2894,7 @@ export async function verifySellerPaymentIntake(
       }
       break;
     default:
-      return verifierError("x402-session-binding-unsupported");
+      return assertNever(sessionBindingKind, "x402 session binding");
   }
 
   const settlementId = canonicalSellerSettlementId({
