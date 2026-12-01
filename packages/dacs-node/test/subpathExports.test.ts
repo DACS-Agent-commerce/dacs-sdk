@@ -116,6 +116,19 @@ describe("dacs-node subpath exports that load no SQLite", () => {
       .toEqual([]);
   });
 
+  it("exports ./demos-loader as a types and import condition pair", () => {
+    const manifest = JSON.parse(
+      readFileSync(join(packageDirectory, "package.json"), "utf8"),
+    ) as { exports: Record<string, unknown> };
+    const entry = {
+      types: "./dist/demosLoader.d.ts",
+      import: "./dist/demosLoader.js",
+    };
+    expect(manifest.exports["./demos-loader"]).toEqual(entry);
+    expect(existsSync(join(packageDirectory, entry.types))).toBe(true);
+    expect(existsSync(join(packageDirectory, entry.import))).toBe(true);
+  });
+
   it("importing ./secrets, ./public-json or ./public-fetch never requests better-sqlite3", () => {
     for (const specifier of NEW_SPECIFIERS) {
       const run = importOutcome(specifier);
@@ -183,6 +196,8 @@ describe("dacs-node subpath exports that load no SQLite", () => {
       expect(packed.has(`dist/${module}.js`), `${module}.js`).toBe(true);
       expect(packed.has(`dist/${module}.d.ts`), `${module}.d.ts`).toBe(true);
     }
+    expect(packed.has("dist/demosLoader.js")).toBe(true);
+    expect(packed.has("dist/demosLoader.d.ts")).toBe(true);
   });
 
   it("deep imports outside the export map stay refused", () => {
