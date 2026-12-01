@@ -66,8 +66,8 @@ const deferred = () => { let resolve; const promise = new Promise((done) => { re
  *   classes `agent-sign`, `rpc-sign`, `listing-sign`, `vet-sign`, `presentation-sign` and `signer-other`;
  * - `eventDetails()`: a new array as long as `events()`, whose entry `i` is `{ operationId }` for event `i` when it is a `sign`, a
  *   read class or a signer class, and null for any other event. `operationId` is the client pass context's (null outside a pass),
- *   except for `agent-sign`, which runs under no client pass and carries `signature-<sha256 of the bytes signed>`. An `other-read`
- *   entry also names the caller's `file`;
+ *   except for `agent-sign`, which runs under no client pass and carries `signature-<sha256 of the bytes signed>`;
+ * - `otherReadFiles({ since })`: the caller file of each `other-read` logged at log index `since` or later, in log order;
  * - `mark(name)` appends `mark:<name>`;
  * - `watchNode(node)` appends `node:<message>` for each read a `replayNode` records in `node.reads`, in that order, or
  *   `pay:<message>` when a predicate given to `payReads` accepts the read's request row; the returned `unwatch()` ends it;
@@ -96,7 +96,7 @@ const deferred = () => { let resolve; const promise = new Promise((done) => { re
  *   stop check answers; `clearStop()` disarms it.
  */
 export function createPublishTrace({ after = null } = {}) {
-  const log = [], details = [], payPredicates = new Set();
+  const log = [], details = [], payPredicates = new Set(), otherReads = new Map();
   let held = null, barrier = null;
   const record = (name, detail = null) => { log.push(name); details.push(detail); };
   const classOf = (row) => ([...payPredicates].some((predicate) => predicate(row)) ? 'pay' : 'node');
@@ -144,7 +144,8 @@ export function createPublishTrace({ after = null } = {}) {
   function readAuthority(connectionAuthority, args) {
     const { name, file } = readClassOf(stackNow());
     const operationId = passOperationId(), { phase } = phaseNow();
-    record(name, name === 'other-read' ? { operationId, file } : { operationId });
+    if (name === 'other-read') otherReads.set(log.length, file);
+    record(name, { operationId });
     if (name !== 'kit-read' || operationId === null || held?.phase !== phase) return connectionAuthority(...args);
     const { gate, reached } = held;
     held = null;
@@ -173,6 +174,7 @@ export function createPublishTrace({ after = null } = {}) {
   return Object.freeze({
     events: () => [...log],
     eventDetails: () => [...details],
+    otherReadFiles: ({ since }) => [...otherReads].filter(([at]) => at >= since).map(([, file]) => file),
     mark: (name) => { record(`mark:${name}`); },
     // The replay node records a read synchronously when its intercept is called, so the entries it added are known at once.
     watchNode(node) {
@@ -249,8 +251,7 @@ export function assertCalibratedTail(windows, { phases = GATED_PHASES } = {}) {
  * an `other-read` fails with its caller's file.
  */
 export function assertReadsClassified(trace, { since }) {
-  const details = trace.eventDetails();
-  const others = trace.events().flatMap((event, at) => (at >= since && event === 'other-read' ? [details[at].file] : []));
+  const others = trace.otherReadFiles({ since });
   assert.deepEqual(others, [], `authority reads from outside the kit boundary, the client and qualification: ${others.join(', ')}`);
 }
 
