@@ -33,6 +33,8 @@ const AUTHORITY_READ_TIMEOUT_MS = 10000;
 const PAYMENT_EVIDENCE_JOURNAL = 'seller-payment-evidence.sqlite';
 const APPROVALS_ENDED = 'the seller host is closing: no new payment-evidence approval or signature is made, and nothing was signed or kept for this call';
 const ports = new WeakSet();
+// Each session finalize returned, to its wallet's one-use reopen of a withheld broadcast; never a member of the session or the port.
+const withheldReopens = new WeakMap();
 
 const sessionClosed = (cause) => Object.assign(new OperationError('wallet_session_closed', 'the wallet session is closed'), cause === undefined ? {} : { cause });
 const notFinalized = () => new OperationError('wallet_session_not_finalized', 'the wallet session is not finalized yet');
@@ -137,7 +139,7 @@ function withPaymentEvidence(finalized, { journal, nativePaymentEvidence, endApp
  *   the anchor uses too (createSellerCreatePass); it rejects wallet_session_not_finalized before finalize and wallet_session_closed
  *   after a close, each before any read. The Vet provider and the Listing publisher take it as their `runCreate`.
  * - `finalize({ binding, effectBoundary, stopped, feeCeilingOs, stateLock, dataDirectory })`, called once by the host's stages
- *   under the state lock, checks that the boundary was built over `binding` and that `binding` is current on this port's connection,
+ *   under the state lock (`stopped` answers true or false synchronously, as createSellerNodeWallet requires), checks that the boundary was built over `binding` and that `binding` is current on this port's connection,
  *   gives a publication naming `tp1AuthorityLabel(binding)` one token for `binding` in the wallet build's copy (the anchor keeps the label),
  *   then calls `loadKeyRecord` once, zero-fills what it returned on every outcome, builds the seller Node wallet and resolves the
  *   frozen session `{ effectPass, runInEffectPass, walletFactory, transport, acquireConnectionFence, address, observer, artifactJournal,
@@ -260,6 +262,7 @@ export function createSellerWalletSession(options) {
         anchor = composedAnchor;
         finalizedRunCreate = runCreate;
         finalizedChain = Object.freeze({ anchor: composedAnchor, transport: finalized.transport, binding, observeIdentity: observeConnectionIdentity, clock });
+        withheldReopens.set(composed, wallet.withheldReopen);
         session = composed;
         return composed;
       } catch (error) {
@@ -285,3 +288,9 @@ export function createSellerWalletSession(options) {
 
 /** True when `value` is a port `createSellerWalletSession` returned. Never throws. */
 export const isSellerWalletSession = (value) => ports.has(value);
+
+/**
+ * Returns `{ register(scope), reopen({ capability, signRpc }) }`, the client composition's one-use reopen of a withheld broadcast,
+ * for the exact session a port's finalize resolved, and null for any other value. Never throws.
+ */
+export const sellerWithheldReopen = (session) => withheldReopens.get(session) ?? null;

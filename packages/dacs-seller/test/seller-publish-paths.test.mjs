@@ -246,8 +246,9 @@ test('a fence held by another seller operation for 10 s refuses tp1_fence_timeou
   t.after(() => release());
   await holding;
   const since = trace.baseline();
-  // The clock is mocked once the anchor's own reads are done: right before the intent is stored and runCreate starts.
-  const authorize = () => { t.mock.timers.enable({ apis: ['setTimeout'] }); return true; };
+  // The clock is mocked once the anchor's own reads and the approval are done: on the check asked right before runCreate starts.
+  let asked = 0;
+  const authorize = () => { asked += 1; if (asked === 2) t.mock.timers.enable({ apis: ['setTimeout'] }); return true; };
   const publishing = outcomeOf(publishListing(world, listing, () => true, { authorize }));
   await kitReadLogged(trace, since);
   await turns(SETTLE_TURNS);
@@ -259,7 +260,8 @@ test('a fence held by another seller operation for 10 s refuses tp1_fence_timeou
   assertOwnRefusal(outcome, 'tp1_fence_timeout', { trace, since });
   assert.equal(outcome.cause?.name, 'TimeoutError', 'the refusal keeps its timeout cause');
   const events = trace.events().slice(since);
-  assert.deepEqual({ kitReads: countOf(events, 'kit-read'), approvals: countOf(events, 'approve') }, { kitReads: 1, approvals: 0 }, 'S = 1, F(sign) = 0 and nothing was asked');
+  assert.deepEqual({ kitReads: countOf(events, 'kit-read'), approvals: countOf(events, 'approve') }, { kitReads: 1, approvals: 1 }, 'S = 1, F(sign) = 0 and the approval, which runs before the pass, was asked once');
+  assert.equal(countOf(events, 'sign'), 0, 'nothing was signed');
   assert.equal((await intentOf(session, listing))?.stage, 'intent', 'the intent stays askable');
 });
 
@@ -318,8 +320,9 @@ const CONNECTION_CASES = Object.freeze([
     return outcome;
   } },
   { name: 'session fence', reads: 1, stage: 'unsigned', async arrange({ world, session, listing }, since) {
-    let lease = null;
-    const authorize = async () => { lease = await session.acquireConnectionFence(); return true; };
+    // The approval runs before the pass, so the caller's check is asked twice: the fence is taken on the second ask, right before runCreate.
+    let lease = null, asked = 0;
+    const authorize = async () => { asked += 1; if (asked === 2) lease = await session.acquireConnectionFence(); return true; };
     const publishing = outcomeOf(publishListing(world, listing, () => true, { authorize }));
     await kitReadLogged(world.trace, since);
     await turns(SETTLE_TURNS);
@@ -335,8 +338,11 @@ const CONNECTION_CASES = Object.freeze([
     hold.release();
     return publishing;
   } },
-  { name: 'admission after intent persistence', reads: 0, stage: 'intent', arrange: ({ world, listing }) => outcomeOf(publishListing(world, listing, () => true,
-    { authorize: () => { world.trace.switchConnection(); return true; } })) },
+  // The approval runs before the pass, so the connection changes on the second ask of the caller's check, after the approval.
+  { name: 'admission after intent persistence', reads: 0, stage: 'intent', arrange({ world, listing }) {
+    let asked = 0;
+    return outcomeOf(publishListing(world, listing, () => true, { authorize: () => { asked += 1; if (asked === 2) world.trace.switchConnection(); return true; } }));
+  } },
 ]);
 
 test('the connection changing at fence acquisition, the final authority read and intent persistence signs nothing where signing had not begun', async (t) => {
@@ -353,7 +359,9 @@ test('the connection changing at fence acquisition, the final authority read and
     assert.equal((await intentOf(opened.session, opened.listing))?.stage, connectionCase.stage, `${connectionCase.name}: the intent stays askable`);
     last = { ...opened, original, since };
   }
-  assert.equal(countOf(last.world.trace.events().slice(last.since), 'approve'), 0, 'admission after intent persistence: approval was never asked');
+  const lastEvents = last.world.trace.events().slice(last.since);
+  assert.equal(countOf(lastEvents, 'approve'), 1, 'admission after intent persistence: the approval, which runs before the pass, was asked once');
+  assert.equal(countOf(lastEvents, 'sign'), 0, 'admission after intent persistence: nothing was signed');
 
   // The proven-unsigned retry, after the last case: the connection switches back and the same input is asked again once.
   const { world, listing, original } = last;
@@ -364,6 +372,6 @@ test('the connection changing at fence acquisition, the final authority read and
   const answer = await publishListing(world, listing, () => true);
   assert.equal(answer.status, 'present', JSON.stringify(answer));
   assertTransmittedOnce(world, since);
-  assertCalibratedTail(world.trace.createWindows(createOperationOf(world.trace, since), { since }));
+  assertCalibratedTail(world.trace.createWindows(createOperationOf(world.trace, since), { since }), { approvalHold: true });
   assert.equal(countOf(world.trace.events().slice(since), 'approve') > 0, true, 'the retry asked approval again');
 });

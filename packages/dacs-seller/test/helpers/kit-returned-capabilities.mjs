@@ -41,6 +41,7 @@ import { createNativePaymentEvidenceConsumer } from '../../src/dacs/native-payme
 import { createPaymentEvidencePass } from '../../src/dacs/payment-evidence-pass.mjs';
 import { createPaymentEvidenceWalletJournal, createSignedCreateJournal, paymentEvidenceWalletJournalOf } from '../../src/dacs/payment-evidence-wallet-journal.mjs';
 import { takeLease } from '../../src/dacs/process-lease.mjs';
+import { createApprovalHold, takeApprovalHold } from '../../src/devnet-demo/approval-hold.mjs';
 import { commitmentReader } from '../../src/dacs/purchase-protocol.mjs';
 import { admissionTransactionInternals } from '../../src/dacs/seller-admission-transaction.mjs';
 import { createSellerChallengeLedger } from '../../src/dacs/seller-challenge-ledger.mjs';
@@ -94,6 +95,9 @@ const journalOptions = (directory, name) => ({ path: join(directory, name), sign
  * The builders, in order: `[key, build(worlds)]`. `worlds` holds the fixtures the builders share, made once by `returnedCapabilities`.
  * A builder answers the capability its constructor returned.
  */
+// A hold over an approval attempt that recorded no request, with a stop check that answers false.
+const UNUSED_HOLD = Object.freeze({ requestText: '{"method":"sendTransaction"}', attempt: Object.freeze({ requests: [] }), stopped: () => false, settle: async () => {} });
+
 export function capabilityBuilders(t) {
   const signer = { claim: seller.claim, sign: seller.signBytes };
   const directory = () => privateDirectory(t);
@@ -215,6 +219,8 @@ export function capabilityBuilders(t) {
       claim: seller.claim, listingPin: w.context.pin, bootstrap: { current: () => null }, retainedJob: () => null, participantImplementations: { entriesFor: () => [] } })],
     ['src/dacs/process-lease.mjs#takeLease', () => onClose(takeLease(directory()))],
     ['src/dacs/host-stages.mjs#openSellerStages', (w) => w.session.stages],
+    ['src/devnet-demo/approval-hold.mjs#createApprovalHold', () => createApprovalHold(UNUSED_HOLD)],
+    ['src/devnet-demo/approval-hold.mjs#takeApprovalHold', () => takeApprovalHold(createApprovalHold(UNUSED_HOLD))],
     ['src/devnet-demo/artifact-anchor.mjs#createDevnetDemoArtifactAnchor', (w) => w.anchor.open()],
     ['src/devnet-demo/native-delivery.mjs#createDevnetDemoDeliveryCapability', (w) => w.delivery],
     ['src/devnet-demo/buyer-access.mjs#createOperatorBuyerAccess', () => createOperatorBuyerAccess({ openBuyerAccess: false, custodyBuyer: seller.claim })],

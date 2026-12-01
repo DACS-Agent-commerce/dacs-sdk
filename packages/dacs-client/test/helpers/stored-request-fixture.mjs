@@ -19,7 +19,9 @@ export const errorCode = code => error => error.code === code;
 
 /**
  * A purchase row with a retained Agreement plan, the real wire authentication and an in-process seller that
- * signs with the wire's `signWireResponse`. `clock` is injected: `sleep` advances it and the purchase clock.
+ * signs with the wire's `signWireResponse`. `clock` is injected, and `advance(ms)` moves it and the purchase clock.
+ * `records(holder, transaction, hostStop, readbackReplay)` and `client({ readbackReplay: true })` make the request records of a
+ * readback replay, which may send a held route's stored bytes again.
  */
 export async function storedWorld(t, { stage = 'agreement-signing', accepted = true, status = 'agreement_pending', paid = false, configureTerms, sessionSignerFor } = {}) {
   const made = await committedPurchase({ jobId: JOB, publicEndpoint: PUBLIC_ENDPOINT });
@@ -31,9 +33,10 @@ export async function storedWorld(t, { stage = 'agreement-signing', accepted = t
   const { transaction } = createSqlitePurchaseStore();
   let current = p.get(), time = 0;
   const holder = { get: () => current, set: next => { current = next; } };
-  const records = (target = holder, recordTransaction = transaction, hostStop) => createSellerRequestRecords({ db: p.db, ops: p.ops, transaction: recordTransaction, holder: target, now: () => w.state.time, hostStop });
-  const fetches = [], delays = [];
-  const clock = { now: () => time, async sleep(ms) { delays.push(ms); time += ms; w.state.time += ms; } };
+  const records = (target = holder, recordTransaction = transaction, hostStop, readbackReplay = false) => createSellerRequestRecords({ db: p.db, ops: p.ops,
+    transaction: recordTransaction, holder: target, now: () => w.state.time, hostStop, readbackReplay });
+  const fetches = [];
+  const clock = { now: () => time };
   const reply = async (init, status = 200, body = { status: 'complete' }) => {
     const { payload } = JSON.parse(Buffer.from(init.headers[wire.DACS_SELLER_HTTP_HEADER], 'base64url'));
     const text = JSON.stringify(body);
@@ -41,7 +44,7 @@ export async function storedWorld(t, { stage = 'agreement-signing', accepted = t
     return new Response(text, { status, headers: { 'content-type': 'application/json', [wire.DACS_SELLER_HTTP_HEADER]: header } });
   };
   // `stopped` gives the client the host stop check on its request records and its wire signer, as the protocol factory does.
-  const client = ({ respond = init => reply(init), stopped, requestRecords = records(holder, transaction, createHostStop(stopped)), ...options } = {}) => clientOverFetch({
+  const client = ({ respond = init => reply(init), stopped, readbackReplay = false, requestRecords = records(holder, transaction, createHostStop(stopped), readbackReplay), ...options } = {}) => clientOverFetch({
     url: PUBLIC_ENDPOINT, requestRecords, clock, commitOnSignature: true,
     authentication: stopped ? w.createSellerWireAuthentication({ ...w.options, evidence, assertNotStopped: requestRecords.assertNotStopped }) : auth,
     fetchImpl: async (_url, init) => { fetches.push(init); return respond(init); }, ...options
@@ -50,7 +53,7 @@ export async function storedWorld(t, { stage = 'agreement-signing', accepted = t
     const saved = p.get();
     return p.ops.transition(saved.id, saved.status, nextStatus, { state: { protocol: { ...saved.state.protocol, ...protocol, revision: (saved.state.protocol.revision ?? 0) + 1, progressGeneration: (saved.state.protocol.progressGeneration ?? saved.state.protocol.revision ?? 0) + 1 } }, event: 'test_progress', data: {} });
   };
-  return { w, p, made, holder, records, client, auth, reply, fetches, delays, clock, patch,
+  return { w, p, made, holder, records, client, auth, reply, fetches, clock, patch,
     advance(ms) { time += ms; w.state.time += ms; },
     restart() { p.reopen(); current = p.get(); },
     record(path) { return p.get().state.protocol.sellerRequests?.[path]; } };

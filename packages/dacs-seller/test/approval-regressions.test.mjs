@@ -295,7 +295,8 @@ for(const [label,end] of [['stop ends the wait',async(f,a,pending)=>{await f.p.s
 test('D-5 a second composer on the same ledger is not asked to approve a copy with open sign authority',async t=>{
  const f=await fixture(t,purchase,OVER_CAP),r=payDem();let prompts=0;const manual=()=>{prompts++;return true;};
  assert.equal(await composeSellerApproval({mode:'policy',policy:f.p,manual})(r),true);assert.equal(prompts,1);
- assert.equal(await composeSellerApproval({mode:'policy',policy:f.policyFor(),manual})(structuredClone(r)),false);
+ // The open sign line is contention the caller may ask again, never a refusal of these bytes.
+ await assert.rejects(composeSellerApproval({mode:'policy',policy:f.policyFor(),manual})(structuredClone(r)),error=>error.code==='approval_refused'&&error.reason==='sign-authorization-open');
  assert.equal(prompts,1);assert.equal((await f.read()).rows.filter(row=>row.signAuthorized).length,1);
 });
 test('(a) two held copies of one write: only the first manual answer gets sign authority',async t=>{

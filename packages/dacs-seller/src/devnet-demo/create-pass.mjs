@@ -52,7 +52,8 @@ export function currentAuthorizationFor({ held, revision }) {
 /**
  * Builds `{ runCreate }` over the host's kit boundary (`effectBoundary`, from createEffectBoundary), the finalized wallet
  * `session`, the host's `stopped()` check, the session pass's `feeCeilingOs` and the port's wall `clock`.
- * `runCreate({ operationId, lane, operationClass, currentAuthorization, approvalRef, k1Rev, debitOs }, work)`:
+ * `runCreate({ operationId, lane, operationClass, currentAuthorization, approvalRef, k1Rev, debitOs }, work)`, where `approvalRef`
+ * is the operator approval hold the artifact anchor's publish passes (approval-hold.mjs), or null for a write with no approval:
  * 1. runs the boundary's `withFence` for a 'seller-create' operation stamped with the binding's pin version (a paid write
  *    when `debitOs` is given), under the job context of `operationClass` and `currentAuthorization`;
  * 2. inside it takes the session's connection fence and, with nothing awaited in between, reads the kit pass's remaining

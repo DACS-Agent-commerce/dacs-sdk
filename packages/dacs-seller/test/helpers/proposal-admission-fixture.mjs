@@ -21,32 +21,33 @@ import {createNativePaymentEvidenceConsumer} from '../../src/dacs/native-payment
 // `ledger` is a function returning the challenge ledger the agent uses; by default one transport store lives as long as the fixture.
 // `vetMode` selects the records and capability the fixture builds: the TP-1 G3
 // orchestrator mode has the seller verify its own record (default: counterparty).
+// `seller` is the seller's `{ claim, signBytes }` (the protocol fixture's by default): it signs the Listing and the agent's records.
 export const ORCHESTRATOR_MODE='tp1-g3-orchestrator';
-export async function proposalAdmissionFixture(t,{assembled=false,maxJobs,expectedSizeBytes=1024,buyerRequirement=null,ledger=null,publicEndpoint=null,vetMode}={}){
+export async function proposalAdmissionFixture(t,{assembled=false,maxJobs,expectedSizeBytes=1024,buyerRequirement=null,ledger=null,publicEndpoint=null,vetMode,seller:sellerWallet=seller}={}){
  const dir=await mkdtemp(join(tmpdir(),'TEST-proposal-admission-'));t.after(()=>rm(dir,{recursive:true,force:true}));let time=NOW;const signed=[];const contexts=new Map();
  let store=null,generations=0;const storeDirectory=await mkdtemp(join(tmpdir(),'TEST-proposal-admission-ledger-'));t.after(()=>rm(storeDirectory,{recursive:true,force:true}));
  const openStore=()=>store=createSellerTransportStore({path:join(storeDirectory,'transport.sqlite'),now:()=>time,generation:'TEST-generation-'+ ++generations});
  if(ledger===null){openStore();t.after(()=>store.close());}
  const unreachable=()=>{throw new Error('TEST external effect');};
- const {signature,...listingDraft}=fixtureListing(seller,{now:NOW});
+ const {signature,...listingDraft}=fixtureListing(sellerWallet,{now:NOW});
  if(publicEndpoint!==null)listingDraft.seller.publicEndpoint=publicEndpoint;
  if(buyerRequirement!==null)listingDraft.buyerRequirement=structuredClone(buyerRequirement);
  if(expectedSizeBytes===null)delete listingDraft.offering.deliverable.expectedSizeBytes;
  else listingDraft.offering.deliverable.expectedSizeBytes=expectedSizeBytes;
- const listing=await core.signComponentArtifact(listingDraft,core.ARTIFACT_SEPARATORS.Listing,{signer:seller.claim,algorithm:'ed25519',sign:seller.signBytes}),admission=createSessionAdmissionFixture({seller:{claim:seller.claim,sign:seller.signBytes},buyer:{claim:buyer.claim,sign:buyer.signBytes},now:()=>time});
- const orchestrated=vetMode===ORCHESTRATOR_MODE,sellerParty={claim:seller.claim,sign:seller.signBytes};
+ const listing=await core.signComponentArtifact(listingDraft,core.ARTIFACT_SEPARATORS.Listing,{signer:sellerWallet.claim,algorithm:'ed25519',sign:sellerWallet.signBytes}),admission=createSessionAdmissionFixture({seller:{claim:sellerWallet.claim,sign:sellerWallet.signBytes},buyer:{claim:buyer.claim,sign:buyer.signBytes},now:()=>time});
+ const orchestrated=vetMode===ORCHESTRATOR_MODE,sellerParty={claim:sellerWallet.claim,sign:sellerWallet.signBytes};
  const resolveSeller=async({jobId})=>contexts.has(jobId)?{disposition:'present',value:structuredClone(contexts.get(jobId))}:{disposition:'indeterminate',reason:'TEST context unavailable'};
  const capability=mode=>createDemDeliveryContext({authority:'TEST-admission',vetMode:mode,resolveBuyer:async scope=>presentContextAnswer(scope),resolveSeller,...HOST_CONTEXT_CALLBACKS});
  // The key's roles as the host takes them. An agent built here signs with `config.signer` as it is when the agent opens
  // (`signing`), under one boundary whose history lasts as long as the fixture.
- const sellerSigner={claim:seller.claim,sign:bytes=>{signed.push(Buffer.from(bytes).toString());return seller.signBytes(bytes);}};
+ const sellerSigner={claim:sellerWallet.claim,sign:bytes=>{signed.push(Buffer.from(bytes).toString());return sellerWallet.signBytes(bytes);}};
  sellerSigner.integritySigner=integrityRoleOf(sellerSigner);
  sellerSigner.readOnlyAnswerSigner=readOnlyRoleOf(sellerSigner);
  // `stop.requested` is the boundary's stop check: set it to stop the seller.
  const stop={requested:false},{effectBoundary,dataDirectory:effectsDirectory}=testEffectBoundary({stopped:()=>stop.requested});
  const signingNow=()=>({effectSigner:config.signer,integritySigner:integrityRoleOf(config.signer),readOnlyAnswerSigner:readOnlyRoleOf(config.signer),effectBoundary});
  const config={get challengeLedger(){return ledger===null?store.challenges:ledger();},maxJobs,...vetMode===undefined?{}:{vetMode},signer:sellerSigner,listing,durableDirectory:dir,now:()=>time,
-  agreementAnchor:{source:'TEST-native',readAgreement:unreachable},nativeArtifactAnchor:{writer:seller.claim,publish:unreachable,readRetained:unreachable,verifyReceipt:unreachable},deliverableProducer:unreachable,deliverySchemaVerifier:{schemaUrl:listing.offering.deliverable.schemaUrl,verify:unreachable},railAuthority:railSteward().railAuthority(),sessionAdmission:admission.sessionAdmission,
+  agreementAnchor:{source:'TEST-native',readAgreement:unreachable},nativeArtifactAnchor:{writer:sellerWallet.claim,publish:unreachable,readRetained:unreachable,verifyReceipt:unreachable},deliverableProducer:unreachable,deliverySchemaVerifier:{schemaUrl:listing.offering.deliverable.schemaUrl,verify:unreachable},railAuthority:railSteward().railAuthority(),sessionAdmission:admission.sessionAdmission,
   nativePaymentEvidence:createNativePaymentEvidenceConsumer({rpcUrl:'http://127.0.0.1:1',anchorEvidence:unreachable,fetchImpl:unreachable}),demDeliveryContext:capability(vetMode),receiptFeeCeilings:RECEIPT_FEE_CEILINGS};
  const sourceUrl=new URL('../../src/dacs/seller-agent.mjs',import.meta.url),api=await privateModule(sourceUrl,[],source=>{
   if(!assembled&&source.includes('await respondToFixedPriceAgreementProposalDurable(')){
@@ -76,24 +77,24 @@ export async function proposalAdmissionFixture(t,{assembled=false,maxJobs,expect
  };
  // A started host admits the presentation over its wire: the signed challenge route, then the context route; an agent is admitted through its ledger.
  const hostPresentation=async(host,jobId)=>{const {hostBuyer}=await import('./host-context-client.mjs');return (await hostBuyer(host,listing,{jobId})).admit(jobId);};
- const input=async(agent,jobId=JOB,party=buyer,amend,challengeBuyer)=>({proposal:{},transportIdentity:{jobId,buyer:party.claim,seller:seller.claim},buyerIdentityBundle:typeof agent.url==='string'?await hostPresentation(agent,jobId):await admit(agent,jobId,party,amend,challengeBuyer)});
+ const input=async(agent,jobId=JOB,party=buyer,amend,challengeBuyer)=>({proposal:{},transportIdentity:{jobId,buyer:party.claim,seller:sellerWallet.claim},buyerIdentityBundle:typeof agent.url==='string'?await hostPresentation(agent,jobId):await admit(agent,jobId,party,amend,challengeBuyer)});
  // A presentation no challenge was ever attempted for: its nonce is one the ledger never issued, and nothing of it is admitted.
- const unadmitted=(jobId=JOB,party=buyer,amend)=>{const bundle=fixtureIdentityBundle(party,time);bundle.sessionNonce=randomBytes(32).toString('hex');amend?.(bundle);sign(party,bundle);return{proposal:{},transportIdentity:{jobId,buyer:party.claim,seller:seller.claim},buyerIdentityBundle:bundle};};
+ const unadmitted=(jobId=JOB,party=buyer,amend)=>{const bundle=fixtureIdentityBundle(party,time);bundle.sessionNonce=randomBytes(32).toString('hex');amend?.(bundle);sign(party,bundle);return{proposal:{},transportIdentity:{jobId,buyer:party.claim,seller:sellerWallet.claim},buyerIdentityBundle:bundle};};
  const proposal=async(agent,jobId=JOB,{synthetic=false,generatedAt=time,expiresAt,buyerRecord={},sellerRecord={},sellerBundle=listing.seller.identity}={})=>{
   const request=await input(agent,jobId,buyer,expiresAt===undefined?undefined:bundle=>{bundle.claims[0].expiresAt=expiresAt;});
   const base=agreementInput({jobId,listing,buyerBundle:request.buyerIdentityBundle,generatedAt});
   const buyerRef=await admission.vetRecord(jobId,buyer.claim,request.buyerIdentityBundle,{requirement:listing.buyerRequirement,...buyerRecord});
-  const sellerRef=await admission.vetRecord(jobId,seller.claim,sellerBundle,{requirement:SELLER_REQUIREMENT,...orchestrated?{verifier:sellerParty}:{},...sellerRecord});
+  const sellerRef=await admission.vetRecord(jobId,sellerWallet.claim,sellerBundle,{requirement:SELLER_REQUIREMENT,...orchestrated?{verifier:sellerParty}:{},...sellerRecord});
   const actual={...base,buyer:{...base.buyer,vetRecordRef:buyerRef},seller:{...base.seller,identityBundle:sellerBundle,vetRecordRef:sellerRef}};
-  const vetRequirements=[['buyer',buyer.claim,seller.claim,listing.buyerRequirement],['seller',seller.claim,orchestrated?seller.claim:buyer.claim,SELLER_REQUIREMENT]].map(([role,evaluatedParty,verifier,requirement])=>({vetRecordRef:actual[role].vetRecordRef,evaluatedParty,verifier,requirement,freshness:[],dealSpecific:[]}));
+  const vetRequirements=[['buyer',buyer.claim,sellerWallet.claim,listing.buyerRequirement],['seller',sellerWallet.claim,orchestrated?sellerWallet.claim:buyer.claim,SELLER_REQUIREMENT]].map(([role,evaluatedParty,verifier,requirement])=>({vetRecordRef:actual[role].vetRecordRef,evaluatedParty,verifier,requirement,freshness:[],dealSpecific:[]}));
   contexts.set(jobId,{input:structuredClone(actual),vetRequirements:structuredClone(vetRequirements)});
-  return proposalForInput(synthetic?base:actual);
+  return proposalForInput(synthetic?base:actual,sellerWallet.claim);
  };
  return{config,get signing(){return signingNow();},effectBoundary,effectsDirectory,stop,listing,dir,admission,signed,open,reopenAs,capability,input,unadmitted,proposal,contexts,advance:ms=>{time+=ms;},get store(){return store;},storePath:join(storeDirectory,'transport.sqlite'),reopenStore(){store.close();openStore();}};
 }
 
-export async function proposalForInput(input){
+export async function proposalForInput(input,sellerClaim=seller.claim){
  const plan=core.createFixedPriceAgreementSigningPlan(core.deriveFixedPriceAgreement(input)),buyerContribution=await core.createFixedPriceAgreementSignatureContribution(plan,'buyer',{party:buyer.claim,algorithm:'ed25519',sign:buyer.signBytes});
  const material={proposalVersion:'1',plan,buyerContribution},proposal={...material,proposalHash:core.sha256Hex(core.canonicalize(material))};
- return{proposal,transportIdentity:{jobId:input.jobId,planHash:plan.planHash,agreementHash:plan.agreementHash,buyer:buyer.claim,seller:seller.claim,proposalHash:proposal.proposalHash},buyerIdentityBundle:structuredClone(input.buyer.identityBundle)};
+ return{proposal,transportIdentity:{jobId:input.jobId,planHash:plan.planHash,agreementHash:plan.agreementHash,buyer:buyer.claim,seller:sellerClaim,proposalHash:proposal.proposalHash},buyerIdentityBundle:structuredClone(input.buyer.identityBundle)};
 }

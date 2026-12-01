@@ -29,15 +29,16 @@ test('the refusal-record hook passes the Listing\'s stop check through unchanged
 });
 
 test('a process stop raised at the Listing artifact CREATE\'s final barrier is refused by the Listing\'s own stop check, with no broadcast and no Listing receipt, after the retained Listing signature pass', async (t) => {
-  // The unchanged control in a fresh world here: its broadcastTx phase ends with the gate's final stop check and then the
-  // broadcast. The Listing's own check is not a test check, so it logs no `ca`. That stop call's index is the child's barrier.
+  // The unchanged control in a fresh world here: its broadcastTx phase ends with the gate's final stop check, the stop read of
+  // the approval hold's revision and then the broadcast. The Listing's own check is not a test check, so it logs no `ca`. The
+  // last stop call's index is the child's barrier.
   const { world } = await listingWorld(t);
   const since = world.trace.baseline();
   await listingPublisher(world)(listingDraft(world));
   const events = world.trace.events().slice(since);
   const read = events.lastIndexOf('kit-read', events.indexOf('node:broadcastTx'));
   const tail = events.slice(read + 1, events.indexOf('node:broadcastTx') + 1).filter((event) => !event.startsWith('node:') || event === 'node:broadcastTx');
-  assert.deepEqual(tail, ['stop', 'node:broadcastTx'], 'the control\'s broadcastTx tail after its kit read');
+  assert.deepEqual(tail, ['stop', 'stop', 'node:broadcastTx'],'the control\'s broadcastTx tail after its kit read');
   const index = world.trace.finalStopIndex('broadcastTx');
 
   const reverting = process.env.SELLER_REFUSAL_REVERT === 'listing';
