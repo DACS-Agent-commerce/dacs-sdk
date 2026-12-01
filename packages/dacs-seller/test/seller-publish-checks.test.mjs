@@ -50,14 +50,14 @@ describe('through publish over the real seller session: the boundary\'s failure 
   });
 
   test('the boundary\'s pass and failure vectors through the kit composition', async (t) => {
-    // Each vector is set by the anchor's caller check, the last step before the intent is stored and runCreate starts, so
-    // the anchor's own reads have already passed. The kit pre-check refuses before the in-pass approval.
+    // Each vector is set by the anchor's caller check on its second ask, the last step before runCreate starts, so the
+    // anchor's own reads and the approval, which runs before the pass, have already passed. The kit pre-check refuses.
     await authorizedControl(t);
     for (const vector of FENCE_VECTORS) {
-      let stopAnswer = () => false;
+      let stopAnswer = () => false, asked = 0;
       const { world, session, listing } = await listingWorld(t, { stopped: () => stopAnswer() });
       const since = world.trace.baseline();
-      const authorize = () => { stopAnswer = vector.arrange({ t, world }) ?? stopAnswer; return true; };
+      const authorize = () => { asked += 1; if (asked === 2) stopAnswer = vector.arrange({ t, world }) ?? stopAnswer; return true; };
       const outcome = await outcomeOf(publishListing(world, listing, () => true, { authorize }));
       guard.setKitOperationGuardForTest('testnet-tp1');
       const events = world.trace.events().slice(since);
@@ -67,8 +67,8 @@ describe('through publish over the real seller session: the boundary\'s failure 
         continue;
       }
       assertOwnRefusal(outcome, vector.refusal, { trace: world.trace, since });
-      assert.deepEqual({ approvals: countOf(events, 'approve'), kitReads: countOf(events, 'kit-read') }, { approvals: 0, kitReads: vector.kitReads },
-        `${vector.name}: nothing was asked and S = ${vector.kitReads}`);
+      assert.deepEqual({ approvals: countOf(events, 'approve'), signs: countOf(events, 'sign'), kitReads: countOf(events, 'kit-read') }, { approvals: 1, signs: 0, kitReads: vector.kitReads },
+        `${vector.name}: the approval was asked once, nothing was signed and S = ${vector.kitReads}`);
       assert.equal((await intentOf(session, listing))?.stage, 'intent', `${vector.name}: the intent stays askable`);
     }
   });
@@ -149,14 +149,15 @@ describe('through publish over the real seller session: the boundary\'s failure 
   });
 });
 
-// Each vector set at the anchor's caller check. `arrange` changes the world there and may return the stop check's new answer;
+// Each vector set at the anchor's caller check, on its second ask. `arrange` changes the world there and may return the stop check's new answer;
 // `refusal` is the kit pre-check's code (null for a vector that passes) and `kitReads` the admission reads it made.
 const FENCE_VECTORS = Object.freeze([
   { name: 'the guard turned off', refusal: 'kit_operation_guard_off', kitReads: 0, arrange: ({ t }) => { guardOff(t); } },
   { name: 'stopped', refusal: 'seller_stopped', kitReads: 0, arrange: () => () => true },
   { name: 'a throwing stop check', refusal: 'stop_check_failed', kitReads: 0, arrange: () => () => { throw new Error('TEST-stop-check-failed'); } },
   { name: 'a stop check answering a string', refusal: 'stop_check_invalid', kitReads: 0, arrange: () => () => 'TEST-not-a-boolean' },
-  { name: 'a stop check answering a promise of false', refusal: null, arrange: () => () => Promise.resolve(false) },
+  // The approval hold reads the stop check synchronously, so after the approval an answer that is not exactly false ends it.
+  { name: 'a stop check answering a promise of false', refusal: 'write-fee-cap', kitReads: 0, arrange: () => () => Promise.resolve(false) },
   { name: 'another chain\'s authority', refusal: 'tp1_connection_unverified', kitReads: 1, arrange: ({ world }) => { answerAsOtherChain(world.node); } },
 ]);
 
@@ -202,11 +203,12 @@ function assertNoTransmission(world, since, when) {
   assert.deepEqual(['approve', ...RECOVERY_EFFECTS].map((name) => countOf(events, name)), [0, 0, 0, 0, 0], `${when}: ${events.join(' ')}`);
 }
 
-// Asserts that the CREATE after `since` refused in its sign phase's synchronous run: S = 1, F(sign) = 1, no signature.
+// Asserts that the CREATE after `since` refused in its sign phase's synchronous run: S = 1, F(sign) = 1, no signature. The
+// pass carries the approval hold, so its final stop check is followed by the hold's own check before the kit's.
 function assertSignPhaseRefusal(world, since, name) {
   const events = world.trace.events().slice(since), read = events.lastIndexOf('kit-read');
   assert.equal(countOf(events, 'kit-read'), 2, `${name}: S = 1 and F(sign) = 1`);
-  assert.deepEqual(events.slice(read + 1).filter((event) => ['stop', 'ca', 'sign'].includes(event)).slice(0, 2), ['stop', 'ca'],
+  assert.deepEqual(events.slice(read + 1).filter((event) => ['stop', 'ca', 'sign'].includes(event)).slice(0, 3), ['stop', 'stop', 'ca'],
     `${name}: the kit's check right after the final stop check refused: ${events.join(' ')}`);
 }
 
