@@ -37,6 +37,21 @@ export function settleOnAbort(pending, signal, discardLate = () => {}) {
 
 const unavailable = (message, cause) => Object.assign(new OutboundError('unavailable', message), { cause });
 
+/** Largest delay `setTimeout`, `setInterval`, and `AbortSignal.timeout` actually wait (2^31 - 1). */
+export const MAX_TIMER_MS = 2_147_483_647;
+
+/** Node stores a timer delay in a signed 32-bit integer. A finite delay above
+ * that overflows and the timer fires after 1 ms, so a long deadline becomes
+ * immediate. Clamp into 1..2147483647. A non-finite value is not a delay and throws.
+ */
+export function clampTimerMs(ms) {
+  if (typeof ms !== 'number' || !Number.isFinite(ms)) throw new TypeError('timer delay must be a finite number');
+  const delay = Math.trunc(ms);
+  if (delay < 1) return 1;
+  if (delay > MAX_TIMER_MS) return MAX_TIMER_MS;
+  return delay;
+}
+
 // Every exit reports one shape: the caller's abort reason first, then this
 // request's own timeout, else the failure found at that exit.
 function settled({ signal, timeout }, error) {
@@ -85,7 +100,7 @@ export async function fetchBoundedJson(url, { fetchImpl = globalThis.fetch, meth
   const target = new URL(url);
   if (expectedOrigin && target.origin !== expectedOrigin) throw new OutboundError('invalid', 'request left the configured origin');
   signal?.throwIfAborted();
-  const stop = { signal, timeout: AbortSignal.timeout(timeoutMs) };
+  const stop = { signal, timeout: AbortSignal.timeout(clampTimerMs(timeoutMs)) };
   const cancellation = signal ? AbortSignal.any([stop.timeout, signal]) : stop.timeout;
   let response;
   try {
@@ -146,7 +161,7 @@ export async function fetchBoundedJson(url, { fetchImpl = globalThis.fetch, meth
  */
 export async function observeWithDeadline(read, { timeoutMs, signal } = {}) {
   const deadline = new AbortController();
-  const timer = setTimeout(() => deadline.abort(new OutboundError('timeout', 'host chain read timed out')), timeoutMs);
+  const timer = setTimeout(() => deadline.abort(new OutboundError('timeout', 'host chain read timed out')), clampTimerMs(timeoutMs));
   const cancellation = signal ? AbortSignal.any([deadline.signal, signal]) : deadline.signal;
   try {
     cancellation.throwIfAborted();

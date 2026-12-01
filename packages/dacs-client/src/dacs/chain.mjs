@@ -7,7 +7,7 @@
 // delegated to the SDK's observePayDemTransferCore.
 import { createPayDemSellerObserver } from '@kynesyslabs/dacs/seller';
 import { DEMOS_CCI_RESPONSE_LIMITS, assertDemosCciResponseBounds } from '@kynesyslabs/dacs/identity';
-import { fetchBoundedJson, OutboundError } from '../util/http.mjs';
+import { clampTimerMs, fetchBoundedJson, OutboundError, settleOnAbort } from '../util/http.mjs';
 import { normalizeDemosAddress } from '../signatures.mjs';
 
 const LOCATOR = /^stor-[0-9a-f]{40}$/;
@@ -74,6 +74,7 @@ export function balanceOsFromNode(value, encoding) {
 const chainIdentityOf = (value) => (typeof value === 'string' ? CHAIN_IDENTITY.exec(value.trim().toLowerCase())?.[1] ?? null : null);
 
 export function createDemosChainReader({ rpcUrl, network, pinnedIdentity = null, timeoutMs = 10000, fetchImpl = globalThis.fetch }) {
+  const delay = clampTimerMs(timeoutMs);
   const base = rpcUrl.replace(/\/$/, '');
   const origin = new URL(base).origin;
   const loopback = LOOPBACK_HOSTS.has(new URL(base).hostname);
@@ -91,7 +92,7 @@ export function createDemosChainReader({ rpcUrl, network, pinnedIdentity = null,
       signal,
       method: 'POST',
       body: { method: 'nodeCall', params: [{ message, data }] },
-      timeoutMs,
+      timeoutMs: delay,
       maxBytes: 4 * 1024 * 1024,
       expectedOrigin: origin,
     });
@@ -148,7 +149,7 @@ export function createDemosChainReader({ rpcUrl, network, pinnedIdentity = null,
     try {
       body = await fetchBoundedJson(`${base}/storage-program/${locator}`, {
         fetchImpl: observingFetch,
-        timeoutMs,
+        timeoutMs: delay,
         maxBytes: 256 * 1024,
         expectedOrigin: origin,
       });
@@ -223,13 +224,13 @@ export function createDemosChainReader({ rpcUrl, network, pinnedIdentity = null,
   // nothing. (Older 4.0.12 source signed every call.) Whether a given live
   // Demos node answers this unsigned read is NOT verified here.
   const UNSIGNED_SDK_HEADERS = Object.freeze({ identity: 'ed25519:', signature: '', timestamp: '' });
-  async function getIdentities(address, { timeoutMs: readTimeoutMs = timeoutMs } = {}) {
+  async function getIdentities(address, { timeoutMs: readTimeoutMs = delay } = {}) {
     const payload = await fetchBoundedJson(base, {
       fetchImpl: observingFetch,
       method: 'POST',
       body: { method: 'gcr_routine', params: [{ method: 'getIdentities', params: [normalizeDemosAddress(address)] }] },
       headers: UNSIGNED_SDK_HEADERS,
-      timeoutMs: Math.min(timeoutMs, readTimeoutMs),
+      timeoutMs: Math.min(delay, readTimeoutMs),
       maxBytes: DEMOS_CCI_RESPONSE_LIMITS.maxEncodedBytes,
       expectedOrigin: origin,
     });
@@ -244,16 +245,19 @@ export function createDemosChainReader({ rpcUrl, network, pinnedIdentity = null,
     return payload;
   }
 
-  const transferObserver = (fetcher) => createPayDemSellerObserver({ rpc: base, timeoutMs, maxResponseBytes: 4 * 1024 * 1024, fetchImpl: fetcher });
+  const transferObserver = (fetcher) => createPayDemSellerObserver({ rpc: base, timeoutMs: delay, maxResponseBytes: 4 * 1024 * 1024, fetchImpl: fetcher });
   const observer = transferObserver(observingFetch);
 
   // Each request keeps its own timeoutMs; there is no whole-observation
   // deadline. A caller's signal is added to every request of a per-call
-  // observer; once aborted, the observation rejects with its reason.
+  // observer. The wait itself ends when that signal aborts, even if the
+  // fetch ignores it, and the rejection is the caller's reason.
   async function observeTransfer(hash, { signal } = {}) {
     if (!signal) return observer.observeDemosTransfer(hash);
     signal.throwIfAborted();
-    const result = await transferObserver((input, init) => observingFetch(input, { ...init, signal: AbortSignal.any([init.signal, signal]) })).observeDemosTransfer(hash);
+    const result = await settleOnAbort(transferObserver((input, init) => observingFetch(input, {
+      ...init, signal: init?.signal ? AbortSignal.any([init.signal, signal]) : signal,
+    })).observeDemosTransfer(hash), signal);
     signal.throwIfAborted();
     return result;
   }
