@@ -161,11 +161,11 @@ test('a runCreate refusal after publish stored its intent makes no CREATE, and t
   const f = await anchorFixture();
   f.controls.runCreate = refusingRunCreate;
   await assert.rejects(f.publish(f.open(), FIXTURE_JOB), { code: 'seller_stopped' });
-  assert.equal(f.captured.length, 0, 'the wallet was never asked');
+  assert.equal(f.captured.length, 1, 'the wallet was asked only for its approval, before the pass');
   assert.deepEqual([...f.journal.rows.values()].map(({ stage }) => stage), ['intent'], 'only the intent is stored');
   f.controls.runCreate = undefined;
   await f.publish(f.open(), FIXTURE_JOB);
-  assert.deepEqual(f.captured.map(({ transaction }) => transaction.content.nonce), [1], 'the retry asked the wallet once, from the nonce the refused attempt never used');
+  assert.deepEqual(f.captured.map(({ transaction }) => transaction.content.nonce), [1, 1], 'the retry asked the wallet once more, from the nonce the refused attempt never used');
 });
 
 test('a runCreate stop refusal before a retained CREATE\'s resend leaves the read answering its readback, records no recovery intent and sends nothing, so the one resend stays open for the next read', async () => {

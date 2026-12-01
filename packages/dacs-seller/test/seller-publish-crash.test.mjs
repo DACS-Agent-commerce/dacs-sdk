@@ -104,7 +104,7 @@ test('each kill-point trigger runs at its own event, before the read, signature,
   });
   assert.equal((await publishListing(world, listing, () => true)).status, 'present');
   assert.equal(atRead?.index, atRead.events.length - 1, 'the callback ran with its kit read the last logged event');
-  assert.deepEqual(['approve', 'sign', 'rpc-sign'].map((name) => countOf(atRead.events.slice(since), name)), [0, 0, 0], 'nothing was asked or signed before it');
+  assert.deepEqual(['approve', 'sign', 'rpc-sign'].map((name) => countOf(atRead.events.slice(since), name)), [1, 0, 0], 'the approval was asked before the pass, and nothing was signed before the read');
   assert.ok(atRead.nodeReads.includes('getAddressNonce'), 'the anchor\'s own reads ran before it');
   const intent = [...await atRead.rows].map(([, row]) => row).find((row) => row?.input?.logicalAddress === listing.logicalAddress);
   assert.equal(intent?.stage, 'intent', 'the anchor had stored its intent');
@@ -161,14 +161,14 @@ test('a process killed between the stored intent and the wallet request leaves a
   const killed = sinceMark(run.events, 'publish');
   assert.deepEqual(killed.slice(-2), ['kit-read', 'mark:cut:crash-1'], 'the child died at its admission read');
   assert.equal(countOf(killed, 'kit-read'), 1, 'it was the publish\'s first kit read');
-  assert.deepEqual(countsOf(killed), countsOf([]), 'nothing was asked, signed or sent before it');
+  assert.deepEqual(countsOf(killed), { ...countsOf([]), approve: 1 }, 'the approval was asked before the pass; nothing was signed or sent before the read');
 
   const { world, session, listing } = await restartedWorld(t, run);
   assert.equal((await intentOf(session, listing))?.stage, 'intent', 'the killed publish left its intent');
   const since = world.trace.baseline();
   assert.equal((await publishListing(world, listing, () => true)).status, 'present');
   const restarted = world.trace.events().slice(since);
-  assert.deepEqual(countsOf([...killed, ...restarted]), { approve: 1, sign: 1, 'rpc-sign': 0, 'node:confirmTx': 1, 'node:broadcastTx': 1 }, 'one CREATE across both processes');
+  assert.deepEqual(countsOf([...killed, ...restarted]), { approve: 2, sign: 1, 'rpc-sign': 0, 'node:confirmTx': 1, 'node:broadcastTx': 1 }, 'one CREATE across both processes; the restarted publish asks its approval again');
   assert.equal(chainOf(run.stateFile).applied.length, 1, 'the chain holds one applied transaction');
 });
 

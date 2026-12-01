@@ -689,7 +689,8 @@ test('a waived write is a ledger authorization: it counts against maxWritesPerHo
  // Its wallet nonce is held: no other request for it is signed, by a retained or a session approval.
  const sameNonce=evidence({job:JOBS[4],nonce:2}),signs=(await signLines(fixture.evidencePath)).length;
  await assert.rejects(policy.authorizeRetained(sameNonce),error=>error.code==='approval_refused'&&error.reason==='sign-authorization-open');
- assert.equal(await fixture.compose(fixture.restart())(sameNonce),false);assert.equal((await signLines(fixture.evidencePath)).length,signs);
+ await assert.rejects(fixture.compose(fixture.restart())(sameNonce),error=>error.code==='approval_refused'&&error.reason==='sign-authorization-open');
+ assert.equal((await signLines(fixture.evidencePath)).length,signs);
  // After a restart nothing is lost with the process.
  const restarted=fixture.compose(fixture.restart(),()=>assert.fail('the operator was asked after a restart'));
  assert.deepEqual(await restarted.retained.open(waived.requestText),bindingOf(waived));

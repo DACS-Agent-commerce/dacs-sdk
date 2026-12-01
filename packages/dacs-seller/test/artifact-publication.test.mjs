@@ -166,7 +166,8 @@ test('publication snapshots each journal a constant number of times as unsigned 
       journal.entries = async () => { scans++; return entries(); };
     }
     await f.publish(f.open(), JOB);
-    assert.ok(scans <= 12, `${count} historical rows caused ${scans} scans`);
+    // Phase 2, after the approval, determines the nonce again: a fixed number of scans more, whatever the history.
+    assert.ok(scans <= 16, `${count} historical rows caused ${scans} scans`);
   }
 });
 

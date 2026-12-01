@@ -306,10 +306,12 @@ test('a wallet message signature whose record is not saved is not released, and 
   }
 });
 
-test('a signed request whose answer is lost is retried with the saved body and a fresh signature', async t => {
+test('a signed request whose answer is lost is sent again by a readback replay with the saved body and a fresh signature', async t => {
   const s = await storedWorld(t);
   let sent = 0;
-  const answer = await s.client({ respond: init => { if (++sent === 1) throw new Error('TEST-lost-answer'); return s.reply(init); } }).propose(bodyFor(PATHS.proposals));
+  const respond = init => { if (++sent === 1) throw new Error('TEST-lost-answer'); return s.reply(init); };
+  await assert.rejects(s.client({ respond }).propose(bodyFor(PATHS.proposals)), error => error.answerClass === 'unknown');
+  const answer = await s.client({ respond, readbackReplay: true }).propose(bodyFor(PATHS.proposals));
   assert.deepEqual(answer, { status: 'complete' });
   assert.equal(s.fetches.length, 2);
   assert.equal(s.fetches[0].body, s.fetches[1].body, 'the saved body is sent again');

@@ -192,6 +192,29 @@ test('a lost ordinary commitment answer holds at agreement anchored until the re
   assert.deepEqual(paymentEffects(pointerOnly), NO_PAYMENT);
 });
 
+test('a forward Agreement submit after a lost commit answer sends nothing, reads no chain and saves no receipt-less commitment; recheck replays the commit request and opens exactly one payment', async (t) => {
+  const world = await receiptWorld(t);
+  world.seller.drop = true;
+  await world.commit();
+  assert.equal(protocolOf(world).sellerRequests['/dacs/v1/commitments'].lastClass, 'unknown');
+  // A chain that would verify the commitment by itself must not be asked: that would save it without the seller receipt.
+  world.seller.drop = false;
+  world.readback.verifiesWithoutAnswer = true;
+  const [requests, reads] = [world.effects.commitRequests, world.readback.reads];
+  const refused = await world.commit();
+  assert.deepEqual([world.effects.commitRequests, world.readback.reads], [requests, reads]);
+  assert.equal(refused.state.protocol.stage, 'agreement-anchored');
+  assert.equal(refused.state.protocol.attempts.at(-1).step, 'commit-request');
+  assert.equal(Object.hasOwn(protocolOf(world), 'sellerReceipt'), false);
+  const recovered = await world.retry();
+  assert.equal(world.effects.commitRequests, requests + 1);
+  assert.equal(recovered.state.protocol.stage, 'seller-committed');
+  assert.deepEqual(recovered.state.protocol.sellerReceipt, world.receiptFor(osText(EXACT_SUM_OS)));
+  assert.ok((await world.approve()).payload);
+  await world.pay();
+  assert.deepEqual(paymentEffects(world), { payloads: 1, guards: 1, signatures: 1 });
+});
+
 test('a restart rechecks the retained receipt before handoff and before the one time wallet guard', async (t) => {
   const world = await receiptWorld(t);
   await world.commit();
