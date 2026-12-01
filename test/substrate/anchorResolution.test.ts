@@ -52,6 +52,16 @@ describe("classifyAnchorResolution (#70 — lookup failure is not absence)", () 
     expect(r.status).toBe("indeterminate");
   });
 
+  test("absent: a readable candidate with no owner is not an unread failure", () => {
+    // DemosAdapter records this outcome when the read succeeds and carries no
+    // owner. The candidate was readable, so classification stays absent.
+    const r = classifyAnchorResolution(
+      [{ address: "stor-empty", owner: null, error: false }],
+      OWNER,
+    );
+    expect(r).toEqual({ status: "absent" });
+  });
+
   test("INDETERMINATE: duplicate writer-owned programs cannot be selected safely", () => {
     const r = classifyAnchorResolution(
       [
@@ -61,6 +71,22 @@ describe("classifyAnchorResolution (#70 — lookup failure is not absence)", () 
       OWNER,
     );
     expect(r.status).toBe("indeterminate");
+  });
+
+  test("multiple writer-owned programs take precedence over an unread candidate", () => {
+    // The multiple-owner reason is decided before the unread-candidate reason.
+    const r = classifyAnchorResolution(
+      [
+        { address: "stor-mine-1", owner: OWNER, error: false },
+        { address: "stor-unread", owner: null, error: true },
+        { address: "stor-mine-2", owner: OWNER, error: false },
+      ],
+      OWNER,
+    );
+    expect(r).toEqual({
+      status: "indeterminate",
+      reason: "multiple programs with the same name are owned by the expected writer",
+    });
   });
 
   test("INDETERMINATE: an owner match cannot hide another unreadable candidate", () => {
