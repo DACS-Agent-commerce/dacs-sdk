@@ -330,18 +330,25 @@ function verifiedPayload(value, seller) {
   return payload;
 }
 
+// A frame of the CREATE pass's own authorization check (`currentAuthorizationFor`), which runs the job's checks right before a
+// CREATE is signed and sent. The answer builders and the routes never call through it.
+const CREATE_CHECK_FRAME = /create-pass\.mjs:\d+:\d+/;
+
 /**
- * Records the code and message of every SellerAgentError the seller builds from this call until `stop()` or the end of `t`, in order.
- * The routes answer a CREATE that was refused after its confirmTx as an uncertain outcome and keep no cause, so the refusal's own
- * code is read where the agent builds it. Returns `{ refusals, stop }`; `stop()` ends the recording and returns the list.
+ * Records the code and message of every SellerAgentError built inside a CREATE pass's authorization check from this call until
+ * `stop()` or the end of `t`, in order. The journals and the routes keep an uncertain outcome for a CREATE refused after its
+ * confirmTx (`outcome_unknown`) and no cause, so the cause is read where the check itself refuses. An error the seller builds
+ * elsewhere while the CREATE ends, as its answer builder does, is not recorded. Returns `{ refusals, stop }`; `stop()` ends the
+ * recording and returns the list.
  */
-export function recordSellerRefusals(t) {
-  const refusals = [], { prototype } = SellerAgentError;
+export function recordCreateCheckRefusals(t) {
+  const refusals = [], { prototype } = SellerAgentError, limit = Error.stackTraceLimit;
+  Error.stackTraceLimit = 100;
   Object.defineProperty(prototype, 'code', { configurable: true, set(code) {
     Object.defineProperty(this, 'code', { value: code, writable: true, configurable: true, enumerable: true });
-    refusals.push({ code, message: this.message });
+    if (CREATE_CHECK_FRAME.test(this.stack)) refusals.push({ code, message: this.message });
   } });
-  const stop = () => { delete prototype.code; return refusals; };
+  const stop = () => { delete prototype.code; Error.stackTraceLimit = limit; return refusals; };
   t.after(stop);
   return { refusals, stop };
 }
