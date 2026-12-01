@@ -292,7 +292,7 @@ test('the unchanged authorized control transmits once on the seller-role Vet, th
     assert.equal(sent.confirmed[0].hash, sent.broadcast[0].hash, `${lane} sent the transaction it confirmed`);
     const create = createAt(world, logicalAddress, approvals);
     assert.match(create.operationId, /^demo\/artifact\//, `${lane}'s transaction signature ran in its CREATE's pass`);
-    assert.equal(create.approvedUnder, create.operationId, `${lane}'s approval was asked inside its CREATE's pass`);
+    assert.equal(create.approvedUnder, null, `${lane}'s approval was asked before its CREATE's pass, under no operation id`);
     assert.deepEqual(create.window.filter((event) => EFFECTS.has(event) || SIGNER_CLASSES.includes(event)), ['approve', 'sign', 'node:confirmTx', 'node:broadcastTx'],
       `${lane}'s CREATE window holds one approval, one signature and one transmission, and no agent or Vet signature`);
     if (at < 2) {
