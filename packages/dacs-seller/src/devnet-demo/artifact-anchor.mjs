@@ -42,8 +42,9 @@ import {
 import { createDemosSr2Adapter, createInMemoryDemosSr2Journal, demosSr2TxRef } from '../dacs/demos-sr2-adapter.mjs';
 import { buildStorageProgramCreatePayload, deriveStorageAddress, MAX_STORAGE_ARTIFACT_BYTES } from '../dacs/wallet-transactions.mjs';
 import { addressForClaim, verifyDemosSignature } from '../dacs/demos-claims.mjs';
-import { nativeWalletLaneKey } from '@kynesyslabs/dacs-client/wallet/effect-history';
 import { assertKitOperationAdmitted, kitOperationAdmitted } from '../kit-operation-guard.mjs';
+import { resumeRetainedCreate } from './retained-resume.mjs';
+export { LISTING_RESUME_ACTION } from './retained-resume.mjs';
 import { readStopPredicate } from '../kill-switch.mjs';
 import {
   DEVNET_AGREEMENT_PROFILE,
@@ -87,11 +88,6 @@ const UNSENT_RECOVERY_STAGE='unsent';
 const STOP_REFUSALS=new Set(['seller_stopped','writes_stopped']);
 /** The kit effect boundary's lane of every wallet CREATE and resend this anchor runs through runCreate. */
 export const SELLER_WALLET_LANE='seller-wallet';
-/**
- * The value only the Listing publication resume passes as `explicit` to the anchor's `resumeRetained`. It grants nothing
- * without the composed anchor, whose resume still checks the retained row, its history and the caller's authorization.
- */
-export const LISTING_RESUME_ACTION=Object.freeze({});
 // The refusal of a read's resend options, or null when they are usable.
 const resendOptionsRefusal=({resend,authorizeResend})=>typeof resend!=='boolean'?RESEND_OPTION_REFUSED:resend&&typeof authorizeResend!=='function'?RESEND_UNAUTHORIZED:null;
 // The nonce reply has a byte cap before decoding in the source, and a
@@ -195,8 +191,7 @@ export function createDevnetDemoArtifactAnchor(options) {
 // answers stopped, a read stays readback only and starts no resend; a TypeError without it.
 // options.qualify: the seller composition's node qualification step ({phase}). Publish and
 // the recovery resend await it as a preflight; the effect gate checks again inside each pass.
-// options.withheldReopen: the seller wallet's `{register, reopen, eligibility}` reopen of a withheld CREATE broadcast, which
-// only resumeRetained reaches; a TypeError without its three members.
+// options.withheldReopen: the wallet's {register, reopen, eligibility}, reached only by resumeRetained; a TypeError without them.
 function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,signer,buyerAccess=null,now=()=>Date.now(),vetMode:vetModeOption,binding,observeIdentity,runCreate,stopped,qualify,withheldReopen},ports={}) {
   const vetMode=sellerFulfilmentVetModeOf(vetModeOption);
   if(vetMode===null) throw new TypeError('unsupported Vet mode');
@@ -734,47 +729,6 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
       return observe(clone(retained.input),retained,undefined,{fresh,resend,authorizeResend});
     });
   }
-  // The explicit resume of a retained signed CREATE whose first broadcast was withheld before it could reach the node. Only
-  // `explicit === LISTING_RESUME_ACTION` with a Listing is accepted. Under the publication locks it requires the retained row
-  // (not verified, not proven unsigned), its unique authenticated projection bound to the row's input, a qualified node, a
-  // history the client classifies 'never-transmitted' and `currentAuthorization()` answering true; then, in one runCreate pass
-  // ('job-resume', no approval), the wallet's reopen sends the identical retained transaction once. Every refusal before the
-  // pass is thrown with its code and writes nothing. It resolves what the passive readback (observe) resolves.
-  async function resumeRetained({logicalAddress,artifactKind,explicit,currentAuthorization}={}) {
-    assertKitOperationAdmitted('resumeRetained');
-    if(!kinds.has(artifactKind)||typeof currentAuthorization!=='function'||!signRpc) fail('invalid','a resume needs a published kind, the caller\'s current-authorization check and an RPC signer; nothing was read or sent');
-    if(explicit!==LISTING_RESUME_ACTION||artifactKind!=='Listing') fail('not-authorized','only the explicit Listing resume may send a retained CREATE again; nothing was read or sent');
-    return underPublicationLocks(logicalAddress,async()=>{
-      const retained=await retainedResumable(logicalAddress,artifactKind);
-      const hash=await retainedHash(retained.input,retained),projection=hash?await publicProjection(hash):null;
-      if(!projection||!projectionAuthentic(projection,{transactionRef:{value:hash}})) fail('indeterminate','the retained CREATE has no unique authenticated signed projection; nothing was sent');
-      if(projection.content.from!==owner||canonicalize(createBinding(projection))!==canonicalize(createBinding(retained.transaction))
-        ||canonicalize(projection.content.data?.[1]?.data)!==canonicalize(retained.input.artifact)) fail('invalid','the retained signed CREATE differs from its intent; nothing was sent');
-      try { await qualify({phase:'recovery'}); }
-      catch(cause) { throw Object.assign(new Error('the node is not qualified for this resume; nothing was sent',{cause}),{code:'deployment_unqualified'}); }
-      const scope={operationId:keyFor(logicalAddress),lane:nativeWalletLaneKey(sourceCapability.pins,owner),hash};
-      const {status,cause}=await withheldReopen.eligibility(scope);
-      if(status!=='never-transmitted') throw Object.assign(new Error(`the retained CREATE is not proven withheld (${status}); nothing was sent`,cause===undefined?undefined:{cause}),{code:'resume_not_eligible',eligibility:status});
-      if(currentAuthorization()!==true) throw Object.assign(new Error('the caller withdrew this resume; nothing was sent'),{code:'not-authorized',reason:'authorization-withdrawn'});
-      const reopened=await runCreate({operationId:scope.operationId,lane:SELLER_WALLET_LANE,operationClass:'job-resume',currentAuthorization},({guardedSigner})=>{
-        const capability=withheldReopen.register({...scope,operationClass:'job-resume',currentAuthorization});
-        return withheldReopen.reopen({capability,signRpc:guardedSigner(signRpc)});
-      });
-      return observe(clone(retained.input),{...retained,hash},reopened?.writeProof,{fresh:true});
-    });
-  }
-  // The retained row a resume may send, read as readRetained reads it; a row that is absent, out of scope, proven unsigned,
-  // denied, closing or already verified is refused, and nothing is written.
-  async function retainedResumable(logicalAddress,artifactKind) {
-    const retained=await journal.get(keyFor(logicalAddress));
-    if(!retained) fail('not_resumable','no seller-owned demo CREATE intent');
-    if(retained.input?.artifactKind!==artifactKind||retained.input?.writer!==claim||retained.input?.logicalAddress!==logicalAddress) fail('rejected','retained demo CREATE scope differs');
-    authorizeRetained(retained);
-    if(artifactKind==='CompositeVerificationRecord'&&!artifactValid(artifactKind,retained.input.artifact,claim,retained.input.verifier??claim,vetMode)) fail('rejected','retained demo CREATE is not valid in this anchor\'s Vet mode');
-    if(await signedNothing(logicalAddress,retained)||['closing','denied','unsigned'].includes(retained.stage)) fail('not_resumable','the retained CREATE signed nothing or was refused before signing');
-    if(retained.stage==='verified') throw Object.assign(new Error('the retained CREATE is already verified; nothing was sent'),{code:'not_resumable',reason:'already-verified'});
-    return retained;
-  }
   // The original public signed CREATE of one of this seller's own verified
   // writes, offered to a buyer only as bytes it authenticates on chain itself.
   // Local lookup only: no read, wallet request or journal write. Like every
@@ -840,5 +794,6 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
     if(cacheable&&verdict==='invalid') immutable.delete(cacheKey);
     return verdict;
   }
-  return Object.freeze({source:'dacs-devnet-demo-native-artifacts/v1',authority:sourceCapability.demoArtifactPublication.authority,writer:claim,vetMode,publish,read,readRetained,resumeRetained,retainedSignedCreate,hasIntent,verifyReceipt});
+  return Object.freeze({source:'dacs-devnet-demo-native-artifacts/v1',authority:sourceCapability.demoArtifactPublication.authority,writer:claim,vetMode,publish,read,readRetained,retainedSignedCreate,hasIntent,verifyReceipt,
+    resumeRetained:(request)=>resumeRetainedCreate({journal,keyFor,claim,owner,pins:sourceCapability.pins,kinds,signRpc,underPublicationLocks,authorizeRetained,signedNothing,retainedHash,publicProjection,projectionAuthentic,createBinding,qualify,withheldReopen,runCreate,lane:SELLER_WALLET_LANE,observe},request)});
 }

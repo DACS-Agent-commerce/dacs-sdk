@@ -4,10 +4,7 @@ import { seller as fixtureSeller, buyer as fixtureBuyer } from './protocol-fixtu
 import { privateModule } from './private-module.mjs';
 import { createOperatorBuyerAccess } from '../../src/devnet-demo/buyer-access.mjs';
 import { DEVNET_DEMO_ARTIFACT_POLICY } from '../../src/dacs/devnet-source.mjs';
-// The private copy keeps the shipped module's Listing resume marker, so the shipped Listing resume reaches an isolated anchor.
-const SHIPPED_MARKER="import { LISTING_RESUME_ACTION } from './artifact-anchor.mjs';";
-const {assembleArtifactAnchor}=await privateModule(new URL('../../src/devnet-demo/artifact-anchor.mjs',import.meta.url),['assembleArtifactAnchor'],
- source=>{const kept=source.replace('export const LISTING_RESUME_ACTION=Object.freeze({});',SHIPPED_MARKER);assert.notEqual(kept,source,'the anchor declares its Listing resume marker');return kept;});
+const {assembleArtifactAnchor}=await privateModule(new URL('../../src/devnet-demo/artifact-anchor.mjs',import.meta.url),['assembleArtifactAnchor']);
 // The isolated anchor has no wallet session: its runCreate calls the work at once, with RPC-authentication signers unchanged.
 export const passThroughRunCreate=async(op,work)=>work({guardedSigner:sign=>sign});
 const WITHDRAWN=Object.freeze({success:false,error:Object.freeze({code:'internal_error',message:'TEST withdrawn after approval'})});

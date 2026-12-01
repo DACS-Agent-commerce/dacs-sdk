@@ -10,8 +10,9 @@ import { signRetainedInPass } from './wallet-signature-pass.mjs';
 const NO_FINAL_RECEIPT = 'native Listing publication has no authenticated finalized receipt';
 // The operator's stop, with the kit boundary's own stop code.
 const assertRunning = () => { if (stopRequested()) throw Object.assign(new Error('the operator is stopping'), { code: 'seller_stopped' }); };
-// A Listing's current-authorization check: the operator has not asked to stop. Passes ask it before each signature and transmission.
-const runningAuthorization = () => { assertRunning(); return true; };
+// A new current-authorization check for one Listing write: true until the operator asks to stop. Passes ask it before each
+// signature and transmission.
+const runningAuthorization = () => () => { assertRunning(); return true; };
 
 const unconfirmed = (detail, cause) => Object.assign(new OperationError('listing_publication_unconfirmed', `the published Listing is not confirmed: ${detail}`),
   cause === undefined ? { detail } : { detail, cause });
@@ -72,7 +73,7 @@ export function createDevnetDemoListingPublisher({anchor,sign,scanOwnListings,lo
     const seller=draft.seller.identity.presentedBy;
     // This one publication's check: the signature's pass and the CREATE's pass ask it last before the signature and each
     // transmission, so a stop requested meanwhile signs and sends nothing more. A Listing has no job; its pass class is job-create.
-    const currentAuthorization=runningAuthorization;
+    const currentAuthorization=runningAuthorization();
     let signedListing=null;
     const publication=await publishListingCore(draft,{
       sign:async(bytes)=>{
@@ -134,7 +135,7 @@ export async function resumeDevnetDemoListingPublication({anchor,logicalAddress}
   assertKitOperationAdmitted('resumeDevnetDemoListingPublication');
   if(!['resumeRetained','read','verifyReceipt'].every(method=>typeof anchor?.[method]==='function')) throw new TypeError('the Listing resume requires the composed anchor\'s resumeRetained, read and verifyReceipt');
   assertRunning();
-  const written=await anchor.resumeRetained({logicalAddress,artifactKind:'Listing',explicit:LISTING_RESUME_ACTION,currentAuthorization:runningAuthorization});
+  const written=await anchor.resumeRetained({logicalAddress,artifactKind:'Listing',explicit:LISTING_RESUME_ACTION,currentAuthorization:runningAuthorization()});
   // Only a present answer carries the artifact observe bound to the retained input; any other answer's reason is thrown first.
   const input=written?.status==='present'?{logicalAddress,artifact:written.artifact,artifactKind:'Listing',writer:anchor.writer}:null;
   return confirmListingWrite({anchor,input,written});
