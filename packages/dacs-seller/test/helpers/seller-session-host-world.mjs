@@ -464,7 +464,8 @@ async function jobDriver({ host, listing, signer, now, port, anchored, payments,
   async function repeatCommit(jobId) {
     const state = states.get(jobId);
     if (!state?.commitSent) throw new TypeError(`job ${String(jobId)} has not sent its commit request in this world`);
-    return send(PATHS.commitments, state, { jobId: state.jobId });
+    const { status, body } = await send(PATHS.commitments, state, { jobId: state.jobId });
+    return { status, body };
   }
   // The buyer's own transport: `http` (hostBuyer), `wire` (wireBuyer) and each job's driven state by id.
   return { runTo, repeatCommit, secondJob, payShared, buyer: { http, wire, state: (jobId) => states.get(jobId) } };
