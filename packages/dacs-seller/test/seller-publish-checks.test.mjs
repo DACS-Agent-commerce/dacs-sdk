@@ -79,8 +79,7 @@ describe('through publish over the real seller session: the boundary\'s failure 
     assert.ok(index < control.world.trace.finalStopIndex('broadcastTx'), 'the client\'s final check comes before the gate\'s final stop');
 
     let stopping = false;
-    const { world, listing } = await listingWorld(t, { stopped: () => stopping });
-    let { session } = world;
+    const { world, session, listing } = await listingWorld(t, { stopped: () => stopping });
     const since = world.trace.baseline();
     world.trace.stopAt('broadcastTx', () => { stopping = true; }, { index });
     const outcome = await outcomeOf(publishListing(world, listing, () => true));
@@ -101,12 +100,13 @@ describe('through publish over the real seller session: the boundary\'s failure 
     await transport.journal.put(laneKey, { ...started, stage: 'broadcast-started' });
     const observed = await transport.binding({ phase: 'readback', address: session.address, hash });
     assert.deepEqual({ disposition: observed.disposition, resolved: observed.resolved, noResend: observed.noResend }, { disposition: 'failed', resolved: true, noResend: true });
-    assert.deepEqual({ stage: (await transport.journal.get(laneKey))?.stage, failure }, { stage: 'failed', failure: { withheld: true } }, 'readback repaired the lane');
+    const repaired = await transport.journal.get(laneKey);
+    assert.deepEqual({ stage: repaired?.stage, failure: repaired?.failure }, { stage: 'failed', failure }, 'readback repaired the interrupted lane write');
 
     stopping = false;
     const after = world.trace.baseline();
     for (const when of ['after the stop clears', 'after restart']) {
-      if (when === 'after restart') ({ session } = await world.restart());
+      if (when === 'after restart') await world.restart();
       const read = await world.port.artifactAnchor.read(listing);
       const again = await outcomeOf(publishListing(world, listing, () => true));
       for (const answer of [read, again]) assert.equal(answer.status, 'indeterminate', `${when}: ${JSON.stringify(answer)}`);
