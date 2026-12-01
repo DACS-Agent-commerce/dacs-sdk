@@ -1,3 +1,4 @@
+import { asPayDemRail } from "../../../test/support/payDemCapabilities.js";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -497,7 +498,7 @@ describe("native DEM buyer payment track", () => {
     const database = await open(join(root(), "buyer.sqlite"));
     putDacsLiveOrderInputV1({ database, order: ORDER, application: {} });
     const events: string[] = [];
-    const rail = markDacsSdkPreparedPayDemRailV1<PayDemRail>({
+    const rail = markDacsSdkPreparedPayDemRailV1<PayDemRail>(asPayDemRail({
       address: PAYER,
       async settle(input, effectFence) {
         expect(input.maxTotalDebitOs).toBe(AUTHORITY.maxTotalDebitOs);
@@ -530,7 +531,7 @@ describe("native DEM buyer payment track", () => {
           networkFeeOs: "1000000000",
         };
       },
-    });
+    }));
     const walletSpendAuthority = observeWalletEffectBegin(
       createAccountingTestWalletSpendAuthorityV1({
         wallet: PAYER,
@@ -606,7 +607,7 @@ describe("native DEM buyer payment track", () => {
       maximumConcurrentEffects: 1,
     });
     let submissions = 0;
-    const rail = markDacsSdkPreparedPayDemRailV1<PayDemRail>({
+    const rail = markDacsSdkPreparedPayDemRailV1<PayDemRail>(asPayDemRail({
       address: PAYER,
       async settle(input) {
         submissions += 1;
@@ -634,7 +635,7 @@ describe("native DEM buyer payment track", () => {
           ...(networkFeeOs === undefined ? {} : { networkFeeOs }),
         } as unknown as PayDemRailResult;
       },
-    });
+    }));
     const payment = createDacsPayDemBuyerPaymentTrackV1({
       walletSpendAuthority,
       database,
@@ -671,7 +672,7 @@ describe("native DEM buyer payment track", () => {
     putDacsLiveOrderInputV1({ database, order: ORDER, application: {} });
     const events: string[] = [];
     instrumentPaymentDatabase(database, events);
-    const innerRail: PayDemRail = {
+    const innerRail: PayDemRail = asPayDemRail({
       address: PAYER,
       async settle(input, effectFence) {
         expect(effectFence).toBeDefined();
@@ -705,7 +706,7 @@ describe("native DEM buyer payment track", () => {
           networkFeeOs: "1000000000",
         };
       },
-    };
+    });
     const generated = await composedGeneratedRail(directory, innerRail, events);
     const walletSpendAuthority = observeWalletEffectBegin(
       createAccountingTestWalletSpendAuthorityV1({
@@ -774,7 +775,7 @@ describe("native DEM buyer payment track", () => {
       instrumentPaymentDatabase(database, events, staleFence === "actor");
       let broadcasts = 0;
       const publishNotice = vi.fn();
-      const innerRail: PayDemRail = {
+      const innerRail: PayDemRail = asPayDemRail({
         address: PAYER,
         async settle(input, effectFence) {
           await effectFence?.assertCurrent();
@@ -807,7 +808,7 @@ describe("native DEM buyer payment track", () => {
             networkFeeOs: "1000000000",
           };
         },
-      };
+      });
       const generated = await composedGeneratedRail(directory, innerRail, events);
       const authority = createAccountingTestWalletSpendAuthorityV1({
         wallet: PAYER,
@@ -881,7 +882,7 @@ describe("native DEM buyer payment track", () => {
     const events: string[] = [];
     instrumentPaymentDatabase(database, events);
     let broadcasts = 0;
-    const innerRail: PayDemRail = {
+    const innerRail: PayDemRail = asPayDemRail({
       address: PAYER,
       async settle(input) {
         await input.journalPreparedTransfer!({
@@ -900,7 +901,7 @@ describe("native DEM buyer payment track", () => {
         broadcasts += 1;
         throw new Error("unreachable broadcast fixture");
       },
-    };
+    });
     const generated = await composedGeneratedRail(directory, innerRail, events);
     const authority = createAccountingTestWalletSpendAuthorityV1({
       wallet: PAYER,
@@ -995,7 +996,7 @@ describe("native DEM buyer payment track", () => {
       inspect: () => authority.inspect(),
     });
     let broadcasts = 0;
-    const rail = markDacsSdkPreparedPayDemRailV1<PayDemRail>({
+    const rail = markDacsSdkPreparedPayDemRailV1<PayDemRail>(asPayDemRail({
       address: PAYER,
       async settle(input) {
         await input.journalPreparedTransfer!({
@@ -1014,7 +1015,7 @@ describe("native DEM buyer payment track", () => {
         broadcasts += 1;
         throw new Error("unreachable broadcast fixture");
       },
-    });
+    }));
     const payment = createDacsPayDemBuyerPaymentTrackV1({
       walletSpendAuthority,
       database,
@@ -1113,7 +1114,7 @@ describe("native DEM buyer payment track", () => {
       }),
       events,
     );
-    const rawRail: PayDemRail = {
+    const rawRail: PayDemRail = asPayDemRail({
       address: PAYER,
       async settle() {
         events.push("rail-preparation-started");
@@ -1132,7 +1133,7 @@ describe("native DEM buyer payment track", () => {
           networkFeeOs: "1000000000",
         };
       },
-    };
+    });
     const rail = sdkDefaultRail
       ? markDacsSdkPreparedPayDemRailV1(rawRail)
       : rawRail;
@@ -1198,7 +1199,7 @@ describe("native DEM buyer payment track", () => {
       walletSpendAuthority,
       database,
       workerId: "buyer-dem-missing-pre-broadcast-fence",
-      rail: {
+      rail: asPayDemRail({
         address: PAYER,
         async settle() {
           return {
@@ -1214,7 +1215,7 @@ describe("native DEM buyer payment track", () => {
             networkFeeOs: "1000000000",
           };
         },
-      },
+      }),
       resolveAuthority: () => AUTHORITY,
       reconcile: () => ({ status: "indeterminate", reasonCode: "not-required" }),
       publishNotice,
@@ -1252,7 +1253,7 @@ describe("native DEM buyer payment track", () => {
     const databasePath = join(root(), "buyer.sqlite");
     const first = await open(databasePath);
     putDacsLiveOrderInputV1({ database: first, order: ORDER, application: {} });
-    const firstRail: PayDemRail = {
+    const firstRail: PayDemRail = asPayDemRail({
       address: PAYER,
       async settle(input) {
         await input.journalPreparedTransfer!({
@@ -1279,7 +1280,7 @@ describe("native DEM buyer payment track", () => {
           networkFeeOs: "1000000000",
         };
       },
-    };
+    });
     const firstPayment = createDacsPayDemBuyerPaymentTrackV1({
       walletSpendAuthority: createPermissiveTestWalletSpendAuthorityV1(),
       database: first,
@@ -1334,7 +1335,7 @@ describe("native DEM buyer payment track", () => {
       walletSpendAuthority: recoveryWallet,
       database: restarted,
       workerId: "buyer-dem-after-restart",
-      rail: { address: PAYER, settle },
+      rail: asPayDemRail({ address: PAYER, settle }),
       resolveAuthority: () => AUTHORITY,
       reconcile: reconcile as never,
       publishNotice,
@@ -1425,7 +1426,7 @@ describe("native DEM buyer payment track", () => {
       walletSpendAuthority,
       database: first,
       workerId: "buyer-before-actor-restore",
-      rail: {
+      rail: asPayDemRail({
         address: PAYER,
         async settle(input) {
           await input.journalPreparedTransfer!({
@@ -1443,7 +1444,7 @@ describe("native DEM buyer payment track", () => {
           transfers += 1;
           throw new Error("transfer completed but response was lost");
         },
-      },
+      }),
       resolveAuthority: () => AUTHORITY,
       reconcile: createDacsFixedPricePayDemBuyerReconciliationV1(
         observeDemosTransfer,
@@ -1477,7 +1478,7 @@ describe("native DEM buyer payment track", () => {
       walletSpendAuthority,
       database: first,
       workerId: "buyer-after-actor-restore",
-      rail: { address: PAYER, settle },
+      rail: asPayDemRail({ address: PAYER, settle }),
       resolveAuthority: () => AUTHORITY,
       reconcile: createDacsFixedPricePayDemBuyerReconciliationV1(
         observeDemosTransfer,

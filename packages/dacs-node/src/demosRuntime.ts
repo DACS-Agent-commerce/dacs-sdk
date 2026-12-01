@@ -254,6 +254,8 @@ function walletCoordinatedPayDemRail(input: Readonly<{
     throw new DacsDemosRuntimeError("demos-pay-dem-wallet-authority-invalid");
   }
   const journalWallet = input.wallet.toLowerCase();
+  // Host coordination wraps the factory rail. The wrapper is not an SDK
+  // capability object: payDemSettle still rejects it. Callers use settle().
   return Object.freeze({
     address: input.rail.address,
     async settle(
@@ -349,7 +351,7 @@ function walletCoordinatedPayDemRail(input: Readonly<{
         await lease.release();
       }
     },
-  });
+  }) as PayDemRail;
 }
 
 /**

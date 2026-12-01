@@ -1,3 +1,4 @@
+import { asPayDemRail } from "../support/payDemCapabilities.js";
 import { createIdempotencyStore } from "../../src/rails/idempotency.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -197,7 +198,7 @@ describe("pay-dem reports ok only for an executed transfer (#338)", () => {
     const read = vi.spyOn(store, "readOutcome");
     const reconcile = vi.fn();
     const submit = vi.fn();
-    const settle = payDemSettle({ address: WALLET, settle: submit }, {}, { store, reconcile });
+    const settle = payDemSettle(asPayDemRail({ address: WALLET, settle: submit }), {}, { store, reconcile });
     await expect(settle({ rail: "pay-dem", phase: "pay-dem", amount: "9.5", asset: "DEM",
       payee: `did:demos:agent:${PAYEE_HEX}`, expectedPayee: RECIPIENT,
       jobId: "unregistered-audit", phaseIndex: 0,

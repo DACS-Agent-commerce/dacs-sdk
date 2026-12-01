@@ -390,6 +390,7 @@ export {
   type PayDemReconciledFailure,
   type PayDemSettlementReconcile,
   type PayDemSettleParams,
+  type PayDemSettleCoreOptions,
   type DemosNativeClient,
   type DemosTransferResult,
 } from "./payDem.js";

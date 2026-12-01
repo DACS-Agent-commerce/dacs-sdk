@@ -1,3 +1,4 @@
+import { asPayDemRail } from "../support/payDemCapabilities.js";
 import { describe, expect, test, vi } from "vitest";
 
 import {
@@ -541,7 +542,7 @@ describe("Agent.runSession wires the #41 listing verifier (public surface)", () 
         txRefKind: "demos",
       }),
     );
-    const rail: PayDemRail = { address: buyerDid, settle: transfer };
+    const rail: PayDemRail = asPayDemRail({ address: buyerDid, settle: transfer });
 
     await expect(
       agent.runSession(ref, {
