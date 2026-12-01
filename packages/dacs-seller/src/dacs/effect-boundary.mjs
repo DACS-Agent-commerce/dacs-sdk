@@ -265,15 +265,16 @@ export function createEffectBoundary({ stopped, binding, currentLocal, feeCeilin
     if (pendingStops.get(operationId) === entry) pendingStops.delete(operationId);
   }
 
-  // Adds the operation's pending stop, or shares the one it has, and starts a drain that takes the fence with no wait bound,
-  // in turn with the passes, and writes it; the drain never rejects. Logs at once and returns null at the bound.
+  // Adds the operation's pending stop, or shares the one it has, and starts a drain unless one is running: it takes the fence
+  // with no wait bound, in turn with the passes, and writes the entry; it never rejects. Logs at once and returns null at the bound.
   function queuePendingStop({ operationId, cause, boundary }) {
-    if (pendingStops.has(operationId)) return pendingStops.get(operationId);
-    if (pendingStops.size >= MAX_PENDING_STOPS) { logUnrecorded(boundary, cause); return null; }
-    const entry = { cause, boundary, logged: false };
-    pendingStops.set(operationId, entry);
-    entry.attempted = fence.acquire(Infinity).then(async (token) => {
-      try { if (pendingStops.get(operationId) === entry) await writePending(operationId, entry); } catch { /* still pending: the next consult retries it */ } finally { fence.release(token); }
+    let entry = pendingStops.get(operationId);
+    if (entry === undefined) {
+      if (pendingStops.size >= MAX_PENDING_STOPS) { logUnrecorded(boundary, cause); return null; }
+      pendingStops.set(operationId, entry = { cause, boundary, logged: false, attempted: null });
+    }
+    entry.attempted ??= fence.acquire(Infinity).then(async (token) => {
+      try { if (pendingStops.get(operationId) === entry) await writePending(operationId, entry); } catch { /* still pending: the next consult retries it */ } finally { entry.attempted = null; fence.release(token); }
     });
     return entry;
   }

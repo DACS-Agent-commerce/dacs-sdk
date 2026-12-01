@@ -1,14 +1,15 @@
 // The KILL file at every seller boundary: the composed host's routes, the challenge ledger, the effect boundary, the wallet's
 // signature-to-broadcast span and a read-time CREATE recovery. Each stop is a real `<dataDirectory>/KILL` entry read by the kit's
 // check; a step is reached with the barrier hooks the effect-boundary tests use (a parked read, a node read, a signer callback).
+// The operation suspensions a stop leaves are asserted through the store's own report (suspensionState) and the next pass's refusal.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { request as httpRequest } from 'node:http';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join, relative } from 'node:path';
 import DatabaseSync from 'better-sqlite3';
 import { canonicalize, finalizeFixedPriceAgreementContributions, fixedPriceAgreementLogicalAddress, generateCanonicalJobId, identityBundleHash, sha256Hex } from '@kynesyslabs/dacs';
 import { DACS_SELLER_DISCOVERY_PATH, DACS_SELLER_HTTP_HEADER, DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
@@ -44,6 +45,20 @@ const { WRITE_FEE_CEILING_OS } = await import('../src/dacs/effect-boundary.mjs')
 const { SELLER_PROFILE } = await import('../src/dacs/session-admission.mjs');
 const { createSellerCreatePass } = await import('../src/devnet-demo/create-pass.mjs');
 const { requestStop } = await import('../src/devnet-demo/stop-request.mjs');
+const { NEVER } = await import('./helpers/effect-boundary-fixture.mjs');
+const { DEFAULT_HISTORY_IO, MAX_RECORD_BYTES, createAppendOnlyLanes } = await import('../src/dacs/effect-history.mjs');
+const { WireError } = await import('@kynesyslabs/dacs/wire');
+const { MAX_SUSPENSION_RECORDS, suspensionState } = await import('../src/dacs/operation-suspension.mjs');
+const { killableListingWorld, itemsFor, storeOver, suspensionLines } = await import('./helpers/suspension-world.mjs');
+const { authorizedControl } = await import('./helpers/seller-publish-listing.mjs');
+const { DRIVERS, PATH_OWNERS, SUSPENDED_OPERATION, SUSPENSION_LANE, applyPowerLoss, tracedIo, uncovered } = await import('./helpers/effect-path-owners.mjs');
+const { MONOTONIC_CLOCK, TEST_PASS_SESSION, testEffectBoundary, testRunCreate } = await import('./helpers/agent-signing.mjs');
+const { signInPass } = await import('../src/devnet-demo/wallet-signature-pass.mjs');
+const { journalOverPass } = await import('./helpers/payment-evidence-test-journals.mjs');
+const { evidenceInput, sellerWalletWorld } = await import('./helpers/seller-node-wallet-world.mjs');
+const { evidenceAt, executeCounts } = await import('./helpers/effect-path-controls.mjs');
+const { PAST_LEASE_MS, resumeHostWorld, resumeJob } = await import('./helpers/seller-resume-host-world.mjs');
+const { manualApprovalFor } = await import('./helpers/seller-wallet-session-world.mjs');
 
 const PROPOSALS = '/dacs/v1/agreements/proposals';
 const STATE = '/dacs/v1/agreements/state';
@@ -969,6 +984,668 @@ test('KILL at each read-time recovery cut, read through the port\'s own artifact
     await a.read();
     assert.equal(a.p.resends.length, 0, 'the resend is never repeated');
   }
+});
+
+// ---------------------------------------------------------------- operation suspensions
+
+const SUSPENDED = { code: 'seller_stopped', cause: 'operation_suspended' };
+// The suspension items of `dataDirectory` as [operationId, state, cause, boundary, acknowledged], in operation id order.
+const suspensionRows = async (dataDirectory, options) => (await suspensionState(dataDirectory, options))
+  .map(({ operationId, state, cause, boundary, acknowledged }) => [operationId, state, cause, boundary, acknowledged]).sort((a, b) => String(a[0]).localeCompare(String(b[0])));
+// A host step's refusal as the client's effect gate passes it on: the same code, with the original as its cause.
+const gateWrapped = (error) => Object.assign(new Error('TEST the effect gate refused; nothing was signed or sent'), { code: error.code, cause: error });
+const statesOf = async (history, lane) => (await history.read(lane)).map((record) => record.state);
+// Lets queued work and file I/O run until `done()` holds, at most `turns` event-loop turns; not a sleep.
+const until = async (done, turns = 200) => { for (let turn = 0; turn < turns && !done(); turn += 1) await flush(); };
+// Suspension filesystem steps whose record publication fails while `failing` is set.
+function failingPublish() {
+  const control = { failing: true, attempts: 0 };
+  control.io = { ...DEFAULT_HISTORY_IO, publish: async (...args) => {
+    control.attempts += 1;
+    if (control.failing) throw Object.assign(new Error('TEST EIO'), { code: 'EIO' });
+    return DEFAULT_HISTORY_IO.publish(...args);
+  } };
+  return control;
+}
+// Every file under `<dataDirectory>/effects` outside the suspensions, by path relative to `dataDirectory`, with its bytes.
+function effectFiles(dataDirectory) {
+  const files = new Map();
+  const walk = (directory) => {
+    for (const entry of readdirSync(directory, { withFileTypes: true })) {
+      const path = join(directory, entry.name);
+      if (!entry.isDirectory()) files.set(relative(dataDirectory, path), readFileSync(path));
+      else if (entry.name !== 'suspensions') walk(path);
+    }
+  };
+  walk(join(dataDirectory, 'effects'));
+  return files;
+}
+
+test('a KILL pulse that no check observed records no suspension', async (t) => {
+  const e = await ebWorld(t), stop = killDirectory(t);
+  e.control.stopHook = () => stop.isStopped();
+  const { boundary } = e.build();
+  // KILL appears inside the signer and is gone before the check after it reads it.
+  const pulse = () => { const bytes = e.sign()(); stop.createKill(); stop.removeKill(); return bytes; };
+  await boundary.pass(e.op({ operationId: 'op-pulse', lane: 'lane-pulse' }), pulse, e.send());
+  assert.deepEqual(await suspensionState(e.dataDirectory), [], 'no check observed the pulse');
+  // The control: the same KILL, still there when the next check reads it, is recorded once.
+  const held = () => { const bytes = e.sign()(); stop.createKill(); return bytes; };
+  await assert.rejects(boundary.pass(e.op({ operationId: 'op-held', lane: 'lane-held' }), held, e.send()), { code: 'seller_stopped' });
+  assert.deepEqual(await suspensionRows(e.dataDirectory), [['op-held', 'suspended', 'seller_stopped', 'EB5r', true]]);
+  assert.equal(e.counts.transport, 1, 'only the pass whose pulse no check saw was sent');
+});
+
+test('a re-hold observed before signing, and a stop check that fails, times out or answers invalid, suspend through the same record with their causes; the unobserved-pulse control records nothing', async (t) => {
+  t.after(() => guard.setKitOperationGuardForTest('testnet-tp1'));
+  const e = await ebWorld(t);
+  const { boundary } = e.build();
+  const pass = (operationId, sign = e.sign()) => boundary.pass(e.op({ operationId, lane: `lane-${operationId}` }), sign, e.send());
+  guard.setKitOperationGuardForTest('off');
+  await assert.rejects(pass('op-guard'), { code: 'kit_operation_guard_off' });
+  guard.setKitOperationGuardForTest('testnet-tp1');
+  e.control.stopHook = () => { throw new Error('TEST the stop check failed'); };
+  await assert.rejects(pass('op-throws'), { code: 'stop_check_failed' });
+  e.control.stopHook = () => 'TEST';
+  await assert.rejects(pass('op-invalid'), { code: 'stop_check_invalid' });
+  // A stop check that never answers within EB2's own window.
+  e.control.stopHook = () => NEVER;
+  const silent = assert.rejects(pass('op-silent'), { code: 'stop_check_timeout' });
+  await flush();
+  await e.clock.advance(10_000);
+  await silent;
+  e.control.stopHook = null;
+  // The pulse no check observed: the stop is set and cleared inside the signer.
+  await pass('op-pulse', () => { e.control.stopped = true; e.control.stopped = false; return SIGNED_BYTES; });
+  assert.deepEqual(await suspensionRows(e.dataDirectory), [['op-guard', 'suspended', 'kit_operation_guard_off', 'EB1', true],
+    ['op-invalid', 'suspended', 'stop_check_invalid', 'EB2', true], ['op-silent', 'suspended', 'stop_check_timeout', 'EB2', true],
+    ['op-throws', 'suspended', 'stop_check_failed', 'EB2', true]]);
+  assert.deepEqual([e.counts.signer, e.counts.transport], [0, 1], 'only the pulse\'s pass signed and sent');
+
+  // A check that runs on a window other work has spent times out as the pass does: refused, never recorded as a stop.
+  const w = await ebWorld(t);
+  const { boundary: spent, history } = w.build();
+  // The refresh's authority read takes 6 s, so the signer called after it answers once the pass window has ended.
+  const refreshRead = gate(), signerCalled = gate();
+  w.control.readHook = (n, scope, base) => {
+    if (n !== 2) return base(scope);
+    refreshRead.arrive();
+    return new Promise((resolve) => w.clock.after(6_000, () => resolve(base(scope))));
+  };
+  const lateSigner = () => { signerCalled.arrive(); return new Promise((resolve) => w.clock.after(5_000, () => resolve(SIGNED_BYTES))); };
+  const signing = assert.rejects(spent.pass(w.op(), lateSigner, w.send()), { code: 'stop_check_timeout' });
+  await refreshRead.reached;
+  await w.clock.advance(6_000);
+  await signerCalled.reached;
+  await w.clock.advance(5_000);
+  await signing;
+  w.control.readHook = null;
+  assert.deepEqual(await statesOf(history, 'lane-1'), ['signed', 'signed-held'], 'the check after signing timed out on the spent window');
+  const dispatching = spent.withFence(w.op({ operationId: 'op-dispatch', lane: 'lane-dispatch' }), async (held) => {
+    await spent.signPass(held, w.sign());
+    await w.clock.advance(11_000);
+    return spent.dispatchPass(held, w.send());
+  });
+  await assert.rejects(dispatching, { code: 'stop_check_timeout' });
+  assert.deepEqual(await statesOf(history, 'lane-dispatch'), ['signed', 'dispatch-started', 'dispatch-withheld']);
+  // The client gate's own late timeout, which a pass's work rethrows when the session window ran out before its final stop step.
+  const late = Object.assign(new Error('TEST the effect pass deadline passed'), { code: 'stop_check_timeout' });
+  await assert.rejects(testRunCreate({ effectBoundary: spent }).runCreate({ operationId: 'op-late', lane: 'lane-late', operationClass: 'job-create',
+    currentAuthorization: () => true }, () => { throw gateWrapped(late); }), { code: 'stop_check_timeout' });
+  assert.deepEqual(await suspensionState(w.dataDirectory), [], 'no timeout on a spent window was recorded');
+
+  // A stop check that stops answering after EB2 times out at the pass's later check: refused, nothing recorded; the next pass's
+  // EB2, on a window of its own, records it.
+  const hangs = await ebWorld(t);
+  const { boundary: hanging } = hangs.build();
+  hangs.control.stopHook = (n) => (n === 1 ? false : NEVER);
+  const first = assert.rejects(hanging.pass(hangs.op(), hangs.sign(), hangs.send()), { code: 'stop_check_timeout' });
+  await flush();
+  await hangs.clock.advance(10_000);
+  await first;
+  assert.deepEqual(await suspensionState(hangs.dataDirectory), [], 'the later check\'s timeout is not recorded');
+  const next = assert.rejects(hanging.pass(hangs.op(), hangs.sign(), hangs.send()), { code: 'stop_check_timeout' });
+  await flush();
+  await hangs.clock.advance(10_000);
+  await next;
+  assert.deepEqual(await suspensionRows(hangs.dataDirectory), [['op-1', 'suspended', 'stop_check_timeout', 'EB2', true]]);
+
+  // checkNow stays synchronous: a guard switched off before it, called through a gate step whose error the work rethrows.
+  const now = await ebWorld(t);
+  const { boundary: synchronous } = now.build();
+  const tail = await settled(synchronous.withFence(now.op({ operationId: 'op-now', lane: 'lane-now' }), (held) => {
+    guard.setKitOperationGuardForTest('off');
+    try { synchronous.checkNow(held); } catch (error) { throw gateWrapped(error); }
+  }));
+  guard.setKitOperationGuardForTest('testnet-tp1');
+  assert.equal(tail.error?.code, 'kit_operation_guard_off', 'the gate keeps the refusal\'s code');
+  assert.deepEqual(await suspensionRows(now.dataDirectory), [['op-now', 'suspended', 'kit_operation_guard_off', 'EB5r', true]]);
+
+  // Before a Vet component signature, through the Vet path's signInPass over an issued runCreate: KILL at EB2, and the guard
+  // switched off once EB2 passed, before the guarded signer.
+  for (const [label, cut, cause, at] of [['KILL at EB2', 'kill', 'seller_stopped', 'EB2'], ['the guard before the signer', 'guard', 'kit_operation_guard_off', 'EB5r']]) {
+    const stop = killDirectory(t);
+    const { effectBoundary, dataDirectory } = testEffectBoundary({ stopped: stop.isStopped });
+    const session = { ...TEST_PASS_SESSION, async runInEffectPass(handle, work) {
+      await handle.refreshAuthority();
+      await handle.finalStop();
+      if (cut === 'guard') guard.setKitOperationGuardForTest('off');
+      return work();
+    } };
+    const passFor = (boundaryOfPass, sessionOfPass) => createSellerCreatePass({ effectBoundary: boundaryOfPass, session: sessionOfPass, stopped: stop.isStopped,
+      feeCeilingOs: WRITE_FEE_CEILING_OS.toString(), clock: MONOTONIC_CLOCK }).runCreate;
+    const bytes = Buffer.from(`TEST Vet component: ${label}`), operationId = `vet-signature-${sha256Hex(bytes)}`;
+    let vetSigns = 0;
+    const vet = (runCreate) => signInPass({ runCreate, operationId, lane: `job-${CONTEXT_JOB}`, operationClass: 'job-create', currentAuthorization: () => true },
+      (message) => { vetSigns += 1; return seller.signBytes(message); }, bytes);
+    if (cut === 'kill') stop.createKill();
+    await assert.rejects(vet(passFor(effectBoundary, session)), { code: cause }, label);
+    guard.setKitOperationGuardForTest('testnet-tp1');
+    stop.removeKill();
+    assert.deepEqual(await suspensionRows(dataDirectory), [[operationId, 'suspended', cause, at, true]], label);
+    const restarted = testEffectBoundary({ dataDirectory, stopped: stop.isStopped }).effectBoundary;
+    await assert.rejects(vet(passFor(restarted, TEST_PASS_SESSION)), SUSPENDED, `${label}: refused after the stop is lifted and a restart`);
+    assert.equal(vetSigns, 0, `${label}: the Vet signer was never called`);
+  }
+});
+
+test('an observed KILL preserves all prior signed evidence and dispatch records while durably recording suspension; removal preserves suspension', async (t) => {
+  const e = await ebWorld(t), stop = killDirectory(t);
+  e.control.stopHook = () => stop.isStopped();
+  const first = e.build();
+  // Earlier evidence: an operation signed and sent, and one signed and held before its dispatch.
+  await first.boundary.pass(e.op({ kind: 'seller-create' }), e.sign(), e.send());
+  const held = e.op({ operationId: 'op-held', lane: 'lane-held', kind: 'seller-create' });
+  await first.boundary.signPass(held, e.sign(Uint8Array.from([9, 8, 7])));
+  const before = effectFiles(e.dataDirectory);
+  // KILL is observed as the held operation's retained bytes would be dispatched.
+  stop.createKill();
+  await assert.rejects(first.boundary.pass(held, e.sign(), e.send()), { code: 'seller_stopped' });
+  const after = effectFiles(e.dataDirectory);
+  for (const [path, bytes] of before) assert.deepEqual(after.get(path), bytes, `${path} is unchanged`);
+  assert.deepEqual([...after.keys()].filter((path) => !before.has(path)), [], 'the observation added only the suspension');
+  assert.deepEqual(await suspensionRows(e.dataDirectory), [['op-held', 'suspended', 'seller_stopped', 'EB2', true]]);
+  // KILL removed and the host restarted: the suspension and every earlier record are as they were, and the operation is refused.
+  stop.removeKill();
+  const restarted = e.build();
+  await assert.rejects(restarted.boundary.pass(held, e.sign(), e.send()), SUSPENDED);
+  assert.deepEqual(effectFiles(e.dataDirectory), after, 'the restart and the refusal changed no record');
+  assert.deepEqual((await restarted.suspensions.latest('op-held')).seq, 1, 'one suspension record, kept');
+  assert.deepEqual([e.counts.signer, e.counts.transport], [2, 1]);
+});
+
+test('a re-hold at the final dispatch check records suspension and refuses the same operation after restart', async (t) => {
+  const e = await ebWorld(t);
+  const first = e.build();
+  const intent = gate();
+  // KILL appears after the dispatch intent is durable and before EB8f's final stop check.
+  e.control.appendHook = (record) => (record.state === 'dispatch-started' ? intent.arrive() : undefined);
+  const refused = assert.rejects(first.boundary.pass(e.op(), e.sign(), e.send()), { code: 'seller_stopped' });
+  await intent.reached;
+  e.control.stopped = true;
+  intent.release();
+  await refused;
+  e.control.appendHook = null;
+  assert.deepEqual(await statesOf(first.history, 'lane-1'), ['signed', 'dispatch-started', 'dispatch-withheld']);
+  assert.deepEqual(await suspensionRows(e.dataDirectory), [['op-1', 'suspended', 'seller_stopped', 'EB8f', true]]);
+  e.control.stopped = false;
+  await assert.rejects(e.build().boundary.pass(e.op(), e.sign(), e.send()), SUSPENDED);
+  assert.deepEqual([e.counts.signer, e.counts.transport], [1, 0], 'signed once, never sent');
+});
+
+test('a stop observed before the fence while another pass on the same operation holds it is recorded after that pass releases the fence, so a compare-and-set in that pass never drops it', async (t) => {
+  const e = await ebWorld(t);
+  const { boundary, suspensions } = e.build();
+  const holding = gate(), release = gate();
+  // Pass A on X, admitted while X is clear, writes the test's suspension, reads it back and waits.
+  const passA = boundary.withFence(e.op({ operationId: 'op-x' }), async () => {
+    await suspensions.suspend({ operationId: 'op-x', cause: 'seller_stopped', boundary: 'EB2' });
+    assert.equal((await suspensions.latest('op-x')).seq, 1);
+    await holding.arrive();
+    await release.arrive();
+    // A's compare-and-set clears the suspension it read before releasing the fence.
+    return suspensions.resumeIfLatest({ operationId: 'op-x', of: 1, requestHash: 'e'.repeat(64) });
+  });
+  await holding.reached;
+  e.control.stopped = true;
+  const passB = assert.rejects(boundary.withFence(e.op({ operationId: 'op-x' }), async () => {}), { code: 'seller_stopped' });
+  await flush();
+  holding.release();
+  release.release();
+  assert.equal((await passA).state, 'resumed');
+  await passB;
+  const latest = await suspensions.latest('op-x');
+  assert.deepEqual([latest.seq, latest.state, latest.boundary], [3, 'suspended', 'EB2'], 'the stop B saw is written after A\'s compare-and-set');
+
+  // In a runCreate pass, the session gives up on the refresh step while the refresh's in-place write is slowed: the fence is
+  // held until that record is durable, so a pass queued behind it is refused by its consult.
+  const slow = gate(), written = { done: false };
+  const w = await ebWorld(t, { suspensionIo: { ...DEFAULT_HISTORY_IO, publish: async (...args) => { await slow.arrive(); const linked = await DEFAULT_HISTORY_IO.publish(...args); written.done = true; return linked; } } });
+  const { boundary: slowed } = w.build();
+  let giveUp;
+  const session = { ...TEST_PASS_SESSION, async runInEffectPass(handle) {
+    w.control.stopped = true;
+    // The session's own deadline for the step: it stops waiting, while the boundary keeps the write it began.
+    await Promise.race([handle.refreshAuthority(), new Promise((_, reject) => { giveUp = () => reject(Object.assign(new Error('TEST the effect pass deadline passed'), { code: 'tp1_authority_timeout' })); })]);
+  } };
+  const { runCreate } = createSellerCreatePass({ effectBoundary: slowed, session, stopped: () => false, feeCeilingOs: WRITE_FEE_CEILING_OS.toString(), clock: MONOTONIC_CLOCK });
+  const timedOut = assert.rejects(runCreate({ operationId: 'op-slow', lane: 'lane-slow', operationClass: 'job-create', currentAuthorization: () => true }, async () => {}), { code: 'tp1_authority_timeout' });
+  await slow.reached;
+  w.control.stopped = false;
+  giveUp();
+  const behind = settled(slowed.withFence(w.op({ operationId: 'op-slow', lane: 'lane-slow' }), async () => 'ran'));
+  await flush();
+  assert.equal(written.done, false, 'the record is still being written, and the pass that gave up still holds the fence');
+  slow.release();
+  await timedOut;
+  const { error } = await behind;
+  assert.deepEqual([error?.code, error?.cause, written.done], ['seller_stopped', 'operation_suspended', true], 'the pass behind it waited for the record and was refused');
+});
+
+test('a stop observed while another pass holds the operation\'s fence past the fence wait is still recorded when that pass releases it; after KILL is removed and one restart nothing is signed or sent', async (t) => {
+  const lines = suspensionLines(t);
+  const e = await ebWorld(t);
+  const { boundary } = e.build();
+  const x = e.op({ operationId: 'demo/artifact/TEST-x', lane: 'lane-x' });
+  const hold = gate();
+  const passA = boundary.withFence(x, () => hold.arrive());
+  await hold.reached;
+  // B sees KILL at EB2 and waits for the fence; its own request gives up after the fence's wait with its stop refusal.
+  e.control.stopped = true;
+  const passB = settled(boundary.withFence(x, async () => {}));
+  await until(() => false, 5);
+  await e.clock.advance(10_000);
+  const { error } = await passB;
+  assert.equal(error?.code, 'seller_stopped', 'B answers its own stop refusal, not tp1_fence_timeout');
+  assert.deepEqual([await suspensionState(e.dataDirectory), lines.length], [[], 0], 'nothing is written while A holds the fence');
+  // KILL is removed while A is still held, so none of A's checks sees it. C queues behind the pending stop.
+  e.control.stopped = false;
+  const passC = assert.rejects(boundary.pass(x, e.sign(), e.send()), SUSPENDED);
+  await flush();
+  hold.release();
+  await passA;
+  await passC;
+  assert.deepEqual(await suspensionRows(e.dataDirectory), [['demo/artifact/TEST-x', 'suspended', 'seller_stopped', 'EB2', true]]);
+  await assert.rejects(e.build().boundary.pass(x, e.sign(), e.send()), SUSPENDED, 'refused after a restart');
+  assert.deepEqual([e.counts.signer, e.counts.transport, lines.length], [0, 0, 0]);
+
+  // The write fails when A releases: one line then, not at the 10 s mark; the entry stays pending and C's consult writes it.
+  const failing = failingPublish();
+  const f = await ebWorld(t, { suspensionIo: failing.io });
+  const { boundary: failingBoundary } = f.build();
+  const holdF = gate();
+  const passF = failingBoundary.withFence(x, () => holdF.arrive());
+  await holdF.reached;
+  f.control.stopped = true;
+  const stopped = settled(failingBoundary.withFence(x, async () => {}));
+  await until(() => false, 5);
+  await f.clock.advance(10_000);
+  assert.equal((await stopped).error?.code, 'seller_stopped');
+  assert.equal(lines.length, 0, 'no line while the write waits for the fence');
+  f.control.stopped = false;
+  holdF.release();
+  await passF;
+  // The fence is first come, first served: a pass queued now runs once the stop's write has been tried.
+  await failingBoundary.withFence(f.op({ operationId: 'op-after', lane: 'lane-after' }), async () => {});
+  assert.deepEqual(lines, [{ code: 'seller_suspension_unrecorded', boundary: 'EB2', stopCause: 'seller_stopped' }], 'one line when the write failed');
+  failing.failing = false;
+  await assert.rejects(failingBoundary.pass(x, f.sign(), f.send()), SUSPENDED);
+  assert.deepEqual([await suspensionRows(f.dataDirectory), lines.length], [[['demo/artifact/TEST-x', 'suspended', 'seller_stopped', 'EB2', true]], 1]);
+
+  // The bound: 257 operations observe a stop while A holds the fence. 256 are written when it releases; the 257th has no entry,
+  // its line is written at once and it gets no record.
+  const bound = await ebWorld(t);
+  const { boundary: bounded } = bound.build();
+  const holdBound = gate();
+  const passBound = bounded.withFence(bound.op({ operationId: 'op-holder', lane: 'lane-holder' }), () => holdBound.arrive());
+  await holdBound.reached;
+  bound.control.stopped = true;
+  const observed = Array.from({ length: 257 }, (_, index) => settled(bounded.withFence(bound.op({ operationId: `op-${index}`, lane: `lane-${index}` }), async () => {})));
+  await until(() => lines.length > 1);
+  assert.deepEqual(lines.slice(1), [{ code: 'seller_suspension_unrecorded', boundary: 'EB2', stopCause: 'seller_stopped' }], 'the 257th stop logs at once');
+  await bound.clock.advance(10_000);
+  for (const outcome of await Promise.all(observed)) assert.equal(outcome.error?.code, 'seller_stopped');
+  bound.control.stopped = false;
+  holdBound.release();
+  await passBound;
+  await bounded.withFence(bound.op({ operationId: 'op-after', lane: 'lane-after' }), async () => {});
+  const recorded = (await suspensionState(bound.dataDirectory)).map((item) => item.operationId);
+  assert.equal(recorded.length, 256, 'the first 256 were written');
+  assert.equal(recorded.includes('op-256'), false, 'the 257th has no record');
+});
+
+// A suspension record as a lane file holds it, without `seq`, `lane` and `operationId`, which writeLane adds.
+const SUSPENSION_RECORD = Object.freeze({ state: 'suspended', cause: 'seller_stopped', boundary: 'EB2', observedAt: 1_780_000_000_000 });
+const resumedRecord = (of) => ({ state: 'resumed', of, requestHash: 'e'.repeat(64) });
+// Writes `records` (record objects, or raw text) as the lane of `operationId` (or the given `lane`) under `dataDirectory`; returns its path.
+function writeLane(dataDirectory, operationId, records, lane = sha256Hex(operationId)) {
+  const path = join(dataDirectory, 'effects', 'suspensions', lane);
+  mkdirSync(path, { recursive: true });
+  records.forEach((record, index) => writeFileSync(join(path, `${String(index + 1).padStart(8, '0')}.json`),
+    typeof record === 'string' ? record : `${canonicalize({ seq: index + 1, lane, operationId, ...record })}\n`));
+  return path;
+}
+const testEio = () => Object.assign(new Error('TEST EIO'), { code: 'EIO' });
+
+test('the single path-owner table includes every suspension directory created by a real stop; fresh-start creates sync their parents before acknowledgement, and each failed create or parent sync re-syncs on retry and survives the power-loss model', async (t) => {
+  const newDirectory = () => { const directory = mkdtempSync(join(tmpdir(), 'TEST-suspension-owners-')); t.after(() => rmSync(directory, { recursive: true, force: true })); return directory; };
+  const ownedRows = PATH_OWNERS.filter((row) => row.driver === 'suspensions');
+  assert.equal(readFileSync(new URL('../src/dacs/operation-suspension.mjs', import.meta.url), 'utf8').includes('mkdir'), false, 'the store creates directories only through the shared lanes\' initHistory');
+  // The real stop composition: a pass refused by a stop records its suspension through the traced steps before the refusal leaves.
+  const events = [];
+  const e = await ebWorld(t, { suspensionIo: tracedIo(events) });
+  e.control.stopped = true;
+  const stopped = e.op({ operationId: SUSPENDED_OPERATION, lane: 'lane-suspended' });
+  await assert.rejects(e.build().boundary.pass(stopped, e.sign(), e.send()), { code: 'seller_stopped' });
+  const made = events.filter((event) => event.type === 'mkdir').map((event) => relative(e.dataDirectory, event.path)).filter((path) => path.startsWith('effects/suspensions'));
+  assert.deepEqual(made.sort(), ownedRows.map((row) => row.path).sort(), 'every suspension directory the stop made is a row of the one table');
+  assert.deepEqual(uncovered(events), [], 'every created path was covered by its parent\'s sync before the refusal left');
+  assert.deepEqual(await suspensionRows(e.dataDirectory), [[SUSPENDED_OPERATION, 'suspended', 'seller_stopped', 'EB2', true]]);
+
+  // Each create and sync of the record's write fails once in the real composition: the stop stays pending, and the next
+  // observation's write re-syncs what the failed one made before the suspension is reported acknowledged.
+  const single = [];
+  await DRIVERS.suspensions.run(newDirectory(), tracedIo(single), [], single);
+  for (const cut of single.flatMap((entry, index) => (['mkdir', 'syncFile', 'syncDirectory'].includes(entry.type) ? [index] : []))) {
+    const run = [];
+    let used = false;
+    const w = await ebWorld(t, { suspensionIo: tracedIo(run, { fail: (event, so) => (!used && so.length === cut ? (used = true, testEio()) : undefined) }) });
+    const { boundary } = w.build();
+    w.control.stopped = true;
+    await assert.rejects(boundary.pass(stopped, w.sign(), w.send()), { code: 'seller_stopped' }, `cut ${cut} (${single[cut].type})`);
+    assert.equal(used, true, `cut ${cut}: the step failed`);
+    await assert.rejects(boundary.pass(stopped, w.sign(), w.send()), { code: 'seller_stopped' }, `cut ${cut}: the next observation`);
+    assert.deepEqual(uncovered(run), [], `cut ${cut}: every created path is covered once the suspension is relied on`);
+    assert.deepEqual(await suspensionRows(w.dataDirectory), [[SUSPENDED_OPERATION, 'suspended', 'seller_stopped', 'EB2', true]], `cut ${cut}`);
+  }
+  // Power loss after each step: an acknowledged suspension survives; and without any one parent sync a directory is lost.
+  for (let cut = 0; cut <= single.length; cut += 1) {
+    const directory = newDirectory(), run = [], acknowledged = [];
+    const dead = tracedIo(run, { fail: (event, so) => (so.filter((entry) => entry.type !== 'ack').length >= cut ? Object.assign(new Error('TEST power loss'), { code: 'EPOWER' }) : undefined) });
+    await DRIVERS.suspensions.run(directory, dead, acknowledged, run).catch(() => {});
+    applyPowerLoss(run.filter((entry) => entry.type !== 'ack'));
+    assert.deepEqual((await DRIVERS.suspensions.durable(directory)).slice(0, acknowledged.length), acknowledged, `power loss after step ${cut}`);
+  }
+  for (const row of ownedRows) {
+    const directory = newDirectory(), skipped = [], target = join(directory, row.path);
+    await DRIVERS.suspensions.run(directory, tracedIo(skipped, { skipSyncOf: dirname(target) }), [], skipped);
+    assert.ok(uncovered(skipped).includes(target), `without the sync of ${dirname(row.path)}, ${row.path} is lost`);
+  }
+
+  // The store's report creates nothing and names each problem.
+  const traced = [], io = tracedIo(traced);
+  const problemsOf = async (directory, options = { io }) => (await suspensionState(directory, options)).map((item) => item.problem).sort();
+  const empty = newDirectory();
+  assert.deepEqual(await suspensionState(empty, { io }), [], 'a missing root answers no items');
+  assert.equal(existsSync(join(empty, 'effects')), false, 'and creates nothing');
+  for (const list of [async () => { throw testEio(); }, () => { throw testEio(); }]) assert.deepEqual(await problemsOf(empty, { io: { ...io, list } }), ['root-unreadable']);
+  const crowded = newDirectory(), crowdedRoot = join(crowded, 'effects', 'suspensions');
+  mkdirSync(crowdedRoot, { recursive: true });
+  const names = Array.from({ length: 4097 }, (_, index) => `TEST-entry-${String(index).padStart(5, '0')}`);
+  const crowdedItems = await suspensionState(crowded, { io: { ...io, list: async (path) => (path === crowdedRoot ? names : io.list(path)) } });
+  assert.deepEqual([crowdedItems.length, crowdedItems.at(-1).problem, crowdedItems.slice(0, -1).every((item) => item.problem === 'foreign-entry')], [4097, 'entry-limit', true]);
+  const foreign = newDirectory();
+  writeLane(foreign, 'op-a', [SUSPENSION_RECORD], sha256Hex('op-b'));
+  writeFileSync(join(foreign, 'effects', 'suspensions', 'TEST-not-a-key'), '');
+  assert.deepEqual(await problemsOf(foreign), ['foreign-entry', 'foreign-entry']);
+  // The lane read's own problem member, on the shared lanes' rejection: a list or read failure, a parser's own problem, anything else.
+  const plain = newDirectory(), plainLane = sha256Hex('op-plain');
+  writeLane(plain, 'op-plain', [SUSPENSION_RECORD]);
+  const refusalOf = async (parseRecord, steps = {}) => (await settled(createAppendOnlyLanes({ dataDirectory: plain, root: ['effects', 'suspensions'], parseRecord,
+    maxRecords: 4, io: { ...DEFAULT_HISTORY_IO, ...steps } }).readExisting(plainLane))).error;
+  const unavailableRecord = (problem) => () => { throw Object.assign(new WireError('eb_history_unavailable', 500, 'TEST record refused'), problem ? { problem } : {}); };
+  for (const [label, refusal, problem] of [['list', await refusalOf(JSON.parse, { list: async () => { throw testEio(); } }), 'lane-unreadable'],
+    ['read', await refusalOf(JSON.parse, { read: async () => { throw testEio(); } }), 'lane-unreadable'],
+    ['parser', await refusalOf(unavailableRecord('foreign-entry')), 'foreign-entry'], ['shape', await refusalOf(unavailableRecord(null)), 'lane-invalid']]) {
+    assert.deepEqual([refusal?.code, refusal?.problem], ['eb_history_unavailable', problem], label);
+  }
+  // The same problems through suspensionState for suspension lanes.
+  const laneCase = (records, steps = (lane) => ({})) => {
+    const directory = newDirectory();
+    const lane = writeLane(directory, 'op-case', records);
+    return problemsOf(directory, { io: { ...io, ...steps(lane) } });
+  };
+  assert.deepEqual(await laneCase([SUSPENSION_RECORD], (lane) => ({ list: async (path) => { if (path === lane) throw testEio(); return io.list(path); } })), ['lane-unreadable']);
+  assert.deepEqual(await laneCase([SUSPENSION_RECORD], () => ({ read: async () => { throw testEio(); } })), ['lane-unreadable']);
+  for (const [label, records] of [['not JSON', ['{']], ['the wrong shape', [{ ...SUSPENSION_RECORD, extra: true }]], ['oversized', ['x'.repeat(MAX_RECORD_BYTES + 1)]],
+    ['a resumed record out of chain', [resumedRecord(0)]], ['two resumed records in a row', [SUSPENSION_RECORD, resumedRecord(1), resumedRecord(2)]]]) {
+    assert.deepEqual(await laneCase(records), ['lane-invalid'], label);
+  }
+  const gapped = newDirectory();
+  rmSync(join(writeLane(gapped, 'op-case', [SUSPENSION_RECORD, resumedRecord(1), SUSPENSION_RECORD]), '00000002.json'));
+  assert.deepEqual(await problemsOf(gapped), ['lane-invalid'], 'a gapped lane');
+  // A complete lane whose directory sync fails reports its state unacknowledged; with its read refused too it is unavailable.
+  for (const [state, records] of [['suspended', [SUSPENSION_RECORD]], ['resumed', [SUSPENSION_RECORD, resumedRecord(1)]]]) {
+    const directory = newDirectory();
+    const lane = writeLane(directory, `op-${state}`, records);
+    const syncFails = { ...io, sync: { ...io.sync, directory: async (path) => { if (path === lane) throw testEio(); return io.sync.directory(path); } } };
+    assert.deepEqual(await suspensionState(directory, { io: syncFails }), [{ operationId: `op-${state}`, state, cause: 'seller_stopped', boundary: 'EB2',
+      observedAt: SUSPENSION_RECORD.observedAt, acknowledged: false, problem: 'sync-failed' }], state);
+    assert.deepEqual(await suspensionState(directory, { io: { ...syncFails, read: async () => { throw testEio(); } } }), [{ operationId: null, state: 'unavailable',
+      cause: null, boundary: null, observedAt: null, acknowledged: false, problem: 'lane-unreadable' }], `${state}, read refused`);
+  }
+  // A lane at its bound is reported full and counts as suspended.
+  const fullWorld = await ebWorld(t);
+  writeLane(fullWorld.dataDirectory, 'op-full', Array.from({ length: MAX_SUSPENSION_RECORDS }, (_, index) => (index % 2 === 0 ? SUSPENSION_RECORD : resumedRecord(index))));
+  assert.deepEqual((await suspensionState(fullWorld.dataDirectory)).map((item) => [item.state, item.problem, item.acknowledged]), [['resumed', 'lane-full', true]]);
+  await assert.rejects(fullWorld.build().boundary.pass(fullWorld.op({ operationId: 'op-full', lane: 'lane-full' }), fullWorld.sign(), fullWorld.send()), SUSPENDED);
+  assert.deepEqual(traced.filter((event) => event.type === 'mkdir' || event.type === 'link'), [], 'the report never created or published anything');
+  // resumeIfLatest: `resumed` only while the latest record is the suspension it names; otherwise null and nothing written.
+  const store = storeOver(newDirectory()), requestHash = 'e'.repeat(64), cas = (of) => store.resumeIfLatest({ operationId: 'op-cas', of, requestHash });
+  assert.equal(await cas(1), null, 'never suspended');
+  await store.suspend({ operationId: 'op-cas', cause: 'seller_stopped', boundary: 'EB2' });
+  assert.equal(await cas(2), null, 'another sequence than the latest');
+  assert.equal((await store.latest('op-cas')).seq, 1, 'nothing was written');
+  assert.deepEqual(Object.entries(await cas(1)).sort(), Object.entries({ seq: 2, lane: sha256Hex('op-cas'), operationId: 'op-cas', state: 'resumed', of: 1, requestHash }).sort());
+  assert.equal(await cas(1), null, 'already resumed');
+  assert.equal((await store.latest('op-cas')).seq, 2);
+});
+
+test('a suspension whose record or directory sync fails is never reported acknowledged; the next observation re-syncs it before it is reported, and an acknowledged suspension survives the power-loss model', async (t) => {
+  const lines = suspensionLines(t);
+  // The lane directory's sync fails after the record is linked: refused, and while that sync fails the record is not acknowledged.
+  const events = [], traced = tracedIo(events);
+  let syncFails = true;
+  const io = { ...traced, sync: { ...traced.sync, directory: async (path) => {
+    if (syncFails && path.endsWith(SUSPENSION_LANE) && existsSync(join(path, '00000001.json'))) throw testEio();
+    return traced.sync.directory(path);
+  } } };
+  const e = await ebWorld(t, { suspensionIo: io });
+  const { boundary } = e.build();
+  const stopped = e.op({ operationId: SUSPENDED_OPERATION, lane: 'lane-suspended' });
+  e.control.stopped = true;
+  await assert.rejects(boundary.pass(stopped, e.sign(), e.send()), { code: 'seller_stopped' });
+  assert.deepEqual((await suspensionState(e.dataDirectory, { io })).map((item) => [item.state, item.acknowledged, item.problem]), [['suspended', false, 'sync-failed']]);
+  assert.deepEqual(lines, [{ code: 'seller_suspension_unrecorded', boundary: 'EB2', stopCause: 'seller_stopped' }]);
+  // The next observation re-syncs the record that is there before it is reported, and logs nothing more.
+  syncFails = false;
+  await assert.rejects(boundary.pass(stopped, e.sign(), e.send()), { code: 'seller_stopped' });
+  assert.deepEqual(await suspensionRows(e.dataDirectory, { io }), [[SUSPENDED_OPERATION, 'suspended', 'seller_stopped', 'EB2', true]]);
+  assert.equal(lines.length, 1);
+  applyPowerLoss(events);
+  assert.equal((await storeOver(e.dataDirectory).latest(SUSPENDED_OPERATION))?.state, 'suspended', 'the acknowledged suspension survives power loss');
+
+  // The failed write's line: an EB5r stop seen by the guarded signer inside a runCreate pass, met again at the work exit
+  // re-wrapped by the client gate, gives one line; a second observation after the io recovers writes the record and no line.
+  const failing = failingPublish();
+  const w = await ebWorld(t, { suspensionIo: failing.io });
+  const { boundary: passBoundary } = w.build();
+  const { runCreate } = testRunCreate({ effectBoundary: passBoundary });
+  const createOp = { operationId: 'demo/artifact/TEST-unrecorded', lane: 'lane-unrecorded', operationClass: 'job-create', currentAuthorization: () => true };
+  const signInside = ({ guardedSigner }) => { w.control.stopped = true; return guardedSigner(() => SIGNED_BYTES)(SIGNED_BYTES).catch((error) => { throw gateWrapped(error); }); };
+  await assert.rejects(runCreate(createOp, signInside), { code: 'seller_stopped' });
+  w.control.stopped = false;
+  // The fence is first come, first served: a pass queued now runs once the pending stop's retry has been tried.
+  await passBoundary.withFence(w.op({ operationId: 'op-after', lane: 'lane-after' }), async () => {});
+  assert.deepEqual(lines.slice(1), [{ code: 'seller_suspension_unrecorded', boundary: 'EB5r', stopCause: 'seller_stopped' }], 'one line for the in-place and work-exit sight of one refusal and its failed retry');
+  assert.deepEqual(await suspensionState(w.dataDirectory), [], 'nothing durable yet');
+  failing.failing = false;
+  w.control.stopped = true;
+  await assert.rejects(runCreate(createOp, signInside), { code: 'seller_stopped' });
+  assert.deepEqual(await suspensionRows(w.dataDirectory), [['demo/artifact/TEST-unrecorded', 'suspended', 'seller_stopped', 'EB5r', true]]);
+  assert.equal(lines.length, 2, 'the recovered write logs nothing');
+
+  // A failed in-place write stays pending: with KILL removed and the io recovered, the next pass's consult writes it, then refuses.
+  const pending = failingPublish();
+  const p = await ebWorld(t, { suspensionIo: pending.io });
+  const { boundary: pendingBoundary } = p.build();
+  const runPending = testRunCreate({ effectBoundary: pendingBoundary }).runCreate;
+  await assert.rejects(runPending(createOp, ({ guardedSigner }) => { p.control.stopped = true; return guardedSigner(() => SIGNED_BYTES)(SIGNED_BYTES); }), { code: 'seller_stopped' });
+  p.control.stopped = false;
+  await pendingBoundary.withFence(p.op({ operationId: 'op-after', lane: 'lane-after' }), async () => {});
+  assert.deepEqual(await suspensionState(p.dataDirectory), [], 'not written while the write fails');
+  pending.failing = false;
+  let worked = false;
+  await assert.rejects(runPending(createOp, async () => { worked = true; }), SUSPENDED);
+  assert.deepEqual([worked, await suspensionRows(p.dataDirectory)], [false, [['demo/artifact/TEST-unrecorded', 'suspended', 'seller_stopped', 'EB5r', true]]]);
+});
+
+test('startup recovery, timers and automatic continuations consult the suspension record and skip suspended operations, including ones with no signature or dispatch record', async (t) => {
+  // An automatic continuation through the shipped publish path: a stop seen at EB2 of the Listing CREATE's pass, before any signature.
+  const l = await killableListingWorld(t);
+  assert.equal((await l.publish({ beforePass: l.kill })).error?.code, 'seller_stopped');
+  const [suspension] = await suspensionState(l.directory);
+  assert.match(suspension.operationId, /^demo\/artifact\//);
+  assert.deepEqual([suspension.state, suspension.boundary, suspension.acknowledged], ['suspended', 'EB2', true]);
+  assert.deepEqual(l.effects(), [0, 0, 0], 'no signature, confirmation or broadcast: the operation has no signature or dispatch record');
+  l.unkill();
+  await l.world.restart();
+  // After the restart, as a later continuation, and at a timer's tick: each publication reaches its pass and is refused there.
+  for (const leg of ['after the restart', 'a later continuation', 'a timer tick']) {
+    const again = await l.publish();
+    assert.deepEqual([again.error?.code, again.error?.cause], ['seller_stopped', 'operation_suspended'], leg);
+  }
+  assert.deepEqual(l.effects(), [0, 0, 0], 'nothing was signed or sent');
+  const control = await killableListingWorld(t);
+  assert.equal((await control.publish()).value?.status, 'present', 'an operation never suspended is published');
+
+  // ensureEvidence's pass through the payment-evidence pass: the stop its final check sees suspends the evidence's signature id.
+  const signatures = await spyTransactionSignatures(t.mock);
+  const world = await sellerWalletWorld(t), input = evidenceInput(world), evidenceKill = join(world.directory, 'KILL');
+  const signal = new AbortController().signal, authorize = () => true;
+  const firstRun = journalOverPass(world, { stopped: createStopCheck(world.directory) });
+  const approval = (await firstRun.pass.approveAhead(input, { signal, authorize })).approval;
+  writeFileSync(evidenceKill, '');
+  await assert.rejects(firstRun.pass.signCreate(input, { signal, approval, authorize }), { code: 'seller_stopped' });
+  rmSync(evidenceKill);
+  const [evidence] = await suspensionState(world.directory);
+  assert.deepEqual([evidence.operationId.startsWith('payment-evidence-sign-'), evidence.state, evidence.acknowledged], [true, 'suspended', true]);
+  // A new boundary and pass over the same directory, as after a restart; then a later continuation.
+  const restarted = journalOverPass(world, { stopped: createStopCheck(world.directory) });
+  for (const leg of ['after the restart', 'a later continuation']) {
+    const { error } = await settled(evidenceAt(restarted.journal, input));
+    const causes = [];
+    for (let link = error; link !== null && typeof link === 'object'; link = link.cause) causes.push(link.code, typeof link.cause === 'string' ? link.cause : null);
+    assert.ok(causes.includes('operation_suspended'), `${leg}: refused by the consult, got ${causes}`);
+  }
+  assert.deepEqual({ signatures: signatures.length, ...executeCounts(world.node) }, { signatures: 0, confirmTx: 0, broadcastTx: 0 });
+  await world.wallet.close();
+
+  // Startup recovery: the read-time resend of a retained CREATE, under its recovery id. P18a's two checks before the pass read
+  // clear; the stop then appears for the pass's own EB2, which records the recovery as suspended.
+  const directory = privateDataDirectory(t), recoveryKill = join(directory, 'KILL');
+  const host = await walletSessionWorld(t, { directory, stopped: createStopCheck(directory) });
+  await host.finalize();
+  let armed = false;
+  const anchorStop = () => { const answer = existsSync(recoveryKill); if (armed) { armed = false; writeFileSync(recoveryKill, ''); } return answer; };
+  const p = await pendingCreate(t, anchorStop);
+  p.w.controls.runCreate = (op, work) => { p.counts.runCreates++; return host.port.runCreate(op, work); };
+  assert.equal(typeof (await p.read(async () => { armed = true; return true; })).status, 'string', 'the read answers its readback');
+  assert.deepEqual(await suspensionRows(directory), [[`demo/recovery/${p.signed.hash}`, 'suspended', 'seller_stopped', 'EB2', true]]);
+  rmSync(recoveryKill);
+  await host.restart();
+  assert.equal(typeof (await p.read()).status, 'string', 'after KILL is removed and a restart the read still answers readback only');
+  assert.deepEqual([p.counts.recoveries, p.resends.length, p.recoveryRow()], [0, 0, null], 'no recovery intent, signature or send');
+});
+
+test('a final stop seen by the shipped wallet gate and a rethrown fixture stop each record a durable suspension and refuse the next pass', async (t) => {
+  // The shipped path: KILL appears inside the gate's own final stop check, after the kit's refresh passed. The phase's last stop
+  // read is the approval hold's, right after the gate's final stop check, so that check is the one before it.
+  const control = await authorizedControl(t);
+  const index = control.world.trace.finalStopIndex('sign') - 1;
+  const l = await killableListingWorld(t);
+  l.world.trace.stopAt('sign', l.kill, { index });
+  const first = await l.publish();
+  assert.notEqual(first.value?.status, 'present', JSON.stringify(first.value ?? first.error?.code));
+  assert.deepEqual(l.effects(), [0, 0, 0], 'nothing was signed or sent');
+  const [suspension] = await suspensionState(l.directory);
+  assert.match(suspension.operationId, /^demo\/artifact\//);
+  assert.deepEqual([suspension.state, suspension.cause, suspension.boundary, suspension.acknowledged], ['suspended', 'seller_stopped', 'EB5r', true]);
+  l.unkill();
+  await l.world.restart();
+  const again = await l.publish();
+  assert.deepEqual([again.error?.code, again.error?.cause], ['seller_stopped', 'operation_suspended']);
+  assert.deepEqual(l.effects(), [0, 0, 0], 'the repeated publication signed and sent nothing');
+
+  // The fixture path: the kit's checks pass, then the client boundary's own stop check refuses writes_stopped at the inner
+  // signature and the pass's work rethrows the client gate's error.
+  const e = await ebWorld(t);
+  const op = { operationId: 'demo/artifact/TEST-inner', lane: 'lane-inner', operationClass: 'job-create', currentAuthorization: () => true };
+  let innerCalls = 0;
+  const innerStop = Object.assign(new Error('TEST the client boundary refused: writes are stopped'), { code: 'writes_stopped' });
+  await assert.rejects(testRunCreate({ effectBoundary: e.build().boundary }).runCreate(op, () => { innerCalls += 1; throw gateWrapped(innerStop); }), { code: 'writes_stopped' });
+  assert.deepEqual(await suspensionRows(e.dataDirectory), [['demo/artifact/TEST-inner', 'suspended', 'writes_stopped', 'EB5r', true]]);
+  await assert.rejects(testRunCreate({ effectBoundary: e.build().boundary }).runCreate(op, () => { innerCalls += 1; }), SUSPENDED, 'refused after a restart');
+  assert.equal(innerCalls, 1, 'the retry was refused before any inner call');
+});
+
+test('a repeated general wallet message sign cannot bypass the seller operation\'s prior suspension', async (t) => {
+  const directory = privateDataDirectory(t), kill = join(directory, 'KILL');
+  const world = await walletSessionWorld(t, { directory, stopped: createStopCheck(directory) });
+  await world.finalize();
+  const signatures = [];
+  // A general message signature, made through the client's own message signer, inside one named seller kit pass.
+  const signMessage = async () => {
+    const answer = await world.session.walletFactory({ anchorJournal: world.session.artifactJournal }).request({ method: 'sign', params: ['TEST general message'] });
+    if (answer?.success) signatures.push(answer.data.signature);
+    return answer;
+  };
+  const pass = (operationId) => world.port.runCreate({ operationId, lane: 'seller-wallet', operationClass: 'job-create', currentAuthorization: () => true }, signMessage);
+  assert.equal((await pass('demo/artifact/TEST-message-control')).success, true, 'the control signs');
+  writeFileSync(kill, '');
+  await assert.rejects(pass('demo/artifact/TEST-message'), { code: 'seller_stopped' });
+  rmSync(kill);
+  assert.deepEqual(await suspensionRows(directory), [['demo/artifact/TEST-message', 'suspended', 'seller_stopped', 'EB2', true]]);
+  await world.restart();
+  await assert.rejects(pass('demo/artifact/TEST-message'), SUSPENDED, 'the seller consult refuses before the client signer');
+  assert.equal(signatures.length, 1, 'only the control was signed');
+});
+
+test('a job suspended before its first CREATE signature has no retained candidate: an explicit resume request makes no CREATE and the job stays suspended', { timeout: 300_000 }, async (t) => {
+  let onApproval = null, r = null;
+  // The operator answers yes; KILL appears as it approves the job's commitment CREATE, after every check the route and the anchor
+  // make before the CREATE's pass, so that pass's own EB2 observes it before any signature.
+  const approval = (dataDirectory) => ({ approvalMode: 'manual', approve: manualApprovalFor({ t, directory: dataDirectory, now: () => r.clock.now(),
+    operator: async () => { onApproval?.(); onApproval = null; return true; } }).approve });
+  r = await resumeHostWorld(t, { approval });
+  const jobId = resumeJob(1), kill = join(r.files.dataDirectory, 'KILL');
+  await r.agree(jobId);
+  const before = r.effects();
+  onApproval = () => writeFileSync(kill, '');
+  const stopped = await r.commit(jobId);
+  assert.notEqual(stopped.status, 200, JSON.stringify(stopped.body));
+  const [suspension] = await suspensionState(r.files.dataDirectory);
+  assert.match(suspension?.operationId ?? '', /^demo\/artifact\//);
+  assert.deepEqual([suspension.state, suspension.cause, suspension.boundary, suspension.acknowledged], ['suspended', 'seller_stopped', 'EB2', true]);
+  assert.deepEqual(await r.world.port.artifactAnchor.withheldCreates({ jobId }), [], 'nothing was signed, so no CREATE is retained');
+  rmSync(kill);
+  await r.restart();
+  r.clock.advance(PAST_LEASE_MS);
+  // A plain repeated request is refused: the route holds the stopped attempt for reconciliation.
+  const repeated = await r.commit(jobId);
+  assert.equal(repeated.status, 503, JSON.stringify(repeated.body));
+  // The job CREATE's own pass, as its publication runs it on the host's runCreate, is refused by its consult before any work.
+  let worked = false;
+  await assert.rejects(r.world.port.runCreate({ operationId: suspension.operationId, lane: 'seller-wallet', operationClass: 'job-create', currentAuthorization: () => true },
+    async () => { worked = true; }), SUSPENDED);
+  assert.equal(worked, false);
+  // The buyer's explicit resume names the suspended operation; with no retained candidate it makes no CREATE.
+  r.clock.advance(PAST_LEASE_MS);
+  const resumed = await r.commit(jobId, { resume: { operationId: suspension.operationId, lane: 'seller-wallet', hash: 'f'.repeat(64) } });
+  assert.notEqual(resumed.status, 200, JSON.stringify(resumed.body));
+  assert.deepEqual([r.effects(), r.broadcasts(jobId)], [before, []], 'no CREATE was confirmed or broadcast');
+  const latest = await storeOver(r.files.dataDirectory).latest(suspension.operationId);
+  assert.deepEqual([latest.seq, latest.state], [1, 'suspended'], 'the job stays suspended');
 });
 
 // Last in the file: the process stop flag cannot be cleared, and this file runs in its own process.
