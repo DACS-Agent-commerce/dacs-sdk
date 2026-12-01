@@ -15,7 +15,7 @@ const isEffectEvent = (event) => event === 'sign' || event === 'node:confirmTx' 
 test('the seller session host world starts with explicit receipt fee ceilings and the host refuses a world that omits them', async (t) => {
   const readDeploymentEvidence = shippedEvidenceReader({ endpoint: ENDPOINT, clock: { now: () => T0 } });
   const world = await createSellerSessionHostWorld(t, { readDeploymentEvidence });
-  assert.deepEqual(Object.keys(world).sort(), ['node', 'port', 'signer', 'trace']);
+  assert.deepEqual(Object.keys(world).sort(), ['authorityCalibration', 'holdAuthority', 'job', 'node', 'payShared', 'port', 'secondJob', 'settlementRow', 'signer', 'trace']);
   assert.equal(isSellerWalletSession(world.port), true, 'the host was given the registered production port');
   const events = world.trace.events();
   assert.ok(events.length > 0 && events.every((event) => event.startsWith('node:')), `the host start only read the watched replay node: ${events}`);

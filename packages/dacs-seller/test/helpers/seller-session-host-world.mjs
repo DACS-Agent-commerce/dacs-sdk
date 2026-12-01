@@ -1,20 +1,30 @@
 // Unshipped test helper: the production seller host, started by startSellerHost over the registered wallet-session port on the
-// client's scripted node. The host takes the port and its own anchor handle and no payment-evidence pair, so it runs its
-// production branch. One seller key, the port's, signs everything: the host's three signer roles, the Listing and its
-// identity bundle, the Vet provider's records and the deliverable producer's claim. A publish trace watches the node, the
-// approvals and the transaction signatures from before the port is built.
+// client's scripted node, and a buyer that drives its jobs over loopback HTTP. The host takes the port and its own anchor handle
+// and no payment-evidence pair, so it runs its production branch. One seller key, the port's, signs everything: the host's three
+// signer roles, the Listing and its identity bundle, the Vet provider's records and the deliverable producer's claim. A publish
+// trace and an address observer watch the node, the approvals and the transaction signatures from before the port is built.
+//
+// Three test inputs stand in for chain facts the scripted node cannot give. The buyer's Agreement reads back as the test buyer
+// anchored it. The Listing revocation check is the port's own, except that its answer for a missing marker reads as an active
+// Listing: the port's check answers only revoked or unavailable, because the scripted node proves no marker absent. And the
+// port's demo artifact publication also declares SettlementEvidence, so the seller publishes its delivery evidence.
 import assert from 'node:assert/strict';
+import { createPublicKey, verify } from 'node:crypto';
 import { join } from 'node:path';
-import { canonicalize, contentHash } from '@kynesyslabs/dacs';
-import { T0, keyRecordBytes, privateDataDirectory, replayNode, sellerApproval, setPurchaseAdmission } from './seller-node-wallet-world.mjs';
+import DatabaseSync from 'better-sqlite3';
+import { canonicalize, contentHash, createFixedPriceAgreementSignatureContribution, createFixedPriceAgreementSigningPlan, deriveFixedPriceAgreement,
+  finalityCommitmentAddress, finalizeFixedPriceAgreementContributions, fixedPriceAgreementLogicalAddress, sha256Hex } from '@kynesyslabs/dacs';
+import { T0, jsonResponse, keyRecordBytes, ok, privateDataDirectory, replayNode, sellerApproval, sellerPublications, setPurchaseAdmission } from './seller-node-wallet-world.mjs';
 import { createPublishTrace } from './seller-publish-trace.mjs';
 import { RECEIPT_FEE_CEILINGS, buyer } from './protocol-fixture.mjs';
 
+const { DACS_SELLER_HTTP_PATHS: PATHS } = await import('@kynesyslabs/dacs/wire');
 const { createSellerWalletSession, portOptions } = await import('./seller-wallet-session-world.mjs');
 const { integrityRoleOf, readOnlyRoleOf } = await import('./agent-signing.mjs');
 const { enrollment } = await import('./kit-wallet-session.mjs');
 const { proxyListener } = await import('./listener-host.mjs');
-const { FIXTURE_ENDPOINT } = await import('./wire-buyer.mjs');
+const { FIXTURE_ENDPOINT, wireBuyer } = await import('./wire-buyer.mjs');
+const { hostBuyer } = await import('./host-context-client.mjs');
 const { railSteward } = await import('./rail-authority-fixture.mjs');
 const { KIT_TP1_VET_MODE, startSellerHost } = await import('../../src/host.mjs');
 const { isSellerWalletSession } = await import('../../src/devnet-demo/seller-wallet-session.mjs');
@@ -24,19 +34,32 @@ const { createDevnetPurchasedReportProducer } = await import('../../src/devnet-d
 const { createOperatorBuyerAccess } = await import('../../src/devnet-demo/buyer-access.mjs');
 const { openPartyVetStore } = await import('../../src/devnet-demo/party-vet-store.mjs');
 const { createDemDeliveryContext } = await import('../../src/dacs/dem-delivery-context-consumer.mjs');
+const { SellerAgentError } = await import('../../src/dacs/seller-agent.mjs');
 const { addressForClaim } = await import('../../src/dacs/demos-claims.mjs');
 const { attachIdentityPresentation, attachListingSignature, buildListingDraft, buildUnsignedIdentityBundle, listingSigningMessage } = await import('../../src/dacs/listing.mjs');
+const { NATIVE_PAYMENT_EVIDENCE } = await import('../../src/dacs/native-payment-evidence-consumer.mjs');
+const { contributionVerifier } = await import('../../src/dacs/purchase-protocol.mjs');
+const { SELLER_STATE_SIGNING_DOMAIN } = await import('../../src/dacs/seller-durable-state.mjs');
 
 /** The receipt fee ceilings the host world's seller declares: the protocol fixture's frozen `RECEIPT_FEE_CEILINGS`. */
 export const HOST_RECEIPT_FEE_CEILINGS = RECEIPT_FEE_CEILINGS;
 
 const CONTEXT_AUTHORITY = 'TEST-seller-session-host-world';
+const AGREEMENT_SOURCE = 'TEST-seller-session-host-world/agreement';
 const PRICE_DEM = '2.5';
 const LISTING_LEAD_MS = 60_000;
 const PRESENTATION_LEAD_MS = 1000;
-// A test stand-in for the Agreement readback: nothing is anchored.
-const AGREEMENT_READBACK = Object.freeze({ source: 'TEST-seller-session-host-world/agreement',
-  readAgreement: async () => ({ disposition: 'absent', reason: 'TEST no Agreement is anchored' }) });
+// Generated job ids: this stem and a six-digit sequence, a canonical job id.
+const JOB_STEM = '01J8N4YV7YVYQ4DB7M8T';
+// The lanes a job is driven through, in order. The one payment request makes both the Deliverable and the delivery evidence.
+const LANES = Object.freeze(['commitment', 'deliverable', 'evidence']);
+// Each shared transfer is included in its own block from this number on; the seller's authority reads ask for blocks 0 and 1 only.
+const FIRST_PAYMENT_BLOCK = 7;
+const TRANSFER_READS = new Set(['getTransactionStatus', 'getTxByHash']);
+const AUTHORITY_MESSAGES = new Set(['getBlockByNumber', 'getNetworkInfo']);
+const EFFECT_EVENTS = new Set(['sign', 'approve', 'settle', 'node:confirmTx', 'node:broadcastTx']);
+const HOLD_ENDINGS = Object.freeze(['broadcast', 'refusal']);
+const CLAIM_PREFIX = 'did:demos:agent:';
 
 // The seller's signed Listing over `signer` (`{ claim, signBytes }`), sized for the report `produce` makes.
 function sellerListing(signer, produce) {
@@ -52,31 +75,427 @@ function sellerListing(signer, produce) {
   return attachListingSignature(draft, signWallet(listingSigningMessage(draft)));
 }
 
+// The buyer's Agreement readback: present for an Agreement the test buyer anchored in `anchored` (logical address to Agreement).
+const agreementReadback = (anchored) => Object.freeze({ source: AGREEMENT_SOURCE, readAgreement: async ({ logicalAddress }) => {
+  if (!anchored.has(logicalAddress)) return { disposition: 'absent', reason: 'TEST no Agreement is anchored' };
+  const artifact = structuredClone(anchored.get(logicalAddress));
+  return { disposition: 'present', artifact, ref: { anchor: { kind: 'storage-program', locator: logicalAddress }, contentHash: contentHash(artifact) },
+    native: { source: AGREEMENT_SOURCE, evidenceMode: 'TEST-scripted', nativeAddress: 'TEST-native-agreement', txRef: { kind: 'demos', txHash: 'c3'.repeat(32), blockNumber: 1 } } };
+} });
+
+// What the port's revocation check reports for a Listing whose marker the node does not hold: no read, because the scripted node
+// proves no absence.
+const MARKER_NOT_HELD = 'name-index-miss';
+
 /**
- * Starts the production seller host over a new registered wallet-session port on `node` and resolves `{ port, node, signer, trace }`:
- * `signer` is the port's seller key (`{ claim, sign, signBytes }`) and `trace` the publish trace (a new one for `trace: true`, or
- * the one given). The trace's signature spy is installed and the node watched before the port is built. `now` is the host's and
- * the port's clock; `readDeploymentEvidence` goes to the port (it is required there); `receiptFeeCeilings` goes to the host
- * unchanged, `null` included. The host's own errors pass through unchanged. `t.after` closes the host, the Vet store, the port and
- * the node watch, also after a start that failed, and then holds the client's purchases again.
+ * The port's admission reads, with its revocation check run as it is and only its answer for a missing marker read as an active
+ * Listing at the seller's clock. A marker the check finds, and any other failure of it, come back unchanged.
  */
-export async function createSellerSessionHostWorld(t, { now = () => T0, node = replayNode(), readDeploymentEvidence, trace = true, receiptFeeCeilings = HOST_RECEIPT_FEE_CEILINGS } = {}) {
+export const listingAdmissionOver = (port, now) => ({ ...port.sessionAdmission,
+  readRevocationSurfaces: async (...inputs) => (await port.sessionAdmission.readRevocationSurfaces(...inputs)).map((surface) => (
+    surface.status === 'active' && surface.readStatus === 'unavailable' && surface.readFailureReason === MARKER_NOT_HELD
+      ? { kind: 'catalog', status: 'active', readStatus: 'ok', catalogObservedAt: now() } : surface)) });
+
+// The demo artifact publication of the seller fixtures, also declaring SettlementEvidence.
+function publicationsWithEvidence() {
+  const publications = sellerPublications(), { demoArtifactPublication } = publications;
+  return { ...publications, demoArtifactPublication: { ...demoArtifactPublication, artifactKinds: [...demoArtifactPublication.artifactKinds, 'SettlementEvidence'] } };
+}
+
+// The node's replies, asked in order until one answers; `add(reply, { first })` returns its removal.
+function replyChain(node) {
+  const prior = node.reply, replies = [];
+  node.reply = async (row) => {
+    for (const reply of [...replies]) {
+      const answer = await reply(row);
+      if (answer) return answer;
+    }
+    return prior?.(row);
+  };
+  return { add: (reply, { first = false } = {}) => { replies[first ? 'unshift' : 'push'](reply); return () => replies.splice(replies.indexOf(reply), 1); },
+    restore: () => { node.reply = prior; } };
+}
+
+// The buyer's shared transfers, each answered on the node by its hash and its own block.
+function paymentFixture() {
+  const transfers = new Map(), blocks = new Map();
+  const callOf = (row) => row.body?.params?.[0] ?? {};
+  const isPaymentRead = (row) => {
+    const { message, data } = callOf(row);
+    return message === 'getBlockByNumber' ? blocks.has(data?.blockNumber) : TRANSFER_READS.has(message) && transfers.has(data?.hash);
+  };
+  const answer = (row) => {
+    const { message, data } = callOf(row);
+    if (message === 'getBlockByNumber') {
+      const block = blocks.get(data?.blockNumber);
+      return block && jsonResponse(ok({ number: block.number, status: 'confirmed', hash: sha256Hex(`TEST-payment-block:${block.number}`),
+        content: { timestamp: block.includedAt / 1000, previousHash: 'b'.repeat(64), ordered_transactions: [block.txHash] }, validation_data: { simulated: true } }));
+    }
+    const transfer = TRANSFER_READS.has(message) ? transfers.get(data?.hash) : undefined;
+    if (!transfer) return undefined;
+    return jsonResponse(ok(message === 'getTransactionStatus' ? { state: 'included', blockNumber: transfer.blockNumber } : structuredClone(transfer)));
+  };
+  // One buyer transfer to `payee` for `amountOs`, included at `includedAt` (whole seconds) in a new block.
+  const include = ({ payee, amountOs, includedAt }) => {
+    const blockNumber = FIRST_PAYMENT_BLOCK + blocks.size;
+    const content = { type: 'native', from: buyer.address, from_ed25519_address: buyer.address, to: payee, amount: amountOs,
+      data: ['native', { nativeOperation: 'send', args: [payee, amountOs] }], nonce: transfers.size + 1, timestamp: includedAt };
+    const txHash = sha256Hex(JSON.stringify(content));
+    transfers.set(txHash, { hash: txHash, content, signature: { type: 'ed25519', data: 'TEST-buyer-transfer' }, status: 'confirmed', blockNumber });
+    blocks.set(blockNumber, { number: blockNumber, includedAt, txHash });
+    return txHash;
+  };
+  return { isPaymentRead, answer, include };
+}
+
+// Records each request of `node` before the hooks it replaces see it: `{ readIndex, message, kept, txHash, logicalAddress, row }`, where
+// `kept` is false for a payment read, and `txHash` and `logicalAddress` are read from a confirmTx's or broadcastTx's transaction (else
+// null). `listeners` are told of each record as it is made; `restore()` puts back the replaced hook.
+function observeAddresses(node, isPaymentRead) {
+  const replaced = node.intercept, records = [], listeners = new Set();
+  node.intercept = (row) => {
+    const call = row.body?.params?.[0];
+    if (call) {
+      const transaction = call.extra === 'confirmTx' ? call.data : call.extra === 'broadcastTx' ? call.data?.response?.data?.transaction : undefined;
+      const logicalAddress = transaction?.content?.data?.[1]?.metadata?.logicalAddress;
+      const record = { readIndex: records.length + 1, message: call.message || call.extra, kept: !isPaymentRead(row), row,
+        txHash: typeof transaction?.hash === 'string' ? transaction.hash : null, logicalAddress: typeof logicalAddress === 'string' ? logicalAddress : null };
+      records.push(record);
+      for (const listener of [...listeners]) listener(record);
+    }
+    return replaced(row);
+  };
+  return { records, listeners, restore: () => { node.intercept = replaced; } };
+}
+
+const isAuthorityRead = (record) => record.kept && AUTHORITY_MESSAGES.has(record.message);
+const isEffect = (event) => EFFECT_EVENTS.has(event);
+
+// One hold of the kit's final authority read of a CREATE at `logicalAddress`: after that CREATE's confirmTx it counts the kept node
+// requests, of any kind, and parks the reply to the one at `calibration.index`. `release({ ending })` un-parks it and runs the self-check.
+function parkedRead({ logicalAddress, calibration: { index, length }, addresses, trace, assertTraceTie }) {
+  let confirm = null, target = null, check = null, checked = null, ending = null, unpark, reach, refuse;
+  const counted = [], further = [];
+  const parked = new Promise((resolve) => { unpark = resolve; });
+  const reached = new Promise((resolve, reject) => { reach = resolve; refuse = reject; });
+  const tracePosition = (record) => {
+    const ordinal = addresses.records.filter((entry) => entry.kept).indexOf(record);
+    return trace.events().map((event, at) => (event.startsWith('node:') ? at : -1)).filter((at) => at >= 0)[ordinal];
+  };
+  const afterTarget = (record) => check?.(record);
+  const select = (record) => {
+    if (confirm === null) { if (record.message === 'confirmTx' && record.logicalAddress === logicalAddress) confirm = record; return; }
+    if (!record.kept) return;
+    counted.push(record);
+    if (counted.length < index) return;
+    addresses.listeners.delete(select);
+    if (record.message !== 'getBlockByNumber' || counted[index - 2]?.message !== 'getNetworkInfo') {
+      refuse(new TypeError(`authority read ${index} after the confirmTx of ${logicalAddress} is not a getBlockByNumber after the getNetworkInfo`));
+      return;
+    }
+    target = record;
+    addresses.listeners.add(afterTarget);
+    reach({ logicalAddress, txHash: confirm.txHash, index });
+  };
+  addresses.listeners.add(select);
+  const reply = (row) => (row === target?.row ? parked.then(() => undefined) : undefined);
+  // The self-check of one released hold: resolves when its declared ending holds, rejects naming the failed step.
+  const selfCheck = () => new Promise((resolve, reject) => {
+    const done = () => { check = null; resolve({ ending, index, length }); };
+    const fail = (step) => { check = null; reject(new TypeError(`the hold of ${logicalAddress} failed step ${step}`)); };
+    const lastRead = () => further.at(-1) ?? target;
+    check = (record) => {
+      if (record.message === 'confirmTx' || (record.message === 'broadcastTx' && record.logicalAddress !== logicalAddress)) return fail('3: another CREATE was sent first');
+      if (record.message === 'broadcastTx') {
+        if (ending === 'refusal') return fail('3: the CREATE was sent although its ending is a refusal');
+        if (further.length !== length - 1) return fail(`4: ${further.length + 1} authority reads reached the broadcastTx, the control had ${length}`);
+        if (trace.events().slice(tracePosition(lastRead()) + 1).some(isEffect)) return fail('3: another effect came before the broadcastTx');
+        return done();
+      }
+      if (!isAuthorityRead(record)) return undefined;
+      if (record.message === 'getNetworkInfo') return fail('2: a getNetworkInfo followed the held read');
+      if (further.length === length - 1) return fail('1: more getBlockByNumber reads followed the held read than in the control');
+      further.push(record);
+      return ending === 'refusal' && further.length === length - 1 ? done() : undefined;
+    };
+    if (ending === 'refusal' && length === 1) done();
+  });
+  const release = ({ ending: requested = 'broadcast' } = {}) => {
+    if (!HOLD_ENDINGS.includes(requested)) throw new TypeError(`a hold ends with 'broadcast' or 'refusal', not ${String(requested)}`);
+    if (checked) return checked;
+    if (target === null) throw new TypeError(`the hold of ${logicalAddress} has not reached its read`);
+    assertTraceTie();
+    ending = requested;
+    checked = selfCheck();
+    unpark();
+    return checked;
+  };
+  // Cleanup: un-park, and fail when a CREATE whose hold was released with a refusal was sent all the same.
+  const end = () => {
+    addresses.listeners.delete(select);
+    addresses.listeners.delete(afterTarget);
+    unpark();
+    if (ending === 'refusal' && addresses.records.some((record) => record.message === 'broadcastTx' && record.logicalAddress === logicalAddress)) {
+      throw new TypeError(`${logicalAddress} was sent although its hold was released with a refusal`);
+    }
+  };
+  return { reached, release, reply, end };
+}
+
+// The positive `{ index, length }` a caller passed as a hold's calibration.
+function checkedCalibration(calibration) {
+  const positive = (value) => Number.isSafeInteger(value) && value > 0;
+  if (!positive(calibration?.index) || !positive(calibration?.length)) throw new TypeError('a calibration is { index, length } with both positive integers');
+  return { index: calibration.index, length: calibration.length };
+}
+
+// The world's authority holds over the address observer, the trace and the node's reply chain.
+function authorityHolds({ addresses, trace, replies }) {
+  const armed = new Set(), holds = [];
+  const assertTraceTie = () => {
+    const observed = addresses.records.filter((record) => record.kept).map((record) => `node:${record.message}`);
+    const traced = trace.events().filter((event) => event.startsWith('node:'));
+    if (observed.length !== traced.length || observed.some((event, at) => event !== traced[at])) throw new TypeError('trace and address observer disagree');
+  };
+  const noWindow = (logicalAddress) => new TypeError(`${logicalAddress} has no completed unheld window in this world; pass a calibration measured on that lane's unchanged control in another fresh world`);
+  function authorityCalibration(logicalAddress) {
+    if (armed.has(logicalAddress)) throw new TypeError(`${logicalAddress} was held in this world, so its window is not an unchanged control`);
+    assertTraceTie();
+    const { records } = addresses;
+    const confirm = records.findIndex((record) => record.message === 'confirmTx' && record.logicalAddress === logicalAddress);
+    const broadcast = confirm < 0 ? -1 : records.findIndex((record, at) => at > confirm && record.message === 'broadcastTx' && record.logicalAddress === logicalAddress
+      && record.txHash === records[confirm].txHash);
+    if (broadcast < 0) throw noWindow(logicalAddress);
+    const window = records.slice(confirm + 1, broadcast);
+    if (window.some((record) => ['confirmTx', 'broadcastTx'].includes(record.message) && record.logicalAddress !== logicalAddress)) {
+      throw new TypeError(`another CREATE's request is inside the window of ${logicalAddress}`);
+    }
+    const kept = window.filter((record) => record.kept), messages = kept.map((record) => record.message), last = messages.lastIndexOf('getNetworkInfo');
+    if (last < 0 || !messages.slice(0, last).includes('getBlockByNumber')) throw new TypeError(`no qualification is installed in the window of ${logicalAddress}`);
+    if (messages[last + 1] !== 'getBlockByNumber') throw new TypeError(`no kit authority read follows the last getNetworkInfo in the window of ${logicalAddress}`);
+    return { index: last + 2, length: kept.slice(last + 1).filter(isAuthorityRead).length };
+  }
+  function holdAuthority({ logicalAddress, calibration } = {}) {
+    const controlRan = calibration === undefined;
+    const measured = controlRan ? authorityCalibration(logicalAddress) : checkedCalibration(calibration);
+    if (armed.has(logicalAddress)) throw new TypeError(`${logicalAddress} already has a hold in this world`);
+    armed.add(logicalAddress);
+    const hold = parkedRead({ logicalAddress, calibration: measured, addresses, trace, assertTraceTie });
+    hold.removeReply = replies.add(hold.reply, { first: true });
+    holds.push(hold);
+    return { reached: hold.reached, release: hold.release, calibration: measured, controlRan };
+  }
+  // Un-parks every hold, removes their replies, then throws the first refusal-ending violation.
+  const endAll = () => {
+    const failures = [];
+    for (const hold of holds) { try { hold.end(); } catch (error) { failures.push(error); } finally { hold.removeReply(); } }
+    if (failures.length > 0) throw failures[0];
+  };
+  return { holdAuthority, authorityCalibration, endAll };
+}
+
+/**
+ * B's deferred payment barrier, made before the world and given to it as `afterPaymentObservation`. `arm(jobId)` picks the one
+ * job it holds; that job's payment claim resolves `entered` with `{ jobId, txHash }` once the production consumer's observation
+ * returned, then waits until `release()`. Every other job passes at once. `t.after` releases it. Throws a TypeError for a second arm.
+ */
+export function createPaymentBarrier(t) {
+  let armed = null, enter, open;
+  const entered = new Promise((resolve) => { enter = resolve; });
+  const opened = new Promise((resolve) => { open = resolve; });
+  t.after(() => open());
+  return Object.freeze({
+    afterPaymentObservation: async ({ jobId, txHash }) => {
+      if (jobId !== armed) return;
+      enter({ jobId, txHash });
+      await opened;
+    },
+    arm: (jobId) => {
+      if (armed !== null) throw new TypeError('the payment barrier is already armed');
+      armed = jobId;
+    },
+    entered,
+    release: () => open(),
+  });
+}
+
+// A frame of the CREATE pass's own authorization check (`currentAuthorizationFor`), which runs the job's checks right before a
+// CREATE is signed and sent. The answer builders and the routes never call through it.
+const CREATE_CHECK_FRAME = /create-pass\.mjs:\d+:\d+/;
+
+/**
+ * Records the code and message of every SellerAgentError built inside a CREATE pass's authorization check from this call until
+ * `stop()` or the end of `t`, in order. The journals and the routes keep an uncertain outcome for a CREATE refused after its
+ * confirmTx (`outcome_unknown`) and no cause, so the cause is read where the check itself refuses. An error the seller builds
+ * elsewhere while the CREATE ends, as its answer builder does, is not recorded. Returns `{ refusals, stop }`; `stop()` ends the
+ * recording and returns the list.
+ */
+export function recordCreateCheckRefusals(t) {
+  const refusals = [], { prototype } = SellerAgentError, limit = Error.stackTraceLimit;
+  Error.stackTraceLimit = 100;
+  Object.defineProperty(prototype, 'code', { configurable: true, set(code) {
+    Object.defineProperty(this, 'code', { value: code, writable: true, configurable: true, enumerable: true });
+    if (CREATE_CHECK_FRAME.test(this.stack)) refusals.push({ code, message: this.message });
+  } });
+  const stop = () => { delete prototype.code; Error.stackTraceLimit = limit; return refusals; };
+  t.after(stop);
+  return { refusals, stop };
+}
+
+// The `seller_settlements` row of `settlementId` in the host's seller state, its signed envelope verified for `seller`, or null.
+function readSettlementRow(dataDirectory, seller, settlementId) {
+  const db = new DatabaseSync(join(dataDirectory, 'seller', 'seller-state.sqlite'), { readonly: true });
+  try {
+    const row = db.prepare('SELECT job, value FROM seller_settlements WHERE id = ?').get(settlementId);
+    if (row === undefined) return null;
+    const { payload, signature } = JSON.parse(row.value);
+    const key = createPublicKey({ key: { kty: 'OKP', crv: 'Ed25519', x: Buffer.from(seller.slice(CLAIM_PREFIX.length), 'hex').toString('base64url') }, format: 'jwk' });
+    assert.ok(verify(null, Buffer.from(SELLER_STATE_SIGNING_DOMAIN + canonicalize(payload)), key, Buffer.from(signature, 'base64url')), 'the settlement row is signed by the seller');
+    assert.deepEqual([payload.kind, payload.id, payload.seller, payload.body.job], ['settlement', settlementId, seller, row.job], 'the settlement row names its own settlement and job');
+    return { job: payload.body.job, contested: payload.body.contested === true,
+      claims: payload.body.claims.map(({ jobId, phaseIndex, claim }) => ({ jobId, phaseIndex, hasClaimBody: claim !== undefined && claim !== null })) };
+  } finally { db.close(); }
+}
+
+// The buyer's jobs over HTTP: `runTo(lane, { jobId })` starts a job and drives it to `lane`, `payShared(jobs)` includes one transfer
+// for the jobs, and each job handle's `runTo(lane)` drives it on.
+async function jobDriver({ host, listing, signer, now, port, anchored, payments, addresses }) {
+  const states = new Map(), evidence = new Map();
+  let sequence = 0;
+  const http = await hostBuyer(host, listing, { buyer, seller: signer, clock: now });
+  const wire = await wireBuyer({ buyer: { claim: buyer.claim, sign: buyer.signBytes }, seller: signer, listingPin: host.listingPin, clock: now,
+    publicEndpoint: listing.seller.publicEndpoint, readCommitmentReceipt: port.readCommitmentReceipt, evidenceFor: async (path, jobId) => (path === PATHS.payments ? evidence.get(jobId) : {}) });
+  const send = async (path, state, body) => {
+    const answer = await http.post(path, await wire.signRequest(path, body, { jobId: state.jobId, agreementHash: state.agreementHash }));
+    return { status: answer.status, body: answer.body };
+  };
+  const refused = (step, answer) => new Error(`TEST the ${step} was refused: ${answer.status} ${answer.text ?? JSON.stringify(answer.body)}`);
+  const commitRequest = async (state) => {
+    const outcome = await send(PATHS.commitments, state, { jobId: state.jobId });
+    if (outcome.body.status === 'committed') state.committed = true;
+    return outcome;
+  };
+  // Challenge, context, proposal and the buyer's Agreement anchoring, then the commit request; resolves the commit answer.
+  async function commit(state) {
+    const issued = await http.challenge(state.jobId);
+    if (issued.status !== 200) throw refused('challenge', issued);
+    const context = await http.context(state.jobId, issued.body.sessionNonce);
+    if (context.status !== 200) throw refused('context request', context);
+    const { input, scope } = context.body.value, plan = createFixedPriceAgreementSigningPlan(deriveFixedPriceAgreement(input));
+    state.amountOs = scope.price.amountOs;
+    const buyerContribution = await createFixedPriceAgreementSignatureContribution(plan, 'buyer', { party: buyer.claim, algorithm: 'ed25519', sign: buyer.signBytes });
+    const material = { proposalVersion: '1', plan, buyerContribution }, proposal = { ...material, proposalHash: sha256Hex(canonicalize(material)) };
+    state.agreementHash = plan.agreementHash;
+    const proposed = await send(PATHS.proposals, state, { proposal, buyerIdentityBundle: input.buyer.identityBundle,
+      transportIdentity: { jobId: state.jobId, planHash: plan.planHash, agreementHash: plan.agreementHash, buyer: buyer.claim, seller: signer.claim, proposalHash: proposal.proposalHash } });
+    if (proposed.body.disposition !== 'complete') throw refused('proposal', proposed);
+    state.agreement = await finalizeFixedPriceAgreementContributions(plan, [buyerContribution, proposed.body.contribution], contributionVerifier);
+    anchored.set(fixedPriceAgreementLogicalAddress(state.jobId), state.agreement);
+    return commitRequest(state);
+  }
+  async function advance(state, lane) {
+    const at = LANES.indexOf(lane);
+    if (at < 0) throw new TypeError(`unknown lane ${String(lane)}`);
+    if (at < state.reached) throw new TypeError(`job ${state.jobId} is already past the ${lane} lane`);
+    if (at > 0 && !state.txHash) throw new TypeError(`job ${state.jobId} reaches the ${lane} lane only after payShared included its transfer`);
+    state.reached = at;
+    if (at > 0) return send(PATHS.payments, state, { jobId: state.jobId, txHash: state.txHash, payerPayingKey: buyer.claim, nativePaymentEvidence: NATIVE_PAYMENT_EVIDENCE });
+    return state.agreement ? commitRequest(state) : commit(state);
+  }
+  const handle = (state) => Object.freeze({ jobId: state.jobId, runTo: (lane) => advance(state, lane) });
+  async function runTo(lane, { jobId = `${JOB_STEM}${String(++sequence).padStart(6, '0')}` } = {}) {
+    if (!states.has(jobId)) states.set(jobId, { jobId, reached: -1 });
+    const state = states.get(jobId);
+    return { job: handle(state), outcome: await advance(state, lane) };
+  }
+  // The commitment a payment request carries: the record and receipt the port reads back, and the CREATE that wrote them.
+  async function commitmentEvidence(state) {
+    const logicalAddress = finalityCommitmentAddress(state.jobId);
+    const read = await port.artifactAnchor.readRetained({ logicalAddress, artifactKind: 'FinalityCommitmentRecord' });
+    assert.equal(read.status, 'present', `the commitment of ${state.jobId} reads back`);
+    const created = addresses.records.find((record) => record.message === 'broadcastTx' && record.logicalAddress === logicalAddress);
+    const anchorTxRef = { kind: 'demos', txHash: created.txHash, blockNumber: Number(read.receipt.blockRef.height) };
+    evidence.set(state.jobId, { commitment: Buffer.from(JSON.stringify({ record: read.artifact, nativeAddress: read.receipt.nativeAddress, anchorTxRef, anchorReceipt: read.receipt })),
+      agreement: Buffer.from(JSON.stringify(state.agreement)), signedListing: Buffer.from(JSON.stringify(listing)) });
+    return read.receipt.blockRef.timestamp;
+  }
+  async function payShared(jobs) {
+    const paying = jobs.map((job) => states.get(job?.jobId));
+    if (paying.length === 0 || paying.some((state) => !state?.committed)) throw new TypeError('payShared needs jobs of this world that have their commit answer');
+    const [payout] = paying[0].agreement.terms.payoutBindings, { amountOs } = paying[0];
+    const finalizedAt = [];
+    for (const state of paying) {
+      assert.deepEqual([state.agreement.terms.payoutBindings[0].payeeAddress, state.amountOs], [payout.payeeAddress, amountOs], 'the jobs share payee and price');
+      finalizedAt.push(await commitmentEvidence(state));
+    }
+    const includedAt = Math.max(Math.floor(now() / 1000) * 1000, ...finalizedAt.map((at) => Math.ceil(at / 1000) * 1000));
+    assert.ok(finalizedAt.every((at) => includedAt >= at), 'the transfer is included no earlier than every commitment');
+    const txHash = payments.include({ payee: payout.payeeAddress, amountOs, includedAt });
+    for (const state of paying) state.txHash = txHash;
+    return { txHash, settlementId: `demos:${txHash}`, includedAt };
+  }
+  const secondJob = async () => {
+    const second = await runTo('commitment');
+    assert.equal(second.outcome.body.status, 'committed', `the second job commits: ${JSON.stringify(second.outcome.body)}`);
+    return second;
+  };
+  return { runTo, secondJob, payShared };
+}
+
+/**
+ * Starts the production seller host over a new registered wallet-session port on `node` and resolves the world:
+ * - `port`, `node`, `signer` (the port's seller key, `{ claim, sign, signBytes }`) and `trace` (a new publish trace for `trace: true`,
+ *   or the one given);
+ * - `job.runTo(lane, { jobId })`: the job `jobId` (a new job with a generated canonical id by default, or this world's job of that
+ *   id) driven over HTTP to `lane`, one of 'commitment' (context, proposal, the buyer's Agreement, then the commit request),
+ *   'deliverable' and 'evidence' (the payment request, which makes both CREATEs). Resolves `{ job: { jobId, runTo(lane) }, outcome:
+ *   { status, body } }`, the outcome being the lane request's HTTP answer. Asking for the job's last lane again repeats that lane's
+ *   request with a fresh request nonce. A lane that is unknown, before the job's last one, or a payment lane before `payShared` is a TypeError;
+ * - `secondJob()`: another job driven to committed, `{ job, outcome }`;
+ * - `payShared(jobs)`: one buyer transfer to the jobs' shared payee for their shared price, included in its own block no earlier than
+ *   every job's commitment; resolves `{ txHash, settlementId, includedAt }`. Its reads are logged `pay:`;
+ * - `settlementRow(settlementId)`: the verified `seller_settlements` row, `{ job, claims: [{ jobId, phaseIndex, hasClaimBody }],
+ *   contested }`, or null; one read-only connection per call;
+ * - `authorityCalibration(logicalAddress)`: `{ index, length }` of the kit's final authority read in that address's completed unheld
+ *   CREATE window: `index` counts the kept node requests after the confirmTx and names the getBlockByNumber right after the last
+ *   getNetworkInfo, and `length` is the authority reads from it on; a TypeError for an address with no such window, a held address,
+ *   or a window without qualification and a kit read;
+ * - `holdAuthority({ logicalAddress, calibration })`: parks that read of the CREATE at `logicalAddress`, armed before its confirmTx.
+ *   Without `calibration` it calls `authorityCalibration(logicalAddress)` first and throws its TypeError with nothing installed.
+ *   Returns `{ reached, release({ ending }), calibration, controlRan }`; `reached` resolves `{ logicalAddress, txHash, index }`, and
+ *   `release` (idempotent) un-parks the read and resolves `{ ending, index, length }` once the self-check of the ending
+ *   ('broadcast' by default, or 'refusal') holds, or rejects naming the failed step.
+ * `now` is the host's and the port's clock; `readDeploymentEvidence` goes to the port; `receiptFeeCeilings` and
+ * `afterPaymentObservation` go to the host unchanged, `null` included. The host's own errors pass through unchanged. `t.after`
+ * un-parks every hold (failing the test when a CREATE released with a refusal was sent), closes the host, the Vet store, the port
+ * and the node watch, also after a start that failed, and then holds the client's purchases again.
+ */
+export async function createSellerSessionHostWorld(t, { now = () => T0, node = replayNode(), readDeploymentEvidence, trace = true, afterPaymentObservation = null,
+  receiptFeeCeilings = HOST_RECEIPT_FEE_CEILINGS } = {}) {
   const publishTrace = trace === true ? createPublishTrace() : trace;
-  let host = null, port = null, vetStore = null, unwatch = () => {};
+  let host = null, port = null, vetStore = null, holds = null, addresses = null, replies = null, unwatch = () => {}, unregisterPayments = () => {};
   // Registered before the directories, so it runs before they are removed.
   t.after(async () => {
-    try { await host?.close(); } finally {
-      try { vetStore?.close(); await port?.close(); } finally { unwatch(); setPurchaseAdmission('held'); }
+    try { holds?.endAll(); } finally {
+      try { await host?.close(); } finally {
+        try { vetStore?.close(); await port?.close(); } finally { replies?.restore(); addresses?.restore(); unregisterPayments(); unwatch(); setPurchaseAdmission('held'); }
+      }
     }
   });
   setPurchaseAdmission('testnet-tp1');
   const dataDirectory = privateDataDirectory(t), vetDirectory = privateDataDirectory(t);
   await publishTrace.spySignatures(t.mock);
+  // The trace, the payment reads and the address observer start together, at the node's first request.
+  const payments = paymentFixture();
   unwatch = publishTrace.watchNode(node);
+  unregisterPayments = publishTrace.payReads(payments.isPaymentRead);
+  addresses = observeAddresses(node, payments.isPaymentRead);
+  replies = replyChain(node);
+  replies.add(payments.answer);
   const participantImplementations = enrollment([buyer.claim]);
   const buyerAccess = createOperatorBuyerAccess({ openBuyerAccess: false, custodyBuyer: buyer.claim, buyerForJob: () => buyer.address });
   const options = await portOptions(node, async () => keyRecordBytes(), { approve: publishTrace.approval(sellerApproval()), clock: { now }, readDeploymentEvidence,
-    buyerAccess, participantImplementations });
+    buyerAccess, participantImplementations, publications: publicationsWithEvidence() });
   const { signer } = options;
   port = createSellerWalletSession(options);
   assert.ok(isSellerWalletSession(port), 'the host world starts the host over the registered production port');
@@ -88,11 +507,15 @@ export async function createSellerSessionHostWorld(t, { now = () => T0, node = r
     runCreate: port.runCreate, buyerAccess, vetMode: KIT_TP1_VET_MODE, now, log: () => {} });
   const demDeliveryContext = createDemDeliveryContext({ authority: CONTEXT_AUTHORITY, vetMode: provider.vetMode, resolveBuyer: provider.resolveBuyer, resolveSeller: provider.resolveSeller,
     release: provider.release, recoverBuyer: provider.recoverBuyer, resumableBuyer: provider.resumableBuyer, bindRetainedScope: provider.bindRetainedScope });
+  const anchored = new Map();
   host = await startSellerHost({ walletSession: port, artifactAnchor: port.artifactAnchor, dataDirectory, listing, listener: proxyListener(),
     signer: { ...effectRole, integritySigner: integrityRoleOf(effectRole), readOnlyAnswerSigner: readOnlyRoleOf(effectRole) },
-    buyerAccess, agreementAnchor: AGREEMENT_READBACK, deliverableProducer, demDeliveryContext, deliveryEvidenceEnabled: true,
+    buyerAccess, agreementAnchor: agreementReadback(anchored), deliverableProducer, demDeliveryContext, deliveryEvidenceEnabled: true,
     nativeDemDelivery: createDevnetDemoDeliveryCapability({ authority: port.artifactAnchor.authority, anchor: port.artifactAnchor, deliveryEvidenceEnabled: true }),
-    railAuthority: railSteward().railAuthority(), sessionAdmission: port.sessionAdmission, participantImplementations, readCommitmentReceipt: port.readCommitmentReceipt,
-    receiptFeeCeilings, now });
-  return { port, node, signer, trace: publishTrace };
+    railAuthority: railSteward().railAuthority(), sessionAdmission: listingAdmissionOver(port, now), participantImplementations, readCommitmentReceipt: port.readCommitmentReceipt,
+    receiptFeeCeilings, afterPaymentObservation, now });
+  holds = authorityHolds({ addresses, trace: publishTrace, replies });
+  const { runTo, secondJob, payShared } = await jobDriver({ host, listing, signer, now, port, anchored, payments, addresses });
+  return { port, node, signer, trace: publishTrace, settlementRow: (settlementId) => readSettlementRow(dataDirectory, signer.claim, settlementId),
+    payShared, job: { runTo }, secondJob, holdAuthority: holds.holdAuthority, authorityCalibration: holds.authorityCalibration };
 }
