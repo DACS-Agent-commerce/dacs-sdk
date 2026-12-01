@@ -5,15 +5,19 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { inWalletPass, jsonResponse, ok, privateDataDirectory, replyTo, settlingApproval, spyTransactionSignatures, T0 } from './helpers/seller-node-wallet-world.mjs';
-import { manualApprovalFor, walletSessionWorld } from './helpers/seller-wallet-session-world.mjs';
-import { railAuthority } from './helpers/effect-path-controls.mjs';
+import { existsSync } from 'node:fs';
+import { join } from 'node:path';
+import { inWalletPass, jsonResponse, ok, privateDataDirectory, replayNode, replyTo, settlingApproval, spyTransactionSignatures, T0 } from './helpers/seller-node-wallet-world.mjs';
+import { approvalLedgerLines, forkUntilKilled, manualApprovalFor, walletSessionWorld } from './helpers/seller-wallet-session-world.mjs';
 
+// Imported after the world helpers, which install the client's purchase-admission hook first.
+const { railAuthority } = await import('./helpers/effect-path-controls.mjs');
 const { agreementRequest } = await import('../../dacs-client/test/helpers/tp1-node-fixture.mjs');
 const { createDevnetDemoListingPublisher } = await import('../src/devnet-demo/listing.mjs');
 const { fixtureListing } = await import('./fixtures/listings.mjs');
 const guard = await import('../src/kit-operation-guard.mjs');
 
+const CRASH_CHILD = new URL('./helpers/seller-approval-crash-child.mjs', import.meta.url);
 const sha256 = (text) => createHash('sha256').update(text).digest('hex');
 const chainOf = (error) => { const links = []; for (let link = error; link instanceof Error && links.length < 16; link = link.cause) links.push(link); return links; };
 // A settled publication: its value, or its error with the codes and the messages of its cause chain.
@@ -23,10 +27,10 @@ const fees = (networkFee) => jsonResponse(ok({ networkFee, rpcFee: 0, additional
 
 // A finalized world over the production port whose approval is `approve` (the kit's manual approval answered by `operator` by
 // default) on a clock the test moves, with the Listing publisher over its port. `stop.flag` is the world's synchronous stop.
-async function listingWorld(t, { operator = async () => true, approve, stopped, directory = privateDataDirectory(t) } = {}) {
+async function listingWorld(t, { operator = async () => true, approve, stopped, directory = privateDataDirectory(t), node = replayNode(), journalMode = 'create' } = {}) {
   const signatures = await spyTransactionSignatures(t.mock);
   const clock = { offset: 0, now: () => T0 + clock.offset }, stop = { flag: false };
-  const world = await walletSessionWorld(t, { directory, stopped: stopped ?? (() => stop.flag), options: { clock, ...(approve ? { approve, approvalMode: 'manual' } : {}) },
+  const world = await walletSessionWorld(t, { directory, node, stopped: stopped ?? (() => stop.flag), options: { clock, journalMode, ...(approve ? { approve, approvalMode: 'manual' } : {}) },
     ...(approve ? {} : { manualOperator: (ask) => operator(ask) }) });
   const { session } = await world.finalize();
   const publish = createDevnetDemoListingPublisher({ anchor: world.port.artifactAnchor, sign: (bytes) => world.signer.signBytes(bytes),
@@ -169,4 +173,17 @@ test('approveAhead checks the kit operation guard and a synchronous stop before 
   const after = w.world.node.reads.slice(reads);
   assert.equal(after.at(-1), 'getAddressNonce', `the last node read is phase 1's nonce read, so the capture made none: ${after}`);
   assert.deepEqual([asked, w.manualLines().length, w.effects().signatures, w.world.executeStages()], [0, 0, 0, 0]);
+});
+
+test('a seller process killed while the operator decides on a CREATE signs and sends nothing, and after a restart the next publication asks the operator again and signs once', async (t) => {
+  const directory = privateDataDirectory(t), stateFile = join(privateDataDirectory(t), 'TEST-node-state.json');
+  await forkUntilKilled(t, CRASH_CHILD, [directory, stateFile, 'deciding']);
+  assert.equal(existsSync(stateFile), false, 'the killed process confirmed and broadcast nothing');
+  assert.deepEqual(approvalLedgerLines(directory).filter((line) => line.decision !== undefined), [], 'no manual decision line');
+  let asked = 0;
+  const w = await listingWorld(t, { directory, node: replayNode(stateFile), journalMode: 'open', operator: async () => { asked += 1; return true; } });
+  assert.equal((await w.intent())?.stage, 'intent', 'the stored intent is the one the killed process prepared');
+  const outcome = await settled(w.publishListing());
+  assert.equal(outcome.error, undefined, outcome.text);
+  assert.deepEqual([asked, w.effects()], [1, { signatures: 1, confirmTx: 1, broadcastTx: 1 }], 'the restart asks once and signs, confirms and broadcasts once');
 });

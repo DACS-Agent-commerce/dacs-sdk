@@ -2,7 +2,10 @@
 // mnemonic's key and a signer from the same key. The world opens the host's real stages over the port and finalizes them under
 // the real seller state lock in a private directory, which is the host's own call of the port's finalize. The client's purchase
 // hold is lifted through its test hook for the test, as sellerWalletWorld does.
+import assert from 'node:assert/strict';
+import { fork } from 'node:child_process';
 import { createPrivateKey, sign as signWithKey } from 'node:crypto';
+import { once } from 'node:events';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { ARTIFACT_JOURNAL, COMPOSITION_JOURNAL, ENDPOINT, FIXTURE_MNEMONIC, T0, keyRecordBytes, privateDataDirectory, replayNode, sellerApproval,
@@ -32,6 +35,18 @@ export function manualApprovalFor({ t, directory, operator, now = () => T0, sign
   const exact = createExactOperatorApproval({ maxTotalOs: MANUAL_MAX_TOTAL_OS, evidencePath: join(directory, APPROVAL_LEDGER), sellerApproval: { mode: 'manual' }, now, authorize: operator, signal });
   t.after(() => exact.stop());
   return { approve: composeSellerApproval({ mode: 'manual', policy: exact, manual: exact }), exact };
+}
+
+/**
+ * Forks the test child module `child` with `args` and resolves once it exits by SIGKILL; fails the test with its stderr when it
+ * exits any other way. A child still running when the test ends is killed.
+ */
+export async function forkUntilKilled(t, child, args) {
+  const forked = fork(child, args, { stdio: ['ignore', 'ignore', 'pipe', 'ipc'] });
+  t.after(() => { if (forked.exitCode === null && forked.signalCode === null) forked.kill('SIGKILL'); });
+  let stderr = '';
+  forked.stderr.on('data', (chunk) => { stderr += chunk; });
+  assert.deepEqual(await once(forked, 'exit'), [null, 'SIGKILL'], `the child died at its cut: ${stderr}`);
 }
 
 /** The approval ledger lines in `directory`, parsed; none when the ledger does not exist yet. */
