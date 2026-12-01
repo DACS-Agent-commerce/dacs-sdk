@@ -6,6 +6,7 @@ import { DEVNET_DEMO_ARTIFACT_POLICY } from '../../src/dacs/devnet-source.mjs';
 const {assembleArtifactAnchor}=await privateModule(new URL('../../src/devnet-demo/artifact-anchor.mjs',import.meta.url),['assembleArtifactAnchor']);
 // The isolated anchor has no wallet session: its runCreate calls the work at once, with RPC-authentication signers unchanged.
 export const passThroughRunCreate=async(op,work)=>work({guardedSigner:sign=>sign});
+const WITHDRAWN=Object.freeze({success:false,error:Object.freeze({code:'internal_error',message:'TEST withdrawn after approval'})});
 // The anchor with publish's pass class and check filled in when a test gives none (the isolated wallet never asks the check).
 export const withPassDefaults=anchor=>Object.freeze({...anchor,publish:input=>anchor.publish({operationClass:'job-create',currentAuthorization:()=>true,...input})});
 export function memoryJournal(){const rows=new Map(),tails=new Map();return {rows,get:async key=>structuredClone(rows.get(key)??null),put:async(key,value)=>rows.set(key,structuredClone(value)),entries:async()=>[...rows].map(([k,v])=>[k,structuredClone(v)]),withWalletLock:async(key,work)=>{const previous=tails.get(key)??Promise.resolve();let release;const gate=new Promise(r=>release=r);tails.set(key,gate);await previous;try{return await work();}finally{release();if(tails.get(key)===gate)tails.delete(key);}}};}
@@ -13,7 +14,9 @@ export function memoryJournal(){const rows=new Map(),tails=new Map();return {row
 // chain identity, which the anchor's wallet network follows.
 export async function anchorFixture({writer,signRpc=null,artifactKinds=['FinalityCommitmentRecord','CompositeVerificationRecord'],now=()=>1800000000000,vetMode,sleep,pins={network:'local-only',chainIdentity:'local-only'}}={}){
  writer??={claim:fixtureSeller.claim,sign:fixtureSeller.signBytes};
- const owner='0x'+writer.claim.slice(16),seller=writer.claim,journal=memoryJournal(),sourceJournal=memoryJournal(),captured=[];
+ const owner='0x'+writer.claim.slice(16),seller=writer.claim,journal=memoryJournal(),sourceJournal=memoryJournal(),captured=[],heldChecks=new WeakMap();
+ // The write's own check, when it has one, must answer exactly true; a throw is a refusal.
+ const checked=authorize=>{if(!authorize)return true;try{return authorize()===true;}catch{return false;}};
  // controls.qualify: the composition's qualification step the anchor preflights; by default it answers one fixed generation.
  // This local-only source has no TP-1 binding, so node qualification itself is tested in node-qualification.test.mjs.
  const controls={nonce:0,request:null,qualify:async()=>'TEST-connection-generation',reader:{read:async()=>({status:'absent'}),verifyReceipt:async()=>'indeterminate'}};
@@ -21,9 +24,16 @@ export async function anchorFixture({writer,signRpc=null,artifactKinds=['Finalit
  const buyerAccess=createOperatorBuyerAccess({openBuyerAccess:false,custodyBuyer:fixtureBuyer.claim,buyerForJob:()=>controls.accessClosed?null:fixtureBuyer.address});
  // controls.runCreate and controls.stopped (optional): the runCreate and the host stop check of anchors opened after they are set.
  const open=()=>withPassDefaults(assembleArtifactAnchor({runCreate:controls.runCreate??passThroughRunCreate,stopped:controls.stopped??(()=>false),qualify:input=>controls.qualify(input),sourceCapability:source,journal,buyerAccess,walletFactory:()=>({getPublicAccount:()=>({address:owner}),getWriteProfile:()=>({demoArtifactPublication:{policy:DEVNET_DEMO_ARTIFACT_POLICY}}),guardsSigning:controls.guardsSigning!==false,
-  // As the operator custody wallet: the operator's approval (controls.approval) is awaited, then the write's own check runs before anything is signed.
-  request:async(request,{authorize}={})=>{captured.push(structuredClone(request.params[0]));await controls.approval?.(request.params[0]);
-   if(authorize){let allowed;try{allowed=authorize();}catch(error){allowed=error;}if(allowed!==true)return {success:false,error:{code:'internal_error',message:'TEST withdrawn after approval'}};}
+  // As the operator custody wallet: approveAhead captures the request and awaits the operator's approval (controls.approval),
+  // then the write's own check runs; a refusal is its answer, an acceptance a hold. The request run on that hold asks the
+  // write's check again before anything is signed; a request without a hold is approved and checked in the request.
+  approveAhead:async(request,{authorize}={})=>{captured.push(structuredClone(request.params[0]));await controls.approval?.(request.params[0]);
+   if(!checked(authorize))return {answer:WITHDRAWN};
+   const requestText=JSON.stringify(request),approvalHash=core.sha256Hex(requestText),approval=Object.freeze({requestText,approvalHash,revision:()=>approvalHash,release:async()=>{}});
+   heldChecks.set(approval,authorize);return {approval};},
+  request:async(request,{authorize,approval}={})=>{
+   if(approval===undefined){captured.push(structuredClone(request.params[0]));await controls.approval?.(request.params[0]);}
+   if(!checked(approval===undefined?authorize:heldChecks.get(approval)))return WITHDRAWN;
    if(controls.request)return controls.request(request.params[0]);return {success:false,error:{code:'capture-without-signing'}};}}),network:pins.network,signer:writer,now,vetMode},{reader:controls.reader,signRpc,...(sleep?{sleep}:{})}));
  const artifact=jobId=>core.signComponentArtifact({finalityCommitmentVersion:'1',jobId,agreementHash:'a'.repeat(64),listingRef:{listingId:'TEST-publication',version:1,contentHash:'b'.repeat(64)},parties:[fixtureBuyer.claim,seller],pattern:'fixed-price',createdAt:now()},core.FINALITY_COMMITMENT_SEPARATOR,{signer:seller,algorithm:'ed25519',sign:writer.sign});
  const publish=async(anchor,jobId)=>anchor.publish({logicalAddress:core.finalityCommitmentAddress(jobId),artifact:await artifact(jobId),artifactKind:'FinalityCommitmentRecord'});

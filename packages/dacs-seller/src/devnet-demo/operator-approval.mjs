@@ -334,7 +334,9 @@ const withinConfirmationBound=(validity)=>{try{return Buffer.byteLength(JSON.str
  * Listing writes and manual mode always ask manual. In policy
  * mode the policy decides (policy.decide): an approved write is already sign-authorized; a held write is asked of
  * manual only when its (phase, reason) is in the closed manual table, and the answer goes to the policy's sign gate
- * (policy.authorizeHeld); every other refusal is final. Manual is shown the held request's own bytes
+ * (policy.authorizeHeld); a refusal because another write's sign line is open on the same wallet nonce rejects
+ * approval_refused with reason sign-authorization-open (contention the caller may ask again, after the policy's
+ * refusal line); every other refusal is final (false). Manual is shown the held request's own bytes
  * (decision.requestBytes); a request that no longer matches them is not asked about and its attempt is released
  * (policy.releaseHeld), as is a hold outside the table. Policy errors reject; a manual answer or sign gate that
  * throws first releases the held attempt (policy.releaseHeld). confirm checks the one policy-approved write in flight
@@ -372,6 +374,8 @@ export function composeSellerApproval({mode,policy,manual}){
       freezeRequest(request);return true;
     }
     const decision=await policy.decide(request);
+    // Another write holds an open sign line on this wallet nonce: contention, not a refusal of this write's bytes.
+    if(decision.outcome==='refused'&&decision.reason==='sign-authorization-open')throw approvalRefusal('sign-authorization-open');
     let answer=decision.outcome==='approved'?'signed':'refused',held=null;
     if(decision.outcome==='held'){
       // Manual is asked about exactly the bytes the policy held, which the sign line will carry. A request that is
