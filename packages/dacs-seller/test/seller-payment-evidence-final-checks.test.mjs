@@ -119,7 +119,8 @@ const ANSWER_BOUND_MS = 10_000;
 const STOP_CHILD = new URL('./helpers/payment-evidence-stop-child.mjs', import.meta.url);
 // What a stop at each check leaves: the job's durable code and the evidence counts. The client adapter answers a gate refusal at a
 // confirmation or a send `outcome_unknown`, and keeps the signed CREATE. Neither the effect history nor the evidence journal records
-// the stop's own cause for those two, so the stop shows in the request the gate refused: its signature was made and never carried
+// the stop's own cause for those two, so the cause is read where it is made: the pass's final stop check, the one that refuses
+// `seller_stopped`, answers true (`stopReads.finalStop`), and the request the gate refused was signed and never carried
 // (`rpcUncarried`), which the same held read released with no stop never leaves.
 const STOPPED_AT = Object.freeze({
   signature: { code: 'seller_stopped', counts: { transactionSignatures: 0, rpcUncarried: 0, confirms: 0, broadcasts: 0, evidenceRows: 0 } },
@@ -175,14 +176,16 @@ test('the payment-evidence signature refuses a collision admitted through real H
   };
   for (const [mode, expected] of Object.entries(STOPPED_AT)) {
     await t.test(`a stop at the ${mode} check`, async (t) => {
-      const { code, counts } = await runStopChild(t, mode);
+      const { code, counts, stopReads } = await runStopChild(t, mode);
       assert.equal(code, expected.code);
       assert.deepEqual(evidenceCounts(counts), expected.counts, 'nothing is signed or sent past the stop');
+      assert.ok(stopReads.finalStop >= 1, `the final stop check, which refuses seller_stopped, answered true: ${JSON.stringify(stopReads)}`);
     });
     // The same held read released with no stop signs and sends once and leaves no error, so the stop is what ended the stopped row.
     await t.test(`the ${mode} check held and released with no stop`, async (t) => {
-      const { code, counts } = await runStopChild(t, mode, 'control');
+      const { code, counts, stopReads } = await runStopChild(t, mode, 'control');
       assert.equal(code, null);
+      assert.deepEqual(stopReads, { finalStop: 0, other: 0 }, 'no stop check answered true');
       assert.deepEqual(evidenceCounts(counts), { transactionSignatures: 1, rpcUncarried: 0, confirms: 1, broadcasts: 1, evidenceRows: 1 });
     });
   }

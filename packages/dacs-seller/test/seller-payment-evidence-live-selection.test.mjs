@@ -21,14 +21,23 @@ const LIVE_ROWS = Object.freeze([
   ['seller-effect-paths.test.mjs', 'the payment-evidence leg'],
 ]);
 
+// The pattern that selects the payment-evidence leg also selects the test that holds it, whose Vet component signature subcases take
+// half a minute and never read the variable, so a child skips them: its answer must come well inside the child's time limit.
+const SLOW_SUBCASES = 'the Vet component signature subcases';
+// A child that reaches its refusal does so in a few seconds; one that ran the slow subcases takes more than this on a quiet machine.
+const CHILD_ANSWER_MS = 20_000;
+
 test('every live-capable payment-evidence row reads the live-node module the environment names instead of forcing the scripted node', { timeout: 600_000 }, () => {
   // The child must run as a test runner of its own, not as a worker of this one.
   const environment = { ...process.env, [VARIABLE]: '/nonexistent/live-node.mjs' };
   delete environment.NODE_TEST_CONTEXT;
   for (const [file, pattern] of LIVE_ROWS) {
-    const run = spawnSync(process.execPath, ['--experimental-vm-modules', '--test', '--test-concurrency=1', `--test-name-pattern=${pattern}`, here(file)],
+    const started = Date.now();
+    const run = spawnSync(process.execPath, ['--experimental-vm-modules', '--test', '--test-concurrency=1', `--test-name-pattern=${pattern}`, `--test-skip-pattern=${SLOW_SUBCASES}`, here(file)],
       { env: environment, encoding: 'utf8', timeout: 120_000 });
     const output = `${run.stdout}${run.stderr}`;
+    assert.equal(run.signal, null, `${pattern}: the row was still running at the child's time limit`);
+    assert.ok(Date.now() - started < CHILD_ANSWER_MS, `${pattern}: the row took ${Date.now() - started} ms to refuse the missing module`);
     assert.notEqual(run.status, 0, `${pattern}: the row ran on the scripted node although ${VARIABLE} named a live module`);
     assert.match(output, new RegExp(`${VARIABLE} must name a regular file`), `${pattern}: the row did not read ${VARIABLE}`);
   }

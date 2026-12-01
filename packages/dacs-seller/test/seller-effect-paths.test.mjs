@@ -1172,6 +1172,9 @@ async function stoppedBeforeBroadcast(t, { fresh, cut, pairs, kind }) {
     // reconciles it, so the request does not reach the anchor.
     assert.deepEqual([again.status, again.code], [503, 'operation_uncertain']);
     assert.deepEqual(repeated, stopped);
+    // The retained CREATE keeps its one hash and its exact bytes, and no resend slot is used for it.
+    assert.deepEqual([repeated.wallet.length, repeated.wallet[0].hash, repeated.wallet[0].signedTransaction], [1, wallet.hash, wallet.signedTransaction]);
+    assert.deepEqual(repeated.recovery, {}, 'the commit never reached the anchor, so no resend slot is used');
   }
   assert.deepEqual([repeated.wallet, repeated.transport], [stopped.wallet, stopped.transport]);
   assert.equal(await world.artifactAnchor().retainedSignedCreate({ logicalAddress: address, artifactKind: kind.artifactKind }), null);
@@ -1185,7 +1188,7 @@ async function stoppedBeforeBroadcast(t, { fresh, cut, pairs, kind }) {
 
 test('run the final pause-and-resume subcases at the real final authority and stop awaits through the composed host and the real seller routes: issuance and reclamation, rollback, closure and restart, each with its expected outcome and refusal cause; closed authority grants no signature or transmission, and the unchanged authorized control succeeds; the payment-evidence leg and reachable CREATE-lane matrix included',
   { timeout: 1_800_000 }, async (t) => {
-    await finalPauseSubcases(t, 'the stop flag');
+    await t.test('the Vet component signature subcases', (t) => finalPauseSubcases(t, 'the stop flag'));
     await t.test('the payment-evidence leg', paymentEvidenceLeg);
     // The matrix runs over the scripted node only: a live-node run makes no funded transfer for it.
     const { liveFromEnvironment } = await import('./helpers/live-node-forwarder.mjs');
