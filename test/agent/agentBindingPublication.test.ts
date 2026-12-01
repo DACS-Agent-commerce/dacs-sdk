@@ -176,6 +176,117 @@ function fakeAdapter(
   return { adapter, state };
 }
 
+const NATIVE_DEMOS_ADDRESS = `demos:0x${"11".repeat(32)}`;
+const CANONICAL_ISSUER = "did:web:issuer.example";
+const CF2_REFUSAL =
+  /^publishListing ClaimReferences must use exact, current-producer-valid CORE B\.1 CF-2 bytes$/;
+
+function publicationAgent() {
+  const { adapter, state } = fakeAdapter();
+  const bindings = createInMemoryBindingStore();
+  const agent = buildAgent(adapter, {
+    demosRpc: "mem",
+    wallet: "secret",
+    ...PUBLICATION_CAPABILITIES,
+    bindings: { index: bindings, publisher: bindings },
+  });
+  return { agent, state, bindings };
+}
+
+function perClaimListing(options: {
+  presentedBy?: string;
+  claimRefs?: readonly string[];
+  presentationRefs?: readonly string[];
+}): ListingDraft {
+  const presentedBy = options.presentedBy ?? SELLER;
+  const claimRefs = options.claimRefs ?? [SELLER];
+  const presentationRefs = options.presentationRefs ?? [SELLER];
+  return {
+    ...LISTING,
+    seller: {
+      ...LISTING.seller,
+      identity: {
+        bundleVersion: "1",
+        presentedBy,
+        presentedAt: LISTING.seller.identity.presentedAt,
+        claims: claimRefs.map((ref) => ({ ref })),
+        presentation: {
+          kind: "per-claim",
+          signatures: presentationRefs.map((ref) => ({
+            ref,
+            signature: "identity-presentation",
+          })),
+        },
+      },
+    },
+  };
+}
+
+function sr1Listing(rootClaim: string): ListingDraft {
+  return {
+    ...LISTING,
+    seller: {
+      ...LISTING.seller,
+      identity: {
+        bundleVersion: "1",
+        presentedBy: SELLER,
+        presentedAt: LISTING.seller.identity.presentedAt,
+        claims: [{ ref: SELLER }],
+        presentation: {
+          kind: "sr1-root",
+          rootClaim,
+          aggregateSignature: "identity-presentation",
+        },
+      },
+    },
+  };
+}
+
+function credentialListing(issuer: string): ListingDraft {
+  return {
+    ...LISTING,
+    offering: {
+      ...LISTING.offering,
+      deliverable: {
+        kind: "attested-payload",
+        payloadFormat: "application/json",
+        verificationMethod: {
+          kind: "verifiable-credential",
+          issuerAllowList: [issuer],
+        },
+      },
+    },
+  };
+}
+
+function signedDraft(signer: string): ListingDraft {
+  return {
+    ...LISTING,
+    signature: {
+      algorithm: "ed25519",
+      signer,
+      value: "c2ln",
+    },
+  } as ListingDraft;
+}
+
+async function expectNativeRefRefused(listing: ListingDraft): Promise<void> {
+  const { agent, state, bindings } = publicationAgent();
+  await expect(agent.publishListing(listing)).rejects.toThrow(CF2_REFUSAL);
+  expect(state.scans).toBe(0);
+  expect(state.creates).toBe(0);
+  expect(bindings.snapshot()).toEqual([]);
+}
+
+async function expectCanonicalRefPublished(listing: ListingDraft): Promise<void> {
+  const { agent, state } = publicationAgent();
+  await expect(agent.publishListing(listing)).resolves.toMatchObject({
+    status: "published",
+  });
+  expect(state.scans).toBe(1);
+  expect(state.creates).toBe(1);
+}
+
 describe("Agent.publishListing binding publication (#54)", () => {
   test("rejects malformed binding configuration before constructing the Agent", () => {
     const { adapter, state } = fakeAdapter();
@@ -547,5 +658,53 @@ describe("Agent.publishListing binding publication (#54)", () => {
     });
     expect(v2).toMatchObject({ status: "published", ref: "stor-2" });
     expect(state.creates).toBe(2);
+  });
+
+  test("pins presentedBy against native demos:0x notation", async () => {
+    await expectCanonicalRefPublished(perClaimListing({ presentedBy: SELLER }));
+    await expectNativeRefRefused(perClaimListing({
+      presentedBy: `demos:0x${OWNER}`,
+    }));
+  });
+
+  test("pins carried claim refs against native demos:0x notation", async () => {
+    await expectCanonicalRefPublished(perClaimListing({
+      claimRefs: [SELLER, CANONICAL_ISSUER],
+    }));
+    await expectNativeRefRefused(perClaimListing({
+      claimRefs: [SELLER, NATIVE_DEMOS_ADDRESS],
+    }));
+  });
+
+  test("pins per-claim presentation refs against native demos:0x notation", async () => {
+    await expectCanonicalRefPublished(perClaimListing({
+      presentationRefs: [CANONICAL_ISSUER],
+    }));
+    await expectNativeRefRefused(perClaimListing({
+      presentationRefs: [NATIVE_DEMOS_ADDRESS],
+    }));
+  });
+
+  test("pins sr1-root presentation refs against native demos:0x notation", async () => {
+    await expectCanonicalRefPublished(sr1Listing(CANONICAL_ISSUER));
+    await expectNativeRefRefused(sr1Listing(NATIVE_DEMOS_ADDRESS));
+  });
+
+  test("pins issuerAllowList refs against native demos:0x notation", async () => {
+    await expectCanonicalRefPublished(credentialListing(CANONICAL_ISSUER));
+    await expectNativeRefRefused(credentialListing(NATIVE_DEMOS_ADDRESS));
+  });
+
+  test("pins a supplied signature signer against native demos:0x notation", async () => {
+    await expectCanonicalRefPublished(LISTING);
+    await expectNativeRefRefused(signedDraft(NATIVE_DEMOS_ADDRESS));
+
+    const { agent, state, bindings } = publicationAgent();
+    await expect(agent.publishListing(signedDraft(SELLER))).rejects.toThrow(
+      /normative unsigned DACS-1 §6\.3\.4 Listing/,
+    );
+    expect(state.scans).toBe(0);
+    expect(state.creates).toBe(0);
+    expect(bindings.snapshot()).toEqual([]);
   });
 });
