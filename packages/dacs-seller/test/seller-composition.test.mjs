@@ -142,7 +142,11 @@ test('the CLI\'s full node connection, signing key, loadKeyRecord, exact approva
   const second = await walletSessionWorld(t, { directory, node, options: options() });
   await second.finalize();
   assert.deepEqual(second.issuanceJournals(), [COMPOSITION_JOURNAL, ARTIFACT_JOURNAL], 'the reopened port kept both journals');
-  assert.ok(Object.keys(created).includes(COMPOSITION_JOURNAL) && Object.keys(created).includes(ARTIFACT_JOURNAL));
+  const reopened = journalHashes(directory);
+  for (const name of [COMPOSITION_JOURNAL, ARTIFACT_JOURNAL]) {
+    assert.ok(created[name], `${name} was created by the first opening`);
+    assert.equal(reopened[name], created[name], `${name} is byte-identical after the second opening`);
+  }
   assert.equal(existsSync(join(directory, SELLER_WALLET_JOURNAL)), false);
   for (const present of [[COMPOSITION_JOURNAL], [ARTIFACT_JOURNAL], [COMPOSITION_JOURNAL, ARTIFACT_JOURNAL, SELLER_WALLET_JOURNAL], [SELLER_WALLET_JOURNAL]]) {
     const other = privateDataDirectory(t);
@@ -392,6 +396,17 @@ test('after a normal operator stop and one clean restart, retained dispatch vali
       assert.deepEqual(sent(paid.world.node), { confirms: paid.before.confirms, broadcasts: paid.before.broadcasts + 1 }, `${totalOs}: one broadcast`);
       assert.equal(paid.signatures.length, paid.signed, `${totalOs}: no new signature`);
     }
+    // Why the vectors above change the retained history in memory: the wallet signs a Listing CREATE only with no amount and no fees
+    // requested and fills the 1 DEM fee itself, so it never retains the amounts above and a test cannot persist them.
+    const signedBefore = r.signatures.length;
+    for (const [label, change] of [['an amount', (content) => { content.amount = '1'; }], ['a network fee', (content) => { content.transaction_fee.network_fee = '1500'; }]]) {
+      const request = listingCreateRequest({ transport: r.session.transport, address: r.session.address, signer: r.world.signer, nonce: r.world.node.nonce + 2 });
+      change(request.params[0].transaction.content);
+      const answer = await r.world.port.runCreate({ operationId: `${CREATE_OP}-${label}`, lane: 'seller-wallet', operationClass: 'job-create', currentAuthorization: () => true },
+        () => r.session.walletFactory({ anchorJournal: r.session.artifactJournal }).request(request));
+      assert.equal(answer?.error?.code, 'invalid_params', `the wallet refuses a CREATE requesting ${label}`);
+    }
+    assert.equal(r.signatures.length, signedBefore, 'the refused requests signed nothing');
     for (const fees of [{ network_fee: '01' }, { rpc_fee: -1 }, { additional_fee: undefined }, { network_fee: 1.5 }]) {
       const never = asked(true);
       await assert.rejects(dispatch({ ...r, history: withSignedFees(r.history, '0', fees) }, never.approve), { code: 'listing_publication_unresolved', detail: 'history-unavailable' });
