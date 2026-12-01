@@ -114,3 +114,66 @@ test('the wallet journal refuses approveAhead without approveSendAhead, the reve
   assert.equal(typeof control.ensureEvidence, 'function', 'both approve options and a real AbortSignal construct');
   control.close();
 });
+
+const ANSWER_BOUND_MS = 10_000;
+const STOP_CHILD = new URL('./helpers/payment-evidence-stop-child.mjs', import.meta.url);
+const bounded = (promise, what) => Promise.race([promise, new Promise((resolve, reject) => { setTimeout(() => reject(new Error(`${what} did not arrive`)), ANSWER_BOUND_MS).unref(); })]);
+// What a stop at each check leaves: the job's durable code and the evidence counts. The client adapter answers a gate refusal at a
+// confirmation or a send `outcome_unknown`, and keeps the signed CREATE.
+const STOPPED_AT = Object.freeze({
+  signature: { code: 'seller_stopped', counts: { transactionSignatures: 0, confirms: 0, broadcasts: 0, evidenceRows: 0 } },
+  confirm: { code: 'outcome_unknown', counts: { transactionSignatures: 1, confirms: 0, broadcasts: 0, evidenceRows: 1 } },
+  broadcast: { code: 'outcome_unknown', counts: { transactionSignatures: 1, confirms: 1, broadcasts: 0, evidenceRows: 1 } },
+});
+
+test('the payment-evidence signature refuses a collision admitted through real HTTP before its final authority read, signs and sends once without it, and a stop at the signature, confirmation and broadcast checks ends each in its own state', { timeout: 600_000 }, async (t) => {
+  const { paymentEvidenceHostWorld, evidenceCut } = await import('./helpers/payment-evidence-host-world.mjs');
+  const { runWalletChild } = await import('./helpers/seller-node-wallet-world.mjs');
+
+  await t.test('a second job claims the same payment before the signature', async (t) => {
+    const world = await paymentEvidenceHostWorld(t, { purchases: 2, observationHolds: true, live: null });
+    const [one, two] = world.jobs, txHash = await one.pay();
+    // The second job's claim waits after its payment observation, its connection fence released and nothing claimed, so the first
+    // job's held read does not leave it waiting behind that fence.
+    const barrier = world.holdObservation(two.jobId);
+    const claimTwo = two.claimOnWire(txHash);
+    try {
+      await barrier.reached;
+      const hold = world.holdNext(evidenceCut('signature', txHash));
+      const claimOne = one.claimOnWire(txHash, { lapse: false });
+      await hold.reached;
+      barrier.release();
+      // The second job's answer is signed in a pass of its own, which waits behind the held read; its claim shows on the settlement.
+      await world.untilClaimedBy(`demos:${txHash}`, two.jobId);
+      assert.ok(hold.held(), 'the first job\'s read is still held');
+      assert.deepEqual([world.counts(one.jobId).transactionSignatures, world.counts(one.jobId).confirms], [0, 0]);
+      hold.release();
+      const [, answerTwo] = await Promise.all([bounded(claimOne, 'the first job\'s answer'), bounded(claimTwo, 'the second job\'s answer')]);
+      assert.deepEqual([world.counts(one.jobId).transactionSignatures, world.counts(one.jobId).confirms], [0, 0]);
+      assert.deepEqual([answerTwo.status, answerTwo.code, answerTwo.body.status], [200, null, 'indeterminate']);
+      assert.deepEqual(world.ledgerLines(two.jobId), [], 'nothing was asked for the second job\'s evidence');
+      assert.deepEqual([world.counts(two.jobId).transactionSignatures, world.counts(two.jobId).rpcSignatures, world.counts(two.jobId).evidenceRows], [0, 0, 0]);
+      assert.equal((await world.work(one)).anchorError.code, 'settlement_collision');
+    } finally { barrier.release(); }
+  });
+
+  await t.test('the same claim with no second job signs and sends once', async (t) => {
+    const world = await paymentEvidenceHostWorld(t, { live: null });
+    const [job] = world.jobs, txHash = await job.pay();
+    assert.equal((await job.claim(txHash)).status, 'payment-evidenced');
+    const counts = world.counts(job.jobId);
+    assert.deepEqual([counts.transactionSignatures, counts.confirms, counts.broadcasts], [1, 1, 1]);
+  });
+
+  for (const [mode, expected] of Object.entries(STOPPED_AT)) {
+    await t.test(`a stop at the ${mode} check`, async (t) => {
+      const temporary = privateDataDirectory(t);
+      const child = await runWalletChild(mode, temporary, temporary, { child: { url: STOP_CHILD, args: [mode, temporary] } });
+      assert.equal(child.code, 0, child.stderr);
+      const { code, counts } = JSON.parse(child.stdout.trim().split('\n').at(-1));
+      assert.equal(code, expected.code);
+      assert.deepEqual({ transactionSignatures: counts.transactionSignatures, confirms: counts.confirms, broadcasts: counts.broadcasts, evidenceRows: counts.evidenceRows },
+        expected.counts, 'nothing is signed or sent past the stop');
+    });
+  }
+});
