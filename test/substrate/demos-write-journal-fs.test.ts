@@ -9,7 +9,7 @@ import {
   utimes,
   writeFile,
 } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawn } from "node:child_process";
 
@@ -86,6 +86,25 @@ function walletLockDigest(chainIdentity: string, wallet: string): string {
     .digest("hex");
 }
 
+function deadPid(): number {
+  const candidate = 2_000_000_000;
+  try {
+    process.kill(candidate, 0);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ESRCH") return candidate;
+  }
+  throw new Error(`pid ${candidate} is not a confirmed dead process`);
+}
+
+async function stateFile(dir: string): Promise<string> {
+  const walletsDir = join(dir, "wallets");
+  const files = await readdir(walletsDir);
+  if (files.length !== 1 || files[0] === undefined) {
+    throw new Error(`expected one journal state file, found ${files.join(",")}`);
+  }
+  return join(walletsDir, files[0]);
+}
+
 afterEach(async () => {
   await Promise.all(
     temporaryDirectories.splice(0).map((dir) =>
@@ -155,6 +174,35 @@ describe("filesystem Demos write journal", () => {
       writeId: "per-write-conflict",
       feeBudget: { ...budgeted.feeBudget, maximumPerWriteFeeOs: "4" },
     })).rejects.toThrow(/per-write fee budget ceilings conflict/);
+    await restarted.release();
+  });
+
+  it("rejects a restarted write that raises the shared aggregate fee ceiling", async () => {
+    const dir = await temporaryDirectory();
+    const key = { chainIdentity: "genesis-fee-ceiling", wallet: "0xabc" };
+    const budgeted = {
+      budgetId: "dacs-fixed-price-purchase:v1:test:buyer",
+      maximumPerWriteFeeOs: "120",
+      maximumTotalFeeOs: "120",
+      reservedFeeOs: "3",
+    };
+    const first = await (await createFsDemosWriteJournal({ dir })).acquire(key);
+    await first.put({ ...record(first.generation), feeBudget: budgeted });
+    await first.release();
+
+    const restarted = await (await createFsDemosWriteJournal({ dir })).acquire(key);
+    const statePath = await stateFile(dir);
+    const beforeDisk = await readFile(statePath, "utf8");
+    const beforeSnapshot = restarted.snapshot;
+    await expect(restarted.put({
+      ...record(restarted.generation),
+      writeId: "ceiling-conflict",
+      feeBudget: { ...budgeted, maximumTotalFeeOs: "121" },
+    })).rejects.toThrow(
+      /^Demos write journal aggregate fee budget ceilings conflict$/,
+    );
+    expect(restarted.snapshot).toEqual(beforeSnapshot);
+    expect(await readFile(statePath, "utf8")).toBe(beforeDisk);
     await restarted.release();
   });
 
@@ -276,6 +324,50 @@ describe("filesystem Demos write journal", () => {
     await expect(journal.acquire(key)).rejects.toThrow(/record 0.*invalid fields/);
   });
 
+  it("refuses acquire when a durable journal repeats a write id", async () => {
+    const dir = await temporaryDirectory();
+    const key = { chainIdentity: "genesis-duplicate-write", wallet: "0xabc" };
+    const journal = await createFsDemosWriteJournal({ dir });
+    const lease = await journal.acquire(key);
+    await lease.put(record(lease.generation));
+    await lease.release();
+
+    const statePath = await stateFile(dir);
+    const state = JSON.parse(await readFile(statePath, "utf8")) as {
+      records: unknown[];
+    };
+    state.records.push(structuredClone(state.records[0]));
+    await writeFile(statePath, JSON.stringify(state));
+    const corrupted = await readFile(statePath, "utf8");
+
+    await expect(journal.acquire(key)).rejects.toThrow(
+      /^Demos write journal contains duplicate write ids$/,
+    );
+    expect(await readFile(statePath, "utf8")).toBe(corrupted);
+  });
+
+  it("refuses acquire when a durable journal version is unsupported", async () => {
+    const dir = await temporaryDirectory();
+    const key = { chainIdentity: "genesis-bad-version", wallet: "0xabc" };
+    const journal = await createFsDemosWriteJournal({ dir });
+    const lease = await journal.acquire(key);
+    await lease.put(record(lease.generation));
+    await lease.release();
+
+    const statePath = await stateFile(dir);
+    const state = JSON.parse(await readFile(statePath, "utf8")) as {
+      version: number;
+    };
+    state.version = 99;
+    await writeFile(statePath, JSON.stringify(state));
+    const corrupted = await readFile(statePath, "utf8");
+
+    await expect(journal.acquire(key)).rejects.toThrow(
+      /^unsupported Demos write journal version 99$/,
+    );
+    expect(await readFile(statePath, "utf8")).toBe(corrupted);
+  });
+
   it("never steals a stale-looking lease owned by another host", async () => {
     const dir = await temporaryDirectory();
     const journal = await createFsDemosWriteJournal({
@@ -297,6 +389,69 @@ describe("filesystem Demos write journal", () => {
     await utimes(lockPath, new Date(0), new Date(0));
 
     await expect(journal.acquire(key)).rejects.toThrow(/timed out acquiring/);
+    await lease.release();
+  });
+
+  it("refuses acquire while a foreign host still owns a .stale quarantine", async () => {
+    const dir = await temporaryDirectory();
+    const journal = await createFsDemosWriteJournal({
+      dir,
+      lockStaleMs: 1,
+      lockTimeoutMs: 1_000,
+    });
+    const key = { chainIdentity: "genesis-foreign-stale", wallet: "0xabc" };
+    const digest = walletLockDigest(key.chainIdentity, key.wallet);
+    const locksDir = join(dir, "locks");
+    const staleLock = join(locksDir, `${digest}.lock`);
+    await mkdir(staleLock, { mode: 0o700 });
+    await writeFile(join(staleLock, "owner.json"), "not-json", { mode: 0o600 });
+    const old = new Date(Date.now() - 60_000);
+    await utimes(staleLock, old, old);
+
+    const foreignHost = `foreign-${hostname()}`;
+    const quarantine = join(locksDir, `${digest}.lock.foreign-quarantine.stale`);
+    await mkdir(quarantine, { mode: 0o700 });
+    await writeFile(join(quarantine, "owner.json"), JSON.stringify({
+      token: "foreign-quarantine-token",
+      pid: deadPid(),
+      hostname: foreignHost,
+      createdAt: 1,
+    }), { mode: 0o600 });
+    await utimes(quarantine, old, old);
+
+    await expect(journal.acquire(key)).rejects.toThrow(
+      new RegExp(`^Demos wallet journal ${digest} has an active quarantined owner$`),
+    );
+    expect(await readdir(join(dir, "wallets"))).toEqual([]);
+    expect((await readdir(locksDir)).sort()).toEqual([
+      `${digest}.lock`,
+      `${digest}.lock.foreign-quarantine.stale`,
+    ].sort());
+    await expect(readFile(join(quarantine, "owner.json"), "utf8")).resolves.toContain(
+      foreignHost,
+    );
+  });
+
+  it("refuses put when the on-disk generation changes under a live lease", async () => {
+    const dir = await temporaryDirectory();
+    const key = { chainIdentity: "genesis-stolen-fence", wallet: "0xabc" };
+    const journal = await createFsDemosWriteJournal({ dir });
+    const lease = await journal.acquire(key);
+    const statePath = await stateFile(dir);
+    const state = JSON.parse(await readFile(statePath, "utf8")) as {
+      generation: number;
+    };
+    expect(state.generation).toBe(lease.generation);
+    state.generation += 1;
+    await writeFile(statePath, JSON.stringify(state));
+    const stolen = await readFile(statePath, "utf8");
+    const beforeSnapshot = lease.snapshot;
+
+    await expect(lease.put(record(lease.generation))).rejects.toThrow(
+      new RegExp(`^Demos write journal fence ${lease.generation} is no longer current$`),
+    );
+    expect(lease.snapshot).toEqual(beforeSnapshot);
+    expect(await readFile(statePath, "utf8")).toBe(stolen);
     await lease.release();
   });
 
