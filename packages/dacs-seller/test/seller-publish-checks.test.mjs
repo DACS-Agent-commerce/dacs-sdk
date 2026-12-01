@@ -52,6 +52,7 @@ describe('through publish over the real seller session: the boundary\'s failure 
   test('the boundary\'s pass and failure vectors through the kit composition', async (t) => {
     // Each vector is set by the anchor's caller check, the last step before the intent is stored and runCreate starts, so
     // the anchor's own reads have already passed. The kit pre-check refuses before the in-pass approval.
+    await authorizedControl(t);
     for (const vector of FENCE_VECTORS) {
       let stopAnswer = () => false;
       const { world, session, listing } = await listingWorld(t, { stopped: () => stopAnswer() });
@@ -119,6 +120,8 @@ describe('through publish over the real seller session: the boundary\'s failure 
   });
 
   test('a pass without the private check is withheld', async (t) => {
+    // The control's calibrated tail shows the kit's own check runs before the gate's: either one alone would refuse here.
+    await authorizedControl(t);
     for (const [name, check] of [['an answer of false', () => false], ['a promise of true', () => Promise.resolve(true)]]) {
       const { world, listing } = await listingWorld(t);
       const since = world.trace.baseline();
