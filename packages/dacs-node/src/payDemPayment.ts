@@ -227,6 +227,11 @@ function plainObject(value: unknown): value is Record<string, unknown> {
   }
 }
 
+/** Same check as {@link plainObject} without narrowing the argument. */
+function plainData(value: object): boolean {
+  return plainObject(value);
+}
+
 function canonicalAddress(value: unknown): string | null {
   if (typeof value !== "string") return null;
   return value.match(ADDRESS_RE)?.[1]?.toLowerCase() ?? null;
@@ -916,7 +921,10 @@ export function createDacsPayDemBuyerPaymentTrackV1(
             );
           }
           await beginEffect;
-          if (!plainObject(raw) || raw.execution !== "executed") {
+          // plainObject is a type predicate. Intersecting it with the failure
+          // arm's excluded fields collapses SettleResult, so this boolean
+          // wrapper keeps the discriminant intact.
+          if (!plainData(raw) || raw.ok !== true || raw.execution !== "executed") {
             throw new DacsPayDemBuyerPaymentError("pay-dem-chain-execution-unconfirmed");
           }
           const { execution: _execution, ...settlementData } = raw;

@@ -332,7 +332,7 @@ describe("Agent.runSession wires the #41 listing verifier (public surface)", () 
     const asset = "0x2222222222222222222222222222222222222222";
     const makeRail = () => {
       const settle = vi.fn(async () => ({
-        ok: true,
+        ok: true as const,
         txHash: "0xx402-paid",
         chainId: "eip155:84532",
         payer: "0xbuyer",
@@ -434,7 +434,7 @@ describe("Agent.runSession wires the #41 listing verifier (public surface)", () 
     const { adapter, store } = memAdapter();
     const ref = await anchorListing(store);
     const settle = vi.fn(async () => ({
-      ok: true,
+      ok: true as const,
       txHash: "tx-must-not-run",
       chainId: "demos:testnet",
       payer: buyerDid,
@@ -464,7 +464,7 @@ describe("Agent.runSession wires the #41 listing verifier (public surface)", () 
     const ref = await anchorListing(store);
     const forgedBuyerIdentity = signedIdentityBundle(buyerDid, sellerPriv);
     const settle = vi.fn(async () => ({
-      ok: true,
+      ok: true as const,
       txHash: "tx-must-not-run",
       chainId: "demos:testnet",
       payer: buyerDid,
@@ -590,7 +590,7 @@ describe("Agent.runSession wires the #41 listing verifier (public surface)", () 
       terms: TERMS,
       settle: async () => {
         settled = true;
-        return { ok: true, txHash: "0xpaid", chainId: "c", payer: buyerDid, payee: sellerDid };
+        return { ok: true as const, txHash: "0xpaid", chainId: "c", payer: buyerDid, payee: sellerDid };
       },
     });
     expect(res.profile).toBe("legacy-mvp-settlement-only");
@@ -630,7 +630,7 @@ describe("Agent.runSession wires the #41 listing verifier (public surface)", () 
     const settle = async () => {
       settleCalls += 1;
       return {
-        ok: true,
+        ok: true as const,
         txHash: "0xbundle-retry",
         chainId: "demos",
         payer: buyerDid,
@@ -685,7 +685,7 @@ describe("Agent.runSession wires the #41 listing verifier (public surface)", () 
         terms: TERMS,
         settle: async () => {
           settled = true;
-          return { ok: true, txHash: "0x", chainId: "c", payer: "p", payee: "q" };
+          return { ok: true as const, txHash: "0x", chainId: "c", payer: "p", payee: "q" };
         },
       }),
     ).rejects.toThrow(/reader step 4 \(listing-signature-invalid\)/);
@@ -739,7 +739,7 @@ describe("Agent.runSession wires the #41 listing verifier (public surface)", () 
     const ref = await anchorListing(store);
     getPublicKey.mockResolvedValue(Uint8Array.from(sellerPublicKey));
     const settle = vi.fn(async () => ({
-      ok: true,
+      ok: true as const,
       txHash: "0xmust-not-pay",
       chainId: "c",
       payer: buyerDid,
@@ -799,7 +799,7 @@ describe("Agent.runSession wires the #41 listing verifier (public surface)", () 
     await expect(supportedAgent.runSession(supportedRef, {
       terms: TERMS,
       settle: async () => ({
-        ok: true,
+        ok: true as const,
         txHash: "0xexplicit-method-paid",
         chainId: "c",
         payer: foreignBuyer,
@@ -857,7 +857,7 @@ describe("Agent.runSession wires the #41 listing verifier (public surface)", () 
       const settle = async () => {
         settleCalls += 1;
         return {
-          ok: true,
+          ok: true as const,
           txHash: "0xpaid-once",
           chainId: "c",
           payer: buyerDid,
@@ -1000,7 +1000,7 @@ describe("Agent.runSession wires the #41 listing verifier (public surface)", () 
         settle: async () => {
           settled = true;
           return {
-            ok: true,
+            ok: true as const,
             txHash: "0x",
             chainId: "c",
             payer: buyerDid,
@@ -1095,7 +1095,7 @@ describe("Agent.runSession wires the #41 listing verifier (public surface)", () 
         settle: async () => {
           settleCalls += 1;
           return {
-            ok: true,
+            ok: true as const,
             txHash: "0xpublicvet",
             chainId: "test",
             payer: buyerDid,
@@ -1264,7 +1264,7 @@ describe("Agent.runSession wires the #41 listing verifier (public surface)", () 
           railId: "x402:default",
           phaseIndex: 0,
         },
-        result: { ok: true, txRefs: evidence.paymentTxRefs },
+        result: { ok: true as const, txRefs: evidence.paymentTxRefs },
       },
       {
         resolvePublicKey: async () => sellerPublicKey,
@@ -1449,7 +1449,7 @@ describe("Agent.runSession wires the #41 listing verifier (public surface)", () 
     expect(evidenceContextCalls).toBe(1);
     expect(configuredVerdict.reason).toBeUndefined();
     expect(configuredVerdict).toMatchObject({
-      ok: true,
+      ok: true as const,
       fullyVerified: true,
     });
     await expect(agent.getReputation(normativeBuyerDid, ["stor:bundle"]))

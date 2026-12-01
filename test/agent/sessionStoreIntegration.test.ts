@@ -2140,7 +2140,7 @@ test("rejects an indeterminate audit of an unbound legacy success before checkpo
   const before = await settlementCheckpoints(f.store);
   const { finality: _finality, ...ambiguous } = f.success;
   const resumed = await makeDeps(legacyNativeStore(f.store, true), { kv: f.kv,
-    resumeSettlement: async () => ({ ...ambiguous, ok: false }) });
+    resumeSettlement: async () => ({ ...ambiguous, ok: false as const }) as never });
   await expect(runSessionCore(resumed.listingRef, f.demTerms, resumed.deps, "job-1"))
     .rejects.toThrow(/indeterminate|conflicts/);
   expect(await settlementCheckpoints(f.store)).toEqual(before);

@@ -255,7 +255,7 @@ export interface PayDemSettlementRecoveryContext {
  * the observation so the SDK can compare the chain reader's answer with the
  * exact PC-7 recovery request before a generic idempotency store persists it.
  */
-export interface PayDemReconciledSettlement extends SettleResult {
+export type PayDemReconciledSettlement = Extract<SettleResult, { ok: true }> & {
   amountOs: string;
   /**
    * The reconciler's statement that the node's transaction record for
@@ -266,7 +266,7 @@ export interface PayDemReconciledSettlement extends SettleResult {
    * persisted with the settlement.
    */
   execution: "executed";
-}
+};
 
 /**
  * Reconcile one exact pay-DEM payment tuple. `null` is a positive proof that no
@@ -281,12 +281,12 @@ export interface PayDemReconciledSettlement extends SettleResult {
  * return `PayDemReconciledFailure` with a permanent class and exact failure
  * proof. Indeterminate or non-final observations must throw.
  */
-export interface PayDemReconciledFailure extends SettleResult {
+export type PayDemReconciledFailure = Extract<SettleResult, { ok: false }> & {
   ok: false;
   amountOs: string;
   errorClass: "permanent";
   failureProof: DemosFailedRecordProof;
-}
+};
 
 export type PayDemSettlementReconcile = (
   context: Readonly<PayDemSettlementRecoveryContext>,
@@ -716,16 +716,29 @@ export async function payDemSettleCore(
     throw new DacsError("pay-dem execution requires an SDK-owned record verdict");
   }
   if (!observedFinal) {
+    const failedBlock = Number.isSafeInteger(blockNumber) ? blockNumber as number : undefined;
     const failed = {
-      ok: false, txHash, chainId, payer, payee: recipient,
-      errorClass: "permanent" as const, failureProof,
-      blockNumber, txRefKind: "demos",
+      ok: false as const, txHash, chainId, payer, payee: recipient,
+      errorClass: "permanent" as const,
+      failureProof: failureProof as DemosFailedRecordProof | undefined,
+      blockNumber: failedBlock, txRefKind: "demos" as const,
     };
     if (okProperty.value === false && state === "failed" &&
+        failed.failureProof !== undefined && failed.blockNumber !== undefined &&
         executionAuthority.hasVerdict(response) &&
         hasDefinitiveDemosFailure(failed, amount, chainId)) {
-      Object.freeze(failureProof);
-      return executionAuthority.attest(failed as PayDemRailResult);
+      Object.freeze(failed.failureProof);
+      return executionAuthority.attest({
+        ok: false as const,
+        txHash,
+        chainId,
+        payer,
+        payee: recipient,
+        errorClass: "permanent" as const,
+        failureProof: failed.failureProof,
+        blockNumber: failed.blockNumber,
+        txRefKind: "demos" as const,
+      });
     }
     return {
       ok: false,
@@ -738,22 +751,25 @@ export async function payDemSettleCore(
     };
   }
 
-  return executionAuthority.attest<PayDemRailResult>({
-    ok: true,
-    execution: "executed",
+  const executed = {
+    ok: true as const,
+    execution: "executed" as const,
     txHash,
     chainId,
     payer,
     payee: recipient,
     // The confirmed execution is BFT-final at this inclusion block on Demos.
-    finality: Object.freeze({ model: "bft-final" }),
+    finality: Object.freeze({ model: "bft-final" as const }),
     blockNumber: blockNumber as number,
-    txRefKind: "demos",
-    // networkFeeOs is what the chain debits beyond the amount; recordFeeOs is
-    // the fee the record declares, which can differ (#604).
-    ...(totalDebitOs === undefined
-      ? {}
-      : { networkFeeOs: (totalDebitOs - amountOs).toString(), recordFeeOs: recordFeeOs as string }),
+    txRefKind: "demos" as const,
+  };
+  // networkFeeOs is what the chain debits beyond the amount; recordFeeOs is
+  // the fee the record declares, which can differ (#604). They are one pair.
+  if (totalDebitOs === undefined) return executionAuthority.attest(executed);
+  return executionAuthority.attest({
+    ...executed,
+    networkFeeOs: (totalDebitOs - amountOs).toString(),
+    recordFeeOs: recordFeeOs as string,
   });
 }
 
@@ -2086,23 +2102,37 @@ function capturePayDemResult(
     }
   } else if (result.finality !== undefined) {
     throw new DacsError(`${label} failure must not claim settlement finality`);
+  } else if (networkFeeOs !== undefined || recordFeeOs !== undefined) {
+    throw new DacsError(`${label} failure must not carry Demos fee accounting`);
   }
 
-  return {
-    ok: result.ok,
-    ...(result.errorClass === "permanent" ? { errorClass: "permanent" as const,
-      failureProof: result.failureProof as DemosFailedRecordProof } : {}),
+  const identity = {
     txHash,
     chainId: context.network,
     payer: context.payer,
     payee: context.payee,
-    ...(result.finality === undefined
-      ? {}
-      : { finality: { model: "bft-final" as const } }),
     ...(blockNumber === undefined ? {} : { blockNumber: blockNumber as number }),
-    ...(result.txRefKind === undefined ? {} : { txRefKind: "demos" }),
-    ...(networkFeeOs === undefined ? {} : { networkFeeOs }),
-    ...(recordFeeOs === undefined ? {} : { recordFeeOs }),
+    ...(result.txRefKind === undefined ? {} : { txRefKind: "demos" as const }),
+  };
+  if (result.ok) {
+    const success = {
+      ok: true as const,
+      ...identity,
+      finality: { model: "bft-final" as const },
+    };
+    if (typeof networkFeeOs !== "string") return success;
+    if (typeof recordFeeOs !== "string") return { ...success, networkFeeOs };
+    return { ...success, networkFeeOs, recordFeeOs };
+  }
+  return {
+    ok: false as const,
+    ...identity,
+    ...(result.errorClass === "permanent"
+      ? {
+          errorClass: "permanent" as const,
+          failureProof: result.failureProof as DemosFailedRecordProof,
+        }
+      : {}),
   };
 }
 
@@ -2224,13 +2254,17 @@ function retainedPayDemHash(req: SettleRequest, network: string): string | undef
 }
 
 function publicPayDemResult(result: SettleResult, payee: string): SettleResult {
-  return Object.freeze({
+  if (!result.ok) return Object.freeze({ ...result, payee });
+  if (result.finality === undefined) return Object.freeze({ ...result, payee });
+  const { networkFeeOs, recordFeeOs } = result;
+  const published = {
     ...result,
     payee,
-    ...(result.finality === undefined
-      ? {}
-      : { finality: Object.freeze({ ...result.finality }) }),
-  });
+    finality: Object.freeze({ ...result.finality }),
+  };
+  if (networkFeeOs === undefined) return Object.freeze(published);
+  if (recordFeeOs === undefined) return Object.freeze({ ...published, networkFeeOs });
+  return Object.freeze({ ...published, networkFeeOs, recordFeeOs });
 }
 
 /**
