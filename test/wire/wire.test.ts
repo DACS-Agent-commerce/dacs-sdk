@@ -234,26 +234,49 @@ describe("conformance/tp1-register.json", () => {
     expect(register.qualification.every((q: { result: string }) => q.result === "not checked")).toBe(true);
   });
 
-  it("L2 and G10 state the included-status false-success risk and give the executed-payment check and the hold as intended only", () => {
+  it("L2 and G10 record executed pay-DEM success and a permanent class for a bound failed record", () => {
     const text = (path: string) => readFileSync(new URL(`../../${path}`, import.meta.url), "utf8");
     const register = JSON.parse(text("conformance/tp1-register.json"));
-    const row = (id: string) => register.rows.find((r: { id: string }) => r.id === id) as Record<string, string>;
+    const row = (id: string) => register.rows.find((r: { id: string }) => r.id === id) as {
+      label: string; tp1: string; summary: string;
+      evidence: Array<{ repo: string; commit: string; path: string; lines: string }>;
+    };
     const declaration = text("docs/testnet-profile-tp1.md");
     const page = text("docs/about-the-testnet-release.md");
+    const cite = (path: string, lines: string) => ({ repo: "dacs-sdk", commit: "68e9505f7", path, lines });
     for (const id of ["L2", "G10"]) {
-      expect(row(id).label, id).toMatch(/^Intended, pending the SDK's executed-payment check and composition qualification: "/);
-      expect(row(id).tp1, id).toMatch(/^Intended behaviour, pending /);
-      expect(row(id).tp1, id).toMatch(/Current behaviour[^.]* returned as success/);
+      expect(row(id).label, id).not.toMatch(/Intended, pending|counted as paid|reported as included/);
+      expect(row(id).tp1, id).not.toMatch(/returned as success/);
       expect(declaration, `declaration ${id} label`).toContain(`| ${row(id).label} |`);
       expect(page, `page ${id} label`).toContain(`| ${row(id).label} |`);
     }
+    expect(row("L2").tp1).toContain('execution === "executed"');
+    expect(row("L2").tp1).toContain('errorClass: "permanent"');
     expect(row("L2").tp1).toContain("This statement covers only the buyer rail");
-    expect(register.qualification.some((q: { subject: string; result: string }) => q.subject.includes("seller pay-dem observer") && q.result === "not checked")).toBe(true);
+    expect(row("L2").tp1).toContain("src/seller/payDemObserver.ts:416-421");
+    expect(row("L2").evidence).toEqual(expect.arrayContaining([
+      cite("src/rails/payDem.ts", "1853-1912"),
+      cite("src/rails/payDem.ts", "707-728"),
+    ]));
+    expect(row("G10").summary).toContain("classed `permanent`");
+    expect(row("G10").summary).not.toMatch(/no failure class|would be returned as success/);
+    expect(row("G10").tp1).toContain("src/agent/runSessionCore.ts:164-166");
+    expect(row("G10").tp1).toContain("src/agent/runSessionCore.ts:4478-4492");
+    expect(row("G10").tp1).toContain("src/seller/payDemObserver.ts:416-421");
+    expect(row("G10").evidence).toEqual(expect.arrayContaining([
+      cite("src/rails/payDem.ts", "1853-1912"),
+      cite("src/agent/runSessionCore.ts", "164-166"),
+      cite("src/agent/runSessionCore.ts", "4478-4492"),
+    ]));
+    expect(register.qualification.some((q: { subject: string; result: string; evidence: Array<{ commit: string; path: string; lines: string }> }) =>
+      q.subject.includes("seller pay-dem observer") && q.result === "not checked" &&
+      q.evidence.some((e) => e.commit === "68e9505f7" && e.path === "src/seller/payDemObserver.ts" && e.lines === "416-421"))).toBe(true);
     expect(declaration).toContain("This statement covers only the buyer rail");
-    expect(page).toContain("The seller observer is separately not checked");
-    expect(row("G10").summary).toMatch(/^A failed pay-dem transfer reported as `included` would be returned as success/);
-    expect(row("G10").tp1).toMatch(/does not present it as an implemented protection until an effect-path test proves it/);
-    expect(page.slice(0, page.indexOf("\n## "))).toMatch(/\*\*Known problem: a failed payment can be reported as paid\.\*\*/);
+    expect(declaration).toContain("src/seller/payDemObserver.ts:416-421");
+    expect(page).toContain("src/seller/payDemObserver.ts:416-421");
+    expect(page).toContain('execution === "executed"');
+    expect(page).toContain('errorClass: "permanent"');
+    expect(page.slice(0, page.indexOf("\n## "))).not.toMatch(/\*\*Known problem: a failed payment can be reported as paid\.\*\*/);
   });
 });
 
