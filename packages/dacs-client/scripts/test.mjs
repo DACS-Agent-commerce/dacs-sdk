@@ -28,5 +28,14 @@ export function runTests(packageDir) {
   return failed?1:0;
 }
 if(process.argv[1]&&realpathSync(process.argv[1])===fileURLToPath(import.meta.url)){
-  process.exitCode=runTests(join(dirname(fileURLToPath(import.meta.url)),'..'));
+  const packageDir=join(dirname(fileURLToPath(import.meta.url)),'..');
+  const gate=spawnSync(process.execPath,[
+    join(packageDir,'../../scripts/check-node-engine-baseline.mjs'),
+    '--current','--manifest',join(packageDir,'package.json'),
+  ],{encoding:'utf8'});
+  if(gate.status!==0){
+    process.stderr.write(gate.stderr||gate.stdout||'client Node engine check failed\n');
+    process.exit(gate.status??1);
+  }
+  process.exitCode=runTests(packageDir);
 }

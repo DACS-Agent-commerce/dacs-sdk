@@ -520,6 +520,7 @@ describe("registry/container workflow wiring", () => {
     // The whole workflows directory, so a workflow added later is owned too, and
     // the package script mapping and local publisher the acceptance runs.
     for (const path of ["scripts/registry-container-audit-baseline.json", "scripts/registry-container-audit-baseline.md",
+      "scripts/check-node-engine-baseline.mjs", "scripts/audit-baseline-waivers.mjs",
       "scripts/registry-container-disposition.mjs", "scripts/runtime-image-inventory.mjs",
       "scripts/verify-registry-container-consumer.sh",
       "scripts/publish-exact-local-registry.mjs", "scripts/check-publish-environment.mjs", "scripts/require-publish-environment.sh",

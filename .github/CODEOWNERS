@@ -6,6 +6,8 @@
 # any workflow added later) need review from a code owner.
 /scripts/registry-container-audit-baseline.json @randomblocker
 /scripts/registry-container-audit-baseline.md @randomblocker
+/scripts/check-node-engine-baseline.mjs @randomblocker
+/scripts/audit-baseline-waivers.mjs @randomblocker
 /scripts/registry-container-disposition.mjs @randomblocker
 /scripts/installation-closure.mjs @randomblocker
 /scripts/installation-archive-worker.mjs @randomblocker
