@@ -347,29 +347,6 @@ describe('each ordinary Vet artifact CREATE refuses before its signature and tra
   });
 });
 
-test('on the delivery SettlementEvidence CREATE, a second admissible claim for the same settlement whose binding lands during the final authority await refuses settlement_collision with zero broadcasts and no new evidence, and the second claim is answered settlement-collision and never settles', LANE_TEST, async (t) => {
-  const calibration = await unchangedCalibration(t, 'evidence');
-  const run = await parkedBehindHeldClaim(t, 'evidence', calibration);
-  const { world, a, b, shared, hold, answeredA } = run;
-  // B binds the shared settlement while A stays parked.
-  run.barrier.release();
-  const contested = { job: a.jobId, contested: true, claims: [...run.claimA.claims, { jobId: b.jobId, phaseIndex: 2, hasClaimBody: true }] };
-  assert.deepEqual(await rowWithin(() => world.settlementRow(shared.settlementId), (row) => row?.claims.length === 2), contested, 'B\'s claim bound the settlement');
-  assert.equal(answeredA.settled, false, 'A was still parked when B bound');
-  // A's final check refuses the collided settlement: its CREATE was confirmed and never sent.
-  assert.deepEqual(await hold.release({ ending: 'refusal' }), { ending: 'refusal', index: calibration.index, length: calibration.length });
-  const [answerA, answerB] = await Promise.all([run.payingA, run.payingB]);
-  const evidenceA = deliveryEvidenceAddress(a.jobId), sentA = sentAt(world, evidenceA);
-  assert.deepEqual({ confirmed: sentA.confirmed.length, broadcast: sentA.broadcast.length }, { confirmed: 1, broadcast: 0 }, 'A\'s evidence CREATE was confirmed and not sent');
-  assert.deepEqual(run.reached, { logicalAddress: evidenceA, txHash: sentA.confirmed[0].hash, index: calibration.index }, 'the held read is A\'s evidence CREATE\'s');
-  assert.equal([...world.node.applied.values()].some((transaction) => addressOf(transaction) === evidenceA), false, 'A\'s delivery evidence is not on the node');
-  assert.deepEqual([answerA.status, answerA.body.error], [503, 'operation_uncertain'], `A's refused CREATE leaves its payment answer uncertain: ${JSON.stringify(answerA.body)}`);
-  // B never settles: its claim is answered settlement-collision, and nothing was approved, signed or sent after A was parked.
-  assert.equal(answerB.body.reason, 'settlement-collision', `B's answer: ${JSON.stringify(answerB.body)}`);
-  assert.deepEqual(effectsIn(world.trace.events().slice(run.whileParked)), [], 'neither B nor A\'s refused CREATE approved, signed or sent anything more');
-  await assertNoCreateOf(world, b);
-});
-
 test('on the Deliverable CREATE, a second admissible claim for the same settlement waits through the final authority cut, the Deliverable is sent once, and only then is the second claim refused settlement-collision with no Deliverable or evidence of its own', LANE_TEST, async (t) => {
   const calibration = await unchangedCalibration(t, 'deliverable');
   const run = await parkedBehindHeldClaim(t, 'deliverable', calibration);

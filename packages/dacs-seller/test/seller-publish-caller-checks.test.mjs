@@ -39,6 +39,7 @@ const ROWS = Object.freeze({
   'evidence-owner': { lane: 'evidence', caller: 'evidence', code: 'seller_state_fenced', revert: { mode: 'revert-check', caller: 'evidence' },
     answer: { status: 200, code: 'held-readback-only' } },
   'evidence-revision': { lane: 'evidence', caller: 'evidence', code: 'job_revision_changed', revert: { mode: 'revert-revision', caller: 'evidence' } },
+  'evidence-claim': { lane: 'evidence', caller: 'evidence', code: 'settlement_collision', revert: { mode: 'revert-check', caller: 'evidence' } },
   stop: { lane: 'commitment', caller: 'process-stop', code: 'seller_stopped', revert: { mode: 'revert-check', caller: 'process-stop' } },
 });
 
@@ -206,4 +207,19 @@ test('a process stop requested while the real caller is held at its final author
 
 test('on the delivery SettlementEvidence CREATE, a changed evidence hash during the final authority await refuses job_revision_changed with zero broadcasts', CALLER_TEST, async (t) => {
   await assertCallerRefused(t, 'evidence-revision');
+});
+
+test('on the delivery SettlementEvidence CREATE, a second admissible claim for the same settlement whose binding lands during the final authority await refuses settlement_collision with zero broadcasts and no new evidence, and the second claim is answered settlement-collision and never settles', CALLER_TEST, async (t) => {
+  const facts = await assertCallerRefused(t, 'evidence-claim');
+  const { before, parked, bound } = facts.moved;
+  assert.equal(before, null, 'no claim exists while the second job waits at its barrier');
+  assert.equal(parked.contested, false, 'the first job is parked holding the only claim');
+  assert.deepEqual(parked.claims.map(({ jobId }) => jobId), [JOB_ID]);
+  assert.equal(bound.contested, true, 'the second claim bound the settlement during the final authority await');
+  assert.equal(bound.claims.length, 2);
+  assert.ok(bound.claims.some(({ jobId }) => jobId === JOB_ID), 'the first job\'s claim is still bound');
+  assert.equal(facts.claimB.outcome, 'indeterminate', `the second claim's answer is indeterminate, never failed or settled: ${JSON.stringify(facts.claimB)}`);
+  assert.equal(facts.claimB.reason, 'settlement-collision', `the second claim is answered settlement-collision: ${JSON.stringify(facts.claimB)}`);
+  for (const [address, creates] of Object.entries(facts.claimB.creates)) assert.deepEqual(creates, { intent: false, confirmed: 0, broadcast: 0 }, `the second job has no CREATE at ${address}`);
+  assert.deepEqual(facts.claimB.effectsAfterParked, [], 'neither the second job nor the first job\'s refused CREATE approved, signed, settled or sent anything after the first was parked');
 });
