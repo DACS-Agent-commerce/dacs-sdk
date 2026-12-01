@@ -3,7 +3,9 @@ import { types as nodeTypes } from "node:util";
 
 import {
   PayDemIncludedNonceVisibilityError,
+  isPayDemPreNodePreparedTransfer,
   type PayDemPreparedTransfer,
+  type PayDemPreparedTransferJournalEntry,
 } from "../../src/rails/payDem.js";
 import {
   executeFundedRun,
@@ -49,7 +51,7 @@ export interface PayDemFundedPreparedTransfer {
 }
 
 export type PayDemPreparedTransferJournal = (
-  prepared: Readonly<PayDemPreparedTransfer>,
+  prepared: Readonly<PayDemPreparedTransferJournalEntry>,
 ) => Promise<void>;
 
 function snapshotDataRecord(value: unknown): Record<string, unknown> | undefined {
@@ -152,6 +154,10 @@ function capturePreparedTransfer(
     "denomination",
     "maxTotalDebitOs",
     "network",
+  ], [
+    "confirmedTotalDebitOs",
+    "confirmedRecordFeeOs",
+    "recovery",
   ]) || !Number.isSafeInteger(snapshot.nonce) || (snapshot.nonce as number) < 0 ||
       Object.is(snapshot.nonce, -0) || typeof snapshot.amountOs !== "string" ||
       !INTEGER_RE.test(snapshot.amountOs) ||
@@ -234,6 +240,27 @@ export async function executePayDemFundedRun<T>(
     },
   }, async (marker) => {
     const journalPreparedTransfer: PayDemPreparedTransferJournal = async (value) => {
+      if (isPayDemPreNodePreparedTransfer(value)) {
+        const payer = canonicalAddress(value.payer, "pre-node-payer");
+        const payee = canonicalAddress(value.payee, "pre-node-payee");
+        if (payer !== captured.payer || payee !== captured.payee ||
+            value.amountOs !== captured.amountOs ||
+            value.maxTotalDebitOs !== captured.maxTotalDebitOs ||
+            value.network !== captured.network) {
+          throw new Error("pay-dem-live:pre-node-intent-mismatch");
+        }
+        await recordFundedRunCheckpoint(marker, {
+          name: "pay-dem-pre-node",
+          details: {
+            payer,
+            payee,
+            amountOs: value.amountOs,
+            maxTotalDebitOs: value.maxTotalDebitOs ?? null,
+            network: value.network,
+          },
+        });
+        return;
+      }
       const prepared = capturePreparedTransfer(value, captured);
       await recordFundedRunCheckpoint(marker, {
         name: PREPARED_CHECKPOINT,

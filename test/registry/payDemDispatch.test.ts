@@ -325,29 +325,17 @@ describe("pay-DEM registry dispatch recovery wiring", () => {
     expect(capturedRecovery.reconcile).not.toBe(reconcile);
   });
 
-  test("keeps the documented process-local compatibility defaults explicit", async () => {
-    const rail = { address: "aa".repeat(32), settle: vi.fn() };
-    const executor = vi.fn();
-    mocks.createPayDemRail.mockResolvedValue(rail);
-    mocks.payDemSettle.mockReturnValue(executor);
+  test("refuses pay-DEM dispatch before connecting when the prepared-transfer journal is missing", async () => {
     const descriptor = await authenticatedDefinition();
 
-    const dispatched = await settleFromRail(descriptor, {
+    await expect(settleFromRail(descriptor, {
       demosRpc: "https://demos.example",
       demosSecret: "test-secret",
-    });
-    expect(typeof dispatched).toBe("function");
-
-    expect(mocks.createPayDemRail).toHaveBeenCalledWith({
-      rpc: "https://demos.example",
-      secret: "test-secret",
-      network: "demos",
-    });
-    expect(mocks.payDemSettle).toHaveBeenCalledWith(
-      rail,
-      { network: "demos", railId: DEM_RAIL_ID },
-      {},
+    })).rejects.toThrow(
+      /prepared-transfer journal is required before signing or node confirmation/,
     );
+    expect(mocks.createPayDemRail).not.toHaveBeenCalled();
+    expect(mocks.payDemSettle).not.toHaveBeenCalled();
   });
 
   test("captures recovery authorities before the optional peer connects", async () => {
@@ -496,7 +484,10 @@ describe("pay-DEM registry dispatch recovery wiring", () => {
     await settleFromRail(descriptor, {
       demosRpc: "https://demos.example",
       demosSecret: "test-secret",
-      payDem: { settlementStore: store },
+      payDem: {
+        settlementStore: store,
+        journalPreparedTransfer: async () => undefined,
+      },
     });
     const captured = mocks.payDemSettle.mock.calls[0]![2].store!;
     const outcome = {
@@ -543,7 +534,10 @@ describe("pay-DEM registry dispatch recovery wiring", () => {
     const options: RailDispatchOptions = {
       demosRpc: "https://demos.example",
       demosSecret: "test-secret",
-      payDem: { settlementStore: store },
+      payDem: {
+        settlementStore: store,
+        journalPreparedTransfer: async () => undefined,
+      },
     };
     await settleFromRail(descriptor, options);
     await settleFromRail(descriptor, options);
@@ -753,6 +747,7 @@ describe("pay-DEM registry dispatch recovery wiring", () => {
     const options: RailDispatchOptions = {
       demosRpc: "https://demos.example",
       demosSecret: "test-secret",
+      payDem: { journalPreparedTransfer: async () => undefined },
       availabilityPolicy: {
         environment: "production",
         authorize: firstAuthorize,
@@ -780,6 +775,7 @@ describe("pay-DEM registry dispatch recovery wiring", () => {
       demosRpc: "https://demos.example",
       demosSecret: "test-secret",
       payment: { phaseIndex: 4 },
+      payDem: { journalPreparedTransfer: async () => undefined },
     });
 
     await expect(dispatched(request(override))).rejects.toThrow(pattern);
@@ -820,6 +816,7 @@ describe("pay-DEM registry dispatch recovery wiring", () => {
       await expect(settleFromRail(descriptor, {
         demosRpc: "https://demos.example",
         demosSecret: "test-secret",
+        payDem: { journalPreparedTransfer: async () => undefined },
         availabilityPolicy: { environment: "production", authorize },
       })).resolves.toEqual(expect.any(Function));
       expect(authorize).toHaveBeenCalledWith({
@@ -858,6 +855,7 @@ describe("pay-DEM registry dispatch recovery wiring", () => {
     await expect(settleFromRail(descriptor, {
       demosRpc: "https://demos.example",
       demosSecret: "test-secret",
+      payDem: { journalPreparedTransfer: async () => undefined },
       availabilityPolicy: {
         environment: "non-production",
         authorize: async () => true,
@@ -874,6 +872,7 @@ describe("pay-DEM registry dispatch recovery wiring", () => {
         demosRpc: "https://demos.example",
         demosSecret: "test-secret",
         payment: { phaseIndex: 4 },
+        payDem: { journalPreparedTransfer: async () => undefined },
       },
       create: mocks.createPayDemRail,
       bridge: mocks.payDemSettle,
@@ -952,6 +951,7 @@ describe("pay-DEM registry dispatch recovery wiring", () => {
       demosRpc: "https://demos.example",
       demosSecret: "test-secret",
       payment: { phaseIndex: 4 },
+      payDem: { journalPreparedTransfer: async () => undefined },
     });
 
     await expect(dispatched(changing)).resolves.toEqual({ ok: true });

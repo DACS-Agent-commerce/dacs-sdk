@@ -2,7 +2,9 @@ import { types as nodeTypes } from "node:util";
 
 import {
   combineWalletSpendEffectFenceV1,
+  isPayDemPreNodePreparedTransfer,
   settlementKey,
+  type PayDemPreNodePreparedTransfer,
   type PayDemPreparedTransfer,
   type PayDemRail,
   type PayDemReconciledSettlement,
@@ -41,6 +43,7 @@ import type { DacsNodeSqliteDatabase } from "./sqlite.js";
 const HASH_RE = /^[0-9a-f]{64}$/;
 const ADDRESS_RE = /^(?:0[xX])?([0-9a-fA-F]{64})$/;
 const INTEGER_RE = /^[1-9][0-9]*$/;
+const PRE_NODE_CHECKPOINT = "pay-dem-pre-node-prepared-transfer";
 const PREPARED_CHECKPOINT = "pay-dem-prepared-transfer";
 
 function exactOwnRecoveryData(
@@ -525,6 +528,22 @@ function settlementFence(
   });
 }
 
+function capturePreNode(
+  value: unknown,
+  payment: Readonly<DacsPayDemBuyerPaymentInputV1>,
+): Readonly<PayDemPreNodePreparedTransfer> {
+  if (!plainObject(value) || !isPayDemPreNodePreparedTransfer(value) ||
+      !exactKeys(value, [
+    "phase", "payer", "payee", "amountOs", "network", "maxTotalDebitOs", "recovery",
+  ]) || value.payer !== payment.payer || value.payee !== payment.payee ||
+      value.amountOs !== payment.amountOs || value.network !== payment.network ||
+      value.maxTotalDebitOs !== payment.maxTotalDebitOs ||
+      canonicalize(value.recovery) !== canonicalize(recoveryContext(payment))) {
+    throw new DacsPayDemBuyerPaymentError("pay-dem-prepared-transfer-invalid");
+  }
+  return Object.freeze(JSON.parse(canonicalize(value)) as PayDemPreNodePreparedTransfer);
+}
+
 function capturePrepared(
   value: unknown,
   payment: Readonly<DacsPayDemBuyerPaymentInputV1>,
@@ -901,6 +920,11 @@ export function createDacsPayDemBuyerPaymentTrackV1(
             network: payment.network,
             recovery: recoveryContext(payment),
             journalPreparedTransfer: async (rawPrepared) => {
+              if (isPayDemPreNodePreparedTransfer(rawPrepared)) {
+                const captured = capturePreNode(rawPrepared, payment);
+                await fence.checkpoint(PRE_NODE_CHECKPOINT, captured);
+                return;
+              }
               const captured = capturePrepared(rawPrepared, payment);
               await fence.checkpoint(PREPARED_CHECKPOINT, captured);
               preparedCheckpointed = true;
@@ -934,11 +958,23 @@ export function createDacsPayDemBuyerPaymentTrackV1(
       },
       async reconcile({ input, fence }) {
         const payment = capturePaymentInput(input);
+        const preNodeCheckpoint = database.loadEffectCheckpoint(
+          "payment",
+          fence.effectId,
+          PRE_NODE_CHECKPOINT,
+        );
         const checkpoint = database.loadEffectCheckpoint(
           "payment",
           fence.effectId,
           PREPARED_CHECKPOINT,
         );
+        if (checkpoint === undefined && preNodeCheckpoint !== undefined) {
+          capturePreNode(preNodeCheckpoint.value, payment);
+          return Object.freeze({
+            status: "operator-action" as const,
+            reasonCode: "pay-dem-pre-node-transfer-unresolved",
+          });
+        }
         let prepared: Readonly<PayDemPreparedTransfer> | undefined;
         if (checkpoint !== undefined) {
           prepared = capturePrepared(checkpoint.value, payment);

@@ -9,7 +9,7 @@ import { createEvmErc20Rail, evmErc20Settle } from "../rails/evmErc20.js";
 import {
   createPayDemRail,
   payDemSettle,
-  type PayDemPreparedTransfer,
+  type PayDemPreparedTransferJournalEntry,
   type PayDemSettlementReconcile,
 } from "../rails/payDem.js";
 import type {
@@ -54,17 +54,20 @@ export interface RailDispatchOptions {
   /** Demos wallet secret used by pay-dem and pay-d402 to sign payments. */
   demosSecret?: string;
   /**
-   * Native pay-DEM operator-safety and PC-7 recovery dependencies. Production
-   * restart recovery should supply all three of `settlementStore`,
-   * `reconcile`, and `journalPreparedTransfer`; omitting them preserves the
-   * low-level process-local compatibility behavior but is not restart-safe.
+   * Native pay-DEM operator-safety and PC-7 recovery dependencies.
+   * `journalPreparedTransfer` is required before the rail connects: dispatch
+   * refuses to construct the rail without it. `settlementStore` and
+   * `reconcile` remain the restart-recovery pair.
    */
   payDem?: {
     /** Maximum transfer amount plus confirmed Demos fees, in OS base units. */
     maxTotalDebitOs?: bigint;
-    /** Durable pre-broadcast record of the signed hash and exact phase key. */
+    /**
+     * Required durable journal. The rail writes a pre-node intent before
+     * signing or node confirm, then the signed hash and nonce before broadcast.
+     */
     journalPreparedTransfer?: (
-      transfer: Readonly<PayDemPreparedTransfer>,
+      transfer: Readonly<PayDemPreparedTransferJournalEntry>,
     ) => Promise<void>;
     /** Durable atomic settlement intent/outcome store. */
     settlementStore?: SettlementIdempotencyStore;
@@ -199,7 +202,7 @@ interface CapturedAvailabilityPolicy {
 interface CapturedPayDemOptions {
   maxTotalDebitOs?: bigint;
   journalPreparedTransfer?: (
-    transfer: Readonly<PayDemPreparedTransfer>,
+    transfer: Readonly<PayDemPreparedTransferJournalEntry>,
   ) => Promise<void>;
   settlementStore?: SettlementIdempotencyStore;
   reconcile?: PayDemSettlementReconcile;
@@ -774,6 +777,11 @@ export async function settleFromRail(
       const payDem = capturedOptions.payDem;
       const maxTotalDebitOs = payDem?.maxTotalDebitOs;
       const journalPreparedTransfer = payDem?.journalPreparedTransfer;
+      if (journalPreparedTransfer === undefined) {
+        throw new DacsError(
+          "pay-dem prepared-transfer journal is required before signing or node confirmation",
+        );
+      }
       const settlementStore = payDem?.settlementStore;
       const reconcile = payDem?.reconcile;
       const inclusionTimeoutMs = payDem?.inclusionTimeoutMs;
@@ -795,9 +803,7 @@ export async function settleFromRail(
         ...(maxTotalDebitOs === undefined
           ? {}
           : { maxTotalDebitOs }),
-        ...(journalPreparedTransfer === undefined
-          ? {}
-          : { journalPreparedTransfer }),
+        journalPreparedTransfer,
         ...(inclusionTimeoutMs === undefined
           ? {}
           : { inclusionTimeoutMs }),

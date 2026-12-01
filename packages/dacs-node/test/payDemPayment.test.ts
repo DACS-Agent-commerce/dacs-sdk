@@ -512,6 +512,16 @@ describe("native DEM buyer payment track", () => {
           maxTotalDebitOs: AUTHORITY.maxTotalDebitOs,
           recovery: input.recovery!,
         } as const;
+        await input.journalPreparedTransfer!({
+          phase: "pre-node",
+          payer: PAYER,
+          payee: PAYEE,
+          amountOs: AUTHORITY.amountOs,
+          network: "demos",
+          maxTotalDebitOs: AUTHORITY.maxTotalDebitOs,
+          recovery: input.recovery!,
+        });
+        events.push("pre-node-journal");
         await input.journalPreparedTransfer!(prepared);
         events.push("journal-committed");
         await input.assertCurrentBeforeBroadcast!();
@@ -571,6 +581,7 @@ describe("native DEM buyer payment track", () => {
     await coordinator.runPending({ limit: 2 });
 
     expect(events).toEqual([
+      "pre-node-journal",
       "journal-committed",
       "wallet-reserved",
       "wallet-effect-begun",

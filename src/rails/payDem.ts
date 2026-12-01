@@ -189,8 +189,8 @@ function canonicalDemosTxHash(value: unknown): string | null {
  * decimal DEM → OS. `payDemSettleCore` then works purely in integer OS base units
  * (never floats). The core accepts only the SDK factory's private native
  * capability; createPayDemRail is the thin demosdk wiring
- * (transfer → confirm → write-ahead journal → one broadcast, with finality
- * independently observed by the canonical signed hash).
+ * (mandatory pre-node journal → transfer → confirm → signed journal → one
+ * broadcast, with finality independently observed by the canonical signed hash).
  */
 
 export interface PayDemSettleParams {
@@ -215,9 +215,14 @@ export interface PayDemSettleParams {
    * idempotency key instead of relying on transaction identity alone.
    */
   recovery?: Readonly<PayDemSettlementRecoveryContext>;
-  /** Durable per-attempt journal committed after validation and before broadcast. */
+  /**
+   * Durable per-attempt journal. The rail writes a pre-node intent before
+   * signing or node confirm, then the signed prepared transfer before
+   * broadcast. Supply it here or on the rail config. A missing hook or a
+   * rejected pre-node write aborts before signing or any pay-DEM node RPC.
+   */
   journalPreparedTransfer?: (
-    transfer: Readonly<PayDemPreparedTransfer>,
+    transfer: Readonly<PayDemPreparedTransferJournalEntry>,
   ) => Promise<void>;
   /** Generation fence asserted immediately before the irreversible broadcast. */
   assertCurrentBeforeBroadcast?: () => Promise<void>;
@@ -348,7 +353,7 @@ export interface DemosNativeClient {
     maxTotalDebitOs?: bigint;
     recovery?: Readonly<PayDemSettlementRecoveryContext>;
     journalPreparedTransfer?: (
-      transfer: Readonly<PayDemPreparedTransfer>,
+      transfer: Readonly<PayDemPreparedTransferJournalEntry>,
     ) => Promise<void>;
     assertCurrentBeforeBroadcast?: () => Promise<void>;
     effectFence?: Readonly<SettlementEffectFence>;
@@ -773,15 +778,15 @@ export interface PayDemRailConfig {
    */
   maxTotalDebitOs?: bigint;
   /**
-   * Durable write-ahead hook invoked after the signed and confirmed transfer,
-   * denomination and maximum debit have all been validated, and before the one
-   * broadcast call. A rejection prevents broadcast. Funded operators use this
-   * to persist the canonical hash and nonce needed for ambiguous-response
-   * recovery. Callers may omit it, but then cross-process hash/nonce recovery
-   * requires an equivalent application-owned durable rail record.
+   * Durable prepared-transfer journal. Required at settle time unless the
+   * settlement passes its own hook. The rail calls it with a pre-node intent
+   * before signing or node confirm, then with the signed hash, nonce and
+   * confirmed debit before the one broadcast. A missing hook or a rejected
+   * pre-node write aborts with no signature and no pay-DEM node RPC. A
+   * rejected signed write still aborts before broadcast.
    */
   journalPreparedTransfer?: (
-    transfer: Readonly<PayDemPreparedTransfer>,
+    transfer: Readonly<PayDemPreparedTransferJournalEntry>,
   ) => Promise<void>;
   /** Overall hash-first inclusion observation budget (default 60 seconds). */
   inclusionTimeoutMs?: number;
@@ -802,6 +807,34 @@ export interface PayDemRailConfig {
    * `inclusionPollIntervalMs`; a stalled read ends observation immediately.
    */
   transactionRecordTimeoutMs?: number;
+}
+
+/**
+ * Public attempt facts written before pay-DEM signs or calls node confirm.
+ * No transaction hash or nonce exists yet. A later
+ * {@link PayDemPreparedTransfer} on the same hook records those.
+ */
+export interface PayDemPreNodePreparedTransfer {
+  phase: "pre-node";
+  payer: string;
+  payee: string;
+  amountOs: string;
+  network: string;
+  maxTotalDebitOs?: string;
+  recovery?: Readonly<PayDemSettlementRecoveryContext>;
+}
+
+/** Either write the prepared-transfer journal can receive. */
+export type PayDemPreparedTransferJournalEntry =
+  | PayDemPreNodePreparedTransfer
+  | PayDemPreparedTransfer;
+
+/** True for the mandatory write that precedes signing and node confirm. */
+export function isPayDemPreNodePreparedTransfer(
+  value: unknown,
+): value is Readonly<PayDemPreNodePreparedTransfer> {
+  return typeof value === "object" && value !== null &&
+    "phase" in value && value.phase === "pre-node";
 }
 
 /** Immutable public recovery facts persisted before a pay-DEM broadcast. */
@@ -1540,8 +1573,8 @@ export async function createPayDemRail(config: PayDemRailConfig): Promise<PayDem
   const journalPreparedTransfer = !journalProperty.found ||
       journalProperty.value === undefined
     ? undefined
-    : stableMethod<(
-        transfer: Readonly<PayDemPreparedTransfer>,
+      : stableMethod<(
+        transfer: Readonly<PayDemPreparedTransferJournalEntry>,
       ) => Promise<void>>(
         config,
         "journalPreparedTransfer",
@@ -1676,9 +1709,35 @@ export async function createPayDemRail(config: PayDemRailConfig): Promise<PayDem
       }
       const effectiveMaxTotalDebitOs = invocationMaxTotalDebitOs ??
         configuredMaxTotalDebitOs;
-      // The transaction is already signed. Demos nodes compare GCR edits via
-      // order-sensitive JSON bytes, so JCS key sorting here would invalidate
-      // an otherwise valid signature/confirmation payload.
+      // Persist the attempt before signing or node confirm. A missing journal
+      // or a failed write stops here: no signature and no pay-DEM node RPC.
+      const preparedJournal = invocationJournal ?? journalPreparedTransfer;
+      if (preparedJournal === undefined) {
+        throw new DacsError(
+          "pay-dem prepared-transfer journal is required before signing or node confirmation",
+        );
+      }
+      const canonicalPayer = normalizedDemosAccount(address);
+      const canonicalPayee = normalizedDemosAccount(to);
+      if (canonicalPayer === null || canonicalPayee === null) {
+        throw new DacsError(
+          "pay-dem payer and payee must be canonical native Demos addresses",
+        );
+      }
+      await preparedJournal(Object.freeze({
+        phase: "pre-node",
+        payer: canonicalPayer,
+        payee: canonicalPayee,
+        amountOs: amountOs.toString(),
+        network: network ?? "demos",
+        ...(effectiveMaxTotalDebitOs === undefined
+          ? {}
+          : { maxTotalDebitOs: effectiveMaxTotalDebitOs.toString() }),
+        ...(recovery === undefined ? {} : { recovery }),
+      }));
+      // demos.transfer signs and may read a nonce. Demos nodes compare GCR
+      // edits via order-sensitive JSON bytes, so JCS key sorting here would
+      // invalidate an otherwise valid signature/confirmation payload.
       const signed = snapshotWireJsonRead(
         await transfer(to, amountOs),
         "pay-dem signed transfer",
@@ -1784,8 +1843,6 @@ export async function createPayDemRail(config: PayDemRailConfig): Promise<PayDem
       // hash and nonce, so this one identity is authoritative throughout
       // journalling, broadcast, finality observation, recovery and evidence.
       const txHash = signedHash;
-      const canonicalPayer = normalizedDemosAccount(address)!;
-      const canonicalPayee = normalizedDemosAccount(to)!;
       const prepared = Object.freeze({
         txHash,
         nonce: signedNonce,
@@ -1806,11 +1863,9 @@ export async function createPayDemRail(config: PayDemRailConfig): Promise<PayDem
         ...(recovery === undefined ? {} : { recovery }),
       }) satisfies Readonly<PayDemPreparedTransfer>;
 
-      // This is the last operation before the only irreversible call. A funded
-      // runner's hook fsyncs hash + nonce and the already-validated immutable
-      // transfer facts. Any journal failure aborts before broadcast.
-      const preparedJournal = invocationJournal ?? journalPreparedTransfer;
-      if (preparedJournal) await preparedJournal(prepared);
+      // Signed hash, nonce and confirmed debit, still before the only broadcast.
+      // The pre-node record already exists if this write fails.
+      await preparedJournal(prepared);
       if (assertCurrentBeforeBroadcast) await assertCurrentBeforeBroadcast();
 
       // Start exactly one submission. Do not await the HTTP response: demosdk's
