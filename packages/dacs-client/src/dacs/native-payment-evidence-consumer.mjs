@@ -42,6 +42,18 @@ function contentHashOrNull(artifact) {
   try { return contentHash(artifact); } catch { return null; }
 }
 
+// The seller consumer uses this same mapping. `invalid` is a terminal
+// authenticated rejection; every other non-valid verdict stays retryable.
+function receiptVerdict(validity, reason) {
+  const rejected = validity === 'invalid';
+  return {
+    disposition: rejected ? 'rejected' : 'indeterminate',
+    nativeReadStatus: `receipt-${validity}`,
+    reason,
+    ...(rejected ? { authenticated: true } : {}),
+  };
+}
+
 // Independently derive the verifier context from the retained signed Agreement
 // and the buyer's observed tuple; the seller's HTTP answer is not a verdict.
 // A malformed artifact (not a plain object, not hashable, or not carrying exactly
@@ -107,7 +119,7 @@ export function createNativePaymentEvidenceConsumer({ rpcUrl, sourceCapability =
         // A separate fresh transfer response still has one-node authority only.
         const decided = (result) => result.disposition === 'rejected' ? { ...result, authenticated: true } : result;
         const validity = await adapter.verifyReceipt({ receipt: record.receipt, logicalAddress: address, artifact: record.artifact, expectedWriter: writer, artifactKind: 'SettlementEvidence', ...(projection ? { signedProjection: projection } : {}) });
-        if (validity !== 'valid') return decided({ disposition: validity === 'invalid' ? 'rejected' : 'indeterminate', nativeReadStatus: `receipt-${validity}`, reason: `native-payment-evidence-receipt-${validity}` });
+        if (validity !== 'valid') return receiptVerdict(validity, `native-payment-evidence-receipt-${validity}`);
         const check = await checkNativePaymentEvidence({ artifact: record.artifact, agreement, writer, txHash, blockNumber });
         if (check.decision !== 'pass') return decided({ disposition: 'rejected', reason: check.reasons.join('; ') });
         const observed = await observer.observeDemosTransfer(txHash);

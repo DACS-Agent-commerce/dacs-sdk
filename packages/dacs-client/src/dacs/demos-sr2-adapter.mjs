@@ -17,7 +17,7 @@ import {
   demosSignedTransactionProofHash, demosWriteEvidenceBindsReceiptContent,
   demosWriteEvidenceToAnchorReceipt,
 } from '@kynesyslabs/dacs';
-import { addressForClaim, verifyDemosSignature } from '../signatures.mjs';
+import { addressForClaim, verifyDemosSignature, WalletFormatError } from '../signatures.mjs';
 import { canonicalSignature } from '../signatures.mjs';
 import { buildStorageProgramCreatePayload, deriveStorageAddress } from './wallet-transactions.mjs';
 
@@ -72,9 +72,19 @@ function creationProvenanceMatches(native, txHash, allowPairedAbsence) {
 }
 
 export class DemosSr2Error extends Error {
-  constructor(code, message) { super(message); this.code = code; }
+  constructor(code, message, options) { super(message, options); this.code = code; }
 }
-const reject = (code, message) => { throw new DemosSr2Error(code, message); };
+const reject = (code, message, options) => { throw new DemosSr2Error(code, message, options); };
+// A malformed claim is a definite refusal, not an observation failure. The
+// format error stays on `cause` so callers can tell it from a chain mismatch.
+function writerAddress(claim) {
+  try {
+    return addressForClaim(claim);
+  } catch (error) {
+    if (!(error instanceof WalletFormatError)) throw error;
+    reject('invalid', error.message, { cause: error });
+  }
+}
 // An authenticated contradiction: the exact writer's signed CREATE, named by
 // the caller (not chosen by the node), verifies (its hash and signature, and
 // its source binding) and its content contradicts what the caller pinned. Its
@@ -124,7 +134,7 @@ function inputs({ logicalAddress, artifact, writer, artifactKind, deliveryBindin
   const value = JSON.parse(canonicalize(artifact));
   if (!object(value) || Buffer.byteLength(canonicalize(value)) > 64 * 1024) reject('invalid', 'artifact must be a bounded JSON object');
   if (!HASH.test(receiptContentHash)) reject('invalid', 'receipt content hash must be SHA-256 hex');
-  const owner = addressForClaim(writer);
+  const owner = writerAddress(writer);
   const envelopeHash = exactHash(value);
   if (artifactKind !== undefined && (typeof artifactKind !== 'string' || !/^[A-Za-z][A-Za-z0-9-]{0,79}$/.test(artifactKind))) reject('invalid', 'explicit artifact kind is malformed');
   if (deliveryBinding !== undefined && (artifactKind !== 'Deliverable' || !object(deliveryBinding))) reject('invalid', 'delivery binding is admitted only for an explicit Deliverable');
@@ -199,7 +209,7 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
   // Do not guess a nonce-derived physical address for another writer. Search
   // all bounded pages, then authenticate EACH native candidate and its owner.
   async function resolve(logicalAddress, expectedWriter) {
-    const owner = addressForClaim(expectedWriter);
+    const owner = writerAddress(expectedWriter);
     const programName = logicalToStorageProgramName(logicalAddress);
     await chainIdentity();
     const candidates = new Map();
@@ -252,7 +262,7 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
     if (!object(tx) || tx.status !== 'confirmed' || !integer(tx.blockNumber) || tx.blockNumber < 1) reject('indeterminate', 'transaction inclusion is not established');
     const c = tx.content;
     const op = c?.data?.[1];
-    const owner = addressForClaim(expectedWriter);
+    const owner = writerAddress(expectedWriter);
     const embedded = saved?.authorizationProfile === 'embedded-storage-anchor-create';
     // Public evidence is data, never a retained wallet authorization. A caller
     // may supply the original signed CREATE when RPC normalizes executed fields;
@@ -326,6 +336,7 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
   async function read(logicalAddress, { expectedWriter, expectedArtifactKind, expectedDeliveryBinding, signedProjection } = {}) {
     const projection = signedProjection === undefined ? undefined : clone(signedProjection);
     if (!expectedWriter) reject('writer-required', 'logical readback requires the independently expected writer');
+    writerAddress(expectedWriter);
     const native = await resolve(logicalAddress, expectedWriter);
     if (!native) return { status: 'absent', evidenceMode: mode };
     const saved = await retained(logicalAddress, expectedWriter);
@@ -354,6 +365,7 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
   // a reorg that leaves this exact program in place. `resolve` pins the
   // owner, program name and logical address; the metadata hash pins the kind.
   async function recheck(receipt, { expectedWriter, signedProjection } = {}) {
+    writerAddress(expectedWriter);
     const proof = decodeDemosAnchorReceiptProof(receipt);
     const txHash = receipt.transactionRef.value;
     const projected = signedProjection !== undefined;
@@ -467,11 +479,12 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
   // local fault, or any foreign error.
   async function verifyReceipt({ receipt, logicalAddress, artifact, expectedWriter, artifactKind, deliveryBinding, receiptContentHash = contentHash(artifact), signedProjection }) {
     try {
+      const owner = writerAddress(expectedWriter);
       const projection = signedProjection === undefined ? undefined : clone(signedProjection);
       if (!isAnchorReceipt(receipt) || receipt.logicalAddress !== logicalAddress || receipt.writer !== expectedWriter || receipt.contentHash !== receiptContentHash) return 'invalid';
       const proof = decodeDemosAnchorReceiptProof(receipt);
       if (proof.chainIdentity !== expectedIdentity || proof.operation !== 'create') return 'invalid';
-      const derived = deriveStorageAddress(addressForClaim(expectedWriter), logicalToStorageProgramName(logicalAddress), Number(receipt.nonce), '');
+      const derived = deriveStorageAddress(owner, logicalToStorageProgramName(logicalAddress), Number(receipt.nonce), '');
       if (derived !== receipt.nativeAddress || proof.nativeRead.valueHash !== exactHash(artifact)) return 'invalid';
       const native = await nativeRead(receipt.nativeAddress);
       const record = await authenticate(logicalAddress, expectedWriter, native, receipt.transactionRef.value, await retained(logicalAddress, expectedWriter), projection);
@@ -489,6 +502,9 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
       const reprojection = demosWriteEvidenceToAnchorReceipt({ logicalAddress, contentHash: receiptContentHash, writer: expectedWriter, evidence: record.demosEvidence });
       return canonicalize(reprojection) === canonicalize(receipt) && expected.nativeAddress === receipt.nativeAddress ? 'valid' : 'indeterminate';
     } catch (error) {
+      // A malformed writer is invalid on both adapters. Other thrown refusals
+      // stay indeterminate unless the signed CREATE authenticated and contradicts.
+      if (error instanceof DemosSr2Error && error.code === 'invalid' && error.cause instanceof WalletFormatError) return 'invalid';
       return isDemosSr2Contradiction(error) ? 'invalid' : 'indeterminate';
     }
   }
