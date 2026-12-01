@@ -341,7 +341,9 @@ const executeStageOf = body => {
 };
 
 /**
- * The composition's one effect gate: `{effectPass, runInEffectPass, pass}`. `pass({phase, signal, checkContent}, inner)` finds the current pass and, after
+ * The composition's one effect gate: `{effectPass, runInEffectPass, pass, currentPassRequestRefusal}`. A pass may carry `onRequestRefusal(error)`, which the
+ * wallet's `request` awaits with the original error of a failed answer made in that pass, before it returns that answer; `currentPassRequestRefusal()` reads it
+ * for the current pass. `pass({phase, signal, checkContent}, inner)` finds the current pass and, after
  * SDK preparation, awaits `qualify`, the pass's refreshAuthority and its finalStop on the pass's remaining deadline. Then, in the same synchronous run, it
  * checks the hold, the connection, the lease, the pass's synchronous checks and (when given) the final content against the fee ceiling, and invokes
  * `inner()`. Any refusal throws before `inner`. With no pass the awaits are skipped, and `passRequired` (the seller's composition and the keystore
@@ -355,16 +357,25 @@ function createEffectGate({ owner, expectedLocal, clock, qualify, passRequired, 
   const scope = new AsyncLocalStorage(), passes = new WeakMap();
   const liveFence = fence => { try { return liveLeases.has(fence) && fence.context === owner.getContext(); } catch { return false; } };
   const effectPass = options => {
-    const { fence, deadline, refreshAuthority, finalStop, synchronousChecks, feeCeilingOs, context = passContext() } = options ?? {};
+    const { fence, deadline, refreshAuthority, finalStop, synchronousChecks, feeCeilingOs, context = passContext(), onRequestRefusal = null } = options ?? {};
     // Array.from turns a hole into undefined, which the function check below refuses.
     const checks = Array.isArray(synchronousChecks) ? Array.from(synchronousChecks) : [undefined];
     const remainingMs = typeof deadline === 'number' ? deadline - clock.now() : NaN;
     if (!liveFence(fence) || ![refreshAuthority, finalStop, ...checks].every(step => typeof step === 'function')
       || !(remainingMs > 0 && remainingMs <= AUTHORITY_READ_DEADLINE_MS) || typeof feeCeilingOs !== 'string' || !POSITIVE_OS_AMOUNT.test(feeCeilingOs)
-      || !isPassContext(context) || (jobContextRequired && context.operationClass === null)) fail('effect_pass_invalid');
+      || !isPassContext(context) || (jobContextRequired && context.operationClass === null) || (onRequestRefusal !== null && typeof onRequestRefusal !== 'function')) fail('effect_pass_invalid');
     const handle = Object.freeze({});
-    passes.set(handle, Object.freeze({ fence, deadline, refreshAuthority, finalStop, synchronousChecks: Object.freeze(checks), feeCeilingOs, context }));
+    passes.set(handle, Object.freeze({ fence, deadline, refreshAuthority, finalStop, synchronousChecks: Object.freeze(checks), feeCeilingOs, context, onRequestRefusal }));
     return handle;
+  };
+  // The current pass's request-refusal callback, or null outside a pass or for a pass without one; a pass that is not registered
+  // here or whose fence is no longer live refuses effect_pass_invalid.
+  const currentPassRequestRefusal = () => {
+    const handle = scope.getStore();
+    if (handle === undefined) return null;
+    const current = passes.get(handle);
+    if (!(current && liveFence(current.fence))) fail('effect_pass_invalid');
+    return current.onRequestRefusal;
   };
   const runInEffectPass = (handle, work) => {
     if (typeof work !== 'function') fail('invalid_params');
@@ -411,7 +422,7 @@ function createEffectGate({ owner, expectedLocal, clock, qualify, passRequired, 
     } catch (error) { throw gateRefusal(error); }
     return inner();
   }
-  return { effectPass, runInEffectPass, pass };
+  return { effectPass, runInEffectPass, pass, currentPassRequestRefusal };
 }
 
 // Each wrapper `guardedCrypto` made, mapped to the SDK crypto it wraps.
@@ -718,7 +729,14 @@ async function buildNodeComposition(options, seller, requirePass = false) {
     if (seller) sellerAddress = session.getPublicAccount().address;
     paidApproval = requirePass ? createPaidApproval({ session, transport, transactionTransport, relayOrigin: NODE_WALLET_RELAY_ORIGIN, feeCeilingOs, projectPaidWrite, EmbeddedWalletError }) : null;
     const walletFactory = ({ anchorJournal: selected = journal } = {}) => admitPublicFactory(() => {
-      const send = request => selectedJournal.run(selected, () => session.request(request));
+      // A failed answer's original error goes to the current pass's request-refusal callback, which is awaited before the answer is returned.
+      const send = async request => {
+        const answer = await selectedJournal.run(selected, () => session.request(request));
+        const cause = internalCauseOf(answer);
+        const onRefusal = cause === undefined ? null : gate.currentPassRequestRefusal();
+        if (onRefusal !== null) await onRefusal(cause);
+        return answer;
+      };
       return { request: send, ...paidApproval?.viewFor(selected, send), ...Object.fromEntries(PASSIVE_METHODS.map(name => [name, (...args) => session[name](...args)])) };
     }, { passive: PASSIVE_METHODS, purchase: true })({ admission });
     const reservations = seller ? createSignerReservations({ journal, pins: expected, openApproval: requestText => paymentEvidenceApproval.open(requestText),

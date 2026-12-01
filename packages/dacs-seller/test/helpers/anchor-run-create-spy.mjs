@@ -6,13 +6,13 @@ import { register } from 'node:module';
 /** Each runCreate input an anchor passed, in order. */
 export const runCreateInputs = [];
 
-/** The runCreate an anchor is assembled with: `runCreate` after recording each input. */
+/** The runCreate an anchor is assembled with: `runCreate` after recording each input, with its pre-pass stop hook forwarded. */
 export function observeRunCreate(runCreate) {
   if (typeof runCreate !== 'function') return runCreate;
-  return (input, work) => {
+  return Object.assign((input, work) => {
     runCreateInputs.push(input);
     return runCreate(input, work);
-  };
+  }, { recordStoppedBeforePass: (stop) => runCreate.recordStoppedBeforePass(stop) });
 }
 
 register('./anchor-run-create-spy-hook.mjs', import.meta.url, { data: { spyUrl: import.meta.url } });

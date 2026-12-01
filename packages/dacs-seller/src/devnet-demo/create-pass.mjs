@@ -67,7 +67,10 @@ export function currentAuthorizationFor({ held, revision }) {
  * 4. releases the session fence, then the kit fence, on every outcome.
  * Resolves `work`'s answer. Rejects with the boundary's refusal, `effect_pass_invalid`, the session's own refusal or
  * `work`'s error, or a TypeError before the fence for a `resume` of another operation. Throws TypeError for a boundary createEffectBoundary did not make. The runCreate is issued
- * (isSellerCreatePass answers true for it).
+ * (isSellerCreatePass answers true for it). A stop the wallet refuses a request with inside the pass is recorded by the boundary
+ * (recordClientStop) before the wallet's failed answer reaches `work`.
+ * `runCreate.recordStoppedBeforePass({ operationId, cause })` is the boundary's method of that name: a caller that sees a stop
+ * before it would start a pass queues that operation's suspension through it.
  */
 export function createSellerCreatePass({ effectBoundary, session, stopped, feeCeilingOs, clock }) {
   const binding = effectBoundaryBinding(effectBoundary);
@@ -83,9 +86,11 @@ export function createSellerCreatePass({ effectBoundary, session, stopped, feeCe
     try {
       const remaining = effectPassRemainingMs(held);
       if (!(remaining > 0)) throw new OperationError('effect_pass_invalid', 'the kit pass window ended before the session fence was granted; nothing was signed or sent');
-      // The boundary records a stop the final check refuses with as this pass's suspension, then rethrows it.
+      // The boundary records a stop the final check refuses with as this pass's suspension, then rethrows it; a stop the wallet
+      // itself refused a request with in this pass is recorded before that request's failed answer is returned.
       const handle = session.effectPass({ fence: lease, deadline: clock.now() + Math.min(remaining, SESSION_PASS_MAX_MS), refreshAuthority: () => effectBoundary.refresh(held),
-        finalStop: () => finalStop().catch((refusal) => effectBoundary.recordFinalStop(held, refusal)), synchronousChecks: [() => effectBoundary.checkNow(held)], feeCeilingOs, context: passContext({ operationClass, operationId, currentAuthorization }) });
+        finalStop: () => finalStop().catch((refusal) => effectBoundary.recordFinalStop(held, refusal)), synchronousChecks: [() => effectBoundary.checkNow(held)], feeCeilingOs, context: passContext({ operationClass, operationId, currentAuthorization }),
+        onRequestRefusal: (error) => effectBoundary.recordClientStop(held, error) });
       const guardedSigner = (sign) => {
         const signer = effectBoundary.signerFor(held, { sign });
         return (message) => signer.sign(message);
@@ -101,5 +106,6 @@ export function createSellerCreatePass({ effectBoundary, session, stopped, feeCe
     const op = { operationId, lane, kind: SELLER_CREATE_KIND, paidWrite: debitOs !== null, debitOs, approvalRef, k1Rev, pinVersion: binding.profile.pinVersion, suspensionOf };
     return effectBoundary.withFence(op, (held) => inSessionPass(held, input, work), { context: jobPassContext(operationClass, currentAuthorization, resume) });
   }
+  runCreate.recordStoppedBeforePass = (stop) => effectBoundary.recordStoppedBeforePass(stop);
   return Object.freeze({ runCreate: issue(runCreate) });
 }

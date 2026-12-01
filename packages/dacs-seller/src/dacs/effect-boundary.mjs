@@ -185,6 +185,12 @@ function assertStage(stage) {
  *   (`created: false`) instead of adding another.
  * - `replaceConnection(replace, capability)` replaces the connection under the fence and bumps `connectionGeneration()`.
  * - `recordFinalStop(held, error)` records a stop the pass's own final stop check refused with, then rethrows `error`.
+ * - `recordClientStop(held, error)` records a stop on the cause chain of a request the client wallet refused inside the pass,
+ *   and resolves without changing the wallet's answer.
+ * - `recordStoppedBeforePass({ operationId, cause })` queues the suspension of an operation whose pass a caller did not start
+ *   because it saw a stop (`cause`, one of SUSPENSION_CAUSES) first: it is written at EB1 under the fence once the fence is
+ *   free, or logged once when the pending stops are at their bound. Returns nothing and starts no pass. Throws
+ *   `eb_operation_invalid` for an operation id or cause the boundary refuses.
  */
 export function createEffectBoundary({ stopped, binding, currentLocal, feeCeilingOs = null, history, clock, suspensions }) {
   for (const [name, value] of Object.entries({ stopped, currentLocal })) if (typeof value !== 'function') throw new TypeError(`${name} must be a function`);
@@ -526,6 +532,15 @@ export function createEffectBoundary({ stopped, binding, currentLocal, feeCeilin
       ownedPass(op);
       await noteStop(op, 'EB5r', error);
       throw error;
+    },
+    async recordClientStop(op, error) {
+      ownedPass(op);
+      await noteStop(op, 'EB5r', error);
+    },
+    recordStoppedBeforePass({ operationId, cause } = {}) {
+      if (!isOperationId(operationId)) throw refuse('eb_operation_invalid', 'operationId is missing or malformed');
+      if (!SUSPENSION_CAUSES.includes(cause)) throw refuse('eb_operation_invalid', `cause must be one of ${SUSPENSION_CAUSES.join(', ')}`);
+      queuePendingStop({ operationId, cause, boundary: 'EB1' });
     },
     checkNow(op) {
       recheckNow(ownedPass(op), op);
