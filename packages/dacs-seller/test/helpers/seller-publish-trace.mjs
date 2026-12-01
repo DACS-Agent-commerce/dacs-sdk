@@ -69,6 +69,12 @@ const deferred = () => { let resolve; const promise = new Promise((done) => { re
  *   the signer classes `agent-sign`, `rpc-sign`, `listing-sign`, `vet-sign`, `presentation-sign` and `signer-other`;
  * - `asTest(fn)` returns what `fn()` returns (a promise when `fn` is async); every authority read made while it runs, including
  *   in the promise reactions it starts, is a `test-read` whatever its stack;
+ * - `onEvent({ event, operationId }, fn, { once = true })` runs `fn({ event, index, operationId })` synchronously in the call
+ *   that logs a matching event, after it is in the log (`index` is its position in `events()`) and before the read,
+ *   signature, stop answer or node answer it stands for. `event` is one exact event name; `operationId`, when given, must
+ *   equal the client pass context's operation id at that moment (null outside a pass). With `once` it runs for the first
+ *   matching event only. Callbacks run in registration order; one that throws makes the logging call throw the same error.
+ *   Returns `unregister()`;
  * - `when(event, callback)` runs `callback()` once, synchronously, right after the next `event` is logged;
  * - `eventDetails()`: a new array as long as `events()`, whose entry `i` is `{ operationId }` for event `i` when it is a `sign`, a
  *   read class or a signer class, and null for any other event. `operationId` is the client pass context's (null outside a pass),
@@ -104,18 +110,32 @@ const deferred = () => { let resolve; const promise = new Promise((done) => { re
  *   port's reader, and returns `{ reached, release }`: `reached` resolves when the read is held, `release()` lets it go;
  * - `finalStopIndex(phase)`: in the log's last CREATE, the index among the phase's `stop` events of the last one before the
  *   phase's effect event, which is the gate's final stop check;
+ * - `clientFinalCheckIndex(phase)` (`confirmTx` or `broadcastTx`): in the log's last CREATE, the index among the phase's `stop`
+ *   events of the client boundary's final check, which comes before the gate: the last `stop` before the phase's kit read
+ *   that the pass's check (`ca`) directly follows;
  * - `stopAt(phase, callback, { index })`: runs `callback()` inside the stop call of `phase` with that index, once, before the
  *   stop check answers; `clearStop()` disarms it;
  * - `armed()`: true while a `holdKitRead` hold or a `stopAt` stop waits for its call.
  */
 export function createPublishTrace({ after = null } = {}) {
-  const log = [], details = [], payPredicates = new Set(), testScope = new AsyncLocalStorage(), watchers = [], otherReads = new Map();
+  const log = [], details = [], payPredicates = new Set(), testScope = new AsyncLocalStorage(), triggers = [], otherReads = new Map();
   let held = null, barrier = null, connection = 'port';
+  // Every event source logs through here, so a trigger runs in the call that logs its event, before what that call does next.
   const record = (name, detail = null) => {
     log.push(name);
     details.push(detail);
-    const due = watchers.findIndex((watcher) => watcher.event === name);
-    if (due >= 0) watchers.splice(due, 1)[0].callback();
+    const index = log.length - 1, operationId = passOperationId();
+    for (const trigger of [...triggers]) {
+      if (trigger.event !== name || (trigger.operationId !== undefined && trigger.operationId !== operationId)) continue;
+      if (trigger.once) triggers.splice(triggers.indexOf(trigger), 1);
+      trigger.fn({ event: name, index, operationId });
+    }
+  };
+  const onEvent = ({ event, operationId } = {}, fn, { once = true } = {}) => {
+    if (typeof event !== 'string' || typeof fn !== 'function') throw new TypeError('onEvent needs an event name and a callback');
+    const trigger = { event, operationId, fn, once };
+    triggers.push(trigger);
+    return () => { const at = triggers.indexOf(trigger); if (at >= 0) triggers.splice(at, 1); };
   };
   const classOf = (row) => ([...payPredicates].some((predicate) => predicate(row)) ? 'pay' : 'node');
   const isAdmissionRead = (at) => log[at] === 'kit-read' && details[at].operationId === null;
@@ -179,14 +199,32 @@ export function createPublishTrace({ after = null } = {}) {
     return { reached: reached.promise, release: () => gate.resolve() };
   }
 
+  // The log index of the event that opens `phase` in the pass whose event is at `at`: its admission read for `sign`, else
+  // the previous phase's effect event.
+  function phaseOpening(phase, at) {
+    const opens = phase === 'sign' ? (index) => isAdmissionRead(index) : (index) => log[index] === (phase === 'confirmTx' ? 'sign' : 'node:confirmTx');
+    let start = at;
+    while (start >= 0 && !opens(start)) start--;
+    return start;
+  }
+  const stopsBetween = (from, to) => log.slice(from + 1, to).filter((event) => event === 'stop').length;
+
   function finalStopIndex(phase) {
     const effect = log.lastIndexOf(PHASE_EFFECT[phase]);
     const finalStop = log.lastIndexOf('stop', effect);
     if (effect < 0 || finalStop < 0) throw new TypeError(`the log has no ${phase} phase with a stop check`);
-    const opens = phase === 'sign' ? (at) => isAdmissionRead(at) : (at) => log[at] === (phase === 'confirmTx' ? 'sign' : 'node:confirmTx');
-    let start = finalStop;
-    while (start >= 0 && !opens(start)) start--;
-    return log.slice(start + 1, finalStop).filter((event) => event === 'stop').length;
+    return stopsBetween(phaseOpening(phase, finalStop), finalStop);
+  }
+
+  function clientFinalCheckIndex(phase) {
+    if (phase !== 'confirmTx' && phase !== 'broadcastTx') throw new TypeError(`the client boundary has no final check in ${phase}`);
+    const read = log.lastIndexOf('kit-read', log.lastIndexOf(PHASE_EFFECT[phase]));
+    const start = phaseOpening(phase, read);
+    const passEvents = [];
+    for (let at = start + 1; at < read; at++) if (isPassEvent(log[at])) passEvents.push(at);
+    const finalCheck = passEvents.findLast((at, position) => log[at] === 'stop' && log[passEvents[position + 1]] === 'ca');
+    if (read < 0 || finalCheck === undefined) throw new TypeError(`the log has no ${phase} phase with the client's final check`);
+    return stopsBetween(start, finalCheck);
   }
 
   function delegate(port) {
@@ -207,7 +245,8 @@ export function createPublishTrace({ after = null } = {}) {
     otherReadFiles: ({ since }) => [...otherReads].filter(([at]) => at >= since).map(([, file]) => file),
     mark: (name) => { record(`mark:${name}`); },
     asTest: (fn) => testScope.run(true, fn),
-    when: (event, callback) => { watchers.push({ event, callback }); },
+    onEvent,
+    when: (event, callback) => { onEvent({ event }, () => callback()); },
     // The replay node records a read synchronously when its intercept is called, so the entries it added are known at once.
     watchNode(node) {
       const intercept = node.intercept;
@@ -236,6 +275,7 @@ export function createPublishTrace({ after = null } = {}) {
     recoveryWindows: (operationId, { since }) => recoveryWindows(log, details, operationId, since),
     holdKitRead,
     finalStopIndex,
+    clientFinalCheckIndex,
     stopAt(phase, callback, { index }) {
       if (!GATED_PHASES.includes(phase) || !Number.isSafeInteger(index) || index < 0) throw new TypeError('stopAt needs a gated phase and a stop index');
       barrier = { phase, callback, index };
