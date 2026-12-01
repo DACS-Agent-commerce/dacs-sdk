@@ -13,6 +13,8 @@ import { jobCallerWorld } from './helpers/seller-job-caller-world.mjs';
 
 // Imported after the world helpers, which install the client's purchase-admission hook first.
 const { railAuthority } = await import('./helpers/effect-path-controls.mjs');
+const { JOBS } = await import('./helpers/d5-policy-fixtures.mjs');
+const { JOB } = await import('./helpers/protocol-fixture.mjs');
 const { createDevnetDemoListingPublisher } = await import('../src/devnet-demo/listing.mjs');
 const { fixtureListing } = await import('./fixtures/listings.mjs');
 const guard = await import('../src/kit-operation-guard.mjs');
@@ -130,6 +132,44 @@ test('a job hold lost or a seller wallet nonce taken while the operator decides 
   assert.deepEqual([(await lane.intent())?.stage, (await lane.intent())?.error], ['unsigned', 'nonce-lane-changed']);
   const sign = lane.ledgerLines().find((line) => line.format === SIGN_FORMAT && line.reservationId && !line.outcome && !line.confirmation);
   assert.deepEqual(lane.ledgerLines().filter((line) => line.reservationId === sign.reservationId && line.outcome).map(({ outcome }) => outcome), ['released']);
+});
+
+test('payment evidence taking the released nonce lane during an anchor policy decision is contention, never an operator denial or a second charge', async (t) => {
+  const job = await jobWorld(t);
+  const evidence = job.paidEvidence(JOBS[1]), journal = job.session.paymentEvidence;
+  const openSignLines = () => job.ledgerLines().filter((line) => line.format === SIGN_FORMAT && line.reservationId && !line.outcome && !line.confirmation);
+  let writing = null, endParking = null;
+  const parked = new Promise((end) => { endParking = end; });
+  // The policy serializes its decisions, so the paid job's evidence is approved ahead on the commitment's nonce before the
+  // commitment's decision begins: the node's answer to the commitment's request capture is held while the evidence, through the
+  // session's own journal, takes its sign line. The evidence's node confirmation is then held until the commitment has answered,
+  // so its sign line stays open meanwhile.
+  job.world.node.reply = async (row) => {
+    const call = row.body?.params[0], name = call?.message || call?.extra;
+    if (name === 'getNetworkParameters' && writing === null) {
+      writing = settled(journal.ensureEvidence({ ...evidence, expectedJournalId: journal.journalId, authorize: () => true }));
+      for (let spins = 0; spins < 1000 && openSignLines().length === 0; spins += 1) await new Promise((resolve) => setTimeout(resolve, 5));
+    } else if (name === 'confirmTx') await parked;
+    return undefined;
+  };
+  const outcome = await settled(job.commit());
+  assert.equal(outcome.error?.code, 'commitment_failed', outcome.text ?? 'resolved');
+  assert.ok(outcome.text.includes('sign-authorization-open'), `the cause chain carries sign-authorization-open: ${outcome.text}`);
+  assert.deepEqual([(await job.intent())?.stage, (await job.intent())?.error], ['unsigned', 'sign-authorization-open'], 'askable, never an operator denial');
+  const during = job.ledgerLines();
+  assert.deepEqual(during.filter((line) => line.decision === 'rejected').map(({ policyReason, requestBytes }) => [policyReason, JSON.parse(requestBytes).content.jobId]), [['sign-authorization-open', JOB]],
+    'the policy logged its own refusal of the commitment, not an operator decision');
+  assert.deepEqual(openSignLines().map(({ retained, requestBytes }) => [retained, JSON.parse(requestBytes).content.jobId]), [[true, JOBS[1]]], 'only the payment evidence holds a sign line');
+
+  // The payment evidence then finishes its own CREATE: the one signature, confirmation and broadcast of the test, never a second charge.
+  endParking();
+  const written = await writing;
+  assert.equal(written.error, undefined, written.text);
+  assert.deepEqual(job.effects(), { signatures: 1, confirmTx: 1, broadcastTx: 1 }, 'one CREATE is signed, confirmed and broadcast');
+  assert.ok(JSON.stringify(job.world.node.broadcasts[0]).includes(JOBS[1]), 'it is the payment evidence\'s CREATE, not the commitment\'s');
+  const lines = job.ledgerLines(), reservations = lines.filter((line) => line.format === SIGN_FORMAT && line.reservationId);
+  assert.equal(reservations.length, 1, 'one sign line in all');
+  assert.equal(lines.filter((line) => line.reservationId === reservations[0].reservationId && line.confirmation !== undefined).length, 1, 'one confirmation line links its reservation');
 });
 
 test('a second publication of the same seller wallet waits for the approval queue and refuses journal-busy with no intent, no prompt and no ledger line while the first one\'s operator decides', async (t) => {

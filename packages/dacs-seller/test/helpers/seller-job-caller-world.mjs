@@ -9,8 +9,8 @@ import { APPROVAL_LEDGER, approvalLedgerLines, mnemonicSigner, walletSessionWorl
 
 // The helpers that reach the seller source are imported after the world helpers, which install the client's purchase-admission
 // hook first.
-const { policyApprovalFor } = await import('./seller-node-wallet-ledger-world.mjs');
-const { sourceBinding: buyerBindingBase } = await import('./d5-policy-fixtures.mjs');
+const { evidenceInputFor, policyApprovalFor } = await import('./seller-node-wallet-ledger-world.mjs');
+const { PAYMENT_TX_REF, sourceBinding: buyerBindingBase } = await import('./d5-policy-fixtures.mjs');
 const { commitmentFixture } = await import('./commitment-fixture.mjs');
 const { buyer, JOB } = await import('./protocol-fixture.mjs');
 const { agreementCreateProjection } = await import('./agreement-create-projection.mjs');
@@ -29,9 +29,10 @@ export const PURCHASE_AMOUNT_OS = '1000000000';
  * kit's manual approval (walletSessionWorld's option); otherwise the approval is the policy over `approvals.jsonl` with `limits`,
  * and `onDecided(accepted)`, when given, is awaited after each policy decision, before the wallet hears it. `directory` is the
  * data directory (a new private one by default). `world` options (`node`, `stopped`, `options`) pass to walletSessionWorld. Resolves
- * `{ world, session, fixture, agent, agreement, policy, purchases, hooks, commit(), ledgerLines(), dropJobLock() }`: `agent` is the
+ * `{ world, session, fixture, agent, agreement, policy, purchases, hooks, commit(), paidEvidence(), ledgerLines(), dropJobLock() }`: `agent` is the
  * fixture's agent with the proposal for JOB admitted and its Agreement signed; `commit()` calls `agent.commitOnSignature` for
- * that Agreement; `purchases` maps each job to the purchase the policy reads (JOB's is open and unpaid; a test may change it);
+ * that Agreement; `paidEvidence(jobId)` makes `jobId` a paid purchase for the policy to read and returns the pay-dem
+ * SettlementEvidence input for it, which the session's payment-evidence adapter approves; `purchases` maps each job to the purchase the policy reads (JOB's is open and unpaid; a test may change it);
  * `hooks.purchaseRead(jobId)`, when set, is awaited at each of the policy's purchase reads, before it answers; `dropJobLock()`
  * deletes JOB's row from the agent's durable lock table, as a lost job hold.
  */
@@ -58,10 +59,14 @@ export async function jobCallerWorld(t, { manualOperator = null, limits = {}, on
   purchases.set(JOB, { jobId: JOB, seller: seller.claim, buyer: buyer.claim, listingPin: state.pin, agreementHash: request.proposal.plan.agreementHash,
     sourceBinding: { ...buyerBindingBase, ...Object.fromEntries(SHARED_BINDING_MEMBERS.map((key) => [key, sellerBinding[key]])) },
     amountOs: PURCHASE_AMOUNT_OS, paymentObserved: false, paymentTxRef: null, prePaymentOpen: true });
+  const paidEvidence = (jobId) => {
+    purchases.set(jobId, { ...purchases.get(JOB), jobId, paymentObserved: true, paymentTxRef: { ...PAYMENT_TX_REF }, prePaymentOpen: false });
+    return evidenceInputFor(seller.claim, jobId);
+  };
   const commit = () => agent.commitOnSignature({ jobId: JOB, agreement, signedProjection: agreementCreateProjection(agreement) });
   const dropJobLock = () => {
     const db = new Database(join(fixture.dir, 'seller-state.sqlite'));
     try { db.prepare('DELETE FROM seller_locks WHERE job=?').run(JOB); } finally { db.close(); }
   };
-  return { world, session, fixture, agent, agreement, policy: policy?.policy ?? null, purchases, hooks, commit, dropJobLock, ledgerLines: () => approvalLedgerLines(directory) };
+  return { world, session, fixture, agent, agreement, policy: policy?.policy ?? null, purchases, hooks, commit, paidEvidence, dropJobLock, ledgerLines: () => approvalLedgerLines(directory) };
 }

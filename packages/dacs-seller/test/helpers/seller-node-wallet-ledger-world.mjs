@@ -25,7 +25,7 @@ const SHARED_BINDING_MEMBERS = ['network', 'chainIdentity', 'pinVersion', 'bindi
 export { JOBS };
 
 /** A SettlementEvidence anchor input for `job`, written by `claim`: a pay-dem artifact the ledger's policy admits. */
-function evidenceInputFor(claim, job = JOBS[0]) {
+export function evidenceInputFor(claim, job = JOBS[0]) {
   const request = requestFor({ artifactKind: 'SettlementEvidence', phase: 'pay-dem', job, editArtifact: artifact => { artifact.signature.signer = claim; } });
   const artifact = JSON.parse(request.content.exactStorageBytes);
   return { logicalAddress: paymentEvidenceAddress(job, 'demos-native:DEM', PAYMENT_PHASE_INDEX), artifact, writer: claim, artifactKind: 'SettlementEvidence', jobId: job,
