@@ -20,6 +20,10 @@ import {
   type SettlementIdempotencyStore,
   type SettlementReconcile,
 } from "./idempotency.js";
+import {
+  assertCrossProcessSettlementClaim,
+  holdingSettlementClaim,
+} from "./settlementClaimFs.js";
 
 /** §9.5.9: the native asset this rail settles. */
 export const DEM_CURRENCY = "DEM";
@@ -2258,6 +2262,15 @@ function publicPayDemResult(result: SettleResult, payee: string): SettleResult {
  * restart/crash recovery. A request carrying priorAttempts is a read-only audit:
  * it never claims a submit generation, even if the rail store lost its record.
  *
+ * CROSS-PROCESS (#1407): that default store is process-local. Two OS processes
+ * with separate logs both see an empty claim and both reach `rail.settle`.
+ * Pass the same `claimDirectory` from every process that can submit the job.
+ * The bridge acquires a create-once file claim immediately before `rail.settle`.
+ * The loser observes the winner's claim and throws; it does not sign or
+ * broadcast. `claimDirectory: null` means no shared store is available, so the
+ * bridge refuses to send. A durable settlement log remains the restart record;
+ * it does not replace this fence when each process has its own log.
+ *
  * The seam is also the DEM converter (§9.5.9 step 2): the agreement's
  * `Price.amount` is a canonical DECIMAL DEM string (e.g. "5" or "5.1"), but the
  * chain moves integer OS base units (1 DEM = 10^9 OS). This asserts the currency
@@ -2277,6 +2290,12 @@ export function payDemSettle(
   opts: {
     store?: SettlementIdempotencyStore;
     reconcile?: PayDemSettlementReconcile;
+    /**
+     * Directory shared by every OS process that may submit this settlement.
+     * `null` refuses to send. Omit only for the single-process compatibility
+     * store; two processes that omit it do not share a claim.
+     */
+    claimDirectory?: string | null;
   } = {},
 ): (req: SettleRequest) => Promise<SettleResult> {
   const storeProperty = stableDataProperty(
@@ -2359,6 +2378,28 @@ export function payDemSettle(
         "reconcile",
         "pay-dem reconciliation",
       );
+  const claimDirectoryProperty = stableDataProperty(
+    opts,
+    "claimDirectory",
+    "pay-dem claim directory",
+  );
+  let claimDirectory: string | null | undefined;
+  if (!claimDirectoryProperty.found || claimDirectoryProperty.value === undefined) {
+    claimDirectory = undefined;
+  } else if (claimDirectoryProperty.value === null) {
+    claimDirectory = null;
+  } else if (
+    typeof claimDirectoryProperty.value === "string" &&
+    claimDirectoryProperty.value.length > 0 &&
+    claimDirectoryProperty.value.trim() === claimDirectoryProperty.value &&
+    !claimDirectoryProperty.value.includes("\0")
+  ) {
+    claimDirectory = claimDirectoryProperty.value;
+  } else {
+    throw new DacsError(
+      "pay-dem claim directory must be a non-empty path or null",
+    );
+  }
   // An in-memory authority cache distinguishes a result produced or
   // reconciled by this exact bridge from a result returned immediately by an
   // injected durable store. After restart the cache is empty, so a cached
@@ -2564,12 +2605,22 @@ export function payDemSettle(
         return publicPayDemResult(captured, expectedPayee);
       }
       const submit = async (effectFence?: Readonly<SettlementEffectFence>) => {
-        const submitted = await railSettle({
+        // The idempotency log above may be private to this process. This
+        // fence is the last check before the rail can sign or broadcast.
+        const claimGate = await assertCrossProcessSettlementClaim({
+          directory: claimDirectory,
+          key,
+          owner: `pay-dem:${process.pid}`,
+        });
+        const invokeRail = () => railSettle({
           recipient: payeeAddress,
           amount: amountOs,
           network,
           recovery: context,
         }, effectFence);
+        const submitted = claimGate === undefined
+          ? await invokeRail()
+          : await holdingSettlementClaim(claimGate.token, invokeRail);
         const captured = captureFreshPayDemResult(submitted, context);
         authenticatedResults.set(key, { context, result: captured });
         return captured;

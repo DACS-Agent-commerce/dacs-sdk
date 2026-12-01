@@ -350,6 +350,43 @@ describe("pay-DEM registry dispatch recovery wiring", () => {
     );
   });
 
+  test("forwards a shared pay-DEM claim directory and an explicit missing store", async () => {
+    const rail = { address: "aa".repeat(32), settle: vi.fn() };
+    mocks.createPayDemRail.mockResolvedValue(rail);
+    mocks.payDemSettle.mockReturnValue(vi.fn());
+    const descriptor = await authenticatedDefinition();
+    await settleFromRail(descriptor, {
+      demosRpc: "https://demos.example",
+      demosSecret: "test-secret",
+      payDem: { claimDirectory: "/tmp/dacs-paydem-claims" },
+    });
+    expect(mocks.payDemSettle).toHaveBeenCalledWith(
+      rail,
+      { network: "demos", railId: DEM_RAIL_ID },
+      { claimDirectory: "/tmp/dacs-paydem-claims" },
+    );
+
+    mocks.payDemSettle.mockClear();
+    await settleFromRail(descriptor, {
+      demosRpc: "https://demos.example",
+      demosSecret: "test-secret",
+      payDem: { claimDirectory: null },
+    });
+    expect(mocks.payDemSettle).toHaveBeenCalledWith(
+      rail,
+      { network: "demos", railId: DEM_RAIL_ID },
+      { claimDirectory: null },
+    );
+
+    mocks.payDemSettle.mockClear();
+    await expect(settleFromRail(descriptor, {
+      demosRpc: "https://demos.example",
+      demosSecret: "test-secret",
+      payDem: { claimDirectory: "  " },
+    })).rejects.toThrow(/claim directory must be a non-empty path or null/);
+    expect(mocks.payDemSettle).not.toHaveBeenCalled();
+  });
+
   test("captures recovery authorities before the optional peer connects", async () => {
     let finishConnect!: (rail: unknown) => void;
     mocks.createPayDemRail.mockReturnValue(new Promise((resolve) => {

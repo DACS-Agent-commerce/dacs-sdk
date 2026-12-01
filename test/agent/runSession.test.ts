@@ -1,3 +1,7 @@
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
 import { describe, expect, test } from "vitest";
 
 import {
@@ -20,6 +24,8 @@ import {
   sha256Hex,
 } from "../../src/canonical/index.js";
 import { UnsupportedCapabilityError } from "../../src/errors.js";
+import { settlementKey } from "../../src/rails/idempotency.js";
+import { acquireCrossProcessSettlementClaim } from "../../src/rails/settlementClaimFs.js";
 import { identityBundleHash } from "../../src/identity/index.js";
 import { signedBytes } from "../../src/crypto/index.js";
 import type {
@@ -2648,4 +2654,80 @@ describe("runSession orchestration (T4)", () => {
     expect(settleCalls).toBe(0); // a transient evidence-lookup failure must NOT re-settle
   });
 
+});
+
+describe("runSession cross-process settlement claim (#1407)", () => {
+  async function directory(): Promise<string> {
+    return mkdtemp(join(tmpdir(), "dacs-session-claim-"));
+  }
+
+  test("a shared directory still lets the only process settle once", async () => {
+    const claimDirectory = await directory();
+    let calls = 0;
+    try {
+      const result = await runSessionCore("stor-listing", TERMS, makeDeps({
+        settlementClaimDirectory: claimDirectory,
+        settle: async () => {
+          calls += 1;
+          return {
+            ok: true,
+            txHash: "0xabc",
+            chainId: "eip155:11155111",
+            payer: "0xbob",
+            payee: "0xalice",
+          };
+        },
+      }));
+      expect(result.outcome).toBe("completed");
+      expect(calls).toBe(1);
+    } finally {
+      await rm(claimDirectory, { recursive: true, force: true });
+    }
+  });
+
+  test("a claim held by another process never calls settle", async () => {
+    const claimDirectory = await directory();
+    let calls = 0;
+    try {
+      await acquireCrossProcessSettlementClaim({
+        directory: claimDirectory,
+        key: settlementKey("pay-x402", "job-1", 0),
+        owner: "other-process",
+      });
+      await expect(runSessionCore("stor-listing", TERMS, makeDeps({
+        settlementClaimDirectory: claimDirectory,
+        settle: async () => {
+          calls += 1;
+          return {
+            ok: true,
+            txHash: "0xabc",
+            chainId: "eip155:11155111",
+            payer: "0xbob",
+            payee: "0xalice",
+          };
+        },
+      }))).rejects.toThrow(/claim is held by other-process/);
+      expect(calls).toBe(0);
+    } finally {
+      await rm(claimDirectory, { recursive: true, force: true });
+    }
+  });
+
+  test("no shared claim store refuses to send", async () => {
+    let calls = 0;
+    await expect(runSessionCore("stor-listing", TERMS, makeDeps({
+      settlementClaimDirectory: null,
+      settle: async () => {
+        calls += 1;
+        return {
+          ok: true,
+          txHash: "0xabc",
+          chainId: "eip155:11155111",
+          payer: "0xbob",
+          payee: "0xalice",
+        };
+      },
+    }))).rejects.toThrow(/no shared settlement claim store; refusing to send/);
+    expect(calls).toBe(0);
+  });
 });

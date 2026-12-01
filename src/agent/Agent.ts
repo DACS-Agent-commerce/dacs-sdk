@@ -442,6 +442,11 @@ export interface RunSessionOptions {
   /** Optional durable buyer-session lifecycle store used for restart recovery. */
   sessionStore?: import("./sessionStore.js").SessionStore;
   /**
+   * Directory shared by every OS process that may settle this job (#1407).
+   * `null` refuses to pay. Omit only for a single-process session.
+   */
+  settlementClaimDirectory?: string | null;
+  /**
    * Reconcile a previously claimed payment whose durable session record still
    * has only an intent or ambiguous outcome. Must use the same rail idempotency
    * key and reconcile every ordered `req.priorAttempts` entry before returning.
@@ -2421,6 +2426,23 @@ export function buildAgent<TAdapter extends SubstrateAdapter>(
         "sessionStore",
         "Agent.runSession sessionStore",
       ) as RunSessionOptions["sessionStore"];
+      const settlementClaimDirectory = stableAgentData(
+        opts,
+        "settlementClaimDirectory",
+        "Agent.runSession settlementClaimDirectory",
+      );
+      if (
+        settlementClaimDirectory !== undefined &&
+        settlementClaimDirectory !== null &&
+        (typeof settlementClaimDirectory !== "string" ||
+          settlementClaimDirectory.length === 0 ||
+          settlementClaimDirectory.trim() !== settlementClaimDirectory ||
+          settlementClaimDirectory.includes("\0"))
+      ) {
+        throw new DacsError(
+          "Agent.runSession settlementClaimDirectory must be a non-empty path or null",
+        );
+      }
       const options = snapshotCanonicalJson(
         {
           terms: inputTerms,
@@ -2820,6 +2842,11 @@ export function buildAgent<TAdapter extends SubstrateAdapter>(
           now: () => new Date().toISOString(),
           nowMs: () => Date.now(),
           sessionStore,
+          ...(settlementClaimDirectory !== undefined
+            ? {
+                settlementClaimDirectory: settlementClaimDirectory as string | null,
+              }
+            : {}),
         },
         options.jobId,
       );
