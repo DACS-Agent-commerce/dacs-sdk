@@ -46,9 +46,10 @@ function keepIdentity(s) {
 /**
  * A settled payment suspended with `cause` (by default a withheld CREATE), with the purchase's proposal identity kept unless
  * `identity` is false. The seller answers Agreement state reads with `state(s, init)`, by default the signed hint for the
- * payment route, and every other request with a signed 200. `configure(flowState)` adjusts the flow's stand-ins.
+ * payment route, and every other request with `effect(s, init)`, by default a signed 200. `configure(flowState)` adjusts the
+ * flow's stand-ins.
  */
-async function withheldPayment(t, { cause = WITHHELD, identity = true, state = (s, init) => s.reply(init, 200, stateBody(HINT)), configure = () => {} } = {}) {
+async function withheldPayment(t, { cause = WITHHELD, identity = true, state = (s, init) => s.reply(init, 200, stateBody(HINT)), effect = (s, init) => s.reply(init), configure = () => {} } = {}) {
   t.mock.method(Date, 'now', () => T0);
   // Loaded here, as the suspension tests do: the helper's resolve hooks apply to every module imported after it.
   const { sellerFlow } = await import('./helpers/stored-request-flows.mjs');
@@ -56,7 +57,7 @@ async function withheldPayment(t, { cause = WITHHELD, identity = true, state = (
   const { s, service } = await sellerFlow(t, 'payment', (flow, flowState) => {
     if (identity) kept = keepIdentity(flow);
     suspend(flow, PATHS.payments, cause);
-    flowState.fetch = async (_url, init) => { flow.fetches.push(init); return pathOf(init) === PATHS.state ? state(flow, init) : flow.reply(init); };
+    flowState.fetch = async (_url, init) => { flow.fetches.push(init); return pathOf(init) === PATHS.state ? state(flow, init) : effect(flow, init); };
     configure(flowState);
   });
   assert.equal(s.fetches.length, 0, 'the flow rechecked once without a resume: it stays suspended and sends nothing');
@@ -193,6 +194,24 @@ test('a withheld suspension retains the exact proposal identity, authenticates a
       assert.deepEqual([sent(s).effects, sent(s).proofs], [0, 0], 'an ordinary recheck still sends nothing');
     });
   }
+  await t.test('a call that ends between the clear and the resumed send keeps no scope: the next ordinary send carries no proof, the seller withholds it again, and a new explicit resume sends the proof once', async t => {
+    let ended = false;
+    const { s, service, held } = await withheldPayment(t, {
+      effect: (flow, init) => (carriesProof(init) ? flow.reply(init) : flow.reply(init, 503, { error: 'seller_stopped', cause: WITHHELD })),
+      configure: flowState => { flowState.payment.verifyAgreement = async () => { if (!ended) { ended = true; throw new Error('TEST-call-ended-after-clear'); } }; },
+    });
+    // The call ends at the step after the clear, before any request is made; how it reports that is not what this checks.
+    await service.recheck(s.p.get(), COORDINATES, { resumeSuspensionId: held.id }).catch(() => {});
+    assert.equal(s.p.get().state.protocol.sellerSuspension, undefined, 'the clear was committed');
+    assert.deepEqual([sent(s).effects, sent(s).proofs], [0, 0], 'nothing was sent after the clear');
+    const payments = () => s.fetches.filter(init => pathOf(init) === PATHS.payments).map(carriesProof);
+    await service.recheck(s.p.get(), COORDINATES);
+    assert.deepEqual(payments(), [false], 'the ordinary send carries no proof');
+    const again = s.p.get().state.protocol.sellerSuspension;
+    assert.equal(again?.cause, WITHHELD, 'the seller withholds it again and the purchase records that');
+    await service.recheck(s.p.get(), COORDINATES, { resumeSuspensionId: again.id });
+    assert.deepEqual(payments(), [false, true], 'the new explicit resume sends the proof once');
+  });
   for (const cause of ['writes_stopped', 'profile_not_admitted', 'seller_stopped']) {
     await t.test(`a ${cause} suspension clears on its named resume and sends its first request without a proof or a hint read`, async t => {
       const { s, service, held } = await withheldPayment(t, { cause });
@@ -205,7 +224,7 @@ test('a withheld suspension retains the exact proposal identity, authenticates a
 });
 
 test('automatic retries omit the resume proof; the explicit public resume alone signs the bound proof, which verifies once and only for its own request; the ordinary retry stays a positive control', async t => {
-  await t.test('an automatic retry of the explicit call omits the proof', async t => {
+  await t.test('after the scoped proof is sent and its answer is lost, an automatic retry of the explicit call omits the proof', async t => {
     t.mock.method(Date, 'now', () => T0);
     const s = await storedWorld(t, { paid: true });
     let armed = true;
@@ -286,7 +305,7 @@ test('automatic retries omit the resume proof; the explicit public resume alone 
     // The purchase moves on to the payment evidence readback, which this flow's source leaves pending.
     assert.equal(after.stage, 'native-payment-evidence-held');
   });
-  await t.test('two explicit rechecks naming one suspension send one proof between them', async t => {
+  await t.test('two explicit rechecks naming one withheld suspension send one scoped proof between them', async t => {
     const { s, service, held } = await withheldPayment(t);
     const row = s.p.get();
     await Promise.all([service.recheck(row, COORDINATES, { resumeSuspensionId: held.id }), service.recheck(row, COORDINATES, { resumeSuspensionId: held.id })]);
