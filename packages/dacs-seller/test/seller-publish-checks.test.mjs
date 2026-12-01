@@ -4,6 +4,7 @@
 import test, { describe } from 'node:test';
 import assert from 'node:assert/strict';
 import { TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/wire';
+import { T0, jsonResponse, ok } from './helpers/seller-node-wallet-world.mjs';
 import { GATED_PHASES, assertCalibratedTail, assertOwnRefusal } from './helpers/seller-publish-trace.mjs';
 import { assertTransmittedOnce, authorizedControl, createOperationOf, listingWorld, publishListing } from './helpers/seller-publish-listing.mjs';
 import { seedPendingCreate } from './helpers/seller-publish-seeder.mjs';
@@ -11,6 +12,8 @@ import { seedPendingCreate } from './helpers/seller-publish-seeder.mjs';
 const { currentAuthorizationFor } = await import('../src/devnet-demo/create-pass.mjs');
 const { OperationError } = await import('../src/operations.mjs');
 const guard = await import('../src/kit-operation-guard.mjs');
+const { fixtureListing } = await import('./fixtures/listings.mjs');
+const { nativeWalletLaneKey } = await import('../../dacs-client/src/wallet/effect-history.mjs');
 
 const countOf = (events, name) => events.filter((event) => event === name).length;
 // The effects a recovery could make: a transaction or RPC-authentication signature and an execute stage.
@@ -45,7 +48,164 @@ describe('through publish over the real seller session: the boundary\'s failure 
     const verdict = await world.port.artifactAnchor.verifyReceipt({ ...listing, receipt: answer.receipt, signedProjection: answer.signedProjection });
     assert.equal(verdict, 'valid', 'the finalized receipt authenticates');
   });
+
+  test('the boundary\'s pass and failure vectors through the kit composition', async (t) => {
+    // Each vector is set by the anchor's caller check, the last step before the intent is stored and runCreate starts, so
+    // the anchor's own reads have already passed. The kit pre-check refuses before the in-pass approval.
+    for (const vector of FENCE_VECTORS) {
+      let stopAnswer = () => false;
+      const { world, session, listing } = await listingWorld(t, { stopped: () => stopAnswer() });
+      const since = world.trace.baseline();
+      const authorize = () => { stopAnswer = vector.arrange({ t, world }) ?? stopAnswer; return true; };
+      const outcome = await outcomeOf(publishListing(world, listing, () => true, { authorize }));
+      guard.setKitOperationGuardForTest('testnet-tp1');
+      const events = world.trace.events().slice(since);
+      if (vector.refusal === null) {
+        assert.equal(outcome.status, 'present', `${vector.name}: ${JSON.stringify(outcome)}`);
+        assertTransmittedOnce(world, since);
+        continue;
+      }
+      assertOwnRefusal(outcome, vector.refusal, { trace: world.trace, since });
+      assert.deepEqual({ approvals: countOf(events, 'approve'), kitReads: countOf(events, 'kit-read') }, { approvals: 0, kitReads: vector.kitReads },
+        `${vector.name}: nothing was asked and S = ${vector.kitReads}`);
+      assert.equal((await intentOf(session, listing))?.stage, 'intent', `${vector.name}: the intent stays askable`);
+    }
+  });
+
+  test('a CREATE whose broadcast is dispatch-withheld makes zero automatic transmissions after the stop clears and after restart, and the next seller CREATE is refused indeterminate', async (t) => {
+    const control = await authorizedControl(t);
+    const index = control.world.trace.clientFinalCheckIndex('broadcastTx');
+    assert.ok(index < control.world.trace.finalStopIndex('broadcastTx'), 'the client\'s final check comes before the gate\'s final stop');
+
+    let stopping = false;
+    const { world, listing } = await listingWorld(t, { stopped: () => stopping });
+    let { session } = world;
+    const since = world.trace.baseline();
+    world.trace.stopAt('broadcastTx', () => { stopping = true; }, { index });
+    const outcome = await outcomeOf(publishListing(world, listing, () => true));
+    const states = await historyStates(session);
+    assert.ok(!states.some(({ state }) => state === 'dispatch-unknown'), `no unknown dispatch: ${JSON.stringify(states)}`);
+    const withheld = states.filter(({ state }) => state === 'dispatch-withheld');
+    assert.equal(withheld.length, 1, `one withheld dispatch: ${JSON.stringify(states)}`);
+    assertOwnRefusal(outcome, 'writes_stopped', { trace: world.trace, since, allow: { sign: 1, 'node:confirmTx': 1 }, historyCause: withheld[0].cause });
+
+    // The lane was finished before the request: the intent and lane rows are failed as withheld, and readback, after an
+    // interrupted lane write too, answers a finished failure that is never resent.
+    const { transport } = session, laneKey = nativeWalletLaneKey(transport.pins, session.address);
+    const intents = [...await transport.journal.entries()].filter(([key]) => key.startsWith('devnet/native-transfer/')).map(([, row]) => row);
+    assert.equal(intents.length, 1, 'one transport intent');
+    const { hash } = intents[0];
+    for (const row of [intents[0], await transport.journal.get(laneKey)]) assert.deepEqual({ stage: row?.stage, failure: row?.failure }, { stage: 'failed', failure: { withheld: true } });
+    const { failure, ...started } = await transport.journal.get(laneKey);
+    await transport.journal.put(laneKey, { ...started, stage: 'broadcast-started' });
+    const observed = await transport.binding({ phase: 'readback', address: session.address, hash });
+    assert.deepEqual({ disposition: observed.disposition, resolved: observed.resolved, noResend: observed.noResend }, { disposition: 'failed', resolved: true, noResend: true });
+    assert.deepEqual({ stage: (await transport.journal.get(laneKey))?.stage, failure }, { stage: 'failed', failure: { withheld: true } }, 'readback repaired the lane');
+
+    stopping = false;
+    const after = world.trace.baseline();
+    for (const when of ['after the stop clears', 'after restart']) {
+      if (when === 'after restart') ({ session } = await world.restart());
+      const read = await world.port.artifactAnchor.read(listing);
+      const again = await outcomeOf(publishListing(world, listing, () => true));
+      for (const answer of [read, again]) assert.equal(answer.status, 'indeterminate', `${when}: ${JSON.stringify(answer)}`);
+      assertNoTransmission(world, after, when);
+    }
+    const other = { logicalAddress: 'dacs1:listing:fixture-report-b:1', artifact: fixtureListing(world.signer, { now: T0, listingId: 'fixture-report-b' }), artifactKind: 'Listing' };
+    const next = await outcomeOf(publishListing(world, other, () => true));
+    assertOwnRefusal(next, 'indeterminate');
+    assert.match(next.message, /requires readback \(failed\)/, 'the prior source lane\'s failed disposition refused it');
+    assertNoTransmission(world, after, 'the next seller CREATE');
+  });
+
+  test('a pass without the private check is withheld', async (t) => {
+    for (const [name, check] of [['an answer of false', () => false], ['a promise of true', () => Promise.resolve(true)]]) {
+      const { world, listing } = await listingWorld(t);
+      const since = world.trace.baseline();
+      const outcome = await outcomeOf(publishListing(world, listing, check));
+      assertOwnRefusal(outcome, 'context_authorization_refused', { trace: world.trace, since });
+      assertSignPhaseRefusal(world, since, name);
+    }
+  });
+
+  test('a replaced owner and a changed or expired revision refuse before signing over the real session, with zero signatures and transmissions', async (t) => {
+    const control = await authorizedControl(t);
+    const index = control.world.trace.finalStopIndex('sign');
+    for (const change of OWNER_AND_REVISION_CHANGES) {
+      const { world, listing } = await listingWorld(t);
+      let owned = true, current = 'TEST-revision-1';
+      const held = () => { if (!owned) throw new OperationError('TEST-owner-replaced', 'TEST the job is held by another owner'); return true; };
+      const check = currentAuthorizationFor({ held, revision: { expected: 'TEST-revision-1', current: () => current } });
+      const since = world.trace.baseline();
+      // The change lands inside the gate's final stop check of the sign phase; the checks right after it see it.
+      world.trace.stopAt('sign', () => { if (change.owner) owned = false; else current = change.revision; }, { index });
+      const outcome = await outcomeOf(publishListing(world, listing, check));
+      assertOwnRefusal(outcome, change.refusal, { trace: world.trace, since });
+      assertSignPhaseRefusal(world, since, change.refusal);
+    }
+  });
 });
+
+// Each vector set at the anchor's caller check. `arrange` changes the world there and may return the stop check's new answer;
+// `refusal` is the kit pre-check's code (null for a vector that passes) and `kitReads` the admission reads it made.
+const FENCE_VECTORS = Object.freeze([
+  { name: 'the guard turned off', refusal: 'kit_operation_guard_off', kitReads: 0, arrange: ({ t }) => { guardOff(t); } },
+  { name: 'stopped', refusal: 'seller_stopped', kitReads: 0, arrange: () => () => true },
+  { name: 'a throwing stop check', refusal: 'stop_check_failed', kitReads: 0, arrange: () => () => { throw new Error('TEST-stop-check-failed'); } },
+  { name: 'a stop check answering a string', refusal: 'stop_check_invalid', kitReads: 0, arrange: () => () => 'TEST-not-a-boolean' },
+  { name: 'a stop check answering a promise of false', refusal: null, arrange: () => () => Promise.resolve(false) },
+  { name: 'another chain\'s authority', refusal: 'tp1_connection_unverified', kitReads: 1, arrange: ({ world }) => { answerAsOtherChain(world.node); } },
+]);
+
+// The sign phase's changes made from the gate's final stop check: the job hold refusing, the bound revision moving, and the
+// revision gone.
+const OWNER_AND_REVISION_CHANGES = Object.freeze([
+  { owner: true, refusal: 'TEST-owner-replaced' },
+  { revision: 'TEST-revision-2', refusal: 'job_revision_changed' },
+  { revision: null, refusal: 'job_revision_expired' },
+]);
+
+// A chain identity no approved record names.
+const OTHER_CHAIN = 'd'.repeat(64);
+
+// From now on the node answers every block read as another chain's node, and passes every other request on.
+function answerAsOtherChain(node) {
+  const previous = node.reply;
+  node.reply = (row) => {
+    const call = row.body?.params?.[0];
+    if (call?.message !== 'getBlockByNumber') return previous?.(row);
+    return jsonResponse(ok({ number: call.data.blockNumber, status: 'confirmed', hash: OTHER_CHAIN, content: { previousHash: OTHER_CHAIN } }));
+  };
+}
+
+// The settled outcome of `promise`: its answer, or the error it rejected with.
+const outcomeOf = (promise) => promise.then((answer) => answer, (error) => error);
+
+// The anchor's retained intent of `listing`'s address in `session`'s artifact journal.
+async function intentOf(session, listing) {
+  const rows = [...await session.artifactJournal.entries()].map(([, row]) => row);
+  return rows.find((row) => row?.input?.logicalAddress === listing.logicalAddress);
+}
+
+// The state and cause code of each record the client's effect history keeps in `session`'s transport journal.
+async function historyStates(session) {
+  const rows = [...await session.transport.journal.entries()].map(([, row]) => row);
+  return rows.filter((row) => typeof row?.state === 'string').map(({ state, cause }) => ({ state, cause: cause?.code ?? null }));
+}
+
+// Asserts that after `since` the world asked no approval and made no signature or execute stage.
+function assertNoTransmission(world, since, when) {
+  const events = world.trace.events().slice(since);
+  assert.deepEqual(['approve', ...RECOVERY_EFFECTS].map((name) => countOf(events, name)), [0, 0, 0, 0, 0], `${when}: ${events.join(' ')}`);
+}
+
+// Asserts that the CREATE after `since` refused in its sign phase's synchronous run: S = 1, F(sign) = 1, no signature.
+function assertSignPhaseRefusal(world, since, name) {
+  const events = world.trace.events().slice(since), read = events.lastIndexOf('kit-read');
+  assert.equal(countOf(events, 'kit-read'), 2, `${name}: S = 1 and F(sign) = 1`);
+  assert.deepEqual(events.slice(read + 1).filter((event) => ['stop', 'ca', 'sign'].includes(event)).slice(0, 2), ['stop', 'ca'],
+    `${name}: the kit's check right after the final stop check refused: ${events.join(' ')}`);
+}
 
 // Each job lane's current-authorization binding, built the way its caller builds it over a test hold and revision. `bind()`
 // resolves `{ check, move }`: the pass check and the move of the bound fact that makes it refuse.
