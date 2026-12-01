@@ -22,6 +22,7 @@ const { nativePaymentWorld } = await import('./native-payment-wire-fixture.mjs')
 const { openSellerKey } = await import('../../src/seller-key.mjs');
 const { deriveWalletIdentity, validateMnemonic } = await import('../../src/cli/node-identity.mjs');
 const { paymentEvidenceAddress } = await import('../../src/dacs/purchase-protocol.mjs');
+const { openDurableWalletJournal } = await import('@kynesyslabs/dacs-client/wallet/durable-journal');
 
 // The kind the client's payment-evidence adapter asks the operator with.
 const EVIDENCE_ASK_KIND = 'payment-evidence-storage-create';
@@ -103,6 +104,50 @@ export function evidenceCut(cut, txHash) {
     if (pairEnds) pairs += 1;
     return pairEnds && pairs === pair;
   };
+}
+
+// Counts getNetworkInfo and block-0 pairs, one request at a time: `next(row)` is true when `row` ends a pair.
+const pairCounter = () => {
+  let afterInfo = false;
+  return (row) => { const ends = afterInfo && isBlockZero(row); afterInfo = stageOf(row) === 'getNetworkInfo'; return ends; };
+};
+
+/**
+ * A node request predicate for the artifact CREATE at `address`, counted from the request that makes it (or, with `startAfter`,
+ * from the broadcastTx of the CREATE at that address): `nonce` matches the first account-nonce read, before the anchor stores
+ * the CREATE's intent; `signature` the `pair`-th getNetworkInfo and block-0 pair after that read; `broadcast` the `pair`-th pair
+ * after the CREATE's confirmTx. `world.calibrate` measures the pairs on an unheld pass.
+ */
+export function createCut(address, { cut, pair = 0, startAfter = null }) {
+  let started = startAfter === null, nonceRead = false, confirmed = false, pairs = 0, ends = pairCounter();
+  return (row) => {
+    const stage = stageOf(row), sentTo = addressOf(transactionOf(row));
+    if (!started) { started = stage === 'broadcastTx' && sentTo === startAfter; return false; }
+    if (!nonceRead) { nonceRead = stage === 'getAddressNonce'; return nonceRead && cut === 'nonce'; }
+    if (stage === 'confirmTx' && sentTo === address) { confirmed = true; pairs = 0; ends = pairCounter(); return false; }
+    if (cut === 'nonce' || (cut === 'broadcast' && !confirmed) || !ends(row)) return false;
+    pairs += 1;
+    return pairs === pair;
+  };
+}
+
+// From an unheld pass's node trace and events: how many pairs come between the CREATE's nonce read and its signature, and between
+// its confirmTx and its broadcastTx, each ending right before that effect.
+function calibrateCreate(trace, events, address, startAfter) {
+  const start = startAfter === null ? 0 : trace.findIndex((entry) => entry.stage === 'broadcastTx' && addressOf(transactionOf(entry.row)) === startAfter) + 1;
+  const nonce = trace.findIndex((entry, at) => at >= start && entry.stage === 'getAddressNonce');
+  const signedAt = events.find((event) => event.kind === 'sign' && event.address === address)?.at;
+  const at = (stage) => trace.findIndex((entry, index) => index > nonce && entry.stage === stage && addressOf(transactionOf(entry.row)) === address);
+  const pairsBefore = (from, to) => {
+    const ends = pairCounter();
+    let pairs = 0;
+    for (const entry of trace.slice(from, to)) if (ends(entry.row)) pairs += 1;
+    assert.ok(isBlockZero(trace[to - 1].row) && trace[to - 2].stage === 'getNetworkInfo', `a getNetworkInfo and block-0 pair ends right before request ${to}`);
+    return pairs;
+  };
+  assert.ok(start > 0 || startAfter === null, `the CREATE at ${startAfter} was sent`);
+  assert.ok(nonce >= 0 && signedAt !== undefined, `the CREATE at ${address} read its nonce and was signed`);
+  return { signature: pairsBefore(nonce + 1, signedAt), broadcast: pairsBefore(at('confirmTx') + 1, at('broadcastTx')) };
 }
 
 // One-shot node holds and refusals, asked before the world's transfer answers.
@@ -219,8 +264,16 @@ export async function paymentEvidenceHostWorld(t, { approvalMode = 'policy', pur
     const portClock = { now: () => hostClock.now() - hostClock.hostAdvancedMs() + sessionOffset };
     setStagesOffset(() => sessionOffset - hostClock.hostAdvancedMs());
     t.after(() => setStagesOffset(() => 0));
-    const ledger = sellerApproval().retained, operator = heldOperator();
-    const approveFor = () => (approvalMode === 'manual' ? manualSellerApproval({ directory, operator: operator.operator, now: () => portClock.now(), t }) : sellerApproval(ledger));
+    const ledger = sellerApproval().retained, operator = heldOperator(), writeApprovals = [];
+    // Policy mode: one ledger for the world's life, and an approval that records each write it approves and the wallet's settlement
+    // of it, as the shipped composition settles every write it approved.
+    const policyApproval = () => {
+      const base = sellerApproval(ledger);
+      const approve = async (request) => { writeApprovals.push({ request, outcome: null }); return base(request); };
+      approve.settle = async (request, outcome) => { writeApprovals.findLast((entry) => entry.request === request).outcome = outcome; };
+      return Object.assign(approve, { confirm: base.confirm, confirmed: base.confirmed, retained: ledger });
+    };
+    const approveFor = () => (approvalMode === 'manual' ? manualSellerApproval({ directory, operator: operator.operator, now: () => portClock.now(), t }) : policyApproval());
     const liveEndpoint = liveRun ? { endpoint: liveRun.endpoint, readDeploymentEvidence: shippedEvidenceReader({ endpoint: liveRun.endpoint, clock: portClock }) } : {};
     const rowCallback = { current: afterPaymentObservation };
     const barrier = observationBarrier(rowCallback);
@@ -298,6 +351,12 @@ export async function paymentEvidenceHostWorld(t, { approvalMode = 'policy', pur
       ledgerLines: (jobId) => {
         const address = evidenceAddress(jobId);
         return ledger.entries.filter((entry) => entry.requestText.includes(address)).map((entry) => ({ ledgerId: entry.ledgerId, outcome: ledger.settled.get(entry.ledgerId) ?? null }));
+      },
+      writeApprovals: (address) => writeApprovals.filter(({ request }) => JSON.stringify(request).includes(address)).map(({ outcome }) => outcome),
+      calibrate: (address, { from, startAfter = null }) => calibrateCreate(trace.slice(from), events.filter((event) => event.at >= from).map((event) => ({ ...event, at: event.at - from })), address, startAfter),
+      journalEntries: async (name) => {
+        const journal = openDurableWalletJournal({ path: join(fixture.dataDirectory, name), mode: 'open' });
+        try { return await journal.entries(); } finally { journal.close(); }
       },
       counts: (jobId) => evidenceCounts(events, evidenceAddress(jobId), evidenceRows(jobId).length),
       createCounts: (address) => evidenceCounts(events, address, null),
