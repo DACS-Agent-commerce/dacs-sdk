@@ -25,6 +25,7 @@ const { enrollment } = await import('./kit-wallet-session.mjs');
 const { proxyListener } = await import('./listener-host.mjs');
 const { FIXTURE_ENDPOINT, wireBuyer } = await import('./wire-buyer.mjs');
 const { hostBuyer } = await import('./host-context-client.mjs');
+const { agreementCreateProjection } = await import('./agreement-create-projection.mjs');
 const { railSteward } = await import('./rail-authority-fixture.mjs');
 const { KIT_TP1_VET_MODE, startSellerHost } = await import('../../src/host.mjs');
 const { isSellerWalletSession } = await import('../../src/devnet-demo/seller-wallet-session.mjs');
@@ -367,7 +368,7 @@ async function jobDriver({ host, listing, signer, now, port, anchored, payments,
     publicEndpoint: listing.seller.publicEndpoint, readCommitmentReceipt: port.readCommitmentReceipt, evidenceFor: async (path, jobId) => (path === PATHS.payments ? evidence.get(jobId) : {}) });
   const send = async (path, state, body) => {
     const answer = await http.post(path, await wire.signRequest(path, body, { jobId: state.jobId, agreementHash: state.agreementHash }));
-    return { status: answer.status, body: answer.body };
+    return { status: answer.status, body: answer.body, signed: answer.signed };
   };
   const refused = (step, answer) => new Error(`TEST the ${step} was refused: ${answer.status} ${answer.text ?? JSON.stringify(answer.body)}`);
   const commitRequest = async (state) => {
@@ -375,8 +376,11 @@ async function jobDriver({ host, listing, signer, now, port, anchored, payments,
     if (outcome.body.status === 'committed') state.committed = true;
     return outcome;
   };
-  // Challenge, context, proposal and the buyer's Agreement anchoring, then the commit request; resolves the commit answer.
-  async function commit(state) {
+  // The early commit request of a host with commitment on signature: the Agreement and the buyer's signed CREATE of it.
+  const signatureRequest = (state) => send(PATHS.commitmentSignature, state, { jobId: state.jobId, agreement: state.agreement, signedProjection: agreementCreateProjection(state.agreement) });
+  // Challenge, context, proposal and the buyer's Agreement anchoring, then the commit request (`onSignature`: the early one); resolves
+  // the commit answer.
+  async function commit(state, onSignature) {
     const issued = await http.challenge(state.jobId);
     if (issued.status !== 200) throw refused('challenge', issued);
     const context = await http.context(state.jobId, issued.body.sessionNonce);
@@ -386,27 +390,27 @@ async function jobDriver({ host, listing, signer, now, port, anchored, payments,
     const buyerContribution = await createFixedPriceAgreementSignatureContribution(plan, 'buyer', { party: buyer.claim, algorithm: 'ed25519', sign: buyer.signBytes });
     const material = { proposalVersion: '1', plan, buyerContribution }, proposal = { ...material, proposalHash: sha256Hex(canonicalize(material)) };
     state.agreementHash = plan.agreementHash;
-    const proposed = await send(PATHS.proposals, state, { proposal, buyerIdentityBundle: input.buyer.identityBundle,
-      transportIdentity: { jobId: state.jobId, planHash: plan.planHash, agreementHash: plan.agreementHash, buyer: buyer.claim, seller: signer.claim, proposalHash: proposal.proposalHash } });
+    state.transportIdentity = { jobId: state.jobId, planHash: plan.planHash, agreementHash: plan.agreementHash, buyer: buyer.claim, seller: signer.claim, proposalHash: proposal.proposalHash };
+    const proposed = await send(PATHS.proposals, state, { proposal, buyerIdentityBundle: input.buyer.identityBundle, transportIdentity: state.transportIdentity });
     if (proposed.body.disposition !== 'complete') throw refused('proposal', proposed);
     state.agreement = await finalizeFixedPriceAgreementContributions(plan, [buyerContribution, proposed.body.contribution], contributionVerifier);
     anchored.set(fixedPriceAgreementLogicalAddress(state.jobId), state.agreement);
-    return commitRequest(state);
+    return onSignature ? signatureRequest(state) : commitRequest(state);
   }
-  async function advance(state, lane) {
+  async function advance(state, lane, onSignature) {
     const at = LANES.indexOf(lane);
     if (at < 0) throw new TypeError(`unknown lane ${String(lane)}`);
     if (at < state.reached) throw new TypeError(`job ${state.jobId} is already past the ${lane} lane`);
     if (at > 0 && !state.txHash) throw new TypeError(`job ${state.jobId} reaches the ${lane} lane only after payShared included its transfer`);
     state.reached = at;
     if (at > 0) return send(PATHS.payments, state, { jobId: state.jobId, txHash: state.txHash, payerPayingKey: buyer.claim, nativePaymentEvidence: NATIVE_PAYMENT_EVIDENCE });
-    return state.agreement ? commitRequest(state) : commit(state);
+    return state.agreement ? commitRequest(state) : commit(state, onSignature);
   }
   const handle = (state) => Object.freeze({ jobId: state.jobId, runTo: (lane) => advance(state, lane) });
-  async function runTo(lane, { jobId = `${JOB_STEM}${String(++sequence).padStart(6, '0')}` } = {}) {
+  async function runTo(lane, { jobId = `${JOB_STEM}${String(++sequence).padStart(6, '0')}`, onSignature = false } = {}) {
     if (!states.has(jobId)) states.set(jobId, { jobId, reached: -1 });
     const state = states.get(jobId);
-    return { job: handle(state), outcome: await advance(state, lane) };
+    return { job: handle(state), outcome: await advance(state, lane, onSignature) };
   }
   // The commitment a payment request carries: the record and receipt the port reads back, and the CREATE that wrote them.
   async function commitmentEvidence(state) {
@@ -439,15 +443,17 @@ async function jobDriver({ host, listing, signer, now, port, anchored, payments,
     assert.equal(second.outcome.body.status, 'committed', `the second job commits: ${JSON.stringify(second.outcome.body)}`);
     return second;
   };
-  return { runTo, secondJob, payShared };
+  // The buyer's own transport: `http` (hostBuyer), `wire` (wireBuyer) and each job's driven state by id.
+  return { runTo, secondJob, payShared, buyer: { http, wire, state: (jobId) => states.get(jobId) } };
 }
 
 /**
  * Starts the production seller host over a new registered wallet-session port on `node` and resolves the world:
  * - `port`, `node`, `signer` (the port's seller key, `{ claim, sign, signBytes }`) and `trace` (a new publish trace for `trace: true`,
  *   or the one given);
- * - `job.runTo(lane, { jobId })`: the job `jobId` (a new job with a generated canonical id by default, or this world's job of that
- *   id) driven over HTTP to `lane`, one of 'commitment' (context, proposal, the buyer's Agreement, then the commit request),
+ * - `job.runTo(lane, { jobId, onSignature })`: the job `jobId` (a new job with a generated canonical id by default, or this world's job
+ *   of that id) driven over HTTP to `lane`, one of 'commitment' (context, proposal, the buyer's Agreement, then the commit request, or
+ *   with `onSignature` a new job's early commit request on the signature route, which only a host with commitment on signature mounts),
  *   'deliverable' and 'evidence' (the payment request, which makes both CREATEs). Resolves `{ job: { jobId, runTo(lane) }, outcome:
  *   { status, body } }`, the outcome being the lane request's HTTP answer. Asking for the job's last lane again repeats that lane's
  *   request with a fresh request nonce. A lane that is unknown, before the job's last one, or a payment lane before `payShared` is a TypeError;
@@ -465,25 +471,32 @@ async function jobDriver({ host, listing, signer, now, port, anchored, payments,
  *   Returns `{ reached, release({ ending }), calibration, controlRan }`; `reached` resolves `{ logicalAddress, txHash, index }`, and
  *   `release` (idempotent) un-parks the read and resolves `{ ending, index, length }` once the self-check of the ending
  *   ('broadcast' by default, or 'refusal') holds, or rejects naming the failed step.
+ * - `addReply(reply)`: adds `reply(row)` first to the node's reply chain (a Response it resolves answers the request) and returns
+ *   its removal; `driver`: the buyer's `{ http, wire, state(jobId) }`; `renewBuyer()`: starts the buyer again with a fresh
+ *   discovery proof (earlier jobs' driven state is not kept); `close()`: what `t.after` does, once.
  * `now` is the host's and the port's clock; `readDeploymentEvidence` goes to the port; `receiptFeeCeilings` and
- * `afterPaymentObservation` go to the host unchanged, `null` included. The host's own errors pass through unchanged. `t.after`
+ * `afterPaymentObservation` go to the host unchanged, `null` included. `files` (`{ dataDirectory, vetDirectory, journalMode }`)
+ * reopens a host over directories an earlier world left, `approval(dataDirectory)` answers `{ approve, approvalMode }` in place of
+ * the policy double, `anchored` is the buyer's anchored Agreements and `railAuthority` the host's rail authority, each kept by a
+ * caller that restarts the host. The host's own errors pass through unchanged. `t.after`
  * un-parks every hold (failing the test when a CREATE released with a refusal was sent), closes the host, the Vet store, the port
  * and the node watch, also after a start that failed, and then holds the client's purchases again.
  */
 export async function createSellerSessionHostWorld(t, { now = () => T0, node = replayNode(), readDeploymentEvidence, trace = true, afterPaymentObservation = null,
-  receiptFeeCeilings = HOST_RECEIPT_FEE_CEILINGS } = {}) {
+  receiptFeeCeilings = HOST_RECEIPT_FEE_CEILINGS, files = null, approval = null, anchored = new Map(), railAuthority = railSteward().railAuthority() } = {}) {
   const publishTrace = trace === true ? createPublishTrace() : trace;
-  let host = null, port = null, vetStore = null, holds = null, addresses = null, replies = null, unwatch = () => {}, unregisterPayments = () => {};
-  // Registered before the directories, so it runs before they are removed.
-  t.after(async () => {
+  let host = null, port = null, vetStore = null, holds = null, addresses = null, replies = null, unwatch = () => {}, unregisterPayments = () => {}, closing = null;
+  const close = () => closing ??= (async () => {
     try { holds?.endAll(); } finally {
       try { await host?.close(); } finally {
         try { vetStore?.close(); await port?.close(); } finally { replies?.restore(); addresses?.restore(); unregisterPayments(); unwatch(); setPurchaseAdmission('held'); }
       }
     }
-  });
+  })();
+  // Registered before the directories, so it runs before they are removed.
+  t.after(close);
   setPurchaseAdmission('testnet-tp1');
-  const dataDirectory = privateDataDirectory(t), vetDirectory = privateDataDirectory(t);
+  const { dataDirectory, vetDirectory, journalMode } = files ?? { dataDirectory: privateDataDirectory(t), vetDirectory: privateDataDirectory(t), journalMode: 'create' };
   await publishTrace.spySignatures(t.mock);
   // The trace, the payment reads and the address observer start together, at the node's first request.
   const payments = paymentFixture();
@@ -494,28 +507,32 @@ export async function createSellerSessionHostWorld(t, { now = () => T0, node = r
   replies.add(payments.answer);
   const participantImplementations = enrollment([buyer.claim]);
   const buyerAccess = createOperatorBuyerAccess({ openBuyerAccess: false, custodyBuyer: buyer.claim, buyerForJob: () => buyer.address });
-  const options = await portOptions(node, async () => keyRecordBytes(), { approve: publishTrace.approval(sellerApproval()), clock: { now }, readDeploymentEvidence,
-    buyerAccess, participantImplementations, publications: publicationsWithEvidence() });
+  const chosen = approval?.(dataDirectory) ?? { approve: sellerApproval(), approvalMode: 'policy' };
+  const options = await portOptions(node, async () => keyRecordBytes(), { approve: publishTrace.approval(chosen.approve), approvalMode: chosen.approvalMode, clock: { now }, readDeploymentEvidence,
+    buyerAccess, participantImplementations, publications: publicationsWithEvidence(), journalMode });
   const { signer } = options;
   port = createSellerWalletSession(options);
   assert.ok(isSellerWalletSession(port), 'the host world starts the host over the registered production port');
   const sign = publishTrace.wrapSigner(signer.sign), effectRole = { claim: signer.claim, sign };
   const deliverableProducer = createDevnetPurchasedReportProducer({ producer: signer.claim, produce: () => 'A report bought from the seller session host world.' });
   const listing = sellerListing(signer, deliverableProducer);
-  vetStore = openPartyVetStore({ path: join(vetDirectory, 'party-vet.sqlite'), mode: 'create' });
+  vetStore = openPartyVetStore({ path: join(vetDirectory, 'party-vet.sqlite'), mode: journalMode });
   const provider = createDevnetDemoAgreementContextProvider({ anchor: port.artifactAnchor, wallet: { claim: signer.claim, signBytes: sign }, listing, store: vetStore,
     runCreate: port.runCreate, buyerAccess, vetMode: KIT_TP1_VET_MODE, now, log: () => {} });
   const demDeliveryContext = createDemDeliveryContext({ authority: CONTEXT_AUTHORITY, vetMode: provider.vetMode, resolveBuyer: provider.resolveBuyer, resolveSeller: provider.resolveSeller,
     release: provider.release, recoverBuyer: provider.recoverBuyer, resumableBuyer: provider.resumableBuyer, bindRetainedScope: provider.bindRetainedScope });
-  const anchored = new Map();
   host = await startSellerHost({ walletSession: port, artifactAnchor: port.artifactAnchor, dataDirectory, listing, listener: proxyListener(),
     signer: { ...effectRole, integritySigner: integrityRoleOf(effectRole), readOnlyAnswerSigner: readOnlyRoleOf(effectRole) },
     buyerAccess, agreementAnchor: agreementReadback(anchored), deliverableProducer, demDeliveryContext, deliveryEvidenceEnabled: true,
     nativeDemDelivery: createDevnetDemoDeliveryCapability({ authority: port.artifactAnchor.authority, anchor: port.artifactAnchor, deliveryEvidenceEnabled: true }),
-    railAuthority: railSteward().railAuthority(), sessionAdmission: listingAdmissionOver(port, now), participantImplementations, readCommitmentReceipt: port.readCommitmentReceipt,
+    railAuthority, sessionAdmission: listingAdmissionOver(port, now), participantImplementations, readCommitmentReceipt: port.readCommitmentReceipt,
     receiptFeeCeilings, afterPaymentObservation, now });
   holds = authorityHolds({ addresses, trace: publishTrace, replies });
-  const { runTo, secondJob, payShared } = await jobDriver({ host, listing, signer, now, port, anchored, payments, addresses });
+  const driverInputs = { host, listing, signer, now, port, anchored, payments, addresses };
+  // The buyer's jobs; renewBuyer() starts them again, with a fresh discovery proof, once the test clock has moved on.
+  let driver = await jobDriver(driverInputs);
   return { port, node, signer, trace: publishTrace, settlementRow: (settlementId) => readSettlementRow(dataDirectory, signer.claim, settlementId),
-    payShared, job: { runTo }, secondJob, holdAuthority: holds.holdAuthority, authorityCalibration: holds.authorityCalibration };
+    payShared: (jobs) => driver.payShared(jobs), job: { runTo: (lane, options) => driver.runTo(lane, options) }, secondJob: () => driver.secondJob(),
+    holdAuthority: holds.holdAuthority, authorityCalibration: holds.authorityCalibration, addReply: (reply) => replies.add(reply, { first: true }), close,
+    get driver() { return driver.buyer; }, renewBuyer: async () => { driver = await jobDriver(driverInputs); } };
 }

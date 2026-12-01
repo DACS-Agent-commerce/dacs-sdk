@@ -56,7 +56,7 @@ export async function contextHostFixture(t, { publicEndpoint = FIXTURE_ENDPOINT,
  * buyer's own key instead; with `direct` the buyer signs each request itself, with no session delegation. `scopeFor(jobId)` is the
  * challenge scope the buyer sends, and `admit(jobId)` the first admission a proposal needs. `connection` and `readAuthority` are the buyer's own (the fixture authority by default). `signChallenge(jobId, options)` signs a
  * challenge request without sending it, `signContext(jobId, nonce, options)` the context request over that nonce, `signedChallenge(jobId)` does the
- * same as `signChallenge` and answers `{ path, header, text }`, `post(path, signed)` sends a signed request as it is (its answer also carries the
+ * same as `signChallenge` and answers `{ path, header, text }`, `post(path, signed, { headers })` sends a signed request as it is, with any extra `headers` (its answer also carries the
  * response `header` and the request `payload`, and `verify(answer)` resolves when its response signature verifies under the buyer's binding), and `send(path, jobId, body)` signs `body` under a new envelope at the buyer's clock and posts it. Each
  * request sent is also pushed, as `{ url, init }`, onto `requests` when given.
  */
@@ -75,8 +75,8 @@ export async function hostBuyer(host, listing, { jobId: defaultJob, ca, buyer: b
   const sign = (path, jobId, body, { delegated = !direct } = {}) => wire.signRequest(path, body, { jobId, agreementHash: sha256Hex(canonicalize(body.scope)),
     delegation: delegated ? delegationFor(jobId) : null, signer: signerOf(delegated ? session : buyerKey), text: JSON.stringify(body) });
   const hostFetch = fetchAsHost({ ca, ...(listing.seller.publicEndpoint ? { authority: new URL(listing.seller.publicEndpoint).host } : {}) });
-  const post = async (path, signed, { signal } = {}) => {
-    const init = { method: 'POST', headers: { 'content-type': 'application/json', [DACS_SELLER_HTTP_HEADER]: signed.header }, body: signed.text, signal };
+  const post = async (path, signed, { signal, headers = {} } = {}) => {
+    const init = { method: 'POST', headers: { 'content-type': 'application/json', [DACS_SELLER_HTTP_HEADER]: signed.header, ...headers }, body: signed.text, signal };
     requests?.push({ url: host.url + path, init });
     const response = await hostFetch(host.url + path, init);
     const text = await response.text();

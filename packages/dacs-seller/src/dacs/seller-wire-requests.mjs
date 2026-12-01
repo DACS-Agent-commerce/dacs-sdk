@@ -187,9 +187,9 @@ export async function openWireRequest(wire, header, onOpened) {
  * rechecks current authority and expiry after accounting commits. Nothing is reserved here and the wire journal is never
  * written. Calls `onOpened(request)` as soon
  * as the envelope is verified, so a refusal after it can be signed.
- * Returns `{ checked, body, readbackOnly, recheck, retainedWork }`: the wire's checked request, the admitted body, whether only an
+ * Returns `{ checked, body, readbackOnly, recheck, retainedWork, delegation }`: the wire's checked request, the admitted body, whether only an
  * expired delegation authenticated the request, `recheck()`, which admits the same request again on a fresh clock for work that
- * follows without a reservation (a cached refresh), and whether the host retains a purchase stage of this route for the job.
+ * follows without a reservation (a cached refresh), whether the host retains a purchase stage of this route for the job, and the delegation payload or null.
  * Records in `limits` the times the admitted request and its delegation expire, for the store calls that follow admission.
  * A state read of a job the agent holds no session for is admitted against the draft the job's completed context plans, when there is one.
  * Throws the wire's own refusal with its code, status and cause, `peer_unknown_job` 404 for a job the host holds nothing for
@@ -236,12 +236,13 @@ async function admitWireRoute(wire, agent, limits, { header, method, path, rawBo
   }
   validateBody(request, checked.body);
   limits.set(request, { request: request.expiresAt, delegation: opened.delegation?.payload.expiresAt ?? Infinity });
-  return { checked, body: structuredClone(checked.body), readbackOnly: checked.readbackOnly, recheck: () => authorizeWireRequest(opened, check()), retainedWork: retained.allocated === true };
+  return { checked, body: structuredClone(checked.body), readbackOnly: checked.readbackOnly, recheck: () => authorizeWireRequest(opened, check()), retainedWork: retained.allocated === true,
+    delegation: opened.delegation?.payload ?? null };
 }
 
 /**
  * The authenticator of the wire routes, in the shape the handler uses: `open` admits a request
- * (`{ body, read, readbackOnly(), recheck(), assertLive() }`; a read route reserves nowhere, an effect route reserves with the
+ * (`{ body, read, readbackOnly(), recheck(), assertLive(), delegation }`; a read route reserves nowhere, an effect route reserves with the
  * request's tuple; `assertLive()` throws once the request or its delegation has expired), `sign` signs an answer under the tuple
  * kept for the job (`undefined` for a request that names another seller, which cannot be signed for: its refusal goes out
  * unsigned), `encode` admits the text a stored answer keeps, and `store` is the wire-effect adapter: it reserves through the
@@ -356,10 +357,10 @@ export function wireAuthenticator(wire, agent) {
     encode: admitAnswerText,
     open: async (input) => {
       let opened = null;
-      const { checked, body, readbackOnly, recheck, retainedWork } = await admitWireRoute(wire, agent, limits, { ...input, onOpened: (request) => { opened = request; input.onOpened(request); } });
+      const { checked, body, readbackOnly, recheck, retainedWork, delegation } = await admitWireRoute(wire, agent, limits, { ...input, onOpened: (request) => { opened = request; input.onOpened(request); } });
       admitted.set(opened, { checked, retainedWork });
       const assertLive = () => { const code = lapse(opened); if (code !== null) throw new SellerTransportError(code, 408); };
-      return { body, read: isReadRoute(input.path), readbackOnly: () => readbackOnly || expired(opened), recheck, assertLive };
+      return { body, read: isReadRoute(input.path), readbackOnly: () => readbackOnly || expired(opened), recheck, assertLive, delegation };
     },
     sign: async (request, status, text) => {
       if (request.seller !== wire.signer.claim) return undefined;

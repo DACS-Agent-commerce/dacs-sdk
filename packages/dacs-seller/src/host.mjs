@@ -75,12 +75,14 @@ import { createContextWorkRegistry } from './dacs/context-work-registry.mjs';
 import { deliverableJournalFor } from './dacs/deliverable-wallet-journal.mjs';
 import { demDeliveryContextHost, demDeliveryContextVetMode } from './dacs/dem-delivery-context-consumer.mjs';
 import { addressForClaim } from './dacs/demos-claims.mjs';
+import { createExplicitResume } from './dacs/explicit-resume.mjs';
 import { openSellerStages } from './dacs/host-stages.mjs';
 import { assertKitDataFormat } from './dacs/kit-data-format.mjs';
 import { PASSIVE_RETAINED_READ, isDeadRefusedCreate, isProvenUnsignedAbsence } from './dacs/native-dem-delivery-consumer.mjs';
 import { isPaymentEvidenceWalletJournalPair } from './dacs/payment-evidence-wallet-journal.mjs';
 import { publicSignedCreatesFor } from './dacs/public-signed-creates.mjs';
 import { listingPin } from './dacs/purchase-protocol.mjs';
+import { createResumeProofLedger } from './dacs/resume-proof-ledger.mjs';
 import { createContextAdmissionTransaction } from './dacs/seller-admission-transaction.mjs';
 import { createSellerAgent, receiptFeeCeilingsConfig } from './dacs/seller-agent.mjs';
 import { createClosedBootstrapGate } from './dacs/closed-bootstrap-gate.mjs';
@@ -394,6 +396,9 @@ export async function startSellerHost(options) {
     // Stages four and five: the effect history, the host's one effect boundary and the finalized wallet session, under the lock.
     // The stages close the finalized session; the host only reads its payment-evidence members, and only for the production port.
     const { effectBoundary, session } = await stages.finalize({ dataDirectory, stopped: isStopped, stateLock: lock });
+    // Explicit resume proofs are used up once in <dataDirectory>/resume-proofs, made and synced before any request is served.
+    const resumeProofs = createResumeProofLedger({ dataDirectory });
+    await resumeProofs.init();
     const transport = join(dataDirectory, 'transport');
     const journalDirectory = join(dataDirectory, JOURNAL_DIRECTORY);
     if (!existsSync(join(dataDirectory, TRANSPORT_STORE_FILE))) assertJournalHoldsNoAccounting(journalDirectory);
@@ -492,7 +497,8 @@ export async function startSellerHost(options) {
     await DURABLE_SYNC.directory(dataDirectory);
     // The commit answer's signed CREATE comes only from the seller's own anchor journal, never from the caller.
     const publicSignedCreates = publishSignedCreates ? publicSignedCreatesFor(artifact.anchor) : null;
-    const handler = createSellerHttpHandler(agent, { wire, context, listener: { mode: listenerPolicy.mode, expectedHost: listenerPolicy.expectedHost }, publicSignedCreates, now });
+    const handler = createSellerHttpHandler(agent, { wire, context, listener: { mode: listenerPolicy.mode, expectedHost: listenerPolicy.expectedHost }, publicSignedCreates, now,
+      explicitResume: createExplicitResume({ wire, ledger: resumeProofs }) });
     const active = new Set();
     // Connections with no dispatched request cannot be drained: a buyer that
     // stops after a partial request line (or, in tls mode, never finishes its

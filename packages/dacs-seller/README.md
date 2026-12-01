@@ -761,6 +761,18 @@ protects it from one client. Put a proxy with a per-client limiter in front of t
   a broadcast may have been sent. A process killed while the node held the
   first confirmation request leaves no signed CREATE the anchor retains, and
   the resume refuses it `not_resumable`.
+- A job's commitment CREATE withheld that way is sent only by the buyer's explicit
+  resume: a commitment request whose `x-dacs-seller-resume` proof names the CREATE the
+  signed `state` answer's display-only `resumeHint` shows. In the request's job lock the
+  proof is checked, used up once in `<dataDirectory>/resume-proofs/` and matched to that
+  CREATE. Answers: `503 seller_stopped` with cause `explicit_resume_required` (resume after
+  the attempt's 5-minute lease; earlier ones get `503 seller_effect_pending`, proof unused),
+  or with an `explicit_resume_refused:` message (nothing registered); `503
+  operation_uncertain` after registration; `401 explicit_resume_invalid`; `409
+  explicit_resume_mismatch` on discovery, the challenge or a signed read. Other routes
+  ignore it. No new approval is asked, but an `APPROVE` or policy sign line must match the
+  signed CREATE and fees (else `approval_bytes_mismatch`); in policy mode the reopen's
+  confirmation refuses a job CREATE, answering `503 operation_uncertain` with nothing sent.
 - Without the next option, a Deliverable CREATE the capability signed but did
   not broadcast (or that the node dropped) reads back as a plain absence, and the
   order stays held: only the capability's own journal could send it again.
