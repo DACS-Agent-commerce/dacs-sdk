@@ -4,6 +4,8 @@
 // refusal is asserted by its thrown code and by what it left unchanged; every send by the node's broadcasts and confirmations.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readdirSync, statSync } from 'node:fs';
+import { join } from 'node:path';
 import { jsonResponse, ok, setPurchaseAdmission } from './helpers/seller-node-wallet-world.mjs';
 import { assertSentOnce, assertWithheld, copyWithheldState, forkWithheldChild, listingResumeWorld, reopenedWorld, resumePoints, settled, traceResume } from './helpers/seller-withheld-world.mjs';
 import { privateDataDirectory } from './helpers/seller-node-wallet-world.mjs';
@@ -555,4 +557,22 @@ test('a Listing resume killed after its broadcast and before the readback write 
   const read = await w.anchor.readRetained({ logicalAddress: await w.logicalAddress(), artifactKind: 'Listing', fresh: true });
   assert.equal(read.status, 'present', read.reason);
   assert.equal(w.node.broadcasts.length, 1);
+});
+
+test('a copy of a state directory a child left is owner-only throughout, and a child resume over it opens, under a permissive umask', async (t) => {
+  const held = await reheldInChild(t);
+  const umask = process.umask(0o022);
+  let copy;
+  try { copy = copyWithheldState(t, held.pair); } finally { process.umask(umask); }
+  const loose = [];
+  const walk = (directory) => {
+    for (const entry of readdirSync(directory, { withFileTypes: true })) {
+      const path = join(directory, entry.name);
+      if (entry.isDirectory()) { if (statSync(path).mode & 0o077) loose.push(path); walk(path); }
+    }
+  };
+  walk(copy.directory);
+  assert.deepEqual(loose, [], 'every subdirectory of the copy is owner-only');
+  const report = await childReport(t, 'resume', copy);
+  assert.equal(report.refusal, null, `the resume over the copy sends: ${report.refusal?.code}`);
 });

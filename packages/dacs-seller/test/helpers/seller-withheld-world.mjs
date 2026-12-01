@@ -155,11 +155,17 @@ export function resumePoints(events) {
   return { hookRequest: requests.length, stopCheck: before.filter((event) => event === 'stopped').length };
 }
 
-/** Copies the directory and node state a process left into a new private pair. Returns `{ directory, stateDirectory }`. */
+/**
+ * Copies the directory and node state a process left into a new private pair. Returns `{ directory, stateDirectory }`.
+ * The copy's subdirectories are made owner-only whatever the process umask, as the state directory's own are.
+ */
 export function copyWithheldState(t, { directory, stateDirectory }) {
   const copy = { directory: privateDataDirectory(t), stateDirectory: privateDataDirectory(t) };
-  cpSync(directory, copy.directory, { recursive: true });
-  cpSync(join(stateDirectory, NODE_STATE), join(copy.stateDirectory, NODE_STATE));
+  const umask = process.umask(0o077);
+  try {
+    cpSync(directory, copy.directory, { recursive: true });
+    cpSync(join(stateDirectory, NODE_STATE), join(copy.stateDirectory, NODE_STATE));
+  } finally { process.umask(umask); }
   return copy;
 }
 
