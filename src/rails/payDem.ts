@@ -2,7 +2,7 @@ import { types as nodeTypes } from "node:util";
 
 import { hasDefinitiveDemosFailure, type DemosFailedRecordProof } from "../agent/settlementFailure.js";
 import { createPayDemExecutionAuthority } from "./payDemExecutionAuthority.js";
-import type { SettleRequest, SettleResult } from "../agent/runSessionCore.js";
+import type { SettleFailure, SettleRequest, SettleResult, SettleSuccess } from "../agent/runSessionCore.js";
 import { baseUnits } from "../canonical/index.js";
 import {
   snapshotCanonicalJsonRead,
@@ -255,7 +255,7 @@ export interface PayDemSettlementRecoveryContext {
  * the observation so the SDK can compare the chain reader's answer with the
  * exact PC-7 recovery request before a generic idempotency store persists it.
  */
-export interface PayDemReconciledSettlement extends SettleResult {
+export interface PayDemReconciledSettlement extends SettleSuccess {
   amountOs: string;
   /**
    * The reconciler's statement that the node's transaction record for
@@ -281,7 +281,7 @@ export interface PayDemReconciledSettlement extends SettleResult {
  * return `PayDemReconciledFailure` with a permanent class and exact failure
  * proof. Indeterminate or non-final observations must throw.
  */
-export interface PayDemReconciledFailure extends SettleResult {
+export interface PayDemReconciledFailure extends SettleFailure {
   ok: false;
   amountOs: string;
   errorClass: "permanent";
@@ -291,6 +291,20 @@ export interface PayDemReconciledFailure extends SettleResult {
 export type PayDemSettlementReconcile = (
   context: Readonly<PayDemSettlementRecoveryContext>,
 ) => Promise<PayDemReconciledSettlement | PayDemReconciledFailure | null>;
+
+/**
+ * Closed set of transfer states a native client may report. Only `included`
+ * can authorize `bft-final`, and only together with `execution: "executed"`.
+ * Every other token, including `confirmed` and `finalized`, fails closed.
+ * Hostile tokens outside this set are still rejected by the runtime read.
+ */
+export type DemosTransferState =
+  | "included"
+  | "confirmed"
+  | "finalized"
+  | "failed"
+  | "timeout"
+  | "indeterminate";
 
 /** The result of submitting a native transfer and independently observing finality. */
 export interface DemosTransferResult {
@@ -304,7 +318,7 @@ export interface DemosTransferResult {
    * `ok: true` only after the node's transaction record shows the prepared
    * transfer executed (#338).
    */
-  state?: string;
+  state?: DemosTransferState;
   /**
    * `"executed"` when the client read the node's transaction record for the
    * signed hash and it shows the prepared transfer executed at `blockNumber`
@@ -2088,21 +2102,32 @@ function capturePayDemResult(
     throw new DacsError(`${label} failure must not claim settlement finality`);
   }
 
-  return {
-    ok: result.ok,
-    ...(result.errorClass === "permanent" ? { errorClass: "permanent" as const,
-      failureProof: result.failureProof as DemosFailedRecordProof } : {}),
+  const shared = {
     txHash,
     chainId: context.network,
     payer: context.payer,
     payee: context.payee,
-    ...(result.finality === undefined
-      ? {}
-      : { finality: { model: "bft-final" as const } }),
     ...(blockNumber === undefined ? {} : { blockNumber: blockNumber as number }),
-    ...(result.txRefKind === undefined ? {} : { txRefKind: "demos" }),
+    ...(result.txRefKind === undefined ? {} : { txRefKind: "demos" as const }),
     ...(networkFeeOs === undefined ? {} : { networkFeeOs }),
-    ...(recordFeeOs === undefined ? {} : { recordFeeOs }),
+    ...(typeof recordFeeOs === "string" ? { recordFeeOs } : {}),
+  };
+  if (result.ok === true) {
+    return {
+      ok: true,
+      ...shared,
+      finality: { model: "bft-final" },
+    };
+  }
+  return {
+    ok: false,
+    ...shared,
+    ...(result.errorClass === "permanent"
+      ? {
+          errorClass: "permanent" as const,
+          failureProof: result.failureProof as DemosFailedRecordProof,
+        }
+      : {}),
   };
 }
 
@@ -2224,12 +2249,20 @@ function retainedPayDemHash(req: SettleRequest, network: string): string | undef
 }
 
 function publicPayDemResult(result: SettleResult, payee: string): SettleResult {
+  if (result.ok) {
+    return Object.freeze({
+      ...result,
+      ok: true,
+      payee,
+      ...(result.finality === undefined
+        ? {}
+        : { finality: Object.freeze({ ...result.finality }) }),
+    });
+  }
   return Object.freeze({
     ...result,
+    ok: false,
     payee,
-    ...(result.finality === undefined
-      ? {}
-      : { finality: Object.freeze({ ...result.finality }) }),
   });
 }
 

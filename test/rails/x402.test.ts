@@ -146,19 +146,19 @@ describe("termsMatch (§4.1 abort guard, base-unit amounts)", () => {
   test("rejects network mismatch", () => {
     const m = termsMatch(expected, { network: "eip155:8453", payTo: RECIPIENT, amount: "1000000" });
     expect(m.ok).toBe(false);
-    expect(m.reason).toMatch(/network/);
+    if (!m.ok) expect(m.reason).toMatch(/network/);
   });
 
   test("rejects recipient mismatch", () => {
     const m = termsMatch(expected, { network: NETWORK, payTo: "0xdead", amount: "1000000" });
     expect(m.ok).toBe(false);
-    expect(m.reason).toMatch(/recipient/);
+    if (!m.ok) expect(m.reason).toMatch(/recipient/);
   });
 
   test("rejects amount mismatch", () => {
     const m = termsMatch(expected, { network: NETWORK, payTo: RECIPIENT, amount: "9999999" });
     expect(m.ok).toBe(false);
-    expect(m.reason).toMatch(/amount/);
+    if (!m.ok) expect(m.reason).toMatch(/amount/);
   });
 
   test("matches when the asset matches (case-insensitive)", () => {
@@ -175,7 +175,7 @@ describe("termsMatch (§4.1 abort guard, base-unit amounts)", () => {
       { network: NETWORK, payTo: RECIPIENT, amount: "1000000", asset: "DAI" },
     );
     expect(m.ok).toBe(false);
-    expect(m.reason).toMatch(/asset/);
+    if (!m.ok) expect(m.reason).toMatch(/asset/);
   });
 
   test("rejects when the expected asset is set but the 402 omits it", () => {
@@ -184,7 +184,7 @@ describe("termsMatch (§4.1 abort guard, base-unit amounts)", () => {
       { network: NETWORK, payTo: RECIPIENT, amount: "1000000" },
     );
     expect(m.ok).toBe(false);
-    expect(m.reason).toMatch(/asset/);
+    if (!m.ok) expect(m.reason).toMatch(/asset/);
   });
 });
 

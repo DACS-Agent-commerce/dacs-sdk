@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { describe, expect, it, vi } from "vitest";
 
 import { createPayDemExecutionAuthority } from "../../src/rails/payDemExecutionAuthority.js";
-import { payDemSettle, payDemSettleCore } from "../../src/rails/payDem.js";
+import { payDemSettle, payDemSettleCore, type DemosNativeClient } from "../../src/rails/payDem.js";
 
 import type { SettleResult } from "../../src/agent/runSessionCore.js";
 import {
@@ -462,7 +462,7 @@ describe("hasDefinitiveDemosFailure contract limits", () => {
   });
 
   it.each([true, false])("refuses a custom client before transfer (ok=%s)", async (ok) => {
-    const transfer = vi.fn(async () => ({ ok, hash: PROOF.txHash,
+    const transfer = vi.fn<DemosNativeClient["transfer"]>(async () => ({ ok, hash: PROOF.txHash,
       state: ok ? "included" : "failed", execution: "executed" as const,
       blockNumber: PROOF.blockNumber, failureProof: PROOF }));
     await expect(payDemSettleCore({ recipient: PROOF.payee, amount: AMOUNT },
@@ -472,7 +472,7 @@ describe("hasDefinitiveDemosFailure contract limits", () => {
 
   it("refuses a verdict issued by a separate authority", async () => {
     const authority = createPayDemExecutionAuthority();
-    const transfer = vi.fn(async () => authority.attest({ ok: false,
+    const transfer = vi.fn<DemosNativeClient["transfer"]>(async () => authority.attest({ ok: false,
       hash: PROOF.txHash, state: "failed", failureProof: PROOF,
       blockNumber: PROOF.blockNumber }));
     const client = authority.register({ address: PROOF.payer, transfer });

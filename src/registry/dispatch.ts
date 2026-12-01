@@ -1,5 +1,6 @@
 import { types as nodeTypes } from "node:util";
 
+import { assertNever } from "../assertNever.js";
 import { DacsError } from "../errors.js";
 import { snapshotCanonicalJsonRead } from "../canonical/snapshot.js";
 import type { SettleRequest, SettleResult } from "../agent/runSessionCore.js";
@@ -19,6 +20,7 @@ import {
   isAuthenticatedRailDefinition,
   type AuthenticatedRailDefinition,
 } from "./resolve.js";
+import type { RailType } from "./types.js";
 
 /**
  * Dispatch an authenticated DACS-4 RailDefinition to a concrete executor by
@@ -408,9 +410,23 @@ function captureAvailabilityPolicy(
  * must not let a caller swap a destination, key, debit cap, or recovery store
  * after dispatch has begun.
  */
+const DISPATCH_RAIL_TYPES = {
+  "evm-erc20": true,
+  "solana-spl": true,
+  "cross-chain-htlc": true,
+  "cross-chain-liquidity-tank": true,
+  ap2: true,
+  x402: true,
+  "demos-native": true,
+} as const satisfies Record<RailType, true>;
+
+function isDispatchRailType(value: string): value is RailType {
+  return Object.hasOwn(DISPATCH_RAIL_TYPES, value);
+}
+
 function captureDispatchOptions(
   opts: RailDispatchOptions,
-  railType: string,
+  railType: RailType,
 ): Readonly<CapturedRailDispatchOptions> {
   const availabilityPolicy = captureAvailabilityPolicy(opts);
   const payment = capturePaymentCoordinates(opts);
@@ -419,7 +435,8 @@ function captureDispatchOptions(
     payment,
   };
 
-  if (railType === "x402") {
+  switch (railType) {
+  case "x402": {
     const fetchImpl = optionalDispatchMethod<typeof fetch>(
       opts,
       "fetchImpl",
@@ -445,7 +462,7 @@ function captureDispatchOptions(
       ),
     });
   }
-  if (railType === "evm-erc20") {
+  case "evm-erc20":
     return Object.freeze({
       ...common,
       evmPrivateKey: optionalDispatchValue<string>(
@@ -459,8 +476,7 @@ function captureDispatchOptions(
         "EVM rail RPC URL",
       ),
     });
-  }
-  if (railType === "demos-native") {
+  case "demos-native": {
     const payDem = optionalDispatchValue<NonNullable<RailDispatchOptions["payDem"]>>(
       opts,
       "payDem",
@@ -532,7 +548,14 @@ function captureDispatchOptions(
       ...(capturedPayDem === undefined ? {} : { payDem: capturedPayDem }),
     });
   }
-  return Object.freeze(common);
+  case "solana-spl":
+  case "ap2":
+  case "cross-chain-htlc":
+  case "cross-chain-liquidity-tank":
+    return Object.freeze(common);
+  default:
+    return assertNever(railType, "rail dispatch options");
+  }
 }
 
 function requiredCoordinate(
@@ -625,10 +648,11 @@ export async function settleFromRail(
   ) {
     throw new DacsError("authenticated rail descriptor has an invalid shape");
   }
-  const capturedOptions = captureDispatchOptions(
-    opts,
-    capturedDescriptor.railType,
-  );
+  if (!isDispatchRailType(capturedDescriptor.railType)) {
+    throw new DacsError("authenticated rail descriptor has an invalid rail type");
+  }
+  const railType = capturedDescriptor.railType;
+  const capturedOptions = captureDispatchOptions(opts, railType);
   await enforceAvailability(
     descriptor,
     capturedOptions.availabilityPolicy,
@@ -639,7 +663,7 @@ export async function settleFromRail(
     phaseHandler: capturedDescriptor.phaseHandler,
   });
   const payment = capturedOptions.payment;
-  switch (capturedDescriptor.railType) {
+  switch (railType) {
     case "x402": {
       if (
         capturedDescriptor.asset.kind !== "erc20" ||
@@ -832,9 +856,14 @@ export async function settleFromRail(
           : { reconcile }),
       }));
     }
-    default:
+    case "solana-spl":
+    case "ap2":
+    case "cross-chain-htlc":
+    case "cross-chain-liquidity-tank":
       throw new DacsError(
-        `rail type "${capturedDescriptor.railType}" is valid but not implemented by this SDK dispatch surface`,
+        `rail type "${railType}" is valid but not implemented by this SDK dispatch surface`,
       );
+    default:
+      return assertNever(railType, "rail dispatch");
   }
 }

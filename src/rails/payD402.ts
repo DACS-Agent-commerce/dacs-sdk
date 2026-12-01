@@ -81,6 +81,14 @@ function sameAmount(a: string, b: string): boolean {
   }
 }
 
+function positiveBaseUnits(value: string): boolean {
+  try {
+    return BigInt(value) > 0n;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * DACS §4.1 abort guard for D402: the 402's offered terms MUST match the
  * negotiated agreement. Recipient compared case-insensitively; amount compared
@@ -91,11 +99,17 @@ function sameAmount(a: string, b: string): boolean {
 export function termsMatchD402(
   expected: { recipient: string; amount: string },
   offered: { recipient: string; amount: string },
-): { ok: boolean; reason?: string } {
+): { ok: true } | { ok: false; reason: string } {
   if (offered.recipient.trim().toLowerCase() !== expected.recipient.trim().toLowerCase()) {
     return {
       ok: false,
       reason: `recipient mismatch: 402 says ${offered.recipient}, agreement says ${expected.recipient}`,
+    };
+  }
+  if (!positiveBaseUnits(expected.amount) || !positiveBaseUnits(offered.amount)) {
+    return {
+      ok: false,
+      reason: `amount must be a positive base-unit integer: 402 says ${offered.amount}, agreement says ${expected.amount}`,
     };
   }
   if (!sameAmount(offered.amount, expected.amount)) {
@@ -186,14 +200,16 @@ export async function payD402SettleCore(
   //    rather than an unverifiable "success".
   const result = await client.settle(payment);
   const txHash = (result?.hash ?? "").trim();
-
-  return {
-    ok: result?.success === true && txHash.length > 0,
+  const identity = {
     txHash,
     chainId: params.network,
     payer: payerAddress,
     payee: requirement.recipient,
   };
+  if (result?.success === true && txHash.length > 0) {
+    return { ok: true, ...identity };
+  }
+  return { ok: false, ...identity };
 }
 
 /**

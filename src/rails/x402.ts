@@ -111,6 +111,14 @@ function sameAmount(a: string, b: string): boolean {
   }
 }
 
+function positiveBaseUnits(value: string): boolean {
+  try {
+    return BigInt(value) > 0n;
+  } catch {
+    return false;
+  }
+}
+
 function chainIdFromCaip2(network: string): number {
   const match = /^eip155:([1-9][0-9]*)$/.exec(network);
   if (!match) {
@@ -207,7 +215,7 @@ export function termsMatch(
     amount: string;
     asset?: string;
   },
-): { ok: boolean; reason?: string } {
+): { ok: true } | { ok: false; reason: string } {
   if (offered.network !== expected.network) {
     return {
       ok: false,
@@ -218,6 +226,12 @@ export function termsMatch(
     return {
       ok: false,
       reason: `recipient mismatch: 402 says ${offered.payTo}, agreement says ${expected.recipientEvm}`,
+    };
+  }
+  if (!positiveBaseUnits(expected.amount) || !positiveBaseUnits(offered.amount)) {
+    return {
+      ok: false,
+      reason: `amount must be a positive base-unit integer: 402 says ${offered.amount}, agreement says ${expected.amount}`,
     };
   }
   if (!sameAmount(offered.amount, expected.amount)) {

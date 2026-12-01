@@ -309,6 +309,9 @@ export {
   type SessionTerms,
   type SettleRequest,
   type SettleResult,
+  type SettleSuccess,
+  type SettleFailure,
+  type SettlementTxRefKind,
   type SettlementRecoveryAttempt,
 } from "./runSessionCore.js";
 export {

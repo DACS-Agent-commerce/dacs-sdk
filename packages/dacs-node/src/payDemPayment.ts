@@ -212,6 +212,12 @@ export class DacsPayDemBuyerPaymentError extends Error {
   }
 }
 
+function withoutExecution(value: Record<string, unknown>): Record<string, unknown> {
+  const copy: Record<string, unknown> = { ...value };
+  delete copy["execution"];
+  return copy;
+}
+
 function plainObject(value: unknown): value is Record<string, unknown> {
   if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
   try {
@@ -916,11 +922,10 @@ export function createDacsPayDemBuyerPaymentTrackV1(
             );
           }
           await beginEffect;
-          if (!plainObject(raw) || raw.execution !== "executed") {
+          if (!plainObject(raw) || raw["execution"] !== "executed") {
             throw new DacsPayDemBuyerPaymentError("pay-dem-chain-execution-unconfirmed");
           }
-          const { execution: _execution, ...settlementData } = raw;
-          settlement = captureSettlement(settlementData, payment);
+          settlement = captureSettlement(withoutExecution(raw), payment);
           await claim!.permit.settle(walletSettlement(payment, settlement));
           await options.publishNotice({
             notice: createDacsPayDemPaymentNoticeV1(payment, settlement),

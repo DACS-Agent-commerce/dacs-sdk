@@ -38,7 +38,7 @@ function fakeClient(
       self.sent = args;
       return (
         over.result ?? {
-          ok: true,
+          ok: true as const,
           state: "included",
           execution: "executed",
           hash: TX_HASH,
@@ -296,7 +296,7 @@ describe("payDemSettleCore (§9.5.9 native DEM)", () => {
   test("canonicalizes an optional 0x-prefixed uppercase Demos hash", async () => {
     const client = fakeClient({
       result: {
-        ok: true,
+        ok: true as const,
         state: "included",
         execution: "executed",
         hash: `0x${TX_HASH.toUpperCase()}`,
@@ -304,7 +304,7 @@ describe("payDemSettleCore (§9.5.9 native DEM)", () => {
       },
     });
     await expect(payDemSettleCore(params(), client)).resolves.toMatchObject({
-      ok: true,
+      ok: true as const,
       txHash: TX_HASH,
     });
   });
@@ -339,7 +339,7 @@ describe("payDemSettleCore (§9.5.9 native DEM)", () => {
     // success; the core must not mint bft-final evidence from it.
     const client = fakeClient({
       result: {
-        ok: true,
+        ok: true as const,
         state: "included",
         hash: TX_HASH,
         blockNumber: 7,
@@ -366,7 +366,7 @@ describe("payDemSettleCore (§9.5.9 native DEM)", () => {
     expect([...TERMINAL_INCLUDED]).toEqual(["included"]);
     const client = fakeClient({
       result: {
-        ok: true,
+        ok: true as const,
         state: "included",
         execution: "executed",
         hash: TX_HASH,
@@ -374,7 +374,7 @@ describe("payDemSettleCore (§9.5.9 native DEM)", () => {
       },
     });
     await expect(payDemSettleCore(params(), client)).resolves.toMatchObject({
-      ok: true,
+      ok: true as const,
       finality: { model: "bft-final" },
       blockNumber: 7,
     });
@@ -384,7 +384,13 @@ describe("payDemSettleCore (§9.5.9 native DEM)", () => {
     "fails closed for non-normative terminal state %s",
     async (state) => {
       const client = fakeClient({
-        result: { ok: true, state, execution: "executed", hash: TX_HASH, blockNumber: 7 },
+        result: {
+          ok: true as const,
+          state: state as DemosTransferResult["state"],
+          execution: "executed",
+          hash: TX_HASH,
+          blockNumber: 7,
+        },
       });
       const res = await payDemSettleCore(params(), client);
       expect(res.ok).toBe(false);
@@ -398,7 +404,7 @@ describe("payDemSettleCore (§9.5.9 native DEM)", () => {
     try {
       const client = fakeClient({
         result: {
-          ok: true,
+          ok: true as const,
           state: "confirmed",
           execution: "executed",
           hash: TX_HASH,
@@ -428,13 +434,13 @@ describe("payDemSettleCore (§9.5.9 native DEM)", () => {
     input.network = "substituted-network";
     client.address = "substituted-payer";
     client.transfer = async () => ({
-      ok: true,
+      ok: true as const,
       state: "included",
       hash: "substituted-hash",
       blockNumber: 99,
     });
     response.resolve({
-      ok: true,
+      ok: true as const,
       state: "included",
       execution: "executed",
       hash: TX_HASH,
@@ -454,12 +460,12 @@ describe("payDemSettleCore (§9.5.9 native DEM)", () => {
       readonly address = PAYER;
       readonly calls: bigint[] = [];
 
-      async transfer(args: { to: string; amountOs: bigint }) {
+      async transfer(args: { to: string; amountOs: bigint }): Promise<DemosTransferResult> {
         this.calls.push(args.amountOs);
         return {
           ok: true,
           state: "included",
-          execution: "executed" as const,
+          execution: "executed",
           hash: TX_HASH,
           blockNumber: 12,
         };
@@ -475,7 +481,7 @@ describe("payDemSettleCore (§9.5.9 native DEM)", () => {
     });
 
     await expect(payDemSettleCore(params(), client)).resolves.toMatchObject({
-      ok: true,
+      ok: true as const,
       txHash: TX_HASH,
     });
     expect(poison).not.toHaveBeenCalled();
@@ -631,14 +637,14 @@ describe("payDemSettle (runSession seam bridge — §9.5.9 DEM→OS conversion, 
       const log = createInMemorySettlementLog();
       const putOutcome = vi.spyOn(log, "putOutcome");
       const submit = vi.fn(async () => ({
-        ok: true,
+        ok: true as const,
         txHash: TX_HASH,
         chainId: "demos",
         payer: PAYER,
         payee: SELLER_HEX,
         finality: { model: "bft-final" },
         blockNumber: 42,
-        txRefKind: "demos",
+        txRefKind: "demos" as const,
         ...(execution === undefined ? {} : { execution }),
       }));
       const rail = { address: PAYER, settle: submit } as unknown as PayDemRail;
@@ -687,14 +693,14 @@ describe("payDemSettle (runSession seam bridge — §9.5.9 DEM→OS conversion, 
     const store = createIdempotencyStore(createInMemorySettlementLog());
     await payDemSettle(rail, { network: "demos" }, { store })(req());
     const reconcile = vi.fn(async (context) => ({
-      ok: true,
+      ok: true as const,
       txHash: TX_HASH,
       chainId: context.network,
       payer: context.payer,
       payee: context.payee,
       finality: { model: "bft-final" as const },
       blockNumber: 4242,
-      txRefKind: "demos",
+      txRefKind: "demos" as const,
       amountOs: context.amountOs,
       execution: "executed" as const,
     }));
@@ -718,14 +724,14 @@ describe("payDemSettle (runSession seam bridge — §9.5.9 DEM→OS conversion, 
       /does not match the authoritative reconciled transaction/],
     ["when reconciliation does not attest execution (#338)",
       async (context: PayDemSettlementRecoveryContext) => ({
-        ok: true,
+        ok: true as const,
         txHash: TX_HASH,
         chainId: context.network,
         payer: context.payer,
         payee: context.payee,
         finality: { model: "bft-final" as const },
         blockNumber: 4242,
-        txRefKind: "demos",
+        txRefKind: "demos" as const,
         amountOs: context.amountOs,
       }),
       /does not attest that the transaction record shows the transfer executed/],
@@ -749,14 +755,14 @@ describe("payDemSettle (runSession seam bridge — §9.5.9 DEM→OS conversion, 
       : reconciled === undefined
         ? undefined
         : vi.fn(async (context: PayDemSettlementRecoveryContext) => ({
-            ok: true,
+            ok: true as const,
             txHash: TX_HASH,
             chainId: context.network,
             payer: context.payer,
             payee: context.payee,
             finality: { model: "bft-final" as const },
             blockNumber: 4242,
-            txRefKind: "demos",
+            txRefKind: "demos" as const,
             amountOs: context.amountOs,
             execution: "executed" as const,
             ...reconciled,
@@ -852,14 +858,14 @@ describe("payDemSettle (runSession seam bridge — §9.5.9 DEM→OS conversion, 
       }),
     };
     const reconcile = vi.fn(async (context) => ({
-      ok: true,
+      ok: true as const,
       txHash: TX_HASH,
       chainId: context.network,
       payer: context.payer,
       payee: context.payee,
       finality: { model: "bft-final" as const },
       blockNumber: 95563,
-      txRefKind: "demos",
+      txRefKind: "demos" as const,
       amountOs: context.amountOs,
       execution: "executed" as const,
     }));
@@ -876,10 +882,10 @@ describe("payDemSettle (runSession seam bridge — §9.5.9 DEM→OS conversion, 
 
     const key = "demos-native:DEM:job-restart:3";
     expect(recovered).toMatchObject({
-      ok: true,
+      ok: true as const,
       txHash: TX_HASH,
       blockNumber: 95563,
-      txRefKind: "demos",
+      txRefKind: "demos" as const,
     });
     expect(recovered).not.toHaveProperty("execution");
     expect(transfers).toBe(1);
@@ -980,14 +986,14 @@ describe("payDemSettle (runSession seam bridge — §9.5.9 DEM→OS conversion, 
     };
     const reconcile = vi.fn(async (context) => {
       const reconciled: Record<string, unknown> = {
-        ok: true,
+        ok: true as const,
         txHash: TX_HASH,
         chainId: context.network,
         payer: context.payer,
         payee: context.payee,
         finality: { model: "bft-final" as const },
         blockNumber: 9,
-        txRefKind: "demos",
+        txRefKind: "demos" as const,
         amountOs: context.amountOs,
         execution: "executed" as const,
         ...override,
@@ -1060,14 +1066,14 @@ describe("payDemSettle (runSession seam bridge — §9.5.9 DEM→OS conversion, 
       }),
     };
     const reconcile = vi.fn(async (context: PayDemSettlementRecoveryContext) => ({
-      ok: true,
+      ok: true as const,
       txHash: TX_HASH,
       chainId: context.network,
       payer: context.payer,
       payee: context.payee,
       finality: { model: "bft-final" as const },
       blockNumber: 9,
-      txRefKind: "demos",
+      txRefKind: "demos" as const,
       amountOs: context.amountOs,
       ...execution,
     }));
@@ -1094,14 +1100,14 @@ describe("payDemSettle (runSession seam bridge — §9.5.9 DEM→OS conversion, 
       amount: "1",
     });
     await createIdempotencyStore(log).once(key, bindingFor(originalRequest), async () => ({
-        ok: true,
+        ok: true as const,
         txHash: TX_HASH,
         chainId: "demos",
         payer: PAYER,
         payee: SELLER_HEX,
         finality: { model: "bft-final" },
         blockNumber: 7,
-        txRefKind: "demos",
+        txRefKind: "demos" as const,
       }));
     const rail: PayDemRail = {
       address: PAYER,
@@ -1110,14 +1116,14 @@ describe("payDemSettle (runSession seam bridge — §9.5.9 DEM→OS conversion, 
       }),
     };
     const reconcile = vi.fn(async (context) => ({
-      ok: true,
+      ok: true as const,
       txHash: OTHER_TX_HASH,
       chainId: context.network,
       payer: context.payer,
       payee: context.payee,
       finality: { model: "bft-final" as const },
       blockNumber: 7,
-      txRefKind: "demos",
+      txRefKind: "demos" as const,
       amountOs: context.amountOs,
       execution: "executed" as const,
     }));
@@ -1141,14 +1147,14 @@ describe("payDemSettle (runSession seam bridge — §9.5.9 DEM→OS conversion, 
     const rail: PayDemRail = {
       address: PAYER,
       settle: vi.fn(async (input) => ({
-        ok: true,
+        ok: true as const,
         txHash: TX_HASH,
         chainId: input.network ?? "demos",
         payer: PAYER,
         payee: input.recipient,
         finality: { model: "provider-receipt" },
         blockNumber: 1,
-        txRefKind: "demos",
+        txRefKind: "demos" as const,
       })),
     } as unknown as PayDemRail;
 
@@ -1170,14 +1176,14 @@ describe("payDemSettle (runSession seam bridge — §9.5.9 DEM→OS conversion, 
       }),
     };
     const cached = {
-      ok: true,
+      ok: true as const,
       txHash: TX_HASH,
       chainId: "demos",
       payer: PAYER,
       payee: SELLER_HEX,
       finality: { model: "provider-receipt" as const },
       blockNumber: 1,
-      txRefKind: "demos",
+      txRefKind: "demos" as const,
     };
     const store = {
       once: vi.fn(async () => cached as unknown as SettleResult),
@@ -1212,7 +1218,7 @@ describe("payDemSettle (runSession seam bridge — §9.5.9 DEM→OS conversion, 
       address: PAYER,
       async settle(input) {
         return {
-          ok: true,
+          ok: true as const,
           execution: "executed",
           txHash: TX_HASH,
           chainId: input.network ?? "demos",
@@ -1220,7 +1226,7 @@ describe("payDemSettle (runSession seam bridge — §9.5.9 DEM→OS conversion, 
           payee: input.recipient,
           finality: { model: "bft-final" },
           blockNumber: 1,
-          txRefKind: "demos",
+          txRefKind: "demos" as const,
         };
       },
     };
@@ -1228,7 +1234,7 @@ describe("payDemSettle (runSession seam bridge — §9.5.9 DEM→OS conversion, 
     await expect(payDemSettle(rail, { network: "demos" }, {
       store: new ClassStore(),
     })(req({ jobId: "job-class-store" }))).resolves.toMatchObject({
-      ok: true,
+      ok: true as const,
       txHash: TX_HASH,
     });
   });

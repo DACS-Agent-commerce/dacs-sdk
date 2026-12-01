@@ -5,35 +5,50 @@ import type {
   VerifyResult,
 } from "../artifacts/types.js";
 import { isVerifyResult } from "../artifacts/validators.js";
+import { assertNever } from "../assertNever.js";
 import { DacsError } from "../errors.js";
 
-const DECISIONS = new Set<unknown>([
-  "pass",
-  "fail",
-  "indeterminate",
-  "error",
-]);
+const DECISIONS = {
+  pass: "pass",
+  fail: "fail",
+  indeterminate: "indeterminate",
+  error: "error",
+} as const satisfies Record<VerificationDecision, VerificationDecision>;
 
-const METHODS = new Set<unknown>([
-  "verifiable-credential",
-  "tlsnotary",
-  "zktls",
-  "consensus-backed-proxy",
-  "oauth-attested",
-  "evm-rpc",
-  "domain-tls-control",
-  "self-signed",
-  "demos-gcr-domain",
-]);
+const METHODS = {
+  "verifiable-credential": true,
+  tlsnotary: true,
+  zktls: true,
+  "consensus-backed-proxy": true,
+  "oauth-attested": true,
+  "evm-rpc": true,
+  "domain-tls-control": true,
+  "self-signed": true,
+  "demos-gcr-domain": true,
+} as const satisfies Record<VerificationMethodKind, true>;
+
+function exhaustVerificationDecision(
+  decision: VerificationDecision,
+): VerificationDecision {
+  switch (decision) {
+    case "pass":
+    case "fail":
+    case "indeterminate":
+    case "error":
+      return decision;
+    default:
+      return assertNever(decision, "verification decision");
+  }
+}
 
 /** DACS-2 §7.5.1 CM-4 closed decision classifier. */
 export function classifyVerificationDecision(
   value: unknown,
 ): VerificationDecision {
-  if (!DECISIONS.has(value)) {
+  if (typeof value !== "string" || !Object.hasOwn(DECISIONS, value)) {
     throw new DacsError("unknown DACS-2 verification decision");
   }
-  return value as VerificationDecision;
+  return exhaustVerificationDecision(DECISIONS[value as VerificationDecision]);
 }
 
 /**
@@ -48,7 +63,7 @@ export function isVerifyResultForMethod(
   expectedMethod: VerificationMethodKind,
 ): value is VerifyResult {
   return (
-    METHODS.has(expectedMethod) &&
+    Object.hasOwn(METHODS, expectedMethod) &&
     isVerifyResult(value) &&
     value.method === expectedMethod
   );

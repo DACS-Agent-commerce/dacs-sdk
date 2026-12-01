@@ -28,6 +28,7 @@ import {
   type VerifyComponentSignatureDeps,
 } from "../artifacts/signatures.js";
 import { ed25519Verify, publicKeyFromRaw, signedBytes } from "../crypto/index.js";
+import { assertNever } from "../assertNever.js";
 import { DacsError } from "../errors.js";
 import {
   assertDemosCciResponseBounds,
@@ -716,6 +717,26 @@ function reasonFor(decision: VerificationDecision): string {
       return "authority response was inconclusive";
     case "error":
       return "verification could not complete";
+    default:
+      return assertNever(decision, "verification decision");
+  }
+}
+
+function verifyResultFields(
+  decision: VerificationDecision,
+  fields: Omit<VerifyResult, "signature" | "decision">,
+): Omit<VerifyResult, "signature"> {
+  switch (decision) {
+    case "pass":
+      return { ...fields, decision: "pass" };
+    case "fail":
+      return { ...fields, decision: "fail" };
+    case "indeterminate":
+      return { ...fields, decision: "indeterminate" };
+    case "error":
+      return { ...fields, decision: "error" };
+    default:
+      return assertNever(decision, "verification decision");
   }
 }
 
@@ -2790,10 +2811,18 @@ async function executeVetMethod(
             selectedRequirement,
           );
           break;
-        default:
+        case "verifiable-credential":
+        case "tlsnotary":
+        case "zktls":
+        case "oauth-attested":
+        case "evm-rpc":
+        case "domain-tls-control":
+        case "demos-gcr-domain":
           throw new DacsError(
             `unsupported current verification method: ${selectedMethod.kind}`,
           );
+        default:
+          assertNever(selectedMethod, "verification method");
       }
       if (outcome.fetchedAt < methodStartedAt) {
         throw new DacsError(
@@ -2908,19 +2937,18 @@ async function produceDurableVetResult(
 
   if (checkpoint.stage === "method-complete") {
     const outcome = checkpoint.methodOutcome;
-    const unsignedResult: Omit<VerifyResult, "signature"> = {
+    const unsignedResult = verifyResultFields(outcome.decision, {
       resultVersion: "1",
       scheme: context.scheme,
       identifier: context.identifier,
       recipeVersion: req.recipe.recipeVersion,
       method: selectedMethod.kind,
-      decision: outcome.decision,
       reason: reasonFor(outcome.decision),
       attestation: outcome.attestation,
       ...(outcome.data ? { data: outcome.data } : {}),
       fetchedAt: outcome.fetchedAt,
       verifiedAt: outcome.verifiedAt,
-    };
+    });
     const unsignedResultHash = contentHash(
       unsignedResult as unknown as Record<string, unknown>,
     );

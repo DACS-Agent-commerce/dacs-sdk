@@ -366,14 +366,12 @@ export type VerificationMethodKind =
 /** DACS-2 §7.5 signature over the current VerifyResult signed scope. */
 export type VerifyResultSignature = ComponentSignature;
 
-/** DACS-2 §7.5 current, signed per-method authority result. */
-export interface VerifyResult {
+interface VerifyResultFields {
   resultVersion: "1";
   scheme: string;
   identifier: string;
   recipeVersion: number;
   method: VerificationMethodKind;
-  decision: VerificationDecision;
   reason: string;
   attestation: AttestationRef;
   data?: Record<string, unknown>;
@@ -382,6 +380,18 @@ export interface VerifyResult {
   validUntil?: number;
   signature: VerifyResultSignature;
 }
+
+/**
+ * DACS-2 §7.5 current, signed per-method authority result.
+ * `decision` is the discriminant: a switch must handle pass, fail,
+ * indeterminate, and error.
+ */
+export type VerifyResult = VerifyResultFields & (
+  | { decision: "pass" }
+  | { decision: "fail" }
+  | { decision: "indeterminate" }
+  | { decision: "error" }
+);
 
 /** DACS-2 §7.7 advisory signal. It never participates in aggregation. */
 export interface SupplementarySignal {

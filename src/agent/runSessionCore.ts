@@ -159,30 +159,44 @@ export interface SettlementRecoveryAttempt {
   ok: boolean;
 }
 
-export interface SettleResult {
-  ok: boolean;
-  /** Permanent only with a bound terminal-failure proof; never permits rebroadcast. */
-  errorClass?: "permanent";
-  failureProof?: DemosFailedRecordProof;
+/**
+ * Transaction-reference kind a rail may stamp on {@link SettleResult}.
+ * `payment` is the legacy default when a rail omits a current {@link ChainTxRef}.
+ */
+export type SettlementTxRefKind = ChainTxRef["kind"] | "payment";
+
+const SETTLEMENT_TX_REF_KINDS = {
+  payment: true,
+  evm: true,
+  "evm-event": true,
+  solana: true,
+  "solana-instruction": true,
+  demos: true,
+  "storage-program": true,
+  ap2: true,
+  "ap2-sr3": true,
+  x402: true,
+  "x402-event": true,
+  "htlc-lock": true,
+  "htlc-reveal": true,
+  "htlc-claim": true,
+  "htlc-refund": true,
+  "liquidity-tank": true,
+} as const satisfies Record<SettlementTxRefKind, true>;
+
+function isSettlementTxRefKind(value: string): value is SettlementTxRefKind {
+  return Object.hasOwn(SETTLEMENT_TX_REF_KINDS, value);
+}
+
+interface SettleResultBase {
   txHash: string;
   chainId: string;
   payer: string;
   payee: string;
-  /**
-   * Rail-specific finality (§9.5.x / PC-6). When a rail knows the finality model
-   * it settled under, it reports it here and runSessionCore records it on the
-   * evidence instead of the default provider-receipt. E.g. §9.5.9 pay-dem →
-   * `{ model: "bft-final" }`. Omit for a receipt-confirmed rail.
-   */
-  finality?: SettlementFinalityParameters;
   /** Block/ledger height the settlement landed at, when the rail reports it (§9.5.9 `demos`). */
   blockNumber?: number;
   /** The txRef kind the rail's tx is (e.g. §9.5.9 `demos`); defaults to `payment`. */
-  txRefKind?: string;
-  /** Exact DACS-4 transaction/event reference for current rail producers. */
-  txRef?: ChainTxRef;
-  /** Authoritative rail finality observation time, not local wall-clock time. */
-  finalityObservedAt?: number;
+  txRefKind?: SettlementTxRefKind;
   /** Authenticated native DEM network fee the chain debited from the payer, in integer OS. */
   networkFeeOs?: string;
   /**
@@ -190,6 +204,24 @@ export interface SettleResult {
    * only with `networkFeeOs`. It can differ from what the chain debits (#604).
    */
   recordFeeOs?: string;
+}
+
+/** Successful rail settlement. Finality evidence is legal only on this arm. */
+export interface SettleSuccess extends SettleResultBase {
+  ok: true;
+  errorClass?: never;
+  failureProof?: never;
+  /**
+   * Rail-specific finality (§9.5.x / PC-6). When a rail knows the finality model
+   * it settled under, it reports it here and runSessionCore records it on the
+   * evidence instead of the default provider-receipt. E.g. §9.5.9 pay-dem →
+   * `{ model: "bft-final" }`. Omit for a receipt-confirmed rail.
+   */
+  finality?: SettlementFinalityParameters;
+  /** Exact DACS-4 transaction/event reference for current rail producers. */
+  txRef?: ChainTxRef;
+  /** Authoritative rail finality observation time, not local wall-clock time. */
+  finalityObservedAt?: number;
   /** Durable raw x402 settlement-response input used to re-derive its receipt hash. */
   x402Receipt?: {
     protocolVersion: "2";
@@ -198,6 +230,25 @@ export interface SettleResult {
     paymentReceiptHash: string;
   };
 }
+
+/**
+ * Failed or indeterminate rail settlement. A permanent class requires a bound
+ * terminal-failure proof and never permits rebroadcast. Success-only finality
+ * evidence is excluded so a failure cannot be read as settled.
+ */
+export interface SettleFailure extends SettleResultBase {
+  ok: false;
+  /** Permanent only with a bound terminal-failure proof; never permits rebroadcast. */
+  errorClass?: "permanent";
+  failureProof?: DemosFailedRecordProof;
+  finality?: never;
+  txRef?: never;
+  finalityObservedAt?: never;
+  x402Receipt?: never;
+}
+
+/** Closed settlement outcome. Switch on `ok` and sink the remainder with `never`. */
+export type SettleResult = SettleSuccess | SettleFailure;
 
 /**
  * Result of resolving whether a session artifact is already anchored, for resume
@@ -1005,8 +1056,7 @@ function snapshotSettleResult(value: unknown, label: string): SettleResult {
         (result.blockNumber as number) < 0)) ||
     (result.txRefKind !== undefined &&
       (typeof result.txRefKind !== "string" ||
-        result.txRefKind.length === 0 ||
-        result.txRefKind.trim() !== result.txRefKind))
+        !isSettlementTxRefKind(result.txRefKind)))
   ) {
     throw new CounterpartyError(`${label} returned a malformed result`);
   }
