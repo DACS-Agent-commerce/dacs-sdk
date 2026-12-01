@@ -30,6 +30,11 @@ import {
   SubstrateError,
   UnsupportedCapabilityError,
 } from "../errors.js";
+import { settlementKey } from "../rails/idempotency.js";
+import {
+  assertCrossProcessSettlementClaim,
+  holdingSettlementClaim,
+} from "../rails/settlementClaimFs.js";
 import {
   sessionRecordShapeViolation,
   type CheckpointClaimResult,
@@ -426,6 +431,16 @@ export interface SessionDeps {
    * Fully additive: with no store wired the session behaves exactly as before.
    */
   sessionStore?: SessionStore;
+  /**
+   * Shared directory for the cross-process settlement claim (#1407).
+   * A missing session store, or a store private to this process, is not a
+   * claim another process can see. When this directory is set, a second OS
+   * process targeting the same settlement key observes the winner and does
+   * not call `settle` or `resumeSettlement`. `null` means no shared store is
+   * available: this session refuses to send. Omit for the historical
+   * single-process path.
+   */
+  settlementClaimDirectory?: string | null;
 }
 
 export interface SessionResult {
@@ -2013,7 +2028,32 @@ function captureSessionDeps(input: SessionDeps): Readonly<SessionDeps> {
     ),
     trustListing: trustListing as boolean | undefined,
     sessionStore,
+    settlementClaimDirectory: captureSettlementClaimDirectory(
+      stableDataProperty(
+        input,
+        "settlementClaimDirectory",
+        "deps.settlementClaimDirectory",
+      ),
+    ),
   });
+}
+
+function captureSettlementClaimDirectory(
+  value: unknown,
+): string | null | undefined {
+  if (value === undefined) return undefined;
+  if (value === null) return null;
+  if (
+    typeof value === "string" &&
+    value.length > 0 &&
+    value.trim() === value &&
+    !value.includes("\0")
+  ) {
+    return value;
+  }
+  throw new DacsError(
+    "deps.settlementClaimDirectory must be a non-empty path or null",
+  );
 }
 
 function deepFreezeJson<T extends object>(value: T): Readonly<T> {
@@ -4228,6 +4268,8 @@ async function runSessionCoreWithFence(
    * claim: a staggered worker can load the revision written by the first worker
    * and append a second intent while payment is still in flight. The store-level
    * primitive rejects any unresolved prior intent regardless of revision.
+   * With no session store this returns claimed. That result is process-local;
+   * the cross-process fence in front of `settle` is `settlementClaimDirectory`.
    */
   const claimSettlement = async (
     data: Record<string, string | number | boolean>,
@@ -4577,49 +4619,72 @@ async function runSessionCoreWithFence(
       if (prior.status !== "absent") {
         settlement = await acceptRecordedOutcome(prior);
       } else {
-        // CLAIM the settlement phase via the intent checkpoint's atomic CAS, AND
-        // write-ahead the intent, BEFORE the irreversible payment. A lost claim
-        // means a concurrent worker already advanced this phase — abort rather than
-        // settle twice (#67). (When no store is wired this always claims.)
-        const claim = await claimSettlement({ ...expectedSettlementBinding });
-        if (claim.status === "completed") {
-          settlement = await acceptRecordedOutcome(claim.outcome);
-        } else if (claim.status === "held") {
-          // PC-7 recovery: this seam is explicitly contracted to reuse the original
-          // rail idempotency binding, adopt a landed payment, and resubmit only when
-          // the rail proves no payment landed. It is safe where ordinary `settle`
-          // would be an unproven second submission.
-          settlement = await recoverRailOutcome("unresolved settlement intent");
-        } else {
+        // #1407: a private session store cannot see another process. Acquire
+        // the shared claim before session claim, settle, or resume. The loser
+        // throws here and never reaches signing. No directory keeps the
+        // historical single-process path; null refuses to send.
+        const claimGate = await assertCrossProcessSettlementClaim({
+          directory: runtime.settlementClaimDirectory,
+          key: settlementKey(
+            settleRequest.rail,
+            jobId,
+            settleRequest.phaseIndex ?? 0,
+          ),
+          owner: `session:${process.pid}`,
+        });
+        const settleUnclaimed = async (): Promise<DurableSettlementOutcome> => {
+          // CLAIM the settlement phase via the intent checkpoint's atomic CAS, AND
+          // write-ahead the intent, BEFORE the irreversible payment. A lost claim
+          // means a concurrent worker already advanced this phase — abort rather than
+          // settle twice (#67). (When no store is wired this always claims.)
+          const claim = await claimSettlement({ ...expectedSettlementBinding });
+          if (claim.status === "completed") {
+            return acceptRecordedOutcome(claim.outcome);
+          }
+          if (claim.status === "held") {
+            // PC-7 recovery: this seam is explicitly contracted to reuse the original
+            // rail idempotency binding, adopt a landed payment, and resubmit only when
+            // the rail proves no payment landed. It is safe where ordinary `settle`
+            // would be an unproven second submission. The cross-process fence above
+            // already ran, so a second live process does not reach this resume.
+            return recoverRailOutcome("unresolved settlement intent");
+          }
           await fence.assertCurrent();
-          const pay = snapshotSettleResult(
-            await deps.settle(
-              deepFreezeJson(
-                snapshotCanonicalJson(settleRequest, "settlement request"),
-              ),
+          const invokeSettle = () => deps.settle(
+            deepFreezeJson(
+              snapshotCanonicalJson(settleRequest, "settlement request"),
             ),
+          );
+          const pay = snapshotSettleResult(
+            claimGate === undefined
+              ? await invokeSettle()
+              : await holdingSettlementClaim(claimGate.token, invokeSettle),
             "settlement rail",
           );
           validateSettlementResultBinding(pay, settleRequest, "settlement rail");
           // Defense in depth (independent of the rail): a settlement is only a
           // success if it produced a verifiable on-chain tx id. A rail reporting
           // ok:true with no txHash cannot back a provider-receipt claim.
-          settlement = durableSettlementOutcome(
+          const outcome = durableSettlementOutcome(
             pay,
             expectedSettlementBinding,
           );
-          await bindSettlementTransaction(settlement);
-          if (!settlement.ok && settlement.txHash.length > 0 && settlement.errorClass !== "permanent") {
-            await completeSettlement(settlement, "settling");
+          await bindSettlementTransaction(outcome);
+          if (!outcome.ok && outcome.txHash.length > 0 && outcome.errorClass !== "permanent") {
+            await completeSettlement(outcome, "settling");
             throw new CounterpartyError(
-              `settlement ${settlement.chainId}:${settlement.txHash} remains indeterminate; refusing terminal failure evidence until reconciliation is definitive`,
+              `settlement ${outcome.chainId}:${outcome.txHash} remains indeterminate; refusing terminal failure evidence until reconciliation is definitive`,
             );
           }
           await completeSettlement(
-            settlement,
-            settlement.ok ? "settled" : "failed",
+            outcome,
+            outcome.ok ? "settled" : "failed",
           );
-        }
+          return outcome;
+        };
+        settlement = claimGate === undefined
+          ? await settleUnclaimed()
+          : await holdingSettlementClaim(claimGate.token, settleUnclaimed);
       }
       settledOk = settlement.ok;
       const observedAt = deps.nowMs();

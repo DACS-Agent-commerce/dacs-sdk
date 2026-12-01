@@ -363,6 +363,13 @@ export {
   type SettlementRecoveryGrant,
 } from "./idempotency.js";
 export {
+  acquireCrossProcessSettlementClaim,
+  assertCrossProcessSettlementClaim,
+  crossProcessSettlementClaimPath,
+  holdingSettlementClaim,
+  type CrossProcessSettlementClaim,
+} from "./settlementClaimFs.js";
+export {
   createPayD402Rail,
   payD402Settle,
   payD402SettleCore,

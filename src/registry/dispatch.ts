@@ -68,6 +68,12 @@ export interface RailDispatchOptions {
     ) => Promise<void>;
     /** Durable atomic settlement intent/outcome store. */
     settlementStore?: SettlementIdempotencyStore;
+    /**
+     * Directory shared by every OS process that may submit this pay-DEM job
+     * (#1407). `null` refuses to send. Omitting it keeps the process-local
+     * compatibility path and does not stop two live resumers.
+     */
+    claimDirectory?: string | null;
     /** Authoritative reconciliation for an unresolved retained intent. */
     reconcile?: PayDemSettlementReconcile;
     inclusionTimeoutMs?: number;
@@ -203,6 +209,7 @@ interface CapturedPayDemOptions {
   ) => Promise<void>;
   settlementStore?: SettlementIdempotencyStore;
   reconcile?: PayDemSettlementReconcile;
+  claimDirectory?: string | null;
   inclusionTimeoutMs?: number;
   inclusionPollIntervalMs?: number;
   statusRequestTimeoutMs?: number;
@@ -291,6 +298,23 @@ function optionalDispatchValue<T>(
   return !property.found || property.value === undefined
     ? undefined
     : property.value as T;
+}
+
+function captureClaimDirectory(
+  payDem: NonNullable<RailDispatchOptions["payDem"]>,
+): string | null | undefined {
+  const value = optionalDispatchValue<string | null>(
+    payDem,
+    "claimDirectory",
+    "pay-dem claim directory",
+  );
+  if (value === undefined) return undefined;
+  if (value === null) return null;
+  if (typeof value !== "string" || value.length === 0 || value.trim() !== value ||
+      value.includes("\0")) {
+    throw new DacsError("pay-dem claim directory must be a non-empty path or null");
+  }
+  return value;
 }
 
 function captureSettlementStore(
@@ -488,6 +512,7 @@ function captureDispatchOptions(
             "pay-dem settlement store",
           ),
         ),
+        claimDirectory: captureClaimDirectory(payDem),
         reconcile: optionalDispatchMethod<
           NonNullable<CapturedPayDemOptions["reconcile"]>
         >(payDem, "reconcile", "pay-dem reconciliation"),
@@ -830,6 +855,9 @@ export async function settleFromRail(
         ...(reconcile === undefined
           ? {}
           : { reconcile }),
+        ...(payDem?.claimDirectory === undefined
+          ? {}
+          : { claimDirectory: payDem.claimDirectory }),
       }));
     }
     default:
