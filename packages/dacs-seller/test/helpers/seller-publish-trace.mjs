@@ -78,8 +78,8 @@ const deferred = () => { let resolve; const promise = new Promise((done) => { re
  * - `when(event, callback)` runs `callback()` once, synchronously, right after the next `event` is logged;
  * - `eventDetails()`: a new array as long as `events()`, whose entry `i` is `{ operationId }` for event `i` when it is a `sign`, a
  *   read class or a signer class, and null for any other event. `operationId` is the client pass context's (null outside a pass),
- *   except for `agent-sign`, which runs under no client pass and carries `signature-<sha256 of the bytes signed>`. An `other-read`
- *   entry also names the caller's `file`;
+ *   except for `agent-sign`, which runs under no client pass and carries `signature-<sha256 of the bytes signed>`;
+ * - `otherReadFiles({ since })`: the caller file of each `other-read` logged at log index `since` or later, in log order;
  * - `mark(name)` appends `mark:<name>`;
  * - `watchNode(node)` appends `node:<message>` for each read a `replayNode` records in `node.reads`, in that order, or
  *   `pay:<message>` when a predicate given to `payReads` accepts the read's request row; the returned `unwatch()` ends it;
@@ -118,7 +118,7 @@ const deferred = () => { let resolve; const promise = new Promise((done) => { re
  * - `armed()`: true while a `holdKitRead` hold or a `stopAt` stop waits for its call.
  */
 export function createPublishTrace({ after = null } = {}) {
-  const log = [], details = [], payPredicates = new Set(), testScope = new AsyncLocalStorage(), triggers = [];
+  const log = [], details = [], payPredicates = new Set(), testScope = new AsyncLocalStorage(), triggers = [], otherReads = new Map();
   let held = null, barrier = null, connection = 'port';
   // Every event source logs through here, so a trigger runs in the call that logs its event, before what that call does next.
   const record = (name, detail = null) => {
@@ -182,7 +182,8 @@ export function createPublishTrace({ after = null } = {}) {
   function readAuthority(connectionAuthority, args) {
     const { name, file } = testScope.getStore() === true ? { name: 'test-read', file: null } : readClassOf(stackNow());
     const operationId = passOperationId(), { phase } = phaseNow();
-    record(name, name === 'other-read' ? { operationId, file } : { operationId });
+    if (name === 'other-read') otherReads.set(log.length, file);
+    record(name, { operationId });
     if (name !== 'kit-read' || operationId === null || held?.phase !== phase) return connectionAuthority(...args);
     const { gate, reached } = held;
     held = null;
@@ -241,6 +242,7 @@ export function createPublishTrace({ after = null } = {}) {
   return Object.freeze({
     events: () => [...log],
     eventDetails: () => [...details],
+    otherReadFiles: ({ since }) => [...otherReads].filter(([at]) => at >= since).map(([, file]) => file),
     mark: (name) => { record(`mark:${name}`); },
     asTest: (fn) => testScope.run(true, fn),
     onEvent,
@@ -345,8 +347,7 @@ export function assertCalibratedTail(windows, { phases = GATED_PHASES } = {}) {
  * an `other-read` fails with its caller's file.
  */
 export function assertReadsClassified(trace, { since }) {
-  const details = trace.eventDetails();
-  const others = trace.events().flatMap((event, at) => (at >= since && event === 'other-read' ? [details[at].file] : []));
+  const others = trace.otherReadFiles({ since });
   assert.deepEqual(others, [], `authority reads from outside the kit boundary, the client and qualification: ${others.join(', ')}`);
 }
 

@@ -5,9 +5,9 @@
 // trace and an address observer watch the node, the approvals and the transaction signatures from before the port is built.
 //
 // Three test inputs stand in for chain facts the scripted node cannot give. The buyer's Agreement reads back as the test buyer
-// anchored it. The Listing revocation check reads an active Listing: the port's own check answers only revoked or unavailable
-// here, because the scripted node proves no revocation marker absent. And the port's demo artifact publication also declares
-// SettlementEvidence, so the seller publishes its delivery evidence.
+// anchored it. The Listing revocation check is the port's own, except that its answer for a missing marker reads as an active
+// Listing: the port's check answers only revoked or unavailable, because the scripted node proves no marker absent. And the
+// port's demo artifact publication also declares SettlementEvidence, so the seller publishes its delivery evidence.
 import assert from 'node:assert/strict';
 import { createPublicKey, verify } from 'node:crypto';
 import { join } from 'node:path';
@@ -82,9 +82,18 @@ const agreementReadback = (anchored) => Object.freeze({ source: AGREEMENT_SOURCE
     native: { source: AGREEMENT_SOURCE, evidenceMode: 'TEST-scripted', nativeAddress: 'TEST-native-agreement', txRef: { kind: 'demos', txHash: 'c3'.repeat(32), blockNumber: 1 } } };
 } });
 
-// The port's admission reads, with the Listing revocation check reading an active Listing at the seller's clock.
-const activeListingAdmission = (port, now) => ({ ...port.sessionAdmission,
-  readRevocationSurfaces: async () => [{ kind: 'catalog', status: 'active', readStatus: 'ok', catalogObservedAt: now() }] });
+// What the port's revocation check reports for a Listing whose marker the node does not hold: no read, because the scripted node
+// proves no absence.
+const MARKER_NOT_HELD = 'name-index-miss';
+
+/**
+ * The port's admission reads, with its revocation check run as it is and only its answer for a missing marker read as an active
+ * Listing at the seller's clock. A marker the check finds, and any other failure of it, come back unchanged.
+ */
+export const listingAdmissionOver = (port, now) => ({ ...port.sessionAdmission,
+  readRevocationSurfaces: async (...inputs) => (await port.sessionAdmission.readRevocationSurfaces(...inputs)).map((surface) => (
+    surface.status === 'active' && surface.readStatus === 'unavailable' && surface.readFailureReason === MARKER_NOT_HELD
+      ? { kind: 'catalog', status: 'active', readStatus: 'ok', catalogObservedAt: now() } : surface)) });
 
 // The demo artifact publication of the seller fixtures, also declaring SettlementEvidence.
 function publicationsWithEvidence() {
@@ -161,8 +170,8 @@ function observeAddresses(node, isPaymentRead) {
 const isAuthorityRead = (record) => record.kept && AUTHORITY_MESSAGES.has(record.message);
 const isEffect = (event) => EFFECT_EVENTS.has(event);
 
-// One hold of the kit's final authority read of a CREATE at `logicalAddress`: after that CREATE's confirmTx it counts the
-// authority reads and parks the reply to the one at `calibration.index`. `release({ ending })` un-parks it and runs the self-check.
+// One hold of the kit's final authority read of a CREATE at `logicalAddress`: after that CREATE's confirmTx it counts the kept node
+// requests, of any kind, and parks the reply to the one at `calibration.index`. `release({ ending })` un-parks it and runs the self-check.
 function parkedRead({ logicalAddress, calibration: { index, length }, addresses, trace, assertTraceTie }) {
   let confirm = null, target = null, check = null, checked = null, ending = null, unpark, reach, refuse;
   const counted = [], further = [];
@@ -175,7 +184,7 @@ function parkedRead({ logicalAddress, calibration: { index, length }, addresses,
   const afterTarget = (record) => check?.(record);
   const select = (record) => {
     if (confirm === null) { if (record.message === 'confirmTx' && record.logicalAddress === logicalAddress) confirm = record; return; }
-    if (!isAuthorityRead(record)) return;
+    if (!record.kept) return;
     counted.push(record);
     if (counted.length < index) return;
     addresses.listeners.delete(select);
@@ -260,10 +269,10 @@ function authorityHolds({ addresses, trace, replies }) {
     if (window.some((record) => ['confirmTx', 'broadcastTx'].includes(record.message) && record.logicalAddress !== logicalAddress)) {
       throw new TypeError(`another CREATE's request is inside the window of ${logicalAddress}`);
     }
-    const reads = window.filter(isAuthorityRead).map((record) => record.message), last = reads.lastIndexOf('getNetworkInfo');
-    if (last < 0 || !reads.slice(0, last).includes('getBlockByNumber')) throw new TypeError(`no qualification is installed in the window of ${logicalAddress}`);
-    if (last === reads.length - 1) throw new TypeError(`no kit authority read was seen in the window of ${logicalAddress}`);
-    return { index: last + 2, length: reads.length - last - 1 };
+    const kept = window.filter((record) => record.kept), messages = kept.map((record) => record.message), last = messages.lastIndexOf('getNetworkInfo');
+    if (last < 0 || !messages.slice(0, last).includes('getBlockByNumber')) throw new TypeError(`no qualification is installed in the window of ${logicalAddress}`);
+    if (messages[last + 1] !== 'getBlockByNumber') throw new TypeError(`no kit authority read follows the last getNetworkInfo in the window of ${logicalAddress}`);
+    return { index: last + 2, length: kept.slice(last + 1).filter(isAuthorityRead).length };
   }
   function holdAuthority({ logicalAddress, calibration } = {}) {
     const controlRan = calibration === undefined;
@@ -442,8 +451,9 @@ async function jobDriver({ host, listing, signer, now, port, anchored, payments,
  * - `reservationCount(jobId)`: how many requests of that job the host's reservation accounting charged (its `kit_reservations`
  *   rows); one read-only connection per call;
  * - `authorityCalibration(logicalAddress)`: `{ index, length }` of the kit's final authority read in that address's completed unheld
- *   CREATE window (the first read after its last getNetworkInfo, and the reads from it on); a TypeError for an address with no such
- *   window, a held address, or a window without qualification and a kit read;
+ *   CREATE window: `index` counts the kept node requests after the confirmTx and names the getBlockByNumber right after the last
+ *   getNetworkInfo, and `length` is the authority reads from it on; a TypeError for an address with no such window, a held address,
+ *   or a window without qualification and a kit read;
  * - `holdAuthority({ logicalAddress, calibration })`: parks that read of the CREATE at `logicalAddress`, armed before its confirmTx.
  *   Without `calibration` it calls `authorityCalibration(logicalAddress)` first and throws its TypeError with nothing installed.
  *   Returns `{ reached, release({ ending }), calibration, controlRan }`; `reached` resolves `{ logicalAddress, txHash, index }`, and
@@ -496,7 +506,7 @@ export async function createSellerSessionHostWorld(t, { now = () => T0, node = r
     signer: { ...effectRole, integritySigner: integrityRoleOf(effectRole), readOnlyAnswerSigner: readOnlyRoleOf(effectRole) },
     buyerAccess, agreementAnchor: agreementReadback(anchored), deliverableProducer, demDeliveryContext, deliveryEvidenceEnabled: true,
     nativeDemDelivery: createDevnetDemoDeliveryCapability({ authority: port.artifactAnchor.authority, anchor: port.artifactAnchor, deliveryEvidenceEnabled: true }),
-    railAuthority: railSteward().railAuthority(), sessionAdmission: activeListingAdmission(port, now), participantImplementations, readCommitmentReceipt: port.readCommitmentReceipt,
+    railAuthority: railSteward().railAuthority(), sessionAdmission: listingAdmissionOver(port, now), participantImplementations, readCommitmentReceipt: port.readCommitmentReceipt,
     receiptFeeCeilings, afterPaymentObservation, now });
   holds = authorityHolds({ addresses, trace: publishTrace, replies });
   const { runTo, repeatCommit, secondJob, payShared } = await jobDriver({ host, listing, signer, now, port, anchored, payments, addresses });
