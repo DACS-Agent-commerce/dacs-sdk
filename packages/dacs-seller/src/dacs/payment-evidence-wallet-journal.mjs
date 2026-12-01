@@ -57,11 +57,11 @@
 //    transaction index (including failed transactions) on the same chain.
 //    Its coverage must reach the nonce snapshot's blockHeight. A bare nonce
 //    or an unfenced absence keeps the original signed CREATE alive.
-//  Each read, signCreate and broadcast is given readTimeoutMs (default 10 s) to
-//  settle, and is passed { signal } to stop at the deadline. A signCreate that
-//  does not (wallet_sign_timeout) keeps nothing and frees the journal; a
-//  broadcast that does not (wallet_broadcast_timeout) leaves the kept CREATE
-//  live for reconcilePaymentEvidence, which answers `pending` for it.
+//  Each read, signCreate and broadcast is given readTimeoutMs (default 10 s, an
+//  integer from 1 to 2^31 - 1) to settle, and is passed { signal } to stop at the
+//  deadline. A signCreate that does not (wallet_sign_timeout) keeps nothing and
+//  frees the journal; a broadcast that does not (wallet_broadcast_timeout) leaves
+//  the kept CREATE live for reconcilePaymentEvidence, which answers `pending` for it.
 // Returns { anchorEvidence, reconcilePaymentEvidence, readSignedProjection,
 // journalId, close }: the first goes into createNativePaymentEvidenceConsumer,
 // the second is the host option. createSellerAgent (and so startSellerHost)
@@ -97,6 +97,8 @@ import { buildStorageProgramCreatePayload, deriveStorageAddress } from './wallet
 // Bounds on what signCreate answers before it is kept.
 const MAX_SIGNED_TRANSACTION_BYTES = 1024 * 1024;
 const LOCK_POLL_MS = 5;
+// Node's timers hold at most this many milliseconds; a longer delay fires at once.
+const MAX_TIMER_MS = 2 ** 31 - 1;
 const TX_HASH = /^[0-9a-f]{64}$/;
 // demosdk 4.0.16 (demosclass.js sign): Ed25519 is 0x and lower-case hex.
 const SIGNATURE = /^0x[0-9a-f]{128}$/;
@@ -229,7 +231,7 @@ export function createSignedCreateJournal({ table, path, signCreate, broadcast, 
   if (typeof path !== 'string' || !isAbsolute(path)) throw new TypeError('the wallet journal path must be absolute');
   if (typeof signCreate !== 'function' || typeof broadcast !== 'function' || typeof now !== 'function') throw new TypeError('the wallet journal needs signCreate, broadcast and now functions');
   if (typeof readAccountNonce !== 'function' || typeof readTransactionState !== 'function') throw new TypeError('the wallet journal needs readAccountNonce and readTransactionState, to tell a kept CREATE that can no longer be executed');
-  if (!Number.isSafeInteger(readTimeoutMs) || readTimeoutMs < 1) throw new TypeError('the wallet journal readTimeoutMs must be a positive integer');
+  if (!Number.isSafeInteger(readTimeoutMs) || readTimeoutMs < 1 || readTimeoutMs > MAX_TIMER_MS) throw new TypeError('the wallet journal readTimeoutMs must be an integer from 1 to 2^31 - 1');
   assertPrivateDirectory(dirname(path));
   try { closeSync(openSync(path, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW, 0o600)); }
   catch (error) { if (error.code !== 'EEXIST') throw error; }

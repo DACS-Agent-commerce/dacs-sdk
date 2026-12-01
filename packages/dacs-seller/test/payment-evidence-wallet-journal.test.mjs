@@ -689,6 +689,23 @@ test('a first open that cannot get the writer lock in time is refused as wallet_
   assert.throws(() => w.open(), { code: 'wallet_journal_busy' });
 });
 
+test('a readTimeoutMs outside 1..2^31-1 is refused before a file is made or the wallet is called', (t) => {
+  const w = wallet(t);
+  const path = join(w.dir, 'refused-timeout.sqlite');
+  let calls = 0;
+  const touch = () => { calls += 1; };
+  const open = (readTimeoutMs) => createPaymentEvidenceWalletJournal({
+    path, readTimeoutMs, signCreate: touch, broadcast: touch, readAccountNonce: touch, readTransactionState: touch,
+  });
+  for (const readTimeoutMs of [0, -1, 1.5, 2_147_483_648, Number.NaN]) {
+    assert.throws(() => open(readTimeoutMs), { name: 'TypeError', message: /readTimeoutMs must be an integer from 1 to 2\^31 - 1/ });
+  }
+  assert.equal(existsSync(path), false, 'no file was made');
+  assert.equal(calls, 0, 'the wallet was not called');
+  open(2_147_483_647).close();
+  assert.equal(calls, 0, 'accepting the largest delay still does not call the wallet');
+});
+
 // Every wallet call has a deadline: a signer that never settles must not hold
 // the journal's writer lock, and a broadcast that never settles leaves the kept
 // CREATE live for reconcile.

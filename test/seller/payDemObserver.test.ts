@@ -512,7 +512,7 @@ describe("pay-DEM seller observation (DACS-4 §9.5.9)", () => {
 
     await expect(observer.observeDemosTransfer(HASH)).resolves.toEqual({
       status: "unavailable",
-      reason: "transaction status read failed",
+      reason: "transaction status read failed: Demos RPC getTransactionStatus timed out",
     });
     expect(fetchImpl).toHaveBeenCalledTimes(1);
   });
@@ -577,6 +577,46 @@ describe("pay-DEM seller observation (DACS-4 §9.5.9)", () => {
     });
     expect(fetchImpl).toHaveBeenCalledTimes(1);
     expect(cancelled).toBe(true);
+  });
+
+  it.each([0, -1, 1.5, 2_147_483_648, Number.NaN])(
+    "rejects timeoutMs %s before any request",
+    (timeoutMs) => {
+      const fetchImpl = vi.fn();
+      expect(() => createPayDemSellerObserver({
+        rpc: "https://node.example",
+        timeoutMs,
+        fetchImpl,
+      })).toThrow(/timeoutMs must be an integer from 1 to 2\^31 - 1/);
+      expect(fetchImpl).not.toHaveBeenCalled();
+    },
+  );
+
+  it("accepts the largest timer delay without calling fetch", () => {
+    const fetchImpl = vi.fn();
+    expect(() => createPayDemSellerObserver({
+      rpc: "https://node.example",
+      timeoutMs: 2_147_483_647,
+      fetchImpl,
+    })).not.toThrow();
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it("preserves a timeout error and its cause instead of a generic status-read failure", async () => {
+    const cause = new Error("socket stalled");
+    const fetchImpl = vi.fn(async () => {
+      throw new Error("Demos RPC getTransactionStatus timed out", { cause });
+    });
+    const observer = createPayDemSellerObserver({
+      rpc: "https://node.example",
+      fetchImpl,
+    });
+
+    await expect(observer.observeDemosTransfer(HASH)).resolves.toEqual({
+      status: "unavailable",
+      reason: "transaction status read failed: Demos RPC getTransactionStatus timed out: socket stalled",
+    });
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
   });
 
   it("rejects an invalid response-byte limit before making any request", () => {

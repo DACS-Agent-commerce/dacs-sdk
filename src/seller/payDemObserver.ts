@@ -9,6 +9,9 @@ const TX_HASH_RE = /^(?:0[xX])?([0-9a-fA-F]{64})$/;
 const INTEGER_RE = /^(0|[1-9][0-9]*)$/;
 const OS_PER_DEM = 1_000_000_000n;
 const DEFAULT_MAX_RESPONSE_BYTES = 64 * 1024 * 1024;
+// Node's timers hold at most this many milliseconds; a longer delay fires at once.
+const MAX_TIMER_MS = 2 ** 31 - 1;
+const MAX_TIMEOUT_DETAIL_CHARS = 200;
 const INCLUDED_STATE = "included";
 // `getTransactionStatus` exposes the normative Demos inclusion state. The
 // transaction projection returned by `getTxByHash` can label that same
@@ -216,7 +219,7 @@ export interface PayDemSellerObserver {
 export interface PayDemSellerObserverConfig {
   /** Demos node RPC URL used for read-only settlement observation. */
   rpc: string;
-  /** Request timeout in milliseconds (default 15 seconds). */
+  /** Request timeout in milliseconds (default 15 seconds). An integer from 1 to 2^31 - 1. */
   timeoutMs?: number;
   /** Maximum decoded JSON response bytes (default 64 MiB). */
   maxResponseBytes?: number;
@@ -275,8 +278,9 @@ export async function observePayDemTransferCore(
       await getTransactionStatus(requestedHash),
       "pay-DEM transaction status",
     );
-  } catch {
-    return { status: "unavailable", reason: "transaction status read failed" };
+  } catch (error) {
+    // Keep a timeout's message and cause; other read failures stay generic.
+    return unavailableStatusRead(error);
   }
   const statusResponse = unwrapNodeResponse(statusValue);
   if (statusResponse.status === "unavailable") {
@@ -428,10 +432,59 @@ export async function observePayDemTransferCore(
   };
 }
 
+function isAbortError(error: unknown): boolean {
+  return error instanceof Error && error.name === "AbortError";
+}
+
+function isTimeoutFailure(error: unknown, seen = new Set<unknown>()): boolean {
+  if (error === undefined || error === null || seen.has(error)) return false;
+  seen.add(error);
+  if (typeof error === "string") return /timed out/i.test(error);
+  if (!(error instanceof Error)) return false;
+  if (error.name === "TimeoutError" || error.name === "AbortError") return true;
+  if (/timed out/i.test(error.message)) return true;
+  return isTimeoutFailure(error.cause, seen);
+}
+
+function timeoutFailureDetail(error: unknown): string {
+  const parts: string[] = [];
+  const seen = new Set<unknown>();
+  let current: unknown = error;
+  while (
+    current !== undefined && current !== null && !seen.has(current) &&
+    parts.join(": ").length < MAX_TIMEOUT_DETAIL_CHARS
+  ) {
+    seen.add(current);
+    if (typeof current === "string") {
+      if (current.length > 0) parts.push(current);
+      break;
+    }
+    if (!(current instanceof Error)) break;
+    if (current.message.length > 0) parts.push(current.message);
+    current = current.cause;
+  }
+  return parts.join(": ").slice(0, MAX_TIMEOUT_DETAIL_CHARS);
+}
+
+function unavailableStatusRead(error: unknown): DemosTransferObservation {
+  if (!isTimeoutFailure(error)) {
+    return { status: "unavailable", reason: "transaction status read failed" };
+  }
+  const detail = timeoutFailureDetail(error);
+  return {
+    status: "unavailable",
+    reason: detail.length === 0
+      ? "transaction status read failed"
+      : `transaction status read failed: ${detail}`,
+  };
+}
+
 function validTimeout(value: number | undefined): number {
   if (value === undefined) return 15_000;
-  if (!Number.isSafeInteger(value) || value <= 0) {
-    throw new TypeError("pay-DEM observer timeoutMs must be a positive integer");
+  if (!Number.isSafeInteger(value) || value < 1 || value > MAX_TIMER_MS) {
+    throw new TypeError(
+      "pay-DEM observer timeoutMs must be an integer from 1 to 2^31 - 1",
+    );
   }
   return value;
 }
@@ -495,11 +548,13 @@ export function createPayDemSellerObserver(
 
   const nodeCall = async (message: string, data: Record<string, unknown>) => {
     const controller = new AbortController();
+    const timeout = new Error(`Demos RPC ${message} timed out`);
+    timeout.name = "TimeoutError";
     let timer: ReturnType<typeof setTimeout>;
     const timedOut = new Promise<never>((_resolve, reject) => {
       timer = setTimeout(() => {
-        controller.abort();
-        reject(new Error(`Demos RPC ${message} timed out`));
+        controller.abort(timeout);
+        reject(timeout);
       }, timeoutMs);
     });
     try {
@@ -530,6 +585,16 @@ export function createPayDemSellerObserver(
         })(),
         timedOut,
       ]);
+    } catch (error) {
+      // The deadline and the abort it raises are one timeout. Keep that error
+      // so the observation reason can carry it; leave every other failure as it is.
+      if (
+        error === timeout ||
+        (isAbortError(error) && controller.signal.reason === timeout)
+      ) {
+        throw timeout;
+      }
+      throw error;
     } finally {
       clearTimeout(timer!);
       // Also cancel an oversized, malformed, or otherwise abandoned body.

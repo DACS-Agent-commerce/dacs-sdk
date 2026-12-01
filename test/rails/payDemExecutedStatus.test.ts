@@ -419,15 +419,44 @@ describe("pay-dem reports ok only for an executed transfer (#338)", () => {
     expect(sdk.waitForNonce).not.toHaveBeenCalled();
   });
 
-  it.each([0, -1, 1.5])(
-    "rejects a transaction-record budget of %s before connecting",
-    async (transactionRecordTimeoutMs) => {
-      await expect(rail({ transactionRecordTimeoutMs })).rejects.toThrow(
-        /transactionRecordTimeoutMs must be a positive safe integer/,
+  it.each([
+    "inclusionTimeoutMs",
+    "inclusionPollIntervalMs",
+    "statusRequestTimeoutMs",
+    "nonceVisibilityTimeoutMs",
+    "transactionRecordTimeoutMs",
+  ].flatMap((key) =>
+    [0, -1, 1.5, 2_147_483_648, Number.NaN].map((value) => [key, value] as const),
+  ))(
+    "rejects %s of %s before connect or broadcast",
+    async (key, value) => {
+      await expect(createPayDemRail({
+        rpc: "https://node.test",
+        secret: "test-secret",
+        [key]: value,
+      })).rejects.toThrow(
+        new RegExp(`${key} must be an integer from 1 to 2\\^31 - 1`),
       );
       expect(sdk.connect).not.toHaveBeenCalled();
+      expect(sdk.broadcast).not.toHaveBeenCalled();
     },
   );
+
+  it("accepts timer bounds of 2^31 - 1 and does not broadcast", async () => {
+    const payDem = await createPayDemRail({
+      rpc: "https://node.test",
+      secret: "test-secret",
+      inclusionTimeoutMs: 2_147_483_647,
+      inclusionPollIntervalMs: 2_147_483_647,
+      statusRequestTimeoutMs: 2_147_483_647,
+      nonceVisibilityTimeoutMs: 2_147_483_647,
+      transactionRecordTimeoutMs: 2_147_483_647,
+    });
+
+    expect(payDem.settle).toEqual(expect.any(Function));
+    expect(sdk.connect).toHaveBeenCalledTimes(1);
+    expect(sdk.broadcast).not.toHaveBeenCalled();
+  });
 
   it("waits within the budget for a record that lags the status index", async () => {
     const executed = recordReturning(() => undefined);
