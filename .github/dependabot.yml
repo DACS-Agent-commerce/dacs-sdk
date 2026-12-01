@@ -1,0 +1,64 @@
+# Dependabot version updates.
+# package-ecosystem "npm" is the setting for both npm and pnpm lockfiles
+# (npm v7-v12 and pnpm v7-v12). One root entry follows the workspace lock.
+# Today that lock is package-lock.json and it covers packages/*. A future
+# pnpm-lock.yaml at the repo root is the same entry, not a second one.
+# tools/lint is outside the workspace and has its own package-lock.json.
+version: 2
+updates:
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+      time: "09:00"
+      timezone: Etc/UTC
+    open-pull-requests-limit: 5
+    groups:
+      npm-security:
+        applies-to: security-updates
+        patterns:
+          - "*"
+      npm-minor-and-patch:
+        applies-to: version-updates
+        update-types:
+          - minor
+          - patch
+
+  - package-ecosystem: npm
+    directory: /tools/lint
+    schedule:
+      interval: weekly
+      day: monday
+      time: "09:00"
+      timezone: Etc/UTC
+    open-pull-requests-limit: 3
+    groups:
+      lint-security:
+        applies-to: security-updates
+        patterns:
+          - "*"
+      lint-minor-and-patch:
+        applies-to: version-updates
+        update-types:
+          - minor
+          - patch
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+      time: "09:00"
+      timezone: Etc/UTC
+    open-pull-requests-limit: 3
+    groups:
+      actions-security:
+        applies-to: security-updates
+        patterns:
+          - "*"
+      actions-minor-and-patch:
+        applies-to: version-updates
+        update-types:
+          - minor
+          - patch
