@@ -50,7 +50,8 @@ export function assertLiveNodeUsed(node) {
 // Throws a TypeError unless `path` names a regular file outside the checkout, owned by this user and readable by nobody else.
 function assertPrivateModulePath(path) {
   if (!isAbsolute(path)) throw new TypeError(`${LIVE_NODE_VARIABLE} must be an absolute path`);
-  const status = lstatSync(path, { throwIfNoEntry: false });
+  let status;
+  try { status = lstatSync(path, { throwIfNoEntry: false }); } catch (cause) { throw new TypeError(`${LIVE_NODE_VARIABLE} must name a regular file that can be inspected`, { cause }); }
   if (!status?.isFile()) throw new TypeError(`${LIVE_NODE_VARIABLE} must name a regular file, not a link or a directory`);
   if (status.uid !== process.getuid()) throw new TypeError(`${LIVE_NODE_VARIABLE} must name a file this user owns`);
   if ((status.mode & 0o777) !== PRIVATE_MODE) throw new TypeError(`${LIVE_NODE_VARIABLE} must name a file of mode 0600`);
@@ -60,8 +61,8 @@ function assertPrivateModulePath(path) {
 
 /**
  * The live run's members `{ endpoint, sellerMnemonic, buyer, pay, startAt }` from the private module `DACS_LIVE_NODE` names, or
- * null when the variable is unset. Rejects with a TypeError naming the failed path check, the import that failed (the import's own
- * error is its `cause`) or the missing member.
+ * null when the variable is unset. Rejects with a TypeError naming the failed path check (a path that cannot be inspected keeps
+ * the filesystem error as its `cause`), the import that failed (the import's own error is its `cause`) or the missing member.
  */
 export async function liveFromEnvironment() {
   const path = process.env[LIVE_NODE_VARIABLE];

@@ -1003,17 +1003,18 @@ async function paymentEvidenceLeg(t) {
 // stopped after its Agreement, and the Deliverable, made by the payment claim after its evidence CREATE. `send()` is that request;
 // `retry()` sends it again after the open attempt's lease, as a buyer's retry does; `lapsing(d)` is the same request signed to end
 // `d + 3000` ms after signing (the commit, with no delegation) or with a delegation that ends `d + 4000` ms after signing (the
-// claim), and `endsAt()` is that end. `repeatReachesAnchor` is whether a repeat of a request whose CREATE was stopped before its
-// broadcast comes back to the anchor.
+// claim), and `endsAt()` is that end. `repeatAdopts` is whether a repeat of a request whose CREATE was stopped before its
+// broadcast adopts the retained CREATE into the anchor's one resend slot: the claim's repeat does, while the commit's repeat is a
+// readback of the retained hash only and never resends.
 const MATRIX_KINDS = Object.freeze({
-  commitment: { purchases: 0, artifactKind: 'FinalityCommitmentRecord', lapseCode: 'peer_expired', repeatReachesAnchor: false, build: async (world) => {
+  commitment: { purchases: 0, artifactKind: 'FinalityCommitmentRecord', lapseCode: 'peer_expired', repeatAdopts: false, build: async (world) => {
     const job = await world.purchase({ commit: false });
     return { address: `dacs3:commit:${job.jobId}`, startAfter: null, send: () => job.commitOnWire({ lapse: false }), retry: () => job.commitOnWire(), lapsing: (d) => {
       let endsAt;
       return { answer: job.commitOnWire({ lapse: false, lifetimeMs: d + lifetimeMargin, onSigned: ({ expiresAt }) => { endsAt = expiresAt; } }), endsAt: () => endsAt };
     } };
   } },
-  deliverable: { purchases: 1, artifactKind: 'Deliverable', lapseCode: 'peer_delegation_expired', repeatReachesAnchor: true, build: async (world) => {
+  deliverable: { purchases: 1, artifactKind: 'Deliverable', lapseCode: 'peer_delegation_expired', repeatAdopts: true, build: async (world) => {
     const [job] = world.jobs, txHash = await job.pay();
     return { address: `dacs4:deliverable:${job.jobId}`, startAfter: world.evidenceAddress(job.jobId), send: () => job.claimOnWire(txHash, { lapse: false }),
       retry: () => job.claimOnWire(txHash), lapsing: (d) => {
@@ -1159,27 +1160,29 @@ async function stoppedBeforeBroadcast(t, { fresh, cut, pairs, kind }) {
   await world.reopen();
   assert.deepEqual(await reads(), stopped, 'a reopen alone changes nothing');
   assert.deepEqual(effectsAt(world, address), [1, 1, 0]);
+  const readbacks = () => world.trace.filter((entry) => entry.stage === 'getTransactionStatus' && entry.row.body.params[0].data.hash === wallet.hash).length;
+  const readBefore = readbacks();
   const again = await create.retry();
+  assert.ok(readbacks() > readBefore, 'the repeat reaches the anchor and reads the retained CREATE\'s hash back from the node');
   const repeated = await reads();
-  if (kind.repeatReachesAnchor) {
-    // The claim comes back to the anchor, which adopts the one retained hash and its bytes, reads it back pending and uses its one
+  if (kind.repeatAdopts) {
+    // The claim's repeat adopts the one retained hash and its bytes, reads it back pending and uses its one
     // resend slot: the transport resends only a CREATE the node had accepted, so nothing is sent.
     assert.deepEqual([repeated.row.stage, repeated.row.error, repeated.row.hash], ['issued', 'outcome_unknown', wallet.hash]);
     assert.deepEqual(repeated.row.signedTransaction, wallet.signedTransaction);
     assert.equal(repeated.recovery[`demo/recovery/${wallet.hash}`]?.stage, 'issued', 'the one resend slot is used, with nothing sent');
   } else {
-    // The wire keeps the stopped commit as a retained operation and answers a new commit request uncertain until the buyer
-    // reconciles it, so the request does not reach the anchor.
+    // The commit's repeat is the reconcile of the retained operation: it reads the one retained hash back and, while the node does
+    // not report it, is answered uncertain. It resends nothing and takes no resend slot, and the anchor's row is untouched.
     assert.deepEqual([again.status, again.code], [503, 'operation_uncertain']);
     assert.deepEqual(repeated, stopped);
     // The retained CREATE keeps its one hash and its exact bytes, and no resend slot is used for it.
     assert.deepEqual([repeated.wallet.length, repeated.wallet[0].hash, repeated.wallet[0].signedTransaction], [1, wallet.hash, wallet.signedTransaction]);
-    assert.deepEqual(repeated.recovery, {}, 'the commit never reached the anchor, so no resend slot is used');
+    assert.deepEqual(repeated.recovery, {}, 'a commit readback takes no resend slot');
   }
   assert.deepEqual([repeated.wallet, repeated.transport], [stopped.wallet, stopped.transport]);
   assert.equal(await world.artifactAnchor().retainedSignedCreate({ logicalAddress: address, artifactKind: kind.artifactKind }), null);
   assert.deepEqual(await passive(), { status: 'indeterminate', reason: PASSIVE_PENDING, noResend: true });
-  assert.ok(world.trace.some((entry) => entry.stage === 'getTransactionStatus' && entry.row.body.params[0].data.hash === wallet.hash), 'the stopped CREATE is read back');
   await create.retry();
   assert.deepEqual(await reads(), repeated, 'a third identical request changes nothing');
   assert.deepEqual(effectsAt(world, address), [1, 1, 0], 'one signature, one confirmation, and no broadcastTx body for the address');

@@ -55,6 +55,17 @@ test('a live-node module that cannot be imported is a TypeError that keeps the i
   await assert.rejects(liveFromEnvironment(), (error) => error instanceof TypeError && error.cause instanceof SyntaxError);
 });
 
+test('a live-node path that cannot be inspected is a TypeError that keeps the filesystem error as its cause', async (t) => {
+  const directory = join(privateDataDirectory(t), 'live');
+  mkdirSync(directory, { mode: 0o700 });
+  const file = join(directory, 'plain.txt');
+  writeFileSync(file, '');
+  const before = process.env[VARIABLE];
+  process.env[VARIABLE] = join(file, 'child.mjs');
+  t.after(() => { if (before === undefined) delete process.env[VARIABLE]; else process.env[VARIABLE] = before; });
+  await assert.rejects(liveFromEnvironment(), (error) => error instanceof TypeError && /must name a regular file/.test(error.message) && error.cause?.code === 'ENOTDIR');
+});
+
 test('a live row fails unless the live endpoint answered at least one forwarded request', async () => {
   const endpoint = 'https://node.invalid';
   const refusing = liveNode({ fetch: async () => new Response('{}', { status: 502 }), endpoint });
