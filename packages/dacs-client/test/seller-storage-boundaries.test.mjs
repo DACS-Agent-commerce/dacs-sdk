@@ -72,7 +72,7 @@ test('stored TLS refusal clears only its own attempt and preserves earlier unkno
     const s = await storedWorld(t, { accepted: false }), path = PATHS.context;
     if (priorUnknown) s.records().start(path, bodyFor(path));
     const authentication = { ...s.auth, async request() { throw new SellerTlsUnusableError('TEST-TLS'); } };
-    await assert.rejects(s.client({ authentication }).request(path, bodyFor(path)), errorCode('seller_tls_unusable'));
+    await assert.rejects(s.client({ authentication, readbackReplay: priorUnknown }).request(path, bodyFor(path)), errorCode('seller_tls_unusable'));
     assert.equal(s.record(path).attempts, priorUnknown ? 2 : 1); assert.equal(s.record(path).clearAttempts, 1);
     assert.equal(s.records().start(path, bodyFor(path)).newPurchase, !priorUnknown);
     assert.equal(s.fetches.length, 0);

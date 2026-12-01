@@ -1,15 +1,26 @@
 // The publish trace over the real seller session: a direct seller CREATE pass through the port's runCreate, read by the
 // trace's authority-read classes, its stop and check wrappers, its per-phase windows and its operation-id details; each
-// seller signer site classed by the trace; and the world's stop-check and approval options.
+// seller signer site classed by the trace; and the world's stop-check and approval options. Then the connection, fence and
+// restart paths of a publish through the port's own anchor: a connection that changes while the pass runs, a swap before the
+// one resend, a fence another operation holds, a lane from an older pin version after a restart, and a connection change at
+// each point before signing.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { join } from 'node:path';
 import { sha256Hex } from '@kynesyslabs/dacs';
-import { preparedWrite, settlingApproval, writesOf } from './helpers/seller-node-wallet-world.mjs';
+import { COMPOSITION_JOURNAL, T0, preparedWrite, settlingApproval, writesOf } from './helpers/seller-node-wallet-world.mjs';
 import { walletSessionWorld } from './helpers/seller-wallet-session-world.mjs';
-import { GATED_PHASES, assertCalibratedTail, assertReadsClassified } from './helpers/seller-publish-trace.mjs';
+import { GATED_PHASES, REPLACED_CONNECTION_ID, assertCalibratedTail, assertOwnRefusal, assertReadsClassified } from './helpers/seller-publish-trace.mjs';
+import { assertTransmittedOnce, authorizedControl, createOperationOf, listingWorld, publishListing } from './helpers/seller-publish-listing.mjs';
+import { seedPendingCreate } from './helpers/seller-publish-seeder.mjs';
 
 const { createAgentEffectSigner } = await import('../src/dacs/agent-effect-signer.mjs');
-const { effectBoundaryBinding } = await import('../src/dacs/effect-boundary.mjs');
+const { effectBoundaryBinding, jobPassContext } = await import('../src/dacs/effect-boundary.mjs');
+const { fixtureListing } = await import('./fixtures/listings.mjs');
+const { openDurableWalletJournal } = await import('@kynesyslabs/dacs-client/wallet/durable-journal');
+const { DEMOS_NETWORK_BINDING_VERSION } = await import('../../dacs-client/src/dacs/network-binding.mjs');
+const { nativeWalletLaneKey } = await import('../../dacs-client/src/wallet/effect-history.mjs');
 const { signInPass, signRetainedInPass } = await import('../src/devnet-demo/wallet-signature-pass.mjs');
 const { storageWriteRpcSigner } = await import('../src/devnet-demo/storage-write-recovery.mjs');
 const { SELLER_WALLET_LANE } = await import('../src/devnet-demo/artifact-anchor.mjs');
@@ -144,4 +155,223 @@ test('a top-level approve option is the double the real seller CREATE asks and s
   assert.equal(countOf(events, 'approve'), approve.accepted.length, 'each approval was logged once');
   assert.equal(countOf(events, 'settle'), approve.settled.length, 'each settlement was logged once');
   assert.ok(events.indexOf('approve') < events.indexOf('sign'), 'the approval came before the signature');
+});
+
+// Event-loop turns that let a publish run every promise step left before it waits on a fence; no timer runs meanwhile.
+const SETTLE_TURNS = 20;
+// The events a CREATE pass makes: its reads, stop and check calls, approvals, signatures and execute stages.
+const PASS_EVENTS = new Set(['kit-read', 'client-read', 'qualify-read', 'stop', 'ca', 'approve', 'settle', 'sign', 'rpc-sign', 'node:confirmTx', 'node:broadcastTx']);
+const kitReadsSince = (trace, since) => countOf(trace.events().slice(since), 'kit-read');
+const turns = async (count) => { for (let turn = 0; turn < count; turn++) await new Promise((resolve) => setImmediate(resolve)); };
+
+// Resolves once `trace` has logged a kit read after `since`, letting the event loop turn meanwhile.
+async function kitReadLogged(trace, since) {
+  while (kitReadsSince(trace, since) === 0) await turns(1);
+}
+
+// The anchor's retained intent of `listing`'s address in `session`'s artifact journal.
+async function intentOf(session, listing) {
+  const rows = [...await session.artifactJournal.entries()].map(([, row]) => row);
+  return rows.find((row) => row?.input?.logicalAddress === listing.logicalAddress);
+}
+
+// The cause the client's effect history recorded for its last held, withheld or unknown record in `session`'s transport journal.
+async function historyCause(session) {
+  const rows = [...await session.transport.journal.entries()].map(([, row]) => row);
+  return rows.findLast((row) => /-(held|withheld|unknown)$/.test(row?.state ?? ''))?.cause?.code ?? null;
+}
+
+// The settled outcome of `promise`: its answer, or the error it rejected with.
+const outcomeOf = (promise) => promise.then((answer) => answer, (error) => error);
+
+test('a reconnect that does not take the fence while a seller lane\'s signer is awaited leaves signed-held; a fenced replacement waits', async (t) => {
+  const control = await authorizedControl(t);
+  assert.equal(control.answer.status, 'present', JSON.stringify(control.answer));
+
+  // Unfenced: the connection changes while the CREATE signature is still awaited. The confirmation's own refresh then refuses
+  // at the binding check, before its kit read, inside the confirm stage: the wallet reports a confirmation that never reached
+  // the node, and the client history keeps the signed bytes with an unfinished confirm stage, so they are only read back.
+  const unfenced = await listingWorld(t);
+  const since = unfenced.world.trace.baseline();
+  unfenced.world.trace.when('sign', () => unfenced.world.trace.switchConnection());
+  const outcome = await outcomeOf(publishListing(unfenced.world, unfenced.listing, () => true));
+  assertOwnRefusal(outcome, 'upstream_unavailable', { trace: unfenced.world.trace, since, allow: { sign: 1 } });
+  const windows = unfenced.world.trace.createWindows(createOperationOf(unfenced.world.trace, since), { since });
+  assert.deepEqual([windows.S, windows.sign, windows.confirmTx].map((window) => countOf(window, 'kit-read')), [1, 1, 0], 'S = 1, F(sign) = 1, F(confirmTx) = 0');
+  assert.equal(windows.confirmTx.filter((event) => PASS_EVENTS.has(event)).at(-1), 'stop', 'the confirmation ended at its refresh, after the stop check and before the read');
+  const states = [...await unfenced.session.transport.journal.entries()].map(([, row]) => row?.state).filter(Boolean);
+  assert.deepEqual(states, ['signed', 'confirm-started', 'confirm-unknown'], 'the signed bytes are kept and never confirmed or released');
+
+  // Fenced: a replacement started while the pass waits on its sign read runs only after the pass and its approval settled.
+  const fenced = await listingWorld(t, { approve: settlingApproval() });
+  const { trace } = fenced.world;
+  const before = trace.baseline();
+  const hold = trace.holdKitRead('sign');
+  const publishing = publishListing(fenced.world, fenced.listing, () => true);
+  await hold.reached;
+  const replacing = trace.asTest(() => fenced.effectBoundary.replaceConnection(() => { trace.mark('replaced'); }));
+  hold.release();
+  const [answer] = await Promise.all([publishing, replacing]);
+  assert.equal(answer.status, 'present', JSON.stringify(answer));
+  const events = trace.events().slice(before), marker = events.indexOf('mark:replaced');
+  assert.equal(countOf(events, 'settle'), 1, 'the approval settled once');
+  assert.ok(marker > events.lastIndexOf('node:broadcastTx') && marker > events.lastIndexOf('settle'), `the replacement ran after the pass and its settlement: ${events}`);
+  // The anchor's readback after runCreate asks the host's stop check before it decides on a resend; that is not a pass event.
+  assert.deepEqual(events.slice(marker + 1).filter((event) => PASS_EVENTS.has(event) && event !== 'stop'), [], 'no pass event follows the replacement');
+});
+
+test('a connection swap between transmit and recovery leaves seller recovery readback-only while swapped', async (t) => {
+  const { world, session, listing } = await listingWorld(t);
+  const { hash } = await seedPendingCreate(world, listing);
+  const since = world.trace.baseline();
+  world.trace.switchConnection();
+  for (const attempt of [1, 2]) {
+    let asked = 0;
+    const outcome = await outcomeOf(publishListing(world, listing, () => true, { authorize: () => { asked += 1; return true; } }));
+    assertOwnRefusal(outcome, 'tp1_local_binding_changed', { trace: world.trace, since });
+    assert.equal(asked, 1, `publish ${attempt}: the recovery preflight passed and the resend check was asked once`);
+    assert.equal(await session.artifactJournal.get(`demo/recovery/${hash}`), undefined, `publish ${attempt}: the one resend is unused`);
+  }
+  assert.equal(kitReadsSince(world.trace, since), 0, 'S = 0: the pre-check refused before its read');
+});
+
+test('a fence held by another seller operation for 10 s refuses tp1_fence_timeout with its cause and zero effects', async (t) => {
+  const { world, session, effectBoundary, listing } = await listingWorld(t);
+  const { trace } = world;
+  let release, entered;
+  const held = new Promise((resolve) => { release = resolve; }), holding = new Promise((resolve) => { entered = resolve; });
+  const other = { operationId: 'TEST-other-operation', lane: 'TEST-other-lane', kind: 'seller-create', paidWrite: false, debitOs: null, approvalRef: null, k1Rev: null,
+    pinVersion: effectBoundaryBinding(effectBoundary).profile.pinVersion };
+  const holder = trace.asTest(() => effectBoundary.withFence(other, async () => { entered(); await held; }, { context: jobPassContext('job-create', () => true) }));
+  t.after(() => release());
+  await holding;
+  const since = trace.baseline();
+  // The clock is mocked once the anchor's own reads and the approval are done: on the check asked right before runCreate starts.
+  let asked = 0;
+  const authorize = () => { asked += 1; if (asked === 2) t.mock.timers.enable({ apis: ['setTimeout'] }); return true; };
+  const publishing = outcomeOf(publishListing(world, listing, () => true, { authorize }));
+  await kitReadLogged(trace, since);
+  await turns(SETTLE_TURNS);
+  t.mock.timers.tick(10_000);
+  const outcome = await publishing;
+  t.mock.timers.reset();
+  release();
+  await holder;
+  assertOwnRefusal(outcome, 'tp1_fence_timeout', { trace, since });
+  assert.equal(outcome.cause?.name, 'TimeoutError', 'the refusal keeps its timeout cause');
+  const events = trace.events().slice(since);
+  assert.deepEqual({ kitReads: countOf(events, 'kit-read'), approvals: countOf(events, 'approve') }, { kitReads: 1, approvals: 1 }, 'S = 1, F(sign) = 0 and the approval, which runs before the pass, was asked once');
+  assert.equal(countOf(events, 'sign'), 0, 'nothing was signed');
+  assert.equal((await intentOf(session, listing))?.stage, 'intent', 'the intent stays askable');
+});
+
+test('a seller lane stamped with the revision-1 pin version after restart is readback-only', async (t) => {
+  const { world, session, listing } = await listingWorld(t);
+  const { hash } = await seedPendingCreate(world, listing);
+  const { transport } = session, laneKey = nativeWalletLaneKey(transport.pins, session.address), oldPort = world.port;
+  await world.stages.close();
+  const journal = openDurableWalletJournal({ path: join(world.directory, COMPOSITION_JOURNAL), mode: 'open' });
+  try {
+    for (const key of [laneKey, `devnet/native-transfer/${hash}`]) {
+      const row = await journal.get(key);
+      assert.equal(row?.hash, hash, `${key} is the seeded CREATE's row`);
+      await journal.put(key, { ...row, networkBinding: olderPinBinding(row.networkBinding) });
+    }
+  } finally { journal.close(); }
+
+  await world.restart();
+  await assert.rejects(oldPort.artifactAnchor.read({}), { code: 'wallet_session_closed' }, 'the old port is closed');
+  assert.equal(world.lock.held(), true, 'the one new lock is held');
+  const since = world.trace.baseline();
+  const other = { logicalAddress: 'dacs1:listing:fixture-report-b:1', artifact: fixtureListing(world.signer, { now: T0, listingId: 'fixture-report-b' }), artifactKind: 'Listing' };
+  const published = await outcomeOf(publishListing(world, other, () => true));
+  assertOwnRefusal(published, 'binding_mismatch', { trace: world.trace, since });
+  let asked = 0;
+  const read = await outcomeOf(world.port.artifactAnchor.read(listing, { resend: true, authorizeResend: () => { asked += 1; return true; } }));
+  assertOwnRefusal(read, 'binding_mismatch', { trace: world.trace, since });
+  assert.equal(asked, 0, 'the resend check was never asked');
+  assert.ok(![published, read].some((outcome) => outcome.code === 'pin_version_retired'), 'the refusal is the binder\'s, not the transport\'s retired pin');
+  assert.equal(kitReadsSince(world.trace, since), 0, 'no CREATE or recovery pass started');
+});
+
+// The saved network binding `binding` restamped with a revision-1 pin version and the binding id the binder derives for it.
+function olderPinBinding(binding) {
+  const restamped = { ...binding, pinVersion: 'TEST-revision-1-pin' };
+  const id = createHash('sha256').update(JSON.stringify([DEMOS_NETWORK_BINDING_VERSION,
+    ...['network', 'chainIdentity', 'pinVersion', 'endpoint', 'transportAuthority'].map((key) => restamped[key])])).digest('hex');
+  return { ...restamped, bindingId: id };
+}
+
+// Each case of the connection change before signing, in a fresh world: `arrange(world)` starts the publish with the change set
+// up and resolves its outcome; `reads` is the kit reads it makes (S, then F(sign)); `stage` is the anchor's intent afterwards:
+// `unsigned` when the wallet answered that it signed nothing, `intent` when the pass refused before the wallet was asked.
+// Either one is asked again from a fresh nonce.
+const CONNECTION_CASES = Object.freeze([
+  { name: 'kit fence', reads: 1, stage: 'unsigned', async arrange({ world, effectBoundary, listing }) {
+    let release;
+    const held = new Promise((resolve) => { release = resolve; });
+    const other = { operationId: 'TEST-fence-holder', lane: 'TEST-other-lane', kind: 'seller-create', paidWrite: false, debitOs: null, approvalRef: null, k1Rev: null,
+      pinVersion: effectBoundaryBinding(effectBoundary).profile.pinVersion };
+    const holder = world.trace.asTest(() => effectBoundary.withFence(other, () => held, { context: jobPassContext('job-create', () => true) }));
+    // The connection changes while the publish waits for the kit fence, after its pre-check read.
+    world.trace.when('kit-read', () => { world.trace.switchConnection(); release(); });
+    const outcome = await outcomeOf(publishListing(world, listing, () => true));
+    await holder;
+    return outcome;
+  } },
+  { name: 'session fence', reads: 1, stage: 'unsigned', async arrange({ world, session, listing }, since) {
+    // The approval runs before the pass, so the caller's check is asked twice: the fence is taken on the second ask, right before runCreate.
+    let lease = null, asked = 0;
+    const authorize = async () => { asked += 1; if (asked === 2) lease = await session.acquireConnectionFence(); return true; };
+    const publishing = outcomeOf(publishListing(world, listing, () => true, { authorize }));
+    await kitReadLogged(world.trace, since);
+    await turns(SETTLE_TURNS);
+    world.trace.switchConnection();
+    lease.release();
+    return publishing;
+  } },
+  { name: 'final authority read', reads: 2, stage: 'unsigned', async arrange({ world, listing }) {
+    const hold = world.trace.holdKitRead('sign');
+    const publishing = outcomeOf(publishListing(world, listing, () => true));
+    await hold.reached;
+    world.trace.switchConnection();
+    hold.release();
+    return publishing;
+  } },
+  // The approval runs before the pass, so the connection changes on the second ask of the caller's check, after the approval.
+  { name: 'admission after intent persistence', reads: 0, stage: 'intent', arrange({ world, listing }) {
+    let asked = 0;
+    return outcomeOf(publishListing(world, listing, () => true, { authorize: () => { asked += 1; if (asked === 2) world.trace.switchConnection(); return true; } }));
+  } },
+]);
+
+test('the connection changing at fence acquisition, the final authority read and intent persistence signs nothing where signing had not begun', async (t) => {
+  const control = await authorizedControl(t);
+  assert.equal(control.answer.status, 'present', JSON.stringify(control.answer));
+  let last = null;
+  for (const connectionCase of CONNECTION_CASES) {
+    const opened = await listingWorld(t);
+    const original = opened.world.stages.local().connectionId;
+    const since = opened.world.trace.baseline();
+    const outcome = await connectionCase.arrange(opened, since);
+    assertOwnRefusal(outcome, 'tp1_local_binding_changed', { trace: opened.world.trace, since, historyCause: await historyCause(opened.session) });
+    assert.equal(kitReadsSince(opened.world.trace, since), connectionCase.reads, `${connectionCase.name}: the kit reads before the refusal`);
+    assert.equal((await intentOf(opened.session, opened.listing))?.stage, connectionCase.stage, `${connectionCase.name}: the intent stays askable`);
+    last = { ...opened, original, since };
+  }
+  const lastEvents = last.world.trace.events().slice(last.since);
+  assert.equal(countOf(lastEvents, 'approve'), 1, 'admission after intent persistence: the approval, which runs before the pass, was asked once');
+  assert.equal(countOf(lastEvents, 'sign'), 0, 'admission after intent persistence: nothing was signed');
+
+  // The proven-unsigned retry, after the last case: the connection switches back and the same input is asked again once.
+  const { world, listing, original } = last;
+  world.trace.restoreConnection();
+  assert.equal(world.stages.local().connectionId, original, 'the stages read the original connection again');
+  assert.notEqual(world.stages.local().connectionId, REPLACED_CONNECTION_ID);
+  const since = world.trace.baseline();
+  const answer = await publishListing(world, listing, () => true);
+  assert.equal(answer.status, 'present', JSON.stringify(answer));
+  assertTransmittedOnce(world, since);
+  assertCalibratedTail(world.trace.createWindows(createOperationOf(world.trace, since), { since }), { approvalHold: true });
+  assert.equal(countOf(world.trace.events().slice(since), 'approve') > 0, true, 'the retry asked approval again');
 });

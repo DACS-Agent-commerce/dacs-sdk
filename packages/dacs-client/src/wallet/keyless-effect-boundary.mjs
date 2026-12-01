@@ -7,6 +7,7 @@ import { createEffectBoundary } from './effect-boundary.mjs';
 import { brandBinding, isGuardedRegistry, registerApprovalPort, registerBoundaryStop, registryOfBoundaryStop } from '../dacs/keyless-brands.mjs';
 import { approvalScope, closedCode, hasOnlyDataKeys } from '../dacs/approval-answer.mjs';
 import { sessionDelegationRev } from '../dacs/session-delegation-revision.mjs';
+import { requireBrandedSources } from './keyless-source-brand.mjs';
 
 const REQUIRED_OPTIONS = ['binding', 'currentLocal', 'stopped', 'history', 'fence', 'approval', 'now', 'stopSession'];
 const OPTIONS = new Set([...REQUIRED_OPTIONS, 'clock']);
@@ -85,8 +86,8 @@ function createApprovalCheck({ bindingText, approval, now, stopSession }) {
 
 /**
  * Returns the full effect boundary of a keyless seller transport, built synchronously from exactly `binding` (from bindTp1Profile),
- * `currentLocal()`, `stopped()` (answers a boolean synchronously; a throw or any other answer refuses), the dispatch `history`, the
- * actor `fence`, the purchase `approval` port `{ read(purchaseId), readForStart(purchaseId) }`, `now()` (Unix milliseconds), the
+ * `currentLocal()`, `stopped()` (answers a boolean synchronously; a throw or any other answer refuses), the dispatch `history` and
+ * actor `fence` that createKeylessEffectSources built for that same binding object, the purchase `approval` port `{ read(purchaseId), readForStart(purchaseId) }`, `now()` (Unix milliseconds), the
  * `stopSession` (the `boundaryStop` of a guarded session-key registry), and optionally `clock`.
  * The boundary signs only through `signerFor` with a transient seller-wire signer over a key of that registry; any other signer or
  * method that takes a signing callback refuses `keyless_operation_forbidden` before calling it. Before each signature and before the
@@ -95,11 +96,13 @@ function createApprovalCheck({ bindingText, approval, now, stopSession }) {
  * signed delegation expiry and the approval's two deadlines); the last four and the withdrawn and terminal answers stop the key first.
  * Once built, the boundary is registered with the registry, so a purchase's key also stops when its seller session ends.
  * @throws {TypeError} keyless_options_invalid, keyless_binding_invalid, keyless_callback_invalid, keyless_clock_invalid,
- * keyless_history_invalid, keyless_fence_invalid, keyless_approval_invalid or keyless_stop_invalid; a refusal calls and registers nothing.
+ * keyless_history_invalid, keyless_fence_invalid, keyless_approval_invalid or keyless_stop_invalid; OperationError keyless_source_foreign for
+ * a history or fence createKeylessEffectSources did not build for `binding`. A refusal calls and registers nothing.
  */
 export function createKeylessEffectBoundary(options) {
   const registry = checkOptions(options);
   const { binding, currentLocal, stopped, history, fence, approval, now, stopSession, clock } = options;
+  requireBrandedSources(history, fence, binding);
   let bindingText;
   try { bindingText = canonicalize(binding); } catch { throw new TypeError('keyless_binding_invalid'); }
   const boundary = createEffectBoundary({ binding: brandBinding(binding), currentLocal, stopped, history, fence, clock, keylessRegistry: registry,
