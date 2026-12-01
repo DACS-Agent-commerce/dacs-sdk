@@ -23,6 +23,7 @@ import {
   contentHash,
   deriveReputation,
   isEvidenceBoundFaultAttestationBundle,
+  type AnyAttestationBundle,
   projectAlternativePaymentPipeline,
   validateAlternativePaymentListing,
   type EvidenceBoundBundleAuthority,
@@ -968,6 +969,29 @@ describe("DACS-5 v0.4 EvidenceBoundFaultAttestationBundle", () => {
         },
       ).bundleCount,
     ).toBe(0);
+    expect(
+      deriveReputation(
+        buyerClaim,
+        [{
+          ...copies.buyerCopy!,
+          futureBundleVersion: "1",
+        } as AnyAttestationBundle],
+        { windowStart: 0, windowEnd: 2, computedAt: 2 },
+        {
+          trustBundles: true,
+          trustBundlePartyRoles: true,
+          copyAbsence: () => "absent",
+        },
+      ),
+    ).toMatchObject({
+      bundleCount: 0,
+      bundleRefs: [],
+      metrics: {
+        completionRate: null,
+        counterpartyFaultRate: null,
+        counterpartyAdjustedCompletionRate: null,
+      },
+    });
     expect(
       isEvidenceBoundFaultAttestationBundle({
         ...copies.buyerCopy,

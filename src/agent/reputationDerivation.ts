@@ -35,6 +35,10 @@ import {
  *    to a single perspective-adjusted outcome; a genuine cross-copy divergence
  *    (§10.4.3(d)) excludes the job from ALL metrics. A one-copy attribution
  *    requires authoritative absence of the missing role's copy.
+ *  - Artifact class: score only `legacy` and `fault`. `evidence-bound` needs the
+ *    job-bound or settlement-verified path. A null type — unknown or ambiguous
+ *    discriminator, including an extra `*BundleVersion` key — is excluded, matching
+ *    settlement-verified derivation.
  *  - Blameless substrate (§10.5, "failed-substrate denominator"):
  *    `party_fault_denom = |outcomes| − |failed-substrate|`, so substrate-induced
  *    failures never damage either party's reputation.
@@ -332,8 +336,14 @@ function deriveReputationCore(
     const valid = copies
       // Released derivation v1 has no job-bound resolution context. DACS-5
       // therefore forbids EBFAB admission here; use the distinct job-bound or
-      // settlement-verified derivation path instead.
-      .filter((b) => bundleArtifactType(b) !== "evidence-bound")
+      // settlement-verified derivation path instead. Null is the same exclusion:
+      // an unknown or ambiguous discriminator (an extra *BundleVersion key, or
+      // more than one version flag) must not be scored. Settlement-verified
+      // derivation already skips that null.
+      .filter((b) => {
+        const artifactType = bundleArtifactType(b);
+        return artifactType === "legacy" || artifactType === "fault";
+      })
       .filter((b) => b.anchoredByRole === "buyer" || b.anchoredByRole === "seller");
     if (valid.length === 0) continue;
     let divergent = false;
