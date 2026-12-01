@@ -23,10 +23,11 @@ const LIVE_ROWS = Object.freeze([
 
 test('every live-capable payment-evidence row reads the live-node module the environment names instead of forcing the scripted node', { timeout: 600_000 }, () => {
   // The child must run as a test runner of its own, not as a worker of this one.
-  const { NODE_TEST_CONTEXT: _worker, ...environment } = process.env;
+  const environment = { ...process.env, [VARIABLE]: '/nonexistent/live-node.mjs' };
+  delete environment.NODE_TEST_CONTEXT;
   for (const [file, pattern] of LIVE_ROWS) {
     const run = spawnSync(process.execPath, ['--experimental-vm-modules', '--test', '--test-concurrency=1', `--test-name-pattern=${pattern}`, here(file)],
-      { env: { ...environment, [VARIABLE]: '/nonexistent/live-node.mjs' }, encoding: 'utf8', timeout: 120_000 });
+      { env: environment, encoding: 'utf8', timeout: 120_000 });
     const output = `${run.stdout}${run.stderr}`;
     assert.notEqual(run.status, 0, `${pattern}: the row ran on the scripted node although ${VARIABLE} named a live module`);
     assert.match(output, new RegExp(`${VARIABLE} must name a regular file`), `${pattern}: the row did not read ${VARIABLE}`);
