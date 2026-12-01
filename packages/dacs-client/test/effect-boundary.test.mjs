@@ -516,7 +516,7 @@ test('an explicit resume of a held artifact sends it once and a later resume is 
   assert.deepEqual(w.sent, [signedBytes]);
 });
 
-test('two boundaries with their own fences resuming one held artifact at once send it once; the later pass fails eb_persist_failed and writes no record', async t => {
+test('two boundaries with their own fences resuming one held artifact at once send it once; the later pass fails eb_readback_required and writes no record', async t => {
   const { w, artifact } = await heldArtifact(t);
   const fence = createEffectFence({ currentLocal: () => digest(w.currentLocal()), acquire: async () => ({ release: () => {} }),
     setTimer: w.clock.setTimer, clearTimer: w.clock.clearTimer });
@@ -524,11 +524,61 @@ test('two boundaries with their own fences resuming one held artifact at once se
   const send = bytes => { w.sent.push(Buffer.from(bytes)); return 'TEST-ack'; };
   const outcomes = await Promise.all([w.boundary.dispatchPass(artifact, send, { explicit: true }), other.dispatchPass(artifact, send, { explicit: true })].map(outcomeOf));
   assert.deepEqual(w.sent, [signedBytes]);
-  assert.deepEqual(outcomes.map(outcome => outcome.resolved ? outcome.value : outcome.error.code).sort(), ['TEST-ack', 'eb_persist_failed']);
+  assert.deepEqual(outcomes.map(outcome => outcome.resolved ? outcome.value : outcome.error.code).sort(), ['TEST-ack', 'eb_readback_required']);
   const resumed = (await states(w, artifact)).slice(3);
   assert.equal(resumed.filter(state => state === 'dispatch-started').length, 1);
   assert.equal(resumed.filter(state => state === 'dispatch-acknowledged').length, 1);
   assert.equal(resumed.filter(state => state === 'dispatch-withheld').length, 0);
+});
+
+test('two boundaries resuming one held artifact under a deferred send invoke send once; the other refuses eb_readback_required', async t => {
+  const { w, artifact } = await heldArtifact(t);
+  const fence = createEffectFence({ currentLocal: () => digest(w.currentLocal()), acquire: async () => ({ release: () => {} }),
+    setTimer: w.clock.setTimer, clearTimer: w.clock.clearTimer });
+  const other = createEffectBoundary({ ...w.options(), fence });
+  let releaseSend;
+  const gate = new Promise(resolve => { releaseSend = resolve; });
+  let sends = 0;
+  const send = async bytes => { sends += 1; w.sent.push(Buffer.from(bytes)); await gate; return 'TEST-ack'; };
+  let lost;
+  const track = promise => outcomeOf(promise).then(outcome => { if (!outcome.resolved) lost = outcome; return outcome; });
+  const both = Promise.all([
+    w.boundary.dispatchPass(artifact, send, { explicit: true }),
+    other.dispatchPass(artifact, send, { explicit: true }),
+  ].map(track));
+  const until = async (ready) => {
+    for (let attempt = 0; attempt < 100 && !ready(); attempt += 1) await new Promise(resolve => setTimeout(resolve, 20));
+    assert.equal(ready(), true);
+  };
+  await until(() => sends === 1 && lost !== undefined);
+  assert.equal(sends, 1);
+  assert.equal(lost.error.code, 'eb_readback_required');
+  releaseSend();
+  const outcomes = await both;
+  assert.equal(sends, 1);
+  assert.deepEqual(w.sent, [signedBytes]);
+  assert.deepEqual(outcomes.map(outcome => outcome.resolved ? outcome.value : outcome.error.code).sort(), ['TEST-ack', 'eb_readback_required']);
+  const resumed = (await states(w, artifact)).slice(3);
+  assert.equal(resumed.filter(state => state === 'dispatch-started').length, 1);
+  assert.equal(resumed.filter(state => state === 'dispatch-acknowledged').length, 1);
+});
+
+test('a held resume that finds another pass\'s open dispatch-started withholds its own pass and does not send', async t => {
+  const { w, artifact } = await heldArtifact(t);
+  const append = w.history.append;
+  w.history.append = async (record, options) => {
+    const result = await append(record, options);
+    if (record.passId === 'p2' && record.state === 'signed') await append({ ...artifact, passId: 'p9', state: 'dispatch-started' }, options);
+    return result;
+  };
+  await assert.rejects(w.send(artifact, { explicit: true }), code('eb_readback_required'));
+  assert.equal(w.sent.length, 0);
+  const resumed = await states(w, artifact);
+  assert.ok(resumed.includes('dispatch-withheld'));
+  assert.equal(resumed.filter(state => state === 'dispatch-acknowledged').length, 0);
+  const passes = (await w.history.readOperation(w.op)).map(record => `${record.passId}/${record.state}`);
+  assert.ok(passes.includes('p9/dispatch-started'));
+  assert.ok(passes.includes('p2/dispatch-withheld'));
 });
 
 
