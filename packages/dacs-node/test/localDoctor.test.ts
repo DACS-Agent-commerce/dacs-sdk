@@ -8,6 +8,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import {
   DACS_NODE_LIVE_PROFILE,
   createDacsNodeLocalDoctorProbesV1,
+  inspectDacsNodePackageIntegrityV1,
   loadDacsSecretV1,
   runDacsLiveDoctorV1,
   type DacsLoadedSecretV1,
@@ -105,6 +106,13 @@ describe("built-in local doctor probes", () => {
   afterEach(() => {
     for (const value of secrets.splice(0)) value.destroy();
     for (const value of roots.splice(0)) rmSync(value, { recursive: true, force: true });
+  });
+
+  it("passes package integrity when the shipped subpath exports are present", async () => {
+    await expect(inspectDacsNodePackageIntegrityV1()).resolves.toEqual({
+      status: "pass",
+      facts: { packageVersion: SDK_VERSION },
+    });
   });
 
   it("passes every built-in local check for separated production-shaped actors", async () => {

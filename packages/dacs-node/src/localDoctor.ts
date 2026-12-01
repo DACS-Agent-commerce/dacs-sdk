@@ -156,6 +156,9 @@ export async function inspectDacsNodePackageIntegrityV1() {
         parsed.peerDependencies?.["@kynesyslabs/dacs"] !== VERSION ||
         parsed.exports?.["."] === undefined || parsed.exports?.["./sqlite"] === undefined ||
         parsed.exports?.["./transport"] === undefined ||
+        parsed.exports?.["./public-fetch"] === undefined ||
+        parsed.exports?.["./public-json"] === undefined ||
+        parsed.exports?.["./secrets"] === undefined ||
         parsed.exports?.["./demos-loader"] === undefined) {
       return fail("package-integrity-mismatch");
     }
