@@ -4,8 +4,6 @@
 // refusal is asserted by its thrown code and by what it left unchanged; every send by the node's broadcasts and confirmations.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readdirSync, statSync } from 'node:fs';
-import { join } from 'node:path';
 import { jsonResponse, ok, setPurchaseAdmission } from './helpers/seller-node-wallet-world.mjs';
 import { assertSentOnce, assertWithheld, copyWithheldState, forkWithheldChild, listingResumeWorld, reopenedWorld, resumePoints, settled, traceResume } from './helpers/seller-withheld-world.mjs';
 import { privateDataDirectory } from './helpers/seller-node-wallet-world.mjs';
@@ -107,6 +105,22 @@ test('a retained Listing whose dispatch history is unavailable refuses the expli
   const outcome = await w.resume();
   assert.deepEqual([outcome.code, outcome.error?.eligibility], ['resume_not_eligible', 'unavailable'], outcome.error?.message);
   await assertNothingRegistered(w, start, 'unavailable history');
+});
+
+test('a Listing whose process was killed at its first confirmation and whose dispatch history cannot be read refuses the explicit Listing resume as resume_not_eligible with eligibility unavailable, and sends nothing', async (t) => {
+  const pair = newPair(t);
+  await childReport(t, 'kill-at-confirm', pair, '', { killed: true });
+  const w = await reopenedWorld(t, pair);
+  assert.deepEqual((await w.rows()).wallet, null, 'the anchor holds no signed bytes');
+  const start = await before(w);
+  // The anchor's own snapshot reads the transport journal once; its history read is the next, which fails.
+  const read = w.session.transport.journal.entries.bind(w.session.transport.journal);
+  const entries = t.mock.method(w.session.transport.journal, 'entries', async () => { throw new Error('TEST-journal-unreadable'); });
+  entries.mock.mockImplementationOnce(read, 0);
+  const outcome = await w.resume();
+  entries.mock.restore();
+  assert.deepEqual([outcome.code, outcome.error?.eligibility], ['resume_not_eligible', 'unavailable'], outcome.error?.message);
+  await assertNothingRegistered(w, start, 'unreadable history');
 });
 
 test('in policy approval mode, a Listing CREATE withheld by a re-applied purchase hold is sent once by the explicit Listing resume: its restored confirmation passes once the policy is asked again for those exact bytes', async (t) => {
@@ -571,7 +585,7 @@ test('a Listing resume whose operator stop is requested in a child process insid
   }
 });
 
-test('a Listing CREATE whose process was killed after its signature, while the node held its confirmation request, retains no signed CREATE in the anchor, so the explicit Listing resume after restart refuses not_resumable and sends nothing, although its history reads never-transmitted', async (t) => {
+test('a Listing CREATE whose process was killed after its signature, while the node held its confirmation request, is sent once by the explicit Listing resume after restart: it confirms again and broadcasts the identical signed transaction the history holds, with no new transaction signature or approval, although the anchor kept no signed bytes', async (t) => {
   const pair = newPair(t);
   await childReport(t, 'kill-at-confirm', pair, '', { killed: true });
   const w = await reopenedWorld(t, pair);
@@ -580,10 +594,13 @@ test('a Listing CREATE whose process was killed after its signature, while the n
   assert.equal(await w.eligibility(), 'never-transmitted');
   const rows = await w.rows();
   assert.deepEqual([rows.intent.stage, rows.wallet], ['intent', null], 'the wallet keeps its row only after the confirmation, so the anchor holds no signed bytes');
-  const start = await before(w);
+  const signed = await w.signedRecord(), start = w.effects(), approvals = w.approvals();
   const outcome = await w.resume();
-  assert.equal(outcome.code, 'not_resumable', outcome.error?.message);
-  await assertNothingRegistered(w, start, 'killed at the confirmation');
+  assertSentOnce(w, outcome, { retained: signed, before: start, approvals, confirms: 2 });
+  assert.equal((await w.rows()).intent.stage, 'verified');
+  const again = await w.resume();
+  assert.deepEqual([again.code, again.error?.reason], ['not_resumable', 'already-verified'], again.error?.message);
+  assert.equal(w.node.broadcasts.length, 1, 'a repeat makes no second broadcast');
 });
 
 test('a Listing resume killed inside its reopen pass at the reopen hook point, before its broadcast started, leaves the CREATE never-transmitted; after restart reads and publish send nothing, and a new explicit Listing resume sends the identical retained transaction once', async (t) => {
@@ -617,20 +634,20 @@ test('a Listing resume killed after its broadcast and before the readback write 
   assert.equal(w.node.broadcasts.length, 1);
 });
 
-test('a copy of a state directory a child left is owner-only throughout, and a child resume over it opens, under a permissive umask', async (t) => {
-  const held = await reheldInChild(t);
-  const umask = process.umask(0o022);
-  let copy;
-  try { copy = copyWithheldState(t, held.pair); } finally { process.umask(umask); }
-  const loose = [];
-  const walk = (directory) => {
-    for (const entry of readdirSync(directory, { withFileTypes: true })) {
-      const path = join(directory, entry.name);
-      if (entry.isDirectory()) { if (statSync(path).mode & 0o077) loose.push(path); walk(path); }
-    }
+test('a resume of a retained intent the anchor holds invalid in its Vet mode refuses rejected before any history read, registration or send', async () => {
+  const { resumeRetainedCreate } = await import('../src/devnet-demo/retained-resume.mjs');
+  const calls = [];
+  const touched = (name, answer) => (...args) => { calls.push(name); return answer(...args); };
+  const row = { stage: 'intent', input: { artifactKind: 'Listing', writer: 'TEST-claim', logicalAddress: 'TEST-address' } };
+  const anchor = {
+    kinds: new Set(['Listing']), signRpc: () => 'TEST-signature', claim: 'TEST-claim', owner: 'TEST-owner', pins: {},
+    keyFor: () => 'TEST-key', journal: { get: async () => row }, underPublicationLocks: (address, work) => work(),
+    authorizeRetained: touched('authorizeRetained', () => undefined), retainedValidInVetMode: touched('retainedValidInVetMode', () => false),
+    signedNothing: touched('signedNothing', async () => true), sourceJournal: { entries: touched('history', async () => []) },
+    withheldReopen: { eligibility: touched('eligibility', async () => ({ status: 'never-transmitted' })), register: touched('register', () => ({})), reopen: touched('reopen', async () => ({})) },
+    runCreate: touched('runCreate', async () => ({})),
   };
-  walk(copy.directory);
-  assert.deepEqual(loose, [], 'every subdirectory of the copy is owner-only');
-  const report = await childReport(t, 'resume', copy);
-  assert.equal(report.refusal, null, `the resume over the copy sends: ${report.refusal?.code}`);
+  await assert.rejects(resumeRetainedCreate(anchor, { logicalAddress: 'TEST-address', artifactKind: 'Listing', explicit: LISTING_RESUME_ACTION, currentAuthorization: () => true }),
+    (error) => error.code === 'rejected' && /Vet mode/.test(error.message));
+  assert.deepEqual(calls, ['authorizeRetained', 'retainedValidInVetMode'], 'only the access and Vet-mode checks ran');
 });

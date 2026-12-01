@@ -1,7 +1,7 @@
 // The explicit resume of a seller CREATE whose first broadcast was withheld at its last check, before it could reach the node.
 // It is the one path from the artifact anchor to the wallet's withheld-broadcast reopen, and it sends only the retained bytes.
 import { canonicalize } from '@kynesyslabs/dacs';
-import { nativeWalletLaneKey } from '@kynesyslabs/dacs-client/wallet/effect-history';
+import { createEffectHistoryReader, nativeWalletLaneKey } from '@kynesyslabs/dacs-client/wallet/effect-history';
 import { isResumeAction, resumeRouteKinds } from '../dacs/explicit-resume.mjs';
 import { assertKitOperationAdmitted } from '../kit-operation-guard.mjs';
 import { signedContentDebitOs } from './operator-approval.mjs';
@@ -23,13 +23,16 @@ export const refusedBeforeRegister = (error) => beforeRegister.has(error);
 
 /**
  * The anchor's `resumeRetained({ logicalAddress, artifactKind, explicit, currentAuthorization, expectedAgreementHash,
- * expectedDeliveryBinding, awaitInclusion, authorize })`, over `anchor`, the artifact anchor's own parts: `journal`, `keyFor`,
- * `claim`, `owner`, `pins`, `kinds`, `signRpc`, `underPublicationLocks`, `authorizeRetained`, `signedNothing`, `retainedHash`,
- * `publicProjection`, `projectionAuthentic`, `createBinding`, `qualify`, `withheldReopen`, `runCreate`, `observe`,
- * `lateWriteWatch`, `now`, `approvedCreateRequests`, `approveRecorded` and `approvalQueue`.
- * Only `explicit === LISTING_RESUME_ACTION` with a Listing, or a verified action whose route and job are the CREATE's, is accepted. Under the publication locks it requires the retained row
- * (in scope, signed, not denied, closing or verified), its unique authenticated projection bound to the row's input, a
- * qualified node, a history the client classifies 'never-transmitted' and `currentAuthorization()` answering true. Then, in one
+ * expectedDeliveryBinding, awaitInclusion, authorize })`, over `anchor`, the artifact anchor's own parts: `journal`, `sourceJournal`,
+ * `keyFor`, `claim`, `owner`, `pins`, `kinds`, `signRpc`, `underPublicationLocks`, `authorizeRetained`, `retainedValidInVetMode`,
+ * `signedNothing`, `retainedHash`, `publicProjection`, `projectionAuthentic`, `createBinding`, `qualify`, `withheldReopen`,
+ * `runCreate`, `observe`, `lateWriteWatch`, `now`, `approvedCreateRequests`, `approveRecorded` and `approvalQueue`.
+ * Only `explicit === LISTING_RESUME_ACTION` with a Listing, or a verified action whose route and job are the CREATE's, is accepted.
+ * Under the publication locks it requires the retained row (in scope, signed, not denied, closing or verified), its unique
+ * authenticated signed CREATE bound to the row's input, a qualified node, a history the client classifies 'never-transmitted' and
+ * `currentAuthorization()` answering true. The signed CREATE is the anchor's own retained one; for a row that kept no signed bytes
+ * (a process killed while the node held the first confirmation request) it is the one signed record the client's dispatch history
+ * holds for the operation. Then, in one
  * runCreate pass ('job-resume', no approval), the wallet's reopen sends the identical retained transaction once.
  * An action must also name that CREATE's job, Agreement, operation id, lane and hash, be the job's only such CREATE of its route, and
  * match one recorded approval (assertApprovedCreate), which only names the request: the first attempt's hold ended with its pass, so the
@@ -59,11 +62,12 @@ async function resumeOnce(anchor, { logicalAddress, artifactKind, explicit, curr
   if (action && (!resumeRouteKinds(explicit.path).includes(artifactKind) || String(logicalAddress).split(':')[2] !== explicit.jobId)) refuse('explicit_resume_mismatch', 'the explicit resume names another route or job; nothing was read or sent');
   const underLocks = () => anchor.underPublicationLocks(logicalAddress, async () => {
     const retained = await resumableRow(anchor, logicalAddress, artifactKind);
-    const hash = await anchor.retainedHash(retained.input, retained), projection = hash ? await anchor.publicProjection(hash) : null;
+    const operation = { operationId: anchor.keyFor(logicalAddress), lane: nativeWalletLaneKey(anchor.pins, anchor.owner) };
+    const { hash, projection } = await signedCreateOf(anchor, retained, operation);
     if (!projection || !anchor.projectionAuthentic(projection, { transactionRef: { value: hash } })) refuse('indeterminate', 'the retained CREATE has no unique authenticated signed projection; nothing was sent');
     if (projection.content.from !== anchor.owner || canonicalize(anchor.createBinding(projection)) !== canonicalize(anchor.createBinding(retained.transaction))
       || canonicalize(projection.content.data?.[1]?.data) !== canonicalize(retained.input.artifact)) refuse('invalid', 'the retained signed CREATE differs from its intent; nothing was sent');
-    const scope = { operationId: anchor.keyFor(logicalAddress), lane: nativeWalletLaneKey(anchor.pins, anchor.owner), hash };
+    const scope = { ...operation, hash };
     if (action) assertRetainedScope(anchor, explicit, scope, retained, projection, { expectedAgreementHash, expectedDeliveryBinding });
     const recorded = await assertApprovedCreate(anchor, retained, projection);
     try { await anchor.qualify({ phase: 'recovery' }); } catch (cause) { refuse('deployment_unqualified', 'the node is not qualified for this resume; nothing was sent', {}, cause); }
@@ -151,14 +155,36 @@ export async function withheldCreatesOf(anchor, { jobId }) {
   return found;
 }
 
-// The retained row a resume may send, read as the anchor's retained read reads it; a row that is absent, out of scope, proven
-// unsigned, denied, closing or already verified is refused, and nothing is written.
+// The retained row a resume may send, read as the anchor's retained read reads it; a row that is absent, out of scope, kept
+// under the other Vet mode, proven unsigned, denied, closing or already verified is refused, and nothing is written. A row
+// with an intent only is kept: whether the wallet signed it is read from the client's history by signedCreateOf.
 async function resumableRow(anchor, logicalAddress, artifactKind) {
   const retained = await anchor.journal.get(anchor.keyFor(logicalAddress));
   if (!retained) refuse('not_resumable', 'no seller-owned demo CREATE intent');
   if (retained.input?.artifactKind !== artifactKind || retained.input?.writer !== anchor.claim || retained.input?.logicalAddress !== logicalAddress) refuse('rejected', 'retained demo CREATE scope differs');
   anchor.authorizeRetained(retained);
-  if (await anchor.signedNothing(logicalAddress, retained) || ['closing', 'denied', 'unsigned'].includes(retained.stage)) refuse('not_resumable', 'the retained CREATE signed nothing or was refused before signing');
+  if (!anchor.retainedValidInVetMode(retained)) refuse('rejected', 'retained demo CREATE is not valid in this anchor\'s Vet mode');
+  if (['closing', 'denied', 'unsigned'].includes(retained.stage)) refuse('not_resumable', 'the retained CREATE signed nothing or was refused before signing');
   if (retained.stage === 'verified') refuse('not_resumable', 'the retained CREATE is already verified; nothing was sent', { reason: 'already-verified' });
   return retained;
+}
+
+// The signed CREATE `retained` stands for, as `{ hash, projection }`. The anchor's own retained bytes when it holds them. A row
+// that kept none was cut between the wallet's signature and its first confirmation: the signature is then only in the client's
+// dispatch history of the operation, whose one signed record names the CREATE (a history with none, or with more than one, signed
+// nothing resumable). The caller still binds the bytes to the retained intent, and the client's own eligibility read and reopen
+// take them from the same record.
+async function signedCreateOf(anchor, retained, scope) {
+  if (!await anchor.signedNothing(retained.input.logicalAddress, retained)) {
+    const hash = await anchor.retainedHash(retained.input, retained);
+    return { hash, projection: hash ? await anchor.publicProjection(hash) : null };
+  }
+  let records;
+  try { records = await createEffectHistoryReader(anchor.sourceJournal).readOperation(scope); } catch (cause) { refuse('resume_not_eligible', 'the dispatch history cannot be read; nothing was sent', { eligibility: 'unavailable' }, cause); }
+  const signed = records.filter((record) => record.state === 'signed');
+  if (signed.length === 0) refuse('not_resumable', 'the retained CREATE signed nothing or was refused before signing');
+  if (new Set(signed.map((record) => record.bytes)).size !== 1) refuse('indeterminate', 'the history holds more than one signed CREATE for this operation; nothing was sent');
+  let projection;
+  try { projection = JSON.parse(Buffer.from(signed[0].bytes, 'base64').toString('utf8')); } catch (cause) { refuse('indeterminate', 'the history\'s signed record is not a transaction; nothing was sent', {}, cause); }
+  return { hash: projection?.hash, projection };
 }
