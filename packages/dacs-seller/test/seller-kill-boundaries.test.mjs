@@ -1541,7 +1541,7 @@ test('startup recovery, timers and automatic continuations consult the suspensio
   assert.deepEqual({ signatures: signatures.length, ...executeCounts(world.node) }, { signatures: 0, confirmTx: 0, broadcastTx: 0 });
   await world.wallet.close();
 
-  // Startup recovery: the read-time resend of a retained CREATE, under its recovery id. P18a's two checks before the pass read
+  // Startup recovery: the read-time resend of a retained CREATE, under its recovery id. The anchor's two stop checks before the pass read
   // clear; the stop then appears for the pass's own EB2, which records the recovery as suspended.
   const directory = privateDataDirectory(t), recoveryKill = join(directory, 'KILL');
   const host = await walletSessionWorld(t, { directory, stopped: createStopCheck(directory) });
