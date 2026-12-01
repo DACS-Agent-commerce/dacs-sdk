@@ -1091,6 +1091,15 @@ and returns `unknown` from them, so callers narrow those results themselves.
 Applications can still narrow the unstable `raw` escape hatch when they
 intentionally depend on demosdk types.
 
+### CommonJS
+
+Workspace packages are ESM-only. Every `exports` entry is an object with an
+`import` condition, plus `types` when a declaration file ships. There is no
+bare string target and no `require` or `default` condition. `require()` of any
+public subpath — including JSON — fails before the file loads, with
+`ERR_PACKAGE_PATH_NOT_EXPORTED`. Load these packages with `import` or
+`import()`.
+
 ## Package artifacts
 
 `npm pack` runs a clean build before it creates the tarball, so a package made

@@ -106,7 +106,12 @@ test('the packed seller installs outside the repository, refuses to start while 
   assert.equal(manifest.private, true, 'the fixture kit cannot be published independently of its unreleased core peer');
   assert.equal(manifest.version, core.version);
   assert.equal(manifest.type, 'module');
-  assert.deepEqual(manifest.exports, { '.': './src/index.mjs', './src/*': './src/*', './package.json': './package.json', './PROFILE.json': './PROFILE.json' });
+  assert.deepEqual(manifest.exports, {
+    '.': { import: './src/index.mjs' },
+    './src/*': { import: './src/*' },
+    './package.json': { import: './package.json' },
+    './PROFILE.json': { import: './PROFILE.json' },
+  });
   assert.equal(manifest.engines.node,core.engines.node);
   assert.equal(manifest.peerDependencies['@kynesyslabs/dacs'], core.version);
   assert.ok(existsSync(join(root, 'dist', 'index.js')), 'the core is built (npm run build) before it is packed');
@@ -119,7 +124,7 @@ test('the packed seller installs outside the repository, refuses to start while 
   assert.ok(relative(root, app).startsWith('..') && isAbsolute(app), 'prepared consumer is outside the repository');
   assert.equal(staleSetupReason(app), null, 'setup must provision these exact sources, lock and runtime');
   const { sellerPack } = JSON.parse(readFileSync(join(app, 'prepared.json'), 'utf8'));
-  assert.equal(manifest.exports['./PROFILE.json'], './PROFILE.json');
+  assert.deepEqual(manifest.exports['./PROFILE.json'], { import: './PROFILE.json' });
 
   // Exactly the shipped modules, the governing documents, the manifest, README and LICENSE.
   const packed = sellerPack.files.map((entry) => entry.path).sort();
