@@ -770,9 +770,10 @@ protects it from one client. Put a proxy with a per-client limiter in front of t
   or with an `explicit_resume_refused:` message (nothing registered); `503
   operation_uncertain` after registration; `401 explicit_resume_invalid`; `409
   explicit_resume_mismatch` on discovery, the challenge or a signed read. Other routes
-  ignore it. No new approval is asked, but an `APPROVE` or policy sign line must match the
-  signed CREATE and fees (else `approval_bytes_mismatch`); in policy mode the reopen's
-  confirmation refuses a job CREATE, answering `503 operation_uncertain` with nothing sent.
+  ignore it. An `APPROVE` or policy sign line must match the signed CREATE and fees (else
+  `approval_bytes_mismatch`) but only names the request: the resume asks for a new approval of
+  it (a new `APPROVE` or policy decision in the ledger), and without one answers `503
+  seller_stopped` with cause `approval_required`, nothing registered.
 - Without the next option, a Deliverable CREATE the capability signed but did
   not broadcast (or that the node dropped) reads back as a plain absence, and the
   order stays held: only the capability's own journal could send it again.

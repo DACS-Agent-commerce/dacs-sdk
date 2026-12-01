@@ -344,7 +344,8 @@ const withinConfirmationBound=(validity)=>{try{return Buffer.byteLength(JSON.str
  * confirmation whose line is already appended runs the same checks and syncs the ledger again, and is true only for
  * the transaction the line records, so a line whose sync failed can be retried. Through confirm, a repeat after a
  * confirmation that answered true is false, since the write is no longer prepared.
- * approve.approvedCreateRequests is the deciding approval's own (policy in policy mode, else manual), when it has one.
+ * approve.approvedCreateRequests and approve.releaseUnsent(request), which releases the open sign lines of exactly that request, are the
+ * deciding approval's own (policy in policy mode, else manual), when it has them.
  * approve.retained = {prepare, open, reopen, confirm, settle, revocationGeneration} is the lifecycle of a payment-evidence SettlementEvidence
  * write whose exact bytes the caller retains for replay. The request is one of two kinds, each with exactly its own
  * members: devnet-settlement-evidence-storage-create, or the client payment-evidence adapter's
@@ -414,6 +415,7 @@ export function composeSellerApproval({mode,policy,manual}){
   approve.retained=composeRetainedApproval({mode,policy,manual});
   const decider=mode==='policy'?policy:manual;
   if(typeof decider?.approvedCreateRequests==='function')approve.approvedCreateRequests=decider.approvedCreateRequests;
+  if(typeof decider?.releaseUnsent==='function')approve.releaseUnsent=decider.releaseUnsent;
   return approve;
 }
 
@@ -826,6 +828,14 @@ export function createExactOperatorApproval({maxTotalOs,evidencePath,authorize,s
       else if(record&&outcome==='released')await endRecord(request,record,reason);
     }));
   };
+  // Releases the open sign lines of exactly this request, for a write its caller proved was never sent and decides again.
+  approve.releaseUnsent=(request)=>fly(serializedPolicy(evidencePath,async()=>{
+    for(const row of(await readPolicyLedger(evidencePath)).rows.filter(entry=>entry.signAuthorized&&entry.outcome===null&&entry.retained!==true&&JSON.stringify(entry.request)===JSON.stringify(request))){
+      appendCompletion(row,'released','unsent-at-restart',{reservationId:row.reservationId,approvalHash:row.approvalHash});
+      open.delete(row.reservationId);
+      for(const[held,record]of records)if(record.reservation?.reservationId===row.reservationId)records.delete(held);
+    }
+  }));
   // Retained authorizations are the ledger's own: sign lines marked retained:true, addressed by ledger id or found by
   // their exact bytes, never put in records or the shared slot. Nothing but settleById ends one. Whether a row is
   // retained is read from the ledger, never from this process's memory, so another approval object or a restart sees
