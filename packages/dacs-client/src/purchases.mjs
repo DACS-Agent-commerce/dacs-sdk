@@ -37,7 +37,7 @@ import { OperationError, requestHashOf } from './client-errors.mjs';
 import { buildNativeTransferPayload } from './dacs/wallet-transactions.mjs';
 import { purchaseStore } from './seams/purchase-store-not-wired.mjs';
 import { newId } from './util/ids.mjs';
-import { OutboundError } from './util/http.mjs';
+import { OutboundError, clampTimerMs } from './util/http.mjs';
 import { nodeProjectedNonce, OS_INTEGER, OS_DIGITS_MAX } from './dacs/chain.mjs';
 import { normalizeDemosAddress } from './signatures.mjs';
 import { projectDiagnostic, projectDiagnosticOperation, DIAGNOSTIC_LIMITS } from './diagnostic-projection.mjs';
@@ -78,7 +78,7 @@ async function raceWithDeadline(read, { timeoutMs, signal } = {}) {
       new Promise((_, reject) => {
         abort = () => reject(cancellation.reason);
         cancellation.addEventListener('abort', abort, { once: true });
-        timer = setTimeout(() => controller.abort(new OutboundError('timeout', 'host chain read timed out')), timeoutMs);
+        timer = setTimeout(() => controller.abort(new OutboundError('timeout', 'host chain read timed out')), clampTimerMs(timeoutMs));
         if (cancellation.aborted) abort();
       }),
       Promise.resolve().then(() => { cancellation.throwIfAborted(); return read({ signal: cancellation }); }),

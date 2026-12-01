@@ -3,9 +3,9 @@
 //
 // Integration contract: `expected` comes from independently reviewed source
 // pins, never from the observed node or a global network label. `reader` is the
-// trusted transport owner. Its getContext() returns the actual active network,
+// trusted transport owner. Its getContext(signal) returns the actual active network,
 // exact endpoint, transportAuthority identifier and reconnect connectionId.
-// getBlockByNumber(height, policy) must honor no-store/error-on-redirect, bound
+// getBlockByNumber(height, policy, signal) must honor no-store/error-on-redirect, bound
 // its decoded response and enforce its own transport cancellation policy, then
 // return { value: <SDK getBlockByNumber material>, context, observedAt,
 //          fromCache: false, redirected: false } for that actual request.
@@ -21,6 +21,7 @@
 // owner must hold its connection/endpoint fence through those external actions.
 import { createHash } from 'node:crypto';
 import { types } from 'node:util';
+import { clampTimerMs } from '../util/http.mjs';
 
 export const DEMOS_NETWORK_BINDING_VERSION = 'dacs-demos-network-binding/v1';
 const HASH = /^(?:0x)?([0-9a-f]{64})$/;
@@ -140,7 +141,7 @@ function exactAliases(block, expectedIdentity) {
  * SDK source documents this specific first-queryable-block-one convention.
  * A timeout, null, malformed block or non-200 result never enables fallback.
  */
-export function createDemosNetworkBinder({ expected: input, reader, fallback = null, now = () => Date.now(), maxAgeMs = 10_000, timeoutMs = 10_000 } = {}) {
+export function createDemosNetworkBinder({ expected: input, reader, fallback = null, now = () => Date.now(), maxAgeMs = 10_000, timeoutMs = 10_000, signal: callerSignal } = {}) {
   const expected = record(input, 'unpinned_network');
   exactKeys(expected, EXPECTED_KEYS, 'unpinned_network');
   if (!exactMatch(NETWORK, expected.network)) fail('unpinned_network', 'An exact reviewed network label is required');
@@ -153,6 +154,7 @@ export function createDemosNetworkBinder({ expected: input, reader, fallback = n
     || typeof now !== 'function') fail('invalid_reader', 'An injectable read-only transport and clock are required');
   if (!Number.isSafeInteger(maxAgeMs) || maxAgeMs < 1 || maxAgeMs > 60_000) fail('invalid_policy', 'Read freshness must be between 1 and 60000 milliseconds');
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 60_000) fail('invalid_policy', 'Observation timeout must be between 1 and 60000 milliseconds');
+  if (callerSignal !== undefined && !(callerSignal instanceof AbortSignal)) throw new TypeError('network binding signal must be an AbortSignal');
   let fallbackPolicy = null;
   if (fallback !== null) {
     fallbackPolicy = record(fallback, 'invalid_policy');
@@ -171,27 +173,54 @@ export function createDemosNetworkBinder({ expected: input, reader, fallback = n
     if (observedAt > at || at - observedAt > maxAgeMs) fail('stale_observation', 'The read is stale or from the future');
   };
 
+  const callerAbort = (error) => {
+    if (!callerSignal?.aborted) return false;
+    throw callerSignal.reason ?? error;
+  };
   // One wall-clock deadline covers context reads and both possible block reads.
+  // The signal passed to the reader aborts when that deadline expires, when the
+  // binder's own signal aborts, or when the bounded read settles. A reader that
+  // ignores the signal is still raced, and the timer is cleared on every exit.
   // A timed-out injected operation is read-only and cannot yield a later fence.
   async function bounded(callback, deadline) {
     const remaining = Math.ceil(deadline - performance.now());
-    if (remaining < 1) fail('unavailable', 'The identity observation deadline expired');
-    let timer;
+    if (!Number.isFinite(remaining) || remaining < 1) fail('unavailable', 'The identity observation deadline expired');
+    if (callerSignal?.aborted) throw callerSignal.reason instanceof Error ? callerSignal.reason : new NetworkBindingError('unavailable', 'The identity observation deadline expired');
+    const controller = new AbortController();
+    const stop = callerSignal ? AbortSignal.any([controller.signal, callerSignal]) : controller.signal;
+    let timer, onCallerAbort, finishStop = () => {};
+    const callerStop = callerSignal ? new Promise((resolve, reject) => {
+      finishStop = resolve;
+      onCallerAbort = () => reject(callerSignal.reason instanceof Error ? callerSignal.reason : new NetworkBindingError('unavailable', 'The identity observation deadline expired'));
+      callerSignal.addEventListener('abort', onCallerAbort, { once: true });
+    }) : null;
     try {
       const result = await Promise.race([
-        Promise.resolve().then(callback),
+        Promise.resolve().then(() => callback(stop)),
         new Promise((resolve, reject) => {
-          timer = setTimeout(() => reject(new NetworkBindingError('unavailable', 'The identity observation deadline expired')), remaining);
+          timer = setTimeout(() => {
+            const cause = new NetworkBindingError('unavailable', 'The identity observation deadline expired');
+            controller.abort(cause);
+            reject(cause);
+          }, clampTimerMs(remaining));
         }),
+        ...(callerStop ? [callerStop] : []),
       ]);
+      if (stop.aborted) throw stop.reason instanceof Error ? stop.reason : new NetworkBindingError('unavailable', 'The identity observation deadline expired');
       if (performance.now() > deadline) fail('unavailable', 'The identity observation deadline expired');
       return result;
-    } finally { clearTimeout(timer); }
+    } finally {
+      clearTimeout(timer);
+      if (onCallerAbort) callerSignal.removeEventListener('abort', onCallerAbort);
+      finishStop();
+      controller.abort();
+    }
   }
 
   async function context(deadline) {
     let actual;
-    try { actual = await bounded(() => reader.getContext(), deadline); } catch { fail('unavailable', 'Transport context is unavailable'); }
+    try { actual = await bounded((stop) => reader.getContext(stop), deadline); }
+    catch (error) { callerAbort(error); fail('unavailable', 'Transport context is unavailable'); }
     const value = contextOf(actual);
     if (value.network !== expected.network || value.endpoint !== expected.endpoint
       || value.transportAuthority !== expected.transportAuthority) fail('transport_mismatch', 'The active transport differs from the reviewed network, endpoint or authority');
@@ -204,8 +233,8 @@ export function createDemosNetworkBinder({ expected: input, reader, fallback = n
     const requestedAt = clock();
     let receipt;
     try {
-      receipt = await bounded(() => reader.getBlockByNumber(height, Object.freeze({ cache: 'no-store', redirect: 'error' })), deadline);
-    } catch { fail('unavailable', 'The identity read is unavailable'); }
+      receipt = await bounded((stop) => reader.getBlockByNumber(height, Object.freeze({ cache: 'no-store', redirect: 'error' }), stop), deadline);
+    } catch (error) { callerAbort(error); fail('unavailable', 'The identity read is unavailable'); }
     const read = record(receipt);
     exactKeys(read, ['value', 'context', 'observedAt', 'fromCache', 'redirected'], 'malformed_observation');
     if (read.fromCache !== false) fail('cached_observation', 'Cached or unspecified-cache identity reads are rejected');

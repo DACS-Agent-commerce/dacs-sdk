@@ -26,6 +26,7 @@ import { NotWiredError, OperationError } from '../client-errors.mjs';
 import { verifyDemosSignature, claimForAddress } from '../signatures.mjs';
 import { attachIdentityPresentation, buildUnsignedIdentityBundle, verifyComponent } from './listing.mjs';
 import { createSellerAgentClient, SellerRefusedError, SellerTlsUnusableError, sellerFailureCause, sellerFailureAttempt } from './seller-http.mjs';
+import { clampTimerMs } from '../util/http.mjs';
 import { createDemosSr2WalletBridge, SR2_WALLET_KIND } from './demos-sr2-wallet-bridge.mjs';
 import { DemosSr2Error } from './demos-sr2-adapter.mjs';
 import {
@@ -556,7 +557,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
   function waitForPlan(flight) {
     let timer;
     const bound = new Promise((_resolve, reject) => {
-      timer = setTimeout(() => reject(Object.assign(new OperationError('plan_in_progress', 'the Agreement plan step for this purchase is still running (it can wait on seller approvals); nothing else was started or signed for this request. Check the purchase status: once the plan is saved, continue from it'), { httpStatus: 202 })), planWaitMs);
+      timer = setTimeout(() => reject(Object.assign(new OperationError('plan_in_progress', 'the Agreement plan step for this purchase is still running (it can wait on seller approvals); nothing else was started or signed for this request. Check the purchase status: once the plan is saved, continue from it'), { httpStatus: 202 })), clampTimerMs(planWaitMs));
     });
     return Promise.race([flight, bound]).finally(() => clearTimeout(timer));
   }

@@ -7,7 +7,7 @@
 // Only an authenticated definite refusal becomes SellerRefusedError in that
 // mode; unsigned, malformed, interrupted or ambiguous answers are unavailable.
 import { SellerAgentError } from './seller-agent-error.mjs';
-import { cancelResponseBody, settleOnAbort } from '../util/http.mjs';
+import { cancelResponseBody, clampTimerMs, settleOnAbort } from '../util/http.mjs';
 import { canonicalize, admitRawJson, RawJsonAdmissionError } from '@kynesyslabs/dacs';
 import { SELLER_TRANSPORT_HEADER, SELLER_TRANSPORT_MAX_RESPONSE, SellerTransportError } from './seller-transport-auth.mjs';
 
@@ -38,21 +38,26 @@ const SIGNATURE_ROUTES = { ...ROUTES, '/dacs/v1/commitments/signature': (agent, 
 
 function readRequest(req, timeoutMs) {
   return new Promise((resolve, reject) => {
-    let total = 0;
+    let total = 0, settled = false;
     const chunks = [];
     const cleanup = () => {
       clearTimeout(timer);
       req.off('data', data); req.off('end', end); req.off('error', error); req.off('aborted', aborted);
     };
-    const error = (cause) => { cleanup(); reject(cause); };
+    const finish = (settle, value) => { if (settled) return; settled = true; cleanup(); settle(value); };
+    const error = (cause) => finish(reject, cause);
     const aborted = () => error(new SellerTransportError('body_interrupted', 408));
     const data = (chunk) => {
       total += chunk.byteLength;
       if (total > MAX_BODY) { req.pause(); return error(new SellerTransportError('body_too_large', 413)); }
       chunks.push(chunk);
     };
-    const end = () => { cleanup(); resolve(Buffer.concat(chunks)); };
-    const timer = setTimeout(() => { req.pause(); error(new SellerTransportError('body_timeout', 408)); }, timeoutMs);
+    const end = () => finish(resolve, Buffer.concat(chunks));
+    const timer = setTimeout(() => {
+      if (settled) return;
+      req.pause();
+      error(new SellerTransportError('body_timeout', 408));
+    }, clampTimerMs(timeoutMs));
     req.on('data', data); req.once('end', end); req.once('error', error); req.once('aborted', aborted);
   });
 }
@@ -207,11 +212,13 @@ export class SellerRefusedError extends Error {
   }
 }
 
-export function createSellerAgentClient({ url, fetchImpl = globalThis.fetch, timeoutMs = 15000, authentication, commitOnSignature = false }) {
+export function createSellerAgentClient({ url, fetchImpl = globalThis.fetch, timeoutMs = 15000, authentication, commitOnSignature = false, signal: callerSignal } = {}) {
   const base = new URL(String(url).replace(/\/$/, ''));
   if (!LOOPBACK_HOSTS.has(base.hostname) || !['http:', 'https:'].includes(base.protocol) || base.username || base.password || base.search || base.hash) {
     throw new Error('seller agent endpoint must be loopback without credentials, query or fragment');
   }
+  if (callerSignal !== undefined && !(callerSignal instanceof AbortSignal)) throw new TypeError('seller client signal must be an AbortSignal');
+  const delay = clampTimerMs(timeoutMs);
   const origin = base.origin;
   const prefix = base.pathname.replace(/\/$/, '');
 
@@ -223,14 +230,18 @@ export function createSellerAgentClient({ url, fetchImpl = globalThis.fetch, tim
     lastFailureDispatched = undefined;
     let phase = 'other', signal;
     try {
+      callerSignal?.throwIfAborted();
       const text = JSON.stringify(body);
       if (Buffer.byteLength(text) > MAX_BODY) throw new Error('request exceeds byte limit');
       phase = 'client-sign';
       const signed = authentication ? await authentication.request(path, body, text) : null;
+      callerSignal?.throwIfAborted();
       phase = 'other';
-      signal = AbortSignal.timeout(timeoutMs);
+      const timeoutSignal = AbortSignal.timeout(delay);
+      const stop = callerSignal ? AbortSignal.any([timeoutSignal, callerSignal]) : timeoutSignal;
+      signal = timeoutSignal;
       hasDispatched = true;
-      const response = await settleOnAbort(fetchImpl(`${origin}${prefix}${path}`, { method: 'POST', headers: { accept: 'application/json', 'content-type': 'application/json', ...(signed ? { [SELLER_TRANSPORT_HEADER]: signed.header } : {}) }, body: text, redirect: 'manual', credentials: 'omit', cache: 'no-store', signal }), signal, cancelResponseBody);
+      const response = await settleOnAbort(fetchImpl(`${origin}${prefix}${path}`, { method: 'POST', headers: { accept: 'application/json', 'content-type': 'application/json', ...(signed ? { [SELLER_TRANSPORT_HEADER]: signed.header } : {}) }, body: text, redirect: 'manual', credentials: 'omit', cache: 'no-store', signal: stop }), stop, cancelResponseBody);
       phase = 'response-auth';
       const declared = response.headers.get('content-length');
       if (declared !== null && Number(declared) > SELLER_TRANSPORT_MAX_RESPONSE) { cancelResponseBody(response); throw new Error('response exceeds byte limit'); }
@@ -238,9 +249,9 @@ export function createSellerAgentClient({ url, fetchImpl = globalThis.fetch, tim
       let size = 0;
       if (response.body) {
         const reader = response.body.getReader();
-        signal.addEventListener('abort', () => { reader.cancel().catch(() => {}); }, { once: true });
+        stop.addEventListener('abort', () => { reader.cancel().catch(() => {}); }, { once: true });
         for (;;) {
-          const { done, value } = await settleOnAbort(reader.read(), signal);
+          const { done, value } = await settleOnAbort(reader.read(), stop);
           if (done) break;
           size += value.byteLength;
           if (size > SELLER_TRANSPORT_MAX_RESPONSE) { reader.cancel().catch(() => {}); throw new Error('response exceeds byte limit'); }
@@ -259,6 +270,7 @@ export function createSellerAgentClient({ url, fetchImpl = globalThis.fetch, tim
       if (!response.ok) throw new Error('seller did not return success');
       return answer;
     } catch (error) {
+      if (callerSignal?.aborted) throw callerSignal.reason ?? error;
       if (phase === 'client-sign' && preDispatchFailures.has(error)) { lastFailureCause = 'tls'; lastFailureDispatched = false; throw error; }
       if (error instanceof SellerRefusedError) throw error;
       lastFailureCause = failureCause(error, phase, signal);

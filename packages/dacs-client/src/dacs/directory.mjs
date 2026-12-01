@@ -58,7 +58,8 @@ export function projectSummary(raw) {
   };
 }
 
-export function createDirectoryClient({ origin, timeoutMs = 8000, maxBytes = 1_000_000, fetchImpl = globalThis.fetch }) {
+export function createDirectoryClient({ origin, timeoutMs = 8000, maxBytes = 1_000_000, fetchImpl = globalThis.fetch, signal }) {
+  if (signal !== undefined && !(signal instanceof AbortSignal)) throw new TypeError('directory signal must be an AbortSignal');
   let simulated = false;
   const observingFetch = async (input, init) => {
     const response = await fetchImpl(input, init);
@@ -66,7 +67,7 @@ export function createDirectoryClient({ origin, timeoutMs = 8000, maxBytes = 1_0
     return response;
   };
   const get = (path, max = maxBytes) =>
-    fetchBoundedJson(`${origin}${path}`, { fetchImpl: observingFetch, timeoutMs, maxBytes: max, expectedOrigin: origin });
+    fetchBoundedJson(`${origin}${path}`, { fetchImpl: observingFetch, timeoutMs, maxBytes: max, expectedOrigin: origin, signal });
 
   async function search({ query, category, primaryClaim, limit = 20, cursor } = {}) {
     const params = new URLSearchParams({ profile: 'dacs-v0.1', limit: String(Math.min(Math.max(limit, 1), 50)) });

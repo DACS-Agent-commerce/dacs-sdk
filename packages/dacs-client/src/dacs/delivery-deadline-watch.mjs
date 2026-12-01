@@ -1,4 +1,5 @@
 import { purchaseStore } from '../seams/purchase-store-not-wired.mjs';
+import { clampTimerMs } from '../util/http.mjs';
 import { usesNativeAgreementPayment } from './native-agreement-payment-consumer.mjs';
 
 export const DELIVERY_DEADLINE_SWEEP_MS = 5 * 60 * 1000;
@@ -27,16 +28,26 @@ export function deliveryDeadlineView(operation, { now = () => Date.now(), enable
     ...(stored ?? {}), ...(message ? { message } : {}), ...(deliveryMessage ? { deliveryMessage } : {}) };
 }
 
+const quiet = new WeakMap();
+function arm(schedule, run, ms) {
+  let live = true;
+  const handle = schedule(() => { if (live) run(); }, clampTimerMs(ms));
+  quiet.set(handle, () => { live = false; });
+  return handle;
+}
 const defaultTimer = {
-  every: (run, ms) => { const handle = setInterval(run, ms); handle.unref(); return handle; }, cancel: clearInterval,
-  after: (run, ms) => setTimeout(run, ms), cancelAfter: clearTimeout,
+  every: (run, ms) => { const handle = arm(setInterval, run, ms); handle.unref?.(); return handle; },
+  cancel: (handle) => { quiet.get(handle)?.(); clearInterval(handle); },
+  after: (run, ms) => arm(setTimeout, run, ms),
+  cancelAfter: (handle) => { if (handle) quiet.get(handle)?.(); clearTimeout(handle); },
 };
 
 // The watch is disabled unless `enabled` is set. `store` is the host's
 // PurchaseStore; each observation rereads the purchase inside its transaction.
 export function createDeliveryDeadlineWatch({ db, ops, coordinates, enabled = false, now = () => Date.now(), logger, timer = defaultTimer, store }) {
   const { transaction } = purchaseStore(store);
-  let handle = null, stopped = false, running = null, cursor = '', checkDelivery;
+  let handle = null, stopped = false, running = null, cursor = '', checkDelivery, generation = 0;
+  const stopping = new AbortController();
   // Select a bounded page of plausible rows; all authority gates are repeated
   // in memory, and again inside the observation transaction.
   const candidates = enabled ? db.prepare(`SELECT id,account_id FROM operations
@@ -64,6 +75,7 @@ export function createDeliveryDeadlineWatch({ db, ops, coordinates, enabled = fa
   function observe(operation, readback) {
     if (!enabled || stopped || !readback?.notPresent || readback.delivery?.status !== 'absent') return operation;
     return transaction(db, () => {
+      if (stopped) return ops.get(operation.accountId, operation.id) ?? operation;
       const current = ops.get(operation.accountId, operation.id), p = current?.state?.protocol;
       const deadline = deadlineOf(current ?? {}), checkedAt = readback.checkedAt, clock = now();
       if (!eligible(current) || p.deliveryDeadline?.overdue || verifiedDelivery(p)
@@ -77,18 +89,20 @@ export function createDeliveryDeadlineWatch({ db, ops, coordinates, enabled = fa
     });
   }
   async function pass() {
+    const epoch = generation;
     let rows = candidates.all(cursor, now() - DELIVERY_DEADLINE_GRACE_MS);
     if (!rows.length && cursor) { cursor = ''; rows = candidates.all(cursor, now() - DELIVERY_DEADLINE_GRACE_MS); }
     for (const row of rows) {
-      if (stopped) break;
+      if (stopped || epoch !== generation) break;
       cursor = row.id;
       try {
         const operation = ops.get(row.account_id, row.id);
         if (eligible(operation) && !verifiedDelivery(operation.state.protocol) && !operation.state.protocol.deliveryDeadline?.overdue) {
-          await checkDelivery(operation, { shouldSave: () => !stopped });
+          await checkDelivery(operation, { shouldSave: () => !stopped && epoch === generation, signal: stopping.signal });
+          if (stopped || epoch !== generation) break;
         }
       } catch {
-        logger?.warn('delivery_deadline_purchase_check_failed', { operationId: row.id });
+        if (!stopped && epoch === generation) logger?.warn('delivery_deadline_purchase_check_failed', { operationId: row.id });
       }
     }
   }
@@ -100,18 +114,27 @@ export function createDeliveryDeadlineWatch({ db, ops, coordinates, enabled = fa
   }
   function start() {
     if (!enabled || stopped || handle !== null) return;
-    const run = () => sweep().catch(() => logger?.warn('delivery_deadline_sweep_failed'));
-    handle = timer.every(run, DELIVERY_DEADLINE_SWEEP_MS);
+    const epoch = generation;
+    const run = () => {
+      if (stopped || epoch !== generation) return Promise.resolve();
+      return sweep().catch(() => { if (!stopped && epoch === generation) logger?.warn('delivery_deadline_sweep_failed'); });
+    };
+    handle = timer.every(run, clampTimerMs(DELIVERY_DEADLINE_SWEEP_MS));
     return run();
   }
   async function stop() {
+    generation += 1;
     stopped = true;
+    stopping.abort();
     if (handle !== null) { timer.cancel(handle); handle = null; }
     if (!running) return;
     const after = timer.after?.bind(timer) ?? defaultTimer.after, cancelAfter = timer.cancelAfter?.bind(timer) ?? defaultTimer.cancelAfter;
-    let timeout;
-    try { await Promise.race([running.catch(() => {}), new Promise((resolve) => { timeout = after(resolve, DELIVERY_DEADLINE_STOP_MS); })]); }
-    finally { cancelAfter(timeout); }
+    let timeout, open = true;
+    try {
+      await Promise.race([running.catch(() => {}), new Promise((resolve) => {
+        timeout = after(() => { if (open) resolve(); }, clampTimerMs(DELIVERY_DEADLINE_STOP_MS));
+      })]);
+    } finally { open = false; cancelAfter(timeout); }
   }
   return { observe, sweep, start, stop, setDeliveryCheck: (check) => { checkDelivery = check; } };
 }
