@@ -56,7 +56,7 @@ const proofKey = (payload) => sha256Hex(canonicalize({ buyer: payload.buyer, sel
 
 /**
  * The resume world. `approval` is 'manual' (the kit's manual approval over the real ledger in the data directory, every ask
- * answered yes), 'policy' (the kit's policy approval over the real ledger there, policyApprovalOver), or a function
+ * answered by `operator`, yes by default),'policy' (the kit's policy approval over the real ledger there, policyApprovalOver), or a function
  * `(dataDirectory) => ({ approve, approvalMode })`. `files` (`{ dataDirectory, vetDirectory }`) and
  * `stateFile` (the scripted node's state) open a world over what another process left, and `kept` (an earlier world's
  * `snapshot()`) gives it that world's clock, driven jobs, anchored Agreements and paid transfers; the host then starts over the
@@ -88,7 +88,7 @@ const proofKey = (payload) => sha256Hex(canonicalize({ buyer: payload.buyer, sel
  * `vetResume: true` composes the host's context capability with the provider's Vet resume members, and a function
  * `(provider) => resumeWithheldVet` composes its resume member as that function returns it.
  */
-export async function resumeHostWorld(t, { approval = 'manual', files: given = null, stateFile = undefined, kept = null, vetResume = false } = {}) {
+export async function resumeHostWorld(t, { approval = 'manual', operator = async () => true, files: given = null, stateFile = undefined, kept = null, vetResume = false } = {}) {
   // `r` is the world returned below; a reopened host may read an Agreement back while it starts, before `r` is made.
   let world = null, at = kept?.at ?? T0, r = null;
   t.after(() => world?.close());
@@ -100,9 +100,9 @@ export async function resumeHostWorld(t, { approval = 'manual', files: given = n
   const sellerClaim = approval === 'policy' ? await fixtureClaim() : null;
   let decider = null;
   const chosen = approval === 'manual'
-    ? (dataDirectory) => ({ approve: manualApprovalFor({ t, directory: dataDirectory, operator: async () => true, now: clock.now }).approve, approvalMode: 'manual' })
+    ? (dataDirectory) => ({ approve: manualApprovalFor({ t, directory: dataDirectory, operator, now: clock.now }).approve, approvalMode: 'manual' })
     : approval === 'policy' ? (dataDirectory) => {
-      const composed = policyApprovalOver({ t, dataDirectory, claim: sellerClaim, now: clock.now, purchaseOf: (jobId, sourceBinding) => purchaseOf(world, jobId, sellerClaim, sourceBinding) });
+      const composed = policyApprovalOver({ t, dataDirectory, claim: sellerClaim, now: clock.now, purchaseOf: (jobId, sourceBinding) => purchaseOf(world?.driver.state(jobId)?.agreement ? world.driver.state(jobId) : jobs.get(jobId), jobId, sellerClaim, sourceBinding) });
       decider = composed.decider;
       return { approve: composed.approve, approvalMode: 'policy' };
     } : approval;
@@ -122,8 +122,8 @@ export async function resumeHostWorld(t, { approval = 'manual', files: given = n
   const drive = async (jobId, options) => {
     await renewStaleBuyer();
     const { outcome } = await world.job.runTo('commitment', { jobId, ...options });
-    const { agreementHash, transportIdentity } = world.driver.state(jobId);
-    jobs.set(jobId, { agreementHash, transportIdentity });
+    const { agreementHash, transportIdentity, agreement, amountOs } = world.driver.state(jobId);
+    jobs.set(jobId, { agreementHash, transportIdentity, agreement, amountOs });
     return outcome;
   };
   r = {
@@ -265,10 +265,9 @@ function policyApprovalOver({ t, dataDirectory, claim, now, purchaseOf }) {
   return { approve, decider };
 }
 
-// The buyer's view of `jobId` as the policy's purchase projection: agreed and unpaid with buyer cancellation still open, or null
-// before the buyer holds an Agreement.
-function purchaseOf(world, jobId, sellerClaim, sourceBinding) {
-  const state = world?.driver.state(jobId);
+// The buyer's view of `jobId` (`state`, as the driver last held it, which a restart keeps) as the policy's purchase projection: agreed and
+// unpaid with buyer cancellation still open, or null before the buyer holds an Agreement.
+function purchaseOf(state, jobId, sellerClaim, sourceBinding) {
   if (!state?.agreement) return null;
   const { listingId, version, contentHash } = state.agreement.listingRef;
   return { jobId, seller: sellerClaim, buyer: buyer.claim, listingPin: { listingId, version, contentHash }, sourceBinding: { ...sourceBinding }, agreementHash: state.agreementHash,
