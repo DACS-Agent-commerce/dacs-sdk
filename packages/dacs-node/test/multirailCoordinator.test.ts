@@ -147,4 +147,99 @@ describe("live multirail coordinator", () => {
       reasonCode: "multirail-job-identity-conflict",
     });
   });
+
+  it("admits a job to one rail when two starts run at the same time over independent stores", async () => {
+    const x402 = fake("x402");
+    const payDem = fake("pay-dem");
+    let releaseX402: () => void = () => undefined;
+    x402.value.startOrder.mockImplementationOnce((input: { jobId: string }) =>
+      new Promise((resolve) => {
+        releaseX402 = () => {
+          const status = { jobId: input.jobId, profile: "x402" as const };
+          x402.statuses.set(input.jobId, status);
+          resolve(status);
+        };
+      }));
+    const coordinator = createDacsLiveMultirailCoordinatorV1({
+      role: "buyer",
+      x402: x402.value as unknown as FixedPriceX402CommerceCoordinator,
+      payDem: payDem.value as unknown as FixedPricePayDemCommerceCoordinator,
+    });
+
+    const x402Start = coordinator.startOrder(order("pay-x402"));
+    const payDemStart = coordinator.startOrder(order("pay-dem"));
+    await vi.waitFor(() => expect(x402.value.startOrder).toHaveBeenCalledOnce());
+    await Promise.resolve();
+    expect(payDem.value.startOrder).not.toHaveBeenCalled();
+
+    releaseX402();
+    const results = await Promise.allSettled([x402Start, payDemStart]);
+
+    expect(x402.value.startOrder).toHaveBeenCalledOnce();
+    expect(payDem.value.startOrder).not.toHaveBeenCalled();
+    expect(results.filter((result) => result.status === "fulfilled")).toHaveLength(1);
+    expect(results.find((result) => result.status === "rejected")).toMatchObject({
+      reason: { reasonCode: "multirail-job-profile-conflict" },
+    });
+    await expect(coordinator.getOrderStatus(JOB)).resolves.toMatchObject({
+      jobId: JOB,
+      profile: "x402",
+    });
+  });
+
+  it("keeps a failed start from opening the other rail and releases the queue", async () => {
+    const x402 = fake("x402");
+    const payDem = fake("pay-dem");
+    x402.value.startOrder.mockImplementationOnce(() => {
+      throw new Error("rail start failed before a visible order");
+    });
+    const coordinator = createDacsLiveMultirailCoordinatorV1({
+      role: "buyer",
+      x402: x402.value as unknown as FixedPriceX402CommerceCoordinator,
+      payDem: payDem.value as unknown as FixedPricePayDemCommerceCoordinator,
+    });
+
+    await expect(coordinator.startOrder(order("pay-x402"))).rejects.toThrow(
+      "rail start failed before a visible order",
+    );
+    await expect(coordinator.startOrder(order("pay-dem"))).rejects.toMatchObject({
+      reasonCode: "multirail-job-profile-conflict",
+    });
+    expect(payDem.value.startOrder).not.toHaveBeenCalled();
+
+    await expect(coordinator.startOrder(order("pay-x402"))).resolves.toMatchObject({
+      jobId: JOB,
+      profile: "x402",
+    });
+    expect(x402.value.startOrder).toHaveBeenCalledTimes(2);
+    expect(payDem.value.startOrder).not.toHaveBeenCalled();
+  });
+
+  it("does not hold a different job behind an in-flight start", async () => {
+    const x402 = fake("x402");
+    const payDem = fake("pay-dem");
+    let releaseFirst: () => void = () => undefined;
+    x402.value.startOrder.mockImplementationOnce((input: { jobId: string }) =>
+      new Promise((resolve) => {
+        releaseFirst = () => {
+          const status = { jobId: input.jobId, profile: "x402" as const };
+          x402.statuses.set(input.jobId, status);
+          resolve(status);
+        };
+      }));
+    const coordinator = createDacsLiveMultirailCoordinatorV1({
+      role: "buyer",
+      x402: x402.value as unknown as FixedPriceX402CommerceCoordinator,
+      payDem: payDem.value as unknown as FixedPricePayDemCommerceCoordinator,
+    });
+    const otherJob = "01J8ME0SXKQ4T9V2RC5HJ6WX7E";
+
+    const first = coordinator.startOrder(order("pay-x402"));
+    const second = coordinator.startOrder(order("pay-dem", otherJob));
+
+    await expect(second).resolves.toMatchObject({ jobId: otherJob, profile: "pay-dem" });
+    expect(payDem.value.startOrder).toHaveBeenCalledOnce();
+    releaseFirst();
+    await expect(first).resolves.toMatchObject({ jobId: JOB, profile: "x402" });
+  });
 });
