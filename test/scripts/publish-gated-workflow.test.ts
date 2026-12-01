@@ -90,13 +90,17 @@ describe("the gated publish workflow", () => {
       "npm ci",
       "test ! -e dist", "test ! -e packages/dacs-node/dist", "test ! -e packages/create-dacs-agent/dist",
       "npm run build", "npm run host:build", "npm run generator:build",
-      ...SUITE_COMMANDS,
+      "npm run typecheck", "npm run host:typecheck", "npm run generator:typecheck",
+      ...SUITE_COMMANDS.filter((command) => command !== "npm run release:test"),
+      "npm run release:policy",
+      "npm run release:smoke",
+      "npm run release:test",
     ])).toBe(true);
   });
 
   it("the gated workflow's publish job requires a clean build tree, builds, and builds the release set before it publishes", () => {
     expect(isInOrder(commandsOf(publishSteps), [
-      "npm ci",
+      "npm ci --ignore-scripts --no-audit --no-fund",
       "test ! -e dist", "test ! -e packages/dacs-node/dist", "test ! -e packages/create-dacs-agent/dist",
       "npm run build", "npm run host:build", "npm run generator:build",
       "npm run release:set:verify -- --output-dir package-artifacts/release-set --strict",

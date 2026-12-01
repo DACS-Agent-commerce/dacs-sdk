@@ -105,7 +105,7 @@ async function publishAndReconcile(plan) {
     throw new ReleaseError("publish_budget_exhausted", plan.name, "too little time is left for one publish and its readback");
   }
   const result = await runReleaseCommand("npm", [
-    "publish", plan.artifactPath, "--tag", tag, "--access", "public", "--provenance", "--registry", REGISTRY_ORIGIN,
+    "publish", plan.artifactPath, "--ignore-scripts", "--tag", tag, "--access", "public", "--provenance", "--registry", REGISTRY_ORIGIN,
   ], {
     cwd: process.cwd(), env: publishNpmEnvironment(process.env),
     seconds: Math.min(PUBLISH_COMMAND_TIMEOUT_SECONDS, Math.floor(timeLeft() / 1000)),
