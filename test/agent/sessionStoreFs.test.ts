@@ -58,7 +58,11 @@ describe("createFsSessionStore (durable conformance #55)", () => {
     expect((await store.acquireLease({ jobId: "j1", owner: "B", ttlMs: 1000, now: 3 })).ok).toBe(false);
     // Anti-replay: create bound 0xagr to j1; j2 can't reuse it.
     await store.create({ jobId: "j2" });
-    expect(await store.bindHash({ hash: "0xagr", jobId: "j2", kind: "agreement" })).toEqual({ ok: false, boundTo: "j1" });
+    expect(await store.bindHash({ hash: "0xagr", jobId: "j2", kind: "agreement" })).toEqual({
+      ok: false,
+      reason: "conflict",
+      boundTo: "j1",
+    });
     // Immutable receipt — as the lease owner (A), since the lease is still live.
     const load = await store.load("j1");
     const rev = load.status === "ok" ? load.record.revision : 0;
@@ -125,7 +129,11 @@ describe("createFsSessionStore (durable conformance #55)", () => {
     );
     // The conflicting session must NOT have been persisted, and ownership stays j1.
     expect(await store.load("j2")).toEqual({ status: "missing" });
-    expect(await store.bindHash({ hash: "0xagr", jobId: "j2", kind: "agreement" })).toEqual({ ok: false, boundTo: "j1" });
+    expect(await store.bindHash({ hash: "0xagr", jobId: "j2", kind: "agreement" })).toEqual({
+      ok: false,
+      reason: "conflict",
+      boundTo: "j1",
+    });
   });
 
   test("load fails CLOSED: a field of the wrong type is `corrupt`, not `ok` (#67)", async () => {
@@ -352,7 +360,7 @@ describe("crash-window hardening (#67 round 3)", () => {
         jobId: "j-first",
         kind: "agreement",
       }),
-    ).toEqual({ ok: true, boundTo: "j-first" });
+    ).toEqual({ ok: true, outcome: "idempotent", boundTo: "j-first" });
   });
 
   test("two store instances racing the same agreement hash leave exactly one session", async () => {
@@ -379,7 +387,7 @@ describe("crash-window hardening (#67 round 3)", () => {
         jobId: loser,
         kind: "agreement",
       }),
-    ).toEqual({ ok: false, boundTo: liveIds[0] });
+    ).toEqual({ ok: false, reason: "conflict", boundTo: liveIds[0] });
   });
 
   test("a binding bound to a LIVE session is never reclaimed", async () => {
@@ -398,7 +406,7 @@ describe("crash-window hardening (#67 round 3)", () => {
     );
     await store.create({ jobId: "j2", agreementHash: "0xfresh" }); // reservation was released
     const bound = await store.bindHash({ hash: "0xfresh", jobId: "j2", kind: "agreement" });
-    expect(bound).toEqual({ ok: true, boundTo: "j2" });
+    expect(bound).toEqual({ ok: true, outcome: "idempotent", boundTo: "j2" });
   });
 
   test("acquireLease rejects a non-positive ttl instead of minting a dead lease", async () => {
@@ -409,5 +417,56 @@ describe("crash-window hardening (#67 round 3)", () => {
     await expect(store.acquireLease({ jobId: "j1", owner: "A", ttlMs: -5 })).rejects.toThrow(
       /positive/,
     );
+  });
+
+  test("acquireLease and bindHash keep not-found, lease-held, corrupt, and idempotent apart", async () => {
+    expect(await store.acquireLease({ jobId: "missing", owner: "A", ttlMs: 1000, now: 0 })).toEqual({
+      ok: false,
+      reason: "not-found",
+    });
+    await store.create({ jobId: "j1", now: 0 });
+    const acquired = await store.acquireLease({ jobId: "j1", owner: "A", ttlMs: 1000, now: 1 });
+    expect(acquired.ok).toBe(true);
+    if (!acquired.ok) throw new Error("lease was not acquired");
+    expect(acquired.record.lease).toEqual({ owner: "A", expiresAt: 1001 });
+
+    const held = await store.acquireLease({ jobId: "j1", owner: "B", ttlMs: 1000, now: 2 });
+    expect(held.ok).toBe(false);
+    if (held.ok || held.reason !== "lease-held") throw new Error("expected lease-held");
+    expect(held.record.lease?.owner).toBe("A");
+
+    expect(await store.bindHash({ hash: "0xfresh-lease", jobId: "j1", kind: "transaction" })).toEqual({
+      ok: true,
+      outcome: "bound",
+      boundTo: "j1",
+    });
+    expect(await store.bindHash({ hash: "0xfresh-lease", jobId: "j1", kind: "transaction" })).toEqual({
+      ok: true,
+      outcome: "idempotent",
+      boundTo: "j1",
+    });
+
+    await writeFile(join(dir, "sessions", `${encodeURIComponent("j1")}.json`), "{ not json");
+    expect(await store.acquireLease({ jobId: "j1", owner: "A", ttlMs: 1000, now: 3 })).toEqual({
+      ok: false,
+      reason: "corrupt",
+    });
+    await writeFile(
+      join(dir, "sessions", `${encodeURIComponent("future")}.json`),
+      JSON.stringify({
+        storeVersion: 999,
+        jobId: "future",
+        phase: "x",
+        revision: 0,
+        checkpoints: [],
+        receipts: [],
+        createdAt: 0,
+        updatedAt: 0,
+      }),
+    );
+    expect(await store.acquireLease({ jobId: "future", owner: "A", ttlMs: 1000, now: 4 })).toEqual({
+      ok: false,
+      reason: "unsupported",
+    });
   });
 });

@@ -22,6 +22,8 @@ import {
   assertSessionReceiptShape,
   SESSION_STORE_VERSION,
   sessionRecordShapeViolation,
+  type AcquireLeaseResult,
+  type BindHashResult,
   type CheckpointClaimInput,
   type CheckpointClaimResult,
   type SessionLoad,
@@ -511,11 +513,11 @@ export async function createFsSessionStore(
     hash: string,
     jobId: string,
     kind: "agreement" | "transaction",
-  ): Promise<{ ok: boolean; boundTo?: string }> => {
+  ): Promise<BindHashResult> => {
     const path = hashPath(hash);
     try {
       await exclusiveWriteJson(path, { jobId, kind });
-      return { ok: true, boundTo: jobId };
+      return { ok: true, outcome: "bound", boundTo: jobId };
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
       let existing: { jobId?: unknown; kind?: unknown };
@@ -538,9 +540,9 @@ export async function createFsSessionStore(
         throw new DacsError(`hash binding ${hash} has an invalid shape; refusing to reclaim it`);
       }
       if (existing.jobId === jobId) {
-        return { ok: true, boundTo: jobId }; // idempotent for the same session
+        return { ok: true, outcome: "idempotent", boundTo: jobId };
       }
-      return { ok: false, boundTo: existing.jobId }; // replay across sessions
+      return { ok: false, reason: "conflict", boundTo: existing.jobId };
     }
   };
 
@@ -756,12 +758,14 @@ export async function createFsSessionStore(
       if (!Number.isFinite(ttlMs) || ttlMs <= 0) {
         throw new DacsError(`acquireLease ttlMs must be a positive number, got ${ttlMs}`);
       }
-      return withLock(jobId, async () => {
+      return withLock(jobId, async (): Promise<AcquireLeaseResult> => {
         const loaded = await readSession(jobId);
-        if (loaded.status !== "ok") return { ok: false };
+        if (loaded.status === "missing") return { ok: false, reason: "not-found" };
+        if (loaded.status === "corrupt") return { ok: false, reason: "corrupt" };
+        if (loaded.status === "unsupported") return { ok: false, reason: "unsupported" };
         const record = loaded.record;
         if (record.lease && record.lease.expiresAt > now && record.lease.owner !== owner) {
-          return { ok: false, record };
+          return { ok: false, reason: "lease-held", record };
         }
         record.revision += 1;
         record.updatedAt = now;

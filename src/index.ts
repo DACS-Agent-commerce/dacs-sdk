@@ -818,7 +818,8 @@ export {
   type SettleRequest,
   type SettleResult,
   type SettlementRecoveryAttempt,
-  // Legacy v1 session store API. Its public names and behaviour remain stable.
+  // Legacy v1 session store API. Method names stay put. Lease and hash-bind
+  // results are discriminated unions, and checkpoint claim types are public.
   assertCheckpointPayloadShape,
   createInMemorySessionStore,
   SESSION_STORE_VERSION,
@@ -832,6 +833,10 @@ export {
   type SessionLoad,
   type TransitionInput,
   type TransitionResult,
+  type CheckpointClaimInput,
+  type CheckpointClaimResult,
+  type AcquireLeaseResult,
+  type BindHashResult,
   createFsSessionStore,
   type FsSessionStoreOptions,
   // Generation-fenced v2 is a separate, explicit API; no v1 value is upgraded.

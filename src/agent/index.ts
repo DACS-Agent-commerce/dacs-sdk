@@ -325,6 +325,10 @@ export {
   type SessionLoad,
   type TransitionInput,
   type TransitionResult,
+  type CheckpointClaimInput,
+  type CheckpointClaimResult,
+  type AcquireLeaseResult,
+  type BindHashResult,
 } from "./sessionStore.js";
 export {
   createFsSessionStore,

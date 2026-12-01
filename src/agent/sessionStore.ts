@@ -283,6 +283,32 @@ export interface CheckpointClaimInput {
   now?: number;
 }
 
+/**
+ * Result of {@link SessionStore.acquireLease}.
+ *
+ * Success always includes the leased record. `not-found` means no session
+ * exists. `lease-held` means a different owner still holds a live lease and
+ * includes that record. `corrupt` and `unsupported` are fail-closed reads
+ * from a durable backend and carry no record.
+ */
+export type AcquireLeaseResult =
+  | { ok: true; record: SessionRecord }
+  | { ok: false; reason: "not-found" }
+  | { ok: false; reason: "lease-held"; record: SessionRecord }
+  | { ok: false; reason: "corrupt" | "unsupported" };
+
+/**
+ * Result of {@link SessionStore.bindHash}.
+ *
+ * `bound` is the first reservation of a hash. `idempotent` is the same job
+ * binding that hash again. `conflict` means a different session already owns
+ * it; `boundTo` names that session.
+ */
+export type BindHashResult =
+  | { ok: true; outcome: "bound"; boundTo: string }
+  | { ok: true; outcome: "idempotent"; boundTo: string }
+  | { ok: false; reason: "conflict"; boundTo: string };
+
 export interface TransitionInput {
   jobId: string;
   /** The `revision` the caller last observed — the transition fails if it moved. */
@@ -334,24 +360,28 @@ export interface SessionStore {
    * Acquire an exclusive worker lease. Succeeds if unheld, expired, or already
    * owned by `owner`; fails if a live lease is held by a different owner — so
    * only one worker processes a session's active phase at a time.
+   *
+   * `not-found` and `lease-held` are distinct failures. Success always returns
+   * the leased record.
    */
   acquireLease(input: {
     jobId: string;
     owner: string;
     ttlMs: number;
     now?: number;
-  }): Promise<{ ok: boolean; record?: SessionRecord }>;
+  }): Promise<AcquireLeaseResult>;
 
   /**
-   * Anti-replay: bind an agreement/transaction hash to a jobId. Idempotent for
-   * the same jobId; REJECTS if the hash is already bound to a DIFFERENT session
-   * (reusing an agreement/tx hash across sessions is a replay).
+   * Anti-replay: bind an agreement/transaction hash to a jobId. A repeat bind
+   * for the same jobId is `idempotent`; a hash already owned by a DIFFERENT
+   * session is a `conflict` (reusing an agreement/tx hash across sessions is a
+   * replay).
    */
   bindHash(input: {
     hash: string;
     jobId: string;
     kind: "agreement" | "transaction";
-  }): Promise<{ ok: boolean; boundTo?: string }>;
+  }): Promise<BindHashResult>;
 
   /** Enumerate sessions for status APIs (optionally filtered by phase). */
   list(filter?: { phase?: SessionPhase; limit?: number }): Promise<SessionRecord[]>;
@@ -503,8 +533,10 @@ export function createInMemorySessionStore(): SessionStore {
         throw new DacsError(`acquireLease ttlMs must be a positive number, got ${ttlMs}`);
       }
       const record = sessions.get(jobId);
-      if (!record) return { ok: false };
-      if (leaseHeldByOther(record, owner, now)) return { ok: false, record: clone(record) };
+      if (!record) return { ok: false, reason: "not-found" };
+      if (leaseHeldByOther(record, owner, now)) {
+        return { ok: false, reason: "lease-held", record: clone(record) };
+      }
       const next = clone(record);
       next.revision += 1;
       next.updatedAt = now;
@@ -519,11 +551,11 @@ export function createInMemorySessionStore(): SessionStore {
       const existing = hashBindings.get(hash);
       if (existing) {
         return existing.jobId === jobId
-          ? { ok: true, boundTo: jobId } // idempotent for the same session
-          : { ok: false, boundTo: existing.jobId }; // replay across sessions
+          ? { ok: true, outcome: "idempotent", boundTo: jobId }
+          : { ok: false, reason: "conflict", boundTo: existing.jobId };
       }
       hashBindings.set(hash, { jobId, kind });
-      return { ok: true, boundTo: jobId };
+      return { ok: true, outcome: "bound", boundTo: jobId };
     },
 
     async list(filter) {
