@@ -357,8 +357,14 @@ function readSettlementRow(dataDirectory, seller, settlementId) {
   } finally { db.close(); }
 }
 
-// The buyer's jobs over HTTP: `runTo(lane, { jobId })` starts a job and drives it to `lane`, `payShared(jobs)` includes one transfer
-// for the jobs, and each job handle's `runTo(lane)` drives it on.
+// The number of `kit_reservations` rows of `jobId` in the host's transport store: one per request the accounting charged.
+function countReservations(dataDirectory, jobId) {
+  const db = new DatabaseSync(join(dataDirectory, 'transport', 'transport.sqlite'), { readonly: true });
+  try { return db.prepare('SELECT count(*) AS rows FROM kit_reservations WHERE jobId = ?').get(jobId).rows; } finally { db.close(); }
+}
+
+// The buyer's jobs over HTTP: `runTo(lane, { jobId })` starts a job and drives it to `lane`, `repeatCommit(jobId)` sends a job's
+// commit request again, `payShared(jobs)` includes one transfer for the jobs, and each job handle's `runTo(lane)` drives it on.
 async function jobDriver({ host, listing, signer, now, port, anchored, payments, addresses }) {
   const states = new Map(), evidence = new Map();
   let sequence = 0;
@@ -371,6 +377,7 @@ async function jobDriver({ host, listing, signer, now, port, anchored, payments,
   };
   const refused = (step, answer) => new Error(`TEST the ${step} was refused: ${answer.status} ${answer.text ?? JSON.stringify(answer.body)}`);
   const commitRequest = async (state) => {
+    state.commitSent = true;
     const outcome = await send(PATHS.commitments, state, { jobId: state.jobId });
     if (outcome.body.status === 'committed') state.committed = true;
     return outcome;
@@ -439,7 +446,13 @@ async function jobDriver({ host, listing, signer, now, port, anchored, payments,
     assert.equal(second.outcome.body.status, 'committed', `the second job commits: ${JSON.stringify(second.outcome.body)}`);
     return second;
   };
-  return { runTo, secondJob, payShared };
+  // The same commit request of `jobId` once more, with a fresh request nonce; it changes nothing the first call reads.
+  async function repeatCommit(jobId) {
+    const state = states.get(jobId);
+    if (!state?.commitSent) throw new TypeError(`job ${String(jobId)} has not sent its commit request in this world`);
+    return send(PATHS.commitments, state, { jobId: state.jobId });
+  }
+  return { runTo, repeatCommit, secondJob, payShared };
 }
 
 /**
@@ -451,11 +464,16 @@ async function jobDriver({ host, listing, signer, now, port, anchored, payments,
  *   'deliverable' and 'evidence' (the payment request, which makes both CREATEs). Resolves `{ job: { jobId, runTo(lane) }, outcome:
  *   { status, body } }`, the outcome being the lane request's HTTP answer. Asking for the job's last lane again repeats that lane's
  *   request with a fresh request nonce. A lane that is unknown, before the job's last one, or a payment lane before `payShared` is a TypeError;
+ * - `job.repeatCommit(jobId)`: the commit request of this world's job `jobId` sent once more over HTTP (same buyer, Agreement and
+ *   body, a fresh request nonce), also while the first one is unanswered; it sends nothing else and changes no job state. Resolves
+ *   `{ status, body }`, a refusal included; rejects with a TypeError for a job id whose commit request this world has not sent;
  * - `secondJob()`: another job driven to committed, `{ job, outcome }`;
  * - `payShared(jobs)`: one buyer transfer to the jobs' shared payee for their shared price, included in its own block no earlier than
  *   every job's commitment; resolves `{ txHash, settlementId, includedAt }`. Its reads are logged `pay:`;
  * - `settlementRow(settlementId)`: the verified `seller_settlements` row, `{ job, claims: [{ jobId, phaseIndex, hasClaimBody }],
  *   contested }`, or null; one read-only connection per call;
+ * - `reservationCount(jobId)`: how many requests of that job the host's reservation accounting charged (its `kit_reservations`
+ *   rows); one read-only connection per call;
  * - `authorityCalibration(logicalAddress)`: `{ index, length }` of the kit's final authority read in that address's completed unheld
  *   CREATE window: `index` counts the kept node requests after the confirmTx and names the getBlockByNumber right after the last
  *   getNetworkInfo, and `length` is the authority reads from it on; a TypeError for an address with no such window, a held address,
@@ -515,7 +533,7 @@ export async function createSellerSessionHostWorld(t, { now = () => T0, node = r
     railAuthority: railSteward().railAuthority(), sessionAdmission: listingAdmissionOver(port, now), participantImplementations, readCommitmentReceipt: port.readCommitmentReceipt,
     receiptFeeCeilings, afterPaymentObservation, now });
   holds = authorityHolds({ addresses, trace: publishTrace, replies });
-  const { runTo, secondJob, payShared } = await jobDriver({ host, listing, signer, now, port, anchored, payments, addresses });
+  const { runTo, repeatCommit, secondJob, payShared } = await jobDriver({ host, listing, signer, now, port, anchored, payments, addresses });
   return { port, node, signer, trace: publishTrace, settlementRow: (settlementId) => readSettlementRow(dataDirectory, signer.claim, settlementId),
-    payShared, job: { runTo }, secondJob, holdAuthority: holds.holdAuthority, authorityCalibration: holds.authorityCalibration };
+    reservationCount: (jobId) => countReservations(dataDirectory, jobId), payShared, job: { runTo, repeatCommit }, secondJob, holdAuthority: holds.holdAuthority, authorityCalibration: holds.authorityCalibration };
 }
