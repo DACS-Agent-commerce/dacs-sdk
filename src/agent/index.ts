@@ -142,11 +142,18 @@ export {
   type SettlementVerifiedReputationReplayResult,
 } from "./settlementVerifiedReputation.js";
 export {
+  IllegalDacs5SessionTransitionError,
+  isDacs5ResumableSessionState,
+  isDacs5SessionState,
   isDacs5SessionTransitionAllowed,
+  planDacs5SessionPhaseWrite,
+  readDacs5SessionTransitionContext,
   dacs5BundleOutcomeForTerminalState,
+  type Dacs5SessionPhaseWritePlan,
   type Dacs5SessionState,
   type Dacs5ResumableSessionState,
   type Dacs5SessionTransitionContext,
+  type PersistedDacs5SessionGuard,
 } from "./sessionSemantics.js";
 export {
   classifyVerificationDecision,
