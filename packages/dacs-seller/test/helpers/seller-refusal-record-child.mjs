@@ -139,6 +139,7 @@ async function claimRow() {
   const answeredA = answeredStep(first.runTo('evidence'));
   const reached = await Promise.race([hold.reached, answeredA.then((ended) => { throw new Error(`TEST the run ended before its held CREATE: ${JSON.stringify(ended)}`); })]);
   const parked = world.settlementRow(shared.settlementId);
+  const parkedAt = world.trace.events().length;
   barrier.release();
   const bound = await within(() => { const row = world.settlementRow(shared.settlementId); return row?.claims.length === 2 ? row : undefined; });
   const released = await hold.release({ ending: 'refusal' }).catch((error) => ({ error: error.message }));
@@ -148,8 +149,11 @@ async function claimRow() {
     secondCreates[address] = { intent: await world.port.artifactAnchor.hasIntent(address), confirmed: world.node.confirms.filter((tx) => addressOf(tx) === address).length,
       broadcast: world.node.broadcasts.filter((tx) => addressOf(tx) === address).length };
   }
-  return refusedFacts({ lane: 'evidence', move: 'claim', target, reached, moved: { before, parked, bound }, released, outcome: await answeredA,
-    claimB: { status: outcomeB.status, reason: outcomeB.body?.reason ?? null, creates: secondCreates } });
+  const outcomeA = await answeredA;
+  // Approvals, signatures, settlements and node sends after A was parked: neither B nor A's refused CREATE may have made any.
+  const effectsAfterParked = world.trace.events().slice(parkedAt).filter((event) => ['sign', 'approve', 'settle', 'node:confirmTx', 'node:broadcastTx'].includes(event));
+  return refusedFacts({ lane: 'evidence', move: 'claim', target, reached, moved: { before, parked, bound }, released, outcome: outcomeA,
+    claimB: { status: outcomeB.status, reason: outcomeB.body?.reason ?? null, creates: secondCreates, effectsAfterParked } });
 }
 
 const facts = args.row === 'control' ? await control() : args.row === 'evidence-claim' ? await claimRow() : await heldRow(args.row);

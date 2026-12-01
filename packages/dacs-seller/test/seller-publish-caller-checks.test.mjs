@@ -209,7 +209,7 @@ test('on the delivery SettlementEvidence CREATE, a changed evidence hash during 
   await assertCallerRefused(t, 'evidence-revision');
 });
 
-test('on the delivery SettlementEvidence CREATE, a second admissible claim that binds the same settlement during the final authority await is refused first by the evidence check as settlement_collision, with zero broadcasts and no CREATE for the second job', CALLER_TEST, async (t) => {
+test('on the delivery SettlementEvidence CREATE, a second admissible claim for the same settlement whose binding lands during the final authority await refuses settlement_collision with zero broadcasts and no new evidence, and the second claim is answered settlement-collision and never settles', CALLER_TEST, async (t) => {
   const facts = await assertCallerRefused(t, 'evidence-claim');
   const { before, parked, bound } = facts.moved;
   assert.equal(before, null, 'no claim exists while the second job waits at its barrier');
@@ -220,4 +220,5 @@ test('on the delivery SettlementEvidence CREATE, a second admissible claim that 
   assert.ok(bound.claims.some(({ jobId }) => jobId === JOB_ID), 'the first job\'s claim is still bound');
   assert.equal(facts.claimB.reason, 'settlement-collision', `the second claim is answered settlement-collision: ${JSON.stringify(facts.claimB)}`);
   for (const [address, creates] of Object.entries(facts.claimB.creates)) assert.deepEqual(creates, { intent: false, confirmed: 0, broadcast: 0 }, `the second job has no CREATE at ${address}`);
+  assert.deepEqual(facts.claimB.effectsAfterParked, [], 'neither the second job nor the first job\'s refused CREATE approved, signed, settled or sent anything after the first was parked');
 });
