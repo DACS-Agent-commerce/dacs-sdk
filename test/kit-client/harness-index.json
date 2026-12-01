@@ -59,8 +59,8 @@
     "id": "K12-H7",
     "today": "a purchase through the public entries on the fixture node fails at the first incompatibility, with no work after it",
     "target": "the purchase passes from challenge to verified Deliverable",
-    "owner": "P14a",
-    "flippedBy": null,
+    "owner": "P14cr1rb",
+    "flippedBy": "P14cr1rb",
     "current": {
       "step": "plan",
       "code": "agreement_context_held",
@@ -77,6 +77,140 @@
         "walletEffects": 0
       },
       "updatedBy": "P14a"
-    }
+    },
+    "progress": [
+      {
+        "step": "plan",
+        "stage": "agreement-signing",
+        "source": "retained-agreement-plan",
+        "counters": {
+          "sellerRoutes": 2,
+          "sellerSignatures": 2,
+          "walletEffects": 0
+        }
+      },
+      {
+        "step": "agreement",
+        "stage": "agreement-anchored",
+        "source": "authenticated-agreement-readback",
+        "counters": {
+          "sellerRoutes": 6,
+          "sellerSignatures": 6,
+          "walletEffects": 1
+        }
+      },
+      {
+        "step": "commitment",
+        "stage": "seller-committed",
+        "source": "authenticated-commitment-readback",
+        "counters": {
+          "sellerRoutes": 7,
+          "sellerSignatures": 7,
+          "walletEffects": 1
+        }
+      },
+      {
+        "step": "payment",
+        "stage": "payment-observed",
+        "source": "verified-payment-observation",
+        "counters": {
+          "sellerRoutes": 7,
+          "sellerSignatures": 7,
+          "walletEffects": 2
+        }
+      },
+      {
+        "step": "payment-evidence",
+        "stage": "payment-evidenced",
+        "source": "authenticated-payment-evidence-readback",
+        "counters": {
+          "sellerRoutes": 8,
+          "sellerSignatures": 8,
+          "walletEffects": 2
+        }
+      },
+      {
+        "step": "deliverable",
+        "stage": "delivery-ready",
+        "source": {
+          "kind": "canonical-deliverable-readback",
+          "disposition": "present",
+          "authenticated": true,
+          "logicalAddress": "dacs4:deliverable:01KSR49200667X40HBPCKH9R84",
+          "contentHash": "d8ec70f6365c9b26c2207989d243227b28227948cac132819fa578b25555f028",
+          "writer": "did:demos:agent:c6daef40e1d433c82885c850e5cd8fe321654d8625eac544aa49ca767c2f23be"
+        },
+        "counters": {
+          "sellerRoutes": 8,
+          "sellerSignatures": 8,
+          "walletEffects": 2
+        },
+        "purchase": {
+          "jobId": "01KSR49200667X40HBPCKH9R84",
+          "agreementHash": "ad576089beaa20dc496158b5b48fdf677b476c3362f585af79bf60ddd6002ec1",
+          "seller": "did:demos:agent:c6daef40e1d433c82885c850e5cd8fe321654d8625eac544aa49ca767c2f23be",
+          "listing": {
+            "listingId": "fixture-report",
+            "version": 1,
+            "contentHash": "66eeefa02397a07a0d8c460cd376953e589feb6fe54ef2e586d7aded52c419df"
+          },
+          "settlementId": "demos:4bf477b6f17882cd96e794b8379dfa58b599661f15e7e330ab25333db4e666b3",
+          "payloadHash": "d8ec70f6365c9b26c2207989d243227b28227948cac132819fa578b25555f028"
+        },
+        "delivery": {
+          "deliverableRef": {
+            "anchor": {
+              "kind": "storage-program",
+              "locator": "dacs4:deliverable:01KSR49200667X40HBPCKH9R84"
+            },
+            "contentHash": "d8ec70f6365c9b26c2207989d243227b28227948cac132819fa578b25555f028"
+          },
+          "anchorReceipt": {
+            "receiptVersion": "1",
+            "substrate": "demos",
+            "finalityProfile": "demos-bft-confirmed-native-read",
+            "logicalAddress": "dacs4:deliverable:01KSR49200667X40HBPCKH9R84",
+            "nativeAddress": "stor-b85100fb411864f8bbc66b8315dae5594c37f95c",
+            "contentHash": "d8ec70f6365c9b26c2207989d243227b28227948cac132819fa578b25555f028",
+            "transactionRef": {
+              "kind": "demos-storage-program",
+              "value": "02ee60034b894c67edff4aaa01089c0428e2899f1ba805267148e0291e446ae4"
+            },
+            "writer": "did:demos:agent:c6daef40e1d433c82885c850e5cd8fe321654d8625eac544aa49ca767c2f23be",
+            "nonce": "3",
+            "state": "finalized",
+            "observationDisposition": "established",
+            "observedAt": 1780000000000,
+            "blockRef": {
+              "id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+              "height": "1",
+              "timestamp": 1780000000000
+            },
+            "evidence": {
+              "kind": "demos-bft-write-proof-v1",
+              "value": "eyJjaGFpbklkZW50aXR5IjoiZDU5YjU0YzJmNzAzMDVlMDNkM2E3ZTRkNDY5ZjM4Mjk1ZmZlNGU0YTYyY2I1OWI5Zjg4NzA1N2QwZTVjYTRiYyIsImZpbmFsaXR5UHJvb2ZIYXNoIjoiMzlmYmMxMGFhYTNkZmEwZDMwMjhmNTJiMTE4NjQ2MWJmOTI1MDEyMzQzYzFjNGNjMGMzNzU1ODAzNmU5ZjZlZSIsIm5hdGl2ZVJlYWQiOnsibWV0YWRhdGFIYXNoIjoiZGIyMWViM2VjOTI4ODhmMzg3NmYxOGZmNTRkMTAzOGM5MzRkYTY0MzQ4ZTRlZjUxY2I1ZGMyYzBjNmE0NmVjYyIsIm9ic2VydmVkQXQiOjE3ODAwMDAwMDAwMDAsInByb2dyYW1OYW1lIjoiZGFjczQlM0FkZWxpdmVyYWJsZSUzQTAxS1NSNDkyMDA2NjdYNDBIQlBDS0g5Ujg0IiwidmFsdWVIYXNoIjoiZDhlYzcwZjYzNjVjOWIyNmMyMjA3OTg5ZDI0MzIyN2IyODIyNzk0OGNhYzEzMjgxOWZhNTc4YjI1NTU1ZjAyOCJ9LCJvcGVyYXRpb24iOiJjcmVhdGUiLCJwcm9vZlZlcnNpb24iOiIxIiwic2lnbmVkVHJhbnNhY3Rpb25IYXNoIjoiNzJlOTYzYjU5MzY1MWI1MGZlNjM2M2UyYzA1MGY1MTJiNDlhYmVlNDYxZmFjMWQ0OWFiMTkwZDQ1M2I3ZTQ5MiIsIndyaXRlciI6IjB4YzZkYWVmNDBlMWQ0MzNjODI4ODVjODUwZTVjZDhmZTMyMTY1NGQ4NjI1ZWFjNTQ0YWE0OWNhNzY3YzJmMjNiZSJ9"
+            }
+          },
+          "report": {
+            "agreementHash": "ad576089beaa20dc496158b5b48fdf677b476c3362f585af79bf60ddd6002ec1",
+            "content": {
+              "mediaType": "text/plain; charset=utf-8",
+              "text": "A report bought through the completed buyer world."
+            },
+            "jobId": "01KSR49200667X40HBPCKH9R84",
+            "kind": "dacs-chatgpt-plugin/devnet-purchased-report",
+            "listing": {
+              "contentHash": "66eeefa02397a07a0d8c460cd376953e589feb6fe54ef2e586d7aded52c419df",
+              "listingId": "fixture-report",
+              "version": 1
+            },
+            "producer": "did:demos:agent:c6daef40e1d433c82885c850e5cd8fe321654d8625eac544aa49ca767c2f23be",
+            "reportVersion": "1",
+            "settlementId": "demos:4bf477b6f17882cd96e794b8379dfa58b599661f15e7e330ab25333db4e666b3",
+            "title": "Fixture market report"
+          }
+        }
+      }
+    ]
   }
 ]
