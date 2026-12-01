@@ -341,7 +341,7 @@ const executeStageOf = body => {
 };
 
 /**
- * The composition's one effect gate: `{effectPass, runInEffectPass, pass}`. `pass({phase, signal, checkContent}, inner)` finds the current pass and, after
+ * The composition's one effect gate: `{effectPass, runInEffectPass, pass, currentPassRequestRefusal}`. `pass({phase, signal, checkContent}, inner)` finds the current pass and, after
  * SDK preparation, awaits `qualify`, the pass's refreshAuthority and its finalStop on the pass's remaining deadline. Then, in the same synchronous run, it
  * checks the hold, the connection, the lease, the pass's synchronous checks and (when given) the final content against the fee ceiling, and invokes
  * `inner()`. Any refusal throws before `inner`. With no pass the awaits are skipped, and `passRequired` (the seller's composition and the keystore
@@ -350,21 +350,30 @@ const executeStageOf = body => {
  * job class and the pass's current-authorization check, and the gate's synchronous run asks the same check last. With `jobContextRequired` (the seller's
  * composition only) a pass needs a job context; otherwise a pass with no context runs as a plain pass. Any other context, and one `passContext` did not make,
  * is refused `effect_pass_invalid`.
+ * A pass may also carry `onRequestRefusal(error)`: `currentPassRequestRefusal()` returns the current live pass's (null outside a
+ * registered pass whose fence is live, or without one), and the composition's wallet request awaits it with the original error of a
+ * failed answer before returning that answer unchanged.
  */
 function createEffectGate({ owner, expectedLocal, clock, qualify, passRequired, jobContextRequired }) {
   const scope = new AsyncLocalStorage(), passes = new WeakMap();
   const liveFence = fence => { try { return liveLeases.has(fence) && fence.context === owner.getContext(); } catch { return false; } };
   const effectPass = options => {
-    const { fence, deadline, refreshAuthority, finalStop, synchronousChecks, feeCeilingOs, context = passContext() } = options ?? {};
+    const { fence, deadline, refreshAuthority, finalStop, onRequestRefusal = null, synchronousChecks, feeCeilingOs, context = passContext() } = options ?? {};
     // Array.from turns a hole into undefined, which the function check below refuses.
     const checks = Array.isArray(synchronousChecks) ? Array.from(synchronousChecks) : [undefined];
     const remainingMs = typeof deadline === 'number' ? deadline - clock.now() : NaN;
     if (!liveFence(fence) || ![refreshAuthority, finalStop, ...checks].every(step => typeof step === 'function')
+      || (onRequestRefusal !== null && typeof onRequestRefusal !== 'function')
       || !(remainingMs > 0 && remainingMs <= AUTHORITY_READ_DEADLINE_MS) || typeof feeCeilingOs !== 'string' || !POSITIVE_OS_AMOUNT.test(feeCeilingOs)
       || !isPassContext(context) || (jobContextRequired && context.operationClass === null)) fail('effect_pass_invalid');
     const handle = Object.freeze({});
-    passes.set(handle, Object.freeze({ fence, deadline, refreshAuthority, finalStop, synchronousChecks: Object.freeze(checks), feeCeilingOs, context }));
+    passes.set(handle, Object.freeze({ fence, deadline, refreshAuthority, finalStop, onRequestRefusal, synchronousChecks: Object.freeze(checks), feeCeilingOs, context }));
     return handle;
+  };
+  // The current pass's onRequestRefusal, or null outside a registered pass whose fence is live, or when it has none.
+  const currentPassRequestRefusal = () => {
+    const current = passes.get(scope.getStore());
+    return current && liveFence(current.fence) ? current.onRequestRefusal : null;
   };
   const runInEffectPass = (handle, work) => {
     if (typeof work !== 'function') fail('invalid_params');
@@ -411,7 +420,7 @@ function createEffectGate({ owner, expectedLocal, clock, qualify, passRequired, 
     } catch (error) { throw gateRefusal(error); }
     return inner();
   }
-  return { effectPass, runInEffectPass, pass };
+  return { effectPass, runInEffectPass, pass, currentPassRequestRefusal };
 }
 
 // Each wrapper `guardedCrypto` made, mapped to the SDK crypto it wraps.
@@ -718,7 +727,14 @@ async function buildNodeComposition(options, seller, requirePass = false) {
     if (seller) sellerAddress = session.getPublicAccount().address;
     paidApproval = requirePass ? createPaidApproval({ session, transport, transactionTransport, relayOrigin: NODE_WALLET_RELAY_ORIGIN, feeCeilingOs, projectPaidWrite, EmbeddedWalletError }) : null;
     const walletFactory = ({ anchorJournal: selected = journal } = {}) => admitPublicFactory(() => {
-      const send = request => selectedJournal.run(selected, () => session.request(request));
+      // A failed answer inside an effect pass is handed, as its original error, to the pass's onRequestRefusal before it is returned.
+      const send = async request => {
+        const answer = await selectedJournal.run(selected, () => session.request(request));
+        const cause = answer?.success === false ? internalCauseOf(answer) : undefined;
+        const onRefusal = cause === undefined ? null : gate.currentPassRequestRefusal();
+        if (onRefusal !== null) await onRefusal(cause);
+        return answer;
+      };
       return { request: send, ...paidApproval?.viewFor(selected, send), ...Object.fromEntries(PASSIVE_METHODS.map(name => [name, (...args) => session[name](...args)])) };
     }, { passive: PASSIVE_METHODS, purchase: true })({ admission });
     const reservations = seller ? createSignerReservations({ journal, pins: expected, openApproval: requestText => paymentEvidenceApproval.open(requestText),

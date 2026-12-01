@@ -395,7 +395,7 @@ export async function startSellerHost(options) {
     await assertKitDataFormat(dataDirectory, DURABLE_SYNC);
     // Stages four and five: the effect history, the host's one effect boundary and the finalized wallet session, under the lock.
     // The stages close the finalized session; the host only reads its payment-evidence members, and only for the production port.
-    const { effectBoundary, session } = await stages.finalize({ dataDirectory, stopped: isStopped, stateLock: lock });
+    const { effectBoundary, session } = await stages.finalize({ dataDirectory, stopped: isStopped, stateLock: lock, now });
     // Explicit resume proofs are used up once in <dataDirectory>/resume-proofs, made and synced before any request is served.
     const resumeProofs = createResumeProofLedger({ dataDirectory });
     await resumeProofs.init();

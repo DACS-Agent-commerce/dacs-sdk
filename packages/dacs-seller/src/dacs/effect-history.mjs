@@ -11,6 +11,8 @@ import { WireError } from '@kynesyslabs/dacs/wire';
 import { DURABLE_SYNC, publishFileExclusive } from '../devnet-demo/durable-file.mjs';
 
 const EFFECTS_DIRECTORY = 'effects';
+/** Where the operation suspensions live, as path segments under dataDirectory; no effect lane may take its name. */
+export const SUSPENSIONS_ROOT = Object.freeze([EFFECTS_DIRECTORY, 'suspensions']);
 /** Most records one lane keeps; a lane at the bound refuses further appends. */
 export const MAX_RECORDS_PER_LANE = 1024;
 /** Largest record file read or written, in bytes (a signed artifact of 256 KiB in base64 fits). */
@@ -25,10 +27,11 @@ const UNPUBLISHED_TEMPORARY = /^\d{8}\.json\.\d+\.[0-9a-f]{12}\.tmp$/;
 const unavailable = (detail, cause) => new WireError('eb_history_unavailable', 500, detail, cause);
 const persistFailed = (detail, cause) => new WireError('eb_persist_failed', 500, detail, cause);
 const recordName = (seq) => `${String(seq).padStart(SEQUENCE_DIGITS, '0')}.json`;
-const laneNameOf = (lane) => {
-  if (typeof lane !== 'string' || !LANE_NAME.test(lane)) throw unavailable('the lane is not a valid lane name');
-  return lane;
-};
+// A lane read failure says which kind it was in an own `problem` member: a filesystem failure, or anything else about the lane.
+const LANE_UNREADABLE = 'lane-unreadable';
+const LANE_INVALID = 'lane-invalid';
+const hasProblem = (error) => typeof Object.getOwnPropertyDescriptor(error ?? {}, 'problem')?.value === 'string';
+const withProblem = (error, problem) => Object.assign(error, { problem });
 
 // Reads a regular file of at most MAX_RECORD_BYTES; one byte more than its size is read so growth is seen.
 async function readBounded(path) {
@@ -87,64 +90,93 @@ function parseRecord(text, seq, lane) {
 }
 
 /**
- * The history under `<dataDirectory>/effects/`: `read(lane)` returns the lane's records in order
- * (empty for a lane never written); `append(lane, fields)` stores `{ seq, lane, ...fields }` under the
- * next sequence number and returns `{ record, created }`, `created` false when an identical record was
- * already there (nothing new was written, so it grants no new send). `fields` carry `state`,
- * `operationId`, `pinVersion` and `artifactHash`, and the exact `bytes` (base64) for `signed`. Appends
- * run under the effect boundary's fence. Both throw `eb_history_unavailable` for an invalid lane or a
- * history that is unreadable, truncated, oversized, gapped or foreign, and `eb_persist_failed` (cause
- * kept) when the lane's directories cannot be synced; `append` also throws it for a record it refuses
- * or could not make durable.
+ * Append-only lanes of numbered records under `<dataDirectory>/<...root>/<lane>/<seq>.json`, the machinery the effect
+ * history and the operation suspensions share. `parseRecord(text, seq, lane, previous)` validates one record against the one
+ * before it (undefined for the first) and throws `eb_history_unavailable`; a lane holds at most `maxRecords`; a name in
+ * `reservedLanes` is refused like an invalid one. Returns `{ read, append, readExisting }`:
+ * - `read(lane)` syncs the root and the lane, then returns the lane's records in order (empty for a lane never written);
+ * - `append(lane, fields)` stores `{ seq, lane, ...fields }` under the next sequence number and returns `{ record, created }`,
+ *   `created` false when an identical record was already there;
+ * - `readExisting(lane)`, for read-only callers, creates and publishes nothing: null for a missing lane, otherwise a frozen
+ *   `{ records, syncFailed }`, where `syncFailed` says the lane directory's sync failed and the records were still read whole.
+ * All three throw `eb_history_unavailable` for an invalid lane or a lane that is unreadable, truncated, oversized, gapped or
+ * foreign; the error of a failed lane read carries an own `problem`: 'lane-unreadable' for a filesystem failure,
+ * the `problem` the parser's error carried, or 'lane-invalid'. `read` and `append` throw `eb_persist_failed` (cause kept)
+ * when the directories cannot be synced; `append` also throws it for a record it refuses or could not make durable.
  */
-export function createEffectHistory({ dataDirectory, io = DEFAULT_HISTORY_IO }) {
-  const effects = join(dataDirectory, EFFECTS_DIRECTORY);
+export function createAppendOnlyLanes({ dataDirectory, root, parseRecord: parseLaneRecord, maxRecords, reservedLanes = [], io = DEFAULT_HISTORY_IO }) {
+  const rootPaths = root.map((_, index) => join(dataDirectory, ...root.slice(0, index + 1)));
+  const rootPath = rootPaths.at(-1);
+  const laneNameOf = (lane) => {
+    if (typeof lane !== 'string' || !LANE_NAME.test(lane)) throw unavailable('the lane is not a valid lane name');
+    if (reservedLanes.includes(lane)) throw unavailable('the lane name is reserved');
+    return lane;
+  };
 
   async function listRecords(lane, directory) {
     let names;
     try { names = (await io.list(directory)).filter((name) => !UNPUBLISHED_TEMPORARY.test(name)).sort(); } catch (cause) {
-      throw unavailable(`lane ${lane} cannot be listed`, cause);
+      throw withProblem(unavailable(`lane ${lane} cannot be listed`, cause), LANE_UNREADABLE);
     }
-    if (names.length > MAX_RECORDS_PER_LANE) throw unavailable(`lane ${lane} holds more than ${MAX_RECORDS_PER_LANE} entries`);
+    if (names.length > maxRecords) throw unavailable(`lane ${lane} holds more than ${maxRecords} entries`);
     const records = [];
     for (const [index, name] of names.entries()) {
       if (name !== recordName(index + 1)) throw unavailable(`lane ${lane} has ${name} where ${recordName(index + 1)} is next`);
       let text;
-      try { text = await io.read(join(directory, name)); } catch (cause) { throw cause instanceof WireError ? cause : unavailable(`${name} cannot be read`, cause); }
-      records.push(parseRecord(text, index + 1, lane));
+      try { text = await io.read(join(directory, name)); } catch (cause) {
+        throw cause instanceof WireError ? cause : withProblem(unavailable(`${name} cannot be read`, cause), LANE_UNREADABLE);
+      }
+      records.push(parseLaneRecord(text, index + 1, lane, records.at(-1)));
     }
     return records;
   }
 
-  // What a caller relies on is synced first: the history root and the lane directory are made or re-synced.
+  // What a caller relies on is synced first: each root directory and the lane directory are made or re-synced.
   async function loadSynced(lane, { create }) {
-    const directory = join(effects, laneNameOf(lane));
+    const directory = join(rootPath, laneNameOf(lane));
     if (!create) {
       try { await io.lstat(directory); } catch (cause) {
         if (cause?.code === 'ENOENT') return [];
         throw unavailable(`lane ${lane} cannot be inspected`, cause);
       }
     }
-    try { await initHistory(effects, io); await initHistory(directory, io); } catch (cause) { throw persistFailed(`lane ${lane}'s directories cannot be made durable`, cause); }
+    try {
+      for (const path of rootPaths) await initHistory(path, io);
+      await initHistory(directory, io);
+    } catch (cause) { throw persistFailed(`lane ${lane}'s directories cannot be made durable`, cause); }
     return listRecords(lane, directory);
   }
 
   async function appendRecord(lane, fields) {
     if (!fields || Object.hasOwn(fields, 'seq') || Object.hasOwn(fields, 'lane')) throw persistFailed('record fields cannot set the allocated sequence or lane');
     const records = await loadSynced(lane, { create: true });
-    if (records.length >= MAX_RECORDS_PER_LANE) throw persistFailed(`lane ${lane} is full`);
+    if (records.length >= maxRecords) throw persistFailed(`lane ${lane} is full`);
     const record = { seq: records.length + 1, lane, ...fields };
     const text = `${canonicalize(record)}\n`;
     if (Buffer.byteLength(text) > MAX_RECORD_BYTES) throw persistFailed(`a record for lane ${lane} is over ${MAX_RECORD_BYTES} bytes`);
-    try { parseRecord(text, record.seq, lane); } catch (cause) { throw persistFailed(`a new record for lane ${lane} is invalid`, cause); }
-    const directory = join(effects, lane);
+    try { parseLaneRecord(text, record.seq, lane, records.at(-1)); } catch (cause) { throw persistFailed(`a new record for lane ${lane} is invalid`, cause); }
+    const directory = join(rootPath, lane);
     const path = join(directory, recordName(record.seq));
     if (await io.publish(path, text, io.sync)) return { record, created: true };
-    const existing = parseRecord(await io.read(path), record.seq, lane);
+    const existing = parseLaneRecord(await io.read(path), record.seq, lane, records.at(-1));
     if (canonicalize(existing) !== canonicalize(record)) throw persistFailed(`${recordName(record.seq)} of lane ${lane} holds a different record`);
     await io.sync.directory(directory);
-    await io.sync.directory(effects);
+    await io.sync.directory(rootPath);
     return { record: existing, created: false };
+  }
+
+  async function readExisting(lane) {
+    const directory = join(rootPath, laneNameOf(lane));
+    try { await io.lstat(directory); } catch (cause) {
+      if (cause?.code === 'ENOENT') return null;
+      throw withProblem(unavailable(`lane ${lane} cannot be inspected`, cause), LANE_UNREADABLE);
+    }
+    let syncFailed = false;
+    try { await io.sync.directory(directory); } catch { syncFailed = true; }
+    try { return Object.freeze({ records: Object.freeze(await listRecords(lane, directory)), syncFailed }); } catch (error) {
+      const refusal = error instanceof WireError ? error : unavailable(`lane ${lane} cannot be read`, error);
+      throw hasProblem(refusal) ? refusal : withProblem(refusal, LANE_INVALID);
+    }
   }
 
   return Object.freeze({
@@ -154,5 +186,23 @@ export function createEffectHistory({ dataDirectory, io = DEFAULT_HISTORY_IO }) 
         throw error instanceof WireError ? error : persistFailed(`a record for lane ${lane} could not be made durable`, error);
       }
     },
+    readExisting,
   });
+}
+
+/**
+ * The history under `<dataDirectory>/effects/`: `read(lane)` returns the lane's records in order
+ * (empty for a lane never written); `append(lane, fields)` stores `{ seq, lane, ...fields }` under the
+ * next sequence number and returns `{ record, created }`, `created` false when an identical record was
+ * already there (nothing new was written, so it grants no new send). `fields` carry `state`,
+ * `operationId`, `pinVersion` and `artifactHash`, and the exact `bytes` (base64) for `signed`. Appends
+ * run under the effect boundary's fence. Both throw `eb_history_unavailable` for an invalid lane, the lane
+ * name `suspensions` (the operation suspensions' root) or a history that is unreadable, truncated, oversized,
+ * gapped or foreign, and `eb_persist_failed` (cause kept) when the lane's directories cannot be synced;
+ * `append` also throws it for a record it refuses or could not make durable.
+ */
+export function createEffectHistory({ dataDirectory, io = DEFAULT_HISTORY_IO }) {
+  const { read, append } = createAppendOnlyLanes({ dataDirectory, root: [EFFECTS_DIRECTORY], parseRecord, maxRecords: MAX_RECORDS_PER_LANE,
+    reservedLanes: [SUSPENSIONS_ROOT[1]], io });
+  return Object.freeze({ read, append });
 }

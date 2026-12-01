@@ -34,9 +34,10 @@ import { createCosignatureAnswer } from '../../src/dacs/cosignature-answer.mjs';
 import { createDeliverableWalletJournal, deliverableJournalFor } from '../../src/dacs/deliverable-wallet-journal.mjs';
 import { createDemDeliveryContext, demDeliveryContextHost } from '../../src/dacs/dem-delivery-context-consumer.mjs';
 import { createDemosSr2Adapter, createInMemoryDemosSr2Journal } from '../../src/dacs/demos-sr2-adapter.mjs';
-import { createEffectHistory } from '../../src/dacs/effect-history.mjs';
+import { createAppendOnlyLanes, createEffectHistory } from '../../src/dacs/effect-history.mjs';
 import { createExplicitResume } from '../../src/dacs/explicit-resume.mjs';
 import { createResumeProofLedger } from '../../src/dacs/resume-proof-ledger.mjs';
+import { createOperationSuspensions } from '../../src/dacs/operation-suspension.mjs';
 import { createFixtureSettlement } from '../../src/dacs/fixture-settlement.mjs';
 import { createNativeDemDeliveryCapability } from '../../src/dacs/native-dem-delivery-consumer.mjs';
 import { createNativePaymentEvidenceConsumer } from '../../src/dacs/native-payment-evidence-consumer.mjs';
@@ -185,6 +186,8 @@ export function capabilityBuilders(t) {
     ['src/dacs/effect-history.mjs#createEffectHistory', () => createEffectHistory({ dataDirectory: directory() })],
     ['src/dacs/explicit-resume.mjs#createExplicitResume', () => createExplicitResume({ wire: { binding: TEST_BINDING, local: () => TEST_CONNECTION, now: () => 0 }, ledger: { claim: never('claim') } })],
     ['src/dacs/resume-proof-ledger.mjs#createResumeProofLedger', () => createResumeProofLedger({ dataDirectory: directory() })],
+    ['src/dacs/operation-suspension.mjs#createOperationSuspensions', () => createOperationSuspensions({ dataDirectory: directory(), now: () => 0 })],
+    ['src/dacs/effect-history.mjs#createAppendOnlyLanes', () => createAppendOnlyLanes({ dataDirectory: directory(), root: ['lanes'], parseRecord: JSON.parse, maxRecords: 1 })],
     ['src/dacs/seller-durable-state.mjs#createSellerDurableState', (w) => w.durable.store],
     ['src/dacs/seller-agent.mjs#createSellerAgent', (w) => w.agent.agent],
     // The agent's own settlement for a simulated fixture: its signer, anchors and durable state are the agent's, never called here.

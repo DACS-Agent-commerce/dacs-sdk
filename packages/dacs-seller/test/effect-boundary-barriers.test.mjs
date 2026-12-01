@@ -5,7 +5,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { assertTp1Binding } from '@kynesyslabs/dacs/wire';
 import { jobPassContext } from '../src/dacs/effect-boundary.mjs';
-import { SIGNED_BYTES, ebWorld, flush, gate, stillPending } from './helpers/effect-boundary-fixture.mjs';
+import { SIGNED_BYTES, ebWorld, flush, gate, resumeSuspended, stillPending } from './helpers/effect-boundary-fixture.mjs';
 
 const FENCE_WAIT = 'the fence wait';
 const FINAL_AUTHORITY_READ = 'the final authority read';
@@ -241,6 +241,8 @@ test('a withheld artifact is not transmitted after restart and KILL removal; a n
   await flush();
   assert.equal(w.counts.transport, 0, 'nothing transmits by itself after restart and KILL removal');
   assert.deepEqual(await states(restarted.history), ['signed', 'dispatch-started', 'dispatch-withheld']);
+  // The stop suspended the operation: an explicit resume clears that before the new pass.
+  await resumeSuspended(restarted.suspensions, 'op-1');
   await restarted.boundary.pass(w.op(), w.sign(), w.send('explicit'));
   assert.deepEqual([w.counts.signer, w.counts.transport], [1, 1]);
   const retained = (await restarted.history.read('lane-1'))[0];
@@ -250,6 +252,7 @@ test('a withheld artifact is not transmitted after restart and KILL removal; a n
   // K0-F19: compensation advanced the K1 revision; the admission is never revived.
   const compensated = await withhold();
   const rejected = compensated.build();
+  await resumeSuspended(rejected.suspensions, 'op-1');
   await assert.rejects(rejected.boundary.pass(compensated.op({ k1Rev: { expected: 1, current: () => 2 } }), compensated.sign(), compensated.send()), { code: 'context_admission_closed' });
   assert.equal(compensated.counts.transport, 0);
   assert.deepEqual(await states(rejected.history), ['signed', 'dispatch-started', 'dispatch-withheld']);

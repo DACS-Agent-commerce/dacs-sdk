@@ -166,7 +166,8 @@ export async function walletSessionWorld(t, { directory = privateDataDirectory(t
   } };
   // The stop check is synchronous: the session's payment-evidence adapter reads it before each approval ask.
   world.finalize = async (stop = world.stopped) => {
-    const finalized = await world.stages.finalize({ dataDirectory: directory, stopped: world.trace ? world.trace.wrapStop(stop) : stop, stateLock: world.stateLock });
+    const finalized = await world.stages.finalize({ dataDirectory: directory, stopped: world.trace ? world.trace.wrapStop(stop) : stop, stateLock: world.stateLock,
+      now: Date.now });
     world.session = finalized.session;
     return finalized;
   };

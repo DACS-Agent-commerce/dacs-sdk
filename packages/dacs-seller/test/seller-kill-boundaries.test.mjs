@@ -24,7 +24,7 @@ const { FIXTURE_ENDPOINT, wireBuyer } = await import('./helpers/wire-buyer.mjs')
 const { LISTING_AUTHORITY, proxyListener } = await import('./helpers/listener-host.mjs');
 const { integrityRoleOf, readOnlyRoleOf } = await import('./helpers/agent-signing.mjs');
 const { hostBuyer } = await import('./helpers/host-context-client.mjs');
-const { SIGNED_BYTES, ebWorld, flush, gate } = await import('./helpers/effect-boundary-fixture.mjs');
+const { SIGNED_BYTES, ebWorld, flush, gate, resumeSuspended } = await import('./helpers/effect-boundary-fixture.mjs');
 const { anchorFixture, passThroughRunCreate, signSdkCreate } = await import('./helpers/anchor-isolated-fixture.mjs');
 const { privateDataDirectory, spyTransactionSignatures } = await import('./helpers/seller-node-wallet-world.mjs');
 const { anchorOptions, anchorSubstitute, importSpiedWalletSession } = await import('./helpers/artifact-anchor-spy.mjs');
@@ -212,8 +212,10 @@ test('KILL after signing and before broadcast: signed-held, zero transmissions',
   assert.deepEqual(await restarted.history.read('lane-1'), held, 'the readback finds the held record unchanged');
   await assert.rejects(restarted.boundary.pass(e.op(), e.sign(), e.send()), { code: 'seller_stopped' });
   assert.deepEqual([e.counts.signer, e.counts.transport], [1, 0], 'a retry under KILL signs and sends nothing');
-  // Once KILL is removed the explicit retry uses the kept bytes and signs nothing new.
+  // The stop suspended the operation. Once KILL is removed and an explicit resume clears that, the retry uses the kept bytes and signs nothing new.
   stop.removeKill();
+  await assert.rejects(restarted.boundary.pass(e.op(), e.sign(), e.send()), { code: 'seller_stopped', cause: 'operation_suspended' });
+  await resumeSuspended(restarted.suspensions, 'op-1');
   await restarted.boundary.pass(e.op(), e.sign(), e.send());
   assert.equal(e.counts.signer, 1, 'the retry signed nothing new');
   assert.deepEqual(e.sent, [Uint8Array.from(SIGNED_BYTES)], 'the kept bytes were sent once');
@@ -849,7 +851,7 @@ test('KILL during a read-time CREATE recovery: at each of three cuts the current
     assert.deepEqual([p.counts.runCreates, p.counts.recoveries, p.recoveryRow()], [1, 0, null], 'cut 2: the composed pass refused before the intent');
     stop.removeKill();
     await p.read();
-    assert.equal(p.resends.length, 1, 'cut 2 used nothing: the next read resends once');
+    assert.equal(p.resends.length, 0, 'cut 2: the pass recorded the recovery as suspended, so the next read resends nothing');
   }
   // Cut 3: KILL appears after the intent is written, as the resend asks to sign; the composed pass\'s guarded signer refuses the send.
   {
@@ -952,7 +954,7 @@ test('KILL at each read-time recovery cut, read through the port\'s own artifact
     assert.deepEqual([a.p.counts.runCreates, a.p.counts.recoveries, a.p.recoveryRow()], [1, 0, null], 'cut 2: the port\'s pass refused before the intent');
     a.removeKill();
     await a.read();
-    assert.equal(a.p.resends.length, 1, 'cut 2 used nothing: the next read resends once');
+    assert.equal(a.p.resends.length, 0, 'cut 2: the port\'s pass recorded the recovery as suspended, so the next read resends nothing');
   }
   // Cut 3: KILL appears after the intent is written, as the resend asks to sign; the port's pass refuses the signature and the send.
   {

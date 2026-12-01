@@ -8,7 +8,7 @@ import { createHash } from 'node:crypto';
 import { assertTp1Binding } from '@kynesyslabs/dacs/wire';
 import { createEffectBoundary } from '../src/dacs/effect-boundary.mjs';
 import { DEFAULT_HISTORY_IO } from '../src/dacs/effect-history.mjs';
-import { FEE_CEILING_OS, NEVER, SIGNED_BYTES, ebWorld, flush, gate, stillPending } from './helpers/effect-boundary-fixture.mjs';
+import { FEE_CEILING_OS, NEVER, SIGNED_BYTES, ebWorld, flush, gate, resumeSuspended, stillPending } from './helpers/effect-boundary-fixture.mjs';
 
 const DEADLINE_MS = 10000;
 // A pass over already-retained bytes asks the stop check at EB2, the refresh, the final await and then EB7.
@@ -19,7 +19,7 @@ const failure = (code) => Object.assign(new Error(`TEST ${code}`), { code });
 
 test('an EB pass runs EB1 to EB9 in order and refuses with each step\'s code in K0\'s refusal order', async (t) => {
   const w = await ebWorld(t);
-  const { boundary, history } = w.build();
+  const { boundary, history, suspensions } = w.build();
   const answer = await boundary.pass(w.op(), w.sign(), w.send('accepted'));
   assert.deepEqual(answer, { bytes: SIGNED_BYTES, answer: 'accepted' });
   assert.deepEqual(w.trace, ['stop', 'authority', 'stop', 'authority', 'stop', 'sign', 'append:signed', 'stop', 'authority',
@@ -42,6 +42,8 @@ test('an EB pass runs EB1 to EB9 in order and refuses with each step\'s code in 
   debit.value = '1';
   await denied('tp1_local_binding_changed');
   w.control.local = { ...w.control.local, connectionId: 'vector-conn-1' };
+  // The guard and stop refusals suspended op-2; an explicit resume clears that before the pass that succeeds.
+  await resumeSuspended(suspensions, 'op-2');
   await boundary.pass(w.op({ operationId: 'op-2', lane: 'lane-2', debitOs: debit.value }), w.sign(), w.send());
   assert.equal(w.counts.signer, 2);
 });
@@ -619,6 +621,8 @@ test('the dispatch history is append-only: a held or withheld record never erase
   await assert.rejects(w.build().boundary.pass(native, w.sign(), w.send()), { code: 'seller_stopped' });
   w.control.stopHook = null;
   assert.deepEqual(await states(first.history, 'lane-n'), ['signed', 'dispatch-started', 'dispatch-acknowledged', 'signed-held']);
+  // The stop suspended the operation; once an explicit resume clears that, the lane's own history still refuses a second send.
+  await resumeSuspended(first.suspensions, 'op-n');
   await assert.rejects(w.build().boundary.pass(native, w.sign(), w.send()), { code: 'lane_readback_only' });
   assert.equal(w.counts.transport, 2, 'one send per lane; the held record erased nothing');
   // Only a started record with its own withheld record never reached transport: a later explicit pass is the lane's only send.
@@ -632,6 +636,7 @@ test('the dispatch history is append-only: a held or withheld record never erase
   await withheld;
   w.control.appendHook = null;
   w.control.stopped = false;
+  await resumeSuspended(first.suspensions, 'op-w');
   await w.build().boundary.pass(withheldLane, w.sign(), w.send());
   assert.equal(w.counts.transport, 3, 'a withheld start never reached transport');
   await assert.rejects(w.build().boundary.pass(withheldLane, w.sign(), w.send()), { code: 'lane_readback_only' });
@@ -651,11 +656,11 @@ test('with the guard off, every pass refuses kit_operation_guard_off before any 
   assert.deepEqual([w.control.reads, w.control.stops, w.counts.signer, w.counts.transport], [0, 0, 0, 0]);
 });
 
-test('the boundary refuses to be built without a stop check, a binding, a history or a clock, and refuses an unknown kind', async (t) => {
+test('the boundary refuses to be built without a stop check, a binding, a history, a clock or its suspensions, and refuses an unknown kind', async (t) => {
   const w = await ebWorld(t);
-  const { boundary, history } = w.build();
-  const parts = { stopped: () => false, binding: w.binding, currentLocal: () => w.control.local, feeCeilingOs: FEE_CEILING_OS, history, clock: w.clock };
-  for (const missing of ['stopped', 'binding', 'currentLocal', 'history', 'clock']) {
+  const { boundary, history, suspensions } = w.build();
+  const parts = { stopped: () => false, binding: w.binding, currentLocal: () => w.control.local, feeCeilingOs: FEE_CEILING_OS, history, clock: w.clock, suspensions };
+  for (const missing of ['stopped', 'binding', 'currentLocal', 'history', 'clock', 'suspensions']) {
     assert.throws(() => createEffectBoundary({ ...parts, [missing]: undefined }), { name: 'TypeError', message: new RegExp(missing) });
   }
   await assert.rejects(boundary.pass(w.op({ kind: 'anything' }), w.sign(), w.send()), { code: 'eb_operation_invalid' });
@@ -667,9 +672,9 @@ test('the boundary refuses to be built without a stop check, a binding, a histor
 
 test('a currentLocal that throws at the binding check refuses tp1_local_binding_changed with its cause and signs nothing', async (t) => {
   const w = await ebWorld(t);
-  const { history } = w.build();
+  const { history, suspensions } = w.build();
   const unreadable = failure('connection_unreadable');
-  const boundary = createEffectBoundary({ stopped: () => false, binding: w.binding, currentLocal: () => { throw unreadable; }, feeCeilingOs: FEE_CEILING_OS, history, clock: w.clock });
+  const boundary = createEffectBoundary({ stopped: () => false, binding: w.binding, currentLocal: () => { throw unreadable; }, feeCeilingOs: FEE_CEILING_OS, history, clock: w.clock, suspensions });
   await assert.rejects(boundary.pass(w.op(), w.sign(), w.send()), (error) => error.code === 'tp1_local_binding_changed' && error.cause === unreadable);
   assert.deepEqual([w.counts.signer, w.counts.transport], [0, 0]);
 });

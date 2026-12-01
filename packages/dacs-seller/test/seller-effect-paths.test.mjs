@@ -24,6 +24,7 @@ const { anchorFixture, signSdkCreate } = await import('./helpers/anchor-isolated
 const { agentFixture, fixtureProposal } = await import('./helpers/seller-agent-isolated-fixture.mjs');
 const { countedKeyRoles } = await import('./helpers/counted-key-roles.mjs');
 const { proposalWireWorld } = await import('./helpers/proposal-wire-world.mjs');
+const { resumeAllSuspended } = await import('./helpers/effect-boundary-fixture.mjs');
 const { PATHS } = await import('./helpers/wire-routes-world.mjs');
 const { MONOTONIC_CLOCK, TEST_BINDING, TEST_PASS_SESSION, integrityRoleOf, readOnlyRoleOf, testEffectBoundary, testRunCreate } = await import('./helpers/agent-signing.mjs');
 const { createSellerCreatePass, isSellerCreatePass, lateSellerCreatePass } = await import('../src/devnet-demo/create-pass.mjs');
@@ -52,6 +53,7 @@ const { createSellerAgent } = await import('../src/dacs/seller-agent.mjs');
 const { createSellerDurableState } = await import('../src/dacs/seller-durable-state.mjs');
 const { WRITE_FEE_CEILING_OS, createEffectBoundary } = await import('../src/dacs/effect-boundary.mjs');
 const { createEffectHistory } = await import('../src/dacs/effect-history.mjs');
+const { createOperationSuspensions } = await import('../src/dacs/operation-suspension.mjs');
 const { createDemDeliveryContext } = await import('../src/dacs/dem-delivery-context-consumer.mjs');
 const { anchorWriteMessage } = await import('../src/dacs/fixture-anchors.mjs');
 const { EFFECT_ANSWER, JOB_ID, LISTING_WALLET, PUBLISHED, evidenceAt, executeCounts, finalPauseSubcases, inventory, killedDirectory, passOver, railAuthority, settled, stoppingListing } = await import('./helpers/effect-path-controls.mjs');
@@ -232,8 +234,11 @@ test('an answer that carries a new co-signature is withheld when the stop check 
     assert.equal(w.agreementSignatures(), 1, `${label}: the Agreement was signed once`);
     assert.deepEqual(await laneStates(w.f.effectsDirectory, w.jobId), ['signed'], `${label}: the signature is held, never dispatched`);
     pastLease(w);
+    const suspended = await w.post();
+    assert.deepEqual([suspended.status, suspended.body.error, suspended.body.contribution], [503, 'seller_stopped', undefined], `${label}: the stop suspended the answer, so the next request is refused`);
+    assert.equal((await resumeAllSuspended(w.f.effectsDirectory)).length, 1, `${label}: one operation was suspended`);
     const answered = await w.post();
-    assert.deepEqual([answered.status, answered.body.disposition], [200, 'complete'], `${label}: the next request answers the held signature`);
+    assert.deepEqual([answered.status, answered.body.disposition], [200, 'complete'], `${label}: after an explicit resume the next request answers the held signature`);
     assert.equal(w.agreementSignatures(), 1, `${label}: nothing new was signed`);
     assert.equal((await laneStates(w.f.effectsDirectory, w.jobId)).at(-1), 'dispatch-acknowledged', label);
   }
@@ -248,7 +253,7 @@ test('an agent composed without the host\'s effect boundary refuses at construct
   const history = mkdtempSync(join(tmpdir(), 'TEST-agent-identity-'));
   t.after(() => rmSync(history, { recursive: true, force: true }));
   const boundaryOver = (connection) => createEffectBoundary({ stopped: () => false, binding: TEST_BINDING, currentLocal: () => ({ ...connection }), feeCeilingOs: String(WRITE_FEE_CEILING_OS),
-    history: createEffectHistory({ dataDirectory: history }), clock: MONOTONIC_CLOCK });
+    history: createEffectHistory({ dataDirectory: history }), clock: MONOTONIC_CLOCK, suspensions: createOperationSuspensions({ dataDirectory: history, now: Date.now }) });
   for (const [label, signing] of [
     ['no boundary', { effectSigner, integritySigner }],
     ['an object that is not the host\'s boundary', { effectSigner, integritySigner, effectBoundary: { signPass: () => {} } }],
@@ -348,9 +353,11 @@ test('an answer withheld after its co-signature was retained leaves held evidenc
   assert.deepEqual([retried.body.contribution, read.body.contribution], [undefined, undefined], 'no answer carries the held signature');
   assert.deepEqual([retried.body.error, read.body.error], ['seller_stopped', 'seller_stopped']);
   w.f.stop.requested = false;
+  assert.equal((await readState(w)).body.error, 'seller_stopped', 'the stop suspended the answer: the state read stays refused once the stop is lifted');
+  await resumeAllSuspended(w.f.effectsDirectory);
   const state = await readState(w);
   assert.equal(state.status, 200);
-  assert.equal(typeof state.body.contribution?.signature?.value, 'string', 'once admitted, the state read returns the retained signature');
+  assert.equal(typeof state.body.contribution?.signature?.value, 'string', 'after an explicit resume, the state read returns the retained signature');
   assert.equal(w.agreementSignatures(), 1, 'the lost answer made no new Agreement signature');
 });
 
@@ -364,6 +371,8 @@ test('a repeated proposal answered from the completed-answer cache carries its c
   assert.deepEqual([stopped.body.error, stopped.signed, stopped.body.contribution], ['seller_stopped', true, undefined], 'a signed refusal, with no co-signature');
   assert.deepEqual(await laneStates(w.f.effectsDirectory, w.jobId), recorded, 'the refused repeat recorded nothing');
   w.f.stop.requested = false;
+  // The observed stop suspended the answer's operation; an explicit resume clears it.
+  await resumeAllSuspended(w.f.effectsDirectory);
   const repeated = await w.post();
   assert.deepEqual([repeated.status, repeated.text], [200, first.text], 'the completed answer, as it was first sent');
   assert.deepEqual((await laneStates(w.f.effectsDirectory, w.jobId)).slice(recorded.length), ['dispatch-started', 'dispatch-acknowledged']);
@@ -427,6 +436,7 @@ test('a first proposal answer and a recovered one are written inside their answe
   changeBeforeAnswerWritten(recovered, (w) => { w.f.stop.requested = true; });
   assert.equal((await recovered.post()).body.error, 'seller_stopped');
   recovered.f.stop.requested = false;
+  await resumeAllSuspended(recovered.f.effectsDirectory);
   pastLease(recovered);
   const atRecovered = watchResponses(recovered);
   const answered = await recovered.post();
@@ -543,8 +553,11 @@ test('the Listing signature and the identity presentation are retained by signPa
   await rejectsWith(heldListing.publish(heldListing.draft), 'seller_stopped');
   assert.deepEqual(await statesOf(held.dataDirectory, listingLanes(held.dataDirectory)[0]), ['signed', 'signed-held'], 'a refusal after the signature keeps it and records signed-held');
   stop = false;
+  await rejectsWith(heldListing.publish(heldListing.draft), 'seller_stopped');
+  assert.equal(heldListing.counts.signs, 1, 'the stop suspended the Listing signature: the retry is refused and signs nothing');
+  await resumeAllSuspended(held.dataDirectory);
   await rejectsWith(heldListing.publish(heldListing.draft), PUBLISHED);
-  assert.equal(heldListing.counts.signs, 1, 'the retry reused the held signature');
+  assert.equal(heldListing.counts.signs, 1, 'after an explicit resume the retry reused the held signature');
 
   const late = manualClock(), timing = testEffectBoundary({ clock: late });
   let called = false;
@@ -932,6 +945,7 @@ test('an answer carrying the co-signature is withheld when the context session e
     changeBeforeAnswerWritten(recovered, (w) => { w.f.stop.requested = true; });
     assert.equal((await recovered.post()).body.error, 'seller_stopped');
     recovered.f.stop.requested = false;
+    await resumeAllSuspended(recovered.f.effectsDirectory);
     pastLease(recovered);
     changeDuringDispatch(recovered, ends);
     const withheld = await recovered.post();

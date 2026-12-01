@@ -41,7 +41,7 @@ test('the production authority reader bounds bytes before decode and lists after
   const stages = await openSellerStages({ walletSession: port.walletSession, participantImplementations: enrollment(), sellerClaim: seller.claim,
     listingPin: { listingId: 'TEST-listing', version: 1, contentHash: 'c'.repeat(64) }, retainedJob: () => null, maxConcurrent: 1 });
   t.after(() => stages.close());
-  const { effectBoundary } = await stages.finalize({ dataDirectory, stopped: () => false, stateLock: null });
+  const { effectBoundary } = await stages.finalize({ dataDirectory, stopped: () => false, stateLock: null, now: Date.now });
   const check = () => assertTp1Binding(stages.binding, stages.local());
   await Promise.all([check(), check()]);
   assert.equal(port.owner.acquisitions, 0, 'the reader takes no connection fence before the boundary holds one');
