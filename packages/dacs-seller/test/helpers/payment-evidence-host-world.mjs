@@ -28,6 +28,11 @@ const EVIDENCE_ASK_KIND = 'payment-evidence-storage-create';
 // Each buyer transfer is included in its own block from here on, above block 1, where the node includes every CREATE it applies.
 const FIRST_TRANSFER_BLOCK = 100;
 const SELLER_STATE = join('seller', 'seller-state.sqlite');
+// A lapse row moves the host at most this far while a read is held: well inside the binder's 10 s deadline and the 300 s lease.
+const MAX_LAPSE_JUMP_MS = 7000;
+// How long, in real time, a collision row waits for the second claim to reach the settlement row, and how often it looks.
+const SETTLEMENT_POLL_MS = 10_000;
+const SETTLEMENT_POLL_STEP_MS = 50;
 
 // The host and its stages, loaded once per process with one change: the stages' clock adds the world's session offset, so a world
 // can move the effect boundary's clock as a wait would, and leave it still when only the host's clock moves.
@@ -102,16 +107,17 @@ export function evidenceCut(cut, txHash) {
 
 // One-shot node holds and refusals, asked before the world's transfer answers.
 function nodeSeams() {
-  const holds = [], refusals = [];
+  const holds = [], made = [], refusals = [];
   const holdNext = (predicate) => {
     let reach, release;
-    const hold = { predicate, row: null };
+    const hold = { predicate, row: null, open: true };
     hold.reached = new Promise((resolve) => { reach = resolve; });
     const released = new Promise((resolve) => { release = resolve; });
     hold.answer = (row) => { hold.row = row; reach(row); return released; };
-    hold.release = (answer) => release(answer);
+    hold.release = (answer) => { hold.open = false; release(answer); };
     holds.push(hold);
-    return { reached: hold.reached, release: hold.release, held: () => hold.row !== null };
+    made.push(hold);
+    return { reached: hold.reached, release: hold.release, held: () => hold.row !== null && hold.open };
   };
   const refuseNext = (predicate) => { refusals.push(predicate); };
   // Every hold's predicate sees every request, so a counting predicate counts the requests another hold takes too.
@@ -122,7 +128,8 @@ function nodeSeams() {
     if (refusal) { refusals.splice(refusals.indexOf(refusal), 1); return jsonResponse({ result: 400, response: 'TEST-refused' }); }
     return undefined;
   };
-  return { holdNext, refuseNext, answer, releaseAll: () => holds.splice(0).forEach((hold) => hold.release()) };
+  // Cleanup releases every hold, the ones a request already waits on included, so no held request keeps a host from closing.
+  return { holdNext, refuseNext, answer, releaseAll: () => { holds.splice(0); for (const hold of made) hold.release(); } };
 }
 
 // The buyer's transfers on the node: each in its own block, answered by its hash and block number.
@@ -146,7 +153,7 @@ function transferAnswers(clock) {
 
 // The world's one-shot hold of a job's claim after its payment observation, and the host callback that applies it.
 function observationBarrier(rowCallback) {
-  const barriers = new Map();
+  const barriers = new Map(), made = [];
   const callback = async (input) => {
     const barrier = barriers.get(input.jobId);
     if (barrier) { barriers.delete(input.jobId); barrier.reach(input); await barrier.opened; }
@@ -157,9 +164,10 @@ function observationBarrier(rowCallback) {
     barrier.reached = new Promise((resolve) => { barrier.reach = resolve; });
     barrier.opened = new Promise((resolve) => { barrier.release = resolve; });
     barriers.set(jobId, barrier);
+    made.push(barrier);
     return { reached: barrier.reached, release: () => barrier.release() };
   };
-  return { callback, hold };
+  return { callback, hold, releaseAll: () => { for (const barrier of made) barrier.release(); } };
 }
 
 // A read-only handle on one of the host's SQLite files, closed after `read`.
@@ -216,6 +224,7 @@ export async function paymentEvidenceHostWorld(t, { approvalMode = 'policy', pur
     const liveEndpoint = liveRun ? { endpoint: liveRun.endpoint, readDeploymentEvidence: shippedEvidenceReader({ endpoint: liveRun.endpoint, clock: portClock }) } : {};
     const rowCallback = { current: afterPaymentObservation };
     const barrier = observationBarrier(rowCallback);
+    t.after(() => barrier.releaseAll());
     const hostCallback = () => (observationHolds ? barrier.callback : rowCallback.current);
     let currentPort = null;
     const open = async ({ buyerAccess, now, hostAdvancedMs }) => {
@@ -255,6 +264,23 @@ export async function paymentEvidenceHostWorld(t, { approvalMode = 'policy', pur
       },
       advanceSession: (ms) => { sessionOffset += ms; },
       advanceHost: (ms) => fixture.advance(ms),
+      lapseAcross: async (hold, endsAt) => {
+        await hold.reached;
+        const jump = endsAt - fixture.clock() + 1, before = fixture.hostAdvancedMs();
+        assert.ok(jump >= 1 && jump <= MAX_LAPSE_JUMP_MS, `the host moves ${jump} ms across the request's end while its read is held`);
+        fixture.advance(jump);
+        assert.equal(fixture.hostAdvancedMs() - before, jump, 'the host advanced by exactly the jump');
+        hold.release();
+        return jump;
+      },
+      untilClaimedBy: async (settlementId, jobId) => {
+        for (const started = Date.now(); Date.now() - started < SETTLEMENT_POLL_MS;) {
+          const row = readOnly(join(fixture.dataDirectory, SELLER_STATE), (db) => db.prepare('SELECT value FROM seller_settlements WHERE id = ?').get(settlementId));
+          if (row && JSON.parse(row.value).payload.body.claims.some((claim) => claim.jobId === jobId)) return;
+          await new Promise((resolve) => { setTimeout(resolve, SETTLEMENT_POLL_STEP_MS); });
+        }
+        assert.fail(`the settlement ${settlementId} never showed the claim of ${jobId}`);
+      },
       clock: () => fixture.clock(),
       hostAdvancedMs: () => fixture.hostAdvancedMs(),
       holdNext: seams.holdNext, refuseNext: seams.refuseNext,
