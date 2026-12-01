@@ -42,7 +42,12 @@
 //    credit, gas debit, nonce), those fees, no additional fee or custom charge.
 //  - Network: the session's only network is its transport (the simulated
 //    relay, or the held testnet label). A native send's signed bytes carry no
-//    chain identity, so no signature here is network-bound.
+//    chain identity. The transaction signature covers the bare hash while the
+//    node does not report forks.signatureDomain, and demos-tx:v1:<chain id>:<hash>
+//    once that fork is active. An unreadable domain answer, a present fork
+//    without a boolean activated flag, or an active fork without a safe
+//    non-negative chain id fails closed. A bare-hash signature is not accepted
+//    while the fork is active.
 //  - Separately declared dacs-storage-anchor-create requests are offline-only:
 //    literal loopback relay, synthetic fixture identity, exact SDK signed-scope
 //    and CF-1 envelope hashes, independent owner, immutable CREATE, full debit,
@@ -720,15 +725,75 @@ function anchorContentMatches(c, plan, debit, address, postFork, txHash = '') {
     && anchorFeesMatch(c.transaction_fee, debit, postFork, Boolean(txHash)) && c.transaction_fee.rpc_address === null;
 }
 
-async function anchorSignatureMatches(signed, address) {
+// What an active-domain node verifies: this prefix, the node's decimal chain
+// id and the transaction hash. chainId null is the bare hash (the fork is
+// absent or inactive).
+const SIGNATURE_DOMAIN_PREFIX = 'demos-tx:v1:';
+const DOMAIN_REFUSAL = 'the signature does not bind the active signature domain; a bare hash is not accepted';
+
+function transactionSignatureMessage(hash, chainId) {
+  return chainId === null ? hash : `${SIGNATURE_DOMAIN_PREFIX}${chainId}:${hash}`;
+}
+
+// null: sign and check the bare hash. A present signatureDomain that is not a
+// boolean activation, or an active fork without a safe non-negative chain id,
+// throws and nothing is signed. An answer that is not a network-info object
+// is unreadable and also fails closed.
+function signatureDomainChainId(info) {
+  if (!isPlainObject(info) || !isPlainObject(info.forks)) {
+    throw new EmbeddedWalletError('signature_domain_unreadable', 'the node\'s signature domain could not be read; nothing was signed or sent');
+  }
+  if (!Object.hasOwn(info.forks, 'signatureDomain')) return null;
+  const fork = info.forks.signatureDomain;
+  const active = isPlainObject(fork) ? fork.activated : undefined;
+  if (typeof active !== 'boolean') {
+    throw new EmbeddedWalletError('signature_domain_malformed', 'the node\'s getNetworkInfo does not say whether the signature domain is active; nothing was signed or sent');
+  }
+  if (!active) return null;
+  if (!(Number.isSafeInteger(info.chainId) && info.chainId >= 0)) {
+    throw new EmbeddedWalletError('signature_domain_malformed', 'the active signature domain is missing a chain id; nothing was signed or sent');
+  }
+  return info.chainId;
+}
+
+async function ed25519Over(address, message, signature) {
+  try {
+    const bytes = (value) => Uint8Array.from(String(value).replace(/^0x/, '').match(/../g), (byte) => Number.parseInt(byte, 16));
+    const key = await crypto.subtle.importKey('raw', bytes(address), { name: 'Ed25519' }, false, ['verify']);
+    return await crypto.subtle.verify('Ed25519', key, bytes(signature), new TextEncoder().encode(message));
+  } catch { return false; }
+}
+
+// The locked SDK signs the bare hash. When the domain is active, replace that
+// signature with one over demos-tx:v1:<chain id>:<hash>. A signature that does
+// not verify that message is refused; the bare hash is not a fallback.
+async function applySignatureDomain(demos, signed, address, chainId) {
+  if (!signed || typeof signed.hash !== 'string' || !HASH.test(signed.hash)) return signed;
+  const message = transactionSignatureMessage(signed.hash, chainId);
+  if (signed.signature?.type === 'ed25519' && await ed25519Over(address, message, signed.signature.data)) return signed;
+  if (chainId === null) return signed;
+  let resigned;
+  try {
+    resigned = await demos.signMessage(message, { algorithm: 'ed25519' });
+  } catch {
+    throw new EmbeddedWalletError('sdk_error', 'the wallet could not sign the active signature domain; nothing was sent');
+  }
+  const data = String(resigned?.data ?? '').toLowerCase().replace(/^0x/, '');
+  if (resigned?.type !== 'ed25519' || !SIGNATURE_HEX.test(data) || !await ed25519Over(address, message, data)) {
+    throw new EmbeddedWalletError('payload_mismatch', DOMAIN_REFUSAL);
+  }
+  const bound = structuredClone(signed);
+  bound.signature = { type: 'ed25519', data };
+  return bound;
+}
+
+async function anchorSignatureMatches(signed, address, chainId = null) {
   if (!hasKeys(signed, ['content', 'signature', 'hash', 'status', 'blockNumber']) || signed.status !== '' || signed.blockNumber !== null
     || !hasKeys(signed.signature, ['type', 'data']) || !HASH.test(signed?.hash ?? '') || signed.signature?.type !== 'ed25519' || !SIGNATURE_HEX.test(signed.signature.data ?? '')
     || await sha256HexOfText(JSON.stringify(signed.content)) !== signed.hash) return false;
-  try {
-    const bytes = (v) => Uint8Array.from(v.replace(/^0x/, '').match(/../g), (b) => Number.parseInt(b, 16));
-    const key = await crypto.subtle.importKey('raw', bytes(address), { name: 'Ed25519' }, false, ['verify']);
-    return await crypto.subtle.verify('Ed25519', key, bytes(signed.signature.data), new TextEncoder().encode(signed.hash));
-  } catch { return false; }
+  // chainId null checks the bare hash. An active domain checks only
+  // demos-tx:v1:<chain id>:<hash>, so a bare-hash signature does not pass.
+  return ed25519Over(address, transactionSignatureMessage(signed.hash, chainId), signed.signature.data);
 }
 
 // Proof URL checks as SDK 4.0.16 applies them (formats.web2 prefixes; the
@@ -862,6 +927,17 @@ export function createSdkWalletSession({ DemosCtor, IdentitiesCtor, approve, tra
 
   // A read through the SDK's public nodeCall. A failed read comes back from
   // the SDK as an error envelope, never as a usable value.
+  async function readSignatureDomainChainId(demos, started) {
+    let info;
+    try {
+      info = await demos.nodeCall('getNetworkInfo', {});
+    } catch {
+      info = undefined;
+    }
+    stillCurrent(started);
+    return signatureDomainChainId(info);
+  }
+
   async function nodeRead(demos, started, message, data, accept) {
     let value;
     try {
@@ -983,12 +1059,15 @@ export function createSdkWalletSession({ DemosCtor, IdentitiesCtor, approve, tra
       if(demos.rpc_url !== transport.rpcUrl || lease.binding?.network !== networkFence.network || lease.binding?.chainIdentity !== networkFence.chainIdentity) throw new EmbeddedWalletError('network_binding_unavailable','the approved native binding differs; nothing was signed');
       if(await nextNonce(demos,started,address) !== plan.nonce) throw new EmbeddedWalletError('stale_plan','the native nonce changed during approval; nothing was signed');
     }
+    const chainId = await readSignatureDomainChainId(demos, started);
     // SDK sign of the exact server payload with its exact nonce; the SDK fills
-    // from/from_ed25519_address, gcr_edits and the node-reported fee.
+    // from/from_ed25519_address, gcr_edits and the node-reported fee. The
+    // locked SDK signs the bare hash, so an active domain is bound afterwards.
     let signed;
     try {
-      signed = await demos.sign(structuredClone(tx), { nonce: plan.nonce });
-    } catch {
+      signed = await applySignatureDomain(demos, await demos.sign(structuredClone(tx), { nonce: plan.nonce }), address, chainId);
+    } catch (error) {
+      if (error instanceof EmbeddedWalletError) throw error;
       stillCurrent(started);
       throw new EmbeddedWalletError('sdk_error', 'the Demos SDK could not sign this transaction; nothing was sent');
     }
@@ -1002,7 +1081,9 @@ export function createSdkWalletSession({ DemosCtor, IdentitiesCtor, approve, tra
       || typeof signed.hash !== 'string' || !HASH.test(signed.hash) || signed.signature?.type !== 'ed25519') {
       throw new EmbeddedWalletError('payload_mismatch', 'the signed transaction differs from what was approved; nothing was sent');
     }
-    if(transport.devnetNative && !await anchorSignatureMatches(signed,address)) throw new EmbeddedWalletError('payload_mismatch','the SDK native signature/hash does not authenticate the original bytes');
+    if ((transport.devnetNative || chainId !== null) && !await anchorSignatureMatches(signed, address, chainId)) {
+      throw new EmbeddedWalletError('payload_mismatch', chainId === null ? 'the SDK native signature/hash does not authenticate the original bytes' : DOMAIN_REFUSAL);
+    }
     const originalSignedBytes=transport.devnetNative ? JSON.stringify(signed) : null;
     const validity = await confirmed(() => demos.confirm(signed), started);
     if (validity.response.data.transaction.hash.toLowerCase().replace(/^0x/, '') !== signed.hash) {
@@ -1061,13 +1142,14 @@ export function createSdkWalletSession({ DemosCtor, IdentitiesCtor, approve, tra
         throw new EmbeddedWalletError('payload_mismatch', 'the approved fixture network or denomination changed; nothing was signed');
       }
       if (await nextNonce(demos, started, address) !== plan.nonce) throw new EmbeddedWalletError('stale_plan', 'the wallet nonce changed during approval; nothing was signed');
+      const chainId = signatureDomainChainId(recheckedNetwork);
       if(transport.devnetAgreement){lease=await sourcePhase({phase:'signature',binding});binding=lease.binding;}
       let signed;
-      try { signed = await demos.sign(structuredClone(plan.transaction), { nonce: plan.nonce }); }
-      catch { stillCurrent(started); throw new EmbeddedWalletError('sdk_error', 'the SDK could not sign the anchor; nothing was sent'); }
+      try { signed = await applySignatureDomain(demos, await demos.sign(structuredClone(plan.transaction), { nonce: plan.nonce }), address, chainId); }
+      catch (error) { if (error instanceof EmbeddedWalletError) throw error; stillCurrent(started); throw new EmbeddedWalletError('sdk_error', 'the SDK could not sign the anchor; nothing was sent'); }
       stillCurrent(started);
-      if (demos.rpc_url !== transport.rpcUrl || !anchorContentMatches(signed?.content, plan, debit, address, postFork) || !await anchorSignatureMatches(signed, address)) {
-        throw new EmbeddedWalletError('payload_mismatch', 'the signed anchor differs from the approved scope, CREATE, network or debit; nothing was sent');
+      if (demos.rpc_url !== transport.rpcUrl || !anchorContentMatches(signed?.content, plan, debit, address, postFork) || !await anchorSignatureMatches(signed, address, chainId)) {
+        throw new EmbeddedWalletError('payload_mismatch', chainId === null ? 'the signed anchor differs from the approved scope, CREATE, network or debit; nothing was sent' : DOMAIN_REFUSAL);
       }
       const validity = await confirmed(() => demos.confirm(signed), started);
       const data = validity.response.data;
@@ -1135,12 +1217,15 @@ export function createSdkWalletSession({ DemosCtor, IdentitiesCtor, approve, tra
         sending: SENDING_NOTE,
       },
     });
+    const chainId = await readSignatureDomainChainId(demos, started);
     // SDK sign of the exact server payload with its exact nonce; the SDK fills
     // the sender, gcr_edits (storage create + fee burn + gas) and node fees.
+    // An active signature domain replaces the SDK's bare-hash signature.
     let signed;
     try {
-      signed = await demos.sign(structuredClone(tx), { nonce: plan.nonce });
-    } catch {
+      signed = await applySignatureDomain(demos, await demos.sign(structuredClone(tx), { nonce: plan.nonce }), address, chainId);
+    } catch (error) {
+      if (error instanceof EmbeddedWalletError) throw error;
       stillCurrent(started);
       throw new EmbeddedWalletError('sdk_error', 'the Demos SDK could not sign this transaction; nothing was sent');
     }
@@ -1152,6 +1237,9 @@ export function createSdkWalletSession({ DemosCtor, IdentitiesCtor, approve, tra
       || wireToOs(fees.network_fee) !== wireToOs(fee.networkFee) || wireToOs(fees.rpc_fee) !== wireToOs(fee.rpcFee)
       || typeof signed.hash !== 'string' || !HASH.test(signed.hash) || signed.signature?.type !== 'ed25519') {
       throw new EmbeddedWalletError('payload_mismatch', 'the signed transaction differs from what was approved; nothing was sent');
+    }
+    if (chainId !== null && !await anchorSignatureMatches(signed, address, chainId)) {
+      throw new EmbeddedWalletError('payload_mismatch', DOMAIN_REFUSAL);
     }
     const validity = await confirmed(() => demos.confirm(signed), started);
     if (validity.response.data.transaction.hash.toLowerCase().replace(/^0x/, '') !== signed.hash) {

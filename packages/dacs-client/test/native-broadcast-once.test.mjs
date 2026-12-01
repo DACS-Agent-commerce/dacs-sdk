@@ -36,6 +36,7 @@ function testNode() {
     :node.view.block({number:data.blockNumber,status:'confirmed',hash:'b'.repeat(64),content:{ordered_transactions:[...node.applied.keys()]}}));
    else if(message==='getAddressNonce')answer=ok(node.nonce);
    else if(message==='getNetworkParameters')answer=ok({networkFee:1,rpcFee:1,additionalFee:0});
+   else if(message==='getNetworkInfo')answer=ok({forks:{osDenomination:{activated:true},signatureDomain:{activated:false}}});
    else if(message==='getTransactionStatus')answer=ok(node.status??(node.applied.has(data.hash)?{state:'included',blockNumber:1}:{state:'unknown'}));
    else if(message==='getTxByHash')answer=node.applied.has(data.hash)?ok(node.view.tx({...structuredClone(node.applied.get(data.hash)),status:'confirmed',blockNumber:1})):{result:400,response:'error',require_reply:false,extra:null};
    else throw new Error(`unexpected TEST node read ${message}`);
