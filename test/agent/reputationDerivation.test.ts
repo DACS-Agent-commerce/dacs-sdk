@@ -5,7 +5,9 @@ import {
   deriveReputationWithValidation,
   type ReputationWindow,
 } from "../../src/agent/reputationDerivation.js";
+import { bundleArtifactType } from "../../src/agent/bundleSemantics.js";
 import type {
+  AnyAttestationBundle,
   AttestationBundle,
   AttestationRef,
   FaultAttestationBundle,
@@ -180,6 +182,59 @@ describe("deriveReputation (DACS-5 §10.5)", () => {
     expect(r.bundleRefs).toEqual([]);
     expect(r.metrics.completionRate).toBeNull();
     expect(r.metrics.observedTransactionalVolume).toEqual([]);
+  });
+
+  test("an extra *BundleVersion key is excluded rather than scored", () => {
+    const scoreable = bundle("unknown-version", "completed", 1100);
+    const unknown = {
+      ...scoreable,
+      futureBundleVersion: "1",
+    } as AnyAttestationBundle;
+    const { bundleVersion: _legacy, ...withoutLegacyVersion } = scoreable;
+    const disguisedEvidenceBound = {
+      ...withoutLegacyVersion,
+      evidenceBoundFaultBundleVersion: "1",
+      faultedParty: "none",
+      futureBundleVersion: "1",
+    } as AnyAttestationBundle;
+
+    expect(bundleArtifactType(scoreable)).toBe("legacy");
+    expect(bundleArtifactType(unknown)).toBeNull();
+    expect(bundleArtifactType(disguisedEvidenceBound)).toBeNull();
+
+    const scored = deriveReputation(
+      PARTY,
+      [scoreable],
+      WINDOW,
+      TRUSTED_WITH_ABSENCE,
+    );
+    expect(scored.bundleCount).toBe(1);
+    expect(scored.metrics.completionRate).toBe(1);
+    expect(scored.bundleRefs).toHaveLength(1);
+
+    for (const excludedInput of [unknown, disguisedEvidenceBound]) {
+      const excluded = deriveReputation(
+        PARTY,
+        [excludedInput],
+        WINDOW,
+        TRUSTED_WITH_ABSENCE,
+      );
+      expect(excluded.bundleCount).toBe(0);
+      expect(excluded.bundleRefs).toEqual([]);
+      expect(excluded.metrics.completionRate).toBeNull();
+      expect(excluded.metrics.counterpartyFaultRate).toBeNull();
+      expect(excluded.metrics.counterpartyAdjustedCompletionRate).toBeNull();
+    }
+
+    const mixed = deriveReputation(
+      PARTY,
+      [scoreable, { ...unknown, jobId: "unknown-version-sibling" } as AnyAttestationBundle],
+      WINDOW,
+      TRUSTED_WITH_ABSENCE,
+    );
+    expect(mixed.bundleCount).toBe(1);
+    expect(mixed.metrics.completionRate).toBe(1);
+    expect(mixed.bundleRefs).toEqual(scored.bundleRefs);
   });
 
   test("keys and matches reputation by parameter-free CF-3 identity", () => {
