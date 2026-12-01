@@ -43,6 +43,9 @@ hook for `@kynesyslabs/demosdk@4.0.16`. It resolves only that release's one
 published extensionless `demoswork/operations/` directory import. Generated
 compiled services use this hook instead of shipping a general TypeScript/esbuild
 transformer in production; all unrelated resolution failures remain unchanged.
+The hook is an `import` condition, like every other export in this package.
+`require("@kynesyslabs/dacs-node/demos-loader")` fails with
+`ERR_PACKAGE_PATH_NOT_EXPORTED` and does not load the hook.
 
 The SQLite database is permanently bound to one mode/profile, actor role,
 authority, SDK version, and Standard revision. The SDK and Standard revisions

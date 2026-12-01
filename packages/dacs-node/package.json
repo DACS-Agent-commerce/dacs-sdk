@@ -41,8 +41,13 @@
       "types": "./dist/secrets.d.ts",
       "import": "./dist/secrets.js"
     },
-    "./demos-loader": "./dist/demosLoader.js",
-    "./vectors/dacs-http-envelope-v1.json": "./vectors/dacs-http-envelope-v1.json"
+    "./demos-loader": {
+      "types": "./dist/demosLoader.d.ts",
+      "import": "./dist/demosLoader.js"
+    },
+    "./vectors/dacs-http-envelope-v1.json": {
+      "import": "./vectors/dacs-http-envelope-v1.json"
+    }
   },
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",

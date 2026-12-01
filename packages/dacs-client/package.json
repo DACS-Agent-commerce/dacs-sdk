@@ -3,8 +3,12 @@
   "version": "0.1.0-alpha.0",
   "description": "Buyer purchase services, protocol readers and host integration seams for DACS clients.",
   "exports": {
-    ".": "./src/index.mjs",
-    "./wallet/durable-journal": "./src/wallet/durable-journal.mjs"
+    ".": {
+      "import": "./src/index.mjs"
+    },
+    "./wallet/durable-journal": {
+      "import": "./src/wallet/durable-journal.mjs"
+    }
   },
   "scripts": {
     "test": "node scripts/check-hold.mjs && node scripts/test.mjs"

@@ -17,10 +17,18 @@
     "node": "^20.19.0 || >=22.12.0"
   },
   "exports": {
-    ".": "./src/index.mjs",
-    "./src/*": "./src/*",
-    "./package.json": "./package.json",
-    "./PROFILE.json": "./PROFILE.json"
+    ".": {
+      "import": "./src/index.mjs"
+    },
+    "./src/*": {
+      "import": "./src/*"
+    },
+    "./package.json": {
+      "import": "./package.json"
+    },
+    "./PROFILE.json": {
+      "import": "./PROFILE.json"
+    }
   },
   "files": [
     "src/",

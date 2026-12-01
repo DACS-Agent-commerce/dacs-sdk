@@ -152,9 +152,9 @@ function evalPredicate(
   try {
     switch (format) {
       case "json":
-        return { matched: queryJson(body, expression).length > 0 };
+        return { parseError: false, matched: queryJson(body, expression).length > 0 };
       case "html":
-        return { matched: queryHtml(body, expression).length > 0 };
+        return { parseError: false, matched: queryHtml(body, expression).length > 0 };
       case "xml": {
         const selected = selectXPath(
           expression,
@@ -163,11 +163,11 @@ function evalPredicate(
         // PSP-1 requires the XPath predicate to select at least one node. An
         // XPath scalar/boolean expression is a malformed predicate, not a match.
         return Array.isArray(selected)
-          ? { matched: selected.length > 0 }
+          ? { parseError: false, matched: selected.length > 0 }
           : { parseError: true };
       }
       case "raw":
-        return { matched: new RE2(expression, "u").test(body) };
+        return { parseError: false, matched: new RE2(expression, "u").test(body) };
     }
   } catch {
     return { parseError: true };

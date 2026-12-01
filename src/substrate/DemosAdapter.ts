@@ -282,10 +282,10 @@ interface QueuedWrite<T> {
 /**
  * Peer-independent public view of the underlying demosdk client.
  *
- * `raw` is an integration escape hatch, not a second stable SDK surface. Keep
- * the commonly used account/network calls typed here while leaving provider-
- * specific namespaces open. Consumers that need demosdk-specific result types
- * can narrow the returned values after importing those types explicitly.
+ * `raw` is an integration escape hatch, not a second stable SDK surface. It
+ * names the methods this SDK calls. Results are `unknown` (never `any`), so
+ * an unannotated caller has to narrow them. Consumers that need demosdk's own
+ * result types can narrow after importing those types explicitly.
  */
 export interface DemosRawClient {
   connect(rpc: string): Promise<boolean>;
@@ -319,22 +319,27 @@ export interface DemosRawClient {
   getTxByHash(txHash?: string): Promise<unknown>;
   nodeCall(message: unknown, args?: Record<string, unknown>): Promise<unknown>;
   broadcastAndWait(...args: unknown[]): Promise<unknown>;
-  // demosdk namespaces are intentionally open-ended. `any` is confined to
-  // this explicitly unstable escape hatch so the stable DACS API remains
-  // peer-independent without pretending to own demosdk's method signatures.
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  /**
+   * Methods this SDK calls. Arguments are the shapes those call sites pass;
+   * every result is `unknown`, so an unannotated caller cannot inherit `any`.
+   * Namespaces this SDK does not call are not part of the boundary.
+   */
   storagePrograms: {
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    sign(...args: any[]): any;
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    read(...args: any[]): any;
+    sign(
+      payload: unknown,
+      options?: { nonce?: number },
+    ): Promise<unknown>;
+    read(address: string): Promise<unknown>;
   };
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
   tx: {
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    confirm(...args: any[]): any;
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    broadcast(...args: any[]): any;
+    confirm(transaction: unknown, client?: unknown): Promise<unknown>;
+    broadcast(validationData: unknown, client?: unknown): Promise<unknown>;
+  };
+  crypto: {
+    getIdentity(algorithm: "ed25519"): Promise<unknown>;
+  };
+  web2: {
+    createDahr(): Promise<unknown>;
   };
 }
 
@@ -1560,7 +1565,7 @@ export class DemosAdapter implements SubstrateAdapter {
     if (!(bytes instanceof Uint8Array)) {
       throw new SubstrateError("Demos Ed25519 signer input is invalid");
     }
-    const identity = await (this.#demos as any).crypto.getIdentity("ed25519") as {
+    const identity = (await this.#demos.crypto.getIdentity("ed25519")) as {
       privateKey?: unknown;
       publicKey?: unknown;
     };
@@ -1591,10 +1596,10 @@ export class DemosAdapter implements SubstrateAdapter {
   }
 
   async getPublicKey(): Promise<Uint8Array> {
-    const { publicKey } = await (this.#demos as any).crypto.getIdentity(
-      "ed25519",
-    );
-    return publicKey as Uint8Array;
+    const identity = (await this.#demos.crypto.getIdentity("ed25519")) as {
+      publicKey?: unknown;
+    };
+    return identity.publicKey as Uint8Array;
   }
 
   /**
@@ -3998,7 +4003,24 @@ export class DemosAdapter implements SubstrateAdapter {
       (turn) => turn,
       () => this.withWriteLease<ProxyFetchResult>(async () => {
         const result = (async (): Promise<ProxyFetchResult> => {
-          const dahr = await (this.#demos as any).web2.createDahr();
+          const dahr = (await this.#demos.web2.createDahr()) as {
+            startProxy(input: {
+              url: string;
+              method: string;
+              options: {
+                headers: Record<string, string>;
+                authorization?: string;
+              };
+            }): Promise<{
+              txHash?: unknown;
+              body?: unknown;
+              data?: unknown;
+              status?: unknown;
+              responseHash?: unknown;
+              timestamp?: unknown;
+            }>;
+            stopProxy?(): Promise<unknown>;
+          };
           try {
             // The Demos node's production DAHR layer overwrites Authorization
             // with `Bearer ${options.authorization}`. Passing the secret in raw

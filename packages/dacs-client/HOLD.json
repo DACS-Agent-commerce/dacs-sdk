@@ -1030,11 +1030,11 @@
         "blob": "595f482da255f373328c30ee634af20c4911f7f4"
       },
       "package.json": {
-        "blob": "8243a75963a3fd5e0ecceb2707d9ce20a9275a26"
+        "blob": "3b8d7c686a124fabfbcee920428e58bb788b3793"
       },
       "scripts/check-hold.mjs": {
         "control": "gate",
-        "blob": "6b394c1c2647950625e2e1ba139bf0c9effdee82"
+        "blob": "2f0296122ae1ccafbe4393d25e0129c4740ee579"
       },
       "scripts/check-hold.test.mjs": {
         "blob": "6cf5c3b87320a191e8f4d9d9aacdae19a2c1c221"
@@ -1775,7 +1775,7 @@
         "blob": "f83e3553639f67784ef7eb8c68a902ba2aa543a6"
       },
       "test/public-api.test.mjs": {
-        "blob": "88abfb10c132141730d27792596b73899fe34400"
+        "blob": "25d9fb23e1100905ec38a9843920185e65148482"
       },
       "test/public-composition.test.mjs": {
         "blob": "a1a3b50c91d405fc00d7a92fc7ff75de650d1a32"

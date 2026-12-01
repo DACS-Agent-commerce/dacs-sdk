@@ -193,7 +193,14 @@ function capturePaymentHeaders(value: unknown): Headers {
  * / CAIP-19 id resolved for the negotiated Price.asset). When it is set, the 402
  * MUST carry a matching asset; a 402 that omits the asset is rejected because we
  * can't confirm the token.
+ *
+ * Success carries no `reason`. `{ ok: true, reason }` is not a match, so a
+ * caller that trusts `ok` cannot also be looking at an explanation of failure.
  */
+export type TermsMatchResult =
+  | { ok: true; reason?: never }
+  | { ok: false; reason: string };
+
 export function termsMatch(
   expected: {
     network: string;
@@ -207,7 +214,7 @@ export function termsMatch(
     amount: string;
     asset?: string;
   },
-): { ok: boolean; reason?: string } {
+): TermsMatchResult {
   if (offered.network !== expected.network) {
     return {
       ok: false,
@@ -489,7 +496,7 @@ export async function x402SettleCore(
       chosen = req;
       break;
     }
-    lastReason = m.reason ?? lastReason;
+    lastReason = m.reason;
   }
   if (!chosen) {
     throw new CounterpartyError(

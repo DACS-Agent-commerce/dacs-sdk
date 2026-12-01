@@ -120,7 +120,10 @@ test('candidate manifest uses release metadata and the exact public boundary', a
   assert.equal(client.type, 'module');
   assert.equal(client.version, core.version);
   assert.deepEqual(client.peerDependencies, { '@kynesyslabs/dacs': core.version });
-  assert.deepEqual(client.exports, { '.': './src/index.mjs', './wallet/durable-journal': './src/wallet/durable-journal.mjs' });
+  assert.deepEqual(client.exports, {
+    '.': { import: './src/index.mjs' },
+    './wallet/durable-journal': { import: './src/wallet/durable-journal.mjs' },
+  });
   assert.equal(client.publishConfig, undefined, 'release-set admission is pending');
   assert.deepEqual(client.repository, { type: 'git', url: core.repository.url, directory: 'packages/dacs-client' });
   assert.equal(client.bugs.url, core.bugs.url);
