@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import { finalityCommitmentAddress } from '@kynesyslabs/dacs';
 import { ENDPOINT, T0 } from './helpers/seller-node-wallet-world.mjs';
 import { shippedEvidenceReader } from './helpers/shipped-build-evidence.mjs';
-import { createPaymentBarrier, createSellerSessionHostWorld, listingAdmissionOver, recordSellerRefusals } from './helpers/seller-session-host-world.mjs';
+import { createPaymentBarrier, createSellerSessionHostWorld, listingAdmissionOver, recordCreateCheckRefusals } from './helpers/seller-session-host-world.mjs';
 
 const { deliveryEvidenceAddress } = await import('../src/dacs/purchase-protocol.mjs');
 const { isSellerWalletSession } = await import('../src/devnet-demo/seller-wallet-session.mjs');
@@ -68,12 +68,12 @@ test('over the registered production seller port, a second payment claim reaches
   let calibration;
   await t.test('an unchanged job in another fresh world measures the commitment and delivery evidence windows', async (control) => {
     const world = await hostWorld(control);
-    const recording = recordSellerRefusals(control);
+    const recording = recordCreateCheckRefusals(control);
     const { job } = await world.job.runTo('commitment');
     await world.payShared([job]);
     const paid = await job.runTo('evidence');
     assert.equal(paid.body.delivery?.evidencePublication, 'native-read-back', `the unchanged delivery evidence is published: ${JSON.stringify(paid.body)}`);
-    assert.deepEqual(recording.stop().filter(({ code }) => code === 'settlement_collision'), [], 'the unchanged job meets no settlement collision');
+    assert.deepEqual(recording.stop(), [], 'no CREATE check of the unchanged job refuses');
     calibration = { commitment: world.authorityCalibration(finalityCommitmentAddress(job.jobId)), evidence: world.authorityCalibration(deliveryEvidenceAddress(job.jobId)) };
   });
 
@@ -112,13 +112,14 @@ test('over the registered production seller port, a second payment claim reaches
   assert.equal(answeredA.settled, false, 'A was still parked when B bound');
 
   // A's final check refuses the collided settlement: one signature and one confirmTx, no broadcastTx, no evidence.
-  const recording = recordSellerRefusals(t);
+  const recording = recordCreateCheckRefusals(t);
   assert.deepEqual(await hold.release({ ending: 'refusal' }), { ending: 'refusal', index: calibration.evidence.index, length: calibration.evidence.length });
   const [answerA, answerB] = await Promise.all([payingA, payingB]);
-  // The route answers A's refused CREATE as uncertain whatever refused it, so its cause is the code of the refusals the seller built
-  // while A's CREATE ended: all of them settlement_collision, and no other.
+  // The route and the journal answer A's refused CREATE as uncertain whatever refused it, so its cause is read from the refusals of
+  // the CREATE pass's own check: one, and settlement_collision. A CREATE that ended another way, at its read deadline for one,
+  // never reaches that refusal, and the answer builder's own settlement_collision is not recorded.
   const refusals = recording.stop();
-  assert.ok(refusals.length > 0 && refusals.every(({ code }) => code === 'settlement_collision'), `A's CREATE was refused for settlement_collision: ${JSON.stringify(refusals)}`);
+  assert.deepEqual(refusals.map(({ code }) => code), ['settlement_collision'], `A's CREATE check refused for settlement_collision: ${JSON.stringify(refusals)}`);
   const sentA = sentAt(world, evidenceA);
   assert.deepEqual({ confirmed: sentA.confirmed.length, broadcast: sentA.broadcast.length }, { confirmed: 1, broadcast: 0 }, 'A\'s evidence CREATE was confirmed and not sent');
   assert.deepEqual(effectsIn(world.trace.events().slice(whileParked)), [], 'neither B nor A\'s refused CREATE approved, signed or sent anything more');
