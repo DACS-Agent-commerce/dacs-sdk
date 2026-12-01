@@ -53,7 +53,7 @@ export async function portOptions(node, loadKeyRecord, overrides = {}) {
  * host's stages over it and takes the seller state lock. Resolves the world:
  * - `port`, `stages`, `node`, `directory`, `stateLock` (the lock the host passes), `signer`;
  * - `returnedKeys`: every value `loadKeyRecord` returned, and `keyLoads`: how often it was called;
- * - `finalize()`: the host's `stages.finalize({ dataDirectory, stopped, stateLock })`;
+ * - `finalize()`: the host's `stages.finalize({ dataDirectory, stopped, stateLock })`, whose finalized session it keeps as `world.session`;
  * - `issuanceJournals()`: the issuance journals present in the directory; `executeStages()`: the node's execute stages so far.
  * Seams: `keyBytes()` is what `loadKeyRecord` returns (or throws); with `gateKeyLoad` it waits for `world.releaseKeyLoad()` and
  * `world.keyLoadStarted` resolves when it is called; with `closeInsideWalletBuild` the lock's `held()` closes the port on its first
@@ -113,8 +113,11 @@ export async function walletSessionWorld(t, { directory = privateDataDirectory(t
     return lock.held();
   } };
   // The stop check is synchronous: the session's payment-evidence adapter reads it before each approval ask.
-  world.finalize = (stop = world.stopped) => world.stages.finalize({ dataDirectory: directory, stopped: world.trace ? world.trace.wrapStop(stop) : stop,
-    stateLock: world.stateLock });
+  world.finalize = async (stop = world.stopped) => {
+    const finalized = await world.stages.finalize({ dataDirectory: directory, stopped: world.trace ? world.trace.wrapStop(stop) : stop, stateLock: world.stateLock });
+    world.session = finalized.session;
+    return finalized;
+  };
   world.issuanceJournals = () => [COMPOSITION_JOURNAL, ARTIFACT_JOURNAL].filter((name) => existsSync(join(directory, name)));
   world.executeStages = () => node.reads.filter((read) => EXECUTE_STAGES.includes(read)).length;
   return world;

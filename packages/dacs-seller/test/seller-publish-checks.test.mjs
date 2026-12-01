@@ -46,14 +46,14 @@ describe('through publish over the real seller session: the boundary\'s failure 
   test('the unchanged authorized control transmits once', async (t) => {
     const { world, listing, answer, since } = await authorizedControl(t);
     assert.equal(answer.status, 'present', JSON.stringify(answer));
-    assertOwnRefusalAbsent(world, since);
+    assertTransmittedOnce(world, since);
     const verdict = await world.port.artifactAnchor.verifyReceipt({ ...listing, receipt: answer.receipt, signedProjection: answer.signedProjection });
-    assert.equal(verdict.status ?? verdict, 'valid', `the finalized receipt authenticates: ${JSON.stringify(verdict)}`);
+    assert.equal(verdict, 'valid', 'the finalized receipt authenticates');
   });
 });
 
 // The control's effects: one transaction signature, one confirmTx and one broadcastTx, and no RPC-authentication signature.
-function assertOwnRefusalAbsent(world, since) {
+function assertTransmittedOnce(world, since) {
   const events = world.trace.events().slice(since);
   assert.deepEqual(['sign', 'node:confirmTx', 'node:broadcastTx', 'rpc-sign'].map((name) => events.filter((event) => event === name).length), [1, 1, 1, 0]);
 }

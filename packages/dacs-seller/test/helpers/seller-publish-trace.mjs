@@ -20,8 +20,8 @@ const READ_CALLERS = Object.freeze([['kit-read', '/packages/dacs-seller/src/dacs
 // The signer classes a stack frame decides, in precedence order; the pass's operation id decides the rest.
 const SIGNER_FRAMES = Object.freeze([['agent-sign', '/src/dacs/agent-effect-signer.mjs'], ['rpc-sign', '/src/devnet-demo/storage-write-recovery.mjs']]);
 const SIGNER_OPERATIONS = Object.freeze([['listing-sign', 'listing-signature-'], ['vet-sign', 'vet-signature-'], ['presentation-sign', 'presentation-']]);
-/** The events that are an effect on the node or the key: a transaction signature, an execute stage, an RPC-authentication signature. */
-export const EFFECT_EVENTS = Object.freeze(['sign', 'node:confirmTx', 'node:broadcastTx', 'rpc-sign']);
+// The events that are an effect on the node or the key: a transaction signature, an execute stage, an RPC-authentication signature.
+const EFFECT_EVENTS = Object.freeze(['sign', 'node:confirmTx', 'node:broadcastTx', 'rpc-sign']);
 /** The gated phases of a CREATE pass, each named for the event that ends it. */
 export const GATED_PHASES = Object.freeze(['sign', 'confirmTx', 'broadcastTx']);
 const PHASE_EFFECT = Object.freeze({ sign: 'sign', confirmTx: 'node:confirmTx', broadcastTx: 'node:broadcastTx' });
