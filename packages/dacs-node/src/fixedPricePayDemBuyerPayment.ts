@@ -113,7 +113,7 @@ export async function assertDacsFixedPricePayDemListingStillOfferedV1(
   }
   if (resolution.status === "verified") {
     const admitted = resolution.admission;
-    let sameListing = false;
+    let sameListing: boolean;
     try {
       sameListing = canonicalize(admitted.listing) === canonicalize(options.committedListing);
     } catch {
