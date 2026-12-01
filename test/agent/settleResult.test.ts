@@ -1,10 +1,24 @@
 import { describe, expect, expectTypeOf, it } from "vitest";
 
-import {
-  hasDefinitiveDemosFailure,
-  type DemosFailedRecordProof,
-} from "../../src/agent/settlementFailure.js";
-import type { DemosFailedRecordProof, SettleResult } from "../../src/index.js";
+import { hasDefinitiveDemosFailure } from "../../src/agent/settlementFailure.js";
+import type {
+  DemosFailedRecordProof,
+  SettleRequest,
+  SettleResult,
+  SettlementRecoveryAttempt,
+} from "../../src/index.js";
+import type {
+  DemosFailedRecordProof as RailsProof,
+  SettleRequest as RailsSettleRequest,
+  SettleResult as RailsSettleResult,
+  SettlementRecoveryAttempt as RailsSettlementRecoveryAttempt,
+} from "../../src/rails/index.js";
+import type {
+  DemosFailedRecordProof as RegistryProof,
+  SettleRequest as RegistrySettleRequest,
+  SettleResult as RegistrySettleResult,
+  SettlementRecoveryAttempt as RegistrySettlementRecoveryAttempt,
+} from "../../src/registry/index.js";
 
 const TX = "ab".repeat(32);
 const PAYER = "c0a58599ceaeba18f9c450133631cce4c45f4dc7a59c8026331504da3a913c2a";
@@ -90,6 +104,25 @@ describe("SettleResult discriminant", () => {
       return result.txHash;
     };
     expect(read(failure())).toBe(TX);
+  });
+});
+
+describe("settlement type re-exports", () => {
+  it("publishes the same request, result, recovery, and failure-proof types from root, ./rails, and ./registry", () => {
+    expectTypeOf<RailsSettleRequest>().toEqualTypeOf<SettleRequest>();
+    expectTypeOf<RailsSettleResult>().toEqualTypeOf<SettleResult>();
+    expectTypeOf<RailsSettlementRecoveryAttempt>().toEqualTypeOf<SettlementRecoveryAttempt>();
+    expectTypeOf<RailsProof>().toEqualTypeOf<DemosFailedRecordProof>();
+    expectTypeOf<RegistrySettleRequest>().toEqualTypeOf<SettleRequest>();
+    expectTypeOf<RegistrySettleResult>().toEqualTypeOf<SettleResult>();
+    expectTypeOf<RegistrySettlementRecoveryAttempt>().toEqualTypeOf<SettlementRecoveryAttempt>();
+    expectTypeOf<RegistryProof>().toEqualTypeOf<DemosFailedRecordProof>();
+    const attempt = {
+      txHash: TX,
+      chainId: "demos",
+      ok: false,
+    } satisfies SettlementRecoveryAttempt;
+    expect(attempt.ok).toBe(false);
   });
 });
 
