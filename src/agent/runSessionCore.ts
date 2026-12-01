@@ -32,6 +32,8 @@ import {
 } from "../errors.js";
 import {
   sessionRecordShapeViolation,
+  type AcquireLeaseResult,
+  type BindHashResult,
   type CheckpointClaimResult,
   type CheckpointValue,
   type SessionLoad,
@@ -1656,7 +1658,7 @@ function captureSessionStore(value: unknown): SessionStore | undefined {
       }
       return result;
     },
-    acquireLease: async (input: Parameters<SessionStore["acquireLease"]>[0]) => {
+    acquireLease: async (input: Parameters<SessionStore["acquireLease"]>[0]): Promise<AcquireLeaseResult> => {
       const owned = snapshotCanonicalJson(
         input,
         "sessionStore.acquireLease input",
@@ -1673,52 +1675,68 @@ function captureSessionStore(value: unknown): SessionStore | undefined {
         throw new DacsError("sessionStore.acquireLease returned malformed data");
       }
       const result = snapshot as Record<string, unknown>;
+      if (result.ok === true) {
+        if (
+          !hasExactKeys(result, ["ok", "record"]) ||
+          sessionRecordShapeViolation(result.record) !== null
+        ) {
+          throw new DacsError("sessionStore.acquireLease returned malformed data");
+        }
+        const rec = recordForJob(
+          result.record,
+          owned.jobId,
+          "sessionStore.acquireLease result.record",
+        );
+        if (
+          rec.lease?.owner !== owned.owner ||
+          (owned.now !== undefined &&
+            rec.lease.expiresAt !== owned.now + owned.ttlMs)
+        ) {
+          throw new DacsError(
+            "sessionStore.acquireLease result does not contain the requested lease",
+          );
+        }
+        return { ok: true, record: rec };
+      }
+      if (result.ok !== false || typeof result.reason !== "string") {
+        throw new DacsError("sessionStore.acquireLease returned malformed data");
+      }
       if (
-        typeof result.ok !== "boolean" ||
-        !(
-          hasExactKeys(result, ["ok"]) ||
-          hasExactKeys(result, ["ok", "record"])
-        ) ||
-        (Object.prototype.hasOwnProperty.call(result, "record") &&
-          sessionRecordShapeViolation(result.record) !== null)
+        result.reason === "not-found" ||
+        result.reason === "corrupt" ||
+        result.reason === "unsupported"
+      ) {
+        if (!hasExactKeys(result, ["ok", "reason"])) {
+          throw new DacsError("sessionStore.acquireLease returned malformed data");
+        }
+        return { ok: false, reason: result.reason };
+      }
+      if (result.reason !== "lease-held") {
+        throw new DacsError("sessionStore.acquireLease returned malformed data");
+      }
+      if (
+        !hasExactKeys(result, ["ok", "reason", "record"]) ||
+        sessionRecordShapeViolation(result.record) !== null
       ) {
         throw new DacsError("sessionStore.acquireLease returned malformed data");
       }
-      const rec = Object.prototype.hasOwnProperty.call(result, "record")
-        ? recordForJob(
-            result.record,
-            owned.jobId,
-            "sessionStore.acquireLease result.record",
-          )
-        : undefined;
+      const held = recordForJob(
+        result.record,
+        owned.jobId,
+        "sessionStore.acquireLease result.record",
+      );
       if (
-        result.ok === true &&
-        (!rec ||
-          rec.lease?.owner !== owned.owner ||
-          (owned.now !== undefined &&
-            rec.lease.expiresAt !== owned.now + owned.ttlMs))
-      ) {
-        throw new DacsError(
-          "sessionStore.acquireLease result does not contain the requested lease",
-        );
-      }
-      if (
-        result.ok === false &&
-          rec &&
-        (!rec.lease ||
-          rec.lease.owner === owned.owner ||
-          (owned.now !== undefined && rec.lease.expiresAt <= owned.now))
+        !held.lease ||
+        held.lease.owner === owned.owner ||
+        (owned.now !== undefined && held.lease.expiresAt <= owned.now)
       ) {
         throw new DacsError(
           "sessionStore.acquireLease returned a false lease conflict",
         );
       }
-      return {
-        ok: result.ok,
-        ...(rec ? { record: rec } : {}),
-      } as Awaited<ReturnType<SessionStore["acquireLease"]>>;
+      return { ok: false, reason: "lease-held", record: held };
     },
-    bindHash: async (input: Parameters<SessionStore["bindHash"]>[0]) => {
+    bindHash: async (input: Parameters<SessionStore["bindHash"]>[0]): Promise<BindHashResult> => {
       const ownedInput = snapshotCanonicalJson(
         input,
         "sessionStore.bindHash input",
@@ -1736,22 +1754,28 @@ function captureSessionStore(value: unknown): SessionStore | undefined {
       }
       const result = snapshot as Record<string, unknown>;
       if (
-        typeof result.ok !== "boolean" ||
-        !(
-          (result.ok &&
-            (hasExactKeys(result, ["ok"]) ||
-              (hasExactKeys(result, ["ok", "boundTo"]) &&
-                result.boundTo === ownedInput.jobId))) ||
-          (!result.ok &&
-            hasExactKeys(result, ["ok", "boundTo"]) &&
-            typeof result.boundTo === "string" &&
-            result.boundTo.length > 0 &&
-            result.boundTo !== ownedInput.jobId)
-        )
+        result.ok === true &&
+        hasExactKeys(result, ["ok", "outcome", "boundTo"]) &&
+        (result.outcome === "bound" || result.outcome === "idempotent") &&
+        result.boundTo === ownedInput.jobId
       ) {
-        throw new DacsError("sessionStore.bindHash returned malformed data");
+        return {
+          ok: true,
+          outcome: result.outcome,
+          boundTo: ownedInput.jobId,
+        };
       }
-      return result as Awaited<ReturnType<SessionStore["bindHash"]>>;
+      if (
+        result.ok === false &&
+        hasExactKeys(result, ["ok", "reason", "boundTo"]) &&
+        result.reason === "conflict" &&
+        typeof result.boundTo === "string" &&
+        result.boundTo.length > 0 &&
+        result.boundTo !== ownedInput.jobId
+      ) {
+        return { ok: false, reason: "conflict", boundTo: result.boundTo };
+      }
+      throw new DacsError("sessionStore.bindHash returned malformed data");
     },
     list: async (filter?: Parameters<SessionStore["list"]>[0]) => {
       const ownedFilter =
@@ -2931,8 +2955,12 @@ function createNativeSettlementFence() {
     },
     async start(store: SessionStore, jobId: string, now: () => number): Promise<void> {
       const acquired = await store.acquireLease({ jobId, owner, ttlMs: NATIVE_SESSION_LEASE_MS, now: now() });
-      if (!acquired.ok || !acquired.record) {
-        throw new CounterpartyError("native session settlement fence is held by another worker");
+      if (!acquired.ok) {
+        throw new CounterpartyError(
+          acquired.reason === "lease-held"
+            ? "native session settlement fence is held by another worker"
+            : `native session settlement fence could not acquire a lease (${acquired.reason})`,
+        );
       }
       active = { store, jobId, now, revision: acquired.record.revision };
       timer = setInterval(() => {
@@ -2940,7 +2968,12 @@ function createNativeSettlementFence() {
           await check();
           if (!active) return;
           const renewed = await store.acquireLease({ jobId, owner, ttlMs: NATIVE_SESSION_LEASE_MS, now: now() });
-          if (!renewed.ok || !renewed.record || renewed.record.revision !== active.revision + 1) {
+          if (!renewed.ok) {
+            throw new CounterpartyError(
+              `native session settlement fence renewal failed (${renewed.reason})`,
+            );
+          }
+          if (renewed.record.revision !== active.revision + 1) {
             throw new CounterpartyError("native session settlement fence renewal failed");
           }
           active.revision = renewed.record.revision;

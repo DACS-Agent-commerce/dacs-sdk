@@ -1,10 +1,27 @@
-import { describe, expect, test } from "vitest";
+import { describe, expect, expectTypeOf, test } from "vitest";
 
 import {
   createInMemorySessionStore,
   SESSION_STORE_VERSION,
+  type AcquireLeaseResult,
+  type BindHashResult,
+  type CheckpointClaimInput,
+  type CheckpointClaimResult,
+  type SessionRecord,
   type SessionStore,
 } from "../../src/agent/sessionStore.js";
+import type {
+  AcquireLeaseResult as RootAcquireLeaseResult,
+  BindHashResult as RootBindHashResult,
+  CheckpointClaimInput as RootCheckpointClaimInput,
+  CheckpointClaimResult as RootCheckpointClaimResult,
+} from "../../src/index.js";
+import type {
+  AcquireLeaseResult as AgentAcquireLeaseResult,
+  BindHashResult as AgentBindHashResult,
+  CheckpointClaimInput as AgentCheckpointClaimInput,
+  CheckpointClaimResult as AgentCheckpointClaimResult,
+} from "../../src/agent/index.js";
 
 const fresh = (): SessionStore => createInMemorySessionStore();
 
@@ -161,11 +178,23 @@ describe("SessionStore in-memory conformance (#55)", () => {
     const s = fresh();
     await s.create({ jobId: "j1" });
     await s.create({ jobId: "j2" });
-    expect(await s.bindHash({ hash: "0xagr", jobId: "j1", kind: "agreement" })).toEqual({ ok: true, boundTo: "j1" });
+    expect(await s.bindHash({ hash: "0xagr", jobId: "j1", kind: "agreement" })).toEqual({
+      ok: true,
+      outcome: "bound",
+      boundTo: "j1",
+    });
     // Same hash, same session → idempotent.
-    expect(await s.bindHash({ hash: "0xagr", jobId: "j1", kind: "agreement" })).toEqual({ ok: true, boundTo: "j1" });
+    expect(await s.bindHash({ hash: "0xagr", jobId: "j1", kind: "agreement" })).toEqual({
+      ok: true,
+      outcome: "idempotent",
+      boundTo: "j1",
+    });
     // Same hash, DIFFERENT session → replay, rejected.
-    expect(await s.bindHash({ hash: "0xagr", jobId: "j2", kind: "agreement" })).toEqual({ ok: false, boundTo: "j1" });
+    expect(await s.bindHash({ hash: "0xagr", jobId: "j2", kind: "agreement" })).toEqual({
+      ok: false,
+      reason: "conflict",
+      boundTo: "j1",
+    });
   });
 
   test("create binds the agreement hash for anti-replay", async () => {
@@ -173,7 +202,11 @@ describe("SessionStore in-memory conformance (#55)", () => {
     await s.create({ jobId: "j1", agreementHash: "0xagr" });
     await s.create({ jobId: "j2" });
     // j2 can't reuse j1's agreement hash.
-    expect(await s.bindHash({ hash: "0xagr", jobId: "j2", kind: "agreement" })).toEqual({ ok: false, boundTo: "j1" });
+    expect(await s.bindHash({ hash: "0xagr", jobId: "j2", kind: "agreement" })).toEqual({
+      ok: false,
+      reason: "conflict",
+      boundTo: "j1",
+    });
   });
 
   test("create REJECTS a reused agreement hash instead of overwriting ownership (#67)", async () => {
@@ -184,7 +217,11 @@ describe("SessionStore in-memory conformance (#55)", () => {
       /anti-replay|already bound/,
     );
     // …and ownership must be unchanged (still j1, not silently flipped to j2).
-    expect(await s.bindHash({ hash: "0xagr", jobId: "j2", kind: "agreement" })).toEqual({ ok: false, boundTo: "j1" });
+    expect(await s.bindHash({ hash: "0xagr", jobId: "j2", kind: "agreement" })).toEqual({
+      ok: false,
+      reason: "conflict",
+      boundTo: "j1",
+    });
     expect(await s.load("j2")).toEqual({ status: "missing" }); // j2 was NOT persisted
   });
 
@@ -225,4 +262,134 @@ describe("SessionStore in-memory conformance (#55)", () => {
     expect(loaded.status === "ok" && loaded.record.phase).toBe("created");
     expect(loaded.status === "ok" && loaded.record.receipts).toEqual([]);
   });
+
+  test("acquireLease distinguishes not-found from a live lease and requires the record on success", async () => {
+    const s = fresh();
+    const missing = await s.acquireLease({ jobId: "missing", owner: "A", ttlMs: 1000, now: 0 });
+    expect(missing).toEqual({ ok: false, reason: "not-found" });
+    expect(leaseArm(missing)).toBe("not-found");
+
+    await s.create({ jobId: "j1", now: 0 });
+    const acquired = await s.acquireLease({ jobId: "j1", owner: "A", ttlMs: 1000, now: 1 });
+    expect(acquired.ok).toBe(true);
+    if (!acquired.ok) throw new Error("lease was not acquired");
+    expect(acquired.record.lease).toEqual({ owner: "A", expiresAt: 1001 });
+    expect(leaseArm(acquired)).toBe("j1");
+
+    const held = await s.acquireLease({ jobId: "j1", owner: "B", ttlMs: 1000, now: 2 });
+    expect(held).toMatchObject({ ok: false, reason: "lease-held" });
+    if (held.ok || held.reason !== "lease-held") throw new Error("expected a held lease");
+    expect(held.record.lease?.owner).toBe("A");
+    expect(leaseArm(held)).toBe("held:A");
+
+    const renewed = await s.acquireLease({ jobId: "j1", owner: "A", ttlMs: 1000, now: 3 });
+    expect(renewed.ok).toBe(true);
+    if (!renewed.ok) throw new Error("owner renewal failed");
+    expect(renewed.record.lease).toEqual({ owner: "A", expiresAt: 1003 });
+  });
+
+  test("bindHash distinguishes a first bind, an idempotent rebind, and a cross-session conflict", async () => {
+    const s = fresh();
+    await s.create({ jobId: "j1", now: 0 });
+    await s.create({ jobId: "j2", agreementHash: "0xfrom-create", now: 0 });
+
+    const first = await s.bindHash({ hash: "0xagr", jobId: "j1", kind: "agreement" });
+    const again = await s.bindHash({ hash: "0xagr", jobId: "j1", kind: "transaction" });
+    const conflict = await s.bindHash({ hash: "0xagr", jobId: "j2", kind: "agreement" });
+    const created = await s.bindHash({ hash: "0xfrom-create", jobId: "j2", kind: "agreement" });
+
+    expect(first).toEqual({ ok: true, outcome: "bound", boundTo: "j1" });
+    expect(again).toEqual({ ok: true, outcome: "idempotent", boundTo: "j1" });
+    expect(conflict).toEqual({ ok: false, reason: "conflict", boundTo: "j1" });
+    expect(created).toEqual({ ok: true, outcome: "idempotent", boundTo: "j2" });
+    expect(hashArm(first)).toBe("bound:j1");
+    expect(hashArm(again)).toBe("idempotent:j1");
+    expect(hashArm(conflict)).toBe("conflict:j1");
+  });
+});
+
+/** Exhaustive over every acquireLease arm, including the required success record. */
+function leaseArm(result: AcquireLeaseResult): string {
+  if (result.ok) return result.record.jobId;
+  switch (result.reason) {
+    case "not-found":
+      return "not-found";
+    case "lease-held":
+      return `held:${result.record.lease?.owner ?? ""}`;
+    case "corrupt":
+      return "corrupt";
+    case "unsupported":
+      return "unsupported";
+    default: {
+      const unreachable: never = result;
+      return unreachable;
+    }
+  }
+}
+
+/** Exhaustive over a fresh bind, an idempotent bind, and a conflict. */
+function hashArm(result: BindHashResult): string {
+  if (result.ok) return `${result.outcome}:${result.boundTo}`;
+  switch (result.reason) {
+    case "conflict":
+      return `conflict:${result.boundTo}`;
+    default: {
+      const unreachable: never = result.reason;
+      return unreachable;
+    }
+  }
+}
+
+test("F-12: lease, hash-bind, and checkpoint result types are public discriminated unions", () => {
+  expectTypeOf<AcquireLeaseResult>().toEqualTypeOf<RootAcquireLeaseResult>();
+  expectTypeOf<AcquireLeaseResult>().toEqualTypeOf<AgentAcquireLeaseResult>();
+  expectTypeOf<BindHashResult>().toEqualTypeOf<RootBindHashResult>();
+  expectTypeOf<BindHashResult>().toEqualTypeOf<AgentBindHashResult>();
+  expectTypeOf<CheckpointClaimInput>().toEqualTypeOf<RootCheckpointClaimInput>();
+  expectTypeOf<CheckpointClaimInput>().toEqualTypeOf<AgentCheckpointClaimInput>();
+  expectTypeOf<CheckpointClaimResult>().toEqualTypeOf<RootCheckpointClaimResult>();
+  expectTypeOf<CheckpointClaimResult>().toEqualTypeOf<AgentCheckpointClaimResult>();
+
+  expectTypeOf<Extract<AcquireLeaseResult, { ok: true }>>().toEqualTypeOf<{
+    ok: true;
+    record: SessionRecord;
+  }>();
+  expectTypeOf<Extract<AcquireLeaseResult, { reason: "not-found" }>>().toEqualTypeOf<{
+    ok: false;
+    reason: "not-found";
+  }>();
+  expectTypeOf<Extract<AcquireLeaseResult, { reason: "lease-held" }>>().toEqualTypeOf<{
+    ok: false;
+    reason: "lease-held";
+    record: SessionRecord;
+  }>();
+  expectTypeOf<Extract<AcquireLeaseResult, { reason: "corrupt" | "unsupported" }>>().toEqualTypeOf<{
+    ok: false;
+    reason: "corrupt" | "unsupported";
+  }>();
+
+  expectTypeOf<Extract<BindHashResult, { outcome: "bound" }>>().toEqualTypeOf<{
+    ok: true;
+    outcome: "bound";
+    boundTo: string;
+  }>();
+  expectTypeOf<Extract<BindHashResult, { outcome: "idempotent" }>>().toEqualTypeOf<{
+    ok: true;
+    outcome: "idempotent";
+    boundTo: string;
+  }>();
+  expectTypeOf<Extract<BindHashResult, { reason: "conflict" }>>().toEqualTypeOf<{
+    ok: false;
+    reason: "conflict";
+    boundTo: string;
+  }>();
+
+  expectTypeOf<Awaited<ReturnType<SessionStore["acquireLease"]>>>().toEqualTypeOf<AcquireLeaseResult>();
+  expectTypeOf<Awaited<ReturnType<SessionStore["bindHash"]>>>().toEqualTypeOf<BindHashResult>();
+  expectTypeOf<Awaited<ReturnType<SessionStore["claimCheckpoint"]>>>().toEqualTypeOf<CheckpointClaimResult>();
+
+  const claim: CheckpointClaimInput = { jobId: "j1", key: "settle:0" };
+  const claimResult: CheckpointClaimResult = { ok: false, reason: "not-found" };
+  expect(claim.key).toBe("settle:0");
+  expect(claimResult.ok).toBe(false);
 });

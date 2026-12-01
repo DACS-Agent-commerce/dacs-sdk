@@ -223,7 +223,7 @@ describe("runSessionCore records to the durable SessionStore (#55 integration)",
       expect(loaded.record.agreementHash).toMatch(/^[0-9a-f]{64}$/);
       // The agreement hash is bound for anti-replay: another session can't reuse it.
       const reuse = await store.bindHash({ hash: loaded.record.agreementHash!, jobId: "other", kind: "agreement" });
-      expect(reuse).toEqual({ ok: false, boundTo: "job-1" });
+      expect(reuse).toEqual({ ok: false, reason: "conflict", boundTo: "job-1" });
     }
   });
 
@@ -766,7 +766,7 @@ describe("runSessionCore records to the durable SessionStore (#55 integration)",
         jobId: "other",
         kind: "transaction",
       }),
-    ).toEqual({ ok: false, boundTo: "job-1" });
+    ).toEqual({ ok: false, reason: "conflict", boundTo: "job-1" });
 
     // Resume invokes the explicit #52 recovery seam, adopts the durable result,
     // completes the outcome checkpoint, and never calls the submit seam again.
@@ -1125,7 +1125,7 @@ describe("runSessionCore records to the durable SessionStore (#55 integration)",
         .rejects.toThrow(/payment remains indeterminate/);
     }
     await expect(store.bindHash({ hash: txHash, jobId: "another-job", kind: "transaction" }))
-      .resolves.toEqual({ ok: false, boundTo: "job-1" });
+      .resolves.toEqual({ ok: false, reason: "conflict", boundTo: "job-1" });
   });
 
   test.each(["checkpoint", "legacy checkpoint", "anchored rail", "anchored evidence", "anchor only"]
@@ -1451,7 +1451,7 @@ describe("runSessionCore records to the durable SessionStore (#55 integration)",
         jobId: "other",
         kind: "transaction",
       }),
-    ).resolves.toEqual({ ok: false, boundTo: "job-1" });
+    ).resolves.toEqual({ ok: false, reason: "conflict", boundTo: "job-1" });
 
     const stillUnknown = await makeDeps(store, {
       kv,
@@ -1840,7 +1840,7 @@ describe("runSessionCore records to the durable SessionStore (#55 integration)",
         jobId: "different-job",
         kind: "transaction",
       }),
-    ).resolves.toEqual({ ok: false, boundTo: "job-evidence-migration" });
+    ).resolves.toEqual({ ok: false, reason: "conflict", boundTo: "job-evidence-migration" });
 
     const wrongEvidencePhaseStore: NonNullable<SessionDeps["sessionStore"]> = {
       ...store,
