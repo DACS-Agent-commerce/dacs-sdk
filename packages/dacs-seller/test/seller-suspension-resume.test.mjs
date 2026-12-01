@@ -190,7 +190,8 @@ test('a resume whose reopened storage broadcast is refused, or returns result 20
   assert.equal(acknowledged({ ...reopened, writeProof: { TEST: 'included' } }), true, 'an included answer\'s writeProof changes nothing');
   assert.equal(classifyStorageWriteSubmission(reopened, retained.hash), 'unknown', 'the decorated return, unprojected, is not an exact node answer');
   for (const member of ['result', 'response', 'require_reply', 'extra']) {
-    const { [member]: _omitted, ...without } = reopened;
+    const without = { ...reopened };
+    delete without[member];
     assert.equal(acknowledged(without), false, `a return without ${member} is not accepted`);
   }
 });
