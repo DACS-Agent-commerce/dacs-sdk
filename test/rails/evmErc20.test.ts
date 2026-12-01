@@ -1,9 +1,26 @@
 import { describe, expect, test, vi } from "vitest";
 
 import {
-  evmErc20SettleCore,
+  evmErc20SettleCore as evmErc20SettleCoreStrict,
   type EvmTransferClient,
 } from "../../src/rails/evmErc20.js";
+import type { SettlementEffectFence } from "../../src/rails/idempotency.js";
+
+const permissiveFence: SettlementEffectFence = {
+  owner: "core-test",
+  generation: 1,
+  settlementKey: "core",
+  bindingHash: "11".repeat(32),
+  async assertCurrent() {},
+};
+
+function evmErc20SettleCore(
+  params: Parameters<typeof evmErc20SettleCoreStrict>[0],
+  client: EvmTransferClient,
+  effectFence: SettlementEffectFence | undefined = permissiveFence,
+) {
+  return evmErc20SettleCoreStrict(params, client, effectFence);
+}
 import {
   verifyEvmTransferFinality,
   type EvmTransferFinalityClient,
@@ -76,6 +93,13 @@ const params = {
 };
 
 describe("evmErc20SettleCore (direct ERC-20 transfer rail)", () => {
+  test("refuses to transfer without a current settlement fence", async () => {
+    const transfer = vi.fn(async () => TX_HASH);
+    await expect(evmErc20SettleCoreStrict(params, client({ transfer })))
+      .rejects.toThrow(/settlement fence/);
+    expect(transfer).not.toHaveBeenCalled();
+  });
+
   test("transfers the base-unit amount and reports settlement", async () => {
     let sent: { token: string; to: string; amount: bigint } | null = null;
     const res = await evmErc20SettleCore(

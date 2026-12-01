@@ -12,8 +12,10 @@ import {
   type PayDemPreparedTransfer,
   type PayDemSettlementReconcile,
 } from "../rails/payDem.js";
-import type {
-  SettlementIdempotencyStore,
+import {
+  assertDurableSettlementLog,
+  type SettlementIdempotencyStore,
+  type SettlementLog,
 } from "../rails/idempotency.js";
 import {
   isAuthenticatedRailDefinition,
@@ -54,10 +56,18 @@ export interface RailDispatchOptions {
   /** Demos wallet secret used by pay-dem and pay-d402 to sign payments. */
   demosSecret?: string;
   /**
+   * Durable settlement log required by pay-DEM and ERC-20 before either rail
+   * may sign or broadcast (F-01). A missing, process-local, or unreadable log
+   * fails closed. x402 does not use this log; its session-bound nonce is the
+   * chain-enforced single-use identity. Resume the same log so a restarted
+   * session cannot broadcast a second transfer for a persisted record.
+   */
+  settlementLog?: SettlementLog;
+  /**
    * Native pay-DEM operator-safety and PC-7 recovery dependencies. Production
-   * restart recovery should supply all three of `settlementStore`,
-   * `reconcile`, and `journalPreparedTransfer`; omitting them preserves the
-   * low-level process-local compatibility behavior but is not restart-safe.
+   * restart recovery must supply `settlementLog` (above) plus `reconcile` and
+   * `journalPreparedTransfer`. `settlementStore` is no longer an authorization
+   * to sign; the durable log is.
    */
   payDem?: {
     /** Maximum transfer amount plus confirmed Demos fees, in OS base units. */
@@ -213,6 +223,7 @@ interface CapturedPayDemOptions {
 interface CapturedRailDispatchOptions {
   availabilityPolicy?: CapturedAvailabilityPolicy;
   payment: Readonly<ResolvedPaymentCoordinates>;
+  settlementLog?: SettlementLog;
   evmPrivateKey?: string;
   rpcUrl?: string;
   demosRpc?: string;
@@ -291,6 +302,56 @@ function optionalDispatchValue<T>(
   return !property.found || property.value === undefined
     ? undefined
     : property.value as T;
+}
+
+function captureSettlementLog(
+  source: SettlementLog | undefined,
+): SettlementLog | undefined {
+  if (source === undefined) return undefined;
+  const readOutcome = optionalDispatchMethod<NonNullable<SettlementLog["readOutcome"]>>(
+    source,
+    "readOutcome",
+    "settlement log readOutcome",
+  );
+  const claimIntent = stableDispatchMethod<SettlementLog["claimIntent"]>(
+    source,
+    "claimIntent",
+    "settlement log claimIntent",
+  );
+  const isCurrent = stableDispatchMethod<SettlementLog["isCurrent"]>(
+    source,
+    "isCurrent",
+    "settlement log isCurrent",
+  );
+  const grantRecovery = stableDispatchMethod<SettlementLog["grantRecovery"]>(
+    source,
+    "grantRecovery",
+    "settlement log grantRecovery",
+  );
+  const putOutcome = stableDispatchMethod<SettlementLog["putOutcome"]>(
+    source,
+    "putOutcome",
+    "settlement log putOutcome",
+  );
+  const releaseIntent = stableDispatchMethod<SettlementLog["releaseIntent"]>(
+    source,
+    "releaseIntent",
+    "settlement log releaseIntent",
+  );
+  const durability = optionalDispatchValue<SettlementLog["durability"]>(
+    source,
+    "durability",
+    "settlement log durability",
+  );
+  return Object.freeze({
+    ...(durability === undefined ? {} : { durability }),
+    ...(readOutcome === undefined ? {} : { readOutcome }),
+    claimIntent,
+    isCurrent,
+    grantRecovery,
+    putOutcome,
+    releaseIntent,
+  });
 }
 
 function captureSettlementStore(
@@ -414,9 +475,17 @@ function captureDispatchOptions(
 ): Readonly<CapturedRailDispatchOptions> {
   const availabilityPolicy = captureAvailabilityPolicy(opts);
   const payment = capturePaymentCoordinates(opts);
+  const settlementLog = captureSettlementLog(
+    optionalDispatchValue<SettlementLog>(
+      opts,
+      "settlementLog",
+      "durable settlement log",
+    ),
+  );
   const common = {
     ...(availabilityPolicy === undefined ? {} : { availabilityPolicy }),
     payment,
+    ...(settlementLog === undefined ? {} : { settlementLog }),
   };
 
   if (railType === "x402") {
@@ -737,6 +806,7 @@ export async function settleFromRail(
         "evm-erc20",
         "recipient",
       );
+      assertDurableSettlementLog(capturedOptions.settlementLog, "evm-erc20");
       const rail = await createEvmErc20Rail({
         evmPrivateKey: requiredEvmPrivateKey(
           capturedOptions.evmPrivateKey,
@@ -750,6 +820,8 @@ export async function settleFromRail(
         tokenAddress: capturedDescriptor.asset.contract,
         network,
         recipientEvm,
+      }, {
+        settlementLog: capturedOptions.settlementLog,
       }));
     }
     case "demos-native": {
@@ -774,7 +846,6 @@ export async function settleFromRail(
       const payDem = capturedOptions.payDem;
       const maxTotalDebitOs = payDem?.maxTotalDebitOs;
       const journalPreparedTransfer = payDem?.journalPreparedTransfer;
-      const settlementStore = payDem?.settlementStore;
       const reconcile = payDem?.reconcile;
       const inclusionTimeoutMs = payDem?.inclusionTimeoutMs;
       const inclusionPollIntervalMs = payDem?.inclusionPollIntervalMs;
@@ -814,6 +885,7 @@ export async function settleFromRail(
           ? {}
           : { transactionRecordTimeoutMs }),
       });
+      assertDurableSettlementLog(capturedOptions.settlementLog, "pay-dem");
       return bindDescriptorRequest(descriptorIdentity, payDemSettle(rail, {
         ...(demRecipient === undefined
           ? {}
@@ -824,9 +896,7 @@ export async function settleFromRail(
           ? {}
           : { phaseIndex: demPhaseIndex }),
       }, {
-        ...(settlementStore === undefined
-          ? {}
-          : { store: settlementStore }),
+        settlementLog: capturedOptions.settlementLog,
         ...(reconcile === undefined
           ? {}
           : { reconcile }),

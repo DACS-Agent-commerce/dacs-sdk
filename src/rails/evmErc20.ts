@@ -1,11 +1,15 @@
 import type { SettleRequest, SettleResult } from "../agent/runSessionCore.js";
 import { DacsError } from "../errors.js";
 import {
+  assertDurableSettlementLog,
   createIdempotencyStore,
+  createInMemorySettlementLog,
+  readGuardedSettlementLog,
   settlementKey,
   type SettlementBinding,
   type SettlementEffectFence,
   type SettlementIdempotencyStore,
+  type SettlementLog,
   type SettlementReconcile,
 } from "./idempotency.js";
 import {
@@ -80,7 +84,14 @@ export async function evmErc20SettleCore(
 
   // The generation check belongs beside the wallet call: an expired recovery
   // worker must not broadcast after a newer process has taken ownership.
-  await effectFence?.assertCurrent();
+  // A missing fence is not permission to sign. Pay-DEM and ERC-20 have no
+  // chain-enforced single-use nonce (F-01).
+  if (effectFence === undefined) {
+    throw new DacsError(
+      "evm-erc20 transfer requires a current settlement fence; refusing to sign or broadcast",
+    );
+  }
+  await effectFence.assertCurrent();
   const txHash = await transfer({
     token: tokenAddress,
     to: recipientEvm,
@@ -241,23 +252,47 @@ export async function createEvmErc20Rail(
 }
 
 /**
- * Bridge an EvmErc20Rail to the runSession `settle` seam. SAFE BY DEFAULT (#43):
- * the transfer is submitted AT MOST ONCE per `(railId, jobId, phaseIndex)` through
- * an idempotency store — a concurrent retry or a resume after a settle→anchor
- * crash reconciles the prior submission instead of sending another transfer. The
- * default store is in-process (closes the concurrency + same-process races); pass
- * `store` backed by a durable {@link SettlementLog} for cross-process crash-safety.
- * Reconciliation may adopt a finalized prior transfer, but a replacement transfer
- * also requires rail-specific proof that the old effect is terminal or deterministic
- * external idempotency. The plain ERC-20 rail has neither, so absence remains an
- * operator-action state rather than authorizing a second transfer.
+ * Bridge an EvmErc20Rail to the runSession `settle` seam. FAIL CLOSED (F-01):
+ * the transfer is submitted only through a durable {@link SettlementLog}. A
+ * missing, process-local, or unreadable log throws before the wallet signs.
+ * A restarted bridge that finds a persisted record does not broadcast a second
+ * transfer. `unsafeAllowInMemorySettlementLog` is the explicit process-local
+ * opt-in for tests. Reconciliation may adopt a finalized prior transfer, but a
+ * replacement transfer also requires rail-specific proof that the old effect is
+ * terminal or deterministic external idempotency. The plain ERC-20 rail has
+ * neither, so absence remains an operator-action state rather than authorizing
+ * a second transfer.
  */
 export function evmErc20Settle(
   rail: EvmErc20Rail,
   cfg: { tokenAddress: string; network: string; recipientEvm: string },
-  opts: { store?: SettlementIdempotencyStore; reconcile?: SettlementReconcile } = {},
+  opts: {
+    settlementLog?: SettlementLog;
+    /** Explicit process-local opt-in. Production ERC-20 must leave this unset. */
+    unsafeAllowInMemorySettlementLog?: boolean;
+    store?: SettlementIdempotencyStore;
+    reconcile?: SettlementReconcile;
+  } = {},
 ): (req: SettleRequest) => Promise<SettleResult> {
-  const store = opts.store ?? createIdempotencyStore();
+  const unsafeAllowInMemorySettlementLog = opts.unsafeAllowInMemorySettlementLog === true;
+  if (opts.unsafeAllowInMemorySettlementLog !== undefined &&
+      typeof opts.unsafeAllowInMemorySettlementLog !== "boolean") {
+    throw new DacsError(
+      "evm-erc20 unsafeAllowInMemorySettlementLog must be boolean",
+    );
+  }
+  if (!unsafeAllowInMemorySettlementLog) {
+    assertDurableSettlementLog(opts.settlementLog, "evm-erc20");
+  }
+  if (!unsafeAllowInMemorySettlementLog && opts.store !== undefined) {
+    throw new DacsError(
+      "evm-erc20 production settlement uses the durable SettlementLog; an injected store requires unsafeAllowInMemorySettlementLog",
+    );
+  }
+  const settlementLog = opts.settlementLog;
+  const store = opts.store ?? createIdempotencyStore(
+    settlementLog ?? createInMemorySettlementLog(),
+  );
   const tokenAddress = cfg.tokenAddress;
   const network = cfg.network;
   const recipientEvm = cfg.recipientEvm;
@@ -267,12 +302,19 @@ export function evmErc20Settle(
   if (!Number.isSafeInteger(finalityBlocks) || finalityBlocks <= 0) {
     throw new DacsError("evm-erc20 rail must expose its positive finality policy");
   }
-  return (req) => {
+  return async (req) => {
     const { amount, asset, expectedPayee, jobId, phase, rail: railId } = req;
     const phaseIndex = req.phaseIndex ?? 0;
     if (expectedPayee !== recipientEvm) {
       throw new DacsError(
         `evm-erc20 destination mismatch: request binds ${expectedPayee}, configured rail pays ${recipientEvm}`,
+      );
+    }
+    if (!unsafeAllowInMemorySettlementLog) {
+      await readGuardedSettlementLog(
+        settlementLog,
+        settlementKey(railId, jobId, phaseIndex),
+        "evm-erc20",
       );
     }
     const binding = Object.freeze({

@@ -3,8 +3,9 @@ import type { SettleResult } from "../../src/agent/runSessionCore.js";
 import { hasDefinitiveDemosFailure } from "../../src/agent/settlementFailure.js";
 import { createIdempotencyStore, createInMemorySettlementLog,
   type SettlementBinding } from "../../src/rails/idempotency.js";
-import { payDemSettle, payDemSettleCore,
+import { payDemSettleCore,
   type PayDemRailResult } from "../../src/rails/payDem.js";
+import { unsafeInMemoryPayDemSettle as payDemSettle } from "../support/unsafeInMemoryPayDemSettle.js";
 
 const txHash = "ab".repeat(32);
 const payer = "11".repeat(32);

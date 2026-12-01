@@ -13,11 +13,15 @@ import { DEMOS_TRANSACTION_RECORD_MAX_BYTES, readDemosTransactionRecord } from "
 import { demosAddressFromClaim, normalizeDemosNativeAddress } from "./demosAddress.js";
 export { demosAddressFromClaim, normalizeDemosNativeAddress } from "./demosAddress.js";
 import {
+  assertDurableSettlementLog,
   createIdempotencyStore,
+  createInMemorySettlementLog,
+  readGuardedSettlementLog,
   settlementKey,
   type SettlementBinding,
   type SettlementEffectFence,
   type SettlementIdempotencyStore,
+  type SettlementLog,
   type SettlementReconcile,
 } from "./idempotency.js";
 
@@ -2252,11 +2256,14 @@ function publicPayDemResult(result: SettleResult, payee: string): SettleResult {
  * payee-bound-artifact path is separate follow-up work; here `req.payee` is the
  * listing seller carried through the fixed-price agreement.
  *
- * SAFE BY DEFAULT (#43/#52): settlement is submitted at most once per
- * `(railId, jobId, phaseIndex)`. The default store protects concurrent and
- * same-process retries; inject a durable store and reconcile capability for
- * restart/crash recovery. A request carrying priorAttempts is a read-only audit:
- * it never claims a submit generation, even if the rail store lost its record.
+ * FAIL CLOSED (#43/#52, F-01): pay-DEM will not sign or broadcast unless
+ * `opts.settlementLog` is a durable, readable {@link SettlementLog}. A missing,
+ * process-local, or unreadable log throws before the rail is asked to sign.
+ * A restarted bridge that finds a persisted record returns or refuses it and
+ * does not broadcast a second transfer. `unsafeAllowInMemorySettlementLog`
+ * is the explicit process-local opt-in for tests; production dispatch never
+ * sets it. A request carrying priorAttempts is a read-only audit: it never
+ * claims a submit generation, even if the rail store lost its record.
  *
  * The seam is also the DEM converter (§9.5.9 step 2): the agreement's
  * `Price.amount` is a canonical DECIMAL DEM string (e.g. "5" or "5.1"), but the
@@ -2275,17 +2282,62 @@ export function payDemSettle(
     phaseIndex?: number;
   } = {},
   opts: {
+    /**
+     * Restart-surviving settlement log. Required unless
+     * `unsafeAllowInMemorySettlementLog` is set. The bridge builds its
+     * idempotency store from this log.
+     */
+    settlementLog?: SettlementLog;
+    /**
+     * Explicit process-local opt-in. Production pay-DEM must leave this unset.
+     * It exists so test harnesses can keep an in-memory store without making
+     * that the fail-closed default.
+     */
+    unsafeAllowInMemorySettlementLog?: boolean;
     store?: SettlementIdempotencyStore;
     reconcile?: PayDemSettlementReconcile;
   } = {},
 ): (req: SettleRequest) => Promise<SettleResult> {
+  const unsafeProperty = stableDataProperty(
+    opts,
+    "unsafeAllowInMemorySettlementLog",
+    "pay-dem in-memory settlement opt-in",
+  );
+  if (unsafeProperty.found && unsafeProperty.value !== undefined &&
+      typeof unsafeProperty.value !== "boolean") {
+    throw new DacsError(
+      "pay-dem unsafeAllowInMemorySettlementLog must be boolean",
+    );
+  }
+  const unsafeAllowInMemorySettlementLog = unsafeProperty.value === true;
+  const settlementLogProperty = stableDataProperty(
+    opts,
+    "settlementLog",
+    "pay-dem settlement log",
+  );
+  const suppliedSettlementLog = !settlementLogProperty.found ||
+      settlementLogProperty.value === undefined
+    ? undefined
+    : settlementLogProperty.value as SettlementLog;
+  if (!unsafeAllowInMemorySettlementLog) {
+    assertDurableSettlementLog(suppliedSettlementLog, "pay-dem");
+  }
+  const settlementLog = suppliedSettlementLog;
   const storeProperty = stableDataProperty(
     opts,
     "store",
     "pay-dem settlement store",
   );
+  if (!unsafeAllowInMemorySettlementLog && storeProperty.found &&
+      storeProperty.value !== undefined) {
+    throw new DacsError(
+      "pay-dem production settlement uses the durable SettlementLog; an injected store requires unsafeAllowInMemorySettlementLog",
+    );
+  }
   const store = !storeProperty.found || storeProperty.value === undefined
-    ? createIdempotencyStore()
+    ? createIdempotencyStore(
+        settlementLog ?? createInMemorySettlementLog(),
+      )
     : storeProperty.value as SettlementIdempotencyStore;
   const storeOnce = stableMethod<SettlementIdempotencyStore["once"]>(
     store,
@@ -2487,6 +2539,12 @@ export function payDemSettle(
     }) satisfies Readonly<SettlementBinding>;
     const previous = operations.get(key);
     const operation = (previous ?? Promise.resolve()).catch(() => undefined).then(async () => {
+      if (!unsafeAllowInMemorySettlementLog) {
+        // Read before any retained-audit or submit path. An unreadable log
+        // must not reach the signer. A persisted outcome/intent stays inside
+        // the store below, which will not open a fresh broadcast.
+        await readGuardedSettlementLog(settlementLog, key, "pay-dem");
+      }
       executionAuthority.assertCapability(rail);
       const priorAuthenticated = authenticatedResults.get(key);
       if (

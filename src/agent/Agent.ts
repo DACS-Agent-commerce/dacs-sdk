@@ -448,6 +448,12 @@ export interface RunSessionOptions {
    */
   resumeSettlement?: (req: SettleRequest) => Promise<SettleResult>;
   /**
+   * Durable settlement log shared with pay-DEM / ERC-20 `settle` and
+   * `resumeSettlement`. Required for those phases. A restarted session reads
+   * it and will not re-sign when a record is already persisted.
+   */
+  settlementLog?: import("../rails/idempotency.js").SettlementLog;
+  /**
    * Low-level DACS-1 reader dependencies. The SDK always executes the
    * normative `validateListingArtifact` algorithm; callers cannot substitute a
    * fabricated `verified` result. Overrides the agent-wide dependencies.
@@ -2421,6 +2427,11 @@ export function buildAgent<TAdapter extends SubstrateAdapter>(
         "sessionStore",
         "Agent.runSession sessionStore",
       ) as RunSessionOptions["sessionStore"];
+      const settlementLog = stableAgentData(
+        opts,
+        "settlementLog",
+        "Agent.runSession settlementLog",
+      ) as RunSessionOptions["settlementLog"];
       const options = snapshotCanonicalJson(
         {
           terms: inputTerms,
@@ -2809,6 +2820,7 @@ export function buildAgent<TAdapter extends SubstrateAdapter>(
           settle,
           expectedSettlementPayee: options.expectedSettlementPayee,
           resumeSettlement,
+          settlementLog,
           vet,
           newJobId: () => generateCanonicalJobId(),
           validateListing: listingValidator(

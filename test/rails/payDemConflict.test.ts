@@ -2,7 +2,8 @@ import { describe, expect, test, vi } from "vitest";
 
 import type { SettleRequest, SettleResult } from "../../src/agent/runSessionCore.js";
 import { createIdempotencyStore, createInMemorySettlementLog, type SettlementBinding } from "../../src/rails/idempotency.js";
-import { type PayDemRail, type PayDemSettlementReconcile, payDemSettle } from "../../src/rails/payDem.js";
+import { type PayDemRail, type PayDemSettlementReconcile } from "../../src/rails/payDem.js";
+import { unsafeInMemoryPayDemSettle as payDemSettle } from "../support/unsafeInMemoryPayDemSettle.js";
 
 const hashA = "12".repeat(32);
 const hashB = "34".repeat(32);

@@ -4,10 +4,10 @@ import type { SettleRequest, SettlementRecoveryAttempt } from "../../src/agent/r
 import * as canonicalSnapshot from "../../src/canonical/snapshot.js";
 import { createIdempotencyStore } from "../../src/rails/idempotency.js";
 import {
-  payDemSettle,
   type PayDemSettlementReconcile,
   type PayDemSettlementRecoveryContext,
 } from "../../src/rails/payDem.js";
+import { unsafeInMemoryPayDemSettle as payDemSettle } from "../support/unsafeInMemoryPayDemSettle.js";
 
 const txHash = "12".repeat(32);
 const payer = "ab".repeat(32);

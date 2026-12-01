@@ -3,9 +3,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
   createPayDemRail,
-  payDemSettle,
   type PayDemRail,
 } from "../../src/rails/payDem.js";
+import { unsafeInMemoryPayDemSettle as payDemSettle } from "../support/unsafeInMemoryPayDemSettle.js";
 
 // #338: the status index reports `included` for a transaction the node records
 // as `failed`. `createPayDemRail().settle()` must report success only when the

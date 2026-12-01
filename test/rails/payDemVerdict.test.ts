@@ -1,6 +1,7 @@
 import { expect, it, vi } from "vitest";
 import { createIdempotencyStore, createInMemorySettlementLog } from "../../src/rails/idempotency.js";
-import { payDemSettle, payDemSettleCore, type PayDemRailResult } from "../../src/rails/payDem.js";
+import { payDemSettleCore, type PayDemRailResult } from "../../src/rails/payDem.js";
+import { unsafeInMemoryPayDemSettle as payDemSettle } from "../support/unsafeInMemoryPayDemSettle.js";
 
 vi.mock("../../src/rails/payDemExecutionAuthority.js", () => ({
   createPayDemExecutionAuthority: () => ({

@@ -18,7 +18,7 @@ import {
   getAuthenticatedRailProvenance,
   resolveRail,
   resolveRecipe,
-  settleFromRail,
+  settleFromRail as settleFromRailStrict,
   type RailDefinition,
   type RailRegistryDefinitionRef,
   type RailRegistryIndexDocument,
@@ -26,6 +26,22 @@ import {
   type RecipeDescriptor,
   type RegistryResolveDeps,
 } from "../../src/registry/index.js";
+import { types as nodeTypes } from "node:util";
+
+import { durableSettlementLog } from "../support/durableSettlementLog.js";
+
+const settleFromRail: typeof settleFromRailStrict = (descriptor, opts) => {
+  const descriptors = Object.getOwnPropertyDescriptors(opts);
+  const passthrough = nodeTypes.isProxy(opts) ||
+    Object.values(descriptors).some((descriptor) => !("value" in descriptor));
+  if (passthrough || opts.settlementLog !== undefined) {
+    return settleFromRailStrict(descriptor, opts);
+  }
+  return settleFromRailStrict(descriptor, {
+    ...opts,
+    settlementLog: durableSettlementLog(),
+  });
+};
 
 const STEWARD_SEED = Uint8Array.from(Buffer.alloc(32, 42));
 const IMPOSTOR_SEED = Uint8Array.from(Buffer.alloc(32, 99));

@@ -7,7 +7,8 @@ import {
   type SessionDeps,
   type SettleResult,
 } from "../../src/agent/runSessionCore.js";
-import { payDemSettle } from "../../src/rails/payDem.js";
+import { unsafeInMemoryPayDemSettle as payDemSettle } from "../support/unsafeInMemoryPayDemSettle.js";
+import { durableSettlementLog } from "../support/durableSettlementLog.js";
 import { createIdempotencyStore } from "../../src/rails/idempotency.js";
 import { createInMemorySessionStore } from "../../src/agent/sessionStore.js";
 import { ARTIFACT_SEPARATORS } from "../../src/artifacts/registry.js";
@@ -95,6 +96,8 @@ interface DepOverrides {
   resumeSettlement?: SessionDeps["resumeSettlement"];
   anchor?: SessionDeps["anchor"];
   newJobId?: () => string;
+  /** `"omit"` leaves pay-DEM / ERC-20 without a log so the session fails closed. */
+  settlementLog?: SessionDeps["settlementLog"] | "omit";
 }
 
 async function makeDeps(store: SessionDeps["sessionStore"], over: DepOverrides = {}) {
@@ -133,6 +136,9 @@ async function makeDeps(store: SessionDeps["sessionStore"], over: DepOverrides =
     ...(over.resumeSettlement
       ? { resumeSettlement: over.resumeSettlement }
       : {}),
+    ...(over.settlementLog === "omit"
+      ? {}
+      : { settlementLog: over.settlementLog ?? durableSettlementLog() }),
     newJobId: over.newJobId ?? (() => "job-1"),
     now: () => "2026-01-01T00:00:00Z",
     nowMs: () => 1780000000000,
@@ -2286,4 +2292,172 @@ test("aborts native publication completion on a conflicting revision", async () 
   await expect(runSessionCore(resumed.listingRef, f.demTerms, resumed.deps, "job-1"))
     .rejects.toThrow(/fence lost|revision changed/);
   expect(f.kv.has(`stor:${sessionAnchorName.bundle("job-1")}`)).toBe(false);
+});
+
+describe("F-01 session resume uses the durable settlement log", () => {
+  async function guardedListing(rail: string) {
+    const kv = new Map<string, Record<string, unknown>>();
+    kv.set("stor:listing", await buildSignedArtifact({
+      ...listing,
+      supportedPaymentRails: [rail],
+    }, ARTIFACT_SEPARATORS.Listing, sign) as Record<string, unknown>);
+    return kv;
+  }
+
+  test("pay-DEM without a settlement log fails closed before settle", async () => {
+    const kv = await guardedListing("pay-dem");
+    let signs = 0;
+    const harness = await makeDeps(undefined, {
+      kv,
+      settlementLog: "omit",
+      settle: async () => {
+        signs += 1;
+        throw new Error("must not sign");
+      },
+    });
+    const demTerms = {
+      ...terms,
+      price: { amount: "1", asset: "DEM", decimals: 9, rail: "pay-dem" },
+    };
+    await expect(runSessionCore(harness.listingRef, demTerms, harness.deps))
+      .rejects.toThrow(/durable SettlementLog/);
+    expect(signs).toBe(0);
+  });
+
+  test("an unreadable pay-DEM log fails closed before settle or resume", async () => {
+    const kv = await guardedListing("pay-dem");
+    const settlementLog = durableSettlementLog();
+    settlementLog.readOutcome = async () => {
+      throw new Error("settlement log disk unreadable");
+    };
+    let signs = 0;
+    const demTerms = {
+      ...terms,
+      price: { amount: "1", asset: "DEM", decimals: 9, rail: "pay-dem" },
+    };
+    const harness = await makeDeps(createInMemorySessionStore(), {
+      kv,
+      settlementLog,
+      settle: async () => {
+        signs += 1;
+        throw new Error("must not sign");
+      },
+      resumeSettlement: async () => {
+        signs += 1;
+        throw new Error("must not re-sign");
+      },
+    });
+    await expect(runSessionCore(harness.listingRef, demTerms, harness.deps))
+      .rejects.toThrow(/unreadable|durable SettlementLog/);
+    expect(signs).toBe(0);
+  });
+
+  test("a persisted pay-DEM or ERC-20 record is not signed again on resume", async () => {
+    const cases = [
+      {
+        rail: "pay-dem",
+        terms: { ...terms, price: { amount: "1", asset: "DEM", decimals: 9, rail: "pay-dem" } },
+        result: {
+          ok: true,
+          txHash: "cd".repeat(32),
+          chainId: "demos",
+          payer: "ab".repeat(32),
+          payee: sellerDid,
+          finality: { model: "bft-final" as const },
+          blockNumber: 7,
+          txRefKind: "demos",
+        },
+      },
+      {
+        rail: "pay-evm-erc20",
+        terms: {
+          ...terms,
+          price: { amount: "1", asset: "USDC", decimals: 6, rail: "pay-evm-erc20" },
+        },
+        result: {
+          ok: true,
+          txHash: "0xabc",
+          chainId: "eip155:84532",
+          payer: "0xbuyer",
+          payee: sellerDid,
+          finality: { model: "block-depth" as const, finalityBlocks: 12 },
+        },
+      },
+    ];
+    for (const item of cases) {
+      const kv = await guardedListing(item.rail);
+      const settlementLog = durableSettlementLog();
+      const persistedKey = `${item.rail}:job-1:0`;
+      settlementLog.readOutcome = async (key) => key === persistedKey
+        ? { bindingHash: "ab".repeat(32), result: item.result }
+        : null;
+      let signs = 0;
+      const harness = await makeDeps(createInMemorySessionStore(), {
+        kv,
+        settlementLog,
+        settle: async () => {
+          signs += 1;
+          throw new Error("must not sign");
+        },
+        resumeSettlement: async () => {
+          signs += 1;
+          throw new Error("must not re-sign");
+        },
+      });
+      await expect(runSessionCore(harness.listingRef, item.terms, harness.deps))
+        .resolves.toMatchObject({ outcome: "completed" });
+      expect(signs).toBe(0);
+    }
+  });
+
+  test("a held pay-DEM intent resumes from the durable log and does not re-sign", async () => {
+    const kv = await guardedListing("pay-dem");
+    const settlementLog = durableSettlementLog();
+    const store = createInMemorySessionStore();
+    const demTerms = {
+      ...terms,
+      price: { amount: "1", asset: "DEM", decimals: 9, rail: "pay-dem" },
+    };
+    const persisted = {
+      ok: true,
+      txHash: "cd".repeat(32),
+      chainId: "demos",
+      payer: "ab".repeat(32),
+      payee: sellerDid,
+      finality: { model: "bft-final" as const },
+      blockNumber: 7,
+      txRefKind: "demos",
+    };
+    let signs = 0;
+    const first = await makeDeps(store, {
+      kv,
+      settlementLog,
+      settle: async () => {
+        signs += 1;
+        settlementLog.readOutcome = async (key) => key === "pay-dem:job-1:0"
+          ? { bindingHash: "ab".repeat(32), result: persisted }
+          : null;
+        throw new Error("crash after broadcast");
+      },
+    });
+    await expect(runSessionCore(first.listingRef, demTerms, first.deps))
+      .rejects.toThrow(/crash after broadcast/);
+    expect(signs).toBe(1);
+
+    const resumed = await makeDeps(store, {
+      kv,
+      settlementLog,
+      settle: async () => {
+        signs += 1;
+        throw new Error("must not re-sign");
+      },
+      resumeSettlement: async () => {
+        signs += 1;
+        throw new Error("must not re-sign");
+      },
+    });
+    await expect(runSessionCore(resumed.listingRef, demTerms, resumed.deps, "job-1"))
+      .resolves.toMatchObject({ outcome: "completed" });
+    expect(signs).toBe(1);
+  });
 });

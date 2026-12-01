@@ -38,9 +38,26 @@ import {
   rawPublicKey,
 } from "../../src/crypto/index.js";
 import {
-  settleFromRail,
+  settleFromRail as settleFromRailStrict,
   type RailDispatchOptions,
 } from "../../src/registry/dispatch.js";
+import { types as nodeTypes } from "node:util";
+
+import { durableSettlementLog } from "../support/durableSettlementLog.js";
+import type { SettlementLog } from "../../src/rails/idempotency.js";
+
+const settleFromRail: typeof settleFromRailStrict = (descriptor, opts) => {
+  const descriptors = Object.getOwnPropertyDescriptors(opts);
+  const passthrough = nodeTypes.isProxy(opts) ||
+    Object.values(descriptors).some((descriptor) => !("value" in descriptor));
+  if (passthrough || opts.settlementLog !== undefined) {
+    return settleFromRailStrict(descriptor, opts);
+  }
+  return settleFromRailStrict(descriptor, {
+    ...opts,
+    settlementLog: durableSettlementLog(),
+  });
+};
 import {
   RAIL_REGISTRY_INDEX_ADDRESS,
   resolveRail,
@@ -76,13 +93,6 @@ function storeBinding(
     network: "demos",
     finality: Object.freeze({ model: "bft-final" }),
   });
-}
-
-async function runStoreSubmit(
-  submit: Parameters<SettlementIdempotencyStore["once"]>[2],
-): Promise<Awaited<ReturnType<SettlementIdempotencyStore["once"]>>> {
-  const submitted = await submit();
-  return "disposition" in submitted ? submitted.result : submitted;
 }
 
 type UnsignedRailDefinition = Omit<RailDefinition, "signature">;
@@ -259,6 +269,7 @@ describe("pay-DEM registry dispatch recovery wiring", () => {
     const executor = vi.fn();
     const journalPreparedTransfer = vi.fn(async () => undefined);
     const reconcile = vi.fn(async () => null);
+    const settlementLog = durableSettlementLog();
     const settlementStore: SettlementIdempotencyStore = {
       once: vi.fn(),
     };
@@ -274,6 +285,7 @@ describe("pay-DEM registry dispatch recovery wiring", () => {
         recipient: `did:demos:agent:${"bb".repeat(32)}`,
         phaseIndex: 4,
       },
+      settlementLog,
       payDem: {
         maxTotalDebitOs: 3_000_000_000n,
         journalPreparedTransfer,
@@ -310,7 +322,11 @@ describe("pay-DEM registry dispatch recovery wiring", () => {
         phaseIndex: 4,
       },
       {
-        store: expect.objectContaining({ once: expect.any(Function) }),
+        settlementLog: expect.objectContaining({
+          durability: "durable",
+          readOutcome: expect.any(Function),
+          claimIntent: expect.any(Function),
+        }),
         reconcile: expect.any(Function),
       },
     );
@@ -320,34 +336,24 @@ describe("pay-DEM registry dispatch recovery wiring", () => {
     await capturedRailConfig.journalPreparedTransfer({} as never);
     expect(journalPreparedTransfer).toHaveBeenCalledTimes(1);
     const capturedRecovery = mocks.payDemSettle.mock.calls[0]![2];
-    expect(capturedRecovery.store).not.toBe(settlementStore);
-    expect(Object.isFrozen(capturedRecovery.store)).toBe(true);
+    expect(capturedRecovery.settlementLog).not.toBe(settlementLog);
+    expect(Object.isFrozen(capturedRecovery.settlementLog)).toBe(true);
+    expect(capturedRecovery.store).toBeUndefined();
     expect(capturedRecovery.reconcile).not.toBe(reconcile);
   });
 
-  test("keeps the documented process-local compatibility defaults explicit", async () => {
+  test("refuses pay-DEM dispatch without a durable SettlementLog before signing", async () => {
     const rail = { address: "aa".repeat(32), settle: vi.fn() };
-    const executor = vi.fn();
     mocks.createPayDemRail.mockResolvedValue(rail);
-    mocks.payDemSettle.mockReturnValue(executor);
+    mocks.payDemSettle.mockReturnValue(vi.fn());
     const descriptor = await authenticatedDefinition();
 
-    const dispatched = await settleFromRail(descriptor, {
+    await expect(settleFromRailStrict(descriptor, {
       demosRpc: "https://demos.example",
       demosSecret: "test-secret",
-    });
-    expect(typeof dispatched).toBe("function");
-
-    expect(mocks.createPayDemRail).toHaveBeenCalledWith({
-      rpc: "https://demos.example",
-      secret: "test-secret",
-      network: "demos",
-    });
-    expect(mocks.payDemSettle).toHaveBeenCalledWith(
-      rail,
-      { network: "demos", railId: DEM_RAIL_ID },
-      {},
-    );
+    })).rejects.toThrow(/durable SettlementLog/);
+    expect(mocks.payDemSettle).not.toHaveBeenCalled();
+    expect(rail.settle).not.toHaveBeenCalled();
   });
 
   test("captures recovery authorities before the optional peer connects", async () => {
@@ -356,7 +362,8 @@ describe("pay-DEM registry dispatch recovery wiring", () => {
       finishConnect = resolve;
     }));
     mocks.payDemSettle.mockReturnValue(vi.fn());
-    class ReceiverStore implements SettlementIdempotencyStore {
+    class ReceiverLog implements SettlementLog {
+      readonly durability = "durable" as const;
       readonly calls: string[] = [];
       #lookupCalls: string[] = [];
       async readOutcome(key: string) {
@@ -364,17 +371,26 @@ describe("pay-DEM registry dispatch recovery wiring", () => {
         return null;
       }
       get lookupCalls() { return this.#lookupCalls; }
-      async once(
-        key: string,
-        _binding: Parameters<SettlementIdempotencyStore["once"]>[1],
-        submit: Parameters<SettlementIdempotencyStore["once"]>[2],
-      ) {
-        this.calls.push(key);
-        return runStoreSubmit(submit);
+      async claimIntent(input: Parameters<SettlementLog["claimIntent"]>[0]) {
+        this.calls.push(input.key);
+        return {
+          status: "acquired" as const,
+          bindingHash: input.bindingHash,
+          lease: {
+            owner: input.owner,
+            generation: 1,
+            stage: "fresh" as const,
+            expiresAt: input.now + input.leaseDurationMs,
+          },
+        };
       }
+      async isCurrent() { return true; }
+      async grantRecovery() { return { status: "stale" as const }; }
+      async putOutcome() { return { status: "stale" as const }; }
+      async releaseIntent() { return "stale" as const; }
     }
-    const firstStore = new ReceiverStore();
-    const secondStore: SettlementIdempotencyStore = { once: vi.fn() };
+    const firstLog = new ReceiverLog();
+    const secondLog = durableSettlementLog();
     const firstJournal = vi.fn(async () => undefined);
     const secondJournal = vi.fn(async () => undefined);
     const firstReconcile = vi.fn(async () => null);
@@ -383,31 +399,23 @@ describe("pay-DEM registry dispatch recovery wiring", () => {
       demosRpc: "https://demos.example",
       demosSecret: "test-secret",
       payment: { network: "demos", recipient: "aa".repeat(32) },
+      settlementLog: firstLog,
       payDem: {
         maxTotalDebitOs: 10n,
         journalPreparedTransfer: firstJournal,
-        settlementStore: firstStore,
         reconcile: firstReconcile,
       },
     };
 
     const descriptor = await authenticatedDefinition();
     const pending = settleFromRail(descriptor, options);
-    firstStore.once = vi.fn(async () => ({
-      ok: false,
-      rail: DEM_RAIL_ID,
-      txHash: "mutated",
-      amount: "1",
-      asset: "DEM",
-      chainId: "demos",
-      payer: "cc".repeat(32),
-      payee: "aa".repeat(32),
-      settlementFinality: "bft-final" as const,
-    }));
-    firstStore.readOutcome = vi.fn(async () => { throw new Error("mutated lookup"); });
+    firstLog.claimIntent = vi.fn(async () => {
+      throw new Error("mutated claim");
+    });
+    firstLog.readOutcome = vi.fn(async () => { throw new Error("mutated lookup"); });
     options.payDem!.maxTotalDebitOs = 20n;
     options.payDem!.journalPreparedTransfer = secondJournal;
-    options.payDem!.settlementStore = secondStore;
+    options.settlementLog = secondLog;
     options.payDem!.reconcile = secondReconcile;
     options.demosRpc = "https://attacker.example";
     options.demosSecret = "mutated-secret";
@@ -432,7 +440,10 @@ describe("pay-DEM registry dispatch recovery wiring", () => {
         railId: DEM_RAIL_ID,
       },
       {
-        store: expect.objectContaining({ once: expect.any(Function) }),
+        settlementLog: expect.objectContaining({
+          readOutcome: expect.any(Function),
+          claimIntent: expect.any(Function),
+        }),
         reconcile: expect.any(Function),
       },
     );
@@ -441,51 +452,45 @@ describe("pay-DEM registry dispatch recovery wiring", () => {
     await capturedRailConfig.journalPreparedTransfer({} as never);
     expect(firstJournal).toHaveBeenCalledTimes(1);
     expect(secondJournal).not.toHaveBeenCalled();
-    const submitted = {
-      ok: true,
-      rail: DEM_RAIL_ID,
-      txHash: "tx-original",
-      amount: "1",
-      asset: "DEM",
-      chainId: "demos",
-      payer: "cc".repeat(32),
-      payee: "aa".repeat(32),
-      settlementFinality: "bft-final" as const,
-    };
-    await expect(capturedRecovery.store!.once(
+    const claim = await capturedRecovery.settlementLog!.claimIntent!({
+      key: "demos-native:DEM:job-1:4",
+      bindingHash: "ab".repeat(32),
+      owner: "owner",
+      now: 1,
+      leaseDurationMs: 10,
+    });
+    expect(claim).toMatchObject({ status: "acquired" });
+    expect(firstLog.calls).toEqual(["demos-native:DEM:job-1:4"]);
+    expect(firstLog.claimIntent).not.toHaveBeenCalled();
+    await expect(capturedRecovery.settlementLog!.readOutcome!(
       "demos-native:DEM:job-1:4",
-      storeBinding("demos-native:DEM", "job-1", 4),
-      async () => submitted,
-    )).resolves.toEqual(submitted);
-    expect(firstStore.calls).toEqual(["demos-native:DEM:job-1:4"]);
-    expect(secondStore.once).not.toHaveBeenCalled();
-    await expect(capturedRecovery.store!.readOutcome!(
-      "demos-native:DEM:job-1:4", storeBinding("demos-native:DEM", "job-1", 4),
     )).resolves.toBeNull();
-    expect(firstStore.lookupCalls).toEqual(["demos-native:DEM:job-1:4"]);
-    expect(firstStore.readOutcome).not.toHaveBeenCalled();
+    expect(firstLog.lookupCalls).toEqual(["demos-native:DEM:job-1:4"]);
+    expect(firstLog.readOutcome).not.toHaveBeenCalled();
     await capturedRecovery.reconcile!({} as never);
     expect(firstReconcile).toHaveBeenCalledTimes(1);
     expect(secondReconcile).not.toHaveBeenCalled();
   });
 
-  test("ignores a poisoned method bind while preserving the store receiver", async () => {
-    class ReceiverStore implements SettlementIdempotencyStore {
+  test("ignores a poisoned method bind while preserving the settlement log receiver", async () => {
+    class ReceiverLog implements SettlementLog {
+      readonly durability = "durable" as const;
       readonly keys: string[] = [];
-      async once(
-        key: string,
-        _binding: Parameters<SettlementIdempotencyStore["once"]>[1],
-        submit: Parameters<SettlementIdempotencyStore["once"]>[2],
-      ) {
+      async readOutcome(key: string) {
         this.keys.push(key);
-        return runStoreSubmit(submit);
+        return null;
       }
+      async claimIntent() { return { status: "conflict" as const }; }
+      async isCurrent() { return true; }
+      async grantRecovery() { return { status: "stale" as const }; }
+      async putOutcome() { return { status: "stale" as const }; }
+      async releaseIntent() { return "stale" as const; }
     }
-    const store = new ReceiverStore();
+    const log = new ReceiverLog();
     const poison = vi.fn(() => vi.fn(async () => {
       throw new Error("poisoned bind callback executed");
     }));
-    Object.defineProperty(store.once, "bind", {
+    Object.defineProperty(log.readOutcome, "bind", {
       configurable: true,
       value: poison,
     });
@@ -496,80 +501,64 @@ describe("pay-DEM registry dispatch recovery wiring", () => {
     await settleFromRail(descriptor, {
       demosRpc: "https://demos.example",
       demosSecret: "test-secret",
-      payDem: { settlementStore: store },
+      settlementLog: log,
     });
-    const captured = mocks.payDemSettle.mock.calls[0]![2].store!;
-    const outcome = {
-      ok: true,
-      rail: DEM_RAIL_ID,
-      txHash: "tx-safe-bind",
-      amount: "1",
-      asset: "DEM",
-      chainId: "demos",
-      payer: "cc".repeat(32),
-      payee: "aa".repeat(32),
-      settlementFinality: "bft-final" as const,
-    };
-    await expect(captured.once("rail:job:4", storeBinding(), async () => outcome))
-      .resolves.toEqual(outcome);
+    const captured = mocks.payDemSettle.mock.calls[0]![2].settlementLog!;
+    await expect(captured.readOutcome!("rail:job:4")).resolves.toBeNull();
     expect(poison).not.toHaveBeenCalled();
-    expect(store.keys).toEqual(["rail:job:4"]);
+    expect(log.keys).toEqual(["rail:job:4"]);
   });
 
-  test("retains a class store receiver across restart-style dispatch reconstruction", async () => {
-    class DurableClassStore implements SettlementIdempotencyStore {
+  test("retains a class settlement log receiver across restart-style dispatch reconstruction", async () => {
+    class DurableClassLog implements SettlementLog {
+      readonly durability = "durable" as const;
       readonly keys: string[] = [];
-      readonly #outcomes = new Map<string, Awaited<ReturnType<
-        SettlementIdempotencyStore["once"]
-      >>>();
-
-      async once(
-        key: string,
-        _binding: Parameters<SettlementIdempotencyStore["once"]>[1],
-        submit: Parameters<SettlementIdempotencyStore["once"]>[2],
-      ) {
-        this.keys.push(key);
-        const retained = this.#outcomes.get(key);
-        if (retained !== undefined) return retained;
-        const result = await runStoreSubmit(submit);
-        this.#outcomes.set(key, result);
-        return result;
+      readonly #seen = new Set<string>();
+      async readOutcome(key: string) {
+        this.keys.push(`read:${key}`);
+        return this.#seen.has(key)
+          ? { bindingHash: "ab".repeat(32) }
+          : null;
       }
+      async claimIntent(input: Parameters<SettlementLog["claimIntent"]>[0]) {
+        this.keys.push(`claim:${input.key}`);
+        this.#seen.add(input.key);
+        return { status: "conflict" as const };
+      }
+      async isCurrent() { return true; }
+      async grantRecovery() { return { status: "stale" as const }; }
+      async putOutcome() { return { status: "stale" as const }; }
+      async releaseIntent() { return "stale" as const; }
     }
-    const store = new DurableClassStore();
+    const log = new DurableClassLog();
     mocks.createPayDemRail.mockResolvedValue({});
     mocks.payDemSettle.mockReturnValue(vi.fn());
     const descriptor = await authenticatedDefinition();
     const options: RailDispatchOptions = {
       demosRpc: "https://demos.example",
       demosSecret: "test-secret",
-      payDem: { settlementStore: store },
+      settlementLog: log,
     };
     await settleFromRail(descriptor, options);
     await settleFromRail(descriptor, options);
-    const firstStore = mocks.payDemSettle.mock.calls[0]![2].store!;
-    const restartedStore = mocks.payDemSettle.mock.calls[1]![2].store!;
-    const result = {
-      ok: true,
-      rail: DEM_RAIL_ID,
-      txHash: "tx-retained",
-      amount: "1",
-      asset: "DEM",
-      chainId: "demos",
-      payer: "cc".repeat(32),
-      payee: "aa".repeat(32),
-      settlementFinality: "bft-final" as const,
-    };
-    const firstSubmit = vi.fn(async () => result);
-    const forbiddenResubmit = vi.fn(async () => ({ ...result, txHash: "tx-2" }));
-
-    await expect(firstStore.once("rail:job:4", storeBinding(), firstSubmit))
-      .resolves.toEqual(result);
-    await expect(restartedStore.once("rail:job:4", storeBinding(), forbiddenResubmit))
-      .resolves.toEqual(result);
-    expect(firstSubmit).toHaveBeenCalledTimes(1);
-    expect(forbiddenResubmit).not.toHaveBeenCalled();
-    expect(store.keys).toEqual(["rail:job:4", "rail:job:4"]);
+    const firstLog = mocks.payDemSettle.mock.calls[0]![2].settlementLog!;
+    const restartedLog = mocks.payDemSettle.mock.calls[1]![2].settlementLog!;
+    await expect(firstLog.readOutcome!("rail:job:4")).resolves.toBeNull();
+    await firstLog.claimIntent!({
+      key: "rail:job:4",
+      bindingHash: "ab".repeat(32),
+      owner: "owner",
+      now: 1,
+      leaseDurationMs: 10,
+    });
+    await expect(restartedLog.readOutcome!("rail:job:4")).resolves.toEqual({
+      bindingHash: "ab".repeat(32),
+    });
+    expect(log.keys).toEqual([
+      "read:rail:job:4",
+      "claim:rail:job:4",
+      "read:rail:job:4",
+    ]);
   });
 
   test("rejects an accessor-backed store without invoking it or loading a rail", async () => {

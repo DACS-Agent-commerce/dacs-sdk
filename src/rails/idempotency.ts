@@ -119,6 +119,12 @@ export type SettlementOutcomeWrite =
   | { status: "stale" | "conflict" };
 
 export interface SettlementLog {
+  /**
+   * `durable` survives process restart and is required before pay-DEM or
+   * ERC-20 may sign or broadcast. `memory` is process-local. Omitted
+   * durability is not durable and fails closed on those paths.
+   */
+  readonly durability?: "durable" | "memory";
   /** Read a retained binding and optional outcome without acquiring a lease or changing a generation. */
   readOutcome?(key: string): Promise<Readonly<SettlementOutcomeRecord | Pick<SettlementOutcomeRecord, "bindingHash">> | null>;
   /** Atomically install a fresh intent, acquire an expired intent, or load its outcome. */
@@ -543,6 +549,7 @@ export function createInMemorySettlementLog(): SettlementLog {
     record.lease.expiresAt > input.now;
 
   return {
+    durability: "memory",
     async readOutcome(key) {
       const record = records.get(key);
       if (record === undefined) return null;
@@ -730,6 +737,7 @@ function captureSettlementLog(log: SettlementLog): BoundSettlementLog {
     throw new DacsError("settlement log must be a stable object capability");
   }
   return Object.freeze({
+    durability: readSettlementLogDurability(log),
     readOutcome: settlementLogMethod(log, "readOutcome", true),
     claimIntent: settlementLogMethod(log, "claimIntent"),
     isCurrent: settlementLogMethod(log, "isCurrent"),
@@ -737,6 +745,131 @@ function captureSettlementLog(log: SettlementLog): BoundSettlementLog {
     putOutcome: settlementLogMethod(log, "putOutcome"),
     releaseIntent: settlementLogMethod(log, "releaseIntent"),
   });
+}
+
+/** Pay-DEM and direct ERC-20 have no chain-enforced single-use nonce. */
+export function isReplayGuardedSettlementPhase(phase: string): boolean {
+  return phase === "pay-dem" || phase === "pay-evm-erc20";
+}
+
+function readSettlementLogDurability(
+  log: object,
+): "durable" | "memory" | undefined {
+  let cursor: object | null = log;
+  while (cursor !== null) {
+    if (nodeTypes.isProxy(cursor)) {
+      throw new DacsError("settlement log must not be a proxy");
+    }
+    const descriptor = Object.getOwnPropertyDescriptor(cursor, "durability");
+    if (descriptor !== undefined) {
+      if (!("value" in descriptor)) {
+        throw new DacsError("settlement log durability must be stable data");
+      }
+      const value = descriptor.value;
+      if (value === undefined) return undefined;
+      if (value !== "durable" && value !== "memory") {
+        throw new DacsError("settlement log durability is invalid");
+      }
+      return value;
+    }
+    cursor = Object.getPrototypeOf(cursor) as object | null;
+  }
+  return undefined;
+}
+
+/** Fields a pay-DEM / ERC-20 guard needs before it will sign. */
+export type ReadableSettlementLog = Pick<SettlementLog, "durability" | "readOutcome">;
+
+/**
+ * Production pay-DEM and ERC-20 must hold a restart-surviving log.
+ * Process-local and unmarked logs fail closed before any signature.
+ */
+export function assertDurableSettlementLog(
+  log: ReadableSettlementLog | undefined,
+  label: string,
+): asserts log is ReadableSettlementLog & {
+  durability: "durable";
+  readOutcome: NonNullable<SettlementLog["readOutcome"]>;
+} {
+  if (log === undefined || log === null || typeof log !== "object" ||
+      nodeTypes.isProxy(log)) {
+    throw new DacsError(
+      `${label} requires a durable SettlementLog; refusing to sign or broadcast`,
+    );
+  }
+  if (readSettlementLogDurability(log) !== "durable" ||
+      settlementLogMethod(log as SettlementLog, "readOutcome", true) === undefined) {
+    throw new DacsError(
+      `${label} requires a durable SettlementLog; refusing to sign or broadcast`,
+    );
+  }
+}
+
+export type GuardedSettlementRead =
+  | { status: "absent" }
+  | { status: "intent" }
+  | { status: "outcome"; result: Readonly<SettleResult> };
+
+/**
+ * Read a pay-DEM or ERC-20 record before any signature. A missing log, a
+ * process-local log, a thrown read, or a malformed record fails closed.
+ */
+export async function readGuardedSettlementLog(
+  log: ReadableSettlementLog | undefined,
+  key: string,
+  label: string,
+): Promise<GuardedSettlementRead> {
+  assertDurableSettlementLog(log, label);
+  const readOutcome = settlementLogMethod(log as SettlementLog, "readOutcome", true);
+  if (readOutcome === undefined) {
+    throw new DacsError(
+      `${label} SettlementLog is unreadable; refusing to sign or broadcast`,
+    );
+  }
+  let raw: unknown;
+  try {
+    raw = await readOutcome(key);
+  } catch (cause) {
+    throw new DacsError(
+      `${label} SettlementLog is unreadable; refusing to sign or broadcast`,
+      { cause },
+    );
+  }
+  if (raw === null) return { status: "absent" };
+  if (raw === undefined || typeof raw !== "object" || Array.isArray(raw) ||
+      nodeTypes.isProxy(raw)) {
+    throw new DacsError(
+      `${label} SettlementLog is unreadable; refusing to sign or broadcast`,
+    );
+  }
+  const bindingHash = Object.getOwnPropertyDescriptor(raw, "bindingHash");
+  if (bindingHash === undefined || !("value" in bindingHash) ||
+      typeof bindingHash.value !== "string" ||
+      !/^[0-9a-f]{64}$/.test(bindingHash.value)) {
+    throw new DacsError(
+      `${label} SettlementLog is unreadable; refusing to sign or broadcast`,
+    );
+  }
+  const resultDescriptor = Object.getOwnPropertyDescriptor(raw, "result");
+  if (resultDescriptor === undefined || resultDescriptor.value === undefined) {
+    return { status: "intent" };
+  }
+  if (!("value" in resultDescriptor) || resultDescriptor.value === null ||
+      typeof resultDescriptor.value !== "object" ||
+      nodeTypes.isProxy(resultDescriptor.value)) {
+    throw new DacsError(
+      `${label} SettlementLog is unreadable; refusing to sign or broadcast`,
+    );
+  }
+  const result = resultDescriptor.value as SettleResult;
+  if (typeof result.ok !== "boolean" || typeof result.txHash !== "string" ||
+      typeof result.chainId !== "string" || typeof result.payer !== "string" ||
+      typeof result.payee !== "string") {
+    throw new DacsError(
+      `${label} SettlementLog is unreadable; refusing to sign or broadcast`,
+    );
+  }
+  return { status: "outcome", result };
 }
 
 function isReplayAuthorization(value: unknown): value is SettlementReplayAuthorization {
