@@ -9,10 +9,9 @@ import { Server } from 'node:http';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
 import { DACS_SELLER_DISCOVERY_PATH, DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
-import { provenUnsignedAbsence } from '../src/dacs/native-dem-delivery-consumer.mjs';
 import * as guard from '../src/kit-operation-guard.mjs';
 import { HOST_CONTEXT_CALLBACKS } from './helpers/host-context-callbacks.mjs';
-import { contextCapability, contextHostFixture, hostBuyer, presentContextAnswer } from './helpers/host-context-client.mjs';
+import { contextCapability, contextHostFixture, hostBuyer, presentContextAnswer, provingNoIntent } from './helpers/host-context-client.mjs';
 import { fetchAsHost } from './helpers/listener-host.mjs';
 import { JOB, NOW, buyer, seller } from './helpers/protocol-fixture.mjs';
 import { FIXTURE_ENDPOINT, wireBuyer } from './helpers/wire-buyer.mjs';
@@ -53,11 +52,6 @@ const contextRowOf = (directory, jobId = JOB) => {
   } finally { db.close(); }
 };
 const NO_CONTEXT = () => ({ disposition: 'absent', reason: 'TEST no context', code: 'context_absent' });
-// The fixture's artifact anchor with the devnet anchor's no-intent proof: an address with no retained CREATE is proven unsigned.
-const provingNoIntent = (anchor) => ({ ...anchor, readRetained: async (query, options) => {
-  const read = await anchor.readRetained(query, options);
-  return query.proofOfNoIntent === true && read.status === 'absent' ? provenUnsignedAbsence('TEST no CREATE intent') : read;
-} });
 
 const allocationState = (directory, jobId = JOB) => {
   const db = new Database(join(directory, 'transport', 'transport.sqlite'), { readonly: true });

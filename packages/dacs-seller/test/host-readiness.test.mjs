@@ -173,6 +173,7 @@ test('close() with dispatched work still held closes the listener at the 15,000 
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const closing = h.host.close();
   await flush();
+  assert.deepEqual(refusal(await h.b.client.challenge(jobOf('before-deadline'))), NOT_READY, 'before the deadline the listener still serves');
   t.mock.timers.tick(REQUEST_DEADLINE_MS);
   await flush();
   t.mock.timers.reset();
