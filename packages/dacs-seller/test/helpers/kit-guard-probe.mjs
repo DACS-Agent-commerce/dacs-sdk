@@ -166,6 +166,9 @@ async function effectEntries() {
   const { runCreate } = createSellerCreatePass({ effectBoundary: probeBoundary, session: probeSession, stopped: () => false, feeCeilingOs: null, clock: { now: () => 0 } });
   await attempt('createDevnetDemoListingPublisher', () => createDevnetDemoListingPublisher({ sign: signBytes, scanOwnListings: async () => [], loadRailResolution: async () => null, runCreate,
     anchor: { publish: async () => { effects.sends++; }, read: async () => { effects.sends++; }, verifyReceipt: async () => { effects.sends++; } } })({}));
+  const { resumeDevnetDemoListingPublication } = await import('../../src/devnet-demo/listing.mjs');
+  await attempt('resumeDevnetDemoListingPublication', () => resumeDevnetDemoListingPublication({ logicalAddress: 'dacs4:probe',
+    anchor: { resumeRetained: async () => { effects.sends++; }, read: async () => { effects.sends++; }, verifyReceipt: async () => { effects.sends++; } } }));
   await attempt('effectBoundary', () => probeBoundary.pass({}, () => { effects.signs++; }, () => { effects.sends++; }));
   await attempt('storageWriteRpcSigner', () => storageWriteRpcSigner({ claim: 'writer', sign: signBytes }, 'writer')('message'));
   const { createSellerNodeWallet } = await import('../../src/devnet-demo/seller-node-wallet.mjs');
@@ -236,6 +239,9 @@ async function effectEntries() {
 
   const anchors = await anchorFixture();
   await attempt('publish', () => anchors.publish(anchors.open(), ARTIFACT_JOB));
+  const { LISTING_RESUME_ACTION } = await import('../../src/devnet-demo/artifact-anchor.mjs');
+  await attempt('resumeRetained', () => anchors.open().resumeRetained({ logicalAddress: 'dacs4:probe', artifactKind: 'Listing', explicit: LISTING_RESUME_ACTION,
+    currentAuthorization: () => { effects.sends++; return true; } }));
   readable.anchorRead = (await anchors.open().read({ logicalAddress: 'dacs4:probe', artifactKind: 'FinalityCommitmentRecord', artifact: {} }).catch((error) => ({ error: error.code ?? error.name }))).error ?? 'answered';
   return { refused, refusedWithoutInput, signsBeforeStore, storeSignaturesAtOpen, storeSignaturesAfterWrite, readable, effects, keySignatures, walletRequests: anchors.captured.length, anchorJournalRows: anchors.journal.rows.size };
 }

@@ -96,7 +96,8 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
   'src/devnet-demo/node-chain-readers.mjs': { effect: {}, pure: ['createNodeChainReaders', 'createReadOnlyDemosSr2Journal'] },
   'src/devnet-demo/durable-file.mjs': { effect: {  }, pure: ['publishFileExclusive', 'readFileUpTo', 'syncDirectory', 'syncFile'] },
   'src/devnet-demo/late-write-watch.mjs': { effect: {  }, pure: ['lateWriteWatchOpen', 'watchLateWrite'] },
-  'src/devnet-demo/listing.mjs': { effect: { createDevnetDemoListingPublisher: ['createDevnetDemoListingPublisher'] }, pure: ['authenticatedListingReadback', 'signedListingValid'] },
+  'src/devnet-demo/listing.mjs': { effect: { createDevnetDemoListingPublisher: ['createDevnetDemoListingPublisher'],
+    resumeDevnetDemoListingPublication: ['resumeDevnetDemoListingPublication', 'resumeRetained'] }, pure: ['authenticatedListingReadback', 'signedListingValid'] },
   'src/devnet-demo/native-delivery.mjs': { effect: { createDevnetDemoDeliveryCapability: ['createDevnetDemoDeliveryCapability', 'createDevnetDemoDeliveryCapability.submit'] }, pure: ['hasDevnetDeliveryEvidenceReader', 'hasDevnetPurchasedReportReader', 'readDevnetDeliveryEvidence', 'readDevnetPurchasedReport'] },
   'src/devnet-demo/operator-approval.mjs': { effect: {  }, pure: ['composeSellerApproval', 'confirmedWriteOs', 'createExactOperatorApproval', 'createSellerContextAdmission', 'cutTornContextLine', 'decidedFromJournals', 'heldPolicyBudget', 'parsePolicyLedger', 'policyRefusal', 'releaseSellerContextHolds', 'sellerApprovalSettings', 'sellerIssuanceJournalIds', 'sellerPurchaseSource', 'serializedPolicy', 'stillAuthorizedToSign', 'stillOpenBeforePayment', 'withContextHolds'] },
   'src/devnet-demo/party-vet-store.mjs': { effect: {  }, pure: ['createInMemoryPartyVetStore', 'openPartyVetStore'] },
@@ -163,10 +164,12 @@ const nodeWalletRow = (transport, extraPure = []) => ({ role: [],
   pure: ['close', 'readBalance', ...extraPure, ...prefixed('artifactJournal', LOCAL_JOURNAL), ...prefixed('observer', ['observe', 'provenance', 'readNodeInfo']), ...prefixed(transport, TRANSPORT_PASSIVE)] });
 // The wallet hands out the client's payment-evidence adapter, guarded at each effect call; the finalized session hands out instead
 // its own journal over the session's passes, the consumer anchoring through it, and endApprovalWaits, which only aborts a signal.
-// The wallet's qualify is the node qualification read the effect gate and the anchor's preflights run.
+// The wallet's qualify is the node qualification read the effect gate and the anchor's preflights run. Its withheldReopen, for the
+// anchor only, guards register and reopen at each call; its eligibility is a read.
 const walletRow = () => {
-  const row = nodeWalletRow('sourceCapability', ['qualify']);
-  return { ...row, effect: { ...row.effect, ...evidenceEffects('paymentEvidenceAdapter', 'paymentEvidenceAdapter.') }, pure: [...row.pure, ...prefixed('paymentEvidenceAdapter', EVIDENCE_READS)] };
+  const row = nodeWalletRow('sourceCapability', ['qualify', 'withheldReopen.eligibility']);
+  return { ...row, effect: { ...row.effect, ...evidenceEffects('paymentEvidenceAdapter', 'paymentEvidenceAdapter.'),
+    'withheldReopen.register': ['withheldReopen.register'], 'withheldReopen.reopen': ['withheldReopen.reopen'] }, pure: [...row.pure, ...prefixed('paymentEvidenceAdapter', EVIDENCE_READS)] };
 };
 const sessionRow = () => ({ ...nodeWalletRow('transport', ['acquireConnectionFence', 'endApprovalWaits']), as: { paymentEvidence: EVIDENCE_JOURNAL_KEY, nativePaymentEvidence: EVIDENCE_CONSUMER_KEY } });
 const EVIDENCE_JOURNAL = { role: [], effect: { anchorEvidence: ['anchorEvidence'], ensureEvidence: ['ensureEvidence'], reconcilePaymentEvidence: ['reconcilePaymentEvidence'] },
@@ -262,7 +265,8 @@ export const RETURNED_CLASSIFICATION = Object.freeze({
   'src/dacs/demos-sr2-adapter.mjs#createInMemoryDemosSr2Journal': { role: [], effect: {}, pure: ['get', 'put', 'records', 'withWalletLock'] },
   'src/dacs/demos-sr2-adapter.mjs#createDemosSr2Adapter': { role: [], effect: {}, pure: ['read', 'recheck', 'verifyReceipt'] },
   'src/dacs/authority-reader.mjs#createSellerAuthorityReader': { role: [], effect: {}, pure: ['()'] },
-  'src/devnet-demo/artifact-anchor.mjs#createDevnetDemoArtifactAnchor': { role: [], effect: { publish: ['publish'], read: ['artifactAnchor.resend'], readRetained: ['artifactAnchor.resend'] },
+  'src/devnet-demo/artifact-anchor.mjs#createDevnetDemoArtifactAnchor': { role: [], effect: { publish: ['publish'], read: ['artifactAnchor.resend'], readRetained: ['artifactAnchor.resend'],
+    resumeRetained: ['resumeRetained'] },
     pure: ['hasIntent', 'retainedSignedCreate', 'verifyReceipt'] },
   'src/devnet-demo/buyer-access.mjs#createOperatorBuyerAccess': { role: [], effect: {}, pure: ['allowsWallet', 'assertRelayWallet', 'assertSellerJob', 'assertSellerWallet', 'assertWallet', 'jobAccess', 'sellerNotice'] },
   'src/devnet-demo/deliverable.mjs#createDevnetPurchasedReportProducer': { role: [], effect: {}, pure: ['()'] },
@@ -285,7 +289,7 @@ export const RETURNED_CLASSIFICATION = Object.freeze({
     pure: ['readBackRecords', 'resumableBuyer', 'release', 'sweep', 'bindRetainedScope', 'usage', 'assertBuyerAccess'] },
   'src/devnet-demo/seller-wallet-session.mjs#createSellerWalletSession': { role: [],
     effect: { finalize: ['sellerWalletSession.finalize'], runCreate: ['effectBoundary'], 'artifactAnchor.publish': ['publish'], 'artifactAnchor.read': ['effectBoundary'],
-      'artifactAnchor.readRetained': ['effectBoundary'] },
+      'artifactAnchor.readRetained': ['effectBoundary'], 'artifactAnchor.resumeRetained': ['resumeRetained', 'effectBoundary'] },
     pure: ['close', 'connectionAuthority', 'authority.authorityRpc', 'authority.claim', 'authority.context', 'authority.connectionGeneration', 'artifactAnchor.retainedSignedCreate',
       'artifactAnchor.hasIntent', 'artifactAnchor.verifyReceipt', ...CHAIN_READER_MEMBERS] },
   'src/devnet-demo/seller-wallet-session.mjs#createNodeAuthorityReader': { ...CONNECTION_PAIR, pure: [...CONNECTION_PAIR.pure, ...CHAIN_READER_MEMBERS] },

@@ -284,6 +284,13 @@ function kitGuardedAdapter(adapter) {
     broadcast: async (...args) => { assertKitOperationAdmitted('paymentEvidenceAdapter.broadcast'); return adapter.broadcast(...args); } });
 }
 
+// The composition's withheld-broadcast reopen with the kit operation guard checked at `register` and `reopen`; `eligibility` is a read.
+function kitGuardedReopen(withheldReopen) {
+  return Object.freeze({ eligibility: withheldReopen.eligibility,
+    register: (scope) => { assertKitOperationAdmitted('withheldReopen.register'); return withheldReopen.register(scope); },
+    reopen: async (request) => { assertKitOperationAdmitted('withheldReopen.reopen'); return withheldReopen.reopen(request); } });
+}
+
 // The effect gate's first step in every pass, over the composition's observer and transport (a call before it exists refuses).
 function qualificationStep({ admission, readDeploymentEvidence, clock = { now: () => Date.now() } }, compositionOf) {
   return async ({ phase, signal }) => {
@@ -318,6 +325,7 @@ async function composeWallet(options, opened) {
     runInEffectPass: composition.runInEffectPass,
     artifactJournal,
     paymentEvidenceAdapter: kitGuardedAdapter(composition.paymentEvidenceAdapter),
+    withheldReopen: kitGuardedReopen(composition.withheldReopen),
     qualify,
     readBalance: () => readBalanceOf(composition.transport, address),
     close: () => closeAll(opened),
@@ -352,9 +360,10 @@ async function composeWallet(options, opened) {
  * `readDeploymentEvidence({signal})` (required; a TypeError before anything opens) feeds `qualify({phase, signal})`, assertQualifiedDeployment
  * over the composition's observer and transport, which the effect gate awaits first before each signature and confirmTx and broadcastTx.
  * Resolves `{address, walletFactory, sourceCapability, observer, effectPass, runInEffectPass, artifactJournal, paymentEvidenceAdapter,
- * qualify, readBalance(), close()}`; `effectPass` adds the current request's signing check last to every pass's `synchronousChecks`.
+ * withheldReopen, qualify, readBalance(), close()}`; `effectPass` adds the current request's signing check last to every pass's `synchronousChecks`.
  * `paymentEvidenceAdapter` is the composition's payment-evidence adapter, whose four effect members check the kit operation guard
- * (kit_operation_guard_off) at each call.
+ * (kit_operation_guard_off) at each call. `withheldReopen` is the composition's `{register, reopen, eligibility}` for the artifact
+ * anchor only: `register` and `reopen` check the kit operation guard at each call, and `eligibility` is a read.
  * `readBalance` resolves `{address, balanceOs}`. `close()` closes what this opened; the host keeps `owner`.
  * Throws KitOperationGuardError (kit_operation_guard_off), OperationError (runtime_unsupported, state_ownership_required with its
  * cause), TypeError for a malformed option (`walletFactory` also for a selected `anchorJournal` without `put`), SellerKeyError (seller_key_format_invalid, seller_key_claim_mismatch), a journal's
