@@ -103,12 +103,10 @@ it("the closed explicit resume proof signs and verifies operationId, lane and ha
   expect(JSON.parse(Buffer.from(signed, "base64url").toString()).payload).toMatchObject({ operationId: f.payload.operationId, lane: f.payload.lane, hash: f.payload.hash });
 
   // Absent, malformed and extra scope members are refused by the signer and by the verifier.
-  const { operationId: _operationId, ...noOperation } = f.payload;
-  const { lane: _lane, ...noLane } = f.payload;
-  const { hash: _hash, ...noHash } = f.payload;
+  const without = (member: string) => Object.fromEntries(Object.entries(f.payload).filter(([name]) => name !== member));
   const malformed = [{ operationId: "" }, { operationId: 7 }, { lane: "" }, { lane: null }, { hash: "E".repeat(64) }, { hash: "e".repeat(63) }, { hash: `0x${"e".repeat(62)}` }]
     .map((change) => ({ ...f.payload, ...change }));
-  for (const bad of [noOperation, noLane, noHash, ...malformed, { ...f.payload, scope: { lane: f.payload.lane } }]) {
+  for (const bad of [without("operationId"), without("lane"), without("hash"), ...malformed, { ...f.payload, scope: { lane: f.payload.lane } }]) {
     await refused(() => signWith(f, bad as wire.ExplicitCreateResumePayload), "explicit_resume_invalid");
     await refused(() => wire.verifyExplicitCreateResume(header(bad), f.scope()), "explicit_resume_invalid");
   }
