@@ -445,12 +445,28 @@ export function createSellerTransportStore({ path, maxRecords = 10000, maxJobs =
       WHERE NOT EXISTS (SELECT 1 FROM kit_slot_retirements r WHERE r.job = candidates.job AND r.job_retired = 1 AND r.context_retired = 1)${jobId === undefined ? '' : ' AND job = ?'}`).all(time - CHALLENGE_RATE_WINDOW_MS, ...(jobId === undefined ? [] : [jobId]))) {
       if (get("SELECT 1 FROM kit_context_admissions WHERE jobId = ? AND (state NOT IN ('settled', 'aborted') OR admittedAt > ?)", job, time - CHALLENGE_RATE_WINDOW_MS) ||
           get("SELECT 1 FROM kit_reservations WHERE jobId = ? AND (state NOT IN ('new', 'recover', 'completed', 'refused') OR at > ? OR (route = ? AND at > ?))", job, time - nonceWindowMs, CONTEXT, time - CHALLENGE_RATE_WINDOW_MS) ||
-          db.prepare("SELECT route, MIN(state = 'refused') AS refused FROM kit_reservations WHERE jobId = ? GROUP BY route HAVING MAX(state = 'completed') = 0").all(job).some(({ route, refused }) => {
+          db.prepare("SELECT route, MAX(state = 'completed') AS completed, MIN(state = 'refused') AS refused FROM kit_reservations WHERE jobId = ? GROUP BY route").all(job).some(({ route, completed, refused }) => {
             if (READ_ROUTES.has(route)) return false;
+            // A completed payment still occupies its slot while delivery evidence is pending (#1379).
+            // An ended attempt occupies it until the seller reports the work finished, including after
+            // the job fails or is abandoned (#1420). A stored completion with no such work does not.
+            let state;
             try {
-              const state = wireOperationView({ jobId: job, seller: get('SELECT seller FROM kit_job_holds WHERE jobId = ?', job).seller, path: route })?.state;
-              return !(state === 'completed' || (state === 'ended' && retainsUnfinishedWork({ jobId: job, path: route }) === false) || (state === 'none' && refused));
+              state = wireOperationView({ jobId: job, seller: get('SELECT seller FROM kit_job_holds WHERE jobId = ?', job).seller, path: route })?.state;
             } catch { return true; }
+            if (state === 'completed' || completed) {
+              // Only a completed payment can still be unfinished, and only for pending delivery evidence.
+              // Every other completed route is done; the default reader would otherwise keep it forever.
+              if (route !== PAYMENT) return false;
+              try { return retainsUnfinishedWork({ jobId: job, path: route, state: 'completed' }) === true; }
+              catch { return true; }
+            }
+            if (state === 'ended') {
+              try { return retainsUnfinishedWork({ jobId: job, path: route, state: 'ended' }) !== false; }
+              catch { return true; }
+            }
+            if (state === 'none' && refused) return false;
+            return true;
           }) ||
           get("SELECT 1 FROM peer_effect_jobs m LEFT JOIN peer_effects e ON e.effect = m.effect WHERE m.job = ? AND e.state IS NULL", job) ||
           get("SELECT 1 FROM peer_effects e LEFT JOIN peer_effect_jobs m ON m.effect = e.effect WHERE m.effect IS NULL OR (m.job = ? AND e.state <> 'complete')", job) ||

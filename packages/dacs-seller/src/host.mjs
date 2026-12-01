@@ -81,6 +81,8 @@ import { PASSIVE_RETAINED_READ, isDeadRefusedCreate, isProvenUnsignedAbsence } f
 import { isPaymentEvidenceWalletJournalPair } from './dacs/payment-evidence-wallet-journal.mjs';
 import { publicSignedCreatesFor } from './dacs/public-signed-creates.mjs';
 import { listingPin } from './dacs/purchase-protocol.mjs';
+import { createContextEffectEvidence } from './dacs/compensation-proof.mjs';
+import { createEffectHistory } from './dacs/effect-history.mjs';
 import { createContextAdmissionTransaction } from './dacs/seller-admission-transaction.mjs';
 import { createSellerAgent, receiptFeeCeilingsConfig } from './dacs/seller-agent.mjs';
 import { createClosedBootstrapGate } from './dacs/closed-bootstrap-gate.mjs';
@@ -147,6 +149,38 @@ const vetAddressEvidence = (anchor) => (row) => Promise.all([row.vetAddresses.bu
     && await anchor.verifyReceipt({ logicalAddress: address, artifact: read.artifact, artifactKind, receipt: read.receipt, fresh: true }) === 'valid';
   return { address, kind: landed ? 'executed' : 'undetermined' };
 }));
+
+// Kinds the anchor could not decide that signer history is allowed to decide. `no-intent` is not one of them: an
+// unreadable anchor is not proof that nothing was signed.
+const HISTORY_DECIDES = new Set(['proven-unsigned', 'never-dispatched', 'retired', 'executed']);
+
+// The admission transaction's effect evidence. The anchor answers a Vet that was never signed, one the node refused,
+// and one that landed with a finalized receipt. When it cannot decide, the job lane's effect history answers a Vet
+// that was signed and never dispatched, using the compensation proof's existing rules. Anything still undetermined
+// keeps the row's hold and slot.
+function hostVetEffectEvidence(anchor, history) {
+  const fromAnchor = vetAddressEvidence(anchor);
+  return async (row) => {
+    const anchorEvidence = await fromAnchor(row);
+    if (anchorEvidence.every((entry) => entry.kind !== 'undetermined') || typeof history?.read !== 'function' || typeof row?.jobId !== 'string') return anchorEvidence;
+    const lane = `job-${row.jobId}`;
+    const sources = {
+      async anchor() {
+        const records = await history.read(lane);
+        return { complete: true, intents: records.filter((record) => record.state === 'signed').map((record) => ({ lane, artifactHash: record.artifactHash, signed: true })) };
+      },
+      async wallet() { return { complete: true, intents: [] }; },
+      async executed() { return null; },
+      async history(readLane) {
+        return { complete: true, records: await history.read(readLane) };
+      },
+    };
+    let proved;
+    try { proved = await createContextEffectEvidence(sources)(row); }
+    catch { return anchorEvidence; }
+    return anchorEvidence.map((entry, index) => entry.kind === 'undetermined' && HISTORY_DECIDES.has(proved[index]?.kind) ? { address: entry.address, kind: proved[index].kind } : entry);
+  };
+}
 
 // A native artifact readback is an operator capability. Every accepted read
 // gets the host's shutdown signal and the request deadline, and answers with an
@@ -445,7 +479,7 @@ export async function startSellerHost(options) {
     const sellerReady = () => !stopping && reconciliation.ready;
     // Stopped by the process stop flag, by KILL or by this host's own close.
     const hostStopped = () => stopping || isStopped();
-    const admission = createContextAdmissionTransaction({ store, policy: NO_HOLD_POLICY, capacity, effectEvidence: vetAddressEvidence(artifact.anchor), inspectContextOutcome: contextOperationView(journal, sellerClaim),
+    const admission = createContextAdmissionTransaction({ store, policy: NO_HOLD_POLICY, capacity, effectEvidence: hostVetEffectEvidence(artifact.anchor, createEffectHistory({ dataDirectory })), inspectContextOutcome: contextOperationView(journal, sellerClaim),
       completeWire: (effect, outcome) => completeWireEffect(journal, effect, outcome), now, ready: sellerReady, stopped: isStopped, deadlines: { policyMs: CONTEXT_POLICY_DEADLINE_MS } });
     admissionRecord = (jobId) => admission.admissionRecord(jobId);
     abandonedPurchaseState = createAbandonedPurchaseState({ admissionRecord: admission.admissionRecord, now, agreementDeadline: agent.retainedAgreementDeadline,

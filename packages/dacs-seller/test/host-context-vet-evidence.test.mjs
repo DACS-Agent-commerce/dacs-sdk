@@ -8,7 +8,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
+import { createHash } from 'node:crypto';
 import { contentHash } from '@kynesyslabs/dacs';
+import { createEffectHistory } from '../src/dacs/effect-history.mjs';
 import { deadRefusedCreate, provenUnsignedAbsence } from '../src/dacs/native-dem-delivery-consumer.mjs';
 import { contextHostFixture } from './helpers/host-context-client.mjs';
 import { ADDRESS, VET, vetHostProcess, vetProvider } from './helpers/host-context-vet-fixture.mjs';
@@ -71,13 +73,22 @@ function vetAnchor(f, writes) {
     const fate = written.get(input.logicalAddress);
     if (fate === undefined) return input.proofOfNoIntent === true ? provenUnsignedAbsence('TEST no CREATE intent is kept for this address') : { status: 'absent', reason: 'TEST no CREATE intent' };
     if (fate === 'refused') return deadRefusedCreate('TEST the node refused the CREATE, its nonce has passed and it can no longer be included');
-    if (fate === 'unreadable') return { status: 'indeterminate', reason: 'TEST the readback has no answer', noResend: true };
+    if (fate === 'unreadable' || fate === 'signed-unsent') return { status: 'indeterminate', reason: 'TEST the readback has no answer', noResend: true };
     return f.native.readRetained(input);
   };
   const publish = async (input) => {
     if (input?.artifactKind !== VET) return f.native.publish(input);
     const { logicalAddress, artifact } = input, fate = fates.get(logicalAddress);
     published.push(logicalAddress);
+    if (fate === 'signed-unsent') {
+      const bytes = Buffer.from(`TEST signed vet ${logicalAddress}`);
+      const artifactHash = createHash('sha256').update(bytes).digest('hex');
+      await createEffectHistory({ dataDirectory: f.dataDirectory }).append(`job-${JOB}`, {
+        state: 'signed', operationId: `vet-${logicalAddress}`, pinVersion: 'test', artifactHash, bytes: bytes.toString('base64'),
+      });
+      written.set(logicalAddress, fate);
+      return readVet({ logicalAddress, artifactKind: VET });
+    }
     if (fate === 'landed' || fate === 'included') {
       f.local.controls.state = fate === 'landed' ? 'finalized' : 'included';
       try { await f.local.write({ logicalAddress, artifact, writer: seller.claim, writerSignature: signAnchorWrite(seller.signBytes, logicalAddress, contentHash(artifact)) }); } finally { f.local.controls.state = 'finalized'; }
@@ -228,6 +239,17 @@ for (const { name, writes } of KEPT) {
     assert.deepEqual(held(w.f.dataDirectory), ['compensating', 'live'], 'after two sweeps');
   });
 }
+
+test('provider failure after a signed Vet that was never sent aborts the row and releases its slot', async (t) => {
+  const w = await failedStart(t, { seller: 'signed-unsent' });
+  assert.deepEqual(held(w.f.dataDirectory), ['aborted', 'released']);
+  assert.deepEqual(storeState(w.f.dataDirectory).record.compensation.evidence.map((entry) => entry.kind).sort(), ['never-dispatched', 'proven-unsigned']);
+});
+
+test('startup sweep releases a row whose signed Vet never left the seller', async (t) => {
+  const w = await stoppedHost(t, { seller: 'signed-unsent' });
+  assert.deepEqual(held(w.f.dataDirectory), ['aborted', 'released']);
+});
 
 // A Vet CREATE the node refused may be published again (`mayPublishAgain`), and a Vet that landed has already been written, so a row ended
 // on either must leave nothing on the host that could publish another: no retry of the buyer's presentation (the request that resumes an
