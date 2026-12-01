@@ -36,9 +36,9 @@ Self-declared identity (+ one verified claim) · fixed-price negotiation · **x4
 ## What's implemented
 
 The modern role-separated fixed-price coordinators cover all five lifecycle
-stages. The older `Agent.runSession()` convenience method remains a
-settlement-only compatibility API; it does not claim fulfilment or audit
-completion.
+stages. The legacy buyer settlement path — `Agent.runSession()`, demonstrated
+by [examples/hello-world.ts](./examples/hello-world.ts) — is settlement-only.
+It does not perform fulfilment or finalisation.
 
 The exported `SignedArtifact`, `buildSignedArtifact()` and
 `verifySignedArtifact()` symbols are likewise legacy raw-hex compatibility
@@ -382,6 +382,42 @@ if (session.commerceComplete || session.profile !== "legacy-mvp-settlement-only"
 const verdict = await buyer.verifyBundle(session.bundleRef);
 const rep = await buyer.getReputation(primaryClaim, bundleRefs);
 ```
+
+### Public safety options
+
+Two public controls stay off until the caller sets them. The same defaults
+and guarantees are recorded in
+[Public safety options](./docs/public-safety-options.md).
+
+`AgentConfig.attestationAnchorReceiptTimeoutMs` (`number`, optional) is the
+deadline in milliseconds for one PC-2 anchor resolution: the
+`resolveAttestationAnchorReceipt` callback plus the read of that receipt's
+native address. **Default: omitted, which sets no SDK deadline.** A positive
+integer no greater than `2147483647` (`2^31 - 1`, the largest delay
+`setTimeout` honours) aborts the callback's `signal` when it expires, ignores
+a late result, and reports that ref `unresolved`. Expiry is indeterminate: it
+is not proof the receipt is absent or forged, and the bundle is not `ok`. Any
+other value is refused when the agent is constructed. Without the option the
+host must bound the callback and its adapter's `readAnchor` itself, or a call
+that never settles stalls `verifyBundle` and the `getReputation` batch that
+contains the bundle.
+
+`X402RailConfig.requireSessionBinding` (`boolean`, optional) refuses to create
+a random-nonce EIP-3009 authorization when DACS session binding is missing.
+**Default: off.** `createX402Rail` enables it only when the value is exactly
+`true`; omitted, `false`, and every other value leave the rail able to sign
+through `ExactEvmScheme` if `jobId` or `phaseIndex` is absent. When the flag
+is on, `X402Rail.settle` throws
+`pay-x402 requires the DACS jobId/phaseIndex authorization binding` before it
+signs. When both values are present, the rail always signs the deterministic
+`dacs-sb3:v1` nonce from `dacsX402AuthorizationNonce`, whether or not the flag
+is set. The flag blocks the unbound creation path; it does not by itself
+prove a later payment matches that nonce. Registry dispatch for x402 passes
+`true`. A direct `createX402Rail` call, including the legacy settlement sample
+above, does not unless the caller sets it. `x402Settle` always forwards a
+`jobId` and a `phaseIndex` (`0` when both the request and the paywall omit
+one), so the flag's refusal applies to direct `settle` calls that leave either
+field out.
 
 The public RatingRecord producers own the two permitted DACS-5 directions and
 do not accept a caller-selected rater or target role. They reject malformed
@@ -770,7 +806,7 @@ it returns no Listings or diagnostics, and the caller retries its unchanged
 `retryCursor`. `invalid-seller` and `invalid-options` are caller errors;
 `historyPageSize`, when supplied, must be an integer from 1 through 100.
 
-See **[examples/hello-world.ts](./examples/hello-world.ts)** for the full lifecycle end to end.
+See **[examples/hello-world.ts](./examples/hello-world.ts)** for the legacy buyer settlement path (settlement-only; it does not perform fulfilment or finalisation).
 
 ### AP2 reference integration (optional)
 
@@ -787,16 +823,31 @@ import {
   createFsAp2BindingStore,
   createStripeAp2Integration,
 } from "@kynesyslabs/dacs/rails";
+import {
+  DemosAdapter,
+  createFsDemosWriteJournal,
+} from "@kynesyslabs/dacs/substrate";
 
 const store = await createFsAp2BindingStore({
   dir: `${dacsStateDir}/ap2-settlements`,
 });
+// createAgent() returns Agent and does not expose the connected adapter.
+// DAHR status reads are wallet writes, so construct a DemosAdapter with its
+// own secret and durable journal, and connect it before proxyFetch.
+const substrate = new DemosAdapter({
+  rpc: demosRpc,
+  secret: demosWallet,
+  writeJournal: await createFsDemosWriteJournal({
+    dir: `${dacsStateDir}/ap2-demos-writes`,
+  }),
+});
+await substrate.connect();
 const stripe = createStripeAp2Integration({
   createCredential: stripePaymentIntentCreateRestrictedKey,
   statusCredential: stripePaymentIntentReadRestrictedKey,
   payeeId: stripeAccountId,
   currencyMinorUnits: 2,
-  substrate: agent.adapter,
+  substrate,
 });
 
 const progress = await advanceAp2Settlement({
