@@ -159,7 +159,8 @@ function assertStage(stage) {
  * debitOs, approvalRef, k1Rev, pinVersion, suspensionOf }`: `kind` is 'native-transaction' (never sent twice in a
  * stage), 'seller-create' or 'wire-request' (retained bytes may be sent again by a new pass);
  * `approvalRef` null or `{ revision() }` (null once the hold is gone); `k1Rev` null or `{ expected, current() }`.
- * `suspensions` is a createOperationSuspensions(); `suspensionOf` is absent or one or two other operation ids. A stop refusal (SUSPENSION_CAUSES; a stop-check timeout only at EB2) that a pass observes is recorded under the fence as the
+ * `suspensions` is a createOperationSuspensions(); `suspensionOf` is absent or one or two other operation ids.
+ * A stop refusal (SUSPENSION_CAUSES; a stop-check timeout only at EB2) that a pass observes is recorded under the fence as the
  * operation's suspension before the refusal leaves, or logged once as `seller-suspension:` on stderr when it cannot be. Each
  * `withFence` pass refuses `seller_stopped` (503, cause 'operation_suspended') while its operation or a `suspensionOf` id is
  * suspended, at its lane's bound or unreadable.

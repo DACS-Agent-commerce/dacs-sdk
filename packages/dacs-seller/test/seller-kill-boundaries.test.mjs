@@ -49,7 +49,7 @@ const { NEVER } = await import('./helpers/effect-boundary-fixture.mjs');
 const { DEFAULT_HISTORY_IO, MAX_RECORD_BYTES, createAppendOnlyLanes } = await import('../src/dacs/effect-history.mjs');
 const { WireError } = await import('@kynesyslabs/dacs/wire');
 const { MAX_SUSPENSION_RECORDS, suspensionState } = await import('../src/dacs/operation-suspension.mjs');
-const { killableListingWorld, itemsFor, storeOver, suspensionLines } = await import('./helpers/suspension-world.mjs');
+const { killableListingWorld, storeOver, suspensionLines } = await import('./helpers/suspension-world.mjs');
 const { authorizedControl } = await import('./helpers/seller-publish-listing.mjs');
 const { DRIVERS, PATH_OWNERS, SUSPENDED_OPERATION, SUSPENSION_LANE, applyPowerLoss, tracedIo, uncovered } = await import('./helpers/effect-path-owners.mjs');
 const { MONOTONIC_CLOCK, TEST_PASS_SESSION, testEffectBoundary, testRunCreate } = await import('./helpers/agent-signing.mjs');
@@ -1400,7 +1400,7 @@ test('the single path-owner table includes every suspension directory created by
     assert.deepEqual([refusal?.code, refusal?.problem], ['eb_history_unavailable', problem], label);
   }
   // The same problems through suspensionState for suspension lanes.
-  const laneCase = (records, steps = (lane) => ({})) => {
+  const laneCase = (records, steps = () => ({})) => {
     const directory = newDirectory();
     const lane = writeLane(directory, 'op-case', records);
     return problemsOf(directory, { io: { ...io, ...steps(lane) } });

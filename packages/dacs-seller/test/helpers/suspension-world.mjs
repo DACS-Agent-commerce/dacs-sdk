@@ -7,15 +7,12 @@ import { privateDataDirectory } from './seller-node-wallet-world.mjs';
 import { listingWorld, publishListing } from './seller-publish-listing.mjs';
 
 const { createStopCheck } = await import('../../src/kill-switch.mjs');
-const { createOperationSuspensions, suspensionState } = await import('../../src/dacs/operation-suspension.mjs');
+const { createOperationSuspensions } = await import('../../src/dacs/operation-suspension.mjs');
 
 const SUSPENSION_LINE = 'seller-suspension: ';
 
-/** The store over `dataDirectory`, for reading lanes back as a restarted host does; its clock is never read by a read. */
+/** The store over `dataDirectory`, as a restarted host opens it; its clock stamps a suspension only when one is written. */
 export const storeOver = (dataDirectory) => createOperationSuspensions({ dataDirectory, now: () => 0 });
-
-/** The `suspensionState` items of `dataDirectory` for `operationId`. */
-export const itemsFor = async (dataDirectory, operationId) => (await suspensionState(dataDirectory)).filter((item) => item.operationId === operationId);
 
 /**
  * Captures process.stderr while the test runs and resolves the `seller-suspension:` diagnostics written so far as parsed objects.

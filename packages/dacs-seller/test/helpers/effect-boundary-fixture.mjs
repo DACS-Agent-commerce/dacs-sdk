@@ -12,8 +12,8 @@ import { createOperationSuspensions, suspensionState } from '../../src/dacs/oper
 import { TEST_CONNECTION, authorityReader } from './wire-authority-fixture.mjs';
 
 export const FEE_CEILING_OS = String(WRITE_FEE_CEILING_OS);
-/** The wall-clock time, in milliseconds, a suspension records at the fake clock's zero. */
-export const SUSPENSION_TIME = 1_780_000_000_000;
+// The wall-clock time, in milliseconds, a suspension records at the fake clock's zero.
+const SUSPENSION_TIME = 1_780_000_000_000;
 export const SIGNED_BYTES = Uint8Array.from([1, 2, 3, 4, 5, 6, 7, 8]);
 export const NEVER = new Promise(() => {});
 
