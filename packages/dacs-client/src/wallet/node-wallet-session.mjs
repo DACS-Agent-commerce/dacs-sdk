@@ -368,14 +368,11 @@ function createEffectGate({ owner, expectedLocal, clock, qualify, passRequired, 
     passes.set(handle, Object.freeze({ fence, deadline, refreshAuthority, finalStop, synchronousChecks: Object.freeze(checks), feeCeilingOs, context, onRequestRefusal }));
     return handle;
   };
-  // The current pass's request-refusal callback, or null outside a pass or for a pass without one; a pass that is not registered
-  // here or whose fence is no longer live refuses effect_pass_invalid.
+  // The current pass's request-refusal callback, or null: outside a pass, for a pass without one, and for a pass that is not
+  // registered here or whose fence is no longer live (that request was already refused, and its answer is returned unchanged).
   const currentPassRequestRefusal = () => {
-    const handle = scope.getStore();
-    if (handle === undefined) return null;
-    const current = passes.get(handle);
-    if (!(current && liveFence(current.fence))) fail('effect_pass_invalid');
-    return current.onRequestRefusal;
+    const current = passes.get(scope.getStore());
+    return current && liveFence(current.fence) ? current.onRequestRefusal : null;
   };
   const runInEffectPass = (handle, work) => {
     if (typeof work !== 'function') fail('invalid_params');
