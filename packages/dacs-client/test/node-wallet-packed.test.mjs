@@ -38,11 +38,67 @@ test('the packed client, dacs-node and core installed outside the checkout with 
   for (const name of ['createNodeSellerComposition', 'createHeldTransportFacade', 'createNodeObserver', 'isDevnetDemoTransport']) assert.ok(child.result.exports.includes(name));
 });
 
+test('the packed client subpath exposes the held createDevnetDeliveryTransport; while held, active rpc and recovery reject profile_not_admitted with node calls 0; missing admission or wrong SettlementEvidence or Deliverable policy and authority refuses before any write; the broad private source path remains unexported', t => {
+  const fixture = readFileSync(new URL('./helpers/tp1-node-fixture.mjs', import.meta.url), 'utf8');
+  const nodeSource = fixture.slice(fixture.indexOf('export function scriptedNode()'), fixture.indexOf('export async function world')).replace('export ', '');
+  const child = runFreshChild(t, `
+    import assert from 'node:assert/strict';
+    import {writeFileSync} from 'node:fs';
+    const entry = await import('@kynesyslabs/dacs-client/wallet/devnet-delivery-transport');
+    assert.deepEqual(Object.keys(entry), ['TP1_DELIVERY_SOURCE_OPTIONS', 'createDevnetDeliveryTransport']);
+    const api = await import('@kynesyslabs/dacs-client/node-wallet');
+    const {bindTp1Profile, TP1_APPROVED_IDENTITY_RECORD} = await import('@kynesyslabs/dacs/wire');
+    const T0=1793102400000, ok=response=>({result:200,response,require_reply:false,extra:null});
+    ${nodeSource}
+    const node=scriptedNode(), owner=api.createNodeTransportOwner({endpoint:'https://rpc.example.invalid/',transportAuthority:'vector-authority',fetchImpl:node.fetch});
+    const binding=await bindTp1Profile({record:TP1_APPROVED_IDENTITY_RECORD,local:owner.local,readAuthority:async scope=>({local:scope.local,chainIdentity:TP1_APPROVED_IDENTITY_RECORD.chainIdentity,provenance:'TEST-packed-authority',sessionId:scope.sessionId,participants:[]})});
+    const rows=new Map(), journal={get:async k=>rows.get(k)??null,put:async(k,v)=>rows.set(k,structuredClone(v)),entries:async()=>[...rows],withWalletLock:async(k,work)=>work()};
+    const boundaryCalls=[];
+    const boundary=Object.fromEntries(['holdFence','withOperation','signPass','dispatchPass','signAuthentication'].map(name=>[name,async()=>{boundaryCalls.push(name); throw new Error('boundary reached');}]));
+    // The package is held: no admission hook is installed in this install.
+    const admission={binding,currentLocal:owner.currentLocal};
+    const {profile,local}=binding;
+    const settlementPublication={artifactKind:'SettlementEvidence',authority:'TEST-seller-settlement',phase:'pay-dem',phaseIndex:2,policy:api.DEVNET_SETTLEMENT_POLICY,railId:'demos-native:DEM'};
+    const deliveryPublication={artifactKind:'Deliverable',authority:'TEST-seller-delivery',phase:'deliver-storage-program',phaseIndex:3,policy:api.DEVNET_DELIVERY_POLICY};
+    const options={expected:{network:TP1_APPROVED_IDENTITY_RECORD.network,chainIdentity:profile.chainIdentity,pinVersion:profile.pinVersion,endpoint:local.endpoint,transportAuthority:local.transportAuthority},
+      transportOwner:owner,journal,boundary,fetchImpl:owner.fetchImpl,settlementPublication,deliveryPublication,authorityBinding:binding};
+    const before={calls:node.calls.length,rows:rows.size};
+    const delivery=entry.createDevnetDeliveryTransport({admission,...options});
+    assert.ok(Object.isFrozen(delivery));
+    assert.equal(api.isDevnetSettlementTransport(delivery),true);
+    assert.equal(api.isDevnetDemoTransport(delivery),false);
+    assert.equal(delivery.deliveryPublication.policy,api.DEVNET_DELIVERY_POLICY);
+    for (const name of ['rpc','recoverStorageWrite']) await assert.rejects(delivery[name]({}),{code:'profile_not_admitted'},name);
+    const refusedBeforeWrite=[
+      [{...options},/admission_required/],
+      [{admission:{binding},...options},/admission_required/],
+      [{admission,...options,settlementPublication:{...settlementPublication,policy:'TEST-other-policy'}},/SettlementEvidence publication policy/],
+      [{admission,...options,settlementPublication:{...settlementPublication,authority:'unlabelled-settlement-authority'}},/SettlementEvidence publication policy/],
+      [{admission,...options,deliveryPublication:{...deliveryPublication,policy:'TEST-other-policy'}},/Deliverable publication policy/],
+      [{admission,...options,deliveryPublication:{...deliveryPublication,authority:'unlabelled-delivery-authority'}},/Deliverable publication policy/],
+    ];
+    for (const [input,message] of refusedBeforeWrite) assert.throws(()=>entry.createDevnetDeliveryTransport(input),{name:'TypeError',message});
+    assert.deepEqual({calls:node.calls.length,rows:rows.size,boundary:boundaryCalls},{...before,boundary:[]});
+    const refused=[];
+    for (const path of ['src/wallet/devnet-native-transport.mjs', 'src/wallet/devnet-delivery-transport.mjs', 'wallet/devnet-native-transport']) {
+      await assert.rejects(import('@kynesyslabs/dacs-client/' + path), {code: 'ERR_PACKAGE_PATH_NOT_EXPORTED'}, path);
+      refused.push(path);
+    }
+    await delivery.close(); owner.close();
+    writeFileSync('result.json', JSON.stringify({refused: refused.length}));
+  `, [], { directory: installed.app });
+  assert.equal(child.status, 0, child.stderr);
+  assert.equal(child.stdout, '');
+  assert.equal(childOwnStderr(child.stderr), '');
+  assert.deepEqual(child.result, { refused: 3 });
+});
+
 test('in a fresh child in the consumer directory, the packed node-wallet entry constructs a wallet from a generated valid mnemonic, completes an offline native-send control and writes nothing to stdout or stderr', t => {
   const { app } = installed;
   for (const name of ['purchase-admission-hook.mjs', 'purchase-admission-double.mjs']) cpSync(new URL('./helpers/' + name, import.meta.url), join(app, name));
   const fixture = readFileSync(new URL('./helpers/tp1-node-fixture.mjs', import.meta.url), 'utf8');
   const nodeSource = fixture.slice(fixture.indexOf('export function scriptedNode()'), fixture.indexOf('export async function world')).replace('export ', '');
+  const recordedReads = readFileSync(new URL('./helpers/tp1-node-recorded-reads.json', import.meta.url), 'utf8');
   const child = runFreshChild(t, `
     import assert from 'node:assert/strict';
     import {writeFileSync} from 'node:fs';
@@ -54,6 +110,7 @@ test('in a fresh child in the consumer directory, the packed node-wallet entry c
     const api = await import('@kynesyslabs/dacs-client/node-wallet');
     const {bindTp1Profile, TP1_APPROVED_IDENTITY_RECORD} = await import('@kynesyslabs/dacs/wire');
     const T0=1793102400000, ok=response=>({result:200,response,require_reply:false,extra:null});
+    const recordedReads=${recordedReads};
     ${nodeSource}
     const node=scriptedNode(), owner=api.createNodeTransportOwner({endpoint:'https://rpc.example.invalid/',transportAuthority:'vector-authority',fetchImpl:node.fetch});
     const binding=await bindTp1Profile({record:TP1_APPROVED_IDENTITY_RECORD,local:owner.local,readAuthority:async scope=>({local:scope.local,chainIdentity:TP1_APPROVED_IDENTITY_RECORD.chainIdentity,provenance:'TEST-packed-authority',sessionId:scope.sessionId,participants:[]})});

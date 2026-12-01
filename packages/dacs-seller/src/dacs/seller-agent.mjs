@@ -225,7 +225,7 @@ export function buildReport({ agreement, listing, settlementId }) {
 // when the seller durably admitted exactly that context request for the job.
 // What the agent needs of the kit's one challenge ledger (the transport store's `challenges`).
 const CHALLENGE_LEDGER_METHODS = Object.freeze(['retained', 'jobBinding']);
-export async function createSellerAgent({ effectSigner, integritySigner, readOnlyAnswerSigner, effectBoundary, listing, anchors, observeDemosTransfer, now = () => Date.now(), durableDirectory, agreementAnchor = null, nativePaymentEvidence = null, demDeliveryContext = null, nativeDemDelivery = null, nativeArtifactAnchor = null, deliverableProducer = null, deliverySchemaVerifier = null, maxJobs = DEFAULT_SELLER_MAX_JOBS, jobSlotReleased, deliveryEvidenceEnabled = false, buyerAccess = null, readIssued = null, vetMode: vetModeOption, commitOnSignature = false, signatureBuyer = null, signatureCommitmentReady = null, contextRequest = null, closedBootstrapGate = null, railAuthority = null, sessionAdmission = null, challengeLedger = null, reconcilePaymentEvidence = null, resumeDeliverableCreate = null, simulatedFixture = false, receiptFeeCeilings = null }) {
+export async function createSellerAgent({ effectSigner, integritySigner, readOnlyAnswerSigner, effectBoundary, listing, anchors, observeDemosTransfer, afterPaymentObservation = null, now = () => Date.now(), durableDirectory, agreementAnchor = null, nativePaymentEvidence = null, demDeliveryContext = null, nativeDemDelivery = null, nativeArtifactAnchor = null, deliverableProducer = null, deliverySchemaVerifier = null, maxJobs = DEFAULT_SELLER_MAX_JOBS, jobSlotReleased, deliveryEvidenceEnabled = false, buyerAccess = null, readIssued = null, vetMode: vetModeOption, commitOnSignature = false, signatureBuyer = null, signatureCommitmentReady = null, contextRequest = null, closedBootstrapGate = null, railAuthority = null, sessionAdmission = null, challengeLedger = null, reconcilePaymentEvidence = null, resumeDeliverableCreate = null, simulatedFixture = false, receiptFeeCeilings = null }) {
   assertKitOperationAdmitted('createSellerAgent');
   if (!Number.isSafeInteger(maxJobs) || maxJobs < 1) throw new TypeError('maxJobs must be a positive safe integer');
   commitOnSignature = commitOnSignatureConfig(commitOnSignature);
@@ -581,9 +581,10 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
   // address lock with nothing awaited before the CREATE intent), as its
   // authorizeSigning hook (run by the wallet after its approval wait, right
   // before it signs), or just before a wallet or delivery call. A holder that
-  // lost its job's row before the wallet signs signs and sends nothing. A row
-  // lost after the signature is not checked again: the wallet still confirms
-  // and broadcasts that signed CREATE.
+  // lost its job's row before the wallet signs signs and sends nothing. In a
+  // job's CREATE pass (jobCreatePass below) the check is asked last before the
+  // signature and again before each transmission, so a row lost after signing
+  // stops any later send of that CREATE.
   const transportAuthority = new AsyncLocalStorage();
   const heldFor = (jobId) => {
     const transport = transportAuthority.getStore();
@@ -2108,13 +2109,20 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
   // it would leave the authenticated transport fenced as uncertain with no
   // retained work for its read-only reconciliation to reduce, so the paid
   // order could never be delivered. A durable checkpoint keeps throwing.
+  // The claim intake's observer for one job: with the host's callback, the intake waits for it after the observation and before
+  // its settlement claim; a callback that rejects makes the observation fail. The later re-checks and the readback are not wrapped.
+  const observeForClaim = (jobId) => (afterPaymentObservation === null ? nativeEvidence.observeDemosTransfer : async (txHash) => {
+    const observation = await nativeEvidence.observeDemosTransfer(txHash);
+    await afterPaymentObservation({ jobId, txHash, observation });
+    return observation;
+  });
   async function startNativePaymentEvidence({ session, jobId, hash, payerPayingKey }) {
     let step = 'commitment-readback', paymentVerified = false;
     try {
       await commit({ jobId }, { readbackOnly: true });
       const terms = agreementTerms(session.agreement);
       step = 'payment-intake';
-      const intake = await verifySellerPaymentIntake({ jobId, phaseIndex: terms.paymentPhaseIndex, railId: terms.rail, payerPayingKey, receipt: { kind: 'pay-dem', txHash: hash } }, { ...intakeDepsFor(jobId), observeDemosTransfer: nativeEvidence.observeDemosTransfer });
+      const intake = await verifySellerPaymentIntake({ jobId, phaseIndex: terms.paymentPhaseIndex, railId: terms.rail, payerPayingKey, receipt: { kind: 'pay-dem', txHash: hash } }, { ...intakeDepsFor(jobId), observeDemosTransfer: observeForClaim(jobId) });
       if ([...settlementJobs].some(([id,claims]) => claims.has(jobId) && !hasSettlementCredit(id,jobId))) return { answer: { status: 'indeterminate', reason: 'settlement-collision' } };
       if (intake.disposition !== 'verified' || !['claim', 'already-claimed'].includes(intake.fulfilment)) return { answer: { status: intake.disposition === 'indeterminate' ? 'indeterminate' : 'rejected', reason: intake.reason } };
       paymentVerified = true;
@@ -2403,7 +2411,12 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     // Read-only copies of this seller's own authenticated durable sessions, for
     // an operator whose seller policy and resume pass read seller records
     // (sellerApproval.purchaseSource "seller"). Synchronous; never signs or reads the chain.
-    durableSessionOf: durable ? (jobId) => sessionView(durable.loadSession(jobId)) : undefined,
+    // The copy of an existing session carries `settlementBound`, read from the settlement table on each call: true once a
+    // settlement is bound to the job, even before the session holds its payment work. It is never stored in the session.
+    durableSessionOf: durable ? (jobId) => {
+      const session = sessionView(durable.loadSession(jobId));
+      return session && { ...session, settlementBound: durable.settlementBoundTo(jobId) };
+    } : undefined,
     // Whether this seller retains payment work for exactly this claim (its
     // transaction and payer): the transport then never releases the claim's
     // effect as one that started nothing. Synchronous and read only. Throws

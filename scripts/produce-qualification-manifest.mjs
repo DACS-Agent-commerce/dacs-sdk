@@ -23,10 +23,12 @@ export class QualificationEvidenceError extends Error {
   }
 }
 
-/** The file operations the publisher uses, bound to `node:fs/promises`. `open` returns a handle with
- * `close()`; `readFile(path, maxBytes)` returns at most `maxBytes` bytes of a regular file. */
+/** The file operations the publisher and the node record reader use, bound to `node:fs/promises`.
+ * `open` returns a handle with `close()`; `lstat` does not follow a link at the leaf; `readFile(path,
+ * maxBytes)` returns at most `maxBytes` bytes of a regular file. */
 export const nodeEvidenceFs = {
   open: (path, flags) => fsPromises.open(path, flags),
+  lstat: (path) => fsPromises.lstat(path),
   write: (handle, bytes) => handle.writeFile(bytes),
   fsync: (handle) => handle.sync(),
   link: (existing, path) => fsPromises.link(existing, path),

@@ -144,7 +144,7 @@ test('one table drives every directory created by this adapter under dataDirecto
 
 test('initHistory reports a failed sync with the directory in its message and the filesystem error as cause and code', async (t) => {
   const missing = join(newDirectory(t), 'effects');
-  const io = { ...DEFAULT_HISTORY_IO, mkdir: async () => {} };
+  const io = { ...DEFAULT_HISTORY_IO, mkdir: async () => {}, chmod: async () => {} };
   await assert.rejects(initHistory(missing, io), (error) => error.message.includes(missing) && error.cause?.code === 'ENOENT' && error.code === 'ENOENT' && error.syscall === undefined && error.path === undefined);
 });
 

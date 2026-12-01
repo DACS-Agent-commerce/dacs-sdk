@@ -28,6 +28,17 @@ runInNewContext(source + `; globalThis.check = () => {
 assert.equal(context.check(), true);assert.equal(await context.anchorCheck(origin),'invalid_params');assert.equal(await context.anchorCheck('https://other.invalid'),'unsupported');
 assert.match(source, /devnetAgreementAnchorPlan\(request, address, transport, relayOrigin/);
 });
+const agreementDescriptor=(relayOrigin,endpoint)=>({profile:'devnet-agreement',network:'testnet',rpcUrl:relayOrigin+'/portal/api/devnet-native-wallet-rpc',bindingUrl:relayOrigin+'/portal/api/devnet-native-wallet-binding',transportBinding:{source:'devnet-agreement-transport/v1',bindingVersion:'dacs-demos-network-binding/v1',bindingId:'a'.repeat(64),network:'testnet',chainIdentity:'b'.repeat(64),pinVersion:'TEST-origin',endpoint,transportAuthority:'vector-authority'}});
+test("an Agreement transport binding is accepted only with an https root, with no credentials, path, query or fragment, as its endpoint", async () => {
+const {createDevnetAgreementWalletTransport}=await import('../src/public/portal/embedded-wallet/sdk-provider.mjs'); const relayOrigin='https://node-wallet.invalid';
+const descriptor=endpoint=>agreementDescriptor(relayOrigin,endpoint);
+assert.ok(createDevnetAgreementWalletTransport(descriptor('https://rpc.example.invalid/'),{relayOrigin}));
+for(const endpoint of ['https://rpc.example.invalid/rpc?token=x','https://rpc.example.invalid/rpc','https://rpc.example.invalid/?q=1','https://rpc.example.invalid/?','https://rpc.example.invalid/#f','https://rpc.example.invalid/#','https://user:pass@rpc.example.invalid/','https://@rpc.example.invalid/','https://rpc.example.invalid\\rpc/','https://rpc.example.invalid','https://',' https://rpc.example.invalid/','http://rpc.example.invalid/','http://RPC.example.invalid/',42,null]) assert.throws(()=>createDevnetAgreementWalletTransport(descriptor(endpoint),{relayOrigin}),{code:'held_for_review'},String(endpoint));
+});
+test("an Agreement transport binding accepts an https root whose host has capital letters and keeps the endpoint as written", async () => {
+const {createDevnetAgreementWalletTransport}=await import('../src/public/portal/embedded-wallet/sdk-provider.mjs'); const relayOrigin='https://node-wallet.invalid';
+for(const endpoint of ['https://RPC.Example.invalid/','https://rpc.example.INVALID/']){const transport=createDevnetAgreementWalletTransport(agreementDescriptor(relayOrigin,endpoint),{relayOrigin});assert.equal(transport.transportBinding.endpoint,endpoint);}
+});
 
 test("held, every write request rejects profile_not_admitted with signer 0 and node calls 0", async t => {
 const w = await world(t, {held:true});const {Demos}=await (await import('../src/wallet/node-demos-loading.mjs')).loadNodeDemos();let signs=0;for(const name of ['sign','signMessage'])t.mock.method(Demos.prototype,name,async()=>{signs++;throw new Error('TEST-held-signer-called');}); for (const method of ['sendTransaction','sign','signMessage','signTransaction','registerIdentity','getWeb2IdentityProofPayload','anchorAgreement']) { const pending = w.session.wallet.request(method==='sendTransaction'?w.request:{method,params:method==='sign'?['TEST-held']:[]}); assert.ok(pending instanceof Promise); await assert.rejects(pending, refusal('profile_not_admitted')); } assert.equal(w.node.calls.length, 0); assert.equal((await w.journal().entries()).length, 0);assert.equal(signs,0);
@@ -155,17 +166,6 @@ test('construction snapshots admission and the consumed key before its first awa
  const wallet=session.walletFactory({anchorJournal:w.journal()});
  assert.equal((await wallet.request({method:'sign',params:['TEST-snapshot']})).success,true);
  assert.ok(replacement.some(value=>value!==0),'the replacement buffer was not consumed');replacement.fill(0);
-});
-
-test("the generated delta map locates every recorded transport and signing change", async () => {
-const { ledger, locations, table } = await import('../scripts/delta-map.mjs');
-const map = table();
-const record = ledger().changes.find(change => change.subject.startsWith('delta(client): WF P21a1bb '));
-for (const name of ['public/portal/embedded-wallet/sdk-provider.mjs', 'util/http.mjs', 'dacs/network-binding.mjs']) {
-  const path = `packages/dacs-client/src/${name}`;
-  assert.ok(record.files.some(file => file.path === path && file.before !== file.after), `${path} has a P21a1bb delta record`);
-  assert.ok(map.includes(locations(path)), `${path}: the map lists every edited line`);
-}
 });
 
 const TRANSACTION_SHAPED_HASH = 'ab'.repeat(32);

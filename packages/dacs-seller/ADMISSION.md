@@ -252,6 +252,23 @@ Capacity lookup work is bounded by retained rows with indexed effect/job referen
 The host supplies participant enrollment through `participantImplementations`; this package supplies none. The pair from `createNodeAuthorityReader`
 decides the connection scope alone; the staged seller reader's `readParticipantEvidence({ claim, sessionId, signal })` reads the enrollment on every job read.
 
+The wallet-session port's `sessionAdmission.admit` reads the same host source on every call and admits a buyer only with exactly one current,
+unrevoked enrollment with evidence, on the bound profile and the TP-1 module tuple. A buyer with more than one enrollment entry for this seller
+and Listing, for example a revoked entry and a later re-enrollment, is refused; re-enrollment is planned for a later release.
+
+The port's chain readers refuse `wallet_session_not_finalized` before finalization, `wallet_session_closed` after a close and `reader_input_missing`
+without the option they read (`participantImplementations` for `admit`, `sessionOf` for `observePayment`). A failed admission read refuses
+`session_admission_unavailable`. The Listing's revocation marker is read from the chain, and no read can prove that a marker is absent: a missing
+or unauthenticated marker is unavailable and refuses `session_admission_unavailable`, so an unrevoked Listing is not admitted until revocation
+absence can be proven. A name-index search or a 404 is never taken as absence. With the operator's pinned finality checkpoint
+(`trustedFinality`), the reader also asks the node for the storage proof of an authenticated marker's address and for its finalized head,
+through the bound connection, each reply at most 64 KiB and both within 1.5 seconds. It checks the proof and head against the pinned
+checkpoint and reports the verdict through the port's `diagnostics` sink (`revocation_proof_present`, or `revocation_proof_unproven` with its
+cause). The verdict changes no surface, so no proof reply can admit a Listing, and an absent marker is still never admitted. A verdict is
+reported only when the caller of `createSellerWalletSession` passes both the pin and the sink. Without
+the pin, or on a node without the proof method, neither read admits anything either: a missing marker refuses 503, and a revoked marker
+that reads back and verifies refuses 409. `observePayment` refuses `payment_unverified` whenever it cannot prove the payment verified or absent.
+
 Run the seller checks from the repository root after building the core:
 
 ```sh
@@ -267,24 +284,21 @@ blocked by unresolved custody/issuance dependencies and the supersession restart
 vector (`wallet_journal_conflict`). This stack has no complete seller-suite pass.
 Use focused affected files during development; CI runs the complete seller set.
 
-Native publication requires `pins.deployment` at a supported node source commit,
-`61b8e75aa8db5e408c49e1c3a89db4d673f45578` or
-`e6af8f4023fa4e77f482503dae97f1ca00834bf9` (`QUALIFIED_NODE_COMMITS` and the fee,
-nonce, broadcast and confirmation profile in deployment-qualification.mjs), a clean build marker,
-an artifact SHA-256, and qualification of fee, nonce, broadcast and confirmation
-operations. The trusted source capability must independently
-verify that exact pin through `verifyDeployment`. No live artifact is currently
-supplied by this package; absent or dirty deployment evidence refuses before
-intent creation or a wallet request.
+Native publication requires a qualified serving node build (`deployment-qualification.mjs`): the
+evidence the wallet's required `readDeploymentEvidence({ signal })` answers (eight keys, from `dirty`
+to `observedAt`) must match a reviewed `QUALIFIED_NODE_BUILDS` entry, the bound endpoint and chain, the
+four write operations and the age bound, and the node's `getNetworkInfo` version must be the entry's.
+A refusal is `deployment_unqualified` with `node_build_unverified`, `_drift`, `_unavailable` or `_timeout`.
 
 Native CREATE preparation requires the source capability's
 `withWalletNonceLock({owner, network, chainIdentity}, work)`. The source must hold
 one durable atomic lane across nonce reads, reservations and wallet outcomes for
 **every** writer of that wallet, including writers with separate journals. A
 source without this capability refuses new CREATEs with `nonce_lane_unavailable`.
-This package supplies no wallet nonce lane and no deployment qualification
-for this contract; the operator's wallet must. Retained recovery rechecks deployment
-qualification and permits at most one unchanged resend per original transaction;
+This package supplies no wallet nonce lane for this contract; the operator's wallet must.
+It supplies the reviewed-build check (`QUALIFIED_NODE_BUILDS`, `readDeploymentEvidence`,
+the wallet's `qualify`), which retained recovery runs as a preflight and again in the
+effect gate, and permits at most one unchanged resend per original transaction;
 an uncertain resend remains held for authenticated readback.
 Definitively rejected CREATEs remain rejected during retained reads and retries,
 including after restart, and are never resent. Their nonce may be used by a

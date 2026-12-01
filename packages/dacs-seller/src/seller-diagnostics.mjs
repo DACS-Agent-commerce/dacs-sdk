@@ -14,13 +14,25 @@ const DIAGNOSTIC_CODES = new Set([
   // The refusals of the effect pass a Vet signature runs in, which a failed Vet step keeps.
   'kit_operation_guard_off', 'seller_stopped', 'stop_check_failed', 'stop_check_invalid', 'stop_check_timeout', 'tp1_participant_refused', 'tp1_authority_timeout',
   'tp1_local_binding_changed', 'tp1_fence_timeout', 'context_admission_closed', 'effect_pass_invalid', 'eb_sign_timeout',
+  // A change in what the KILL check observed (kill-switch.mjs).
+  'seller_stop_observed',
+  // The Listing publication command and its records (cli/listing-publish.mjs), and the effect history it reads.
+  'seller_state_locked', 'listing_publication_unconfirmed', 'listing_already_published', 'listing_records_disagree', 'listing_stage_conflict',
+  'listing_durability_failed', 'listing_publication_unresolved', 'eb_history_unavailable', 'eb_persist_failed',
+  // The revocation proof verifier's verdict on a node's storage proof of an authenticated marker (node-chain-readers.mjs).
+  'revocation_proof_present', 'revocation_proof_unproven',
 ]);
 const CONTEXT_VALUES = Object.freeze({
   role: ['buyer', 'seller'],
-  detail: ['owner-permissions', 'not-private', 'not-canonical'],
+  detail: ['owner-permissions', 'not-private', 'not-canonical',
+    'listing-invalid', 'read-failed', 'absent', 'not-final', 'mismatch', 'reference-differs', 'history-unavailable'],
   operation: ['release', 'deletion'],
   category: ['transient', 'permanent', 'counterparty', 'substrate'],
   writerCause: ['conflict', 'binding-changed', 'denied', 'rejected', 'indeterminate', 'invalid', 'closed', 'not-pending', 'capacity', 'busy', 'failed'],
+  stopCause: ['kill-present', 'kill-unreadable', 'data-directory-not-directory', 'data-directory-unreadable'],
+  fsCode: ['EACCES', 'EPERM', 'EIO', 'ELOOP', 'ENAMETOOLONG', 'ENOTDIR', 'ENOENT', 'other'],
+  proofCause: ['input_invalid', 'trust_pin_invalid', 'chain_mismatch', 'proof_malformed', 'checkpoint_mismatch', 'finality_unproven', 'head_mismatch',
+    'proof_invalid', 'marker_address_determinism_unresolved', 'marker_mismatch'],
 });
 
 /**

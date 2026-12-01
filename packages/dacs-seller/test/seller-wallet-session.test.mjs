@@ -11,9 +11,11 @@ import { entropyToMnemonic } from '@scure/bip39';
 import { wordlist } from '@scure/bip39/wordlists/english.js';
 import { SELLER_FULFILMENT_VET_MODES } from '@kynesyslabs/dacs';
 import { agreementRequest } from '../../dacs-client/test/helpers/tp1-node-fixture.mjs';
-import { ARTIFACT_JOURNAL, COMPOSITION_JOURNAL, T0, api, finalization, jsonResponse, keyRecordBytes, ok, privateDataDirectory, replayNode, sellerPublications,
-  setPurchaseAdmission, spyTransactionSignatures } from './helpers/seller-node-wallet-world.mjs';
+import { shippedBuildEvidence } from './helpers/shipped-build-evidence.mjs';
+import { ARTIFACT_JOURNAL, COMPOSITION_JOURNAL, ENDPOINT, T0, api, evidenceInput, finalization, jsonResponse, keyRecordBytes, ok, privateDataDirectory, replayNode, replyTo,
+  sellerPublications, setPurchaseAdmission, spyTransactionSignatures } from './helpers/seller-node-wallet-world.mjs';
 import { allZero, createSellerWalletSession, portOptions, walletSessionWorld } from './helpers/seller-wallet-session-world.mjs';
+import { heldOperator, manualSellerApproval, PAYMENT_EVIDENCE_JOURNAL } from './helpers/payment-evidence-test-journals.mjs';
 
 const guard = await import('../src/kit-operation-guard.mjs');
 const { createEffectBoundary, effectBoundaryBinding } = await import('../src/dacs/effect-boundary.mjs');
@@ -25,15 +27,18 @@ const { contextHostFixture } = await import('./helpers/host-context-client.mjs')
 const { anchorOptions, importSpiedWalletSession } = await import('./helpers/artifact-anchor-spy.mjs');
 const { isSellerCreatePass } = await import('../src/devnet-demo/create-pass.mjs');
 const CRASH_CHILD = new URL('./helpers/seller-wallet-session-crash-child.mjs', import.meta.url);
+const { default: Database } = await import('better-sqlite3');
 
-const PORT_MEMBERS = ['authority', 'connectionAuthority', 'artifactAnchor', 'runCreate', 'finalize', 'close'];
+const PORT_MEMBERS = ['authority', 'connectionAuthority', 'sessionAdmission', 'readCommitmentReceipt', 'observePayment', 'artifactAnchor', 'runCreate', 'finalize', 'close'];
 const SESSION_MEMBERS = ['effectPass', 'runInEffectPass', 'walletFactory', 'transport', 'acquireConnectionFence', 'address', 'observer', 'artifactJournal',
-  'paymentEvidence', 'readBalance', 'close'];
+  'paymentEvidence', 'nativePaymentEvidence', 'endApprovalWaits', 'readBalance', 'close'];
 const ANCHOR_METHODS = ['publish', 'read', 'readRetained', 'retainedSignedCreate', 'hasIntent', 'verifyReceipt'];
 const PASS_WINDOW_MS = 10_000;
 const AUTHORITY_DEADLINE_MS = 10_000;
 const JOB_ID = '01M5YKPJG0248H248H248H248H';
 const OTHER_CHAIN = 'd'.repeat(64);
+// Plain http carries no authentication, so a signing session refuses it.
+const PLAIN_ENDPOINT = 'http://rpc.example.invalid/';
 const SECOND_MNEMONIC = entropyToMnemonic(new Uint8Array(32).fill(4), wordlist);
 const BOUNDARY_CLOCK = Object.freeze({ now: () => 0, after: () => () => {} });
 // The only node reads the stage-one capability sends: the binding check's.
@@ -64,7 +69,7 @@ const boundaryOver = (binding, directory) => createEffectBoundary({ stopped: () 
   history: createEffectHistory({ dataDirectory: directory }), clock: BOUNDARY_CLOCK });
 
 // The input the host's stages give the port's finalize, for `world`, with `changes`.
-const finalizeInput = (world, changes = {}) => ({ binding: world.stages.binding, stopped: async () => false, feeCeilingOs: finalization.feeCeilingOs, stateLock: world.lock,
+const finalizeInput = (world, changes = {}) => ({ binding: world.stages.binding, stopped: () => false, feeCeilingOs: finalization.feeCeilingOs, stateLock: world.lock,
   dataDirectory: world.directory, ...changes });
 
 // A fresh port over `directory` finalizes once the first world's lock is released: the journals a refused finalize opened were closed.
@@ -210,7 +215,9 @@ test('the finalized session\'s pass needs a live fence from its own owner: a rel
 
 test('after finalization the port\'s artifactAnchor is the anchor composed over the finalized session: its writer, authority, source and Vet mode are unchanged from before finalization and match the session\'s address and declared publication; a Listing publish whose signing check is not a function refuses not-authorized and one with a signing check or without refuses deployment_unqualified, and a job\'s retained read with the default buyer access refuses buyer_access_closed, each before any artifact read, storing no intent and signing and sending nothing', async (t) => {
   const signatures = await spyTransactionSignatures(t.mock);
-  const world = await walletSessionWorld(t);
+  // The host's deployment evidence names a commit no reviewed build has, so the publish preflight refuses.
+  const unreviewed = () => ({ ...shippedBuildEvidence({ endpoint: ENDPOINT, observedAt: T0 }), commit: 'c'.repeat(40) });
+  const world = await walletSessionWorld(t, { options: { readDeploymentEvidence: unreviewed } });
   const anchor = world.port.artifactAnchor;
   const before = staticsOf(anchor);
   assert.deepEqual(before, { source: 'dacs-devnet-demo-native-artifacts/v1', authority: sellerPublications().demoArtifactPublication.authority, writer: world.signer.claim,
@@ -325,7 +332,7 @@ test('startSellerHost finalizes the production port under the state lock and han
   const node = replayNode();
   const port = createSellerWalletSession(await portOptions(node, async () => keyRecordBytes()));
   assert.notEqual(f.config.listing.seller.identity.presentedBy, port.artifactAnchor.writer, 'the fixture Listing\'s seller is not the port\'s key');
-  const refused = await refusalOf(f.start({ walletSession: port, artifactAnchor: port.artifactAnchor }));
+  const refused = await refusalOf(f.start({ walletSession: port, artifactAnchor: port.artifactAnchor, nativePaymentEvidence: undefined, reconcilePaymentEvidence: undefined }));
   assert.ok(refused instanceof TypeError, `the agent refuses the anchor's writer: ${refused?.stack}`);
   assert.match(refused.message, /belongs to another seller/, 'refused at the agent\'s writer check');
   const entries = readdirSync(f.dataDirectory);
@@ -336,7 +343,33 @@ test('startSellerHost finalizes the production port under the state lock and han
   assert.throws(() => port.authority.claim(), { code: 'wallet_session_closed' });
 });
 
-test('createSellerWalletSession refuses an unknown option and a missing or malformed signer, loadKeyRecord or demo artifact publication authority with a TypeError naming the option, before any node read, key load or file', async () => {
+test('with the production wallet session the host refuses operator-supplied payment-evidence options with a TypeError before the lock, admits them left out and finalizes the port under the lock, and with any other walletSession still requires both from one journal', async (t) => {
+  const f = await contextHostFixture(t);
+  const node = replayNode();
+  const port = createSellerWalletSession(await portOptions(node, async () => keyRecordBytes()));
+  t.after(() => port.close());
+  const production = { walletSession: port, artifactAnchor: port.artifactAnchor };
+  const productionRefusal = { name: 'TypeError', message: 'with the production walletSession, the payment-evidence journal is the session\'s: do not pass nativePaymentEvidence or reconcilePaymentEvidence' };
+  for (const pair of [{ reconcilePaymentEvidence: undefined }, { nativePaymentEvidence: undefined }, {}]) {
+    await assert.rejects(f.start({ ...production, ...pair }), productionRefusal, `refused with ${JSON.stringify(Object.keys(pair))} left out`);
+    assert.deepEqual({ calls: node.calls.length, entries: readdirSync(f.dataDirectory) }, { calls: 0, entries: [] }, 'refused before any node read, the lock or a file');
+  }
+  await assert.rejects(f.start({ walletSession: port }), /artifactAnchor must be walletSession\.artifactAnchor/, 'the anchor check stays first');
+
+  await assert.rejects(f.start({ nativePaymentEvidence: undefined }), { name: 'TypeError', message: 'the seller host requires nativePaymentEvidence' });
+  await assert.rejects(f.start({ reconcilePaymentEvidence: undefined }), { name: 'TypeError', message: 'the seller host requires reconcilePaymentEvidence' });
+  await assert.rejects(f.start({ nativePaymentEvidence: undefined, reconcilePaymentEvidence: undefined }),
+    { name: 'TypeError', message: 'the seller host requires nativePaymentEvidence, reconcilePaymentEvidence' });
+  await assert.rejects(f.start({ reconcilePaymentEvidence: async () => ({ status: 'unsigned' }) }), /only from one createPaymentEvidenceWalletJournal/);
+
+  setPurchaseAdmission('testnet-tp1');
+  t.after(() => setPurchaseAdmission('held'));
+  const refused = await refusalOf(f.start({ ...production, nativePaymentEvidence: undefined, reconcilePaymentEvidence: undefined }));
+  assert.match(refused?.message ?? '', /belongs to another seller/, `left out, the options pass and the agent's writer check refuses: ${refused?.stack}`);
+  assert.ok(readdirSync(f.dataDirectory).includes(COMPOSITION_JOURNAL), 'finalize built the wallet under the lock');
+});
+
+test('createSellerWalletSession accepts a participantImplementations source and a sessionOf function, and refuses an unknown option and a missing or malformed signer, loadKeyRecord or demo artifact publication authority with a TypeError naming the option, before any node read, key load or file', async () => {
   const node = replayNode();
   let keyLoads = 0;
   const valid = await portOptions(node, async () => { keyLoads += 1; return keyRecordBytes(); });
@@ -357,6 +390,20 @@ test('createSellerWalletSession refuses an unknown option and a missing or malfo
     if (options.loadKeyRecord === undefined) delete options.loadKeyRecord;
     assert.throws(() => createSellerWalletSession(options), (error) => error instanceof TypeError && error.message.includes(name), name);
   }
+  const accepted = createSellerWalletSession({ ...valid, participantImplementations: { entriesFor: () => [] }, sessionOf: () => null });
+  await accepted.close();
+  assert.deepEqual({ calls: node.calls.length, keyLoads }, { calls: 0, keyLoads: 0 });
+});
+
+test('trusted finality accepts only an absent or plain object option before finalization', async () => {
+  const node = replayNode();
+  let keyLoads = 0;
+  const valid = await portOptions(node, async () => { keyLoads += 1; return keyRecordBytes(); });
+  for (const trustedFinality of [undefined, {}, { checkpoint: { height: 1 }, source: 'TEST operator pin' }]) await createSellerWalletSession({ ...valid, trustedFinality }).close();
+  class OperatorPin { checkpoint = { height: 1 }; }
+  for (const trustedFinality of [null, [], 'TEST-pin', new OperatorPin()]) {
+    assert.throws(() => createSellerWalletSession({ ...valid, trustedFinality }), (error) => error instanceof TypeError && error.message.includes('trustedFinality'), String(trustedFinality));
+  }
   assert.deepEqual({ calls: node.calls.length, keyLoads }, { calls: 0, keyLoads: 0 });
 });
 
@@ -370,6 +417,31 @@ test('createSellerWalletSession refuses an endpoint that is not a canonical root
     assert.throws(() => createSellerWalletSession({ ...valid, ...changes }), { code: 'transport_mismatch' }, JSON.stringify(changes));
   }
   assert.deepEqual({ calls: node.calls.length, keyLoads }, { calls: 0, keyLoads: 0 });
+});
+
+test('a plain-http node root, even under the approved chain, is refused at construction with transport_mismatch before any node read or key load', async () => {
+  const node = replayNode();
+  let keyLoads = 0;
+  const valid = await portOptions(node, async () => { keyLoads += 1; return keyRecordBytes(); });
+  assert.throws(() => createSellerWalletSession({ ...valid, endpoint: PLAIN_ENDPOINT }), { code: 'transport_mismatch' });
+  assert.deepEqual({ calls: node.calls.length, keyLoads }, { calls: 0, keyLoads: 0 });
+});
+
+test('a node on another chain is refused at binding before any key load, and the failed binding closes the port and its transport owner', async (t) => {
+  const signatures = await spyTransactionSignatures(t.mock);
+  t.after(() => setPurchaseAdmission('held'));
+  const node = replayNode();
+  node.reply = otherChain;
+  let keyLoads = 0, port;
+  const loadKeyRecord = async () => { keyLoads += 1; return keyRecordBytes(); };
+  const createPort = (options) => (port = createSellerWalletSession(options));
+  await assert.rejects(walletSessionWorld(t, { node, createPort, options: { loadKeyRecord } }), { code: 'tp1_connection_unverified' });
+  assert.ok(node.reads.includes('getBlockByNumber'), 'the node was read for its chain');
+  assert.deepEqual({ keyLoads, signatures: signatures.length }, { keyLoads: 0, signatures: 0 });
+  assert.ok(port, 'the world built the port');
+  await assert.rejects(port.artifactAnchor.read({}), { code: 'wallet_session_closed' }, 'the failed binding closed the port');
+  await assert.rejects(port.finalize({}), { code: 'wallet_session_closed' }, 'a closed port cannot be finalized');
+  await assert.rejects(Promise.resolve().then(() => port.authority.context()), { code: 'transport_closed' }, 'the failed binding closed the transport owner too');
 });
 
 test('finalize refuses a binding whose authority is no longer current with tp1_connection_unverified, and one whose authority read stalls with tp1_authority_timeout at 10,000 ms but not at 9,999 ms, each before the key is loaded or an issuance journal opens', async (t) => {
@@ -498,4 +570,141 @@ test('a seller process killed after finalize opens the issuance journals and bef
   const answer = await inSessionPass(session, wallet, await agreementRequest({ session: { wallet }, node: restarted.node }));
   assert.equal(answer.success, true, JSON.stringify(answer));
   assert.deepEqual({ confirms: restarted.node.confirms.length, broadcasts: restarted.node.broadcasts.length, signatures: signatures.length }, { confirms: 1, broadcasts: 1, signatures: 1 });
+});
+
+// ---- The session's payment-evidence journal ----
+
+const KEPT_UNSENT = 'payment-evidence approvals have ended because the seller host or this journal is closing: this call did not send the signed, kept evidence CREATE; '
+  + 'it keeps the seller wallet reserved until it executes, and an authorized claim can send it';
+// An authorized ensureEvidence of the session's journal for the evidence `label`, written by the session's own address.
+const ensureOver = (session, label = 'a') => session.paymentEvidence.ensureEvidence({ ...evidenceInput({ wallet: session }, label), expectedJournalId: session.paymentEvidence.journalId,
+  authorize: () => true });
+const keptOf = (session, label = 'a') => session.paymentEvidence.readSignedProjection(evidenceInput({ wallet: session }, label));
+const transmissions = (node) => node.reads.filter((read) => read === 'confirmTx' || read === 'broadcastTx').length;
+// A finalized session in manual mode, whose operator holds every request until the test answers it.
+async function manualSession(t) {
+  const directory = privateDataDirectory(t), operator = heldOperator();
+  const world = await walletSessionWorld(t, { directory, options: { approvalMode: 'manual', approve: manualSellerApproval({ directory, operator: operator.operator, t }) } });
+  const { session } = await world.finalize();
+  return { world, session, operator };
+}
+// Starts an ensureEvidence of `session` and, once the operator holds its approval request, resolves `{ outcome }`: the call's
+// settled `{ value }` or `{ error }`, still pending.
+async function waitingForTheOperator({ session, operator }) {
+  const asked = operator.nextAsk();
+  const outcome = ensureOver(session).then((value) => ({ value }), (error) => ({ error }));
+  await asked;
+  return { outcome };
+}
+
+test('the finalized session builds its payment-evidence journal and consumer over the session\'s own passes; ending its approval waits ends a pending approval and refuses later ones while the journal stays open, and its close closes the journal and the wallet once', async (t) => {
+  const signatures = await spyTransactionSignatures(t.mock);
+  const world = await walletSessionWorld(t);
+  const { session } = await world.finalize();
+  assert.equal(session.nativePaymentEvidence.anchorEvidence, session.paymentEvidence.anchorEvidence, 'the consumer anchors with the session journal\'s own anchorEvidence');
+  assert.equal((await ensureOver(session)).status, 'submitted', 'with no test pass around it, the journal signs and sends in the session\'s own passes');
+  assert.deepEqual({ signatures: signatures.length, transmissions: transmissions(world.node), asked: world.options.approve.retained.prepared.length },
+    { signatures: 1, transmissions: 2, asked: 1 }, 'asked once, signed once, confirmed and broadcast once');
+  const closing = session.close();
+  await closing;
+  assert.equal(session.close(), closing, 'a second close returns the same promise');
+  for (const file of [PAYMENT_EVIDENCE_JOURNAL, COMPOSITION_JOURNAL]) {
+    const raw = new Database(join(world.directory, file), { timeout: 0 });
+    raw.exec('BEGIN IMMEDIATE; COMMIT');
+    raw.close();
+  }
+
+  // The worlds run one after another: each session is closed before the next one starts.
+  const manual = await manualSession(t);
+  const { outcome: pending } = await waitingForTheOperator(manual);
+  manual.session.endApprovalWaits();
+  assert.equal((await pending).error?.code, 'signer_reservation_uncertain', 'the pending approval ended without the operator\'s answer');
+  assert.equal(await keptOf(manual.session), null, 'nothing was kept, and the journal is still open');
+  const later = await refusalOf(ensureOver(manual.session));
+  assert.equal(later.code, 'operator_closing');
+  assert.match(later.message, /nothing was signed or kept for this call$/);
+  assert.equal(manual.operator.asked.length, 1, 'a later call asks the operator nothing');
+  manual.session.endApprovalWaits();
+  await manual.session.close();
+
+  // The journal's own close ends a wait too.
+  const second = await manualSession(t);
+  const { outcome: waiting } = await waitingForTheOperator(second);
+  await second.session.close();
+  assert.equal((await waiting).error?.code, 'signer_reservation_uncertain', 'the close ended the wait without the operator\'s answer');
+  second.operator.asked[0].answer(true);
+  await flush();
+  const raw = new Database(join(second.world.directory, PAYMENT_EVIDENCE_JOURNAL), { readonly: true });
+  assert.equal(raw.prepare('SELECT COUNT(*) AS kept FROM evidence_creates').get().kept, 0, 'no row was kept');
+  raw.close();
+  assert.equal(signatures.length, 1, 'a yes given after the close signs nothing');
+});
+
+test('a signed CREATE kept unsent is not sent once the approval waits have ended, and says so', async (t) => {
+  for (const ended of [true, false]) {
+    const world = await walletSessionWorld(t);
+    const { session } = await world.finalize();
+    replyTo(world.node, 'broadcastTx', () => jsonResponse({ result: 400, response: 'TEST-refused' }));
+    await refusalOf(ensureOver(session));
+    world.node.reply = null;
+    const kept = await keptOf(session);
+    assert.ok(kept, 'the refused send left the signed CREATE kept');
+    const before = transmissions(world.node);
+    if (ended) session.endApprovalWaits();
+    const outcome = await ensureOver(session).then((value) => value, (error) => error);
+    if (ended) {
+      assert.deepEqual({ code: outcome.code, message: outcome.message, txHash: outcome.txHash }, { code: 'operator_closing', message: KEPT_UNSENT, txHash: kept.hash });
+      assert.equal(transmissions(world.node), before, 'nothing more was confirmed or broadcast');
+    } else {
+      assert.deepEqual(outcome, { status: 'submitted', txHash: kept.hash }, 'the control sends the kept bytes');
+      assert.equal(transmissions(world.node) - before, 2, 'confirmed and broadcast once');
+      assert.deepEqual(world.node.broadcasts.at(-1), kept, 'the exact kept bytes');
+    }
+    assert.deepEqual(await keptOf(session), kept, 'the row is still the kept one');
+    await session.close();
+  }
+});
+
+// A CREATE through `session`'s walletFactory in one pass whose steps record their order in `order`; resolves the wallet's answer.
+async function orderedCreate(world, session, order) {
+  const wallet = session.walletFactory({ anchorJournal: session.artifactJournal });
+  const request = await agreementRequest({ session: { wallet }, node: world.node });
+  const lease = await session.acquireConnectionFence();
+  try {
+    const pass = session.effectPass({ fence: lease, deadline: T0 + PASS_WINDOW_MS, refreshAuthority() { order.push('refreshAuthority'); }, finalStop() { order.push('finalStop'); },
+      synchronousChecks: [], feeCeilingOs: finalization.feeCeilingOs, context: jobCreate() });
+    return await session.runInEffectPass(pass, () => wallet.request(request));
+  } finally { lease.release(); }
+}
+
+test('the session refuses a missing or non-function readDeploymentEvidence with a TypeError before it opens the connection, and its gate runs qualification first', async (t) => {
+  const node = replayNode();
+  const valid = await portOptions(node, async () => keyRecordBytes());
+  for (const [label, value] of [['missing', undefined], ['a record', shippedBuildEvidence({ endpoint: ENDPOINT, observedAt: T0 })], ['a string', 'TEST']]) {
+    const options = { ...valid, readDeploymentEvidence: value };
+    if (value === undefined) delete options.readDeploymentEvidence;
+    assert.throws(() => createSellerWalletSession(options), { name: 'TypeError', message: 'readDeploymentEvidence must be a function' }, label);
+  }
+  assert.equal(node.calls.length, 0, 'no connection read');
+  const order = [];
+  const world = await walletSessionWorld(t, { options: { readDeploymentEvidence: () => { order.push('qualify'); return shippedBuildEvidence({ endpoint: ENDPOINT, observedAt: T0 }); } } });
+  const { session } = await world.finalize();
+  assert.equal((await orderedCreate(world, session, order)).success, true);
+  assert.deepEqual(order.slice(0, 3), ['qualify', 'refreshAuthority', 'finalStop'], 'qualification is the first step of the signature\'s pass');
+  assert.deepEqual(order, Array(3).fill(['qualify', 'refreshAuthority', 'finalStop']).flat(), 'and of the confirmation\'s and the broadcast\'s');
+});
+
+test('the session with a readDeploymentEvidence function returning the bounded record opens, and a native write on it passes qualification on the shipped entry; the same option set without the function throws the TypeError before any connection', async (t) => {
+  const signatures = await spyTransactionSignatures(t.mock);
+  let reads = 0;
+  const bytes = () => { reads += 1; return new TextEncoder().encode(JSON.stringify(shippedBuildEvidence({ endpoint: ENDPOINT, observedAt: T0 }))); };
+  const world = await walletSessionWorld(t, { options: { readDeploymentEvidence: bytes } });
+  const { session } = await world.finalize();
+  assert.equal((await orderedCreate(world, session, [])).success, true);
+  assert.deepEqual({ signatures: signatures.length, executes: world.executeStages(), reads }, { signatures: 1, executes: 2, reads: 3 });
+  const node = replayNode();
+  const options = await portOptions(node, async () => keyRecordBytes());
+  delete options.readDeploymentEvidence;
+  assert.throws(() => createSellerWalletSession(options), { name: 'TypeError', message: 'readDeploymentEvidence must be a function' });
+  assert.equal(node.calls.length, 0, 'no connection read');
 });

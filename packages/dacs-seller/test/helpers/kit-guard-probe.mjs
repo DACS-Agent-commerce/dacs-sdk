@@ -131,6 +131,8 @@ async function effectEntries() {
     inspectOperation: never('the inspection') });
 
   await attempt('startSellerHost', () => startSellerHost({}));
+  const { runListingPublish } = await import('../../src/cli/listing-publish.mjs');
+  await attempt('runListingPublish', () => runListingPublish({ dataDirectory: directory, stdout: { write: () => { effects.sends++; } } }));
   await attempt('createSellerAgent', () => createSellerAgent({}));
   await attempt('issue', () => ledger.issue());
   ledgerDb.close();
@@ -141,7 +143,7 @@ async function effectEntries() {
   const capacity = createPurchaseCapacity({ store: admissionStore, now: never('the clock'), sessionState: sellerStoreInternals(admissionStore).sessionState });
   const admission = createContextAdmissionTransaction({ store: admissionStore, capacity, policy: { reserve: never('the policy'), release: never('the policy') },
     effectEvidence: never('evidence'), inspectContextOutcome: never('the outcome inspection'), completeWire: never('the wire completion'),
-    now: never('the clock'), ready: never('readiness'), deadlines: { policyMs: 10000 } });
+    now: never('the clock'), ready: never('readiness'), stopped: never('the stop check'), deadlines: { policyMs: 10000 } });
   await attempt('begin', () => admission.begin());
   await attempt('runningCheck', () => admission.runningCheck());
   await attempt('reserveContext', () => admission.reserveContext());
@@ -168,6 +170,12 @@ async function effectEntries() {
   await attempt('storageWriteRpcSigner', () => storageWriteRpcSigner({ claim: 'writer', sign: signBytes }, 'writer')('message'));
   const { createSellerNodeWallet } = await import('../../src/devnet-demo/seller-node-wallet.mjs');
   await attempt('createSellerNodeWallet', () => createSellerNodeWallet({ dataDirectory: directory, keyRecord: new Uint8Array(1) }));
+  // The payment-evidence pass has no construction guard; each effect member refuses before its runCreate or adapter is reached.
+  const { createPaymentEvidencePass } = await import('../../src/dacs/payment-evidence-pass.mjs');
+  const evidenceAdapter = Object.fromEntries(['approveAhead', 'signCreate', 'approveSendAhead', 'broadcast', 'readAccountNonce', 'readTransactionState']
+    .map((name) => [name, async () => { effects.sends++; }]));
+  const evidencePass = createPaymentEvidencePass({ runCreate: async () => { effects.signs++; }, adapter: evidenceAdapter });
+  for (const member of ['approveAhead', 'signCreate', 'approveSendAhead', 'broadcast']) await attempt(`paymentEvidence.${member}`, () => evidencePass[member]({}, {}));
   const { createSellerWalletSession } = await import('../../src/devnet-demo/seller-wallet-session.mjs');
   await attempt('createSellerWalletSession', () => createSellerWalletSession({ loadKeyRecord: () => { effects.signs++; } }));
 
