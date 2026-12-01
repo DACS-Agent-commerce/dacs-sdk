@@ -743,6 +743,24 @@ protects it from one client. Put a proxy with a per-client limiter in front of t
   the pass refuses `seller_stopped` at `withFence`. It passes no `debitOs`, so
   the session pass's fee ceiling is the fee check that applies to these
   CREATEs. An operator-supplied anchor must enforce the contract itself.
+  A Listing CREATE whose first broadcast was withheld at its last check (a
+  stop, or a purchase hold applied again) stays signed and retained, and
+  nothing sends it by itself: reads, `publish` and restarts only read it back.
+  `resumeDevnetDemoListingPublication({ anchor, logicalAddress })`
+  (`src/devnet-demo/listing.mjs`) is the one explicit action that sends it. It
+  calls the anchor's `resumeRetained`, which sends the identical retained
+  transaction once, and only when the client's dispatch history shows that no
+  earlier attempt could have reached the node (`never-transmitted`); anything
+  else refuses `resume_not_eligible` with the history's classification as
+  `eligibility`. The resume signs nothing and asks no approval: the operator
+  approved these exact bytes before the withheld attempt's pass. Each attempt
+  checks the node qualification, the operator's stop and the purchase hold
+  again. The resume then applies the publisher's own authenticated receipt and
+  fresh readback checks, in both approval modes. A repeated resume refuses
+  `not_resumable` once the Listing is verified, or `resume_not_eligible` once
+  a broadcast may have been sent. A process killed while the node held the
+  first confirmation request leaves no signed CREATE the anchor retains, and
+  the resume refuses it `not_resumable`.
 - Without the next option, a Deliverable CREATE the capability signed but did
   not broadcast (or that the node dropped) reads back as a plain absence, and the
   order stays held: only the capability's own journal could send it again.

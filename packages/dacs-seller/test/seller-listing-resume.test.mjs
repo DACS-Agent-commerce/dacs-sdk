@@ -94,7 +94,7 @@ test('a Listing resume of an address that was never published, and of a publicat
 });
 
 test('a retained Listing whose dispatch history is unavailable refuses the explicit Listing resume as resume_not_eligible with eligibility unavailable before registration: zero registration, zero broadcasts and unchanged history', async (t) => {
-  const { w } = await withheldListing(t);
+  const w = await reopenedWorld(t, (await reheldInChild(t)).pair);
   const signed = (await w.history()).find((record) => record.state === 'signed');
   const { operationId, lane, kind, paidWrite, debitOs, pinVersion, artifactHash } = signed;
   // A withheld record with no start of its own, appended as the history appends any record.
@@ -338,4 +338,221 @@ test('a retained Listing whose dispatch history cannot be read refuses the expli
     assert.equal(outcome.error.cause.cause, readError, `${entry}: and keeps the journal read error`);
   }
   assert.equal(f.snapshot(), before);
+});
+
+test('a host stop that answers stopped as the resume\'s pass opens refuses seller_stopped before the reopen registers, and nothing is written or sent', async (t) => {
+  let killed = false;
+  const { w } = await withheldListing(t, { stopped: () => killed });
+  killed = true;
+  const start = await before(w);
+  const outcome = await w.resume();
+  assert.equal(outcome.code, 'seller_stopped', outcome.error?.message);
+  await assertNothingRegistered(w, start, 'a stop at the pass');
+  killed = false;
+  assert.equal((await w.resume()).error, undefined, 'once the stop clears, the explicit resume sends');
+});
+
+test('a Listing resume queued behind another resume\'s reopen pass for longer than the lock wait refuses journal-busy and sends nothing, and the other resume sends once', async (t) => {
+  const { hookRequest } = await calibratedPoints(t);
+  const { w, retained, start, approvals } = await withheldListing(t);
+  let release, requests = 0, held = false;
+  const gate = new Promise((resolve) => { release = resolve; });
+  w.onNode(() => (++requests === hookRequest ? (held = true, gate.then(() => undefined)) : undefined));
+  const winner = w.resume();
+  for (let turn = 0; turn < 500 && !held; turn++) await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(held, true, 'the first resume holds its reopen pass');
+  const waiting = await w.resume();
+  assert.equal(waiting.code, 'journal-busy', waiting.error?.message);
+  assert.equal(w.node.broadcasts.length, 0, 'the queued resume sent nothing');
+  release();
+  assertSentOnce(w, await winner, { retained, before: start, approvals, confirms: start.confirmTx });
+});
+
+test('the reopen\'s own refusals, an unknown capability and an outcome that may have been sent, reach the caller of resumeRetained unchanged with nothing written', async () => {
+  for (const code of ['reopen_capability_invalid', 'outcome_unknown']) {
+    const refusal = new OperationError(code, `TEST the reopen refused (${code})`);
+    const f = await isolatedListing({ eligibility: async () => ({ status: 'never-transmitted' }) });
+    const registered = [];
+    f.w.controls.withheldReopen = { eligibility: async () => ({ status: 'never-transmitted' }), register: (scope) => { registered.push(scope); return Object.freeze({}); },
+      reopen: async () => { throw refusal; } };
+    const before = f.snapshot();
+    const outcome = await f.resume();
+    assert.equal(outcome.error, refusal, `${code}: the same error object`);
+    assert.deepEqual(registered.map(({ operationClass }) => operationClass), ['job-resume'], `${code}: registered once, as a job resume`);
+    assert.equal(f.snapshot(), before, `${code}: nothing written`);
+  }
+});
+
+// The rows below cross a process boundary: a child process makes or changes the state, exits or is killed, and this process
+// opens the same directory and node state again. requestStop() is process-wide and one-way, so only children call it.
+const newPair = (t) => ({ directory: privateDataDirectory(t), stateDirectory: privateDataDirectory(t) });
+// A child that withheld its Listing's first CREATE broadcast with the re-applied purchase hold and exited 0: its files and report.
+async function reheldInChild(t) {
+  const pair = newPair(t);
+  const child = await forkWithheldChild(t, 'rehold', pair);
+  assert.deepEqual([child.code, child.signal], [0, null], child.stderr);
+  assert.notEqual(child.report.pid, process.pid, 'the child is another process');
+  assert.deepEqual([child.report.eligibility, child.report.broadcasts], ['never-transmitted', []], 'the child withheld its first broadcast');
+  assert.deepEqual(child.report.signedRecord, child.report.retained);
+  return { pair, report: child.report };
+}
+// A finished child's own report, after asserting it exited on its own (or, with `killed`, by SIGKILL).
+async function childReport(t, mode, pair, point, { killed = false } = {}) {
+  const child = await forkWithheldChild(t, mode, pair, point);
+  assert.deepEqual([child.code, child.signal], killed ? [null, 'SIGKILL'] : [0, null], `${mode}: ${child.stderr}`);
+  return child.report;
+}
+// The reopen hook point and the boundary's final stop check, from a traced control resume in a child over a copy of `held`.
+async function childPoints(t, held) {
+  const control = await childReport(t, 'resume', copyWithheldState(t, held.pair));
+  assert.equal(control.refusal, null, `the control resume sends: ${control.refusal?.code}`);
+  return resumePoints(control.events);
+}
+// What a resume of a reopened world sends nothing for: passive and active reads, the retained publish and a second publish.
+async function readsAndPublishes(w) {
+  const logicalAddress = await w.logicalAddress(), input = { logicalAddress, artifact: await w.listing(), artifactKind: 'Listing' };
+  const active = { resend: true, authorizeResend: () => true };
+  for (const read of [() => w.anchor.read(input), () => w.anchor.read(input, active), () => w.anchor.readRetained({ logicalAddress, artifactKind: 'Listing', fresh: true }, active)]) await settled(read());
+  await w.publish();
+  await w.publish();
+}
+
+test('in a child process, a Listing publish stopped as the node answers its confirmation leaves the broadcast withheld before any possible transmission: confirm-acknowledged, then dispatch-started and dispatch-withheld of one pass, both rows withheld, zero broadcasts; the anchor\'s own stop check sees the same stop and a read stays readback only', async (t) => {
+  const report = await childReport(t, 'stop', newPair(t), '', { killed: true });
+  assert.equal(report.stopped, true, 'the operator stop was requested');
+  assert.ok(report.refusal, 'the publication did not resolve');
+  const started = report.states.indexOf('dispatch-started');
+  assert.ok(report.states.indexOf('confirm-acknowledged') >= 0 && report.states.indexOf('confirm-acknowledged') < started, `confirmed first: ${report.states}`);
+  assert.deepEqual(report.states.slice(started), ['dispatch-started', 'dispatch-withheld'], `${report.states}`);
+  assert.equal(report.passes[started], report.passes.at(-1), 'one pass');
+  assert.deepEqual([report.rows.intent.stage, report.rows.intent.hash, report.rows.intent.receipt], ['issued', report.retained.hash, undefined],
+    'the intent row stays issued with no receipt; the active read adopted the retained hash');
+  assert.deepEqual(report.rows.wallet.signedTransaction, report.retained, 'the wallet row keeps the signed bytes');
+  assert.ok((report.rows.lane ?? null) === null || report.rows.lane.failure?.withheld === true, `the client lane row is absent or finished withheld: ${JSON.stringify(report.rows.lane)}`);
+  assert.deepEqual([report.broadcasts, report.effects.broadcastTx, report.eligibility], [[], 0, 'never-transmitted']);
+  assert.notEqual(report.read.status, 'present', `the active read under the stop stays readback only: ${JSON.stringify(report.read)}`);
+});
+
+test('through the Listing publisher over the real session and its nonce lane, a first CREATE broadcast withheld by a re-applied purchase hold is sent by nothing but the explicit Listing resume after restart: reads, the retained publish, a second publish, timers and a startup pass send nothing and leave the history unchanged, and the resume broadcasts the identical retained transaction once with zero confirmTx, zero new transaction or Listing signatures and no new approval, and resolves after the publisher\'s authenticated finalized receipt and fresh independent readback', async (t) => {
+  const held = await reheldInChild(t);
+  const w = await reopenedWorld(t, held.pair);
+  assert.deepEqual(w.node.broadcasts, [], 'the startup pass sends nothing');
+  assert.deepEqual(await w.retained(), held.report.retained, 'the reopened process finds the bytes the child retained');
+  const history = await w.history(), start = w.effects(), approvals = w.approvals();
+  await readsAndPublishes(w);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual([await w.history(), w.effects(), w.approvals()], [history, start, approvals], 'reads, publishes and timers send, sign and ask nothing, and leave the history unchanged');
+  assert.equal(await w.eligibility(), 'never-transmitted');
+  const outcome = await w.resume();
+  assertSentOnce(w, outcome, { retained: held.report.retained, before: start, approvals, confirms: held.report.effects.confirmTx });
+});
+
+test('an earlier possible broadcast, a crash before the withheld record commits, the kit guard off, a stop requested again in a child process and failed node qualification each refuse the Listing resume with their own cause and register and transmit nothing', async (t) => {
+  t.after(() => guard.setKitOperationGuardForTest('testnet-tp1'));
+  // Refuses `code` (and `eligibility`, when given) with nothing signed, confirmed or sent and both journals unchanged.
+  const refusesUnchanged = async (w, label, code, eligibility) => {
+    const start = await before(w);
+    const outcome = await w.resume();
+    assert.deepEqual([outcome.code, outcome.error?.eligibility], [code, eligibility], `${label}: ${outcome.error?.message}`);
+    await assertNothingRegistered(w, start, label);
+  };
+  const held = await reheldInChild(t);
+  const sent = copyWithheldState(t, held.pair);
+  await childReport(t, 'kill-at-broadcast', sent, '', { killed: true });
+  const possible = await reopenedWorld(t, sent);
+  assert.equal(possible.node.broadcasts.length, 1, 'the first broadcast reached the node');
+  assert.equal(await possible.eligibility(), 'earlier-possible');
+  await refusesUnchanged(possible, 'an earlier possible broadcast', 'resume_not_eligible', 'earlier-possible');
+
+  const cut = newPair(t);
+  await childReport(t, 'kill-before-withheld', cut, '', { killed: true });
+  const unpaired = await reopenedWorld(t, cut);
+  const recorded = states(await unpaired.history());
+  assert.ok(recorded.includes('signed') && recorded.includes('confirm-acknowledged'), `the signature and its confirmation are durable: ${recorded}`);
+  assert.deepEqual([recorded.at(-1), recorded.includes('dispatch-withheld'), unpaired.node.broadcasts.length], ['dispatch-started', false, 0], `an unpaired dispatch-started: ${recorded}`);
+  assert.equal(await unpaired.eligibility(), 'earlier-possible');
+  await refusesUnchanged(unpaired, 'a crash before the withheld record commits', 'resume_not_eligible', 'earlier-possible');
+
+  const off = await withheldListing(t);
+  guard.setKitOperationGuardForTest('off');
+  await refusesUnchanged(off.w, 'the kit guard off', 'kit_operation_guard_off');
+  guard.setKitOperationGuardForTest('testnet-tp1');
+
+  const stopped = await childReport(t, 'resume-stopped', copyWithheldState(t, held.pair));
+  assert.equal(stopped.refusal?.code, 'seller_stopped', stopped.refusal?.message);
+  const { confirmTx, broadcastTx } = held.report.effects;
+  assert.deepEqual([stopped.effects, stopped.states, stopped.eligibility], [{ signatures: 0, rpcSignatures: 0, confirmTx, broadcastTx }, held.report.states, 'never-transmitted'],
+    'a stop requested again signs and sends nothing');
+
+  const unqualified = await withheldListing(t);
+  unqualified.w.controls.evidenceUnavailable = true;
+  await refusesUnchanged(unqualified.w, 'failed node qualification', 'deployment_unqualified');
+});
+
+test('a Listing resume whose operator stop is requested in a child process inside the last awaited stop check before its transmit, and separately at the reopen hook point, rejects with the operator\'s own stop cause and makes no broadcast: the retained signed bytes and eligibility stay unchanged; the hook-point history and rows stay unchanged, while only the final-check point gains one dispatch-started and dispatch-withheld pair', async (t) => {
+  const held = await reheldInChild(t);
+  const { hookRequest, stopCheck } = await childPoints(t, held);
+  const rowBytes = (rows) => ['intent', 'wallet'].map((name) => ({ hash: rows[name]?.hash, signedTransaction: rows[name]?.signedTransaction, stage: rows[name]?.stage }));
+  for (const [mode, point] of [['stop-in-final-check', stopCheck], ['stop-in-reopen', hookRequest]]) {
+    const report = await childReport(t, mode, copyWithheldState(t, held.pair), point);
+    assert.deepEqual(report.refusal, { code: 'seller_stopped', message: 'the operator is stopping' }, mode);
+    assert.deepEqual([report.broadcasts, report.retained, report.signedRecord, report.eligibility], [[], held.report.retained, held.report.retained, 'never-transmitted'], mode);
+    const added = report.states.slice(held.report.states.length);
+    assert.deepEqual(report.states.slice(0, held.report.states.length), held.report.states, `${mode}: the earlier history is kept`);
+    if (mode === 'stop-in-reopen') {
+      assert.deepEqual(added, [], `${mode}: the history is unchanged`);
+      assert.deepEqual(report.rows, held.report.rows, `${mode}: the rows are unchanged`);
+    } else {
+      assert.deepEqual(added.filter((state) => state.startsWith('dispatch-')), ['dispatch-started', 'dispatch-withheld'], `${mode}: ${added}`);
+      assert.equal(new Set(report.passes.slice(held.report.states.length)).size, 1, `${mode}: one pass`);
+      assert.equal(report.causes.at(-1), 'seller_stopped', `${mode}: the withheld record keeps the stop's cause`);
+      assert.deepEqual(rowBytes(report.rows), rowBytes(held.report.rows), `${mode}: the rows keep the same bytes and stages`);
+    }
+  }
+});
+
+test('a Listing CREATE whose process was killed after its signature, while the node held its confirmation request, retains no signed CREATE in the anchor, so the explicit Listing resume after restart refuses not_resumable and sends nothing, although its history reads never-transmitted', async (t) => {
+  const pair = newPair(t);
+  await childReport(t, 'kill-at-confirm', pair, '', { killed: true });
+  const w = await reopenedWorld(t, pair);
+  assert.deepEqual(states(await w.history()), ['signed', 'confirm-started'], 'the signature and the confirmation request are the whole history');
+  assert.deepEqual([w.node.confirms.length, w.node.broadcasts.length], [1, 0], 'the node received the confirmation request and no broadcast');
+  assert.equal(await w.eligibility(), 'never-transmitted');
+  const rows = await w.rows();
+  assert.deepEqual([rows.intent.stage, rows.wallet], ['intent', null], 'the wallet keeps its row only after the confirmation, so the anchor holds no signed bytes');
+  const start = await before(w);
+  const outcome = await w.resume();
+  assert.equal(outcome.code, 'not_resumable', outcome.error?.message);
+  await assertNothingRegistered(w, start, 'killed at the confirmation');
+});
+
+test('a Listing resume killed inside its reopen pass at the reopen hook point, before its broadcast started, leaves the CREATE never-transmitted; after restart reads and publish send nothing, and a new explicit Listing resume sends the identical retained transaction once', async (t) => {
+  const held = await reheldInChild(t);
+  const { hookRequest } = await childPoints(t, held);
+  const killed = copyWithheldState(t, held.pair);
+  await childReport(t, 'kill-at-hook', killed, hookRequest, { killed: true });
+  const w = await reopenedWorld(t, killed);
+  assert.deepEqual(states(await w.history()), held.report.states, 'the history is as the withheld attempt left it');
+  assert.equal(await w.eligibility(), 'never-transmitted');
+  const start = w.effects(), approvals = w.approvals();
+  await readsAndPublishes(w);
+  assert.deepEqual([w.effects(), states(await w.history())], [start, held.report.states], 'reads and publish send nothing');
+  const outcome = await w.resume();
+  assertSentOnce(w, outcome, { retained: held.report.retained, before: start, approvals, confirms: start.confirmTx });
+});
+
+test('a Listing resume killed after its broadcast and before the readback write leaves the CREATE earlier-possible; after restart a new explicit Listing resume refuses resume_not_eligible and transmits nothing, and the publisher\'s retained readback reads it present', async (t) => {
+  const held = await reheldInChild(t);
+  const sent = copyWithheldState(t, held.pair);
+  await childReport(t, 'kill-at-broadcast', sent, '', { killed: true });
+  const w = await reopenedWorld(t, sent);
+  assert.deepEqual(w.node.broadcasts, [held.report.retained], 'the killed resume sent the identical retained transaction');
+  assert.equal(await w.eligibility(), 'earlier-possible');
+  const start = w.effects();
+  const outcome = await w.resume();
+  assert.deepEqual([outcome.code, outcome.error?.eligibility], ['resume_not_eligible', 'earlier-possible'], outcome.error?.message);
+  assert.deepEqual(w.effects(), start, 'nothing more is signed, confirmed or sent');
+  const read = await w.anchor.readRetained({ logicalAddress: await w.logicalAddress(), artifactKind: 'Listing', fresh: true });
+  assert.equal(read.status, 'present', read.reason);
+  assert.equal(w.node.broadcasts.length, 1);
 });
