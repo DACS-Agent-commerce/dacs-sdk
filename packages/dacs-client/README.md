@@ -129,6 +129,10 @@ Payment recovery: `protocolRecheck` on a native protocol purchase at `payment_ha
 - A saved hash with no stored report (a stop between saving it and the status move) is completed only when the journal holds that same issued transfer.
 - Conflicting, malformed or unreadable journal rows, a claim on the transfer, signed bytes of it with no intent row, or a hash the readback already rejected reject `OperationError('payment_recovery_uncertain')`, and nothing is written.
 
+A buyer process that stops inside the wallet's send before the transfer reaches the node leaves the purchase unresolved, and nothing sends it again: the one-time wallet guard is used and the transport refuses an issued hash. After a stop before the wallet signed, the recheck answers `no_transaction_reported`. After it signed and before it broadcast, the recheck rejects `payment_recovery_uncertain`. Once the journal holds the issued transfer, the recheck attaches that hash and reads the chain for it. There is no automatic retry; do not pay again.
+
+`PURCHASE_CREATE_CHECKPOINTS` names, by role and artifact kind, the chain CREATEs a testnet protocol purchase has made at `delivery-ready` and at `post-issue-pre-observation` (after the payment is issued, before the seller observes it). It is descriptive data for matching observed CREATEs, never an authorization input.
+
 Payment receipts: `status().protocol` of a `settled_verified` native protocol purchase carries two frozen receipts, outside diagnostic mode, read from the stored rows on each call.
 - `payment`: `{ txHash, nonce, payer, payee, amount, blockNumber }`, the verified hash with the handoff's saved tuple and the block of the saved transfer.
 - `paymentRecovery`: `{ txHash, nonce, source }`, where `source` is how the hash was first attached: `portal` (the portal's report), `portal-wallet-error` (the portal's report with a wallet error) or `retained-native-journal` (the recovery above).

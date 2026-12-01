@@ -164,12 +164,12 @@ test('malformed world inputs are refused before anything is opened', async (t) =
 
 test('the event file holds one guard frame per issued guard with rising seq and a torn final frame is ignored', async (t) => {
   const { world, paths } = await completedWorld(t);
-  const result = await driveCompletedPurchase(world);
+  const result = await driveCompletedPurchase(world, { until: 'handoff' });
   const [guard, ...rest] = readBuyerEvents(paths.buyerEventsPath);
   assert.deepEqual(rest, [], 'one guard was issued, one frame was written');
   assert.deepEqual(guard, { seq: 1, kind: 'guard-issue', operationId: result.operationId, requestHash: sha256Hex(canonicalize(world.coordinates.get(result.operationId).payload)),
     approvalAttemptId: null, txHash: null });
-  for (const kind of ['approval-attempt', 'approval-grant', 'send']) world.events.append({ kind, operationId: result.operationId, txHash: result.paymentHash });
+  for (const kind of ['approval-attempt', 'approval-grant', 'send']) world.events.append({ kind, operationId: result.operationId, txHash: 'b'.repeat(64) });
   const torn = Buffer.alloc(10);
   torn.writeUInt32BE(200);
   appendFileSync(paths.buyerEventsPath, torn);

@@ -4,8 +4,11 @@
 // context request under the older seller-transport request signer (`clientAuthFor`), so it stops at the plan step. The completed
 // world (`openCompletedBuyerWorld`) composes the buyer's own Node wallet over the shared fixture node and reaches the context route
 // through the product route caller, so a purchase runs to a verified Deliverable.
-import { closeSync, existsSync, fsyncSync, ftruncateSync, mkdtempSync, openSync, readFileSync, rmSync, writeSync } from 'node:fs';
-import { createPrivateKey, sign as signWithKey } from 'node:crypto';
+import { closeSync, existsSync, fsyncSync, ftruncateSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync, writeSync } from 'node:fs';
+import { spawn } from 'node:child_process';
+import { createPrivateKey, randomUUID, sign as signWithKey } from 'node:crypto';
+import { createInterface } from 'node:readline';
+import tls from 'node:tls';
 import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join } from 'node:path';
 import { entropyToMnemonic } from '@scure/bip39';
@@ -45,6 +48,8 @@ import { signedBuyerClient } from '../../packages/dacs-seller/test/helpers/signe
 import { clientAuthFor } from './kit-host.mjs';
 import { FIXTURE_ENDPOINT } from '../../packages/dacs-seller/test/helpers/wire-buyer.mjs';
 import { fetchAsHost } from '../../packages/dacs-seller/test/helpers/listener-host.mjs';
+import { createLoopbackTestCa } from '../../packages/dacs-client/test/helpers/loopback-test-ca.mjs';
+import { startBuyerRpcProxy } from './buyer-rpc-proxy.mjs';
 
 // The client runs on the kit fixture's clock, since the kit's Listing validity is fixed around the kit's NOW. The client's portal
 // capability also compares each purchase link's expiry with the real clock, so a test that drives this world pins Date.now to NOW.
@@ -372,8 +377,27 @@ export const savedOperation = (world, operationId) => world.ops.get(privateOf(wo
 /** The protocol part of the purchase's public status, with its payment receipts. */
 export const protocolStatus = (world, { operationId, token }) => world.service.status(privateOf(world).accountId, operationId, token).protocol;
 
-/** The one wallet call of a purchase's payment: the world's wallet asked `request`, nothing else. */
-export const sendNativePayment = (world, request) => world.wallet.request(request);
+/**
+ * The one wallet call of a purchase's payment: the world's wallet asked `request`, and its answer returned. With no `options`
+ * nothing else happens. With `{ operationId, hooks }` it writes an `approval-attempt` frame before the call and, only when the
+ * wallet reports the send, calls `hooks.afterWalletReturned`, writes `approval-grant` then `send` and calls
+ * `hooks.afterEventsWritten`. The three frames share `operationId`, the payload's canonical hash and one attempt id. A refused
+ * or thrown answer writes nothing more: the refusal is returned and the error rethrown.
+ */
+export async function sendNativePayment(world, request, options) {
+  if (options === undefined) return world.wallet.request(request);
+  const { operationId, hooks = {} } = options;
+  const requestHash = sha256Hex(canonicalize(request.params[0])), approvalAttemptId = randomUUID();
+  const record = (kind) => world.events.append({ kind, operationId, requestHash, approvalAttemptId });
+  record('approval-attempt');
+  const answer = await world.wallet.request(request);
+  if (answer?.success !== true) return answer;
+  await hooks.afterWalletReturned?.();
+  record('approval-grant');
+  record('send');
+  await hooks.afterEventsWritten?.();
+  return answer;
+}
 
 function checkFixture(fixture) {
   for (const member of FIXTURE_MEMBERS) if (fixture?.[member] === undefined || fixture[member] === null) throw new TypeError(`fixture.${member} is required`);
@@ -566,14 +590,16 @@ export const signAsBuyer = (world, text) => signedText(privateOf(world).signer, 
 
 /**
  * The first purchase steps through the public entries: prepare, the seller session delegation, and the plan through the seller's
- * context route. Resolves `{ operationId, token, accountId, jobId, agreementHash, planned }`; throws the first step's refusal.
+ * context route. `onPrepared({ operationId, token })`, when given, is called right after prepare. Resolves `{ operationId, token,
+ * accountId, jobId, agreementHash, planned }`; throws the first step's refusal.
  */
-export async function beginCompletedPurchase(world) {
+export async function beginCompletedPurchase(world, { onPrepared } = {}) {
   const own = privateOf(world);
   const { service, ops } = world, { address, fixture } = own;
   const { operation } = await service.prepare({ accountId: own.accountId, listingId: fixture.listing.listingId, version: fixture.listing.listingVersion, seller: fixture.sellerClaim,
     idempotencyKey: PURCHASE_KEY, walletAddress: address, protocol: OFFLINE_AGREEMENT_MODE });
   const operationId = operation.id, token = ops.handoffTokenFor(operationId), request = { operationId, token };
+  onPrepared?.({ operationId, token });
   const identity = await service.agreementIdentity({ ...request, address });
   const presentation = await service.agreementDelegation({ ...request, delegationSignature: signAsBuyer(world, identity.delegation.message) });
   const planned = await service.agreementPlan({ ...request, signature: signAsBuyer(world, presentation.message) });
@@ -587,12 +613,9 @@ export async function submitCompletedAgreement(world, purchase) {
   return world.service.agreementSubmit({ operationId: purchase.operationId, token: purchase.token, agreementSignature: signAsBuyer(world, purchase.planned.request.agreementMessage) });
 }
 
-/**
- * Approves `purchase` and pays it once: the approval challenge, the handoff `approve` returns, the one-time wallet guard (then one
- * `guard-issue` frame) and one `sendNativePayment` of the handoff's payload, which the approver grants exactly. Resolves
- * `{ handoff, sent, preIssueStatus, preIssueStage }`; throws when the handoff is refused or the wallet does not send.
- */
-export async function payCompletedPurchase(world, purchase) {
+// The approval challenge, the handoff `approve` returns, the one-time wallet guard and its `guard-issue` frame, and the approver's
+// expectation of exactly the handoff's payment. Resolves `{ handoff, preIssueStatus, preIssueStage }`; throws when the handoff is refused.
+async function issueCompletedPayment(world, purchase) {
   const own = privateOf(world);
   const { service, ops, coordinates } = world, request = { operationId: purchase.operationId, token: purchase.token };
   const challenge = await service.issueApprovalChallenge({ ...request, address: own.address });
@@ -603,25 +626,64 @@ export async function payCompletedPurchase(world, purchase) {
   const coords = coordinates.get(purchase.operationId);
   world.events.append({ kind: 'guard-issue', operationId: purchase.operationId, requestHash: sha256Hex(canonicalize(coords.payload)) });
   own.expect(nativePayment({ from: own.address, to: addressForClaim(own.fixture.sellerClaim), amountOs: coords.amountOs, nonce: handoff.payload.content.nonce }));
-  const sent = await sendNativePayment(world, { method: 'sendTransaction', params: [handoff.payload] });
+  return { handoff, preIssueStatus: saved.status, preIssueStage: saved.state.protocol.stage };
+}
+
+// One `sendNativePayment` of the issued handoff's payload with its three event frames; throws unless the wallet reports the send.
+async function sendIssuedPayment(world, purchase, handoff, hooks) {
+  const sent = await sendNativePayment(world, { method: 'sendTransaction', params: [handoff.payload] }, { operationId: purchase.operationId, hooks });
   if (sent?.success !== true) throw new Error(`the wallet did not send the payment: ${JSON.stringify(sent?.error ?? sent)}`);
-  return { handoff, sent, preIssueStatus: saved.status, preIssueStage: saved.state.protocol.stage };
+  return sent;
+}
+
+/**
+ * Approves `purchase` and pays it once: the approval challenge, the handoff `approve` returns, the one-time wallet guard (then one
+ * `guard-issue` frame) and one `sendNativePayment` of the handoff's payload, which the approver grants exactly, with its
+ * `approval-attempt`, `approval-grant` and `send` frames. `hooks` go to `sendNativePayment`. Resolves `{ handoff, sent,
+ * preIssueStatus, preIssueStage }`; throws when the handoff is refused or the wallet does not send.
+ */
+export async function payCompletedPurchase(world, purchase, { hooks } = {}) {
+  const issued = await issueCompletedPayment(world, purchase);
+  return { ...issued, sent: await sendIssuedPayment(world, purchase, issued.handoff, hooks) };
 }
 
 const deliveryReady = (operation) => operation?.status === 'settled_verified' && operation.state.protocol?.stage === 'delivery-ready';
+// An answer whose call went through the seller claim: the payment verified and no recorded seller suspension stopped the continuation.
+const madeSellerClaim = (operation) => operation?.status === 'settled_verified' && !operation.state.protocol?.sellerSuspension;
+
+/** The `code` of the error `driveCompletedPurchase` throws, with `stopAfterFirstClaim`, after a first seller claim answer that did not deliver. */
+export const FIRST_CLAIM_STOP_CODE = 'driver_stop_after_first_claim';
+
+function checkDriveOptions({ until, stopAfterFirstClaim }) {
+  if (until !== undefined && until !== 'handoff') throw new TypeError('until must be handoff');
+  if (stopAfterFirstClaim !== undefined && typeof stopAfterFirstClaim !== 'boolean') throw new TypeError('stopAfterFirstClaim must be a boolean');
+}
 
 /**
  * Drives one purchase through the public entries to a verified Deliverable: `beginCompletedPurchase`, `submitCompletedAgreement`,
- * `payCompletedPurchase`, the wallet's report and the rechecks while the purchase is not yet at `delivery-ready`. Throws the first
- * step's refusal, or when the purchase stops short of a verified Deliverable at `delivery-ready`.
+ * `payCompletedPurchase`, the wallet's report and the rechecks while the purchase is not yet at `delivery-ready`. Options:
+ * `onPrepared` is called right after prepare with `{ operationId, token }`; `hooks` go to `sendNativePayment`; `until: 'handoff'`
+ * stops once the guard is issued and its frame written, before the wallet call, and resolves `{ operationId, token, payload }`
+ * (the payload `approve` returned); `stopAfterFirstClaim: true` throws an Error with code FIRST_CLAIM_STOP_CODE at the first answer
+ * of the report or a recheck that went through the seller claim and did not deliver, with no further call. Throws a TypeError
+ * for another `until` or a `stopAfterFirstClaim` that is not a boolean before any call, the first step's refusal, or when the
+ * purchase stops short of a verified Deliverable at `delivery-ready`.
  */
-export async function driveCompletedPurchase(world) {
-  const purchase = await beginCompletedPurchase(world);
+export async function driveCompletedPurchase(world, options = {}) {
+  checkDriveOptions(options);
+  const { onPrepared, hooks, until, stopAfterFirstClaim = false } = options;
+  const purchase = await beginCompletedPurchase(world, { onPrepared });
   await submitCompletedAgreement(world, purchase);
-  const { sent, preIssueStatus, preIssueStage } = await payCompletedPurchase(world, purchase);
   const { operationId, token, accountId, jobId, agreementHash } = purchase, request = { operationId, token };
+  const { handoff, preIssueStatus, preIssueStage } = await issueCompletedPayment(world, purchase);
+  if (until === 'handoff') return { operationId, token, payload: handoff.payload };
+  const sent = await sendIssuedPayment(world, purchase, handoff, hooks);
   let result = await world.service.reportWalletResult({ ...request, txHash: sent.data.hash });
-  for (let attempt = 0; attempt < RECHECK_LIMIT && !deliveryReady(result.operation); attempt++) result = await world.service.protocolRecheck(request);
+  for (let attempt = 0; !deliveryReady(result.operation); attempt++) {
+    if (stopAfterFirstClaim && madeSellerClaim(result.operation)) throw Object.assign(new Error('the driver stopped after its first seller claim answer'), { code: FIRST_CLAIM_STOP_CODE });
+    if (attempt === RECHECK_LIMIT) break;
+    result = await world.service.protocolRecheck(request);
+  }
   if (!deliveryReady(result.operation)) throw new Error(`the purchase stopped at ${result.operation.status} / ${result.operation.state.protocol?.stage}`);
   return { operationId, token, jobId, agreementHash, ...paymentFacts(world, accountId, operationId), preIssueStatus, preIssueStage, checkpoint: 'delivery-ready' };
 }
@@ -657,4 +719,199 @@ export async function resumeCompletedPurchase(world, operationId, token) {
   const { paymentRecovery } = world.service.status(own.accountId, operationId, token).protocol;
   const { status, paymentHash, retainedPayloadHash, retainedDataHash } = paymentFacts(world, own.accountId, operationId);
   return { status, paymentHash, recoverySource: paymentRecovery?.source ?? null, retainedPayloadHash, retainedDataHash };
+}
+
+// The payment child: a second buyer process that makes only the wallet call of a purchase the parent drove to its handoff.
+const INIT_MEMBERS = 'buyerEventsPath,buyerRpcEndpoint,dbPath,fixture,journalPath,now,operationId,payload,sellerAuthority,shape';
+const INIT_STRINGS = ['dbPath', 'journalPath', 'buyerEventsPath', 'buyerRpcEndpoint', 'sellerAuthority', 'operationId', 'shape'];
+const CHILD_HOOKS = ['afterWalletReturned', 'afterEventsWritten'];
+const isPlainObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
+const parseLine = (line) => { try { return JSON.parse(line); } catch { return null; } };
+
+// Why the child refuses `init`, or null: exactly the ten members with their types, `shape` as canonical JSON bytes, and a
+// `payload` whose canonical hash is the requestHash of the one guard-issue frame of `operationId`.
+function initRefusal(init) {
+  if (!isPlainObject(init) || Object.keys(init).sort().join() !== INIT_MEMBERS) return 'init must hold exactly the child members';
+  if (INIT_STRINGS.some((name) => typeof init[name] !== 'string') || !Number.isSafeInteger(init.now) || !isPlainObject(init.fixture) || !isPlainObject(init.payload)) {
+    return 'an init member has the wrong type';
+  }
+  const shape = parseLine(init.shape);
+  if (!isPlainObject(shape) || canonicalize(shape) !== init.shape) return 'shape is not canonical JSON';
+  const guards = readBuyerEvents(init.buyerEventsPath).filter((frame) => frame.kind === 'guard-issue' && frame.operationId === init.operationId);
+  if (guards.length !== 1 || guards[0].requestHash !== sha256Hex(canonicalize(init.payload))) return 'payload is not the guarded payload';
+  return null;
+}
+
+// Pins this process's whole JS clock to `now`: Date.now and a Date made with no arguments. The journal stamps its lock rows with
+// `new Date()`, and the parent reads them on the same pinned clock, so a lock this process leaves when it is killed is proven
+// acquired in the past and can be taken over.
+function pinClock(now) {
+  const RealDate = globalThis.Date;
+  globalThis.Date = class extends RealDate {
+    constructor(...args) { super(...(args.length ? args : [now])); }
+    static now() { return now; }
+  };
+}
+
+// The child's stdin: its first line, then each `go` and `seen` request as it comes (`seen` is answered at once by `answerSeen`).
+function childLines(input, answerSeen) {
+  const lines = createInterface({ input });
+  let count = 0, takeInit, takeGo;
+  const init = new Promise((resolve) => { takeInit = resolve; }), go = new Promise((resolve) => { takeGo = resolve; });
+  lines.on('line', (line) => {
+    if (count++ === 0) return takeInit(parseLine(line));
+    const message = parseLine(line);
+    if (message?.type === 'seen') answerSeen();
+    if (message?.type === 'go') takeGo(message);
+  });
+  lines.on('close', () => { takeInit(null); takeGo(null); });
+  return { init, go, close: () => lines.close() };
+}
+
+/**
+ * The payment child's program, run by the entry string `crashCut` starts. `input` gives one JSON `init` line (`dbPath`,
+ * `journalPath`, `buyerEventsPath`, `buyerRpcEndpoint`, `now`, `sellerAuthority`, the serialisable `fixture` members,
+ * `operationId`, `payload` and `shape`), then `{ type: 'go', stopAt }` and any `{ type: 'seen' }`. It checks `init` before
+ * anything opens, pins the JS clock to `now`, opens the world over the three paths through `buyerRpcEndpoint` with no node (so no
+ * seller route or signer), registers `shape` as the approver's only expectation, reports `ready`, and on `go` makes the one
+ * `sendNativePayment` of `payload`. Each hook reports itself and blocks when it is `stopAt`. `output` gets one JSON line per
+ * report: `ready`, `hook`, `seen` (the approver's `seen` and `contents`), then, after the world closed, `returned` with the hash
+ * or `refused` with the wallet's code, each with the approver's record. Resolves 0 after that report and 2 for a refused `init`
+ * (reported as `init-refused` with its reason), with nothing opened or written.
+ */
+export async function runPaymentChild(input, output) {
+  const say = (value) => output.write(`${JSON.stringify(value)}\n`);
+  let world = null;
+  const lines = childLines(input, () => say({ type: 'seen', seen: world?.approver.seen ?? [], contents: world?.approver.contents ?? [] }));
+  try {
+    const init = await lines.init, refusal = initRefusal(init);
+    if (refusal) return (say({ type: 'init-refused', reason: refusal }), 2);
+    const buyer = await completedWorldBuyer();
+    if (buyer.buyerClaim !== init.fixture.buyerClaim) return (say({ type: 'init-refused', reason: 'fixture.buyerClaim is not the child buyer' }), 2);
+    const { now, operationId, payload } = init;
+    pinClock(now);
+    const fixture = { ...init.fixture, buyerFixtureIdentity: buyer.buyerFixtureIdentity, profileBinding: buyer.profileBinding, currentLocal: buyer.currentLocal, fetchAsHost };
+    world = await openCompletedBuyerWorld({ dbPath: init.dbPath, journalPath: init.journalPath, buyerEventsPath: init.buyerEventsPath, fixture, now: () => now,
+      buyerRpcEndpoint: init.buyerRpcEndpoint, sellerAuthority: init.sellerAuthority });
+    privateOf(world).expect(nativePayment(JSON.parse(init.shape)));
+    say({ type: 'ready' });
+    const go = await lines.go;
+    if (go === null) return 2;
+    const hook = (name) => async () => { say({ type: 'hook', name }); if (name === go.stopAt) await new Promise(() => { /* held until the parent kills the child */ }); };
+    const hooks = Object.fromEntries(CHILD_HOOKS.map((name) => [name, hook(name)]));
+    let outcome;
+    try {
+      const answer = await sendNativePayment(world, { method: 'sendTransaction', params: [payload] }, { operationId, hooks });
+      outcome = answer?.success === true ? { type: 'returned', hash: answer.data.hash } : { type: 'refused', code: answer?.error?.code ?? null };
+    } catch (error) { outcome = { type: 'refused', code: error?.code ?? null }; }
+    await world.close();
+    say({ ...outcome, seen: world.approver.seen, contents: world.approver.contents });
+    return 0;
+  } finally {
+    lines.close();
+    await world?.close();
+  }
+}
+
+const CHILD_LOADER_OPTION = `--import=${new URL('./test-loader.mjs', import.meta.url).href}`;
+const CHILD_ENTRY = `import { runPaymentChild } from ${JSON.stringify(import.meta.url)};\nprocess.exit(await runPaymentChild(process.stdin, process.stdout));`;
+const CHILD_FINAL = new Set(['returned', 'refused', 'init-refused']);
+const LEAF_LIFETIME_MS = 3_600_000;
+
+// Starts the payment child with `env`: `messages` collects its stdout lines, `waitFor(wanted, from)` resolves the first message at
+// or after index `from` whose type is `wanted` (or that the function `wanted` accepts), null once the child ended without one;
+// `send` writes a line and `kill` ends the child with SIGKILL.
+function startPaymentChild(env) {
+  const child = spawn(process.execPath, [CHILD_LOADER_OPTION, '--input-type=module', '--eval', CHILD_ENTRY], { env, stdio: ['pipe', 'pipe', 'pipe'] });
+  const messages = [], waiters = [];
+  let stderr = '', ended = false;
+  const matches = (message, wanted) => (typeof wanted === 'function' ? wanted(message) : message.type === wanted);
+  const settle = () => {
+    for (const waiter of waiters.splice(0)) {
+      const found = messages.slice(waiter.from).find((message) => matches(message, waiter.wanted));
+      if (found || ended) waiter.resolve(found ?? null);
+      else waiters.push(waiter);
+    }
+  };
+  child.stderr.on('data', (chunk) => { stderr += chunk; });
+  createInterface({ input: child.stdout }).on('line', (line) => { messages.push(parseLine(line) ?? { type: 'unreadable', line }); settle(); });
+  const exited = new Promise((resolve) => child.on('close', (code, signal) => { ended = true; settle(); resolve({ code, signal, stderr }); }));
+  const waitFor = (wanted, from = 0) => new Promise((resolve) => { waiters.push({ wanted, from, resolve }); settle(); });
+  const kill = () => { if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL'); return exited; };
+  return { messages, waitFor, exited, kill, send: (value) => child.stdin.write(`${typeof value === 'string' ? value : JSON.stringify(value)}\n`) };
+}
+
+// Asks the child for its approver record and resolves the answer (null when the child has ended).
+async function childApprover(child) {
+  const from = child.messages.length;
+  child.send({ type: 'seen' });
+  return child.waitFor('seen', from);
+}
+
+// Lets this process's own fetch trust the test CA until the test ends, as the child trusts it through NODE_EXTRA_CA_CERTS.
+function trustTestCa(t, ca) {
+  const previous = tls.getCACertificates('default');
+  tls.setDefaultCACertificates([...previous, ca]);
+  t.after(() => tls.setDefaultCACertificates(previous));
+}
+
+/**
+ * One crash cut of a purchase's payment, with the payment in a child process and every seller step in this one. Both processes
+ * read the shared node through one loopback HTTPS proxy, so the journal rows the child binds to that root are read back through it.
+ * The parent drives a completed world over a fresh shared node to its handoff (`until: 'handoff'`) and closes it; a child started
+ * with the test CA opens the world through the proxy with no node and makes only the wallet call. `cut` names where it stops:
+ * `hold` (`{ method, phase }`, a proxy hold armed before `go`) or `stopAt` (a hook name); with neither the call runs to its end. At
+ * the cut the child's approver record is read and the child is killed. `overrides` (an object, or a function of the `init` line
+ * returning one) replaces named members of the child's `init` line, and a `null` value removes the member. Resolves `{ node,
+ * fixture, paths, operationId, token, payload, before, proxy, childRequests, reached, held, approverAtCut, broadcastsAtCut,
+ * messages, exit, reopen }`: `before` is the node's snapshot taken just before the purchase, `childRequests` the proxy requests
+ * from the child's start to its end, `reached` 'held', 'hook', the child's final report type or 'exit', and `reopen()` opens the
+ * world again over the node, the proxy and the same paths, closed when the test ends. Needs `tls.setDefaultCACertificates`.
+ */
+export async function crashCut(t, cut = {}, overrides = {}) {
+  // Both TLS ends check the leaf against the real clock, which a pinned Date.now does not show.
+  const realNow = Math.round(performance.timeOrigin + performance.now()), caDirectory = worldPaths(t).directory;
+  const pki = createLoopbackTestCa(caDirectory), caPath = join(caDirectory, 'ca.pem');
+  const leaf = pki.issue(realNow + LEAF_LIFETIME_MS, { startMs: realNow - LEAF_LIFETIME_MS });
+  writeFileSync(caPath, pki.ca, { mode: 0o600 });
+  trustTestCa(t, pki.ca);
+  const node = sharedPurchaseNode(), proxy = await startBuyerRpcProxy({ nodeFetch: node.fetch, key: leaf.key, cert: leaf.cert });
+  t.after(() => proxy.close());
+  const { fixture, paths, world: driving } = await completedWorld(t, { node, buyerRpcEndpoint: proxy.endpoint });
+  const { dbPath, journalPath, buyerEventsPath } = paths;
+  const address = driving.wallet.getPublicAccount().address, before = node.snapshot();
+  const { operationId, token, payload } = await driveCompletedPurchase(driving, { until: 'handoff' });
+  await driving.close();
+  const childFrom = proxy.requests.length;
+  const nodeOptions = (process.env.NODE_OPTIONS ?? '').split(' ').filter((option) => option && option !== CHILD_LOADER_OPTION).join(' ');
+  const child = startPaymentChild({ ...process.env, NODE_OPTIONS: nodeOptions, NODE_EXTRA_CA_CERTS: caPath });
+  t.after(() => child.kill());
+  const { listing, listingPin, sellerClaim, sellerPublicEndpoint, buyerClaim } = fixture;
+  const shape = canonicalize({ action: 'native DEM transfer', from: address, to: payload.content.to, amountOs: payload.content.amount, nonce: payload.content.nonce });
+  const init = { dbPath, journalPath, buyerEventsPath, buyerRpcEndpoint: proxy.endpoint, now: NOW, sellerAuthority: node.sellerAuthority,
+    fixture: { listing, listingPin, sellerClaim, sellerPublicEndpoint, buyerClaim }, operationId, payload, shape };
+  for (const [name, value] of Object.entries(typeof overrides === 'function' ? overrides(init) : overrides)) {
+    if (value === null) delete init[name];
+    else init[name] = value;
+  }
+  child.send(init);
+  let reached, held = null, approverAtCut = null;
+  if (await child.waitFor('ready')) {
+    const holding = cut.hold ? proxy.hold(cut.hold).then((report) => { held = report; return 'held'; }) : new Promise(() => { /* no hold */ });
+    const hooked = cut.stopAt ? child.waitFor((message) => message.type === 'hook' && message.name === cut.stopAt).then((message) => (message ? 'hook' : 'exit'))
+      : new Promise(() => { /* no hook stop */ });
+    child.send({ type: 'go', stopAt: cut.stopAt ?? null });
+    const ended = child.exited.then(() => child.messages.find((message) => CHILD_FINAL.has(message?.type))?.type ?? 'exit');
+    reached = await Promise.race([holding, hooked, ended]);
+    if (reached === 'held' || reached === 'hook') approverAtCut = await childApprover(child);
+  } else reached = child.messages.find((message) => CHILD_FINAL.has(message?.type))?.type ?? 'exit';
+  const broadcastsAtCut = node.broadcasts.length;
+  if (reached !== 'held' && reached !== 'hook') await child.exited;
+  const exit = await child.kill(), childRequests = proxy.requests.slice(childFrom);
+  const reopen = async () => {
+    const world = await openCompletedBuyerWorld({ dbPath, journalPath, buyerEventsPath, fixture, now: () => NOW, node, buyerRpcEndpoint: proxy.endpoint });
+    t.after(() => world.close());
+    return world;
+  };
+  return { node, fixture, paths, operationId, token, payload, before, proxy, childRequests, reached, held, approverAtCut, broadcastsAtCut, messages: child.messages, exit, reopen };
 }

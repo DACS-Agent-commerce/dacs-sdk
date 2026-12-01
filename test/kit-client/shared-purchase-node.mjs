@@ -84,7 +84,9 @@ function publicationsOf(authority) {
  * `fetch`, `applied`, `mode`, `calls`, `broadcasts`, `reads` and `reply` (the one test hook); `endpoint`; `sellerAuthority`;
  * `buyerJobs` (job id to buyer address, which the seller's job access reads); `buyerEnrollment` (the host's enrollment source);
  * the read-only slots `sellerPort`, `sellerProducer`, `sellerEndpointProof` and `sellerRoute` of the latest start;
- * `startSellerHost(t, changes?)`; `serve({ key, cert })`; `close()`, which revokes everything the node gave out.
+ * `startSellerHost(t, changes?)`; `serve({ key, cert })`; `snapshot()`; `holdInclusion(hash)` and `releaseInclusion(hash)`, which
+ * make the status and by-hash reads of `hash` answer as for a transaction never applied and lift that; `close()`, which revokes
+ * everything the node gave out.
  * Throws a TypeError for any other `sellerAuthority`.
  */
 export function sharedPurchaseNode({ clock = { now: () => NOW }, sellerAuthority = DEFAULT_SELLER_AUTHORITY } = {}) {
@@ -92,7 +94,7 @@ export function sharedPurchaseNode({ clock = { now: () => NOW }, sellerAuthority
     throw new TypeError('sellerAuthority must be a TEST-RUN- label or the approved TP-1 label');
   }
   const node = replayNode();
-  const buyerJobs = new Map(), buyerEnrollment = enrollment([]), ports = [];
+  const buyerJobs = new Map(), buyerEnrollment = enrollment([]), ports = [], heldInclusions = new Set();
   let testReply = null, closed = false, closing = null, port = null, producer = null, endpointProof = null, route = null;
   const nonceOf = (address) => Math.max(0, ...[...node.applied.values()].filter((tx) => addressOf(tx.content.from) === addressOf(address)).map((tx) => tx.content.nonce));
 
@@ -124,6 +126,9 @@ export function sharedPurchaseNode({ clock = { now: () => NOW }, sellerAuthority
         createdByTx: tx.hash, interactionTxs: [tx.hash] });
     }
     const { message, data } = row.body.params[0];
+    // A held hash reads as the scripted node reads a transaction it never applied, while it stays applied.
+    if (message === 'getTransactionStatus' && heldInclusions.has(data?.hash)) return reply(ok({ state: 'unknown' }));
+    if (message === 'getTxByHash' && heldInclusions.has(data?.hash)) return reply({ result: 400, response: 'error' });
     if (message === 'getBlockByNumber' && data.blockNumber > 0) return reply(blockAt(data.blockNumber));
     if (message === 'getAddressNonce') return reply(ok(nonceOf(data.address)));
     if (message === 'getAddressInfo') return reply(ok({ balance: BALANCE_OS }));
@@ -208,6 +213,18 @@ export function sharedPurchaseNode({ clock = { now: () => NOW }, sellerAuthority
     return { endpoint: `https://127.0.0.1:${server.address().port}/`, seen, close: () => new Promise((resolve) => server.close(resolve)) };
   }
 
+  /**
+   * The ledger now: `{ hashes, creates }`, the hashes of the applied transactions in order and, for each applied storage CREATE,
+   * `{ hash, from, nonce, artifactKind, logicalAddress }` read from the CREATE's own metadata.
+   */
+  function snapshot() {
+    const applied = [...node.applied.values()];
+    const creates = applied.filter((tx) => tx.content.data?.[0] === 'storageProgram' && tx.content.data[1]?.operation === 'CREATE_STORAGE_PROGRAM')
+      .map((tx) => ({ hash: tx.hash, from: tx.content.from, nonce: tx.content.nonce, artifactKind: tx.content.data[1].metadata?.artifactKind ?? null,
+        logicalAddress: tx.content.data[1].metadata?.logicalAddress ?? null }));
+    return { hashes: applied.map((tx) => tx.hash), creates };
+  }
+
   const close = () => closing ??= (async () => {
     closed = true;
     producer?.close();
@@ -221,5 +238,8 @@ export function sharedPurchaseNode({ clock = { now: () => NOW }, sellerAuthority
     sellerEndpointProof: { enumerable: true, get: () => endpointProof },
     sellerRoute: { enumerable: true, get: () => route },
   });
-  return Object.assign(node, { endpoint: ENDPOINT, sellerAuthority, buyerJobs, buyerEnrollment, startSellerHost, serve, close });
+  // A held hash reads as not yet included, whether it is applied before or after the hold; a release lifts it.
+  const holdInclusion = (hash) => { heldInclusions.add(hash); };
+  const releaseInclusion = (hash) => { heldInclusions.delete(hash); };
+  return Object.assign(node, { endpoint: ENDPOINT, sellerAuthority, buyerJobs, buyerEnrollment, startSellerHost, serve, snapshot, holdInclusion, releaseInclusion, close });
 }
