@@ -51,7 +51,10 @@ export async function listingResumeWorld(t, { directory = privateDataDirectory(t
   const signer = await mnemonicSigner();
   const countedSigner = { ...signer, sign: (bytes) => { rpcSignatures.push(bytes); return signer.sign(bytes); } };
   const asks = [];
-  const policyApproval = policy ? Object.assign(async () => { asks.push('approve'); return true; }, { confirmed: [] }) : null;
+  const recorded = [];
+  // The policy double records each request it approves, as the policy's ledger does, and reads them back.
+  const policyApproval = policy ? Object.assign(async (request) => { asks.push('approve'); recorded.push({ request: structuredClone(request), approvalHash: JSON.stringify(request) }); return true; },
+    { confirmed: [], approvedCreateRequests: async () => recorded }) : null;
   if (policyApproval) Object.assign(policyApproval, { confirm: async (validity) => { policyApproval.confirmed.push(validity); return true; }, retained: (await import('../../../dacs-client/test/helpers/payment-evidence-approval-double.mjs')).recordingApproval() });
   let stopHook = null;
   const stopCheck = stopped ?? (() => false);
@@ -115,7 +118,8 @@ export async function assertWithheld(w, outcome) {
 
 /**
  * Asserts one resume that sent the retained CREATE: it resolved the publisher's `{ address, txRef }` for that transaction, the node
- * got one broadcast byte-equal to `retained` and `confirms` confirmations in all, and nothing new was signed or approved.
+ * got one broadcast byte-equal to `retained` and `confirms` confirmations in all, and nothing new was signed. `approvals` are the
+ * approvals before the resume: it asked for exactly one new approval of the retained CREATE, and a decision recorded for it.
  */
 export function assertSentOnce(w, outcome, { retained, before, approvals, confirms }) {
   assert.equal(outcome.error, undefined, `the resume resolved: ${outcome.error?.code} ${outcome.error?.message}`);
@@ -123,7 +127,7 @@ export function assertSentOnce(w, outcome, { retained, before, approvals, confir
   assert.match(outcome.value.address, /^stor-/);
   assert.deepEqual(w.node.broadcasts, [retained], 'one broadcast of the identical retained transaction');
   assert.deepEqual({ signatures: w.signatures.length, confirmTx: w.node.confirms.length }, { signatures: before.signatures, confirmTx: confirms }, 'no new transaction signature');
-  assert.deepEqual(w.approvals(), approvals, 'no new approval');
+  assert.deepEqual(w.approvals(), { ...approvals, asks: approvals.asks + 1, ...(approvals.decisions === undefined ? {} : { decisions: approvals.decisions + 1 }) }, 'one new approval was asked for and decided');
 }
 
 /**

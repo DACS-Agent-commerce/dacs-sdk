@@ -752,8 +752,11 @@ protects it from one client. Put a proxy with a per-client limiter in front of t
   transaction once, and only when the client's dispatch history shows that no
   earlier attempt could have reached the node (`never-transmitted`); anything
   else refuses `resume_not_eligible` with the history's classification as
-  `eligibility`. The resume signs nothing and asks no approval: the operator
-  approved these exact bytes before the withheld attempt's pass. Each attempt
+  `eligibility`. The resume signs nothing, but the operator's approval of these
+  exact bytes ended with the withheld attempt's pass and only names the request:
+  the resume asks for a new approval of it (a new `APPROVE` or policy decision in
+  the ledger) and without one refuses `approval_required`, with nothing
+  registered or sent. Each attempt
   checks the node qualification, the operator's stop and the purchase hold
   again. The resume then applies the publisher's own authenticated receipt and
   fresh readback checks, in both approval modes. A repeated resume refuses

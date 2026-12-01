@@ -58,26 +58,27 @@ async function resumeOnce(anchor, { logicalAddress, artifactKind, explicit, curr
     if (projection.content.from !== anchor.owner || canonicalize(anchor.createBinding(projection)) !== canonicalize(anchor.createBinding(retained.transaction))
       || canonicalize(projection.content.data?.[1]?.data) !== canonicalize(retained.input.artifact)) refuse('invalid', 'the retained signed CREATE differs from its intent; nothing was sent');
     const scope = { operationId: anchor.keyFor(logicalAddress), lane: nativeWalletLaneKey(anchor.pins, anchor.owner), hash };
-    const recorded = action ? (assertRetainedScope(anchor, explicit, scope, retained, projection), await assertApprovedCreate(anchor, retained, projection)) : null;
+    if (action) assertRetainedScope(anchor, explicit, scope, retained, projection);
+    const recorded = await assertApprovedCreate(anchor, retained, projection);
     try { await anchor.qualify({ phase: 'recovery' }); } catch (cause) { refuse('deployment_unqualified', 'the node is not qualified for this resume; nothing was sent', {}, cause); }
     const { status, cause } = await anchor.withheldReopen.eligibility(scope);
     if (status !== 'never-transmitted') refuse('resume_not_eligible', `the retained CREATE is not proven withheld (${status}); nothing was sent`, { eligibility: status }, cause);
     const another = (other) => other.operationId !== scope.operationId && resumeRouteKinds(explicit.path).includes(other.artifactKind);
     if (action && (await withheldCreatesOf(anchor, { jobId: explicit.jobId })).some(another)) refuse('indeterminate', 'another withheld CREATE of this job and route is retained; nothing was sent');
-    const approval = action ? await approveAgain(anchor, recorded, projection) : null;
+    const approval = await approveAgain(anchor, recorded, projection);
     let reopened;
     try {
       if (currentAuthorization() !== true) refuse('not-authorized', 'the caller withdrew this resume; nothing was sent', { reason: 'authorization-withdrawn' });
-      const resume = action ? { resume: { requestHash: explicit.requestHash, operationId: explicit.operationId }, approvalRef: approval.hold, debitOs: approval.debitOs } : {};
-      reopened = await anchor.runCreate({ operationId: scope.operationId, lane: anchor.lane, operationClass: 'job-resume', currentAuthorization, ...resume }, ({ guardedSigner }) => {
+      const resume = action ? { resume: { requestHash: explicit.requestHash, operationId: explicit.operationId }, debitOs: approval.debitOs } : {};
+      reopened = await anchor.runCreate({ operationId: scope.operationId, lane: anchor.lane, operationClass: 'job-resume', currentAuthorization, approvalRef: approval.hold, ...resume }, ({ guardedSigner }) => {
         registers();
         const capability = anchor.withheldReopen.register({ ...scope, operationClass: 'job-resume', currentAuthorization });
         return anchor.withheldReopen.reopen({ capability, signRpc: guardedSigner(anchor.signRpc) });
       });
-    } finally { if (approval) await releaseIfUnsent(anchor, approval.hold, scope); }
+    } finally { await releaseIfUnsent(anchor, approval.hold, scope); }
     return anchor.observe(structuredClone(retained.input), { ...retained, hash }, reopened?.writeProof, { fresh: true });
   });
-  return action ? anchor.approvalQueue(underLocks) : underLocks();
+  return anchor.approvalQueue(underLocks);
 }
 
 // The new approval of the recorded request: resolves its hold and the CREATE's debit, or refuses approval_required.
@@ -110,9 +111,11 @@ async function assertApprovedCreate(anchor, retained, projection) {
   let approved;
   try { approved = await anchor.approvedCreateRequests(); } catch (cause) { mismatch('the recorded approvals cannot be read', cause); }
   const { content } = projection, create = content.data[1], metadata = create.metadata ?? {};
+  // A Listing belongs to no job: its request names `listing:<listingId>` as the publication does.
+  const jobId = anchor.createBinding(projection).jobId ?? `listing:${retained.input.artifact.listingId}`;
   const matches = approved.filter(({ request }) => {
     const c = request.content;
-    return request.method === 'sendTransaction' && c.artifactKind === retained.input.artifactKind && c.jobId === anchor.createBinding(projection).jobId
+    return request.method === 'sendTransaction' && c.artifactKind === retained.input.artifactKind && c.jobId === jobId
       && c.logicalAddress === retained.input.logicalAddress && c.owner === anchor.claim && c.wallet === anchor.owner && c.programName === create.programName
       && c.contentHash === metadata.contentHash && c.envelopeHash === metadata.envelopeHash && c.exactStorageBytes === JSON.stringify(create.data)
       && canonicalize(c.deliveryBinding ?? null) === canonicalize(metadata.deliveryBinding ?? null) && signedContentDebitOs(content, request) !== null;

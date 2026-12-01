@@ -125,8 +125,8 @@ async function confirmListingWrite({anchor,input,written}) {
 
 /**
  * Resumes the seller's own Listing publication at `logicalAddress` whose signed CREATE was withheld before its broadcast could
- * reach the node: the composed anchor's `resumeRetained` sends the identical retained transaction once, with no new signature or
- * approval, and then the publisher's own receipt and fresh readback checks apply. Resolves the publisher's `{ address, txRef }`.
+ * reach the node: the composed anchor's `resumeRetained` sends the identical retained transaction once, with no new signature, after a
+ * new approval of those exact bytes (refused `approval_required` without one), and then the publisher's own receipt and fresh readback checks apply. Resolves the publisher's `{ address, txRef }`.
  * Rejects with the resume's refusal unchanged (its `code`, `eligibility` and `cause` kept), `seller_stopped` once the operator
  * asked to stop, kit_operation_guard_off, or the publisher's own error; a TypeError for an anchor without `resumeRetained`,
  * `read` and `verifyReceipt`.
