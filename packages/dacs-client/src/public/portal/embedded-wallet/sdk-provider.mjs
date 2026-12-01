@@ -848,13 +848,57 @@ function anchorContentMatches(c, plan, debit, address, postFork, txHash = '') {
     && anchorFeesMatch(c.transaction_fee, debit, postFork, Boolean(txHash)) && c.transaction_fee.rpc_address === null;
 }
 
+// The message a transaction signature covers. `chainId` null is the bare hash, while the
+// signatureDomain fork is inactive. A safe nonnegative chain id is `demos-tx:v1:<chain id>:<hash>`.
+const SIGNATURE_DOMAIN_TAG = 'demos-tx:v1';
+const utf8Text = value => typeof value === 'string' ? value : value instanceof Uint8Array ? new TextDecoder().decode(value) : null;
+
+/** The chain id `getNetworkInfo` selects, null when the fork is inactive, or undefined when the answer does not say. */
+export function signatureDomainChainId(info) {
+  const active = info?.forks?.signatureDomain?.activated;
+  if (typeof active !== 'boolean') return undefined;
+  if (!active) return null;
+  return Number.isSafeInteger(info.chainId) && info.chainId >= 0 ? info.chainId : undefined;
+}
+
+/** The exact signed text for `hash` under `chainId`, or null when either value cannot be a transaction signature. */
+export function transactionSignatureMessage(hash, chainId) {
+  if (typeof hash !== 'string' || !HASH.test(hash)) return null;
+  if (chainId === null) return hash;
+  if (!Number.isSafeInteger(chainId) || chainId < 0) return null;
+  return `${SIGNATURE_DOMAIN_TAG}:${chainId}:${hash}`;
+}
+
+/** True only when `message` is exactly `transactionSignatureMessage(hash, chainId)`. A bare hash does not bind an active chain. */
+export function signatureMessageBinds(message, hash, chainId) {
+  const required = transactionSignatureMessage(hash, chainId);
+  return required !== null && utf8Text(message) === required;
+}
+
+/**
+ * Bytes to sign. demosdk 4.0.16 asks for the bare hash; an active chain signs
+ * `demos-tx:v1:<chain id>:<hash>` instead. A message that is already that text is kept.
+ * Another chain id, or a domain message while the fork is inactive, returns null.
+ */
+export function boundSignatureBytes(message, hash, chainId) {
+  const required = transactionSignatureMessage(hash, chainId);
+  const text = utf8Text(message);
+  if (required === null || text === null) return null;
+  if (text === required || (text === hash && chainId !== null)) return new TextEncoder().encode(required);
+  return null;
+}
+
 async function anchorSignatureMatches(signed, address) {
   if (!hasKeys(signed, ['content', 'signature', 'hash', 'status', 'blockNumber']) || signed.status !== '' || signed.blockNumber !== null
     || !hasKeys(signed.signature, ['type', 'data']) || !HASH.test(signed?.hash ?? '') || signed.signature?.type !== 'ed25519' || !SIGNATURE_HEX.test(signed.signature.data ?? '')
     || await sha256HexOfText(JSON.stringify(signed.content)) !== signed.hash) return false;
+  // Absent on a raw demosdk sign. The node session sets it, including null while the fork is inactive.
+  const chainId = Object.hasOwn(signed, 'signatureDomainChainId') ? signed.signatureDomainChainId : null;
+  const message = transactionSignatureMessage(signed.hash, chainId);
+  if (message === null) return false;
   try {
     const bytes = (v) => Uint8Array.from(v.replace(/^0x/, '').match(/../g), (b) => Number.parseInt(b, 16));
-    return await verifyEmbeddedEd25519(bytes(address), bytes(signed.signature.data), new TextEncoder().encode(signed.hash));
+    return await verifyEmbeddedEd25519(bytes(address), bytes(signed.signature.data), new TextEncoder().encode(message));
   } catch { return false; }
 }
 
@@ -1217,7 +1261,7 @@ export function createSdkWalletSession({ DemosCtor, IdentitiesCtor, approve, pai
     // from/from_ed25519_address, gcr_edits and the node-reported fee.
     let signed;
     try {
-      signed = await demos.sign(structuredClone(tx), { nonce: plan.nonce, finalContent: (content) => approvedDebit(nativeFinalDebit(content, plan, debit, address, approvedPostFork)) });
+      signed = await demos.sign(structuredClone(tx), { nonce: plan.nonce, finalContent: (content) => approvedDebit(nativeFinalDebit(content, plan, debit, address, approvedPostFork)), ...(transport.devnetNative ? { bindSignatureDomain: true } : {}) });
     } catch (error) {
       stillCurrent(started);
       throw signFailure(error, 'the Demos SDK could not sign this transaction; nothing was sent');
@@ -1283,7 +1327,7 @@ export function createSdkWalletSession({ DemosCtor, IdentitiesCtor, approve, pai
       if(transport.devnetAgreement){lease=await sourcePhase({phase:'signature',binding});binding=lease.binding;}
       let signed;
       const finalContent = (content) => approvedDebit(anchorContentMatches(content, plan, debit, address, postFork) && canonicalDebit(debit.totalOs, debit.totalOs));
-      try { signed = await demos.sign(structuredClone(plan.transaction), { nonce: plan.nonce, finalContent }); }
+      try { signed = await demos.sign(structuredClone(plan.transaction), { nonce: plan.nonce, finalContent, bindSignatureDomain: true }); }
       catch (error) { stillCurrent(started); throw signFailure(error, 'the SDK could not sign the anchor; nothing was sent'); }
       stillCurrent(started);
       if (demos.rpc_url !== transport.rpcUrl || !anchorContentMatches(signed?.content, plan, debit, address, postFork) || !await anchorSignatureMatches(signed, address)) {

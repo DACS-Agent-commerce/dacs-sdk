@@ -88,16 +88,19 @@ const signingPreimage = (original, preimage) => function signUnderPreimage(rawTx
   return Reflect.apply(original, shadow, [rawTx, options]);
 };
 
+const activeDomain = chainId => () => answerWith({ forks: { osDenomination: { activated: true }, signatureDomain: { activated: true, activationHeight: 0, currentHeight: 3 } }, chainId });
+
 test("a signed message in the signatureDomain form of an active fork is accepted for the exact hash, native and anchor; another hash, version, field or chain id refuses with inner signatures 0", async t => {
 const Demos = await loadDemos(), original = Demos.prototype.sign, otherHash = 'c'.repeat(64);
 t.mock.method(Demos.prototype, 'sign', signingPreimage(original, hash => hash));
 const refused = {
-  'another hash': () => `demos-tx:v1:7:${otherHash}`, 'an empty chain id': hash => `demos-tx:v1::${hash}`, 'a non-decimal chain id': hash => `demos-tx:v1:x7:${hash}`,
+  'another hash': () => `demos-tx:v1:7:${otherHash}`, 'another chain id': hash => `demos-tx:v1:8:${hash}`, 'an empty chain id': hash => `demos-tx:v1::${hash}`, 'a non-decimal chain id': hash => `demos-tx:v1:x7:${hash}`,
   'a negative chain id': hash => `demos-tx:v1:-7:${hash}`, 'another version': hash => `demos-tx:v2:7:${hash}`, 'two chain id fields': hash => `demos-tx:v1:7:8:${hash}`,
   'a trailing byte': hash => `demos-tx:v1:7:${hash}0`, 'a leading byte': hash => ` demos-tx:v1:7:${hash}`, 'no hash': () => 'demos-tx:v1:7:',
 };
 for (const send of [nativeSend, anchorSend]) {
-  const w = await spiedWorld(t), request = send === anchorSend ? await agreementRequest(w) : w.request;
+  const w = await spiedWorld(t); sdkMessage(w, 'getNetworkInfo', activeDomain(7));
+  const request = send === anchorSend ? await agreementRequest(w) : w.request;
   for (const [name, preimage] of Object.entries(refused)) {
     Demos.prototype.sign.mock.mockImplementation(signingPreimage(original, preimage));
     const result = await w.session.wallet.request(request);
@@ -107,6 +110,18 @@ for (const send of [nativeSend, anchorSend]) {
   await w.session.wallet.request(request);
   assert.equal(w.signsInsideSign, 1, 'the exact domain-separated hash is signed');
   assert.ok(w.innerSigns.some(message => /^demos-tx:v1:7:[0-9a-f]{64}$/.test(Buffer.from(message).toString('utf8'))), 'the inner signature covers the domain-separated preimage');
+}
+});
+
+test('with the signature domain active, a native send and a CREATE sign demos-tx:v1:<chain id>:<hash> and the relay accepts them; the bare hash is not what was signed', async t => {
+for (const send of [nativeSend, anchorSend]) {
+  const w = await spiedWorld(t); sdkMessage(w, 'getNetworkInfo', activeDomain(7));
+  const request = send === anchorSend ? await agreementRequest(w) : w.request;
+  const result = await w.session.wallet.request(request);
+  assert.equal(result.success, true, JSON.stringify(result));
+  const signed = w.node.broadcasts.at(-1);
+  assert.equal(Buffer.from(w.innerSigns.find(message => Buffer.from(message).toString('utf8').startsWith('demos-tx:v1:'))).toString('utf8'), `demos-tx:v1:7:${signed.hash}`);
+  assert.equal(w.innerSigns.some(message => Buffer.from(message).toString('utf8') === signed.hash), false);
 }
 });
 

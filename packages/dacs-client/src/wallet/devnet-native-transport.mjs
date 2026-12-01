@@ -11,6 +11,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { createDemosNetworkBinder } from '../dacs/network-binding.mjs';
 import { chainIdentityRead } from './chain-identity-read.mjs';
 import { fetchBoundedJson, observeWithDeadline, settleOnAbort } from '../util/http.mjs';
+import { transactionSignatureMessage } from '../public/portal/embedded-wallet/sdk-provider.mjs';
 import { verifyDemosSignature } from '../signatures.mjs';
 import { canonicalChainIdentity, createEffectHistory, nativeWalletLaneKey } from './effect-history.mjs';
 import { assertCurrentAuthorization, currentPassContext, insideEffectPass, runInPassContext } from './pass-context.mjs';
@@ -89,8 +90,7 @@ const IDENTITY_MAX_AGE_MS = 60000;
 // pinned node contract (`getStorageProof` with `{ storageAddresses }`, `getFinalizedHead` with no data).
 const SOURCE_READ_MESSAGES = Object.freeze(['getBlockByNumber', 'getTxByHash', 'getTransactionStatus', 'getAddressNonce', 'getAddressInfo', 'getTransactionHistory',
   'searchStoragePrograms', 'getNetworkInfo', 'getNetworkParameters', 'getStorageProof', 'getFinalizedHead']);
-// What a transaction signature covers once the node's signatureDomain fork is active: this prefix, the node's chain id and the hash.
-const SIGNATURE_DOMAIN_PREFIX = 'demos-tx:v1:';
+// What a transaction signature covers once the node's signatureDomain fork is active: `demos-tx:v1:<chain id>:<hash>`.
 // An answer that the fork is not active is reused for this long; an active fork never goes back.
 const INACTIVE_SIGNATURE_DOMAIN_REUSE_MS = 60000;
 // The longest failure code or message from the node that a failed storage
@@ -857,8 +857,8 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
   // fork is inactive, `demos-tx:v1:<chain id>:<hash>` once it is active. No other form is accepted.
   const verifyTransactionSignature = async (tx) => {
     const chainId = await readSignatureDomain();
-    const message = chainId === null ? tx.hash : `${SIGNATURE_DOMAIN_PREFIX}${chainId}:${tx.hash}`;
-    if (!verifyDemosSignature({ address:tx.content.from, message, signature:tx.signature.data })) fail('native_only',ONLY_ORIGINAL_SENDS);
+    const message = transactionSignatureMessage(tx.hash, chainId);
+    if (!message || !verifyDemosSignature({ address:tx.content.from, message, signature:tx.signature.data })) fail('native_only',ONLY_ORIGINAL_SENDS);
   };
   function signedTransaction(body, headers) {
     const call=body.params?.[0], tx=call.extra === 'confirmTx' ? call.data : call.data?.response?.data?.transaction;

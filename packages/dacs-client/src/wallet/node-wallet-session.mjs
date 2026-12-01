@@ -29,7 +29,7 @@ import { createReadQueue } from './read-queue.mjs';
 import { createSignerReservations } from './signer-reservation.mjs';
 import { createKeystoreWalletOpener } from './keystore-wallet-opener.mjs';
 import { createPaidApproval } from './paid-approval.mjs';
-import { createDevnetAgreementWalletTransport, createSdkWalletSession, EmbeddedWalletError, normalizeMnemonic, projectPaidWrite } from '../public/portal/embedded-wallet/sdk-provider.mjs';
+import { boundSignatureBytes, createDevnetAgreementWalletTransport, createSdkWalletSession, EmbeddedWalletError, normalizeMnemonic, projectPaidWrite, signatureDomainChainId, signatureMessageBinds } from '../public/portal/embedded-wallet/sdk-provider.mjs';
 
 // A comparison value inside the descriptor only: `_doPost` checks the URL it is given equals the
 // descriptor's `rpcUrl` and never fetches it, and `bindingRelay` replaces the binding fetches.
@@ -423,8 +423,15 @@ function guardedCrypto(inner, signScope, gate, approvedContent = (_content, debi
   const sign = (algorithm, message) => {
     const scope = signScope.getStore();
     if (!scope) return inner.sign(algorithm, message);
-    const checkContent = () => { try { return approvedContent(scope.transaction.content, checkFinalContent(scope, message)); } catch (cause) { throw cause instanceof EmbeddedWalletError ? cause : refuseContent(cause); } };
-    return gate.pass({ phase: 'sign', checkContent }, () => inner.sign(algorithm, message));
+    // With a domain, sign the active message. demosdk 4.0.16 asks for the bare hash; that request is bound here.
+    const signingMessage = Object.hasOwn(scope, 'domainChainId') ? boundSignatureBytes(message, scope.transaction?.hash, scope.domainChainId) : message;
+    const checkContent = () => {
+      try {
+        if (Object.hasOwn(scope, 'domainChainId') && !signatureMessageBinds(signingMessage, scope.transaction?.hash, scope.domainChainId)) throw new Error('the signed message is not the active signature domain');
+        return approvedContent(scope.transaction.content, checkFinalContent(scope, signingMessage));
+      } catch (cause) { throw cause instanceof EmbeddedWalletError ? cause : refuseContent(cause); }
+    };
+    return gate.pass({ phase: 'sign', checkContent }, () => inner.sign(algorithm, signingMessage));
   };
   const wrapper = new Proxy(inner, { get(target, key) {
     if (key === 'sign') return sign;
@@ -466,9 +473,25 @@ function nodeDemosClass(Demos, { transport, rpcUrl, stamps, attempts, gate, boun
     // A wrapper handed back (an SDK that hides the field after assigning it reads it through this getter) is unwrapped, so the gate runs once.
     set crypto(inner) { guards.set(this, inner && guardedCrypto(guardedInner.get(inner) ?? inner, signScope, gate, approvedContent)); }
 
-    /** Signs like the SDK, but refuses before the inner signature unless `options.finalContent(content)` accepts the finalized content. */
-    sign(transaction, { finalContent, ...sdkOptions } = {}) {
-      return signScope.run({ transaction, finalContent }, async () => { assertCryptoGuarded(this, true); return super.sign(transaction, sdkOptions); });
+    /**
+     * Signs like the SDK, but refuses before the inner signature unless `options.finalContent(content)` accepts the finalized content.
+     * With `bindSignatureDomain`, the node session reads `getNetworkInfo` first. The inner signature then covers the bare hash while
+     * the signatureDomain fork is inactive, and `demos-tx:v1:<chain id>:<hash>` while it is active. A message for another chain is
+     * refused before the inner signature. The signed result carries `signatureDomainChainId` for the local guard.
+     */
+    async sign(transaction, { finalContent, bindSignatureDomain = false, ...sdkOptions } = {}) {
+      const scope = { transaction, finalContent };
+      if (bindSignatureDomain) {
+        const domainChainId = signatureDomainChainId(await this.nodeCall('getNetworkInfo', {}));
+        if (domainChainId === undefined) throw new EmbeddedWalletError('payload_mismatch', 'the node did not report a usable signature domain; nothing was signed');
+        scope.domainChainId = domainChainId;
+      }
+      return signScope.run(scope, async () => {
+        assertCryptoGuarded(this, true);
+        const signed = await super.sign(transaction, sdkOptions);
+        if (bindSignatureDomain && signed !== null && typeof signed === 'object') Object.defineProperty(signed, 'signatureDomainChainId', { value: scope.domainChainId });
+        return signed;
+      });
     }
 
     /**
@@ -558,7 +581,8 @@ function createBindingRelay(transport) {
  * selected caller-owned journal. `internalCauseOf` returns the error a failed request's envelope was closed over (its `cause` chain holds the original
  * failure, which the public envelope never carries), or undefined. Before the SDK's inner transaction signature the session checks that the signed message
  * is the transaction hash, that the hash is the SHA-256 of the content and that the finalized content is exactly the approved send; otherwise the request
- * fails `payload_mismatch` and nothing is signed. A general `sign` request for a transaction-hash-shaped message (bare or signatureDomain-prefixed
+ * fails `payload_mismatch` and nothing is signed. A native send or Agreement CREATE binds that message to the node's signature domain: the bare hash while
+ * the fork is inactive, and `demos-tx:v1:<chain id>:<hash>` while it is active. A general `sign` request for a transaction-hash-shaped message (bare or signatureDomain-prefixed
  * SHA-256 hex) also fails `payload_mismatch`, because that signature would be a valid transaction signature. `close()` locks the wallet and closes its transport; the host closes its owner and journal.
  * Options: `{admission, owner, journal, key, approve, clock, stopped, feeCeilingOs}`; `stopped()` is the host's stop check and `feeCeilingOs` its fee ceiling
  * (a positive decimal OS amount), both required with no default; `key` is the UTF-8 mnemonic as a Uint8Array, and it and every copy of it are zero-filled
