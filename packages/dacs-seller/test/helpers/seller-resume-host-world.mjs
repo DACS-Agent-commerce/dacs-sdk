@@ -68,6 +68,8 @@ const proofKey = (payload) => sha256Hex(canonicalize({ buyer: payload.buyer, sel
  *   signs the request with that lifetime instead of the buyer's default. Resolves
  *   `{ status, body, signed, buyerClass, proof, header, requestHash }`: `buyerClass` is the shipped buyer's class, `proof` the proof's
  *   ledger key, `requestHash` the wire hash of the signed request;
+ * - `agree(jobId)`: drives a new job to its anchored Agreement and sends no commit request; `withholding(jobId, work)` runs `work()`
+ *   with that job's commitment CREATE withheld as `withhold` withholds it;
  * - `send(path, jobId, body, options)`: the same for any route; `state(jobId, options)`: the signed Agreement state read;
  * - `onCalls(count, hook)`: runs `hook(record)` at the `count`th node request from now; `calls()`: node requests so far;
  * - `history(jobId)`, `eligibility(jobId)`, `scope(jobId)`: the commitment operation's dispatch records, the client's classification
@@ -102,6 +104,15 @@ export async function resumeHostWorld(t, { approval = 'manual', files: given = n
   const scopes = new Map(), jobs = new Map(kept?.jobs ?? []);
   await start(kept ? 'open' : 'create');
   const renewStaleBuyer = async () => { if (clock.now() - renewedAt >= BUYER_RENEW_MS) { await world.renewBuyer(); renewedAt = clock.now(); } };
+  // Drives a new job to its commitment lane with the driver's `options`, keeps its Agreement hash and transport identity, and resolves
+  // the lane request's answer (null with `agreeOnly`).
+  const drive = async (jobId, options) => {
+    await renewStaleBuyer();
+    const { outcome } = await world.job.runTo('commitment', { jobId, ...options });
+    const { agreementHash, transportIdentity } = world.driver.state(jobId);
+    jobs.set(jobId, { agreementHash, transportIdentity });
+    return outcome;
+  };
   r = {
     get world() { return world; }, clock, node, files, onAgreementRead: null,
     async restart() { await world.close(); await start('open'); },
@@ -109,19 +120,28 @@ export async function resumeHostWorld(t, { approval = 'manual', files: given = n
     // In policy mode, the policy ledger's own approval object of the host started last (its `reconcile()` lists held reservations).
     policy: () => decider,
     async commit(jobId, { withhold = false, onSignature = false, ...options } = {}) {
-      const remove = withhold ? world.addReply((row) => {
+      const commitOnce = async () => {
+        if (jobs.has(jobId)) return r.send(PATHS.commitments, jobId, { jobId }, options);
+        const outcome = await drive(jobId, { onSignature });
+        return answerOf(outcome, onSignature ? PATHS.commitmentSignature : PATHS.commitments);
+      };
+      return withhold ? r.withholding(jobId, commitOnce) : commitOnce();
+    },
+    // Drives a new job to its anchored Agreement without a commit request; resolves the buyer's `{ agreementHash, transportIdentity,
+    // agreement }` of it.
+    async agree(jobId) {
+      await drive(jobId, { agreeOnly: true });
+      return world.driver.state(jobId);
+    },
+    // Runs `work()` with the job's commitment CREATE withheld: the client's purchase hold is re-applied as the node answers that
+    // CREATE's confirmation, and admitted again once `work` settles.
+    async withholding(jobId, work) {
+      const remove = world.addReply((row) => {
         const call = row.body?.params?.[0];
         if (call?.extra === 'confirmTx' && isCommitmentOf(jobId)(call.data)) setPurchaseAdmission('held');
         return undefined;
-      }) : () => {};
-      try {
-        if (jobs.has(jobId)) return await r.send(PATHS.commitments, jobId, { jobId }, options);
-        await renewStaleBuyer();
-        const { outcome } = await world.job.runTo('commitment', { jobId, onSignature });
-        const { agreementHash, transportIdentity } = world.driver.state(jobId);
-        jobs.set(jobId, { agreementHash, transportIdentity });
-        return answerOf(outcome, onSignature ? PATHS.commitmentSignature : PATHS.commitments);
-      } finally { remove(); setPurchaseAdmission('testnet-tp1'); }
+      });
+      try { return await work(); } finally { remove(); setPurchaseAdmission('testnet-tp1'); }
     },
     async send(path, jobId, body, { resume = null, header = null, afterSign = null, lifetimeMs = undefined } = {}) {
       await renewStaleBuyer();

@@ -378,9 +378,9 @@ async function jobDriver({ host, listing, signer, now, port, anchored, payments,
   };
   // The early commit request of a host with commitment on signature: the Agreement and the buyer's signed CREATE of it.
   const signatureRequest = (state) => send(PATHS.commitmentSignature, state, { jobId: state.jobId, agreement: state.agreement, signedProjection: agreementCreateProjection(state.agreement) });
-  // Challenge, context, proposal and the buyer's Agreement anchoring, then the commit request (`onSignature`: the early one); resolves
-  // the commit answer.
-  async function commit(state, onSignature) {
+  // Challenge, context, proposal and the buyer's Agreement anchoring, then the commit request (`onSignature`: the early one; `agreeOnly`:
+  // none, resolving null); resolves the commit answer.
+  async function commit(state, { onSignature, agreeOnly }) {
     const issued = await http.challenge(state.jobId);
     if (issued.status !== 200) throw refused('challenge', issued);
     const context = await http.context(state.jobId, issued.body.sessionNonce);
@@ -395,22 +395,23 @@ async function jobDriver({ host, listing, signer, now, port, anchored, payments,
     if (proposed.body.disposition !== 'complete') throw refused('proposal', proposed);
     state.agreement = await finalizeFixedPriceAgreementContributions(plan, [buyerContribution, proposed.body.contribution], contributionVerifier);
     anchored.set(fixedPriceAgreementLogicalAddress(state.jobId), state.agreement);
+    if (agreeOnly) return null;
     return onSignature ? signatureRequest(state) : commitRequest(state);
   }
-  async function advance(state, lane, onSignature) {
+  async function advance(state, lane, commitOptions) {
     const at = LANES.indexOf(lane);
     if (at < 0) throw new TypeError(`unknown lane ${String(lane)}`);
     if (at < state.reached) throw new TypeError(`job ${state.jobId} is already past the ${lane} lane`);
     if (at > 0 && !state.txHash) throw new TypeError(`job ${state.jobId} reaches the ${lane} lane only after payShared included its transfer`);
     state.reached = at;
     if (at > 0) return send(PATHS.payments, state, { jobId: state.jobId, txHash: state.txHash, payerPayingKey: buyer.claim, nativePaymentEvidence: NATIVE_PAYMENT_EVIDENCE });
-    return state.agreement ? commitRequest(state) : commit(state, onSignature);
+    return state.agreement ? commitRequest(state) : commit(state, commitOptions);
   }
-  const handle = (state) => Object.freeze({ jobId: state.jobId, runTo: (lane) => advance(state, lane) });
-  async function runTo(lane, { jobId = `${JOB_STEM}${String(++sequence).padStart(6, '0')}`, onSignature = false } = {}) {
+  const handle = (state) => Object.freeze({ jobId: state.jobId, runTo: (lane) => advance(state, lane, {}) });
+  async function runTo(lane, { jobId = `${JOB_STEM}${String(++sequence).padStart(6, '0')}`, onSignature = false, agreeOnly = false } = {}) {
     if (!states.has(jobId)) states.set(jobId, { jobId, reached: -1 });
     const state = states.get(jobId);
-    return { job: handle(state), outcome: await advance(state, lane, onSignature) };
+    return { job: handle(state), outcome: await advance(state, lane, { onSignature, agreeOnly }) };
   }
   // The commitment a payment request carries: the record and receipt the port reads back, and the CREATE that wrote them.
   async function commitmentEvidence(state) {
@@ -451,9 +452,10 @@ async function jobDriver({ host, listing, signer, now, port, anchored, payments,
  * Starts the production seller host over a new registered wallet-session port on `node` and resolves the world:
  * - `port`, `node`, `signer` (the port's seller key, `{ claim, sign, signBytes }`) and `trace` (a new publish trace for `trace: true`,
  *   or the one given);
- * - `job.runTo(lane, { jobId, onSignature })`: the job `jobId` (a new job with a generated canonical id by default, or this world's job
- *   of that id) driven over HTTP to `lane`, one of 'commitment' (context, proposal, the buyer's Agreement, then the commit request, or
- *   with `onSignature` a new job's early commit request on the signature route, which only a host with commitment on signature mounts),
+ * - `job.runTo(lane, { jobId, onSignature, agreeOnly })`: the job `jobId` (a new job with a generated canonical id by default, or this
+ *   world's job of that id) driven over HTTP to `lane`, one of 'commitment' (context, proposal, the buyer's Agreement, then the commit
+ *   request; for a new job, `onSignature` sends the early commit request on the signature route, which only a host with commitment on
+ *   signature mounts, and `agreeOnly` sends none and resolves the outcome null),
  *   'deliverable' and 'evidence' (the payment request, which makes both CREATEs). Resolves `{ job: { jobId, runTo(lane) }, outcome:
  *   { status, body } }`, the outcome being the lane request's HTTP answer. Asking for the job's last lane again repeats that lane's
  *   request with a fresh request nonce. A lane that is unknown, before the job's last one, or a payment lane before `payShared` is a TypeError;
@@ -534,5 +536,5 @@ export async function createSellerSessionHostWorld(t, { now = () => T0, node = r
   return { port, node, signer, trace: publishTrace, settlementRow: (settlementId) => readSettlementRow(dataDirectory, signer.claim, settlementId),
     payShared: (jobs) => driver.payShared(jobs), job: { runTo: (lane, options) => driver.runTo(lane, options) }, secondJob: () => driver.secondJob(),
     holdAuthority: holds.holdAuthority, authorityCalibration: holds.authorityCalibration, addReply: (reply) => replies.add(reply, { first: true }), close,
-    get driver() { return driver.buyer; }, renewBuyer: async () => { driver = await jobDriver(driverInputs); } };
+    get driver() { return driver.buyer; }, renewBuyer: async () => { driver = await jobDriver(driverInputs); }, url: host.url, listing };
 }
