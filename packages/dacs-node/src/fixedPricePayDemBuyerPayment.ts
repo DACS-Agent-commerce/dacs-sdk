@@ -4,7 +4,7 @@ import {
   type AuthenticatedRailDefinition,
   type DemosTransferObservation,
 } from "@kynesyslabs/dacs";
-import { isAgreementArtifact } from "@kynesyslabs/dacs/artifacts";
+import { isAgreementArtifact, type Listing } from "@kynesyslabs/dacs/artifacts";
 import { baseUnits, canonicalize, contentHash, sha256Hex } from
   "@kynesyslabs/dacs/canonical";
 import { canonicalDemosAgentPublicKey } from "@kynesyslabs/dacs/identity";
@@ -21,6 +21,8 @@ import {
   loadDacsFixedPricePayDemBuyerAgreementPublicationV1,
 } from "./fixedPricePayDemProfile.js";
 import { DacsLiveEffectInputControlError } from "./liveEffects.js";
+import { resolveDacsPayDemExistingListingV1 } from "./listingDoctor.js";
+import { readDacsPublicJsonV1 } from "./publicJson.js";
 import type {
   DacsPayDemBuyerChainReconciliationV1,
   DacsPayDemBuyerPaymentAuthorityV1,
@@ -71,6 +73,66 @@ function loadPlan(
     );
   }
   return captured;
+}
+
+/**
+ * Re-read the seller's Listing after the commitment and before any payment
+ * authority is returned. The track broadcasts only after that authority
+ * exists. A revoked Listing, or one whose bytes or price no longer match the
+ * commitment, refuses. An unreadable Listing refuses too. None of those
+ * outcomes broadcast, and a smaller price is not accepted as a partial payment.
+ */
+export async function assertDacsFixedPricePayDemListingStillOfferedV1(
+  options: Readonly<{
+    listingRef: string;
+    committedListing: Readonly<Listing>;
+    committedContentHash: string;
+    agreedAmount: string;
+    sellerAuthority: string;
+    sellerPublicKey: Uint8Array;
+    sellerPublicEndpoint: string;
+    sellerPayee: string;
+    rail: Readonly<AuthenticatedRailDefinition>;
+    maximumServiceAmount: string;
+    now: number;
+    readAnchor(locator: string): Promise<Record<string, unknown> | null>;
+    authenticateAnchor(input: Readonly<{
+      logicalAddress: string;
+      nativeAddress: string;
+      contentHash: string;
+      writer: string;
+    }>): Promise<boolean>;
+    readJson(url: string): Promise<unknown>;
+  }>,
+): Promise<void> {
+  let resolution: Awaited<ReturnType<typeof resolveDacsPayDemExistingListingV1>>;
+  try {
+    resolution = await resolveDacsPayDemExistingListingV1(options);
+  } catch {
+    throw new DacsFixedPricePayDemBuyerPaymentError("pay-dem-listing-refresh-missing");
+  }
+  if (resolution.status === "verified") {
+    const admitted = resolution.admission;
+    let sameListing: boolean;
+    try {
+      sameListing = canonicalize(admitted.listing) === canonicalize(options.committedListing);
+    } catch {
+      sameListing = false;
+    }
+    if (admitted.listingRef !== options.listingRef ||
+        admitted.listingContentHash !== options.committedContentHash ||
+        admitted.facts.amount !== options.agreedAmount || !sameListing) {
+      throw new DacsFixedPricePayDemBuyerPaymentError("pay-dem-listing-terms-changed");
+    }
+    return;
+  }
+  if (resolution.status === "fail" && resolution.reasonCode === "listing-existing-revoked") {
+    throw new DacsFixedPricePayDemBuyerPaymentError("pay-dem-listing-revoked");
+  }
+  if (resolution.status === "blocked") {
+    throw new DacsFixedPricePayDemBuyerPaymentError("pay-dem-listing-refresh-missing");
+  }
+  throw new DacsFixedPricePayDemBuyerPaymentError("pay-dem-listing-terms-changed");
 }
 
 /**
@@ -182,6 +244,33 @@ export function createDacsFixedPricePayDemBuyerPaymentV1(
             "pay-dem-payment-authority-invalid",
           );
         }
+        const sellerPublicKey = canonicalDemosAgentPublicKey(operation.order.seller);
+        const sellerPublicEndpoint = application.listing.seller.publicEndpoint;
+        if (sellerPublicKey === null || typeof sellerPublicEndpoint !== "string") {
+          throw new DacsFixedPricePayDemBuyerPaymentError(
+            "pay-dem-listing-refresh-missing",
+          );
+        }
+        await assertDacsFixedPricePayDemListingStillOfferedV1({
+          listingRef: application.listingRef,
+          committedListing: application.listing,
+          committedContentHash: application.listingContentHash,
+          agreedAmount: artifact.terms.price.amount,
+          sellerAuthority: operation.order.seller,
+          sellerPublicKey,
+          sellerPublicEndpoint,
+          sellerPayee: payee,
+          rail,
+          maximumServiceAmount: plan.maximumServiceAmount,
+          now: context.database.readTime(),
+          readAnchor: (locator) => context.demos.adapter.readAnchor(locator),
+          async authenticateAnchor(anchor) {
+            const receipt = await context.demos.adapter.resolveDemosAnchorReceipt(anchor);
+            return receipt !== null &&
+              await context.demos.adapter.verifyDemosAnchorReceipt(receipt) === true;
+          },
+          readJson: (url) => readDacsPublicJsonV1(url),
+        });
         return Object.freeze({
           authorityVersion: "1" as const,
           jobId: operation.order.jobId,

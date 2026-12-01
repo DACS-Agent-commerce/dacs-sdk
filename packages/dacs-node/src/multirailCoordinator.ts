@@ -145,6 +145,10 @@ function limit(value: number | undefined): number {
  * One actor-local facade over independent x402 and native DEM coordinators.
  * A job is admitted to exactly one profile before Agreement; the facade never
  * falls back to another rail after payment authority or ambiguity exists.
+ * Starts for one job id run one at a time. The facade claims that profile
+ * before the rail runs, and keeps the claim if the start throws, so a
+ * reservation the rail store does not show cannot be paid on the other rail.
+ * The per-job queue entry is removed when the start settles.
  */
 export function createDacsLiveMultirailCoordinatorV1(
   options: DacsLiveMultirailCoordinatorOptionsV1,
@@ -165,6 +169,8 @@ export function createDacsLiveMultirailCoordinatorV1(
     ...(payDem === undefined ? [] : ["pay-dem" as const]),
   ]);
   let preferPayDem = false;
+  const claims = new Map<string, DacsLiveCommerceRailProfileV1>();
+  const startsInFlight = new Map<string, Promise<void>>();
 
   const resolveExisting = async (jobId: string) => {
     const [x402Status, payDemStatus] = await Promise.all([
@@ -233,23 +239,42 @@ export function createDacsLiveMultirailCoordinatorV1(
     profiles,
     async startOrder(order) {
       const selected = profile(order);
-      if (selected === undefined) {
+      if (selected === undefined || typeof order.jobId !== "string" ||
+          order.jobId.length === 0) {
         throw new DacsLiveMultirailCoordinatorError("multirail-order-profile-invalid");
       }
-      const existing = await resolveExisting(order.jobId);
-      if (existing !== null && existing.profile !== selected) {
-        throw new DacsLiveMultirailCoordinatorError("multirail-job-profile-conflict");
-      }
-      if (selected === "x402") {
-        if (x402 === undefined) {
+      const earlier = startsInFlight.get(order.jobId);
+      let settleCurrent = (): void => undefined;
+      const current = new Promise<void>((resolve) => {
+        settleCurrent = resolve;
+      });
+      const tail = (earlier ?? Promise.resolve()).then(() => current);
+      startsInFlight.set(order.jobId, tail);
+      try {
+        await earlier;
+        const existing = await resolveExisting(order.jobId);
+        const bound = existing?.profile ?? claims.get(order.jobId);
+        if (bound !== undefined && bound !== selected) {
+          throw new DacsLiveMultirailCoordinatorError("multirail-job-profile-conflict");
+        }
+        if (selected === "x402") {
+          if (x402 === undefined) {
+            throw new DacsLiveMultirailCoordinatorError("multirail-profile-disabled");
+          }
+          // Claim before the rail can reserve. A throw leaves the claim in
+          // place and still releases the queue below.
+          claims.set(order.jobId, selected);
+          return await x402.startOrder(order as FixedPriceX402OrderInput);
+        }
+        if (payDem === undefined) {
           throw new DacsLiveMultirailCoordinatorError("multirail-profile-disabled");
         }
-        return x402.startOrder(order as FixedPriceX402OrderInput);
+        claims.set(order.jobId, selected);
+        return await payDem.startOrder(order as FixedPricePayDemOrderInput);
+      } finally {
+        settleCurrent();
+        if (startsInFlight.get(order.jobId) === tail) startsInFlight.delete(order.jobId);
       }
-      if (payDem === undefined) {
-        throw new DacsLiveMultirailCoordinatorError("multirail-profile-disabled");
-      }
-      return payDem.startOrder(order as FixedPricePayDemOrderInput);
     },
     async getOrderStatus(jobId) {
       return (await resolveExisting(jobId))?.status ?? null;
