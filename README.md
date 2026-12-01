@@ -571,9 +571,12 @@ membership agree. RPC time and decoded JSON size are bounded (15 seconds and
 confirmed-block response.
 
 For TP-1, this description does not establish rejection of an `included`
-transfer whose execution failed: [L2 in the TP-1 declaration](docs/testnet-profile-tp1.md#live-use-rules-tp-1-does-not-meet)
-currently covers the buyer rail only, and a composition review must separately
-qualify the seller observer before delivery.
+transfer whose execution failed. The buyer rail counts a payment only when
+`execution === "executed"` and classes a definitive failed record as
+`errorClass: "permanent"` ([L2 and G10](docs/testnet-profile-tp1.md#live-use-rules-tp-1-does-not-meet)).
+The seller observer attests execution only for a confirmed record
+(`src/seller/payDemObserver.ts:416-421`); a composition review must still
+qualify that observer before delivery.
 
 The native-send payload disambiguates the denomination fork:
 post-fork string amounts are OS (including an exactly matching numeric
