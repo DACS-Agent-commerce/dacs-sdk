@@ -153,7 +153,7 @@ async function claimRow() {
   // Approvals, signatures, settlements and node sends after A was parked: neither B nor A's refused CREATE may have made any.
   const effectsAfterParked = world.trace.events().slice(parkedAt).filter((event) => ['sign', 'approve', 'settle', 'node:confirmTx', 'node:broadcastTx'].includes(event));
   return refusedFacts({ lane: 'evidence', move: 'claim', target, reached, moved: { before, parked, bound }, released, outcome: outcomeA,
-    claimB: { status: outcomeB.status, reason: outcomeB.body?.reason ?? null, creates: secondCreates, effectsAfterParked } });
+    claimB: { status: outcomeB.status, outcome: outcomeB.body?.status ?? null, reason: outcomeB.body?.reason ?? null, creates: secondCreates, effectsAfterParked } });
 }
 
 const facts = args.row === 'control' ? await control() : args.row === 'evidence-claim' ? await claimRow() : await heldRow(args.row);
