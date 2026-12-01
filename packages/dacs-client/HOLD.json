@@ -1034,7 +1034,7 @@
       },
       "scripts/check-hold.mjs": {
         "control": "gate",
-        "blob": "6b394c1c2647950625e2e1ba139bf0c9effdee82"
+        "blob": "e7d5fba1344109f9d15774baf10f0c68d75c1aad"
       },
       "scripts/check-hold.test.mjs": {
         "blob": "6cf5c3b87320a191e8f4d9d9aacdae19a2c1c221"
@@ -1238,7 +1238,7 @@
         "blob": "a0e0f6cb3f742e3f3e79796404a47b86a2f1e64e"
       },
       "src/public/portal/embedded-wallet/sdk-provider.mjs": {
-        "blob": "b7183e63a75b68cda34c2b30a4d532963794b13f"
+        "blob": "62a55d8731fb488e9a47205333e670ac0bcc1867"
       },
       "src/public/portal/seller-session-delegation.mjs": {
         "blob": "ffb66bb511a0409ed5e4fba5cb7408f7a6dadc42"
@@ -1362,6 +1362,9 @@
       },
       "test/durable-journal-recovery.test.mjs": {
         "blob": "9e0eea8347fa209477848f388b17d7b4218d733a"
+      },
+      "test/embedded-wallet-signature-domain.test.mjs": {
+        "blob": "99d9d99dd9e89c22594df64ad8de10affca4a041"
       },
       "test/engine-floor-portability.test.mjs": {
         "blob": "8734b5bb1b9a3e995bc8f148b6d4b85f7f53f5e5"
@@ -1733,7 +1736,7 @@
         "blob": "c235684fe53222ad6af5c1c77ce1c087738cefc2"
       },
       "test/native-broadcast-once.test.mjs": {
-        "blob": "74d7596b58d5bb9488444a69f6ff6e1ac4c92a54"
+        "blob": "ca108dd88a8497011a993353e9252e3d94bc731f"
       },
       "test/native-lock-order.test.mjs": {
         "blob": "37e944e9f1b36e944b7af495fe532ba43b208aaa"
