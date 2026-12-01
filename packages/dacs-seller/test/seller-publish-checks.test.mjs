@@ -3,43 +3,38 @@
 // moved during the broadcast's last awaits.
 import test, { describe } from 'node:test';
 import assert from 'node:assert/strict';
-import { T0 } from './helpers/seller-node-wallet-world.mjs';
-import { walletSessionWorld } from './helpers/seller-wallet-session-world.mjs';
-import { assertCalibratedTail, assertOwnRefusal, assertReadsClassified } from './helpers/seller-publish-trace.mjs';
+import { TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/wire';
+import { GATED_PHASES, assertCalibratedTail, assertOwnRefusal } from './helpers/seller-publish-trace.mjs';
+import { assertTransmittedOnce, authorizedControl, createOperationOf, listingWorld, publishListing } from './helpers/seller-publish-listing.mjs';
+import { seedPendingCreate } from './helpers/seller-publish-seeder.mjs';
 
-const { fixtureListing } = await import('./fixtures/listings.mjs');
 const { currentAuthorizationFor } = await import('../src/devnet-demo/create-pass.mjs');
 const { OperationError } = await import('../src/operations.mjs');
+const guard = await import('../src/kit-operation-guard.mjs');
 
-const LISTING_ADDRESS = 'dacs1:listing:fixture-report:1';
+const countOf = (events, name) => events.filter((event) => event === name).length;
+// The effects a recovery could make: a transaction or RPC-authentication signature and an execute stage.
+const RECOVERY_EFFECTS = Object.freeze(['sign', 'rpc-sign', 'node:confirmTx', 'node:broadcastTx']);
 
-// A finalized traced world and its Listing input, signed by the world's seller key at T0.
-async function listingWorld(t) {
-  const world = await walletSessionWorld(t, { trace: true });
-  await world.finalize();
-  return { world, listing: { logicalAddress: LISTING_ADDRESS, artifact: fixtureListing(world.signer, { now: T0 }), artifactKind: 'Listing' } };
+// Asserts that after `since` the world made no kit read and none of the recovery's effects.
+function assertNoRecovery(world, since) {
+  const events = world.trace.events().slice(since);
+  assert.deepEqual(['kit-read', ...RECOVERY_EFFECTS].map((name) => countOf(events, name)), [0, 0, 0, 0, 0], events.join(' '));
 }
 
-// The world's direct publish of `listing` with `check` as the pass's current-authorization check, through the trace's wrapper.
-const publishListing = (world, listing, check) => world.port.artifactAnchor.publish({ ...listing, authorize: () => true, authorizeSigning: () => true,
-  operationClass: 'job-create', currentAuthorization: world.trace.wrapCheck(check) });
+// A finalized traced world whose Listing CREATE is left pending, so its one resend is eligible. Resolves the world, its
+// session, the Listing input, the CREATE's hash and the log index after the seeding.
+async function pendingWorld(t) {
+  const opened = await listingWorld(t);
+  const seedingSince = opened.world.trace.baseline();
+  const { hash } = await seedPendingCreate(opened.world, opened.listing);
+  return { ...opened, hash, seedingSince, since: opened.world.trace.baseline() };
+}
 
-// The operation id of the CREATE pass the log shows after `since`: the one its transaction signature ran under.
-const createOperationOf = (trace, since) => trace.eventDetails()[trace.events().indexOf('sign', since)]?.operationId;
-
-// The unchanged authorized control in a fresh world: it transmits once, with S = 1, F = 1 at each gated phase and the
-// calibrated tail. Resolves the world, the publish answer and the pass's windows.
-async function authorizedControl(t) {
-  const { world, listing } = await listingWorld(t);
-  const since = world.trace.baseline();
-  const answer = await publishListing(world, listing, () => true);
-  const operationId = createOperationOf(world.trace, since);
-  assert.match(operationId ?? '', /^demo\/artifact\//, 'the CREATE signature ran in the anchor\'s pass');
-  assertReadsClassified(world.trace, { since });
-  const windows = world.trace.createWindows(operationId, { since });
-  assertCalibratedTail(windows, { approvalHold: true });
-  assert.deepEqual({ confirms: world.node.confirms.length, broadcasts: world.node.broadcasts.length }, { confirms: 1, broadcasts: 1 });
-  return { world, listing, answer, since, windows };
+// Turns the kit's operation guard off; the test's cleanup turns it back on.
+function guardOff(t) {
+  guard.setKitOperationGuardForTest('off');
+  t.after(() => guard.setKitOperationGuardForTest('testnet-tp1'));
 }
 
 describe('through publish over the real seller session: the boundary\'s failure vectors refuse, a withheld broadcast is never sent again automatically, a pass without the private check is withheld, a replaced owner and a changed or expired revision refuse, and the unchanged authorized control transmits once', () => {
@@ -51,12 +46,6 @@ describe('through publish over the real seller session: the boundary\'s failure 
     assert.equal(verdict, 'valid', 'the finalized receipt authenticates');
   });
 });
-
-// The control's effects: one transaction signature, one confirmTx and one broadcastTx, and no RPC-authentication signature.
-function assertTransmittedOnce(world, since) {
-  const events = world.trace.events().slice(since);
-  assert.deepEqual(['sign', 'node:confirmTx', 'node:broadcastTx', 'rpc-sign'].map((name) => events.filter((event) => event === name).length), [1, 1, 1, 0]);
-}
 
 // Each job lane's current-authorization binding, built the way its caller builds it over a test hold and revision. `bind()`
 // resolves `{ check, move }`: the pass check and the move of the bound fact that makes it refuse.
@@ -116,3 +105,60 @@ for (const lane of LANE_BINDINGS) {
     });
   }
 }
+
+// With the guard off the anchor still reads a retained CREATE back, passively; only a recovery's execution is refused.
+describe('with the guard off, passive retained readback remains available and every CREATE or recovery execution refuses before its effect', () => {
+  test('with the guard off, a resend-enabled read and a resend-enabled retained read of a pending retained CREATE read it back only: no recovery stage, no RPC-authentication signature and no runCreate read', async (t) => {
+    const { world, session, listing, hash, since } = await pendingWorld(t);
+    guardOff(t);
+    let asked = 0;
+    const authorizeResend = () => { asked += 1; return true; };
+    const answers = [await world.port.artifactAnchor.read(listing, { resend: true, authorizeResend }),
+      await world.port.artifactAnchor.readRetained({ logicalAddress: listing.logicalAddress, artifactKind: 'Listing' }, { resend: true, authorizeResend })];
+    for (const answer of answers) assert.equal(answer.status, 'indeterminate', `the CREATE reads back as still pending: ${JSON.stringify(answer)}`);
+    assert.equal(asked, 0, 'the resend check was never asked');
+    assert.equal(await session.artifactJournal.get(`demo/recovery/${hash}`), undefined, 'no recovery row');
+    assertNoRecovery(world, since);
+  });
+
+  test('a guard turned off after resend eligibility refuses kit_operation_guard_off before any recovery read, and the one resend stays unused', async (t) => {
+    const { world, session, listing, hash } = await pendingWorld(t);
+    let flippedAt = null;
+    const authorize = () => { guardOff(t); flippedAt = world.trace.baseline(); return true; };
+    const outcome = await publishListing(world, listing, () => true, { authorize }).then((answer) => answer, (error) => error);
+    assert.notEqual(flippedAt, null, 'the resend check was asked and turned the guard off');
+    assertOwnRefusal(outcome, 'kit_operation_guard_off');
+    assert.equal(await session.artifactJournal.get(`demo/recovery/${hash}`), undefined, 'no recovery row: the one resend is unused');
+    assertNoRecovery(world, flippedAt);
+  });
+});
+
+describe('zero signatures and transmissions on the CREATE lanes and recovery for a mainnet-labelled, self-approved or approved-but-refused record; the approved record signs and transmits once on each', () => {
+  test('the approved record signs and transmits once on the Listing CREATE and on the CREATE recovery', async (t) => {
+    const { world, session, listing, hash, seedingSince, since } = await pendingWorld(t);
+    const { profile } = world.stages.binding;
+    assert.deepEqual({ chainIdentity: profile.chainIdentity, pinVersion: profile.pinVersion },
+      { chainIdentity: TP1_APPROVED_IDENTITY_RECORD.chainIdentity, pinVersion: TP1_APPROVED_IDENTITY_RECORD.pinVersion }, 'the stages are bound over the approved record');
+    // The seeded CREATE: one admission read and one refresh read per gated phase, signed and transmitted once.
+    const seeding = world.trace.events().slice(seedingSince, since);
+    assert.deepEqual(['sign', 'node:confirmTx', 'node:broadcastTx', 'rpc-sign'].map((name) => countOf(seeding, name)), [1, 1, 1, 0], 'the seeding transmitted once');
+    const seeded = world.trace.createWindows(createOperationOf(world.trace, seedingSince), { since: seedingSince });
+    assert.deepEqual(['S', ...GATED_PHASES].map((window) => countOf(seeded[window], 'kit-read')), [1, 1, 1, 1], 'S = 1 and F = 1 at each gated phase');
+    const { networkBinding } = (await session.transport.journal.get(`devnet/native-transfer/${hash}`)).signedTransaction.content.data[1].metadata;
+    assert.deepEqual({ network: networkBinding.network, chainIdentity: networkBinding.chainIdentity, pinVersion: networkBinding.pinVersion },
+      { network: TP1_APPROVED_IDENTITY_RECORD.network, chainIdentity: TP1_APPROVED_IDENTITY_RECORD.chainIdentity, pinVersion: TP1_APPROVED_IDENTITY_RECORD.pinVersion },
+      'the signed CREATE carries the approved record\'s network binding');
+
+    // The one resend of the same input runs inside runCreate: its RPC-authentication signature precedes its confirmation.
+    const recovery = `demo/recovery/${hash}`;
+    await publishListing(world, listing, () => true);
+    const events = world.trace.events().slice(since), details = world.trace.eventDetails().slice(since);
+    assert.deepEqual(RECOVERY_EFFECTS.map((name) => countOf(events, name)), [0, 2, 1, 1], 'two RPC-authentication signatures, one confirmTx and one broadcastTx');
+    const firstSign = events.indexOf('rpc-sign');
+    assert.equal(details[firstSign].operationId, recovery, 'the RPC-authentication signature runs in the recovery\'s pass');
+    assert.ok(firstSign < events.indexOf('node:confirmTx'), 'it comes before the recovery\'s confirmTx');
+    const windows = world.trace.recoveryWindows(recovery, { since });
+    assert.deepEqual(['S', 'confirm', 'resend'].map((window) => countOf(windows[window], 'kit-read')), [1, 1, 1], 'S = 1, F(confirm) = 1, F(resend) = 1');
+    assert.equal((await session.artifactJournal.get(recovery))?.stage, 'issued', 'the recovery row ends issued');
+  });
+});

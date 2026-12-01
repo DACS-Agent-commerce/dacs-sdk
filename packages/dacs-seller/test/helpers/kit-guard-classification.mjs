@@ -11,6 +11,10 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
   'src/cli/listing-publish.mjs': { effect: { runListingPublish: ['runListingPublish'] }, pure: [] },
   'src/cli/main.mjs': { effect: {}, pure: ['main', 'parseCliArguments'] },
   'src/cli/node-identity.mjs': { effect: {}, pure: ['deriveWalletIdentity', 'generateWalletMnemonic', 'validateMnemonic'] },
+  // The retained Listing CREATE is sent only inside a pass of the guarded effect boundary; the other pieces read or build values.
+  'src/cli/seller-composition.mjs': { effect: { dispatchRetainedListingCreate: ['effectBoundary'] }, pure: ['readListingCreateHistory', 'readPackagedListingEvidence',
+    'readRetainedListingPins', 'sellerJournalMode', 'sellerListingRailResolution', 'sellerNodeConnection', 'sellerPublicationAuthority', 'sellerPublications',
+    'sellerStageInputs', 'verifyPackagedListingEvidence'] },
   'src/dacs/abandoned-purchase.mjs': { effect: {}, pure: ['createAbandonedPurchaseState'] },
   'src/dacs/accounting-reconciliation.mjs': { effect: {  }, pure: ['createAccountingReconciler'] },
   // Its signer signs only inside a pass of the guarded effect boundary, with the key's guarded effect role.
@@ -106,7 +110,8 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
   'src/devnet-demo/seller-enrollment-reader.mjs': { effect: {  }, pure: ['openVerifiedEnrollmentReader'] },
   'src/devnet-demo/seller-purchase-source.mjs': { effect: {  }, pure: ['isPaymentTxRef', 'sellerHeldEvidenceJobs', 'sellerHoldNotice', 'sellerRecordsPurchaseResolver'] },
   'src/devnet-demo/seller-state-lock.mjs': { effect: {  }, pure: ['acquireSellerStateLock'] },
-  'src/devnet-demo/seller-wallet-session.mjs': { effect: { createSellerWalletSession: ['createSellerWalletSession', 'sellerWalletSession.finalize', 'publish'] }, pure: ['createNodeAuthorityReader', 'isSellerWalletSession'] },
+  'src/devnet-demo/seller-wallet-session.mjs': { effect: { createSellerWalletSession: ['createSellerWalletSession', 'sellerWalletSession.finalize', 'publish'] },
+    pure: ['createNodeAuthorityReader', 'isSellerWalletSession', 'sellerWithheldReopen'] },
   'src/devnet-demo/stop-request.mjs': { effect: {  }, pure: ['requestStop', 'stopRequested'] },
   'src/devnet-demo/storage-write-recovery.mjs': { effect: { storageWriteRpcSigner: ['storageWriteRpcSigner'] }, pure: ['classifyStorageWriteSubmission', 'rpcEnvelope', 'storageWriteAbsent', 'storageWriteAccountNonce', 'storageWriteConfirmationMatches', 'storageWriteIdentityMatches'] },
   'src/devnet-demo/wallet-signature-pass.mjs': { effect: { signInPass: ['effectBoundary'], signRetainedInPass: ['effectBoundary'] }, pure: [] },
@@ -165,8 +170,9 @@ const nodeWalletRow = (transport, extraPure = []) => ({ role: [],
 // its own journal over the session's passes, the consumer anchoring through it, and endApprovalWaits, which only aborts a signal.
 // The wallet's qualify is the node qualification read the effect gate and the anchor's preflights run.
 const walletRow = () => {
-  const row = nodeWalletRow('sourceCapability', ['qualify']);
-  return { ...row, effect: { ...row.effect, ...evidenceEffects('paymentEvidenceAdapter', 'paymentEvidenceAdapter.') }, pure: [...row.pure, ...prefixed('paymentEvidenceAdapter', EVIDENCE_READS)] };
+  const row = nodeWalletRow('sourceCapability', ['qualify', 'withheldReopen.register']);
+  return { ...row, effect: { ...row.effect, ...evidenceEffects('paymentEvidenceAdapter', 'paymentEvidenceAdapter.'), 'withheldReopen.reopen': CLIENT_HOLD },
+    pure: [...row.pure, ...prefixed('paymentEvidenceAdapter', EVIDENCE_READS)] };
 };
 const sessionRow = () => ({ ...nodeWalletRow('transport', ['acquireConnectionFence', 'endApprovalWaits']), as: { paymentEvidence: EVIDENCE_JOURNAL_KEY, nativePaymentEvidence: EVIDENCE_CONSUMER_KEY } });
 const EVIDENCE_JOURNAL = { role: [], effect: { anchorEvidence: ['anchorEvidence'], ensureEvidence: ['ensureEvidence'], reconcilePaymentEvidence: ['reconcilePaymentEvidence'] },

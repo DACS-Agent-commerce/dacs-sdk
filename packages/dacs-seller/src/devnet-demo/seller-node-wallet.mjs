@@ -319,6 +319,7 @@ async function composeWallet(options, opened) {
     artifactJournal,
     paymentEvidenceAdapter: kitGuardedAdapter(composition.paymentEvidenceAdapter),
     qualify,
+    withheldReopen: composition.withheldReopen,
     readBalance: () => readBalanceOf(composition.transport, address),
     close: () => closeAll(opened),
   });
@@ -352,7 +353,8 @@ async function composeWallet(options, opened) {
  * `readDeploymentEvidence({signal})` (required; a TypeError before anything opens) feeds `qualify({phase, signal})`, assertQualifiedDeployment
  * over the composition's observer and transport, which the effect gate awaits first before each signature and confirmTx and broadcastTx.
  * Resolves `{address, walletFactory, sourceCapability, observer, effectPass, runInEffectPass, artifactJournal, paymentEvidenceAdapter,
- * qualify, readBalance(), close()}`; `effectPass` adds the current request's signing check last to every pass's `synchronousChecks`.
+ * qualify, withheldReopen, readBalance(), close()}`; `effectPass` adds the current request's signing check last to every pass's `synchronousChecks`.
+ * `withheldReopen` is the composition's one-use reopen of a withheld broadcast; the wallet-session port keeps it off the session.
  * `paymentEvidenceAdapter` is the composition's payment-evidence adapter, whose four effect members check the kit operation guard
  * (kit_operation_guard_off) at each call.
  * `readBalance` resolves `{address, balanceOs}`. `close()` closes what this opened; the host keeps `owner`.

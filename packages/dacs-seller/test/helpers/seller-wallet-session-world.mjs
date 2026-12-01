@@ -104,7 +104,11 @@ export async function portOptions(node, loadKeyRecord, overrides = {}) {
  * (`trace.wrapStop`), and opens the stages over `trace.delegate` of the counting delegate.
  * With `manualOperator`, the port's approval is the kit's manual approval (manualApprovalFor) in `directory`, on the port's clock,
  * in approvalMode 'manual'; `world.manual` is its ledger approval and `world.ledgerLines()` reads the ledger.
- * `t.after` closes the stages and releases the lock.
+ * `restart()` closes the stages (and the port), releases the lock, takes a new lock on the same directory, builds a fresh port
+ * over the same node with `journalMode: 'open'`, opens the stages over it as above (the trace's connection is the port's own
+ * again) and resolves `finalize()`'s `{ effectBoundary, session }`; it replaces `port`, `stages`, `lock` and `stateLock`, and
+ * throws TypeError while a trace hold or stop is armed.
+ * `t.after` closes the world's current stages and releases its current lock.
  */
 export async function walletSessionWorld(t, { directory = privateDataDirectory(t), node = replayNode(), keyBytes = () => keyRecordBytes(), gateKeyLoad = false,
   closeInsideWalletBuild = false, nodeScript = null, options = {}, createPort = createSellerWalletSession, countAuthority = false, stopped = () => false,
@@ -139,17 +143,22 @@ export async function walletSessionWorld(t, { directory = privateDataDirectory(t
     Object.assign(world.options, { signer: { ...signer, sign: world.trace.wrapSigner(signer.sign) }, approve: world.trace.approval(approval) });
   }
   world.signer = world.options.signer;
-  world.port = createPort(world.options);
   world.authorityReads = 0;
-  const { authority, connectionAuthority, artifactAnchor, finalize, close } = world.port;
-  const counted = Object.freeze({ authority, artifactAnchor, finalize, close,
-    connectionAuthority: (...args) => { world.authorityReads += 1; return connectionAuthority(...args); } });
-  const walletSession = world.trace ? world.trace.delegate(counted) : countAuthority ? counted : world.port;
-  world.stages = await openSellerStages({ walletSession, participantImplementations: enrollment(), sellerClaim: world.signer.claim, listingPin: LISTING_PIN,
-    retainedJob: () => null, maxConcurrent: 1 });
+  // The port over `options` and the stages opened over it (through the counting and trace delegates when asked for).
+  const openPort = async (options) => {
+    world.port = createPort(options);
+    const { authority, connectionAuthority, artifactAnchor, finalize, close } = world.port;
+    const counted = Object.freeze({ authority, artifactAnchor, finalize, close,
+      connectionAuthority: (...args) => { world.authorityReads += 1; return connectionAuthority(...args); } });
+    const walletSession = world.trace ? world.trace.delegate(counted) : countAuthority ? counted : world.port;
+    world.stages = await openSellerStages({ walletSession, participantImplementations: enrollment(), sellerClaim: world.signer.claim, listingPin: LISTING_PIN,
+      retainedJob: () => null, maxConcurrent: 1 });
+  };
+  await openPort(world.options);
   if (nodeScript) node.reply = nodeScript;
   const lock = await acquireSellerStateLock(directory);
-  t.after(async () => { setPurchaseAdmission('held'); try { await world.stages.close(); } finally { lock.release(); } });
+  // Cleanup reads the world's current stages and lock, which a restart replaces.
+  t.after(async () => { setPurchaseAdmission('held'); try { await world.stages.close(); } finally { world.lock.release(); } });
   world.lock = lock;
   world.stateLock = !closeInsideWalletBuild ? lock : { path: lock.path, release: () => lock.release(), held: () => {
     if (keyReturned && !closedInBuild) { closedInBuild = true; world.port.close(); }
@@ -160,6 +169,19 @@ export async function walletSessionWorld(t, { directory = privateDataDirectory(t
     const finalized = await world.stages.finalize({ dataDirectory: directory, stopped: world.trace ? world.trace.wrapStop(stop) : stop, stateLock: world.stateLock });
     world.session = finalized.session;
     return finalized;
+  };
+  // A restart over the same directory and node: the current stages (and so the port) close and the lock is released, then a
+  // new lock is taken, a fresh port opens the existing journals, the stages are opened over it and finalized with the
+  // world's stop check. A hold or stop the trace has armed would never be reached, so a restart refuses while one waits.
+  world.restart = async () => {
+    if (world.trace?.armed()) throw new TypeError('a restart cannot run while a trace hold or stop is armed');
+    await world.stages.close();
+    world.lock.release();
+    world.lock = await acquireSellerStateLock(directory);
+    world.stateLock = world.lock;
+    world.options = { ...world.options, journalMode: 'open' };
+    await openPort(world.options);
+    return world.finalize();
   };
   world.issuanceJournals = () => [COMPOSITION_JOURNAL, ARTIFACT_JOURNAL].filter((name) => existsSync(join(directory, name)));
   world.executeStages = () => node.reads.filter((read) => EXECUTE_STAGES.includes(read)).length;
