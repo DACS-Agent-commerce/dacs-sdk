@@ -13,6 +13,10 @@ import { SELLER_CONTEXT_PATH, SELLER_CONTEXT_CHALLENGE_PATH, SELLER_TRANSPORT_HE
 
 const MAX_BODY = 64 * 1024;
 const MAX_RESPONSE_LIST = 256;
+// AbortSignal.timeout accepts 0..2^32-1. Zero and 2^31..2^32-1 fire in about
+// 1 ms; any other value throws RangeError. A timeout outside 1..2^31-1 must
+// fail before a request is signed or marked dispatched.
+const MAX_SELLER_TIMEOUT_MS = 2_147_483_647;
 const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]', '::1']);
 export const loopbackSocket = (address) => address === '127.0.0.1' || address === '::1' || address === '::ffff:127.0.0.1';
 export { SELLER_PRE_EFFECT_REFUSALS } from './seller-agent.mjs';
@@ -283,6 +287,19 @@ export class SellerTlsUnusableError extends SellerUnavailableError {
   }
 }
 
+// A bad timeout is local configuration. Nothing was signed or sent, so the
+// outcome is known: failureDispatched is false, and this is not an unavailable POST.
+export class SellerClientConfigError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = 'SellerClientConfigError';
+    this.code = 'seller_client_configuration_invalid';
+    Object.defineProperty(this, 'dispatched', { value: false, enumerable: true });
+    Object.defineProperty(this, 'failureDispatched', { value: false, enumerable: true });
+    preDispatchFailures.add(this);
+  }
+}
+
 const FAILURE_CAUSES = new Set(['tls', 'network', 'response-auth', 'status-5xx', 'client-sign', 'timeout', 'other']);
 export const sellerFailureCause = (value) => FAILURE_CAUSES.has(value) ? value : undefined;
 const TLS_CODES = new Set(['CERT_HAS_EXPIRED', 'CERT_NOT_YET_VALID', 'DEPTH_ZERO_SELF_SIGNED_CERT', 'SELF_SIGNED_CERT_IN_CHAIN', 'UNABLE_TO_VERIFY_LEAF_SIGNATURE', 'UNABLE_TO_GET_ISSUER_CERT', 'UNABLE_TO_GET_ISSUER_CERT_LOCALLY', 'CERT_REVOKED', 'CERT_SIGNATURE_FAILURE', 'CERT_UNTRUSTED', 'CERT_REJECTED', 'CERT_CHAIN_TOO_LONG', 'PATH_LENGTH_EXCEEDED', 'INVALID_PURPOSE', 'UNABLE_TO_DECRYPT_CERT_SIGNATURE', 'UNABLE_TO_DECODE_ISSUER_PUBLIC_KEY', 'ERROR_IN_CERT_NOT_BEFORE_FIELD', 'ERROR_IN_CERT_NOT_AFTER_FIELD', 'UNHANDLED_CRITICAL_EXTENSION', 'INVALID_CA']);
@@ -326,6 +343,10 @@ export function createSellerAgentClient({ url, fetchImpl = globalThis.fetch, tim
   async function post(path, body) {
     lastFailureCause = undefined;
     lastFailureDispatched = undefined;
+    if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > MAX_SELLER_TIMEOUT_MS) {
+      lastFailureDispatched = false;
+      throw new SellerClientConfigError('timeoutMs must be an integer from 1 to 2147483647');
+    }
     let phase = 'other', signal;
     try {
       const text = JSON.stringify(body);

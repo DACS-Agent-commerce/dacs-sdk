@@ -5928,6 +5928,22 @@
           "after": "aa0be667f8a71c8b7a687588757106bef3ca3cd8"
         }
       ]
+    },
+    {
+      "delta": "WF",
+      "subject": "delta(client): WF reject an invalid seller timeout before signing or dispatch",
+      "files": [
+        {
+          "path": "packages/dacs-client/src/dacs/seller-http.mjs",
+          "before": "3b37b663b20165b7a8a14a8a25ee62bf662cc5e6",
+          "after": "56abf83c4d3c6fd3ed4d8a3b63c76281a97bcd70"
+        },
+        {
+          "path": "packages/dacs-client/test/seller-http-timeout.test.mjs",
+          "before": null,
+          "after": "0eac6c13ab2ed741272fb4d684ad6dde738a96ed"
+        }
+      ]
     }
   ]
 }
