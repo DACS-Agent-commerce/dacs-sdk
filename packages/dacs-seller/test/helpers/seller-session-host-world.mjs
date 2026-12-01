@@ -34,6 +34,7 @@ const { createDevnetPurchasedReportProducer } = await import('../../src/devnet-d
 const { createOperatorBuyerAccess } = await import('../../src/devnet-demo/buyer-access.mjs');
 const { openPartyVetStore } = await import('../../src/devnet-demo/party-vet-store.mjs');
 const { createDemDeliveryContext } = await import('../../src/dacs/dem-delivery-context-consumer.mjs');
+const { SellerAgentError } = await import('../../src/dacs/seller-agent.mjs');
 const { addressForClaim } = await import('../../src/dacs/demos-claims.mjs');
 const { attachIdentityPresentation, attachListingSignature, buildListingDraft, buildUnsignedIdentityBundle, listingSigningMessage } = await import('../../src/dacs/listing.mjs');
 const { NATIVE_PAYMENT_EVIDENCE } = await import('../../src/dacs/native-payment-evidence-consumer.mjs');
@@ -316,6 +317,22 @@ export function createPaymentBarrier(t) {
     entered,
     release: () => open(),
   });
+}
+
+/**
+ * Records the code and message of every SellerAgentError the seller builds from this call until `stop()` or the end of `t`, in order.
+ * The routes answer a CREATE that was refused after its confirmTx as an uncertain outcome and keep no cause, so the refusal's own
+ * code is read where the agent builds it. Returns `{ refusals, stop }`; `stop()` ends the recording and returns the list.
+ */
+export function recordSellerRefusals(t) {
+  const refusals = [], { prototype } = SellerAgentError;
+  Object.defineProperty(prototype, 'code', { configurable: true, set(code) {
+    Object.defineProperty(this, 'code', { value: code, writable: true, configurable: true, enumerable: true });
+    refusals.push({ code, message: this.message });
+  } });
+  const stop = () => { delete prototype.code; return refusals; };
+  t.after(stop);
+  return { refusals, stop };
 }
 
 // The `seller_settlements` row of `settlementId` in the host's seller state, its signed envelope verified for `seller`, or null.
