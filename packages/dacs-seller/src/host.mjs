@@ -475,8 +475,9 @@ export async function startSellerHost(options) {
     const buyerWalletAccess = operatorBuyerAccessConfig(buyerAccess);
     const assertBuyerAccess = (buyerClaim) => buyerWalletAccess.assertWallet(addressForClaim(buyerClaim));
     // The route binds the provider's retained-scope reader once, as it is built, before any request or provider work.
+    const explicitResume = createExplicitResume({ wire, ledger: resumeProofs });
     const contextRoute = createWireSellerContextRoute({ listing, wire, store, ledger: store.challenges, admissionTransaction: admission, coordinator: reservations, capacity, provider, assertBuyerAccess,
-      knownJob: null, ready: sellerReady, stopped: hostStopped, now, monotonicNow: () => performance.now(), trackContextWork: contextWork.track });
+      knownJob: null, ready: sellerReady, stopped: hostStopped, now, monotonicNow: () => performance.now(), trackContextWork: contextWork.track, explicitResume });
     // The challenge route serves the challenge on the wire and names the paths; the wire route serves the context step.
     const context = { ...createSellerContextRoute({ listing, now, assertBuyerAccess }), ...contextRoute };
     // A purchase whose session already ended gives its unspent units back before anything is served, unless its job holds a recorded
@@ -497,8 +498,7 @@ export async function startSellerHost(options) {
     await DURABLE_SYNC.directory(dataDirectory);
     // The commit answer's signed CREATE comes only from the seller's own anchor journal, never from the caller.
     const publicSignedCreates = publishSignedCreates ? publicSignedCreatesFor(artifact.anchor) : null;
-    const handler = createSellerHttpHandler(agent, { wire, context, listener: { mode: listenerPolicy.mode, expectedHost: listenerPolicy.expectedHost }, publicSignedCreates, now,
-      explicitResume: createExplicitResume({ wire, ledger: resumeProofs }) });
+    const handler = createSellerHttpHandler(agent, { wire, context, listener: { mode: listenerPolicy.mode, expectedHost: listenerPolicy.expectedHost }, publicSignedCreates, now, explicitResume });
     const active = new Set();
     // Connections with no dispatched request cannot be drained: a buyer that
     // stops after a partial request line (or, in tls mode, never finishes its

@@ -824,6 +824,7 @@ test('with the guard off, every seller effect path refuses kit_operation_guard_o
     'agreementContextProvider.resolveBuyer': () => provider.resolveBuyer(f.input, { writable: () => true }),
     'agreementContextProvider.recoverBuyer': () => provider.recoverBuyer(f.input),
     'agreementContextProvider.resolveSeller': () => provider.resolveSeller(f.sellerRequest()),
+    'agreementContextProvider.resumeWithheldVet': () => provider.resumeWithheldVet(f.input, { writable: () => true, admitResume: async () => assert.fail('TEST the guard refuses before any proof is used') }),
     createDevnetDemoListingPublisher: () => listing(fixtureListing(LISTING_WALLET, { now: T0 })),
     'signRetainedInPass (effectBoundary)': () => signRetainedInPass(op, async () => roles.effectSigner.sign(Buffer.from('TEST'))),
     'signInPass (effectBoundary)': () => signInPass(op, roles.effectSigner.sign, Buffer.from('TEST')),

@@ -599,22 +599,32 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     revision: { expected, current: () => { const session = durable?.loadSession(jobId) ?? sessions.get(jobId); return session ? revisionOf(session) : null; } } }) });
   // The commitment CREATE's pass: bound to the job's Agreement hash.
   const commitmentCreatePass = (jobId, session) => jobCreatePass(jobId, session.agreementHash, (current) => current.agreementHash);
-  // A request's explicit resume (`admitResume`) handed to the execution running now, `{ path, admit, check, used }`, or null.
+  // A request's explicit resume (`admitResume`) handed to the execution running now, `{ path, admit, check, used, refused }`, or null.
+  // `refused` keeps a resume's refusal or failure raised where only an SDK outcome can be returned, for the route to answer it.
   const resumeAdmission = new AsyncLocalStorage();
   const admissionFor = (path, admitResume, check) => (admitResume ? { path, admit: admitResume, check, used: false } : null);
+  // Whether the execution running now holds an unused resume for one of `paths`.
+  const unusedResumeFor = (paths) => { const admission = resumeAdmission.getStore(); return Boolean(admission && !admission.used && paths.has(admission.path)); };
   // With an unused resume for one of `paths`, sends the withheld CREATE once (runExplicitResume); else resolves null.
-  async function resumeWithheldCreate({ paths, logicalAddress, artifactKind, currentAuthorization }) {
+  // `expectedAgreementHash` is the lane's Agreement for a Deliverable, SettlementEvidence or Vet, and `expectedDeliveryBinding` a
+  // Deliverable's current binding; the anchor compares both with the retained CREATE.
+  async function resumeWithheldCreate({ paths, logicalAddress, artifactKind, currentAuthorization, expectedAgreementHash, expectedDeliveryBinding }) {
+    if (!unusedResumeFor(paths)) return null;
     const admission = resumeAdmission.getStore();
-    if (!admission || admission.used || !paths.has(admission.path)) return null;
     admission.used = true;
     const authorized = () => { admission.check(); return currentAuthorization(); };
     return runExplicitResume({ currentAuthorization: authorized, admit: admission.admit,
-      resume: (action) => nativeArtifactAnchor.resumeRetained({ logicalAddress, artifactKind, explicit: action, currentAuthorization: authorized }) });
+      resume: (action) => nativeArtifactAnchor.resumeRetained({ logicalAddress, artifactKind, explicit: action, currentAuthorization: authorized, expectedAgreementHash, expectedDeliveryBinding }) });
   }
+  // Whether the job holds a withheld CREATE of `artifactKind`; a failed read is false.
+  const withheldKind = async (jobId, artifactKind) => {
+    try { return (await nativeArtifactAnchor.withheldCreates({ jobId })).some((candidate) => candidate.artifactKind === artifactKind); } catch { return false; }
+  };
   // The withheld answer for an unfinished result of a resume route that used no resume while the job holds such a withheld CREATE.
+  // A job whose settlement credit is contested keeps its own failure: no resume can send for it.
   async function withheldAnswer(path, jobId, result, admission) {
     const kinds = resumeRouteKinds(path), finished = Object.hasOwn(result, 'answer') && !isPendingPaymentAnswer(result.answer);
-    if (kinds.length === 0 || admission?.used || finished || isResumeAnswer(result.error)) return result;
+    if (kinds.length === 0 || admission?.used || finished || isResumeAnswer(result.error) || result.error?.code === 'settlement_collision') return result;
     try { return (await nativeArtifactAnchor.withheldCreates({ jobId })).some((candidate) => kinds.includes(candidate.artifactKind)) ? { error: resumeRequired() } : result; }
     catch { return result; }
   }
@@ -1370,6 +1380,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
   // anchor row), or that a refused CREATE can no longer be included, may hand
   // the request back to its original start once, under the same job lock.
   const COMMITMENT_PATHS = new Set(['/dacs/v1/commitments', '/dacs/v1/commitments/signature']);
+  const PAYMENT_PATHS = new Set(['/dacs/v1/payments']);
   // The commitment CREATE as its source holds it now, read in passive mode: `{ anchored, projection }`. Throws SellerTransportError
   // `seller_source_unavailable` unless the source answers with the one present commitment.
   async function readCommitmentSource(logicalAddress) {
@@ -1581,9 +1592,15 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     return value?.jobId === session.jobId && value.agreementHash === contentHash(session.agreement) && value.settlementId === settlementId && reportProblem(value) === null;
   }
 
+  // The expiry of the job's current fulfilment lease when it has not ended and is `fence`'s (with a null fence, the lease of the runner
+  // calling now, which holds it), else null.
+  async function fulfilmentFenceUntil(fence, jobId) {
+    const loaded = await fulfilmentStore.load(jobId), lease = loaded.status === 'ok' ? loaded.record.lease : null;
+    const ours = fence === null || (lease?.owner === fence.owner && lease.generation === fence.generation);
+    return ours && lease?.expiresAt > now() ? lease.expiresAt : null;
+  }
   async function validCurrentFulfilmentFence(fence, jobId) {
-    const loaded = await fulfilmentStore.load(jobId);
-    return loaded.status === 'ok' && loaded.record.lease?.owner === fence.owner && loaded.record.lease?.generation === fence.generation && loaded.record.lease.expiresAt > now();
+    return (await fulfilmentFenceUntil(fence, jobId)) !== null;
   }
 
   function nativeDeliveryBinding(session, work, fulfilmentId) {
@@ -1670,6 +1687,8 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
         canonicalize(session.deliveryAdapter.deliveryBinding) !== canonicalize(binding))) {
       return { status: 'held', reason: 'retained native delivery recovery binding differs from the SDK fulfilment intent' };
     }
+    // An explicit resume of a withheld Deliverable goes on to the runner, whose submission reconciliation sends it under a fresh fence.
+    if (unusedResumeFor(PAYMENT_PATHS) && await withheldKind(session.jobId, 'Deliverable')) return { status: 'resume' };
     let read;
     try {
       read = await readNativeDemDelivery(nativeDelivery, { jobId: session.jobId, logicalAddress: deliverableAddress(session.jobId), report,
@@ -1718,6 +1737,25 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     const request = { agreementRef: agreement.ref, agreementHash: agreement.contentHash, commitmentRef: agreement.commitment.ref,
       deliveryPhaseIndex: protocolSupport(listing).phases.delivery, paymentPermitId: work.intake.permitId };
     const deliveryBinding = (fulfilmentId) => nativeDeliveryBinding(session,work,fulfilmentId);
+    // With an unused payments resume, sends the withheld Deliverable CREATE once under the Deliverable's pass, only until the runner's
+    // lease (`fence`'s, or the current one with a null fence) ends as it was read here: a later heartbeat never extends it. Resolves
+    // null to go on to the readback, or the runner's indeterminate answer when the resume was refused or failed. The error is kept on
+    // the hand-off for the route to answer, before the runner's answer could replace the retained reconciliation that lets a later
+    // explicit resume reach this hook again.
+    const resumeWithheldDeliverable = async (fulfilmentId, fence) => {
+      if (!unusedResumeFor(PAYMENT_PATHS)) return null;
+      const until = await fulfilmentFenceUntil(fence, session.jobId), binding = deliveryBinding(fulfilmentId);
+      const pass = jobCreatePass(session.jobId, canonicalize(binding), (current) => current.deliveryAdapter && canonicalize(current.deliveryAdapter.deliveryBinding)).currentAuthorization;
+      const currentAuthorization = () => { if (!(now() < until)) throw new SellerAgentError('fulfilment_fence_expired', 'the fulfilment lease this resume was admitted under has ended', 503); return pass(); };
+      try {
+        await resumeWithheldCreate({ paths: PAYMENT_PATHS, logicalAddress: deliverableAddress(session.jobId), artifactKind: 'Deliverable', currentAuthorization,
+          expectedAgreementHash: binding.agreementHash, expectedDeliveryBinding: binding });
+        return null;
+      } catch (error) {
+        resumeAdmission.getStore().refused = error;
+        return { status: 'indeterminate', reason: isResumeAnswer(error) ? 'explicit resume refused' : `explicit resume failed: ${String(error?.code ?? 'unknown').slice(0, 64)}` };
+      }
+    };
     const verifySellerComponent = ({ signedBytes, signature, expectedSigner }) => {
       const valid = expectedSigner === claim && signature?.signer === claim && verifyComponent({ signedBytes, signature });
       return { disposition: valid ? 'valid' : 'invalid', ...(valid ? {} : { reason: 'signature is not the seller/orchestrator component' }) };
@@ -1792,6 +1830,9 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
         persist(session);return answer;
       },
       reconcileDelivery: async (input) => {
+        // An ambiguous submission is reconciled here: an explicit resume sends its withheld CREATE before the readback below.
+        const resumeRefused=await resumeWithheldDeliverable(input.fulfilmentId,null);
+        if(resumeRefused)return resumeRefused;
         const report=deliveryReport(session,work.intake.settlementId);
         const binding=deliveryBinding(input.fulfilmentId);
         let answer;
@@ -1873,6 +1914,8 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
         // capability for this fulfilment, or the reader proved nothing was signed. A name index miss or an
         // unavailable read is no proof (CORE §5.1): a CREATE that landed would be made twice.
         if (!(session.deliverySubmitted ?? []).includes(input.fulfilmentId)) return { status: 'absent', reason: 'this seller never submitted the Deliverable for this fulfilment' };
+        const resumeRefused = await resumeWithheldDeliverable(input.fulfilmentId, input.fence);
+        if (resumeRefused) return resumeRefused;
         const report = deliveryReport(session, work.intake.settlementId);
         let read;
         try { read = await readNativeDemDelivery(nativeDelivery, { jobId: session.jobId, logicalAddress: input.logicalAddress, report, receiptContentHash: sha256Hex(canonicalize(report)), deliveryBinding: deliveryBinding(input.fulfilmentId) }, deliverableResendFor(session.jobId)); }
@@ -2019,6 +2062,8 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
       return nativeEvidenceResponse(work, { status: 'held', reason: recovery.reason });
     }
     const delivery = await runSdkDeliveryReady(session, work, read);
+    const resumeRefusal = resumeAdmission.getStore()?.refused;
+    if (resumeRefusal) throw resumeRefusal;
     if (delivery.status !== 'delivery-ready') {
       session.deliveryHold = { reason: delivery.reason, ...(delivery.result ? { result: structuredClone(delivery.result) } : {}) };
       persist(session);
@@ -2105,6 +2150,13 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     // a second CREATE at the same address.
     let read;
     const evidencePass=jobCreatePass(session.jobId,ready.evidenceHash,(current)=>current.deliveryEvidenceWork?.evidenceHash);
+    // An explicit resume sends the withheld evidence CREATE of exactly this verified Deliverable, under the job's Agreement, once; the
+    // readback below then reads it. A session whose Agreement no longer hashes to its own record passes no Agreement and is refused.
+    if(unusedResumeFor(PAYMENT_PATHS)&&session.deliveryEvidenceWork?.address===address&&session.deliveryEvidenceWork.evidenceHash===ready.evidenceHash
+      &&await withheldKind(session.jobId,'SettlementEvidence')){
+      await resumeWithheldCreate({paths:PAYMENT_PATHS,logicalAddress:address,artifactKind:'SettlementEvidence',currentAuthorization:evidencePass.currentAuthorization,
+        expectedAgreementHash:session.agreementHash===contentHash(session.agreement)?session.agreementHash:null});
+    }
     try{
       if(!session.deliveryEvidenceWork){
         session.deliveryEvidenceWork={address,evidenceHash:ready.evidenceHash};persist(session);

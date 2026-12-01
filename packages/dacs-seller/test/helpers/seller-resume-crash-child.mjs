@@ -1,20 +1,24 @@
 // Unshipped test child: opens the commitment resume world of seller-resume-host-world.mjs over the data and Vet directories given
 // as the second and third arguments and the scripted node kept in the state file given as the fourth, runs MODE (the first
 // argument) and writes its report (JSON) to the file given as the fifth. The sixth is the JSON input of the mode. Modes:
-// - 'claim-then-die': the input is `{ kept, jobId, nonce }` (`kept` an earlier world's snapshot); sends the job's commitment request
-//   with an explicit resume proof of `nonce`, and is killed as the sync of the proof ledger's directory completes after the proof's
-//   file was linked there: the proof is durably used and nothing was registered yet. Exits 1 if it was never killed;
+// - 'claim-then-die': the input is `{ kept, jobId, nonce, payment }` (`kept` an earlier world's snapshot); sends the job's commitment
+//   request (with `payment`, the logical address of a withheld payments CREATE, a payments request over that CREATE instead) with an
+//   explicit resume proof of `nonce`, and is killed as the sync of the proof ledger's directory completes after the proof's file was
+//   linked there: the proof is durably used and nothing was registered yet. Exits 1 if it was never killed;
 // - 'host-stop': the input is `{ jobId }`; drives a new job to its commitment request with KILL written into the data directory as
 //   the node answers the commitment CREATE's first confirmTx, reports the answer the buyer then loses, the world's snapshot and the
-//   commitment's history, and is killed.
+//   commitment's history, and is killed;
+// - 'vet-stop': the input is `{ jobId }`; the same for a new job's first context request, with the context capability's Vet resume
+//   members and KILL written as the node answers the first confirmTx of the seller's Vet CREATE; the report also holds the accepted
+//   request's body.
 import { mock } from 'node:test';
 import { readdirSync, writeFileSync } from 'node:fs';
 import { createRequire, syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
-import { finalityCommitmentAddress } from '@kynesyslabs/dacs';
+import { compositeVerificationAddress, finalityCommitmentAddress } from '@kynesyslabs/dacs';
 
 const [mode, dataDirectory, vetDirectory, stateFile, reportFile, inputText] = process.argv.slice(2);
-if (!['claim-then-die', 'host-stop'].includes(mode)) throw new TypeError(`unknown mode ${mode}`);
+if (!['claim-then-die', 'host-stop', 'vet-stop'].includes(mode)) throw new TypeError(`unknown mode ${mode}`);
 const input = JSON.parse(inputText);
 const killNow = () => process.kill(process.pid, 'SIGKILL');
 const report = (value) => writeFileSync(reportFile, JSON.stringify(value));
@@ -43,23 +47,24 @@ const files = { dataDirectory, vetDirectory };
 
 if (mode === 'claim-then-die') {
   const r = await resumeHostWorld(context, { files, stateFile, kept: input.kept });
-  const answer = await r.commit(input.jobId, { resume: { nonce: input.nonce } });
+  const resume = { nonce: input.nonce };
+  const answer = input.payment ? await r.payment(input.jobId, { resume, address: input.payment }) : await r.commit(input.jobId, { resume });
   report({ killed: false, answer: { status: answer.status, body: answer.body }, ledger: r.ledgerFiles() });
   process.exit(1);
 }
 
-const r = await resumeHostWorld(context, { files, stateFile });
-const commitment = finalityCommitmentAddress(input.jobId);
+const r = await resumeHostWorld(context, { files, stateFile, vetResume: mode === 'vet-stop' });
+const stoppedAt = mode === 'vet-stop' ? compositeVerificationAddress(input.jobId, r.world.signer.claim) : finalityCommitmentAddress(input.jobId);
 let stopped = false;
 r.world.addReply((row) => {
   const call = row.body?.params?.[0];
-  if (!stopped && call?.extra === 'confirmTx' && call.data?.content?.data?.[1]?.metadata?.logicalAddress === commitment) {
+  if (!stopped && call?.extra === 'confirmTx' && call.data?.content?.data?.[1]?.metadata?.logicalAddress === stoppedAt) {
     stopped = true;
     writeFileSync(join(dataDirectory, 'KILL'), '');
   }
   return undefined;
 });
-const answer = await r.commit(input.jobId);
-const states = await r.history(input.jobId).then((records) => records.map((record) => record.state), (error) => ({ error: error.message }));
-report({ stopped, answer: { status: answer.status, body: answer.body }, kept: r.snapshot(), states, effects: r.effects() });
+const { answer, body } = mode === 'vet-stop' ? await r.firstContext(input.jobId) : { answer: await r.commit(input.jobId), body: null };
+const states = await r.history(input.jobId, stoppedAt).then((records) => records.map((record) => record.state), (error) => ({ error: error.message }));
+report({ stopped, answer: { status: answer.status, body: answer.body }, kept: r.snapshot(), states, effects: r.effects(), body });
 killNow();

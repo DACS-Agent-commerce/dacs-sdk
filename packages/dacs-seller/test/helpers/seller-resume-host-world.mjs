@@ -10,13 +10,14 @@ import { chmodSync, existsSync, mkdtempSync, readFileSync, readdirSync, realpath
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { canonicalize, finalityCommitmentAddress, sha256Hex } from '@kynesyslabs/dacs';
+import { canonicalize, finalityCommitmentAddress, identityBundleHash, sha256Hex } from '@kynesyslabs/dacs';
 import { COMPOSITION_JOURNAL, ENDPOINT, T0, fixtureClaim, replayNode, sellerPublications, setPurchaseAdmission } from './seller-node-wallet-world.mjs';
 import { buyer } from './protocol-fixture.mjs';
 import { shippedEvidenceReader } from './shipped-build-evidence.mjs';
 
 const { DACS_SELLER_HTTP_PATHS: PATHS, DACS_SELLER_RESUME_HEADER, signExplicitCreateResume, wireRequestHash } = await import('@kynesyslabs/dacs/wire');
-const { createSellerSessionHostWorld } = await import('./seller-session-host-world.mjs');
+const { createSellerSessionHostWorld, paidState } = await import('./seller-session-host-world.mjs');
+const { NATIVE_PAYMENT_EVIDENCE } = await import('../../src/dacs/native-payment-evidence-consumer.mjs');
 const { railSteward } = await import('./rail-authority-fixture.mjs');
 const { APPROVAL_LEDGER, manualApprovalFor, approvalLedgerLines } = await import('./seller-wallet-session-world.mjs');
 const { composeSellerApproval, createExactOperatorApproval } = await import('../../src/devnet-demo/operator-approval.mjs');
@@ -50,7 +51,7 @@ function directoryFor(t) {
   return directory;
 }
 
-const isCommitmentOf = (jobId) => (transaction) => transaction?.content?.data?.[1]?.metadata?.logicalAddress === finalityCommitmentAddress(jobId);
+const isCreateAt = (logicalAddress) => (transaction) => transaction?.content?.data?.[1]?.metadata?.logicalAddress === logicalAddress;
 const proofKey = (payload) => sha256Hex(canonicalize({ buyer: payload.buyer, seller: payload.seller, profile: payload.profile, nonce: payload.nonce }));
 
 /**
@@ -58,7 +59,8 @@ const proofKey = (payload) => sha256Hex(canonicalize({ buyer: payload.buyer, sel
  * answered yes), 'policy' (the kit's policy approval over the real ledger there, policyApprovalOver), or a function
  * `(dataDirectory) => ({ approve, approvalMode })`. `files` (`{ dataDirectory, vetDirectory }`) and
  * `stateFile` (the scripted node's state) open a world over what another process left, and `kept` (an earlier world's
- * `snapshot()`) gives it that world's clock, driven jobs and anchored Agreements; the host then starts over the existing files.
+ * `snapshot()`) gives it that world's clock, driven jobs, anchored Agreements and paid transfers; the host then starts over the
+ * existing files.
  * Resolves:
  * - `world` (the current host world), `clock` (`{ now(), advance(ms) }`), `node`, `files`; `restart()` closes the host and its port
  *   and starts them again over the same files and node; `snapshot()` is what another process needs to open this world again;
@@ -71,12 +73,22 @@ const proofKey = (payload) => sha256Hex(canonicalize({ buyer: payload.buyer, sel
  * - `agree(jobId)`: drives a new job to its anchored Agreement and sends no commit request; `withholding(jobId, work)` runs `work()`
  *   with that job's commitment CREATE withheld as `withhold` withholds it;
  * - `send(path, jobId, body, options)`: the same for any route; `state(jobId, options)`: the signed Agreement state read;
+ * - `pay(jobId, { withhold, sharing })`: drives a new job (and each new job of `sharing`) to committed, includes one transfer for them
+ *   all and sends the first job's first payments request, with the CREATE at the logical address `withhold` (the Deliverable or
+ *   delivery evidence) withheld as `withholding` withholds it; resolves that request's answer; `payment(jobId, options)`: a fresh
+ *   payments request for a paid job, as `send` sends it;
+ * - `firstContext(jobId, { withhold })`: a challenge and the first context request of a new job (with the CREATE at `withhold`
+ *   withheld), resolving `{ answer, body }`; `send(PATHS.context, jobId, body, options)` then sends that accepted request again;
  * - `onCalls(count, hook)`: runs `hook(record)` at the `count`th node request from now; `calls()`: node requests so far;
- * - `history(jobId)`, `eligibility(jobId)`, `scope(jobId)`: the commitment operation's dispatch records, the client's classification
- *   and `{ operationId, lane, hash }`; `withheldTransaction(jobId)` (the signed CREATE the node confirmed) and `broadcasts(jobId)`;
+ * - `history(jobId, address)`, `eligibility(jobId, address)`, `scope(jobId, address)`: the dispatch records, the client's
+ *   classification and `{ operationId, lane, hash }` of the job's CREATE at `address` (its commitment by default);
+ *   `withheldTransaction(jobId, address)` (the signed CREATE the node confirmed) and `broadcasts(jobId, address)`. `send`'s `address`
+ *   names the CREATE whose scope a proof signs, and `withholding(jobId, work, address)` the CREATE it withholds;
  * - `ledgerHas(key)`, `ledgerFiles()`, `effects()` (confirmTx and broadcastTx counts), `approvals()` (the manual ledger's lines).
+ * `vetResume: true` composes the host's context capability with the provider's Vet resume members, and a function
+ * `(provider) => resumeWithheldVet` composes its resume member as that function returns it.
  */
-export async function resumeHostWorld(t, { approval = 'manual', files: given = null, stateFile = undefined, kept = null } = {}) {
+export async function resumeHostWorld(t, { approval = 'manual', files: given = null, stateFile = undefined, kept = null, vetResume = false } = {}) {
   // `r` is the world returned below; a reopened host may read an Agreement back while it starts, before `r` is made.
   let world = null, at = kept?.at ?? T0, r = null;
   t.after(() => world?.close());
@@ -96,8 +108,9 @@ export async function resumeHostWorld(t, { approval = 'manual', files: given = n
     } : approval;
   const readDeploymentEvidence = shippedEvidenceReader({ endpoint: ENDPOINT, clock }), railAuthority = railSteward(RAIL_STEWARD).railAuthority();
   let renewedAt = at;
+  const paid = paidState(kept?.paid);
   const start = async (journalMode) => {
-    world = await createSellerSessionHostWorld(t, { node, now: clock.now, files: { ...files, journalMode }, approval: chosen, anchored, readDeploymentEvidence, railAuthority });
+    world = await createSellerSessionHostWorld(t, { node, now: clock.now, files: { ...files, journalMode }, approval: chosen, anchored, readDeploymentEvidence, railAuthority, paid, vetResume });
     renewedAt = clock.now();
   };
   // `jobs`: each driven job's Agreement hash and transport identity, kept across restarts for its later requests.
@@ -116,7 +129,7 @@ export async function resumeHostWorld(t, { approval = 'manual', files: given = n
   r = {
     get world() { return world; }, clock, node, files, onAgreementRead: null,
     async restart() { await world.close(); await start('open'); },
-    snapshot: () => ({ at, jobs: [...jobs], anchored: [...Map.prototype.entries.call(anchored)] }),
+    snapshot: () => ({ at, jobs: [...jobs], anchored: [...Map.prototype.entries.call(anchored)], paid: paid.saved() }),
     // In policy mode, the policy ledger's own approval object of the host started last (its `reconcile()` lists held reservations).
     policy: () => decider,
     async commit(jobId, { withhold = false, onSignature = false, ...options } = {}) {
@@ -133,17 +146,40 @@ export async function resumeHostWorld(t, { approval = 'manual', files: given = n
       await drive(jobId, { agreeOnly: true });
       return world.driver.state(jobId);
     },
-    // Runs `work()` with the job's commitment CREATE withheld: the client's purchase hold is re-applied as the node answers that
+    // Runs `work()` with the job's CREATE at `address` withheld: the client's purchase hold is re-applied as the node answers that
     // CREATE's confirmation, and admitted again once `work` settles.
-    async withholding(jobId, work) {
+    async withholding(jobId, work, address = finalityCommitmentAddress(jobId)) {
       const remove = world.addReply((row) => {
         const call = row.body?.params?.[0];
-        if (call?.extra === 'confirmTx' && isCommitmentOf(jobId)(call.data)) setPurchaseAdmission('held');
+        if (call?.extra === 'confirmTx' && isCreateAt(address)(call.data)) setPurchaseAdmission('held');
         return undefined;
       });
       try { return await work(); } finally { remove(); setPurchaseAdmission('testnet-tp1'); }
     },
-    async send(path, jobId, body, { resume = null, header = null, afterSign = null, lifetimeMs = undefined } = {}) {
+    async pay(jobId, { withhold = null, sharing = [] } = {}) {
+      await renewStaleBuyer();
+      const driven = [];
+      for (const id of [jobId, ...sharing]) driven.push((await world.job.runTo('commitment', { jobId: id })).job);
+      const { txHash } = await world.payShared(driven);
+      for (const id of [jobId, ...sharing]) {
+        const { agreementHash, transportIdentity } = world.driver.state(id);
+        jobs.set(id, { agreementHash, transportIdentity, txHash });
+      }
+      const payOnce = async () => answerOf(await driven[0].runTo('deliverable'), PATHS.payments);
+      return withhold === null ? payOnce() : r.withholding(jobId, payOnce, withhold);
+    },
+    payment: (jobId, options) => r.send(PATHS.payments, jobId, { jobId, txHash: jobs.get(jobId).txHash, payerPayingKey: buyer.claim, nativePaymentEvidence: NATIVE_PAYMENT_EVIDENCE }, options),
+    async firstContext(jobId, { withhold = null } = {}) {
+      await renewStaleBuyer();
+      const { http } = world.driver, issued = await http.challenge(jobId);
+      assert.equal(issued.status, 200, `the challenge of ${jobId} is issued: ${issued.text}`);
+      const ask = () => http.context(jobId, issued.body.sessionNonce);
+      const answered = withhold === null ? await ask() : await r.withholding(jobId, ask, withhold);
+      const body = { scope: { ...http.scopeFor(jobId), buyerBundleHash: identityBundleHash(answered.bundle) }, buyerIdentityBundle: answered.bundle };
+      jobs.set(jobId, { agreementHash: sha256Hex(canonicalize(body.scope)) });
+      return { answer: answerOf(answered, PATHS.context), body };
+    },
+    async send(path, jobId, body, { resume = null, header = null, afterSign = null, lifetimeMs = undefined, address = finalityCommitmentAddress(jobId) } = {}) {
       await renewStaleBuyer();
       const { http, wire } = world.driver;
       const signed = await wire.signRequest(path, body, { jobId, agreementHash: jobs.get(jobId).agreementHash, lifetimeMs });
@@ -151,7 +187,7 @@ export async function resumeHostWorld(t, { approval = 'manual', files: given = n
       if (resume !== null) {
         const payload = { version: '1', kind: 'explicit-create-resume', buyer: buyer.claim, seller: world.signer.claim, listingPin: signed.payload.listingPin, jobId, path,
           agreementHash: signed.payload.agreementHash, requestHash: wireRequestHash(signed.payload), nonce: Buffer.from(sha256Hex(`TEST-proof-${process.pid}-${++proofs}`).slice(0, 32), 'hex').toString('base64url'),
-          expiresAt: clock.now() + PROOF_LIFETIME_MS, profile: wire.binding.profile, ...(resume.operationId ? {} : await r.scope(jobId)), ...(resume === true ? {} : resume) };
+          expiresAt: clock.now() + PROOF_LIFETIME_MS, profile: wire.binding.profile, ...(resume.operationId ? {} : await r.scope(jobId, address)), ...(resume === true ? {} : resume) };
         resumeHeader = await signExplicitCreateResume(payload, { signer: { claim: buyer.claim, sign: buyer.signBytes }, binding: wire.binding, local: wire.connection(), now: clock.now() });
         proof = proofKey(payload);
       }
@@ -167,35 +203,36 @@ export async function resumeHostWorld(t, { approval = 'manual', files: given = n
       let seen = 0;
       const remove = world.addReply((row) => { if (++seen === count) { remove(); hook(row); } return undefined; });
     },
-    // Records, for each node request from now, its message and whether the job's commitment had a dispatch-started record when the
-    // node answered it. Returns `{ calls, stop() }`.
-    traceDispatch(jobId) {
+    // Records, for each node request from now, its message and whether the job's CREATE at `address` (its commitment by default) had a
+    // dispatch-started record when the node answered it. Returns `{ calls, stop() }`.
+    traceDispatch(jobId, address) {
       const calls = [];
       const stop = world.addReply(async (row) => {
         const call = row.body?.params?.[0];
-        calls.push({ message: call?.message || call?.extra, dispatched: (await r.history(jobId)).some((record) => record.state === 'dispatch-started') });
+        calls.push({ message: call?.message || call?.extra, dispatched: (await r.history(jobId, address)).some((record) => record.state === 'dispatch-started') });
         return undefined;
       });
       return { calls, stop };
     },
-    async history(jobId) {
-      const { operationId, lane } = await r.scope(jobId);
+    async history(jobId, address = finalityCommitmentAddress(jobId)) {
+      const { operationId, lane } = await r.scope(jobId, address);
       const journal = openDurableWalletJournal({ path: join(files.dataDirectory, COMPOSITION_JOURNAL), mode: 'open' });
       try { return await createEffectHistoryReader(journal).readOperation({ lane, operationId }); } finally { journal.close(); }
     },
-    eligibility: async (jobId) => classifyDispatchHistory(await r.history(jobId)).status,
-    // The commitment CREATE's scope, as the anchor first listed it withheld.
-    async scope(jobId) {
-      if (!scopes.has(jobId)) {
-        const candidates = await world.port.artifactAnchor.withheldCreates({ jobId });
-        assert.equal(candidates.length, 1, `job ${jobId} holds one withheld CREATE`);
+    eligibility: async (jobId, address) => classifyDispatchHistory(await r.history(jobId, address)).status,
+    // The scope of the job's CREATE at `address`, as the anchor first listed it withheld.
+    async scope(jobId, address = finalityCommitmentAddress(jobId)) {
+      const key = `${jobId} ${address}`;
+      if (!scopes.has(key)) {
+        const candidates = (await world.port.artifactAnchor.withheldCreates({ jobId })).filter((candidate) => candidate.logicalAddress === address);
+        assert.equal(candidates.length, 1, `job ${jobId} holds one withheld CREATE at ${address}`);
         const [{ operationId, lane, hash }] = candidates;
-        scopes.set(jobId, { operationId, lane, hash });
+        scopes.set(key, { operationId, lane, hash });
       }
-      return scopes.get(jobId);
+      return scopes.get(key);
     },
-    withheldTransaction: (jobId) => node.confirms.find(isCommitmentOf(jobId)),
-    broadcasts: (jobId) => node.broadcasts.filter(isCommitmentOf(jobId)),
+    withheldTransaction: (jobId, address = finalityCommitmentAddress(jobId)) => node.confirms.find(isCreateAt(address)),
+    broadcasts: (jobId, address = finalityCommitmentAddress(jobId)) => node.broadcasts.filter(isCreateAt(address)),
     ledgerHas: (key) => existsSync(join(files.dataDirectory, 'resume-proofs', key)),
     ledgerFiles: () => readdirSync(join(files.dataDirectory, 'resume-proofs')),
     effects: () => ({ confirmTx: node.confirms.length, broadcastTx: node.broadcasts.length }),
@@ -243,28 +280,29 @@ function answerOf({ status, body, signed }, path) {
   return { status, body, signed, buyerClass: classifySellerAnswer({ signed, status, body }, { dispatched: true, path }).answerClass };
 }
 
-/** Asserts a withheld starting state: the withheld answer, which the shipped buyer classes suspended, nothing of the commitment
- * broadcast, and a commitment CREATE whose acknowledged confirmation is in a history the client classifies never-transmitted (the
- * re-applied hold refuses the broadcast pass before it records a dispatch). Returns the withheld signed CREATE. */
-export async function assertWithheld(r, jobId, answer) {
+/** Asserts a withheld starting state: the withheld answer, which the shipped buyer classes suspended, nothing of the CREATE at
+ * `address` (the job's commitment by default) broadcast, and an acknowledged confirmation of it in a history the client classifies
+ * never-transmitted (the re-applied hold refuses the broadcast pass before it records a dispatch). Returns the withheld signed CREATE. */
+export async function assertWithheld(r, jobId, answer, address = undefined) {
   assert.deepEqual([answer.status, answer.body.error, answer.body.cause, answer.buyerClass], [503, 'seller_stopped', 'explicit_resume_required', 'suspended'], JSON.stringify(answer.body));
   assert.match(answer.body.message, /^explicit_resume_required: .*once this attempt's lease has ended/);
-  assert.deepEqual(r.broadcasts(jobId), [], 'the commitment was not broadcast');
-  const states = (await r.history(jobId)).map((record) => record.state);
+  assert.deepEqual(r.broadcasts(jobId, address), [], 'the withheld CREATE was not broadcast');
+  const states = (await r.history(jobId, address)).map((record) => record.state);
   assert.ok(states.includes('confirm-acknowledged') && !states.includes('broadcast-started'), `the withheld history: ${states}`);
   assert.equal(states.filter((state) => state === 'dispatch-started').length, states.filter((state) => state === 'dispatch-withheld').length, `every dispatch was withheld: ${states}`);
-  assert.equal(await r.eligibility(jobId), 'never-transmitted');
-  return r.withheldTransaction(jobId);
+  assert.equal(await r.eligibility(jobId, address), 'never-transmitted');
+  return r.withheldTransaction(jobId, address);
 }
 
 /** Asserts a resume refused before registration: the refusal answer with `code` as its cause, which the shipped buyer classes
- * suspended, the proof used up, nothing confirmed or broadcast, and the CREATE still never-transmitted. */
-export async function assertRefusedBeforeRegister(r, jobId, answer, code, before) {
+ * suspended, the proof used up (`consumed: false` for one left unused), nothing confirmed or broadcast, and the CREATE at `address`
+ * still never-transmitted. */
+export async function assertRefusedBeforeRegister(r, jobId, answer, code, before, { address = undefined, consumed = true } = {}) {
   assert.deepEqual([answer.status, answer.body.error, answer.body.cause, answer.buyerClass], [503, 'seller_stopped', code, 'suspended'], JSON.stringify(answer.body));
   assert.ok(answer.body.message.startsWith(`explicit_resume_refused: ${code}`), answer.body.message);
-  assert.equal(r.ledgerHas(answer.proof), true, 'the proof was used up');
+  assert.equal(r.ledgerHas(answer.proof), consumed, consumed ? 'the proof was used up' : 'the proof was not used');
   assert.deepEqual(r.effects(), before, 'nothing was confirmed or broadcast');
-  assert.equal(await r.eligibility(jobId), 'never-transmitted');
+  assert.equal(await r.eligibility(jobId, address), 'never-transmitted');
 }
 
 /** New data and Vet directories and a scripted node state file that a child process and the test process both open. */

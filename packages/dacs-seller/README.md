@@ -172,7 +172,8 @@ const host = await startSellerHost({
                          // session_admission_unavailable (503). resumableBuyer is reserved for resuming an
                          // interrupted context step (the host does not call it yet); bindRetainedScope(reader)
                          // is called once at startup with the reader of completed context scopes and returns
-                         // { sellerBundlePresentedBy }, the Listing's seller presenter
+                         // { sellerBundlePresentedBy }, the Listing's seller presenter. Optional withheldVet and
+                         // resumeWithheldVet (the provider's members) let the host resume a withheld Vet (below)
   nativeDemDelivery,     // createNativeDemDeliveryCapability(...): Deliverable publication and readback
   railAuthority,         // { rail, stewardClaim, stewardPublicKey, railRegistryVersion, production }: the
                          // steward-signed demos-native:DEM RailDefinition (PA-1, in-code) and local policy
@@ -773,6 +774,21 @@ protects it from one client. Put a proxy with a per-client limiter in front of t
   ignore it. No new approval is asked, but an `APPROVE` or policy sign line must match the
   signed CREATE and fees (else `approval_bytes_mismatch`); in policy mode the reopen's
   confirmation refuses a job CREATE, answering `503 operation_uncertain` with nothing sent.
+- The payments route resumes a withheld Deliverable or delivery SettlementEvidence CREATE
+  the same way, and the context route a withheld seller or buyer Vet. Before anything is
+  registered the anchor compares the proof's signed Agreement with the one the lane holds:
+  the Deliverable's current delivery binding (which must equal the retained one), the
+  job's Agreement for the evidence, the admitted context scope for a Vet. A payments
+  request for a job with such a CREATE gets the withheld answer instead of a pending
+  one, unless another job has claimed its transfer (`503 operation_uncertain`).
+- A context start whose Vet is withheld keeps its admission running, until a resume or
+  the admission sweep, only when `demDeliveryContext` is built with the provider's
+  `withheldVet` and `resumeWithheldVet`; without them the failed start ends as before.
+  Only a recovery attempt's explicit resume sends the Vet. A Vet withheld when the host
+  stops is closed by the restart's sweep (`409 context_admission_closed`). The shipped
+  buyer cannot send a Vet resume yet: the signed `state` read gives a `resumeHint` only
+  once a proposal exists, which a withheld Vet precedes, so that purchase ends at the
+  sweep and the buyer starts a new one.
 - Without the next option, a Deliverable CREATE the capability signed but did
   not broadcast (or that the node dropped) reads back as a plain absence, and the
   order stays held: only the capability's own journal could send it again.

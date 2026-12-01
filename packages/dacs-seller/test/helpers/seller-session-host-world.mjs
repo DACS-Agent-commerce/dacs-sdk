@@ -117,9 +117,18 @@ function replyChain(node) {
     restore: () => { node.reply = prior; } };
 }
 
-// The buyer's shared transfers, each answered on the node by its hash and its own block.
-function paymentFixture() {
-  const transfers = new Map(), blocks = new Map();
+/** The buyer's paid state that outlives one host world: its transfers (as the node answers them) and each job's commitment evidence.
+ * `saved` (an earlier paid state's `saved()`, JSON) opens it with that state's transfers and evidence, for a host in another process. */
+export function paidState(saved = null) {
+  const evidence = new Map((saved?.evidence ?? []).map(([jobId, files]) => [jobId, mapValues(files, (text) => Buffer.from(text, 'base64'))]));
+  const payments = paymentFixture(saved?.payments);
+  return { payments, evidence, saved: () => ({ payments: payments.saved(), evidence: [...evidence].map(([jobId, files]) => [jobId, mapValues(files, (bytes) => Buffer.from(bytes).toString('base64'))]) }) };
+}
+const mapValues = (object, change) => Object.fromEntries(Object.entries(object).map(([key, value]) => [key, change(value)]));
+
+// The buyer's shared transfers, each answered on the node by its hash and its own block; `saved` holds an earlier fixture's `saved()`.
+function paymentFixture(saved = null) {
+  const transfers = new Map(saved?.transfers ?? []), blocks = new Map(saved?.blocks ?? []);
   const callOf = (row) => row.body?.params?.[0] ?? {};
   const isPaymentRead = (row) => {
     const { message, data } = callOf(row);
@@ -146,7 +155,7 @@ function paymentFixture() {
     blocks.set(blockNumber, { number: blockNumber, includedAt, txHash });
     return txHash;
   };
-  return { isPaymentRead, answer, include };
+  return { isPaymentRead, answer, include, saved: () => ({ transfers: [...transfers], blocks: [...blocks] }) };
 }
 
 // Records each request of `node` before the hooks it replaces see it: `{ readIndex, message, kept, txHash, logicalAddress, row }`, where
@@ -360,8 +369,8 @@ function readSettlementRow(dataDirectory, seller, settlementId) {
 
 // The buyer's jobs over HTTP: `runTo(lane, { jobId })` starts a job and drives it to `lane`, `payShared(jobs)` includes one transfer
 // for the jobs, and each job handle's `runTo(lane)` drives it on.
-async function jobDriver({ host, listing, signer, now, port, anchored, payments, addresses }) {
-  const states = new Map(), evidence = new Map();
+async function jobDriver({ host, listing, signer, now, port, anchored, payments, addresses, evidence }) {
+  const states = new Map();
   let sequence = 0;
   const http = await hostBuyer(host, listing, { buyer, seller: signer, clock: now });
   const wire = await wireBuyer({ buyer: { claim: buyer.claim, sign: buyer.signBytes }, seller: signer, listingPin: host.listingPin, clock: now,
@@ -480,13 +489,15 @@ async function jobDriver({ host, listing, signer, now, port, anchored, payments,
  * `now` is the host's and the port's clock; `readDeploymentEvidence` goes to the port; `receiptFeeCeilings` and
  * `afterPaymentObservation` go to the host unchanged, `null` included. `files` (`{ dataDirectory, vetDirectory, journalMode }`)
  * reopens a host over directories an earlier world left, `approval(dataDirectory)` answers `{ approve, approvalMode }` in place of
- * the policy double, `anchored` is the buyer's anchored Agreements and `railAuthority` the host's rail authority, each kept by a
- * caller that restarts the host. The host's own errors pass through unchanged. `t.after`
+ * the policy double, `anchored` is the buyer's anchored Agreements, `railAuthority` the host's rail authority and `paid` (paidState())
+ * the buyer's transfers and commitment evidence, each kept by a caller that restarts the host. `vetResume: true` composes the context
+ * capability with the provider's withheldVet and resumeWithheldVet; a function `(provider) => resumeWithheldVet` composes that member
+ * as the function returns it. The host's own errors pass through unchanged. `t.after`
  * un-parks every hold (failing the test when a CREATE released with a refusal was sent), closes the host, the Vet store, the port
  * and the node watch, also after a start that failed, and then holds the client's purchases again.
  */
 export async function createSellerSessionHostWorld(t, { now = () => T0, node = replayNode(), readDeploymentEvidence, trace = true, afterPaymentObservation = null,
-  receiptFeeCeilings = HOST_RECEIPT_FEE_CEILINGS, files = null, approval = null, anchored = new Map(), railAuthority = railSteward().railAuthority() } = {}) {
+  receiptFeeCeilings = HOST_RECEIPT_FEE_CEILINGS, files = null, approval = null, anchored = new Map(), railAuthority = railSteward().railAuthority(), paid = paidState(), vetResume = false } = {}) {
   const publishTrace = trace === true ? createPublishTrace() : trace;
   let host = null, port = null, vetStore = null, holds = null, addresses = null, replies = null, unwatch = () => {}, unregisterPayments = () => {}, closing = null;
   const close = () => closing ??= (async () => {
@@ -502,7 +513,7 @@ export async function createSellerSessionHostWorld(t, { now = () => T0, node = r
   const { dataDirectory, vetDirectory, journalMode } = files ?? { dataDirectory: privateDataDirectory(t), vetDirectory: privateDataDirectory(t), journalMode: 'create' };
   await publishTrace.spySignatures(t.mock);
   // The trace, the payment reads and the address observer start together, at the node's first request.
-  const payments = paymentFixture();
+  const { payments } = paid;
   unwatch = publishTrace.watchNode(node);
   unregisterPayments = publishTrace.payReads(payments.isPaymentRead);
   addresses = observeAddresses(node, payments.isPaymentRead);
@@ -523,7 +534,8 @@ export async function createSellerSessionHostWorld(t, { now = () => T0, node = r
   const provider = createDevnetDemoAgreementContextProvider({ anchor: port.artifactAnchor, wallet: { claim: signer.claim, signBytes: sign }, listing, store: vetStore,
     runCreate: port.runCreate, buyerAccess, vetMode: KIT_TP1_VET_MODE, now, log: () => {} });
   const demDeliveryContext = createDemDeliveryContext({ authority: CONTEXT_AUTHORITY, vetMode: provider.vetMode, resolveBuyer: provider.resolveBuyer, resolveSeller: provider.resolveSeller,
-    release: provider.release, recoverBuyer: provider.recoverBuyer, resumableBuyer: provider.resumableBuyer, bindRetainedScope: provider.bindRetainedScope });
+    release: provider.release, recoverBuyer: provider.recoverBuyer, resumableBuyer: provider.resumableBuyer, bindRetainedScope: provider.bindRetainedScope,
+    ...(vetResume ? { withheldVet: provider.withheldVet, resumeWithheldVet: vetResume === true ? provider.resumeWithheldVet : vetResume(provider) } : {}) });
   host = await startSellerHost({ walletSession: port, artifactAnchor: port.artifactAnchor, dataDirectory, listing, listener: proxyListener(),
     signer: { ...effectRole, integritySigner: integrityRoleOf(effectRole), readOnlyAnswerSigner: readOnlyRoleOf(effectRole) },
     buyerAccess, agreementAnchor: agreementReadback(anchored), deliverableProducer, demDeliveryContext, deliveryEvidenceEnabled: true,
@@ -531,7 +543,7 @@ export async function createSellerSessionHostWorld(t, { now = () => T0, node = r
     railAuthority, sessionAdmission: listingAdmissionOver(port, now), participantImplementations, readCommitmentReceipt: port.readCommitmentReceipt,
     receiptFeeCeilings, afterPaymentObservation, now });
   holds = authorityHolds({ addresses, trace: publishTrace, replies });
-  const driverInputs = { host, listing, signer, now, port, anchored, payments, addresses };
+  const driverInputs = { host, listing, signer, now, port, anchored, payments, addresses, evidence: paid.evidence };
   // The buyer's jobs; renewBuyer() starts them again, with a fresh discovery proof, once the test clock has moved on.
   let driver = await jobDriver(driverInputs);
   return { port, node, signer, trace: publishTrace, settlementRow: (settlementId) => readSettlementRow(dataDirectory, signer.claim, settlementId),

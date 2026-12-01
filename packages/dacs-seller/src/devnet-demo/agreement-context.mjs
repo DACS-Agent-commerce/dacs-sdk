@@ -5,6 +5,8 @@ import { attachIdentityPresentation, DEM_RAIL, purchaseSupport, verifyComponent 
 import { compositeVerificationAddress, contentHash, createInMemoryFencedSessionStore, identityBundleHash, partyVetCore, verifyCompositeVerificationRecord, vetPhaseFailureClass, sellerFulfilmentVetModeOf, SELLER_FULFILMENT_VET_MODES } from '@kynesyslabs/dacs';
 import { addressForClaim } from '../dacs/demos-claims.mjs';
 import { assertKitOperationAdmitted } from '../kit-operation-guard.mjs';
+import { runExplicitResume } from '../dacs/explicit-resume.mjs';
+import { sellerContextScopeHash } from '../dacs/seller-transport-auth.mjs';
 import { operatorBuyerAccessConfig } from './buyer-access.mjs';
 import { currentAuthorizationFor, isSellerCreatePass } from './create-pass.mjs';
 import { signInPass, signRetainedInPass } from './wallet-signature-pass.mjs';
@@ -1178,6 +1180,34 @@ export function createDevnetDemoAgreementContextProvider({anchor,wallet,listing,
     const current=await state.read(scope.jobId);
     return cut&&resumableRow(current,scope,buyerIdentityBundle)&&same(cutState(current),cutState(row))?{writes}:null;
   }
+  // Whether the job holds a seller or buyer Vet CREATE withheld before any possible transmission. Passive: no lock, no write.
+  async function withheldVet({jobId}){
+    requireJobId(jobId);
+    return (await anchor.withheldCreates({jobId})).some(candidate=>candidate.artifactKind==='CompositeVerificationRecord');
+  }
+  // The explicit resume of a withheld Vet CREATE, on the orchestrator's recovering context attempt for this exact request. It
+  // answers null (the proof unused) for the counterparty mode, a row that is not admissible or a job with no withheld Vet. Before
+  // `admitResume` uses the proof it requires the route's `expectedAgreementHash` to be this scope's hash and the row to bind this
+  // request (explicit_resume_mismatch), then the job's effect authority and its Vet pass. It then sends the retained CREATE once
+  // (runExplicitResume, anchor.resumeRetained) and waits for its inclusion; refusals reject as the resume answers.
+  async function resumeWithheldVet({scope,buyerIdentityBundle},{writable,admitResume,expectedAgreementHash}={}){
+    assertKitOperationAdmitted('agreementContextProvider.resumeWithheldVet');
+    if(!orchestrator)return null;
+    validate(scope);assertAccess(buyerIdentityBundle.presentedBy);
+    if(typeof writable!=='function'||typeof admitResume!=='function')throw new TypeError('a Vet resume needs the attempt\'s writable check and the request\'s resume');
+    const row=await state.read(scope.jobId);
+    if(!row?.binding||!row.lifecycle||!admissible(row,ticketFor(row,scope.generatedAt)))return null;
+    const [candidate]=(await anchor.withheldCreates({jobId:scope.jobId})).filter(withheld=>withheld.artifactKind==='CompositeVerificationRecord');
+    if(!candidate)return null;
+    const job={jobId:scope.jobId,incarnation:row.lifecycle.incarnation,binding:bindingFor(scope,buyerIdentityBundle),open:writable};
+    const {currentAuthorization}=vetCreatePass(job);
+    const check=()=>{
+      if(expectedAgreementHash!==sellerContextScopeHash(scope)||!same(row.binding,job.binding))fail('explicit_resume_mismatch','the resume names another context scope than the admitted one; nothing was sent');
+      return authorizeEffect(job);
+    };
+    return runExplicitResume({check,currentAuthorization,admit:admitResume,resume:(action)=>anchor.resumeRetained({logicalAddress:candidate.logicalAddress,
+      artifactKind:'CompositeVerificationRecord',explicit:action,expectedAgreementHash,currentAuthorization,awaitInclusion:true,authorize:()=>authorizeEffect(job)})});
+  }
   const logged=(operation,jobId)=>()=>log(`party-vet-store: ${JSON.stringify(sellerDiagnostic('party_vet_store_failed',{jobId,operation}))}\n`);
   function evict(jobId,generatedAt){
     const job=vets.get(jobId);if(job){if(generatedAt===null)job.open=()=>false;job.evicted=true;if(!job.running||job.finished)forget(job);}
@@ -1242,7 +1272,7 @@ export function createDevnetDemoAgreementContextProvider({anchor,wallet,listing,
     readRetainedScope=reader;
     return Object.freeze({sellerBundlePresentedBy:sellerPresentedBy});
   }
-  return{vetMode,resolveBuyer,recoverBuyer,readBackRecords,resumableBuyer,resolveSeller,release,sweep,bindRetainedScope,usage:()=>store.usage?.()??null,assertBuyerAccess:assertAccess,contexts,invocations};
+  return{vetMode,resolveBuyer,recoverBuyer,readBackRecords,resumableBuyer,resolveSeller,release,sweep,bindRetainedScope,withheldVet,resumeWithheldVet,usage:()=>store.usage?.()??null,assertBuyerAccess:assertAccess,contexts,invocations};
 
 }
 

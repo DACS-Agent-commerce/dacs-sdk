@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createDemDeliveryContext, resolveDemDeliverySellerContext, demDeliveryContextConfig, releaseDemDeliveryContext } from '../src/dacs/dem-delivery-context-consumer.mjs';
+import { createDemDeliveryContext, resolveDemDeliverySellerContext, demDeliveryContextConfig, demDeliveryContextHost, releaseDemDeliveryContext } from '../src/dacs/dem-delivery-context-consumer.mjs';
 import { createNativeDemDeliveryCapability, nativeDemDeliveryConfig, submitNativeDemDelivery, readNativeDemDelivery, verifyNativeDemDeliveryReceipt, provenUnsignedAbsence, isProvenUnsignedAbsence } from '../src/dacs/native-dem-delivery-consumer.mjs';
 import { buyer, seller, protocolFixture, NOW, JOB } from './helpers/protocol-fixture.mjs';
 
@@ -69,4 +69,38 @@ test('guarded native submission isolates data while preserving the live authoriz
   assert.equal((await submitNativeDemDelivery(capability, input, authorize)).status, 'accepted');
   assert.deepEqual(input, { value: { retained: true } });
   assert.equal(checked, 1);
+});
+
+test('the host view of a capability built with withheldVet and resumeWithheldVet exposes both: resumeWithheldVet needs the attempt\'s writable check and signal and passes admitResume to the provider unchanged, withheldVet needs a job id and no attempt; a capability built without them exposes neither, and a non-function member is refused at construction', async () => {
+  const recovery = { recoverBuyer: async () => null, resumableBuyer: async () => null, bindRetainedScope: () => ({ sellerBundlePresentedBy: seller.claim }) };
+  const base = { authority: 'TEST-context', resolveBuyer: async () => null, resolveSeller: async () => null, ...recovery };
+  const resumed = [], asked = [];
+  const capability = createDemDeliveryContext({ ...base,
+    resumeWithheldVet: async (input, options) => { resumed.push({ input, options }); return 'sent'; },
+    withheldVet: async (input) => { asked.push(input); return input.jobId === JOB ? true : 'yes'; } });
+  const host = demDeliveryContextHost(capability);
+  assert.deepEqual(Object.keys(host).sort(), ['bindRetainedScope', 'recoverBuyer', 'resolveBuyer', 'resumableBuyer', 'resumeWithheldVet', 'withheldVet']);
+
+  const admitResume = async () => ({ jobId: JOB }), writable = () => true, signal = new AbortController().signal, input = { scope: { jobId: JOB } };
+  await assert.rejects(host.resumeWithheldVet(input, { signal, admitResume }), TypeError, 'no writable check');
+  await assert.rejects(host.resumeWithheldVet(input, { writable, admitResume }), TypeError, 'no abort signal');
+  assert.equal(resumed.length, 0);
+  const options = { writable, signal, admitResume, expectedAgreementHash: 'a'.repeat(64) };
+  assert.equal(await host.resumeWithheldVet(input, options), 'sent');
+  assert.equal(resumed.length, 1);
+  assert.equal(resumed[0].input, input);
+  assert.equal(resumed[0].options, options, 'the options object reaches the provider unchanged');
+  assert.equal(resumed[0].options.admitResume, admitResume);
+
+  await assert.rejects(host.withheldVet({}), TypeError);
+  await assert.rejects(host.withheldVet(null), TypeError);
+  assert.equal(asked.length, 0);
+  assert.equal(await host.withheldVet({ jobId: JOB }), true);
+  assert.equal(await host.withheldVet({ jobId: `${JOB.slice(0, -1)}Z` }), false, 'only a true answer counts');
+  assert.deepEqual(asked, [{ jobId: JOB }, { jobId: `${JOB.slice(0, -1)}Z` }]);
+
+  assert.deepEqual(Object.keys(demDeliveryContextHost(createDemDeliveryContext(base))).sort(), ['bindRetainedScope', 'recoverBuyer', 'resolveBuyer', 'resumableBuyer']);
+  for (const member of ['withheldVet', 'resumeWithheldVet']) {
+    assert.throws(() => createDemDeliveryContext({ ...base, [member]: 'not a function' }), TypeError, member);
+  }
 });
