@@ -42,7 +42,7 @@ export async function authorizedControl(t) {
   assert.match(operationId ?? '', /^demo\/artifact\//, 'the CREATE signature ran in the anchor\'s pass');
   assertReadsClassified(world.trace, { since });
   const windows = world.trace.createWindows(operationId, { since });
-  assertCalibratedTail(windows);
+  assertCalibratedTail(windows, { approvalHold: true });
   assert.deepEqual({ confirms: world.node.confirms.length, broadcasts: world.node.broadcasts.length }, { confirms: 1, broadcasts: 1 });
   return { world, listing, answer, since, windows };
 }
