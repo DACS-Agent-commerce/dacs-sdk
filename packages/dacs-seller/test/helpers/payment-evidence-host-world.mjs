@@ -17,7 +17,7 @@ const { shippedEvidenceReader } = await import('./shipped-build-evidence.mjs');
 const { privateModule, privateModuleUrl } = await import('./private-module.mjs');
 const { confirmedNativeTransferNode } = await import('./confirmed-native-transfer-fixture.mjs');
 const { PAYMENT_EVIDENCE_JOURNAL, manualSellerApproval } = await import('./payment-evidence-test-journals.mjs');
-const { liveFromEnvironment, liveNode } = await import('./live-node-forwarder.mjs');
+const { assertLiveNodeUsed, liveFromEnvironment, liveNode } = await import('./live-node-forwarder.mjs');
 const { nativePaymentWorld } = await import('./native-payment-wire-fixture.mjs');
 const { openSellerKey } = await import('../../src/seller-key.mjs');
 const { deriveWalletIdentity, validateMnemonic } = await import('../../src/cli/node-identity.mjs');
@@ -263,6 +263,8 @@ export async function paymentEvidenceHostWorld(t, { approvalMode = 'policy', pur
   const signer = await mnemonicSigner(liveRun?.sellerMnemonic);
   const roles = await openKeyRoles(t, signer, liveRun?.sellerMnemonic);
   const node = liveRun ? liveNode({ fetch: globalThis.fetch, endpoint: liveRun.endpoint }) : replayNode();
+  // A live row passes only when the live endpoint answered it: a row built on a live world that the test's own seams answered in full fails.
+  if (liveRun) t.after(() => assertLiveNodeUsed(node));
   const events = [], trace = [];
   let fixture, hostClock = { now: () => 0, hostAdvancedMs: () => 0 }, sessionOffset = 0, ports = 0;
   try {

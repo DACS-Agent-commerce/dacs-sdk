@@ -1,6 +1,6 @@
 // The live-node selection of the payment-evidence rows that can run against a real node: each reads the private module the
 // environment names, so a run that names one never reports such a row passed on the scripted node, and a module that cannot be
-// imported is a setup TypeError.
+// imported is a setup TypeError. A live world also fails a row that the live endpoint never answered.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { chmodSync, mkdirSync, writeFileSync } from 'node:fs';
@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 import { privateDataDirectory } from './helpers/seller-node-wallet-world.mjs';
-import { liveFromEnvironment } from './helpers/live-node-forwarder.mjs';
+import { assertLiveNodeUsed, liveFromEnvironment, liveNode } from './helpers/live-node-forwarder.mjs';
 
 const VARIABLE = 'DACS_LIVE_NODE';
 const here = (name) => fileURLToPath(new URL(`./${name}`, import.meta.url));
@@ -44,4 +44,20 @@ test('a live-node module that cannot be imported is a TypeError that keeps the i
   process.env[VARIABLE] = path;
   t.after(() => { if (before === undefined) delete process.env[VARIABLE]; else process.env[VARIABLE] = before; });
   await assert.rejects(liveFromEnvironment(), (error) => error instanceof TypeError && error.cause instanceof SyntaxError);
+});
+
+test('a live row fails unless the live endpoint answered at least one forwarded request', async () => {
+  const endpoint = 'https://node.invalid';
+  const refusing = liveNode({ fetch: async () => new Response('{}', { status: 502 }), endpoint });
+  const node = liveNode({ fetch: async () => new Response('{}', { status: 200 }), endpoint });
+  assert.throws(() => assertLiveNodeUsed(node), /did not run on the live endpoint/, 'nothing was forwarded');
+  node.reply = async () => new Response('{}', { status: 200 });
+  await node.fetch(`${endpoint}/rpc`, { method: 'POST', body: '{}' });
+  assert.throws(() => assertLiveNodeUsed(node), /did not run on the live endpoint/, 'an answer the test made is not the live endpoint\'s');
+  node.reply = null;
+  await refusing.fetch(`${endpoint}/rpc`, { method: 'POST', body: '{}' });
+  assert.throws(() => assertLiveNodeUsed(refusing), /did not run on the live endpoint/, 'an error answer is not a successful one');
+  await node.fetch(`${endpoint}/rpc`, { method: 'POST', body: '{}' });
+  assert.doesNotThrow(() => assertLiveNodeUsed(node));
+  assert.deepEqual(node.forwarded, [{ stage: null, status: 200 }]);
 });

@@ -17,10 +17,11 @@ const CHECKOUT = fileURLToPath(new URL('../../../../', import.meta.url));
  * A node in front of `fetch` (a live node's): `fetch(url, options)` first awaits `reply(row)` (null by default) and returns its
  * answer when it has one, else forwards the request. `reads` lists each nodeCall message and execute stage, `confirms` and
  * `broadcasts` the transactions of the confirmTx and broadcastTx requests it was given (a refused one included, which is not
- * forwarded), and `requests` every request as `{ stage, path, bodyHash }`, in order.
+ * forwarded), `requests` every request as `{ stage, path, bodyHash }`, in order, and `forwarded` each request the endpoint
+ * answered, as `{ stage, status }`.
  */
 export function liveNode({ fetch, endpoint }) {
-  const node = { reply: null, reads: [], confirms: [], broadcasts: [], requests: [] };
+  const node = { reply: null, reads: [], confirms: [], broadcasts: [], requests: [], forwarded: [] };
   node.fetch = async (url, init = {}) => {
     const body = typeof init.body === 'string' ? JSON.parse(init.body) : null, call = body?.params?.[0];
     const row = { url: String(url), body, headers: { ...init.headers }, redirect: init.redirect, signal: init.signal };
@@ -30,9 +31,20 @@ export function liveNode({ fetch, endpoint }) {
     if (call?.extra === 'confirmTx') node.confirms.push(structuredClone(call.data));
     if (call?.extra === 'broadcastTx') node.broadcasts.push(structuredClone(call.data.response.data.transaction));
     const answered = await node.reply?.(row);
-    return answered ?? fetch(url, init);
+    if (answered) return answered;
+    const response = await fetch(url, init);
+    node.forwarded.push({ stage, status: response.status });
+    return response;
   };
   return node;
+}
+
+/**
+ * Throws unless `node` forwarded at least one request to the live endpoint and got a successful HTTP answer, so a row that was
+ * meant to run on a real node cannot pass with every answer made by the test's own seams.
+ */
+export function assertLiveNodeUsed(node) {
+  if (!node.forwarded.some(({ status }) => status >= 200 && status < 300)) throw new Error('the live node answered no forwarded request: the row did not run on the live endpoint');
 }
 
 // Throws a TypeError unless `path` names a regular file outside the checkout, owned by this user and readable by nobody else.

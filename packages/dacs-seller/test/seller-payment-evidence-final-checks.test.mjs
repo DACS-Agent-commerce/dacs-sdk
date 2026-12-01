@@ -118,11 +118,13 @@ test('the wallet journal refuses approveAhead without approveSendAhead, the reve
 const ANSWER_BOUND_MS = 10_000;
 const STOP_CHILD = new URL('./helpers/payment-evidence-stop-child.mjs', import.meta.url);
 // What a stop at each check leaves: the job's durable code and the evidence counts. The client adapter answers a gate refusal at a
-// confirmation or a send `outcome_unknown`, and keeps the signed CREATE.
+// confirmation or a send `outcome_unknown`, and keeps the signed CREATE. Neither the effect history nor the evidence journal records
+// the stop's own cause for those two, so the stop shows in the request the gate refused: its signature was made and never carried
+// (`rpcUncarried`), which the same held read released with no stop never leaves.
 const STOPPED_AT = Object.freeze({
-  signature: { code: 'seller_stopped', counts: { transactionSignatures: 0, confirms: 0, broadcasts: 0, evidenceRows: 0 } },
-  confirm: { code: 'outcome_unknown', counts: { transactionSignatures: 1, confirms: 0, broadcasts: 0, evidenceRows: 1 } },
-  broadcast: { code: 'outcome_unknown', counts: { transactionSignatures: 1, confirms: 1, broadcasts: 0, evidenceRows: 1 } },
+  signature: { code: 'seller_stopped', counts: { transactionSignatures: 0, rpcUncarried: 0, confirms: 0, broadcasts: 0, evidenceRows: 0 } },
+  confirm: { code: 'outcome_unknown', counts: { transactionSignatures: 1, rpcUncarried: 1, confirms: 0, broadcasts: 0, evidenceRows: 1 } },
+  broadcast: { code: 'outcome_unknown', counts: { transactionSignatures: 1, rpcUncarried: 1, confirms: 1, broadcasts: 0, evidenceRows: 1 } },
 });
 
 test('the payment-evidence signature refuses a collision admitted through real HTTP before its final authority read, signs and sends once without it, and a stop at the signature, confirmation and broadcast checks ends each in its own state', { timeout: 600_000 }, async (t) => {
@@ -164,7 +166,7 @@ test('the payment-evidence signature refuses a collision admitted through real H
     assert.deepEqual([counts.transactionSignatures, counts.confirms, counts.broadcasts], [1, 1, 1]);
   });
 
-  const evidenceCounts = (counts) => ({ transactionSignatures: counts.transactionSignatures, confirms: counts.confirms, broadcasts: counts.broadcasts, evidenceRows: counts.evidenceRows });
+  const evidenceCounts = (counts) => ({ transactionSignatures: counts.transactionSignatures, rpcUncarried: counts.rpcUncarried, confirms: counts.confirms, broadcasts: counts.broadcasts, evidenceRows: counts.evidenceRows });
   const runStopChild = async (t, mode, ...variant) => {
     const temporary = privateDataDirectory(t);
     const child = await runWalletChild(mode, temporary, temporary, { child: { url: STOP_CHILD, args: [mode, temporary, ...variant] } });
@@ -181,7 +183,7 @@ test('the payment-evidence signature refuses a collision admitted through real H
     await t.test(`the ${mode} check held and released with no stop`, async (t) => {
       const { code, counts } = await runStopChild(t, mode, 'control');
       assert.equal(code, null);
-      assert.deepEqual(evidenceCounts(counts), { transactionSignatures: 1, confirms: 1, broadcasts: 1, evidenceRows: 1 });
+      assert.deepEqual(evidenceCounts(counts), { transactionSignatures: 1, rpcUncarried: 0, confirms: 1, broadcasts: 1, evidenceRows: 1 });
     });
   }
 });
