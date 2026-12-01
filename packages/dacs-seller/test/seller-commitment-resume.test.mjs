@@ -279,7 +279,7 @@ function sessionKey(seed) {
     seller: request.seller, listingPin: request.listingPin, jobId: request.jobId, notBefore: now - 1, expiresAt: now + PROOF_LIFETIME_MS, profile: request.profile }) };
 }
 
-test('a commitment resume whose authenticated signed CREATE differs from the exact recorded and hash-checked APPROVE or policy sign request on nonce, timestamp, content hash or approved debit is refused with cause approval_bytes_mismatch before registration; a manual approver with the only matching ledger in manual passes step 5b and broadcasts once; identical duplicate approvals pass step 5b, while policy mode reaches D5 approval_required after registration with zero confirmTx or broadcastTx and the CREATE still never-transmitted', RESUME_TEST, async (t) => {
+test('a commitment resume whose authenticated signed CREATE differs from the exact recorded and hash-checked APPROVE or policy sign request on nonce, timestamp, content hash or approved debit is refused with cause approval_bytes_mismatch before registration; a manual approver with the only matching ledger in manual passes the recorded-approval check and broadcasts once; identical duplicate approvals pass that check, while policy mode reaches approval_required after registration with zero confirmTx or broadcastTx and the CREATE still never-transmitted', RESUME_TEST, async (t) => {
   for (const mode of ['manual', 'policy']) {
     const r = await resumeHostWorld(t, { approval: mode });
     const jobId = resumeJob(mode === 'manual' ? 6 : 16);

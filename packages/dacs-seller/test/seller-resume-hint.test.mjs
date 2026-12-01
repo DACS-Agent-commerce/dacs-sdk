@@ -6,7 +6,7 @@ import test from 'node:test';
 import { DACS_SELLER_HTTP_PATHS as PATHS } from '@kynesyslabs/dacs/wire';
 import { PAST_LEASE_MS, assertWithheld, resumeHostWorld, resumeJob } from './helpers/seller-resume-host-world.mjs';
 
-test('a signed state answer carries resumeHint for exactly one withheld commitment CREATE of the authenticated job and none for no candidate, an earlier possible broadcast or another job; adding the hint preserves the same answer object\'s non-enumerable COSIGNATURE_ANSWER marker from P15b2a\'s state read, so with and without a hint its send pass runs before the signed read answer is sent, while a stopped seller withholds that co-signature; the hint grants nothing', { timeout: 300_000 }, async (t) => {
+test('a signed state answer carries resumeHint for exactly one withheld commitment CREATE of the authenticated job and none for no candidate, an earlier possible broadcast or another job; adding the hint preserves the same answer object\'s non-enumerable COSIGNATURE_ANSWER marker from the state read, so with and without a hint its send pass runs before the signed read answer is sent, while a stopped seller withholds that co-signature; the hint grants nothing', { timeout: 300_000 }, async (t) => {
   const r = await resumeHostWorld(t);
   const jobId = resumeJob(31), otherJob = resumeJob(32);
   assert.equal((await r.commit(otherJob)).status, 200, 'another job commits');
