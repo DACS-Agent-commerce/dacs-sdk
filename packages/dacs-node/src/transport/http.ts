@@ -197,6 +197,13 @@ function safePositiveInteger(value: unknown, maximum = Number.MAX_SAFE_INTEGER):
     value <= maximum;
 }
 
+// setTimeout and Node's HTTP request timer clamp a delay above 2^31 - 1 to 1 ms.
+const MAX_TIMER_MS = 2_147_483_647;
+
+function safeTimerMilliseconds(value: unknown): value is number {
+  return safePositiveInteger(value, MAX_TIMER_MS);
+}
+
 function reasonCode(value: unknown): value is string {
   return typeof value === "string" && REASON_CODE_RE.test(value);
 }
@@ -637,7 +644,7 @@ export async function startDacsHttpMessageServerV1(
   const requestTimeoutMs = options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
   if (typeof hostname !== "string" || hostname.length === 0 ||
       typeof port !== "number" || !Number.isInteger(port) || port < 0 || port > 65_535 ||
-      !safePositiveInteger(requestTimeoutMs) ||
+      !safeTimerMilliseconds(requestTimeoutMs) ||
       (options.handleNonTransportRequest !== undefined &&
         typeof options.handleNonTransportRequest !== "function") ||
       (!isLoopbackHostname(hostname) && options.tls === undefined)) {
@@ -743,6 +750,11 @@ function abortableSignal(
   timeoutMs: number,
   external: AbortSignal | undefined,
 ): Readonly<{ signal: AbortSignal; dispose: () => void }> {
+  if (!safeTimerMilliseconds(timeoutMs)) {
+    throw new TypeError(
+      `HTTP message timeout must be an integer from 1 to ${MAX_TIMER_MS}`,
+    );
+  }
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   timer.unref?.();
@@ -779,7 +791,7 @@ export function createDacsHttpMessageClientV1(
       typeof options.resolveIdentity !== "function" ||
       (options.fetch !== undefined && typeof options.fetch !== "function") ||
       !safePositiveInteger(retentionMs) || retentionMs < DACS_HTTP_MINIMUM_RETENTION_MS ||
-      !safePositiveInteger(requestTimeoutMs) || !safePositiveInteger(leaseDurationMs) ||
+      !safeTimerMilliseconds(requestTimeoutMs) || !safePositiveInteger(leaseDurationMs) ||
       leaseDurationMs <= requestTimeoutMs ||
       !safePositiveInteger(maxResponseBytes, DACS_HTTP_MAX_BODY_BYTES)) {
     throw new TypeError("HTTP message client options are invalid");
