@@ -1,0 +1,112 @@
+// Unshipped test child: one production seller host world, run under the refusal-record hook. Its one argument is the JSON
+// `{ row, mode, caller, jobId, calibration }`; the hook is registered with `{ mode, caller }` before any production module loads.
+// - Row `control`: one job runs unheld through its five CREATE lanes.
+// - Any other row parks one real caller's CREATE at its final authority read (`calibration` is that lane's, measured on an
+//   unchanged job in another world), moves the one fact the row names, then releases the read as a refusal. The row is
+//   `<lane>-<move>`, lane `commitment`, `vet-seller`, `vet-buyer`, `deliverable` or `evidence` and move `owner`, `revision`,
+//   `lease` (the host's clock past the Vet attempt's lease) or `k1` (the K1 admission revision); row `stop` requests the
+//   process stop while the commitment is parked.
+// It sends one IPC message `{ kind: 'refusal-record-result', row, mode, record, facts }`, closes its world, and exits 0.
+import { register } from 'node:module';
+import { REFUSAL_RECORD } from './seller-refusal-record-hook.mjs';
+
+const args = JSON.parse(process.argv[2]);
+const record = [];
+globalThis[Symbol.for(REFUSAL_RECORD)] = record;
+register('./seller-refusal-record-hook.mjs', import.meta.url, { data: { mode: args.mode, caller: args.caller } });
+
+const { jobId: JOB_ID } = args;
+// Far past any lease the host gives a context attempt from T0.
+const LEASE_MOVE_MS = 86_400_000;
+const { mock } = await import('node:test');
+const { compositeVerificationAddress, finalityCommitmentAddress } = await import('@kynesyslabs/dacs');
+const { ENDPOINT, T0 } = await import('./seller-node-wallet-world.mjs');
+const { shippedEvidenceReader } = await import('./shipped-build-evidence.mjs');
+const { buyer } = await import('./protocol-fixture.mjs');
+const { createSellerSessionHostWorld } = await import('./seller-session-host-world.mjs');
+const { deliverableAddress, deliveryEvidenceAddress } = await import('../../src/dacs/purchase-protocol.mjs');
+const { requestStop, stopRequested } = await import('../../src/devnet-demo/stop-request.mjs');
+
+let at = T0;
+const cleanups = [];
+const world = await createSellerSessionHostWorld({ after: (cleanup) => { cleanups.push(cleanup); }, mock },
+  { now: () => at, readDeploymentEvidence: shippedEvidenceReader({ endpoint: ENDPOINT, clock: { now: () => T0 } }) });
+const LANES = Object.freeze({
+  commitment: { logicalAddress: finalityCommitmentAddress(JOB_ID), artifactKind: 'FinalityCommitmentRecord' },
+  'vet-seller': { logicalAddress: compositeVerificationAddress(JOB_ID, world.signer.claim), artifactKind: 'CompositeVerificationRecord' },
+  'vet-buyer': { logicalAddress: compositeVerificationAddress(JOB_ID, buyer.claim), artifactKind: 'CompositeVerificationRecord' },
+  deliverable: { logicalAddress: deliverableAddress(JOB_ID), artifactKind: 'Deliverable' },
+  evidence: { logicalAddress: deliveryEvidenceAddress(JOB_ID), artifactKind: 'SettlementEvidence' },
+});
+const MOVES = Object.freeze({
+  owner: () => world.replaceJobOwner(JOB_ID),
+  revision: (lane) => world.replaceSignedJobRevision(JOB_ID, lane),
+  lease: async () => { at = T0 + LEASE_MOVE_MS; return { now: at }; },
+  k1: () => world.replaceK1Revision(JOB_ID),
+  stop: async () => { requestStop(); return { stopRequested: stopRequested() }; },
+});
+
+const addressOf = (transaction) => transaction.content.data[1].metadata.logicalAddress;
+// The HTTP answer a job step resolved, or the refused one its rejection carries.
+const answered = (pending) => pending.then(({ outcome }) => outcome, (error) => error.answer ?? { status: null, body: { message: error.message } });
+// The operation id of each CREATE the node was asked to confirm, by address: the id its transaction signature ran under.
+function createIds() {
+  const events = world.trace.events(), details = world.trace.eventDetails();
+  const confirms = events.flatMap((event, index) => (event === 'node:confirmTx' ? [index] : []));
+  return Object.fromEntries(world.node.confirms.map((transaction, ordinal) => [addressOf(transaction), details[events.lastIndexOf('sign', confirms[ordinal])]?.operationId ?? null]));
+}
+// The effects of the CREATE at `logicalAddress`: its transaction signatures (by operation id), confirmTx and broadcastTx requests.
+function effectsAt(logicalAddress, operationId) {
+  const details = world.trace.eventDetails();
+  return { sign: world.trace.events().filter((event, index) => event === 'sign' && details[index]?.operationId === operationId).length,
+    'node:confirmTx': world.node.confirms.filter((transaction) => addressOf(transaction) === logicalAddress).length,
+    'node:broadcastTx': world.node.broadcasts.filter((transaction) => addressOf(transaction) === logicalAddress).length };
+}
+const readBack = async ({ logicalAddress, artifactKind }) => (await world.port.artifactAnchor.readRetained({ logicalAddress, artifactKind })).status;
+const sent = () => ({ confirmed: world.node.confirms.map(addressOf), broadcast: world.node.broadcasts.map(addressOf) });
+
+// One job through all five lanes, unheld.
+async function control() {
+  const commit = await answered(world.job.runTo('commitment', { jobId: JOB_ID }));
+  await world.payShared([{ jobId: JOB_ID }]);
+  const paid = await answered(world.job.runTo('evidence', { jobId: JOB_ID }));
+  const ids = createIds(), lanes = {};
+  for (const [lane, target] of Object.entries(LANES)) lanes[lane] = { ...effectsAt(target.logicalAddress, ids[target.logicalAddress]), readBack: await readBack(target) };
+  return { answers: [commit, paid].map(({ status, body }) => ({ status, outcome: body?.status ?? body?.error ?? null })), lanes };
+}
+
+// The row's CREATE parked at its final authority read, the row's fact moved, then the read released as a refusal.
+async function heldRow(row) {
+  const [lane, move] = row === 'stop' ? ['commitment', 'stop'] : [row.slice(0, row.lastIndexOf('-')), row.slice(row.lastIndexOf('-') + 1)];
+  const target = LANES[lane];
+  if (target === undefined || MOVES[move] === undefined) throw new TypeError(`TEST unknown row ${row}`);
+  const paid = lane === 'deliverable' || lane === 'evidence';
+  if (paid) {
+    await world.job.runTo('commitment', { jobId: JOB_ID });
+    await world.payShared([{ jobId: JOB_ID }]);
+  }
+  const hold = world.holdAuthority({ logicalAddress: target.logicalAddress, calibration: args.calibration });
+  const answer = answered(world.job.runTo(paid ? 'evidence' : 'commitment', { jobId: JOB_ID }));
+  const reached = await Promise.race([hold.reached, answer.then((ended) => { throw new Error(`TEST the run ended before its held CREATE: ${JSON.stringify(ended)}`); })]);
+  const moved = (await MOVES[move](lane)) ?? null;
+  const released = await hold.release({ ending: 'refusal' }).catch((error) => ({ error: error.message }));
+  const { status, body } = await answer, ids = createIds();
+  const operationId = ids[target.logicalAddress] ?? null, details = world.trace.eventDetails();
+  // The host's answer to the request that made the refused CREATE: its error, or the evidence publication a paid answer names.
+  const refused = { code: body?.error ?? body?.delivery?.evidencePublication ?? null, message: body?.message ?? body?.delivery?.reason ?? null };
+  return { lane, move, reached, moved, released, answer: { status, code: refused.code }, operationId, createIds: ids, sent: sent(),
+    vetSignatureIds: world.trace.events().flatMap((event, index) => (event === 'vet-sign' ? [details[index]?.operationId ?? null] : [])),
+    refusalChain: [refused],
+    effects: effectsAt(target.logicalAddress, operationId), readBack: await readBack(target) };
+}
+
+const facts = args.row === 'control' ? await control() : await heldRow(args.row);
+facts.cleanupErrors = [];
+for (const cleanup of cleanups) {
+  try { await cleanup(); } catch (error) { facts.cleanupErrors.push(error.message); }
+}
+mock.restoreAll();
+await new Promise((resolve, reject) => {
+  process.send({ kind: 'refusal-record-result', row: args.row, mode: args.mode, record, facts }, (error) => (error ? reject(error) : resolve()));
+});
+process.disconnect();

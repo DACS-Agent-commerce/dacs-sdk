@@ -4,30 +4,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { ARTIFACT_SEPARATORS, contentHash, sha256Hex, signedBytes } from '@kynesyslabs/dacs';
-import { T0 } from './helpers/seller-node-wallet-world.mjs';
 import { GATED_PHASES, assertReadsClassified } from './helpers/seller-publish-trace.mjs';
-import { assertTransmittedOnce, createOperationOf, listingWorld } from './helpers/seller-publish-listing.mjs';
-import { railAuthority } from './helpers/effect-path-controls.mjs';
+import { assertTransmittedOnce, createOperationOf, listingDraft, listingPublisher, listingWorld } from './helpers/seller-publish-listing.mjs';
 
-const { createDevnetDemoListingPublisher } = await import('../src/devnet-demo/listing.mjs');
 const { logicalListingAddress } = await import('../src/dacs/listing.mjs');
-const { fixtureListing } = await import('./fixtures/listings.mjs');
 
 const SIGNER_CLASSES = Object.freeze(['agent-sign', 'rpc-sign', 'listing-sign', 'vet-sign', 'presentation-sign', 'signer-other']);
 const EFFECTS = Object.freeze(['approve', 'sign', 'node:confirmTx', 'node:broadcastTx', 'rpc-sign']);
 const countOf = (events, name) => events.filter((event) => event === name).length;
 const effectCounts = (events) => Object.fromEntries(EFFECTS.map((name) => [name, countOf(events, name)]));
-
-// The Listing publisher over the world's current port: its own anchor and issued runCreate, and the world's traced signer.
-const listingPublisher = (world) => createDevnetDemoListingPublisher({ anchor: world.port.artifactAnchor, runCreate: world.port.runCreate,
-  sign: (bytes) => world.signer.sign(bytes), scanOwnListings: async () => ({ status: 'ok', anchors: [] }), loadRailResolution: railAuthority });
-
-// The fixture Listing draft of the world's seller at T0, without its signature: the publisher signs it.
-function listingDraft(world) {
-  const draft = fixtureListing(world.signer, { now: T0 });
-  delete draft.signature;
-  return draft;
-}
 
 test('createDevnetDemoListingPublisher with the issued runCreate signs in its own retained signature pass, then transmits the Listing CREATE once and resolves an authenticated finalized receipt', async (t) => {
   const { world } = await listingWorld(t);
