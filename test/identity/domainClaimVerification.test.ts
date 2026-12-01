@@ -12,6 +12,7 @@ import {
   type DomainArtifactAuthentication,
   type DomainArtifactProfile,
   type DomainClaimArtifactLike,
+  type DomainClaimDiagnostic,
 } from "../../src/identity/domainClaimVerification.js";
 
 interface VectorArtifact {
@@ -71,6 +72,62 @@ const fixtureBytes = readFileSync(
   ),
 );
 const fixture = JSON.parse(fixtureBytes.toString("utf8")) as DomainFixture;
+
+/** Diagnostic code produced by replaying each Standard #346 vector. */
+const STANDARD_VECTOR_DIAGNOSTICS = {
+  "canonical-production": "authenticated",
+  "label-length-63-boundary": "authenticated",
+  "label-length-64-rejected": "domain-reference-malformed",
+  "hostname-length-253-boundary": "authenticated",
+  "hostname-length-254-rejected": "domain-reference-malformed",
+  "invalid-punycode-a-label-rejected": "domain-reference-malformed",
+  "all-numeric-non-ip-hostname": "authenticated",
+  "unicode-idna-production": "authenticated",
+  "current-producer-u-label-rejected": "current-domain-noncanonical",
+  "current-producer-uppercase-host-rejected": "current-domain-noncanonical",
+  "legacy-decomposed-unicode-nfc-idna-read": "authenticated",
+  "legacy-mixed-case-ascii-read": "authenticated",
+  "legacy-alias-original-byte-preservation": "authenticated",
+  "historical-alias-pair-deduplicates": "authenticated",
+  "distinct-hosts-remain-distinct": "authenticated",
+  "current-producer-dual-alias-rejected": "legacy-alias-forbidden",
+  "scheme-is-not-a-host": "domain-reference-malformed",
+  "port-is-not-a-host": "domain-reference-malformed",
+  "terminal-dot-rejected": "domain-reference-malformed",
+  "ip-literal-rejected": "domain-reference-malformed",
+  "wildcard-rejected": "domain-reference-malformed",
+  "underscore-rejected": "domain-reference-malformed",
+  "credentials-rejected": "domain-reference-malformed",
+  "path-rejected": "domain-reference-malformed",
+  "query-rejected": "domain-reference-malformed",
+  "fragment-rejected": "domain-reference-malformed",
+  "surrounding-whitespace-rejected": "domain-reference-malformed",
+  "empty-label-rejected": "domain-reference-malformed",
+  "leading-hyphen-rejected": "domain-reference-malformed",
+  "host-record-mismatch": "source-record-mismatch",
+  "account-record-mismatch": "source-record-mismatch",
+  "gcr-unavailable-is-indeterminate": "source-unavailable",
+  "inclusion-proof-does-not-cover-transaction": "source-authentication-incomplete",
+  "carrying-block-not-finalized": "source-authentication-incomplete",
+  "gcr-validation-profile-unavailable-is-indeterminate": "validation-profile-unavailable",
+  "different-resolved-validation-profile-fails": "validation-profile-mismatch",
+  "metadata-preserved-exactly": "authenticated",
+  "authenticated-node-writer-for-bound-account": "authenticated",
+  "writer-not-authorized-for-bound-account": "writer-authorization-mismatch",
+  "wrong-native-context-with-matching-record": "source-record-mismatch",
+  "persistent-proof-does-not-satisfy-fresh-control": "verification-method-mismatch",
+  "expired-persistent-evidence": "persistent-evidence-expired",
+  "inclusion-time-window-exact": "authenticated",
+  "reissued-verified-at-cannot-refresh": "reported-result-mismatch",
+  "valid-until-cannot-exceed-inclusion-window": "reported-result-mismatch",
+  "proof-url-mismatch": "source-record-mismatch",
+  "registration-proof-signature-mismatch": "registration-proof-invalid",
+  "source-transaction-mismatch": "source-record-mismatch",
+  "bundle-account-control-mismatch": "presentation-control-mismatch",
+  "authenticated-sr1-session-binding": "authenticated",
+  "sr1-link-without-presentation-binding": "presentation-control-mismatch",
+  "sr1-link-bound-to-different-presentation": "presentation-control-mismatch",
+} as const satisfies Record<string, DomainClaimDiagnostic["code"]>;
 
 // This map models authenticated release provenance. The production API never
 // reads producerDacs1Version from the signed artifact to authorize aliases.
@@ -178,6 +235,19 @@ describe("DACS-1 DCR / DACS-2 DGCR authenticated domain boundary", () => {
     expect(createHash("sha256").update(fixtureBytes).digest("hex")).toBe(
       "fc1734ddbd148e09738abdcc9e017ae5a0ad961a7fd022cc75c75dfd9e108e2e",
     );
+    expect(Object.keys(STANDARD_VECTOR_DIAGNOSTICS).sort()).toEqual(
+      fixture.vectors.map((vector) => vector.name).sort(),
+    );
+    const pinnedCodes = new Set<string>(Object.values(STANDARD_VECTOR_DIAGNOSTICS));
+    for (const code of [
+      "registration-proof-invalid",
+      "source-record-mismatch",
+      "persistent-evidence-expired",
+      "writer-authorization-mismatch",
+      "source-unavailable",
+    ]) {
+      expect(pinnedCodes.has(code), code).toBe(true);
+    }
   });
 
   for (const vector of fixture.vectors) {
@@ -205,6 +275,10 @@ describe("DACS-1 DCR / DACS-2 DGCR authenticated domain boundary", () => {
       });
 
       expect(verdict.verdict).toBe(vector.expected);
+      const pinnedDiagnostic =
+        STANDARD_VECTOR_DIAGNOSTICS[vector.name as keyof typeof STANDARD_VECTOR_DIAGNOSTICS];
+      expect(pinnedDiagnostic, vector.name).toBeDefined();
+      expect(verdict.diagnostic.code).toBe(pinnedDiagnostic);
       if (vector.want?.semanticClaims) {
         expect(verdict.semanticClaims).toEqual(vector.want.semanticClaims);
       }
