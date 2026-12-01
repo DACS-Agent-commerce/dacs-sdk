@@ -7,9 +7,8 @@
 //   signed bytes, same input      the stored bytes come back with no new signature and no write.
 //   signed bytes, other input     `signer_lane_busy`. Signed bytes are never retired: only an execution frees them. For another
 //                                 address, `signCreate` first reads the chain for those bytes and consumes them if they executed.
-//   approval request, no bytes    a later call releases that approval once the ledger can be read, then signs fresh at the
-//                                 same nonce. A lookup that still fails is `signer_reservation_uncertain` and startup
-//                                 recovery retires it.
+//   approval request, no bytes    the next call releases it once the ledger can be read, then signs at the same nonce.
+//                                 A lookup that still fails is `signer_reservation_uncertain`.
 //   a fresh claim                 reads the fees, stores the approval request, prepares the approval, binds its id, signs
 //                                 with the final content check, stores the signed bytes and returns them.
 // A failure before the signed bytes are stored retires the reservation, which releases its approval and keeps the nonce for
@@ -42,13 +41,11 @@
 //   confirmation   the node's chain identity is checked first, then `confirmTx` with the exact projection. An answer that is not a
 //                  valid confirmation of those bytes is unknown and never advances; a valid refusal is `confirm_rejected`.
 //   policy         `approval.confirm` runs on every replay against the held authorization; `false` or a throw sends nothing.
-//   dispatch       under the signer's reservation lock, the reservation must still hold these bytes and the chain nonce is
-//                  read again. Before any dispatch is noted, a nonce the chain has already used is sent only when the
-//                  chain has seen this hash; a nonce used by another transaction is `nonce_consumed` and nothing is sent.
-//                  Once dispatch has been noted, the same bytes are sent again. The reservation notes dispatch `started`
-//                  before one `broadcastTx` and `answered` after it is accepted. A refusal in the gate's last step, which
-//                  is before the request, restores the record. Whatever goes wrong after the send starts is
-//                  `outcome_unknown`: the receiver may hold the bytes.
+//   dispatch       under the signer lock, the reservation must still hold these bytes and the chain nonce is read again.
+//                  Before dispatch is noted, a used nonce whose hash the chain has not seen is `nonce_consumed` and nothing
+//                  is sent; after that note the same bytes are sent again. Dispatch is `started` before `broadcastTx` and
+//                  `answered` after it is accepted. A last-step gate refusal restores the record. After the send starts,
+//                  any failure is `outcome_unknown`.
 // `readTransactionState` answers `applied` only when the chain executed exactly these bytes, lists the hash in its block and serves
 // the storage program the CREATE made; it then ends the reservation holding them and settles its authorization spent, or ends it
 // without a settlement when the ledger refuses the spend and no longer holds the authorization open. Every other outcome is
@@ -292,14 +289,10 @@ export function createPaymentEvidenceCreateAdapter({ reservations, approval, dem
       await reservations.bindSigned(held, { txHash: signed.hash, projectionText, inputDigest: request.inputDigest });
       return { signedTransaction: projectionText, txHash: signed.hash, nonce };
     } catch (error) {
-      // An abort while the signature is still pending keeps the nonce until that signature settles. The late result is
-      // dropped. Another evidence address stays signer_lane_busy until then.
+      // An abort during signing keeps the nonce until it settles or the same address calls again. The late result is dropped.
       if (!settled && error && typeof error === 'object') {
-        const pending = { kind: 'sign', held, request };
-        liveAttempts.add(pending);
         error.keepReservation = true;
         tracked.then(async () => {
-          liveAttempts.delete(pending);
           try {
             const current = await reservations.current(signer);
             if (current?.active?.attemptId === held.active.attemptId && current.active.signed === null) await reservations.retireUnsigned(current);
@@ -376,13 +369,11 @@ export function createPaymentEvidenceCreateAdapter({ reservations, approval, dem
       return binding === null && !ask ? null : await renewedBinding(held, binding);
     } catch (cause) { throw signal.aborted || cause?.code === ALREADY_EXECUTED ? cause : refuse('approval_required', cause); }
   }
-  // The replacement must be for the held request; the reservation stores a new id before anything is sent.
   async function renewedBinding(held, binding) {
     if (binding?.requestText !== held.active.approvalIntent) throw refuse('approval_mismatch');
     if (binding.ledgerId !== null && binding.ledgerId !== held.active.approvalId) {
       try { await reservations.renewApproval(held, binding); }
       catch (cause) {
-        // The replacement was opened while another process ended this reservation. Release it so it does not stay open.
         const current = await reservations.current(signer);
         if (current?.active?.signed?.txHash !== held.active.signed?.txHash) await approval.settle(binding, 'released', 'reservation-ended');
         throw cause;
@@ -548,9 +539,8 @@ export function createPaymentEvidenceCreateAdapter({ reservations, approval, dem
       && creationProvenanceMatches(program, tx.hash, true);
     if (!matches) throw refuse('readback_unverified');
   }
-  // Under the signer lock, before broadcastTx. A chain nonce still below the reserved nonce has not used it. A chain nonce
-  // that has reached it is this write only when the chain has seen its hash; otherwise another transaction took the nonce
-  // and nothing is sent.
+  // Before broadcastTx, under the signer lock. A chain nonce below the reserved nonce is unused. At or past it, `unknown`
+  // before any dispatch note means another transaction took the nonce.
   async function assertNonceStillThisWrite(held, signal) {
     const chain = await readChainNonce({ signal });
     if (!Number.isSafeInteger(chain) || chain < 0) throw refuse('invalid_nonce');
@@ -558,11 +548,7 @@ export function createPaymentEvidenceCreateAdapter({ reservations, approval, dem
     let status;
     try { status = await nodeRead('getTransactionStatus', { hash: held.active.signed.txHash }, signal); }
     catch (cause) { throw refuse('node_reply_invalid', cause); }
-    // `unknown` is the only answer that means this hash is absent. Any other state means the chain has these bytes, so the
-    // same bytes may be dispatched again. A status with extra members is still that answer.
     if (typeof status?.state !== 'string') throw refuse('node_reply_invalid');
-    // Unknown and not yet dispatched: another transaction took the nonce. Once dispatch has been noted, these same bytes
-    // are sent again even when a later status read does not show them.
     if (status.state === 'unknown' && held.active.dispatch === null) throw refuse('nonce_consumed', new Error('the reserved nonce was used by another transaction; nothing was sent'));
   }
   // Only the exact answer `{state: 'unknown'}` says the chain has not seen the hash (`transaction_not_executed`); it is still not applied.
@@ -637,8 +623,6 @@ export function createPaymentEvidenceCreateAdapter({ reservations, approval, dem
     if (approvalIntent === null) return { reservation, nonce };
     const inProgress = [...liveAttempts].some(attempt => attempt.kind === 'sign' && attempt.held.active.attemptId === attemptId);
     if (inProgress) throw refuse('signer_lane_busy', new Error('an approval for this evidence is in progress; nothing was signed'));
-    // The earlier call stopped with a stored request and no bytes. Once the ledger can be read, release that approval and
-    // claim the nonce again. A lookup that still fails keeps the reservation.
     try { await reservations.retireUnsigned(reservation); }
     catch (cause) { throw refuse(cause?.code === 'approval_lookup_refused' || cause?.code === UNCERTAIN ? UNCERTAIN : (cause?.code ?? UNCERTAIN), cause); }
     ({ reservation, nonce } = await reservations.reserve({ signer, operation: OPERATION, operationKey: request.logicalAddress, inputDigest: request.inputDigest, readChainNonce, signal, beforeClaim: assertNativeLaneIdle }));
