@@ -2,10 +2,18 @@ import { createIdempotencyStore } from "../../src/rails/idempotency.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
-  createPayDemRail,
+  createPayDemRail as createPayDemRailWithJournal,
   payDemSettle,
   type PayDemRail,
+  type PayDemRailConfig,
 } from "../../src/rails/payDem.js";
+
+function createPayDemRail(config: PayDemRailConfig) {
+  return createPayDemRailWithJournal({
+    journalPreparedTransfer: async () => undefined,
+    ...config,
+  });
+}
 
 // #338: the status index reports `included` for a transaction the node records
 // as `failed`. `createPayDemRail().settle()` must report success only when the

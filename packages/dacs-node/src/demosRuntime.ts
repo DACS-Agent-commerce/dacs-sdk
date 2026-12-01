@@ -5,6 +5,7 @@ import { canonicalize, sha256Hex } from "@kynesyslabs/dacs/canonical";
 import {
   baseUnits,
   createPayDemRail as createSdkPayDemRail,
+  isPayDemPreNodePreparedTransfer,
   type PayDemRail,
   type PayDemSettleParams,
   type ProtocolAnchorReceipt,
@@ -276,6 +277,15 @@ function walletCoordinatedPayDemRail(input: Readonly<{
         const result = await input.rail.settle({
           ...settlement,
           journalPreparedTransfer: async (prepared) => {
+            if (isPayDemPreNodePreparedTransfer(prepared)) {
+              if (callerJournal === undefined) {
+                throw new DacsDemosRuntimeError(
+                  "demos-pay-dem-pre-node-journal-required",
+                );
+              }
+              await callerJournal(prepared);
+              return;
+            }
             if (prepared.denomination !== "os" && prepared.denomination !== "dem") {
               throw new DacsDemosRuntimeError(
                 "demos-pay-dem-prepared-denomination-unavailable",

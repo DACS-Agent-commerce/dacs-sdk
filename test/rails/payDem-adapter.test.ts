@@ -1,10 +1,30 @@
+import { types as nodeTypes } from "node:util";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { DacsError } from "../../src/errors.js";
 import {
   PayDemIncludedNonceVisibilityError,
-  createPayDemRail,
+  createPayDemRail as createPayDemRailWithJournal,
+  isPayDemPreNodePreparedTransfer,
+  type PayDemRailConfig,
 } from "../../src/rails/payDem.js";
+
+const acceptPreparedTransferJournal = async () => undefined;
+
+function createPayDemRail(config: PayDemRailConfig) {
+  // Stability tests pass the caller's object through. Spreading would invoke
+  // accessors and hide proxies from the rail's own admission.
+  if (nodeTypes.isProxy(config)) return createPayDemRailWithJournal(config);
+  const descriptors = Object.getOwnPropertyDescriptors(config);
+  if (Object.values(descriptors).some((descriptor) => !("value" in descriptor)) ||
+      Object.hasOwn(descriptors, "journalPreparedTransfer")) {
+    return createPayDemRailWithJournal(config);
+  }
+  return createPayDemRailWithJournal({
+    journalPreparedTransfer: acceptPreparedTransferJournal,
+    ...config,
+  });
+}
 
 const WALLET = `0x${"ab".repeat(32)}`;
 const RECIPIENT = `0x${"cd".repeat(32)}`;
@@ -324,7 +344,10 @@ describe("createPayDemRail nonce coordination", () => {
       rail.settle({ recipient: RECIPIENT, amount: "1" }),
     ).rejects.toThrow(/hash must be a 32-byte hex value/);
     expect(sdk.confirm).not.toHaveBeenCalled();
-    expect(journalPreparedTransfer).not.toHaveBeenCalled();
+    expect(journalPreparedTransfer).toHaveBeenCalledTimes(1);
+    expect(journalPreparedTransfer).toHaveBeenCalledWith(
+      expect.objectContaining({ phase: "pre-node" }),
+    );
     expect(sdk.broadcast).not.toHaveBeenCalled();
     expect(sdk.nodeCall).not.toHaveBeenCalled();
   });
@@ -474,6 +497,17 @@ describe("createPayDemRail nonce coordination", () => {
     const journalPreparedTransfer = vi.fn(async (prepared) => {
       order.push("journal");
       expect(Object.isFrozen(prepared)).toBe(true);
+      if ("phase" in prepared && prepared.phase === "pre-node") {
+        expect(prepared).toEqual({
+          phase: "pre-node",
+          payer: "ab".repeat(32),
+          payee: "cd".repeat(32),
+          amountOs: "1000000000",
+          network: "demos",
+          maxTotalDebitOs: "2000000000",
+        });
+        return;
+      }
       expect(prepared).toEqual({
         txHash: TX_HASH,
         nonce: 7,
@@ -502,9 +536,95 @@ describe("createPayDemRail nonce coordination", () => {
     await expect(
       rail.settle({ recipient: RECIPIENT, amount: "1000000000" }),
     ).resolves.toMatchObject({ ok: true, txHash: TX_HASH, blockNumber: 42 });
-    expect(order).toEqual(["journal", "broadcast"]);
-    expect(journalPreparedTransfer).toHaveBeenCalledTimes(1);
+    expect(order).toEqual(["journal", "journal", "broadcast"]);
+    expect(journalPreparedTransfer).toHaveBeenCalledTimes(2);
     expect(sdk.broadcast).toHaveBeenCalledTimes(1);
+  });
+
+  it("writes the pre-node prepared-transfer journal before signing or confirm", async () => {
+    const order: string[] = [];
+    const seen: unknown[] = [];
+    const sign = sdk.transfer.getMockImplementation();
+    const confirm = sdk.confirm.getMockImplementation();
+    sdk.transfer.mockImplementation(async (...args: [string, bigint]) => {
+      order.push("sign");
+      return sign?.(...args);
+    });
+    sdk.confirm.mockImplementation(async (...args: [unknown, unknown]) => {
+      order.push("confirm");
+      return confirm?.(...args);
+    });
+    sdk.getNetworkInfo.mockImplementation(async () => {
+      order.push("network");
+      return { forks: { osDenomination: { activated: true } } };
+    });
+    const rail = await createPayDemRailWithJournal({
+      rpc: "https://node.test",
+      secret: "test-secret",
+      journalPreparedTransfer: async (prepared) => {
+        seen.push(prepared);
+        order.push(isPayDemPreNodePreparedTransfer(prepared)
+          ? "pre-node-journal"
+          : "signed-journal");
+      },
+    });
+
+    await expect(
+      rail.settle({ recipient: RECIPIENT, amount: "1" }),
+    ).resolves.toMatchObject({ ok: true, txHash: TX_HASH });
+    expect(order.slice(0, 4)).toEqual([
+      "pre-node-journal",
+      "sign",
+      "confirm",
+      "network",
+    ]);
+    expect(order.indexOf("signed-journal")).toBeGreaterThan(order.indexOf("confirm"));
+    expect(seen[0]).toEqual({
+      phase: "pre-node",
+      payer: "ab".repeat(32),
+      payee: "cd".repeat(32),
+      amountOs: "1",
+      network: "demos",
+    });
+    expect(Object.isFrozen(seen[0])).toBe(true);
+  });
+
+  it("aborts before signing or confirm when the prepared-transfer journal is missing", async () => {
+    const rail = await createPayDemRailWithJournal({
+      rpc: "https://node.test",
+      secret: "test-secret",
+    });
+
+    await expect(
+      rail.settle({ recipient: RECIPIENT, amount: "1" }),
+    ).rejects.toThrow(
+      /prepared-transfer journal is required before signing or node confirmation/,
+    );
+    expect(sdk.transfer).not.toHaveBeenCalled();
+    expect(sdk.confirm).not.toHaveBeenCalled();
+    expect(sdk.getNetworkInfo).not.toHaveBeenCalled();
+    expect(sdk.broadcast).not.toHaveBeenCalled();
+    expect(sdk.nodeCall).not.toHaveBeenCalled();
+  });
+
+  it("aborts before signing or confirm when the pre-node journal write fails", async () => {
+    const rail = await createPayDemRailWithJournal({
+      rpc: "https://node.test",
+      secret: "test-secret",
+    });
+
+    await expect(rail.settle({
+      recipient: RECIPIENT,
+      amount: "1",
+      journalPreparedTransfer: async () => {
+        throw new Error("journal-fsync-failed");
+      },
+    })).rejects.toThrow(/journal-fsync-failed/);
+    expect(sdk.transfer).not.toHaveBeenCalled();
+    expect(sdk.confirm).not.toHaveBeenCalled();
+    expect(sdk.getNetworkInfo).not.toHaveBeenCalled();
+    expect(sdk.broadcast).not.toHaveBeenCalled();
+    expect(sdk.nodeCall).not.toHaveBeenCalled();
   });
 
   // #574: a rail configured without a network journals and reports "demos".
@@ -522,13 +642,12 @@ describe("createPayDemRail nonce coordination", () => {
     await expect(
       rail.settle({ recipient: RECIPIENT, amount: "1000000000" }),
     ).resolves.toMatchObject({ ok: true, txHash: TX_HASH, chainId: "demos" });
-    expect(journalled).toHaveLength(1);
-    expect(journalled[0]!.network).toBe("demos");
+    expect(journalled.map((entry) => entry.network)).toEqual(["demos", "demos"]);
   });
 
   it("supports a per-settlement journal and rechecks its fence beside broadcast", async () => {
     const order: string[] = [];
-    const rail = await createPayDemRail({
+    const rail = await createPayDemRailWithJournal({
       rpc: "https://node.test",
       secret: "test-secret",
       maxTotalDebitOs: 2_000_000_000n,
@@ -548,12 +667,12 @@ describe("createPayDemRail nonce coordination", () => {
         order.push("fence");
       },
     })).resolves.toMatchObject({ ok: true, txHash: TX_HASH });
-    expect(order).toEqual(["journal", "fence", "broadcast"]);
+    expect(order).toEqual(["journal", "journal", "fence", "broadcast"]);
   });
 
   it("keeps the settlement generation and prepared-transfer fences current through broadcast", async () => {
     const order: string[] = [];
-    const rail = await createPayDemRail({
+    const rail = await createPayDemRailWithJournal({
       rpc: "https://node.test",
       secret: "test-secret",
       maxTotalDebitOs: 2_000_000_000n,
@@ -584,6 +703,7 @@ describe("createPayDemRail nonce coordination", () => {
     }, effectFence)).resolves.toMatchObject({ ok: true, txHash: TX_HASH });
     expect(order).toEqual([
       "generation-fence",
+      "journal",
       "journal",
       "prepared-transfer-fence",
       "generation-fence",
@@ -621,6 +741,8 @@ describe("createPayDemRail nonce coordination", () => {
       rail.settle({ recipient: RECIPIENT, amount: "1000000000" }),
     ).rejects.toThrow(/journal-fsync-failed/);
     expect(journalPreparedTransfer).toHaveBeenCalledTimes(1);
+    expect(sdk.transfer).not.toHaveBeenCalled();
+    expect(sdk.confirm).not.toHaveBeenCalled();
     expect(sdk.broadcast).not.toHaveBeenCalled();
     expect(sdk.nodeCall).not.toHaveBeenCalled();
   });
@@ -644,7 +766,7 @@ describe("createPayDemRail nonce coordination", () => {
     await expect(
       rail.settle({ recipient: RECIPIENT, amount: "1" }),
     ).resolves.toMatchObject({ ok: true, txHash: TX_HASH, blockNumber: 42 });
-    expect(journalPreparedTransfer).toHaveBeenCalledTimes(1);
+    expect(journalPreparedTransfer).toHaveBeenCalledTimes(2);
     expect(sdk.broadcast).toHaveBeenCalledTimes(1);
     expect(sdk.nodeCall).toHaveBeenCalledTimes(2);
   });
@@ -1144,9 +1266,10 @@ describe("pay-dem books what the chain debits, not the record's declared fee (#6
     expect(result).toMatchObject({ ok: true, txHash: TX_HASH, networkFeeOs: DEM.toString(), recordFeeOs: (2n * DEM).toString() });
     // 300 DEM - (amount + networkFeeOs) = 249 DEM, the observed balance.
     expect(300n * DEM - AMOUNT - BigInt(result.networkFeeOs!)).toBe(249n * DEM);
-    expect(prepared).toEqual([expect.objectContaining({
+    expect(prepared[0]).toMatchObject({ phase: "pre-node" });
+    expect(prepared.at(-1)).toEqual(expect.objectContaining({
       confirmedTotalDebitOs: (AMOUNT + DEM).toString(), confirmedRecordFeeOs: (2n * DEM).toString(), maxTotalDebitOs: (AMOUNT + DEM).toString(),
-    })]);
+    }));
     expect(sdk.broadcast).toHaveBeenCalledTimes(1);
   });
 

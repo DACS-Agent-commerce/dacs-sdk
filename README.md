@@ -606,9 +606,9 @@ funded-run records; do not use a network filesystem unless its exclusive-create
 and fsync guarantees have been independently established. Use fresh dedicated
 wallets and a new run id only for a separately reconciled and approved attempt.
 
-The funded pay-DEM runner also writes and syncs a second, write-once preparation
-checkpoint after confirmation, denomination, fee and debit-cap validation and
-immediately before broadcast. It contains only public recovery facts: the
+The funded pay-DEM runner writes a pre-node checkpoint before the rail signs or
+calls confirm, then a write-once preparation checkpoint after confirmation,
+denomination, fee and debit-cap validation and immediately before broadcast. It contains only public recovery facts: the
 canonical transaction hash, nonce, payer, payee, amount, cap and network. A
 crash after this checkpoint but before the broadcast call is intentionally
 treated exactly like a lost response after submission: the original run stays
@@ -617,14 +617,16 @@ contain the signed validity body, so it cannot reconstruct or authorize an
 exact resubmission; neither re-signing nor rebroadcasting is a permitted recovery
 action.
 
-`createPayDemRail` exposes the same boundary as the optional
-`journalPreparedTransfer` hook. Ordinary non-funded callers can omit it, but the
-low-level rail then provides only in-process hash-first observation. Across a
-process restart, at-most-once settlement still requires `payDemSettle` with a
-durable `SettlementIdempotencyStore`; useful hash/nonce reconciliation
-additionally requires an application-owned durable journal or equivalent rail
-record. With neither durable mechanism, the SDK cannot prove that a lost
-response did not move value, so applications must not automatically retry.
+`createPayDemRail` requires the `journalPreparedTransfer` hook before it signs
+or calls node `confirm`. The first write is a pre-node intent (payer, payee,
+amount, network, and any debit cap). A missing hook or a failed write aborts
+with no signature and no pay-DEM node RPC. After confirmation the same hook
+records the signed hash, nonce, and confirmed debit, still before the one
+broadcast. `settleFromRail` refuses to construct the rail when that hook is
+absent. Across a process restart, at-most-once settlement still requires
+`payDemSettle` with a durable `SettlementIdempotencyStore`. With no durable
+journal, the SDK cannot prove that a lost response did not move value, so
+applications must not automatically retry.
 When the rail is selected through `settleFromRail`, supply these dependencies
 under `payDem`: `maxTotalDebitOs`, `journalPreparedTransfer`,
 `settlementStore`, and `reconcile`. The rail's timing bounds

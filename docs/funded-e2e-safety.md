@@ -66,14 +66,14 @@ wallets and a new run id. Marker outcomes are write-once only through this
 helper, remain owner-editable files, and are diagnostics rather than settlement
 or DACS proof.
 
-For normal, non-funded use, `createPayDemRail`'s
-`journalPreparedTransfer` hook is optional. Omitting it does not make an
-individual call retry; the rail still submits once and observes inclusion by its
-precomputed canonical hash. It does mean the low-level rail has no durable
-hash/nonce recovery record after process loss. Cross-process at-most-once use
-must wrap it with `payDemSettle` and a durable `SettlementIdempotencyStore`, and
-read-only reconciliation needs an application-owned durable journal or
-equivalent rail record. The default settlement store is process-local.
+`createPayDemRail`'s `journalPreparedTransfer` hook is required. The rail writes
+a pre-node intent before signing or calling node `confirm`, and writes the
+signed hash and nonce to the same hook before broadcast. A missing hook or a
+failed pre-node write aborts before signing or contacting the node for that
+attempt. The rail still submits once and observes inclusion by its precomputed
+canonical hash. Cross-process at-most-once use must wrap it with `payDemSettle`
+and a durable `SettlementIdempotencyStore`. The default settlement store is
+process-local.
 The `settleFromRail` convenience path exposes these dependencies through its
 `payDem` options. Calls made through `payDemSettle` also attach the exact rail,
 job, phase index, derived settlement key, network, payer, payee and OS amount to
