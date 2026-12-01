@@ -12,9 +12,11 @@ import { runCreateAnswers, runCreateHooks } from './helpers/anchor-run-create-sp
 
 const { ebWorld } = await import('./helpers/effect-boundary-fixture.mjs');
 const { suspensionLines, storeOver } = await import('./helpers/suspension-world.mjs');
-const { privateDataDirectory, T0 } = await import('./helpers/seller-node-wallet-world.mjs');
+const { COMPOSITION_JOURNAL, privateDataDirectory, T0 } = await import('./helpers/seller-node-wallet-world.mjs');
+const { createEffectHistoryReader } = await import('@kynesyslabs/dacs-client/wallet/effect-history');
+const { openDurableWalletJournal } = await import('@kynesyslabs/dacs-client/wallet/durable-journal');
 const { forkWithheldChild, listingResumeWorld, reopenedWorld } = await import('./helpers/seller-withheld-world.mjs');
-const { PAST_LEASE_MS, resumeHostWorld, resumeJob } = await import('./helpers/seller-resume-host-world.mjs');
+const { PAST_LEASE_MS, forkResumeChild, resumeHostWorld, resumeJob, sharedFiles } = await import('./helpers/seller-resume-host-world.mjs');
 const { resumeBuyer } = await import('./helpers/seller-resume-buyer-world.mjs');
 const { jobPassContext } = await import('../src/dacs/effect-boundary.mjs');
 const { createOperationSuspensions, suspensionState } = await import('../src/dacs/operation-suspension.mjs');
@@ -42,6 +44,11 @@ const states = async (dataDirectory, operationId) => {
   const directory = laneDirectory(dataDirectory, operationId);
   return readdirSync(directory).sort().map((name) => JSON.parse(readFileSync(join(directory, name), 'utf8')));
 };
+// The seller wallet's dispatch records of the CREATE `scope` names, read from the composition journal in `dataDirectory`.
+async function dispatchHistory(dataDirectory, { operationId, lane }) {
+  const journal = openDurableWalletJournal({ path: join(dataDirectory, COMPOSITION_JOURNAL), mode: 'open' });
+  try { return await createEffectHistoryReader(journal).readOperation({ lane, operationId }); } finally { journal.close(); }
+}
 const resumeContext = (operationId, acknowledged, hash = { requestHash: REQUEST_HASH }) => jobPassContext('job-resume', check, { operationId, ...hash, acknowledged });
 const nodeReply = (answer) => new Response(JSON.stringify(answer), { headers: NODE_ANSWER });
 const settled = (promise) => promise.then((value) => ({ value }), (error) => ({ error, code: error?.code }));
@@ -399,4 +406,59 @@ test('a new explicit authorized request resumes a suspended operation once by co
   const resumed = await settled(resumeDevnetDemoListingPublication({ anchor: listing.w.world.port.artifactAnchor, logicalAddress }));
   assert.equal(resumed.error, undefined, resumed.error?.message);
   assert.deepEqual((await states(listing.w.directory, listing.operationId)).map((entry) => [entry.state, entry.retainedHash]), [['suspended', undefined], ['resumed', listing.retained.hash]]);
+});
+
+test('a crash after proof consumption, after an accepted reopened broadcast or before the resumed-record write keeps the proof consumed; each restart leaves the suspension and prior dispatch history intact, makes no automatic send, and passively reads back an already sent CREATE without resending it', RESUME_TEST, async (t) => {
+  let suffix = 50;
+  for (const [cut, mode, killed] of [['after the durable claim', 'claim-then-die', undefined], ['after the accepted answer', 'acknowledged-then-die', 'acknowledged'],
+    ['before the resumed write', 'resumed-write-die', 'resumed-write']]) {
+    const shared = sharedFiles(t), jobId = resumeJob(++suffix);
+    // A seller process sees KILL after the commitment CREATE's signature and dies; the restarted host has KILL cleared.
+    const stopped = await forkResumeChild(t, 'host-stop', shared, { jobId });
+    assert.deepEqual([stopped.code, stopped.signal, stopped.report?.stopped], [null, 'SIGKILL', true], `${cut}: ${stopped.stderr}`);
+    rmSync(join(shared.files.dataDirectory, 'KILL'));
+    const first = await resumeHostWorld(t, { files: shared.files, stateFile: shared.stateFile, kept: stopped.report.kept });
+    const scope = await first.scope(jobId), { operationId } = scope, suspended = await storeOver(shared.files.dataDirectory).latest(operationId);
+    assert.equal(suspended?.state, 'suspended', cut);
+    first.clock.advance(PAST_LEASE_MS);
+    const history = (await first.history(jobId)).map((record) => record.state), kept = first.snapshot();
+    await first.world.close();
+    const nonce = Buffer.from(sha256Hex(`TEST-crash-${mode}`).slice(0, 32), 'hex').toString('base64url');
+    const child = await forkResumeChild(t, mode, shared, { kept, jobId, nonce });
+    assert.deepEqual([child.code, child.signal], [null, 'SIGKILL'], `${cut}: ${child.stderr} ${JSON.stringify(child.report)}`);
+    if (killed !== undefined) assert.equal(child.report?.killed, killed, `${cut}: the child died at its cut, after the original check accepted the answer`);
+
+    const r = await resumeHostWorld(t, { files: shared.files, stateFile: shared.stateFile, kept });
+    assert.deepEqual(await states(shared.files.dataDirectory, operationId), [{ ...suspended }], `${cut}: the lane still ends in the same suspended record`);
+    assert.equal(r.ledgerFiles().length, 1, `${cut}: the proof is consumed`);
+    const sent = r.broadcasts(jobId).length, after = (await dispatchHistory(shared.files.dataDirectory, scope)).map((record) => record.state);
+    assert.deepEqual(after.slice(0, history.length), history, `${cut}: prior dispatch history is kept`);
+    if (killed === undefined) {
+      assert.deepEqual([after, sent], [history, 0], `${cut}: no reopen dispatch`);
+    } else {
+      assert.ok(after.slice(history.length).includes('dispatch-started') && after.slice(history.length).includes('dispatch-acknowledged'), `${cut}: ${after}`);
+      assert.equal(sent, 1, `${cut}: the node took the reopened CREATE once`);
+      const read = await r.world.port.artifactAnchor.readRetained({ logicalAddress: finalityCommitmentAddress(jobId), artifactKind: 'FinalityCommitmentRecord' });
+      assert.equal(read.status, 'present', `${cut}: the passive readback reads it`);
+    }
+    // Restart, the sweep timer, an ordinary retry and the old proof's replay send nothing more.
+    await r.restart();
+    r.clock.advance(PAST_LEASE_MS + SWEEP_INTERVAL_MS);
+    await r.commit(jobId);
+    r.clock.advance(PAST_LEASE_MS);
+    // The proofs sign the scope read before the cut: once the reopen was dispatched the CREATE is no longer listed withheld.
+    // Before the reopen the old proof is used up; after it, the route reads the sent commitment back and uses no proof.
+    const replayed = await r.commit(jobId, { resume: { ...scope, nonce } });
+    if (killed === undefined) assert.equal(replayed.body.cause, 'explicit_resume_used', `${cut}: ${JSON.stringify(replayed.body)}`);
+    else assert.deepEqual([replayed.status, replayed.body.status], [200, 'committed'], `${cut}: ${JSON.stringify(replayed.body)}`);
+    assert.equal(r.broadcasts(jobId).length, sent, `${cut}: nothing more was sent`);
+    assert.deepEqual(await storeOver(shared.files.dataDirectory).latest(operationId), suspended, `${cut}: still suspended`);
+    // A new explicit request: it resumes the still-eligible CREATE after the claim cut; after the reopen it only reads back.
+    r.clock.advance(PAST_LEASE_MS);
+    const fresh = await r.commit(jobId, { resume: { ...scope } });
+    assert.deepEqual([fresh.status, fresh.body.status], [200, 'committed'], `${cut}: ${JSON.stringify(fresh.body)}`);
+    const lane = (await states(shared.files.dataDirectory, operationId)).map((record) => record.state);
+    assert.deepEqual(lane, killed === undefined ? ['suspended', 'resumed'] : ['suspended'], `${cut}: a readback clears nothing`);
+    assert.equal(r.broadcasts(jobId).length, 1, `${cut}: one broadcast in all`);
+  }
 });
