@@ -97,15 +97,27 @@ test('the packed client offers the keyless boundary factory at its own subpath o
   const { app, run } = installPackedPair(t);
   writeFileSync(join(app, 'keyless-boundary.mjs'), `
     import assert from 'node:assert/strict';
-    import { readFileSync } from 'node:fs';
+    import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+    import { tmpdir } from 'node:os';
+    import { join } from 'node:path';
     import { createSellerSessionKeys } from '@kynesyslabs/dacs-client';
+    import { createKeylessEffectSources } from '@kynesyslabs/dacs-client/effect-sources';
+    import { openDurableWalletJournal } from '@kynesyslabs/dacs-client/wallet/durable-journal';
     const subpath = await import('@kynesyslabs/dacs-client/effect-boundary');
     assert.deepEqual(Object.keys(subpath), ['createKeylessEffectBoundary']);
     const registry = createSellerSessionKeys({ guarded: true });
-    const boundary = subpath.createKeylessEffectBoundary({ binding: {}, currentLocal: () => ({}), stopped: () => false, now: () => 0, stopSession: registry.boundaryStop,
-      history: { append: async () => ({ status: 'appended' }), readOperation: async () => [] }, fence: { withFence: async () => {}, replaceConnection: async () => {}, connectionGeneration: 0 },
-      approval: { read: () => ({ current: false, code: 'approval_missing' }), readForStart: () => ({ current: false, code: 'approval_missing' }) } });
+    const directory = mkdtempSync(join(tmpdir(), 'packed-keyless-boundary-'));
+    const journal = openDurableWalletJournal({ path: join(directory, 'journal.sqlite'), mode: 'create' });
+    const binding = {}, currentLocal = () => ({});
+    const { history, fence } = createKeylessEffectSources({ binding, journal, acquire: async () => ({ release() {} }), currentLocal });
+    const options = { binding, currentLocal, stopped: () => false, now: () => 0, stopSession: registry.boundaryStop, history, fence,
+      approval: { read: () => ({ current: false, code: 'approval_missing' }), readForStart: () => ({ current: false, code: 'approval_missing' }) } };
+    const boundary = subpath.createKeylessEffectBoundary(options);
     assert.deepEqual(Object.keys(boundary).sort(), ['dispatchPass', 'holdFence', 'replaceConnection', 'signAuthentication', 'signPass', 'signerFor', 'withOperation']);
+    // A history and fence the caller made itself are refused.
+    assert.throws(() => subpath.createKeylessEffectBoundary({ ...options, history: { append: history.append, readOperation: history.readOperation } }), { code: 'keyless_source_foreign' });
+    journal.close();
+    rmSync(directory, { recursive: true, force: true });
     const pkg = JSON.parse(readFileSync(new URL('./node_modules/@kynesyslabs/dacs-client/package.json', import.meta.url), 'utf8'));
     assert.deepEqual(Object.values(pkg.exports).filter((target) => target.includes('effect-boundary')), ['./src/wallet/keyless-effect-boundary.mjs']);
     for (const path of ['src/dacs/session-delegation-revision.mjs', 'src/wallet/effect-boundary.mjs']) {
@@ -113,6 +125,43 @@ test('the packed client offers the keyless boundary factory at its own subpath o
     }
   `);
   run(process.execPath, ['keyless-boundary.mjs'], app);
+});
+
+test('the packed client offers the keyless effect sources at their own subpath, keeps their brand module private, and a history built there reads back after its journal reopens', t => {
+  const manifest = JSON.parse(readFileSync(join(packageDir, 'package.json'), 'utf8'));
+  assert.equal(manifest.exports['./effect-sources'], './src/wallet/keyless-effect-sources.mjs');
+  for (const path of ['src/wallet/keyless-effect-sources.mjs', 'src/wallet/keyless-source-brand.mjs']) {
+    assert.ok(manifest.files.includes(path), `${path} ships`);
+    assert.ok(entryPointClosure().includes(path), `${path} is reached from an entry point`);
+  }
+  const { app, run } = installPackedPair(t);
+  writeFileSync(join(app, 'effect-sources.mjs'), `
+    import assert from 'node:assert/strict';
+    import { mkdtempSync, rmSync } from 'node:fs';
+    import { tmpdir } from 'node:os';
+    import { join } from 'node:path';
+    import { openDurableWalletJournal } from '@kynesyslabs/dacs-client/wallet/durable-journal';
+    const subpath = await import('@kynesyslabs/dacs-client/effect-sources');
+    assert.deepEqual(Object.keys(subpath), ['createKeylessEffectSources']);
+    assert.throws(() => import.meta.resolve('@kynesyslabs/dacs-client/src/wallet/keyless-source-brand.mjs'), { code: 'ERR_PACKAGE_PATH_NOT_EXPORTED' });
+    const directory = mkdtempSync(join(tmpdir(), 'packed-keyless-sources-'));
+    const path = join(directory, 'journal.sqlite'), binding = { buyer: 'TEST-a' };
+    const owner = { acquire: async () => ({ release() {} }), currentLocal: () => ({ TEST: 'local' }) };
+    const record = { lane: 'TEST-lane', artifactHash: 'a'.repeat(64), passId: 'TEST-pass', state: 'signed', operationId: 'TEST-operation' };
+    const first = openDurableWalletJournal({ path, mode: 'create' });
+    const sources = subpath.createKeylessEffectSources({ binding, journal: first, ...owner });
+    assert.equal(sources.binding, binding);
+    await sources.history.append(record);
+    first.close();
+    const reopened = openDurableWalletJournal({ path, mode: 'open', expectedJournalId: first.journalId });
+    const again = subpath.createKeylessEffectSources({ binding, journal: reopened, ...owner });
+    const read = await again.history.readOperation({ lane: 'TEST-lane', operationId: 'TEST-operation' });
+    assert.deepEqual(read, [record]);
+    assert.throws(() => subpath.createKeylessEffectSources({ binding, journal: { ...reopened }, ...owner }), { code: 'keyless_sources_invalid' });
+    reopened.close();
+    rmSync(directory, { recursive: true, force: true });
+  `);
+  run(process.execPath, ['effect-sources.mjs'], app);
 });
 
 test('packed client contains the wallet history entry and its reachable closure', t => {

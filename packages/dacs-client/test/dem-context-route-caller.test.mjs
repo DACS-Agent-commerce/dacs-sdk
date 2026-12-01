@@ -13,7 +13,6 @@ import { CHALLENGE, JOB, JOB2, TEST_CONNECTION, buyer, seller, bootstrapThroughC
 
 const { createDemDeliveryContextRouteCaller, DEM_DELIVERY_CONTEXT_SOURCE } = await import('@kynesyslabs/dacs-client');
 const { readBackDemDeliveryContext, resolveDemDeliveryBuyerContext } = await import('../src/dacs/dem-delivery-context-consumer.mjs');
-const { SELLER_RETRY_DELAY_MS, SELLER_UNKNOWN_RETRIES } = await import('../src/dacs/seller-http.mjs');
 const { startSellerHost, KIT_TP1_VET_MODE } = await import('../../dacs-seller/src/host.mjs');
 const sellerContext = await import('../../dacs-seller/src/dacs/dem-delivery-context-consumer.mjs');
 const { createDevnetDemoAgreementContextProvider } = await import('../../dacs-seller/src/devnet-demo/agreement-context.mjs');
@@ -70,9 +69,6 @@ async function sellerProviderHost(t) {
  * delegation steps and answers `{purchase, signature}`; `plan(purchase, signature)` asks for the plan.
  */
 async function routeWorld(t, { stopped } = {}) {
-  // The client's wait between sends after an unknown answer elapses at once, so no test waits on it.
-  const wait = globalThis.setTimeout;
-  t.mock.method(globalThis, 'setTimeout', (work, ms, ...rest) => wait(work, ms === SELLER_RETRY_DELAY_MS ? 0 : ms, ...rest));
   const host = await sellerProviderHost(t);
   const capability = createDemDeliveryContextRouteCaller({ authority: AUTHORITY });
   const world = await bootstrapWorld(t, { demDeliveryContext: capability, startHost: host.start, stopped });
@@ -155,8 +151,8 @@ test('the public DEM context caller uses the purchase\'s authenticated seller ro
 
 // The wire's own refusal of an answer it cannot authenticate; the purchase keeps it as the attempt's reason.
 const UNAUTHENTICATED = 'seller agent response is unavailable or unauthenticated';
-// An answer whose outcome is unknown is sent again within the call, a bounded number of times, always with the stored body.
-const SENDS_PER_UNKNOWN_CALL = 1 + SELLER_UNKNOWN_RETRIES;
+// A plan step sends its context request once; after an unknown outcome the next plan step sends the stored body again.
+const SENDS_PER_UNKNOWN_CALL = 1;
 
 test('an unsigned or wrong-seller context answer cannot plan an Agreement', async (t) => {
   const world = await routeWorld(t);
@@ -298,7 +294,7 @@ test('an unknown context dispatch reuses its retained body after restart', async
   // The host served the request; its answer never reached the client.
   world.replace = () => new TypeError('TEST the answer was lost');
   await assert.rejects(world.plan(flow), held(UNAUTHENTICATED));
-  assert.equal(world.sent(CONTEXT).length, SENDS_PER_UNKNOWN_CALL, 'an unknown dispatch is sent again a bounded number of times');
+  assert.equal(world.sent(CONTEXT).length, SENDS_PER_UNKNOWN_CALL, 'an unknown dispatch is sent once in its call');
   assertNothingPlanned(world, flow.purchase, 'lost answer');
   const sent = world.sent(CONTEXT).length;
   world.replace = null;

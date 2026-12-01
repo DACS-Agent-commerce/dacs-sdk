@@ -57,7 +57,7 @@ import { NATIVE_AGREEMENT_PAYMENT, usesNativeAgreementPayment, nativeAgreementPa
 import { NATIVE_PAYMENT_EVIDENCE, nativePaymentEvidenceConfig, usesNativePaymentEvidence } from './native-payment-evidence-consumer.mjs';
 import { assertRetainedProofUnchanged, readRetainedNativeLaneProof } from './retained-native-lane-proof.mjs';
 import { sourceDemoSellerTransportConfig } from './source-demo-seller-transport.mjs';
-import { stopSessionOfBoundary } from './keyless-brands.mjs';
+import { isKeylessBoundary, stopSessionOfBoundary } from './keyless-brands.mjs';
 import { sessionDelegationRev } from './session-delegation-revision.mjs';
 import { verifySellerSessionDelegation, sellerSessionDelegationSigningBytes, DACS_SELLER_HTTP_LIMITS, DACS_SELLER_HTTP_PATHS, DACS_SELLER_HTTP_ROUTES } from '@kynesyslabs/dacs/wire';
 import { SELLER_ANSWER_CLASS } from './seller-response-class.mjs';
@@ -107,9 +107,6 @@ export const DEM_DELIVERY_CONTEXT_LIMITS = Object.freeze({
   bundleFinalization: 'delivery evidence publication and DACS-5 finalization deferred',
   finality: 'native source is one-node fixture view; loopback SR-2 records have fixture finality only',
 });
-// Prepared while `dacsProtocol.sellerSr2Commitment` was configured
-// (seller-sr2-agreement-consumer.mjs): after the native Agreement anchors, the
-// seller commitment is requested and read back; payment stays held.
 // The authenticated source seller signs native CREATEs only after its exact
 // interactive approval and then waits for Node2 inclusion; 15s is too short.
 // A composition may set dacsProtocol.sellerRequestTimeoutMs (1-300s).
@@ -419,7 +416,10 @@ function storedRequestBody(record, path) {
  * `refused(error)` records the suspension for a re-hold or host stop raised before dispatch, while signing or before the first byte;
  * `finish('suspended', cause)` records the suspension with the outcome in one write). Throws StaleProtocolCheck when
  * the row moved on, stored_request_mismatch when the body differs from the stored one, stored_request_corrupt when the
- * stored bytes fail their hash, and invalid_state when the purchase is ended, expired or suspended. A profile_not_admitted
+ * stored bytes fail their hash, and invalid_state when the purchase is ended, expired or suspended. On a signed effect route
+ * whose stored outcome is still `unknown` or `suspended` it throws seller_request_readback_required (details `{path, attemptId,
+ * lastClass}`) and writes nothing, unless `readbackReplay` is true: a readback replay sends the stored bytes again under the
+ * seller's per-operation deduplication. A profile_not_admitted
  * refusal while purchases are held, or a host stop refusal (writes_stopped, stop_check_failed, stop_check_invalid, stop_check_timeout), also records a
  * suspension: on a route that stores its request whether or not work is queued, on a read route only with queued work.
  * A purchase keeps its first suspension and its id.
@@ -427,7 +427,7 @@ function storedRequestBody(record, path) {
  * `suspend(cause)` records one for a caller that saw the stop or re-hold, `resume(id)` clears it.
  * `failure(error)` records a swallowed failure for the operator, retaining its bounded class and cause.
  */
-export function createSellerRequestRecords({ db, ops, transaction, holder, now, hostStop = createHostStop() }) {
+export function createSellerRequestRecords({ db, ops, transaction, holder, now, hostStop = createHostStop(), readbackReplay = false }) {
   // The stored row; changes made only by request records or kept pointers are adopted, any other change is stale.
   function reload() {
     const seen = holder.get(), stored = ops.get(seen.accountId, seen.id);
@@ -498,6 +498,12 @@ export function createSellerRequestRecords({ db, ops, transaction, holder, now, 
     if (prior.stage !== stage && !(SELLER_REQUEST_POLICY[path].retained && REPLAY_STAGES.has(stage))) throw new StaleProtocolCheck(row);
     return stored.text;
   }
+  // An effect route whose last send may have reached the seller is held: only a readback replay may send it again.
+  function assertResolved(path, prior) {
+    if (!EFFECT_ROUTE_PATHS.has(path) || !UNRESOLVED_CLASSES.has(prior.lastClass)) return;
+    throw new OperationError('seller_request_readback_required', 'the last request on this seller route may have reached the seller; recheck the purchase to read its outcome back; nothing was signed or sent',
+      { path, attemptId: prior.attemptId, lastClass: prior.lastClass });
+  }
   const attemptFor = (path, text, newPurchase, finish) => ({ text, stored: SELLER_REQUEST_POLICY[path].durable, continuation: false, newPurchase,
     check: () => suspendOnHold(path, () => { const row = reload(); assertAuthorizes(row, path); holder.set(row); }), refused: (error) => noteRefusal(path, error), finish });
   return {
@@ -528,6 +534,7 @@ export function createSellerRequestRecords({ db, ops, transaction, holder, now, 
         if (!policy.durable) return { row, attempt: attemptFor(path, proposed.text, false, () => {}) };
         const protocol = row.state.protocol, prior = protocol.sellerRequests?.[path];
         const text = prior ? storedText(row, path, prior, body) : proposed.text;
+        if (prior && !readbackReplay) assertResolved(path, prior);
         const { attempts = 0, clearAttempts = 0 } = prior ?? {}, attemptId = randomUUID();
         // Read from the row this attempt is written against, so of two concurrent first requests only the winner is new.
         const newPurchase = policy.bootstrap && protocol.planned === undefined && attempts === clearAttempts;
@@ -588,7 +595,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
   const demDeliveryContext = demDeliveryContextConfig(dacsProtocol?.demDeliveryContext);
   const nativeDemDelivery = nativeDemDeliveryConfig(dacsProtocol?.nativeDemDelivery);
   if (agreementContext && demDeliveryContext) throw new TypeError('configure one Agreement context capability');
-  // Optional operator capability (seller-sr2-agreement-consumer.mjs).
+  // The fixture seller commitment is refused; the native seller commitment below replaces it.
   if (dacsProtocol?.sellerSr2Commitment) throw new TypeError('fixture seller commitments are not supported');
   const nativeSellerCommitment = devnetNativeCommitmentConfig(dacsProtocol?.nativeSellerCommitment);
   const sellerCommitmentConfig=nativeSellerCommitment;
@@ -646,6 +653,10 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
       return true;
     };
   }
+  // The readback steps: a recheck, the commit answer replay and a plan step over an unknown context request. Seller clients
+  // built inside one may send a held route's stored bytes again; the seller answers a repeated operation from its own record.
+  const readbackReplayScope = new AsyncLocalStorage();
+  const asReadbackReplay = (work) => readbackReplayScope.run(true, work);
   // holder: the calling flow's `{get(), set(next)}` over its own `current`, so the request records advance the flow's row.
   function sellerFor(holder) {
     const operation = holder.get();
@@ -653,7 +664,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     if (!assertSellerDeclaration(operation)) throw new OperationError('seller_agent_unavailable', 'this purchase declares no seller transport to authenticate seller requests; nothing was sent to the seller');
     const url = dacsProtocol.sellerEndpoint(operation.terms.seller.claim);
     if (!url) throw new OperationError('seller_agent_unavailable', 'no seller agent endpoint is known for this seller; nothing was signed or paid');
-    const requestRecords = createSellerRequestRecords({ db, ops, transaction, holder, now, hostStop });
+    const requestRecords = createSellerRequestRecords({ db, ops, transaction, holder, now, hostStop, readbackReplay: readbackReplayScope.getStore() === true });
     // Before a plan exists only the challenge and context routes can be signed: their Agreement hash is their scope's.
     const p = operation.state.protocol, agreement = p.agreement?.artifact ?? p.planned?.draft;
     const sessionSigner = sellerTransport.sessionSignerFor(operation);
@@ -1206,7 +1217,12 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     };
     if (!usesAgreementContext(operation)) return savePlan(operation, buyerBundle, planAgreement({ jobId: operation.terms.protocol.jobId, listing: p.listing, buyerBundle, generatedAt }));
     // A route capability's context request, through this plan step's own seller session: its request records advance `operation`.
-    const route = (body) => sellerFor({ get: () => operation, set: (next) => { operation = next; } }).request(DACS_SELLER_HTTP_PATHS.context, body);
+    // After an unknown context outcome this plan step is its readback: it sends the stored scope again, and the seller answers
+    // from what it already wrote.
+    const route = (body) => {
+      const send = () => sellerFor({ get: () => operation, set: (next) => { operation = next; } }).request(DACS_SELLER_HTTP_PATHS.context, body);
+      return operation.state.protocol.sellerRequests?.[DACS_SELLER_HTTP_PATHS.context]?.lastClass === SELLER_ANSWER_CLASS.UNKNOWN ? asReadbackReplay(send) : send();
+    };
     const resolved = usesDemDeliveryContext(operation)
       ? await resolveDemDeliveryBuyerContext(demDeliveryContext, { operation, listing: p.listing, buyerBundle, generatedAt, writable, route })
       : await resolveAgreementContext(agreementContext, { operation, listing: p.listing, buyerBundle, generatedAt });
@@ -1417,11 +1433,15 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     return usesSellerSr2Commitment(anchored) ? continueSellerSr2Commitment(anchored) : anchored;
   }
 
-  // Opt-in only: the seller reads the buyer's native SR-2 Agreement itself and
-  // commits; the buyer trusts only its own readback of the finalized commitment
-  // (fixture substrate). Default operations stop at `seller-committed` and
-  // remain agreement_pending/payment held. Explicitly prepared native payment
-  // terms alone progress to the normal awaiting_approval path.
+  // Runs once the buyer's native SR-2 Agreement is anchored, for every purchase
+  // whose terms use the seller SR-2 commitment; prepareTerms gives a protocol
+  // purchase those terms only with native payment and a declared seller
+  // transport. The seller reads the Agreement itself and commits; the buyer
+  // trusts only its own readback of the finalized commitment. A verified
+  // commitment records stage `seller-committed` and moves a native payment
+  // purchase to awaiting_approval. An authenticated rejection moves it to
+  // agreement_rejected. Any other answer records the attempt and leaves the
+  // purchase where it was, with payment held.
   async function continueSellerSr2Commitment(operation) {
     let current = operation, commitAnswer;
     try {
@@ -1450,6 +1470,9 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     } catch (error) {
       if (error instanceof StaleProtocolCheck || isSessionGone(error)) throw error;
       current = note(current, 'commit-request', error instanceof SellerRefusedError ? 'refused' : 'unavailable', error.message, {}, sellerFailureAttempt(error));
+      // A held commit request is settled only by a recheck's replay, whose committed answer carries the seller receipt Pay needs.
+      // Reading the chain here could save the commitment without that receipt, and no later step would ask for it again.
+      if (error?.code === 'seller_request_readback_required') return current;
     }
     const readback = await readCurrentCommitment(current, { answer: commitAnswer });
     if (readback.status === 'verified') {
@@ -1475,7 +1498,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
   async function replayedCommitAnswer(operation) {
     const p = operation.state.protocol, projected = operation.terms.protocol.sellerAgreementProjection === SELLER_SR2_PUBLIC_PROJECTION;
     if (projected && !p.agreement?.signedProjection) return { reason: 'no kept Agreement signed CREATE to repeat the seller commit request unchanged' };
-    try { return { answer: await sellerFor({ get: () => operation, set: (next) => { operation = next; } }).commit(operation.terms.protocol.jobId, projected ? { signedProjection: p.agreement.signedProjection } : {}) }; }
+    try { return { answer: await asReadbackReplay(() => sellerFor({ get: () => operation, set: (next) => { operation = next; } }).commit(operation.terms.protocol.jobId, projected ? { signedProjection: p.agreement.signedProjection } : {})) }; }
     catch (error) {
       if (isSessionGone(error)) throw error;
       return { reason: `the seller's commit answer could not be replayed (${error instanceof SellerRefusedError ? 'refused' : 'unavailable'}: ${String(error?.message ?? error).slice(0, 160)})` };
@@ -1737,7 +1760,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
   // A suspended purchase continues only on an explicit request naming its suspension, after admission and buyer access are checked again.
   function recheck(operation, coords, options = {}) {
     const resume = options.resumeSuspensionId ? { path: null } : null;
-    return explicitResumeScope.run(resume, () => recheckOnce(operation, coords, options, resume));
+    return explicitResumeScope.run(resume, () => asReadbackReplay(() => recheckOnce(operation, coords, options, resume)));
   }
   async function recheckOnce(operation, coords, { resumeSuspensionId } = {}, resume = null) {
     assertPurchaseOpen();
@@ -1752,7 +1775,9 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     if (resumeSuspensionId) {
       const suspension = ops.get(operation.accountId, operation.id)?.state?.protocol?.sellerSuspension;
       createSellerRequestRecords({ db, ops, transaction, holder: { get: () => operation, set: (row) => { operation = row; } }, now, hostStop }).resume(resumeSuspensionId);
-      if (suspension?.id === resumeSuspensionId && EFFECT_ROUTE_PATHS.has(suspension.path)) resume.path = suspension.path;
+      // A keyless seller transport signs no resume proof: its held route is replayed with the stored bytes and no proof.
+      const proofSigned = !isKeylessBoundary(sellerTransport?.effectBoundary);
+      if (proofSigned && suspension?.id === resumeSuspensionId && EFFECT_ROUTE_PATHS.has(suspension.path)) resume.path = suspension.path;
     } else {
       const stored = ops.get(operation.accountId, operation.id);
       if (stored?.state?.protocol?.sellerSuspension) return stored;
