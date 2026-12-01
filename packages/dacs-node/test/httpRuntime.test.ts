@@ -557,4 +557,87 @@ describe("authenticated HTTP listener and durable client", () => {
       retryable: false,
     } satisfies Partial<DacsHttpTransportError>));
   });
+
+  it("rejects HTTP message timeouts outside the 32-bit timer range before arming a timer", async () => {
+    const directory = root();
+    const buyerDatabase = await open(join(directory, "buyer.sqlite"), BUYER, "buyer");
+    const sellerDatabase = await open(join(directory, "seller.sqlite"), SELLER, "seller");
+    const outbox = buyerDatabase.createHttpOutboxStore();
+    const fetchImpl = vi.fn(async () => {
+      throw new Error("fetch must not run");
+    });
+    const clientOptions = {
+      endpoint: "http://127.0.0.1:1/dacs-transport/v1/messages",
+      authority: BUYER,
+      outbox,
+      resolveIdentity: identityResolver(),
+      workerId: "buyer-timer-worker",
+      fetch: fetchImpl,
+      leaseDurationMs: 2_147_483_648,
+    };
+    for (const requestTimeoutMs of [0, -1, 1.5, 2_147_483_648, Number.NaN]) {
+      expect(() => createDacsHttpMessageClientV1({
+        ...clientOptions,
+        requestTimeoutMs,
+      })).toThrow(TypeError);
+    }
+    const serverOptions = endpointOptions(
+      sellerDatabase,
+      async () => ({ disposition: "accepted" as const }),
+    );
+    for (const requestTimeoutMs of [0, -1, 1.5, 2_147_483_648, Number.NaN]) {
+      await expect(startDacsHttpMessageServerV1({
+        ...serverOptions,
+        hostname: "127.0.0.1",
+        port: 0,
+        requestTimeoutMs,
+      })).rejects.toThrow(TypeError);
+    }
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it("keeps a ceiling HTTP timeout from collapsing into an immediate abort", async () => {
+    const buyerDatabase = await open(join(root(), "buyer.sqlite"), BUYER, "buyer");
+    const outbox = buyerDatabase.createHttpOutboxStore();
+    let abortedAfterWait: boolean | undefined;
+    const client = createDacsHttpMessageClientV1({
+      endpoint: "http://127.0.0.1:1/dacs-transport/v1/messages",
+      authority: BUYER,
+      outbox,
+      resolveIdentity: identityResolver(),
+      workerId: "buyer-ceiling-worker",
+      requestTimeoutMs: 2_147_483_647,
+      leaseDurationMs: 2_147_483_648,
+      fetch: async (_input, init) => {
+        await new Promise((resolve) => setTimeout(resolve, 30));
+        abortedAfterWait = init.signal?.aborted;
+        return new Response(null, { status: 503 });
+      },
+    });
+    const signed = await proposal(await outbox.readTime(), 21);
+    await expect(client.send(signed)).rejects.toMatchObject({
+      reasonCode: "response-ambiguous",
+    });
+    expect(abortedAfterWait).toBe(false);
+
+    const sellerDatabase = await open(join(root(), "seller.sqlite"), SELLER, "seller");
+    const ceiling = await startDacsHttpMessageServerV1({
+      ...endpointOptions(
+        sellerDatabase,
+        async () => ({ disposition: "accepted" as const }),
+      ),
+      hostname: "127.0.0.1",
+      port: 0,
+      requestTimeoutMs: 2_147_483_647,
+    });
+    servers.push(ceiling);
+    expect(ceiling.server.requestTimeout).toBe(2_147_483_647);
+    const response = await fetch(ceiling.endpoint, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: "{}",
+    });
+    expect(response.status).not.toBe(408);
+    await response.arrayBuffer();
+  });
 });

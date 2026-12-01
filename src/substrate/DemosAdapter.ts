@@ -80,11 +80,15 @@ const WRITE_ONCE_VISIBILITY_TIMEOUT_MS = 120_000;
 const WRITE_ONCE_VISIBILITY_POLL_MS = 500;
 const DAHR_INCLUSION_TIMEOUT_MS = 120_000;
 const DAHR_INCLUSION_POLL_MS = 500;
+// setTimeout fires after 1 ms for any delay above 2^31 - 1.
+const MAX_TIMER_DELAY_MS = 2_147_483_647;
 const STORAGE_SEARCH_PAGE_SIZE = 100;
 const STORAGE_SEARCH_MAX_PAGES = 100;
 const RECEIPT_HISTORY_PAGE_SIZE = 100;
 const RECEIPT_HISTORY_MAX_PAGES = 100;
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+const isTimerDelay = (value: number): boolean =>
+  Number.isSafeInteger(value) && value >= 1 && value <= MAX_TIMER_DELAY_MS;
 const exactJsonHash = (value: Record<string, unknown>): string =>
   sha256Hex(canonicalize(value));
 
@@ -611,6 +615,14 @@ export class DemosAdapter implements SubstrateAdapter {
       return Promise.reject(
         timeoutFailure?.() ??
           this.fail(ctx, "timeout", `anchor timed out during ${stage}`),
+      );
+    }
+    // Refuse before setTimeout: a delay above 2^31 - 1 is clamped to 1 ms.
+    if (!isTimerDelay(remaining)) {
+      return Promise.reject(
+        new RangeError(
+          `anchor timer delay must be an integer from 1 to ${MAX_TIMER_DELAY_MS}`,
+        ),
       );
     }
 
@@ -3113,8 +3125,10 @@ export class DemosAdapter implements SubstrateAdapter {
     ) {
       throw new RangeError(`invalid anchor completion: ${String(completion)}`);
     }
-    if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
-      throw new RangeError("anchor timeoutMs must be a positive finite number");
+    if (!isTimerDelay(timeoutMs)) {
+      throw new RangeError(
+        `anchor timeoutMs must be an integer from 1 to ${MAX_TIMER_DELAY_MS}`,
+      );
     }
     if (!Number.isFinite(pollMs) || pollMs <= 0) {
       throw new RangeError("anchor pollMs must be a positive finite number");

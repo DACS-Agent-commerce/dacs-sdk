@@ -36,6 +36,14 @@ export function settleOnAbort(pending, signal, discardLate = () => {}) {
 }
 
 const unavailable = (message, cause) => Object.assign(new OutboundError('unavailable', message), { cause });
+// Same contract as the seller fetchBoundedJson guard. 120_000 also stays under
+// the 2^31-1 ceiling, where setTimeout would otherwise fire after 1 ms.
+const MAX_OUTBOUND_TIMEOUT_MS = 120_000;
+const CANONICAL_CONTENT_LENGTH = /^(0|[1-9][0-9]*)$/;
+const invalidTimeout = (cause) => Object.assign(
+  new OutboundError('invalid', 'request timeout must be a positive bounded integer'),
+  cause === undefined ? {} : { cause },
+);
 
 // Every exit reports one shape: the caller's abort reason first, then this
 // request's own timeout, else the failure found at that exit.
@@ -49,7 +57,7 @@ function settled({ signal, timeout }, error) {
 // the request open.
 async function readCapped(response, maxBytes, stop, cancellation) {
   const declared = response.headers.get('content-length');
-  if (declared !== null && Number(declared) > maxBytes) {
+  if (declared !== null && (!CANONICAL_CONTENT_LENGTH.test(declared) || Number(declared) > maxBytes)) {
     cancelResponseBody(response);
     throw new OutboundError('invalid', 'response exceeds byte limit');
   }
@@ -82,10 +90,17 @@ export async function fetchBoundedJson(url, { fetchImpl = globalThis.fetch, meth
   if (!Number.isSafeInteger(maxBytes) || maxBytes <= 0 || maxBytes > 10_000_000) {
     throw new OutboundError('invalid', 'request byte limit must be an integer from 1 to 10000000');
   }
+  if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > MAX_OUTBOUND_TIMEOUT_MS) throw invalidTimeout();
   const target = new URL(url);
   if (expectedOrigin && target.origin !== expectedOrigin) throw new OutboundError('invalid', 'request left the configured origin');
   signal?.throwIfAborted();
-  const stop = { signal, timeout: AbortSignal.timeout(timeoutMs) };
+  let timeout;
+  try {
+    timeout = AbortSignal.timeout(timeoutMs);
+  } catch (error) {
+    throw invalidTimeout(error);
+  }
+  const stop = { signal, timeout };
   const cancellation = signal ? AbortSignal.any([stop.timeout, signal]) : stop.timeout;
   let response;
   try {

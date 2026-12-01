@@ -1,15 +1,24 @@
 import { admitRawJson } from '@kynesyslabs/dacs';
 
+// setTimeout fires after 1 ms for any delay above 2^31 - 1.
+const MAX_TIMER_MS = 2_147_483_647;
+
 /** Resolve a provider within fixed read limits; throws its error or resolver-timeout.
- * The provider receives a cancellation signal, aborted on every exit. */
+ * The provider receives a cancellation signal, aborted on every exit.
+ * `limits.timeoutMs` must be an integer from 1 to 2^31 - 1; anything else throws
+ * TypeError before a timer is armed or the provider is called. */
 export async function resolveWithDeadline(provider, limits) {
+  const timeoutMs = limits?.timeoutMs;
+  if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > MAX_TIMER_MS) {
+    throw new TypeError(`timeoutMs must be an integer from 1 to ${MAX_TIMER_MS}`);
+  }
   const controller = new AbortController();
   let timer;
   const deadline = new Promise((_, reject) => {
     timer = setTimeout(() => {
       reject(new Error('resolver-timeout'));
       controller.abort();
-    }, limits.timeoutMs);
+    }, timeoutMs);
   });
   try {
     return await Promise.race([

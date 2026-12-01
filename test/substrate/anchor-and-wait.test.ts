@@ -670,6 +670,38 @@ describe("DemosAdapter.anchorAndWait", () => {
     expect(raw.storagePrograms.sign).not.toHaveBeenCalled();
   });
 
+  it("rejects anchor timeouts outside the 32-bit timer range before any timer or write", async () => {
+    const { adapter, raw } = await makeAdapter();
+    const spy = vi.spyOn(globalThis, "setTimeout");
+
+    for (const timeoutMs of [0, -1, 1.5, 2_147_483_648, Number.NaN]) {
+      await expect(
+        adapter.anchorAndWait("bad-timeout", {}, { timeoutMs, pollMs: 1 }),
+      ).rejects.toThrow(
+        /anchor timeoutMs must be an integer from 1 to 2147483647/,
+      );
+    }
+
+    expect(spy).not.toHaveBeenCalled();
+    expect(raw.storagePrograms.sign).not.toHaveBeenCalled();
+    spy.mockRestore();
+
+    const ceiling = vi.spyOn(globalThis, "setTimeout");
+    await expect(
+      adapter.anchorAndWait(
+        "ceiling-timeout",
+        { value: 1 },
+        { completion: "accepted", timeoutMs: 2_147_483_647, pollMs: 1 },
+      ),
+    ).resolves.toMatchObject({ state: "accepted" });
+    const delays = ceiling.mock.calls.map((call) => call[1]);
+    expect(delays.length).toBeGreaterThan(0);
+    expect(delays.every((delay) =>
+      typeof delay === "number" && Number.isSafeInteger(delay) &&
+      delay >= 1 && delay <= 2_147_483_647)).toBe(true);
+    ceiling.mockRestore();
+  });
+
   it("does not turn an indeterminate owner-bound lookup into a create", async () => {
     const { adapter, raw } = await makeAdapter();
     vi.mocked(adapter.resolveAnchorByName).mockResolvedValue({
