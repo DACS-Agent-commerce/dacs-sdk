@@ -106,7 +106,8 @@ for (const send of [nativeSend, anchorSend]) {
     const result = await w.session.wallet.request(request);
     assert.equal(result.error?.code, 'payload_mismatch', name + JSON.stringify(result)); assert.equal(w.signsInsideSign, 0, name + ': no inner signature');
   }
-  Demos.prototype.sign.mock.mockImplementation(signingPreimage(original, hash => `demos-tx:v1:7:${hash}`));
+  // demosdk 4.0.17 and later already pass the domain form into crypto.sign. Prefix only a bare hash.
+  Demos.prototype.sign.mock.mockImplementation(signingPreimage(original, hash => /^demos-tx:v1:7:[0-9a-f]{64}$/.test(hash) ? hash : `demos-tx:v1:7:${hash}`));
   await w.session.wallet.request(request);
   assert.equal(w.signsInsideSign, 1, 'the exact domain-separated hash is signed');
   assert.ok(w.innerSigns.some(message => /^demos-tx:v1:7:[0-9a-f]{64}$/.test(Buffer.from(message).toString('utf8'))), 'the inner signature covers the domain-separated preimage');
