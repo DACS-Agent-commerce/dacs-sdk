@@ -4,13 +4,13 @@ import type { SettleResult } from "../../src/agent/runSessionCore.js";
 import {
   TERMINAL_INCLUDED,
   payDemSettleCore,
-  payDemSettle,
   type DemosNativeClient,
   type DemosTransferResult,
   type PayDemRail,
   type PayDemSettlementReconcile,
   type PayDemSettlementRecoveryContext,
 } from "../../src/rails/payDem.js";
+import { unsafeInMemoryPayDemSettle as payDemSettle } from "../support/unsafeInMemoryPayDemSettle.js";
 import {
   createIdempotencyStore,
   createInMemorySettlementLog,

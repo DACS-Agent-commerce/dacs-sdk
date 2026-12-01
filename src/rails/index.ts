@@ -343,10 +343,15 @@ export {
   type DacsX402BuyerEvmChallengeClientConfig,
 } from "./x402BuyerDacsEvm.js";
 export {
+  assertDurableSettlementLog,
   createIdempotencyStore,
   createInMemorySettlementLog,
+  isReplayGuardedSettlementPhase,
+  readGuardedSettlementLog,
   settlementBindingHash,
   settlementKey,
+  type GuardedSettlementRead,
+  type ReadableSettlementLog,
   type SettlementBinding,
   type SettlementEffectFence,
   type SettlementIdempotencyStore,

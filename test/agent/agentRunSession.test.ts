@@ -40,6 +40,7 @@ import {
 import type { SubstrateAdapter } from "../../src/substrate/SubstrateAdapter.js";
 import { x402Settle, type X402Rail } from "../../src/rails/x402.js";
 import { payDemSettle, type PayDemRail } from "../../src/rails/payDem.js";
+import { durableSettlementLog } from "../support/durableSettlementLog.js";
 import { verifySettlementEvidence } from "../../src/agent/verifySettlementEvidence.js";
 
 // Regression for #71: the PUBLIC Agent.runSession() path must wire the #41
@@ -542,9 +543,11 @@ describe("Agent.runSession wires the #41 listing verifier (public surface)", () 
       }),
     );
     const rail: PayDemRail = { address: buyerDid, settle: transfer };
+    const settlementLog = durableSettlementLog();
 
     await expect(
       agent.runSession(ref, {
+        settlementLog,
         terms: {
           price: {
             amount: "1",
@@ -555,7 +558,7 @@ describe("Agent.runSession wires the #41 listing verifier (public surface)", () 
           deliveryPhase: "deliver-attested-payload",
           deliveryFormat: "application/json",
         },
-        settle: payDemSettle(rail, { network: "demos:testnet" }),
+        settle: payDemSettle(rail, { network: "demos:testnet" }, { settlementLog }),
       }),
     ).resolves.toMatchObject({ outcome: "completed" });
     expect(transfer).toHaveBeenCalledOnce();

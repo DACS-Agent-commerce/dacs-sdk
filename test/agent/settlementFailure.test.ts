@@ -3,7 +3,8 @@ import { readFileSync } from "node:fs";
 import { describe, expect, it, vi } from "vitest";
 
 import { createPayDemExecutionAuthority } from "../../src/rails/payDemExecutionAuthority.js";
-import { payDemSettle, payDemSettleCore } from "../../src/rails/payDem.js";
+import { payDemSettleCore } from "../../src/rails/payDem.js";
+import { unsafeInMemoryPayDemSettle as payDemSettle } from "../support/unsafeInMemoryPayDemSettle.js";
 
 import type { SettleResult } from "../../src/agent/runSessionCore.js";
 import {

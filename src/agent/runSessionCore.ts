@@ -79,6 +79,13 @@ import {
 } from "../artifacts/validators.js";
 import { identityBundleHash } from "../identity/index.js";
 import { deriveX402ReceiptCommitment } from "../seller/x402Receipt.js";
+import {
+  isReplayGuardedSettlementPhase,
+  readGuardedSettlementLog,
+  settlementKey,
+  type GuardedSettlementRead,
+  type ReadableSettlementLog,
+} from "../rails/idempotency.js";
 
 type SessionSettlementEvidence =
   | LegacySettlementEvidence
@@ -315,8 +322,21 @@ export interface SessionDeps {
    * `runSessionCore` deliberately does not call the ordinary `settle` seam under
    * an unresolved SessionStore intent because it cannot assume every implementation
    * is restart-safe.
+   *
+   * Pay-DEM and ERC-20 additionally require {@link settlementLog}. Resume reads
+   * that log before this callback and will not invoke it when a record is
+   * already persisted, so a restarted session cannot re-sign or rebroadcast.
    */
   resumeSettlement?: (req: SettleRequest) => Promise<SettleResult>;
+  /**
+   * Durable settlement log for pay-DEM (`pay-dem`) and direct ERC-20
+   * (`pay-evm-erc20`). Required before those phases may sign or broadcast.
+   * A missing, process-local, or unreadable log fails closed. When a record
+   * is already persisted, resume and a fresh retry return that outcome or
+   * refuse, and do not call `settle` / `resumeSettlement`. x402 does not
+   * consult this log.
+   */
+  settlementLog?: ReadableSettlementLog;
   /**
    * Optional current DACS-2 Vet producer. It returns an already finalized,
    * independently readable record plus its authenticated CORE §5.1 receipt.
@@ -2013,6 +2033,38 @@ function captureSessionDeps(input: SessionDeps): Readonly<SessionDeps> {
     ),
     trustListing: trustListing as boolean | undefined,
     sessionStore,
+    settlementLog: captureOptionalSettlementLog(
+      stableDataProperty(input, "settlementLog", "deps.settlementLog"),
+    ),
+  });
+}
+
+function captureOptionalSettlementLog(value: unknown): ReadableSettlementLog | undefined {
+  if (value === undefined) return undefined;
+  if (value === null || typeof value !== "object" || nodeTypes.isProxy(value)) {
+    throw new DacsError("settlementLog must be a stable object");
+  }
+  const source = value as ReadableSettlementLog;
+  const durability = stableDataProperty(
+    source,
+    "durability",
+    "deps.settlementLog.durability",
+  );
+  if (durability !== undefined && durability !== "durable" && durability !== "memory") {
+    throw new DacsError("settlementLog durability is invalid");
+  }
+  const readOutcome = source.readOutcome === undefined
+    ? undefined
+    : stableDataMethod<NonNullable<ReadableSettlementLog["readOutcome"]>>(
+        source,
+        "readOutcome",
+        "deps.settlementLog.readOutcome",
+      );
+  return Object.freeze({
+    ...(durability === undefined
+      ? {}
+      : { durability: durability as "durable" | "memory" }),
+    ...(readOutcome === undefined ? {} : { readOutcome }),
   });
 }
 
@@ -4378,17 +4430,41 @@ async function runSessionCoreWithFence(
     );
   };
 
+  const readReplayGuard = async (
+    request: SettleRequest,
+  ): Promise<GuardedSettlementRead | undefined> => {
+    if (!isReplayGuardedSettlementPhase(request.phase)) return undefined;
+    try {
+      return await readGuardedSettlementLog(
+        deps.settlementLog,
+        settlementKey(request.rail, request.jobId, request.phaseIndex ?? 0),
+        request.phase,
+      );
+    } catch (cause) {
+      throw new CounterpartyError(
+        `settlement for ${jobId} requires a readable durable SettlementLog; refusing to sign or broadcast`,
+        { cause },
+      );
+    }
+  };
+
+  const reusePersistedSettlement = (
+    guarded: Exclude<GuardedSettlementRead, { status: "absent" }>,
+  ): SettleResult => {
+    if (guarded.status === "outcome" &&
+        guarded.result.payee === settleRequest.expectedPayee) {
+      return guarded.result;
+    }
+    throw new CounterpartyError(
+      `settlement for ${jobId} has a persisted pay-DEM or ERC-20 record; refusing to re-sign or rebroadcast`,
+    );
+  };
+
   const recoverRailOutcome = async (
     label: string,
     prior?: LegacyDurableSettlementOutcome | DurableSettlementOutcome,
     persist = true,
   ): Promise<DurableSettlementOutcome> => {
-    if (!deps.resumeSettlement) {
-      throw new CounterpartyError(
-        `settlement for ${jobId} requires authenticated rail reconciliation (${label}); ` +
-          "resumeSettlement is required to reconcile it",
-      );
-    }
     let priorAttempts: SettlementRecoveryAttempt[] = [];
     if (store) {
       const durable = await store.load(jobId);
@@ -4416,16 +4492,29 @@ async function runSessionCoreWithFence(
       ...(priorAttempts.length > 0 ? { priorAttempts } : {}),
     };
     await fence.assertCurrent();
+    const guarded = await readReplayGuard(recoveryRequest);
     const recovered = snapshotSettleResult(
-      await deps.resumeSettlement(
-        deepFreezeJson(
-          snapshotCanonicalJson(
-            recoveryRequest,
-            "settlement recovery request",
-          ),
-        ),
-      ),
-      "settlement recovery",
+      guarded !== undefined && guarded.status !== "absent"
+        ? reusePersistedSettlement(guarded)
+        : await (async () => {
+            if (!deps.resumeSettlement) {
+              throw new CounterpartyError(
+                `settlement for ${jobId} requires authenticated rail reconciliation (${label}); ` +
+                  "resumeSettlement is required to reconcile it",
+              );
+            }
+            return deps.resumeSettlement(
+              deepFreezeJson(
+                snapshotCanonicalJson(
+                  recoveryRequest,
+                  "settlement recovery request",
+                ),
+              ),
+            );
+          })(),
+      guarded !== undefined && guarded.status === "outcome"
+        ? "durable settlement log"
+        : "settlement recovery",
     );
     validateSettlementResultBinding(
       recovered,
@@ -4592,13 +4681,18 @@ async function runSessionCoreWithFence(
           settlement = await recoverRailOutcome("unresolved settlement intent");
         } else {
           await fence.assertCurrent();
+          const guarded = await readReplayGuard(settleRequest);
           const pay = snapshotSettleResult(
-            await deps.settle(
-              deepFreezeJson(
-                snapshotCanonicalJson(settleRequest, "settlement request"),
-              ),
-            ),
-            "settlement rail",
+            guarded !== undefined && guarded.status !== "absent"
+              ? reusePersistedSettlement(guarded)
+              : await deps.settle(
+                  deepFreezeJson(
+                    snapshotCanonicalJson(settleRequest, "settlement request"),
+                  ),
+                ),
+            guarded !== undefined && guarded.status === "outcome"
+              ? "durable settlement log"
+              : "settlement rail",
           );
           validateSettlementResultBinding(pay, settleRequest, "settlement rail");
           // Defense in depth (independent of the rail): a settlement is only a

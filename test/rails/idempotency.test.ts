@@ -2,6 +2,7 @@ import { describe, expect, test, vi } from "vitest";
 
 import type { SettleRequest, SettleResult } from "../../src/agent/runSessionCore.js";
 import { evmErc20Settle, type EvmErc20Rail } from "../../src/rails/evmErc20.js";
+import { durableSettlementLog } from "../support/durableSettlementLog.js";
 import {
   createIdempotencyStore,
   createInMemorySettlementLog,
@@ -695,27 +696,24 @@ describe("evmErc20Settle bridge threads the idempotency key (#43 repro)", () => 
 
   test("direct EVM bridge rejects a destination mismatch before transfer", async () => {
     const rail = countingRail();
-    expect(() =>
-      evmErc20Settle(rail, cfg)({ ...req, expectedPayee: "0xother" }),
-    ).toThrow(/destination mismatch/);
+    const settle = evmErc20Settle(rail, cfg, { settlementLog: durableSettlementLog() });
+    await expect(settle({ ...req, expectedPayee: "0xother" }))
+      .rejects.toThrow(/destination mismatch/);
     expect(rail.transferCalls).toBe(0);
   });
 
-  test("SAFE BY DEFAULT: twice with the same request → one transfer (no opt-in store needed)", async () => {
+  test("missing durable SettlementLog fails closed before transfer", () => {
     const rail = countingRail();
-    const settle = evmErc20Settle(rail, cfg); // no store supplied — default is safe
-    const a = await settle(req);
-    const b = await settle(req);
-    expect(rail.transferCalls).toBe(1); // the bug (2 transfers) is gone by default
-    expect(b).toEqual(a);
+    expect(() => evmErc20Settle(rail, cfg)).toThrow(/durable SettlementLog/);
+    expect(rail.transferCalls).toBe(0);
   });
 
-  test("an injected durable store dedupes across bridge instances (cross-resume)", async () => {
+  test("a durable log dedupes across bridge instances (cross-resume)", async () => {
     const rail = countingRail();
-    const store = createIdempotencyStore(createInMemorySettlementLog());
-    // Two SEPARATE bridge instances sharing one durable store (a fresh-process resume).
-    await evmErc20Settle(rail, cfg, { store })(req);
-    const b = await evmErc20Settle(rail, cfg, { store })(req);
+    const settlementLog = durableSettlementLog();
+    // Two SEPARATE bridge instances sharing one durable log (a fresh-process resume).
+    await evmErc20Settle(rail, cfg, { settlementLog })(req);
+    const b = await evmErc20Settle(rail, cfg, { settlementLog })(req);
     expect(rail.transferCalls).toBe(1);
     expect(b.txHash).toBe("0x1");
   });
