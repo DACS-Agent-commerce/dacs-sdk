@@ -1121,8 +1121,13 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     if (contentHash(agreement) !== session.agreementHash) throw new SellerAgentError('agreement_substituted', 'anchored Agreement differs from the one the seller contributed to');
     // A payment is accepted only when included before the Agreement's deadline, so a first commitment at or after it could never be paid.
     // Work already retained (an attempt, a publication request or the commitment) is finished or read back as before.
-    if (!session.commitment && session.commitCreatedAt === undefined && !session.signatureCommitmentAttempt && !session.commitmentPublishAsked
-        && now() >= agreement.terms.deadline) throw new SellerAgentError('agreement_deadline_passed', 'the Agreement deadline has passed, so no payment for it could be accepted', 409);
+    // Signature readiness is awaited after the first reading. Read the clock again once it resolves, still before any retain or stamp:
+    // a wait that crosses the deadline must not publish a commitment no payment can accept.
+    const refuseStaleFirstCommitment = () => {
+      if (!session.commitment && session.commitCreatedAt === undefined && !session.signatureCommitmentAttempt && !session.commitmentPublishAsked
+          && now() >= agreement.terms.deadline) throw new SellerAgentError('agreement_deadline_passed', 'the Agreement deadline has passed, so no payment for it could be accepted', 409);
+    };
+    refuseStaleFirstCommitment();
     // Retain public proof only after ordinary native authentication, before any
     // commitment effect. Restart can reauthenticate it without buyer authority.
     if (native && projection !== undefined) session.agreementSignedProjection = structuredClone(projection);
@@ -1130,10 +1135,13 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
       try { await signatureCommitmentReady(); }
       catch(cause) { throw new SellerAgentError('signature_connection_unavailable', 'early commitment connection reservation is unavailable', 503,{cause}); }
     }
+    refuseStaleFirstCommitment();
     if (!nativeArtifactAnchor && durable?.hasAnchor(finalityCommitmentAddress(jobId))) await durable.reconcileAnchor(`anchor:${finalityCommitmentAddress(jobId)}`, anchors, { record: !noLocalWrites });
     // Older retained attempts have no publication marker. Their CREATE may
     // already have been asked for, so require the same proof as a new send.
     if (nativeArtifactAnchor) session.commitmentPublishAsked ??= session.commitCreatedAt !== undefined;
+    // The publication marker above is not retained work. A first commitment is still unstamped, so the deadline applies to the time about to be written.
+    refuseStaleFirstCommitment();
     // A retained commitment keeps the time it finalized at. A new publication,
     // including a retry that signed no CREATE, is provisionally time-stamped
     // now: the SDK checks notBefore/notAfter against the current clock.
