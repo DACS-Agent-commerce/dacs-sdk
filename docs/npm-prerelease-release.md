@@ -37,10 +37,16 @@ high or critical on a direct dependency of the consumer fails the job even when
 the baseline lists it. The `verify` job, which has a 120-minute limit and no
 environment, OIDC token or secret, requires a clean build tree, builds core, the
 host and the generator, then runs conformance, types, the suites of all five
-packages and the release-gate regressions (`release:test`). The publish job needs
+packages, `release:policy` and `release:smoke`, and the release-gate regressions
+(`release:test`). `release:policy` refuses a publishable workspace package that
+is missing from `scripts/release-policy.json`, has a public export the policy
+does not require, or is not built, typechecked and covered by an offline test
+in this job. `release:smoke` packs each publishable package with `--ignore-scripts`
+and imports every packed public export. The publish job needs
 the `verify` job, so none of those suites runs inside its 45-minute limit. The
-publish job installs a pinned release toolchain without a dependency cache,
-requires a clean build tree and builds again. It creates the release set twice
+publish job installs a pinned release toolchain without a dependency cache and
+with `--ignore-scripts`, requires a clean build tree and builds again. It creates
+the release set twice
 with `--strict`, which refuses unless all five packages are releasable at the
 planned version and each package's internal dependencies come earlier in the
 order below. Before its publish step it uploads, as an artifact named for the
@@ -117,7 +123,10 @@ and the run ends 40 minutes after it starts or 2 minutes before the job's
   `registry_unavailable`, investigate the others first.
 
 Only `npm publish` gets credentials: the job's setup-node configuration with the
-first-release token or, later, trusted publishing. Every other release npm
+first-release token or, later, trusted publishing. That publish passes
+`--ignore-scripts`. The release-set verifier checks every packed file, compiled
+packages included, against the policy allow-list and requires every export
+target before upload. Every other release npm
 command runs without token, auth or password variables and with
 `npm_config_userconfig=/dev/null`. `ENEEDAUTH`, `E401` or `E403` in the cause of
 `publish_outcome_unknown` means npm could not authenticate: complete the

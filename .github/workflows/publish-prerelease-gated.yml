@@ -72,6 +72,9 @@ jobs:
         with:
           node-version: "22.21.1"
 
+      # Install scripts stay enabled so the offline suites can load native
+      # dependencies such as better-sqlite3. The publish job installs with
+      # --ignore-scripts and never runs these suites.
       - name: Install exact source lock
         run: npm ci
 
@@ -107,6 +110,12 @@ jobs:
         env:
           DACS_SELLER_SMOKE_DIR: ${{ runner.temp }}/dacs-seller-consumer
         run: npm run seller:test
+
+      - name: Validate release policy against publishable packages
+        run: npm run release:policy
+
+      - name: Smoke packed public exports
+        run: npm run release:smoke
 
       - name: Test release gate regressions
         run: npm run release:test
@@ -149,8 +158,10 @@ jobs:
           git merge-base --is-ancestor "$GITHUB_SHA" origin/main
           node -e 'const fs=require("node:fs"); const {packages}=JSON.parse(fs.readFileSync("scripts/release-policy.json")); const manifests=packages.map(p=>JSON.parse(fs.readFileSync(p.directory+"/package.json"))); if(manifests.some(p=>p.version!==process.argv[1]||p.publishConfig?.access!=="public"||p.publishConfig?.provenance!==true)) process.exit(1)' "$version"
 
+      # No test suite runs here, so dependency lifecycle scripts stay off.
+      # Publication itself also passes --ignore-scripts.
       - name: Install exact source lock
-        run: npm ci
+        run: npm ci --ignore-scripts --no-audit --no-fund
 
       - name: Require a clean build tree
         run: |

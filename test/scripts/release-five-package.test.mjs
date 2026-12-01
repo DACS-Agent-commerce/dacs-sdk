@@ -213,6 +213,19 @@ test("the preparation release set reports private or absent packages not ready a
   assert.deepEqual(Object.keys(run.provenance.packages), [CORE, HOST, GENERATOR]);
 });
 
+test("a compiled tarball cannot ship a file outside the allow-list", { timeout: 150_000 }, () => {
+  const root = releaseFixture();
+  const manifestPath = join(root, "packages/dacs-node/package.json");
+  const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
+  manifest.files = [...manifest.files, "LEAK.txt"];
+  writeFileSync(manifestPath, JSON.stringify(manifest));
+  writeFileSync(join(root, "packages/dacs-node/LEAK.txt"), "outside the allow-list\n");
+  const run = releaseSet(root, { strict: false });
+  assert.notEqual(run.status, 0);
+  assert.match(run.output, /outside allow-list: LEAK.txt/);
+  assert.equal(run.provenance, undefined);
+});
+
 test("the preparation release set still fails on a package that is neither private nor absent", { timeout: 150_000 }, () => {
   const run = releaseSet(releaseFixture({ changes: { [CLIENT]: { license: "UNLICENSED" } } }), { strict: false });
   assert.notEqual(run.status, 0);
