@@ -13,6 +13,8 @@ const UNAVAILABLE = Object.freeze({ result: 503, response: 'TEST-unavailable', r
 const NOT_YET_KNOWN = Object.freeze({ result: 200, response: { state: 'unknown' }, require_reply: false, extra: '' });
 // A transaction read of the seeded hash: the node's not-found answer.
 const NOT_FOUND = Object.freeze({ result: 400, response: 'error', require_reply: false, extra: null });
+// The numeric block-0 read the recovery's binder makes, which takes only the exact identity envelope (`extra: ''`).
+const identityBlock = (chainIdentity) => ({ result: 200, response: { number: 0, status: 'confirmed', hash: chainIdentity }, require_reply: false, extra: '' });
 
 const callOf = (row) => row.body?.params?.[0];
 
@@ -21,16 +23,19 @@ const callOf = (row) => row.body?.params?.[0];
  * the anchor's read of it is passive, over a node reply installed in front of `world.node.reply`. The reply accepts the next
  * broadcast without applying it, answers the first status read of its hash with a node error and every later one as not yet
  * known, answers a transaction read of the hash as not found, and passes every other request to the reply before it; it stays
- * installed. Checks the seeding: one transmission within 5,000 ms whose first status read got the error, the anchor's intent
+ * installed. Once the publish is done it also answers the numeric block-0 identity read in the exact envelope the recovery's
+ * binder requires, so the one resend can run. Checks the seeding: one transmission within 5,000 ms whose first status read got the error, the anchor's intent
  * `issued` with the hash, the transport's row `broadcast-accepted` with an accepted storage-write submission and no resend, the
  * account nonce one below the CREATE's, and no recovery row. Needs `world.session` (set by `world.finalize()`).
  * Resolves `{ hash, logicalAddress }`.
  */
 export async function seedPendingCreate(world, input) {
   const { node, session } = world, previous = node.reply;
-  let hash = null, statusReads = 0, firstStatus = null;
+  let hash = null, statusReads = 0, firstStatus = null, seeded = false;
+  const chainIdentity = world.stages.binding.profile.chainIdentity;
   node.reply = (row) => {
     const call = callOf(row);
+    if (seeded && call?.message === 'getBlockByNumber' && call.data?.blockNumber === 0) return jsonResponse(identityBlock(chainIdentity));
     if (call?.extra === 'broadcastTx' && hash === null) {
       hash = call.data.response.data.transaction.hash;
       return jsonResponse(ok({ hash }));
@@ -46,6 +51,7 @@ export async function seedPendingCreate(world, input) {
   const broadcasts = node.broadcasts.length, started = performance.now();
   await world.port.artifactAnchor.publish({ ...input, authorizeSigning: () => true, operationClass: 'job-create', currentAuthorization: () => true });
   const elapsed = performance.now() - started;
+  seeded = true;
 
   assert.equal(node.broadcasts.length - broadcasts, 1, 'the seeded CREATE was transmitted once');
   assert.ok(elapsed < SEED_DEADLINE_MS, `the seeding took ${elapsed} ms`);

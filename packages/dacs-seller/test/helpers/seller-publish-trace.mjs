@@ -3,6 +3,7 @@
 // test's own marks. In a direct world it also sees each authority read the host's stages make, each stop check and each
 // test-owned current-authorization check, and classes each call of the seller's signer by its site.
 import assert from 'node:assert/strict';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { sha256Hex } from '@kynesyslabs/dacs';
 import { spyTransactionSignatures } from './seller-node-wallet-world.mjs';
 import { currentPassContext } from '../../../dacs-client/src/wallet/pass-context.mjs';
@@ -30,6 +31,8 @@ const PHASE_AFTER = Object.freeze({ sign: 'confirmTx', 'node:confirmTx': 'broadc
 // The refusals of the anchor's prerequisites, which no row may pass by: the signing-check gate, the nonce lane and qualification.
 const PREREQUISITE_CODES = Object.freeze(['nonce_lane_unavailable', 'deployment_unqualified']);
 const SIGNING_GATE_MESSAGE = 'the wallet cannot check this write right before it signs';
+/** The connection id the stages' local connection reads once the trace has replaced the connection. */
+export const REPLACED_CONNECTION_ID = 'TEST-replaced';
 
 // The file of each stack frame of `stack`, or null for a native frame such as `new Promise (<anonymous>)`.
 const framesOf = (stack) => stack.split('\n').slice(1).map((line) => /\(?((?:file|node):[^()]*?):\d+:\d+\)?$/.exec(line.trim())?.[1] ?? null);
@@ -62,8 +65,11 @@ const deferred = () => { let resolve; const promise = new Promise((done) => { re
  * A new trace. `after(fn)`, when given (a test's `t.after`), runs `fn` when the test ends; a held read's release is registered
  * with it. Its members:
  * - `events()`: the log so far, a new array of strings in log order: `mark:<name>`, `node:<message>`, `pay:<message>`, `sign`,
- *   `approve`, `settle`, the read classes `kit-read`, `client-read`, `qualify-read` and `other-read`, `stop`, `ca` and the signer
- *   classes `agent-sign`, `rpc-sign`, `listing-sign`, `vet-sign`, `presentation-sign` and `signer-other`;
+ *   `approve`, `settle`, the read classes `kit-read`, `client-read`, `qualify-read`, `other-read` and `test-read`, `stop`, `ca` and
+ *   the signer classes `agent-sign`, `rpc-sign`, `listing-sign`, `vet-sign`, `presentation-sign` and `signer-other`;
+ * - `asTest(fn)` returns what `fn()` returns (a promise when `fn` is async); every authority read made while it runs, including
+ *   in the promise reactions it starts, is a `test-read` whatever its stack;
+ * - `when(event, callback)` runs `callback()` once, synchronously, right after the next `event` is logged;
  * - `eventDetails()`: a new array as long as `events()`, whose entry `i` is `{ operationId }` for event `i` when it is a `sign`, a
  *   read class or a signer class, and null for any other event. `operationId` is the client pass context's (null outside a pass),
  *   except for `agent-sign`, which runs under no client pass and carries `signature-<sha256 of the bytes signed>`. An `other-read`
@@ -84,21 +90,33 @@ const deferred = () => { let resolve; const promise = new Promise((done) => { re
  *   given function does;
  * - `delegate(port)` returns the frozen port `{ authority, connectionAuthority, artifactAnchor, finalize, close }` a host's
  *   stages are opened over: each `connectionAuthority` call appends its read class, by the first caller frame past the
- *   reader's plumbing, then calls the port's own; the other members are the port's;
+ *   reader's plumbing, then calls the port's own; `authority` has the port's members, except that its `context()` follows
+ *   the connection state; the other members are the port's. Each call starts the connection state over as the port's own;
+ * - `switchConnection()` replaces the connection: from then on the delegate's `authority.context()` is the port's with
+ *   `connectionId: 'TEST-replaced'`; `restoreConnection()` makes it the port's own again. Each throws TypeError when the
+ *   connection is already in the state it moves to;
  * - `baseline()`: the log's length now, the `since` of a later window;
  * - `createWindows(operationId, { since })`: the CREATE pass of `operationId` after `since`, as `{ S, sign, confirmTx, broadcastTx }`,
  *   each the events of that window in order (see `createWindows` below);
+ * - `recoveryWindows(operationId, { since })`: the recovery pass of `operationId` after `since`, as `{ S, confirm, resend }`
+ *   (see `recoveryWindows` below);
  * - `holdKitRead(phase)`: holds the next gated kit read of `phase` (`sign`, `confirmTx` or `broadcastTx`) before it reaches the
  *   port's reader, and returns `{ reached, release }`: `reached` resolves when the read is held, `release()` lets it go;
  * - `finalStopIndex(phase)`: in the log's last CREATE, the index among the phase's `stop` events of the last one before the
  *   phase's effect event, which is the gate's final stop check;
  * - `stopAt(phase, callback, { index })`: runs `callback()` inside the stop call of `phase` with that index, once, before the
- *   stop check answers; `clearStop()` disarms it.
+ *   stop check answers; `clearStop()` disarms it;
+ * - `armed()`: true while a `holdKitRead` hold or a `stopAt` stop waits for its call.
  */
 export function createPublishTrace({ after = null } = {}) {
-  const log = [], details = [], payPredicates = new Set();
-  let held = null, barrier = null;
-  const record = (name, detail = null) => { log.push(name); details.push(detail); };
+  const log = [], details = [], payPredicates = new Set(), testScope = new AsyncLocalStorage(), watchers = [];
+  let held = null, barrier = null, connection = 'port';
+  const record = (name, detail = null) => {
+    log.push(name);
+    details.push(detail);
+    const due = watchers.findIndex((watcher) => watcher.event === name);
+    if (due >= 0) watchers.splice(due, 1)[0].callback();
+  };
   const classOf = (row) => ([...payPredicates].some((predicate) => predicate(row)) ? 'pay' : 'node');
   const isAdmissionRead = (at) => log[at] === 'kit-read' && details[at].operationId === null;
 
@@ -142,7 +160,7 @@ export function createPublishTrace({ after = null } = {}) {
   };
 
   function readAuthority(connectionAuthority, args) {
-    const { name, file } = readClassOf(stackNow());
+    const { name, file } = testScope.getStore() === true ? { name: 'test-read', file: null } : readClassOf(stackNow());
     const operationId = passOperationId(), { phase } = phaseNow();
     record(name, name === 'other-read' ? { operationId, file } : { operationId });
     if (name !== 'kit-read' || operationId === null || held?.phase !== phase) return connectionAuthority(...args);
@@ -170,10 +188,24 @@ export function createPublishTrace({ after = null } = {}) {
     return log.slice(start + 1, finalStop).filter((event) => event === 'stop').length;
   }
 
+  function delegate(port) {
+    connection = 'port';
+    const context = () => (connection === 'port' ? port.authority.context() : { ...port.authority.context(), connectionId: REPLACED_CONNECTION_ID });
+    return Object.freeze({ authority: Object.freeze({ ...port.authority, context }), artifactAnchor: port.artifactAnchor, finalize: port.finalize,
+      close: port.close, connectionAuthority: (...args) => readAuthority(port.connectionAuthority, args) });
+  }
+
+  function moveConnection(from, to, refusal) {
+    if (connection !== from) throw new TypeError(refusal);
+    connection = to;
+  }
+
   return Object.freeze({
     events: () => [...log],
     eventDetails: () => [...details],
     mark: (name) => { record(`mark:${name}`); },
+    asTest: (fn) => testScope.run(true, fn),
+    when: (event, callback) => { watchers.push({ event, callback }); },
     // The replay node records a read synchronously when its intercept is called, so the entries it added are known at once.
     watchNode(node) {
       const intercept = node.intercept;
@@ -194,10 +226,12 @@ export function createPublishTrace({ after = null } = {}) {
     wrapSigner,
     wrapStop,
     wrapCheck: (check) => (...args) => { record('ca'); return check(...args); },
-    delegate: (port) => Object.freeze({ authority: port.authority, artifactAnchor: port.artifactAnchor, finalize: port.finalize, close: port.close,
-      connectionAuthority: (...args) => readAuthority(port.connectionAuthority, args) }),
+    delegate,
+    switchConnection: () => moveConnection('port', 'replaced', 'connection already replaced'),
+    restoreConnection: () => moveConnection('replaced', 'port', 'connection not replaced'),
     baseline: () => log.length,
     createWindows: (operationId, { since }) => createWindows(log, details, operationId, since),
+    recoveryWindows: (operationId, { since }) => recoveryWindows(log, details, operationId, since),
     holdKitRead,
     finalStopIndex,
     stopAt(phase, callback, { index }) {
@@ -205,24 +239,46 @@ export function createPublishTrace({ after = null } = {}) {
       barrier = { phase, callback, index };
     },
     clearStop: () => { barrier = null; },
+    armed: () => held !== null || barrier !== null,
   });
+}
+
+// The pass log of `operationId`: `next(from, matches)` is the first index from `from` whose entry `matches`, or the log's
+// length; `window(from, to)` is the events from `from` to `to` inclusive, less those attributed to another pass's operation id.
+function passLog(log, details, operationId) {
+  const ownPass = (at) => details[at] === null || details[at].operationId === null || details[at].operationId === operationId;
+  return {
+    next: (from, matches) => { for (let at = from; at < log.length; at++) if (matches(at)) return at; return log.length; },
+    window: (from, to) => log.slice(from, to + 1).filter((_, offset) => ownPass(from + offset)),
+  };
 }
 
 // The windows of the CREATE pass of `operationId` after log index `since`:
 // - S: from `since` to the pass's admission kit read, the first kit read after `since`, inclusive;
 // - sign: after that read to the pass's `sign` event (the one whose operation id is `operationId`), inclusive;
 // - confirmTx: after it to the next `node:confirmTx`; broadcastTx: after that to the next `node:broadcastTx`.
-// A window that never closes runs to the end of the log. An event attributed to another pass's operation id is left out.
+// A window that never closes runs to the end of the log.
 function createWindows(log, details, operationId, since) {
-  const next = (from, matches) => { for (let at = from; at < log.length; at++) if (matches(at)) return at; return log.length; };
+  const { next, window } = passLog(log, details, operationId);
   const admission = next(since, (at) => log[at] === 'kit-read');
   const signed = next(admission + 1, (at) => log[at] === 'sign' && details[at].operationId === operationId);
   const confirmed = next(signed + 1, (at) => log[at] === 'node:confirmTx');
   const broadcast = next(confirmed + 1, (at) => log[at] === 'node:broadcastTx');
-  const ownPass = (at) => details[at] === null || details[at].operationId === null || details[at].operationId === operationId;
-  const window = (from, to) => log.slice(from, to + 1).filter((_, offset) => ownPass(from + offset));
   return Object.freeze({ S: window(since, admission), sign: window(admission + 1, signed), confirmTx: window(signed + 1, confirmed),
     broadcastTx: window(confirmed + 1, broadcast) });
+}
+
+// The windows of the recovery pass of `operationId` after log index `since`, whose first RPC-authentication signature comes
+// before its confirmation:
+// - S: from `since` to just before the pass's first `rpc-sign` (the one whose operation id is `operationId`);
+// - confirm: from that `rpc-sign` to the next `node:confirmTx`, inclusive; resend: after it to the next `node:broadcastTx`.
+// A window that never closes runs to the end of the log.
+function recoveryWindows(log, details, operationId, since) {
+  const { next, window } = passLog(log, details, operationId);
+  const firstSign = next(since, (at) => log[at] === 'rpc-sign' && details[at].operationId === operationId);
+  const confirmed = next(firstSign, (at) => log[at] === 'node:confirmTx');
+  const resent = next(confirmed + 1, (at) => log[at] === 'node:broadcastTx');
+  return Object.freeze({ S: window(since, firstSign - 1), confirm: window(firstSign, confirmed), resend: window(confirmed + 1, resent) });
 }
 
 // The events a CREATE pass makes itself; a node read other than an execute stage is the reply to one of them.
