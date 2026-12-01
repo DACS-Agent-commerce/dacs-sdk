@@ -16,6 +16,9 @@ import { leaseFile, leaseHolderState, PROCESS_LEASE_ID as PROCESS, PROCESS_NAMES
 const CHALLENGE_PAGE_SIZE=128;
 /** The domain every local journal-integrity signature starts with. */
 export const SELLER_STATE_SIGNING_DOMAIN = 'dacs-chatgpt-plugin:offline-seller-state:v1:';
+// user_version written on create and after the session-table upgrade. A larger
+// value belongs to a newer runtime and is not opened.
+export const SELLER_STATE_SCHEMA_VERSION = 2;
 const clone = (v) => JSON.parse(JSON.stringify(v));
 const same = (a, b) => canonicalize(a) === canonicalize(b);
 const droppedByJson = (v) => v === undefined || typeof v === 'function' || typeof v === 'symbol';
@@ -27,6 +30,15 @@ function keptAttempt(attempt) {
   return kept && typeof kept === 'object' && !Array.isArray(kept) && typeof kept.presentationHash === 'string' && /^[0-9a-f]{64}$/.test(kept.presentationHash) ? kept : null;
 }
 const fail = (code, cause) => { throw new SellerRecoveryError(code, { cause }); };
+const refuse = (code, detail, cause) => {
+  const error = new SellerRecoveryError(code, cause === undefined ? undefined : { cause });
+  error.message = `${code}: ${detail}`;
+  throw error;
+};
+const sqliteUnreadable = (error) => {
+  const text = String(error?.message ?? error);
+  return error?.code === 'SQLITE_NOTADB' || error?.code === 'SQLITE_CORRUPT' || /not a database|malformed|corrupt/i.test(text);
+};
 // A job lock row's owner is `<pid>:<process>:<acquired ms>:<acquisition>`,
 // then `:<namespace>` where this host names this process's boot and start.
 // `<process>` is made once per realm and shared by every copy of this module
@@ -152,6 +164,7 @@ export async function createSellerDurableState({ dir, signer, listingPin, maxJob
         initial = new DatabaseSync(pending);
         initial.exec('PRAGMA synchronous=FULL; BEGIN IMMEDIATE');
         initial.exec(schema.join(';'));
+        initial.pragma(`user_version = ${SELLER_STATE_SCHEMA_VERSION}`);
         initial.prepare('INSERT INTO seller_meta VALUES (?,?)').run('context', authenticated('context', 'context', null));
         initial.exec('COMMIT');
         initial.close(); initial = null;
@@ -168,17 +181,47 @@ export async function createSellerDurableState({ dir, signer, listingPin, maxJob
   if (!file.isFile() || file.isSymbolicLink() || file.uid !== process.getuid?.() || (file.mode & 0o077)) fail('seller_state_file_unsafe');
   if (file.size === 0) fail('seller_state_corrupt');
   takeLease(dir);
-  const db = new DatabaseSync(path);
+  let db;
+  try { db = new DatabaseSync(path); }
+  catch (error) {
+    if (sqliteUnreadable(error)) refuse('seller_state_corrupt', 'seller state file is not a readable SQLite database', error);
+    throw error;
+  }
   const owned = new Map(); // jobId -> { owner, revision } for this store's held locks
-  db.exec('PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; PRAGMA busy_timeout=1000');
+  try {
+    const peeked = Number(db.pragma('user_version', { simple: true }));
+    if (Number.isSafeInteger(peeked) && peeked > SELLER_STATE_SCHEMA_VERSION) {
+      refuse('seller_state_version_unsupported', `seller state schema version ${peeked} is newer than version ${SELLER_STATE_SCHEMA_VERSION}; refusing to read or downgrade it`);
+    }
+    db.exec('PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; PRAGMA busy_timeout=1000');
+  } catch (error) {
+    try { db.close(); } catch { /* already closed */ }
+    if (error instanceof SellerRecoveryError) throw error;
+    if (sqliteUnreadable(error)) refuse('seller_state_corrupt', 'seller state file is not a readable SQLite database', error);
+    throw error;
+  }
   // The known schema the store has, from one read: 'effects', 'sessions' or null.
   function storedSchema() {
     const stored = db.prepare("SELECT sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'").all().map(row => row.sql).sort();
     return same(stored, [...schema].sort()) ? 'effects' : same(stored, [...sessionSchema].sort()) ? 'sessions' : null;
   }
+  function schemaVersion() {
+    let version;
+    try { version = Number(db.pragma('user_version', { simple: true })); }
+    catch (error) { refuse('seller_state_corrupt', 'seller state schema version could not be read', error); }
+    if (!Number.isSafeInteger(version) || version < 0) refuse('seller_state_corrupt', 'seller state schema version is not a usable integer');
+    return version;
+  }
   try {
+    const version = schemaVersion();
+    if (version > SELLER_STATE_SCHEMA_VERSION) refuse('seller_state_version_unsupported', `seller state schema version ${version} is newer than version ${SELLER_STATE_SCHEMA_VERSION}; refusing to read or downgrade it`);
     if (storedSchema() === null) fail('seller_state_corrupt');
-  } catch (error) { db.close(); throw error; }
+  } catch (error) {
+    try { db.close(); } catch { /* already closed */ }
+    if (error instanceof SellerRecoveryError) throw error;
+    if (sqliteUnreadable(error)) refuse('seller_state_corrupt', 'seller state file is not a readable SQLite database', error);
+    throw error;
+  }
   const get = (sql, ...args) => db.prepare(sql).get(...args);
   const run = (sql, ...args) => db.prepare(sql).run(...args);
   function transaction(fn) {
@@ -207,10 +250,15 @@ export async function createSellerDurableState({ dir, signer, listingPin, maxJob
     if (!config) fail('seller_state_corrupt');
     verified(config.value, 'context', 'context');
     // Decided again under the write lock: another opener may have upgraded it.
-    if (storedSchema() !== 'effects') transaction(() => {
+    // A session-only predecessor gains the effects tables. Rows already there
+    // stay. A newer user_version is refused again here, before that write.
+    if (storedSchema() !== 'effects' || schemaVersion() !== SELLER_STATE_SCHEMA_VERSION) transaction(() => {
+      const version = schemaVersion();
+      if (version > SELLER_STATE_SCHEMA_VERSION) refuse('seller_state_version_unsupported', `seller state schema version ${version} is newer than version ${SELLER_STATE_SCHEMA_VERSION}; refusing to read or downgrade it`);
       const found = storedSchema();
       if (found === 'sessions') db.exec(effectsSchema.join(';'));
-      else if (found === null) fail('seller_state_corrupt');
+      else if (found !== 'effects') fail('seller_state_corrupt');
+      if (schemaVersion() !== SELLER_STATE_SCHEMA_VERSION) db.pragma(`user_version = ${SELLER_STATE_SCHEMA_VERSION}`);
     });
     const fencedStore = await createFsFencedSessionStore({ dir: join(dir, 'sdk-agreements') });
     const receiptStore = await createFsSellerReceiptStore({ dir: join(dir, 'sdk-receipts') });

@@ -220,7 +220,11 @@ export function openPartyVetStore({ path, mode, busyTimeoutMs = 1000, ...options
       }
       let meta;
       try { meta = Object.fromEntries(db.prepare('SELECT key, value FROM meta').all().map((row) => [row.key, row.value])); } catch (error) { fail('journal-integrity', 'the party Vet store schema is absent or changed', { cause: error }); }
-      if (Object.keys(meta).sort().join() !== 'format,store_id,totals,version' || meta.format !== PARTY_VET_STORE_FORMAT || meta.version !== String(PARTY_VET_STORE_VERSION) || !/^[a-f0-9]{32}$/.test(meta.store_id ?? '')) fail('journal-integrity', 'the party Vet store format, version or identity is not recognized');
+      if (Object.keys(meta).sort().join() !== 'format,store_id,totals,version' || meta.format !== PARTY_VET_STORE_FORMAT || !/^[a-f0-9]{32}$/.test(meta.store_id ?? '')) fail('journal-integrity', 'the party Vet store format, version or identity is not recognized');
+      if (!/^(?:0|[1-9][0-9]*)$/.test(meta.version ?? '')) fail('journal-integrity', 'the party Vet store version is corrupt');
+      const numericVersion = Number(meta.version);
+      if (numericVersion > PARTY_VET_STORE_VERSION) fail('journal-version-unsupported', `party Vet store version ${meta.version} is newer than version ${PARTY_VET_STORE_VERSION}; refusing to read or downgrade it`);
+      if (numericVersion < PARTY_VET_STORE_VERSION) fail('journal-version-unsupported', `party Vet store version ${meta.version} cannot be upgraded to version ${PARTY_VET_STORE_VERSION}`);
       return meta.store_id;
     });
   } catch (error) { try { db?.close(); } catch { /* already failed */ } closed = true; throw translate(error); }

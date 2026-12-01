@@ -107,6 +107,10 @@ const METADATA_MEMBERS = new Set(['logicalAddress', 'artifactKind', 'contentHash
 // One table per kind of journal; a file made for the other kind is refused.
 const TABLE_NAME = /^[a-z]+_creates$/;
 const EVIDENCE_TABLE = 'evidence_creates';
+// journal_meta format-version written when a journal is created, and stamped
+// onto a predecessor that already has the current tables but no version row.
+// A larger value belongs to a newer runtime and is not opened.
+export const WALLET_JOURNAL_FORMAT_VERSION = 1;
 // Zero as the SDK signs it: a number before the node's denomination fork, the string "0" after it.
 const ZERO_AMOUNTS = [0, '0'];
 // demosdk 4.0.16 signs amounts as DEM numbers before the fork and as canonical OS strings (10^9 OS per DEM) after it.
@@ -224,6 +228,82 @@ function assertPrivateDirectory(directory) {
  * readSignedProjection, journalId and close. Throws TypeError for an unusable
  * option, path or file.
  */
+const journalVersionError = (code, message, cause) => Object.assign(new TypeError(message, cause === undefined ? undefined : { cause }), { code });
+const sqliteUnreadable = (error) => {
+  const text = String(error?.message ?? error);
+  return error?.code === 'SQLITE_NOTADB' || error?.code === 'SQLITE_CORRUPT' || /not a database|malformed|corrupt/i.test(text);
+};
+const columnLayout = (db, name) => db.prepare(`PRAGMA table_info(${name})`).all()
+  .map((row) => [row.name, String(row.type).toUpperCase(), row.notnull, row.pk].join(':')).join(',');
+const journalShapes = new Map();
+function journalShape(table) {
+  const retained = journalShapes.get(table);
+  if (retained) return retained;
+  const reference = new DatabaseSync(':memory:');
+  try {
+    reference.exec(`CREATE TABLE ${table} (logical_address TEXT NOT NULL, receipt_content_hash TEXT NOT NULL,
+      tx_hash TEXT NOT NULL UNIQUE, nonce INTEGER NOT NULL, signed_transaction TEXT NOT NULL, signed_at INTEGER NOT NULL,
+      superseded_at INTEGER, PRIMARY KEY (logical_address, nonce));
+      CREATE UNIQUE INDEX ${table}_live ON ${table} (logical_address) WHERE superseded_at IS NULL;
+      CREATE TABLE journal_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);`);
+    const shape = {
+      tables: { [table]: columnLayout(reference, table), journal_meta: columnLayout(reference, 'journal_meta') },
+      index: `${table}_live`,
+    };
+    journalShapes.set(table, shape);
+    return shape;
+  } finally { reference.close(); }
+}
+function rejectJournalVersion(value) {
+  if (value === String(WALLET_JOURNAL_FORMAT_VERSION)) return;
+  if (/^(?:0|[1-9][0-9]*)$/.test(value ?? '')) {
+    const numeric = Number(value);
+    if (numeric > WALLET_JOURNAL_FORMAT_VERSION) {
+      throw journalVersionError('wallet_journal_version_unsupported', `the wallet journal format version ${value} is newer than version ${WALLET_JOURNAL_FORMAT_VERSION}; refusing to read or downgrade it`);
+    }
+    throw journalVersionError('wallet_journal_version_unsupported', `the wallet journal format version ${value} cannot be upgraded to version ${WALLET_JOURNAL_FORMAT_VERSION}`);
+  }
+  throw journalVersionError('wallet_journal_corrupt', 'the wallet journal format version is corrupt');
+}
+function assertJournalShape(db, table) {
+  const shape = journalShape(table);
+  const objects = db.prepare("SELECT type, name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'").all();
+  const actual = new Set(objects.map((row) => `${row.type}:${row.name}`));
+  const expected = new Set([`table:${table}`, 'table:journal_meta', `index:${shape.index}`]);
+  if (actual.size !== expected.size || [...expected].some((name) => !actual.has(name))) {
+    throw journalVersionError('wallet_journal_corrupt', 'the wallet journal schema is not a known version');
+  }
+  if (columnLayout(db, table) !== shape.tables[table] || columnLayout(db, 'journal_meta') !== shape.tables.journal_meta) {
+    throw journalVersionError('wallet_journal_corrupt', 'the wallet journal schema is not a known version');
+  }
+}
+function assertJournalJson(db, table) {
+  for (const row of db.prepare(`SELECT logical_address, signed_transaction FROM ${table}`).iterate()) {
+    try { JSON.parse(row.signed_transaction); }
+    catch (cause) { throw journalVersionError('wallet_journal_corrupt', `the wallet journal row for ${row.logical_address} is not JSON`, cause); }
+  }
+}
+// Current journals carry format-version. A predecessor with the same tables
+// and no version row is stamped. Newer and corrupt versions are not written.
+function admitWalletJournalVersion(db, table) {
+  const read = () => db.prepare("SELECT value FROM journal_meta WHERE key = 'format-version'").get()?.value;
+  const found = read();
+  if (found !== undefined) rejectJournalVersion(found);
+  if (found === undefined) {
+    db.transaction(() => {
+      const again = read();
+      if (again === undefined) {
+        assertJournalShape(db, table);
+        assertJournalJson(db, table);
+        db.prepare("INSERT INTO journal_meta (key, value) VALUES ('format-version', ?)").run(String(WALLET_JOURNAL_FORMAT_VERSION));
+      } else rejectJournalVersion(again);
+    }).immediate();
+  }
+  rejectJournalVersion(read());
+  assertJournalShape(db, table);
+  assertJournalJson(db, table);
+}
+
 export function createSignedCreateJournal({ table, path, signCreate, broadcast, readAccountNonce, readTransactionState, now = () => Date.now(), readTimeoutMs = 10_000 } = {}) {
   if (!TABLE_NAME.test(table)) throw new TypeError('the wallet journal table must be named for its kind of artifact');
   if (typeof path !== 'string' || !isAbsolute(path)) throw new TypeError('the wallet journal path must be absolute');
@@ -239,11 +319,21 @@ export function createSignedCreateJournal({ table, path, signCreate, broadcast, 
   // One row per signed CREATE; superseded rows are kept, and an address has at most one live row.
   let journalId;
   try {
+    // Version and the nonce-less predecessor are decided before a pragma that
+    // could rewrite the file. A newer journal is left byte for byte.
+    if (db.prepare("SELECT 1 AS found FROM sqlite_master WHERE type = 'table' AND name = 'signed_creates'").get()) {
+      throw journalVersionError('wallet_journal_version_unsupported', 'the wallet journal file has the earlier format, which kept no nonce; it is not read');
+    }
+    if (db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name GLOB '*_creates' AND name <> ?").get(table)) {
+      throw new TypeError('the wallet journal file was made for another kind of journal; it is not read');
+    }
+    const earlyVersion = db.prepare("SELECT 1 AS found FROM sqlite_master WHERE type = 'table' AND name = 'journal_meta'").get()
+      ? db.prepare("SELECT value FROM journal_meta WHERE key = 'format-version'").get()?.value : undefined;
+    if (earlyVersion !== undefined && /^(?:0|[1-9][0-9]*)$/.test(earlyVersion) && Number(earlyVersion) > WALLET_JOURNAL_FORMAT_VERSION) {
+      throw journalVersionError('wallet_journal_version_unsupported', `the wallet journal format version ${earlyVersion} is newer than version ${WALLET_JOURNAL_FORMAT_VERSION}; refusing to read or downgrade it`);
+    }
     // Another opener's initialization is waited for as long as a wallet read is.
     db.exec(`PRAGMA synchronous=FULL; PRAGMA busy_timeout=${readTimeoutMs}`);
-    if (db.prepare("SELECT 1 AS found FROM sqlite_master WHERE type = 'table' AND name = 'signed_creates'").get()) {
-      throw new TypeError('the wallet journal file has the earlier format, which kept no nonce; it is not read');
-    }
     const initialized = db.prepare("SELECT 1 AS found FROM sqlite_master WHERE type = 'table' AND name = 'journal_meta'").get();
     journalId = initialized ? db.prepare("SELECT value FROM journal_meta WHERE key = 'journal-id'").get()?.value : undefined;
     if (!journalId) {
@@ -262,15 +352,24 @@ export function createSignedCreateJournal({ table, path, signCreate, broadcast, 
         // Another first opener may have initialized while this one waited for the writer lock.
         if (!db.prepare("SELECT value FROM journal_meta WHERE key = 'journal-id'").get()) {
           if (db.prepare(`SELECT 1 FROM ${table} LIMIT 1`).get()) throw new TypeError('the wallet journal lost its identity while retaining signed CREATEs');
-          db.prepare("INSERT INTO journal_meta VALUES ('journal-id', ?)").run(randomBytes(16).toString('hex'));
+          const insert = db.prepare('INSERT INTO journal_meta (key, value) VALUES (?, ?)');
+          insert.run('journal-id', randomBytes(16).toString('hex'));
+          if (!db.prepare("SELECT value FROM journal_meta WHERE key = 'format-version'").get()) insert.run('format-version', String(WALLET_JOURNAL_FORMAT_VERSION));
         }
       }).immediate();
       journalId = db.prepare("SELECT value FROM journal_meta WHERE key = 'journal-id'").get().value;
     }
+    admitWalletJournalVersion(db, table);
     const own = db.prepare("SELECT 1 AS found FROM sqlite_master WHERE type = 'table' AND name = ?").get(table);
     const foreign = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name GLOB '*_creates' AND name <> ?").get(table);
     if (!own || foreign) throw new TypeError('the wallet journal file was made for another kind of journal; it is not read');
-  } catch (error) { db.close(); throw error.code === 'SQLITE_BUSY' ? journalBusy(error) : error; }
+  } catch (error) {
+    try { db.close(); } catch { /* already closed */ }
+    if (error.code === 'SQLITE_BUSY') throw journalBusy(error);
+    if (error.code === 'wallet_journal_corrupt' || error.code === 'wallet_journal_version_unsupported') throw error;
+    if (sqliteUnreadable(error)) throw journalVersionError('wallet_journal_corrupt', 'the wallet journal file is not a readable SQLite database', error);
+    throw error;
+  }
   // SQLite's writer lock is the signing lease across handles and processes.
   // A crash releases it. Commit the signed bytes before any broadcast.
   db.exec('PRAGMA busy_timeout=0');

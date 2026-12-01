@@ -218,6 +218,108 @@ const CONTEXT_EFFECT_INDEX = 'CREATE INDEX IF NOT EXISTS peer_context_admissions
 const CONTEXT_ADMISSIONS = `CREATE TABLE IF NOT EXISTS peer_context_admissions (job TEXT PRIMARY KEY, buyer TEXT NOT NULL, seller TEXT NOT NULL,
   listing_pin TEXT NOT NULL, scope_hash TEXT NOT NULL, effect TEXT NOT NULL, admitted_at INTEGER NOT NULL); ${CONTEXT_EFFECT_INDEX}`;
 
+// user_version of a store this process creates or upgrades. A larger value was
+// written by a newer runtime and is not readable here. Version 0 is an
+// unstamped predecessor: its known tables are kept and the missing current
+// tables are added. Nothing is dropped.
+export const SELLER_TRANSPORT_SCHEMA_VERSION = 1;
+const TRANSPORT_SCHEMA = `CREATE TABLE IF NOT EXISTS peer_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS peer_jobs (job TEXT PRIMARY KEY, context TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS peer_effects (effect TEXT PRIMARY KEY, owner TEXT NOT NULL, state TEXT NOT NULL, status INTEGER, response TEXT);
+    CREATE TABLE IF NOT EXISTS peer_effect_jobs (effect TEXT PRIMARY KEY, job TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS peer_slots (slot TEXT PRIMARY KEY, effect TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS peer_transactions (tx TEXT PRIMARY KEY, job TEXT NOT NULL, effect TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS peer_nonces (nonce TEXT PRIMARY KEY, request_hash TEXT NOT NULL, effect TEXT NOT NULL, status INTEGER, response TEXT);
+    CREATE TABLE IF NOT EXISTS peer_nonce_retention (nonce TEXT PRIMARY KEY, buyer TEXT NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS peer_context_challenges (nonce TEXT PRIMARY KEY, job TEXT NOT NULL, buyer TEXT NOT NULL, scope TEXT NOT NULL, issued_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, attempted INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS kit_purchase_profiles (job TEXT PRIMARY KEY REFERENCES peer_jobs(job) ON DELETE CASCADE, profile TEXT NOT NULL, kept_at INTEGER NOT NULL);
+    CREATE INDEX IF NOT EXISTS peer_effect_jobs_job ON peer_effect_jobs(job);
+    CREATE INDEX IF NOT EXISTS peer_transactions_job ON peer_transactions(job);
+    CREATE INDEX IF NOT EXISTS peer_nonces_effect ON peer_nonces(effect);`;
+const OPTIONAL_TRANSPORT_OBJECTS = new Set(['peer_context_admissions', 'peer_context_admissions_effect']);
+
+const schemaError = (code, detail, cause) => {
+  const error = new SellerTransportError(code, 500, cause === undefined ? undefined : { cause });
+  error.message = `${code}: ${detail}`;
+  return error;
+};
+const sqliteUnreadable = (error) => {
+  const text = String(error?.message ?? error);
+  return error?.code === 'SQLITE_NOTADB' || error?.code === 'SQLITE_CORRUPT' || /not a database|malformed|corrupt/i.test(text);
+};
+const columnLayout = (db, table) => db.prepare(`PRAGMA table_info(${table})`).all()
+  .map((row) => [row.name, String(row.type).toUpperCase(), row.notnull, row.pk].join(':')).join(',');
+
+let cachedTransportFingerprint;
+function transportFingerprint() {
+  if (cachedTransportFingerprint) return cachedTransportFingerprint;
+  const reference = new DatabaseSync(':memory:');
+  try {
+    reference.exec(TRANSPORT_SCHEMA);
+    reference.exec(CONTEXT_ADMISSIONS);
+    const tables = {}, indexes = {};
+    for (const row of reference.prepare("SELECT type, name, sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'").all()) {
+      if (row.type === 'table') tables[row.name] = columnLayout(reference, row.name);
+      else if (row.type === 'index') indexes[row.name] = row.sql;
+    }
+    cachedTransportFingerprint = { tables, indexes };
+    return cachedTransportFingerprint;
+  } finally { reference.close(); }
+}
+
+function readTransportVersion(db) {
+  let version;
+  try { version = db.pragma('user_version', { simple: true }); }
+  catch (cause) { throw schemaError('seller_transport_schema_corrupt', 'transport store schema version could not be read', cause); }
+  if (typeof version === 'bigint') version = Number(version);
+  if (!Number.isSafeInteger(version) || version < 0) throw schemaError('seller_transport_schema_corrupt', 'transport store schema version is not a usable integer');
+  return version;
+}
+
+function assertKnownTransportObjects(db, fingerprint) {
+  for (const object of db.prepare("SELECT type, name, sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'").all()) {
+    if (object.type === 'table') {
+      if (!Object.hasOwn(fingerprint.tables, object.name) || columnLayout(db, object.name) !== fingerprint.tables[object.name]) {
+        throw schemaError('seller_transport_schema_corrupt', `transport store table ${object.name} is not a known schema version`);
+      }
+    } else if (object.type === 'index') {
+      if (fingerprint.indexes[object.name] !== object.sql) throw schemaError('seller_transport_schema_corrupt', `transport store index ${object.name} is not a known schema version`);
+    } else throw schemaError('seller_transport_schema_corrupt', `transport store object ${object.name} is not a known schema version`);
+  }
+}
+
+// Opens the current schema or upgrades an unstamped predecessor. A newer
+// user_version is refused before any statement that could rewrite the file.
+function admitTransportSchema(db) {
+  const fingerprint = transportFingerprint();
+  const required = [...Object.keys(fingerprint.tables), ...Object.keys(fingerprint.indexes)]
+    .filter((name) => !OPTIONAL_TRANSPORT_OBJECTS.has(name));
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const version = readTransportVersion(db);
+    if (version > SELLER_TRANSPORT_SCHEMA_VERSION) {
+      throw schemaError('seller_transport_schema_unsupported', `transport store schema version ${version} is newer than version ${SELLER_TRANSPORT_SCHEMA_VERSION}; refusing to read or downgrade it`);
+    }
+    assertKnownTransportObjects(db, fingerprint);
+    const names = () => new Set(db.prepare('SELECT name FROM sqlite_master').all().map((row) => row.name));
+    if (version === 0) {
+      db.exec(TRANSPORT_SCHEMA);
+      if (db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'peer_context_admissions'").get()) db.exec(CONTEXT_EFFECT_INDEX);
+      assertKnownTransportObjects(db, fingerprint);
+    }
+    const present = names();
+    for (const name of required) {
+      if (!present.has(name)) throw schemaError('seller_transport_schema_corrupt', `transport store version ${version} is missing ${name}`);
+    }
+    if (version !== SELLER_TRANSPORT_SCHEMA_VERSION) db.pragma(`user_version = ${SELLER_TRANSPORT_SCHEMA_VERSION}`);
+    if (readTransportVersion(db) !== SELLER_TRANSPORT_SCHEMA_VERSION) throw schemaError('seller_transport_schema_corrupt', 'transport store schema version was not recorded');
+    db.exec('COMMIT');
+  } catch (error) {
+    try { if (db.inTransaction) db.exec('ROLLBACK'); } catch { /* the original error stands */ }
+    throw error;
+  }
+}
+
 // Trusted seller state retains terminal ownership; unknown state retains challenges.
 const TERMINAL_CONTEXT_STATES = new Set(['finalised', 'vet-failed', 'negotiate-failed', 'commit-failed', 'settle-failed', 'aborted-by-self', 'aborted-by-other', 'failed-substrate']);
 const CHALLENGE_RATE_WINDOW_MS = 3600000;
@@ -240,21 +342,21 @@ export function createSellerTransportStore({ path, maxRecords = 10000, maxJobs =
   } catch (error) { if (error.code !== 'EEXIST') throw error; }
   const file = lstatSync(path);
   if (!file.isFile() || file.isSymbolicLink() || (file.mode & 0o077) !== 0 || file.uid !== process.getuid?.()) throw new Error('transport store file must be private and regular');
-  const db = new DatabaseSync(path);
-  db.exec('PRAGMA journal_mode = DELETE; PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 1000');
-  db.exec(`CREATE TABLE IF NOT EXISTS peer_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-    CREATE TABLE IF NOT EXISTS peer_jobs (job TEXT PRIMARY KEY, context TEXT NOT NULL);
-    CREATE TABLE IF NOT EXISTS peer_effects (effect TEXT PRIMARY KEY, owner TEXT NOT NULL, state TEXT NOT NULL, status INTEGER, response TEXT);
-    CREATE TABLE IF NOT EXISTS peer_effect_jobs (effect TEXT PRIMARY KEY, job TEXT NOT NULL);
-    CREATE TABLE IF NOT EXISTS peer_slots (slot TEXT PRIMARY KEY, effect TEXT NOT NULL);
-    CREATE TABLE IF NOT EXISTS peer_transactions (tx TEXT PRIMARY KEY, job TEXT NOT NULL, effect TEXT NOT NULL);
-    CREATE TABLE IF NOT EXISTS peer_nonces (nonce TEXT PRIMARY KEY, request_hash TEXT NOT NULL, effect TEXT NOT NULL, status INTEGER, response TEXT);
-    CREATE TABLE IF NOT EXISTS peer_nonce_retention (nonce TEXT PRIMARY KEY, buyer TEXT NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL);
-    CREATE TABLE IF NOT EXISTS peer_context_challenges (nonce TEXT PRIMARY KEY, job TEXT NOT NULL, buyer TEXT NOT NULL, scope TEXT NOT NULL, issued_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, attempted INTEGER NOT NULL);
-    CREATE TABLE IF NOT EXISTS kit_purchase_profiles (job TEXT PRIMARY KEY REFERENCES peer_jobs(job) ON DELETE CASCADE, profile TEXT NOT NULL, kept_at INTEGER NOT NULL);
-    CREATE INDEX IF NOT EXISTS peer_effect_jobs_job ON peer_effect_jobs(job);
-    CREATE INDEX IF NOT EXISTS peer_transactions_job ON peer_transactions(job);
-    CREATE INDEX IF NOT EXISTS peer_nonces_effect ON peer_nonces(effect);`);
+  let db;
+  try {
+    db = new DatabaseSync(path);
+    const peeked = readTransportVersion(db);
+    if (peeked > SELLER_TRANSPORT_SCHEMA_VERSION) {
+      throw schemaError('seller_transport_schema_unsupported', `transport store schema version ${peeked} is newer than version ${SELLER_TRANSPORT_SCHEMA_VERSION}; refusing to read or downgrade it`);
+    }
+    db.exec('PRAGMA journal_mode = DELETE; PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 1000');
+    admitTransportSchema(db);
+  } catch (error) {
+    try { db?.close(); } catch { /* unopened or already closed */ }
+    if (error instanceof SellerTransportError) throw error;
+    if (sqliteUnreadable(error)) throw schemaError('seller_transport_schema_corrupt', 'transport store file is not a readable SQLite database', error);
+    throw error;
+  }
   // rollback: always roll back (classify's read-only run of reserve).
   function transaction(fn, rollback = false) {
     db.exec('BEGIN IMMEDIATE');
