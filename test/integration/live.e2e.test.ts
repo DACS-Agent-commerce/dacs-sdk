@@ -225,12 +225,13 @@ async function balanceInOs(
     );
   }
   const info = await agent.adapter.raw.getAddressInfo(agent.adapter.getAddress());
-  if (!info) {
-    throw new Error(`balance preflight found no account for ${agent.adapter.getAddress()}`);
+  const denomination = network.forks?.osDenomination;
+  if (!info || info.balance === undefined || denomination?.activated === undefined) {
+    throw new Error(
+      `balance preflight could not read denomination or balance for ${agent.adapter.getAddress()}; refusing to spend`,
+    );
   }
-  return network.forks.osDenomination.activated
-    ? info.balance
-    : info.balance * OS_PER_DEM;
+  return denomination.activated ? info.balance : info.balance * OS_PER_DEM;
 }
 
 function requireBalance(label: string, actualOs: bigint, minimumOs: bigint) {

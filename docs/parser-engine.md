@@ -38,8 +38,10 @@ The default engine:
 - evaluates raw matchers and JSONPath `match()` / `search()` through RE2 rather
   than the JavaScript backtracking regular-expression engine;
 - treats malformed bodies, expressions, selectors, and unsupported XPath
-  scalar predicates as parser errors, which `evaluateParserSpec` maps to
-  `error`;
+  scalar predicates as parser errors (`parseError: true`), which
+  `evaluateParserSpec` maps to `error`;
+- reports a parsed predicate as `{ parseError: false, matched }`. A result
+  with `matched` and no `parseError: false` is not a `PredicateResult`;
 - returns `null` for a missing audit-only `dataMap` selection without changing
   the decision.
 

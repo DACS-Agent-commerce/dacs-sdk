@@ -87,11 +87,17 @@ function sameAmount(a: string, b: string): boolean {
  * as integer base units (DACS Price.amount is already base units — no decimal
  * conversion, so the on-chain and agreed amounts can never silently diverge).
  * D402 is native-DEM only, so there is no network/asset to reconcile.
+ *
+ * Success carries no `reason`. `{ ok: true, reason }` is not a match.
  */
+export type D402TermsMatchResult =
+  | { ok: true; reason?: never }
+  | { ok: false; reason: string };
+
 export function termsMatchD402(
   expected: { recipient: string; amount: string },
   offered: { recipient: string; amount: string },
-): { ok: boolean; reason?: string } {
+): D402TermsMatchResult {
   if (offered.recipient.trim().toLowerCase() !== expected.recipient.trim().toLowerCase()) {
     return {
       ok: false,

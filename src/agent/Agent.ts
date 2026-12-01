@@ -66,6 +66,7 @@ import {
   type ClassifyCciTlsnDeps,
 } from "../identity/index.js";
 import { generateCanonicalJobId, isCanonicalJobId } from "../negotiate/jobId.js";
+import type { DemosRawClient } from "../substrate/DemosAdapter.js";
 import type {
   DemosWriteEvidence,
   SubstrateAdapter,
@@ -899,12 +900,11 @@ export type PublishResult =
 /**
  * Concrete adapter shape retained only by the explicitly unsafe/manual Agent
  * factory. The default {@link createAgent} result never exposes this object.
- * `raw` remains untyped so the pure package surface has no declaration-time
- * dependency on the optional demosdk peer.
+ * `raw` is the SDK-owned {@link DemosRawClient} boundary, so this surface has
+ * no declaration-time dependency on the optional demosdk peer.
  */
 export interface DemosBackedAdapter extends SubstrateAdapter {
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  readonly raw: any;
+  readonly raw: DemosRawClient;
   /** Re-authenticate a portable Demos proof through this adapter's RPC. */
   verifyDemosWriteEvidence(
     evidence: Readonly<DemosWriteEvidence>,

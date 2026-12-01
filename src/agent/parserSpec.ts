@@ -27,8 +27,13 @@ export type ParserSpec =
   | { format: "xml"; successXPath: string; indeterminateOn?: IndeterminatePredicate[]; dataMap?: Record<string, string> }
   | { format: "raw"; matcher: string; indeterminateOn?: IndeterminatePredicate[] };
 
-/** Result of evaluating ONE predicate expression against a body. */
-export type PredicateResult = { parseError: true } | { parseError?: false; matched: boolean };
+/**
+ * Result of evaluating ONE predicate expression against a body.
+ * A parsed result must set `parseError: false`; omitting it is not a match.
+ */
+export type PredicateResult =
+  | { parseError: true }
+  | { parseError: false; matched: boolean };
 
 /** Declared, inspectable behavior of a parser engine implementation. */
 export interface ParserEngineCapabilities {
