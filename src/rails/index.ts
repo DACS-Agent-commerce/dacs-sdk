@@ -393,3 +393,9 @@ export {
   type DemosNativeClient,
   type DemosTransferResult,
 } from "./payDem.js";
+export type {
+  DemosFailedRecordProof,
+  SettleRequest,
+  SettleResult,
+  SettlementRecoveryAttempt,
+} from "../agent/runSessionCore.js";

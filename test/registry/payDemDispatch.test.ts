@@ -394,7 +394,7 @@ describe("pay-DEM registry dispatch recovery wiring", () => {
     const descriptor = await authenticatedDefinition();
     const pending = settleFromRail(descriptor, options);
     firstStore.once = vi.fn(async () => ({
-      ok: false,
+      ok: false as const,
       rail: DEM_RAIL_ID,
       txHash: "mutated",
       amount: "1",

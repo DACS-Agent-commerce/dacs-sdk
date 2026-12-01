@@ -159,15 +159,45 @@ export interface SettlementRecoveryAttempt {
   ok: boolean;
 }
 
-export interface SettleResult {
-  ok: boolean;
-  /** Permanent only with a bound terminal-failure proof; never permits rebroadcast. */
-  errorClass?: "permanent";
-  failureProof?: DemosFailedRecordProof;
+interface SettleResultIdentity {
+  /**
+   * Transaction id for this attempt. Required on both arms. A success hash is
+   * non-empty; a failure may retain an empty id when no transaction was submitted.
+   */
   txHash: string;
   chainId: string;
   payer: string;
   payee: string;
+  /** Block/ledger height the settlement landed at, when the rail reports it (§9.5.9 `demos`). */
+  blockNumber?: number;
+  /** The txRef kind the rail's tx is (e.g. §9.5.9 `demos`); defaults to `payment`. */
+  txRefKind?: string;
+}
+
+/**
+ * Native DEM fees travel as a pair. `recordFeeOs` is present only together with
+ * `networkFeeOs`; the record's declared fee can differ from the debit (#604).
+ */
+type SettleSuccessFees =
+  | {
+      networkFeeOs?: undefined;
+      recordFeeOs?: undefined;
+    }
+  | {
+      /** Authenticated native DEM network fee the chain debited from the payer, in integer OS. */
+      networkFeeOs: string;
+      /**
+       * The fee the native DEM transaction record declares, in integer OS; sent
+       * only with `networkFeeOs`. It can differ from what the chain debits (#604).
+       */
+      recordFeeOs?: string;
+    };
+
+interface SettleSuccessBase extends SettleResultIdentity {
+  ok: true;
+  /** Failure fields belong on the `ok: false` arm. */
+  errorClass?: never;
+  failureProof?: never;
   /**
    * Rail-specific finality (§9.5.x / PC-6). When a rail knows the finality model
    * it settled under, it reports it here and runSessionCore records it on the
@@ -175,21 +205,10 @@ export interface SettleResult {
    * `{ model: "bft-final" }`. Omit for a receipt-confirmed rail.
    */
   finality?: SettlementFinalityParameters;
-  /** Block/ledger height the settlement landed at, when the rail reports it (§9.5.9 `demos`). */
-  blockNumber?: number;
-  /** The txRef kind the rail's tx is (e.g. §9.5.9 `demos`); defaults to `payment`. */
-  txRefKind?: string;
   /** Exact DACS-4 transaction/event reference for current rail producers. */
   txRef?: ChainTxRef;
   /** Authoritative rail finality observation time, not local wall-clock time. */
   finalityObservedAt?: number;
-  /** Authenticated native DEM network fee the chain debited from the payer, in integer OS. */
-  networkFeeOs?: string;
-  /**
-   * The fee the native DEM transaction record declares, in integer OS; sent
-   * only with `networkFeeOs`. It can differ from what the chain debits (#604).
-   */
-  recordFeeOs?: string;
   /** Durable raw x402 settlement-response input used to re-derive its receipt hash. */
   x402Receipt?: {
     protocolVersion: "2";
@@ -198,6 +217,32 @@ export interface SettleResult {
     paymentReceiptHash: string;
   };
 }
+
+type SettleSuccess = SettleSuccessBase & SettleSuccessFees;
+
+interface SettleFailure extends SettleResultIdentity {
+  ok: false;
+  /** Permanent only with a bound terminal-failure proof; never permits rebroadcast. */
+  errorClass?: "permanent";
+  failureProof?: DemosFailedRecordProof;
+  /** Success-only evidence. A failure that carries any of these is not a `SettleResult`. */
+  finality?: never;
+  txRef?: never;
+  finalityObservedAt?: never;
+  networkFeeOs?: never;
+  recordFeeOs?: never;
+  x402Receipt?: never;
+}
+
+/**
+ * Rail settlement outcome.
+ *
+ * `ok: true` is a settled payment: `txHash` is required, and native DEM fees are
+ * the pair above (`recordFeeOs` only with `networkFeeOs`). `ok: false` carries
+ * the failure fields (`errorClass`, `failureProof`) and never that fee pair,
+ * finality, a transaction reference, or an x402 receipt.
+ */
+export type SettleResult = SettleSuccess | SettleFailure;
 
 /**
  * Result of resolving whether a session artifact is already anchored, for resume
@@ -1006,7 +1051,12 @@ function snapshotSettleResult(value: unknown, label: string): SettleResult {
     (result.txRefKind !== undefined &&
       (typeof result.txRefKind !== "string" ||
         result.txRefKind.length === 0 ||
-        result.txRefKind.trim() !== result.txRefKind))
+        result.txRefKind.trim() !== result.txRefKind)) ||
+    (result.errorClass !== undefined && result.errorClass !== "permanent") ||
+    (result.ok &&
+      (result.errorClass !== undefined || result.failureProof !== undefined)) ||
+    (!result.ok &&
+      (result.networkFeeOs !== undefined || result.recordFeeOs !== undefined))
   ) {
     throw new CounterpartyError(`${label} returned a malformed result`);
   }
@@ -1096,7 +1146,65 @@ function snapshotSettleResult(value: unknown, label: string): SettleResult {
       throw new CounterpartyError(`${label} returned unauthenticated x402 receipt`);
     }
   }
-  return result as unknown as SettleResult;
+  return materializeSettleResult(result, parsedFinality);
+}
+
+/**
+ * Build the arm the checks above established. Success keeps the required hash
+ * and the fee pair; failure keeps failure fields and drops success-only evidence.
+ */
+function materializeSettleResult(
+  result: Record<string, unknown>,
+  parsedFinality: SettlementFinalityParameters | null | undefined,
+): SettleResult {
+  const identity = {
+    txHash: result.txHash as string,
+    chainId: result.chainId as string,
+    payer: result.payer as string,
+    payee: result.payee as string,
+    ...(result.blockNumber === undefined
+      ? {}
+      : { blockNumber: result.blockNumber as number }),
+    ...(typeof result.txRefKind === "string" ? { txRefKind: result.txRefKind } : {}),
+  };
+  if (result.ok === true) {
+    const receipt = result.x402Receipt as
+      | { headerValue: string; paymentReceiptHash: string }
+      | undefined;
+    const evidence = {
+      ...identity,
+      ...(parsedFinality === undefined || parsedFinality === null
+        ? {}
+        : { finality: parsedFinality }),
+      ...(result.finalityObservedAt === undefined
+        ? {}
+        : { finalityObservedAt: result.finalityObservedAt as number }),
+      ...(result.txRef === undefined ? {} : { txRef: result.txRef as ChainTxRef }),
+      ...(receipt === undefined
+        ? {}
+        : {
+            x402Receipt: {
+              protocolVersion: "2" as const,
+              headerName: "PAYMENT-RESPONSE" as const,
+              headerValue: receipt.headerValue,
+              paymentReceiptHash: receipt.paymentReceiptHash,
+            },
+          }),
+    };
+    const networkFeeOs = result.networkFeeOs;
+    const recordFeeOs = result.recordFeeOs;
+    if (typeof networkFeeOs !== "string") return { ok: true, ...evidence };
+    if (typeof recordFeeOs !== "string") return { ok: true, ...evidence, networkFeeOs };
+    return { ok: true, ...evidence, networkFeeOs, recordFeeOs };
+  }
+  return {
+    ok: false,
+    ...identity,
+    ...(result.errorClass === "permanent" ? { errorClass: "permanent" as const } : {}),
+    ...(result.failureProof === undefined
+      ? {}
+      : { failureProof: result.failureProof as DemosFailedRecordProof }),
+  };
 }
 
 function isListingPinValue(value: unknown): value is ListingPin {

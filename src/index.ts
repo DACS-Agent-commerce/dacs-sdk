@@ -818,6 +818,7 @@ export {
   type SettleRequest,
   type SettleResult,
   type SettlementRecoveryAttempt,
+  type DemosFailedRecordProof,
   // Legacy v1 session store API. Its public names and behaviour remain stable.
   assertCheckpointPayloadShape,
   createInMemorySessionStore,

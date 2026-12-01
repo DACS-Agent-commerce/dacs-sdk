@@ -310,6 +310,7 @@ export {
   type SettleRequest,
   type SettleResult,
   type SettlementRecoveryAttempt,
+  type DemosFailedRecordProof,
 } from "./runSessionCore.js";
 export {
   assertCheckpointPayloadShape,

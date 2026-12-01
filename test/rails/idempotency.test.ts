@@ -13,14 +13,14 @@ import {
   type SettlementLog,
 } from "../../src/rails/idempotency.js";
 
-const ok = (txHash: string): SettleResult => ({
-  ok: true,
+const ok = (txHash: string) => ({
+  ok: true as const,
   txHash,
   chainId: "eip155:84532",
   payer: "0xpayer",
   payee: "0xpayee",
-  finality: { model: "block-depth", finalityBlocks: 12 },
-});
+  finality: { model: "block-depth" as const, finalityBlocks: 12 },
+} satisfies SettleResult);
 
 const binding = (
   override: Partial<SettlementBinding> = {},
@@ -77,7 +77,7 @@ describe("settlement idempotency store (#43)", () => {
         ? ({
             disposition: "not-invoked" as const,
             result: {
-              ok: false,
+              ok: false as const,
               txHash: "",
               chainId: "eip155:84532",
               payer: "0xpayer",
@@ -421,8 +421,8 @@ describe("settlement idempotency store (#43)", () => {
       { ...ok("0xwrong-chain"), chainId: "eip155:1" },
       { ...ok("0xwrong-payer"), payer: "0xattacker" },
       { ...ok("0xwrong-payee"), payee: "0xattacker" },
-      { ...ok("0xwrong-model"), finality: { model: "provider-receipt" } },
-      { ...ok("0xwrong-depth"), finality: { model: "block-depth", finalityBlocks: 13 } },
+      { ...ok("0xwrong-model"), finality: { model: "provider-receipt" as const } },
+      { ...ok("0xwrong-depth"), finality: { model: "block-depth" as const, finalityBlocks: 13 } },
     ];
     for (const result of mismatches) {
       const base = createInMemorySettlementLog();

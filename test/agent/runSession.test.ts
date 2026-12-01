@@ -524,6 +524,65 @@ describe("runSession orchestration (T4)", () => {
     expect(anchored.some((name) => name.includes("evidence"))).toBe(false);
   });
 
+  test.each([
+    ["success record fee without a network fee", {
+      ok: true,
+      txHash: "0xpaid",
+      chainId: "eip155:11155111",
+      payer: "0xbob",
+      payee: "0xalice",
+      recordFeeOs: "1",
+    }],
+    ["failure network fee", {
+      ok: false,
+      txHash: "0xfailed",
+      chainId: "eip155:11155111",
+      payer: "0xbob",
+      payee: "0xalice",
+      networkFeeOs: "1",
+    }],
+    ["failure fee pair", {
+      ok: false,
+      txHash: "0xfailed",
+      chainId: "eip155:11155111",
+      payer: "0xbob",
+      payee: "0xalice",
+      networkFeeOs: "1",
+      recordFeeOs: "2",
+    }],
+    ["success failure proof", {
+      ok: true,
+      txHash: "0xpaid",
+      chainId: "eip155:11155111",
+      payer: "0xbob",
+      payee: "0xalice",
+      errorClass: "permanent",
+      failureProof: { kind: "demos-failed-record" },
+    }],
+  ])("rejects a rail %s before evidence publication", async (_name, result) => {
+    const deps = makeDeps({ settle: async () => result as never });
+    await expect(runSessionCore("stor-listing", TERMS, deps)).rejects.toThrow(
+      /settlement rail returned a malformed result/,
+    );
+  });
+
+  test.each([
+    ["no native fee", {}],
+    ["a network fee alone", { networkFeeOs: "0" }],
+    ["a paired network and record fee", { networkFeeOs: "1", recordFeeOs: "2" }],
+  ])("accepts an ok settlement with %s", async (_name, fees) => {
+    await expect(runSessionCore("stor-listing", TERMS, makeDeps({
+      settle: async () => ({
+        ok: true,
+        txHash: "0xabc",
+        chainId: "eip155:11155111",
+        payer: "0xbob",
+        payee: "0xalice",
+        ...fees,
+      }),
+    }))).resolves.toMatchObject({ settlementRef: "stor-dacs4:evidence:job-1" });
+  });
+
   test("rejects non-boolean or aliased rail results before evidence publication", async () => {
     const nonBoolean = makeDeps({
       settle: async () => ({
@@ -539,7 +598,7 @@ describe("runSession orchestration (T4)", () => {
     ).rejects.toThrow(/settlement rail returned a malformed result/);
 
     const retained = {
-      ok: true,
+      ok: true as const,
       txHash: "0xowned",
       chainId: "chain",
       payer: "payer",
@@ -1106,7 +1165,7 @@ describe("runSession orchestration (T4)", () => {
             payer: "0xbob",
             payee: "0xalice",
             finality: { model: "bft-final" },
-          }),
+          } as never),
         }),
       ),
     ).rejects.toThrow(/finality/);

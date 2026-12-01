@@ -264,6 +264,9 @@ describe("hasDefinitiveDemosFailure", () => {
     ["txRef present", { txRef: FAILED }],
     ["finalityObservedAt present", { finalityObservedAt: 1 }],
     ["x402Receipt present", { x402Receipt: {} }],
+    ["network fee", { networkFeeOs: "0" }],
+    ["record fee", { recordFeeOs: "0" }],
+    ["paired fees", { networkFeeOs: "0", recordFeeOs: "1" }],
     ["missing proof", { failureProof: undefined }],
     ["null proof", { failureProof: null }],
     ["array proof", { failureProof: [] }],
@@ -488,7 +491,7 @@ describe("hasDefinitiveDemosFailure contract limits", () => {
       : { ok: false as const, txHash: PROOF.txHash, chainId: NETWORK,
           payer: PROOF.payer, payee: PROOF.payee, errorClass: "permanent" as const,
           failureProof: PROOF, blockNumber: PROOF.blockNumber, txRefKind: "demos" as const });
-    const once = vi.fn(async () => ({ ok: false, txHash: PROOF.txHash,
+    const once = vi.fn(async () => ({ ok: false as const, txHash: PROOF.txHash,
       chainId: NETWORK, payer: PROOF.payer, payee: PROOF.payee }));
     const execute = payDemSettle({ address: PROOF.payer, settle },
       { network: NETWORK }, { store: { once } });

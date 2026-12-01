@@ -40,6 +40,12 @@ export {
   type HistoricalRecipeResolution,
 } from "./recipeSelection.js";
 export { settleFromRail, type RailDispatchOptions } from "./dispatch.js";
+export type {
+  DemosFailedRecordProof,
+  SettleRequest,
+  SettleResult,
+  SettlementRecoveryAttempt,
+} from "../agent/runSessionCore.js";
 export {
   evaluateRailAvailabilitySelection,
   type RailAvailabilityAuthority,

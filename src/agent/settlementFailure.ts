@@ -24,10 +24,15 @@ export interface DemosFailedRecordProof {
   amountOs: string;
 }
 
+/**
+ * Own keys of a definitive Demos failure — the `ok: false` arm of `SettleResult`.
+ * Success-only fields (`finality`, `txRef`, `finalityObservedAt`, `x402Receipt`,
+ * and the paired `networkFeeOs` / `recordFeeOs`) are not in this set, so a result
+ * that carries them is not a definitive failure.
+ */
 const RESULT_KEYS = new Set([
   "ok", "txHash", "chainId", "payer", "payee", "errorClass", "failureProof",
-  "blockNumber", "txRefKind", "finality", "txRef", "finalityObservedAt",
-  "x402Receipt",
+  "blockNumber", "txRefKind",
 ]);
 const REQUIRED_RESULT_KEYS = [
   "ok", "txHash", "chainId", "payer", "payee", "errorClass", "failureProof",
@@ -37,8 +42,7 @@ const REQUIRED_RESULT_KEYS = [
 type DemosFailureResult = {
   ok: boolean; txHash: string; chainId: string; payer: string; payee: string;
   errorClass?: unknown; failureProof?: unknown; blockNumber?: unknown;
-  txRefKind?: unknown; finality?: unknown; txRef?: unknown;
-  finalityObservedAt?: unknown; x402Receipt?: unknown;
+  txRefKind?: unknown;
 };
 
 /**
@@ -53,9 +57,9 @@ type DemosFailureResult = {
  * are required: the proof must carry exactly `amountOs`, and the result's
  * chainId must be exactly `expectedNetwork`. Anything unknown, missing or
  * non-canonical returns false and never throws: `ok` must be exactly `false`,
- * the result and the proof may carry only their declared keys, the keys this
- * check requires must be owned, and payer/payee must be unpadded strings that
- * resolve to Demos keys.
+ * the result and the proof may carry only their declared keys (the failure arm
+ * above, not success fees or finality), the keys this check requires must be
+ * owned, and payer/payee must be unpadded strings that resolve to Demos keys.
  */
 export function hasDefinitiveDemosFailure(
   result: DemosFailureResult,
@@ -94,9 +98,7 @@ function isBoundDemosFailure(
       result.chainId !== expectedNetwork ||
       !/^[0-9a-f]{64}$/.test(result.txHash) ||
       payer === null || payee === null ||
-      result.txRefKind !== "demos" || result.finality !== undefined ||
-      result.txRef !== undefined || result.finalityObservedAt !== undefined ||
-      result.x402Receipt !== undefined ||
+      result.txRefKind !== "demos" ||
       proof === null || typeof proof !== "object" || Array.isArray(proof)) return false;
   const value = proof as Record<string, unknown>;
   const keys = ["kind", "txHash", "nonce", "blockNumber", "payer", "payee", "amountOs"];

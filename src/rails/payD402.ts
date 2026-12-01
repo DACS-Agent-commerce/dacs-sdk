@@ -186,14 +186,17 @@ export async function payD402SettleCore(
   //    rather than an unverifiable "success".
   const result = await client.settle(payment);
   const txHash = (result?.hash ?? "").trim();
-
-  return {
-    ok: result?.success === true && txHash.length > 0,
+  const identity = {
     txHash,
     chainId: params.network,
     payer: payerAddress,
     payee: requirement.recipient,
   };
+
+  if (result?.success === true && txHash.length > 0) {
+    return { ok: true, ...identity };
+  }
+  return { ok: false, ...identity };
 }
 
 /**
