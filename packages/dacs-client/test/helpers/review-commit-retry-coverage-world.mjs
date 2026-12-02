@@ -139,7 +139,7 @@ export async function commitWorld(t, { create = createSellerAgent, nativeEvidenc
     : { propose: (input) => agent.receiveProposal(input), agreementState: (identity) => agent.agreementState(identity) };
   await exchangeAgreement({ plan: planned.plan, draft: planned.draft, buyerClaim: buyer.claim, buyerBundle,
     agreementSignature: buyer.signHex(planned.agreementMessage), anchorSignature: buyer.signHex(planned.anchorMessage),
-    seller: sellerSide, anchors: refusedAnchors,
+    seller: sellerSide, anchors: refusedAnchors, retainTransportIdentity: () => {},
     anchorAdapter: {
       anchorAgreement: async (input) => { agreement = clone(input.artifact); agreements.set(input.logicalAddress, agreement); return { disposition: 'submitted' }; },
       reconcileAgreementAnchor: async () => (agreement ? { disposition: 'indeterminate', reason: 'TEST capture only' } : { disposition: 'absent', reason: 'TEST not yet captured' }),
@@ -151,7 +151,7 @@ export async function commitWorld(t, { create = createSellerAgent, nativeEvidenc
     const nextJob = generateCanonicalJobId();
     const next = planAgreement({ jobId: nextJob, listing, buyerBundle, generatedAt: clock });
     const exchange = await exchangeAgreement({ plan: next.plan, draft: next.draft, buyerClaim: buyer.claim, buyerBundle,
-      agreementSignature: buyer.signHex(next.agreementMessage), anchorSignature: buyer.signHex(next.anchorMessage), seller: sellerSide, anchors: refusedAnchors,
+      agreementSignature: buyer.signHex(next.agreementMessage), anchorSignature: buyer.signHex(next.anchorMessage), seller: sellerSide, anchors: refusedAnchors, retainTransportIdentity: () => {},
       anchorAdapter: { anchorAgreement: async input => { agreements.set(input.logicalAddress, clone(input.artifact)); return { disposition: 'submitted' }; },
         reconcileAgreementAnchor: async () => agreements.has(fixedPriceAgreementLogicalAddress(nextJob)) ? { disposition: 'indeterminate', reason: 'TEST capture only' } : { disposition: 'absent', reason: 'TEST not captured' }, verifyAnchorReceipt: () => 'indeterminate' } });
     const artifact = agreements.get(fixedPriceAgreementLogicalAddress(nextJob));

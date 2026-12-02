@@ -111,7 +111,7 @@ test('a stop that turns on inside the agreement exchange signs nothing, fetches 
   const stop = { on: false };
   const beforeRun = (_s, state) => {
     // The real exchange runs with a real plan and signatures; only the stop turns on first.
-    state.exchange = async ({ seller, anchorAdapter }) => {
+    state.exchange = async ({ seller, anchorAdapter, retainTransportIdentity }) => {
       stop.on = true;
       const wallet = createEphemeralWallet(), sellerWallet = createEphemeralWallet();
       const listing = fixtureListing(sellerWallet, { listingId: 'host-stop-exchange', price: '1', now: T0 });
@@ -119,7 +119,7 @@ test('a stop that turns on inside the agreement exchange signs nothing, fetches 
       const buyerBundle = attachIdentityPresentation(unsigned, wallet.signHex(unsigned.message));
       const planned = planAgreement({ jobId: JOB, listing, buyerBundle, generatedAt: T0 });
       return exchangeAgreement({ plan: planned.plan, draft: planned.draft, buyerClaim: wallet.claim, buyerBundle,
-        agreementSignature: wallet.signHex(planned.agreementMessage), seller, anchorAdapter });
+        agreementSignature: wallet.signHex(planned.agreementMessage), seller, anchorAdapter, retainTransportIdentity });
     };
   };
   const { s, result } = await sellerFlow(t, 'agreement', beforeRun, {}, { stopped: () => stop.on });

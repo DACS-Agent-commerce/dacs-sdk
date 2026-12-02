@@ -107,8 +107,12 @@ function localRefusalOf(error) {
 }
 const SELLER_OPERATOR_MESSAGE = 'the seller reports this operation is unresolved and needs the seller operator; it is not retried automatically';
 const UNAVAILABLE_ANSWER_MESSAGE = 'seller agent response is unavailable or unauthenticated; the operation outcome may be unknown';
-const { RESULT, PROGRESS, DEFINITE, FAILED_BOOTSTRAP } = SELLER_ANSWER_CLASS;
+const { RESULT, PROGRESS, DEFINITE, FAILED_BOOTSTRAP, SUSPENDED } = SELLER_ANSWER_CLASS;
 const statusCause = (status) => (status >= 500 && status <= 599 ? 'status-5xx' : status >= 400 && status < 500 ? 'status-4xx' : 'other');
+/** The suspension cause of a seller CREATE the seller withheld: only an explicit resume with a scoped proof continues it. */
+export const EXPLICIT_RESUME_REQUIRED = 'explicit_resume_required';
+// The withheld cause comes only from a verified `seller_stopped` answer whose own `cause` member says so.
+const resumeRequired = new WeakSet();
 
 // Result and progress answers are returned; a definite answer is a refusal; every other class leaves the outcome unknown.
 function answerOrError(verdict, answer, status) {
@@ -120,7 +124,9 @@ function answerOrError(verdict, answer, status) {
     if (typeof answer.cause === 'string') refusal.cause = answer.cause.slice(0, 240);
     throw refusal;
   }
-  throw new SellerUnavailableError(code === SELLER_EFFECT_UNRESOLVED ? SELLER_OPERATOR_MESSAGE : UNAVAILABLE_ANSWER_MESSAGE, statusCause(status), verdict);
+  const unavailable = new SellerUnavailableError(code === SELLER_EFFECT_UNRESOLVED ? SELLER_OPERATOR_MESSAGE : UNAVAILABLE_ANSWER_MESSAGE, statusCause(status), verdict);
+  if (answerClass === SUSPENDED && code === 'seller_stopped' && answer.cause === EXPLICIT_RESUME_REQUIRED) resumeRequired.add(unavailable);
+  throw unavailable;
 }
 
 /** Parses a seller endpoint: an https origin with no credentials, path, query or fragment, and not a private or loopback IP literal. Throws TypeError for any other endpoint; a name is checked by the connector when it resolves. */
@@ -149,10 +155,13 @@ export const sellerEndpointOrigin = (publicEndpoint) => parsePublicEndpoint(publ
  * unsent SellerUnavailableError. A stop and a re-hold are given to the attempt's `refused(error)` first, which records the
  * purchase's suspension.
  * clock supplies `now()` so a test injects time. connector is `{send(options)}` from createSellerHttpsConnector.
- * `explicitResume(path)` (optional) is the caller's one-shot taker: it answers true at most once, for the route a buyer's explicit
- * resume named. That call then carries a fresh proof of the resume (see `authentication.resumeProof`) in the `x-dacs-seller-resume` header.
+ * `explicitResume(path)` (optional) is the caller's one-shot taker: at most once, for the route a buyer's explicit resume of a
+ * withheld CREATE named, it returns that CREATE's `{operationId, lane, hash}` scope, and otherwise null. That call then carries a
+ * fresh proof of the resume, signed over that scope (see `authentication.resumeProof`), in the `x-dacs-seller-resume` header.
  * No other call sends one; the proof is never kept. When the authentication has `assertResumeAllowed()`, it runs
  * first, before the attempt is started, and its refusal rejects the call as it is.
+ * A verified `503 seller_stopped` answer whose `cause` is `explicit_resume_required` finishes its attempt with that cause, so the
+ * purchase records a withheld CREATE; any other suspended answer finishes with its error code.
  * The authentication returns each signed request with its `transmitGuards`, the signature's own last checks. The connector runs
  * them right before the first byte, and a request they refuse is not written. `request(path, body, {prepareTransmit, beforeTransmit})`
  * adds the effect boundary's two callbacks after them; neither the construction options nor the named methods accept them.
@@ -181,9 +190,9 @@ export function createSellerHttpsClient(options) {
 
   // One send per call, under one absolute deadline that includes storage, authority reads, signing and transport.
   async function post(path, body, transmit = {}) {
-    const resumeProof = explicitResume?.(path) === true;
+    const resumeScope = explicitResume?.(path) ?? null;
     // An authentication that signs no explicit resume refuses it here, before an attempt is written or anything is signed.
-    if (resumeProof) authentication.assertResumeAllowed?.();
+    if (resumeScope) authentication.assertResumeAllowed?.();
     const deadline = clock.now() + routeDeadlineMs(path);
     if (clock.now() >= deadline) {
       lastFailureCause = 'timeout'; lastFailureDispatched = false;
@@ -193,7 +202,7 @@ export function createSellerHttpsClient(options) {
     }
     const attempt = requestRecords?.start(path, body);
     try {
-      const answer = await send(path, body, attempt, deadline, transmit, resumeProof);
+      const answer = await send(path, body, attempt, deadline, transmit, resumeScope);
       attempt?.finish(answer.answerClass);
       return answer.body;
     } catch (error) {
@@ -206,7 +215,7 @@ export function createSellerHttpsClient(options) {
         throw error;
       }
       // A suspended answer keeps its own error even when its suspension write fails; the write failure is kept as its cause.
-      try { attempt?.finish(error.answerClass, error.answerCode); } catch (writeFailure) {
+      try { attempt?.finish(error.answerClass, resumeRequired.has(error) ? EXPLICIT_RESUME_REQUIRED : error.answerCode); } catch (writeFailure) {
         if (error.answerClass !== SELLER_ANSWER_CLASS.SUSPENDED) throw writeFailure;
         error.cause = writeFailure;
       }
@@ -222,7 +231,7 @@ export function createSellerHttpsClient(options) {
     }
   }
 
-  async function send(path, requestBody, attempt, deadline, { prepareTransmit, beforeTransmit }, withResumeProof) {
+  async function send(path, requestBody, attempt, deadline, { prepareTransmit, beforeTransmit }, resumeScope) {
     lastFailureCause = undefined;
     lastFailureDispatched = undefined;
     let phase = 'other', signal, dispatched = false;
@@ -239,7 +248,7 @@ export function createSellerHttpsClient(options) {
       signal = AbortSignal.timeout(Math.ceil(deadline - clock.now()));
       phase = 'client-sign';
       const signed = await settleOnAbort(authentication.request(path, body, text, { signal, checkDeadline }), signal);
-      const resumeHeader = withResumeProof ? await settleOnAbort(authentication.resumeProof(signed, { signal, checkDeadline }), signal) : null;
+      const resumeHeader = resumeScope ? await settleOnAbort(authentication.resumeProof(signed, { scope: resumeScope, signal, checkDeadline }), signal) : null;
       checkDeadline();
       try { attempt?.check(); } catch (refusal) { recordRefusals.add(refusal); throw refusal; }
       checkDeadline();

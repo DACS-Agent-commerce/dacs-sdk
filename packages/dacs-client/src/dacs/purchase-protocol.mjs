@@ -270,9 +270,14 @@ export function commitmentReader(anchors, orchestrator) {
 // signature only for the exact planned bytes, so the SDK never holds a live
 // buyer key. A fresh in-memory fenced store per call re-drives every step from
 // authenticated transport/substrate state (idempotent).
-export async function exchangeAgreement({ plan, draft, buyerClaim, buyerBundle, agreementSignature, seller, anchorAdapter, commitOnSignature = false, workerId = 'plugin-buyer' }) {
+// `retainTransportIdentity(identity)` receives the coordinator's exact
+// six-member proposal identity before each proposal publish or Agreement state
+// read that names it; it saves the identity with the purchase, and a throw or
+// rejection refuses that call, which then sends nothing.
+export async function exchangeAgreement({ plan, draft, buyerClaim, buyerBundle, agreementSignature, seller, anchorAdapter, retainTransportIdentity, commitOnSignature = false, workerId = 'plugin-buyer' }) {
   assertPurchaseActionsAdmitted();
   if (!anchorAdapter) throw new TypeError('native Agreement anchor adapter is required');
+  if (typeof retainTransportIdentity !== 'function') throw new TypeError('the Agreement exchange needs retainTransportIdentity');
   const signature = canonicalSignature(agreementSignature);
   const planned = Buffer.from(fixedPriceAgreementSignedBytes(plan));
   // A definite seller refusal (seller-http SellerRefusedError) is a rejection;
@@ -293,6 +298,7 @@ export async function exchangeAgreement({ plan, draft, buyerClaim, buyerBundle, 
       verifyContribution: contributionVerifier,
       transport: {
         publishProposal: async (proposal, identity) => {
+          await retainTransportIdentity(identity);
           try {
             const answer = await seller.propose({ proposal, transportIdentity: identity, buyerIdentityBundle: buyerBundle });
             return answer.disposition === 'complete' ? { disposition: 'submitted' } : { disposition: answer.disposition === 'rejected' ? 'rejected' : 'indeterminate', reason: answer.reason ?? 'seller did not accept the proposal' };
@@ -301,6 +307,7 @@ export async function exchangeAgreement({ plan, draft, buyerClaim, buyerBundle, 
           }
         },
         reconcileProposalPublication: async (identity) => {
+          await retainTransportIdentity(identity);
           try {
             const state = await seller.agreementState(identity);
             return state.proposal ? { disposition: 'present', value: state.proposal } : { disposition: 'absent', reason: 'seller holds no proposal' };
@@ -314,6 +321,7 @@ export async function exchangeAgreement({ plan, draft, buyerClaim, buyerBundle, 
           }
         },
         resolveSellerContributions: async (identity) => {
+          await retainTransportIdentity(identity);
           try {
             const state = await seller.agreementState(identity);
             return state.contribution ? { disposition: 'present', value: [state.contribution] } : { disposition: 'absent', reason: 'seller has not contributed' };
