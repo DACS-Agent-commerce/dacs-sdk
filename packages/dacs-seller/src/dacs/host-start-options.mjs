@@ -63,7 +63,7 @@ export function admitCapabilityNames(capabilities, { productionPort }) {
   if (hooked && typeof capabilities.afterFinalize !== 'function') throw new TypeError('afterFinalize must be a function');
   const fromHook = hooked ? hookNames(productionPort) : [];
   const beside = fromHook.filter((key) => Object.hasOwn(capabilities, key));
-  if (beside.length) throw new TypeError(`with afterFinalize, the capability factory's result must not carry ${beside.join(', ')}; the hook's result supplies it`);
+  if (beside.length) throw new TypeError(`with afterFinalize, ${beside.join(', ')} must come from the hook's result, not the capability factory's`);
   const missing = [...REQUIRED, ...(productionPort ? [] : PAYMENT_EVIDENCE_PAIR)].filter((key) => !fromHook.includes(key) && capabilities[key] == null);
   if (missing.length) throw new TypeError(`the seller host requires ${missing.join(', ')}`);
   return capabilities;

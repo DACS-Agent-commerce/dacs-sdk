@@ -907,7 +907,7 @@ test('a malformed afterFinalize, factory result beside it or hook result is refu
   const factoryRows = [
     ['afterFinalize is not a function', (result) => ({ ...result, afterFinalize: 'TEST' }), { message: 'afterFinalize must be a function' }],
     ['a session capability is also in the factory result', (result, members) => ({ ...result, sessionAdmission: members.sessionAdmission }),
-      { message: 'with afterFinalize, the capability factory\'s result must not carry sessionAdmission; the hook\'s result supplies it' }],
+      { message: 'with afterFinalize, sessionAdmission must come from the hook\'s result, not the capability factory\'s' }],
     ['the factory result omits nativePaymentEvidence', (result) => omit(result, ['nativePaymentEvidence']), { message: 'the seller host requires nativePaymentEvidence' }],
     ['the factory result omits reconcilePaymentEvidence', (result) => omit(result, ['reconcilePaymentEvidence']), { message: 'the seller host requires reconcilePaymentEvidence' }],
     ['the factory result omits nativeDemDelivery beside a port other than the production one', (result) => omit(result, ['nativeDemDelivery']), { message: 'the seller host requires nativeDemDelivery' }],
@@ -934,7 +934,7 @@ test('a malformed afterFinalize, factory result beside it or hook result is refu
 test('beside the production wallet session afterFinalize also supplies nativeDemDelivery: a factory result that carries it or a payment-evidence member is refused with its TypeError, the port closed and the lock released', async (t) => {
   const rows = [
     ['nativeDemDelivery is also in the factory result', (result, members) => ({ ...result, nativeDemDelivery: members.nativeDemDelivery }),
-      'with afterFinalize, the capability factory\'s result must not carry nativeDemDelivery; the hook\'s result supplies it'],
+      'with afterFinalize, nativeDemDelivery must come from the hook\'s result, not the capability factory\'s'],
     ['nativePaymentEvidence is in the factory result', (result, members) => ({ ...result, nativePaymentEvidence: members.nativePaymentEvidence }), productionPaymentPairOptionError().message],
     ['reconcilePaymentEvidence is in the factory result', (result, members) => ({ ...result, reconcilePaymentEvidence: members.reconcilePaymentEvidence }), productionPaymentPairOptionError().message],
   ];

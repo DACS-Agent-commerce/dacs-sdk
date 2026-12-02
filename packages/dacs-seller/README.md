@@ -300,6 +300,7 @@ const hostWithHook = await startSellerHost({
     },
   }),
 });
+// factoryCapabilities, openVetStore and createContext are the operator's own builders.
 ```
 
 The lease's three readers are synchronous and read only. They answer only while the host holds its state: from

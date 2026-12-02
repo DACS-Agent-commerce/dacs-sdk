@@ -56,7 +56,8 @@
 // directory's format marker (kit-format.json), finalizes the wallet session with
 // its one effect boundary over <dataDirectory>/effects (with the production port,
 // createSellerWalletSession, `artifactAnchor` must be the port's own handle, which
-// that finalization binds), keeps the wire request journal at
+// that finalization binds), runs the factory's optional afterFinalize hook for the
+// session capabilities, keeps the wire request journal at
 // <dataDirectory>/wire-journal under a 300 s lease, so an unusable journal
 // refuses startup, and holds the binding, the journal and the seller's signer in a
 // wire context for the signed routes. Every route opens each request and signs
@@ -453,7 +454,8 @@ export async function startSellerHost(options) {
     const generation = randomBytes(16).toString('hex');
     await assertKitDataFormat(dataDirectory, DURABLE_SYNC);
     // Stages four and five: the effect history, the host's one effect boundary and the finalized wallet session, under the lock.
-    // The stages close the finalized session; the host only reads its payment-evidence members, and only for the production port.
+    // The stages close the finalized session; the host reads its payment-evidence members for the production port and hands it to
+    // the afterFinalize hook, when there is one.
     const { effectBoundary, session } = await stages.finalize({ dataDirectory, stopped: isStopped, stateLock: lock, now });
     // The afterFinalize hook runs once here, under the lock and before any store of the host's own, with the finalized session, the
     // binding, an identity observer over the port's connection reader and the factory's lease. What it registers closes before
