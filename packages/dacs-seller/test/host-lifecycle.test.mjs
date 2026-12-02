@@ -27,7 +27,7 @@ async function fixture(t,{wrap=agent=>agent,publicEndpoint=FIXTURE_ENDPOINT}={})
  // `vetMode` is an agent option: the host fixes it and takes no such option.
  const {durableDirectory,commitOnSignature,nativeArtifactAnchor,...config}=f.config;delete config.vetMode;
  delete config.challengeLedger; // the host builds its own ledger
- const api=await privateModule(new URL('../src/host.mjs',import.meta.url),['setTestWrapper','setTestKeepAliveTimeout','setTestReadbackTimeout'],source=>source.replace('const KIT_JOURNAL_LEASE_MS =', 'let testWrapper=agent=>agent; function setTestWrapper(value){const wrapped=new WeakMap();testWrapper=agent=>{if(!wrapped.has(agent))wrapped.set(agent,value(agent));return wrapped.get(agent);};}\nconst KIT_JOURNAL_LEASE_MS =').replace('now, agent, requireDelegation: false','now, agent: testWrapper(agent), requireDelegation: false').replace('createSellerHttpHandler(agent,','createSellerHttpHandler(testWrapper(agent),').replace('const TIMEOUTS =','let testKeepAliveTimeout=5000; function setTestKeepAliveTimeout(value){testKeepAliveTimeout=Number(value);}\nlet testReadbackTimeout=15000; function setTestReadbackTimeout(value){testReadbackTimeout=Number(value);}\nconst TIMEOUTS =').replace('keepAliveTimeout: TIMEOUTS.keepAliveTimeout','keepAliveTimeout: testKeepAliveTimeout').replace('timeoutMs: TIMEOUTS.requestTimeout','timeoutMs: testReadbackTimeout'));
+ const api=await privateModule(new URL('../src/host.mjs',import.meta.url),['setTestWrapper','setTestKeepAliveTimeout','setTestReadbackTimeout','lastArtifactView'],source=>source.replace('const artifact = boundedArtifactReads(artifactAnchor,','const artifact = captureArtifactView(boundedArtifactReads, artifactAnchor,').replace('const KIT_JOURNAL_LEASE_MS =', 'let testView=null; function lastArtifactView(){return testView;} function captureArtifactView(read,anchor,limits){const artifact=read(anchor,limits);testView=artifact.anchor;return artifact;}\nlet testWrapper=agent=>agent; function setTestWrapper(value){const wrapped=new WeakMap();testWrapper=agent=>{if(!wrapped.has(agent))wrapped.set(agent,value(agent));return wrapped.get(agent);};}\nconst KIT_JOURNAL_LEASE_MS =').replace('now, agent, requireDelegation: false','now, agent: testWrapper(agent), requireDelegation: false').replace('createSellerHttpHandler(agent,','createSellerHttpHandler(testWrapper(agent),').replace('const TIMEOUTS =','let testKeepAliveTimeout=5000; function setTestKeepAliveTimeout(value){testKeepAliveTimeout=Number(value);}\nlet testReadbackTimeout=15000; function setTestReadbackTimeout(value){testReadbackTimeout=Number(value);}\nconst TIMEOUTS =').replace('keepAliveTimeout: TIMEOUTS.keepAliveTimeout','keepAliveTimeout: testKeepAliveTimeout').replace('timeoutMs: TIMEOUTS.requestTimeout','timeoutMs: testReadbackTimeout'));
  // Every start is in the factory form: a `dataDirectory` in `changes` goes to the top level, every other member into the factory's result,
  // which opens the wallet-session port and the payment-evidence journal under the lease.
  api.setTestWrapper(wrap);const options={...withoutPaymentEvidence(config),artifactAnchor:nativeArtifactAnchor,listener:proxyListener()},hosts=[];
@@ -35,7 +35,7 @@ async function fixture(t,{wrap=agent=>agent,publicEndpoint=FIXTURE_ENDPOINT}={})
  const start=async(changes={})=>{const h=await api.startSellerHost(optionsFor(changes));hosts.push(h);return h;};
  t.after(async()=>{await chmod(dataDirectory,0o700);for(const h of hosts)await h.close().catch(()=>{});await rm(dataDirectory,{recursive:true,force:true});});
  const client=(host,request)=>signedBuyerClient({url:host.url,authentication:wireAuthentication({buyer:{claim:buyer.claim,sign:buyer.signBytes},seller:{claim:seller.claim,sign:seller.signBytes},listingPin:host.listingPin,clock:()=>NOW},()=>request.proposal.plan.agreementHash),timeoutMs:60000,fetchImpl:fetchAsHost()});
- return{...f,start,options,dataDirectory,client,setKeepAliveTimeout:api.setTestKeepAliveTimeout,setReadbackTimeout:api.setTestReadbackTimeout};
+ return{...f,start,options,dataDirectory,client,setKeepAliveTimeout:api.setTestKeepAliveTimeout,setReadbackTimeout:api.setTestReadbackTimeout,artifactView:api.lastArtifactView};
 }
 async function anchorAgreement(f,request,answer){
  const agreement=await core.finalizeFixedPriceAgreementContributions(request.proposal.plan,[request.proposal.buyerContribution,answer.contribution],contributionVerifier);
@@ -221,6 +221,30 @@ test('host forwards capability metadata getters with the capability as receiver'
  const answer=await client.propose(request);assert.equal(answer.disposition,'complete');
  await anchorAgreement(f,request,answer);
  assert.equal((await client.commit(request.transportIdentity.jobId)).status,'committed');
+ await host.close();
+});
+
+test('a capability whose metadata getters and methods read class private fields starts through the factory form and is read through the host\'s wrapped view: startup does not throw, and each getter and method, those the host replaces and those it forwards, runs with the capability itself as receiver',async t=>{
+ const f=await fixture(t),native=f.native,receivers=[],sentinel={status:'TEST-private-field'};
+ class PrivateCapability{
+  #writer=native.writer;#source=native.source;#answer=sentinel;#label='TEST-label';
+  get writer(){receivers.push(['writer',this]);return this.#writer;}
+  get source(){receivers.push(['source',this]);return this.#source;}
+  get label(){receivers.push(['label',this]);return this.#label;}
+  async readRetained(){receivers.push(['readRetained',this]);return this.#answer;}
+  async verifyReceipt(){receivers.push(['verifyReceipt',this]);return this.#answer;}
+  async publish(){receivers.push(['publish',this]);return this.#answer;}
+  describe(){receivers.push(['describe',this]);return this.#label;}
+ }
+ const artifactAnchor=new PrivateCapability(),host=await f.start({artifactAnchor}),view=f.artifactView();
+ receivers.length=0;
+ assert.deepEqual([view.writer,view.source,view.label],[native.writer,native.source,'TEST-label'],'the getters read the capability\'s private fields');
+ assert.equal(view.describe(),'TEST-label','a method the host does not replace reads its private field');
+ assert.equal(await view.readRetained({}),sentinel,'the replaced readRetained reaches the capability');
+ assert.equal(await view.verifyReceipt({}),sentinel,'the replaced verifyReceipt reaches the capability');
+ assert.equal(await view.publish({}),sentinel,'the replaced publish reaches the capability');
+ assert.deepEqual(receivers.map(([name])=>name),['writer','source','label','describe','readRetained','verifyReceipt','publish']);
+ assert.ok(receivers.every(([,receiver])=>receiver===artifactAnchor),'every member ran with the capability as receiver');
  await host.close();
 });
 
