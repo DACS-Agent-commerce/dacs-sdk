@@ -720,6 +720,24 @@ const contextRow = (f, jobId) => {
   return { state: row.state, record: row.record, allocation: allocation?.state ?? null };
 };
 
+test('once release begins the lease readers answer null and the buyer lookup is not ready, also after a failed closer kept the lock, and a later bind is refused host_ownership_closed', async (t) => {
+  const directory = await privateDirectory(t, 'lease-readers'), lock = await acquireSellerStateLock(directory);
+  t.after(() => { if (lock.held()) lock.release(); });
+  const ownership = createHostOwnership(lock), lease = ownership.lease(directory), reads = [];
+  const answers = () => [lease.sellerSessions.durableSessionOf(JOB), lease.admissionBuyerForJob(JOB), lease.admissionBuyerLookupReady()];
+  ownership.bindSellerSessions((jobId) => { reads.push(jobId); return { jobId }; });
+  ownership.bindAdmissionBuyerLookup((jobId) => { reads.push(jobId); return buyer.address; });
+  assert.deepEqual(answers(), [{ jobId: JOB }, buyer.address, true], 'while bound');
+  lease.register(() => { throw new Error('TEST writer close failed'); });
+  const releasing = ownership.release();
+  assert.deepEqual(answers(), [null, null, false], 'from the moment release begins');
+  await assert.rejects(releasing, { pending: ['lease:1', 'state-lock'] });
+  assert.equal(lock.held(), true, 'the failed closer keeps the lock');
+  assert.deepEqual(answers(), [null, null, false], 'after a release that kept the lock');
+  assert.throws(() => ownership.bindAdmissionBuyerLookup(() => buyer.address), { code: 'host_ownership_closed' });
+  assert.deepEqual([answers(), reads], [[null, null, false], [JOB, JOB]], 'no reader ran once release began');
+});
+
 test('the host binds its agent\'s durable-session reader to the lease once the agent is adopted: the lease answers null before the bind and once release begins, and the agent\'s own read-only copy while the host runs', async (t) => {
   const { f, seen } = await leaseReaderHost(t), jobId = jobOf('durable-session'), start = () => f.start({ demDeliveryContext: f.config.demDeliveryContext });
   const host = await start(), lease = seen.leases.at(-1), agent = records.agents.at(-1);
