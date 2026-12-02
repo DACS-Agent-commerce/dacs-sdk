@@ -599,3 +599,26 @@ test('on the recovery path, proof replay after restart, two concurrent consumers
   assert.deepEqual([unavailable.code, unavailable.cause, r.ledgerHas(unused.key)], ['seller_stopped', 'explicit_resume_unavailable', false], unavailable.message);
   assert.deepEqual(r.effects(), sent, 'and nothing was sent');
 });
+
+test('a verified commitment resume action over a retained intent whose signature the anchor does not hold refuses not_resumable before any qualification, registration or send', RESUME_TEST, async (t) => {
+  const r = await resumeHostWorld(t);
+  const jobId = resumeJob(16);
+  await withheldAfterRestart(r, jobId);
+  const action = await mintAction(r, jobId), address = finalityCommitmentAddress(jobId), before = r.effects();
+  const { resumeRetainedCreate } = await import('../src/devnet-demo/retained-resume.mjs');
+  const calls = [];
+  const touched = (name, answer) => (...args) => { calls.push(name); return answer(...args); };
+  const row = { stage: 'intent', input: { artifactKind: 'FinalityCommitmentRecord', writer: 'TEST-claim', logicalAddress: address } };
+  const anchor = {
+    kinds: new Set(['FinalityCommitmentRecord']), signRpc: () => 'TEST-signature', claim: 'TEST-claim', owner: 'TEST-owner', pins: {},
+    keyFor: () => 'TEST-key', journal: { get: async () => row }, underPublicationLocks: (_address, work) => work(),
+    authorizeRetained: touched('authorizeRetained', () => undefined), retainedValidInVetMode: touched('retainedValidInVetMode', () => true),
+    signedNothing: touched('signedNothing', async () => true), qualify: touched('qualify', async () => undefined),
+    withheldReopen: { eligibility: touched('eligibility', async () => ({ status: 'never-transmitted' })), register: touched('register', () => ({})), reopen: touched('reopen', async () => ({})) },
+    runCreate: touched('runCreate', async () => ({})),
+  };
+  await assert.rejects(resumeRetainedCreate(anchor, { logicalAddress: address, artifactKind: 'FinalityCommitmentRecord', explicit: action, currentAuthorization: () => true }),
+    (error) => error.code === 'not_resumable' && /signed nothing/.test(error.message));
+  assert.deepEqual(calls, ['authorizeRetained', 'retainedValidInVetMode', 'signedNothing'], 'only the access, Vet-mode and signedness checks ran');
+  assert.deepEqual(r.effects(), before, 'nothing was signed, confirmed or sent');
+});
