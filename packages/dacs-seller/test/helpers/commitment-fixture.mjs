@@ -20,7 +20,7 @@ export function paymentEvidenceFor(lease){
  return paymentPair(journal);
 }
 /** The commitment fixture's config without its payment-evidence pair, which a host's factory opens under its lease instead. */
-export const withoutPaymentEvidence=({nativePaymentEvidence,reconcilePaymentEvidence,...config})=>config;
+export const withoutPaymentEvidence=(config)=>Object.fromEntries(Object.entries(config).filter(([key])=>key!=='nativePaymentEvidence'&&key!=='reconcilePaymentEvidence'));
 // `seller` is the seller's `{ claim, signBytes }` (the protocol fixture's by default), passed on to the proposal admission fixture;
 // `publisher`, when given, is the agent's native anchor in place of the local one, and must write as that seller. With
 // `deferPaymentEvidence` the config has no payment-evidence pair and no journal is opened: a host's factory opens one with paymentEvidenceFor.

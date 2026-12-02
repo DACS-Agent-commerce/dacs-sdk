@@ -511,7 +511,7 @@ test('the factory\'s receipt fee ceilings reach the native agent through the hos
   const validatorMessage = (value) => { try { receiptFeeCeilingsConfig(value); } catch (error) { return error.message; } throw new Error('TEST the value is valid'); };
   const noncanonical = { ...ceilings, payFeeCeilingOs: '01' }, extraKey = { ...ceilings, TEST_extra: '0' };
   const rows = [
-    ['omitted', (lease, { receiptFeeCeilings, ...members }) => members, 'the seller host requires receiptFeeCeilings'],
+    ['omitted', (lease, members) => Object.fromEntries(Object.entries(members).filter(([key]) => key !== 'receiptFeeCeilings')), 'the seller host requires receiptFeeCeilings'],
     ['a noncanonical amount', { receiptFeeCeilings: noncanonical }, validatorMessage(noncanonical)],
     ['an extra key', { receiptFeeCeilings: extraKey }, validatorMessage(extraKey)],
   ];
