@@ -1737,13 +1737,13 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     const request = { agreementRef: agreement.ref, agreementHash: agreement.contentHash, commitmentRef: agreement.commitment.ref,
       deliveryPhaseIndex: protocolSupport(listing).phases.delivery, paymentPermitId: work.intake.permitId };
     const deliveryBinding = (fulfilmentId) => nativeDeliveryBinding(session,work,fulfilmentId);
-    // With an unused payments resume, sends the withheld Deliverable CREATE once under the Deliverable's pass, only until the runner's
+    // With an unused payments resume and a job that holds a withheld Deliverable, sends that CREATE once under the Deliverable's pass, only until the runner's
     // lease (`fence`'s, or the current one with a null fence) ends as it was read here: a later heartbeat never extends it. Resolves
     // null to go on to the readback, or the runner's indeterminate answer when the resume was refused or failed. The error is kept on
     // the hand-off for the route to answer, before the runner's answer could replace the retained reconciliation that lets a later
     // explicit resume reach this hook again.
     const resumeWithheldDeliverable = async (fulfilmentId, fence) => {
-      if (!unusedResumeFor(PAYMENT_PATHS)) return null;
+      if (!unusedResumeFor(PAYMENT_PATHS) || !(await withheldKind(session.jobId, 'Deliverable'))) return null;
       const until = await fulfilmentFenceUntil(fence, session.jobId), binding = deliveryBinding(fulfilmentId);
       const pass = jobCreatePass(session.jobId, canonicalize(binding), (current) => current.deliveryAdapter && canonicalize(current.deliveryAdapter.deliveryBinding)).currentAuthorization;
       const currentAuthorization = () => { if (!(now() < until)) throw new SellerAgentError('fulfilment_fence_expired', 'the fulfilment lease this resume was admitted under has ended', 503); return pass(); };

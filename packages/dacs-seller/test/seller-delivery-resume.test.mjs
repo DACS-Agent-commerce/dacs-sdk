@@ -325,6 +325,16 @@ test('with default host settings, a payments request carrying a fresh proof for 
   assert.deepEqual(r.effects(), before, 'nothing was registered or sent');
 });
 
+test('a first payments request carrying a proof for a job that holds no withheld CREATE delivers as the same request without the header, with the proof unused', RESUME_TEST, async (t) => {
+  const r = await resumeHostWorld(t), plainJob = resumeJob(161), carryingJob = resumeJob(162);
+  const plain = await r.pay(plainJob);
+  assert.equal(plain.status, 200, JSON.stringify(plain.body));
+  const carrying = await r.pay(carryingJob, { resume: { operationId: 'demo/artifact/TEST-payment-evidence', lane: 'TEST-lane', hash: 'f'.repeat(64) } });
+  assert.deepEqual([carrying.status, carrying.body.status], [plain.status, plain.body.status], JSON.stringify(carrying.body));
+  assert.equal(r.ledgerHas(carrying.proof), false, 'the proof was not used');
+  assert.deepEqual(await r.world.port.artifactAnchor.withheldCreates({ jobId: carryingJob }), [], 'nothing is withheld');
+});
+
 // The number of transaction signatures the host world has recorded.
 const signatureCount = (r) => r.world.trace.events().filter((event) => event === 'sign').length;
 
