@@ -71,6 +71,7 @@ import { SELLER_FULFILMENT_VET_MODES } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_PATHS, admitWireArtifact, isPublicEndpoint, completeWireEffect, inspectWireOperation, openWireRequestJournal } from '@kynesyslabs/dacs/wire';
 import { createAbandonedPurchaseState } from './dacs/abandoned-purchase.mjs';
 import { createAccountingReconciler } from './dacs/accounting-reconciliation.mjs';
+import { createDiscoveryPublisher } from './discovery-document.mjs';
 import { createContextWorkRegistry } from './dacs/context-work-registry.mjs';
 import { deliverableJournalFor } from './dacs/deliverable-wallet-journal.mjs';
 import { demDeliveryContextHost, demDeliveryContextVetMode } from './dacs/dem-delivery-context-consumer.mjs';
@@ -101,6 +102,7 @@ import { acquireSellerStateLock } from './devnet-demo/seller-state-lock.mjs';
 import { wireJournalState } from './journal-directory-state.mjs';
 import { assertKitOperationAdmitted, kitOperationAdmitted } from './kit-operation-guard.mjs';
 import { isPrivateDirectory } from './private-directory.mjs';
+import { createPublicRoutes } from './public-routes.mjs';
 import { createHostReadiness } from './readiness.mjs';
 
 /** The one Vet mode the kit host runs its agent in: the TP-1 G3 orchestrator mode,
@@ -324,6 +326,8 @@ function admitListener(listener, listing) {
 // discovery document all read that one answer: `draining` (close() has begun), `kill_present`, `journal_unavailable` (the journal
 // directory is gone, replaced or unreadable), `kit_admission_cleanup_pending`, `kit_journal_accounting_mismatch`, `kit_capacity_drain` and
 // `kit_operation_guard_off`. A new purchase is refused `seller_not_ready` while one holds.
+// The host serves the signed discovery document, cached and signed again when readiness changes, and the unsigned `/health`,
+// `/ready` and `/status` routes, which report that readiness and its causes.
 // While `<dataDirectory>/KILL` exists (any entry, or one the host cannot inspect) every effect refuses `seller_stopped`;
 // signed reads, refusals and readback stay available.
 export async function startSellerHost(options) {
@@ -485,7 +489,11 @@ export async function startSellerHost(options) {
     const completion = createOrdinaryCompletionPort({ journal, store, capacity });
     // The one context every signed route on `./wire` uses, with SQL accounting before wire reservation. Each signed request and
     // answer reads the wallet session's current connection again through it, and opens under its own bootstrap scope.
-    const wire = createWireContext({ binding, tp1Network: { connection: stages.local }, bootstrap: stages.bootstrap, signer, effectBoundary, store, journal, ready: hostReady, stopped: isStopped, now, agent, requireDelegation: false, signedListing, readCommitmentReceipt, capacity, reservations, completion, publicEndpoint: listing.seller.publicEndpoint });
+    const wire = createWireContext({ binding, tp1Network: { connection: stages.local }, bootstrap: stages.bootstrap, signer, effectBoundary, store, journal, ready: hostReady, stopped: isStopped, now, agent, requireDelegation: false, signedListing, readCommitmentReceipt, capacity, reservations, completion });
+    // The discovery document is signed through the read-only role and cached; the release list closes it on a failed start and in close().
+    const discovery = createDiscoveryPublisher({ seller: signer.claim, readSigner: wire.readSigner, binding, local: stages.local, publicOrigin: listenerPolicy.publicOrigin,
+      listingPin: agent.listingPin, readiness, now, monotonicNow: () => performance.now() });
+    opened.push(() => discovery.close());
     const contextWork = createContextWorkRegistry();
     const buyerWalletAccess = operatorBuyerAccessConfig(buyerAccess);
     const assertBuyerAccess = (buyerClaim) => buyerWalletAccess.assertWallet(addressForClaim(buyerClaim));
@@ -513,7 +521,8 @@ export async function startSellerHost(options) {
     await DURABLE_SYNC.directory(dataDirectory);
     // The commit answer's signed CREATE comes only from the seller's own anchor journal, never from the caller.
     const publicSignedCreates = publishSignedCreates ? publicSignedCreatesFor(artifact.anchor) : null;
-    const handler = createSellerHttpHandler(agent, { wire, context, listener: { mode: listenerPolicy.mode, expectedHost: listenerPolicy.expectedHost }, publicSignedCreates, now, explicitResume });
+    const handler = createSellerHttpHandler(agent, { wire, context, listener: { mode: listenerPolicy.mode, expectedHost: listenerPolicy.expectedHost }, publicSignedCreates, now, explicitResume,
+      publicRoutes: createPublicRoutes({ readiness, discovery, listingPin: agent.listingPin }) });
     const active = new Set();
     // Connections with no dispatched request cannot be drained: a buyer that
     // stops after a partial request line (or, in tls mode, never finishes its

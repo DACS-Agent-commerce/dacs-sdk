@@ -24,6 +24,8 @@ import { readOnlyRoleOf, testEffectBoundary } from './agent-signing.mjs';
 import { createWireContext } from '../../src/dacs/seller-wire-requests.mjs';
 import { createSellerTransportStore as createUnboundStore, sellerStoreInternals } from '../../src/dacs/seller-transport-auth.mjs';
 import { createHostReadiness } from '../../src/readiness.mjs';
+import { createDiscoveryPublisher } from '../../src/discovery-document.mjs';
+import { createPublicRoutes } from '../../src/public-routes.mjs';
 
 /** The host's readiness causes, each of which `w.hold(cause, true)` makes hold. */
 export const READINESS_CAUSES = Object.freeze(['draining', 'kill_present', 'journal_unavailable', 'kit_admission_cleanup_pending', 'kit_journal_accounting_mismatch',
@@ -194,13 +196,18 @@ export async function world(t, { maxJobs, maxRecords, maxNoncesPerBuyerPerWindow
     const reserveCoordinated = reservations.reserveCoordinated.bind(reservations);
     reservations.reserveCoordinated = (...args) => { state.readsAtReserve = state.authorityReads + 1; return reserveCoordinated(...args); };
     const completion = createOrdinaryCompletionPort({ journal, store, capacity });
+    // `publicOrigin` and `publicRoutes` overrides reach the discovery publisher and the handler; the others reach the wire context.
+    const { publicOrigin = fixture?.listing.seller.publicEndpoint ?? FIXTURE_ENDPOINT, publicRoutes: routesOverride, ...wireOverrides } = handle.wireOverrides;
     const wire = createWireContext({ binding: buyerWire.binding, tp1Network: { connection, readAuthority: reader }, signer: sellerRoles, effectBoundary: answerBoundary, journal, store, ready: () => readiness.current().ready, stopped: () => false, now: clock, agent, requireDelegation: false,
-      publicEndpoint: fixture?.listing.seller.publicEndpoint ?? FIXTURE_ENDPOINT, signedListing: fixture?.admittedListing, readCommitmentReceipt: fixture?.readCommitmentReceipt ?? receiptReader(), reservations, completion, ...(allocatedStages ? { capacity } : {}), ...handle.wireOverrides });
-    Object.assign(handle, { store, capacity, wire, handler: createSellerHttpHandler(agent, { wire, commitOnSignature }) });
+      signedListing: fixture?.admittedListing, readCommitmentReceipt: fixture?.readCommitmentReceipt ?? receiptReader(), reservations, completion, ...(allocatedStages ? { capacity } : {}), ...wireOverrides });
+    const discovery = createDiscoveryPublisher({ seller: wire.signer.claim, readSigner: wire.readSigner, binding: buyerWire.binding, local: connection, publicOrigin, listingPin: pin, readiness, now: clock,
+      monotonicNow: () => performance.now() });
+    const publicRoutes = routesOverride === undefined ? createPublicRoutes({ readiness, discovery, listingPin: pin }) : routesOverride;
+    Object.assign(handle, { store, capacity, wire, discovery, handler: createSellerHttpHandler(agent, { wire, commitOnSignature, publicRoutes }) });
   };
   mount();
-  t.after(() => handle.store.close());
-  const reopen = (options = {}) => { handle.store.close(); handle.finishFails = false; if (options.maxRecords !== undefined) maxRecords = options.maxRecords; mount(); };
+  t.after(() => { handle.discovery.close(); handle.store.close(); });
+  const reopen = (options = {}) => { handle.discovery.close(); handle.store.close(); handle.finishFails = false; if (options.maxRecords !== undefined) maxRecords = options.maxRecords; mount(); };
   /** Runs `work` on a restarted seller whose wire context takes `overrides` (the context is frozen), then restarts it again without them. */
   const withWire = async (overrides, work) => {
     handle.wireOverrides = overrides; reopen();

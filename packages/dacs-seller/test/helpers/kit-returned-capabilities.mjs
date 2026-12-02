@@ -56,6 +56,7 @@ import { completedContextOutcome, contextOperationView, createSellerContextRecor
 import { createStopCheck } from '../../src/kill-switch.mjs';
 import { createHostReadiness } from '../../src/readiness.mjs';
 import { wireJournalState } from '../../src/journal-directory-state.mjs';
+import { createPublicRoutes } from '../../src/public-routes.mjs';
 import { createSellerEffectRoutes } from '../../src/dacs/seller-effect-routes.mjs';
 import { createCompletedOutcomeReader, createOrdinaryCompletionPort, createSellerAgentClient } from '../../src/dacs/seller-http.mjs';
 import { createPlannedAgreementReader } from '../../src/dacs/seller-planned-agreement.mjs';
@@ -149,6 +150,9 @@ export function capabilityBuilders(t) {
       const journalDirectory = directory();
       return wireJournalState(journalDirectory, () => openWireRequestJournal(journalDirectory, { leaseMs: 300_000, clock: () => 0 }));
     }],
+    // The wire world's publisher signs through its wire context's read-only signing path, over its binding, clocks and readiness.
+    ['src/discovery-document.mjs#createDiscoveryPublisher', (w) => w.wire.handle.discovery],
+    ['src/public-routes.mjs#createPublicRoutes', (w) => createPublicRoutes({ readiness: w.wire.readiness, discovery: w.wire.handle.discovery, listingPin: w.wire.agent.listingPin })],
     ['src/dacs/seller-context-route.mjs#contextOperationView', (w) => contextOperationView(w.context.wire.journal, seller.claim)],
     ['src/dacs/seller-context-route.mjs#completedContextOutcome', (w) => completedContextOutcome(w.context.wire.journal, seller.claim)],
     ['src/dacs/seller-context-recovery.mjs#resumeContext', (w) => resumeContext(w.provider, w.vet.input)],

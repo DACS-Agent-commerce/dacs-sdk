@@ -9,7 +9,7 @@
 // With `context`, the challenge (`context.challengeOnWire`) is on the wire too, before any Agreement and with no journal; so is the
 // context step when `context.handleContext` (from `createWireSellerContextRoute`) is given, and without it that path is not found.
 // The client never signs: it refuses an `authentication` adapter, and a buyer that signs its requests uses the client package.
-import { completeWireEffect, DACS_SELLER_DISCOVERY_PATH, DACS_SELLER_HTTP_HEADER, DACS_SELLER_HTTP_LIMITS, DACS_SELLER_HTTP_PATHS, inspectWireOperation, isReadRoute, WireError } from '@kynesyslabs/dacs/wire';
+import { completeWireEffect, DACS_SELLER_HTTP_HEADER, DACS_SELLER_HTTP_LIMITS, DACS_SELLER_HTTP_PATHS, inspectWireOperation, isReadRoute, WireError } from '@kynesyslabs/dacs/wire';
 import { transportOutcome, UNCERTAIN } from './seller-agent.mjs';
 import { boundedCall } from './bounded-call.mjs';
 import { assertKitOperationAdmitted } from '../kit-operation-guard.mjs';
@@ -17,7 +17,6 @@ import { readStopPredicate } from '../kill-switch.mjs';
 import { OperationError } from '../operations.mjs';
 import { admitRawJson, isCanonicalJobId } from '@kynesyslabs/dacs';
 import { SellerTransportError } from './seller-transport-auth.mjs';
-import { signedDiscovery } from './seller-wire-discovery.mjs';
 import { wireAuthenticator } from './seller-wire-requests.mjs';
 import { createCompletionRecords } from './seller-completion-records.mjs';
 import { ownsPurchaseCapacity } from './seller-purchase-capacity.mjs';
@@ -243,19 +242,21 @@ function readRequest(req, timeoutMs) {
 // `context` (seller-context-route.mjs, seller context route) mounts the
 // Vet and Agreement-context route. Without it the route table is unchanged.
 // `wire` (a createWireContext context made for this `agent`) is the only authenticator. It opens each request and signs each
-// answer of the routes of WIRE_ROUTE_PATHS through `./wire`, with the raw transport store as their only journal, and, when the context
-// has a `publicEndpoint`, serves the signed discovery document at DACS_SELLER_DISCOVERY_PATH. Its signer names the seller
+// answer of the routes of WIRE_ROUTE_PATHS through `./wire`, with the raw transport store as their only journal. Its signer names the seller
 // and its `requireDelegation` the delegation rule; the listing pin is the agent's own. Throws a TypeError for the removed
 // `authentication` option, and for a `wire` that createWireContext did not make for this agent.
+// `publicRoutes` (createPublicRoutes) serves the paths it names (discovery, `/health`, `/ready`, `/status`) unsigned, after the Host and
+// duplicate-header checks and before the POST-only checks: another method is refused 405 and a request with a body 413. Without it
+// those paths answer 404.
 // `listener` is the host's policy, `{ mode: 'proxy' | 'tls', expectedHost }`: `expectedHost` is the authority of the Listing's endpoint, the
 // one `Host` served (with `:443` added when it names no port), and `tls` mode serves non-loopback sockets. `now` reads the clock of the rate window.
 // A request is refused before its body is read, in this order: a non-loopback socket (no policy or proxy mode), the rate and concurrency
 // limits, a missing, repeated or other `Host` (421), a repeated content-type, content-encoding or peer header (400), then route and method.
-// With `explicitResume` (createExplicitResume) a malformed resume header is refused 401 explicit_resume_invalid, and one on discovery, the
+// With `explicitResume` (createExplicitResume) a malformed resume header is refused 401 explicit_resume_invalid, and one on a public route, the
 // context challenge or a signed read 409 explicit_resume_mismatch; a new or live recovered attempt of a route that can resume hands
 // the agent a one-use `admitResume`, the context step hands the header to its route (which uses it only to recover an accepted
 // admission), and every other request ignores it. Without it the header is neither read nor refused.
-export function createSellerHttpHandler(agent, { authentication, bodyTimeoutMs = 5000, maxRequestsPerWindow = 120, rateWindowMs = 60000, maxConcurrent = SELLER_HTTP_MAX_CONCURRENT, commitOnSignature = false, publicSignedCreates = null, context = null, wire, listener, now = () => performance.now(), explicitResume = null } = {}) {
+export function createSellerHttpHandler(agent, { authentication, bodyTimeoutMs = 5000, maxRequestsPerWindow = 120, rateWindowMs = 60000, maxConcurrent = SELLER_HTTP_MAX_CONCURRENT, commitOnSignature = false, publicSignedCreates = null, context = null, wire, listener, now = () => performance.now(), explicitResume = null, publicRoutes = null } = {}) {
   assertKitOperationAdmitted('createSellerHttpHandler');
   if (authentication !== undefined) throw new TypeError('createSellerHttpHandler no longer takes `authentication`: the `wire` context is its only authenticator');
   if (listener !== undefined && (!['proxy', 'tls'].includes(listener?.mode) || typeof listener.expectedHost !== 'string')) throw new TypeError('listener is { mode: "proxy" | "tls", expectedHost }');
@@ -330,12 +331,12 @@ export function createSellerHttpHandler(agent, { authentication, bodyTimeoutMs =
     if (cosignature === undefined) write(res, status, headers, text);
     else await cosignature.send({ recheck: assertAnswerable(res, request), write: () => write(res, status, headers, text) });
   };
-  // The discovery document is public, so it is signed as a document and carries no response envelope; a GET with a body is refused.
-  const serveDiscovery = async (req, res) => {
+  // The public routes carry no response envelope (the discovery document is signed as a document); only a GET with no body is served.
+  const servePublic = async (req, res) => {
     if (req.method !== 'GET') return await send(res, 405, { error: 'method_not_allowed' }, null, { close: true });
     if ((req.headers['content-length'] ?? '0') !== '0' || req.headers['transfer-encoding'] !== undefined) return await send(res, 413, { error: 'body_too_large' }, null, { close: true });
-    const text = Buffer.from(await signedDiscovery(wire, agent.listingPin)).toString('utf8');
-    write(res, 200, await signedHeaders(200, text, null), text);
+    const { status, bytes } = await publicRoutes.answer(req.url);
+    write(res, status, await signedHeaders(status, bytes, null), bytes);
   };
   return async (req, res) => {
     let request;
@@ -406,9 +407,9 @@ export function createSellerHttpHandler(agent, { authentication, bodyTimeoutMs =
       if (servedHosts !== null && !hostServed(req)) return await send(res, 421, { error: 'host_not_served' }, null, { close: true });
       if (repeatsSingleValueHeader(req)) return await send(res, 400, { error: 'duplicate_header' }, null, { close: true });
       const resumeHeader = explicitResume === null ? null : carryResumeHeader(req.headers);
-      // Discovery, the context challenge and a signed read run no effect, so a resume header there is refused before any work.
+      // The public routes, the context challenge and a signed read run no effect, so a resume header there is refused before any work.
       const refuseMisplacedResume = () => { if (resumeHeader !== null) throw new SellerTransportError('explicit_resume_mismatch', 409); };
-      if (wire.publicEndpoint != null && req.url === DACS_SELLER_DISCOVERY_PATH) { refuseMisplacedResume(); return await serveDiscovery(req, res); }
+      if (publicRoutes?.serves(req.url)) { refuseMisplacedResume(); return await servePublic(req, res); }
       // Match the raw request target exactly: query strings, alternate paths
       // and encoded aliases cannot evade the path authenticated by the peer.
       const contextChallenge = context !== null && req.url === DACS_SELLER_HTTP_PATHS.contextChallenge;

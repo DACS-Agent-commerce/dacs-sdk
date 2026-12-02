@@ -565,6 +565,26 @@ at most 15,000 ms, so a retained stage sent meanwhile can finish. An idle host c
 embedder that calls `close()` with requests in flight. SIGINT and SIGTERM set the process stop flag instead, and effect
 stages then refuse `seller_stopped`.
 
+## Discovery and health routes
+
+The host serves four public GET routes from the readiness above. They are unsigned (discovery carries its own signature),
+answer `application/json` with `cache-control: no-store`, and refuse another method (405) or a request with a body (413).
+
+- `/.well-known/dacs-seller.json`: the discovery document, signed through the key's read-only discovery role. The host
+  keeps it in memory and signs a new one when readiness changes or half of its 10-minute lifetime has passed. It never
+  serves a document with another `ready`, with less than 30 s left or issued in the future. A signing failure, or a
+  signing attempt that takes over 10 s, answers 503 `discovery_unavailable` and writes one line
+  `seller-discovery: <code>: <cause>` to stderr. Each GET checks the current TP-1 connection and discovery authority
+  again before it serves a document, a kept one included.
+- `/health`: 200 `{"serving":true}` while the host serves, also under KILL.
+- `/ready`: `{ ready, causes }`, 200 when ready and 503 otherwise.
+- `/status`: 200 `{ ready, causes, listingPin, discovery }`, where `discovery` is the kept document's
+  `{ issuedAt, expiresAt }`, or `null` before one is signed.
+
+The health bodies stay under 1 KiB and name no job, buyer, path, key or count. Every public route counts against the
+global limit (120 requests a minute, eight at once), so a monitor should probe no more than once every 10 s. A local probe
+must send the public `Host`, or it is answered 421.
+
 ## What the host does and does not do
 
 - It stops every effect while an entry named `KILL` exists in the data directory
@@ -1599,8 +1619,10 @@ mnemonic }`, and zeroes every copy it owns. It signs only through three roles:
 `readOnlyAnswerSigner(...)`, which returns a Promise of a single-use signer for
 one read answer, refusal or discovery document, whose `sign` returns a Promise
 of the signature (always `await` both: a Promise is never accepted as signature
-bytes) and checks the TP-1 authority when it signs, and the kit guard for a
-`ready: true` discovery document; and `integritySigner`, for seller-state journal bytes only.
+bytes) and checks the TP-1 authority when it signs, the kit guard for a
+`ready: true` discovery document, and the caller's `live` check, when one is given, right
+before it signs (a throw or any answer but `true` refuses `not-live`); and `integritySigner`,
+for seller-state journal bytes only.
 After `close()` every role refuses. The host, `createSellerAgent` and `createWireContext` each
 require all three roles (a TypeError before anything is opened). The host signs the discovery
 document it serves at `/.well-known/dacs-seller.json`, each read answer and each refusal through
