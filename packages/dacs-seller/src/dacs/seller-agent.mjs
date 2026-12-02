@@ -2266,6 +2266,14 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
   // A payment this seller recorded for the job: payment work, evidence work or a settlement bound to the job. Read only, not verified.
   const recordedPayment = (jobId, session = durable?.loadSession(jobId) ?? sessions.get(jobId)) =>
     Boolean(session?.payment || session?.paymentWork || session?.nativeEvidenceWork || durable?.settlementBoundTo(jobId));
+  // Delivery evidence still occupies the job: a retained publication with no receipt, or evidence
+  // this seller publishes that has not been receipted for a delivery-ready order.
+  const deliveryEvidencePending = (session) => {
+    if (!session?.deliveryReady) return false;
+    const work = session.deliveryEvidenceWork;
+    if (work) return work.receipt == null;
+    return deliveryEvidenceEnabled && session.stage !== 'delivered';
+  };
   const proposalWork = (jobId) => { const s = durable?.loadSession(jobId) ?? sessions.get(jobId); return Boolean(s?.agreementSignatureKey || s?.sellerContribution || s?.commitment); };
   // Countersignature work a bundle route must finish: kept for the buyer's signature, with no seller copy anchored yet.
   const unfinishedBundleWork = (session) => Boolean(session?.countersignatureWork && !session.sellerCopy);
@@ -2436,15 +2444,17 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     // intent, a contribution or a commitment): the transport then never
     // releases its proposal effect. Synchronous and read only.
     retainsProposalWork: (jobId) => proposalWork(jobId),
-    // Whether an attempt on this route that ended without a stored answer left
-    // work a retry must finish: a commitment write with no read-back yet or, for
-    // a payment claim, any payment this seller recorded for the job (a recorded
-    // payment is finished only by its stored answer). The transport then never
-    // retires the job on that attempt. Synchronous and read only.
-    retainsUnfinishedWork: ({ jobId, path }) => {
+    // Whether an attempt on this route still occupies its job slot. A commitment write with no
+    // read-back, unfinished bundle work, or a recorded payment on an attempt that ended without
+    // a stored answer does. A completed payment does too while its delivery evidence is pending
+    // (no receipt yet), and stops once that evidence is finalized. Synchronous and read only.
+    // `state` is the wire operation's state when the transport is retiring a slot.
+    retainsUnfinishedWork: ({ jobId, path, state } = {}) => {
       const session = durable?.loadSession(jobId) ?? sessions.get(jobId);
+      const evidencePending = path === '/dacs/v1/payments' && deliveryEvidencePending(session);
+      if (state === 'completed') return evidencePending;
       return Boolean((session?.commitCreatedAt && !session.commitment && !session.signatureCommitmentHeld) || (BUNDLE_PATHS.has(path) && unfinishedBundleWork(session)) ||
-        (path === '/dacs/v1/payments' && recordedPayment(jobId, session)));
+        evidencePending || (path === '/dacs/v1/payments' && recordedPayment(jobId, session)));
     },
     // Whether this seller recorded a payment for the job, finished or not. The host's restart cleanup leaves such a job's
     // session and allocation open until its payments operation has a completed answer. Synchronous and read only.

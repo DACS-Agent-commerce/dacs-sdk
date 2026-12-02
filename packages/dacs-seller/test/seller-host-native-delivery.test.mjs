@@ -597,6 +597,7 @@ async function world(t, { guardedDelivery = true, deliveryJournal = false, buyer
   });
   const producer = deliverableProducer ?? report();
 
+  let evidencePublication = deliveryEvidenceEnabled;
   const dataDirectory = realpathSync(mkdtempSync(join(tmpdir(), 'seller-host-native-')));
   // The job's seller-state lock row is lost (a raw DELETE): its holder records nothing more.
   const loseJobLock = (jobId) => { const db = new DatabaseSync(join(dataDirectory, 'seller', 'seller-state.sqlite')); try { db.prepare('DELETE FROM seller_locks WHERE job=?').run(jobId); } finally { db.close(); } };
@@ -619,7 +620,7 @@ async function world(t, { guardedDelivery = true, deliveryJournal = false, buyer
   // Every request reaches the host under the Host its Listing's endpoint names.
   const hostFetch = fetchAsHost({ authority: new URL(listing.seller.publicEndpoint).host });
   const capabilities = () => ({ readCommitmentReceipt, signer: sellerSigner, listing, receiptFeeCeilings: RECEIPT_FEE_CEILINGS,
-    buyerAccess: seller.createOperatorBuyerAccess({ buyerForJob: jobId => buyerBundles.has(jobId) ? buyerKey.address : null, ...buyerAccessOptions }), agreementAnchor, deliverableProducer: producer, maxJobs, deliveryEvidenceEnabled,
+    buyerAccess: seller.createOperatorBuyerAccess({ buyerForJob: jobId => buyerBundles.has(jobId) ? buyerKey.address : null, ...buyerAccessOptions }), agreementAnchor, deliverableProducer: producer, maxJobs, deliveryEvidenceEnabled: evidencePublication,
     deliverySchemaVerifier: deliverySchemaVerifier ?? { schemaUrl: listing.offering.deliverable.schemaUrl, verify: ({ cleartextPayload: p }) => ({ disposition: p.reportVersion === '1' && typeof p.kind === 'string' && Array.isArray(p.body) && p.body.every(v => typeof v === 'string') ? 'valid' : 'invalid' }) },
     ...(compatibilityObserver ? { observeDemosTransfer: async () => { throw new Error('TEST the native profile observes transfers through native payment evidence'); } } : {}),
     nativePaymentEvidence: evidenceConsumer(journal.anchorEvidence), demDeliveryContext, nativeDemDelivery: deliveryCapability(), railAuthority: rails.authority,
@@ -760,7 +761,7 @@ async function world(t, { guardedDelivery = true, deliveryJournal = false, buyer
   const overtakeWallet = () => node.create(sellerKey, { logicalAddress: 'dacs4:TEST-other-write', artifact: { TEST: 'another write of the seller wallet' }, artifactKind: 'TEST-other' });
   // The running host agent's own view of a job's session, read with the host still serving.
   const liveDurableSession = (jobId) => hostAgent.durableSessionOf(jobId);
-  return { node, effects, faults, hostFetch, purchase, restart, restartWallet, replaceWallet, replaceDeliveryWallet, openDeliveryJournal, overtakeWallet, deliveryWallet: () => deliveryJournalWallet, retainedSession, liveDurableSession, crashMidClaim, cutClaim, endFinishCut, beforeRetry: retrySeam.beforeRetry, startShipped, evidenceConsumer, openJournal, walletJournal: () => journal,
+  return { node, effects, faults, hostFetch, purchase, restart, restartWallet, replaceWallet, replaceDeliveryWallet, openDeliveryJournal, overtakeWallet, deliveryWallet: () => deliveryJournalWallet, retainedSession, liveDurableSession, crashMidClaim, cutClaim, endFinishCut, beforeRetry: retrySeam.beforeRetry, startShipped, setDeliveryEvidence: (enabled) => { evidencePublication = enabled; }, evidenceConsumer, openJournal, walletJournal: () => journal,
     host: () => host, capabilities, dataDirectory, loseJobLock, createsAt, signedCreate, writtenAt, sellerKey, buyerKey, listing, rails, otherRail: () => railSteward().railAuthority(), agentFor, signedClaim, refreshPayment, wireState, advance, editRetainedSession,
     unguardedCapability: () => deliveryCapability(false), useGuardedDelivery: (guarded) => { guardedStart = guarded; },
     useDeliveryJournal: (on) => { journalInUse = on; } };
@@ -770,6 +771,33 @@ const paymentAddress = (p) => core.paymentEvidenceAddress(p.jobId, p.payout.rail
 const shown = (answer) => JSON.stringify(answer);
 
 hostJobCapacityTests(world);
+
+test('a completed payment keeps maxJobs while delivery evidence is pending, and admits the next job once it lands', async t => {
+  const ended = new Set();
+  const w = await world(t, { maxJobs: 1, deliveryEvidenceEnabled: false,
+    contextSessionState: ({ jobId }) => ended.has(jobId) ? 'finalised' : null });
+  const first = await w.purchase(), tx = first.pay();
+  const ready = await first.claim(tx);
+  assert.equal(ready.status, 'payment-evidenced', JSON.stringify(ready));
+  assert.equal(ready.delivery?.status, 'delivery-ready');
+  assert.equal(w.wireState(first).state, 'completed');
+  w.setDeliveryEvidence(true);
+  w.faults.artifactPublish.push('SettlementEvidence');
+  await w.restart();
+  const held = await w.refreshPayment(first, tx);
+  assert.equal(held.delivery?.evidencePublication, 'held-readback-only', JSON.stringify(held));
+  ended.add(first.jobId);
+  w.advance(2 * 60 * 60 * 1000);
+  await w.restart();
+  await assert.rejects(w.purchase({ commit: false }), { code: 'peer_job_capacity', status: 503 });
+  ended.delete(first.jobId);
+  const delivered = await w.refreshPayment(first, tx);
+  assert.equal(delivered.delivery?.status, 'delivered', JSON.stringify(delivered));
+  ended.add(first.jobId);
+  w.advance(2 * 60 * 60 * 1000);
+  const second = await w.purchase({ commit: false });
+  assert.equal(second.proposalAnswer.disposition, 'complete');
+});
 
 // A host must refuse presence before any Agreement signature or payment effect.
 for (const placement of ['required', 'oneOf']) {

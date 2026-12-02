@@ -27,6 +27,34 @@ test('a retired paid job answers its stored payment result again after restart',
   assert.equal(f.jobRows().length, 0);
 });
 
+for (const state of ['finalised', 'settle-failed', 'aborted-by-self']) test(`a ${state} job frees its held slot once its work is finished`, async t => {
+  let session = null;
+  const f = await accountingFixture(t, { maxJobs: 1, contextSessionState: ({ jobId }) => jobId === JOB ? session : null, retainsUnfinishedWork: () => false });
+  completeWireEffect(f.journal, await f.reserve(await f.payment()), null);
+  session = state; f.setTime(T0 + 7200000);
+  const store = sellerStoreInternals(f.store());
+  store.transaction(() => store.retireSlotsWithin(f.now(), JOB));
+  assert.equal(f.store().jobSlotReleased(JOB), true, state);
+  assert.equal((await f.reserve(await f.admit(f.payload({ jobId: JOB2 })))).state, 'new');
+});
+
+test('a completed payment keeps its slot while delivery evidence is pending and frees it once that evidence is done', async t => {
+  let pending = true;
+  const f = await accountingFixture(t, { maxJobs: 1, contextSessionState: ({ jobId }) => jobId === JOB ? 'finalised' : null,
+    retainsUnfinishedWork: ({ state }) => state === 'completed' && pending });
+  completeWireEffect(f.journal, await f.reserve(await f.payment()), { status: 200, text: '{"status":"paid"}' });
+  f.setTime(T0 + 7200000);
+  const store = sellerStoreInternals(f.store());
+  const retire = () => store.transaction(() => store.retireSlotsWithin(f.now(), JOB));
+  retire();
+  assert.equal(f.store().jobSlotReleased(JOB), false);
+  await assert.rejects(f.reserve(await f.admit(f.payload({ jobId: JOB2 }))), { code: 'peer_job_capacity', status: 503 });
+  pending = false;
+  retire();
+  assert.equal(f.store().jobSlotReleased(JOB), true);
+  assert.equal((await f.reserve(await f.admit(f.payload({ jobId: JOB2 })))).state, 'new');
+});
+
 for (const kept of [true, false]) test(`a payment attempt that ended ${kept ? 'with work left keeps' : 'with nothing left frees'} its job`, async t => {
   let session = null;
   const asked = [];
@@ -36,7 +64,7 @@ for (const kept of [true, false]) test(`a payment attempt that ended ${kept ? 'w
   session = 'finalised'; f.setTime(T0 + 7200000);
   const store = sellerStoreInternals(f.store());
   store.transaction(() => store.retireSlotsWithin(f.now(), JOB));
-  assert.deepEqual(asked, [{ jobId: JOB, path: PAYMENTS }]);
+  assert.deepEqual(asked, [{ jobId: JOB, path: PAYMENTS, state: 'ended' }]);
   assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM kit_slot_retirements WHERE job_retired = 1').get().n, kept ? 0 : 1);
   assert.equal(f.tuples(), kept ? 1 : 0, 'the purchase tuple stays with unfinished work');
   assert.equal(f.store().jobSlotReleased(JOB), !kept);

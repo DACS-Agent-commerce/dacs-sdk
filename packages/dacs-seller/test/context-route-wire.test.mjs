@@ -633,6 +633,9 @@ test('a failed start after an accepted admission ends its row, releases its hold
     assert.deepEqual(summary(await pending), [408, 'peer_expired']);
     await w.settleJob();
     assert.deepEqual([w.rowOf().state, w.openHolds().length, allocationState(w), w.counts.vetWrites, w.journalFiles()], ['aborted', 0, 'released', 0, 0]);
+    const released = [w.rowOf().state, w.openHolds().length, allocationState(w), w.counts.holds.length];
+    await w.admission.compensate(WIRE_JOB, 'a');
+    assert.deepEqual([w.rowOf().state, w.openHolds().length, allocationState(w), w.counts.holds.length], released, 'a second compensation releases nothing more');
     await retryAdmitted(w);
   });
   await t.test('a reservation that fails with an uncoded error', async (t) => {
