@@ -850,6 +850,17 @@ test('with the guard off, every seller effect path refuses kit_operation_guard_o
   assert.deepEqual(roles.counts, { effect: 0, integrity: 1, readOnly: 1 }, 'while off the integrity role signs journal bytes and the read-only role a ready:false document, each counted on its own');
 });
 
+test('with the guard off, the seller wallet\'s withheld-broadcast reopen refuses register and reopen with kit_operation_guard_off and reads nothing from the node, while its eligibility read still answers', async (t) => {
+  t.after(() => guard.setKitOperationGuardForTest('testnet-tp1'));
+  const world = await sellerWalletWorld(t), { withheldReopen } = world.wallet, reads = world.node.reads.length;
+  const scope = { operationId: 'TEST-no-operation', lane: 'TEST-no-lane', hash: '0'.repeat(64) };
+  guard.setKitOperationGuardForTest('off');
+  assert.throws(() => withheldReopen.register({ ...scope, operationClass: 'job-resume', currentAuthorization: () => true }), { code: 'kit_operation_guard_off' });
+  await assert.rejects(withheldReopen.reopen({ capability: {}, signRpc: () => 'TEST-rpc-signature' }), { code: 'kit_operation_guard_off' });
+  assert.equal((await withheldReopen.eligibility(scope)).status, 'unavailable', 'the read answers for an operation with no history');
+  assert.equal(world.node.reads.length, reads, 'nothing was read from the node');
+});
+
 test('the kit\'s createSellerAgentClient refuses authentication at construction, and a client built while admitted sends zero POSTs after a re-hold', async (t) => {
   t.after(() => guard.setKitOperationGuardForTest('testnet-tp1'));
   const adapterCalls = { count: 0 };

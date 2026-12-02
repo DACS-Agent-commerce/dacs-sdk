@@ -94,7 +94,7 @@ test('session_gone_reapprove from the commit and replayed-commit paths, which pr
     noSellerTraffic(seen.s);
   }
   const source = readFileSync(new URL('../src/dacs/protocol-purchases.mjs', import.meta.url), 'utf8');
-  assert.equal(source.match(/\bsellerFor\(/g).length, 7, 'a new sellerFor call site needs its catch reviewed for session_gone_reapprove');
+  assert.equal(source.match(/\bsellerFor\(/g).length, 8, 'a new sellerFor call site needs its catch reviewed for session_gone_reapprove');
 });
 
 test('session_gone_reapprove from a plan step\'s DEM context route after a restart is rethrown unchanged and records no note, attempt or seller request', async (t) => {

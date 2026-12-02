@@ -29,7 +29,7 @@ import { isDevnetAgreementTransport, DEVNET_AGREEMENT_KIND } from '../wallet/dev
 import { NotWiredError, OperationError } from '../client-errors.mjs';
 import { verifyDemosSignature, claimForAddress, decodeSignature } from '../signatures.mjs';
 import { attachIdentityPresentation, buildUnsignedIdentityBundle, verifyComponent } from './listing.mjs';
-import { createSellerHttpsClient, sellerEndpointOrigin, SELLER_REQUEST_POLICY, SellerRefusedError, SellerTlsUnusableError, SellerUnavailableError, sellerFailureCause, sellerFailureAttempt } from './seller-http.mjs';
+import { createSellerHttpsClient, EXPLICIT_RESUME_REQUIRED, sellerEndpointOrigin, SELLER_REQUEST_POLICY, SellerRefusedError, SellerTlsUnusableError, SellerUnavailableError, sellerFailureCause, sellerFailureAttempt } from './seller-http.mjs';
 import { createSellerHttpsConnector } from './seller-https-connector.mjs';
 import { createDemosSr2WalletBridge, DemosSr2BridgeError, PAID_WRITE_NOT_ISSUED_CODES, SR2_WALLET_KIND } from './demos-sr2-wallet-bridge.mjs';
 import { DemosSr2Error } from './demos-sr2-adapter.mjs';
@@ -552,6 +552,10 @@ export function createSellerRequestRecords({ db, ops, transaction, holder, now, 
 
 // The routes a proof of explicit resume can name: the wire's signed effect routes.
 const EFFECT_ROUTE_PATHS = new Set(DACS_SELLER_HTTP_ROUTES.filter(route => route.auth === 'signed' && route.effect === 'effect').map(route => route.path));
+// The Agreement coordinator's proposal identity and a signed state answer's `resumeHint`, each with exactly these members (sorted).
+const TRANSPORT_IDENTITY_NAMES = ['agreementHash', 'buyer', 'jobId', 'planHash', 'proposalHash', 'seller'];
+const RESUME_HINT_NAMES = ['hash', 'lane', 'operationId', 'path'];
+const withheldResumeRefusal = (reason) => new OperationError('explicit_resume_unavailable', `${reason}; the withheld CREATE stays suspended and nothing was sent`);
 // D11: `store` is the host's PurchaseStore; `buyerAccess` is the host's
 // already-resolved operator capability (null when it has none, so the paths
 // that need one refuse with buyer_access_closed).
@@ -640,17 +644,20 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
   const listingPinFor = operation => Object.fromEntries(['listingId', 'version', 'contentHash'].map(key => [key, operation.terms.listing[key]]));
   const delegationScope = operation => ({ binding: admission.binding, local: admission.currentLocal(), buyer: buyerClaim(operation), seller: operation.terms.seller.claim,
     listingPin: listingPinFor(operation), jobId: operation.terms.protocol.jobId, time: now() });
-  // The route a buyer's explicit resume named belongs to that one call: the call runs in its own scope, so only the seller clients it
-  // builds can take it, once, on its first request for that route. It is never saved and never shared by purchase: another recheck of
-  // the same purchase, an automatic retry or a restart finds none, so only the explicit action sends a proof.
+  // The route and retained-CREATE scope a buyer's explicit resume of a withheld CREATE selected belong to that one call: the call runs
+  // in its own context, so only the seller clients it builds can take the scope, once, on its first request for that route. It is never
+  // saved and never shared by purchase: another recheck of the same purchase, an automatic retry or a restart finds none, so only the
+  // explicit action sends a proof.
   const explicitResumeScope = new AsyncLocalStorage();
   function explicitResumeTaker() {
     const resume = explicitResumeScope.getStore();
     if (!resume) return null;
     return path => {
-      if (resume.path !== path) return false;
+      if (!resume.scope || resume.path !== path) return null;
+      const { scope } = resume;
       resume.path = null;
-      return true;
+      resume.scope = null;
+      return scope;
     };
   }
   // The readback steps: a recheck, the commit answer replay and a plan step over an unknown context request. Seller clients
@@ -1351,6 +1358,16 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
 
   const continueAgreement = (operation) => continueWalletAgreement(operation);
 
+  // The Agreement exchange's exact six-member proposal identity, saved by revision compare-and-set before the exchange publishes or
+  // reads anything under it; a withheld CREATE's explicit resume reads the seller's Agreement state with this stored copy. The same
+  // identity again writes nothing; another one for this purchase is refused. Throws StaleProtocolCheck when the save loses its race.
+  function keepTransportIdentity(operation, identity) {
+    const kept = operation.state.protocol.agreementTransportIdentity;
+    if (kept === undefined) return save(operation, { agreementTransportIdentity: plainJson(identity) }, { event: 'protocol_agreement_identity_kept' });
+    if (canonicalize(kept) !== canonicalize(identity)) throw new OperationError('agreement_identity_changed', 'the Agreement exchange named another proposal identity for this purchase; nothing was sent');
+    return operation;
+  }
+
   // Native receipt contract for the bounded offline mode. Retain the exact
   // SDK-produced artifact before wallet approval. An intent with no surviving
   // handoff stays indeterminate; re-entry never substitutes a new send.
@@ -1423,7 +1440,8 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     };
     const seller = sellerFor({ get: () => current, set: (next) => { current = next; } });
     const progress = await exchangeAgreement({ plan: p.planned.plan, draft: p.planned.draft, buyerClaim: writer, buyerBundle: p.buyerBundle,
-      agreementSignature: p.signatures.agreement, seller, anchorAdapter, commitOnSignature });
+      agreementSignature: p.signatures.agreement, seller, anchorAdapter, commitOnSignature,
+      retainTransportIdentity: (identity) => { current = keepTransportIdentity(current, identity); } });
     if (progress.disposition === 'rejected') return note(current, 'agreement', 'rejected', `${progress.stage}: ${progress.reason}`, { stage: 'agreement-rejected' }, { toStatus: 'agreement_rejected' });
     if (progress.disposition !== 'anchored') return note(current, 'agreement', progress.disposition, `${progress.stage}: ${progress.reason}`, {}, { causeCode: seller.failureCause, dispatched: seller.failureDispatched });
     const agreement = plainJson(progress.result.agreement);
@@ -1757,9 +1775,26 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     return settle('native-evidence', 'held', summary.reason, { stage: 'native-payment-evidence-held', nativeEvidence: summary, delivery: null });
   }
 
+  // The retained-CREATE scope for the explicit resume of a CREATE the seller withheld on `path`: one signed Agreement state read under
+  // the proposal identity kept on the `stored` row, whose authenticated `resumeHint` must be exactly `{path, operationId, lane, hash}`
+  // for that route. The hint only names what the seller retained; the buyer's explicit action is what asks for the resume. Refuses
+  // with explicit_resume_unavailable, or the state read's own error (StaleProtocolCheck when `holder`'s row is not the stored one),
+  // before the suspension is cleared, so nothing is cleared or sent.
+  async function withheldResumeScope(holder, stored, path) {
+    const plan = stored.state.protocol.planned?.plan, identity = stored.state.protocol.agreementTransportIdentity;
+    const expected = { jobId: stored.terms.protocol.jobId, planHash: plan?.planHash, agreementHash: plan?.agreementHash, buyer: buyerClaim(stored), seller: stored.terms.seller.claim };
+    if (!hasExactly(identity, TRANSPORT_IDENTITY_NAMES) || !AGREEMENT_HASH_TEXT.test(identity.proposalHash) || Object.entries(expected).some(([name, value]) => identity[name] !== value)) {
+      throw withheldResumeRefusal('the purchase holds no Agreement proposal identity of its own');
+    }
+    const hint = (await sellerFor(holder).agreementState(identity)).resumeHint;
+    if (!hasExactly(hint, RESUME_HINT_NAMES) || hint.path !== path || !EFFECT_ROUTE_PATHS.has(path) || typeof hint.operationId !== 'string' || !hint.operationId
+      || typeof hint.lane !== 'string' || !hint.lane || !AGREEMENT_HASH_TEXT.test(hint.hash)) throw withheldResumeRefusal('the seller reports no retained CREATE for this route');
+    return Object.freeze({ operationId: hint.operationId, lane: hint.lane, hash: hint.hash });
+  }
+
   // A suspended purchase continues only on an explicit request naming its suspension, after admission and buyer access are checked again.
   function recheck(operation, coords, options = {}) {
-    const resume = options.resumeSuspensionId ? { path: null } : null;
+    const resume = options.resumeSuspensionId ? { path: null, scope: null } : null;
     return explicitResumeScope.run(resume, () => asReadbackReplay(() => recheckOnce(operation, coords, options, resume)));
   }
   async function recheckOnce(operation, coords, { resumeSuspensionId } = {}, resume = null) {
@@ -1773,11 +1808,15 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
       throw error;
     }
     if (resumeSuspensionId) {
-      const suspension = ops.get(operation.accountId, operation.id)?.state?.protocol?.sellerSuspension;
-      createSellerRequestRecords({ db, ops, transaction, holder: { get: () => operation, set: (row) => { operation = row; } }, now, hostStop }).resume(resumeSuspensionId);
+      const holder = { get: () => operation, set: (row) => { operation = row; } };
+      const stored = ops.get(operation.accountId, operation.id), suspension = stored?.state?.protocol?.sellerSuspension;
       // A keyless seller transport signs no resume proof: its held route is replayed with the stored bytes and no proof.
       const proofSigned = !isKeylessBoundary(sellerTransport?.effectBoundary);
-      if (proofSigned && suspension?.id === resumeSuspensionId && EFFECT_ROUTE_PATHS.has(suspension.path)) resume.path = suspension.path;
+      // Only a withheld CREATE needs the seller's retained scope, read and frozen before the suspension is cleared.
+      const withheld = proofSigned && suspension?.id === resumeSuspensionId && suspension.cause === EXPLICIT_RESUME_REQUIRED;
+      const scope = withheld ? await withheldResumeScope(holder, stored, suspension.path) : null;
+      createSellerRequestRecords({ db, ops, transaction, holder, now, hostStop }).resume(resumeSuspensionId);
+      if (scope) Object.assign(resume, { path: suspension.path, scope });
     } else {
       const stored = ops.get(operation.accountId, operation.id);
       if (stored?.state?.protocol?.sellerSuspension) return stored;

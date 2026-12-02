@@ -44,7 +44,7 @@ test('a process stop raised at the Listing artifact CREATE\'s final barrier is r
   const reverting = process.env.SELLER_REFUSAL_REVERT === 'listing';
   const result = await runRefusalChild(t, { entry: LISTING_CHILD, kind: RESULT,
     args: { mode: reverting ? 'revert-check' : 'record', caller: reverting ? 'listing' : null, stop: true, index } });
-  assertFirstRefusal(result.record, { caller: 'listing', code: null, message: STOPPING });
+  assertFirstRefusal(result.record, { caller: 'listing', code: 'seller_stopped', message: STOPPING });
   assert.deepEqual(result.record.filter((entry) => entry.caller === 'process-stop'), [], 'the gate\'s final stop check did not refuse');
   assertRefusedWithoutEffects(result.outcome.chain, { effects: result.effects, allow: ALLOW });
   assert.deepEqual({ resolved: result.outcome.resolved, receipt: result.receipt }, { resolved: false, receipt: null }, 'no Listing receipt resolved');
