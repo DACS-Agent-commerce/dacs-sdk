@@ -185,12 +185,10 @@ export function createDevnetDemoArtifactAnchor(options) {
 // options.binding and options.observeIdentity: the host's bindTp1Profile binding
 // and its connection decision on the chain identity. The anchor's readback takes
 // its expected chain identity from them (see createDemosSr2Adapter).
-// options.runCreate: createSellerCreatePass's runCreate. Every wallet CREATE and the
-// one resend of a retained CREATE run inside it; a TypeError without it.
+// options.runCreate: createSellerCreatePass's runCreate for every CREATE and the retained CREATE's one resend; a TypeError without it.
 // options.stopped: the host's synchronous stop check (shutdown or KILL). While it
 // answers stopped, a read stays readback only and starts no resend; a TypeError without it.
-// options.qualify: the seller composition's node qualification step ({phase}). Publish and
-// the recovery resend await it as a preflight; the effect gate checks again inside each pass.
+// options.qualify: node qualification ({phase}) before publish and recovery; the effect gate checks again inside each pass.
 // options.reconcileApprovals: the policy ledger reconciler, given a read-only inclusion check for each retained CREATE request.
 // options.withheldReopen: the wallet's {register, reopen, eligibility}, reached only by resumeRetained; a TypeError without them. options.approvedCreateRequests: () => the recorded approved CREATE requests, without which a job's resume refuses; a job's resume asks the wallet view's approveRecorded for a new approval of the matching one.
 function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,signer,buyerAccess=null,now=()=>Date.now(),vetMode:vetModeOption,binding,observeIdentity,runCreate,stopped,qualify,withheldReopen,approvedCreateRequests=null,reconcileApprovals=null},ports={}) {
