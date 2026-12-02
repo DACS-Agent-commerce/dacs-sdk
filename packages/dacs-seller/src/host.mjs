@@ -81,7 +81,7 @@ import { DemosClaimFormatError, addressForClaim } from './dacs/demos-claims.mjs'
 import { createExplicitResume } from './dacs/explicit-resume.mjs';
 import { createHostOwnership, hostStartUnsettled } from './dacs/host-ownership.mjs';
 import { openSellerStages } from './dacs/host-stages.mjs';
-import { admitCapabilityNames, admitStartOptions, productionPaymentPairOptionError } from './dacs/host-start-options.mjs';
+import { admitCapabilityNames, admitFinalizedCapabilities, admitStartOptions, connectionIdentityObserver, productionPaymentPairOptionError } from './dacs/host-start-options.mjs';
 import { assertKitDataFormat } from './dacs/kit-data-format.mjs';
 import { PASSIVE_RETAINED_READ, isDeadRefusedCreate, isProvenUnsignedAbsence } from './dacs/native-dem-delivery-consumer.mjs';
 import { isPaymentEvidenceWalletJournalPair } from './dacs/payment-evidence-wallet-journal.mjs';
@@ -320,6 +320,12 @@ function admitListener(listener, listing) {
 // registrations newest first, before its own store, and releases the lock last. The factory resolves the capabilities
 // object (every member the host takes, but never `dataDirectory`); the host owns its `walletSession` port from the
 // factory's return, before it checks the rest, and may call the port's close() twice, so a second call must return the first outcome.
+// The result's optional `afterFinalize({ session, binding, observeIdentity, lease })` supplies the session capabilities instead:
+// `agreementAnchor`, `demDeliveryContext`, `railAuthority`, `sessionAdmission` and `readCommitmentReceipt`, and with the production
+// wallet session also `nativeDemDelivery`; the factory's result then must not carry them. The host calls it once, under the lock,
+// after it finalized the wallet session and before any store of its own, with that finalized session, the TP-1 binding, an
+// identity observer (connectionIdentityObserver over the port's `connectionAuthority`) and the factory's lease. What the hook
+// registers closes before the wallet session. A hook that throws, or whose result is refused with a TypeError, fails the start.
 // Rejects with KitOperationGuardError (kit_operation_guard_off) first of all,
 // before reading the options, while the kit's operation guard is off; then with
 // OperationError `runtime_unsupported` on an unsupported Node; then, before any file, with a TypeError of code
@@ -350,7 +356,8 @@ function admitListener(listener, listing) {
 // with the same `kit_journal_accounting_mismatch`, and a store that cannot commit its
 // reconciliation refuses startup. A demDeliveryContext that is not a complete
 // constructed capability (it needs `recoverBuyer`, `resumableBuyer` and
-// `bindRetainedScope`) is refused with a TypeError before any state of the host's own, and a startup
+// `bindRetainedScope`) is refused with a TypeError before any state of the host's own (after the afterFinalize hook when it
+// supplies the capability), and a startup
 // sweep that cannot record a row it visited refuses startup with its AggregateError.
 // The host takes a new purchase only while none of its readiness causes holds, and its admission transaction, signed routes and
 // discovery document all read that one answer: `draining` (close() has begun), `kill_present`, `journal_unavailable` (the journal
@@ -374,7 +381,9 @@ export async function startSellerHost(options) {
   // Owns the state lock and everything opened under it.
   const ownership = createHostOwnership(lock);
   try {
-    const result = await buildCapabilities(ownership.lease(dataDirectory));
+    // The factory and the afterFinalize hook register what they open through this one lease.
+    const lease = ownership.lease(dataDirectory);
+    const result = await buildCapabilities(lease);
     // The host owns the returned port from here, before it reads anything else of the result, and closes it on every path: itself
     // until the stages own it, then through the stages. A port's close() may be called twice and returns its first outcome.
     const walletSession = result !== null && typeof result === 'object' ? result.walletSession : undefined;
@@ -387,13 +396,12 @@ export async function startSellerHost(options) {
       return closePort();
     })));
     const capabilities = admitCapabilityNames(result, { productionPort });
-    const { signer, listing, listener, buyerAccess, agreementAnchor, artifactAnchor, deliverableProducer, observeDemosTransfer, afterPaymentObservation = null,
-      nativePaymentEvidence, reconcilePaymentEvidence, resumeDeliverableCreate = null, demDeliveryContext, nativeDemDelivery, railAuthority, sessionAdmission, participantImplementations, readCommitmentReceipt, deliveryEvidenceEnabled = false, deliverySchemaVerifier = null, maxJobs = DEFAULT_SELLER_MAX_JOBS, maxRecords = DEFAULT_MAX_RECORDS,
+    const { signer, listing, listener, buyerAccess, artifactAnchor, deliverableProducer, observeDemosTransfer, afterPaymentObservation = null, afterFinalize = null,
+      nativePaymentEvidence, reconcilePaymentEvidence, resumeDeliverableCreate = null, participantImplementations, deliveryEvidenceEnabled = false, deliverySchemaVerifier = null, maxJobs = DEFAULT_SELLER_MAX_JOBS, maxRecords = DEFAULT_MAX_RECORDS,
       maxReservationUnits = maxRecords, now = () => Date.now(), contextSessionState = null, publishSignedCreates = false } = capabilities;
     if (typeof signer.sign !== 'function' || typeof signer.integritySigner?.sign !== 'function' || typeof signer.readOnlyAnswerSigner !== 'function') {
       throw new TypeError('signer must be the seller key\'s signing roles (sign, integritySigner and readOnlyAnswerSigner)');
     }
-    if (typeof readCommitmentReceipt !== 'function') throw new TypeError('readCommitmentReceipt must be a function');
     // The ceilings every committed answer's seller receipt adds to the Agreement price; there is no default.
     const receiptFeeCeilings = receiptFeeCeilingsConfig(capabilities.receiptFeeCeilings);
     if (contextSessionState !== null && typeof contextSessionState !== 'function') throw new TypeError('contextSessionState must be a function');
@@ -412,13 +420,20 @@ export async function startSellerHost(options) {
     if (!productionPort && !isPaymentEvidenceWalletJournalPair(nativePaymentEvidence?.anchorEvidence, reconcilePaymentEvidence)) {
       throw new TypeError('the seller host takes the payment-evidence anchor and reconcilePaymentEvidence only from one createPaymentEvidenceWalletJournal: nativePaymentEvidence must anchor with its anchorEvidence');
     }
-    // CORE §5.1: the Deliverable resume, when there is one, comes only from the journal whose guarded submit the capability is.
-    deliverableJournalFor(nativeDemDelivery, resumeDeliverableCreate);
-    if (demDeliveryContextVetMode(demDeliveryContext) !== KIT_TP1_VET_MODE) {
-      throw Object.assign(new TypeError(`the seller host runs in the ${KIT_TP1_VET_MODE} Vet mode: demDeliveryContext must be created with vetMode: KIT_TP1_VET_MODE`), { code: 'vet_mode_mismatch' });
-    }
-    // The context route's provider handoff: a copied or incomplete capability is refused here, before the stages and any state of the host's own.
-    const provider = demDeliveryContextHost(demDeliveryContext);
+    // The session capabilities, checked where they arrive: from the factory's result before the stages, or from the afterFinalize
+    // hook's result once it is admitted. Returns them with the context route's provider.
+    const admitSessionCapabilities = ({ agreementAnchor, demDeliveryContext, railAuthority, sessionAdmission, readCommitmentReceipt, nativeDemDelivery }) => {
+      if (typeof readCommitmentReceipt !== 'function') throw new TypeError('readCommitmentReceipt must be a function');
+      // CORE §5.1: the Deliverable resume, when there is one, comes only from the journal whose guarded submit the capability is.
+      deliverableJournalFor(nativeDemDelivery, resumeDeliverableCreate);
+      if (demDeliveryContextVetMode(demDeliveryContext) !== KIT_TP1_VET_MODE) {
+        throw Object.assign(new TypeError(`the seller host runs in the ${KIT_TP1_VET_MODE} Vet mode: demDeliveryContext must be created with vetMode: KIT_TP1_VET_MODE`), { code: 'vet_mode_mismatch' });
+      }
+      // The context route's provider handoff: a copied or incomplete capability is refused here, before any state of the host's own.
+      const provider = demDeliveryContextHost(demDeliveryContext);
+      return { agreementAnchor, demDeliveryContext, railAuthority, sessionAdmission, readCommitmentReceipt, nativeDemDelivery, provider };
+    };
+    let sessionCapabilities = afterFinalize === null ? admitSessionCapabilities(capabilities) : null;
     // The production port's anchor handle is bound when the port is finalized; no other anchor can stand in for it.
     if (productionPort && artifactAnchor !== walletSession.artifactAnchor) {
       throw new TypeError('with the production walletSession, artifactAnchor must be walletSession.artifactAnchor');
@@ -440,6 +455,15 @@ export async function startSellerHost(options) {
     // Stages four and five: the effect history, the host's one effect boundary and the finalized wallet session, under the lock.
     // The stages close the finalized session; the host only reads its payment-evidence members, and only for the production port.
     const { effectBoundary, session } = await stages.finalize({ dataDirectory, stopped: isStopped, stateLock: lock, now });
+    // The afterFinalize hook runs once here, under the lock and before any store of the host's own, with the finalized session, the
+    // binding, an identity observer over the port's connection reader and the factory's lease. What it registers closes before
+    // the wallet session. Its result supplies the session capabilities.
+    if (afterFinalize !== null) {
+      const observeIdentity = connectionIdentityObserver({ connectionAuthority: walletSession.connectionAuthority, local: stages.local });
+      const finalized = admitFinalizedCapabilities(await afterFinalize({ session, binding, observeIdentity, lease }), { productionPort });
+      sessionCapabilities = admitSessionCapabilities({ ...capabilities, ...finalized });
+    }
+    const { agreementAnchor, demDeliveryContext, railAuthority, sessionAdmission, readCommitmentReceipt, nativeDemDelivery, provider } = sessionCapabilities;
     // Explicit resume proofs are used up once in <dataDirectory>/resume-proofs, made and synced before any request is served.
     const resumeProofs = createResumeProofLedger({ dataDirectory });
     await resumeProofs.init();

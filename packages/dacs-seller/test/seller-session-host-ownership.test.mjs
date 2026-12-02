@@ -10,6 +10,7 @@ import { createSellerSessionHostWorld } from './helpers/seller-session-host-worl
 
 const { isSellerWalletSession } = await import('../src/devnet-demo/seller-wallet-session.mjs');
 const { SELLER_STATE_LOCK_FILE, acquireSellerStateLock } = await import('../src/devnet-demo/seller-state-lock.mjs');
+const { productionPaymentPairOptionError } = await import('../src/dacs/host-start-options.mjs');
 
 const VET_STORE_FILE = 'party-vet.sqlite';
 const lockPresent = (directory) => existsSync(join(directory, SELLER_STATE_LOCK_FILE));
@@ -65,4 +66,39 @@ test('the seller session host world opens its port and Vet store only under its 
     await assert.rejects(w.start(), { name: 'TypeError', message: 'the seller host requires receiptFeeCeilings' });
     await assertDisposed('a refused result', w);
   });
+});
+
+test('with the production wallet session afterFinalize supplies six session capabilities after finalize: its observer reads the binding\'s chain identity, the finalized session holds the payment-evidence pair, and a job commits and pays through them', async (t) => {
+  const seen = [];
+  const w = await sessionWorld(t, { afterFinalize: async (input, members) => {
+    seen.push({ identity: await input.observeIdentity(), chainIdentity: input.binding.profile.chainIdentity,
+      pair: [typeof input.session.nativePaymentEvidence, typeof input.session.paymentEvidence?.reconcilePaymentEvidence] });
+    return members;
+  } });
+  const world = await w.start();
+  assert.equal(seen.length, 1, 'the hook ran once');
+  assert.equal(seen[0].identity, seen[0].chainIdentity, 'the observer answers the bound chain identity over the production connection reader');
+  assert.deepEqual(seen[0].pair, ['object', 'function'],'the finalized session holds the payment-evidence consumer and its journal\'s reconcile');
+  const { job, outcome } = await world.job.runTo('commitment');
+  assert.equal(outcome.body.status, 'committed', JSON.stringify(outcome.body));
+  await world.payShared([job]);
+  const paid = await job.runTo('deliverable');
+  assert.equal(paid.status, 200, JSON.stringify(paid.body));
+});
+
+test('with the production wallet session the host refuses a malformed afterFinalize result, and checks the Deliverable resume against the hook\'s nativeDemDelivery only after the hook ran, each time closing the port and the Vet store and releasing the lock', async (t) => {
+  const rows = [
+    ['the hook result lacks nativeDemDelivery', {}, (members) => ({ ...members, nativeDemDelivery: undefined }), { name: 'TypeError', message: 'the seller host requires nativeDemDelivery' }],
+    ['the hook result carries the session\'s payment-evidence consumer', {}, (members, input) => ({ ...members, nativePaymentEvidence: input.session.nativePaymentEvidence }),
+      { name: 'TypeError', message: productionPaymentPairOptionError().message }],
+    ['a resume that is not the hook\'s nativeDemDelivery journal\'s', { resumeDeliverableCreate: async () => ({ status: 'unsigned' }) }, (members) => members,
+      { name: 'TypeError', message: /resumeDeliverableCreate must be the resume/ }],
+  ];
+  for (const [label, options, result, refused] of rows) {
+    let hooks = 0;
+    const w = await sessionWorld(t, { ...options, afterFinalize: async (input, members) => { hooks += 1; return result(members, input); } });
+    await assert.rejects(w.start(), refused, label);
+    assert.equal(hooks, 1, `${label}: refused after the hook ran`);
+    await assertDisposed(label, w);
+  }
 });

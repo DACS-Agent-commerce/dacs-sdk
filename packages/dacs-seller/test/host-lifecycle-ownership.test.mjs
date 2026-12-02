@@ -16,12 +16,16 @@ import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import Database from 'better-sqlite3';
 import { generateCanonicalJobId } from '@kynesyslabs/dacs';
+import { isBoundedCallTimeout } from '../src/dacs/bounded-call.mjs';
 import { createHostOwnership } from '../src/dacs/host-ownership.mjs';
+import { productionPaymentPairOptionError } from '../src/dacs/host-start-options.mjs';
 import { agreementInput } from '../src/dacs/purchase-protocol.mjs';
 import { createOperatorBuyerAccess } from '../src/devnet-demo/buyer-access.mjs';
 import { SELLER_STATE_LOCK_FILE, acquireSellerStateLock } from '../src/devnet-demo/seller-state-lock.mjs';
 import { sellerRecordsPurchaseResolver } from '../src/devnet-demo/seller-purchase-source.mjs';
 import { fixtureIdentityBundle } from './fixtures/listings.mjs';
+import { keyRecordBytes, replayNode } from './helpers/seller-node-wallet-world.mjs';
+import { createSellerWalletSession, portOptions } from './helpers/seller-wallet-session-world.mjs';
 import { commitmentFixture, paymentEvidenceFor } from './helpers/commitment-fixture.mjs';
 import { contextCapability, contextHostFixture } from './helpers/host-context-client.mjs';
 import { events, faults, importSpiedHost, records, releaseRetainedState, resetSpies } from './helpers/host-start-spies.mjs';
@@ -36,6 +40,7 @@ const { startSellerHost, KIT_TP1_VET_MODE } = await importSpiedHost();
 const { receiptFeeCeilingsConfig } = await import('../src/dacs/seller-agent.mjs');
 const REQUEST_DEADLINE_MS = 15_000;
 const SIGNING_DEADLINE_MS = 10_000;
+const IDENTITY_READ_DEADLINE_MS = 10_000;
 const SWEEP_INTERVAL_MS = 60_000;
 const NOT_READY = [503, true, 'seller_not_ready'];
 const STOPPED = [503, true, 'seller_stopped'];
@@ -826,4 +831,143 @@ test("a context step whose provider fails leaves a compensating row that keeps i
   assert.notEqual(causeOf(), null, 'the sweep visited the row');
   assert.deepEqual([swept.state, JSON.parse(swept.record).cleanup.releasePending, swept.allocation], ['compensating', false, 'live'], 'the sweep leaves the hold and the slot');
   refusedAccess('after the sweep');
+});
+
+// The session capabilities an afterFinalize hook supplies beside a wallet-session port other than the production one.
+const HOOK_MEMBERS = Object.freeze(['agreementAnchor', 'demDeliveryContext', 'railAuthority', 'sessionAdmission', 'readCommitmentReceipt']);
+const pick = (members, names) => Object.fromEntries(names.map((name) => [name, members[name]]));
+const omit = (members, names) => Object.fromEntries(Object.entries(members).filter(([name]) => !names.includes(name)));
+
+/**
+ * A factory for `f.start` whose result leaves the session capabilities to `afterFinalize`, which resolves `hook(input, session)` (the
+ * moved members by default). `port` replaces the result's walletSession; `factory(result, members)` changes the result last.
+ */
+const withHook = ({ port = null, hook = (input, session) => session, factory = (result) => result } = {}) => (lease, members) => factory({
+  ...omit(members, HOOK_MEMBERS), ...(port === null ? {} : { walletSession: port }), afterFinalize: async (input) => hook(input, pick(members, HOOK_MEMBERS)) }, members);
+
+test('afterFinalize runs once after the wallet session is finalized and before the host opens its store, with the finalized session, the binding, an identity observer and the factory\'s own lease, and its session capabilities reach the agent beside the factory\'s payment-evidence pair and nativeDemDelivery', async (t) => {
+  const f = await spiedHostFixture(t), port = testWalletSession(), calls = [];
+  let factoryLease = null, built = null;
+  const host = await f.start((lease, members) => {
+    [factoryLease, built] = [lease, members];
+    return withHook({ port: port.walletSession, hook: (input, session) => {
+      calls.push({ input, opened: adoptions(), finalized: port.events.some((event) => event.finalize !== undefined) });
+      input.lease.register(() => {});
+      return session;
+    } })(lease, members);
+  });
+  assert.equal(calls.length, 1, 'the hook ran once');
+  const [{ input, opened, finalized }] = calls;
+  assert.deepEqual(Object.keys(input).sort(), ['binding', 'lease', 'observeIdentity', 'session'], 'the hook gets no finalize or state-lock handle');
+  assert.deepEqual([finalized, opened], [true, ['lease:1', 'wallet-session']], 'the hook runs after finalize and before the store');
+  assert.deepEqual([input.session.input.binding === input.binding, input.lease === factoryLease, typeof input.observeIdentity], [true, true, 'function'],
+    'the finalized session over the binding the hook gets, and the factory\'s lease');
+  const agentInput = records.agentInputs.at(-1);
+  for (const name of ['agreementAnchor', 'demDeliveryContext', 'railAuthority', 'sessionAdmission', 'nativeDemDelivery', 'nativePaymentEvidence', 'reconcilePaymentEvidence']) {
+    assert.equal(agentInput[name], built[name], `the agent is made with ${name}`);
+  }
+  await host.close();
+  assert.deepEqual(adoptions().slice(0, 3), ['lease:1', 'wallet-session', 'lease:2'], 'the hook\'s registration is adopted after the wallet session');
+  assertReleasedInReverse('a closed host');
+});
+
+test('the identity observer afterFinalize gets reads the wallet session\'s connection decision for the current connection: the decision\'s chain identity, undefined without an authenticated decision, the reader\'s own failure, tp1_authority_timeout at 10,000 ms, and an aborted signal\'s reason before any read', async (t) => {
+  const f = await spiedHostFixture(t), port = testWalletSession(), asked = [];
+  let answer = null, given = null;
+  const connectionAuthority = async (input) => { asked.push(input); return answer === null ? port.walletSession.connectionAuthority(input) : answer(input); };
+  const host = await f.start(withHook({ port: { ...port.walletSession, connectionAuthority }, hook: (input, session) => { given = input; return session; } }));
+  const { endpoint, transportAuthority, connectionId } = port.walletSession.authority.context();
+  asked.length = 0;
+  assert.equal(await given.observeIdentity(), given.binding.profile.chainIdentity, 'the chain identity of the current decision');
+  assert.deepEqual(asked, [{ local: { endpoint, transportAuthority, connectionId }, sessionId: null, participants: [] }], 'one read of the current connection scope');
+  answer = async () => undefined;
+  assert.equal(await given.observeIdentity(), undefined, 'no authenticated decision');
+  const failure = new Error('TEST authority read failed');
+  answer = async () => { throw failure; };
+  await assert.rejects(given.observeIdentity(), (error) => error === failure, 'the reader\'s own failure');
+  const aborted = new Error('TEST observation aborted'), reads = asked.length;
+  await assert.rejects(given.observeIdentity({ signal: AbortSignal.abort(aborted) }), (error) => error === aborted, 'the signal\'s reason');
+  assert.equal(asked.length, reads, 'an aborted observation reads nothing');
+  answer = () => new Promise(() => {});
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let outcome = 'pending';
+  given.observeIdentity({ timeoutMs: 60_000 }).then(() => { outcome = 'resolved'; }, (error) => { outcome = error; });
+  t.mock.timers.tick(IDENTITY_READ_DEADLINE_MS - 1);
+  await flush();
+  assert.equal(outcome, 'pending', 'still waiting just before 10,000 ms');
+  t.mock.timers.tick(1);
+  await flush();
+  t.mock.timers.reset();
+  assert.deepEqual({ code: outcome.code, deadline: isBoundedCallTimeout(outcome.cause) }, { code: 'tp1_authority_timeout', deadline: true });
+  await host.close();
+});
+
+test('a malformed afterFinalize, factory result beside it or hook result is refused with its TypeError, as is a hook that throws, and each refusal closes the hook\'s registration, then the wallet session, then the factory\'s registration, releases the lock last and opens no store, agent or listener', async (t) => {
+  const thrown = new Error('TEST afterFinalize failed');
+  const factoryRows = [
+    ['afterFinalize is not a function', (result) => ({ ...result, afterFinalize: 'TEST' }), { message: 'afterFinalize must be a function' }],
+    ['a session capability is also in the factory result', (result, members) => ({ ...result, sessionAdmission: members.sessionAdmission }),
+      { message: 'with afterFinalize, the capability factory\'s result must not carry sessionAdmission; the hook\'s result supplies it' }],
+    ['the factory result omits nativePaymentEvidence', (result) => omit(result, ['nativePaymentEvidence']), { message: 'the seller host requires nativePaymentEvidence' }],
+    ['the factory result omits reconcilePaymentEvidence', (result) => omit(result, ['reconcilePaymentEvidence']), { message: 'the seller host requires reconcilePaymentEvidence' }],
+    ['the factory result omits nativeDemDelivery beside a port other than the production one', (result) => omit(result, ['nativeDemDelivery']), { message: 'the seller host requires nativeDemDelivery' }],
+  ].map(([label, factory, refused]) => ({ label, arrange: { factory }, refused, opened: ['lease:1', 'wallet-session'] }));
+  const registering = (resolve) => (input, session) => { input.lease.register(() => {}); return resolve(session); };
+  const hookRows = [
+    ['the hook resolves no object', () => null, { message: 'afterFinalize must resolve the session capabilities object' }],
+    ['the hook result has an unknown member', (session) => ({ ...session, TEST_unknown: true }), { message: 'unknown afterFinalize member: TEST_unknown' }],
+    ['the hook result lacks railAuthority', (session) => omit(session, ['railAuthority']), { message: 'the seller host requires railAuthority' }],
+    ['the hook result carries nativeDemDelivery beside a port other than the production one', (session) => ({ ...session, nativeDemDelivery: {} }), { message: 'unknown afterFinalize member: nativeDemDelivery' }],
+    ['the hook result carries nativePaymentEvidence', (session) => ({ ...session, nativePaymentEvidence: {} }), { message: 'unknown afterFinalize member: nativePaymentEvidence' }],
+    ['the hook result\'s readCommitmentReceipt is not a function', (session) => ({ ...session, readCommitmentReceipt: 'TEST' }), { message: 'readCommitmentReceipt must be a function' }],
+    ['the hook throws after its registration', () => { throw thrown; }, (error) => error === thrown],
+  ].map(([label, resolve, refused]) => ({ label, arrange: { hook: registering(resolve) }, refused, opened: ['lease:1', 'wallet-session', 'lease:2'] }));
+  for (const { label, arrange, refused, opened } of [...factoryRows, ...hookRows]) {
+    const f = await spiedHostFixture(t), port = ownedPort();
+    await assert.rejects(f.start(withHook({ port: port.walletSession, ...arrange })), typeof refused === 'function' ? refused : { name: 'TypeError', ...refused }, label);
+    assert.deepEqual(adoptions(), opened, `${label}: what the host had opened`);
+    assertReleasedInReverse(label);
+    assert.deepEqual([port.closes >= 1, lockPresent(f.dataDirectory), count('listen'), records.agentInputs.length], [true, false, 0, 0], `${label}: the port closed, the lock released, no listener or agent`);
+  }
+});
+
+test('beside the production wallet session afterFinalize also supplies nativeDemDelivery: a factory result that carries it or a payment-evidence member is refused with its TypeError, the port closed and the lock released', async (t) => {
+  const rows = [
+    ['nativeDemDelivery is also in the factory result', (result, members) => ({ ...result, nativeDemDelivery: members.nativeDemDelivery }),
+      'with afterFinalize, the capability factory\'s result must not carry nativeDemDelivery; the hook\'s result supplies it'],
+    ['nativePaymentEvidence is in the factory result', (result, members) => ({ ...result, nativePaymentEvidence: members.nativePaymentEvidence }), productionPaymentPairOptionError().message],
+    ['reconcilePaymentEvidence is in the factory result', (result, members) => ({ ...result, reconcilePaymentEvidence: members.reconcilePaymentEvidence }), productionPaymentPairOptionError().message],
+  ];
+  for (const [label, change, message] of rows) {
+    const f = await spiedHostFixture(t), port = createSellerWalletSession(await portOptions(replayNode(), async () => keyRecordBytes()));
+    t.after(() => port.close());
+    const factory = (result, members) => change({ ...omit(result, ['nativeDemDelivery', 'nativePaymentEvidence', 'reconcilePaymentEvidence']), artifactAnchor: port.artifactAnchor }, members);
+    await assert.rejects(f.start(withHook({ port, factory })), { name: 'TypeError', message }, label);
+    assert.deepEqual(adoptions(), ['lease:1', 'wallet-session'], `${label}: refused before the stages`);
+    assertReleasedInReverse(label);
+    await assert.rejects(port.artifactAnchor.read({}), { code: 'wallet_session_closed' }, `${label}: the host closed the port`);
+  }
+});
+
+test('a hook registration whose closer fails after the hook threw keeps the state lock with that registration pending, still closes the wallet session and the factory\'s registration, and opens no store or listener', async (t) => {
+  const f = await spiedHostFixture(t), thrown = new Error('TEST afterFinalize failed'), closeError = new Error('TEST hook registration close failed');
+  const failure = await failureOf(f.start(withHook({ hook: ({ lease }) => { lease.register(() => { throw closeError; }); throw thrown; } })));
+  assert.equal(failure?.code, 'host_start_unsettled', String(failure));
+  assert.deepEqual([failure.cause, failure.errors.includes(closeError), failure.pending], [thrown, true, ['lease:2', 'state-lock']]);
+  assert.deepEqual(closes(), ['lease:2', 'wallet-session', 'lease:1'], 'the other closers still ran, newest first');
+  assert.deepEqual([count('release:state-lock'), lockPresent(f.dataDirectory), adoptions().includes('store'), count('listen')], [0, true, false, 0], 'the lock is kept and nothing more opened');
+  await assert.rejects(f.start(), lockedOut);
+});
+
+test('a start killed inside afterFinalize, after the wallet session is finalized and the hook registered a resource, leaves no store or wire journal of the host\'s own, and the next start takes over on proof of the holder\'s death', async (t) => {
+  const f = await spiedHostFixture(t), holder = hostChild(t, 'hook-hold', f.dataDirectory);
+  await holder.next('hook');
+  await assert.rejects(f.start(), lockedOut, 'a live holder keeps the lock');
+  await holder.kill();
+  const left = readdirSync(f.dataDirectory);
+  assert.ok(left.includes('effects'), `the killed start had finalized its wallet session: ${left}`);
+  assert.deepEqual(['seller', 'transport', 'wire-journal', 'resume-proofs'].filter((name) => left.includes(name)), [], `no state of the host's own: ${left}`);
+  const host = await f.start();
+  await host.close();
+  assert.equal(lockPresent(f.dataDirectory), false);
 });

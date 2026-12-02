@@ -225,6 +225,8 @@ const capabilities = ({ lease, journal, deliveryJournal, artifactAnchor, walletS
                          // Left out with the production walletSession, which builds the journal and consumer itself
   resumeDeliverableCreate: deliveryJournal.resume, // optional (below); nativeDemDelivery is then made, as above,
                          // with the same journal's submitAuthorized
+  // afterFinalize: optional ({ session, binding, observeIdentity, lease }) -> the session capabilities, in place of
+  //   agreementAnchor, demDeliveryContext, railAuthority, sessionAdmission and readCommitmentReceipt here (below)
 });
 const host = await startSellerHost({
   dataDirectory,        // absolute real path of a private (0700) directory owned by this user; checked and locked first
@@ -270,6 +272,35 @@ has `pending` too, and the lock stays held. With the production wallet session t
 the finalized session, never from the factory's result, unlike this non-production example. Files the factory
 creates in the data directory must avoid the host's own entries: `seller/`, `transport/`, `wire-journal/`,
 `effects/`, `kit-format.json` and `seller-state.lock`.
+
+Capabilities that need the finalized wallet session come from the result's optional
+`afterFinalize({ session, binding, observeIdentity, lease })` hook instead of the factory. The hook supplies
+`agreementAnchor`, `demDeliveryContext`, `railAuthority`, `sessionAdmission` and `readCommitmentReceipt`. With the
+production wallet session it also supplies `nativeDemDelivery`; with any other port that one stays in the factory's
+result. The factory's result must then not carry the hook's names, and the payment-evidence pair is never the
+hook's. The host calls the hook once, under the lock, after it finalized the wallet session and before it opens any
+store of its own. It passes the finalized `session`, the TP-1 `binding`, the factory's `lease` and
+`observeIdentity({ signal, timeoutMs })`. That observer resolves the chain identity of the port's current connection
+decision, or `undefined` when there is no authenticated decision. It waits at most `timeoutMs` and never more than
+10,000 ms, then rejects `tp1_authority_timeout`. Register what the hook opens with `lease.register`: it closes before
+the wallet session. A hook that throws, or a result with a missing, extra or malformed member, fails the start with
+that error, and the host closes the hook's registrations, the wallet session and the factory's registrations, then
+releases the lock.
+
+```js
+const hostWithHook = await startSellerHost({
+  dataDirectory,
+  buildCapabilities: async (lease) => ({
+    ...factoryCapabilities(lease), // every capability above except the hook's five
+    afterFinalize: async ({ session, binding, observeIdentity, lease }) => {
+      const vetStore = openVetStore(lease.dataDirectory); // the operator's own writable store
+      lease.register(() => vetStore.close());
+      return { agreementAnchor, railAuthority, sessionAdmission, readCommitmentReceipt,
+        demDeliveryContext: createContext({ session, binding, observeIdentity, vetStore }) };
+    },
+  }),
+});
+```
 
 The lease's three readers are synchronous and read only. They answer only while the host holds its state: from
 the point in startup where the host binds them until `close()`, or the cleanup of a failed start, begins. Outside

@@ -4,6 +4,8 @@
 // - `factory-hold`: the capability factory reports `factory` and then never returns.
 // - `journal-hold`: the factory opens and registers one payment-evidence journal, reports `journal`, waits for a line on stdin
 //   and then throws; the start's outcome is reported as `ended`.
+// - `hook-hold`: the factory leaves the session capabilities to afterFinalize, which registers one closer, reports `hook` and
+//   then never returns.
 // - `start`: one start with a counting factory; reports `refused` with the error code and the factory's call count.
 // - `answer-then-pause`: starts the spied host, answers one proposal, reports `answered` with the proposal and the answer,
 //   closes the host and reports `paused` immediately before the controller releases the state lock, where it blocks.
@@ -24,6 +26,8 @@ const report = (line) => process.stdout.write(`${JSON.stringify(line)}\n`);
 // The fixtures register cleanups for a test's end; this process is killed or exits instead.
 const childTest = Object.freeze({ after: () => {} });
 const never = () => new Promise(() => {});
+// The session capabilities the `hook-hold` factory leaves to its afterFinalize hook.
+const SESSION_MEMBERS = Object.freeze(['agreementAnchor', 'demDeliveryContext', 'railAuthority', 'sessionAdmission', 'readCommitmentReceipt']);
 const nextLine = () => new Promise((resolve) => createInterface({ input: process.stdin }).once('line', resolve));
 // The fixture's start, with the factory's own work run first.
 const withFactory = (startHost, before) => (options) => startHost({ ...options, buildCapabilities: async (lease) => { await before(lease); return options.buildCapabilities(lease); } });
@@ -42,6 +46,13 @@ if (role === 'factory-hold') {
   const outcome = await f.start({ dataDirectory }).then(() => 'started', (error) => error.message);
   report({ event: 'ended', outcome, lockPresent: existsSync(join(dataDirectory, SELLER_STATE_LOCK_FILE)) });
   process.exit(0);
+} else if (role === 'hook-hold') {
+  const f = await contextHostFixture(childTest, { startHost: (options) => startSellerHost({ ...options, buildCapabilities: async (lease) => {
+    const members = await options.buildCapabilities(lease);
+    const factory = Object.fromEntries(Object.entries(members).filter(([name]) => !SESSION_MEMBERS.includes(name)));
+    return { ...factory, afterFinalize: async (input) => { input.lease.register(() => {}); report({ event: 'hook' }); await never(); } };
+  } }) });
+  await f.start({ dataDirectory });
 } else if (role === 'start') {
   let factory = 0;
   const f = await contextHostFixture(childTest, { startHost: withFactory(startSellerHost, () => { factory++; }) });

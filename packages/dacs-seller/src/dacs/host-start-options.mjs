@@ -1,9 +1,12 @@
 // What startSellerHost accepts. The caller passes two options: the data directory and a capability factory, which the host
-// calls once it holds the directory's state lock. The factory's result holds the capabilities named here.
+// calls once it holds the directory's state lock. The factory's result holds the capabilities named here. With its optional
+// `afterFinalize` hook, the session capabilities come from the hook's result instead, once the wallet session is finalized.
 import { isAbsolute } from 'node:path';
+import { WireError } from '@kynesyslabs/dacs/wire';
 import { OperationError } from '../operations.mjs';
 import { isPrivateDirectory } from '../private-directory.mjs';
 import { runtimeSupported } from '../seller-key.mjs';
+import { boundedCall, isBoundedCallTimeout } from './bounded-call.mjs';
 
 const START_OPTIONS = Object.freeze(['dataDirectory', 'buildCapabilities']);
 const REQUIRED = Object.freeze(['signer', 'listing', 'listener', 'buyerAccess', 'agreementAnchor', 'artifactAnchor', 'deliverableProducer',
@@ -11,11 +14,18 @@ const REQUIRED = Object.freeze(['signer', 'listing', 'listener', 'buyerAccess', 
 // The production wallet session builds the payment-evidence pair itself; any other walletSession needs both in the factory's result.
 const PAYMENT_EVIDENCE_PAIR = Object.freeze(['nativePaymentEvidence', 'reconcilePaymentEvidence']);
 const OPTIONAL = Object.freeze([...PAYMENT_EVIDENCE_PAIR, 'afterPaymentObservation', 'observeDemosTransfer', 'resumeDeliverableCreate', 'deliveryEvidenceEnabled', 'deliverySchemaVerifier', 'maxJobs', 'maxRecords',
-  'maxReservationUnits', 'now', 'contextSessionState', 'publishSignedCreates']);
+  'maxReservationUnits', 'now', 'contextSessionState', 'publishSignedCreates', 'afterFinalize']);
+// The session capabilities an `afterFinalize` hook supplies; beside the production wallet session it also supplies nativeDemDelivery,
+// which that session's anchor backs.
+const SESSION_CAPABILITIES = Object.freeze(['agreementAnchor', 'demDeliveryContext', 'railAuthority', 'sessionAdmission', 'readCommitmentReceipt']);
+const PRODUCTION_SESSION_CAPABILITIES = Object.freeze([...SESSION_CAPABILITIES, 'nativeDemDelivery']);
+// The longest an identity observation waits for its connection read.
+const IDENTITY_READ_TIMEOUT_MS = 10000;
 
 const factoryRequired = (detail) => Object.assign(new TypeError(`host_capability_factory_required: startSellerHost takes { dataDirectory, buildCapabilities }; ${detail}`),
   { code: 'host_capability_factory_required' });
 const isPlainObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
+const hookNames = (productionPort) => (productionPort ? PRODUCTION_SESSION_CAPABILITIES : SESSION_CAPABILITIES);
 
 /**
  * Admits startSellerHost's own options before any file is touched, and returns `{ dataDirectory, buildCapabilities }`.
@@ -39,17 +49,59 @@ export function admitStartOptions(options) {
 /**
  * Checks the names in the capability factory's result and returns the result itself, unchanged. `productionPort` says whether its
  * `walletSession` is the production port, which builds the payment-evidence pair itself; with any other port the result needs both.
- * Throws a TypeError when the result is not an object, carries `dataDirectory`, has a name the host does not take, or lacks a
- * required capability.
+ * With an `afterFinalize` hook the session capabilities (see admitFinalizedCapabilities) come from the hook's result, so the
+ * factory's result neither needs nor may carry them.
+ * Throws a TypeError when the result is not an object, carries `dataDirectory`, has a name the host does not take, has an
+ * `afterFinalize` that is not a function or a session capability beside it, or lacks a required capability.
  */
 export function admitCapabilityNames(capabilities, { productionPort }) {
   if (!isPlainObject(capabilities)) throw new TypeError('buildCapabilities must resolve the host capabilities object');
   if (Object.hasOwn(capabilities, 'dataDirectory')) throw new TypeError('the capability factory\'s result must not carry dataDirectory; the host keeps the directory it locked');
   const unknown = Object.keys(capabilities).filter((key) => !REQUIRED.includes(key) && !OPTIONAL.includes(key));
   if (unknown.length) throw new TypeError(`unknown seller host option: ${unknown.join(', ')}`);
-  const missing = [...REQUIRED, ...(productionPort ? [] : PAYMENT_EVIDENCE_PAIR)].filter((key) => capabilities[key] == null);
+  const hooked = capabilities.afterFinalize !== undefined;
+  if (hooked && typeof capabilities.afterFinalize !== 'function') throw new TypeError('afterFinalize must be a function');
+  const fromHook = hooked ? hookNames(productionPort) : [];
+  const beside = fromHook.filter((key) => Object.hasOwn(capabilities, key));
+  if (beside.length) throw new TypeError(`with afterFinalize, the capability factory's result must not carry ${beside.join(', ')}; the hook's result supplies it`);
+  const missing = [...REQUIRED, ...(productionPort ? [] : PAYMENT_EVIDENCE_PAIR)].filter((key) => !fromHook.includes(key) && capabilities[key] == null);
   if (missing.length) throw new TypeError(`the seller host requires ${missing.join(', ')}`);
   return capabilities;
+}
+
+/**
+ * Checks the result of the factory's `afterFinalize` hook and returns it, unchanged. It holds exactly `agreementAnchor`,
+ * `demDeliveryContext`, `railAuthority`, `sessionAdmission` and `readCommitmentReceipt`, and beside the production wallet session
+ * (`productionPort`) also `nativeDemDelivery`. The payment-evidence pair is never the hook's.
+ * Throws a TypeError when the result is not an object, carries a payment-evidence member beside the production wallet session
+ * (productionPaymentPairOptionError's), has any other name, or lacks one of its capabilities.
+ */
+export function admitFinalizedCapabilities(value, { productionPort }) {
+  if (!isPlainObject(value)) throw new TypeError('afterFinalize must resolve the session capabilities object');
+  if (productionPort && PAYMENT_EVIDENCE_PAIR.some((key) => Object.hasOwn(value, key))) throw productionPaymentPairOptionError();
+  const names = hookNames(productionPort);
+  const unknown = Object.keys(value).filter((key) => !names.includes(key));
+  if (unknown.length) throw new TypeError(`unknown afterFinalize member: ${unknown.join(', ')}`);
+  const missing = names.filter((key) => value[key] == null);
+  if (missing.length) throw new TypeError(`the seller host requires ${missing.join(', ')}`);
+  return value;
+}
+
+/**
+ * Returns `observeIdentity({ signal, timeoutMs })`, which asks `connectionAuthority` for its decision on the connection `local()`
+ * names and resolves that decision's `chainIdentity`, or undefined when the reader has no authenticated decision. An already
+ * aborted `signal` rejects with its reason before the read. The read waits at most `timeoutMs` ms and never more than 10,000
+ * (10,000 when `timeoutMs` is not a positive safe integer), then rejects WireError `tp1_authority_timeout` with the deadline
+ * as its cause; any other failure is the reader's own.
+ */
+export function connectionIdentityObserver({ connectionAuthority, local }) {
+  return async ({ signal, timeoutMs } = {}) => {
+    signal?.throwIfAborted();
+    const bound = Number.isSafeInteger(timeoutMs) && timeoutMs > 0 ? Math.min(timeoutMs, IDENTITY_READ_TIMEOUT_MS) : IDENTITY_READ_TIMEOUT_MS;
+    const decision = await boundedCall(() => connectionAuthority({ local: local(), sessionId: null, participants: [] }), { timeoutMs: bound })
+      .catch((error) => { throw isBoundedCallTimeout(error) ? new WireError('tp1_authority_timeout', 500, undefined, error) : error; });
+    return decision?.chainIdentity;
+  };
 }
 
 /** Returns the TypeError for a payment-evidence pair given beside the production wallet session, whose own journal it is. */
