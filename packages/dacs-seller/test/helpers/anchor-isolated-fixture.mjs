@@ -20,7 +20,7 @@ export async function anchorFixture({writer,signRpc=null,artifactKinds=['Finalit
  writer??={claim:fixtureSeller.claim,sign:fixtureSeller.signBytes};
  const owner='0x'+writer.claim.slice(16),seller=writer.claim,journal=memoryJournal(),sourceJournal=memoryJournal(),captured=[],heldChecks=new WeakMap();
  // The write's own check, when it has one, must answer exactly true; a throw is a refusal.
- const heldApproval=request=>{const requestText=JSON.stringify(request),approvalHash=core.sha256Hex(requestText);return Object.freeze({requestText,approvalHash,revision:()=>approvalHash,release:async()=>{}});};
+ const heldApproval=request=>{const requestText=JSON.stringify(request),approvalHash=core.sha256Hex(requestText);return Object.freeze({requestText,approvalHash,revision:()=>approvalHash,release:async()=>{},finish:async()=>{}});};
  const checked=authorize=>{if(!authorize)return true;try{return authorize()===true;}catch{return false;}};
  // controls.qualify: the composition's qualification step the anchor preflights; by default it answers one fixed generation.
  // This local-only source has no TP-1 binding, so node qualification itself is tested in node-qualification.test.mjs.

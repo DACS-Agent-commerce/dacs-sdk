@@ -29,11 +29,12 @@ export const refusedBeforeRegister = (error) => beforeRegister.has(error);
  * authenticated signed CREATE bound to the row's input, a qualified node, a history the client classifies 'never-transmitted' and
  * `currentAuthorization()` answering true. A row that kept no signed bytes (an intent only, as when a process was killed while the
  * node held the first confirmation request) is refused `not_resumable`: only the anchor's own retained signed CREATE is sent. Then, in one
- * runCreate pass ('job-resume', no approval), the wallet's reopen sends the identical retained transaction once.
+ * runCreate pass ('job-resume'), the wallet's reopen sends the identical retained transaction once.
  * An action must also name that CREATE's job, Agreement, operation id, lane and hash, be the job's only such CREATE of its route, and
  * match one recorded approval (assertApprovedCreate), which only names the request: the first attempt's hold ended with its pass, so the
  * resume asks for a new approval of it (a new APPROVE or policy decision in the ledger), and its pass carries that hold and the CREATE's
- * debit besides its `{ requestHash, operationId }` as `resume`. A hold the pass leaves with nothing sent is released.
+ * debit besides its `{ requestHash, operationId }` as `resume`. A hold the pass leaves with nothing sent is released; one whose
+ * pass the transport proved included is spent; one whose send is uncertain stays held.
  * Resolves what the passive readback (`observe`) resolves. Every refusal before the pass is thrown with its `code`
  * (kit_operation_guard_off, invalid, not-authorized, explicit_resume_mismatch, not_resumable, rejected, indeterminate, approval_bytes_mismatch, approval_required (no new approval was given), deployment_unqualified,
  * resume_not_eligible with `eligibility`) and writes nothing; the eligibility read's own rejection, the lock's, the pass's and
@@ -78,6 +79,7 @@ async function resumeOnce(anchor, { logicalAddress, artifactKind, explicit, curr
         const capability = anchor.withheldReopen.register({ ...scope, operationClass: 'job-resume', currentAuthorization });
         return anchor.withheldReopen.reopen({ capability, signRpc: guardedSigner(anchor.signRpc) });
       });
+      await approval.hold.finish({ data: { writeProof: includedProof(reopened, hash) } });
     } finally { await releaseIfUnsent(anchor, approval.hold, scope); }
     return anchor.observe(structuredClone(retained.input), { ...retained, hash }, reopened?.writeProof, { fresh: true });
   });
@@ -90,6 +92,13 @@ async function approveAgain(anchor, request, projection) {
   const { approval, answer } = await anchor.approveRecorded(request);
   if (!approval) refuse('approval_required', 'the retained CREATE was given no new approval; nothing was sent', {}, answer?.error);
   return { hold: approval, debitOs: signedContentDebitOs(projection.content, request) };
+}
+
+// The reopen's proof when its transport proved inclusion of exactly this CREATE, else undefined: the pass that sent then spends its
+// hold, and any other outcome leaves it held.
+function includedProof(reopened, hash) {
+  const proof = reopened?.writeProof;
+  return proof?.disposition === 'included' && proof.receipt?.hash === hash ? proof : undefined;
 }
 
 // A pass that sent nothing releases its hold; one that may have sent keeps it.

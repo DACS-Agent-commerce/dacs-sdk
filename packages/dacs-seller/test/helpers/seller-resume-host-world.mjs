@@ -57,7 +57,8 @@ const proofKey = (payload) => sha256Hex(canonicalize({ buyer: payload.buyer, sel
  * The resume world. `approval` is 'manual' (the kit's manual approval over the real ledger in the data directory, every ask
  * answered by `operator`, yes by default),'policy' (the kit's policy approval over the real ledger there, policyApprovalOver), or a function
  * `(dataDirectory) => ({ approve, approvalMode })`. `files` (`{ dataDirectory, vetDirectory }`) and
- * `stateFile` (the scripted node's state) open a world over what another process left, and `kept` (an earlier world's
+ * `stateFile` (the scripted node's state) open a world over what another process left, `prePaymentOpen` (true, or null as the shipped
+ * purchase source records it) is the policy's view of the buyer's cancellation, and `kept` (an earlier world's
  * `snapshot()`) gives it that world's clock, driven jobs and anchored Agreements; the host then starts over the existing files.
  * Resolves:
  * - `world` (the current host world), `clock` (`{ now(), advance(ms) }`), `node`, `files`; `restart()` closes the host and its port
@@ -76,7 +77,7 @@ const proofKey = (payload) => sha256Hex(canonicalize({ buyer: payload.buyer, sel
  *   and `{ operationId, lane, hash }`; `withheldTransaction(jobId)` (the signed CREATE the node confirmed) and `broadcasts(jobId)`;
  * - `ledgerHas(key)`, `ledgerFiles()`, `effects()` (confirmTx and broadcastTx counts), `approvals()` (the manual ledger's lines).
  */
-export async function resumeHostWorld(t, { approval = 'manual', operator = async () => true, files: given = null, stateFile = undefined, kept = null } = {}) {
+export async function resumeHostWorld(t, { approval = 'manual', operator = async () => true, files: given = null, stateFile = undefined, kept = null, prePaymentOpen = true } = {}) {
   // `r` is the world returned below; a reopened host may read an Agreement back while it starts, before `r` is made.
   let world = null, at = kept?.at ?? T0, r = null;
   t.after(() => world?.close());
@@ -90,7 +91,7 @@ export async function resumeHostWorld(t, { approval = 'manual', operator = async
   const chosen = approval === 'manual'
     ? (dataDirectory) => ({ approve: manualApprovalFor({ t, directory: dataDirectory, operator, now: clock.now }).approve, approvalMode: 'manual' })
     : approval === 'policy' ? (dataDirectory) => {
-      const composed = policyApprovalOver({ t, dataDirectory, claim: sellerClaim, now: clock.now, purchaseOf: (jobId, sourceBinding) => purchaseOf(world?.driver.state(jobId)?.agreement ? world.driver.state(jobId) : jobs.get(jobId), jobId, sellerClaim, sourceBinding) });
+      const composed = policyApprovalOver({ t, dataDirectory, claim: sellerClaim, now: clock.now, purchaseOf: (jobId, sourceBinding) => purchaseOf(world?.driver.state(jobId)?.agreement ? world.driver.state(jobId) : jobs.get(jobId), jobId, sellerClaim, sourceBinding, prePaymentOpen) });
       decider = composed.decider;
       return { approve: composed.approve, approvalMode: 'policy' };
     } : approval;
@@ -229,12 +230,13 @@ function policyApprovalOver({ t, dataDirectory, claim, now, purchaseOf }) {
 }
 
 // The buyer's view of `jobId` (`state`, as the driver last held it, which a restart keeps) as the policy's purchase projection: agreed and
-// unpaid with buyer cancellation still open, or null before the buyer holds an Agreement.
-function purchaseOf(state, jobId, sellerClaim, sourceBinding) {
+// unpaid, with buyer cancellation known open (`prePaymentOpen` true) or unknown (null, as the shipped purchase source records it), or
+// null before the buyer holds an Agreement.
+function purchaseOf(state, jobId, sellerClaim, sourceBinding, prePaymentOpen) {
   if (!state?.agreement) return null;
   const { listingId, version, contentHash } = state.agreement.listingRef;
   return { jobId, seller: sellerClaim, buyer: buyer.claim, listingPin: { listingId, version, contentHash }, sourceBinding: { ...sourceBinding }, agreementHash: state.agreementHash,
-    amountOs: state.amountOs, paymentObserved: false, paymentTxRef: null, prePaymentOpen: true };
+    amountOs: state.amountOs, paymentObserved: false, paymentTxRef: null, prePaymentOpen };
 }
 
 // The answer as the rows assert it, with the shipped buyer's class of it.
