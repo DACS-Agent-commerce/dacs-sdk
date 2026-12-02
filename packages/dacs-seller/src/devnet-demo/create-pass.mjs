@@ -83,7 +83,6 @@ export function createSellerCreatePass({ effectBoundary, session, stopped, feeCe
     try {
       const remaining = effectPassRemainingMs(held);
       if (!(remaining > 0)) throw new OperationError('effect_pass_invalid', 'the kit pass window ended before the session fence was granted; nothing was signed or sent');
-      // The boundary records a stop the final check refuses with as this pass's suspension, then rethrows it.
       const handle = session.effectPass({ fence: lease, deadline: clock.now() + Math.min(remaining, SESSION_PASS_MAX_MS), refreshAuthority: () => effectBoundary.refresh(held),
         finalStop: () => finalStop().catch((refusal) => effectBoundary.recordFinalStop(held, refusal)), synchronousChecks: [() => effectBoundary.checkNow(held)], feeCeilingOs, context: passContext({ operationClass, operationId, currentAuthorization }) });
       const guardedSigner = (sign) => {

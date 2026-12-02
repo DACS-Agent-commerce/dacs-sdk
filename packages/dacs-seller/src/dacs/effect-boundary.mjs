@@ -247,12 +247,14 @@ export function createEffectBoundary({ stopped, binding, currentLocal, feeCeilin
 
   // The stop code on `error`'s cause chain to record for `op` at `boundary`, or null: none, the consult's own refusal, a timeout
   // of a check whose window other work had spent (all but EB2), an id the boundary refuses, or an error already handled.
+  // A stop answered by the check that `stopped.shutdownOnly()` calls a graceful close (the shutdown flag, no KILL) is not recorded.
   function observedStop(op, boundary, error) {
     const chain = [];
     for (let link = error; link !== null && typeof link === 'object' && chain.length < MAX_STOP_CAUSE_DEPTH; link = link.cause) chain.push(link);
     const stop = chain.find((link) => SUSPENSION_CAUSES.includes(link.code));
     if (stop === undefined || chain.some((link) => handledStops.has(link)) || !isOperationId(op?.operationId)
       || stop.cause === OPERATION_SUSPENDED || (stop.code === 'stop_check_timeout' && boundary !== 'EB2')) return null;
+    if (['seller_stopped', 'writes_stopped'].includes(stop.code) && stopped.shutdownOnly?.() === true) return null;
     for (const link of chain) handledStops.add(link);
     return stop.code;
   }
