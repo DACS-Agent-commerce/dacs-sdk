@@ -258,9 +258,14 @@ if (readmeMode) {
   const call = readme.indexOf('await startSellerHost({'), fence = readme.lastIndexOf('```js', call);
   const example = readme.slice(readme.indexOf('\n', fence) + 1, readme.indexOf('```', call));
   const doubles = capabilities();
+  // The example's buyer lookups, counted, and the one job they retain for the buyer. The package import is read through a module that
+  // re-exports it and keeps the buyerAccess the example builds, so the run can ask that object about a retained and an unknown job.
+  const lookups = { buyerForJob: 0, buyerLookupReady: 0 }, retainedJobId = 'readme-retained-job';
+  const shim = join(process.cwd(), 'readme-seller-shim.mjs');
+  writeFileSync(shim, `export * from '@kynesyslabs/dacs-seller';\nimport { createOperatorBuyerAccess as build } from '@kynesyslabs/dacs-seller';\nexport const createOperatorBuyerAccess = (options) => (globalThis.readmeBuyerAccess = build(options));\n`);
   // The names the example leaves to the operator, answered by the same doubles as the negotiation run. Optional ones are left undefined.
   Object.assign(globalThis, {
-    walletOperations, signer, listing, contextSessionState: undefined, buyerForJob: (id) => (ownBundles.has(id) ? buyerKey.address : null), buyerLookupReady: () => true,
+    walletOperations, signer, listing, contextSessionState: undefined, buyerForJob: (id) => { lookups.buyerForJob += 1; return id === retainedJobId ? buyerKey.address : null; }, buyerLookupReady: () => { lookups.buyerLookupReady += 1; return true; },
     agreementAnchor: doubles.agreementAnchor, publishSignedCreates: false, deliverableProducer: doubles.deliverableProducer, deliverySchemaVerifier: doubles.deliverySchemaVerifier,
     deliveryEvidenceEnabled: false, listener, now: doubles.now, observeDemosTransfer: doubles.observeDemosTransfer, afterPaymentObservation: undefined,
     paymentEvidenceReads: { rpcUrl: 'http://127.0.0.1:9/', fetchImpl: refuse('nativePaymentEvidence.fetch') },
@@ -274,13 +279,20 @@ if (readmeMode) {
   const runExample = async (source, directory) => {
     globalThis.dataDirectory = directory;
     const file = join(process.cwd(), `readme-example-${++runs}.mjs`);
-    writeFileSync(file, source);
+    writeFileSync(file, source.replace(`from '@kynesyslabs/dacs-seller';`, `from './readme-seller-shim.mjs';`));
     try { return await import(pathToFileURL(file).href); } finally { rmSync(file, { force: true }); }
   };
   const freshDirectory = () => realpathSync(mkdtempSync(join(tmpdir(), 'dacs-seller-readme-')));
   const started = freshDirectory();
   const { host } = await runExample(`${example}\nexport { host };\n`, started);
   const running = { url: typeof host.url === 'string', publicOrigin: host.publicOrigin, locked: existsSync(join(started, 'seller-state.lock')) };
+  // The buyerAccess the example returned: its retained job is allowed through the example's two lookups, and an unknown job is refused.
+  const access = globalThis.readmeBuyerAccess;
+  lookups.buyerForJob = lookups.buyerLookupReady = 0;
+  let retainedRefusal = null, unknownRefusal = null;
+  try { access.assertSellerJob(retainedJobId); } catch (error) { retainedRefusal = error.code ?? String(error); }
+  try { access.assertSellerJob('readme-unknown-job'); } catch (error) { unknownRefusal = error.code ?? String(error); }
+  const buyerAccess = { retainedRefusal, unknownRefusal, lookupsUsed: lookups.buyerForJob > 0 && lookups.buyerLookupReady > 0 };
   await host.close();
   // The old form: the same block with its factory called by the example itself and its capabilities handed to startSellerHost beside dataDirectory.
   const oldHead = 'buildCapabilities: async (lease) => {', oldTail = '\n  },\n});';
@@ -291,7 +303,8 @@ if (readmeMode) {
   let refusedCode = null;
   try { await runExample(oldForm, old); } catch (error) { refusedCode = error.code ?? `${error.name}: ${error.message}`; }
   for (const close of closers.reverse()) close();
-  out.readme = { ...running, closed: !existsSync(join(started, 'seller-state.lock')), oldFormRefusal: refusedCode, oldFormTouchedLock: existsSync(join(old, 'seller-state.lock')) };
+  rmSync(shim, { force: true });
+  out.readme = { ...running, buyerAccess, closed: !existsSync(join(started, 'seller-state.lock')), oldFormRefusal: refusedCode, oldFormTouchedLock: existsSync(join(old, 'seller-state.lock')) };
   rmSync(started, { recursive: true, force: true });
   rmSync(old, { recursive: true, force: true });
   process.stdout.write(`${JSON.stringify(out.readme)}\n`);
