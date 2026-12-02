@@ -329,6 +329,26 @@ test('each cached discovery GET rechecks the current binding and authority befor
   assert.deepEqual([answers, p.publisher.times()], [['discovery_timeout'], times], 'a late read writes no answer and changes no cache');
 });
 
+test('a connection that changes while a GET waits for its authority reads or for the signature is never served, cached bytes included', async (t) => {
+  const p = await publisherOf(t, { timers: true });
+  const other = { ...LOCAL, connectionId: 'TEST-another-connection' };
+  // The held read ends only after the connection changed under it.
+  const changedDuring = async (index) => {
+    const held = p.hold(index), answer = refusalOf(p.serve());
+    await held.reached;
+    p.state.local = other;
+    held.release();
+    const refusal = await answer;
+    p.state.local = { ...LOCAL };
+    return refusal?.code;
+  };
+  assert.equal(await changedDuring(READ.signBinding), 'tp1_local_binding_changed', 'while the GET waits for the signature');
+  const cached = await p.serve();
+  assert.equal(await changedDuring(READ.getBinding), 'tp1_local_binding_changed', 'while the GET\'s binding read is held');
+  assert.equal(await changedDuring(READ.getAuthority), 'tp1_local_binding_changed', 'while the GET\'s authority read is held');
+  assert.deepEqual([await p.serve(), p.signer.calls], [cached, 1], 'with the connection back, the cache is served again');
+});
+
 // ---------------------------------------------------------------- the role, the guard and close()
 
 test('with the seller key\'s own read-only role, an authority read held inside the role\'s sign past 10,000 ms and then released makes zero key signatures', async (t) => {
@@ -426,8 +446,10 @@ test('under drain the pin stays listed and an authenticated committed continuati
   w.hold('draining', true);
   const proof = await w.buyerWire.verifyDiscovery(Buffer.from((await exchange(w.handle.handler, { url: DACS_SELLER_DISCOVERY_PATH, method: 'GET', text: '' })).text));
   assert.deepEqual([proof.ready, proof.payload.listings], [false, [w.agent.listingPin]], 'the ready:false document verifies and still lists the pin');
+  const jobsBefore = w.rows().peer_jobs;
   const payment = await w.request(PATHS.payments);
   assert.deepEqual([payment.status, payment.signed, w.agent.calls.payments], [200, true, 1], `the committed payment continuation proceeds: ${payment.text}`);
+  assert.equal(w.rows().peer_jobs, jobsBefore, 'the continuation worked on the committed job and made no other');
   const jobId = jobFor('drain-new-purchase'), { body, agreementHash } = await proposalFor(jobId);
   await assert.rejects(signWireRequest({ signer: BUYER, binding: w.buyerWire.binding, local: w.buyerWire.connection(), endpointProof: proof, publicEndpoint: proof.payload.publicEndpoint,
     path: PATHS.proposals, jobId, text: JSON.stringify(body), seller: seller.claim, job: { listingPin: w.agent.listingPin, agreementHash, profile: w.buyerWire.binding.profile }, now: w.clock() }),

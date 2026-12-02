@@ -15,6 +15,8 @@ const MIN_REMAINING_MS = 30_000;
 const SIGNING_DEADLINE_MS = 10_000;
 // A GET's own binding and authority checks finish within this deadline.
 const GET_CHECK_DEADLINE_MS = 10_000;
+// What `local()` reports of the wallet connection.
+const CONNECTION_FIELDS = ['endpoint', 'transportAuthority', 'connectionId'];
 // The log names a cause only by a short machine code.
 const LOGGED_CAUSE = /^[A-Za-z0-9_.-]{1,64}$/;
 
@@ -100,13 +102,28 @@ export function createDiscoveryPublisher({ seller, readSigner, binding, local, p
     return attempt;
   };
 
-  // This GET's own connection and discovery authority, read fresh before any bytes are served, the cached ones included.
+  // Refuses unless the wallet connection is still the one `checked`, so bytes are never served for a connection that changed while
+  // this GET waited.
+  const assertStillConnected = (checked) => {
+    try {
+      const current = local();
+      if (CONNECTION_FIELDS.some((field) => current[field] !== checked[field])) throw new WireError('tp1_local_binding_changed', 500);
+    } catch (error) {
+      throw failureOf(error);
+    }
+  };
+
+  // This GET's own connection and discovery authority, read fresh before any bytes are served, the cached ones included. Each read
+  // takes the connection as it is then. Resolves the connection the authority was read for, which must still be current when the
+  // reads end.
   const checkThisGet = async () => {
     try {
-      await boundedCall(async () => {
-        const current = local();
-        await assertTp1Binding(binding, current);
-        await assertTp1Authority(binding, current, [seller], DACS_SELLER_DISCOVERY_FORMAT);
+      return await boundedCall(async () => {
+        await assertTp1Binding(binding, local());
+        const checked = local();
+        await assertTp1Authority(binding, checked, [seller], DACS_SELLER_DISCOVERY_FORMAT);
+        assertStillConnected(checked);
+        return checked;
       }, { timeoutMs: GET_CHECK_DEADLINE_MS });
     } catch (error) {
       throw isBoundedCallTimeout(error) ? unavailable('discovery_timeout') : failureOf(error);
@@ -119,13 +136,15 @@ export function createDiscoveryPublisher({ seller, readSigner, binding, local, p
     async serve() {
       refuseIfClosed();
       // A close() during these reads answers `discovery_closed` once they settle or time out.
-      try { await checkThisGet(); } catch (error) { refuseIfClosed(); throw error; }
+      let checked;
+      try { checked = await checkThisGet(); } catch (error) { refuseIfClosed(); throw error; }
       refuseIfClosed();
       const ready = readiness.current().ready, at = now();
       if (servable(cached, ready, at) && at - cached.issuedAt < REFRESH_AFTER_MS) return cached.bytes;
       const attempt = inFlight !== null && isCurrent(inFlight) && inFlight.ready === ready ? inFlight : start(ready);
       const { document, error } = await attempt.result;
       refuseIfClosed();
+      assertStillConnected(checked);
       // Readiness and time are read again after the wait: only a document that still qualifies is served.
       const readyNow = readiness.current().ready, atNow = now();
       if (document !== null && servable(document, readyNow, atNow)) return document.bytes;
