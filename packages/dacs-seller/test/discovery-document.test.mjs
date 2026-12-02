@@ -17,8 +17,10 @@ import { fetchAsHost } from './helpers/listener-host.mjs';
 import { seller } from './helpers/protocol-fixture.mjs';
 import { authorityReader } from './helpers/wire-authority-fixture.mjs';
 import { FIXTURE_ENDPOINT } from './helpers/wire-buyer.mjs';
-import { BUYER, CONTINUING, PATHS, READINESS_CAUSES, continuingWorld, proposalFor, jobFor, world } from './helpers/wire-routes-world.mjs';
+import { scriptedNode, testWalletSession } from './helpers/kit-wallet-session.mjs';
+import { BUYER, CONTINUING, PATHS, READINESS_CAUSES, completions, continuingWorld, proposalFor, jobFor, world } from './helpers/wire-routes-world.mjs';
 import { createDiscoveryPublisher } from '../src/discovery-document.mjs';
+import { sellerStoreInternals } from '../src/dacs/seller-transport-auth.mjs';
 import * as guard from '../src/kit-operation-guard.mjs';
 
 const LIFETIME_MS = 600_000;
@@ -439,6 +441,37 @@ test('close clears the signing deadline timer and settles the attempt in flight,
   });
 });
 
+test('an ordinary host close with a discovery GET waiting on its authority read answers that GET, then closes the discovery publisher once', async (t) => {
+  const f = await contextHostFixture(t), node = scriptedNode(), { freeze } = Object, closes = [];
+  // The host builds its publisher inside startSellerHost: count the closer of the one object that has the publisher's members.
+  t.mock.method(Object, 'freeze', (value) => {
+    if (value !== null && typeof value === 'object' && ['serve', 'times', 'close'].every((name) => typeof value[name] === 'function')) {
+      const close = value.close;
+      value.close = () => { closes.push('closed'); return close(); };
+    }
+    return freeze(value);
+  });
+  const host = await f.start({ walletSession: testWalletSession({ node }).walletSession });
+  Object.freeze.mock.restore();
+  assert.deepEqual(closes, [], 'a running host has not closed it');
+
+  // The GET's own authority read waits on the node.
+  const waiting = { release: null, reached: null };
+  waiting.reached = new Promise((reached) => {
+    node.intercept = () => new Promise((resolve) => { node.intercept = null; waiting.release = () => resolve(undefined); reached(); });
+  });
+  const answer = fetchAsHost()(host.url + DACS_SELLER_DISCOVERY_PATH).then(async (response) => { await response.arrayBuffer(); return response.status; });
+  await waiting.reached;
+  let closed = false;
+  const closing = host.close().then(() => { closed = true; });
+  await flush();
+  assert.deepEqual([closed, closes], [false, []], 'the host waits for the GET and does not close the publisher under it');
+  waiting.release();
+  assert.equal(await answer, 200, 'the GET in flight when close began is answered');
+  await closing;
+  assert.deepEqual(closes, ['closed'], 'the host closed the publisher once');
+});
+
 // ---------------------------------------------------------------- drain and KILL
 
 test('under drain the pin stays listed and an authenticated committed continuation proceeds against the ready false document', async (t) => {
@@ -446,10 +479,25 @@ test('under drain the pin stays listed and an authenticated committed continuati
   w.hold('draining', true);
   const proof = await w.buyerWire.verifyDiscovery(Buffer.from((await exchange(w.handle.handler, { url: DACS_SELLER_DISCOVERY_PATH, method: 'GET', text: '' })).text));
   assert.deepEqual([proof.ready, proof.payload.listings], [false, [w.agent.listingPin]], 'the ready:false document verifies and still lists the pin');
-  const jobsBefore = w.rows().peer_jobs;
+  // What the store holds for the committed job: its reservations (one unit each), recorded payments and completed routes.
+  const db = sellerStoreInternals(w.handle.store).db;
+  const recordsOf = () => ({
+    reservations: db.prepare('SELECT route, class, allocationId, state, rev FROM kit_reservations WHERE jobId = ? ORDER BY route').all(w.jobId),
+    payments: db.prepare('SELECT jobId, operationId FROM kit_payment_transactions').all(),
+    completions: completions(w).map(({ route, status, cleanup }) => ({ route, status, cleanup })),
+    holds: db.prepare('SELECT jobId, context FROM kit_job_holds').all(), owners: db.prepare('SELECT job, closed FROM kit_job_owners').all(), jobs: w.rows().peer_jobs,
+  });
+  const reservationOf = (path) => db.prepare('SELECT operationId FROM kit_reservations WHERE jobId = ? AND route = ?').get(w.jobId, path);
+  const before = recordsOf();
+  assert.deepEqual([before.reservations.map((row) => row.route), before.payments, before.completions.map((row) => row.route)], [[PATHS.proposals], [], [PATHS.proposals]], 'before: only the proposal was reserved and completed');
   const payment = await w.request(PATHS.payments);
   assert.deepEqual([payment.status, payment.signed, w.agent.calls.payments], [200, true, 1], `the committed payment continuation proceeds: ${payment.text}`);
-  assert.equal(w.rows().peer_jobs, jobsBefore, 'the continuation worked on the committed job and made no other');
+  const after = recordsOf();
+  assert.deepEqual(after.reservations, [...before.reservations, { route: PATHS.payments, class: 'general', allocationId: null, state: 'new', rev: 2 }].sort((a, b) => (a.route < b.route ? -1 : 1)),
+    'the payment took exactly one unit under its own route and left the proposal\'s unit as it was');
+  assert.deepEqual(after.payments, [{ jobId: w.jobId, operationId: reservationOf(PATHS.payments).operationId }], 'one durable payment record, for this job and the reserved payment operation');
+  assert.deepEqual(after.completions, [...before.completions, { route: PATHS.payments, status: 200, cleanup: 'purchase-final' }], 'the payment attempt completed once as the purchase\'s final answer');
+  assert.deepEqual([after.holds, after.owners, after.jobs], [before.holds, before.owners, before.jobs], 'the continuation worked on the committed job and opened, closed and made no other');
   const jobId = jobFor('drain-new-purchase'), { body, agreementHash } = await proposalFor(jobId);
   await assert.rejects(signWireRequest({ signer: BUYER, binding: w.buyerWire.binding, local: w.buyerWire.connection(), endpointProof: proof, publicEndpoint: proof.payload.publicEndpoint,
     path: PATHS.proposals, jobId, text: JSON.stringify(body), seller: seller.claim, job: { listingPin: w.agent.listingPin, agreementHash, profile: w.buyerWire.binding.profile }, now: w.clock() }),
