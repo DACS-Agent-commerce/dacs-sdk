@@ -68,7 +68,7 @@ test('the seller session host world opens its port and Vet store only under its 
   });
 });
 
-test('with the production wallet session afterFinalize supplies six session capabilities after finalize: its observer reads the binding\'s chain identity, the finalized session holds the payment-evidence pair, and a job commits and pays through them', async (t) => {
+test("with the production wallet session afterFinalize supplies six session capabilities after finalize: its observer reads the binding's chain identity, the finalized session holds the payment-evidence pair, and a job commits and pays through them", async (t) => {
   const seen = [];
   const w = await sessionWorld(t, { afterFinalize: async (input, members) => {
     seen.push({ identity: await input.observeIdentity(), chainIdentity: input.binding.profile.chainIdentity,
@@ -86,7 +86,7 @@ test('with the production wallet session afterFinalize supplies six session capa
   assert.equal(paid.status, 200, JSON.stringify(paid.body));
 });
 
-test('with the production wallet session the host refuses a malformed afterFinalize result, and checks the Deliverable resume against the hook\'s nativeDemDelivery only after the hook ran, each time closing the port and the Vet store and releasing the lock', async (t) => {
+test("with the production wallet session the host refuses a malformed afterFinalize result, and checks the Deliverable resume against the hook's nativeDemDelivery only after the hook ran, each time closing the port and the Vet store and releasing the lock", async (t) => {
   const rows = [
     ['the hook result lacks nativeDemDelivery', {}, (members) => ({ ...members, nativeDemDelivery: undefined }), { name: 'TypeError', message: 'the seller host requires nativeDemDelivery' }],
     ['the hook result carries the session\'s payment-evidence consumer', {}, (members, input) => ({ ...members, nativePaymentEvidence: input.session.nativePaymentEvidence }),

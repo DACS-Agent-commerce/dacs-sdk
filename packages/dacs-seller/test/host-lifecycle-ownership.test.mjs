@@ -845,7 +845,7 @@ const omit = (members, names) => Object.fromEntries(Object.entries(members).filt
 const withHook = ({ port = null, hook = (input, session) => session, factory = (result) => result } = {}) => (lease, members) => factory({
   ...omit(members, HOOK_MEMBERS), ...(port === null ? {} : { walletSession: port }), afterFinalize: async (input) => hook(input, pick(members, HOOK_MEMBERS)) }, members);
 
-test('afterFinalize runs once after the wallet session is finalized and before the host opens its store, with the finalized session, the binding, an identity observer and the factory\'s own lease, and its session capabilities reach the agent beside the factory\'s payment-evidence pair and nativeDemDelivery', async (t) => {
+test("afterFinalize runs once after the wallet session is finalized and before the host opens its store, with the finalized session, the binding, an identity observer and the factory's own lease, and its session capabilities reach the agent beside the factory's payment-evidence pair and nativeDemDelivery", async (t) => {
   const f = await spiedHostFixture(t), port = testWalletSession(), calls = [];
   let factoryLease = null, built = null;
   const host = await f.start((lease, members) => {
@@ -871,7 +871,7 @@ test('afterFinalize runs once after the wallet session is finalized and before t
   assertReleasedInReverse('a closed host');
 });
 
-test('the identity observer afterFinalize gets reads the wallet session\'s connection decision for the current connection: the decision\'s chain identity, undefined without an authenticated decision, the reader\'s own failure, tp1_authority_timeout at 10,000 ms, and an aborted signal\'s reason before any read', async (t) => {
+test("the identity observer afterFinalize gets reads the wallet session's connection decision for the current connection: the decision's chain identity, undefined without an authenticated decision, the reader's own failure, tp1_authority_timeout at 10,000 ms, and an aborted signal's reason before any read", async (t) => {
   const f = await spiedHostFixture(t), port = testWalletSession(), asked = [];
   let answer = null, given = null;
   const connectionAuthority = async (input) => { asked.push(input); return answer === null ? port.walletSession.connectionAuthority(input) : answer(input); };
@@ -902,7 +902,7 @@ test('the identity observer afterFinalize gets reads the wallet session\'s conne
   await host.close();
 });
 
-test('a malformed afterFinalize, factory result beside it or hook result is refused with its TypeError, as is a hook that throws, and each refusal closes the hook\'s registration, then the wallet session, then the factory\'s registration, releases the lock last and opens no store, agent or listener', async (t) => {
+test("a malformed afterFinalize, factory result beside it or hook result is refused with its TypeError, as is a hook that throws, and each refusal closes the hook's registration, then the wallet session, then the factory's registration, releases the lock last and opens no store, agent or listener", async (t) => {
   const thrown = new Error('TEST afterFinalize failed');
   const factoryRows = [
     ['afterFinalize is not a function', (result) => ({ ...result, afterFinalize: 'TEST' }), { message: 'afterFinalize must be a function' }],
@@ -949,7 +949,7 @@ test('beside the production wallet session afterFinalize also supplies nativeDem
   }
 });
 
-test('a hook registration whose closer fails after the hook threw keeps the state lock with that registration pending, still closes the wallet session and the factory\'s registration, and opens no store or listener', async (t) => {
+test("a hook registration whose closer fails after the hook threw keeps the state lock with that registration pending, still closes the wallet session and the factory's registration, and opens no store or listener", async (t) => {
   const f = await spiedHostFixture(t), thrown = new Error('TEST afterFinalize failed'), closeError = new Error('TEST hook registration close failed');
   const failure = await failureOf(f.start(withHook({ hook: ({ lease }) => { lease.register(() => { throw closeError; }); throw thrown; } })));
   assert.equal(failure?.code, 'host_start_unsettled', String(failure));
@@ -959,7 +959,7 @@ test('a hook registration whose closer fails after the hook threw keeps the stat
   await assert.rejects(f.start(), lockedOut);
 });
 
-test('a start killed inside afterFinalize, after the wallet session is finalized and the hook registered a resource, leaves no store or wire journal of the host\'s own, and the next start takes over on proof of the holder\'s death', async (t) => {
+test("a start killed inside afterFinalize, after the wallet session is finalized and the hook registered a resource, leaves no store or wire journal of the host's own, and the next start takes over on proof of the holder's death", async (t) => {
   const f = await spiedHostFixture(t), holder = hostChild(t, 'hook-hold', f.dataDirectory);
   await holder.next('hook');
   await assert.rejects(f.start(), lockedOut, 'a live holder keeps the lock');
