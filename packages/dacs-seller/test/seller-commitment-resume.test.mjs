@@ -618,7 +618,7 @@ test('a verified commitment resume action over a retained intent whose signature
   const row = { stage: 'intent', input: { artifactKind: 'FinalityCommitmentRecord', writer: 'TEST-claim', logicalAddress: address } };
   const anchor = {
     kinds: new Set(['FinalityCommitmentRecord']), signRpc: () => 'TEST-signature', claim: 'TEST-claim', owner: 'TEST-owner', pins: {},
-    keyFor: () => 'TEST-key', journal: { get: async () => row }, underPublicationLocks: (_address, work) => work(),
+    keyFor: () => 'TEST-key', journal: { get: async () => row }, underPublicationLocks: (_address, work) => work(), approvalQueue: (work) => work(),
     authorizeRetained: touched('authorizeRetained', () => undefined), retainedValidInVetMode: touched('retainedValidInVetMode', () => true),
     signedNothing: touched('signedNothing', async () => true), qualify: touched('qualify', async () => undefined),
     withheldReopen: { eligibility: touched('eligibility', async () => ({ status: 'never-transmitted' })), register: touched('register', () => ({})), reopen: touched('reopen', async () => ({})) },
