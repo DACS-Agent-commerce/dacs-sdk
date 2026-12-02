@@ -851,15 +851,18 @@ test("afterFinalize runs once after the wallet session is finalized and before t
   const host = await f.start((lease, members) => {
     [factoryLease, built] = [lease, members];
     return withHook({ port: port.walletSession, hook: (input, session) => {
-      calls.push({ input, opened: adoptions(), finalized: port.events.some((event) => event.finalize !== undefined) });
+      const { sellerSessions, admissionBuyerForJob, admissionBuyerLookupReady } = input.lease;
+      const readers = [sellerSessions.durableSessionOf(JOB), admissionBuyerForJob(JOB), admissionBuyerLookupReady()];
+      calls.push({ input, readers, opened: adoptions(), finalized: port.events.some((event) => event.finalize !== undefined) });
       input.lease.register(() => {});
       return session;
     } })(lease, members);
   });
   assert.equal(calls.length, 1, 'the hook ran once');
-  const [{ input, opened, finalized }] = calls;
+  const [{ input, readers, opened, finalized }] = calls;
   assert.deepEqual(Object.keys(input).sort(), ['binding', 'lease', 'observeIdentity', 'session'], 'the hook gets no finalize or state-lock handle');
   assert.deepEqual([finalized, opened], [true, ['lease:1', 'wallet-session']], 'the hook runs after finalize and before the store');
+  assert.deepEqual(readers, [null, null, false], 'inside the hook the lease readers are not bound yet: they answer null and the buyer lookup is not ready');
   assert.deepEqual([input.session.input.binding === input.binding, input.lease === factoryLease, typeof input.observeIdentity], [true, true, 'function'],
     'the finalized session over the binding the hook gets, and the factory\'s lease');
   const agentInput = records.agentInputs.at(-1);
