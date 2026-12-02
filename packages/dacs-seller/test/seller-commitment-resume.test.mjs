@@ -341,6 +341,32 @@ test('in policy approval mode, after a re-applied purchase hold, one restart and
 const policyLedger = (r) => parsePolicyLedger(readFileSync(join(r.files.dataDirectory, APPROVAL_LEDGER), 'utf8'));
 const openApprovals = (ledger) => ledger.rows.filter((row) => row.policy && row.decision === 'approved' && row.outcome === null);
 
+for (const prePaymentOpen of [true, null]) test(`an included policy commitment killed before settlement closes its approval once on startup, including a held decision (${prePaymentOpen})`, RESUME_TEST, async (t) => {
+  const shared = sharedFiles(t), jobId = resumeJob(prePaymentOpen ? 31 : 32);
+  const child = await forkResumeChild(t, 'included-before-settlement', shared, { jobId, prePaymentOpen });
+  assert.equal(child.signal, 'SIGKILL', child.stderr);
+  assert.equal(child.report.outcome, 'spent');
+  assert.equal(child.report.broadcasts.length, 1);
+  const before = parsePolicyLedger(readFileSync(join(shared.files.dataDirectory, APPROVAL_LEDGER), 'utf8'));
+  const [pending] = openApprovals(before);
+  assert.equal(pending.jobId, jobId);
+  const r = await resumeHostWorld(t, { files: shared.files, stateFile: shared.stateFile, kept: child.report.kept, approval: 'policy', prePaymentOpen });
+  const recovered = policyLedger(r);
+  assert.deepEqual(openApprovals(recovered), [], 'startup reconciles the included retained CREATE');
+  const spent = recovered.rows.filter((row) => row.reservationId === pending.reservationId && row.outcome === 'spent');
+  assert.equal(spent.length, 1);
+  assert.equal(r.approvals().filter((line) => line.reservationId === pending.reservationId && line.outcome === 'spent').length, 1);
+  assert.equal(heldPolicyBudget(recovered.rows.filter((row) => row.reservationId === pending.reservationId), r.clock.now()).writes, 1);
+  await Promise.all([r.policy().reconcile(), r.policy().reconcile()]);
+  assert.equal(r.approvals().filter((line) => line.reservationId === pending.reservationId && line.outcome === 'spent').length, 1);
+  r.clock.advance(SELLER_POLICY_WINDOW_MS + 1);
+  assert.deepEqual(heldPolicyBudget(policyLedger(r).rows, r.clock.now()), { writes: 0, totalOs: 0n });
+  const next = await r.commit(resumeJob(prePaymentOpen ? 33 : 34));
+  assert.equal(policyLedger(r).rows.filter((row) => row.signAuthorized && row.artifactKind === 'FinalityCommitmentRecord' && row.jobId === resumeJob(prePaymentOpen ? 33 : 34)).length, 1,
+    `the next write is admitted by policy after the hour: ${JSON.stringify(next.body)}`);
+  assert.equal(r.broadcasts(jobId).length, 1, 'recovery never broadcasts the included CREATE again');
+});
+
 test('in policy approval mode over a purchase whose cancellation is unknown (the shipped purchase source\'s record), a resume whose first decision was a purchase hold releases that attempt\'s old sign line with its attempt id: the ledger stays readable, the resume sends once, and the policy reads its ledger and holds nothing', RESUME_TEST, async (t) => {
   const r = await resumeHostWorld(t, { approval: 'policy', prePaymentOpen: null });
   const jobId = resumeJob(17);

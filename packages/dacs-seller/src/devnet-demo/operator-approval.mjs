@@ -88,7 +88,7 @@ export const SELLER_ISSUANCE_JOURNALS=Object.freeze(['node2-transport.sqlite','s
 export const sellerIssuanceJournalIds=(value)=>exact(value,SELLER_ISSUANCE_JOURNALS)&&SELLER_ISSUANCE_JOURNALS.every(name=>/^[a-f0-9]{32}$/.test(value[name]??''));
 // The reservations restart reconciliation looks up in the issuance journals:
 // approved policy lines with a reservationId and no completion. It never
-// releases them; it labels what stays held. Everything else it holds without
+// releases them; authenticated retained CREATE inclusion can spend them. Everything else it holds without
 // them (open held attempts) or holds unlabelled (older approvals).
 // operator.mjs binds an unbound ledger only when none exist.
 export const decidedFromJournals=(row)=>row.policy&&row.decision==='approved'&&row.outcome===null&&typeof row.reservationId==='string';
@@ -349,6 +349,7 @@ const withinConfirmationBound=(validity)=>{try{return Buffer.byteLength(JSON.str
  * manual mode; in policy mode the policy's and the manual approval's (which decides every Listing), so in policy mode a Listing needs a manual
  * approval that records its answers (one that keeps no record is refused approval_refused, reason listing-answer-not-recorded, before it is asked). approve.releaseUnsent(request) releases the open sign lines of exactly that request: the
  * deciding approval's own (policy in policy mode, else manual), when it has it; a manual answer opens no sign line.
+ * approve.reconcile(included) forwards policy reconciliation to the deciding policy, with the anchor's inclusion reader.
  * approve.retained = {prepare, open, reopen, confirm, settle, revocationGeneration} is the lifecycle of a payment-evidence SettlementEvidence
  * write whose exact bytes the caller retains for replay. The request is one of two kinds, each with exactly its own
  * members: devnet-settlement-evidence-storage-create, or the client payment-evidence adapter's
@@ -424,6 +425,7 @@ export function composeSellerApproval({mode,policy,manual}){
   if(reading.length>0)approve.approvedCreateRequests=async(scope)=>(await Promise.all(reading.map(decider=>decider.approvedCreateRequests(scope)))).flat();
   const signing=mode==='policy'?policy:manual;
   if(typeof signing?.releaseUnsent==='function')approve.releaseUnsent=signing.releaseUnsent;
+  if(mode==='policy'&&typeof policy?.reconcile==='function')approve.reconcile=policy.reconcile;
   return approve;
 }
 
@@ -530,7 +532,8 @@ const closingError=()=>Object.assign(new Error('the operator is closing: this se
  * attempt (a hold is logged as a refusal); authorizeHeld(request, accepted) ends a held attempt at the sign gate
  * ('signed', 'refused', or 'unsigned' when its sign line could not be retained and the ledger shows it released);
  * releaseHeld ends it unanswered, also after stop(); approve(request, validity) is the confirmation gate;
- * settle(request, outcome) completes a reservation, also after stop(); reconcile() labels unresolved ones; stop() ends
+ * settle(request, outcome) completes a reservation, also after stop(); reconcile(included) spends unresolved ones when the
+ * retained CREATE reader proves inclusion, otherwise labels them held; stop() ends
  * waits, pending manual answers and purchase resolver and issuance waits, with nothing decided, and resolves once
  * what they left unsigned is released; when a release fails it rejects with the first failure after trying the
  * rest, and a later stop() retries what is still held. What a request holds is forgotten only once the ledger shows
@@ -566,7 +569,7 @@ export function createExactOperatorApproval({maxTotalOs,evidencePath,authorize,s
   // One record per request object this process decided: its exact bytes, its held attempt (attemptId and hold
   // reason), the ids of its sign line once appended (signIds) and once retained (reservation). A record is
   // forgotten only once the ledger shows what it holds ended (endRecord, completeReservation). open: the attempt
-  // and reservation ids this process still owns (reconcile skips them).
+  // and reservation ids this process still owns (reconcile keeps them unless inclusion proves them spent).
   const records=new Map(),open=new Set();
   const STOPPED=Symbol('stopped');
   let stopped=false,idle=null;const pauses=new Set(),flights=new Set(),halt=new AbortController();
@@ -973,8 +976,9 @@ export function createExactOperatorApproval({maxTotalOs,evidencePath,authorize,s
     .filter(row=>row.decision==='approved'&&(row.signAuthorized===true||(!row.policy&&!row.retainedAnswer))&&[{},{listing:true}].some(shape=>requestShapeValid(row.request,{seller,address,sourceBinding},shape)))
     .map(row=>({request:row.request,approvalHash:row.approvalHash}));
   Object.assign(approve,{authorizeRetained,authorizeRetainedWaived,openRetained,reopenRetained,confirmRetained,confirmManualRetained,settleById,approvedCreateRequests});
-  // Restart only labels unresolved attempts; it never resends or releases them.
-  approve.reconcile=()=>locked(async()=>{
+  // The anchor's reader proves inclusion of this request's retained CREATE. Uncertain reads keep its approval held.
+  // A fresh ledger read and completion under one lock make repeated recovery idempotent; it never resends or releases.
+  approve.reconcile=(included)=>locked(async()=>{
     if(!policyMode)return{released:[],held:[]};
     const{rows,attempts}=await readPolicyLedger(evidencePath),held=[];
     const describe=(row,extra)=>({jobId:row?.jobId??null,artifactKind:row?.request?.content?.artifactKind??null,...extra});
@@ -983,9 +987,18 @@ export function createExactOperatorApproval({maxTotalOs,evidencePath,authorize,s
       held.push(describe(rows.find(row=>row.attemptId===attemptId),{attemptId,reservationId:null,approvalHash:attempt.approvalHash,state:attempt.manual?'approved-sign-unknown':'approval-unknown'}));
     }
     for(const row of rows){
-      if(row.openAttempt||!row.policy||row.decision!=='approved'||row.outcome!==null||open.has(row.reservationId))continue;
+      if(row.openAttempt||!row.policy||row.decision!=='approved'||row.outcome!==null||(!included&&open.has(row.reservationId)))continue;
       const ids={attemptId:row.attemptId,reservationId:row.reservationId??null,approvalHash:row.approvalHash};
       if(!decidedFromJournals(row)){held.push(describe(row,{...ids,state:'no-completion-record'}));continue;}
+      let spent=false;
+      try{if(included)spent=await untilStopped(()=>included(structuredClone(row.request)))===true;}catch{ /* unreadable inclusion stays held */ }
+      if(spent){
+        appendCompletion(row,'spent',undefined,{reservationId:row.reservationId,approvalHash:row.approvalHash,...(row.attemptId?{attemptId:row.attemptId}:{})});
+        open.delete(row.reservationId);open.delete(row.attemptId);
+        for(const[request,record]of records)if(record.reservation?.reservationId===row.reservationId)records.delete(request);
+        continue;
+      }
+      if(open.has(row.reservationId))continue;
       let issuance='unknown';
       try{if(typeof policy.issuance==='function')issuance=await untilStopped(()=>policy.issuance(structuredClone(row.request),Object.freeze({reservationId:row.reservationId,approvalHash:row.approvalHash})));}catch{issuance='unknown';}
       held.push(describe(row,{...ids,state:issuance==='issued'?'issued-outcome-unknown':'issuance-unknown'}));
