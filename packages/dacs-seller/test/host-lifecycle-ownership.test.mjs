@@ -738,7 +738,7 @@ test('once release begins the lease readers answer null and the buyer lookup is 
   assert.deepEqual([answers(), reads], [[null, null, false], [JOB, JOB]], 'no reader ran once release began');
 });
 
-test('the host binds its agent\'s durable-session reader to the lease once the agent is adopted: the lease answers null before the bind and once release begins, and the agent\'s own read-only copy while the host runs', async (t) => {
+test("the host binds its agent's durable-session reader to the lease once the agent is adopted: the lease answers null before the bind and once release begins, and the agent's own read-only copy while the host runs", async (t) => {
   const { f, seen } = await leaseReaderHost(t), jobId = jobOf('durable-session'), start = () => f.start({ demDeliveryContext: f.config.demDeliveryContext });
   const host = await start(), lease = seen.leases.at(-1), agent = records.agents.at(-1);
   assert.deepEqual([Object.keys(lease.sellerSessions), Object.isFrozen(lease.sellerSessions)], [['durableSessionOf'], true], 'one frozen reader, with no payment reader beside it');
@@ -768,7 +768,7 @@ test('the host binds its agent\'s durable-session reader to the lease once the a
   await restarted.close();
 });
 
-test('the lease\'s admission buyer reader answers the buyer only from the current admission row of the same job, seller and Listing pin in a granting state, answers null for every other row, and is not ready before its bind or once release begins', async (t) => {
+test("the lease's admission buyer reader answers the buyer only from the current admission row of the same job, seller and Listing pin in a granting state, answers null for every other row, and is not ready before its bind or once release begins", async (t) => {
   const { f, seen } = await leaseReaderHost(t);
   let beforeBind;
   seen.inFactory = (lease) => { beforeBind = [lease.admissionBuyerForJob(JOB), lease.admissionBuyerLookupReady()]; };
@@ -801,7 +801,7 @@ test('the lease\'s admission buyer reader answers the buyer only from the curren
   assert.deepEqual([lease.admissionBuyerForJob(jobOf('running')), lease.admissionBuyerLookupReady()], [null, false], 'after release');
 });
 
-test('a context step whose provider fails leaves a compensating row that keeps its hold and slot, and the operator\'s buyer access over the lease refuses that job buyer_access_closed, before and after a sweep', async (t) => {
+test("a context step whose provider fails leaves a compensating row that keeps its hold and slot, and the operator's buyer access over the lease refuses that job buyer_access_closed, before and after a sweep", async (t) => {
   const timers = [], setInterval = globalThis.setInterval;
   t.mock.method(globalThis, 'setInterval', (callback, ms, ...rest) => { const timer = setInterval(callback, ms, ...rest); timers.push({ callback, ms }); return timer; });
   const { f, seen } = await leaseReaderHost(t);
