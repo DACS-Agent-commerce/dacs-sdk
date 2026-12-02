@@ -112,7 +112,8 @@ test('a failure at each startup stage closes everything opened before it in reve
       return { port: ownedPort({ finalize: async () => { throw original; } }), refused: (error) => error === original };
     } },
     { stage: 'the agent refuses an incomplete native artifact anchor', opened: ['wallet-session', 'store'], arrange: (f) => {
-      const { readRetained: _readRetained, ...incomplete } = f.native;
+      const incomplete = { ...f.native };
+      delete incomplete.readRetained;
       return { port: ownedPort(), changes: { artifactAnchor: incomplete }, refused: /native demo artifact capability is incomplete/ };
     } },
     { stage: 'the wire journal path is a file', opened: ['wallet-session', 'store', 'agent', 'host-work'], arrange: async (f) => {
