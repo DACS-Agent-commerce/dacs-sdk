@@ -8,7 +8,9 @@ const PACKAGE = '@kynesyslabs/dacs-seller';
 
 const namesIn = (list) => [...list.matchAll(/[A-Za-z_$][\w$]*/g)].map((match) => match[0]);
 // The package root maps to src/index.mjs and `./src/*` to the file of that path (package.json exports).
+// A `node:` specifier names a built-in module and is imported as it is.
 function moduleFor(specifier) {
+  if (specifier.startsWith('node:')) return specifier;
   if (specifier === PACKAGE) return new URL('src/index.mjs', packageUrl);
   assert.ok(specifier.startsWith(PACKAGE + '/src/'), `${specifier} must be the package or one of its src/ subpaths`);
   return new URL(specifier.slice(PACKAGE.length + 1), packageUrl);
