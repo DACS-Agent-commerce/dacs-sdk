@@ -107,38 +107,6 @@ test('a retained Listing whose dispatch history is unavailable refuses the expli
   await assertNothingRegistered(w, start, 'unavailable history');
 });
 
-test('a Listing whose process was killed at its first confirmation and whose dispatch history cannot be read refuses the explicit Listing resume as resume_not_eligible with eligibility unavailable, and sends nothing', async (t) => {
-  const pair = newPair(t);
-  await childReport(t, 'kill-at-confirm', pair, '', { killed: true });
-  const w = await reopenedWorld(t, pair);
-  assert.deepEqual((await w.rows()).wallet, null, 'the anchor holds no signed bytes');
-  const start = await before(w);
-  // The anchor's own snapshot reads the transport journal once; its history read is the next, which fails.
-  const read = w.session.transport.journal.entries.bind(w.session.transport.journal);
-  const entries = t.mock.method(w.session.transport.journal, 'entries', async () => { throw new Error('TEST-journal-unreadable'); });
-  entries.mock.mockImplementationOnce(read, 0);
-  const outcome = await w.resume();
-  entries.mock.restore();
-  assert.deepEqual([outcome.code, outcome.error?.eligibility], ['resume_not_eligible', 'unavailable'], outcome.error?.message);
-  await assertNothingRegistered(w, start, 'unreadable history');
-});
-
-test('a Listing whose process was killed at its first confirmation and whose history holds a second, different signed record of the operation refuses the explicit Listing resume as indeterminate and sends nothing', async (t) => {
-  const pair = newPair(t);
-  await childReport(t, 'kill-at-confirm', pair, '', { killed: true });
-  const w = await reopenedWorld(t, pair);
-  const signed = (await w.history()).find((record) => record.state === 'signed');
-  const { operationId, lane, kind, paidWrite, debitOs, pinVersion } = signed;
-  const other = { ...await w.signedRecord(), nonce: 0 };
-  await createEffectHistory({ journal: w.session.transport.journal }).append({ operationId, lane, kind, paidWrite, debitOs, pinVersion, artifactHash: 'f'.repeat(64),
-    passId: 'TEST-other-pass', state: 'signed', bytes: Buffer.from(JSON.stringify(other)).toString('base64') });
-  const start = await before(w);
-  const outcome = await w.resume();
-  assert.equal(outcome.code, 'indeterminate', outcome.error?.message);
-  assert.match(outcome.error?.message, /more than one signed CREATE/);
-  await assertNothingRegistered(w, start, 'two signed records');
-});
-
 test('in policy approval mode, a Listing CREATE withheld by a re-applied purchase hold is sent once by the explicit Listing resume: its restored confirmation passes once the policy is asked again for those exact bytes', async (t) => {
   const { w, retained, start, approvals } = await withheldListing(t, { policy: true });
   assert.deepEqual(approvals, { asks: 1, confirmed: 0 }, 'the publication asked the policy once and confirmed through it nothing');
@@ -601,7 +569,7 @@ test('a Listing resume whose operator stop is requested in a child process insid
   }
 });
 
-test('a Listing CREATE whose process was killed after its signature, while the node held its confirmation request, is sent once by the explicit Listing resume after restart: it confirms again and broadcasts the identical signed transaction the history holds, with no new transaction signature or approval, although the anchor kept no signed bytes', async (t) => {
+test('a Listing CREATE whose process was killed after its signature, while the node held its confirmation request, is refused not_resumable by the explicit Listing resume after restart, with no signature, confirmation, broadcast or approval, because the anchor kept no signed bytes even though the history holds the signed record', async (t) => {
   const pair = newPair(t);
   await childReport(t, 'kill-at-confirm', pair, '', { killed: true });
   const w = await reopenedWorld(t, pair);
@@ -610,13 +578,12 @@ test('a Listing CREATE whose process was killed after its signature, while the n
   assert.equal(await w.eligibility(), 'never-transmitted');
   const rows = await w.rows();
   assert.deepEqual([rows.intent.stage, rows.wallet], ['intent', null], 'the wallet keeps its row only after the confirmation, so the anchor holds no signed bytes');
-  const signed = await w.signedRecord(), start = w.effects(), approvals = w.approvals();
+  const start = await before(w), approvals = w.approvals();
   const outcome = await w.resume();
-  assertSentOnce(w, outcome, { retained: signed, before: start, approvals, confirms: 2 });
-  assert.equal((await w.rows()).intent.stage, 'verified');
-  const again = await w.resume();
-  assert.deepEqual([again.code, again.error?.reason], ['not_resumable', 'already-verified'], again.error?.message);
-  assert.equal(w.node.broadcasts.length, 1, 'a repeat makes no second broadcast');
+  assert.equal(outcome.code, 'not_resumable', outcome.error?.message);
+  await assertNothingRegistered(w, start, 'an intent whose signature is only in the history');
+  assert.deepEqual(w.approvals(), approvals, 'no approval is asked');
+  assert.equal(w.node.broadcasts.length, 0, 'nothing is broadcast');
 });
 
 test('a Listing resume killed inside its reopen pass at the reopen hook point, before its broadcast started, leaves the CREATE never-transmitted; after restart reads and publish send nothing, and a new explicit Listing resume sends the identical retained transaction once', async (t) => {
