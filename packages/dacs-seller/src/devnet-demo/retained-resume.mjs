@@ -37,7 +37,7 @@ export const refusedBeforeRegister = (error) => beforeRegister.has(error);
  * pass the transport proved included is spent; one whose send is uncertain stays held.
  * Resolves what the passive readback (`observe`) resolves. Every refusal before the pass is thrown with its `code`
  * (kit_operation_guard_off, invalid, not-authorized, explicit_resume_mismatch, not_resumable, rejected, indeterminate, approval_bytes_mismatch, approval_required (no new approval was given), deployment_unqualified,
- * resume_not_eligible with `eligibility`) and writes nothing; the eligibility read's own rejection, the lock's, the pass's and
+ * resume_not_eligible with `eligibility`) and sends nothing (a new approval it asked for is recorded in the approval ledger); the eligibility read's own rejection, the lock's, the pass's and
  * the reopen's errors pass through unchanged.
  */
 export async function resumeRetainedCreate(anchor, request = {}) {

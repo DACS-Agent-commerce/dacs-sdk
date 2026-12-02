@@ -71,8 +71,9 @@ export function sellerApprovalSettings(value){
 // Every attempt ends in one terminal row: released, with one of these
 // reasons, for anything refused or released before issuance, or the outcome
 // of its reservation. Lines without an attemptId keep the older counting.
-// 'unconfirmed-at-restart' and 'unsent-at-restart' were written by earlier
-// builds, whose restart released attempts; they still read.
+// 'unconfirmed-at-restart' was written by earlier builds, whose restart
+// released attempts; it still reads. 'unsent-at-restart' is also written by
+// releaseUnsent, for a write its caller proved was never sent.
 const ATTEMPT_ID=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const RELEASE_REASONS=new Set(['manual-declined','replaced','confirmation-mismatch','confirmation-refused','wallet-released','unconfirmed-at-restart','unsent-at-restart','sign-authorization-failed','operator-released']);
 
