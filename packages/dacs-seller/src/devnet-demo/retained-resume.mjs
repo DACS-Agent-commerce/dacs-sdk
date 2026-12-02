@@ -55,7 +55,6 @@ async function resumeOnce(anchor, { logicalAddress, artifactKind, explicit, curr
   if (!action && (explicit !== LISTING_RESUME_ACTION || artifactKind !== 'Listing')) refuse('not-authorized', 'only an explicit resume may send a retained CREATE again; nothing was read or sent');
   if (action && (!resumeRouteKinds(explicit.path).includes(artifactKind) || String(logicalAddress).split(':')[2] !== explicit.jobId)) refuse('explicit_resume_mismatch', 'the explicit resume names another route or job; nothing was read or sent');
   const underLocks = () => anchor.underPublicationLocks(logicalAddress, async () => {
-    await anchor.reconcileApprovals?.();
     const retained = await resumableRow(anchor, logicalAddress, artifactKind);
     const operation = { operationId: anchor.keyFor(logicalAddress), lane: nativeWalletLaneKey(anchor.pins, anchor.owner) };
     const hash = await anchor.retainedHash(retained.input, retained), projection = hash ? await anchor.publicProjection(hash) : null;
@@ -65,6 +64,7 @@ async function resumeOnce(anchor, { logicalAddress, artifactKind, explicit, curr
     const scope = { ...operation, hash };
     if (action) assertRetainedScope(anchor, explicit, scope, retained, projection);
     const recorded = await assertApprovedCreate(anchor, retained, projection);
+    await anchor.reconcileApprovals?.();
     try { await anchor.qualify({ phase: 'recovery' }); } catch (cause) { refuse('deployment_unqualified', 'the node is not qualified for this resume; nothing was sent', {}, cause); }
     const { status, cause } = await anchor.withheldReopen.eligibility(scope);
     if (status !== 'never-transmitted') refuse('resume_not_eligible', `the retained CREATE is not proven withheld (${status}); nothing was sent`, { eligibility: status }, cause);
