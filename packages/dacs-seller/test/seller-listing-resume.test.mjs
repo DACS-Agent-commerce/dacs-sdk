@@ -274,7 +274,7 @@ async function isolatedListing({ eligibility = async () => ({ status: 'earlier-p
   w.controls.approveRecorded = async (recorded) => {
     asked.push(recorded);
     return declined ? { answer: { success: false, error: { code: 'approval_denied', message: 'TEST the operator declined' } } }
-      : { approval: Object.freeze({ requestText: JSON.stringify(recorded), approvalHash: 'TEST-new-approval', revision: () => 'TEST-new-approval', release: async () => { released.push(recorded); } }) };
+      : { approval: Object.freeze({ requestText: JSON.stringify(recorded), approvalHash: 'TEST-new-approval', revision: () => 'TEST-new-approval', release: async () => { released.push(recorded); }, finish: async () => {} }) };
   };
   return { w, reached, logicalAddress, intentKey, intent, signed, resume, snapshot, asked, released, request };
 }
