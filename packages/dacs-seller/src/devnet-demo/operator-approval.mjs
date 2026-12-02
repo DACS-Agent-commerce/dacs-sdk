@@ -831,7 +831,7 @@ export function createExactOperatorApproval({maxTotalOs,evidencePath,authorize,s
   // Releases the open sign lines of exactly this request, for a write its caller proved was never sent and decides again.
   approve.releaseUnsent=(request)=>fly(serializedPolicy(evidencePath,async()=>{
     for(const row of(await readPolicyLedger(evidencePath)).rows.filter(entry=>entry.signAuthorized&&entry.outcome===null&&entry.retained!==true&&JSON.stringify(entry.request)===JSON.stringify(request))){
-      appendCompletion(row,'released','unsent-at-restart',{reservationId:row.reservationId,approvalHash:row.approvalHash});
+      appendCompletion(row,'released','unsent-at-restart',{reservationId:row.reservationId,approvalHash:row.approvalHash,...(row.attemptId?{attemptId:row.attemptId}:{})});
       open.delete(row.reservationId);
       for(const[held,record]of records)if(record.reservation?.reservationId===row.reservationId)records.delete(held);
     }
