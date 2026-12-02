@@ -11,6 +11,7 @@
 // - 'vet-stop': the input is `{ jobId }`; the same for a new job's first context request, with the context capability's Vet resume
 //   members and KILL written as the node answers the first confirmTx of the seller's Vet CREATE; the report also holds the accepted
 //   request's body.
+// - 'included-before-settlement': resumes a withheld policy commitment and is killed after inclusion, before its approval completion.
 import { mock } from 'node:test';
 import { readdirSync, writeFileSync } from 'node:fs';
 import { createRequire, syncBuiltinESMExports } from 'node:module';
@@ -18,7 +19,7 @@ import { join } from 'node:path';
 import { compositeVerificationAddress, finalityCommitmentAddress } from '@kynesyslabs/dacs';
 
 const [mode, dataDirectory, vetDirectory, stateFile, reportFile, inputText] = process.argv.slice(2);
-if (!['claim-then-die', 'host-stop', 'vet-stop'].includes(mode)) throw new TypeError(`unknown mode ${mode}`);
+if (!['claim-then-die', 'host-stop', 'vet-stop', 'included-before-settlement'].includes(mode)) throw new TypeError(`unknown mode ${mode}`);
 const input = JSON.parse(inputText);
 const killNow = () => process.kill(process.pid, 'SIGKILL');
 const report = (value) => writeFileSync(reportFile, JSON.stringify(value));
@@ -44,6 +45,23 @@ const { resumeHostWorld } = await import('./seller-resume-host-world.mjs');
 // The child is killed, so the world's cleanups never run: a test context whose after() keeps nothing.
 const context = { after() {}, mock };
 const files = { dataDirectory, vetDirectory };
+
+if (mode === 'included-before-settlement') {
+  const { PAST_LEASE_MS } = await import('./seller-resume-host-world.mjs');
+  const r = await resumeHostWorld(context, { files, stateFile, approval: 'policy', prePaymentOpen: input.prePaymentOpen });
+  await r.commit(input.jobId, { withhold: true });
+  r.clock.advance(PAST_LEASE_MS);
+  const policy = r.policy(), settle = policy.settle;
+  policy.settle = async (request, outcome, ...rest) => {
+    if (request.content.jobId === input.jobId && request.content.artifactKind === 'FinalityCommitmentRecord' && outcome === 'spent') {
+      report({ kept: r.snapshot(), broadcasts: r.broadcasts(input.jobId), outcome });
+      killNow();
+    }
+    return settle(request, outcome, ...rest);
+  };
+  await r.commit(input.jobId, { resume: true });
+  process.exit(1);
+}
 
 if (mode === 'claim-then-die') {
   const r = await resumeHostWorld(context, { files, stateFile, kept: input.kept });
