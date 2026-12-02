@@ -316,10 +316,11 @@ export async function nativePaymentWorld(t, worldOptions = {}) {
     nativePaymentEvidence: createNativePaymentEvidenceConsumer({ rpcUrl: node.rpcUrl, fetchImpl: node.fetchImpl, anchorEvidence: wallet.anchorEvidence, now: clock }),
     reconcilePaymentEvidence: wallet.reconcilePaymentEvidence, demDeliveryContext,
     nativeDemDelivery: createDevnetDemoDeliveryCapability({ authority: AUTHORITY, anchor: { ...artifactAnchor, authority: AUTHORITY }, deliveryEvidenceEnabled: true }),
-    railAuthority: rails.authority, sessionAdmission: admission.sessionAdmission, ...hostAuthority(), listener: proxyListener({ publicOrigin: listing.seller.publicEndpoint }), now: clock, artifactAnchor: hostAnchor(), dataDirectory,
+    railAuthority: rails.authority, sessionAdmission: admission.sessionAdmission, ...hostAuthority(), listener: proxyListener({ publicOrigin: listing.seller.publicEndpoint }), now: clock, artifactAnchor: hostAnchor(),
     receiptFeeCeilings: RECEIPT_FEE_CEILINGS, ...(publishSignedCreates === undefined ? {} : { publishSignedCreates }),
     ...(afterPaymentObservation === null ? {} : { afterPaymentObservation }) });
-  const start = async () => { const running = await startSellerHost(capabilities()); hosts.push(running); return running; };
+  // The host calls the factory once it holds the state lock, so the wallet-session port and the capabilities are built under it.
+  const start = async () => { const running = await startSellerHost({ dataDirectory, buildCapabilities: async () => capabilities() }); hosts.push(running); return running; };
   let host = await start();
   // The commitment the buyer attaches to a request: the seller's CREATE as the node and its finality reader show it.
   const evidenceFor = async (path, jobId) => {

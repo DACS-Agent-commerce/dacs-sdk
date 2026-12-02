@@ -125,12 +125,23 @@ from the challenge, admission and reservation writes, which a refusal still leav
 untouched.
 
 ```js
-import { startSellerHost, createOperatorBuyerAccess } from '@kynesyslabs/dacs-seller';
+import { join } from 'node:path';
+import { startSellerHost, createOperatorBuyerAccess, createPaymentEvidenceWalletJournal, createDeliverableWalletJournal } from '@kynesyslabs/dacs-seller';
+import { createNativePaymentEvidenceConsumer } from '@kynesyslabs/dacs-seller/src/dacs/native-payment-evidence-consumer.mjs';
+import { createNativeDemDeliveryCapability } from '@kynesyslabs/dacs-seller/src/dacs/native-dem-delivery-consumer.mjs';
 
-const host = await startSellerHost({
+// Runs after the host holds the state lock: opens each journal the host writes through and registers it with the
+// lease, so the host closes it after its own state and before it releases the lock.
+function openWriters(lease) {
+  const journal = createPaymentEvidenceWalletJournal({ path: join(lease.dataDirectory, 'payment-evidence-journal.sqlite'), ...walletOperations });
+  lease.register(() => journal.close());
+  const deliveryJournal = createDeliverableWalletJournal({ path: join(lease.dataDirectory, 'deliverable-journal.sqlite'), ...walletOperations });
+  lease.register(() => deliveryJournal.close());
+  return { journal, deliveryJournal };
+}
+const capabilities = ({ journal, deliveryJournal, artifactAnchor, walletSession }) => ({
   signer,               // the seller key's roles, as openSellerKey returns them: { claim, sign(bytes), integritySigner, readOnlyAnswerSigner }
   listing,              // the signed Listing this seller serves; the signer must control it
-  dataDirectory,        // absolute real path of a private (0700) directory owned by this user
   contextSessionState,  // optional, synchronous ({ jobId }) -> DACS-5 state name or null
   buyerAccess: createOperatorBuyerAccess({
     openBuyerAccess: true,
@@ -158,14 +169,14 @@ const host = await startSellerHost({
                          // for it after its transfer observation and before its settlement claim; one that
                          // rejects makes the claim answer indeterminate. There is no deadline: a callback that
                          // never settles holds its claim, and host.close() waits for it
-  nativePaymentEvidence, // createNativePaymentEvidenceConsumer({ ..., anchorEvidence: journal.anchorEvidence }):
+  nativePaymentEvidence: createNativePaymentEvidenceConsumer({ ...paymentEvidenceReads, anchorEvidence: journal.anchorEvidence }),
                          // payment evidence anchored by the wallet journal (below), and its readback; the
                          // agent reads the signed CREATE's projection from the same journal. Left out with
                          // the production walletSession, which builds the journal and consumer itself
   demDeliveryContext,    // createDemDeliveryContext({ ..., vetMode: KIT_TP1_VET_MODE, recoverBuyer, resumableBuyer,
                          // bindRetainedScope }): the Vet context the Agreement derives from; the host runs in
-                         // that one mode (see the Vet paragraph) and refuses at startup, before the lock and any
-                         // file, a capability built without the three callbacks. recoverBuyer and resumableBuyer
+                         // that one mode (see the Vet paragraph) and refuses at startup, before it opens any
+                         // state of its own, a capability built without the three callbacks. recoverBuyer and resumableBuyer
                          // take (input, { writable, signal }) like resolveBuyer. recoverBuyer must be a real,
                          // authenticated Vet readback: the host calls it (read-only) when it answers a completed
                          // context request sent again, and a placeholder makes that retry answer
@@ -174,7 +185,8 @@ const host = await startSellerHost({
                          // is called once at startup with the reader of completed context scopes and returns
                          // { sellerBundlePresentedBy }, the Listing's seller presenter. Optional withheldVet and
                          // resumeWithheldVet (the provider's members) let the host resume a withheld Vet (below)
-  nativeDemDelivery,     // createNativeDemDeliveryCapability(...): Deliverable publication and readback
+  nativeDemDelivery: createNativeDemDeliveryCapability({ ...deliveryReads, submitAuthorized: deliveryJournal.submitAuthorized }),
+                         // Deliverable publication and readback
   railAuthority,         // { rail, stewardClaim, stewardPublicKey, railRegistryVersion, production }: the
                          // steward-signed demos-native:DEM RailDefinition (PA-1, in-code) and local policy
   sessionAdmission,      // { admit, resolveVetRecord, readVetAnchorReceipt, verifyVetAnchorReceipt,
@@ -190,12 +202,16 @@ const host = await startSellerHost({
                          // port's readCommitmentReceipt is one
   receiptFeeCeilings: { payFeeCeilingOs, anchorFeeCeilingOs }, // required, no default: the Pay and anchor fee
                          // ceilings, each canonical decimal OS text (zero allowed); see "Seller receipt"
-  walletSession,         // { authority, connectionAuthority, finalize, close? }: the seller's wallet session.
+  walletSession,         // { authority, connectionAuthority, finalize, close? }: the seller's wallet session; this
+                         // example's is a non-production port, built in the factory under the lock. The host owns
+                         // it from the factory's return, before it checks the rest, and closes it, so the factory
+                         // does not register it; its close() may be called twice and returns its first outcome.
+                         // A factory that throws before it returns closes what it built, the port included.
                          // authority is its read-only capability (it cannot sign or send); connectionAuthority
                          // is the client's createAuthorityReader over it; finalize({ binding, effectBoundary,
                          // stopped, feeCeilingOs, stateLock, dataDirectory }) resolves the session, with close();
                          // stopped is the host's stop check, answered synchronously (true or false).
-                         // Before it opens any state the host binds the SDK's approved TP-1 record (no option,
+                         // After the lock and the factory, before any state of its own, the host binds the SDK's approved TP-1 record (no option,
                          // environment variable or file names one) through its production reader over this
                          // session, each read within 10,000 ms (tp1_authority_timeout). Under the lock it finalizes it.
                          // createSellerWalletSession(...) is the production port (below); with it, artifactAnchor
@@ -207,13 +223,26 @@ const host = await startSellerHost({
   reconcilePaymentEvidence: journal.reconcilePaymentEvidence, // the same journal's own answer for an evidence
                          // anchor ('unsigned' | 'rebroadcast' | 'pending'); the agent checks the pair when it is built.
                          // Left out with the production walletSession, which builds the journal and consumer itself
-  resumeDeliverableCreate: deliveryJournal.resume, // optional (below); nativeDemDelivery is then
-                         // createNativeDemDeliveryCapability({ ..., submitAuthorized: deliveryJournal.submitAuthorized })
+  resumeDeliverableCreate: deliveryJournal.resume, // optional (below); nativeDemDelivery is then made, as above,
+                         // with the same journal's submitAuthorized
 });
-// journal = createPaymentEvidenceWalletJournal(...) (below): with another walletSession both payment-evidence
-// options come from that one journal and the host refuses any other pair; with the production walletSession
-// the host takes them from the finalized session and refuses either option with a TypeError.
-// deliveryJournal = createDeliverableWalletJournal(...) (below); the host refuses any other pair.
+const host = await startSellerHost({
+  dataDirectory,        // absolute real path of a private (0700) directory owned by this user; checked and locked first
+  buildCapabilities: async (lease) => {
+    const writers = openWriters(lease);
+    const artifactAnchor = createArtifactAnchor({ ...artifactWrites, dataDirectory: lease.dataDirectory });
+    lease.register(() => artifactAnchor.close());
+    const walletSession = createExampleWalletSession({ artifactAnchor, ...walletPorts });
+    return capabilities({ ...writers, artifactAnchor, walletSession });
+  },
+});
+// walletOperations is { signCreate, broadcast, readAccountNonce, readTransactionState, readNetworkInfo };
+// paymentEvidenceReads, deliveryReads, artifactWrites and walletPorts are the operator's node reads and writes,
+// and createArtifactAnchor and createExampleWalletSession the operator's own builders.
+// journal is a createPaymentEvidenceWalletJournal(...) (below): with this non-production walletSession both
+// payment-evidence options come from that one journal and the host refuses any other pair; with the production
+// walletSession the host takes them from the finalized session and refuses either one in the factory's result
+// with a TypeError. deliveryJournal is a createDeliverableWalletJournal(...) (below); the host refuses any other pair.
 // host.url is the local listener (http://127.0.0.1:<port>, or https://<host>:<port> in tls mode) and host.publicOrigin
 // the origin the Listing advertises. With the production walletSession, host.close() first ends the
 // payment-evidence approvals the operator has not answered (operator_closing: nothing is signed or kept for
@@ -226,6 +255,22 @@ const host = await startSellerHost({
 // closes; after a crash during a step, the next start ends that step or marks it uncertain.
 // A buyer gets its challenge from the host's signed challenge route and presents it on the context route.
 ```
+
+`startSellerHost` takes two options. `dataDirectory` is checked and locked first: a second host on the same
+directory is refused `seller_state_locked`, and its factory never runs. Then the host calls
+`buildCapabilities(lease)` once, with the frozen lease `{ dataDirectory, register(close, settled) }`. Build every
+writable journal and live capability inside it and register each one's closer, with an optional promise for its
+work still running. `buyerForJob(jobId)` is the operator's synchronous retained-buyer lookup, and
+`buyerLookupReady()` is true only after that lookup is attached; both are the operator's own inputs in this
+example. The factory's result is the capabilities object; it must not carry `dataDirectory`. Any other top-level
+option is refused `host_capability_factory_required` before any file is touched. On a failed start and at
+`close()` the host closes what it opened and what was registered, newest first (registrations before its own
+store), and releases the lock last. A failed start whose cleanup also failed rejects `host_start_unsettled`, with the
+startup error as `cause` and the names still held in `pending`; `close()` then rejects with an AggregateError that
+has `pending` too, and the lock stays held. With the production wallet session the payment-evidence pair comes from
+the finalized session, never from the factory's result, unlike this non-production example. Files the factory
+creates in the data directory must avoid the host's own entries: `seller/`, `transport/`, `wire-journal/`,
+`effects/`, `kit-format.json` and `seller-state.lock`.
 
 Before the wire opens a signed request, the host checks the buyer's own
 signature on it (the buyer wallet's on a delegation, or the buyer's on a direct
@@ -528,8 +573,8 @@ per-client limiter so one client cannot exhaust the shared request budget.
 
 In both modes `publicOrigin` must be an endpoint the wire accepts (`https://` and an authority, nothing after it) and
 must equal the Listing's `seller.publicEndpoint` byte for byte; otherwise start refuses with
-`listener_origin_mismatch`. A malformed `listener` refuses with `listener_invalid`. Both refusals come before the
-state lock and before any socket is opened.
+`listener_origin_mismatch`. A malformed `listener` refuses with `listener_invalid`. Both refusals come after the
+state lock and the capability factory, and before any socket or state of the host's own is opened.
 
 The host serves a request only under the `Host` that `publicOrigin` names (its authority, compared without regard to
 letter case, and with `:443` added when the authority names no port). A missing, repeated or other `Host` is answered
@@ -617,10 +662,12 @@ must send the public `Host`, or it is answered 421.
   job's CREATE that stopped before its first signature, or whose resent broadcast the node refused, stays suspended, and later
   publications on the same seller lane wait behind it; a job stopped before its first seller commitment (whose buyer has not
   paid) keeps its capacity allocation. Plan for a manual stop and restart of that seller's publishing.
-- It fails closed on configuration: unknown options, a missing capability, a
-  malformed `listener` (proxy mode on a non-loopback host, a `publicOrigin` that is not the
-  Listing's endpoint), a relative, shared or symlinked data directory, or a
-  signer that does not control the Listing are refused before anything starts.
+- It fails closed on configuration. Top-level options other than `dataDirectory` and
+  `buildCapabilities`, and a relative, shared or symlinked data directory, are refused before any
+  file. Unknown or missing capabilities, a malformed `listener` (proxy mode on a non-loopback host,
+  a `publicOrigin` that is not the Listing's endpoint), a signer without its three roles, and a
+  signer that does not control the Listing are refused after the state lock and the factory, before
+  the host opens any state of its own; the factory's registrations are closed and the lock released.
   Two private stores also check the ancestors of their own paths: the party
   Vet store requires each ancestor to be owned by root or by this user and not
   be group- or world-writable (a sticky root scratch directory is allowed),
@@ -633,7 +680,7 @@ must send the public `Host`, or it is answered 421.
   reservation is reclaimed only when its holder is proven exited; live or
   unproven holders continue to reserve capacity.
   One live process owns a data directory (`seller-state.lock`): a second host,
-  in this process or another, is refused; the lock of a process that is
+  in this process or another, is refused and its capability factory never runs; the lock of a process that is
   provably gone is taken over, and any doubt refuses until it is removed by hand.
   On macOS and the BSDs the boot is identified by `kern.boottime`, which a
   wall-clock step moves. After a step, the lock of a process that started before
@@ -1234,8 +1281,8 @@ must send the public `Host`, or it is answered 421.
   environment variable selects it. `startSellerHost` fixes it to
   `KIT_TP1_VET_MODE` (`"tp1-g3-orchestrator"`, exported by
   `@kynesyslabs/dacs-seller/src/host.mjs`), takes no `vetMode` option, and refuses
-  a `demDeliveryContext` made in another mode with `vet_mode_mismatch` before it
-  takes the state lock. Label:
+  a `demDeliveryContext` made in another mode with `vet_mode_mismatch` after the
+  state lock and the factory, before it opens any state of its own. Label:
   "The seller writes and signs both Vet records as orchestrator (known testnet gap G3); the buyer-written Vet arrives in N1."
   `acceptsPresenceOnlyVetRequirements: true` is only for callers that perform
   strict replay with authenticated job-bound authority and need no completed
@@ -1629,7 +1676,8 @@ bytes) and checks the TP-1 authority when it signs, the kit guard for a
 before it signs (a throw or any answer but `true` refuses `not-live`); and `integritySigner`,
 for seller-state journal bytes only.
 After `close()` every role refuses. The host, `createSellerAgent` and `createWireContext` each
-require all three roles (a TypeError before anything is opened). The host signs the discovery
+require all three roles (a TypeError before anything of their own is opened; the host refuses after
+the state lock and the factory, and releases the lock). The host signs the discovery
 document it serves at `/.well-known/dacs-seller.json`, each read answer and each refusal through
 `readOnlyAnswerSigner`, so a re-held host still answers them (its discovery document then says
 `ready: false`). A refusal body is exactly

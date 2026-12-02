@@ -46,7 +46,7 @@ const bindable = (port) => new Promise((resolve) => {
   probe.listen({ host: '127.0.0.1', port }, () => probe.close(() => resolve(true)));
 });
 
-test('start refuses without listener and with an unknown mode or extra member before the state lock', async (t) => {
+test('start refuses without listener and with an unknown mode or extra member before any socket or state of the host\'s own, and releases the lock', async (t) => {
   const f = await contextHostFixture(t);
   const { listener: tlsOnly } = tlsListener(await temporaryDirectory(t));
   const withoutPort = without(proxyListener(), 'port');
@@ -64,7 +64,7 @@ test('start refuses without listener and with an unknown mode or extra member be
   ];
   for (const [label, listener, expected] of cases) {
     await assert.rejects(f.start({ listener }), expected, label);
-    assert.equal(await lockExists(f.dataDirectory), false, `${label}: the state lock was taken`);
+    assert.equal(await lockExists(f.dataDirectory), false, `${label}: the state lock was released`);
   }
 });
 
@@ -95,7 +95,7 @@ test('tls mode refuses to start without certificate and key', async (t) => {
   ];
   for (const [label, changed] of cases) {
     await assert.rejects(f.start({ listener: changed }), refused('listener_invalid'), label);
-    assert.equal(await lockExists(f.dataDirectory), false, `${label}: the state lock was taken`);
+    assert.equal(await lockExists(f.dataDirectory), false, `${label}: the state lock was released`);
   }
 });
 
@@ -185,7 +185,8 @@ test('every listener refusal leaves no lock file and no bound port', async (t) =
   for (const refusal of refusals) {
     await assert.rejects(f.start({ listener: refusal }), (error) => error instanceof TypeError && /^listener_/.test(error.code));
     assert.equal(await lockExists(f.dataDirectory), false);
-    assert.deepEqual(await readdir(f.dataDirectory), []);
+    // The lock's own holders entry and the factory's journal remain; no state of the host's own was opened.
+    assert.deepEqual((await readdir(f.dataDirectory)).sort(), ['TEST-payment-evidence.sqlite', 'holders']);
     assert.equal(await bindable(port), true);
   }
 });

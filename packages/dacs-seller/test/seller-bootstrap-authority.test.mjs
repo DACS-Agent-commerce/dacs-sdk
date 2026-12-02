@@ -293,12 +293,12 @@ test('from an unopened transport and no binding, the host builds in five stages 
     assert.equal(existsSync(join(w.f.dataDirectory, LOCK_FILE)), false, `${stage}: the state lock is released`);
     rmSync(join(w.f.dataDirectory, 'effects'), { force: true, recursive: true });
   }
-  // A second host on a held data directory is refused the lock after its binding: its port is closed and nothing is finalized.
+  // A second host on a held data directory is refused the lock before its factory runs: the host never owns its port, and nothing is finalized.
   const running = await w.start();
   const second = testWalletSession();
   await assert.rejects(w.start({ walletSession: second.walletSession }), { code: 'seller_state_locked', reason: 'held' });
-  assert.equal(second.events.at(-1), 'close', 'a refused lock closes the port');
-  assert.equal(second.events.filter((event) => event.finalize).length, 0, 'a refused lock finalizes nothing');
+  assert.deepEqual(second.events, [], 'a refused lock runs no factory and finalizes nothing: the port was never handed to the host');
+  second.walletSession.close();
   await running.close();
 });
 
@@ -372,10 +372,11 @@ test("from empty job and admission stores, with the buyer enrolled in the kit co
   assert.deepEqual([failed.status, failed.body.error, failed.signed], [503, 'operation_uncertain', true], failed.text);
   assert.equal(admissionState(w.f.dataDirectory, failing), 'compensating');
   assert.deepEqual(withoutAuthority(await w.refusedWith(() => b.challenge(failing))), refusal(500, MISMATCH), 'a compensating row');
-  await assert.rejects(w.start({ participantImplementations: undefined }), { name: 'TypeError', message: 'the seller host requires participantImplementations' });
 
   // A restart whose anchor proves no CREATE was kept: the startup sweep ends the compensating row, and the job stays refused.
   await host.close();
+  // A start without the enrollment source is refused once it holds the lock, which it releases.
+  await assert.rejects(w.start({ participantImplementations: undefined }), { name: 'TypeError', message: 'the seller host requires participantImplementations' });
   const anchor = w.f.native;
   host = await w.start({ artifactAnchor: { ...anchor, readRetained: async (query, options) => {
     const read = await anchor.readRetained(query, options);

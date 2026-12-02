@@ -217,10 +217,14 @@ const dataDirectory = second ?? realpathSync(mkdtempSync(join(tmpdir(), 'dacs-se
 const rolesOf = (key) => ({ claim: key.claim, sign: key.sign, integritySigner: { claim: key.claim, sign: key.sign },
   readOnlyAnswerSigner: async () => { let used = false; return { claim: key.claim, sign: async (bytes) => { assert.equal(used, false, 'one read-only signature'); used = true; return key.sign(bytes); } }; } });
 const signer = rolesOf(sellerKey);
-let activeHost=null;const start=async(extra={})=>activeHost=await seller.startSellerHost({signer,listing,dataDirectory,...capabilities(),...extra});
+// Every start is in the factory form: the host calls buildCapabilities once it holds the data directory's state lock.
+let activeHost=null;const start=async(extra={})=>activeHost=await seller.startSellerHost({dataDirectory,buildCapabilities:async()=>({signer,listing,...capabilities(),...extra})});
 
-// Refused configurations: each names its cause and starts nothing.
-const refusal = async (options) => { try { const host = await seller.startSellerHost(options); await host.close(); return null; } catch (error) { return `${error.name}: ${error.message}`; } };
+// Refused configurations: each names its cause and starts nothing. `dataDirectory` goes to the top level and every other member into the
+// factory's result, so a missing or malformed capability is refused under the lock, and a bad directory before it.
+const refusal = async ({ dataDirectory: directory, ...members }) => {
+  try { const host = await seller.startSellerHost({ dataDirectory: directory, buildCapabilities: async () => members }); await host.close(); return null; } catch (error) { return `${error.name}: ${error.message}`; }
+};
 // Check the internal constructor without exposing it in the root package API.
 // The agent composes sessionAdmission only with the one challenge ledger, so the fixture opens the packed store the host would.
 const agentRefusal = async (options) => {

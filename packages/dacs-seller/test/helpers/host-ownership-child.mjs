@@ -1,0 +1,65 @@
+// Child process for host-lifecycle-ownership.test.mjs: runs one role of a seller host start over the data directory it is
+// given and reports what happened as JSON lines on stdout. The parent kills it, or tells it to go on, at the moments it reports.
+// Roles:
+// - `factory-hold`: the capability factory reports `factory` and then never returns.
+// - `journal-hold`: the factory opens and registers one payment-evidence journal, reports `journal`, waits for a line on stdin
+//   and then throws; the start's outcome is reported as `ended`.
+// - `start`: one start with a counting factory; reports `refused` with the error code and the factory's call count.
+// - `answer-then-pause`: starts the spied host, answers one proposal, reports `answered` with the proposal and the answer,
+//   closes the host and reports `paused` immediately before the controller releases the state lock, where it blocks.
+import { createInterface } from 'node:readline';
+import { existsSync } from 'node:fs';
+import { join } from 'node:path';
+import { startSellerHost } from '../../src/host.mjs';
+import { SELLER_STATE_LOCK_FILE } from '../../src/devnet-demo/seller-state-lock.mjs';
+import { paymentEvidenceFor } from './commitment-fixture.mjs';
+import { contextHostFixture } from './host-context-client.mjs';
+import { faults, importSpiedHost } from './host-start-spies.mjs';
+import { NOW, buyer, seller } from './protocol-fixture.mjs';
+import { wireBuyer } from './wire-buyer.mjs';
+import { PATHS } from './wire-routes-world.mjs';
+
+const [role, dataDirectory] = process.argv.slice(2);
+const report = (line) => process.stdout.write(`${JSON.stringify(line)}\n`);
+// The fixtures register cleanups for a test's end; this process is killed or exits instead.
+const childTest = Object.freeze({ after: () => {} });
+const never = () => new Promise(() => {});
+const nextLine = () => new Promise((resolve) => createInterface({ input: process.stdin }).once('line', resolve));
+// The fixture's start, with the factory's own work run first.
+const withFactory = (startHost, before) => (options) => startHost({ ...options, buildCapabilities: async (lease) => { await before(lease); return options.buildCapabilities(lease); } });
+
+if (role === 'factory-hold') {
+  const f = await contextHostFixture(childTest, { startHost: withFactory(startSellerHost, async () => { report({ event: 'factory' }); await never(); }) });
+  await f.start({ dataDirectory });
+} else if (role === 'journal-hold') {
+  const failure = new Error('TEST the factory failed after opening its journal');
+  const f = await contextHostFixture(childTest, { startHost: (options) => startSellerHost({ dataDirectory: options.dataDirectory, buildCapabilities: async (lease) => {
+    paymentEvidenceFor(lease);
+    report({ event: 'journal', opens: 1 });
+    await nextLine();
+    throw failure;
+  } }) });
+  const outcome = await f.start({ dataDirectory }).then(() => 'started', (error) => error.message);
+  report({ event: 'ended', outcome, lockPresent: existsSync(join(dataDirectory, SELLER_STATE_LOCK_FILE)) });
+  process.exit(0);
+} else if (role === 'start') {
+  let factory = 0;
+  const f = await contextHostFixture(childTest, { startHost: withFactory(startSellerHost, () => { factory++; }) });
+  const code = await f.start({ dataDirectory }).then(async (host) => { await host.close(); return null; }, (error) => error.code);
+  report({ event: 'refused', code, factory });
+} else if (role === 'answer-then-pause') {
+  const spied = await importSpiedHost();
+  const f = await contextHostFixture(childTest, { startHost: spied.startSellerHost });
+  const host = await f.start({ dataDirectory, demDeliveryContext: f.config.demDeliveryContext }), client = await f.buyerFor(host), jobId = process.argv[4];
+  const wire = await wireBuyer({ buyer: { claim: buyer.claim, sign: buyer.signBytes }, seller: { claim: seller.claim, sign: seller.signBytes }, listingPin: host.listingPin, clock: () => NOW });
+  const body = await f.proposal(host, jobId);
+  const answer = await client.post(PATHS.proposals, await wire.signRequest(PATHS.proposals, body, { jobId, agreementHash: body.transportIdentity.agreementHash }));
+  // The fixture's anchor, session admission and buyer contexts stand in for the chain and the operator's records, which
+  // outlive this process: they go to the parent.
+  report({ event: 'answered', body, status: answer.status, text: answer.text, retained: { anchorRows: [...f.local.rows], admission: f.admission.retain(), contexts: [...f.contexts] } });
+  faults.beforeLockRelease = () => {
+    report({ event: 'paused', lockPresent: existsSync(join(dataDirectory, SELLER_STATE_LOCK_FILE)) });
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);
+  };
+  await host.close();
+}

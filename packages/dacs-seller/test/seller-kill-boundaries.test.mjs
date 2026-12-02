@@ -16,7 +16,7 @@ import { DACS_SELLER_DISCOVERY_PATH, DACS_SELLER_HTTP_HEADER, DACS_SELLER_HTTP_P
 // First of the local modules: it installs the purchase-admission double, so every source module below is imported after it.
 import { agreementRequest } from '../../dacs-client/test/helpers/tp1-node-fixture.mjs';
 
-const { commitmentFixture } = await import('./helpers/commitment-fixture.mjs');
+const { commitmentFixture, paymentEvidenceFor, withoutPaymentEvidence } = await import('./helpers/commitment-fixture.mjs');
 const { ORCHESTRATOR_MODE, proposalForInput } = await import('./helpers/proposal-admission-fixture.mjs');
 const { NOW, buyer, fixtureRecord, seller } = await import('./helpers/protocol-fixture.mjs');
 const { agreementInput, contributionVerifier } = await import('../src/dacs/purchase-protocol.mjs');
@@ -115,8 +115,9 @@ async function killHost(t) {
       if (anchor.pending && input.artifactKind === 'FinalityCommitmentRecord') return anchor.pending.readWith(readOptions);
       return nativeArtifactAnchor.readRetained(input, readOptions);
     } };
-  const options = { ...config, signer: countedRoles(counts), artifactAnchor: spiedAnchor, dataDirectory, walletSession: testWalletSession({ node }).walletSession,
-    participantImplementations: enrollment(), listener: proxyListener(), now: () => NOW };
+  // Each start is in the factory form; the factory opens the wallet-session port over the one scripted node and the payment-evidence journal under the lease.
+  const options = { dataDirectory, buildCapabilities: async (lease) => ({ ...withoutPaymentEvidence(config), ...paymentEvidenceFor(lease), signer: countedRoles(counts), artifactAnchor: spiedAnchor,
+    walletSession: testWalletSession({ node }).walletSession, participantImplementations: enrollment(), listener: proxyListener(), now: () => NOW }) };
   t.after(async () => { for (const host of hosts) await host.close().catch(() => {}); await rm(dataDirectory, { recursive: true, force: true }); });
   const kill = join(dataDirectory, 'KILL');
   const storeRead = (sql, ...args) => {
