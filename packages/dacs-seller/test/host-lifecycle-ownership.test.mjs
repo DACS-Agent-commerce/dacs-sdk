@@ -251,7 +251,7 @@ test('a registered closer that resolves while its settled promise is still pendi
   t.after(() => lock.release());
   const ownership = createHostOwnership(lock), lease = ownership.lease(f.dataDirectory);
   assert.ok(Object.isFrozen(lease));
-  assert.deepEqual(Object.keys(lease).sort(), ['dataDirectory', 'register']);
+  assert.deepEqual(Object.keys(lease).sort(), ['admissionBuyerForJob', 'admissionBuyerLookupReady', 'dataDirectory', 'register', 'sellerSessions']);
   assert.equal(lease.dataDirectory, f.dataDirectory);
   assert.throws(() => lease.register(1), TypeError, 'a closer must be a function');
   assert.throws(() => lease.register(() => {}, 1), TypeError, 'a settled value must be a promise');
