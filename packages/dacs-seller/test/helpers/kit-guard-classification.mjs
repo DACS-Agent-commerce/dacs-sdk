@@ -42,7 +42,7 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
   'src/dacs/effect-boundary.mjs': { effect: { createEffectBoundary: ['effectBoundary'] }, pure: ['effectBoundaryBinding', 'effectPassRemainingMs', 'jobPassContext'] },
   'src/dacs/effect-history.mjs': { effect: {  }, pure: ['createAppendOnlyLanes', 'createEffectHistory', 'initHistory'] },
   // Suspension records are written only by the guarded effect boundary's passes; the store itself signs and sends nothing.
-  'src/dacs/operation-suspension.mjs': { effect: {}, pure: ['createOperationSuspensions', 'isOperationId', 'suspensionState'] },
+  'src/dacs/operation-suspension.mjs': { effect: {}, pure: ['createOperationSuspensions', 'isOperationId', 'resumeHashOf', 'suspensionState'] },
   // A resume proof is verified and claimed in the proof ledger; nothing is signed or sent. The resume it runs is the anchor's
   // guarded resumeRetained, which the caller passes in.
   'src/dacs/explicit-resume.mjs': { effect: {}, pure: ['carryResumeHeader', 'createExplicitResume', 'isResumeAction', 'isResumeAnswer', 'refuseResume', 'resumeRequired',

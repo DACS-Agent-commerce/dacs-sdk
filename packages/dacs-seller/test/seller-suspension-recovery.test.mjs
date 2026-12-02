@@ -54,7 +54,7 @@ async function suspensionWorld(t) {
 test('a CREATE pass given a verified resume input and associated suspension ids consults its own id and each associated id before work, and a suspended associated id refuses it', async (t) => {
   const s = await suspensionWorld(t);
   const own = 'demo/artifact/TEST-resumed', publication = 'demo/artifact/TEST-publication', signature = 'payment-evidence-sign-TEST', send = 'payment-evidence-send-TEST';
-  const resume = { requestHash: REQUEST_HASH, operationId: own };
+  const resume = { requestHash: REQUEST_HASH, operationId: own, acknowledged: () => true };
   let works = 0;
   const work = async () => { works += 1; return 'resumed'; };
   await s.stop(publication);
@@ -62,20 +62,27 @@ test('a CREATE pass given a verified resume input and associated suspension ids 
   await assert.rejects(s.pass(own, { resume, suspensionOf: [signature, publication] }, work), SUSPENDED, 'the second of two associated ids is suspended');
   await s.world.restart();
   await assert.rejects(s.pass(own, { resume, suspensionOf: [publication] }, work), SUSPENDED, 'still refused after a restart');
-  // The pass's own id is consulted beside its associated ids.
+  // The pass's own id is consulted beside its associated ids: a resume of its own suspended id is refused while an associated id is suspended.
   const stoppedOwn = 'demo/artifact/TEST-own-stopped';
+  const ownResume = { requestHash: REQUEST_HASH, operationId: stoppedOwn, acknowledged: () => true };
   await s.stop(stoppedOwn);
-  await assert.rejects(s.pass(stoppedOwn, { resume: { requestHash: REQUEST_HASH, operationId: stoppedOwn }, suspensionOf: [signature] }, work), SUSPENDED, 'its own id is suspended');
+  await assert.rejects(s.pass(stoppedOwn, { resume: ownResume, suspensionOf: [publication] }, work), SUSPENDED, 'an associated id is suspended');
   assert.equal(works, 0, 'no refused pass ran its work');
+  const stateOf = async () => Object.fromEntries((await suspensionState(s.directory)).map((item) => [item.operationId, item.state]));
+  assert.deepEqual(await stateOf(), { [publication]: 'suspended', [stoppedOwn]: 'suspended' });
+  // A resume of its own suspended id, with its associated ids clear, runs once and clears only that suspension.
+  assert.equal(await s.pass(stoppedOwn, { resume: ownResume, suspensionOf: [signature] }, work), 'resumed');
+  assert.equal(works, 1);
+  assert.deepEqual(await stateOf(), { [publication]: 'suspended', [stoppedOwn]: 'resumed' }, 'only its own suspension was cleared');
   // A clear pair lets the unchanged resume pass run once.
   assert.equal(await s.pass(own, { resume, suspensionOf: [signature, send] }, work), 'resumed');
-  assert.equal(works, 1);
-  assert.deepEqual((await suspensionState(s.directory)).map((item) => item.operationId).sort(), [publication, stoppedOwn].sort(), 'only the stopped operations are suspended');
+  assert.equal(works, 2);
+  assert.deepEqual(await stateOf(), { [publication]: 'suspended', [stoppedOwn]: 'resumed' }, 'a pass with no suspension of its own clears nothing');
   // The list names one or two operation ids; anything else is refused before the fence.
   for (const suspensionOf of [[], [signature, send, publication], [''], 'TEST']) {
     await assert.rejects(s.pass(own, { resume, suspensionOf }, work), { code: 'eb_operation_invalid' }, JSON.stringify(suspensionOf));
   }
-  assert.equal(works, 1);
+  assert.equal(works, 2);
 });
 
 // An isolated anchor (pendingCreate) over a recovery host whose runCreate is its read-time resend's pass.
