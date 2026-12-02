@@ -555,8 +555,6 @@ export async function startSellerHost(options) {
     // name it by its remote address and port.
     const sockets = new Map();
     const owed = new Map();
-    // The connections that have dispatched a request: an idle one of these may still carry a retained stage during the serving window.
-    const served = new Set();
     const connectionOf = (socket) => `${socket.remoteAddress}|${socket.remotePort}`;
     // Set by close() once its serving window ends: from then on a request reaches no handler.
     let closingGate = false;
@@ -570,7 +568,6 @@ export async function startSellerHost(options) {
       const socket = req.socket;
       const connection = connectionOf(socket);
       owed.set(connection, (owed.get(connection) ?? 0) + 1);
-      served.add(connection);
       let counted = true;
       const answered = () => {
         if (!counted) return;
@@ -591,11 +588,10 @@ export async function startSellerHost(options) {
     server.on('connection', (socket) => {
       const connection = connectionOf(socket);
       sockets.set(connection, socket);
-      socket.once('close', () => { sockets.delete(connection); served.delete(connection); });
+      socket.once('close', () => sockets.delete(connection));
     });
-    // Destroys the connections with nothing left to answer; with `keepServed`, not those that already carried a request.
-    const destroyUndispatched = ({ keepServed = false } = {}) => {
-      for (const [connection, socket] of sockets) if (!(owed.get(connection) > 0) && !(keepServed && served.has(connection))) socket.destroy();
+    const destroyUndispatched = () => {
+      for (const [connection, socket] of sockets) if (!(owed.get(connection) > 0)) socket.destroy();
     };
     // Stops accepting and destroys every connection with nothing left to answer. Called again, it sweeps once more: a connection
     // that became idle while its last response was written could only be seen busy before. Resolves once the server has closed,
@@ -633,9 +629,7 @@ export async function startSellerHost(options) {
     // Holds readiness at once, so new purchases are refused `seller_not_ready`
     // while the listener keeps serving: a retained context or purchase stage
     // still reaches its outcome while dispatched work holds the serving window
-    // open (at most one request deadline; an idle host closes at once); a
-    // connection that never sent a complete request is destroyed when close
-    // begins, so it cannot hold that window up. Then
+    // open (at most one request deadline; an idle host closes at once). Then
     // it stops accepting, waits for the requests in progress, stops the
     // provider work, the sweep and the readbacks and waits for them, and
     // closes the listener, the discovery publisher, the agent, the store and
@@ -651,9 +645,6 @@ export async function startSellerHost(options) {
       // on no new payment-evidence signature is made. A send whose approval is held still runs.
       if (productionPort) session.endApprovalWaits();
       clearInterval(sweepTimer);
-      // A connection that has sent no complete request (a partial request, or a TLS handshake that never finished) is not served
-      // by the window, so it is destroyed now instead of at its end, where it would hold back a request that waits on it.
-      destroyUndispatched({ keepServed: true });
       await servingWindow();
       closingGate = true;
       closeSockets();
