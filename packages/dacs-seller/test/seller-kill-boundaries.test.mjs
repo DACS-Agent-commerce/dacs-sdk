@@ -905,7 +905,8 @@ async function portAnchorOverPendingCreate(t, { anchorStop = (stopped) => stoppe
     composed.push(options);
     p.w.controls.stopped = anchorStop(options.stopped);
     p.w.controls.runCreate = countedRunCreate(options.runCreate, p.counts);
-    return Object.fromEntries(ANCHOR_METHODS.map((name) => [name, (...args) => p.w.open()[name](...args)]));
+    // The fixture holds no approval ledger, so the finalize-time reconciliation the port awaits has nothing to do.
+    return { ...Object.fromEntries(ANCHOR_METHODS.map((name) => [name, (...args) => p.w.open()[name](...args)])), reconcileApprovals: async () => {} };
   };
   try {
     const world = await walletSessionWorld(t, { directory, createPort: spiedPort });
