@@ -77,6 +77,7 @@ import { deliverableJournalFor } from './dacs/deliverable-wallet-journal.mjs';
 import { demDeliveryContextHost, demDeliveryContextVetMode } from './dacs/dem-delivery-context-consumer.mjs';
 import { addressForClaim } from './dacs/demos-claims.mjs';
 import { createExplicitResume } from './dacs/explicit-resume.mjs';
+import { createHostOwnership, hostStartUnsettled } from './dacs/host-ownership.mjs';
 import { openSellerStages } from './dacs/host-stages.mjs';
 import { assertKitDataFormat } from './dacs/kit-data-format.mjs';
 import { PASSIVE_RETAINED_READ, isDeadRefusedCreate, isProvenUnsignedAbsence } from './dacs/native-dem-delivery-consumer.mjs';
@@ -298,9 +299,15 @@ function admitListener(listener, listing) {
 // before reading the options, while the kit's operation guard is off.
 // Rejects with a TypeError before opening anything when an option is missing,
 // unknown, malformed or not private (`listener_invalid` or `listener_origin_mismatch`
-// for the listener option), and with the startup error otherwise
-// (carrying `cleanupError` when cleanup fails; an AggregateError with the
-// startup error as `cause` when that error cannot carry the property).
+// for the listener option), and with the startup error otherwise, unchanged
+// once everything opened before it closed. After the state lock is held, a
+// failed start whose cleanup also fails rejects with an AggregateError of
+// code `host_start_unsettled`: its `cause` is the startup error, its
+// `errors` the cleanup failures and its `pending` the names still held, the
+// state lock last, which stays held. Before the lock, a binding error may
+// carry the stages' failed close as `cleanupError`, and a refused lock whose
+// stages also fail to close rejects with AggregateError([closeError],
+// 'seller host startup failed', { cause: lockError }).
 // The host runs in KIT_TP1_VET_MODE only: a `demDeliveryContext` made in another
 // mode is refused with a TypeError (code `vet_mode_mismatch`) before the lock.
 // `publishSignedCreates: true` (default false) puts the seller's own retained signed
@@ -389,18 +396,17 @@ export async function startSellerHost(options) {
   const stages = await openSellerStages({ walletSession, participantImplementations, sellerClaim, listingPin: listingPin(listing),
     retainedJob: (jobId) => admissionRecord(jobId), maxConcurrent: SELLER_HTTP_MAX_CONCURRENT });
   const { binding } = stages;
-  const opened = [() => stages.close()];
-  const release = async () => {
-    const errors = [];
-    for (const close of opened.splice(0).reverse()) { try { await close(); } catch (error) { errors.push(error); } }
-    if (errors.length) throw new AggregateError(errors, 'seller host cleanup failed', { cause: errors[0] });
-  };
   const shutdown = new AbortController();
+  // Set first by close() and by a failed start: the host drains and takes no new purchase.
+  let stopping = false;
+  // Owns the state lock and everything opened under it; null until the lock is held.
+  let ownership = null;
   try {
     // One live process owns the state for its lifetime (this one too, for a
     // second start); taken before any state is opened, released after all of it.
     const lock = await acquireSellerStateLock(dataDirectory);
-    opened.unshift(() => lock.release());
+    ownership = createHostOwnership(lock);
+    ownership.adopt('wallet-session', () => stages.close());
     const generation = randomBytes(16).toString('hex');
     await assertKitDataFormat(dataDirectory, DURABLE_SYNC);
     // Stages four and five: the effect history, the host's one effect boundary and the finalized wallet session, under the lock.
@@ -420,13 +426,17 @@ export async function startSellerHost(options) {
     const store = createSellerTransportStore({ path: join(dataDirectory, TRANSPORT_STORE_FILE), maxJobs, maxRecords, now, generation, stopped: isStopped,
       contextSessionState: contextSessionState ?? ((target) => abandonedPurchaseState(target)),
       wireOperationView: (target) => inspectWireOperation(journal, target), retainsUnfinishedWork: (target) => agent.retainsUnfinishedWork(target) });
-    opened.push(() => store.close());
+    ownership.adopt('store', () => store.close());
     // The store reads the raw port only through its one observation adapter, which the capacity binds its cleanup to and then shares.
     const capacity = createPurchaseCapacity({ store, now, maxRecords: maxReservationUnits, sessionState: sellerStoreInternals(store).sessionState });
     // This host holds the state lock, so a validator left by an earlier process has no run left: it closes as lost.
     // The admission transaction's startup sweep, below, ends the context steps an earlier process left running.
     store.challenges.closeLostValidations();
     const artifact = boundedArtifactReads(artifactAnchor, { signal: shutdown.signal, timeoutMs: TIMEOUTS.requestTimeout });
+    // The host's own work beside its requests: the provider work, the running sweep and the readbacks, stopped once by stopHostWork.
+    const contextWork = createContextWorkRegistry();
+    let sweeping = null;
+    let hostWorkStopped = null;
     // The agent asks which context requests were admitted through these records; the admission transaction and the journal they read are
     // opened below, before any request is served.
     const records = createSellerContextRecords({ listing, admission: (jobId) => admission.admissionRecord(jobId), contextOutcome: (jobId) => completedContextOutcome(journal, sellerClaim)(jobId) });
@@ -439,7 +449,20 @@ export async function startSellerHost(options) {
       afterPaymentObservation, now, durableDirectory: join(dataDirectory, 'seller'), jobSlotReleased: store.jobSlotReleased, closedBootstrapGate, agreementAnchor, nativeArtifactAnchor: artifact.anchor, deliverableProducer, buyerAccess,
       ...evidencePair, demDeliveryContext, nativeDemDelivery, railAuthority, sessionAdmission, challengeLedger: store.challenges, resumeDeliverableCreate, deliveryEvidenceEnabled, deliverySchemaVerifier, maxJobs, vetMode: KIT_TP1_VET_MODE,
       contextRequest: records.exactRequest, receiptFeeCeilings });
-    opened.push(() => agent.close());
+    ownership.adopt('agent', () => agent.close());
+    // Runs once, from close() after the requests drained or from release(), and before the agent and the store close.
+    const stopHostWork = () => hostWorkStopped ??= (async () => {
+      // No request is left to start a provider step, so none starts from here on.
+      contextWork.stop();
+      // Only now stop the underlying native work, then wait for it: a
+      // capability that honours the signal stops early; one that does not
+      // keeps ownership until it finishes.
+      shutdown.abort();
+      // Provider work outlives its answer when the attempt's deadline sent it; its checkpoint persistence still writes to the stores.
+      await Promise.allSettled([sweeping, contextWork.drain()]);
+      await artifact.drain();
+    })();
+    ownership.adopt('host-work', stopHostWork);
     // This host holds the state lock, so a job lock row left by an earlier process has no holder: release it.
     for (const { job, reason } of agent.releaseStaleLocks()) {
       process.stderr.write(`seller-state: released the lock on job ${job} left by a holder that is gone (${reason})\n`);
@@ -456,8 +479,6 @@ export async function startSellerHost(options) {
     const reconciliation = await createAccountingReconciler({ store, capacity, journal, inspectOperation: target => inspectWireOperation(journal, target) }).reconcileStartup();
     // The cause is otherwise only a row in the store, so the one start that refuses purchases for it says why.
     if (!reconciliation.ready) process.stderr.write(`seller-state: not accepting new purchases: ${reconciliation.code}: ${String(reconciliation.cause?.message ?? '').replace(/\s+/g, ' ').trim()}\n`);
-    // Set first by close(): the host drains and takes no new purchase.
-    let stopping = false;
     // The host's one readiness: the admission transaction, the wire context and the context route all read `hostReady`. The providers
     // read `admission`, made just below; nothing asks before the routes are mounted. KILL and the process stop flag (`isStopped`) also
     // refuse effects `seller_stopped` at their own checks; an ordinary close only holds readiness.
@@ -490,11 +511,10 @@ export async function startSellerHost(options) {
     // The one context every signed route on `./wire` uses, with SQL accounting before wire reservation. Each signed request and
     // answer reads the wallet session's current connection again through it, and opens under its own bootstrap scope.
     const wire = createWireContext({ binding, tp1Network: { connection: stages.local }, bootstrap: stages.bootstrap, signer, effectBoundary, store, journal, ready: hostReady, stopped: isStopped, now, agent, requireDelegation: false, signedListing, readCommitmentReceipt, capacity, reservations, completion });
-    // The discovery document is signed through the read-only role and cached; the release list closes it on a failed start and in close().
+    // The discovery document is signed through the read-only role and cached; its closer runs on a failed start and in close().
     const discovery = createDiscoveryPublisher({ seller: signer.claim, readSigner: wire.readSigner, binding, local: stages.local, publicOrigin: listenerPolicy.publicOrigin,
       listingPin: agent.listingPin, readiness, now, monotonicNow: () => performance.now() });
-    opened.push(() => discovery.close());
-    const contextWork = createContextWorkRegistry();
+    ownership.adopt('readiness', () => discovery.close());
     const buyerWalletAccess = operatorBuyerAccessConfig(buyerAccess);
     const assertBuyerAccess = (buyerClaim) => buyerWalletAccess.assertWallet(addressForClaim(buyerClaim));
     // The route binds the provider's retained-scope reader once, as it is built, before any request or provider work.
@@ -523,7 +543,6 @@ export async function startSellerHost(options) {
     const publicSignedCreates = publishSignedCreates ? publicSignedCreatesFor(artifact.anchor) : null;
     const handler = createSellerHttpHandler(agent, { wire, context, listener: { mode: listenerPolicy.mode, expectedHost: listenerPolicy.expectedHost }, publicSignedCreates, now, explicitResume,
       publicRoutes: createPublicRoutes({ readiness, discovery, listingPin: agent.listingPin }) });
-    const active = new Set();
     // Connections with no dispatched request cannot be drained: a buyer that
     // stops after a partial request line (or, in tls mode, never finishes its
     // handshake) would hold server.close() forever, because close() clears
@@ -541,7 +560,7 @@ export async function startSellerHost(options) {
     let closingGate = false;
     // close()'s serving window, while it is open: called each time dispatched work settles or a connection's last response is handed off.
     let windowIdle = null;
-    const checkIdle = () => { if (windowIdle !== null && active.size === 0 && owed.size === 0) windowIdle(); };
+    const checkIdle = () => { if (windowIdle !== null && ownership.trackedCount() === 0 && owed.size === 0) windowIdle(); };
     const serverOptions = { maxHeaderSize: MAX_HEADER_SIZE, connectionsCheckingInterval: CONNECTIONS_CHECKING_INTERVAL_MS,
       ...(listenerPolicy.tls === undefined ? {} : { ...listenerPolicy.tls, handshakeTimeout: TLS_HANDSHAKE_TIMEOUT_MS }) };
     const server = (listenerPolicy.mode === 'tls' ? createHttpsServer : createHttpServer)(serverOptions, (req, res) => {
@@ -564,8 +583,7 @@ export async function startSellerHost(options) {
       res.once('finish', answered);
       res.once('close', answered);
       const work = Promise.resolve().then(() => handler(req, res));
-      active.add(work);
-      work.catch(() => res.destroy()).finally(() => { active.delete(work); checkIdle(); });
+      ownership.track(work).catch(() => res.destroy()).finally(checkIdle);
     });
     server.on('connection', (socket) => {
       const connection = connectionOf(socket);
@@ -575,6 +593,17 @@ export async function startSellerHost(options) {
     const destroyUndispatched = () => {
       for (const [connection, socket] of sockets) if (!(owed.get(connection) > 0)) socket.destroy();
     };
+    // Stops accepting and destroys every connection with nothing left to answer. Called again, it sweeps once more: a connection
+    // that became idle while its last response was written could only be seen busy before. Resolves once the server has closed,
+    // which a server that never listened does at once.
+    let socketsClosed = null;
+    const closeSockets = () => {
+      socketsClosed ??= new Promise((resolve) => server.close(resolve));
+      server.closeIdleConnections();
+      destroyUndispatched();
+      return socketsClosed;
+    };
+    ownership.adopt('listener', closeSockets);
     Object.assign(server, { headersTimeout: TIMEOUTS.headersTimeout, requestTimeout: TIMEOUTS.requestTimeout, keepAliveTimeout: TIMEOUTS.keepAliveTimeout, maxHeadersCount: MAX_HEADERS_COUNT });
     await new Promise((resolve, reject) => {
       server.once('error', reject);
@@ -583,15 +612,15 @@ export async function startSellerHost(options) {
     // Unfinished context rows are swept again while the host runs, one sweep at a time, and the units of purchases whose session has ended
     // or been abandoned are given back. A sweep that cannot finish a row records its cause on that row and a later sweep tries again, so a
     // failed pass has nothing more to report here.
-    let sweeping = null;
     const sweepTimer = setInterval(() => {
       sweeping ??= admission.sweep({ startup: false }).catch(() => {}).then(() => capacity.releaseTerminalAllocations(keepPaidJobOpen)).catch(() => {})
         .finally(() => { sweeping = null; });
     }, SWEEP_INTERVAL_MS).unref();
+    ownership.adopt('sweep', () => clearInterval(sweepTimer));
     // The serving window of close(): resolves at once when no dispatched request is active or owes a response, and otherwise at the first
     // moment both are empty or after one request deadline, whichever comes first.
     const servingWindow = () => new Promise((resolve) => {
-      if (active.size === 0 && owed.size === 0) { resolve(); return; }
+      if (ownership.trackedCount() === 0 && owed.size === 0) { resolve(); return; }
       const deadline = setTimeout(() => { windowIdle = null; resolve(); }, TIMEOUTS.requestTimeout);
       deadline.unref();
       windowIdle = () => { windowIdle = null; clearTimeout(deadline); resolve(); };
@@ -601,12 +630,15 @@ export async function startSellerHost(options) {
     // while the listener keeps serving: a retained context or purchase stage
     // still reaches its outcome while dispatched work holds the serving window
     // open (at most one request deadline; an idle host closes at once). Then
-    // it stops accepting, waits for the requests in progress, the provider
-    // work and the sweep still running, closes the journal and the agent state
-    // they write to, and releases the state lock. A context step already
-    // admitted runs to its own outcome or deadline. With the production wallet
-    // session it first ends the payment-evidence approvals the operator has
-    // not answered and refuses new payment-evidence signatures.
+    // it stops accepting, waits for the requests in progress, stops the
+    // provider work, the sweep and the readbacks and waits for them, and
+    // closes the listener, the discovery publisher, the agent, the store and
+    // the wallet session, newest first, before it releases the state lock. A
+    // context step already admitted runs to its own outcome or deadline. With
+    // the production wallet session it first ends the payment-evidence
+    // approvals the operator has not answered and refuses new payment-evidence
+    // signatures. A closer that fails keeps the state lock: close() then
+    // rejects with an AggregateError whose `pending` names what is still held.
     const close = () => closing ??= (async () => {
       stopping = true;
       // A payment-evidence approval the operator has not answered would hold the request drain below; it ends here, and from now
@@ -615,33 +647,17 @@ export async function startSellerHost(options) {
       clearInterval(sweepTimer);
       await servingWindow();
       closingGate = true;
-      const socketsClosed = new Promise((resolve) => server.close(resolve));
-      server.closeIdleConnections();
-      destroyUndispatched();
+      closeSockets();
       // Drain accepted requests with their real outcomes before stopping the
       // capability work they may still depend on: a readback that completes
       // inside its deadline is answered and journaled, not turned into a
       // shutdown-induced uncertain effect. A readback past its deadline has
       // already answered uncertain, so this wait stays bounded. No request
-      // joins the set once the gate is closed.
-      await Promise.allSettled([...active]);
-      // No request is left to start a provider step, so none starts from here on.
-      contextWork.stop();
-      // Only now stop the underlying native work, then wait for it: a
-      // capability that honours the signal stops early; one that does not
-      // keeps ownership until it finishes.
-      shutdown.abort();
-      // Provider work outlives its answer when the attempt's deadline sent it; its checkpoint persistence still writes to the stores.
-      await Promise.allSettled([sweeping, contextWork.drain()]);
-      await artifact.drain();
-      // A connection that became idle while its last response was written is
-      // swept here; the first sweep could only see it still busy. Any
-      // connection with nothing left to answer is destroyed, so it cannot
-      // hold server.close() open.
-      server.closeIdleConnections();
-      destroyUndispatched();
-      await socketsClosed;
-      await release();
+      // is tracked once the gate is closed.
+      await ownership.settled();
+      // A failure here is the host-work closer's own, which release() reports with the lock kept.
+      await stopHostWork().catch(() => {});
+      await ownership.release();
     })();
     return Object.freeze({
       url: `${listenerPolicy.mode === 'tls' ? 'https' : 'http'}://${listenerPolicy.host.includes(':') ? `[${listenerPolicy.host}]` : listenerPolicy.host}:${server.address().port}`,
@@ -652,17 +668,14 @@ export async function startSellerHost(options) {
       close,
     });
   } catch (error) {
-    try { await release(); }
-    catch (cleanupError) {
-      // Attach the cleanup failure only where the startup error can carry it;
-      // otherwise the original cause must survive as an AggregateError cause.
-      if (error !== null && (typeof error === 'object' || typeof error === 'function')) {
-        try { Object.defineProperty(error, 'cleanupError', { value: cleanupError }); }
-        catch { throw new AggregateError([cleanupError], 'seller host startup failed', { cause: error }); }
-      } else {
-        throw new AggregateError([cleanupError], 'seller host startup failed', { cause: error });
-      }
+    stopping = true;
+    shutdown.abort();
+    // The lock was refused or failed: nothing but the stages is open, and nothing is held.
+    if (ownership === null) {
+      try { await stages.close(); } catch (closeError) { throw new AggregateError([closeError], 'seller host startup failed', { cause: error }); }
+      throw error;
     }
+    await ownership.release().catch((cleanupError) => { throw hostStartUnsettled(error, cleanupError); });
     throw error;
   }
 }

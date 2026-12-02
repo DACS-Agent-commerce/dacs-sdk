@@ -57,8 +57,16 @@ test('host close reports filesystem lock-release failure after attempting cleanu
 test('startup failure remains the original cause when cleanup also fails',async t=>{
  let directory;const original=new Error('TEST startup handler failure');
  const f=await fixture(t,{wrap:()=>{chmodSync(directory,0o500);throw original;}});directory=f.dataDirectory;
- try{await assert.rejects(f.start(),error=>error===original&&error.cleanupError?.errors.some(e=>e.code==='EACCES'));}
- finally{await chmod(directory,0o700);}
+ try{
+  await assert.rejects(f.start(),error=>{
+   assert.equal(error.code,'host_start_unsettled','the start is reported unsettled');
+   assert.equal(error.cause,original,'the original startup error stays the cause');
+   assert.ok(error.errors.some(e=>e.code==='EACCES'),'the lock release failure is reported');
+   assert.deepEqual(error.pending,['state-lock'],'the state lock is what stays held');
+   assert.equal(Object.hasOwn(original,'cleanupError'),false,'the startup error is not changed');
+   return true;
+  });
+ }finally{await chmod(directory,0o700);}
 });
 
 test('a frozen startup failure is kept as the aggregate cause when cleanup also fails',async t=>{
@@ -67,8 +75,10 @@ test('a frozen startup failure is kept as the aggregate cause when cleanup also 
  try{
   await assert.rejects(f.start(),error=>{
    assert.ok(error instanceof AggregateError,'the frozen cause is carried by an aggregate error');
+   assert.equal(error.code,'host_start_unsettled');
    assert.equal(error.cause,original,'the original startup error stays the cause');
-   assert.ok(error.errors.some(e=>e.errors?.some(n=>n.code==='EACCES')),'the cleanup failure is reported');
+   assert.ok(error.errors.some(e=>e.code==='EACCES'),'the cleanup failure is reported');
+   assert.deepEqual(error.pending,['state-lock']);
    return true;
   });
  }finally{await chmod(directory,0o700);}
