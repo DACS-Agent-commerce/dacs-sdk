@@ -345,8 +345,8 @@ const withinConfirmationBound=(validity)=>{try{return Buffer.byteLength(JSON.str
  * the transaction the line records, so a line whose sync failed can be retried. Through confirm, a repeat after a
  * confirmation that answered true is false, since the write is no longer prepared.
  * approve.approvedCreateRequests lists the recorded approvals of the deciding approvals, when they have them: the manual approval's in
- * manual mode; in policy mode the policy's and the manual approval's (which decides every Listing), so a Listing resume needs a manual
- * approval that records its answers. approve.releaseUnsent(request) releases the open sign lines of exactly that request: the
+ * manual mode; in policy mode the policy's and the manual approval's (which decides every Listing), so in policy mode a Listing needs a manual
+ * approval that records its answers (one that keeps no record is refused approval_refused, reason listing-answer-not-recorded, before it is asked). approve.releaseUnsent(request) releases the open sign lines of exactly that request: the
  * deciding approval's own (policy in policy mode, else manual), when it has it; a manual answer opens no sign line.
  * approve.retained = {prepare, open, reopen, confirm, settle, revocationGeneration} is the lifecycle of a payment-evidence SettlementEvidence
  * write whose exact bytes the caller retains for replay. The request is one of two kinds, each with exactly its own
@@ -374,6 +374,8 @@ export function composeSellerApproval({mode,policy,manual}){
     if(previous)await policy.settle(previous,'released','replaced');
     const kind=request?.content?.artifactKind,requestBytes=JSON.stringify(request);
     if(mode!=='policy'||kind==='Listing'){
+      // A Listing the manual approval answers must be resumable later, which needs its answer recorded: one it keeps no record of is refused unasked.
+      if(mode==='policy'&&typeof manual?.approvedCreateRequests!=='function')throw approvalRefusal('listing-answer-not-recorded');
       if((await manual(JSON.parse(requestBytes)))!==true||JSON.stringify(request)!==requestBytes)return false;
       freezeRequest(request);return true;
     }
