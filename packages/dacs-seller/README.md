@@ -778,6 +778,10 @@ protects it from one client. Put a proxy with a per-client limiter in front of t
   `approval_bytes_mismatch`) but only names the request: the resume asks for a new approval of
   it (a new `APPROVE` or policy decision in the ledger), and without one answers `503
   seller_stopped` with cause `approval_required`, nothing registered.
+  Startup and resume reconcile open policy approvals against authenticated
+  inclusion of their retained CREATE's hash. Inclusion records one spent
+  completion, including after a crash before the send's completion was saved;
+  unreadable or uncertain inclusion keeps the approval held. Recovery sends nothing.
 - Without the next option, a Deliverable CREATE the capability signed but did
   not broadcast (or that the node dropped) reads back as a plain absence, and the
   order stays held: only the capability's own journal could send it again.

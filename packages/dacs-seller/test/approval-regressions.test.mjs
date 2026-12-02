@@ -23,6 +23,39 @@ async function fixture(t,resolvePurchase=()=>null,{limits={},ledgerRetryMs}={}){
  return {p:policyFor(),policyFor,evidencePath,settings,read:async()=>parsePolicyLedger(await readFile(evidencePath,'utf8'))};
 }
 
+for(const held of [false,true])test(`restart settles included policy approvals once and keeps unreadable inclusion held (${held})`,async t=>{
+ const f=await fixture(t,held?unpaid:purchase),r=requestFor({artifactKind:held?'FinalityCommitmentRecord':'Deliverable'});
+ const a=composeSellerApproval({mode:'policy',policy:f.p,manual:()=>true});
+ assert.equal(await a(r),true);
+ const restarted=f.policyFor(),again=composeSellerApproval({mode:'policy',policy:restarted,manual:()=>true});
+ for(const included of [async()=>false,async()=>{throw new Error('TEST inclusion unavailable');}]){
+  assert.equal((await restarted.reconcile(included)).held.length,1);
+  assert.equal((await f.read()).rows.find(row=>row.signAuthorized).outcome,null);
+ }
+ let reads=0;
+ const included=async request=>{reads++;assert.deepEqual(request,r);return true;};
+ await Promise.all([again.reconcile(included),again.reconcile(included)]);
+ assert.equal(reads,1,'only the first fresh ledger read needs inclusion');
+ const ledger=await f.read(),row=ledger.rows.find(entry=>entry.signAuthorized);
+ assert.equal(row.outcome,'spent');
+ assert.equal(heldPolicyBudget(ledger.rows,T0).writes,1);
+ assert.equal(heldPolicyBudget(ledger.rows,T0+3_600_001).writes,0);
+ const completions=(await readFile(f.evidencePath,'utf8')).trim().split('\n').map(JSON.parse).filter(line=>line.outcome==='spent');
+ assert.equal(completions.length,1);
+ if(held)assert.equal(completions[0].attemptId,row.attemptId);
+});
+
+test('resume reconciliation settles an included approval still owned by the current process and leaves uncertain ones held',async t=>{
+ const f=await fixture(t,purchase),r=requestFor();
+ assert.equal(await f.p.prepare(r),true);
+ await f.p.reconcile(async()=>false);
+ assert.equal((await f.read()).rows.find(row=>row.signAuthorized).outcome,null);
+ await f.p.reconcile(async()=>true);
+ assert.equal((await f.read()).rows.find(row=>row.signAuthorized).outcome,'spent');
+ await f.p.settle(r,'spent');
+ assert.equal((await readFile(f.evidencePath,'utf8')).split('\n').filter(line=>line.includes('"outcome":"spent"')).length,1);
+});
+
 test('C-1 real asynchronous seller resolver completes a manually approved unknown Vet',async t=>{
  const f=await fixture(t,sellerRecordsPurchaseResolver({sessionOf:()=>null}));let prompts=0;
  const a=composeSellerApproval({mode:'policy',policy:f.p,manual:()=>{prompts++;return true;}}),r=requestFor({artifactKind:'CompositeVerificationRecord'});

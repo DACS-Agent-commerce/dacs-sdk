@@ -37,7 +37,7 @@ export const refusedBeforeRegister = (error) => beforeRegister.has(error);
  * pass the transport proved included is spent; one whose send is uncertain stays held.
  * Resolves what the passive readback (`observe`) resolves. Every refusal before the pass is thrown with its `code`
  * (kit_operation_guard_off, invalid, not-authorized, explicit_resume_mismatch, not_resumable, rejected, indeterminate, approval_bytes_mismatch, approval_required (no new approval was given), deployment_unqualified,
- * resume_not_eligible with `eligibility`) and sends nothing (a new approval it asked for is recorded in the approval ledger); the eligibility read's own rejection, the lock's, the pass's and
+ * resume_not_eligible with `eligibility`) and sends nothing (approval decisions and recovered completions may be recorded in the approval ledger); the eligibility read's own rejection, the lock's, the pass's and
  * the reopen's errors pass through unchanged.
  */
 export async function resumeRetainedCreate(anchor, request = {}) {
@@ -55,6 +55,7 @@ async function resumeOnce(anchor, { logicalAddress, artifactKind, explicit, curr
   if (!action && (explicit !== LISTING_RESUME_ACTION || artifactKind !== 'Listing')) refuse('not-authorized', 'only an explicit resume may send a retained CREATE again; nothing was read or sent');
   if (action && (!resumeRouteKinds(explicit.path).includes(artifactKind) || String(logicalAddress).split(':')[2] !== explicit.jobId)) refuse('explicit_resume_mismatch', 'the explicit resume names another route or job; nothing was read or sent');
   const underLocks = () => anchor.underPublicationLocks(logicalAddress, async () => {
+    await anchor.reconcileApprovals?.();
     const retained = await resumableRow(anchor, logicalAddress, artifactKind);
     const operation = { operationId: anchor.keyFor(logicalAddress), lane: nativeWalletLaneKey(anchor.pins, anchor.owner) };
     const hash = await anchor.retainedHash(retained.input, retained), projection = hash ? await anchor.publicProjection(hash) : null;
@@ -122,19 +123,32 @@ async function assertApprovedCreate(anchor, retained, projection) {
   if (typeof anchor.approvedCreateRequests !== 'function') mismatch('this seller has no record of approved CREATE requests');
   let approved;
   try { approved = await anchor.approvedCreateRequests(); } catch (cause) { mismatch('the recorded approvals cannot be read', cause); }
-  const { content } = projection, create = content.data[1], metadata = create.metadata ?? {};
-  // A Listing belongs to no job: its request names `listing:<listingId>` as the publication does.
-  const jobId = anchor.createBinding(projection).jobId ?? `listing:${retained.input.artifact.listingId}`;
-  const matches = approved.filter(({ request }) => {
-    const c = request.content;
-    return request.method === 'sendTransaction' && c.artifactKind === retained.input.artifactKind && c.jobId === jobId
-      && c.logicalAddress === retained.input.logicalAddress && c.owner === anchor.claim && c.wallet === anchor.owner && c.programName === create.programName
-      && c.contentHash === metadata.contentHash && c.envelopeHash === metadata.envelopeHash && c.exactStorageBytes === JSON.stringify(create.data)
-      && canonicalize(c.deliveryBinding ?? null) === canonicalize(metadata.deliveryBinding ?? null) && signedContentDebitOs(content, request) !== null;
-  });
+  const matches = approved.filter(({ request }) => approvedRequestMatches(anchor, request, retained, projection));
   if (matches.length === 0) mismatch('no recorded approval is of exactly this signed CREATE and its fees');
   if (new Set(matches.map(({ approvalHash }) => approvalHash)).size !== 1) mismatch('the recorded approvals of this signed CREATE differ');
   return matches[0].request;
+}
+
+function approvedRequestMatches(anchor, request, retained, projection) {
+  const { content } = projection, create = content.data[1], metadata = create.metadata ?? {}, c = request.content;
+  // A Listing belongs to no job: its request names `listing:<listingId>` as the publication does.
+  const jobId = anchor.createBinding(projection).jobId ?? `listing:${retained.input.artifact.listingId}`;
+  return request.method === 'sendTransaction' && c.artifactKind === retained.input.artifactKind && c.jobId === jobId
+      && c.logicalAddress === retained.input.logicalAddress && c.owner === anchor.claim && c.wallet === anchor.owner && c.programName === create.programName
+      && c.contentHash === metadata.contentHash && c.envelopeHash === metadata.envelopeHash && c.exactStorageBytes === JSON.stringify(create.data)
+      && canonicalize(c.deliveryBinding ?? null) === canonicalize(metadata.deliveryBinding ?? null) && signedContentDebitOs(content, request) !== null;
+}
+
+/** Proves an approval's retained CREATE included, without sending or trusting a saved success. Unreadable evidence rejects. */
+export async function retainedApprovalIncluded(anchor, request) {
+  const { logicalAddress, artifactKind } = request.content;
+  if (!anchor.kinds.has(artifactKind)) return false;
+  const retained = await anchor.journal.get(anchor.keyFor(logicalAddress));
+  if (retained?.input?.logicalAddress !== logicalAddress || retained.input.writer !== anchor.claim || retained.input.artifactKind !== artifactKind) return false;
+  const hash = await anchor.retainedHash(retained.input, retained), projection = hash ? await anchor.publicProjection(hash) : null;
+  if (!projection || !anchor.projectionAuthentic(projection, { transactionRef: { value: hash } })
+    || !approvedRequestMatches(anchor, request, retained, projection)) return false;
+  return includedProof({ writeProof: await anchor.observeSource(hash, projection) }, hash) !== undefined;
 }
 
 /** The anchor's passive `withheldCreates({ jobId })`, over resumeRetainedCreate's parts: the job's unverified retained CREATEs (by their
