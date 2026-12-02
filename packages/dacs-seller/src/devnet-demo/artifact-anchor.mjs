@@ -189,7 +189,7 @@ export function createDevnetDemoArtifactAnchor(options) {
 // answers stopped, a read stays readback only and starts no resend; a TypeError without it.
 // options.qualify: the seller composition's node qualification step ({phase}). Publish and
 // the recovery resend await it as a preflight; the effect gate checks again inside each pass.
-// options.withheldReopen: the wallet's {register, reopen, eligibility}, reached only by resumeRetained; a TypeError without them. options.approvedCreateRequests: () => the recorded approved CREATE requests, without which a job's resume refuses.
+// options.withheldReopen: the wallet's {register, reopen, eligibility}, reached only by resumeRetained; a TypeError without them. options.approvedCreateRequests: () => the recorded approved CREATE requests, without which a job's resume refuses; a job's resume asks the wallet view's approveRecorded for a new approval of the matching one.
 function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,signer,buyerAccess=null,now=()=>Date.now(),vetMode:vetModeOption,binding,observeIdentity,runCreate,stopped,qualify,withheldReopen,approvedCreateRequests=null},ports={}) {
   const vetMode=sellerFulfilmentVetModeOf(vetModeOption);
   if(vetMode===null) throw new TypeError('unsupported Vet mode');
@@ -246,6 +246,7 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
   const scopeConflict=(address,retained,input)=>{refusalProof('immutable-scope-conflict',address,retained.inputHash,exactHash(input));fail('conflict','immutable demo artifact intent differs');};
   const snapshot=async()=>publicationSnapshot(await sourceCapability.journal.entries(),await journal.entries());
   const signedNothing=async(address,row)=>(await snapshot()).classify(address,row)==='unsigned';
+  const retainedValidInVetMode=(retained)=>retained.input.artifactKind!=='CompositeVerificationRecord'||artifactValid(retained.input.artifactKind,retained.input.artifact,claim,retained.input.verifier??claim,vetMode);
 
   async function accountNonceSnapshot() {
     let response;
@@ -681,9 +682,8 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
       if(!retained) return proofOfNoIntent?noIntentAbsence(logicalAddress):{status:'absent',reason:'no seller-owned demo CREATE intent'};
       if(retained.input?.artifactKind!==artifactKind || retained.input?.writer!==writer || retained.input?.logicalAddress!==logicalAddress){refusalProof('immutable-scope-conflict',logicalAddress,retained.inputHash);return {status:'rejected',reason:'retained demo CREATE scope differs'};}
       authorizeRetained(retained);
-      // After the access check and before any proof, readback or recovery send, a retained Vet record is held to
-      // this anchor's own mode: an intent kept under the other mode is refused, never read, resent or proven unsigned.
-      if(artifactKind==='CompositeVerificationRecord'&&!artifactValid(artifactKind,retained.input.artifact,writer,retained.input.verifier??writer,vetMode)) return {status:'rejected',reason:'retained demo CREATE is not valid in this anchor\'s Vet mode'};
+      // After the access check, before any proof, readback or send: a Vet intent kept under the other mode is refused, never read, resent, resumed or proven unsigned.
+      if(!retainedValidInVetMode(retained)) return {status:'rejected',reason:'retained demo CREATE is not valid in this anchor\'s Vet mode'};
       // As read: only an exact 'closing' row reads as the proven absence (the
       // context route resumes a step a shutdown cut only from that proof).
       if(await signedNothing(logicalAddress,retained)) return provenUnsignedAbsence(retained.stage==='closing'?CLOSING_ABSENT:UNSIGNED_ABSENT);
@@ -756,7 +756,7 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
     if(cacheable&&verdict==='invalid') immutable.delete(cacheKey);
     return verdict;
   }
-  const resumeParts={journal,keyFor,claim,owner,pins:sourceCapability.pins,kinds,signRpc,underPublicationLocks,authorizeRetained,signedNothing,retainedHash,publicProjection,projectionAuthentic,createBinding,qualify,withheldReopen,runCreate,lane:SELLER_WALLET_LANE,observe,lateWriteWatch,now,approvedCreateRequests};
+  const resumeParts={journal,sourceJournal:sourceCapability.journal,keyFor,claim,owner,pins:sourceCapability.pins,kinds,signRpc,underPublicationLocks,authorizeRetained,retainedValidInVetMode,signedNothing,retainedHash,publicProjection,projectionAuthentic,createBinding,qualify,withheldReopen,runCreate,lane:SELLER_WALLET_LANE,observe,lateWriteWatch,now,approvedCreateRequests,approveRecorded:wallet.approveRecorded,approvalQueue:(work)=>journal.withWalletLock(approvalQueueKey,work)};
   return Object.freeze({source:'dacs-devnet-demo-native-artifacts/v1',authority:sourceCapability.demoArtifactPublication.authority,writer:claim,vetMode,publish,read,readRetained,retainedSignedCreate,hasIntent,verifyReceipt,
     resumeRetained:(request)=>resumeRetainedCreate(resumeParts,request),withheldCreates:(request)=>withheldCreatesOf(resumeParts,request)});
 }

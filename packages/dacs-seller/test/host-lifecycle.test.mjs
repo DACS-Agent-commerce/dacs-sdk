@@ -219,9 +219,41 @@ test('host issues no session challenge once close has begun',async t=>{
  const closing=host.close();
  try{
   const {hostBuyer}=await import('./helpers/host-context-client.mjs');
-  await assert.rejects((await hostBuyer(host,f.config.listing,{jobId:request.transportIdentity.jobId})).challenge(),'a challenge request after close has begun is not served');
+  // The listener still serves while a dispatched request holds the serving window open, and answers a new challenge with a signed refusal.
+  const jobId=request.transportIdentity.jobId,challenges=()=>{
+   const db=new Database(join(f.dataDirectory,'transport','transport.sqlite'),{readonly:true});
+   try{return db.prepare('SELECT count(*) AS n FROM kit_challenges').get().n;}finally{db.close();}
+  };
+  const before=challenges(),answer=await (await hostBuyer(host,f.config.listing,{jobId})).challenge();
+  assert.deepEqual([answer.status,answer.signed,answer.body.error],[503,true,'seller_not_ready'],answer.text);
+  assert.equal(challenges(),before,'no challenge was issued after close began');
  }finally{release.resolve();}
  await pending;await closing;
+});
+
+test('while close waits for a dispatched request, a connection that carried a request stays usable and one that sent none is destroyed',async t=>{
+ const entered=defer(),release=defer();
+ const f=await fixture(t,{wrap:agent=>({...agent,receiveProposal:async request=>{entered.resolve();await release.promise;return agent.receiveProposal(request);}})}),host=await f.start();
+ const port=Number(new URL(host.url).port),get=`GET ${DACS_SELLER_DISCOVERY_PATH} HTTP/1.1\r\nHost: ${LISTING_AUTHORITY}\r\n\r\n`;
+ const kept=connect({host:'127.0.0.1',port}),silent=connect({host:'127.0.0.1',port}),chunks=[];
+ kept.on('data',chunk=>chunks.push(chunk));kept.on('error',()=>{});silent.on('error',()=>{});
+ try{
+  await Promise.all([once(kept,'connect'),once(silent,'connect')]);
+  kept.write(get);
+  while(!Buffer.concat(chunks).toString().includes('\r\n\r\n'))await new Promise(resolve=>setImmediate(resolve));
+  assert.match(Buffer.concat(chunks).toString(),/^HTTP\/1\.1 200 /);
+  const request=await f.proposal(host),pending=f.client(host,request).propose(request).catch(error=>error);
+  await entered.promise;
+  const silentClosed=once(silent,'close'),closing=host.close();
+  await silentClosed;
+  assert.equal(kept.destroyed,false,'the connection that carried a request is kept while the window is open');
+  chunks.length=0;
+  kept.write(get);
+  while(!Buffer.concat(chunks).toString().includes('\r\n\r\n'))await new Promise(resolve=>setImmediate(resolve));
+  assert.match(Buffer.concat(chunks).toString(),/^HTTP\/1\.1 200 /,'and it still answers');
+  release.resolve();
+  await pending;await closing;
+ }finally{release.resolve();kept.destroy();silent.destroy();}
 });
 
 test('host close closes an idle keep-alive connection instead of waiting for its expiry',async t=>{
