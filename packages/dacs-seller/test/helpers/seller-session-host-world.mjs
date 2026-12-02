@@ -570,7 +570,8 @@ async function jobDriver({ host, listing, signer, now, port, anchored, payments,
  *   with a TypeError when its row is missing or changed under it.
  * A job step the host refuses rejects with an Error whose `answer` is the refused HTTP answer, `{ status, body }`.
  * `now` is the host's clock. The port's clock is fixed at `now()`'s first reading, so moving `now` moves only the host's clock and
- * leaves the session pass deadline alone. `readDeploymentEvidence` goes to the port; `receiptFeeCeilings` and
+ * leaves the session pass deadline alone, unless `movingPortClock` is true: then the port reads `now` at every call, for a caller
+ * whose deployment evidence reader moves with the same clock. `readDeploymentEvidence` goes to the port; `receiptFeeCeilings` and
  * `afterPaymentObservation` go to the host unchanged, `null` included. `files` (`{ dataDirectory, vetDirectory, journalMode }`)
  * reopens a host over directories an earlier world left, `approval(dataDirectory)` answers `{ approve, approvalMode }` in place of
  * the policy double, `anchored` is the buyer's anchored Agreements and `railAuthority` the host's rail authority, each kept by a
@@ -579,7 +580,7 @@ async function jobDriver({ host, listing, signer, now, port, anchored, payments,
  * and the node watch, also after a start that failed, and then holds the client's purchases again.
  */
 export async function createSellerSessionHostWorld(t, { now = () => T0, node = replayNode(), readDeploymentEvidence, trace = true, afterPaymentObservation = null,
-  receiptFeeCeilings = HOST_RECEIPT_FEE_CEILINGS, files = null, approval = null, anchored = new Map(), railAuthority = railSteward().railAuthority() } = {}) {
+  receiptFeeCeilings = HOST_RECEIPT_FEE_CEILINGS, movingPortClock = false, files = null, approval = null, anchored = new Map(), railAuthority = railSteward().railAuthority() } = {}) {
   const publishTrace = trace === true ? createPublishTrace() : trace;
   let host = null, port = null, vetStore = null, holds = null, addresses = null, replies = null, unwatch = () => {}, unregisterPayments = () => {}, closing = null;
   const close = () => closing ??= (async () => {
@@ -605,7 +606,7 @@ export async function createSellerSessionHostWorld(t, { now = () => T0, node = r
   const buyerAccess = createOperatorBuyerAccess({ openBuyerAccess: false, custodyBuyer: buyer.claim, buyerForJob: () => buyer.address });
   const chosen = approval?.(dataDirectory) ?? { approve: sellerApproval(), approvalMode: 'policy' };
   const portNow = now();
-  const options = await portOptions(node, async () => keyRecordBytes(), { approve: publishTrace.approval(chosen.approve), approvalMode: chosen.approvalMode, clock: { now: () => portNow }, readDeploymentEvidence,
+  const options = await portOptions(node, async () => keyRecordBytes(), { approve: publishTrace.approval(chosen.approve), approvalMode: chosen.approvalMode, clock: movingPortClock ? { now } : { now: () => portNow }, readDeploymentEvidence,
     buyerAccess, participantImplementations, publications: publicationsWithEvidence(), journalMode });
   const { signer } = options;
   port = createSellerWalletSession(options);
