@@ -40,6 +40,7 @@ import { createSellerDurableState } from './seller-durable-state.mjs';
 import { agentEffectOperation, createAgentEffectSigner } from './agent-effect-signer.mjs';
 import { COSIGNATURE_ANSWER, createCosignatureAnswer } from './cosignature-answer.mjs';
 import { effectBoundaryBinding } from './effect-boundary.mjs';
+import { isResumeAnswer, refuseResume, resumeRequired, resumeRouteKinds, resumeRouteOf, runExplicitResume } from './explicit-resume.mjs';
 import { DEFAULT_SELLER_MAX_JOBS } from './seller-capacity-defaults.mjs';
 import { NATIVE_PAYMENT_EVIDENCE, nativePaymentEvidenceConfig, checkNativePaymentEvidence } from './native-payment-evidence-consumer.mjs';
 import { isPaymentEvidenceWalletJournalPair, paymentEvidenceWalletJournalOf } from './payment-evidence-wallet-journal.mjs';
@@ -99,9 +100,11 @@ export const isFinalPaymentAnswer = (answer) => ['delivered', 'delivery-ready'].
  * its status; any other failure is uncertain. A release needs `retained:
  * false`, proof that no work of exactly this command is kept. A recovery
  * settles only what the store accepts (completion, or a proposal/payment retry
- * or release), and under an expired delegation only completion. */
+ * or release), and under an expired delegation only completion. A resume answer
+ * (isResumeAnswer), checked first, is sent as itself and keeps its attempt open. */
 export function transportOutcome(path, result = {}, { retained = true, recovering = false, readOnly = false, resumed = false } = {}) {
   const { answer, error, held, cause = error } = result;
+  if (isResumeAnswer(error)) return { disposition: 'refused', status: 503, value: { error: error.code, message: error.message, cause: error.cause }, settle: true, retry: false, noEffect: false };
   const failed = Object.hasOwn(result, 'error');
   const payment = path === '/dacs/v1/payments', proposal = path === '/dacs/v1/agreements/proposals', bundle = BUNDLE_PATHS.has(path);
   const refusal = error instanceof SellerAgentError && NO_EFFECT_CODES.has(error.code);
@@ -594,6 +597,27 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
   // session must still give `expected`), asked last before the CREATE is signed and before each transmission.
   const jobCreatePass = (jobId, expected, revisionOf) => ({ operationClass: 'job-create', currentAuthorization: currentAuthorizationFor({ held: heldFor(jobId),
     revision: { expected, current: () => { const session = durable?.loadSession(jobId) ?? sessions.get(jobId); return session ? revisionOf(session) : null; } } }) });
+  // The commitment CREATE's pass: bound to the job's Agreement hash.
+  const commitmentCreatePass = (jobId, session) => jobCreatePass(jobId, session.agreementHash, (current) => current.agreementHash);
+  // A request's explicit resume (`admitResume`) handed to the execution running now, `{ path, admit, check, used }`, or null.
+  const resumeAdmission = new AsyncLocalStorage();
+  const admissionFor = (path, admitResume, check) => (admitResume ? { path, admit: admitResume, check, used: false } : null);
+  // With an unused resume for one of `paths`, sends the withheld CREATE once (runExplicitResume); else resolves null.
+  async function resumeWithheldCreate({ paths, logicalAddress, artifactKind, currentAuthorization }) {
+    const admission = resumeAdmission.getStore();
+    if (!admission || admission.used || !paths.has(admission.path)) return null;
+    admission.used = true;
+    const authorized = () => { admission.check(); return currentAuthorization(); };
+    return runExplicitResume({ currentAuthorization: authorized, admit: admission.admit,
+      resume: (action) => nativeArtifactAnchor.resumeRetained({ logicalAddress, artifactKind, explicit: action, currentAuthorization: authorized }) });
+  }
+  // The withheld answer for an unfinished result of a resume route that used no resume while the job holds such a withheld CREATE.
+  async function withheldAnswer(path, jobId, result, admission) {
+    const kinds = resumeRouteKinds(path), finished = Object.hasOwn(result, 'answer') && !isPendingPaymentAnswer(result.answer);
+    if (kinds.length === 0 || admission?.used || finished || isResumeAnswer(result.error)) return result;
+    try { return (await nativeArtifactAnchor.withheldCreates({ jobId })).some((candidate) => kinds.includes(candidate.artifactKind)) ? { error: resumeRequired() } : result; }
+    catch { return result; }
+  }
   // The restart read of a Deliverable this seller submitted: a CREATE it kept that
   // is still pending is sent again (the original bytes, once) only while heldFor's
   // check, asked right before the send, still holds. Any other read is passive.
@@ -636,17 +660,19 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
   // An authenticated transport command hands in its reservation's checks: it
   // is checked inside the job fence before restore or work. A pending
   // reservation is settled there; a cached refresh only checks authority.
-  const recoveryCall = (fn, before) => durable ? (input, { transport } = {}) => durable.withJob(input?.transportIdentity?.jobId ?? input?.jobId, async (session) => {
+  const recoveryCall = (fn, before) => durable ? (input, { transport, admitResume } = {}) => durable.withJob(input?.transportIdentity?.jobId ?? input?.jobId, async (session) => {
     transport?.check();
     const jobId = input?.transportIdentity?.jobId ?? input?.jobId;
     const early=before?await before(session,jobId):undefined;if(early!==undefined)return early;
     sessions.delete(jobId);
     await restore(session);
     if (!transport) return fn(input);
-    let result, failed = false;
-    try { transport.check();const answer=await transportAuthority.run(transport,()=>fn(input,{transport}));transport.check();result={answer}; } catch (error) { failed = true; result = { error }; }
+    const admission = admissionFor(transport.path, admitResume, () => transport.check());
+    let result;
+    try { transport.check();const answer=await resumeAdmission.run(admission,()=>transportAuthority.run(transport,()=>fn(input,{transport})));transport.check();result={answer}; } catch (error) { result = { error }; }
+    result = await withheldAnswer(transport.path, jobId, result, admission);
     await transport.settle?.(transportOutcome(transport.path, result, { retained: retainedWork(transport.path, jobId) }));
-    if (failed) throw result.error;
+    if (Object.hasOwn(result, 'error')) throw result.error;
     return result.answer;
   }).catch((error) => {
     if (error?.code === 'seller_state_capacity') throw new SellerAgentError('peer_job_capacity', 'the seller has reached maxJobs; no new session was admitted', 503);
@@ -655,7 +681,8 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     // would have raised, not an uncertain outcome.
     if (error?.code === 'seller_state_job_invalid') throw new SellerAgentError('job_invalid', 'jobId is not canonical');
     throw error;
-  }) : async(input,{transport}={})=>{transport?.check();const answer=await fn(input,{transport});transport?.check();return answer;};
+  // Without durable job ownership there is no owned execution to use a resume proof in.
+  }) : async(input,{transport,admitResume}={})=>{if(admitResume)throw refuseResume(new SellerTransportError('explicit_resume_unavailable',409));transport?.check();const answer=await fn(input,{transport});transport?.check();return answer;};
 
   // A direct effect entry of the native profile asks the closed-bootstrap gate before any work, so that bypassing the HTTP routes cannot start
   // a purchase. With no gate given every entry is refused; a gate that throws or answers anything but null refuses with its own answer.
@@ -990,6 +1017,13 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     return Object.defineProperty(answer, COSIGNATURE_ANSWER, { value: Object.freeze({ jobId: session.jobId, operationId: op.operationId, send }) });
   }
 
+  // A signed state answer's read-only hint, `{ path, operationId, lane, hash }` of the job's one resumable withheld CREATE, or null.
+  async function resumeHint(identity) {
+    try {
+      const [one, ...more] = (await nativeArtifactAnchor.withheldCreates({ jobId: identity?.jobId })).filter((candidate) => resumeRouteOf(candidate.artifactKind) !== null);
+      return one && more.length === 0 ? { path: resumeRouteOf(one.artifactKind), operationId: one.operationId, lane: one.lane, hash: one.hash } : null;
+    } catch { return null; }
+  }
   function agreementState(identity) {
     assertSettlementCredit(identity?.jobId);
     // Read without replacing the object owned by a concurrent job operation.
@@ -1150,6 +1184,11 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
       session.signatureCommitmentAttempt = true;
     }
     if (!noLocalWrites) persist(session);
+    // An explicit resume this execution holds sends a withheld commitment CREATE, which the readback below reads; a refusal leaves here.
+    if (!noLocalWrites && nativeArtifactAnchor && session.commitmentPublishAsked && !session.commitment && !session.signatureCommitmentHeld) {
+      await resumeWithheldCreate({ paths: COMMITMENT_PATHS, logicalAddress: finalityCommitmentAddress(jobId), artifactKind: 'FinalityCommitmentRecord',
+        currentAuthorization: commitmentCreatePass(jobId, session).currentAuthorization });
+    }
     let finalized;
     let nativeCommitmentProjection;
     let readFailure;
@@ -1183,7 +1222,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
             session.commitmentPublishAsked = true;
             persist(session);
             const out=await nativeArtifactAnchor.publish({logicalAddress,artifact:commitmentRecord,artifactKind:'FinalityCommitmentRecord',authorize:heldFor(jobId),authorizeSigning:heldFor(jobId),
-              ...jobCreatePass(jobId,session.agreementHash,(current)=>current.agreementHash)});
+              ...commitmentCreatePass(jobId,session)});
             if(out.status!=='present') throw new Error(out.reason ?? 'native commitment publication is indeterminate');
             nativeCommitmentProjection=out.signedProjection;
             return {record:commitmentRecord,nativeAddress:out.receipt.nativeAddress,anchorTxRef:out.txRef,anchorReceipt:out.receipt};
@@ -1457,6 +1496,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     let answer;
     try { answer = await commit(input, options); }
     catch (error) {
+      if (isResumeAnswer(error)) throw error;
       if (readOnly || session.commitment || session.signatureCommitmentHeld) return failed(error);
       // An early attempt marker alone is no proof that its CREATE was sent: the proof of no intent decides.
       const unsigned = await provenUnsignedCommitment(request.jobId, early);
@@ -2357,6 +2397,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     admitSessionPresentation,
     receiveProposal: gated('receiveProposal', recoveryCall(receiveProposal)),
     agreementState,
+    resumeHint,
     commit: gated('commit', recoveryCall(commit)),
     // Reauthenticates cached transport answers without authorizing a new CREATE.
     readCommitment: recoveryCall(({jobId,signedProjection,signatureAgreement}) => commit({jobId,signedProjection}, {readbackOnly:true,signatureAgreement})),
@@ -2364,7 +2405,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     // transport hands in its store capabilities: claim, inside the job fence
     // before anything is restored or run, and settle, before the fence is
     // released. A trusted direct caller without them only gets the outcome.
-    reconcileTransport: durable ? ({ transport, ...input } = {}) => durable.withJob(input.request?.jobId, async (session) => {
+    reconcileTransport: durable ? ({ transport, admitResume, ...input } = {}) => durable.withJob(input.request?.jobId, async (session) => {
       const claimed=transport?.claim();
       const { path, jobId } = input.request, readOnly = input.readOnly === true || claimed?.live===false;
       let result;
@@ -2377,7 +2418,12 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
       if (modeProblem) result = { held: modeProblem };
       else if (path !== '/dacs/v1/agreements/proposals' && access && session && buyerAccessClosed(session, jobId)) {
         result = { held: await readIssued?.(jobId, { unknownOnly: true }) ? 'buyer_access_closed; issued unknown writes inspected read-only; retained outcome unchanged' : 'buyer_access_closed; no unknown issued write, nothing was read; retained outcome unchanged' };
-      } else { sessions.delete(jobId); await restore(session); result = await recoverTransport({ ...input, readOnly, transport:typeof claimed?.check==='function'?claimed:undefined }); }
+      } else {
+        sessions.delete(jobId); await restore(session);
+        // A live recovery runs with the request's explicit resume and the claim's check; a read-only one ignores it.
+        const recovery = typeof claimed?.check==='function'?claimed:undefined, admission = readOnly || !recovery ? null : admissionFor(path, admitResume, () => recovery.check());
+        result = await withheldAnswer(path, jobId, await resumeAdmission.run(admission, () => recoverTransport({ ...input, readOnly, transport: recovery })), admission);
+      }
       const outcome = transportOutcome(path, result, { retained: retainedWork(path, jobId), recovering: true, readOnly });
       if (outcome.settle) await transport?.settle(outcome);
       return outcome;

@@ -1,0 +1,65 @@
+// Unshipped test child: opens the commitment resume world of seller-resume-host-world.mjs over the data and Vet directories given
+// as the second and third arguments and the scripted node kept in the state file given as the fourth, runs MODE (the first
+// argument) and writes its report (JSON) to the file given as the fifth. The sixth is the JSON input of the mode. Modes:
+// - 'claim-then-die': the input is `{ kept, jobId, nonce }` (`kept` an earlier world's snapshot); sends the job's commitment request
+//   with an explicit resume proof of `nonce`, and is killed as the sync of the proof ledger's directory completes after the proof's
+//   file was linked there: the proof is durably used and nothing was registered yet. Exits 1 if it was never killed;
+// - 'host-stop': the input is `{ jobId }`; drives a new job to its commitment request with KILL written into the data directory as
+//   the node answers the commitment CREATE's first confirmTx, reports the answer the buyer then loses, the world's snapshot and the
+//   commitment's history, and is killed.
+import { mock } from 'node:test';
+import { readdirSync, writeFileSync } from 'node:fs';
+import { createRequire, syncBuiltinESMExports } from 'node:module';
+import { join } from 'node:path';
+import { finalityCommitmentAddress } from '@kynesyslabs/dacs';
+
+const [mode, dataDirectory, vetDirectory, stateFile, reportFile, inputText] = process.argv.slice(2);
+if (!['claim-then-die', 'host-stop'].includes(mode)) throw new TypeError(`unknown mode ${mode}`);
+const input = JSON.parse(inputText);
+const killNow = () => process.kill(process.pid, 'SIGKILL');
+const report = (value) => writeFileSync(reportFile, JSON.stringify(value));
+const PROOF_FILE = /^[0-9a-f]{64}$/;
+
+if (mode === 'claim-then-die') {
+  // The proof ledger publishes a proof's file, links it into place, then syncs the directory: the claim is durable once that sync completes.
+  const proofs = join(dataDirectory, 'resume-proofs'), promises = createRequire(import.meta.url)('node:fs/promises'), open = promises.open;
+  promises.open = async (path, ...rest) => {
+    const handle = await open(path, ...rest);
+    if (String(path) !== proofs) return handle;
+    const sync = handle.sync.bind(handle);
+    handle.sync = async () => {
+      await sync();
+      if (readdirSync(proofs).some((name) => PROOF_FILE.test(name))) killNow();
+    };
+    return handle;
+  };
+  syncBuiltinESMExports();
+}
+
+const { resumeHostWorld } = await import('./seller-resume-host-world.mjs');
+// The child is killed, so the world's cleanups never run: a test context whose after() keeps nothing.
+const context = { after() {}, mock };
+const files = { dataDirectory, vetDirectory };
+
+if (mode === 'claim-then-die') {
+  const r = await resumeHostWorld(context, { files, stateFile, kept: input.kept });
+  const answer = await r.commit(input.jobId, { resume: { nonce: input.nonce } });
+  report({ killed: false, answer: { status: answer.status, body: answer.body }, ledger: r.ledgerFiles() });
+  process.exit(1);
+}
+
+const r = await resumeHostWorld(context, { files, stateFile });
+const commitment = finalityCommitmentAddress(input.jobId);
+let stopped = false;
+r.world.addReply((row) => {
+  const call = row.body?.params?.[0];
+  if (!stopped && call?.extra === 'confirmTx' && call.data?.content?.data?.[1]?.metadata?.logicalAddress === commitment) {
+    stopped = true;
+    writeFileSync(join(dataDirectory, 'KILL'), '');
+  }
+  return undefined;
+});
+const answer = await r.commit(input.jobId);
+const states = await r.history(input.jobId).then((records) => records.map((record) => record.state), (error) => ({ error: error.message }));
+report({ stopped, answer: { status: answer.status, body: answer.body }, kept: r.snapshot(), states, effects: r.effects() });
+killNow();

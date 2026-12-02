@@ -86,7 +86,7 @@ const deferred = () => { let resolve; const promise = new Promise((done) => { re
  * - `payReads(predicate)`: `predicate(row)` is asked for each watched read with the request row the node answers
  *   (`{ url, body, headers, signal }`); the returned `unregister()` ends it;
  * - `approval(inner)` returns an approval double that appends `approve`, then calls `inner` and returns or throws what it
- *   does. It keeps `inner.retained` and `inner.confirm`, and has a `settle` only when `inner` has one: each call of it awaits
+ *   does. It keeps `inner.retained`, `inner.confirm` and `inner.approvedCreateRequests`, and has a `settle` only when `inner` has one: each call of it awaits
  *   `inner.settle` with the same arguments, then appends `settle`;
  * - `spySignatures(mocker)` (await it) appends `sign` after each transaction signature of a Node composition built after
  *   the call, through `spyTransactionSignatures`, and resolves that spy's list of signed nonces;
@@ -156,6 +156,7 @@ export function createPublishTrace({ after = null } = {}) {
     const approve = (...args) => { record('approve'); return inner(...args); };
     approve.retained = inner.retained;
     approve.confirm = inner.confirm;
+    if (typeof inner.approvedCreateRequests === 'function') approve.approvedCreateRequests = inner.approvedCreateRequests;
     if (typeof inner.settle === 'function') {
       approve.settle = async (...args) => { try { return await inner.settle(...args); } finally { record('settle'); } };
     }

@@ -35,6 +35,8 @@ import { createDeliverableWalletJournal, deliverableJournalFor } from '../../src
 import { createDemDeliveryContext, demDeliveryContextHost } from '../../src/dacs/dem-delivery-context-consumer.mjs';
 import { createDemosSr2Adapter, createInMemoryDemosSr2Journal } from '../../src/dacs/demos-sr2-adapter.mjs';
 import { createEffectHistory } from '../../src/dacs/effect-history.mjs';
+import { createExplicitResume } from '../../src/dacs/explicit-resume.mjs';
+import { createResumeProofLedger } from '../../src/dacs/resume-proof-ledger.mjs';
 import { createFixtureSettlement } from '../../src/dacs/fixture-settlement.mjs';
 import { createNativeDemDeliveryCapability } from '../../src/dacs/native-dem-delivery-consumer.mjs';
 import { createNativePaymentEvidenceConsumer } from '../../src/dacs/native-payment-evidence-consumer.mjs';
@@ -181,6 +183,8 @@ export function capabilityBuilders(t) {
       pinVersion: TEST_BINDING.profile.pinVersion })],
     ['src/dacs/effect-boundary.mjs#createEffectBoundary', () => testEffectBoundary().effectBoundary],
     ['src/dacs/effect-history.mjs#createEffectHistory', () => createEffectHistory({ dataDirectory: directory() })],
+    ['src/dacs/explicit-resume.mjs#createExplicitResume', () => createExplicitResume({ wire: { binding: TEST_BINDING, local: () => TEST_CONNECTION, now: () => 0 }, ledger: { claim: never('claim') } })],
+    ['src/dacs/resume-proof-ledger.mjs#createResumeProofLedger', () => createResumeProofLedger({ dataDirectory: directory() })],
     ['src/dacs/seller-durable-state.mjs#createSellerDurableState', (w) => w.durable.store],
     ['src/dacs/seller-agent.mjs#createSellerAgent', (w) => w.agent.agent],
     // The agent's own settlement for a simulated fixture: its signer, anchors and durable state are the agent's, never called here.

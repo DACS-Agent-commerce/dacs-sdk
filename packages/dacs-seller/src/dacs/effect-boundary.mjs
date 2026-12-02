@@ -18,6 +18,7 @@ const MAX_CAUSE_MESSAGE_LENGTH = 256;
 const UNDESCRIBABLE_CAUSE_MESSAGE = 'the thrown value has no string form';
 const STAGES = ['dispatch', 'confirm', 'broadcast'];
 const JOB_OPERATION_CLASSES = ['job-create', 'payment-evidence', 'job-resume'];
+const SHA256_HEX = /^[0-9a-f]{64}$/;
 // Whether the retained bytes may be sent again after an earlier stage may have reached transport (K0 lane policy).
 const KINDS = { 'native-transaction': { mayResend: false }, 'seller-create': { mayResend: true }, 'wire-request': { mayResend: true } };
 const NOT_STOPPED_STATUS = 503;
@@ -58,12 +59,16 @@ const passWindows = new WeakMap();
 /**
  * The private context of a seller job pass: its class ('job-create', 'payment-evidence' or 'job-resume')
  * and `currentAuthorization()`, a synchronous check of settlement credit, job ownership and the validated
- * revision that returns true or throws its cause. A job pass without a usable check refuses. Throws
- * TypeError for an unknown class. Composition code only: the boundary refuses any other object.
+ * revision that returns true or throws its cause. A job pass without a usable check refuses. A 'job-resume'
+ * context may also carry an explicit resume's `{ requestHash (64 hex), operationId (non-empty) }`. Throws
+ * TypeError for an unknown class or any other resume. Composition code only: the boundary refuses any other object.
  */
-export function jobPassContext(operationClass, currentAuthorization) {
+export function jobPassContext(operationClass, currentAuthorization, resume = null) {
   if (!JOB_OPERATION_CLASSES.includes(operationClass)) throw new TypeError(`operationClass must be one of ${JOB_OPERATION_CLASSES.join(', ')}`);
-  return brand({ operationClass, currentAuthorization });
+  if (resume === null) return brand({ operationClass, currentAuthorization });
+  if (operationClass !== 'job-resume') throw new TypeError('only a job-resume pass carries an explicit resume');
+  if (!SHA256_HEX.test(resume?.requestHash ?? '') || typeof resume.operationId !== 'string' || resume.operationId.length === 0) throw new TypeError('a resume is { requestHash: 64 lower-case hex, operationId: non-empty string }');
+  return brand({ operationClass, currentAuthorization, requestHash: resume.requestHash, operationId: resume.operationId });
 }
 
 function assertCurrentAuthorization({ operationClass, currentAuthorization }) {

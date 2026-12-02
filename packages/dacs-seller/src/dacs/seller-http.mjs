@@ -23,6 +23,7 @@ import { createCompletionRecords } from './seller-completion-records.mjs';
 import { ownsPurchaseCapacity } from './seller-purchase-capacity.mjs';
 import { createSellerEffectRoutes } from './seller-effect-routes.mjs';
 import { COSIGNATURE_ANSWER } from './cosignature-answer.mjs';
+import { carryResumeHeader, resumeRouteKinds } from './explicit-resume.mjs';
 
 const MAX_BODY = 64 * 1024;
 /** How many requests one handler serves at once unless its `maxConcurrent` says otherwise; the host bounds its live bootstrap scopes by it too. */
@@ -99,7 +100,11 @@ function routeEvidence(agent, path, jobId, outcome) {
 
 const ROUTES = {
   '/dacs/v1/agreements/proposals': (agent, body, options) => agent.receiveProposal(body, options),
-  '/dacs/v1/agreements/state': (agent, body) => agent.agreementState(body.transportIdentity),
+  // A state answer with a proposal also carries, on the same object, the read-only hint of the job's one withheld CREATE.
+  '/dacs/v1/agreements/state': async (agent, { transportIdentity }) => {
+    const state = agent.agreementState(transportIdentity), hint = state?.proposal ? await agent.resumeHint?.(transportIdentity) : null;
+    return hint ? Object.assign(state, { resumeHint: hint }) : state;
+  },
   '/dacs/v1/commitments': (agent, body, options) => agent.commit(body, options),
   '/dacs/v1/payments': (agent, body, options) => agent.submitPayment(body, options),
   '/dacs/v1/bundles/request': (agent, body, options) => agent.bundleRequest(body, options),
@@ -246,7 +251,10 @@ function readRequest(req, timeoutMs) {
 // one `Host` served (with `:443` added when it names no port), and `tls` mode serves non-loopback sockets. `now` reads the clock of the rate window.
 // A request is refused before its body is read, in this order: a non-loopback socket (no policy or proxy mode), the rate and concurrency
 // limits, a missing, repeated or other `Host` (421), a repeated content-type, content-encoding or peer header (400), then route and method.
-export function createSellerHttpHandler(agent, { authentication, bodyTimeoutMs = 5000, maxRequestsPerWindow = 120, rateWindowMs = 60000, maxConcurrent = SELLER_HTTP_MAX_CONCURRENT, commitOnSignature = false, publicSignedCreates = null, context = null, wire, listener, now = () => performance.now() } = {}) {
+// With `explicitResume` (createExplicitResume) a malformed resume header is refused 401 explicit_resume_invalid, and one on discovery, the
+// context challenge or a signed read 409 explicit_resume_mismatch; a new or live recovered attempt of a route that can resume hands
+// the agent a one-use `admitResume`, and every other request ignores it. Without it the header is neither read nor refused.
+export function createSellerHttpHandler(agent, { authentication, bodyTimeoutMs = 5000, maxRequestsPerWindow = 120, rateWindowMs = 60000, maxConcurrent = SELLER_HTTP_MAX_CONCURRENT, commitOnSignature = false, publicSignedCreates = null, context = null, wire, listener, now = () => performance.now(), explicitResume = null } = {}) {
   assertKitOperationAdmitted('createSellerHttpHandler');
   if (authentication !== undefined) throw new TypeError('createSellerHttpHandler no longer takes `authentication`: the `wire` context is its only authenticator');
   if (listener !== undefined && (!['proxy', 'tls'].includes(listener?.mode) || typeof listener.expectedHost !== 'string')) throw new TypeError('listener is { mode: "proxy" | "tls", expectedHost }');
@@ -396,7 +404,10 @@ export function createSellerHttpHandler(agent, { authentication, bodyTimeoutMs =
       active++; counted = true;
       if (servedHosts !== null && !hostServed(req)) return await send(res, 421, { error: 'host_not_served' }, null, { close: true });
       if (repeatsSingleValueHeader(req)) return await send(res, 400, { error: 'duplicate_header' }, null, { close: true });
-      if (wire.publicEndpoint != null && req.url === DACS_SELLER_DISCOVERY_PATH) return await serveDiscovery(req, res);
+      const resumeHeader = explicitResume === null ? null : carryResumeHeader(req.headers);
+      // Discovery, the context challenge and a signed read run no effect, so a resume header there is refused before any work.
+      const refuseMisplacedResume = () => { if (resumeHeader !== null) throw new SellerTransportError('explicit_resume_mismatch', 409); };
+      if (wire.publicEndpoint != null && req.url === DACS_SELLER_DISCOVERY_PATH) { refuseMisplacedResume(); return await serveDiscovery(req, res); }
       // Match the raw request target exactly: query strings, alternate paths
       // and encoded aliases cannot evade the path authenticated by the peer.
       const contextChallenge = context !== null && req.url === DACS_SELLER_HTTP_PATHS.contextChallenge;
@@ -418,13 +429,18 @@ export function createSellerHttpHandler(agent, { authentication, bodyTimeoutMs =
         return await send(res, answer.status, null, answer.request, { text: answer.text });
       }
       if (contextChallenge) {
+        refuseMisplacedResume();
         const answer = await context.challengeOnWire(wire, { header: req.headers[DACS_SELLER_HTTP_HEADER], method: req.method, path: req.url, rawBody, body, onOpened: (authenticated) => { request = authenticated; } });
         return await send(res, 200, answer, request, { text: auth.encode(JSON.stringify(answer)) });
       }
       const opened = await auth.open({ header: req.headers[DACS_SELLER_HTTP_HEADER], method: req.method, path: req.url, rawBody, body, onOpened: (authenticated) => { request = authenticated; } });
       body = opened.body;
+      // The one-use explicit resume of this request, made only for a route that can resume a CREATE; it verifies nothing until used.
+      const admitResume = () => (resumeHeader !== null && resumeRouteKinds(req.url).length > 0
+        ? { admitResume: explicitResume.admitterFor({ header: resumeHeader, request, delegation: opened.delegation }) } : {});
       // A signed read reserves and completes nowhere: it answers from the agent's current state.
       if (opened.read) {
+        refuseMisplacedResume();
         const outcome = transportOutcome(req.url, { answer: await route(agent, body, {}) }, { retained: false });
         // A read that carries the Agreement co-signature transmits it too, inside its answer pass.
         return await send(res, outcome.status, outcome.value, request, { cosignature: outcome.value?.[COSIGNATURE_ANSWER] });
@@ -466,8 +482,8 @@ export function createSellerHttpHandler(agent, { authentication, bodyTimeoutMs =
           },
         });
         if (typeof agent.reconcileTransport === 'function') {
-          const row = rowOfRoute();
-          await (row === undefined ? agent.reconcileTransport({ request, body, rawBody, readOnly, transport }) : row.recover({ agent, request, body, rawBody, transport }));
+          const row = rowOfRoute(), resume = readOnly ? {} : admitResume();
+          await (row === undefined ? agent.reconcileTransport({ request, body, rawBody, readOnly, transport, ...resume }) : row.recover({ agent, request, body, rawBody, transport, ...resume }));
         }
         if (delivered) return await transmitted();
         return await send(res, 503, { error: 'operation_uncertain', message: 'A retained operation needs authenticated reconciliation; its outcome is not established.' }, request);
@@ -476,7 +492,7 @@ export function createSellerHttpHandler(agent, { authentication, bodyTimeoutMs =
       // any work and settles there, so the attempt is answered where it is settled.
       const classified = (result) => transportOutcome(req.url, result, { retained: retainedBy(agent, req.url, request?.jobId ?? body?.jobId) });
       const transport = Object.freeze({ path: req.url, check: () => auth.store.assertPending(reservation), settle: finishWith });
-      const answer = await route(agent, body, { transport });
+      const answer = await route(agent, body, { transport, ...admitResume() });
       if (!delivered) await finishWith(classified({ answer }));
       await transmitted();
     } catch (error) {

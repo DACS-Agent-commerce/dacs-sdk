@@ -52,8 +52,9 @@ export function currentAuthorizationFor({ held, revision }) {
 /**
  * Builds `{ runCreate }` over the host's kit boundary (`effectBoundary`, from createEffectBoundary), the finalized wallet
  * `session`, the host's `stopped()` check, the session pass's `feeCeilingOs` and the port's wall `clock`.
- * `runCreate({ operationId, lane, operationClass, currentAuthorization, approvalRef, k1Rev, debitOs }, work)`, where `approvalRef`
- * is the operator approval hold the artifact anchor's publish passes (approval-hold.mjs), or null for a write with no approval:
+ * `runCreate({ operationId, lane, operationClass, currentAuthorization, approvalRef, k1Rev, debitOs, resume }, work)`, where `approvalRef`
+ * is the operator approval hold the artifact anchor's publish passes (approval-hold.mjs), or null for a write with no approval
+ * (`resume`, an explicit resume's `{ requestHash, operationId }`, goes to jobPassContext):
  * 1. runs the boundary's `withFence` for a 'seller-create' operation stamped with the binding's pin version (a paid write
  *    when `debitOs` is given), under the job context of `operationClass` and `currentAuthorization`;
  * 2. inside it takes the session's connection fence and, with nothing awaited in between, reads the kit pass's remaining
@@ -64,7 +65,7 @@ export function currentAuthorizationFor({ held, revision }) {
  *    signPass on this pass: it resolves the bytes retained for the operation, or calls `innerSign()` once and retains them;
  * 4. releases the session fence, then the kit fence, on every outcome.
  * Resolves `work`'s answer. Rejects with the boundary's refusal, `effect_pass_invalid`, the session's own refusal or
- * `work`'s error. Throws TypeError for a boundary createEffectBoundary did not make. The runCreate is issued
+ * `work`'s error, or a TypeError before the fence for a `resume` of another operation. Throws TypeError for a boundary createEffectBoundary did not make. The runCreate is issued
  * (isSellerCreatePass answers true for it).
  */
 export function createSellerCreatePass({ effectBoundary, session, stopped, feeCeilingOs, clock }) {
@@ -93,9 +94,10 @@ export function createSellerCreatePass({ effectBoundary, session, stopped, feeCe
   }
 
   async function runCreate(input, work) {
-    const { operationId, lane, operationClass, currentAuthorization, approvalRef = null, k1Rev = null, debitOs = null } = input;
+    const { operationId, lane, operationClass, currentAuthorization, approvalRef = null, k1Rev = null, debitOs = null, resume = null } = input;
+    if (resume !== null && resume?.operationId !== operationId) throw new TypeError('an explicit resume names another operation than this pass');
     const op = { operationId, lane, kind: SELLER_CREATE_KIND, paidWrite: debitOs !== null, debitOs, approvalRef, k1Rev, pinVersion: binding.profile.pinVersion };
-    return effectBoundary.withFence(op, (held) => inSessionPass(held, input, work), { context: jobPassContext(operationClass, currentAuthorization) });
+    return effectBoundary.withFence(op, (held) => inSessionPass(held, input, work), { context: jobPassContext(operationClass, currentAuthorization, resume) });
   }
   return Object.freeze({ runCreate: issue(runCreate) });
 }

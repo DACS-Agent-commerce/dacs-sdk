@@ -25,7 +25,7 @@ const VET_CALL = "anchor.publish({logicalAddress,artifact,artifactKind:'Composit
 const VET_RECORDED = "refusalRecordedPass(role==='buyer'?'vet-buyer':'vet-seller',vetCreatePass(job))";
 const vetCall = (spread) => VET_CALL.replace('...vetCreatePass(job)', `...${spread}`);
 const vetReverted = (role) => vetCall(`(role===${JSON.stringify(role)}?${ALWAYS}:${VET_RECORDED})`);
-const COMMIT_CALL = '...jobCreatePass(jobId,session.agreementHash,(current)=>current.agreementHash)';
+const COMMIT_CALL = '...commitmentCreatePass(jobId,session)';
 const DELIVERABLE_CALL = 'const {currentAuthorization}=jobCreatePass(session.jobId,canonicalize(binding),(current)=>current.deliveryAdapter&&canonicalize(current.deliveryAdapter.deliveryBinding));';
 const EVIDENCE_CALL = 'const evidencePass=jobCreatePass(session.jobId,ready.evidenceHash,(current)=>current.deliveryEvidenceWork?.evidenceHash);';
 const FINAL_STOP = "  const finalStop = async () => {\n    const answer = await stopped();\n    if (answer !== false) throw new OperationError(answer === true ? 'seller_stopped' : 'stop_check_invalid', 'the seller is stopping or its stop check did not answer false');\n  };";

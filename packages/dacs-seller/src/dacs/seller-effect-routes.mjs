@@ -16,8 +16,9 @@ const noWorkRetained = (evidence) =>evidence.retained === 'none' && !evidence.si
 const row = (path, { sink, idempotenceKey, endAfter }) => Object.freeze({
   sink,
   idempotenceKey,
-  // The agent's own recovery runs under the job's lock and settles through the transport frame.
-  recover: ({ agent, request, body, rawBody, transport }) => agent.reconcileTransport({ request, body, rawBody, transport }),
+  // The agent's own recovery runs under the job's lock and settles through the transport frame. `admitResume` is the request's
+  // one-use explicit resume, when it carried one on a route that can resume.
+  recover: ({ agent, request, body, rawBody, transport, admitResume }) => agent.reconcileTransport({ request, body, rawBody, transport, ...(admitResume ? { admitResume } : {}) }),
   endAfter,
   revalidate: ({ agent, jobId, outcome }) => agent.revalidateCompletedAnswer({ path, jobId, outcome }),
 });
