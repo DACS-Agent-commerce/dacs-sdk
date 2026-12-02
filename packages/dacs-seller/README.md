@@ -763,9 +763,8 @@ protects it from one client. Put a proxy with a per-client limiter in front of t
   fresh readback checks, in both approval modes. A repeated resume refuses
   `not_resumable` once the Listing is verified, or `resume_not_eligible` once
   a broadcast may have been sent. A process killed while the node held the
-  first confirmation request leaves the signed CREATE only in the client's
-  dispatch history; the resume takes it from there, binds it to the retained
-  intent, and sends it once as above. A retained Vet intent kept under the
+  first confirmation request leaves no signed CREATE the anchor retains, and
+  the resume refuses it `not_resumable`. A retained Vet intent kept under the
   other Vet mode is refused `rejected`.
 - A job's commitment CREATE withheld that way is sent only by the buyer's explicit
   resume: a commitment request whose `x-dacs-seller-resume` proof names the CREATE the
