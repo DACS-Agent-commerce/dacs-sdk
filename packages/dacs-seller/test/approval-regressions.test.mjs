@@ -321,7 +321,7 @@ test('(c) payment not observed is final: it is never offered for manual approval
 test('D-6 confirm after a Listing or manual-mode approval is false and writes nothing',async t=>{
  const f=await fixture(t),listing=requestFor();listing.content.artifactKind='Listing';
  for(const [mode,r] of [['policy',listing],['manual',requestFor()]]){
-  const a=composeSellerApproval({mode,policy:f.p,manual:()=>true});
+  const a=composeSellerApproval({mode,policy:f.p,manual:Object.assign(()=>true,{approvedCreateRequests:async()=>[]})});
   assert.equal(await a(r),true);assert.equal(await a.confirm(confirmationFor(r)),false);
  }
  await assert.rejects(readFile(f.evidencePath),{code:'ENOENT'});
@@ -338,6 +338,15 @@ test('in policy mode the recorded approvals include the Listing the manual appro
  assert.equal(await approve(r),true);
  assert.deepEqual((await approve.approvedCreateRequests(scope)).map(row=>row.request),[r]);
  await assert.rejects(readFile(f.evidencePath),{code:'ENOENT'},'the policy ledger holds nothing for a Listing');
+});
+test('in policy mode a Listing whose manual approval keeps no record of its answers is refused before it is asked, and another write still asks it',async t=>{
+ const f=await fixture(t);let prompts=0;
+ const a=composeSellerApproval({mode:'policy',policy:f.p,manual:()=>{prompts++;return true;}});
+ await assert.rejects(a(listingRequest()),error=>error.code==='approval_refused'&&error.reason==='listing-answer-not-recorded');
+ assert.equal(prompts,0);
+ await assert.rejects(readFile(f.evidencePath),{code:'ENOENT'},'the refusal wrote nothing');
+ assert.equal(await a(requestFor({artifactKind:'CompositeVerificationRecord'})),true,'a write the policy holds needs no manual record');
+ assert.equal(prompts,1);
 });
 test('a shutdown that ends a held manual answer releases the attempt and keeps the closing error',async t=>{
  const f=await fixture(t),closing=Object.assign(new Error('TEST closing'),{code:'operator_closing'});
