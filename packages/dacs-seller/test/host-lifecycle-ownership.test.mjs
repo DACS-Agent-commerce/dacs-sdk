@@ -533,9 +533,11 @@ test('the factory\'s receipt fee ceilings reach the native agent through the hos
 });
 
 const CHILD = fileURLToPath(new URL('./helpers/host-ownership-child.mjs', import.meta.url));
+// Loaded before the child's own imports, so that every `import 'better-sqlite3'` in it reaches the counted constructor.
+const COUNT_OPENS = new URL('./helpers/count-database-opens.mjs', import.meta.url).href;
 /** Starts helpers/host-ownership-child.mjs in `role`. `next(event)` resolves with its first JSON line of that event, and fails once it exited without one. */
 function hostChild(t, role, ...args) {
-  const child = spawn(process.execPath, [CHILD, role, ...args], { stdio: ['pipe', 'pipe', 'pipe'] });
+  const child = spawn(process.execPath, [`--import=${COUNT_OPENS}`, CHILD, role, ...args], { stdio: ['pipe', 'pipe', 'pipe'] });
   const lines = [], waiters = [];
   let stderr = '';
   child.stderr.on('data', (chunk) => { stderr += chunk; });
@@ -577,10 +579,11 @@ test('two direct factory callers in two child processes sharing one data directo
   const directory = await privateDirectory(t, 'two-callers'), winner = hostChild(t, 'journal-hold', directory);
   const opened = await winner.next('journal');
   const refused = await hostChild(t, 'start', directory).next('refused');
-  assert.deepEqual([refused.code, refused.factory], ['seller_state_locked', 0], 'the loser was refused before its factory ran');
+  assert.deepEqual([refused.code, refused.factory, refused.opens], ['seller_state_locked', 0, 0], 'the loser was refused before its factory ran, and opened no database');
+  assert.equal(opened.opens, 1, 'the winner opened one writable database');
   winner.child.stdin.write('go\n');
   const ended = await winner.next('ended');
-  assert.deepEqual([opened.opens, ended.outcome, ended.lockPresent], [1, 'TEST the factory failed after opening its journal', false], 'the winner closed its journal and released the lock');
+  assert.deepEqual([ended.opens, ended.outcome, ended.lockPresent], [1, 'TEST the factory failed after opening its journal', false], 'the winner opened nothing more, closed its journal and released the lock');
   assert.deepEqual(readdirSync(directory).filter((name) => name.endsWith('.sqlite')), ['TEST-payment-evidence.sqlite'], 'one journal exists, the winner\'s');
 });
 

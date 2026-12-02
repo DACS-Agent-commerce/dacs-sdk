@@ -9,6 +9,8 @@
 // - `start`: one start with a counting factory; reports `refused` with the error code and the factory's call count.
 // - `answer-then-pause`: starts the spied host, answers one proposal, reports `answered` with the proposal and the answer,
 //   closes the host and reports `paused` immediately before the controller releases the state lock, where it blocks.
+// The test starts this process with `--import` of count-database-opens.mjs; this is the same module instance.
+import { databaseOpens } from './count-database-opens.mjs';
 import { createInterface } from 'node:readline';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
@@ -22,6 +24,10 @@ import { wireBuyer } from './wire-buyer.mjs';
 import { PATHS } from './wire-routes-world.mjs';
 
 const [role, dataDirectory] = process.argv.slice(2);
+// The writable databases this process opened in the shared data directory, counted at the database constructor. The state lock's own
+// holder entries (`holders/`) are how the processes compete for the lock, not state of the host, so they are not counted.
+const lockEntries = () => join(dataDirectory, 'holders');
+const writableOpens = () => databaseOpens.filter((open) => !open.readonly && open.path.startsWith(`${dataDirectory}/`) && !open.path.startsWith(`${lockEntries()}/`)).length;
 const report = (line) => process.stdout.write(`${JSON.stringify(line)}\n`);
 // The fixtures register cleanups for a test's end; this process is killed or exits instead.
 const childTest = Object.freeze({ after: () => {} });
@@ -39,12 +45,12 @@ if (role === 'factory-hold') {
   const failure = new Error('TEST the factory failed after opening its journal');
   const f = await contextHostFixture(childTest, { startHost: (options) => startSellerHost({ dataDirectory: options.dataDirectory, buildCapabilities: async (lease) => {
     paymentEvidenceFor(lease);
-    report({ event: 'journal', opens: 1 });
+    report({ event: 'journal', opens: writableOpens() });
     await nextLine();
     throw failure;
   } }) });
   const outcome = await f.start({ dataDirectory }).then(() => 'started', (error) => error.message);
-  report({ event: 'ended', outcome, lockPresent: existsSync(join(dataDirectory, SELLER_STATE_LOCK_FILE)) });
+  report({ event: 'ended', outcome, lockPresent: existsSync(join(dataDirectory, SELLER_STATE_LOCK_FILE)), opens: writableOpens() });
   process.exit(0);
 } else if (role === 'hook-hold') {
   const f = await contextHostFixture(childTest, { startHost: (options) => startSellerHost({ ...options, buildCapabilities: async (lease) => {
@@ -57,7 +63,7 @@ if (role === 'factory-hold') {
   let factory = 0;
   const f = await contextHostFixture(childTest, { startHost: withFactory(startSellerHost, () => { factory++; }) });
   const code = await f.start({ dataDirectory }).then(async (host) => { await host.close(); return null; }, (error) => error.code);
-  report({ event: 'refused', code, factory });
+  report({ event: 'refused', code, factory, opens: writableOpens() });
 } else if (role === 'answer-then-pause') {
   const spied = await importSpiedHost();
   const f = await contextHostFixture(childTest, { startHost: spied.startSellerHost });

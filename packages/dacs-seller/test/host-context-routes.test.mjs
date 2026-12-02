@@ -90,7 +90,7 @@ function stalledProvider(stall) {
   return { gate, seen, capability: contextCapability({ resolveBuyer }) };
 }
 
-test('the host mounts both routes only after the sweep and reconciliation, and refuses a forged or incomplete demDeliveryContext before taking the lock', async (t) => {
+test('the host mounts both routes only after the sweep and reconciliation, and refuses a forged or incomplete demDeliveryContext, leaving the lock released and none of the host\'s own state opened', async (t) => {
   const f = await contextHostFixture(t);
   const providerCalls = [];
   const counting = { resolveBuyer: async () => { providerCalls.push('resolveBuyer'); return null; }, bindRetainedScope: () => { providerCalls.push('bindRetainedScope'); return HOST_CONTEXT_CALLBACKS.bindRetainedScope(); } };
@@ -102,7 +102,9 @@ test('the host mounts both routes only after the sweep and reconciliation, and r
   };
   for (const [name, demDeliveryContext] of Object.entries(refused)) {
     await assert.rejects(f.start({ demDeliveryContext }), TypeError, name);
-    assert.deepEqual(readdirSync(f.dataDirectory), [], `${name}: no lock, store or journal file`);
+    // The factory ran under the lock and opened the payment-evidence journal; the refusal closes it and releases the lock, and the host opened nothing of its own.
+    assert.deepEqual(readdirSync(f.dataDirectory).sort(), ['TEST-payment-evidence.sqlite', 'holders'], `${name}: only the factory's journal and the lock's holders entry remain`);
+    assert.equal(existsSync(lockPath(f.dataDirectory)), false, `${name}: the lock was released`);
   }
   assert.deepEqual(providerCalls, []);
 
