@@ -326,6 +326,19 @@ test('D-6 confirm after a Listing or manual-mode approval is false and writes no
  }
  await assert.rejects(readFile(f.evidencePath),{code:'ENOENT'});
 });
+const listingRequest=()=>{const r=requestFor({artifactKind:'CompositeVerificationRecord'});r.content.artifactKind='Listing';r.content.jobId='listing:TEST-listing';return r;};
+const composedWithRecordingManual=async t=>{
+ const f=await fixture(t),dir=await mkdtemp(join(tmpdir(),'TEST-approval-manual-'));t.after(()=>rm(dir,{recursive:true,force:true}));
+ const manual=createExactOperatorApproval({...f.settings,evidencePath:join(dir,'manual-ledger'),sellerApproval:{mode:'manual'},authorize:()=>true});
+ t.after(()=>manual.stop());
+ return {f,approve:composeSellerApproval({mode:'policy',policy:f.p,manual}),scope:{seller,address,sourceBinding}};
+};
+test('in policy mode the recorded approvals include the Listing the manual approval answered, which the policy never records',async t=>{
+ const{f,approve,scope}=await composedWithRecordingManual(t),r=listingRequest();
+ assert.equal(await approve(r),true);
+ assert.deepEqual((await approve.approvedCreateRequests(scope)).map(row=>row.request),[r]);
+ await assert.rejects(readFile(f.evidencePath),{code:'ENOENT'},'the policy ledger holds nothing for a Listing');
+});
 test('a shutdown that ends a held manual answer releases the attempt and keeps the closing error',async t=>{
  const f=await fixture(t),closing=Object.assign(new Error('TEST closing'),{code:'operator_closing'});
  await assert.rejects(composeSellerApproval({mode:'policy',policy:f.p,manual:()=>{throw closing;}})(requestFor({artifactKind:'CompositeVerificationRecord'})),closing);

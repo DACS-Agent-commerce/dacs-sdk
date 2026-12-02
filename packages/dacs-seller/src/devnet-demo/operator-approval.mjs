@@ -344,8 +344,10 @@ const withinConfirmationBound=(validity)=>{try{return Buffer.byteLength(JSON.str
  * confirmation whose line is already appended runs the same checks and syncs the ledger again, and is true only for
  * the transaction the line records, so a line whose sync failed can be retried. Through confirm, a repeat after a
  * confirmation that answered true is false, since the write is no longer prepared.
- * approve.approvedCreateRequests and approve.releaseUnsent(request), which releases the open sign lines of exactly that request, are the
- * deciding approval's own (policy in policy mode, else manual), when it has them.
+ * approve.approvedCreateRequests lists the recorded approvals of the deciding approvals, when they have them: the manual approval's in
+ * manual mode; in policy mode the policy's and the manual approval's (which decides every Listing), so a Listing resume needs a manual
+ * approval that records its answers. approve.releaseUnsent(request) releases the open sign lines of exactly that request: the
+ * deciding approval's own (policy in policy mode, else manual), when it has it; a manual answer opens no sign line.
  * approve.retained = {prepare, open, reopen, confirm, settle, revocationGeneration} is the lifecycle of a payment-evidence SettlementEvidence
  * write whose exact bytes the caller retains for replay. The request is one of two kinds, each with exactly its own
  * members: devnet-settlement-evidence-storage-create, or the client payment-evidence adapter's
@@ -413,9 +415,12 @@ export function composeSellerApproval({mode,policy,manual}){
   };
   approve.settle=(request,outcome)=>{if(outcome==='released'&&prepared===request)prepared=null;return policy.settle(request,outcome);};
   approve.retained=composeRetainedApproval({mode,policy,manual});
-  const decider=mode==='policy'?policy:manual;
-  if(typeof decider?.approvedCreateRequests==='function')approve.approvedCreateRequests=decider.approvedCreateRequests;
-  if(typeof decider?.releaseUnsent==='function')approve.releaseUnsent=decider.releaseUnsent;
+  // A Listing is always the manual approval's, so in policy mode its recorded request is in the manual approval's ledger.
+  const deciders=[...new Set(mode==='policy'?[policy,manual]:[manual])];
+  const reading=deciders.filter(decider=>typeof decider?.approvedCreateRequests==='function');
+  if(reading.length>0)approve.approvedCreateRequests=async(scope)=>(await Promise.all(reading.map(decider=>decider.approvedCreateRequests(scope)))).flat();
+  const signing=mode==='policy'?policy:manual;
+  if(typeof signing?.releaseUnsent==='function')approve.releaseUnsent=signing.releaseUnsent;
   return approve;
 }
 
