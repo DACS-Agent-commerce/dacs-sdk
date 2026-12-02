@@ -258,14 +258,14 @@ if (readmeMode) {
   const call = readme.indexOf('await startSellerHost({'), fence = readme.lastIndexOf('```js', call);
   const example = readme.slice(readme.indexOf('\n', fence) + 1, readme.indexOf('```', call));
   const doubles = capabilities();
-  // The example's buyer lookups, counted, and the one job they retain for the buyer. The package import is read through a module that
-  // re-exports it and keeps the buyerAccess the example builds, so the run can ask that object about a retained and an unknown job.
-  const lookups = { buyerForJob: 0, buyerLookupReady: 0 }, retainedJobId = 'readme-retained-job';
+  // The package import is read through a module that re-exports it and keeps the options and the buyerAccess the example builds, so the
+  // run can ask the host's own readers, which the example takes from its lease, about a job the host admitted none for.
+  const unknownJobId = 'readme-unknown-job';
   const shim = join(process.cwd(), 'readme-seller-shim.mjs');
-  writeFileSync(shim, `export * from '@kynesyslabs/dacs-seller';\nimport { createOperatorBuyerAccess as build } from '@kynesyslabs/dacs-seller';\nexport const createOperatorBuyerAccess = (options) => (globalThis.readmeBuyerAccess = build(options));\n`);
+  writeFileSync(shim, `export * from '@kynesyslabs/dacs-seller';\nimport { createOperatorBuyerAccess as build } from '@kynesyslabs/dacs-seller';\nexport const createOperatorBuyerAccess = (options) => { globalThis.readmeBuyerOptions = options; return (globalThis.readmeBuyerAccess = build(options)); };\n`);
   // The names the example leaves to the operator, answered by the same doubles as the negotiation run. Optional ones are left undefined.
   Object.assign(globalThis, {
-    walletOperations, signer, listing, contextSessionState: undefined, buyerForJob: (id) => { lookups.buyerForJob += 1; return id === retainedJobId ? buyerKey.address : null; }, buyerLookupReady: () => { lookups.buyerLookupReady += 1; return true; },
+    walletOperations, signer, listing, contextSessionState: undefined,
     agreementAnchor: doubles.agreementAnchor, publishSignedCreates: false, deliverableProducer: doubles.deliverableProducer, deliverySchemaVerifier: doubles.deliverySchemaVerifier,
     deliveryEvidenceEnabled: false, listener, now: doubles.now, observeDemosTransfer: doubles.observeDemosTransfer, afterPaymentObservation: undefined,
     paymentEvidenceReads: { rpcUrl: 'http://127.0.0.1:9/', fetchImpl: refuse('nativePaymentEvidence.fetch') },
@@ -286,14 +286,15 @@ if (readmeMode) {
   const started = freshDirectory();
   const { host } = await runExample(`${example}\nexport { host };\n`, started);
   const running = { url: typeof host.url === 'string', publicOrigin: host.publicOrigin, locked: existsSync(join(started, 'seller-state.lock')) };
-  // The buyerAccess the example returned: its retained job is allowed through the example's two lookups, and an unknown job is refused.
-  const access = globalThis.readmeBuyerAccess;
-  lookups.buyerForJob = lookups.buyerLookupReady = 0;
-  let retainedRefusal = null, unknownRefusal = null;
-  try { access.assertSellerJob(retainedJobId); } catch (error) { retainedRefusal = error.code ?? String(error); }
-  try { access.assertSellerJob('readme-unknown-job'); } catch (error) { unknownRefusal = error.code ?? String(error); }
-  const buyerAccess = { retainedRefusal, unknownRefusal, lookupsUsed: lookups.buyerForJob > 0 && lookups.buyerLookupReady > 0 };
+  // The buyerAccess the example returned reads the lease's two admission readers: ready while the host runs, answering no buyer for a job
+  // it admitted none for, so that job is refused; the buyer of an admitted job is covered by the host's own tests.
+  const { buyerForJob, buyerLookupReady } = globalThis.readmeBuyerOptions;
+  let unknownRefusal = null;
+  try { globalThis.readmeBuyerAccess.assertSellerJob(unknownJobId); } catch (error) { unknownRefusal = error.code ?? String(error); }
+  const readers = { fromLease: typeof buyerForJob === 'function' && typeof buyerLookupReady === 'function', readyWhileRunning: buyerLookupReady(), buyerOfUnknownJob: buyerForJob(unknownJobId) };
   await host.close();
+  readers.readyAfterClose = buyerLookupReady();
+  const buyerAccess = { ...readers, unknownRefusal };
   // The old form: the same block with its factory called by the example itself and its capabilities handed to startSellerHost beside dataDirectory.
   const oldHead = 'buildCapabilities: async (lease) => {', oldTail = '\n  },\n});';
   assert.ok(example.includes(oldHead) && example.includes(oldTail), 'the example has the factory shape the old-form variant rewrites');

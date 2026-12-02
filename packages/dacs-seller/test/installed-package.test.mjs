@@ -309,14 +309,14 @@ test('the packed host test passes with the wire buyer helper; the packed seller 
   assertInstalledRun(out, loaderOptions);
 });
 
-// Beyond the title's claims, the run also asks the example's buyerAccess about a retained and an unknown job.
+// Beyond the title's claims, the run also asks the example's buyerAccess, built from the lease's admission readers, about a job with no admission.
 test('the README host API example block, extracted and run unchanged from the packed consumer in factory form against doubles, imports and starts; the same example in the old ready-capability form is refused host_capability_factory_required; an import that fails with ERR_MODULE_NOT_FOUND fails the test', { timeout: INSTALLED_TEST_TIMEOUT_MS }, () => {
   const { app, loaderOptions, env } = packedHostRun();
   const result = spawnSync(process.execPath, ['run.mjs', '--readme'], { cwd: app, env: { ...env, NODE_OPTIONS: loaderOptions }, encoding: 'utf8', timeout: INSTALLED_RUN_TIMEOUT_MS, maxBuffer: 8 * 1024 * 1024 });
   assert.equal(result.status, 0, `the README example run failed\n${result.stdout}\n${result.stderr}`);
   assert.doesNotMatch(result.stderr, /ERR_MODULE_NOT_FOUND/, 'every import in the README example names a module the package ships');
   const readme = JSON.parse(result.stdout.trim().split('\n').at(-1));
-  assert.deepEqual(readme, { url: true, publicOrigin: readme.publicOrigin, buyerAccess: { retainedRefusal: null, unknownRefusal: 'buyer_access_closed', lookupsUsed: true }, locked: true, closed: true, oldFormRefusal: 'host_capability_factory_required', oldFormTouchedLock: false });
+  assert.deepEqual(readme, { url: true, publicOrigin: readme.publicOrigin, buyerAccess: { fromLease: true, readyWhileRunning: true, buyerOfUnknownJob: null, readyAfterClose: false, unknownRefusal: 'buyer_access_closed' }, locked: true, closed: true, oldFormRefusal: 'host_capability_factory_required', oldFormTouchedLock: false });
   assert.equal(typeof readme.publicOrigin, 'string');
 });
 
