@@ -790,6 +790,10 @@ protects it from one client. Put a proxy with a per-client limiter in front of t
   `approval_bytes_mismatch`) but only names the request: the resume asks for a new approval of
   it (a new `APPROVE` or policy decision in the ledger), and without one answers `503
   seller_stopped` with cause `approval_required`, nothing registered.
+  Startup and resume reconcile open policy approvals against authenticated
+  inclusion of their retained CREATE's hash. Inclusion records one spent
+  completion, including after a crash before the send's completion was saved;
+  unreadable or uncertain inclusion keeps the approval held. Recovery sends nothing.
 - The payments route resumes a withheld Deliverable or delivery SettlementEvidence CREATE
   the same way, and the context route a withheld seller or buyer Vet. Before anything is
   registered the anchor compares the proof's signed Agreement with the one the lane holds:
