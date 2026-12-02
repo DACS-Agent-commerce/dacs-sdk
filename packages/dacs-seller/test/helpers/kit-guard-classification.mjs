@@ -205,8 +205,8 @@ export const RETURNED_CLASSIFICATION = Object.freeze({
   'src/dacs/host-stages.mjs#openSellerStages': { role: [], effect: { finalize: ['sellerWalletSession.finalize', 'effectBoundary'] }, pure: ['bootstrap.current', 'bootstrap.enter', 'close', 'local'] },
   'src/seller-key.mjs#loadKeyFile': { role: [], effect: {}, pure: ['bytes', 'destroy', 'redact', 'text', 'toJSON'] },
   'src/devnet-demo/create-pass.mjs#currentAuthorizationFor': { role: [], effect: {}, pure: ['()'] },
-  // The hold signs and sends nothing: revision() reads it, release() settles an approval it never used.
-  'src/devnet-demo/approval-hold.mjs#createApprovalHold': { role: [], effect: {}, pure: ['release', 'revision'] },
+  // The hold signs and sends nothing: revision() reads it, release() and finish() settle an approval the pass did not use.
+  'src/devnet-demo/approval-hold.mjs#createApprovalHold': { role: [], effect: {}, pure: ['finish', 'release', 'revision'] },
   'src/dacs/seller-http.mjs#createSellerHttpHandler': { role: [], effect: { '()': ['effectBoundary', 'issue', 'reserveCoordinated'] }, pure: [] },
   'src/dacs/seller-http.mjs#createCompletedOutcomeReader': { role: [], effect: {}, pure: ['completedOutcomeWithoutReservation'] },
   'src/dacs/seller-http.mjs#createOrdinaryCompletionPort': { role: [], effect: {}, pure: ['capture'] },
