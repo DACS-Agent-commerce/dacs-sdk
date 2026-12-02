@@ -73,8 +73,9 @@ const proofKey = (payload) => sha256Hex(canonicalize({ buyer: payload.buyer, sel
  * - `agree(jobId)`: drives a new job to its anchored Agreement and sends no commit request; `withholding(jobId, work)` runs `work()`
  *   with that job's commitment CREATE withheld as `withhold` withholds it;
  * - `send(path, jobId, body, options)`: the same for any route; `state(jobId, options)`: the signed Agreement state read;
- * - `pay(jobId, { withhold, sharing })`: drives a new job (and each new job of `sharing`) to committed, includes one transfer for them
- *   all and sends the first job's first payments request, with the CREATE at the logical address `withhold` (the Deliverable or
+ * - `pay(jobId, { withhold, sharing, resume })`: drives a new job (and each new job of `sharing`) to committed, includes one transfer for them
+ *   all and sends the first job's first payments request (with `resume`, the changes to a newly signed proof's payload, as `send`
+ *   adds it), with the CREATE at the logical address `withhold` (the Deliverable or
  *   delivery evidence) withheld as `withholding` withholds it; resolves that request's answer; `payment(jobId, options)`: a fresh
  *   payments request for a paid job, as `send` sends it;
  * - `firstContext(jobId, { withhold })`: a challenge and the first context request of a new job (with the CREATE at `withhold`
@@ -156,7 +157,7 @@ export async function resumeHostWorld(t, { approval = 'manual', operator = async
       });
       try { return await work(); } finally { remove(); setPurchaseAdmission('testnet-tp1'); }
     },
-    async pay(jobId, { withhold = null, sharing = [] } = {}) {
+    async pay(jobId, { withhold = null, sharing = [], resume = null } = {}) {
       await renewStaleBuyer();
       const driven = [];
       for (const id of [jobId, ...sharing]) driven.push((await world.job.runTo('commitment', { jobId: id })).job);
@@ -165,7 +166,7 @@ export async function resumeHostWorld(t, { approval = 'manual', operator = async
         const { agreementHash, transportIdentity } = world.driver.state(id);
         jobs.set(id, { agreementHash, transportIdentity, txHash });
       }
-      const payOnce = async () => answerOf(await driven[0].runTo('deliverable'), PATHS.payments);
+      const payOnce = async () => (resume === null ? answerOf(await driven[0].runTo('deliverable'), PATHS.payments) : r.payment(jobId, { resume }));
       return withhold === null ? payOnce() : r.withholding(jobId, payOnce, withhold);
     },
     payment: (jobId, options) => r.send(PATHS.payments, jobId, { jobId, txHash: jobs.get(jobId).txHash, payerPayingKey: buyer.claim, nativePaymentEvidence: NATIVE_PAYMENT_EVIDENCE }, options),
