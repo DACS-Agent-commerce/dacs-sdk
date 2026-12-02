@@ -136,6 +136,11 @@ jobs:
           DACS_CLIENT_TEST_SHARD: ${{ matrix.shard }}
         run: node scripts/run-client-tests.mjs
 
+      # Some unit tests import packages/create-dacs-agent/dist (test/scripts/registry-container-disposition.test.ts).
+      - name: Build project generator for the unit suite
+        if: matrix.suite == 'unit'
+        run: npm run generator:build
+
       # The root Vitest suite (`npm test`, every test file once), split into shards. Every event runs it on both Node
       # legs, pull requests included, so a node 24 failure shows before the merge.
       - name: Test (unit + conformance harness)
