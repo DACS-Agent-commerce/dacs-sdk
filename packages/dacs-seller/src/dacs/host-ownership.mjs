@@ -2,6 +2,7 @@
 // opens it and tracks each request it serves; release() waits for that work, closes the resources newest first, and frees
 // the lock last, and only when every closer resolved. A closer that fails is no proof that its writer stopped, so its
 // resource, the store under it and the lock stay held: the process exit is what frees them for the next start.
+// The lease also carries two read-only readers the host binds as it starts, which answer only while it holds its state.
 
 const STORE = 'store';
 const STATE_LOCK = 'state-lock';
@@ -11,12 +12,16 @@ const closedError = () => Object.assign(new Error('the seller host is releasing 
 const isThenable = (value) => value !== null && (typeof value === 'object' || typeof value === 'function') && typeof value.then === 'function';
 
 /**
- * Returns a frozen `{ lease(dataDirectory), adopt(name, close, settled), track(work), trackedCount(), settled(), release() }` over
- * `lock`, the handle `acquireSellerStateLock` returned.
+ * Returns a frozen `{ lease(dataDirectory), adopt(name, close, settled), track(work), trackedCount(), settled(), release(),
+ * bindSellerSessions(read), bindAdmissionBuyerLookup(read) }` over `lock`, the handle `acquireSellerStateLock` returned.
  * - `adopt(name, close, settled)` takes one resource: `close()` (sync or async) closes it, and the optional thenable `settled`
  *   stands for its work still running.
- * - `lease(dataDirectory)` returns a frozen `{ dataDirectory, register(close, settled) }`. `register` adopts a resource as
- *   `lease:<n>`, numbered from 1, and throws a TypeError when `close` is not a function or a given `settled` is not a thenable.
+ * - `lease(dataDirectory)` returns a frozen `{ dataDirectory, register(close, settled), sellerSessions, admissionBuyerForJob(jobId),
+ *   admissionBuyerLookupReady() }`. `register` adopts a resource as `lease:<n>`, numbered from 1, and throws a TypeError when
+ *   `close` is not a function or a given `settled` is not a thenable.
+ * - `bindSellerSessions(read)` makes the lease's frozen `sellerSessions.durableSessionOf(jobId)` answer `read(jobId)`, and
+ *   `bindAdmissionBuyerLookup(read)` makes `admissionBuyerForJob(jobId)` answer `read(jobId)`, called again on every call. Before its
+ *   bind and once release() began each answers `null`; `admissionBuyerLookupReady()` is true only between that bind and release().
  * - `track(work)` holds the promise `work` until it settles and returns it; `trackedCount()` is the number still held, and
  *   `settled()` resolves once none is left, work started meanwhile included.
  * - `release()`, the one path that frees the lock, runs once and returns the same promise to every call. It waits for the
@@ -25,7 +30,7 @@ const isThenable = (value) => value !== null && (typeof value === 'object' || ty
  *   its last write while the store is open. A resource whose closer failed is not waited for; when it is a registration
  *   the store is left open. The other closers still run. The `settled` of every other closer that resolved is awaited
  *   before the lock is released, with no deadline.
- * Once release() began, `adopt`, `track` and `register` throw an Error with code `host_ownership_closed` and adopt nothing.
+ * Once release() began, `adopt`, `track`, `register` and both binds throw an Error with code `host_ownership_closed` and change nothing.
  * release() rejects, keeping the lock, with an AggregateError 'seller host cleanup failed' whose `cause` is the first
  * error and whose frozen `pending` names each resource whose closer failed, then `store` when it was left open, then
  * `state-lock`; the same holds when the lock's own release throws, with `pending` `['state-lock']`.
@@ -35,7 +40,14 @@ export function createHostOwnership(lock) {
   const tracked = new Set();
   let registrations = 0;
   let releasing = null;
+  let readSession = null;
+  let readAdmissionBuyer = null;
   const assertOpen = () => { if (releasing !== null) throw closedError(); };
+  // A bound reader answers only while the host holds its state: before its bind and once release() began it answers null.
+  const whileHeld = (read, jobId) => (read === null || releasing !== null ? null : read(jobId));
+  const sellerSessions = Object.freeze({ durableSessionOf: (jobId) => whileHeld(readSession, jobId) });
+  const admissionBuyerForJob = (jobId) => whileHeld(readAdmissionBuyer, jobId);
+  const admissionBuyerLookupReady = () => readAdmissionBuyer !== null && releasing === null;
 
   const adopt = (name, close, settled) => {
     assertOpen();
@@ -93,12 +105,14 @@ export function createHostOwnership(lock) {
   })();
 
   return Object.freeze({
-    lease: (dataDirectory) => Object.freeze({ dataDirectory, register }),
+    lease: (dataDirectory) => Object.freeze({ dataDirectory, register, sellerSessions, admissionBuyerForJob, admissionBuyerLookupReady }),
     adopt,
     track,
     trackedCount: () => tracked.size,
     settled,
     release,
+    bindSellerSessions: (read) => { assertOpen(); readSession = read; },
+    bindAdmissionBuyerLookup: (read) => { assertOpen(); readAdmissionBuyer = read; },
   });
 }
 

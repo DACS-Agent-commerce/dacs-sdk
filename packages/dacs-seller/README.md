@@ -139,14 +139,14 @@ function openWriters(lease) {
   lease.register(() => deliveryJournal.close());
   return { journal, deliveryJournal };
 }
-const capabilities = ({ journal, deliveryJournal, artifactAnchor, walletSession }) => ({
+const capabilities = ({ lease, journal, deliveryJournal, artifactAnchor, walletSession }) => ({
   signer,               // the seller key's roles, as openSellerKey returns them: { claim, sign(bytes), integritySigner, readOnlyAnswerSigner }
   listing,              // the signed Listing this seller serves; the signer must control it
   contextSessionState,  // optional, synchronous ({ jobId }) -> DACS-5 state name or null
   buyerAccess: createOperatorBuyerAccess({
     openBuyerAccess: true,
-    buyerForJob,        // synchronous jobId -> retained buyer's 0x-hex wallet, or null for an unknown job
-    buyerLookupReady,   // synchronous () -> true only after the operator's purchase lookup is attached
+    buyerForJob: lease.admissionBuyerForJob,           // the buyer of the job's current context admission, or null
+    buyerLookupReady: lease.admissionBuyerLookupReady, // true once the host has bound that reader, until it releases its state
   }),
   agreementAnchor,      // { source, readAgreement(input) }: native Agreement readback
   artifactAnchor,       // { writer, publish, readRetained, verifyReceipt, optional retainedSignedCreate }: native artifact publication
@@ -233,7 +233,7 @@ const host = await startSellerHost({
     const artifactAnchor = createArtifactAnchor({ ...artifactWrites, dataDirectory: lease.dataDirectory });
     lease.register(() => artifactAnchor.close());
     const walletSession = createExampleWalletSession({ artifactAnchor, ...walletPorts });
-    return capabilities({ ...writers, artifactAnchor, walletSession });
+    return capabilities({ lease, ...writers, artifactAnchor, walletSession });
   },
 });
 // walletOperations is { signCreate, broadcast, readAccountNonce, readTransactionState, readNetworkInfo };
@@ -258,11 +258,10 @@ const host = await startSellerHost({
 
 `startSellerHost` takes two options. `dataDirectory` is checked and locked first: a second host on the same
 directory is refused `seller_state_locked`, and its factory never runs. Then the host calls
-`buildCapabilities(lease)` once, with the frozen lease `{ dataDirectory, register(close, settled) }`. Build every
+`buildCapabilities(lease)` once, with the frozen lease `{ dataDirectory, register(close, settled), sellerSessions,
+admissionBuyerForJob(jobId), admissionBuyerLookupReady() }`. Build every
 writable journal and live capability inside it and register each one's closer, with an optional promise for its
-work still running. `buyerForJob(jobId)` is the operator's synchronous retained-buyer lookup, and
-`buyerLookupReady()` is true only after that lookup is attached; both are the operator's own inputs in this
-example. The factory's result is the capabilities object; it must not carry `dataDirectory`. Any other top-level
+work still running. The factory's result is the capabilities object; it must not carry `dataDirectory`. Any other top-level
 option is refused `host_capability_factory_required` before any file is touched. On a failed start and at
 `close()` the host closes what it opened and what was registered, newest first (registrations before its own
 store), and releases the lock last. A failed start whose cleanup also failed rejects `host_start_unsettled`, with the
@@ -271,6 +270,18 @@ has `pending` too, and the lock stays held. With the production wallet session t
 the finalized session, never from the factory's result, unlike this non-production example. Files the factory
 creates in the data directory must avoid the host's own entries: `seller/`, `transport/`, `wire-journal/`,
 `effects/`, `kit-format.json` and `seller-state.lock`.
+
+The lease's three readers are synchronous and read only. They answer only while the host holds its state: from
+the point in startup where the host binds them until `close()`, or the cleanup of a failed start, begins. Outside
+that window `sellerSessions.durableSessionOf(jobId)` and `admissionBuyerForJob(jobId)` answer `null` and
+`admissionBuyerLookupReady()` is false. `sellerSessions.durableSessionOf(jobId)` answers the agent's read-only
+copy of the job's durable session, or `null` when there is none; it reads no chain. `admissionBuyerForJob(jobId)`
+reads the job's current context admission row on every call. It answers the buyer's 0x address only for a row of
+that job, this seller and this exact Listing pin that is admitted, running, or settled with a successful context.
+Any other row answers `null`, as does no row: an intent, a compensating or aborted row, a row settled without
+success, or one whose buyer is not a well-formed claim. The buyer access then refuses that job
+`buyer_access_closed`. A compensating row still keeps its hold and its slot. `admissionBuyerLookupReady()` turns
+true once the host binds the reader, before it serves any request, whatever a row answers.
 
 Before the wire opens a signed request, the host checks the buyer's own
 signature on it (the buyer wallet's on a delegation, or the buyer's on a direct

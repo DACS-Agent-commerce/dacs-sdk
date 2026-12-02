@@ -69,7 +69,7 @@ import { createServer as createHttpsServer } from 'node:https';
 import { isIP } from 'node:net';
 import { join } from 'node:path';
 import { createSecureContext } from 'node:tls';
-import { SELLER_FULFILMENT_VET_MODES } from '@kynesyslabs/dacs';
+import { SELLER_FULFILMENT_VET_MODES, canonicalize, sameCanonicalClaimIdentity } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_PATHS, admitWireArtifact, isPublicEndpoint, completeWireEffect, inspectWireOperation, openWireRequestJournal } from '@kynesyslabs/dacs/wire';
 import { createAbandonedPurchaseState } from './dacs/abandoned-purchase.mjs';
 import { createAccountingReconciler } from './dacs/accounting-reconciliation.mjs';
@@ -77,7 +77,7 @@ import { createDiscoveryPublisher } from './discovery-document.mjs';
 import { createContextWorkRegistry } from './dacs/context-work-registry.mjs';
 import { deliverableJournalFor } from './dacs/deliverable-wallet-journal.mjs';
 import { demDeliveryContextHost, demDeliveryContextVetMode } from './dacs/dem-delivery-context-consumer.mjs';
-import { addressForClaim } from './dacs/demos-claims.mjs';
+import { DemosClaimFormatError, addressForClaim } from './dacs/demos-claims.mjs';
 import { createExplicitResume } from './dacs/explicit-resume.mjs';
 import { createHostOwnership, hostStartUnsettled } from './dacs/host-ownership.mjs';
 import { openSellerStages } from './dacs/host-stages.mjs';
@@ -96,7 +96,7 @@ import { completedContextOutcome, contextOperationView, createSellerContextRecor
 import { SELLER_HTTP_MAX_CONCURRENT, createOrdinaryCompletionPort, createSellerHttpHandler } from './dacs/seller-http.mjs';
 import { createPurchaseCapacity } from './dacs/seller-purchase-capacity.mjs';
 import { createLiveAttemptGate, createReservationCoordinator } from './dacs/seller-reservation-accounting.mjs';
-import { createSellerTransportStore, sellerStoreInternals } from './dacs/seller-transport-auth.mjs';
+import { createSellerTransportStore, pinValid, sellerStoreInternals } from './dacs/seller-transport-auth.mjs';
 import { createWireContext } from './dacs/seller-wire-requests.mjs';
 import { operatorBuyerAccessConfig } from './devnet-demo/buyer-access.mjs';
 import { DURABLE_SYNC } from './devnet-demo/durable-file.mjs';
@@ -150,6 +150,27 @@ const vetAddressEvidence = (anchor) => (row) => Promise.all([row.vetAddresses.bu
     && await anchor.verifyReceipt({ logicalAddress: address, artifact: read.artifact, artifactKind, receipt: read.receipt, fresh: true }) === 'valid';
   return { address, kind: landed ? 'executed' : 'undetermined' };
 }));
+
+// The context states whose admission row names the job's buyer, beside a row settled with a successful context. A compensating row
+// keeps its hold and slot but names no buyer.
+const BUYER_NAMING_ADMISSION_STATES = Object.freeze(['admitted', 'running']);
+
+// The lease's admission buyer reader. It reads the job's current admission row on every call and answers the buyer's address only
+// for a row of this job, this seller and this exact Listing pin, admitted, running or settled with a successful context. Any other
+// row, no row, or a buyer that is not a well-formed claim answers null.
+function admissionBuyerReader({ admissionRecord, sellerClaim, sellerListingPin }) {
+  const pinText = canonicalize(sellerListingPin);
+  return (jobId) => {
+    const row = admissionRecord(jobId);
+    const namesBuyer = BUYER_NAMING_ADMISSION_STATES.includes(row?.state) || (row?.state === 'settled' && row.contextOutcome === 'success');
+    if (!namesBuyer || row.jobId !== jobId || !sameCanonicalClaimIdentity(row.seller, sellerClaim) || !pinValid(row.listingPin)
+      || canonicalize(row.listingPin) !== pinText) return null;
+    try { return addressForClaim(row.buyer); } catch (error) {
+      if (error instanceof DemosClaimFormatError) return null;
+      throw error;
+    }
+  };
+}
 
 // A native artifact readback is an operator capability. Every accepted read
 // gets the host's shutdown signal and the request deadline, and answers with an
@@ -404,12 +425,13 @@ export async function startSellerHost(options) {
     }
     if (productionPort && (nativePaymentEvidence != null || reconcilePaymentEvidence != null)) throw productionPaymentPairOptionError();
     const sellerClaim = listing.seller.identity.presentedBy;
+    const sellerListingPin = listingPin(listing);
     // The production reader reads a job's context admission row; the transaction that keeps those rows exists only under
     // the lock, and no request is served before it does.
     let admissionRecord = () => null;
     // Stages one to three refuse an unbindable connection after the lock and the factory, before any state of the host's own;
     // the signed routes keep the binding.
-    stagesOpening = openSellerStages({ walletSession, participantImplementations, sellerClaim, listingPin: listingPin(listing),
+    stagesOpening = openSellerStages({ walletSession, participantImplementations, sellerClaim, listingPin: sellerListingPin,
       retainedJob: (jobId) => admissionRecord(jobId), maxConcurrent: SELLER_HTTP_MAX_CONCURRENT });
     const stages = await stagesOpening;
     const { binding } = stages;
@@ -456,6 +478,8 @@ export async function startSellerHost(options) {
       ...evidencePair, demDeliveryContext, nativeDemDelivery, railAuthority, sessionAdmission, challengeLedger: store.challenges, resumeDeliverableCreate, deliveryEvidenceEnabled, deliverySchemaVerifier, maxJobs, vetMode: KIT_TP1_VET_MODE,
       contextRequest: records.exactRequest, receiptFeeCeilings });
     ownership.adopt('agent', () => agent.close());
+    // The lease's seller sessions read the agent's own read-only copies from here until release begins.
+    ownership.bindSellerSessions(agent.durableSessionOf);
     // Runs once, from close() after the requests drained or from release(), and before the agent and the store close.
     const stopHostWork = () => hostWorkStopped ??= (async () => {
       // No request is left to start a provider step, so none starts from here on.
@@ -502,6 +526,8 @@ export async function startSellerHost(options) {
     const admission = createContextAdmissionTransaction({ store, policy: NO_HOLD_POLICY, capacity, effectEvidence: vetAddressEvidence(artifact.anchor), inspectContextOutcome: contextOperationView(journal, sellerClaim),
       completeWire: (effect, outcome) => completeWireEffect(journal, effect, outcome), now, ready: hostReady, stopped: isStopped, deadlines: { policyMs: CONTEXT_POLICY_DEADLINE_MS } });
     admissionRecord = (jobId) => admission.admissionRecord(jobId);
+    // The lease's admission buyer reader, bound before any request is served.
+    ownership.bindAdmissionBuyerLookup(admissionBuyerReader({ admissionRecord: admission.admissionRecord, sellerClaim, sellerListingPin }));
     abandonedPurchaseState = createAbandonedPurchaseState({ admissionRecord: admission.admissionRecord, now, agreementDeadline: agent.retainedAgreementDeadline,
       operationState: ({ jobId, path }) => inspectWireOperation(journal, { jobId, seller: sellerClaim, path }).state,
       retainsCommitmentWork: (jobId) => agent.retainsCommitmentWork(jobId),
