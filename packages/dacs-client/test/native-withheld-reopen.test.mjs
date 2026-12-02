@@ -368,9 +368,9 @@ test('a reopen restores the retained confirmation byte for byte, gas included, a
     const w = await finalizedWorld(t);
     await w.build();
     const { withheldReopen, wallet, transport } = w.session;
-    assert.deepEqual(Object.keys(withheldReopen).sort(), ['register', 'reopen']);
+    assert.deepEqual(Object.keys(withheldReopen).sort(), ['eligibility', 'register', 'reopen']);
     assert.equal(Object.isFrozen(withheldReopen), true);
-    for (const surface of [wallet, transport]) for (const name of ['register', 'reopen', 'reopenWithheldBroadcast', 'withheldReopen']) assert.equal(name in surface, false, name);
+    for (const surface of [wallet, transport]) for (const name of ['register', 'reopen', 'eligibility', 'reopenWithheldBroadcast', 'reopenEligibility', 'withheldReopen']) assert.equal(name in surface, false, name);
     await assert.rejects(transport.binding({ phase: 'reopen', address: wallet.getPublicAccount().address, hash: 'a'.repeat(64) }));
     await assert.rejects(withheldReopen.reopen({ capability: {}, signRpc: async () => '' }), code('reopen_capability_invalid'));
     assert.deepEqual(w.effects(), []);
@@ -386,4 +386,47 @@ test('a reopen restores the retained confirmation byte for byte, gas included, a
     await w.lease();
     assert.equal((await inPass({ operationClass: 'job-create', currentAuthorization: () => true }, () => w.confirm(tx))).result, 200, 'the authorized control transmits');
   });
+});
+
+test('withheldReopen.eligibility reads never-transmitted, earlier-possible and unavailable from the history the reopen reads, writes nothing and is absent from the held transport facade', async t => {
+  const scopeOf = async (w, tx) => ({ operationId: (await signedRecord(w, tx)).operationId, lane: laneKey(w), hash: tx.hash });
+  // The classification of `scope`, checked to be a frozen answer with no transaction and to leave the journal as it was.
+  const readUnchanged = async (w, scope) => {
+    const entries = JSON.stringify(await w.journalEntries()), puts = w.puts.length;
+    const answer = await w.transport().reopenEligibility(scope);
+    assert.equal(Object.isFrozen(answer), true);
+    assert.deepEqual(Object.keys(answer).filter(key => !['status', 'message', 'cause'].includes(key)), [], 'no transaction is returned');
+    assert.deepEqual([JSON.stringify(await w.journalEntries()), w.puts.length], [entries, puts], 'the read writes nothing');
+    return answer;
+  };
+  const withheld = await seeded(t);
+  const scope = await scopeOf(withheld.w, withheld.tx);
+  assert.equal((await readUnchanged(withheld.w, scope)).status, 'never-transmitted');
+  assert.equal((await reopen(withheld.w, withheld.tx)).result, 200, 'the reopen reads the same history and sends');
+  assert.equal((await readUnchanged(withheld.w, scope)).status, 'earlier-possible', 'once dispatched, the same scope reads earlier-possible');
+
+  const unpaired = await seeded(t, { withheld: false });
+  assert.equal((await readUnchanged(unpaired.w, await scopeOf(unpaired.w, unpaired.tx))).status, 'earlier-possible', 'an unpaired dispatch-started');
+  await assert.rejects(reopen(unpaired.w, unpaired.tx), code('outcome_unknown'));
+
+  const unreadable = await seeded(t), readError = new Error('TEST-history-read');
+  const unreadableScope = await scopeOf(unreadable.w, unreadable.tx);
+  let failReads = false;
+  const journal = unreadable.w.faultyJournal(() => false);
+  await unreadable.w.restart({}, { ...unreadable.w.extra, journal: { ...journal, entries: () => (failReads ? Promise.reject(readError) : journal.entries()) } });
+  failReads = true;
+  const answer = await unreadable.w.transport().reopenEligibility(unreadableScope);
+  failReads = false;
+  assert.equal(answer.status, 'unavailable');
+  assert.equal(answer.cause?.code, 'eb_history_unavailable', 'the history refusal is the cause');
+  assert.equal(answer.cause.cause, readError, 'and keeps the journal read error');
+  assert.deepEqual(unreadable.w.node.broadcasts, []);
+
+  const finalized = await finalizedWorld(t);
+  await finalized.build();
+  const { withheldReopen, transport } = finalized.session;
+  assert.equal((await withheldReopen.eligibility({ operationId: 'TEST-no-operation', lane: 'TEST-no-lane', hash: 'a'.repeat(64) })).status, 'unavailable',
+    'the composition answers through the raw transport');
+  assert.equal('reopenEligibility' in transport, false, 'the held facade drops the read');
+  assert.deepEqual(finalized.effects(), []);
 });

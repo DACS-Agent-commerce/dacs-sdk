@@ -229,7 +229,8 @@ export const decodeSignedTransaction = (bytes) => JSON.parse(Buffer.from(bytes, 
 // capabilities (withheld-reopen-grants.mjs). With it the transport has `reopenWithheldBroadcast({ capability, signRpc })`, the
 // one explicit send of a broadcast whose whole dispatch history shows it never reached the node (a withheld pass,
 // not an acknowledged, unknown or unpaired one): the lease, the retained confirmation (or a new one) and the broadcast of the
-// retained bytes, under the retained operation's id. Every other issued native hash stays readback-only.
+// retained bytes, under the retained operation's id. Every other issued native hash stays readback-only. It also has
+// `reopenEligibility({ operationId, lane, hash })`, the read-only classification that reopen reads first.
 //
 // A demo transport also has `withWalletNonceLock({owner, network, chainIdentity}, work)`, the wallet nonce lane: it runs `work`
 // holding the lock row of `nativeWalletLaneKey(pins, owner)` in this journal, the row every native write of that wallet takes,
@@ -1205,6 +1206,13 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
       } finally { await implementation.binding({ phase:'release',address,leaseId }); }
     }));
   }
+  // The classification the reopen of `{ operationId, lane, hash }` reads first, without the transaction: a frozen
+  // `{ status, message, cause? }`, status 'never-transmitted', 'earlier-possible' or 'unavailable' (`cause` keeps a history read
+  // or signed-record parse error). It writes nothing and takes no lock, and rejects as the reopen does (reopen_scope_invalid, pin_version_retired).
+  async function reopenEligibility(scope) {
+    const { status, message, cause }=await nativeEligibility(scope ?? {});
+    return Object.freeze({ status,message,...(cause === undefined ? {} : { cause }) });
+  }
   // Server-only recovery: never exposed through binding() or the wallet RPC.
   // The original operator authority supplies fresh RPC auth, not a new CREATE.
   async function recoverStorageWrite({ signedTransaction:tx, signRpc }) {
@@ -1613,7 +1621,8 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
     return {...result,sourceDisposition:'included'};
   }
   const capability = Object.freeze({
-    ...(reopenGrants?{reopenWithheldBroadcast:(request)=>tracked(()=>reopenWithheldBroadcast(request))}:{}),
+    ...(reopenGrants?{reopenWithheldBroadcast:(request)=>tracked(()=>reopenWithheldBroadcast(request)),
+      reopenEligibility:(scope)=>tracked(()=>reopenEligibility(scope))}:{}),
     ...(demo?{withWalletNonceLock:(scope,work)=>tracked(()=>withWalletNonceLock(scope,work))}:{}),
     ...(settlement?{recoverStorageWrite:(request)=>tracked(()=>recoverStorageWrite(request)),
       onStorageWriteResend(listener) { if(typeof listener!=='function')throw new TypeError('resend listener required');resendListeners.add(listener);return()=>resendListeners.delete(listener); }}:{}),

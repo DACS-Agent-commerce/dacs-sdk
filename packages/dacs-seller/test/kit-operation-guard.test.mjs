@@ -28,7 +28,9 @@ const NOT_SHIPPED = ['src/devnet-demo/operator-custody.mjs', 'src/devnet-demo/se
 // seller-effect-paths.test.mjs flips the guard off after construction and pins each refusal. The three delivery constructors guard
 // only a TP-1 token, which the off-state probe cannot make; tp1-authority.test.mjs builds each with one while the guard is off.
 // The seller Node wallet's `paymentEvidenceAdapter` exists only on a wallet built while the guard is on; seller-effect-paths.test.mjs
-// flips the guard off after construction and pins its four entries.
+// flips the guard off after construction and pins its four entries. The same holds for the wallet's `withheldReopen` and its two
+// effect members, which seller-effect-paths.test.mjs pins the same way.
+const WITHHELD_REOPEN_ENTRIES = ['withheldReopen.register', 'withheldReopen.reopen'];
 const PROVIDER_ENTRIES = ['agreementContextProvider.resolveBuyer', 'agreementContextProvider.recoverBuyer', 'agreementContextProvider.resolveSeller'];
 const CLIENT_METHODS = ['propose', 'agreementState', 'commit', 'commitOnSignature', 'submitPayment', 'bundleRequest', 'countersign', 'confirmBuyerCopy', 'agreementContext',
   'contextChallenge'].map((method) => `sellerAgentClient.${method}`);
@@ -36,7 +38,7 @@ const TOKEN_CONSTRUCTORS = ['createDemDeliveryContext', 'createNativeDemDelivery
 const EVIDENCE_EFFECTS = ['approveAhead', 'signCreate', 'approveSendAhead', 'broadcast'];
 const WALLET_ADAPTER_ENTRIES = EVIDENCE_EFFECTS.map((member) => `paymentEvidenceAdapter.${member}`);
 const SEPARATELY_PROBED_GUARD_ENTRIES = ['complete', 'terminalSession', 'sellerWalletSession.finalize', ...PROVIDER_ENTRIES, ...CLIENT_METHODS, ...TOKEN_CONSTRUCTORS,
-  ...WALLET_ADAPTER_ENTRIES];
+  ...WALLET_ADAPTER_ENTRIES, ...WITHHELD_REOPEN_ENTRIES];
 // The entries each module guards, named as the error's `entry` (51-2, 51-3).
 const GUARD_SITES = {
   'src/host.mjs': ['startSellerHost'],
@@ -58,9 +60,10 @@ const GUARD_SITES = {
   'src/dacs/commit-on-signature.mjs': ['signatureCommitmentAnchor'],
   'src/devnet-demo/agreement-context.mjs': ['createDevnetDemoAgreementContextProvider', ...PROVIDER_ENTRIES],
   'src/devnet-demo/artifact-anchor.mjs': ['publish'],
-  'src/devnet-demo/listing.mjs': ['createDevnetDemoListingPublisher'],
+  'src/devnet-demo/retained-resume.mjs': ['resumeRetained'],
+  'src/devnet-demo/listing.mjs': ['createDevnetDemoListingPublisher', 'resumeDevnetDemoListingPublication'],
   'src/devnet-demo/native-delivery.mjs': ['createDevnetDemoDeliveryCapability', 'createDevnetDemoDeliveryCapability.submit'],
-  'src/devnet-demo/seller-node-wallet.mjs': ['createSellerNodeWallet', ...WALLET_ADAPTER_ENTRIES],
+  'src/devnet-demo/seller-node-wallet.mjs': ['createSellerNodeWallet', ...WALLET_ADAPTER_ENTRIES, ...WITHHELD_REOPEN_ENTRIES],
   'src/devnet-demo/seller-wallet-session.mjs': ['createSellerWalletSession', 'sellerWalletSession.finalize'],
   'src/devnet-demo/storage-write-recovery.mjs': ['storageWriteRpcSigner'],
   'src/seller-key.mjs': ['sellerKey.sign', 'sellerKey.readOnlyAnswerSigner'],
