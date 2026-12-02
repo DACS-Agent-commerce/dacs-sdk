@@ -79,7 +79,7 @@ async function buyerOf(f, host) {
  * A composed host over the fixture's own context capability, whose session admission waits on a gate for one job's first context, so
  * that dispatched request keeps close()'s serving window open. Every other job is admitted at once.
  */
-async function hostHoldingWork(t) {
+async function hostHoldingWork(t, capabilityOverrides = null) {
   // Registered before the fixture's own cleanup, so a failed test lets the held work go before its hosts close.
   const heldJob = jobOf('held-work'), gate = deferred(), entered = deferred();
   t.after(() => gate.resolve());
@@ -88,7 +88,10 @@ async function hostHoldingWork(t) {
     if (query?.jobId === heldJob) { entered.resolve(); await gate.promise; }
     return sessionAdmission.admit(query);
   } };
-  const host = await f.start({ demDeliveryContext: f.config.demDeliveryContext, sessionAdmission: holding }), b = await buyerOf(f, host);
+  // A capability over the fixture's seller contexts, with the callbacks in `capabilityOverrides` replaced.
+  const resolveSeller = async ({ jobId }) => (f.contexts.has(jobId) ? { disposition: 'present', value: structuredClone(f.contexts.get(jobId)) } : { disposition: 'indeterminate', reason: 'TEST context unavailable' });
+  const demDeliveryContext = capabilityOverrides === null ? f.config.demDeliveryContext : contextCapability({ resolveSeller, ...capabilityOverrides });
+  const host = await f.start({ demDeliveryContext, sessionAdmission: holding }), b = await buyerOf(f, host);
   // Resolves `{ answer }` once the held request waits in its admission; `answer` settles after `release()`.
   const hold = async () => {
     const answer = b.client.requestContext(heldJob);
@@ -139,9 +142,16 @@ test('under ordinary drain a new challenge, first context, proposal or commitmen
 });
 
 test('during drain the authorized retained context, retry and next stage proceed through the reservation coordinator and no new challenge or purchase is admitted', async (t) => {
-  const h = await hostHoldingWork(t), retainedJob = jobOf('drain-retained');
+  // For the context job the provider reads its retained records back, so that accepted context's stored outcome can be answered again.
+  const contextJob = jobOf('drain-context'), retainedJob = jobOf('drain-retained');
+  const h = await hostHoldingWork(t, { recoverBuyer: async (body) => (body.scope.jobId === contextJob ? presentContextAnswer(body) : null) });
   const proposal = await h.b.admittedProposal(retainedJob);
   assert.equal(storeRows(h.f, 'SELECT state FROM kit_allocations WHERE jobId = ?', retainedJob)[0]?.state, 'live', 'the context is admitted and holds an allocation');
+  const issued = await h.b.client.challenge(contextJob);
+  assert.equal(issued.status, 200, issued.text);
+  const signedContext = await h.b.client.signContext(contextJob, issued.body.sessionNonce);
+  const first = await h.b.client.post(PATHS.context, signedContext);
+  assert.deepEqual([first.status, first.signed], [200, true], first.text);
   const held = await h.hold();
   const setTimer = t.mock.method(globalThis, 'setTimeout'), clearTimer = t.mock.method(globalThis, 'clearTimeout');
   let closed = false;
@@ -156,6 +166,11 @@ test('during drain the authorized retained context, retry and next stage proceed
   assert.deepEqual(storeRows(h.f, 'SELECT status FROM kit_ordinary_completions WHERE route = ?', PATHS.proposals), [{ status: 200 }], 'and its attempt was completed');
   const retry = await proposal.send();
   assert.deepEqual([retry.status, retry.signed], [200, true], `the same stage sent again is answered: ${retry.text}`);
+  const contextRecords = () => [admissionRow(h.f, contextJob), reservations(h.f, contextJob), storeRows(h.f, 'SELECT state FROM kit_allocations WHERE jobId = ?', contextJob)];
+  const recordsBefore = contextRecords();
+  const replay = await h.b.client.post(PATHS.context, signedContext);
+  assert.deepEqual([replay.status, replay.signed, replay.text], [first.status, true, first.text], 'the accepted context sent again is answered with its stored signed outcome');
+  assert.deepEqual(contextRecords(), recordsBefore, 'and it changed no admission row, reservation or allocation');
   assert.deepEqual(refusal(await h.b.client.challenge(jobOf('drain-other'))), NOT_READY, 'a new job in the same window is refused');
   assert.equal(closed, false, 'close waits while the held work keeps its window open');
 
