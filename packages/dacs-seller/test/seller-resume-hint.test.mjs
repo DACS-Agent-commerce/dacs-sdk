@@ -4,6 +4,7 @@ import { rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
 import { DACS_SELLER_HTTP_PATHS as PATHS } from '@kynesyslabs/dacs/wire';
+import { resumeAllSuspended } from './helpers/effect-boundary-fixture.mjs';
 import { PAST_LEASE_MS, assertWithheld, resumeHostWorld, resumeJob } from './helpers/seller-resume-host-world.mjs';
 
 test('a signed state answer carries resumeHint for exactly one withheld commitment CREATE of the authenticated job and none for no candidate, an earlier possible broadcast or another job; adding the hint preserves the same answer object\'s non-enumerable COSIGNATURE_ANSWER marker from the state read, so with and without a hint its send pass runs before the signed read answer is sent, while a stopped seller withholds that co-signature; the hint grants nothing', { timeout: 300_000 }, async (t) => {
@@ -34,7 +35,11 @@ test('a signed state answer carries resumeHint for exactly one withheld commitme
     assert.deepEqual([stopped.status, stopped.body.error, Object.hasOwn(stopped.body, 'contribution')], [503, 'seller_stopped', false],
       `a stopped seller withholds ${label}: ${JSON.stringify(stopped.body)}`);
   }
-  assert.equal((await r.state(jobId)).body.resumeHint.hash, hinted.body.resumeHint.hash, 'once KILL is removed the hinted answer is sent again');
+  // Each refused answer suspended its co-signature: removing KILL clears nothing, and only an explicit resume sends it again.
+  const suspended = await r.state(jobId);
+  assert.deepEqual([suspended.status, suspended.body.error], [503, 'seller_stopped'], 'once KILL is removed the suspended answer stays refused');
+  assert.equal((await resumeAllSuspended(r.files.dataDirectory)).length, 2, 'the hinted and the plain answer were each suspended');
+  assert.equal((await r.state(jobId)).body.resumeHint.hash, hinted.body.resumeHint.hash, 'after an explicit resume the hinted answer is sent again');
 
   // An earlier possible broadcast: the resume's broadcast answer is lost, so the CREATE is no longer proven withheld.
   r.clock.advance(PAST_LEASE_MS);

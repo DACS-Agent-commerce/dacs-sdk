@@ -801,15 +801,20 @@ stages then refuse `seller_stopped`.
   transaction once, and only when the client's dispatch history shows that no
   earlier attempt could have reached the node (`never-transmitted`); anything
   else refuses `resume_not_eligible` with the history's classification as
-  `eligibility`. The resume signs nothing and asks no approval: the operator
-  approved these exact bytes before the withheld attempt's pass. Each attempt
+  `eligibility`. The resume signs nothing, but the operator's approval of these
+  exact bytes ended with the withheld attempt's pass and only names the request:
+  the resume asks for a new approval of it (a new `APPROVE` or policy decision in
+  the ledger) and without one refuses `approval_required`, with nothing
+  registered or sent. Each attempt
   checks the node qualification, the operator's stop and the purchase hold
   again. The resume then applies the publisher's own authenticated receipt and
   fresh readback checks, in both approval modes. A repeated resume refuses
   `not_resumable` once the Listing is verified, or `resume_not_eligible` once
   a broadcast may have been sent. A process killed while the node held the
-  first confirmation request leaves no signed CREATE the anchor retains, and
-  the resume refuses it `not_resumable`.
+  first confirmation request leaves the signed CREATE only in the client's
+  dispatch history; the resume takes it from there, binds it to the retained
+  intent, and sends it once as above. A retained Vet intent kept under the
+  other Vet mode is refused `rejected`.
 - A job's commitment CREATE withheld that way is sent only by the buyer's explicit
   resume: a commitment request whose `x-dacs-seller-resume` proof names the CREATE the
   signed `state` answer's display-only `resumeHint` shows. In the request's job lock the
@@ -819,9 +824,10 @@ stages then refuse `seller_stopped`.
   or with an `explicit_resume_refused:` message (nothing registered); `503
   operation_uncertain` after registration; `401 explicit_resume_invalid`; `409
   explicit_resume_mismatch` on discovery, the challenge or a signed read. Other routes
-  ignore it. No new approval is asked, but an `APPROVE` or policy sign line must match the
-  signed CREATE and fees (else `approval_bytes_mismatch`); in policy mode the reopen's
-  confirmation refuses a job CREATE, answering `503 operation_uncertain` with nothing sent.
+  ignore it. An `APPROVE` or policy sign line must match the signed CREATE and fees (else
+  `approval_bytes_mismatch`) but only names the request: the resume asks for a new approval of
+  it (a new `APPROVE` or policy decision in the ledger), and without one answers `503
+  seller_stopped` with cause `approval_required`, nothing registered.
 - The payments route resumes a withheld Deliverable or delivery SettlementEvidence CREATE
   the same way, and the context route a withheld seller or buyer Vet. Before anything is
   registered the anchor compares the proof's signed Agreement with the one the lane holds:

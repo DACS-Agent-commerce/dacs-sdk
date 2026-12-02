@@ -198,6 +198,8 @@ function createApprovalAttempt(approve, diagnostics, stopped) {
       const answer = await scope.run(attempt, work);
       return attempt.capture ?? { answer };
     },
+    // Decides a request again after releasing what its earlier decision left held.
+    async redecide(request) { await approve.releaseUnsent?.(request); return this.decide(request, JSON.stringify(request)); },
     // Resolves { approval } (a hold) for an accepted decision, else { answer } with the attempt settled released.
     async decide(request, requestText, authorize) {
       const attempt = newAttempt(authorize);
@@ -263,7 +265,9 @@ function approvedWalletFactory(walletFactory, approvalAttempt, stopped) {
     const selected = options.anchorJournal;
     if (selected !== undefined && typeof selected?.put !== 'function') throw new TypeError('the wallet factory needs an anchor journal');
     const wallet = walletFactory(selected === undefined ? options : { ...options, anchorJournal: issuingJournal(selected, approvalAttempt) });
-    return Object.freeze({ ...wallet, guardsSigning: true, request: guardedRequest(wallet, approvalAttempt), approveAhead: aheadApproval(wallet, approvalAttempt, stopped) });
+    return Object.freeze({ ...wallet, guardsSigning: true, request: guardedRequest(wallet, approvalAttempt), approveAhead: aheadApproval(wallet, approvalAttempt, stopped),
+      // The approval, before a resume's pass, of a request the ledger recorded as approved earlier: a new decision on that exact request, resolved as approveAhead resolves it.
+      approveRecorded: async (request) => { assertKitOperationAdmitted('approveRecorded'); assertNotStoppedNow(stopped); return approvalAttempt.redecide(request); } });
   };
 }
 
