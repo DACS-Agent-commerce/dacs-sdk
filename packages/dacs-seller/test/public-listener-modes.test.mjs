@@ -247,8 +247,8 @@ async function heldSocket({ host, mode }) {
   return socket;
 }
 
-// Closing the host while two clients hold unfinished connections and one request is dispatched: the held sockets are destroyed, the dispatched
-// request is answered, close completes and the port starts again.
+// Closing the host while two clients hold unfinished connections and one request is dispatched: the dispatched request is answered, the held
+// sockets are destroyed when the serving window ends, close completes and the port starts again.
 async function closeWithHeldSockets(t, mode) {
   const created = captureServers(t);
   const f = await contextHostFixture(t);
@@ -272,12 +272,13 @@ async function closeWithHeldSockets(t, mode) {
   await dispatched;
   const heldClosed = held.map((socket) => once(socket, 'close'));
   const closing = host.close();
-  await Promise.all(heldClosed);
+  // The serving window keeps the listener's connections until the dispatched request ends, so the rest of its body is sent first.
   inflight.write(text.slice(cut));
   await once(inflight, 'close');
   const answer = Buffer.concat(chunks).toString('utf8');
   assert.match(answer, /^HTTP\/1\.1 (200|503) /, 'the request dispatched before close was answered');
   await closing;
+  await Promise.all(heldClosed);
   assert.equal(await lockExists(f.dataDirectory), false);
   const again = await f.start({ listener: { ...tls.listener, port } });
   assert.equal(portOf(again), port);
