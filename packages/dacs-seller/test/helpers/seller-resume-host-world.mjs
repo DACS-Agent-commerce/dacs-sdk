@@ -97,7 +97,7 @@ export async function resumeHostWorld(t, { approval = 'manual', operator = async
   const readDeploymentEvidence = shippedEvidenceReader({ endpoint: ENDPOINT, clock }), railAuthority = railSteward(RAIL_STEWARD).railAuthority();
   let renewedAt = at;
   const start = async (journalMode) => {
-    world = await createSellerSessionHostWorld(t, { node, now: clock.now, files: { ...files, journalMode }, approval: chosen, anchored, readDeploymentEvidence, railAuthority });
+    world = await createSellerSessionHostWorld(t, { node, now: clock.now, movingPortClock: true, files: { ...files, journalMode }, approval: chosen, anchored, readDeploymentEvidence, railAuthority });
     renewedAt = clock.now();
   };
   // `jobs`: each driven job's Agreement hash and transport identity, kept across restarts for its later requests.

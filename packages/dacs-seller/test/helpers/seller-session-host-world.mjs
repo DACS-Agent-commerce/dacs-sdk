@@ -320,6 +320,17 @@ export function createPaymentBarrier(t) {
   });
 }
 
+const sellerStatePath = (dataDirectory) => join(dataDirectory, 'seller', 'seller-state.sqlite');
+const transportStorePath = (dataDirectory) => join(dataDirectory, 'transport', 'transport.sqlite');
+
+// The payload of a signed seller-state envelope, once its signature verifies for `seller`'s key.
+function verifiedPayload(value, seller) {
+  const { payload, signature } = JSON.parse(value);
+  const key = createPublicKey({ key: { kty: 'OKP', crv: 'Ed25519', x: Buffer.from(seller.slice(CLAIM_PREFIX.length), 'hex').toString('base64url') }, format: 'jwk' });
+  assert.ok(verify(null, Buffer.from(SELLER_STATE_SIGNING_DOMAIN + canonicalize(payload)), key, Buffer.from(signature, 'base64url')), 'the seller-state row is signed by the seller');
+  return payload;
+}
+
 // A frame of the CREATE pass's own authorization check (`currentAuthorizationFor`), which runs the job's checks right before a
 // CREATE is signed and sent. The answer builders and the routes never call through it.
 const CREATE_CHECK_FRAME = /create-pass\.mjs:\d+:\d+/;
@@ -345,13 +356,11 @@ export function recordCreateCheckRefusals(t) {
 
 // The `seller_settlements` row of `settlementId` in the host's seller state, its signed envelope verified for `seller`, or null.
 function readSettlementRow(dataDirectory, seller, settlementId) {
-  const db = new DatabaseSync(join(dataDirectory, 'seller', 'seller-state.sqlite'), { readonly: true });
+  const db = new DatabaseSync(sellerStatePath(dataDirectory), { readonly: true });
   try {
     const row = db.prepare('SELECT job, value FROM seller_settlements WHERE id = ?').get(settlementId);
     if (row === undefined) return null;
-    const { payload, signature } = JSON.parse(row.value);
-    const key = createPublicKey({ key: { kty: 'OKP', crv: 'Ed25519', x: Buffer.from(seller.slice(CLAIM_PREFIX.length), 'hex').toString('base64url') }, format: 'jwk' });
-    assert.ok(verify(null, Buffer.from(SELLER_STATE_SIGNING_DOMAIN + canonicalize(payload)), key, Buffer.from(signature, 'base64url')), 'the settlement row is signed by the seller');
+    const payload = verifiedPayload(row.value, seller);
     assert.deepEqual([payload.kind, payload.id, payload.seller, payload.body.job], ['settlement', settlementId, seller, row.job], 'the settlement row names its own settlement and job');
     return { job: payload.body.job, contested: payload.body.contested === true,
       claims: payload.body.claims.map(({ jobId, phaseIndex, claim }) => ({ jobId, phaseIndex, hasClaimBody: claim !== undefined && claim !== null })) };
@@ -360,8 +369,63 @@ function readSettlementRow(dataDirectory, seller, settlementId) {
 
 // The number of `kit_reservations` rows of `jobId` in the host's transport store: one per request the accounting charged.
 function countReservations(dataDirectory, jobId) {
-  const db = new DatabaseSync(join(dataDirectory, 'transport', 'transport.sqlite'), { readonly: true });
+  const db = new DatabaseSync(transportStorePath(dataDirectory), { readonly: true });
   try { return db.prepare('SELECT count(*) AS rows FROM kit_reservations WHERE jobId = ?').get(jobId).rows; } finally { db.close(); }
+}
+
+// Runs `work(db)` on a second, writing connection to the store at `path`, closed after it. The three moves below are test-only
+// state changes a real caller's check reads; each is one statement, made once while that caller's CREATE is held.
+function onSecondConnection(path, work) {
+  const db = new DatabaseSync(path);
+  try { return work(db); } finally { db.close(); }
+}
+
+// Replaces the owner of `jobId`'s seller-state lock row, so the seller's own fence no longer finds its holder there.
+function replaceJobOwner(dataDirectory, jobId) {
+  const changed = onSecondConnection(sellerStatePath(dataDirectory), (db) => db.prepare("UPDATE seller_locks SET owner = 'TEST-replaced' WHERE job = ?").run(jobId).changes);
+  if (changed !== 1) throw new TypeError(`job ${jobId} has no seller-state lock row to replace`);
+}
+
+// The session field each lane's CREATE pass binds as its revision.
+const BOUND_FIELD = Object.freeze({ commitment: ['agreementHash'], deliverable: ['deliveryAdapter', 'deliveryBinding', 'payloadHash'], evidence: ['deliveryEvidenceWork', 'evidenceHash'] });
+
+// Re-signs `jobId`'s `seller_jobs` row with only `lane`'s bound hash changed, keeping the row's SQL and body revisions; reads the row
+// back and verifies it. Returns `{ before, after }`, the old and new hash.
+function replaceSignedJobRevision({ dataDirectory, seller, integritySigner }, jobId, lane) {
+  const path = BOUND_FIELD[lane];
+  if (path === undefined) throw new TypeError(`the bound revision of lane ${String(lane)} is unknown; use commitment, deliverable or evidence`);
+  return onSecondConnection(sellerStatePath(dataDirectory), (db) => {
+    const read = () => db.prepare('SELECT revision, value FROM seller_jobs WHERE job = ?').get(jobId);
+    const row = read();
+    if (row === undefined) throw new TypeError(`job ${jobId} has no seller_jobs row`);
+    const payload = verifiedPayload(row.value, seller), holder = path.slice(0, -1).reduce((at, key) => at?.[key], payload.body.session), field = path.at(-1);
+    const before = holder?.[field];
+    if (!/^[0-9a-f]{64}$/.test(before ?? '')) throw new TypeError(`job ${jobId} has no 64-hex ${path.join('.')} to move`);
+    holder[field] = sha256Hex(`TEST-moved:${before}`);
+    const signature = Buffer.from(integritySigner.sign(Buffer.from(SELLER_STATE_SIGNING_DOMAIN + canonicalize(payload)))).toString('base64url');
+    const changed = db.prepare('UPDATE seller_jobs SET value = ? WHERE job = ? AND revision = ? AND value = ?').run(JSON.stringify({ payload, signature }), jobId, row.revision, row.value).changes;
+    if (changed !== 1) throw new TypeError(`job ${jobId}'s seller_jobs row changed before the move`);
+    const stored = read();
+    assert.deepEqual([stored.revision, canonicalize(verifiedPayload(stored.value, seller))], [row.revision, canonicalize(payload)], 'the moved row reads back signed, with its revision kept');
+    assert.equal(payload.body.revision, row.revision, 'the moved body keeps the row\'s revision');
+    return { before, after: holder[field] };
+  });
+}
+
+// Increments the revision of `jobId`'s running K1 admission row, in its column and its record, leaving the attempt and its fence.
+// Returns `{ oldRev, newRev, attempt, state }` as read back.
+function replaceK1Revision(dataDirectory, jobId) {
+  return onSecondConnection(transportStorePath(dataDirectory), (db) => {
+    const read = () => db.prepare('SELECT rev, record FROM kit_context_admissions WHERE jobId = ?').get(jobId);
+    const row = read(), record = row && JSON.parse(row.record);
+    if (record?.state !== 'running' || record.rev !== row.rev) throw new TypeError(`job ${jobId} has no running K1 admission row`);
+    const changed = db.prepare('UPDATE kit_context_admissions SET rev = ?, record = ? WHERE jobId = ? AND record = ?')
+      .run(record.rev + 1, JSON.stringify({ ...record, rev: record.rev + 1 }), jobId, row.record).changes;
+    if (changed !== 1) throw new TypeError(`job ${jobId}'s K1 admission row changed before the move`);
+    const stored = JSON.parse(read().record);
+    assert.deepEqual([stored.attempt, stored.attemptFence], [record.attempt, record.attemptFence], 'the move keeps the K1 attempt and its fence');
+    return { oldRev: record.rev, newRev: stored.rev, attempt: stored.attempt, attemptFence: stored.attemptFence, state: stored.state };
+  });
 }
 
 // The buyer's jobs over HTTP: `runTo(lane, { jobId })` starts a job and drives it to `lane`, `repeatCommit(jobId)` sends a job's
@@ -376,7 +440,8 @@ async function jobDriver({ host, listing, signer, now, port, anchored, payments,
     const answer = await http.post(path, await wire.signRequest(path, body, { jobId: state.jobId, agreementHash: state.agreementHash }));
     return { status: answer.status, body: answer.body, signed: answer.signed };
   };
-  const refused = (step, answer) => new Error(`TEST the ${step} was refused: ${answer.status} ${answer.text ?? JSON.stringify(answer.body)}`);
+  const refused = (step, answer) => Object.assign(new Error(`TEST the ${step} was refused: ${answer.status} ${answer.text ?? JSON.stringify(answer.body)}`),
+    { answer: { status: answer.status, body: answer.body } });
   const commitRequest = async (state) => {
     state.commitSent = true;
     const outcome = await send(PATHS.commitments, state, { jobId: state.jobId });
@@ -491,12 +556,22 @@ async function jobDriver({ host, listing, signer, now, port, anchored, payments,
  *   Without `calibration` it calls `authorityCalibration(logicalAddress)` first and throws its TypeError with nothing installed.
  *   Returns `{ reached, release({ ending }), calibration, controlRan }`; `reached` resolves `{ logicalAddress, txHash, index }`, and
  *   `release` (idempotent) un-parks the read and resolves `{ ending, index, length }` once the self-check of the ending
- *   ('broadcast' by default, or 'refusal') holds, or rejects naming the failed step.
+ *   ('broadcast' by default, or 'refusal') holds, or rejects naming the failed step;
  * - `addReply(reply)`: adds `reply(row)` first to the node's reply chain (a Response it resolves answers the request) and returns
  *   its removal; `driver`: the buyer's `{ http, wire, state(jobId) }`; `renewBuyer()`: starts the buyer again with a fresh
  *   discovery proof (earlier jobs' driven state is not kept); `url` (the host's own origin) and `listing` (its signed Listing), for a
- *   buyer that reaches the host by itself; `close()`: what `t.after` does, once.
- * `now` is the host's and the port's clock; `readDeploymentEvidence` goes to the port; `receiptFeeCeilings` and
+ *   buyer that reaches the host by itself; `close()`: what `t.after` does, once;
+ * - `replaceJobOwner(jobId)`, `replaceSignedJobRevision(jobId, lane)` and `replaceK1Revision(jobId)`: test-only moves of the state a
+ *   real caller's CREATE check reads, each one statement on its own second connection, made while that CREATE is held. The first
+ *   replaces the owner of the job's seller-state lock row and resolves undefined. The second re-signs the job's `seller_jobs` row
+ *   with only the hash `lane` binds changed ('commitment': the Agreement hash, 'deliverable': the delivery binding's payload hash,
+ *   'evidence': the delivery evidence hash), keeping its revisions, and resolves `{ before, after }`. The third increments the
+ *   running K1 admission row's revision and resolves `{ oldRev, newRev, attempt, attemptFence, state }` as read back. Each rejects
+ *   with a TypeError when its row is missing or changed under it.
+ * A job step the host refuses rejects with an Error whose `answer` is the refused HTTP answer, `{ status, body }`.
+ * `now` is the host's clock. The port's clock is fixed at `now()`'s first reading, so moving `now` moves only the host's clock and
+ * leaves the session pass deadline alone, unless `movingPortClock` is true: then the port reads `now` at every call, for a caller
+ * whose deployment evidence reader moves with the same clock. `readDeploymentEvidence` goes to the port; `receiptFeeCeilings` and
  * `afterPaymentObservation` go to the host unchanged, `null` included. `files` (`{ dataDirectory, vetDirectory, journalMode }`)
  * reopens a host over directories an earlier world left, `approval(dataDirectory)` answers `{ approve, approvalMode }` in place of
  * the policy double, `anchored` is the buyer's anchored Agreements and `railAuthority` the host's rail authority, each kept by a
@@ -505,7 +580,7 @@ async function jobDriver({ host, listing, signer, now, port, anchored, payments,
  * and the node watch, also after a start that failed, and then holds the client's purchases again.
  */
 export async function createSellerSessionHostWorld(t, { now = () => T0, node = replayNode(), readDeploymentEvidence, trace = true, afterPaymentObservation = null,
-  receiptFeeCeilings = HOST_RECEIPT_FEE_CEILINGS, files = null, approval = null, anchored = new Map(), railAuthority = railSteward().railAuthority() } = {}) {
+  receiptFeeCeilings = HOST_RECEIPT_FEE_CEILINGS, movingPortClock = false, files = null, approval = null, anchored = new Map(), railAuthority = railSteward().railAuthority() } = {}) {
   const publishTrace = trace === true ? createPublishTrace() : trace;
   let host = null, port = null, vetStore = null, holds = null, addresses = null, replies = null, unwatch = () => {}, unregisterPayments = () => {}, closing = null;
   const close = () => closing ??= (async () => {
@@ -530,12 +605,13 @@ export async function createSellerSessionHostWorld(t, { now = () => T0, node = r
   const participantImplementations = enrollment([buyer.claim]);
   const buyerAccess = createOperatorBuyerAccess({ openBuyerAccess: false, custodyBuyer: buyer.claim, buyerForJob: () => buyer.address });
   const chosen = approval?.(dataDirectory) ?? { approve: sellerApproval(), approvalMode: 'policy' };
-  const options = await portOptions(node, async () => keyRecordBytes(), { approve: publishTrace.approval(chosen.approve), approvalMode: chosen.approvalMode, clock: { now }, readDeploymentEvidence,
+  const portNow = now();
+  const options = await portOptions(node, async () => keyRecordBytes(), { approve: publishTrace.approval(chosen.approve), approvalMode: chosen.approvalMode, clock: movingPortClock ? { now } : { now: () => portNow }, readDeploymentEvidence,
     buyerAccess, participantImplementations, publications: publicationsWithEvidence(), journalMode });
   const { signer } = options;
   port = createSellerWalletSession(options);
   assert.ok(isSellerWalletSession(port), 'the host world starts the host over the registered production port');
-  const sign = publishTrace.wrapSigner(signer.sign), effectRole = { claim: signer.claim, sign };
+  const sign = publishTrace.wrapSigner(signer.sign), effectRole = { claim: signer.claim, sign }, integritySigner = integrityRoleOf(effectRole);
   const deliverableProducer = createDevnetPurchasedReportProducer({ producer: signer.claim, produce: () => 'A report bought from the seller session host world.' });
   const listing = sellerListing(signer, deliverableProducer);
   vetStore = openPartyVetStore({ path: join(vetDirectory, 'party-vet.sqlite'), mode: journalMode });
@@ -544,7 +620,7 @@ export async function createSellerSessionHostWorld(t, { now = () => T0, node = r
   const demDeliveryContext = createDemDeliveryContext({ authority: CONTEXT_AUTHORITY, vetMode: provider.vetMode, resolveBuyer: provider.resolveBuyer, resolveSeller: provider.resolveSeller,
     release: provider.release, recoverBuyer: provider.recoverBuyer, resumableBuyer: provider.resumableBuyer, bindRetainedScope: provider.bindRetainedScope });
   host = await startSellerHost({ walletSession: port, artifactAnchor: port.artifactAnchor, dataDirectory, listing, listener: proxyListener(),
-    signer: { ...effectRole, integritySigner: integrityRoleOf(effectRole), readOnlyAnswerSigner: readOnlyRoleOf(effectRole) },
+    signer: { ...effectRole, integritySigner, readOnlyAnswerSigner: readOnlyRoleOf(effectRole) },
     buyerAccess, agreementAnchor: agreementReadback(anchored), deliverableProducer, demDeliveryContext, deliveryEvidenceEnabled: true,
     nativeDemDelivery: createDevnetDemoDeliveryCapability({ authority: port.artifactAnchor.authority, anchor: port.artifactAnchor, deliveryEvidenceEnabled: true }),
     railAuthority, sessionAdmission: listingAdmissionOver(port, now), participantImplementations, readCommitmentReceipt: port.readCommitmentReceipt,
@@ -558,5 +634,8 @@ export async function createSellerSessionHostWorld(t, { now = () => T0, node = r
     payShared: (jobs) => driver.payShared(jobs), job: { runTo: (lane, options) => driver.runTo(lane, options), repeatCommit: (jobId) => driver.repeatCommit(jobId) },
     secondJob: () => driver.secondJob(),
     holdAuthority: holds.holdAuthority, authorityCalibration: holds.authorityCalibration, addReply: (reply) => replies.add(reply, { first: true }), close,
-    get driver() { return driver.buyer; }, renewBuyer: async () => { driver = await jobDriver(driverInputs); }, url: host.url, listing };
+    get driver() { return driver.buyer; }, renewBuyer: async () => { driver = await jobDriver(driverInputs); }, url: host.url, listing,
+    replaceJobOwner: async (jobId) => { replaceJobOwner(dataDirectory, jobId); },
+    replaceSignedJobRevision: async (jobId, lane) => replaceSignedJobRevision({ dataDirectory, seller: signer.claim, integritySigner }, jobId, lane),
+    replaceK1Revision: async (jobId) => replaceK1Revision(dataDirectory, jobId) };
 }
