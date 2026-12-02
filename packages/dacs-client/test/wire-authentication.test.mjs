@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { canonicalize } from '@kynesyslabs/dacs';
-import { DACS_SELLER_HTTP_DOMAINS, DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
+import { DACS_SELLER_HTTP_DOMAINS, DACS_SELLER_HTTP_PATHS, createExplicitResumeLedger, verifyExplicitCreateResume, wireRequestHash } from '@kynesyslabs/dacs/wire';
 import { world, request } from './helpers/wire-client-fixture.mjs';
 
 test('wire authentication signs the kept job and purchase profile', async (t) => {
@@ -19,6 +19,22 @@ test('wire authentication refuses every route that needs commitment evidence bef
     await assert.rejects(request(w, path), { code: 'continuation_commitment_invalid' }, path);
   }
   assert.equal(w.state.signs.length, 0);
+});
+
+test('resumeProof signs the selected authenticated hint scope and refuses a missing scope', async (t) => {
+  const w = await world(t);
+  const path = DACS_SELLER_HTTP_PATHS.commitments, body = { jobId: w.job.jobId };
+  const signed = await w.auth.request(path, body, JSON.stringify(body));
+  const scope = { operationId: 'TEST-retained-operation', lane: 'TEST-seller-wallet-lane', hash: 'e'.repeat(64) };
+  const opened = await verifyExplicitCreateResume(await w.auth.resumeProof(signed, { scope }),
+    { binding: w.binding, local: w.local, request: signed.payload, delegation: w.delegation.payload, time: w.state.time, ledger: createExplicitResumeLedger() });
+  assert.deepEqual([opened.operationId, opened.lane, opened.hash], [scope.operationId, scope.lane, scope.hash]);
+  assert.equal(opened.requestHash, wireRequestHash(signed.payload), 'the scoped proof stays bound to its request');
+  const signs = w.state.signs.length;
+  for (const guards of [{}, { scope: null }, { scope: {} }, { scope: { ...scope, hash: 'E'.repeat(64) } }, { scope: { ...scope, lane: '' } }]) {
+    await assert.rejects(w.auth.resumeProof(signed, guards), { code: 'explicit_resume_invalid' });
+  }
+  assert.equal(w.state.signs.length, signs, 'nothing is signed for a missing or malformed scope');
 });
 
 test('wire authentication refuses another job before signing', async (t) => {

@@ -67,7 +67,8 @@ test('requests carry exactly the allowlisted headers and never cookies or author
 test('an explicit resume sends its proof header to the seller once: not on a different route or a later call', async (t) => {
   const resumed = PATHS.proposals;
   let armed = true;
-  const explicitResume = (path) => armed && path === resumed && !(armed = false);
+  const scope = { operationId: 'TEST-retained-operation', lane: 'TEST-seller-wallet-lane', hash: 'e'.repeat(64) };
+  const explicitResume = (path) => (armed && path === resumed && !(armed = false) ? scope : null);
   // Stored attempts whose records never hold a route, so each call reaches the seller and sends once.
   const requestRecords = { start: (_path, body) => ({ text: JSON.stringify(body), stored: true, check() {}, finish() {} }), failure() {} };
   const { client, seller, sends } = await sellerRig(t, (res, record, answer) => answer(503, '{"error":"seller_effect_pending"}'),
@@ -80,6 +81,8 @@ test('an explicit resume sends its proof header to the seller once: not on a dif
   const header = seller.seen.requests[0].headers[wire.DACS_SELLER_RESUME_HEADER];
   assert.equal(header, sends[0].headers[wire.DACS_SELLER_RESUME_HEADER], 'the seller receives the proof the client sent, unchanged');
   assert.ok(header.length > 0 && header.length <= wire.DACS_SELLER_HTTP_LIMITS.maxHeaderLength);
+  const { operationId, lane, hash } = JSON.parse(Buffer.from(header, 'base64url')).payload;
+  assert.deepEqual({ operationId, lane, hash }, scope, 'the proof signs the scope the taker gave');
 });
 
 test('a 512 KiB response passes and 512 KiB plus one byte is refused before decode, declared and streamed', async (t) => {

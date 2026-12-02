@@ -139,7 +139,7 @@ export async function phaseWorld(t, { create = createSellerAgent, nativeEvidence
     : { propose: (input) => agent.receiveProposal(input), agreementState: (identity) => agent.agreementState(identity) };
   await exchangeAgreement({ plan: planned.plan, draft: planned.draft, buyerClaim: buyer.claim, buyerBundle,
     agreementSignature: buyer.signHex(planned.agreementMessage), anchorSignature: buyer.signHex(planned.anchorMessage),
-    seller: sellerSide, anchors: refusedAnchors,
+    seller: sellerSide, anchors: refusedAnchors, retainTransportIdentity: () => {},
     anchorAdapter: {
       anchorAgreement: async (input) => { agreement = clone(input.artifact); return { disposition: 'submitted' }; },
       reconcileAgreementAnchor: async () => (agreement ? { disposition: 'indeterminate', reason: 'TEST capture only' } : { disposition: 'absent', reason: 'TEST not yet captured' }),

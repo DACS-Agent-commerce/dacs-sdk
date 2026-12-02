@@ -92,11 +92,14 @@ export function createSellerWireAuthentication({ admission, sessionSigner, deleg
     /**
      * Signs the one-use proof of an explicit resume for `signed`, the request `request` just returned, and returns its
      * `x-dacs-seller-resume` header. The proof names that request's hash and lives no longer than the request or the wire's
-     * signed lifetime. Rejects with the wire's `explicit_resume_invalid` for a route that is not an effect route, with
-     * `profile_not_admitted` while purchases are held, and with the signer's own refusals. It takes the same deadline guards as `request`.
+     * signed lifetime. `scope` is the retained CREATE `{operationId, lane, hash}` the seller reported in its signed Agreement
+     * state; the proof signs those three members, and the seller checks them against the CREATE it retained.
+     * Rejects with the wire's `explicit_resume_invalid` for a missing or malformed scope or a route that is not an effect
+     * route, with `profile_not_admitted` while purchases are held, and with the signer's own refusals; nothing is signed then.
+     * It takes the same deadline guards as `request`.
      * On a keyless boundary it rejects with OperationError(keyless_explicit_resume_forbidden) before anything is signed.
      */
-    async resumeProof({ payload }, { signal, checkDeadline = () => {} } = {}) {
+    async resumeProof({ payload }, { scope, signal, checkDeadline = () => {} } = {}) {
       if (keyless) throw resumeForbidden();
       signal?.throwIfAborted(); checkDeadline();
       assertPurchaseActionsAdmitted();
@@ -104,7 +107,8 @@ export function createSellerWireAuthentication({ admission, sessionSigner, deleg
       const local = currentLocal(), time = now(), retainedDelegation = JSON.parse(JSON.stringify(delegation));
       return signExplicitCreateResume({ version: '1', kind: 'explicit-create-resume', buyer: payload.buyer, seller: payload.seller, listingPin: payload.listingPin,
         jobId: payload.jobId, path: payload.path, agreementHash: payload.agreementHash, requestHash: wireRequestHash(payload), nonce: randomBytes(PROOF_NONCE_BYTES).toString('base64url'),
-        expiresAt: Math.min(payload.expiresAt, time + DACS_SELLER_HTTP_LIMITS.maxSignedLifetimeMs), profile: payload.profile },
+        expiresAt: Math.min(payload.expiresAt, time + DACS_SELLER_HTTP_LIMITS.maxSignedLifetimeMs), profile: payload.profile,
+        operationId: scope?.operationId, lane: scope?.lane, hash: scope?.hash },
       // The session key signs for the buyer the request names; the wire checks the proof's signer is that buyer.
       { signer: { ...signerFor(payload.path, canonicalize(local), retainedDelegation, { signal, checkDeadline }), claim: payload.buyer }, binding, local, now: time });
     },
