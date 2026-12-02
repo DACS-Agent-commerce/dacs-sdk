@@ -1,6 +1,8 @@
 // One CI shard of the root Vitest suite (`npm test`): DACS_UNIT_TEST_SHARD=K/N (required) picks the files
 // scripts/ci-shards.mjs assigns to shard K of N. File discovery is Vitest's own (`vitest list --filesOnly`, with
 // vitest.config.ts), so the shards together run exactly the files `npm test` runs, each once, with the same config.
+// The shard runs Vitest as `npm test -- <options> <files>`, so its tests see the same npm environment as under
+// `npm test` (some read npm_execpath, for example).
 // Vitest reads file arguments as filters (a path also selects any other file whose path contains it), so the shard
 // writes Vitest's JSON report and fails unless the files that ran are exactly the ones it was given.
 import { spawnSync } from "node:child_process";
@@ -23,9 +25,9 @@ const scratch = mkdtempSync(join(tmpdir(), "dacs-unit-shard-"));
 const report = join(scratch, "vitest-report.json");
 let failed = false;
 try {
-  const child = spawnSync(process.execPath, [
-    join(unitDir, "node_modules/vitest/vitest.mjs"), "run", "--reporter=default", "--reporter=json", `--outputFile.json=${report}`,
-    ...files,
+  const npm = process.platform === "win32" ? "npm.cmd" : "npm";
+  const child = spawnSync(npm, [
+    "test", "--", "--reporter=default", "--reporter=json", `--outputFile.json=${report}`, ...files,
   ], { cwd: unitDir, stdio: "inherit", env });
   if (child.error) throw child.error;
   if (child.status !== 0) {
