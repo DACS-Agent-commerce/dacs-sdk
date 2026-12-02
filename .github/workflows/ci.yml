@@ -49,7 +49,7 @@ jobs:
 
   build-test:
     # The node 22 leg can run on the project's own one-job runners (label dacs-pool) for our own pull requests only
-    # (one pool job per node 22 shard, plus build-test-main's node 22 job: 9 on a pull request),
+    # (one pool job per node 22 shard, plus build-test-main's node 22 job: 12 on a pull request),
     # when ALL of these hold:
     #   - the repository variable SDK_SELF_HOSTED is 'on';
     #   - the event is pull_request and the head branch is in this repository;
@@ -89,9 +89,9 @@ jobs:
     timeout-minutes: 45
     strategy:
       fail-fast: false
-      # One entry per shard: node-version, part (seller-1, client-2, ...), suite and shard (K/N). The seller
-      # suite runs on both legs for every event, pull requests included; the client suite runs on node 22 only.
-      # scripts/ci-shards.mjs holds the list and the file split.
+      # One entry per shard: node-version, part (seller-1, client-2, unit-1, kit-client-1, ...), suite and shard
+      # (K/N). The seller and unit suites run on both legs for every event, pull requests included; the client suite
+      # and the kit-client harness run on node 22 only. scripts/ci-shards.mjs holds the list and the file split.
       matrix: ${{ fromJSON(needs.build-test-plan.outputs.matrix) }}
     name: build-test shard (node ${{ matrix.node-version }}, ${{ matrix.part }})
     steps:
@@ -136,11 +136,25 @@ jobs:
           DACS_CLIENT_TEST_SHARD: ${{ matrix.shard }}
         run: node scripts/run-client-tests.mjs
 
+      # The root Vitest suite (`npm test`, every test file once), split into shards. Every event runs it on both Node
+      # legs, pull requests included, so a node 24 failure shows before the merge.
+      - name: Test (unit + conformance harness)
+        if: matrix.suite == 'unit'
+        env:
+          DACS_UNIT_TEST_SHARD: ${{ matrix.shard }}
+        run: node scripts/run-unit-tests.mjs
+
+      # One job on node 22, every harness file; it is not split.
+      - name: Test the kit-client contract harness
+        if: matrix.suite == 'kit-client'
+        run: npm run kit-client:test
+
   # build-test is split into jobs that run side by side; the required checks "build-test (node 22)" and
   # "build-test (node 24)" are build-test-result below, which passes only when every one of them passed:
-  #   build-test-main   every step except the seller and client suites, once per Node leg;
-  #   build-test        the seller and client suites, each split into shards (scripts/ci-shards.mjs), one job per
-  #                     shard, on the legs and events that run that suite (build-test-plan lists them);
+  #   build-test-main   every step except the suites below, once per Node leg;
+  #   build-test        the seller, client and unit (`npm test`) suites, each split into shards, and the kit-client
+  #                     harness (scripts/ci-shards.mjs), one job per shard, on the legs and events that run that suite
+  #                     (build-test-plan lists them);
   #   build-test-result one job per Node leg: checks that this leg's main job and each of its planned shards succeeded.
   # build-test-main and build-test route to runners by the same runs-on expression (described at build-test).
   build-test-main:
@@ -197,16 +211,12 @@ jobs:
       - name: Test the shard split
         run: npm run ci:test
 
-      - name: Check that every seller and client test file (and each test of a split file) is in exactly one shard
+      - name: Check that every seller, client and unit test file (and each test of a split file) is in exactly one shard
         run: node scripts/ci-shards.mjs check
 
       - name: Check client signature key validation
         if: matrix.node-version == '22'
         run: npm run client-keys:test
-
-      - name: Test the kit-client contract harness
-        if: matrix.node-version == '22'
-        run: npm run kit-client:test
 
       - name: Build project generator
         run: npm run generator:build
@@ -572,10 +582,6 @@ jobs:
             "DACS_RUNTIME_UID", "DACS_RUNTIME_GID", "no-new-privileges:true", "healthcheck:",
           ]) if (!compose.includes(required)) process.exit(1);
           NODE
-
-      # Every event runs this on both Node legs, pull requests included, so a node 24 failure shows before the merge.
-      - name: Test (unit + conformance harness)
-        run: npm test
 
       - name: Test durable RFQ filesystem record-size boundaries
         env:
