@@ -1126,7 +1126,11 @@ async function createLaneMatrix(t) {
       unsignedRow((await anchorReads(world, create.address)).row, 'seller_stopped');
       rmSync(kill);
       await create.retry();
-      assert.equal((await anchorReads(world, create.address)).row.stage, 'verified');
+      assert.notEqual((await anchorReads(world, create.address)).row.stage, 'verified', 'the stop suspended the CREATE: the retry once KILL is removed is refused');
+      assert.deepEqual(effectsAt(world, create.address), [0, 0, 0], 'the refused retry signed and sent nothing');
+      assert.equal((await resumeAllSuspended(world.dataDirectory)).length, 1, 'one operation was suspended');
+      await create.retry();
+      assert.equal((await anchorReads(world, create.address)).row.stage, 'verified', 'after an explicit resume the retry sends it');
       assert.deepEqual(effectsAt(world, create.address), [1, 1, 1]);
     });
     await t.test(`${name}: the request lapses while the signature pass holds its last authority read`, async (t) => {
