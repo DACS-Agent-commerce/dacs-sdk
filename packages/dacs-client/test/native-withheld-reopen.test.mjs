@@ -513,10 +513,10 @@ async function heldListingCreate(t, { transaction = listingCreate } = {}) {
   await w.session.effectBoundary.signPass(operation, () => Buffer.from(JSON.stringify(tx)));
   const history = createEffectHistory({ journal: w.journal() });
   const [signed] = await history.readOperation(operation);
-  const plant = (passId, state, extra = {}, journal = w.journal()) => {
-    const { bytes, ...artifact } = signed;
-    return createEffectHistory({ journal }).append({ ...artifact, passId, state, ...extra });
-  };
+  // Only a signed record carries the bytes.
+  const artifact = { ...signed };
+  delete artifact.bytes;
+  const plant = (passId, state, extra = {}, journal = w.journal()) => createEffectHistory({ journal }).append({ ...artifact, passId, state, ...extra });
   await plant('p1', 'signed-held', { cause: { code: 'seller_stopped' } });
   const scope = { operationId: operation.operationId, lane, hash: tx.hash, operationClass: 'job-create', currentAuthorization: () => true };
   const signRpc = async digest => wallet.signBytes(Buffer.from(digest)).toString('hex');
