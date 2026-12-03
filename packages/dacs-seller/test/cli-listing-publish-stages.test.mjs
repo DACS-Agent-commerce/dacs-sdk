@@ -633,7 +633,7 @@ test('a receiver that accepts the CREATE and loses the answer leads to readback,
   assert.deepEqual(effectsOf(w), ONE_OF_EACH);
 });
 
-test('a stop while the final stop check is pending, and a stop after it answered, before the CREATE\'s confirmation and before its broadcast, for a new publication and for a retained-byte dispatch, sends nothing for the stage it guarded and keeps the signed bytes; the client records that stage unknown, never withheld, so a stopped confirmation\'s rerun refuses listing_publication_unresolved{confirmation-unknown} and sends nothing, and a stopped broadcast after a successful confirmation is recorded as broadcast-stage, never as a withheld confirmation, and its rerun stays readback-only and is never reported unsent', async (t) => {
+test('a stop while the final stop check is pending, and a stop after it answered, before the confirmation of the CREATE and before its broadcast, for a new publication and for a retained-byte dispatch, sends nothing for the stage it guarded and keeps the signed bytes; the client records that stage unknown, never withheld, so the rerun after a stopped confirmation refuses listing_publication_unresolved{confirmation-unknown} and sends nothing, and a stopped broadcast after a successful confirmation is recorded as broadcast-stage, never as a withheld confirmation, and its rerun stays readback-only and is never reported unsent', async (t) => {
   const numbers = { publication: await stopCheckNumbers(t), retained: await stopCheckNumbers(t, { retained: true }) };
   for (const retained of [false, true]) {
     for (const window of ['pending', 'after']) {
@@ -728,7 +728,7 @@ test('after an old acknowledged confirmation, a fresh node rejection for an expi
   }
 });
 
-test('a crash after the retained dispatch\'s fresh confirmation and its broadcast intent, before the broadcast request, keeps both acknowledgements and the broadcast\'s started record, and the next invocation reads back only and sends nothing', async (t) => {
+test('a crash after the fresh confirmation of a retained dispatch and its broadcast intent, before the broadcast request, keeps both acknowledgements and the started record of the broadcast, and the next invocation reads back only and sends nothing', async (t) => {
   const first = await killedAt(t, 'confirmed', { requests: CONFIRMED_ONLY_REQUEST });
   // The retained dispatch's next node request after its fresh confirmation comes after its broadcast's started record.
   const again = await runCommandChild('kill', first.dataDirectory, { at: 'confirmed', requests: CONFIRMED_ONLY_REQUEST });
