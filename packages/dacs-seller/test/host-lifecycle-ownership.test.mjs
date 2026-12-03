@@ -7,8 +7,9 @@ import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
-import { existsSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
-import { mkdtemp, rm } from 'node:fs/promises';
+import fs, { existsSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import { createServer as createHttpServer } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
 import { connect, createServer } from 'node:net';
@@ -23,7 +24,7 @@ import { createHostOwnership } from '../src/dacs/host-ownership.mjs';
 import { productionPaymentPairOptionError } from '../src/dacs/host-start-options.mjs';
 import { agreementInput } from '../src/dacs/purchase-protocol.mjs';
 import { createOperatorBuyerAccess } from '../src/devnet-demo/buyer-access.mjs';
-import { OPERATOR_CLOSING, createExactOperatorApproval } from '../src/devnet-demo/operator-approval.mjs';
+import { OPERATOR_CLOSING, createExactOperatorApproval, parsePolicyLedger } from '../src/devnet-demo/operator-approval.mjs';
 import { SELLER_STATE_LOCK_FILE, acquireSellerStateLock } from '../src/devnet-demo/seller-state-lock.mjs';
 import { sellerRecordsPurchaseResolver } from '../src/devnet-demo/seller-purchase-source.mjs';
 import { trackConnections } from '../src/host-connections.mjs';
@@ -35,6 +36,7 @@ import { keyRecordBytes, replayNode } from './helpers/seller-node-wallet-world.m
 import { createSellerWalletSession, portOptions } from './helpers/seller-wallet-session-world.mjs';
 import { commitmentFixture, paymentEvidenceFor } from './helpers/commitment-fixture.mjs';
 import { contextCapability, contextHostFixture } from './helpers/host-context-client.mjs';
+import * as d5 from './helpers/d5-policy-fixtures.mjs';
 import { T0, requestFor } from './helpers/d5-policy-fixtures.mjs';
 import { events, faults, importSpiedHost, records, releaseRetainedState, resetSpies } from './helpers/host-start-spies.mjs';
 import { enrollment, testWalletSession } from './helpers/kit-wallet-session.mjs';
@@ -652,7 +654,7 @@ async function hostHoldingWork(t) {
     } };
 }
 
-test('close keeps the serving window for a retained continuation and signs a new-request refusal', async (t) => {
+test("close keeps the host's serving drain for a retained continuation and signs a new-request refusal", async (t) => {
   const h = await hostHoldingWork(t), retainedJob = jobOf('window-retained'), kill = join(h.f.dataDirectory, 'KILL');
   const retained = await h.admittedProposal(retainedJob), stopped = await h.admittedProposal(jobOf('window-stopped'));
   const held = await h.hold();
@@ -1429,12 +1431,9 @@ test('idle resolves true once the tracked requests settle and false at the deadl
   for (const deadlineMs of MALFORMED_DEADLINES) assert.throws(() => h.host.idle({ deadlineMs }), DEADLINE_INVALID, String(deadlineMs));
   assert.throws(() => h.host.idle(), DEADLINE_INVALID, 'absent');
   const held = await h.hold();
-  t.mock.timers.enable({ apis: ['setTimeout'] });
   const setTimer = t.mock.method(globalThis, 'setTimeout'), clearTimer = t.mock.method(globalThis, 'clearTimeout');
   try {
-    const timedOut = h.host.idle({ deadlineMs: 1000 });
-    t.mock.timers.tick(1000);
-    assert.equal(await timedOut, false, 'the held request has not settled at the deadline');
+    assert.equal(await h.host.idle({ deadlineMs: 50 }), false, 'the held request has not settled at the deadline');
     assert.deepEqual([h.host.phase(), closes(), lease.signal.aborted, lease.manualApprovalSignal.aborted], ['running', [], false, false], 'nothing closed or aborted');
     assert.equal(lease.assertLocalEffectAdmission(), undefined, 'the gate is open');
     const settling = h.host.idle({ deadlineMs: 1000 });
@@ -1453,13 +1452,12 @@ test('idle resolves true once the tracked requests settle and false at the deadl
     await closing;
     assert.equal(await besideClose, true, 'an idle beside close changes neither outcome');
     assert.equal(await h.host.idle({ deadlineMs: 1000 }), true, 'after the close it answers true at once');
-    const deadlines = setTimer.mock.calls.filter((call) => call.arguments[1] === 1000).map((call) => call.result);
+    const deadlines = setTimer.mock.calls.filter((call) => call.arguments[1] === 1000 || call.arguments[1] === 50).map((call) => call.result);
     assert.ok(deadlines.length >= 5 && deadlines.every((timer) => clearTimer.mock.calls.some((call) => call.arguments[0] === timer)), 'every idle deadline was cancelled');
   } finally {
     h.release();
     setTimer.mock.restore();
     clearTimer.mock.restore();
-    t.mock.timers.reset();
   }
 });
 
@@ -1548,6 +1546,7 @@ test('during drain a committed continuation completes, a new purchase is refused
   const ask = failureOf(manual(requestFor()));
   await until(() => asked === 1);
   await h.host.drain();
+  await flush();
   assert.equal(h.host.phase(), 'draining');
   assert.equal((await ask)?.code, OPERATOR_CLOSING, 'the pending manual ask ends undecided');
   assert.equal(existsSync(ledger), false, 'and records no decision');
@@ -1562,6 +1561,7 @@ test("KILL during drain blocks the committed continuation's effects through the 
   const h = await hostHoldingWork(t), kill = join(h.f.dataDirectory, 'KILL');
   const stopped = await h.admittedProposal(jobOf('drain-kill'));
   await h.host.drain();
+  await flush();
   writeFileSync(kill, '');
   t.after(() => rmSync(kill, { force: true }));
   assert.deepEqual(refusal(await stopped.send()), STOPPED, 'KILL refuses the committed continuation seller_stopped');
@@ -1587,4 +1587,141 @@ test('close waits for child work a committed continuation registers after the fi
   await closing;
   assert.deepEqual(outcome, { settled: true });
   assert.equal(events.at(-1), 'release:state-lock');
+});
+
+test('work that ignores cancellation at the deadline leaves close unsettled with stores and lock in place, and after the process ends the next start takes over only on proof and the old work can no longer write or transmit', async (t) => {
+  const directory = await privateDirectory(t, 'unsettled-close'), signals = await privateDirectory(t, 'unsettled-signal'), go = join(signals, 'go');
+  const holder = hostChild(t, 'close-unsettled', directory, go), ended = await holder.next('closed');
+  assert.deepEqual([ended.settled, ended.name, ended.lockPresent], [false, 'TimeoutError', true], 'close returned unsettled at its deadline with the lock held');
+  assert.ok(ended.pending.length > 0, `the report names what still ran: ${ended.pending}`);
+  assert.ok(existsSync(join(directory, 'transport')), 'the stores are in place');
+  const f = await contextHostFixture(t);
+  await assert.rejects(f.start({ dataDirectory: directory }), lockedOut, 'a live holder keeps the lock');
+  await holder.kill();
+  // The work the dead process was waiting for is released; it can no longer write.
+  writeFileSync(go, '');
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  assert.equal(existsSync(join(directory, 'TEST-late-write')), false, 'the old work wrote nothing after its process ended');
+  const host = await f.start({ dataDirectory: directory });
+  assert.equal(existsSync(join(directory, 'TEST-late-write')), false, 'and nothing wrote after the takeover');
+  await host.close();
+  assert.equal(lockPresent(directory), false);
+});
+
+const paidPurchase = () => ({ jobId: d5.JOBS[0], seller: d5.seller, buyer: d5.buyer, listingPin: d5.pin, sourceBinding: d5.sourceBinding, agreementHash: 'e'.repeat(64), amountOs: '1000000000',
+  paymentObserved: true, paymentTxRef: { ...d5.PAYMENT_TX_REF }, prePaymentOpen: false });
+const vetRequest = () => requestFor({ artifactKind: 'CompositeVerificationRecord' });
+const payDem = () => requestFor({ artifactKind: 'SettlementEvidence', phase: 'pay-dem' });
+
+/** A spied host whose factory registers a real policy approver's `stop` with the lease; its ledger is read through `ledger()`. */
+async function approverHost(t, resolvePurchase = () => null) {
+  const f = await spiedHostFixture(t), directory = await privateDirectory(t, 'approver'), evidencePath = join(directory, 'ledger');
+  const approve = createExactOperatorApproval({ maxTotalOs: '10000000000', evidencePath, now: () => T0, sellerApproval: { mode: 'policy' },
+    policy: { address: d5.address, seller: d5.seller, sourceBinding: d5.sourceBinding, artifactAuthority: d5.artifactAuthority, listingPin: () => d5.pin, resolvePurchase,
+      paymentPhaseIndex: () => 2, deliveryPhaseIndex: () => 3, deliveredPayloadHash: d5.deliveredHashFor } });
+  const host = await f.start((lease, members) => { lease.register(() => {}, undefined, { stop: approve.stop }); return members; });
+  const ledger = async () => parsePolicyLedger(await readFile(evidencePath, 'utf8'));
+  return { f, host, approve, ledger, evidencePath,
+    openAttempts: async () => [...(await ledger()).attempts.values()].filter((attempt) => attempt.outcome === null),
+    attemptReasons: async () => [...(await ledger()).attempts.values()].map((attempt) => attempt.reason),
+    openSignRows: async () => (await ledger()).rows.filter((row) => row.signAuthorized && row.outcome === null) };
+}
+
+/** The next ledger append opens fail once with EIO until the returned function restores them. */
+function failingAppend(t) {
+  const { openSync } = fs;
+  let armed = true;
+  fs.openSync = (path, flags, ...rest) => {
+    if (armed && flags === 'a+') { armed = false; throw Object.assign(new Error('TEST append failed'), { code: 'EIO' }); }
+    return openSync(path, flags, ...rest);
+  };
+  syncBuiltinESMExports();
+  const restore = () => { fs.openSync = openSync; syncBuiltinESMExports(); };
+  t.after(restore);
+  return restore;
+}
+
+/** A raw client socket on the host's own listener; `closed` resolves once the socket closes. */
+async function openRawClient(t, server, text) {
+  const socket = connect({ host: '127.0.0.1', port: server.address().port }).resume(), closed = once(socket, 'close').then(() => true);
+  t.after(() => socket.destroy());
+  await once(socket, 'connect');
+  if (text !== '') socket.write(text);
+  return { socket, closed };
+}
+const INBOUND_WITHOUT_RESPONSE = [['no bytes', ''], ['an incomplete HTTP header', 'POST /partial HTTP/1.1\r\nHost: 127.0.0.1\r\n']];
+
+test('each inbound state held open at drain and at close ends or settles: connections owing nothing end, a request with an admitted effect keeps running in drain and is aborted through the lease signal only at close, close({ deadlineMs }) returns settled before the deadline and the lock is released last', async (t) => {
+  // Running, then drain.
+  const h = await hostHoldingWork(t), lease = records.hostLeases.at(-1), server = records.servers.at(-1);
+  lease.signal.addEventListener('abort', h.release, { once: true });
+  const accepted = [];
+  server.on('connection', (socket) => accepted.push(socket));
+  const held = await h.hold();
+  const idleAnswer = await h.client.challenge(jobOf('idle-connection'));
+  assert.equal(idleAnswer.status, 200, `a response was sent on a connection that is now idle: ${idleAnswer.text}`);
+  assert.equal(accepted.length, 2, 'the held request and the idle connection each have their own socket');
+  const idleClosed = once(accepted[1], 'close').then(() => true);
+  const raw = [];
+  for (const [, text] of INBOUND_WITHOUT_RESPONSE) raw.push(await openRawClient(t, server, text));
+  await flush();
+  await h.host.drain();
+  for (const [index, [state]] of INBOUND_WITHOUT_RESPONSE.entries()) assert.equal(await settlesWithin(raw[index].closed), true, `drain ends a connection with ${state}`);
+  assert.equal(await settlesWithin(idleClosed), true, 'drain ends the idle connection that was sent a response');
+  assert.equal(accepted[0].destroyed, false, 'and keeps the connection that owes the held request its response');
+  assert.equal(lease.signal.aborted, false, 'drain aborts no work');
+  assert.equal(h.host.phase(), 'draining');
+  assert.equal(await h.host.idle({ deadlineMs: 50 }), false, 'the held request is still running in drain');
+  // Draining, then close: connections opened in drain end at close too, and the held request is aborted through the signal.
+  const lateRaw = [];
+  for (const [, text] of INBOUND_WITHOUT_RESPONSE) lateRaw.push(await openRawClient(t, server, text));
+  await flush();
+  const closing = h.host.close({ deadlineMs: 60_000 });
+  assert.deepEqual(await closing, { settled: true }, 'close settles before its deadline');
+  assert.equal(lease.signal.aborted, true, 'the lease signal aborted at close');
+  const answered = await held.answer;
+  assert.equal(answered.signed, true, 'the held request ended with a signed answer');
+  for (const [index, [state]] of INBOUND_WITHOUT_RESPONSE.entries()) assert.equal(await settlesWithin(lateRaw[index].closed), true, `close ends a connection with ${state} opened in drain`);
+  assert.equal(server.listening, false);
+  assert.equal(events.at(-1), 'release:state-lock', 'the lock is released last');
+});
+
+test('a failed approver release is retried for the same held attempt and leaves exactly one terminal record', async (t) => {
+  const a = await approverHost(t);
+  assert.equal((await a.approve.decide(vetRequest())).outcome, 'held');
+  const restore = failingAppend(t);
+  const outcome = await a.host.close({ deadlineMs: 60_000 });
+  restore();
+  assert.equal(outcome.settled, false, 'close is unsettled');
+  assert.equal(outcome.cause?.code, 'EIO', "with the release's own error");
+  assert.equal((await a.openAttempts()).length, 1, 'the attempt is still held');
+  assert.ok(lockPresent(a.f.dataDirectory), 'and the lock is kept');
+  assert.ok(lockedOut(await failureOf(a.f.start())), 'a second start is refused');
+  await a.approve.stop();
+  assert.equal((await a.openAttempts()).length, 0, 'the retried stop releases it');
+  assert.deepEqual(await a.attemptReasons(), ['operator-released'], 'with exactly one terminal record for the attempt');
+  const lines = (await readFile(a.evidencePath, 'utf8')).split('\n').length;
+  await a.approve.stop();
+  assert.equal((await readFile(a.evidencePath, 'utf8')).split('\n').length, lines, 'a further stop writes nothing');
+});
+
+test('a reservation settled after the approvers stopped is still recorded, and a release that fails leaves close unsettled with the attempt held and the lock kept', async (t) => {
+  const paid = await approverHost(t, paidPurchase), request = payDem();
+  assert.equal(await paid.approve.prepare(request), true, 'a sign line is open');
+  assert.deepEqual(await paid.host.close({ deadlineMs: 60_000 }), { settled: true });
+  assert.equal((await paid.openSignRows()).length, 1, 'the approvers stopped with the sign line still open');
+  await paid.approve.settle(request, 'spent');
+  assert.equal((await paid.openSignRows()).length, 0, 'the settlement after the stop is recorded');
+  assert.equal((await paid.ledger()).rows.find((row) => row.signAuthorized).outcome, 'spent');
+  // A release that fails at close leaves it unsettled with the attempt held and the lock kept; a later settlement still ends the attempt.
+  const held = await approverHost(t), heldRequest = vetRequest();
+  assert.equal((await held.approve.decide(heldRequest)).outcome, 'held');
+  const restore = failingAppend(t);
+  const outcome = await held.host.close({ deadlineMs: 60_000 });
+  restore();
+  assert.deepEqual([outcome.settled, outcome.cause?.code], [false, 'EIO']);
+  assert.equal((await held.openAttempts()).length, 1, 'the attempt stays held');
+  assert.ok(lockPresent(held.f.dataDirectory), 'and the lock is kept');
+  await held.approve.settle(heldRequest, 'released');
+  assert.equal((await held.openAttempts()).length, 0, 'a late settlement ends it');
 });

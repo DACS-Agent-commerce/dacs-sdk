@@ -27,6 +27,7 @@ const { fixtureListing } = await import('./fixtures/listings.mjs');
 const { contextHostFixture } = await import('./helpers/host-context-client.mjs');
 const { anchorOptions, importSpiedWalletSession } = await import('./helpers/artifact-anchor-spy.mjs');
 const { isSellerCreatePass } = await import('../src/devnet-demo/create-pass.mjs');
+const { HOST_CLOSED: HOST_CLOSED_REASON, createHostEffectGate: createGate } = await import('../src/host-effect-gate.mjs');
 const CRASH_CHILD = new URL('./helpers/seller-wallet-session-crash-child.mjs', import.meta.url);
 const { default: Database } = await import('better-sqlite3');
 
@@ -736,4 +737,125 @@ test('the real seller stages finalize with both required gate inputs', async (t)
   await assert.rejects(effectBoundary.signPass(op, () => { signed += 1; return new Uint8Array([1]); }),
     (error) => error.code === 'seller_stopped' && error.reason === HOST_CLOSED);
   assert.equal(signed, 0, 'nothing is signed once the gate is closed');
+});
+
+// The host gate inputs of a real seller wallet world: a gate that closes at its n-th local admission from `closeAfter(n)`. `log` lists, in
+// order, each admission, each inner signature (`sign`) and each node call (`node:<message>`) the world's wallet makes.
+async function admissionLog(world) {
+  const gate = createGate(() => false), seen = { count: 0, closeAt: Infinity };
+  const hook = { gate, log: [], stopCheck: gate.stopCheck, closeAfter: (n) => { seen.closeAt = seen.count + n; } };
+  hook.assertLocalEffectAdmission = () => {
+    hook.log.push('admit');
+    seen.count += 1;
+    if (seen.count === seen.closeAt) gate.close();
+    gate.assertLocalEffectAdmission();
+  };
+  world.node.reply = (row) => { hook.log.push(`node:${row.body?.params?.[0]?.message || row.body?.params?.[0]?.extra || 'rpc'}`); return undefined; };
+  return hook;
+}
+
+const hostClosedOnChain = (error) => { for (let link = error, depth = 0; link && depth < 8; link = link.cause, depth++) if (link.reason === HOST_CLOSED_REASON) return true; return false; };
+// What the wallet itself signs or sends: an inner signature, and the nonce read and the two execute stages through its transport.
+const EFFECTS = ['sign', 'node:getAddressNonce', 'node:confirmTx', 'node:broadcastTx'];
+const effectsAfter = (log, admission) => log.slice(log.map((entry, index) => (entry === 'admit' ? index : -1)).filter((index) => index >= 0)[admission - 1]).filter((entry) => EFFECTS.includes(entry));
+
+test('the real seller wallet refuses signatures and transmissions when the host gate closes', async (t) => {
+  let current = null;
+  await spyTransactionSignatures(t.mock, undefined, { onInnerSign: () => current?.log.push('sign') });
+  const worldOf = async () => {
+    const world = await walletSessionWorld(t), hook = await admissionLog(world);
+    current = hook;
+    const { session } = await world.finalize(undefined, hook);
+    hook.log.length = 0;
+    const wallet = session.walletFactory({ anchorJournal: session.artifactJournal });
+    return { world, hook, session, wallet, request: () => agreementRequest({ session: { wallet }, node: world.node }) };
+  };
+  // The control: with the gate open a CREATE is confirmed and broadcast, and every inner signature and node call comes straight after an admission.
+  const control = await worldOf();
+  const controlRequest = await control.request();
+  control.hook.log.length = 0;
+  assert.equal((await inSessionPass(control.session, control.wallet, controlRequest)).success, true, 'the control signs and sends');
+  const log = control.hook.log, effectAdmissions = new Set();
+  log.forEach((entry, index) => {
+    if (!EFFECTS.includes(entry)) return;
+    assert.equal(log[index - 1], 'admit', `${entry} comes straight after an admission`);
+    effectAdmissions.add(log.slice(0, index).filter((seen) => seen === 'admit').length);
+  });
+  for (const effect of EFFECTS) assert.ok(log.includes(effect), `the control made a ${effect}`);
+  // Closing at the admission before each signature or send in turn: that effect and every later one is refused, and the pass does not succeed.
+  for (const n of effectAdmissions) {
+    const closed = await worldOf(), request = await closed.request();
+    closed.hook.log.length = 0;
+    closed.hook.closeAfter(n);
+    const outcome = await inSessionPass(closed.session, closed.wallet, request).then((answer) => answer, (error) => error);
+    assert.deepEqual(effectsAfter(closed.hook.log, n), [], `closed at admission ${n}: nothing signed or sent after it`);
+    assert.notEqual(outcome?.success, true, `closed at admission ${n}: the pass does not succeed`);
+  }
+});
+
+// The states of the general message signatures in the client's own history, which the seller wallet keeps in its composition journal.
+function messageSignatureStates(directory) {
+  const db = new Database(join(directory, COMPOSITION_JOURNAL), { readonly: true });
+  try {
+    return db.prepare('SELECT value FROM records ORDER BY seq').all().map((row) => JSON.parse(row.value))
+      .filter((record) => typeof record?.operationId === 'string' && record.operationId.startsWith('wallet-message:')).map((record) => record.state);
+  } finally { db.close(); }
+}
+
+test('a signature completed after host close causes no later seller-host send', async (t) => {
+  let current = null;
+  await spyTransactionSignatures(t.mock, undefined, { onInnerSign: () => current?.log.push('sign') });
+  const { suspensionState } = await import('../src/dacs/operation-suspension.mjs');
+  // The seller host's own boundary: a signature held until the host closes, then released, is retained and never sent.
+  const host = await walletSessionWorld(t), gate = createGate(() => false);
+  const { effectBoundary } = await host.finalize(undefined, gate);
+  const op = { operationId: 'late-signature', lane: 'late-signature', kind: 'seller-create', paidWrite: false, approvalRef: null, k1Rev: null, pinVersion: host.stages.binding.profile.pinVersion };
+  let sends = 0, reached, release;
+  const atSigner = new Promise((resolve) => { reached = resolve; }), held = new Promise((resolve) => { release = resolve; });
+  const pass = effectBoundary.pass(op, async () => { reached(); await held; return new Uint8Array([1]); }, () => { sends += 1; }).then(() => null, (error) => error);
+  await atSigner;
+  gate.close();
+  release();
+  const refusal = await pass;
+  assert.ok(hostClosedOnChain(refusal), `the late signature is refused as host-closed: ${refusal}`);
+  assert.equal(sends, 0, 'no send after the signature');
+  assert.deepEqual((await createEffectHistory({ dataDirectory: host.directory }).read('late-signature')).map((record) => record.state), ['signed', 'signed-held'], 'the signature is retained, held');
+  boundaryOver(host.stages.binding, host.directory);
+  await flush();
+  assert.equal(sends, 0, 'a restart sends nothing for that lane');
+
+  // The real seller wallet's general message signature, through the client's boundary.
+  const messageSignature = async (world, hook, closeAt) => {
+    const { session } = world.finalized;
+    if (closeAt !== undefined) hook.closeAfter(closeAt);
+    const sign = () => session.walletFactory({ anchorJournal: session.artifactJournal }).request({ method: 'sign', params: ['TEST general message'] });
+    return world.port.runCreate({ operationId: `demo/artifact/TEST-message-${hook.log.length}`, lane: 'seller-wallet', operationClass: 'job-create', currentAuthorization: () => true }, sign)
+      .then((answer) => answer, (error) => error);
+  };
+  const worldOf = async () => {
+    const world = await walletSessionWorld(t), hook = await admissionLog(world);
+    current = hook;
+    world.finalized = await world.finalize(undefined, hook);
+    hook.log.length = 0;
+    return { world, hook };
+  };
+  const control = await worldOf();
+  const signed = await messageSignature(control.world, control.hook);
+  assert.equal(signed?.success, true, `the control signs: ${JSON.stringify(signed)}`);
+  const at = control.hook.log.indexOf('sign'), beforeSigner = control.hook.log.slice(0, at).filter((entry) => entry === 'admit').length;
+  assert.ok(at > 0 && control.hook.log[at - 1] === 'admit', 'the inner signature comes straight after an admission');
+  assert.deepEqual(messageSignatureStates(control.world.directory), ['signed', 'dispatch-started'], 'the control is recorded signed and released');
+  // Closed before the signer ran: no inner signature, host-closed, and no suspension.
+  const early = await worldOf(), refused = await messageSignature(early.world, early.hook, beforeSigner);
+  assert.equal(early.hook.log.includes('sign'), false, 'no inner signature when the gate closed first');
+  assert.notEqual(refused?.success, true);
+  assert.deepEqual(await suspensionState(early.world.directory), [], 'no suspension is recorded');
+  assert.deepEqual(messageSignatureStates(early.world.directory).filter((state) => state === 'signed'), [], 'nothing was signed');
+  // Closed with the signer already running: the signature is retained, held, and nothing is signed or sent after it.
+  const late = await worldOf(), held2 = await messageSignature(late.world, late.hook, beforeSigner + 1);
+  assert.equal(late.hook.log.filter((entry) => entry === 'sign').length, 1, 'the signer ran once');
+  assert.notEqual(held2?.success, true, 'the late signature is not returned');
+  assert.deepEqual(messageSignatureStates(late.world.directory).slice(-1), ['signed-held'], 'the client retains it signed-held');
+  assert.deepEqual(await suspensionState(late.world.directory), [], 'no suspension is recorded');
+  assert.deepEqual(late.hook.log.slice(late.hook.log.indexOf('sign') + 1).filter((entry) => EFFECTS.includes(entry)), [], 'nothing is signed or sent after it');
 });

@@ -717,10 +717,18 @@ test("a seller host's local admission is the last check before each effect: a cl
   const withheld = await boundaryWorld(t), beforeSend = hostHook();
   withheld.resetBoundary({ assertLocalEffectAdmission: beforeSend.hook });
   const artifact = await withheld.sign();
-  beforeSend.now = true;
+  cutAppend(withheld, 'dispatch-started', { mutate: () => { beforeSend.now = true; } });
   await assert.rejects(withheld.send(artifact), error => error === beforeSend.refusal);
   assert.deepEqual(await states(withheld, artifact), ['signed', 'dispatch-started', 'dispatch-withheld']);
   assert.equal(withheld.sent.length, 0, 'nothing was sent');
+  // A close before the dispatch began is refused at its first stop check: the signed record stays and nothing is sent.
+  const early = await boundaryWorld(t), beforeDispatch = hostHook();
+  early.resetBoundary({ assertLocalEffectAdmission: beforeDispatch.hook });
+  const earlyArtifact = await early.sign();
+  beforeDispatch.now = true;
+  await assert.rejects(early.send(earlyArtifact), error => error === beforeDispatch.refusal);
+  assert.deepEqual(await states(early, earlyArtifact), ['signed']);
+  assert.equal(early.sent.length, 0, 'nothing was sent');
 
   const during = await boundaryWorld(t), duringStop = hostHook();
   let answer, asked = 0;
