@@ -147,7 +147,7 @@ const NONCE_LANE_SCOPE_KEYS = ['owner', 'network', 'chainIdentity'];
 // guard reads its history: none at the start and the takeover, `p2 confirm-started` before the node confirmation,
 // `p2 confirm-acknowledged` before the broadcast, and `p3 dispatch-started` at the transmission.
 const HELD_SEND_RECORDS = Object.freeze({ start: 0, confirm: 2, broadcast: 3, transmit: 5 });
-const fail =(code, message) => { throw Object.assign(new Error(message), { code }); };
+const fail = (code, message) => { throw Object.assign(new Error(message), { code }); };
 const ONLY_ORIGINAL_SENDS = 'only the original signed native DEM send or explicitly admitted immutable CREATE is relayed';
 const envelope = (response, result = 200) => ({ result, response, require_reply: false, extra: null });
 // A node's reply without any top-level `writeProof`. Only this transport may add
@@ -566,7 +566,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
       throw refusal;
     }
   };
-  const unavailable =(message, cause) => ({ status:'unavailable',message,cause });
+  const unavailable = (message, cause) => ({ status:'unavailable',message,cause });
   // Lane and intent rows that hold no broadcast answer: still at broadcast-started, or finished at the last check as withheld.
   const unanswered = (stored) => stored.stage === 'broadcast-started' || withheldBroadcast(stored);
   // What a reopen's scope `{ operationId, lane, hash }` can send: 'never-transmitted' with the retained signed transaction (the
