@@ -46,15 +46,16 @@ export function createHostPhases({ dataDirectory, gate, writers }) {
   const serve = ({ markDraining, endApprovalWaits, endUnstarted, endIdle, servingWindow, setClosingGate, stopAccepting, backgroundWork }) => {
     let drained = null, closed = null;
     /** `running` to `draining`; resolves once discovery is signed again, or rejects with its error. Later calls get the first promise. */
-    const drain = () => {
+    const startDrain = (endNow) => {
       if (drained !== null) return drained;
       if (phase === 'closed') return Promise.resolve();
       phase = 'draining';
       approvals.abort();
-      endUnstarted();
+      if (endNow) endUnstarted();
       drained = Promise.resolve().then(markDraining).then(() => {});
       return drained;
     };
+    const drain = () => startDrain(true);
     /**
      * Resolves true once the tracked requests settled (work they start included), false when `deadlineMs` passes first; never
      * rejects, closes nothing. Throws the deadline TypeError synchronously unless `deadlineMs` is a positive safe integer up to
@@ -82,7 +83,8 @@ export function createHostPhases({ dataDirectory, gate, writers }) {
       endApprovalWaits();
       const deadline = startDeadline(deadlineMs);
       try {
-        const draining = drain(), window = deadlineMs === null ? servingWindow() : null;
+        // A close with no deadline leaves a connection whose request is still arriving to the serving window; closing the server ends it.
+        const draining = startDrain(deadlineMs !== null), window = deadlineMs === null ? servingWindow() : null;
         await withinDeadline(draining, deadline);
         if (window === null) setClosingGate(); else await window;
         writers.track('connections', stopAccepting());

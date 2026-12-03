@@ -790,6 +790,9 @@ test('the real seller wallet refuses signatures and transmissions when the host 
     const outcome = await inSessionPass(closed.session, closed.wallet, request).then((answer) => answer, (error) => error);
     assert.deepEqual(effectsAfter(closed.hook.log, n), [], `closed at admission ${n}: nothing signed or sent after it`);
     assert.notEqual(outcome?.success, true, `closed at admission ${n}: the pass does not succeed`);
+    // An outcome the wallet reports as unknown means an execute stage went out; a send the close refused first is never reported as one.
+    const sentStage = closed.hook.log.some((entry) => entry === 'node:confirmTx' || entry === 'node:broadcastTx');
+    assert.equal(outcome?.error?.code === 'outcome_unknown', sentStage, `closed at admission ${n}: the outcome is unknown exactly when an execute stage was sent`);
   }
 });
 

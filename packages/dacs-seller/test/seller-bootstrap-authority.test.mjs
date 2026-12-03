@@ -274,7 +274,7 @@ test('from an unopened transport and no binding, the host builds in five stages 
   assert.equal(finalized.input.binding.recordDigest, RECORD_DIGEST, 'the binding is the approved record\'s, made by the production reader');
   assert.deepEqual(['withFence', 'signPass', 'dispatchPass', 'pass', 'signerFor', 'recordObserved'].filter((name) => typeof finalized.input.effectBoundary[name] !== 'function'), [], 'finalization receives the kit boundary');
   assert.deepEqual([finalized.lockHeld, finalized.effects], [true, true], 'stages four and five run under the lock, over effects/');
-  assert.deepEqual(Object.keys(host).sort(), ['close', 'listingPin', 'publicOrigin', 'seller', 'timeouts', 'url'], 'the host hands out no effect capability');
+  assert.deepEqual(Object.keys(host).sort(), ['close', 'drain', 'idle', 'listingPin', 'phase', 'publicOrigin', 'seller', 'timeouts', 'url'], 'the host hands out no effect capability');
   await host.close();
   assert.deepEqual(p.events.slice(-2), ['session-close', 'close'], 'on shutdown the finalized session closes, then the port');
 

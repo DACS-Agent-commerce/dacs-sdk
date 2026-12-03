@@ -637,7 +637,7 @@ async function hostHoldingWork(t) {
   const host = await f.start({ demDeliveryContext: f.config.demDeliveryContext, sessionAdmission: holding }), client = await f.buyerFor(host);
   const wire = await wireBuyer({ buyer: { claim: buyer.claim, sign: buyer.signBytes }, seller: { claim: seller.claim, sign: seller.signBytes }, listingPin: host.listingPin, clock: () => NOW });
   const send = async (path, body, jobId, agreementHash) => client.post(path, await wire.signRequest(path, body, { jobId, agreementHash }));
-  return { f, host, client, release: () => gate.resolve(),
+  return { f, host, client, release: () => gate.resolve(), entered: entered.promise,
     hold: async () => {
       const answer = client.requestContext(heldJob);
       await Promise.race([entered.promise, answer.then((ended) => { throw new Error(`TEST the held request ended first: ${ended.status} ${ended.text}`); })]);
@@ -831,7 +831,14 @@ test('the host tracks its accepted connections through trackConnections: the clo
   const releaseEnd = holdResponseEnd(responses.at(-1));
 
   t.mock.timers.enable({ apis: ['setTimeout'] });
-  const setTimer = t.mock.method(globalThis, 'setTimeout'), clearTimer = t.mock.method(globalThis, 'clearTimeout');
+  // Plain wrappers over the mocked timers, undone in order below: the tracker's own restore at the end of the test would put the
+  // mocked timers back after the reset and leave them in place for every later row.
+  const spyOn = (name) => {
+    const target = globalThis[name], calls = [];
+    globalThis[name] = function recorded(...args) { const result = target.apply(this, args); calls.push({ arguments: args, result }); return result; };
+    return { mock: { calls, restore: () => { globalThis[name] = target; } } };
+  };
+  const setTimer = spyOn('setTimeout'), clearTimer = spyOn('clearTimeout');
   const owedReads = counts.owedCount;
   const closing = h.host.close();
   try {
@@ -839,7 +846,7 @@ test('the host tracks its accepted connections through trackConnections: the clo
     assert.ok(counts.owedCount > owedReads, "the serving window reads the helper's owed count");
     assert.equal(options.closingGate(), false, 'the gate stays open while the window waits');
     assert.equal(await settlesWithin(closing, 50), false, 'close waits for the held request');
-    assert.deepEqual(rawDestroyed.filter((event) => events.includes(event)), rawDestroyed, 'the drain ended the raw sockets, which owe no response');
+    assert.deepEqual(rawDestroyed.filter((event) => events.includes(event)), [], 'the raw sockets are still open');
 
     h.release();
     assert.deepEqual(refusal(await held.answer), NOT_READY, 'the held request is answered');
@@ -871,7 +878,7 @@ test('the host tracks its accepted connections through trackConnections: the clo
   assert.equal(server.listening, false, 'the server no longer listens');
   assert.equal(count('release:state-lock'), 1, 'the lock is released once');
   for (const event of ['connections:closeServer', ...rawDestroyed]) assert.ok(before(event, 'release:state-lock'), `${event} precedes the lock release`);
-  assert.equal(counts.endUnstarted, 1, 'the drain close begins with ends the unstarted connections once');
+  assert.equal(counts.endUnstarted, 0, 'a close with no deadline never ends the unstarted connections itself');
 });
 
 /**
@@ -1087,6 +1094,7 @@ test("the identity observer afterFinalize gets reads the wallet session's connec
   await flush();
   t.mock.timers.reset();
   assert.deepEqual({ code: outcome.code, deadline: isBoundedCallTimeout(outcome.cause) }, { code: 'tp1_authority_timeout', deadline: true });
+  answer = null;
   await host.close();
 });
 
@@ -1684,6 +1692,29 @@ test('each inbound state held open at drain and at close ends or settles: connec
   for (const [index, [state]] of INBOUND_WITHOUT_RESPONSE.entries()) assert.equal(await settlesWithin(lateRaw[index].closed), true, `close ends a connection with ${state} opened in drain`);
   assert.equal(server.listening, false);
   assert.equal(events.at(-1), 'release:state-lock', 'the lock is released last');
+});
+
+test('a context request aborted through the lease signal at a deadline close is refused signed, and after one restart the same signed request gets the retained refusal with its admission applied at most once', async (t) => {
+  const h = await hostHoldingWork(t), heldJob = jobOf('held-work'), lease = records.hostLeases.at(-1);
+  const admit = t.mock.method(h.f.config.sessionAdmission, 'admit');
+  lease.signal.addEventListener('abort', h.release, { once: true });
+  const issued = await h.client.challenge(heldJob);
+  assert.equal(issued.status, 200, issued.text);
+  const first = h.client.context(heldJob, issued.body.sessionNonce);
+  await Promise.race([h.entered, first.then((ended) => { throw new Error(`TEST the request ended first: ${ended.status} ${ended.text}`); })]);
+  assert.deepEqual(await h.host.close({ deadlineMs: 60_000 }), { settled: true }, 'the close aborts the parked request and settles');
+  const ended = await first;
+  assert.equal(ended.signed, true, `the aborted request got a signed answer: ${ended.text}`);
+  const appliedBefore = admit.mock.callCount();
+  assert.equal(lockPresent(h.f.dataDirectory), false);
+  // One clean restart over the same directory; the buyer sends the same signed request again.
+  const restarted = await h.f.start({ dataDirectory: h.f.dataDirectory, demDeliveryContext: h.f.config.demDeliveryContext });
+  const again = await (await h.f.buyerFor(restarted)).context(heldJob, issued.body.sessionNonce);
+  assert.deepEqual([ended.status, ended.body.error], [503, 'seller_not_ready'], 'the aborted request is refused as the draining host refuses it');
+  assert.deepEqual([again.status, again.body.error], [409, 'context_challenge_failed'], `the resent request is answered with the retained refusal: ${again.text}`);
+  const applied = admit.mock.calls.filter((call) => call.arguments[0]?.jobId === heldJob).length;
+  assert.deepEqual([appliedBefore, applied], [1, 1], 'the admission was applied once, and the resent request did not apply it again');
+  await restarted.close();
 });
 
 test('a failed approver release is retried for the same held attempt and leaves exactly one terminal record', async (t) => {
