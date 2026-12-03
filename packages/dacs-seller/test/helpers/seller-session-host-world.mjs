@@ -399,25 +399,33 @@ function replaceJobOwner(dataDirectory, jobId) {
 const BOUND_FIELD = Object.freeze({ commitment: ['agreementHash'], deliverable: ['deliveryAdapter', 'deliveryBinding', 'payloadHash'], evidence: ['deliveryEvidenceWork', 'evidenceHash'] });
 
 // Re-signs `jobId`'s `seller_jobs` row with only `lane`'s bound hash changed, keeping the row's SQL and body revisions; reads the row
-// back and verifies it. Returns `{ before, after }`, the old and new hash.
+// back and verifies it. Returns `{ before, after }`, the old and new hash. A function as `lane` edits the stored session itself
+// instead, and the call resolves undefined.
 function replaceSignedJobRevision({ dataDirectory, seller, integritySigner }, jobId, lane) {
   const path = BOUND_FIELD[lane];
-  if (path === undefined) throw new TypeError(`the bound revision of lane ${String(lane)} is unknown; use commitment, deliverable or evidence`);
+  if (path === undefined && typeof lane !== 'function') throw new TypeError(`the bound revision of lane ${String(lane)} is unknown; use commitment, deliverable, evidence or a function that edits the session`);
   return onSecondConnection(sellerStatePath(dataDirectory), (db) => {
     const read = () => db.prepare('SELECT revision, value FROM seller_jobs WHERE job = ?').get(jobId);
     const row = read();
     if (row === undefined) throw new TypeError(`job ${jobId} has no seller_jobs row`);
-    const payload = verifiedPayload(row.value, seller), holder = path.slice(0, -1).reduce((at, key) => at?.[key], payload.body.session), field = path.at(-1);
-    const before = holder?.[field];
-    if (!/^[0-9a-f]{64}$/.test(before ?? '')) throw new TypeError(`job ${jobId} has no 64-hex ${path.join('.')} to move`);
-    holder[field] = sha256Hex(`TEST-moved:${before}`);
+    const payload = verifiedPayload(row.value, seller);
+    let result;
+    if (path === undefined) {
+      lane(payload.body.session);
+    } else {
+      const holder = path.slice(0, -1).reduce((at, key) => at?.[key], payload.body.session), field = path.at(-1);
+      const before = holder?.[field];
+      if (!/^[0-9a-f]{64}$/.test(before ?? '')) throw new TypeError(`job ${jobId} has no 64-hex ${path.join('.')} to move`);
+      holder[field] = sha256Hex(`TEST-moved:${before}`);
+      result = { before, after: holder[field] };
+    }
     const signature = Buffer.from(integritySigner.sign(Buffer.from(SELLER_STATE_SIGNING_DOMAIN + canonicalize(payload)))).toString('base64url');
     const changed = db.prepare('UPDATE seller_jobs SET value = ? WHERE job = ? AND revision = ? AND value = ?').run(JSON.stringify({ payload, signature }), jobId, row.revision, row.value).changes;
     if (changed !== 1) throw new TypeError(`job ${jobId}'s seller_jobs row changed before the move`);
     const stored = read();
     assert.deepEqual([stored.revision, canonicalize(verifiedPayload(stored.value, seller))], [row.revision, canonicalize(payload)], 'the moved row reads back signed, with its revision kept');
     assert.equal(payload.body.revision, row.revision, 'the moved body keeps the row\'s revision');
-    return { before, after: holder[field] };
+    return result;
   });
 }
 
@@ -574,7 +582,8 @@ async function jobDriver({ host, listing, signer, now, port, anchored, payments,
  *   real caller's CREATE check reads, each one statement on its own second connection, made while that CREATE is held. The first
  *   replaces the owner of the job's seller-state lock row and resolves undefined. The second re-signs the job's `seller_jobs` row
  *   with only the hash `lane` binds changed ('commitment': the Agreement hash, 'deliverable': the delivery binding's payload hash,
- *   'evidence': the delivery evidence hash), keeping its revisions, and resolves `{ before, after }`. The third increments the
+ *   'evidence': the delivery evidence hash), keeping its revisions, and resolves `{ before, after }`; a function as `lane` edits the
+ *   stored session in place instead and resolves undefined. The third increments the
  *   running K1 admission row's revision and resolves `{ oldRev, newRev, attempt, attemptFence, state }` as read back. Each rejects
  *   with a TypeError when its row is missing or changed under it.
  * A job step the host refuses rejects with an Error whose `answer` is the refused HTTP answer, `{ status, body }`.
