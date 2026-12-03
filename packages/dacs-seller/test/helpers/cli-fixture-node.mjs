@@ -41,24 +41,24 @@ function servedAnswer(records, url, init) {
 /**
  * Starts the CLI fixture node: the scripted node at `endpoint`. `node.serve(world, change)` adds a native CREATE, written as the
  * readback fixture writes it over `world.session.transport` and changed by `change(content)` before it is signed, and returns that
- * fixture; `node.agreementReads` lists the served reads. `close()` (also run after the test) makes every later request reject.
+ * fixture; `node.servedReads` lists the served reads. `close()` (also run after the test) makes every later request reject.
  * `options` are replayNode's: `{ stateFile }`.
  */
 export function startCliFixtureNode(t, { stateFile } = {}) {
   const node = replayNode(stateFile);
   const records = [], scripted = node.fetch;
   let closed = false;
-  node.agreementReads = [];
+  node.servedReads = [];
   node.fetch = async (url, init) => {
     if (closed) throw new TypeError('TEST the CLI fixture node is closed');
     const served = servedAnswer(records, url, init);
-    if (served) node.agreementReads.push(new URL(url).pathname);
+    if (served) node.servedReads.push(new URL(url).pathname);
     return served ?? scripted(url, init);
   };
   node.serve = (world, change = () => {}) => {
     const f = liveReadbackFixture({ wallet: { sourceCapability: world.session.transport } });
     resign(f, change);
-    Object.assign(f.tx, { blockNumber: RECORD_BLOCK });
+    f.tx.blockNumber = RECORD_BLOCK;
     f.block.number = RECORD_BLOCK;
     records.push(f);
     return f;

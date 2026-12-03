@@ -162,16 +162,16 @@ test('over the live adapter and the fixture node a present Agreement reads prese
   const read = (f, agreementHash = contentHash(f.artifact)) => agreementAnchor.readAgreement({ logicalAddress: f.logicalAddress, writer: f.expectedWriter, agreementHash });
   const present = fixture.node.serve(world, asAgreement);
   assert.equal((await read(present)).disposition, 'present');
-  assert.ok(fixture.node.agreementReads.length > 0 && identityReads.count > 0, 'the node received the native read and the observer was asked');
+  assert.ok(fixture.node.servedReads.length > 0 && identityReads.count > 0, 'the node received the native read and the observer was asked');
   const differing = await read(present, 'e'.repeat(64));
   assert.deepEqual([differing.disposition, differing.authenticated], ['rejected', true], differing.reason);
 
   const missing = fixture.node.serve(world, asAgreement);
   missing.state.rows = [];
-  const reads = fixture.node.agreementReads.length, observed = identityReads.count;
+  const reads = fixture.node.servedReads.length, observed = identityReads.count;
   const unproven = await read(missing);
   assert.equal(unproven.disposition, 'indeterminate', unproven.reason);
-  assert.ok(fixture.node.agreementReads.length > reads && identityReads.count > observed, 'the missing read reached the node after the observer');
+  assert.ok(fixture.node.servedReads.length > reads && identityReads.count > observed, 'the missing read reached the node after the observer');
 
   const invalid = fixture.node.serve(world, asAgreement);
   invalid.tx.signature = { ...invalid.tx.signature, data: `0x${'0'.repeat(128)}` };
