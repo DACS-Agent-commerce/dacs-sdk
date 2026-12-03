@@ -4,6 +4,7 @@
 // explicit resume proof, and reads what the rows assert: the operation's dispatch history and classification, the node's
 // confirmations and broadcasts, the proof ledger and the approval ledger.
 import assert from 'node:assert/strict';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { fork } from 'node:child_process';
 import { once } from 'node:events';
 import { chmodSync, existsSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync } from 'node:fs';
@@ -84,7 +85,8 @@ const proofKey = (payload) => sha256Hex(canonicalize({ buyer: payload.buyer, sel
  * - `onCalls(count, hook)`: runs `hook(record)` at the `count`th node request from now; `calls()`: node requests so far;
  * - `history(jobId, address)`, `eligibility(jobId, address)`, `scope(jobId, address)`: the dispatch records, the client's
  *   classification and `{ operationId, lane, hash }` of the job's CREATE at `address` (its commitment by default);
- *   `withheldTransaction(jobId, address)` (the signed CREATE the node confirmed) and `broadcasts(jobId, address)`. `send`'s `address`
+ *   `withheldTransaction(jobId, address)` (the signed CREATE the node confirmed), `broadcasts(jobId, address)` and `confirms(jobId, address)`,
+ *   and `signatures(jobId, address)` (the transaction signatures so far, `{ total, resumed }`: all, and those of that CREATE). `send`'s `address`
  *   names the CREATE whose scope a proof signs, and `withholding(jobId, work, address)` the CREATE it withholds;
  * - `ledgerHas(key)`, `ledgerFiles()`, `effects()` (confirmTx and broadcastTx counts), `approvals()` (the manual ledger's lines).
  * `vetResume: true` composes the host's context capability with the provider's Vet resume members, and a function
@@ -235,6 +237,13 @@ export async function resumeHostWorld(t, { approval = 'manual', operator = async
     },
     withheldTransaction: (jobId, address = finalityCommitmentAddress(jobId)) => node.confirms.find(isCreateAt(address)),
     broadcasts: (jobId, address = finalityCommitmentAddress(jobId)) => node.broadcasts.filter(isCreateAt(address)),
+    confirms: (jobId, address = finalityCommitmentAddress(jobId)) => node.confirms.filter(isCreateAt(address)),
+    // The transaction signatures made so far: all of them, and those of the job's CREATE at `address`.
+    async signatures(jobId, address = finalityCommitmentAddress(jobId)) {
+      const { operationId } = await r.scope(jobId, address), events = world.trace.events(), details = world.trace.eventDetails();
+      const signed = events.flatMap((event, index) => (event === 'sign' ? [details[index]?.operationId ?? null] : []));
+      return { total: signed.length, resumed: signed.filter((id) => id === operationId).length };
+    },
     ledgerHas: (key) => existsSync(join(files.dataDirectory, 'resume-proofs', key)),
     ledgerFiles: () => readdirSync(join(files.dataDirectory, 'resume-proofs')),
     effects: () => ({ confirmTx: node.confirms.length, broadcastTx: node.broadcasts.length }),
@@ -329,6 +338,44 @@ export const resumeJob = (suffix) => `${JOB_STEM}${String(suffix).padStart(6, '0
 
 /** The approved lines of `r`'s approval ledger for the CREATE at the logical `address`, in ledger order. */
 export const approvedLines = (r, address) => r.approvals().filter((line) => line.decision === 'approved' && line.requestBytes && JSON.parse(line.requestBytes).content?.logicalAddress === address);
+
+/** Every decision line (approved or not) of `r`'s approval ledger for the CREATE at the logical `address`, in ledger order. */
+export const decisionLines = (r, address) => r.approvals().filter((line) => line.requestBytes && JSON.parse(line.requestBytes).content?.logicalAddress === address);
+
+/** What a successful resume is measured against: taken just before the request that resumes the CREATE at `address`. */
+export async function resumeSnapshot(r, jobId, address) {
+  return { confirms: r.confirms(jobId, address).length, signatures: await r.signatures(jobId, address), decisions: decisionLines(r, address), recorded: approvedLines(r, address)[0] };
+}
+
+/** Asserts what every successful resume of the retained CREATE at `address` did since `snapshot` (resumeSnapshot): one broadcast of
+ * the identical retained bytes, no new confirmation of that CREATE, no new signature of it (`signedAfter` is the number of signatures the
+ * artifact the resume leads to makes), and exactly one new approval decision, an approved ledger line for the exact bytes of the approval
+ * recorded for the withheld attempt. */
+export async function assertResumeSent(r, jobId, address, retained, snapshot, { signedAfter = 0 } = {}) {
+  assert.deepEqual(r.broadcasts(jobId, address), [retained], 'one broadcast of the identical retained CREATE');
+  assert.equal(r.confirms(jobId, address).length, snapshot.confirms, 'the resume made no new confirmation of the CREATE');
+  const signatures = await r.signatures(jobId, address);
+  assert.equal(signatures.resumed, snapshot.signatures.resumed, 'the resumed CREATE was not signed again');
+  assert.equal(signatures.total - snapshot.signatures.total, signedAfter, 'only the artifact the resume leads to was signed');
+  const decisions = decisionLines(r, address), added = decisions.slice(snapshot.decisions.length);
+  assert.equal(added.length, 1, 'exactly one new approval decision');
+  assert.equal(added[0].decision, 'approved', 'and it is an approved ledger line');
+  assert.ok(snapshot.recorded, 'the withheld attempt has a recorded approval');
+  assert.deepEqual([added[0].requestBytes, added[0].approvalHash], [snapshot.recorded.requestBytes, snapshot.recorded.approvalHash], 'it matches the approval recorded for the withheld attempt');
+}
+
+/** Hands the production host's next explicit-resume hand-off (the one a request with a resume header makes to its route's lane hook)
+ * the admission `admit` in place of the request's own, so the lane hook runs with the action `admit` answers: a verified action
+ * for another scope than the one the request carries. Returns `{ swapped(), restore() }`; `swapped()` counts the hand-offs replaced. */
+export function swapNextAdmission(t, admit) {
+  const run = AsyncLocalStorage.prototype.run;
+  let swapped = 0;
+  const mocked = t.mock.method(AsyncLocalStorage.prototype, 'run', function (store, ...rest) {
+    if (swapped === 0 && typeof store?.admit === 'function' && typeof store.check === 'function' && typeof store.path === 'string') { swapped++; store.admit = admit; }
+    return run.call(this, store, ...rest);
+  });
+  return { swapped: () => swapped, restore: () => mocked.mock.restore() };
+}
 
 /** Two points of a reopen pass, both after its capability was registered and before its broadcast: 'reopen' is the first node request
  * after the pass recorded its dispatch-started, and 'authority' the kit's final authority read of that pass, the getBlockByNumber
