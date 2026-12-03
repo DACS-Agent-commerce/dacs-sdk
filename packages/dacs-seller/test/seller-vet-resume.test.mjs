@@ -7,7 +7,7 @@ import test from 'node:test';
 import { canonicalize, compositeVerificationAddress, sha256Hex } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_PATHS as PATHS, DACS_SELLER_RESUME_HEADER, signExplicitCreateResume, wireRequestHash } from '@kynesyslabs/dacs/wire';
 import { buyer } from './helpers/protocol-fixture.mjs';
-import { PAST_LEASE_MS, assertRefusedBeforeRegister, assertWithheld, forkResumeChild, resumeHostWorld, resumeJob, sharedFiles } from './helpers/seller-resume-host-world.mjs';
+import { PAST_LEASE_MS, REOPEN_POINTS, approvedLines, assertRefusedBeforeRegister, assertWithheld, atReopen, forkResumeChild, resumeHostWorld, resumeJob, sharedFiles } from './helpers/seller-resume-host-world.mjs';
 
 // The kit's modules load after the helpers, which set up the client's purchase admission first.
 const { createExplicitResume } = await import('../src/dacs/explicit-resume.mjs');
@@ -178,6 +178,54 @@ test('for each seller and buyer Vet, a live context recovery whose provider call
     r.clock.advance(PAST_LEASE_MS);
     await assertSentOnce(r, jobId, await r.send(PATHS.context, jobId, body, { resume: true, address }), { address, retained });
   }
+});
+
+test('in manual approval mode, an explicit context resume of a withheld seller Vet, and separately of a withheld buyer Vet, asks the operator to approve the retained bytes again: a declined approval answers 503 seller_stopped with cause approval_required and sends nothing, and an approved one sends the identical retained transaction once and records one new approved ledger line for those exact bytes', RESUME_TEST, async (t) => {
+  for (const [index, vet] of VETS.entries()) {
+    let operatorSays = true;
+    const r = await resumeHostWorld(t, { vetResume: true, operator: async () => operatorSays });
+    const jobId = resumeJob(250 + index);
+    const { address, body, retained } = await withheldVet(r, jobId, vet);
+    const [first, ...others] = approvedLines(r, address);
+    assert.deepEqual(others, [], `${vet.name}: the withheld attempt's own approval is the one recorded for its CREATE`);
+    operatorSays = false;
+    const before = r.effects();
+    const declined = await r.send(PATHS.context, jobId, body, { resume: true, address });
+    assert.deepEqual([declined.status, declined.body.error, declined.body.cause], [503, 'seller_stopped', 'approval_required'], `${vet.name}: ${JSON.stringify(declined.body)}`);
+    assert.deepEqual(r.effects(), before, `${vet.name}: nothing was confirmed or broadcast without a new approval`);
+    assert.equal(await r.eligibility(jobId, address), 'never-transmitted');
+    assert.equal(approvedLines(r, address).length, 1, `${vet.name}: the declined ask recorded no approval`);
+    operatorSays = true;
+    r.clock.advance(PAST_LEASE_MS);
+    await assertWithheld(r, jobId, await r.send(PATHS.context, jobId, body), address);
+    r.clock.advance(PAST_LEASE_MS);
+    await assertSentOnce(r, jobId, await r.send(PATHS.context, jobId, body, { resume: true, address }), { address, retained });
+    const [, second, ...rest] = approvedLines(r, address);
+    assert.deepEqual(rest, [], `${vet.name}: one new approval was recorded`);
+    assert.deepEqual([second.requestBytes, second.approvalHash], [first.requestBytes, first.approvalHash], `${vet.name}: it approves the same exact bytes`);
+  }
+});
+
+test('for each seller and buyer Vet, a release of the job\'s context that begins while its explicit resume awaits the node, at the first node request after the reopen recorded its dispatch and at the reopen\'s final authority read, and a sweep of the job at that final read, revoke that resume: its last check before the broadcast refuses and nothing is sent for the ended context', RESUME_TEST, async (t) => {
+  const observed = [], expected = [];
+  const cases = [...REOPEN_POINTS.map((point) => ({ point, end: 'release' })), { point: 'authority', end: 'sweep' }];
+  for (const [index, vet] of VETS.entries()) {
+    for (const [at, { point, end }] of cases.entries()) {
+      let provider = null, ending = null;
+      const r = await resumeHostWorld(t, { vetResume: (composed) => { provider = composed; return composed.resumeWithheldVet; } });
+      const jobId = resumeJob(270 + 3 * index + at);
+      const { address, body } = await withheldVet(r, jobId, vet);
+      const before = r.effects();
+      // The release or sweep revokes the job's running work as it is called; its durable end completes on its own.
+      const armed = await atReopen(r, jobId, address, point, () => { ending = end === 'release' ? provider.release({ jobId }) : provider.sweep((ended) => ended === jobId); });
+      let answer;
+      try { answer = await r.send(PATHS.context, jobId, body, { resume: true, address }); } finally { armed.remove(); }
+      await ending?.catch(() => {});
+      observed.push({ vet: vet.name, point, end, ended: armed.fired(), answer: [answer.status, answer.body.error], proofUsed: r.ledgerHas(answer.proof), broadcasts: r.effects().broadcastTx - before.broadcastTx });
+      expected.push({ vet: vet.name, point, end, ended: true, answer: [503, 'operation_uncertain'], proofUsed: true, broadcasts: 0 });
+    }
+  }
+  assert.deepEqual(observed, expected);
 });
 
 test('a Vet withheld by an operator stop in a child-process host, an admission ended by the host\'s startup sweep and a direct request\'s admission fenced by the running sweep each refuse an explicit context resume after restart as an ended admission, with the proof unused; none transmits', RESUME_TEST, async (t) => {
