@@ -1126,7 +1126,11 @@ async function createLaneMatrix(t) {
       unsignedRow((await anchorReads(world, create.address)).row, 'seller_stopped');
       rmSync(kill);
       await create.retry();
-      assert.equal((await anchorReads(world, create.address)).row.stage, 'verified');
+      assert.notEqual((await anchorReads(world, create.address)).row.stage, 'verified', 'the stop suspended the CREATE: the retry once KILL is removed is refused');
+      assert.deepEqual(effectsAt(world, create.address), [0, 0, 0], 'the refused retry signed and sent nothing');
+      assert.equal((await resumeAllSuspended(world.dataDirectory)).length, 1, 'one operation was suspended');
+      await create.retry();
+      assert.equal((await anchorReads(world, create.address)).row.stage, 'verified', 'after an explicit resume the retry sends it');
       assert.deepEqual(effectsAt(world, create.address), [1, 1, 1]);
     });
     await t.test(`${name}: the request lapses while the signature pass holds its last authority read`, async (t) => {
@@ -1189,13 +1193,18 @@ async function stoppedBeforeBroadcast(t, { fresh, cut, pairs, kind }) {
   const readBefore = readbacks();
   const again = await create.retry();
   assert.ok(readbacks() > readBefore, 'the repeat reaches the anchor and reads the retained CREATE\'s hash back from the node');
-  const repeated = await reads();
+  let repeated = await reads();
   if (kind.repeatAdopts) {
-    // The claim's repeat adopts the one retained hash and its bytes, reads it back pending and uses its one
-    // resend slot: the transport resends only a CREATE the node had accepted, so nothing is sent.
+    // The claim's repeat adopts the one retained hash and its bytes and reads it back pending. The stop suspended the publication,
+    // so the repeat takes no resend slot until an explicit resume; then it uses its one slot: the transport resends only a CREATE
+    // the node had accepted, so nothing is sent.
     assert.deepEqual([repeated.row.stage, repeated.row.error, repeated.row.hash], ['issued', 'outcome_unknown', wallet.hash]);
     assert.deepEqual(repeated.row.signedTransaction, wallet.signedTransaction);
-    assert.equal(repeated.recovery[`demo/recovery/${wallet.hash}`]?.stage, 'issued', 'the one resend slot is used, with nothing sent');
+    assert.deepEqual(repeated.recovery, {}, 'the suspended publication takes no resend slot');
+    assert.equal((await resumeAllSuspended(world.dataDirectory)).length, 1, 'one operation was suspended');
+    await create.retry();
+    repeated = await reads();
+    assert.equal(repeated.recovery[`demo/recovery/${wallet.hash}`]?.stage, 'issued', 'after an explicit resume the one resend slot is used, with nothing sent');
   } else {
     // The commit's repeat is the reconcile of the retained operation: it reads the one retained hash back and, while the node does
     // not report it, is answered uncertain. It resends nothing and takes no resend slot, and the anchor's row is untouched.
