@@ -12,9 +12,11 @@ import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { chainFile, commandWorld, fixtureIdentity, openedPublication, stopCallKind, storeDraft, storeIntent } from './helpers/listing-publish-command-world.mjs';
+import { jsonResponse, ok } from './helpers/seller-node-wallet-world.mjs';
 
 const { canonicalize, sha256Hex } = await import('@kynesyslabs/dacs');
-const { LISTING_ID, RPC_URL, directorySnapshot, sink } = await import('./helpers/listing-publish-world.mjs');
+const { LISTING_ID, RPC_URL, directorySnapshot, sink, writeConfig } = await import('./helpers/listing-publish-world.mjs');
+const { retainedCreateAction } = await import('../src/cli/listing-create-history.mjs');
 const { seller } = await import('./helpers/protocol-fixture.mjs');
 const { readListingPublication } = await import('../src/cli/listing-publication-record.mjs');
 const { runListingPublish } = await import('../src/cli/listing-publish.mjs');
@@ -209,35 +211,44 @@ test('a direct import of authenticatedListingReceipt accepts a finalized establi
 });
 
 /**
- * Publishes a new Listing with a stop check that never stops and returns, for the presentation, Listing and CREATE signatures,
- * the number of the last stop check call (an approval hold's synchronous reads not counted) before each.
+ * Publishes a new Listing with a stop check that never stops (with `retained`, sends a retained signed-only CREATE through the
+ * effects' retained dispatch instead) and returns, for the presentation, Listing and CREATE signatures and the CREATE's
+ * confirmation and broadcast requests, the number of the last stop check call (an approval hold's synchronous reads not
+ * counted) before each.
  */
-async function stopCheckNumbers(t) {
+async function stopCheckNumbers(t, { retained = false } = {}) {
   const calls = [], numbers = {};
   const mark = (name) => { numbers[name] ??= calls.findLastIndex((kind) => kind !== 'hold') + 1; };
-  const w = await commandWorld(t, { onKeySign: (kind) => { if (kind !== 'other') mark(kind); } });
+  const w = retained ? await killedAt(t, 'signed-create', { requests: SIGNED_ONLY_REQUEST }) : await commandWorld(t, { onKeySign: (kind) => { if (kind !== 'other') mark(kind); } });
   w.onTransactionSigned = () => mark('create');
-  await storeIntent(w);
+  w.node.reply = (row) => { const stage = row.body?.params[0].extra; if (stage === 'confirmTx') mark('confirm'); if (stage === 'broadcastTx') mark('broadcast'); };
+  if (!retained) await storeIntent(w);
   const opened = await openedPublication(w, { isStopped: () => { calls.push(stopCallKind(new Error().stack)); return false; } });
-  try { await publishThrough(w, opened); } finally { await opened.close(); }
+  try {
+    if (retained) await opened.effects.dispatchRetained(await opened.effects.readCreateHistory(await storedLogicalAddress(w)));
+    else await publishThrough(w, opened);
+  } finally { await opened.close(); }
   return numbers;
 }
 
-/** The stop child's outcome over a new world with its intent stored, when its `at`-th stop check stops in `window` before `target`. */
-async function stoppedAt(t, target, window, at) {
-  const w = await commandWorld(t);
-  await storeIntent(w);
-  const child = await runEffectsChild('stop', w.dataDirectory, { target, window, at, depth: AFTER_CHECK_DEPTH });
+/**
+ * The stop child's outcome, and its world, when its `at`-th stop check stops in `window` before `target`: over a new world with
+ * its intent stored, or with `retained`, over one whose signed CREATE alone was retained, sent through the retained dispatch.
+ */
+async function stoppedAt(t, target, window, at, { retained = false } = {}) {
+  const w = retained ? await killedAt(t, 'signed-create', { requests: SIGNED_ONLY_REQUEST }) : await commandWorld(t);
+  if (!retained) await storeIntent(w);
+  const child = await runEffectsChild('stop', w.dataDirectory, { target, window, at, depth: AFTER_CHECK_DEPTH, retained });
   assert.equal(child.code, 0, child.stderr);
-  return child.result;
+  return { w, outcome: child.result };
 }
 
 test('a stop while the final stop check is pending, and a stop after it resolved false and before the continuation, each refuse before the presentation, Listing and CREATE signatures with zero new inner signer calls: for the two component signatures the first carries the local hook\'s own reason host-closed after the awaited check and the second seller_stopped{listing-command-stopped} from the pass\'s currentAuthorization with no host-closed reason, and the CREATE\'s refusal reaches the publisher\'s caller as the core\'s failed publication caused by the effect gate\'s refusal; with no command stop the stop check\'s failure, timeout and non-boolean answers keep their own codes through the composed stop check', async (t) => {
   const numbers = await stopCheckNumbers(t);
   const signed = { presentation: (o) => o.keySignatures.presentation, listing: (o) => o.keySignatures.listing, create: (o) => o.transactions };
   for (const target of ['presentation', 'listing', 'create']) {
-    const pending = await stoppedAt(t, target, 'pending', numbers[target]);
-    const after = await stoppedAt(t, target, 'after', numbers[target]);
+    const pending = (await stoppedAt(t, target, 'pending', numbers[target])).outcome;
+    const after = (await stoppedAt(t, target, 'after', numbers[target])).outcome;
     assert.equal(signed[target](pending), 0, `${target} pending: no signature`);
     assert.equal(signed[target](after), 0, `${target} after: no signature`);
     if (target === 'create') {
@@ -279,6 +290,26 @@ const ONE_OF_EACH = Object.freeze({ presentation: 1, listing: 1, creates: 1, con
 // The node request after the CREATE's transaction signature at which the client has written its signed record and not yet
 // its confirmation's started record.
 const SIGNED_ONLY_REQUEST = 4;
+// The node request after the node answered the CREATE's confirmation at which the client has written its confirm-acknowledged
+// record and nothing of the broadcast.
+const CONFIRMED_ONLY_REQUEST = 1;
+// A valid node confirmation of `transaction` that differs from the scripted node's own (`data` replaces its members), so a test
+// can tell which answer a broadcast carried.
+const freshConfirmation = (transaction, data = {}) => ok({ data: { valid: true, reference_block: 2, message: 'TEST-fresh-confirmation', gas_operation: null, transaction, ...data },
+  signature: { type: 'ed25519', data: `0x${'7'.repeat(128)}` }, rpc_public_key: { type: 'ed25519', data: `0x${'6'.repeat(64)}` } });
+/** Makes `w`'s node answer each confirmation with `answer(transaction)` and records what it answered and what each broadcast carried. */
+function answerConfirmations(w, answer) {
+  const seen = { answered: [], carried: [] };
+  w.node.reply = (row) => {
+    const call = row.body?.params[0];
+    if (call?.extra === 'broadcastTx') seen.carried.push(structuredClone(call.data));
+    if (call?.extra !== 'confirmTx') return undefined;
+    const answered = answer(call.data);
+    seen.answered.push(answered);
+    return jsonResponse(answered);
+  };
+  return seen;
+}
 const report = (logicalAddress, version = 1) => `listing: ${logicalAddress}\nversion: ${version}\n`;
 
 /** Runs the dispatcher in this process: `{ status, stdout, stderr }`. */
@@ -291,13 +322,19 @@ async function dispatch(argv, options = {}) {
 async function runCommand(w, options) {
   try { return { stdout: await w.run(options), error: null }; } catch (error) { return { stdout: '', error }; }
 }
+/** The logical address of the Listing `w`'s stored draft and Listing signature make. */
+async function storedLogicalAddress(w) {
+  const stages = await storedStages(w);
+  return logicalListingAddress(attachListingSignature(stages[2].draft, stages[3].signature.value));
+}
 /** The Listing CREATE history of `w`'s stored stage 4, read through freshly opened effects. */
 async function createHistory(w) {
-  const stages = await storedStages(w);
-  const listing = attachListingSignature(stages[2].draft, stages[3].signature.value);
+  const logicalAddress = await storedLogicalAddress(w);
   const opened = await openedPublication(w);
-  try { return await opened.effects.readCreateHistory(logicalListingAddress(listing)); } finally { await opened.close(); }
+  try { return await opened.effects.readCreateHistory(logicalAddress); } finally { await opened.close(); }
 }
+/** The states of a CREATE history's records, in commit order. */
+const statesOf = (history) => history.records.map((record) => record.state);
 /** Each record file of the kit's effect history and every stage file, with its bytes, for comparing what a run kept. */
 const retainedEvidence = (w) => directorySnapshot(w.dataDirectory).filter(([name]) => name.startsWith('listing') || name.startsWith('effects'));
 
@@ -594,6 +631,155 @@ test('a receiver that accepts the CREATE and loses the answer leads to readback,
   const stdout = await w.run();
   assert.equal(stdout, report((await storedStages(w))[4].logicalAddress));
   assert.deepEqual(effectsOf(w), ONE_OF_EACH);
+});
+
+test('a stop while the final stop check is pending, and a stop after it answered, before the CREATE\'s confirmation and before its broadcast, for a new publication and for a retained-byte dispatch, sends nothing for the stage it guarded and keeps the signed bytes; the client records that stage unknown, never withheld, so a stopped confirmation\'s rerun refuses listing_publication_unresolved{confirmation-unknown} and sends nothing, and a stopped broadcast after a successful confirmation is recorded as broadcast-stage, never as a withheld confirmation, and its rerun stays readback-only and is never reported unsent', async (t) => {
+  const numbers = { publication: await stopCheckNumbers(t), retained: await stopCheckNumbers(t, { retained: true }) };
+  for (const retained of [false, true]) {
+    for (const window of ['pending', 'after']) {
+      const label = `${retained ? 'retained dispatch' : 'new publication'}, ${window}`;
+      const confirm = await stoppedAt(t, 'confirm', window, numbers[retained ? 'retained' : 'publication'].confirm, { retained });
+      assert.deepEqual({ confirms: confirm.outcome.confirms, broadcasts: confirm.outcome.broadcasts }, { confirms: 0, broadcasts: 0 }, `${label}: ${JSON.stringify(confirm.outcome)}`);
+      const stoppedConfirmation = await createHistory(confirm.w);
+      assert.equal(statesOf(stoppedConfirmation).at(-1), 'confirm-unknown', `${label}: ${statesOf(stoppedConfirmation)}`);
+      assert.equal(statesOf(stoppedConfirmation).some((state) => state.endsWith('-withheld') || state.startsWith('dispatch-')), false, label);
+      const afterConfirm = await commandWorld(t, { dataDirectory: confirm.w.dataDirectory });
+      const unresolved = await runCommand(afterConfirm);
+      assert.deepEqual({ code: unresolved.error?.code, detail: unresolved.error?.detail }, { code: 'listing_publication_unresolved', detail: 'confirmation-unknown' }, label);
+      assert.deepEqual(effectsOf(afterConfirm), { ...NOTHING, ...chainSends(afterConfirm) }, `${label}: the rerun after a stopped confirmation sent nothing`);
+      assert.deepEqual(statesOf(await createHistory(afterConfirm)), statesOf(stoppedConfirmation), `${label}: the signed bytes and every record are kept`);
+
+      const broadcast = await stoppedAt(t, 'broadcast', window, numbers[retained ? 'retained' : 'publication'].broadcast, { retained });
+      assert.deepEqual({ confirms: broadcast.outcome.confirms, broadcasts: broadcast.outcome.broadcasts }, { confirms: 1, broadcasts: 0 }, `${label}: ${JSON.stringify(broadcast.outcome)}`);
+      const stoppedBroadcast = statesOf(await createHistory(broadcast.w));
+      assert.ok(stoppedBroadcast.includes('confirm-acknowledged'), `${label}: ${stoppedBroadcast}`);
+      assert.equal(stoppedBroadcast.at(-1), 'dispatch-unknown', `${label}: the stopped broadcast is broadcast-stage`);
+      assert.equal(stoppedBroadcast.some((state) => state.endsWith('-withheld')), false, `${label}: never a withheld confirmation`);
+      const afterBroadcast = await commandWorld(t, { dataDirectory: broadcast.w.dataDirectory });
+      const readOnly = await runCommand(afterBroadcast);
+      assert.equal(readOnly.error?.code, 'listing_publication_unresolved', `${label}: never reported unsent or published`);
+      assert.deepEqual(effectsOf(afterBroadcast), { ...NOTHING, ...chainSends(afterBroadcast) }, `${label}: the rerun after a stopped broadcast only read back`);
+      assert.equal(existsSync(stagePath(afterBroadcast.dataDirectory, '5-published.json')), false, label);
+    }
+  }
+});
+
+test('a crash after a durable successful confirmation and before broadcast intent leaves the old confirm-acknowledged in history; a new explicit invocation makes zero new presentation, Listing and CREATE signatures, exactly one node confirmation of the identical retained CREATE and one broadcast carrying that fresh answer byte for byte, then stage 5 only after passive authenticated readback, under the real seller approval composition in policy and manual modes with the policy slot never asked', async (t) => {
+  const confirmedOnly = ['signed', 'confirm-started', 'confirm-acknowledged'];
+  const policy = await killedAt(t, 'confirmed', { requests: CONFIRMED_ONLY_REQUEST });
+  const retained = await createHistory(policy);
+  assert.deepEqual(statesOf(retained), confirmedOnly, 'the old acknowledgement is retained');
+  const before = chainSends(policy);
+  const seen = answerConfirmations(policy, (transaction) => freshConfirmation(transaction));
+  const stdout = await policy.run();
+  assert.deepEqual(effectsOf(policy), { presentation: 0, listing: 0, creates: 0, confirms: before.confirms + 1, broadcasts: before.broadcasts + 1 }, 'the node is asked once and the bytes are broadcast once');
+  assert.equal(canonicalize(policy.node.confirms.at(-1)), canonicalize(retained.signed.tx), 'the node confirmed the identical retained CREATE');
+  assert.equal(canonicalize(policy.node.broadcasts.at(-1)), canonicalize(retained.signed.tx), 'the broadcast carries the identical retained CREATE');
+  assert.equal(seen.carried.length, 1);
+  assert.equal(JSON.stringify(seen.carried[0]), JSON.stringify(seen.answered[0]), 'the broadcast carries the fresh answer byte for byte');
+  assert.notEqual(canonicalize(seen.carried[0]), canonicalize(retained.records[2].confirmation), 'the retained answer is not the one broadcast');
+  assert.equal(policy.asked.length, 1, 'the operator approved the explicit send');
+  assert.ok(policy.node.reads.lastIndexOf('getTxByHash') > policy.node.reads.lastIndexOf('broadcastTx'), 'the passive reader read the CREATE back after the broadcast');
+  assert.equal(stdout, report((await storedStages(policy))[4].logicalAddress));
+  assert.equal((await storedStages(policy))[4].origin, 'local-stages');
+
+  // Manual mode: a declined approval holds with nothing confirmed or broadcast and the old acknowledgement kept; then approved.
+  const manual = await killedAt(t, 'confirmed', { requests: CONFIRMED_ONLY_REQUEST });
+  writeConfig(manual.dataDirectory, { ...manual.config, sellerApproval: { mode: 'manual' } });
+  const manualBefore = chainSends(manual);
+  manual.answer = false;
+  const held = await runCommand(manual);
+  assert.deepEqual({ code: held.error?.code, detail: held.error?.detail }, { code: 'listing_publication_held', detail: 'not-authorized' });
+  assert.deepEqual(effectsOf(manual), { presentation: 0, listing: 0, creates: 0, ...manualBefore }, 'a declined approval confirms and broadcasts nothing');
+  assert.deepEqual(statesOf(await createHistory(manual)), confirmedOnly, 'the old acknowledgement is kept and nothing was recorded');
+  manual.answer = true;
+  await manual.run();
+  assert.deepEqual(effectsOf(manual), { presentation: 0, listing: 0, creates: 0, confirms: manualBefore.confirms + 1, broadcasts: manualBefore.broadcasts + 1 });
+
+  // The retained send through the opener in policy mode, with a policy slot that fails the test if it or its confirmation is asked.
+  const direct = await killedAt(t, 'confirmed', { requests: CONFIRMED_ONLY_REQUEST });
+  const directBefore = chainSends(direct), policyCalls = [];
+  const refuse = (name) => () => { policyCalls.push(name); throw new Error(`TEST the policy slot was asked: ${name}`); };
+  const policyApproval = Object.assign(refuse('confirm'), { decide: refuse('decide'), prepare: refuse('prepare'), authorizeHeld: refuse('authorizeHeld'),
+    releaseHeld: refuse('releaseHeld'), pause: refuse('pause'), settle: async () => {} });
+  const opened = await openedPublication(direct, { policyApproval });
+  try { await opened.effects.dispatchRetained(await opened.effects.readCreateHistory(await storedLogicalAddress(direct))); } finally { await opened.close(); }
+  assert.deepEqual(policyCalls, [], 'the policy slot and its confirmation were never asked');
+  assert.deepEqual(effectsOf(direct), { presentation: 0, listing: 0, creates: 0, confirms: directBefore.confirms + 1, broadcasts: directBefore.broadcasts + 1 });
+});
+
+test('after an old acknowledged confirmation, a fresh node rejection for an expired reference block, and a malformed, byte-different, hash-mismatched or signed-fee-mismatched fresh answer, each hold the retained CREATE with one node confirmation and zero broadcasts, and the old acknowledgement is kept', async (t) => {
+  const answers = {
+    'an expired reference block': () => ok({ data: { valid: false, message: 'TEST-reference-block-expired', gas_operation: null } }),
+    malformed: () => ok({ data: { valid: true, gas_operation: null } }),
+    'byte-different': (tx) => freshConfirmation({ ...tx, content: { ...tx.content, timestamp: tx.content.timestamp + 1 } }),
+    'hash-mismatched': (tx) => freshConfirmation({ ...tx, hash: 'e'.repeat(64) }),
+    'signed-fee-mismatched': (tx) => freshConfirmation(tx, { gas_operation: { fees: { network_fee: '5', rpc_fee: '0', additional_fee: '0' } } }),
+  };
+  for (const [label, answer] of Object.entries(answers)) {
+    const w = await killedAt(t, 'confirmed', { requests: CONFIRMED_ONLY_REQUEST });
+    const before = chainSends(w);
+    answerConfirmations(w, answer);
+    const { error } = await runCommand(w);
+    assert.equal(error?.code, 'listing_publication_held', `${label}: ${error?.code} ${error?.detail}`);
+    assert.deepEqual(effectsOf(w), { presentation: 0, listing: 0, creates: 0, confirms: before.confirms + 1, broadcasts: before.broadcasts }, `${label}: asked once, broadcast nothing`);
+    assert.equal(existsSync(stagePath(w.dataDirectory, '5-published.json')), false, label);
+    assert.deepEqual(statesOf(await createHistory(w)).slice(0, 3), ['signed', 'confirm-started', 'confirm-acknowledged'], `${label}: the old acknowledgement is kept`);
+  }
+});
+
+test('a crash after the retained dispatch\'s fresh confirmation and its broadcast intent, before the broadcast request, keeps both acknowledgements and the broadcast\'s started record, and the next invocation reads back only and sends nothing', async (t) => {
+  const first = await killedAt(t, 'confirmed', { requests: CONFIRMED_ONLY_REQUEST });
+  // The retained dispatch's next node request after its fresh confirmation comes after its broadcast's started record.
+  const again = await runCommandChild('kill', first.dataDirectory, { at: 'confirmed', requests: CONFIRMED_ONLY_REQUEST });
+  assert.equal(again.signal, 'SIGKILL', again.stderr);
+  const w = await commandWorld(t, { dataDirectory: first.dataDirectory });
+  const states = statesOf(await createHistory(w)), evidence = retainedEvidence(w);
+  assert.equal(states.filter((state) => state === 'confirm-acknowledged').length, 2, String(states));
+  assert.equal(states.at(-1), 'dispatch-started', String(states));
+  assert.deepEqual(chainSends(w), { confirms: 2, broadcasts: 0 });
+  const { error } = await runCommand(w);
+  assert.equal(error?.code, 'listing_publication_unresolved', 'a possible broadcast is never reported unsent');
+  assert.deepEqual(effectsOf(w), { presentation: 0, listing: 0, creates: 0, confirms: 2, broadcasts: 0 }, 'the rerun only read back');
+  assert.deepEqual(retainedEvidence(w), evidence, 'every stage file and kit record is kept');
+});
+
+test('a lost confirmation answer, a refused or byte-different confirmation answer, and separately an earlier possible broadcast followed by a withheld confirmation or broadcast replay, never use the acknowledged-confirmation row: the first refuses listing_publication_unresolved{confirmation-unknown} and the second listing_publication_unresolved{confirmation-not-usable}, each with zero confirmation and broadcast calls on rerun; the third stays readback-only; every stage-tagged record is kept', async (t) => {
+  const answers = {
+    'a lost answer': [() => { throw new Error('TEST the confirmation answer was lost'); }, 'confirmation-unknown'],
+    'a refused answer': [(call) => jsonResponse(ok({ data: { valid: false, message: 'TEST-refused', gas_operation: null, transaction: call.data } })), 'confirmation-not-usable'],
+    'a byte-different answer': [(call) => jsonResponse(freshConfirmation({ ...call.data, hash: 'f'.repeat(64) })), 'confirmation-not-usable'],
+  };
+  for (const [label, [answer, detail]] of Object.entries(answers)) {
+    const w = await commandWorld(t);
+    w.node.reply = (row) => (row.body?.params[0].extra === 'confirmTx' ? answer(row.body.params[0]) : undefined);
+    const first = await runCommand(w);
+    assert.ok(first.error !== null, label);
+    w.node.reply = null;
+    const states = statesOf(await createHistory(w));
+    const sent = effectsOf(w), evidence = retainedEvidence(w);
+    assert.equal(sent.broadcasts, 0, `${label}: nothing was broadcast`);
+    for (let run = 0; run < 2; run += 1) {
+      const { error } = await runCommand(w);
+      assert.deepEqual({ code: error?.code, detail: error?.detail }, { code: 'listing_publication_unresolved', detail }, `${label}: ${states.join(' ')}`);
+      assert.deepEqual(effectsOf(w), sent, `${label}: nothing was confirmed or broadcast again`);
+      assert.deepEqual(retainedEvidence(w), evidence, label);
+      assert.deepEqual(statesOf(await createHistory(w)), states, `${label}: every record was kept`);
+    }
+  }
+  // An earlier possible broadcast: the node received it and the process died before its answer. No command path writes a
+  // withheld pass after it, so the decision is also asked about that history with one withheld confirmation or broadcast pass added.
+  const possible = await killedAt(t, 'broadcast-unapplied');
+  const history = await createHistory(possible);
+  const pass = (passId, ...states) => states.map((state) => ({ ...history.records[0], passId, state, ...(state.endsWith('-withheld') ? { cause: { code: 'seller_stopped' } } : {}) }));
+  for (const replay of [pass('TEST-replay', 'signed', 'confirm-started', 'confirm-withheld'), pass('TEST-replay', 'signed', 'dispatch-started', 'dispatch-withheld')]) {
+    assert.deepEqual(retainedCreateAction({ ...history, records: [...history.records, ...replay] }), { action: 'readback' }, replay.at(-1).state);
+  }
+  const before = { ...chainSends(possible), evidence: retainedEvidence(possible) };
+  const { error } = await runCommand(possible);
+  assert.equal(error?.code, 'listing_publication_unresolved');
+  assert.deepEqual(effectsOf(possible), { presentation: 0, listing: 0, creates: 0, confirms: before.confirms, broadcasts: before.broadcasts }, 'the rerun only read back');
+  assert.deepEqual(retainedEvidence(possible), before.evidence);
 });
 
 test('a crash after authenticated readback and before stage 5, and a failed stage-5 write, are completed on rerun with no signature and no CREATE', async (t) => {

@@ -2,7 +2,8 @@
 // `node listing-publish-command-child.mjs <mode> <data directory> <options JSON>`.
 // - `kill`: runs the real command and kills this process (SIGKILL) at `options.at`: `scan` (the history scan, before the intent),
 //   `presentation` and `listing` (right before that key signature), `approval` (the CREATE approval ask), `signed-create` (the
-//   `options.requests`-th node request after the CREATE's transaction signature), `broadcast-applied` and `broadcast-unapplied`
+//   `options.requests`-th node request after the CREATE's transaction signature), `confirmed` (the `options.requests`-th node
+//   request after the node answered the run's first confirmation), `broadcast-applied` and `broadcast-unapplied`
 //   (the node's broadcast, after or before it applies the CREATE) or `stage5` (the stage-5 link).
 // - `signal`: runs the real command and sends this process `options.signal` (SIGINT by default) at `options.at`, any of the
 //   points above but `scan` and `stage5`.
@@ -22,12 +23,13 @@ const w = await commandWorld(childContext, { dataDirectory, onKeySign: (kind) =>
 function armCut() {
   if (options.at === 'scan') w.onScan = cut;
   if (options.at === 'approval') w.onAsk = cut;
-  if (options.at === 'signed-create') {
-    w.onTransactionSigned = () => {
-      let left = options.requests ?? 1;
-      w.node.reply = () => { left -= 1; if (left === 0) kill(); };
-    };
-  }
+  // Kills this process at the `options.requests`-th node request from now.
+  const killAfter = () => {
+    let left = options.requests ?? 1;
+    w.node.reply = () => { left -= 1; if (left === 0) kill(); };
+  };
+  if (options.at === 'signed-create') w.onTransactionSigned = killAfter;
+  if (options.at === 'confirmed') w.node.reply = (row) => { if (row.body?.params[0].extra === 'confirmTx') killAfter(); };
   if (options.at.startsWith('broadcast')) {
     w.node.reply = (row) => {
       const call = row.body?.params[0];

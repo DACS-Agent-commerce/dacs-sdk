@@ -2,9 +2,10 @@
 // files, each published before it is used: the intent (version, terms, times and the presentation message), the presentation
 // signature, the draft, the Listing signature and, only after an authenticated finalized readback, the published Listing. A
 // rerun resumes at the first missing stage from the stored bytes, and once the Listing signature is stored it first reads the
-// Listing CREATE's dispatch history: it sends the retained CREATE once when only its signature is recorded, reads back only
-// when a send may have reached the node, and refuses otherwise. It never signs or sends a second CREATE. With a stored stage 5
-// it reads the Listing back and reports it; with no stage and the Listing already on chain it adopts it.
+// Listing CREATE's dispatch history (listing-create-history.mjs): it reads back only when a send may have reached the node, sends
+// the retained CREATE once when nothing may have reached it or after a usable confirmation, and refuses otherwise. It never signs
+// or sends a second CREATE. With a stored stage 5 it reads the Listing back and reports it; with no stage and the Listing
+// already on chain it adopts it.
 import { join } from 'node:path';
 import { canonicalize, contentHash, listingAddress, sha256Hex } from '@kynesyslabs/dacs';
 import { TP1_APPROVED_IDENTITY_RECORD, WireError, isPublicEndpoint } from '@kynesyslabs/dacs/wire';
@@ -22,6 +23,7 @@ import { runtimeSupported } from '../seller-key.mjs';
 import { SELLER_CONFIG_FILE, SellerConfigError, assertConfigBindsDirectory, assertSellerConfigComplete, listingTermsFromConfig, listingTermsFromListing,
   parseSellerConfig } from './config.mjs';
 import { readConfigBytes, readStoredIdentity } from './init.mjs';
+import { retainedCreateAction } from './listing-create-history.mjs';
 import { createListingHistoryScanner, scanListingHistory } from './listing-history-scan.mjs';
 import { LISTING_COMMAND_STOPPED, openListingPublication, publicationRunning } from './listing-publish-effects.mjs';
 import { LISTING_HISTORY_SCAN_LIMIT, listingRefusal, publishListingStage, readListingPublication, syncListingStages } from './listing-publication-record.mjs';
@@ -34,8 +36,6 @@ const NEW_LISTING_VALIDITY_MS = 30 * 24 * 3600_000;
 // A seller's discovery document names at most this many Listing pins.
 const MAX_RETAINED_LISTING_PINS = 32;
 const STOP_SIGNALS = ['SIGINT', 'SIGTERM'];
-// A retained CREATE's broadcast record that may have reached the node.
-const POSSIBLE_BROADCAST = /^(recovery-)?dispatch-(started|unknown|acknowledged)$/;
 
 // The artifact anchor's operation ID of a wallet CREATE at `logicalAddress` for `claim` on the approved TP-1 chain, the only
 // chain the seller's wallet and the passive reader accept.
@@ -129,15 +129,6 @@ async function publicationEvidence({ railAuthority, readDeploymentEvidence, read
   return { railAuthority, readDeploymentEvidence };
 }
 
-// What a retained Listing CREATE's history `{ signed, records }` allows: `readback` once a send may have reached the node or the
-// CREATE was observed, one `dispatch` of the retained bytes when nothing but its signature is recorded, and otherwise the
-// refusal listing_publication_unresolved, which sends nothing.
-function retainedCreateAction({ signed, records }) {
-  if (records.some((record) => record.state === 'observed' || POSSIBLE_BROADCAST.test(record.state))) return { action: 'readback' };
-  if (signed !== null && records.every((record) => record.state === 'signed')) return { action: 'dispatch' };
-  return { code: 'listing_publication_unresolved' };
-}
-
 // The signed CREATE `tx` in the public form `{ hash, content, signature }` a readback compares.
 const publicProjection = ({ hash, content, signature }) => ({ hash, content, signature });
 
@@ -155,7 +146,7 @@ async function readBackRetained({ reader }, { listing, logicalAddress, history }
 // then the history again decides. Resolves the readback; throws listing_publication_unresolved or listing_publication_held.
 async function settleRetainedCreate(run, effects, { listing, logicalAddress, history }) {
   const choice = retainedCreateAction(history);
-  if (choice.code !== undefined) throw listingRefusal(choice.code);
+  if (choice.code !== undefined) throw listingRefusal(choice.code, { detail: choice.detail });
   if (choice.action === 'readback') return readBackRetained(run, { listing, logicalAddress, history });
   let sendFailure = null;
   try {
@@ -257,7 +248,8 @@ async function settlePublication(run) {
  * included), transport_mismatch, seller_state_locked, seller_identity_unavailable, seller_key_*, listing_records_disagree,
  * listing_already_published, listing_terms_differ_from_attempt, listing_pin_capacity, listing_evidence_unavailable,
  * listing_evidence_invalid, deployment_unqualified, listing_publication_unconfirmed{detail}, listing_publication_unresolved
- * (detail history-unavailable or broadcast-not-accepted), listing_publication_held{cause}, seller_stopped,
+ * (detail history-unavailable, broadcast-not-accepted, confirmation-unknown or confirmation-not-usable),
+ * listing_publication_held{cause}, seller_stopped,
  * listing_durability_failed and eb_history_unavailable.
  */
 export async function runListingPublish({ dataDirectory, stdout, identity, authorize, railAuthority, readDeploymentEvidence, readPackagedListingEvidence = null,
