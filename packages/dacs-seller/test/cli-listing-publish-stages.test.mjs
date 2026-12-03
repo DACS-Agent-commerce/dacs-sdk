@@ -725,6 +725,17 @@ test('after an old acknowledged confirmation, a fresh node rejection for an expi
     assert.deepEqual(effectsOf(w), { presentation: 0, listing: 0, creates: 0, confirms: before.confirms + 1, broadcasts: before.broadcasts }, `${label}: asked once, broadcast nothing`);
     assert.equal(existsSync(stagePath(w.dataDirectory, '5-published.json')), false, label);
     assert.deepEqual(statesOf(await createHistory(w)).slice(0, 3), ['signed', 'confirm-started', 'confirm-acknowledged'], `${label}: the old acknowledgement is kept`);
+    // A fee refusal follows an answer the node did accept, which a later invocation may use; every other refused answer may have
+    // reached the node, so the old acknowledgement no longer selects a send.
+    if (label === 'signed-fee-mismatched') continue;
+    const states = statesOf(await createHistory(w)), held = effectsOf(w), evidence = retainedEvidence(w);
+    w.node.reply = null;
+    for (let run = 0; run < 2; run += 1) {
+      const rerun = await runCommand(w);
+      assert.deepEqual({ code: rerun.error?.code, detail: rerun.error?.detail }, { code: 'listing_publication_unresolved', detail: 'confirmation-not-usable' }, `${label}: ${states.join(' ')}`);
+      assert.deepEqual(effectsOf(w), held, `${label}: nothing was confirmed or broadcast again`);
+      assert.deepEqual(retainedEvidence(w), evidence, label);
+    }
   }
 });
 
