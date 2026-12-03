@@ -10,7 +10,7 @@ import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
 import { DACS_SELLER_DISCOVERY_PATH, DACS_SELLER_HTTP_PATHS as PATHS, signExplicitCreateResume, wireRequestHash } from '@kynesyslabs/dacs/wire';
 import { buyer } from './helpers/protocol-fixture.mjs';
 import { setPurchaseAdmission } from './helpers/seller-node-wallet-world.mjs';
-import { PAST_LEASE_MS, assertRefusedBeforeRegister, assertWithheld, forkResumeChild, resumeHostWorld, resumeJob, sharedFiles } from './helpers/seller-resume-host-world.mjs';
+import { PAST_LEASE_MS, REOPEN_POINTS, approvedLines, assertRefusedBeforeRegister, assertWithheld, atReopen, forkResumeChild, resumeHostWorld, resumeJob, sharedFiles } from './helpers/seller-resume-host-world.mjs';
 import { APPROVAL_LEDGER } from './helpers/seller-wallet-session-world.mjs';
 
 // The kit's modules load after the helpers, which set up the client's purchase admission first.
@@ -132,6 +132,41 @@ test('for a withheld Deliverable, keep the authenticated retained input and appr
   const passed = await resume(expectedDeliveryBinding);
   assert.equal((await passed.sent).status, 'present', 'an unchanged binding passes and reads back');
   assert.deepEqual(r.broadcasts(jobId, address), [retained], 'one broadcast of the retained CREATE');
+});
+
+test('an explicit resume of a withheld Deliverable is sent only by the delivery runner\'s fenced submission reconciliation: its read-only delivery reconciliation sends nothing, so the submission\'s durable outcome is recorded before any delivery reconciliation record, and the identical retained transaction is broadcast once', RESUME_TEST, async (t) => {
+  const [lane] = LANES, r = await resumeHostWorld(t), jobId = resumeJob(126);
+  const { address, retained } = await withheldPayment(r, jobId, lane);
+  await assertSentOnce(r, jobId, lane, await r.payment(jobId, { resume: true, address }), { address, retained, before: r.effects() });
+  const records = Object.values(JSON.parse(readFileSync(fulfilmentFile(r, jobId), 'utf8')).checkpoints)
+    .map(({ key, stage }) => `${key.replace(/:\d+$/, '')} ${stage}`).filter((entry) => /^seller:delivery(-reconciliation)? /.test(entry));
+  assert.deepEqual(records.slice(0, 3), ['seller:delivery intent', 'seller:delivery outcome', 'seller:delivery-reconciliation intent']);
+});
+
+test('in manual approval mode, an explicit payments resume of a withheld Deliverable, and separately of withheld delivery SettlementEvidence, asks the operator to approve the retained bytes again: a declined approval answers 503 seller_stopped with cause approval_required and sends nothing, and an approved one sends the identical retained transaction once and records one new approved ledger line for those exact bytes', RESUME_TEST, async (t) => {
+  for (const [index, lane] of LANES.entries()) {
+    let operatorSays = true;
+    const r = await resumeHostWorld(t, { operator: async () => operatorSays });
+    const jobId = resumeJob(260 + index);
+    const { address, retained } = await withheldPayment(r, jobId, lane);
+    const [first, ...others] = approvedLines(r, address);
+    assert.deepEqual(others, [], `${lane.name}: the withheld attempt's own approval is the one recorded for its CREATE`);
+    operatorSays = false;
+    const before = r.effects();
+    const declined = await r.payment(jobId, { resume: true, address });
+    assert.deepEqual([declined.status, declined.body.error, declined.body.cause], [503, 'seller_stopped', 'approval_required'], `${lane.name}: ${JSON.stringify(declined.body)}`);
+    assert.deepEqual(r.effects(), before, `${lane.name}: nothing was confirmed or broadcast without a new approval`);
+    assert.equal(await r.eligibility(jobId, address), 'never-transmitted');
+    assert.equal(approvedLines(r, address).length, 1, `${lane.name}: the declined ask recorded no approval`);
+    operatorSays = true;
+    r.clock.advance(PAST_LEASE_MS);
+    await assertWithheld(r, jobId, await r.payment(jobId), address);
+    r.clock.advance(PAST_LEASE_MS);
+    await assertSentOnce(r, jobId, lane, await r.payment(jobId, { resume: true, address }), { address, retained, before: r.effects() });
+    const [, second, ...rest] = approvedLines(r, address);
+    assert.deepEqual(rest, [], `${lane.name}: one new approval was recorded`);
+    assert.deepEqual([second.requestBytes, second.approvalHash], [first.requestBytes, first.approvalHash], `${lane.name}: it approves the same exact bytes`);
+  }
 });
 
 test('for a withheld Deliverable, alter the recorded approved request\'s CREATE fields or debit while keeping its ledger hash valid; step 5b refuses approval_bytes_mismatch before registration, consumes the proof and broadcasts nothing; the matching approval passes', RESUME_TEST, async (t) => {
@@ -338,30 +373,6 @@ test('a first payments request carrying a proof for a job that holds no withheld
 // The number of transaction signatures the host world has recorded.
 const signatureCount = (r) => r.world.trace.events().filter((event) => event === 'sign').length;
 
-// Two points of a reopen pass, both after its capability was registered and before its broadcast: 'reopen' is the first node request
-// after the pass recorded its dispatch-started, and 'authority' the kit's final authority read of that pass, the getBlockByNumber
-// right after its last getNetworkInfo, which the pass awaits before its last check and the broadcast.
-const REOPEN_POINTS = Object.freeze(['reopen', 'authority']);
-
-// Runs `hook()` once, at `point` of the next reopen pass of the job's CREATE at `address`; the node answers that request only after
-// `hook()` settles. Resolves `{ fired(), remove() }`.
-async function atReopen(r, jobId, address, point, hook) {
-  const started = async () => (await r.history(jobId, address)).filter((record) => record.state === 'dispatch-started').length;
-  const before = await started();
-  let fired = false, previous = null;
-  const remove = r.world.addReply(async (row) => {
-    const message = row.body?.params?.[0]?.message, last = previous;
-    previous = message;
-    if (fired || (await started()) === before) return undefined;
-    if (point === 'authority' && !(message === 'getBlockByNumber' && last === 'getNetworkInfo')) return undefined;
-    fired = true;
-    remove();
-    await hook();
-    return undefined;
-  });
-  return { fired: () => fired, remove };
-}
-
 // The answer to a resume refused after its reopen registered: the outcome is not established, and the shipped buyer classes it unknown.
 const UNCERTAIN = Object.freeze([503, 'operation_uncertain', null]);
 
@@ -388,10 +399,13 @@ function afterProofUsed(r, hook) {
   return { fired: () => fired, remove };
 }
 
+// The file of the delivery runner's durable fulfilment record of `jobId`.
+const fulfilmentFile = (r, jobId) => join(r.files.dataDirectory, 'seller', 'sdk-fulfilment', 'sessions', `${encodeURIComponent(jobId)}.json`);
+
 // Gives the job's fulfilment lease another generation as soon as the delivery runner's next write of it lands, so the fence the
 // runner holds is stale before it reaches its hook. Returns `{ fired(), remove() }`.
 function replaceLeaseGenerationOnWrite(r, jobId) {
-  const file = join(r.files.dataDirectory, 'seller', 'sdk-fulfilment', 'sessions', `${encodeURIComponent(jobId)}.json`);
+  const file = fulfilmentFile(r, jobId);
   const promises = createRequire(import.meta.url)('node:fs/promises'), rename = promises.rename;
   let fired = false;
   const remove = () => { promises.rename = rename; syncBuiltinESMExports(); };
