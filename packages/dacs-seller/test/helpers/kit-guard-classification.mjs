@@ -130,6 +130,10 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
   // Discovery signs only through the read-only role, which enforces the guard for a ready document itself.
   'src/discovery-document.mjs': { effect: {}, pure: ['createDiscoveryPublisher'] },
   'src/host-connections.mjs': { effect: {}, pure: ['trackConnections'] },
+  // The gate only refuses; the owned work and the phases track, wait and abort, and sign or send nothing.
+  'src/host-effect-gate.mjs': { effect: {}, pure: ['createHostEffectGate'] },
+  'src/host-owned-work.mjs': { effect: {}, pure: ['createOwnedWork', 'isDeadlineMs', 'startDeadline', 'withinDeadline'] },
+  'src/host-phases.mjs': { effect: {}, pure: ['createHostPhases'] },
   'src/host.mjs': { effect: { startSellerHost: ['startSellerHost'] }, pure: [] },
   'src/journal-directory-state.mjs': { effect: {}, pure: ['wireJournalState'] },
   'src/kill-switch.mjs': { effect: {}, pure: ['createStopCheck', 'killState', 'readStopPredicate'] },
@@ -225,6 +229,9 @@ export const RETURNED_CLASSIFICATION = Object.freeze({
   'src/dacs/seller-context-route.mjs#createSellerContextRecords': { role: [], effect: {}, pure: ['completedScope', 'exactRequest', 'retainedBody'] },
   'src/kill-switch.mjs#createStopCheck': { role: [], effect: {}, pure: ['()'] },
   'src/readiness.mjs#createHostReadiness': { role: [], effect: {}, pure: ['current'] },
+  'src/host-effect-gate.mjs#createHostEffectGate': { role: [], effect: {}, pure: ['assertLocalEffectAdmission', 'close', 'stopCheck'] },
+  'src/host-owned-work.mjs#createOwnedWork': { role: [], effect: {}, pure: ['failures', 'pending', 'settled', 'track'] },
+  'src/host-phases.mjs#createHostPhases': { role: [], effect: {}, pure: ['markStartFailed', 'own', 'phase', 'serve'] },
   // `journal` is the journal's data handle; only `current` is a function.
   'src/journal-directory-state.mjs#wireJournalState': { role: [], effect: {}, pure: ['current'] },
   // A ready document is signed only through the read-only role; times() and close() sign nothing.
@@ -316,7 +323,7 @@ export const RETURNED_CLASSIFICATION = Object.freeze({
   'src/devnet-demo/storage-write-recovery.mjs#storageWriteRpcSigner': { role: [], effect: { '()': ['storageWriteRpcSigner'] }, pure: [] },
   'src/devnet-demo/write-exclusion.mjs#createWriteExclusionRule': { role: [], effect: {}, pure: ['()'] },
   'src/util/immutable-readbacks.mjs#createImmutableReadbacks': { role: [], effect: {}, pure: ['delete', 'get', 'put'] },
-  'src/host.mjs#startSellerHost': { role: [], effect: {}, pure: ['close'] },
+  'src/host.mjs#startSellerHost': { role: [], effect: {}, pure: ['close', 'drain', 'idle', 'phase'] },
   'src/devnet-demo/agreement-context.mjs#createDevnetDemoAgreementContextProvider': { role: [],
     effect: { resolveBuyer: ['agreementContextProvider.resolveBuyer', 'effectBoundary'], recoverBuyer: ['agreementContextProvider.recoverBuyer'],
       resolveSeller: ['agreementContextProvider.resolveSeller', 'effectBoundary'], resumeWithheldVet: ['agreementContextProvider.resumeWithheldVet'] },

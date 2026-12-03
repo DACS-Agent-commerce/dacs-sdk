@@ -413,7 +413,7 @@ test('a direct startSellerHost call in the old ready-capability form is refused 
 /** Resolves once the spied publisher's signer is asked for; fails at once if its `serve()` ends first. */
 const signingReached = (reached) => Promise.race([reached.promise, records.serves.at(-1).then((outcome) => { throw new Error(`TEST serve ended first: ${outcome}`); })]);
 
-test('the discovery publisher is adopted as readiness right after it is built: with a discovery attempt in flight, normal close and startup failure close it before host work, the agent and the store, answer the waiting serve discovery_closed, leave no publisher timer and release the lock last', async (t) => {
+test('the discovery publisher is adopted as readiness right after it is built: with a discovery attempt in flight, normal close and startup failure close it before host work, the agent and the store, answer the waiting serve (discovery_superseded once close drains and signs not ready, discovery_closed on a failed start), leave no publisher timer and release the lock last', async (t) => {
   const setTimer = t.mock.method(globalThis, 'setTimeout'), clearTimer = t.mock.method(globalThis, 'clearTimeout');
   const timers = [];
   const stallSigning = () => {
@@ -421,9 +421,9 @@ test('the discovery publisher is adopted as readiness right after it is built: w
     faults.discoverySigning = () => { timers.push(setTimer.mock.calls.findLast((call) => call.arguments[1] === SIGNING_DEADLINE_MS).result); reached.resolve(); };
     return reached;
   };
-  const assertPublisherClosed = async (label) => {
+  const assertPublisherClosed = async (label, cause) => {
     const served = await records.serves.at(-1);
-    assert.deepEqual([served.code, served.cause], ['discovery_unavailable', 'discovery_closed'], label);
+    assert.deepEqual([served.code, served.cause], ['discovery_unavailable', cause], label);
     assert.ok(timers.length > 0 && timers.every((timer) => clearTimer.mock.calls.some((call) => call.arguments[0] === timer)), `${label}: no publisher timer is left`);
     for (const later of ['close:host-work', 'close:agent', 'close:store']) assert.ok(before('close:readiness', later), `${label}: readiness closes before ${later}`);
     assert.equal(events.at(-1), 'release:state-lock', label);
@@ -436,14 +436,14 @@ test('the discovery publisher is adopted as readiness right after it is built: w
   assert.ok(before('shutdown:abort', 'close:sweep'), 'close() stops the host work before release begins');
   assert.equal(count('close:host-work'), 1, 'release calls the memoized host-work closer once');
   assert.ok(before('close:listener', 'close:readiness'), 'the listener closes first');
-  await assertPublisherClosed('normal close');
+  await assertPublisherClosed('normal close', 'discovery_superseded');
 
   const g = await spiedHostFixture(t), failed = new Error('TEST data directory sync failed'), held = stallSigning();
   faults.beforeSync = async (path) => { if (path === g.dataDirectory && records.publishers.length > 0) { await signingReached(held); throw failed; } };
   await assert.rejects(g.start(), (error) => error === failed);
   assert.equal(adoptions().includes('listener'), false, 'the failure came before the server was made');
   assert.ok(before('close:store', 'close:wallet-session'));
-  await assertPublisherClosed('startup failure');
+  await assertPublisherClosed('startup failure', 'discovery_closed');
 });
 
 test('a rejecting host-work drain is accounted for by release on runtime close', async (t) => {
@@ -832,7 +832,7 @@ test('the host tracks its accepted connections through trackConnections: the clo
     assert.ok(counts.owedCount > owedReads, "the serving window reads the helper's owed count");
     assert.equal(options.closingGate(), false, 'the gate stays open while the window waits');
     assert.equal(await settlesWithin(closing, 50), false, 'close waits for the held request');
-    assert.deepEqual(rawDestroyed.filter((event) => events.includes(event)), [], 'the raw sockets are still open');
+    assert.deepEqual(rawDestroyed.filter((event) => events.includes(event)), rawDestroyed, 'the drain ended the raw sockets, which owe no response');
 
     h.release();
     assert.deepEqual(refusal(await held.answer), NOT_READY, 'the held request is answered');
@@ -864,7 +864,7 @@ test('the host tracks its accepted connections through trackConnections: the clo
   assert.equal(server.listening, false, 'the server no longer listens');
   assert.equal(count('release:state-lock'), 1, 'the lock is released once');
   for (const event of ['connections:closeServer', ...rawDestroyed]) assert.ok(before(event, 'release:state-lock'), `${event} precedes the lock release`);
-  assert.equal(counts.endUnstarted, 0, 'the host itself never calls endUnstarted');
+  assert.equal(counts.endUnstarted, 1, 'the drain close begins with ends the unstarted connections once');
 });
 
 /**

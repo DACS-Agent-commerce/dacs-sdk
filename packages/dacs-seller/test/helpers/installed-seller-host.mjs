@@ -244,7 +244,7 @@ const agentRefusal = async (options) => {
   const store = createSellerTransportStore({ path: join(journalDirectory, 'agent-transport.sqlite'), now: Date.now, generation: 'TEST-installed-agent' });
   // The agent signs only inside an effect boundary, built here over the approved record as the host's stages build it.
   const binding = await wire.bindTp1Profile({ record: approvedRecord, local: buyerNetwork.connection(), readAuthority: buyerNetwork.readAuthority });
-  const effectBoundary = createEffectBoundary({ stopped: () => false, binding, currentLocal: () => buyerNetwork.connection(), history: createEffectHistory({ dataDirectory: journalDirectory }),
+  const effectBoundary = createEffectBoundary({ assertLocalEffectAdmission: () => {}, stopped: () => false, binding, currentLocal: () => buyerNetwork.connection(), history: createEffectHistory({ dataDirectory: journalDirectory }),
     clock: { now: () => performance.now(), after: (ms, callback) => { const timer = setTimeout(callback, ms); return () => clearTimeout(timer); } },
     suspensions: createOperationSuspensions({ dataDirectory: journalDirectory, now: Date.now }) });
   try { const agent = await createSellerAgent({ challengeLedger: store.challenges, effectSigner: signer, integritySigner: signer.integritySigner, readOnlyAnswerSigner: signer.readOnlyAnswerSigner, effectBoundary, ...options }); agent.close(); return null; } catch (error) { return `${error.name}: ${error.message}`; } finally { store.close(); }

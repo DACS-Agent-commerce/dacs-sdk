@@ -351,9 +351,9 @@ const executeStageOf = body => {
  * A pass may carry a `context` made by `passContext`: `runInEffectPass` runs its work in that context, which is where the native transport reads the
  * job class and the pass's current-authorization check, and the gate's synchronous run asks the same check last. With `jobContextRequired` (the seller's
  * composition only) a pass needs a job context; otherwise a pass with no context runs as a plain pass. Any other context, and one `passContext` did not make,
- * is refused `effect_pass_invalid`.
+ * is refused `effect_pass_invalid`. `admitLocal()`, the seller host's local admission, runs last in the synchronous run, before `inner()`.
  */
-function createEffectGate({ owner, expectedLocal, clock, qualify, passRequired, jobContextRequired }) {
+function createEffectGate({ owner, expectedLocal, clock, qualify, passRequired, jobContextRequired, admitLocal }) {
   const scope = new AsyncLocalStorage(), passes = new WeakMap();
   const liveFence = fence => { try { return liveLeases.has(fence) && fence.context === owner.getContext(); } catch { return false; } };
   const effectPass = options => {
@@ -408,6 +408,7 @@ function createEffectGate({ owner, expectedLocal, clock, qualify, passRequired, 
     // An approved paid write names its pass ceiling; any other pass ceiling, higher or lower, is refused.
     if (debit?.requiredCeilingOs !== undefined && debit.requiredCeilingOs !== pass?.feeCeilingOs) throw refuseGate('paid_approval_mismatch', 'the effect pass fee ceiling is not the approved one; nothing was signed');
     if (pass && debit) assertFeeWithinCeiling(debit, pass.feeCeilingOs);
+    admitLocal();
   }
   async function pass(request, inner) {
     try {
@@ -419,18 +420,18 @@ function createEffectGate({ owner, expectedLocal, clock, qualify, passRequired, 
     } catch (error) { throw gateRefusal(error); }
     return inner();
   }
-  return { effectPass, runInEffectPass, pass, currentPassRequestRefusal };
+  return { effectPass, runInEffectPass, pass, currentPassRequestRefusal, admitLocal };
 }
 
 // Each wrapper `guardedCrypto` made, mapped to the SDK crypto it wraps.
 const guardedInner = new WeakMap();
 
 // The SDK's crypto, except that a transaction signature made inside `sign` runs through the effect gate, its content check first (and the
-// keystore's approved-content check after it); outside `sign` (RPC authentication) every call passes through.
+// keystore's approved-content check after it); outside `sign` (RPC authentication) every call passes the host's local admission only.
 function guardedCrypto(inner, signScope, gate, approvedContent = (_content, debit) => debit) {
   const sign = (algorithm, message) => {
     const scope = signScope.getStore();
-    if (!scope) return inner.sign(algorithm, message);
+    if (!scope) { gate.admitLocal(); return inner.sign(algorithm, message); }
     const checkContent = () => { try { return approvedContent(scope.transaction.content, checkFinalContent(scope, message)); } catch (cause) { throw cause instanceof EmbeddedWalletError ? cause : refuseContent(cause); } };
     return gate.pass({ phase: 'sign', checkContent }, () => inner.sign(algorithm, message));
   };
@@ -611,6 +612,9 @@ function routeConfirmedWrite(approveConfirmedWrite, ownAddress) {
  * `approveConfirmedWrite`, a function or an explicit `null` (manual mode, no callback installed), and the optional `qualify({phase, signal})` the effect gate awaits
  * first. A confirmation by another sender, or of a Listing CREATE, is answered `true` without calling the policy; every other seller confirmation calls it once,
  * and `false` or a throw (kept as `cause`) refuses `approval_required`. Every signature and execute transmission needs a current effect pass (`effect_pass_required`).
+ * The optional `assertLocalEffectAdmission()` is the seller host's synchronous local admission, which throws to refuse: the effect boundary
+ * and the effect gate call it last before each signer and transport call, and each other request and raw signature calls it first. The gate
+ * re-wraps its error with the same code and the original as `cause`; nothing marks a refused request dispatched.
  * Also requires `stateOwnership` `{directory, held()}`, the host's proof that it holds the state lock for the directory containing `journal`. Before it
  * returns, the composition removes the lock rows of dead holders from `journal` and retires every signer reservation that has no signed bytes. It also requires
  * `paymentEvidenceApproval` `{prepare, open, reopen, confirm, settle}`, the kit's approval ledger for payment-evidence CREATEs; `open` and `settle` serve the
@@ -679,7 +683,8 @@ async function buildNodeComposition(options, seller, requirePass = false) {
   const key = options?.key;
   let keyCopy, transport, session, sellerAddress, evidenceDemos, paidApproval;
   try {
-    const { owner, journal, approve, approveConfirmedWrite, publications, qualify, stateOwnership, paymentEvidenceApproval, stopped, feeCeilingOs, clock = { now: () => Date.now() } } = checkConstruction(options).options;
+    const { owner, journal, approve, approveConfirmedWrite, publications, qualify, stateOwnership, paymentEvidenceApproval, stopped, feeCeilingOs, clock = { now: () => Date.now() },
+      assertLocalEffectAdmission = () => {} } = checkConstruction(options).options;
     const admission = { ...options.admission };
     if (seller && approveConfirmedWrite !== null && typeof approveConfirmedWrite !== 'function') throw new TypeError('approveConfirmedWrite must be a function or an explicit null');
     if (!(key instanceof Uint8Array)) fail('invalid_mnemonic');
@@ -690,16 +695,18 @@ async function buildNodeComposition(options, seller, requirePass = false) {
     const { Demos, validateMnemonic } = await loadNodeDemos();
     const expected = readExpectedPins(admission.binding, owner);
     if (new URL(expected.endpoint).protocol !== 'https:') fail('transport_mismatch');
-    const effectBoundary = finalizeEffectBoundary({ owner, journal, admission, stopped, feeCeilingOs });
+    const effectBoundary = finalizeEffectBoundary({ owner, journal, admission, stopped, feeCeilingOs, assertLocalEffectAdmission });
     const attempts = new AsyncLocalStorage(), selectedJournal = new AsyncLocalStorage();
-    const gate = createEffectGate({ owner, expectedLocal: admission.binding.local, clock, qualify, passRequired: seller || requirePass, jobContextRequired: seller });
+    const gate = createEffectGate({ owner, expectedLocal: admission.binding.local, clock, qualify, passRequired: seller || requirePass, jobContextRequired: seller,
+      admitLocal: assertLocalEffectAdmission });
     // A confirmTx or broadcastTx body is gated and the real fetch runs synchronously after the gate. A refused body is not dispatched, although
     // this attempt's earlier reads (the nonce check) were; an effect body this attempt already sent stays dispatched.
-    // A caller's `finalCheck` runs in the gate's last synchronous run for that body, right before the real fetch.
+    // A caller's `finalCheck` runs in the gate's last synchronous run for that body, right before the real fetch. Every other request
+    // passes the host's local admission before it is marked dispatched.
     const fetchImpl = (input, init, { finalCheck } = {}) => {
       const attempt = attempts.getStore(), stage = executeStageOf(init?.body);
       const send = () => { if (attempt) attempt.dispatched = true; return owner.fetchImpl(input, init); };
-      if (!stage) return send();
+      if (!stage) { assertLocalEffectAdmission(); return send(); }
       if (attempt) attempt.dispatched = attempt.effectSent === true;
       const checks = finalCheck ? { checkContent: () => { finalCheck(); } } : {};
       return gate.pass({ phase: stage, signal: init.signal, ...checks }, () => { if (attempt) attempt.effectSent = true; return send(); });

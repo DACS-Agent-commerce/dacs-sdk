@@ -415,7 +415,7 @@ test('after a normal operator stop and one clean restart, retained dispatch vali
     }
     // A kit boundary whose ceiling is one OS below the retained CREATE's signed 1 DEM debit.
     const clock = { now: () => 0, after: () => () => {} }, stopped = async () => false, ceiling = '999999999';
-    const lowCeiling = createSellerCreatePass({ effectBoundary: createEffectBoundary({ stopped, binding: r.world.stages.binding, currentLocal: r.world.stages.local, feeCeilingOs: ceiling,
+    const lowCeiling = createSellerCreatePass({ effectBoundary: createEffectBoundary({ assertLocalEffectAdmission: () => {}, stopped, binding: r.world.stages.binding, currentLocal: r.world.stages.local, feeCeilingOs: ceiling,
       history: createEffectHistory({ dataDirectory: r.world.directory }), clock, suspensions: createOperationSuspensions({ dataDirectory: r.world.directory, now: Date.now }) }), session: r.session, stopped, feeCeilingOs: ceiling, clock: r.world.options.clock }).runCreate;
     await assert.rejects(dispatch(r, asked(true).approve, { runCreate: lowCeiling }), { code: 'write-fee-cap' });
     await assert.rejects(dispatch({ ...r, history: { signed: null, records: [], submission: null } }, asked(true).approve), { code: 'listing_publication_unresolved', detail: 'history-unavailable' });

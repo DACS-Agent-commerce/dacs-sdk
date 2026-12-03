@@ -41,9 +41,9 @@ function checkWalletSession(walletSession) {
  * `close()`; once its shape is checked the stages own it. The other inputs feed the reader and the bootstrap scopes.
  * `binding` is made through the production reader, each read within 10,000 ms; each read's abort signal, which the reader
  * passes to `participantImplementations.entriesFor`, is aborted when the read ends or times out. `local()` reads the current connection.
- * `finalize({ dataDirectory, stopped, stateLock, now })`, called under the state lock (`stopped` answers true or false synchronously,
- * as the seller Node wallet requires), creates and syncs `<dataDirectory>/effects`,
- * builds the one effect boundary over `binding` (its suspensions stamped by `now()`, the host's wall clock in milliseconds), finalizes the session with it and resolves `{ effectBoundary, session }`.
+ * `finalize({ dataDirectory, stopped, stopCheck, assertLocalEffectAdmission, stateLock, now })`, called under the state lock (`stopped`
+ * answers true or false synchronously, as the seller Node wallet requires), creates and syncs `<dataDirectory>/effects`,
+ * builds the one effect boundary over `binding`, `stopCheck` and `assertLocalEffectAdmission` (both required functions, else a TypeError; its suspensions stamped by `now()`, the host's wall clock in milliseconds), finalizes the session with it, `stopped` and the same hook, and resolves `{ effectBoundary, session }`.
  * `close()` closes the finalized session, then the port, once. Throws TypeError for a malformed port. Rejects with a missing
  * input's TypeError, the binding's own error (`tp1_*`; `tp1_authority_timeout` after 10,000 ms) or the failing finalize
  * step's error, each after closing what the stages acquired.
@@ -76,14 +76,15 @@ export async function openSellerStages({ walletSession, participantImplementatio
     throw error;
   }
 
-  async function finalize({ dataDirectory, stopped, stateLock, now }) {
+  async function finalize({ dataDirectory, stopped, stopCheck, assertLocalEffectAdmission, stateLock, now }) {
     if (finalizing) throw new TypeError('the seller stages finalize once');
     finalizing = true;
     try {
+      for (const [name, value] of Object.entries({ stopCheck, assertLocalEffectAdmission })) if (typeof value !== 'function') throw new TypeError(`${name} must be a function`);
       await initHistory(join(dataDirectory, EFFECTS_DIRECTORY));
-      const effectBoundary = createEffectBoundary({ stopped, binding, currentLocal: local, feeCeilingOs: FEE_CEILING_OS,
+      const effectBoundary = createEffectBoundary({ stopped: stopCheck, binding, currentLocal: local, assertLocalEffectAdmission, feeCeilingOs: FEE_CEILING_OS,
         history: createEffectHistory({ dataDirectory }), clock: MONOTONIC_CLOCK, suspensions: createOperationSuspensions({ dataDirectory, now }) });
-      const finalized = await walletSession.finalize({ binding, effectBoundary, stopped, feeCeilingOs: FEE_CEILING_OS, stateLock, dataDirectory });
+      const finalized = await walletSession.finalize({ binding, effectBoundary, stopped, assertLocalEffectAdmission, feeCeilingOs: FEE_CEILING_OS, stateLock, dataDirectory });
       if (typeof finalized?.close !== 'function') throw new TypeError('the finalized wallet session needs close()');
       session = finalized;
       return Object.freeze({ effectBoundary, session });

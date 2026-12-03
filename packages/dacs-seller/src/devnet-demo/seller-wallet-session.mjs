@@ -141,8 +141,9 @@ function withPaymentEvidence(finalized, { journal, nativePaymentEvidence, endApp
  * - `runCreate(op, work)` is the one pass finalize builds over the host's effect boundary and the finalized session, the one
  *   the anchor uses too (createSellerCreatePass); it rejects wallet_session_not_finalized before finalize and wallet_session_closed
  *   after a close, each before any read. The Vet provider and the Listing publisher take it as their `runCreate`.
- * - `finalize({ binding, effectBoundary, stopped, feeCeilingOs, stateLock, dataDirectory })`, called once by the host's stages
- *   under the state lock (`stopped` answers true or false synchronously, as createSellerNodeWallet requires), checks that the boundary was built over `binding` and that `binding` is current on this port's connection,
+ * - `finalize({ binding, effectBoundary, stopped, assertLocalEffectAdmission, feeCeilingOs, stateLock, dataDirectory })`, called once by the host's stages
+ *   under the state lock (`stopped` answers true or false synchronously, as createSellerNodeWallet requires, and the required
+ *   `assertLocalEffectAdmission` goes to the wallet), checks that the boundary was built over `binding` and that `binding` is current on this port's connection,
  *   gives a publication naming `tp1AuthorityLabel(binding)` one token for `binding` in the wallet build's copy (the anchor keeps the label),
  *   then calls `loadKeyRecord` once, zero-fills what it returned on every outcome, builds the seller Node wallet and resolves the
  *   frozen session `{ effectPass, runInEffectPass, walletFactory, transport, acquireConnectionFence, address, observer, artifactJournal,
@@ -208,8 +209,8 @@ export function createSellerWalletSession(options) {
   }
 
   // Builds the seller Node wallet; a close while it is built closes what it built and refuses wallet_session_closed.
-  async function buildWallet({ binding, stopped, feeCeilingOs, stateLock, dataDirectory, keyRecord, publications }) {
-    const wallet = await createSellerNodeWallet({ admission: { binding, currentLocal: owner.currentLocal }, owner, dataDirectory, stateLock, stopped, feeCeilingOs, keyRecord,
+  async function buildWallet({ binding, stopped, assertLocalEffectAdmission, feeCeilingOs, stateLock, dataDirectory, keyRecord, publications }) {
+    const wallet = await createSellerNodeWallet({ admission: { binding, currentLocal: owner.currentLocal }, owner, dataDirectory, stateLock, stopped, assertLocalEffectAdmission, feeCeilingOs, keyRecord,
       signer, approve, approvalMode, journalMode, publications, clock, diagnostics, readDeploymentEvidence }).catch((error) => { throw closed ? sessionClosed(error) : error; });
     if (closed) {
       await wallet.close().catch(() => { /* the close is the refusal reported */ });
@@ -235,10 +236,11 @@ export function createSellerWalletSession(options) {
     });
   }
 
-  async function finalize({ binding, effectBoundary, stopped, feeCeilingOs, stateLock, dataDirectory }) {
+  async function finalize({ binding, effectBoundary, stopped, assertLocalEffectAdmission, feeCeilingOs, stateLock, dataDirectory }) {
     assertKitOperationAdmitted('sellerWalletSession.finalize');
     if (finalizeCalled) throw new OperationError('wallet_session_finalize_once', 'the wallet session finalizes once');
     if (closed) throw sessionClosed();
+    if (typeof assertLocalEffectAdmission !== 'function') throw new TypeError('assertLocalEffectAdmission must be a function');
     finalizeCalled = true;
     if (effectBoundaryBinding(effectBoundary) !== binding) throw new OperationError('wallet_session_boundary_mismatch', 'the effect boundary was not built over this binding');
     await assertTp1Binding(binding, owner.currentLocal());
@@ -247,7 +249,7 @@ export function createSellerWalletSession(options) {
     try {
       if (closed) throw sessionClosed();
       if (!(keyRecord instanceof Uint8Array)) throw new SellerKeyError('seller_key_format_invalid');
-      const wallet = await buildWallet({ binding, stopped, feeCeilingOs, stateLock, dataDirectory, keyRecord, publications: walletPublications });
+      const wallet = await buildWallet({ binding, stopped, assertLocalEffectAdmission, feeCeilingOs, stateLock, dataDirectory, keyRecord, publications: walletPublications });
       let evidence = null;
       try {
         const finalized = sessionOver(wallet);

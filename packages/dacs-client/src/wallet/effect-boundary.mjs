@@ -134,6 +134,9 @@ function createKeyedQueue() {
  * missing: `binding` (from bindTp1Profile), `currentLocal()`, `stopped()` (called with no
  * arguments; returns a boolean or a promise), the dispatch `history` and the actor `fence`. `feeCeilingOs` (decimal OS,
  * no default) is needed by a paid write and refuses `fee_ceiling_required` without it.
+ * The optional `assertLocalEffectAdmission()` is a seller host's synchronous local admission, which throws to refuse: it is
+ * called before and right after each awaited stop check and last in the synchronous checks before every effect, and its
+ * error passes through unchanged (a TypeError when it is given and is not a function).
  * `clock` is `{ now, setTimer, clearTimer }`, monotonic by default. An operation
  * carrying an `approvalRef` `{ rev }` needs a synchronous `currentApproval(approvalRef)`
  * that returns `{ rev, open, approved? }`; one carrying `k1Rev` needs a synchronous
@@ -220,8 +223,10 @@ function createKeyedQueue() {
  * - `replaceConnection(replace)`: the fence's connection replacement; rejects the
  *   fence's own release error if release fails after a successful replacement.
  */
-export function createEffectBoundary({ binding, currentLocal, stopped, feeCeilingOs, history, fence, clock = systemClock, currentApproval, currentRevision, replayPolicy, keylessRegistry } = {}) {
+export function createEffectBoundary({ binding, currentLocal, stopped, feeCeilingOs, history, fence, clock = systemClock, currentApproval, currentRevision, replayPolicy, keylessRegistry,
+  assertLocalEffectAdmission = () => {} } = {}) {
   requireSources({ binding, currentLocal, stopped, history, fence, clock });
+  if (typeof assertLocalEffectAdmission !== 'function') throw new TypeError('assertLocalEffectAdmission must be a function');
   const operations = new AsyncLocalStorage();
   // The history key of a signed record includes the artifact hash, so the store cannot
   // tell two different signatures of one operation apart. Signing is queued per
@@ -240,12 +245,15 @@ export function createEffectBoundary({ binding, currentLocal, stopped, feeCeilin
     assertNotStopped(isStopped);
   }
 
+  // The local admission runs before the stop check and again once its answer arrives, outside stop_check_failed.
   async function checkStop(read) {
     if (keylessRegistry) return checkStopNow();
+    assertLocalEffectAdmission();
     let isStopped;
     try { isStopped = await read(() => stopped(), 'stop_check_timeout'); } catch (cause) {
       throw cause?.code === 'stop_check_timeout' ? cause : refusal('stop_check_failed', cause);
     }
+    assertLocalEffectAdmission();
     assertNotStopped(isStopped);
   }
 
@@ -302,7 +310,7 @@ export function createEffectBoundary({ binding, currentLocal, stopped, feeCeilin
     await checkStop(read);
   }
 
-  // The synchronous half, run right before the effect: nothing may await between the two.
+  // The synchronous half, run right before the effect: nothing may await between the two. The host's local admission is last.
   function gate(frame, operation) {
     assertPurchaseActionsAdmitted();
     if (keylessRegistry) checkStopNow();
@@ -312,6 +320,7 @@ export function createEffectBoundary({ binding, currentLocal, stopped, feeCeilin
       const revision = currentRevision?.(operation.operationId);
       if (revision === undefined || isThenable(revision) || revision !== operation.k1Rev) throw refusal('context_admission_closed');
     }
+    assertLocalEffectAdmission();
   }
 
   // One pass under the operation's fence capability, its own or the enclosing operation's. `checked` is the operation the

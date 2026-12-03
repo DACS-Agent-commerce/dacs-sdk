@@ -22,7 +22,7 @@ const SPY_QUERY = '?host-start-spy';
  */
 export const events = [];
 /**
- * What the spied host made, in order: its state-lock handles, discovery publishers, HTTP servers and shutdown signals, the
+ * What the spied host made, in order: its state-lock handles, discovery publishers, HTTP servers and lease signals, the
  * `serve()` outcomes the publisher spy started, the real store closers a `storeClose` fault kept from running, the leases its
  * controllers gave out, 'open' and 'close' for each opening and close() of its stages, each input of its seller agent and
  * each agent made from it, its ownership controllers, and each trackConnections call (see `trackConnections` below).

@@ -656,11 +656,11 @@ test('with the guard off, every pass refuses kit_operation_guard_off before any 
   assert.deepEqual([w.control.reads, w.control.stops, w.counts.signer, w.counts.transport], [0, 0, 0, 0]);
 });
 
-test('the boundary refuses to be built without a stop check, a binding, a history, a clock or its suspensions, and refuses an unknown kind', async (t) => {
+test('the boundary refuses to be built without a stop check, a local admission hook, a binding, a history, a clock or its suspensions, and refuses an unknown kind', async (t) => {
   const w = await ebWorld(t);
   const { boundary, history, suspensions } = w.build();
-  const parts = { stopped: () => false, binding: w.binding, currentLocal: () => w.control.local, feeCeilingOs: FEE_CEILING_OS, history, clock: w.clock, suspensions };
-  for (const missing of ['stopped', 'binding', 'currentLocal', 'history', 'clock', 'suspensions']) {
+  const parts = { stopped: () => false, binding: w.binding, currentLocal: () => w.control.local, assertLocalEffectAdmission: () => {}, feeCeilingOs: FEE_CEILING_OS, history, clock: w.clock, suspensions };
+  for (const missing of ['stopped', 'binding', 'currentLocal', 'assertLocalEffectAdmission', 'history', 'clock', 'suspensions']) {
     assert.throws(() => createEffectBoundary({ ...parts, [missing]: undefined }), { name: 'TypeError', message: new RegExp(missing) });
   }
   await assert.rejects(boundary.pass(w.op({ kind: 'anything' }), w.sign(), w.send()), { code: 'eb_operation_invalid' });
@@ -674,7 +674,7 @@ test('a currentLocal that throws at the binding check refuses tp1_local_binding_
   const w = await ebWorld(t);
   const { history, suspensions } = w.build();
   const unreadable = failure('connection_unreadable');
-  const boundary = createEffectBoundary({ stopped: () => false, binding: w.binding, currentLocal: () => { throw unreadable; }, feeCeilingOs: FEE_CEILING_OS, history, clock: w.clock, suspensions });
+  const boundary = createEffectBoundary({ stopped: () => false, binding: w.binding, currentLocal: () => { throw unreadable; }, assertLocalEffectAdmission: () => {}, feeCeilingOs: FEE_CEILING_OS, history, clock: w.clock, suspensions });
   await assert.rejects(boundary.pass(w.op(), w.sign(), w.send()), (error) => error.code === 'tp1_local_binding_changed' && error.cause === unreadable);
   assert.deepEqual([w.counts.signer, w.counts.transport], [0, 0]);
 });
