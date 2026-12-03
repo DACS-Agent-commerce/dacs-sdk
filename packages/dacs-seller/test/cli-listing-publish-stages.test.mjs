@@ -505,6 +505,20 @@ test('a crash after the signed CREATE is persisted and before dispatch intent tr
   assert.equal((await storedStages(w))[4].origin, 'local-stages');
 });
 
+test('a declined approval of the retained CREATE\'s send refuses listing_publication_held and sends nothing, and the next approved run sends the retained bytes once', async (t) => {
+  const w = await killedAt(t, 'signed-create', { requests: SIGNED_ONLY_REQUEST });
+  const before = chainSends(w);
+  w.answer = false;
+  const { error } = await runCommand(w);
+  assert.equal(error?.code, 'listing_publication_held', JSON.stringify({ code: error?.code, detail: error?.detail }));
+  assert.equal(w.asked.length, 1, 'the operator was asked once');
+  assert.deepEqual(effectsOf(w), { presentation: 0, listing: 0, creates: 0, ...before }, 'nothing was signed, confirmed or sent');
+  assert.equal(existsSync(stagePath(w.dataDirectory, '5-published.json')), false);
+  w.answer = true;
+  await w.run();
+  assert.deepEqual(effectsOf(w), { presentation: 0, listing: 0, creates: 0, confirms: before.confirms + 1, broadcasts: before.broadcasts + 1 });
+});
+
 test('a crash after dispatch intent reads back on rerun and never signs or builds a second CREATE', async (t) => {
   const w = await killedAt(t, 'broadcast-applied');
   const before = chainSends(w);
