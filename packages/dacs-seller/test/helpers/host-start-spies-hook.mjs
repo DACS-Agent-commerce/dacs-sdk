@@ -20,7 +20,7 @@ const edits = (spyUrl) => [
   ["import { DURABLE_SYNC } from './devnet-demo/durable-file.mjs';",
     `import { DURABLE_SYNC, records as spiedRecords, faults as spiedFaults } from '${spyUrl}';`],
   ["import { acquireSellerStateLock } from './devnet-demo/seller-state-lock.mjs';", `import { acquireSellerStateLock } from '${spyUrl}';`],
-  ['const lease = phases.own(ownership);', 'const lease = phases.own(ownership); spiedRecords.signals.push(lease.signal);'],
+  ['const lease = phases.own(ownership);', 'const lease = phases.own(ownership); spiedRecords.signals.push(lease.signal); spiedRecords.hostLeases.push(lease);'],
   ['drain: () => Promise.allSettled([...pending].map((entry) => entry.work)),',
     'drain: () => (spiedFaults.artifactDrain === null ? Promise.allSettled([...pending].map((entry) => entry.work)) : Promise.reject(spiedFaults.artifactDrain)),'],
 ];

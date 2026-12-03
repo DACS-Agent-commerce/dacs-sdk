@@ -717,3 +717,23 @@ test('the session with a readDeploymentEvidence function returning the bounded r
   assert.throws(() => createSellerWalletSession(options), { name: 'TypeError', message: 'readDeploymentEvidence must be a function' });
   assert.equal(node.calls.length, 0, 'no connection read');
 });
+
+test('the real seller stages finalize with both required gate inputs', async (t) => {
+  const { HOST_CLOSED, createHostEffectGate } = await import('../src/host-effect-gate.mjs');
+  for (const missing of ['stopCheck', 'assertLocalEffectAdmission']) {
+    const world = await walletSessionWorld(t), calls = world.node.calls.length;
+    const inputs = { stopCheck: async () => false, assertLocalEffectAdmission: () => {}, [missing]: undefined };
+    await assert.rejects(world.finalize(undefined, inputs), { name: 'TypeError', message: `${missing} must be a function` }, missing);
+    assert.deepEqual([world.keyLoads, world.node.calls.length - calls], [0, 0], `${missing}: no key load and no node call, so nothing is signed or sent`);
+  }
+  // The control: both inputs from a host gate finalize, and the boundary built refuses once that gate closes.
+  const world = await walletSessionWorld(t), gate = createHostEffectGate(() => false);
+  const { effectBoundary } = await world.finalize(undefined, gate);
+  const op = { operationId: 'gate-inputs', lane: 'gate-inputs', kind: 'seller-create', paidWrite: false, approvalRef: null, k1Rev: null, pinVersion: world.stages.binding.profile.pinVersion };
+  assert.equal(await effectBoundary.withFence(op, async () => 'ran'), 'ran', 'the boundary admits a pass while the gate is open');
+  gate.close();
+  let signed = 0;
+  await assert.rejects(effectBoundary.signPass(op, () => { signed += 1; return new Uint8Array([1]); }),
+    (error) => error.code === 'seller_stopped' && error.reason === HOST_CLOSED);
+  assert.equal(signed, 0, 'nothing is signed once the gate is closed');
+});

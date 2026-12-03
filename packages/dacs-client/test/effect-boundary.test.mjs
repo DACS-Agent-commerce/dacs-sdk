@@ -699,3 +699,38 @@ test('failed acquisition cleanup keeps the fence failed', async () => {
     await assert.rejects(fence.withFence('later', () => assert.fail('failed fence ran work')), (error) => error.code === 'tp1_fence_release_failed' && error.cause === releaseFailure);
   }
 });
+
+test("a seller host's local admission is the last check before each effect: a close after the signed record keeps it signed-held, a close before a send withholds it, a close during the stop answer refuses with the host's own error, and none signs or sends", async t => {
+  // The host's hook: it throws its own refusal once `closed.now` is set.
+  const hostHook = () => {
+    const closed = { now: false, refusal: Object.assign(new Error('TEST host closed'), { code: 'seller_stopped', reason: 'host-closed' }) };
+    closed.hook = () => { if (closed.now) throw closed.refusal; };
+    return closed;
+  };
+  const signedHeld = await boundaryWorld(t), afterSigned = hostHook();
+  signedHeld.resetBoundary({ assertLocalEffectAdmission: afterSigned.hook });
+  cutAppend(signedHeld, 'signed', { mutate: () => { afterSigned.now = true; } });
+  await assert.rejects(signedHeld.run(), error => error === afterSigned.refusal);
+  assert.deepEqual(await states(signedHeld, { ...signedHeld.op, artifactHash: digestBytes(signedBytes) }), ['signed', 'signed-held']);
+  assert.deepEqual([signedHeld.signatures, signedHeld.sent.length], [1, 0]);
+
+  const withheld = await boundaryWorld(t), beforeSend = hostHook();
+  withheld.resetBoundary({ assertLocalEffectAdmission: beforeSend.hook });
+  const artifact = await withheld.sign();
+  beforeSend.now = true;
+  await assert.rejects(withheld.send(artifact), error => error === beforeSend.refusal);
+  assert.deepEqual(await states(withheld, artifact), ['signed', 'dispatch-started', 'dispatch-withheld']);
+  assert.equal(withheld.sent.length, 0, 'nothing was sent');
+
+  const during = await boundaryWorld(t), duringStop = hostHook();
+  let answer, asked = 0;
+  during.resetBoundary({ assertLocalEffectAdmission: duringStop.hook, stopped: () => { asked += 1; return asked === 1 ? new Promise(resolve => { answer = resolve; }) : false; } });
+  const signing = outcomeOf(during.sign());
+  await flush();
+  duringStop.now = true;
+  answer(false);
+  const outcome = await signing;
+  assert.equal(outcome.error, duringStop.refusal, 'the host error, not stop_check_failed');
+  assert.equal(during.signatures, 0, 'nothing was signed');
+  assert.throws(() => createEffectBoundary({ ...during.options(), assertLocalEffectAdmission: 'hook' }), TypeError);
+});
