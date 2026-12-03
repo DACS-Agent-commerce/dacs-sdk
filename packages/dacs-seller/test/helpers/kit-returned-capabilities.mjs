@@ -127,6 +127,14 @@ export function capabilityBuilders(t) {
     ['src/devnet-demo/listing.mjs#createDevnetDemoListingPublisher', () => createDevnetDemoListingPublisher({ anchor: { publish: async () => {}, read: async () => {}, verifyReceipt: async () => {} },
       sign: signer.sign, scanOwnListings: async () => ({ status: 'ok', anchors: [] }), loadRailResolution: async () => null, runCreate: testRunCreate().runCreate })],
     ['src/devnet-demo/create-pass.mjs#createSellerCreatePass', () => testRunCreate()],
+    ['src/cli/listing-publish-effects.mjs#openListingPublication', async () => {
+      const { commandWorld, openedPublication, storeIntent } = await import('./listing-publish-command-world.mjs');
+      const world = await commandWorld(t);
+      await storeIntent(world);
+      const opened = await openedPublication(world);
+      t.after(() => opened.close());
+      return opened.effects;
+    }],
     ['src/devnet-demo/create-pass.mjs#lateSellerCreatePass', () => lateSellerCreatePass(() => testRunCreate().runCreate)],
     ['src/devnet-demo/create-pass.mjs#currentAuthorizationFor', () => currentAuthorizationFor({ held: () => true, revision: null })],
     ['src/seller-key.mjs#openSellerKey', (w) => w.key.key],

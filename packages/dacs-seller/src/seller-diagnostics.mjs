@@ -22,14 +22,19 @@ const DIAGNOSTIC_CODES = new Set([
   // The Listing publication command and its records (cli/listing-publish.mjs), and the effect history it reads.
   'seller_state_locked', 'listing_publication_unconfirmed', 'listing_already_published', 'listing_records_disagree', 'listing_stage_conflict',
   'listing_durability_failed', 'listing_publication_unresolved', 'eb_history_unavailable', 'eb_persist_failed',
-  'listing_terms_differ_from_attempt', 'listing_pin_capacity',
+  'listing_publication_held', 'listing_terms_differ_from_attempt', 'listing_pin_capacity', 'listing_evidence_unavailable', 'listing_evidence_invalid',
+  'deployment_unqualified',
   // The revocation proof verifier's verdict on a node's storage proof of an authenticated marker (node-chain-readers.mjs).
   'revocation_proof_present', 'revocation_proof_unproven',
 ]);
 const CONTEXT_VALUES = Object.freeze({
   role: ['buyer', 'seller'],
   detail: ['owner-permissions', 'not-private', 'not-canonical',
-    'listing-invalid', 'read-failed', 'absent', 'not-final', 'mismatch', 'reference-differs', 'history-unavailable'],
+    'listing-invalid', 'read-failed', 'absent', 'not-final', 'mismatch', 'reference-differs', 'history-unavailable',
+    // Why a Listing publication is held, unresolved or stopped, and which node build check refused the deployment evidence.
+    'confirmation-unknown', 'confirmation-not-usable', 'broadcast-not-accepted', 'listing-command-stopped', 'not-authorized', 'outcome_unknown',
+    'native_confirmation_required', 'seller_stopped', 'write-fee-cap', 'confirm_not_acknowledged', 'node_build_unverified', 'node_build_drift',
+    'node_build_unavailable', 'node_build_timeout', 'node_build_fixture'],
   operation: ['release', 'deletion'],
   category: ['transient', 'permanent', 'counterparty', 'substrate'],
   writerCause: ['conflict', 'binding-changed', 'denied', 'rejected', 'indeterminate', 'invalid', 'closed', 'not-pending', 'capacity', 'busy', 'failed'],

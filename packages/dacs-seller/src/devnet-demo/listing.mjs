@@ -57,31 +57,49 @@ export async function authenticatedListingReadback({ reader, logicalAddress, lis
 }
 
 /**
+ * True when `result` (an anchor write's answer) carries `listing`'s authenticated receipt: finalized, established, at
+ * `logicalAddress`, written by the Listing's seller with its content hash, `listing` is validly signed by that seller, and a fresh
+ * `anchor.verifyReceipt` answers `valid`. Resolves false for anything else; rejects only with `verifyReceipt`'s own error.
+ */
+export async function authenticatedListingReceipt({anchor,logicalAddress,listing,result}) {
+  const writer=listing?.seller?.identity?.presentedBy, receipt=result?.receipt;
+  if(!isAnchorReceipt(receipt) || receipt.state!=='finalized' || receipt.observationDisposition!=='established' || receipt.logicalAddress!==logicalAddress ||
+      receipt.writer!==writer || receipt.contentHash!==contentHash(listing) || !signedListingValid(listing,writer)) return false;
+  return await anchor.verifyReceipt({logicalAddress,artifact:listing,artifactKind:'Listing',writer,receipt,signedProjection:result.signedProjection,fresh:true})==='valid';
+}
+
+/**
  * Publish a signed Listing only after its signature verifies for the seller and fresh authenticated final readback; sign receives
  * its stop signal. The signature is made in a pass of `runCreate` (the wallet-session port's `runCreate`, or another runCreate
  * createSellerCreatePass issued) and retained on its own effect-history lane, `listing-signature-<sha256 of the signed message>`:
- * publishing the same draft again, also after a restart, reuses the retained signature without calling `sign`. Throws a
- * TypeError for a missing option or a runCreate the kit did not issue.
+ * publishing the same draft again, also after a restart, reuses the retained signature without calling `sign`. With `reader` (a
+ * passive Listing reader) the readback goes through it against the write's reference and signed projection, and the publication
+ * resolves with its `readback` (`{ reference, receipt, signedProjection }`); without it, through `anchor.read`.
+ * `currentAuthorization` (optional) replaces the operator stop check before the signature and in both passes. Throws a TypeError
+ * for a missing option or a runCreate the kit did not issue.
  */
-export function createDevnetDemoListingPublisher({anchor,sign,scanOwnListings,loadRailResolution,runCreate}) {
-  if(typeof sign!=='function' || typeof scanOwnListings!=='function' || typeof loadRailResolution!=='function' ||
-      !['publish','read','verifyReceipt'].every(method=>typeof anchor?.[method]==='function')) throw new TypeError('listing publication requires signer, history, rail authority and authenticated native anchor operations');
+export function createDevnetDemoListingPublisher({anchor,sign,scanOwnListings,loadRailResolution,runCreate,reader=null,currentAuthorization:running=null}) {
+  const readMethod=reader===null?typeof anchor?.read:typeof reader.readPublishedListing;
+  if(typeof sign!=='function' || typeof scanOwnListings!=='function' || typeof loadRailResolution!=='function' || readMethod!=='function' ||
+      !['publish','verifyReceipt'].every(method=>typeof anchor?.[method]==='function')) throw new TypeError('listing publication requires signer, history, rail authority, a Listing reader and authenticated native anchor operations');
+  if(running!==null && typeof running!=='function') throw new TypeError('currentAuthorization must be a function');
   if(!isSellerCreatePass(runCreate)) throw new TypeError('runCreate must be a pass that createSellerCreatePass or the wallet-session port issued');
   return async(draft)=>{
     assertKitOperationAdmitted('createDevnetDemoListingPublisher');
-    assertRunning();
-    const seller=draft.seller.identity.presentedBy;
     // This one publication's check: the signature's pass and the CREATE's pass ask it last before the signature and each
     // transmission, so a stop requested meanwhile signs and sends nothing more. A Listing has no job; its pass class is job-create.
-    const currentAuthorization=runningAuthorization();
-    let signedListing=null;
+    const currentAuthorization=running ?? runningAuthorization();
+    const checkRunning=running ?? assertRunning;
+    checkRunning();
+    const seller=draft.seller.identity.presentedBy;
+    let signedListing=null, readback=null;
     const publication=await publishListingCore(draft,{
       sign:async(bytes)=>{
         // The stop checks and the verification run before the signature is retained.
         const signValue=async()=>{
-          assertRunning();
+          checkRunning();
           const signature=await sign(bytes,{signal:stopSignal});
-          assertRunning();
+          checkRunning();
           const value=typeof signature==='string'?signature:Buffer.from(signature).toString('base64url');
           if(!verifyComponent({signedBytes:bytes,signature:{algorithm:'ed25519',signer:seller,value}})) throw new Error('the wallet signature does not verify for the Listing seller');
           return value;
@@ -93,29 +111,39 @@ export function createDevnetDemoListingPublisher({anchor,sign,scanOwnListings,lo
       loadRailResolution,
       resolvePayloadVerificationCapability:async()=>({disposition:'not-applicable',reason:'storage-program delivery has no attested-payload method'}),
       writeArtifact:async(logicalAddress,value)=>{
-        assertRunning();
+        checkRunning();
         signedListing=structuredClone(value);
         const input={logicalAddress,artifact:value,artifactKind:'Listing',writer:value.seller.identity.presentedBy};
         // authorize runs before the intent is stored; authorizeSigning runs in the wallet as its approval answer returns.
-        const running=()=>stopRequested()?'the operator is stopping':true;
-        const written=await anchor.publish({...input,authorize:running,authorizeSigning:running,reaskDenied:true,operationClass:'job-create',currentAuthorization});
-        return confirmListingWrite({anchor,input,written});
+        const authorize=()=>stopRequested()?'the operator is stopping':true;
+        const written=await anchor.publish({...input,authorize,authorizeSigning:authorize,reaskDenied:true,operationClass:'job-create',currentAuthorization});
+        if(reader===null) return confirmListingWrite({anchor,input,written});
+        readback=await readBackListingWrite({anchor,reader,input,written});
+        return {address:readback.reference.nativeAddress,txRef:readback.reference.transactionRef.value};
       },
     });
-    return {...publication,listing:signedListing};
+    return {...publication,listing:signedListing,...(readback===null?{}:{readback})};
   };
 }
 
-// The Listing write's result check, the publisher's and the resume's: the answer must be present before `input` is read, carry an
-// authenticated finalized receipt, and a fresh independent readback must be present, final and the same Listing at the same native
-// address and transaction. Resolves `{ address, txRef }`; throws the answer's reason or the plain error of the check that failed.
+// The publisher's write check with a passive reader: the answer must be present before `input` is read and carry the Listing's
+// authenticated receipt, then the reader must read back the same signed Listing at the write's native address and transaction,
+// in the write's signed projection. Resolves the readback; throws the answer's reason or the readback's refusal.
+async function readBackListingWrite({anchor,reader,input,written}) {
+  if(written?.status!=='present') throw new Error(written?.reason ?? NO_FINAL_RECEIPT);
+  if(!await authenticatedListingReceipt({anchor,logicalAddress:input.logicalAddress,listing:input.artifact,result:written})) throw new Error(written.reason ?? NO_FINAL_RECEIPT);
+  const {nativeAddress,transactionRef}=written.receipt;
+  return authenticatedListingReadback({reader,logicalAddress:input.logicalAddress,listing:input.artifact,expectedReference:{nativeAddress,transactionRef},
+    signedProjection:written.signedProjection});
+}
+
+// The Listing write's result check, without a passive reader and on the resume: the answer must be present before `input` is
+// read, carry an authenticated finalized receipt, and a fresh independent readback must be present, final and the same Listing
+// at the same native address and transaction. Resolves `{ address, txRef }`; throws the answer's reason or the plain error of
+// the check that failed.
 async function confirmListingWrite({anchor,input,written}) {
   if(written?.status!=='present') throw new Error(written?.reason ?? NO_FINAL_RECEIPT);
-  const hash=contentHash(input.artifact);
-  const authenticatedFinalReceipt=async(result)=>isAnchorReceipt(result?.receipt) && result.receipt.state==='finalized' &&
-    result.receipt.observationDisposition==='established' && result.receipt.logicalAddress===input.logicalAddress &&
-    result.receipt.writer===input.writer && result.receipt.contentHash===hash &&
-    await anchor.verifyReceipt({...input,receipt:result.receipt,signedProjection:result.signedProjection,fresh:true})==='valid';
+  const authenticatedFinalReceipt=(result)=>authenticatedListingReceipt({anchor,logicalAddress:input.logicalAddress,listing:input.artifact,result});
   if(!await authenticatedFinalReceipt(written)) throw new Error(written.reason ?? NO_FINAL_RECEIPT);
   const resolved=await anchor.read({...input,fresh:true});
   if(resolved?.status!=='present' || !await authenticatedFinalReceipt(resolved) || canonicalize(resolved.artifact)!==canonicalize(input.artifact) ||
