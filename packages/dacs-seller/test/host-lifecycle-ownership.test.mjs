@@ -37,7 +37,7 @@ import { fixtureIdentityBundle } from './fixtures/listings.mjs';
 import { keyRecordBytes, replayNode } from './helpers/seller-node-wallet-world.mjs';
 import { createSellerWalletSession, portOptions } from './helpers/seller-wallet-session-world.mjs';
 import { commitmentFixture, paymentEvidenceFor } from './helpers/commitment-fixture.mjs';
-import { contextCapability, contextHostFixture, hostBuyer, presentContextAnswer } from './helpers/host-context-client.mjs';
+import { contextCapability, contextHostFixture, presentContextAnswer } from './helpers/host-context-client.mjs';
 import * as d5 from './helpers/d5-policy-fixtures.mjs';
 import { T0, requestFor } from './helpers/d5-policy-fixtures.mjs';
 import { events, faults, importSpiedHost, records, releaseRetainedState, resetSpies } from './helpers/host-start-spies.mjs';
