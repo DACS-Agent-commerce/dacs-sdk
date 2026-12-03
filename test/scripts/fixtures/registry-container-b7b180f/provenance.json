@@ -13,7 +13,7 @@
   "absent": [
     "runtime-image-inventory.json"
   ],
-  "simulation": "The test-local fixed inventory and empty directAdvisories assumption are synthetic and are not recorded evidence.",
+  "simulation": "Inputs added in registry-container-original-baseline.test.ts are synthetic and are not recorded evidence: (1) eight root package-lock entries, node_modules/@kynesyslabs/dacs, node_modules/@kynesyslabs/dacs-node, node_modules/@kynesyslabs/demosdk, node_modules/@x402/core, node_modules/@x402/evm, node_modules/@x402/fetch, node_modules/better-sqlite3 and node_modules/viem, each a version-only leaf record whose version is copied from the recorded lock's root dependencies, with @kynesyslabs/dacs also given a minipass 7.1.3 dependency; (2) a fixed runtime image inventory of 19 listed packages plus those eight; (3) an empty directAdvisories list. The recorded generated-package-lock.json contains none of the eight entries.",
   "sha256": {
     "acceptance-summary.json": "c56d737a7f657a3e67f0816c756f48ebaf973379f06a75a5b4571078e0b215c6",
     "generated-package-lock.json": "6c44d98c5abdbb922ebaf337b4d3f51c10795d40936bde413b56bb4224b279f6",
