@@ -114,7 +114,7 @@ test('with the real transport, history adapter and durable journal, the first na
       assert.equal(answer.result, 200);
       assert.deepEqual(w.node.broadcasts, [tx.hash]);
       assert.deepEqual(w.node.applied.get(tx.hash), tx, 'the node received the signed transaction unchanged');
-      assert.equal(w.node.confirms, confirms + 1, 'the node is asked to confirm the retained bytes once more');
+      assert.equal(w.node.confirms, confirms, 'the retained confirmation is restored, not asked for again');
       assert.deepEqual(w.puts.slice(puts).map(put => put.stage), ['broadcast-started', 'broadcast-started', 'broadcast-accepted', 'broadcast-accepted'], 'the finished rows are retained again just before the send');
       assert.equal((await w.journal().get(laneKey(w))).stage, 'broadcast-accepted');
       const records = states(await w.records(tx));
@@ -239,29 +239,55 @@ test('with the real transport, history adapter and durable journal, the first na
     assert.deepEqual(w.node.broadcasts, []);
     assert.equal((await reopen(w, tx)).result, 200);
     assert.deepEqual(w.node.broadcasts, [tx.hash]);
-    assert.equal(w.node.confirms, 2, 'the node is asked to confirm the retained bytes once more');
+    assert.equal(w.node.confirms, 1, 'the retained confirmation is restored');
     await assert.rejects(reopen(w, tx), code('outcome_unknown'));
     assert.deepEqual(w.node.broadcasts, [tx.hash]);
   });
 });
 
-test('a reopen asks the node for a new confirmation even after an acknowledged one, broadcasts that answer byte for byte, gas included, and the fee check reads it; without a retained confirmation, or after an unknown one, a new confirmation pass runs too and an unknown is never treated as confirmed; a retry path, a timer, a startup sweep and a caller-supplied flag cannot create a reopen operation; missing, conflicting or incomplete history refuses with its cause and transmits nothing; the registration seam exists only on the trusted composition; a capability for another operation id, lane or hash authorizes nothing and every capability is consumed by its first pass; the reopen takes only the capability and sends the retained bytes; the private current-authorization check reaches the final check; an ordinary pass without its check is withheld', async t => {
-  await t.test('after an acknowledged confirmation the reopen asks the node once more and broadcasts that new answer, gas included, and the fee ceiling is checked against it', async t => {
+test('a reopen of a job\'s first CREATE asks the node to confirm the retained bytes once more even after an acknowledged confirmation and broadcasts only that new answer, gas included, and a fee above the ceiling in it sends nothing; a reopen of a job resume restores the retained answer and asks nothing', async t => {
+  const create = { operationClass: 'job-create', currentAuthorization: () => true };
+  await t.test('the new answer is retained as its own confirmation and is the one broadcast', async t => {
     const { w, tx } = await seeded(t), [earlier] = (await w.records(tx)).filter(record => record.state === 'confirm-acknowledged');
-    const answer = await reopen(w, tx);
+    const answer = await reopen(w, tx, create);
     assert.equal(answer.result, 200);
-    assert.equal(w.node.confirms, 2, 'a new confirmation was asked for');
+    assert.equal(w.node.confirms, 2, 'the node was asked to confirm the retained bytes once more');
+    assert.deepEqual(w.node.broadcasts, [tx.hash]);
     const fresh = (await w.records(tx)).findLast(record => record.state === 'confirm-acknowledged');
-    assert.notEqual(fresh.passId, earlier.passId, 'the new answer is retained as its own confirmation');
+    assert.notEqual(fresh.passId, earlier.passId);
     assert.equal(canonicalize(w.node.applied.get(tx.hash)), canonicalize(fresh.confirmation.response.data.transaction));
     assert.deepEqual(fresh.gasOperation, GAS);
+  });
+  await t.test('a fresh answer whose fee is above the ceiling is withheld and nothing is broadcast', async t => {
+    const over = await seeded(t);
+    over.w.feeCeilingOs = String(BigInt(SIGNED_FEES_OS) - 1n);
+    const low = await restart(over.w);
+    await assert.rejects(reopen(low, over.tx, create), code('write-fee-cap'));
+    assert.deepEqual(low.node.broadcasts, []);
+    assert.equal(low.node.confirms, 1, 'nothing was confirmed above the ceiling');
+  });
+  await t.test('a job resume restores the retained answer and the node is asked nothing', async t => {
+    const { w, tx } = await seeded(t);
+    assert.equal((await reopen(w, tx, { operationClass: 'job-resume', currentAuthorization: () => true })).result, 200);
+    assert.equal(w.node.confirms, 1);
+    assert.deepEqual(w.node.broadcasts, [tx.hash]);
+  });
+});
+
+test('a reopen restores the retained confirmation byte for byte, gas included, and the fee check reads it; without it, or after an unknown confirmation, a new confirmation pass is required and an unknown is never treated as confirmed; a retry path, a timer, a startup sweep and a caller-supplied flag cannot create a reopen operation; missing, conflicting or incomplete history refuses with its cause and transmits nothing; the registration seam exists only on the trusted composition; a capability for another operation id, lane or hash authorizes nothing and every capability is consumed by its first pass; the reopen takes only the capability and sends the retained bytes; the private current-authorization check reaches the final check; an ordinary pass without its check is withheld', async t => {
+  await t.test('the retained confirmation is restored byte for byte, gas included, and the fee ceiling is checked against it', async t => {
+    const { w, tx } = await seeded(t), restored = (await w.records(tx)).find(record => record.state === 'confirm-acknowledged');
+    const answer = await reopen(w, tx);
+    assert.equal(answer.result, 200);
+    assert.equal(w.node.confirms, 1, 'no new confirmation was asked for');
+    assert.equal(canonicalize(w.node.applied.get(tx.hash)), canonicalize(restored.confirmation.response.data.transaction));
+    assert.deepEqual(restored.gasOperation, GAS);
     const over = await seeded(t);
     over.w.feeCeilingOs = String(BigInt(SIGNED_FEES_OS) - 1n);
     const low = await restart(over.w);
     await assert.rejects(reopen(low, over.tx), code('write-fee-cap'));
     assert.deepEqual(low.node.broadcasts, []);
-    assert.equal(low.node.confirms, 1, 'nothing was confirmed above the ceiling');
-    assert.match(states(await low.records(over.tx)).at(-1), /-withheld$/);
+    assert.equal(states(await low.records(over.tx)).at(-1), 'dispatch-withheld');
   });
   await t.test('after an unknown confirmation a new confirmation pass runs before the broadcast', async t => {
     const { w, tx } = await seeded(t);
@@ -353,8 +379,7 @@ test('a reopen asks the node for a new confirmation even after an acknowledged o
       const { w, tx } = await seeded(t);
       await assert.rejects(reopen(w, tx, scope), code(cause), name);
       assert.deepEqual(w.node.broadcasts, [], name);
-      assert.equal(w.node.confirms, 1, `${name}: the new confirmation is withheld too`);
-      assert.equal((await w.records(tx)).findLast(record => record.state.endsWith('-withheld')).cause.code, cause, name);
+      assert.equal((await w.records(tx)).findLast(record => record.state === 'dispatch-withheld').cause.code, cause, name);
       assert.equal((await w.journal().get(laneKey(w))).stage, 'broadcast-started', name);
     }
     const { w, tx } = await seeded(t);

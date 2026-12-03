@@ -207,7 +207,8 @@ export const decodeSignedTransaction = (bytes) => JSON.parse(Buffer.from(bytes, 
 // lease to the broadcast, and each confirmation is retained as its own stage in the
 // dispatch history (the exact signed bytes, `confirm-started`, then
 // `confirm-acknowledged` or `confirm-unknown`) before and after the node sees it. An
-// acknowledged confirmation is final for its bytes: the node is not asked to confirm them again, except by a reopen.
+// acknowledged confirmation is final for its bytes: the node is not asked to confirm them again, except by the reopen of a
+// job's first CREATE.
 // While nothing may have sent the bytes, a new lease for them continues their operation and is
 // answered from that retained confirmation; after a possible send they are read back only.
 // The seller policy, if any, is asked after the acknowledgement is retained; its refusal
@@ -228,9 +229,10 @@ export const decodeSignedTransaction = (bytes) => JSON.parse(Buffer.from(bytes, 
 // The optional `reopenGrants` option is `{ consume(capability) }` over the trusted composition's registry of one-use
 // capabilities (withheld-reopen-grants.mjs). With it the transport has `reopenWithheldBroadcast({ capability, signRpc })`, the
 // one explicit send of a broadcast whose whole dispatch history shows it never reached the node (a withheld pass,
-// not an acknowledged, unknown or unpaired one): the lease, a new confirmation (an earlier acknowledged one is not reused) and
-// the broadcast of the retained bytes, under the retained operation's id. Every other issued native hash stays readback-only.
-// It also has `reopenEligibility({ operationId, lane, hash })`, the read-only classification that reopen reads first.
+// not an acknowledged, unknown or unpaired one): the lease, the retained confirmation (or a new one; always a new one for a
+// capability of class `job-create`) and the broadcast of the retained bytes, under the retained operation's id. Every other
+// issued native hash stays readback-only. It also has
+// `reopenEligibility({ operationId, lane, hash })`, the read-only classification that reopen reads first.
 //
 // A demo transport also has `withWalletNonceLock({owner, network, chainIdentity}, work)`, the wallet nonce lane: it runs `work`
 // holding the lock row of `nativeWalletLaneKey(pins, owner)` in this journal, the row every native write of that wallet takes,
@@ -1416,8 +1418,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
         // signature-domain check, made only when the kept answer is older than a minute.
         if(create)l.binding=await binder.beforeBroadcast(l.binding);
         // An acknowledged confirmation is final for its bytes: in the operation that holds it, a repeated
-        // confirmation is answered from the retained record and the node is not asked again. A reopen of these bytes
-        // is the exception: an earlier answer cannot authorize its broadcast, so it asks the node once more.
+        // confirmation is answered from the retained record and the node is not asked again.
         const ownRetained=async() => {
           const found=await retainedConfirmation({ lane:lane(tx.content.from),artifactHash:sha(JSON.stringify(tx)) },{ current:reopen?.hash === tx.hash });
           return found?.operationId === l.operationId ? found : undefined;
@@ -1427,7 +1428,9 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
           l.confirmed=clone(tx);
           return found.confirmation;
         };
-        const retained=reopen?.hash === tx.hash ? undefined : await ownRetained();
+        // The reopen of a job's first CREATE (class `job-create`) is the exception: an earlier answer cannot authorize its
+        // broadcast, so it asks the node once more. Any other reopen restores the retained answer.
+        const retained=reopen?.hash === tx.hash && pass.operationClass === 'job-create' ? undefined : await ownRetained();
         if(retained) return answerRetained(retained);
         const started=monotonicNow();
         let accepted=false;
