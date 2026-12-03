@@ -812,8 +812,12 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
   const withAttempt = (protocol, entry) => [...(protocol?.attempts ?? []).slice(-9), entry];
   // `written: false` is set only where an Agreement-context consumer invoked no
   // provider, so no write can have been made; ops health trusts nothing else.
-  // The local TLS guard alone supplies `dispatched: false`; that describes
-  // this attempt and never resolves an earlier unknown write.
+  // The seller client supplies `dispatched: false` for a failure it reports as
+  // unsent: the local TLS guard, a deadline that passed first, or another
+  // failure before dispatch that it wraps as unavailable. A host stop or a
+  // request-record refusal raised before dispatch rejects as its own error
+  // without the flag. The flag describes only this attempt and never resolves
+  // an earlier write whose outcome is unknown.
   const recordedAttempt = (outcome, reason, written, causeCode, dispatched) => ({ outcome, ...(dispatched === false ? { dispatched } : {}), ...(sellerFailureCause(causeCode) ? { causeCode } : {}), ...(reason ? { reason: cutText(reason, 240) } : {}), ...(written === false ? { written } : {}) });
   // The purchase was cancelled or expired while this step's call was in flight,
   // so the attempt cannot be saved on it. Its event is still logged: a
