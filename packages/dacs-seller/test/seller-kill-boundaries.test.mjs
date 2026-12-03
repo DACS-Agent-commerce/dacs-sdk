@@ -900,7 +900,7 @@ test('KILL during a read-time CREATE recovery: at each of three cuts the current
   }
 });
 
-const ANCHOR_METHODS = ['publish', 'read', 'readRetained', 'retainedSignedCreate', 'hasIntent', 'verifyReceipt'];
+const ANCHOR_METHODS = ['publish', 'read', 'readRetained', 'retainedSignedCreate', 'hasIntent', 'verifyReceipt', 'reconcileApprovals'];
 // The port's own `artifactAnchor`, the handle the host is given, after the host's stages finalized the port over the host's stop
 // check for `directory`. The anchor the port composes there keeps the composition's runCreate and stop check; its source, journal and
 // wallet are a `pendingCreate` fixture's, so a retained CREATE eligible for its one resend is read through the port. `anchorStop`

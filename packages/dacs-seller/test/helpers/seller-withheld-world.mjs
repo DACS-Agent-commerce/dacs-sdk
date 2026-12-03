@@ -9,10 +9,11 @@ import { cpSync, existsSync, readFileSync } from 'node:fs';
 import { once } from 'node:events';
 import { join } from 'node:path';
 import { ENDPOINT, privateDataDirectory, replayNode, setPurchaseAdmission, spyTransactionSignatures, T0 } from './seller-node-wallet-world.mjs';
-import { mnemonicSigner, walletSessionWorld } from './seller-wallet-session-world.mjs';
+import { manualApprovalFor, mnemonicSigner, walletSessionWorld } from './seller-wallet-session-world.mjs';
 import { shippedEvidenceReader } from './shipped-build-evidence.mjs';
 
 const { railAuthority } = await import('./effect-path-controls.mjs');
+const { composeSellerApproval } = await import('../../src/devnet-demo/operator-approval.mjs');
 const { createDevnetDemoListingPublisher, resumeDevnetDemoListingPublication } = await import('../../src/devnet-demo/listing.mjs');
 const { fixtureListing } = await import('../fixtures/listings.mjs');
 const { classifyDispatchHistory, createEffectHistoryReader, nativeWalletLaneKey } = await import('@kynesyslabs/dacs-client/wallet/effect-history');
@@ -30,8 +31,8 @@ const messageOf = (row) => row.body?.params[0]?.message || row.body?.params[0]?.
 
 /**
  * Opens the Listing world in `directory` over `node`, finalized. Options: `journalMode` ('create', or 'open' over a directory a
- * process left), `stopped` (the host stop check, `() => false` by default), `policy` (policy approval mode with a counting policy
- * double; manual mode otherwise, where `operator` answers each ask, true by default). The deployment evidence is the reviewed
+ * process left), `stopped` (the host stop check, `() => false` by default), `policy` (policy approval mode over the kit's composition, whose
+ * manual approval records each answer; manual mode otherwise; `operator` answers each ask, true by default). The deployment evidence is the reviewed
  * build's until `controls.evidenceUnavailable` is set, after which reading it fails. Resolves the world:
  * - `publish()` and `resume(logicalAddress?)`: the Listing publisher and the explicit Listing resume, each settled;
  * - `withhold()`: one publication whose first CREATE broadcast the purchase hold, re-applied as the node answers its first
@@ -40,7 +41,7 @@ const messageOf = (row) => row.body?.params[0]?.message || row.body?.params[0]?.
  * - `retained()`: the retained signed CREATE (the anchor's wallet row), `signedRecord()`: the history's signed transaction;
  * - `rows()`: the anchor's Listing intent row and wallet row; `snapshot()`: both journals' entries as text;
  * - `effects()`: transaction signatures, RPC-authentication signatures, confirmTx and broadcastTx so far;
- * - `approvals()`: the operator's asks and decision lines (manual), or the policy's asks and confirmed writes (policy);
+ * - `approvals()`: the operator's asks and decision lines (manual), or, in policy mode, the manual approval's asks and decision lines and the policy's confirmed writes;
  * - `onNode(hook)`: `hook(message, row)` runs on each node request first; a Response it returns answers the request;
  * - `onStop(hook)`: `hook()` runs synchronously at each host stop check, before the check answers.
  */
@@ -51,12 +52,17 @@ export async function listingResumeWorld(t, { directory = privateDataDirectory(t
   const signer = await mnemonicSigner();
   const countedSigner = { ...signer, sign: (bytes) => { rpcSignatures.push(bytes); return signer.sign(bytes); } };
   const asks = [];
-  const policyApproval = policy ? Object.assign(async () => { asks.push('approve'); return true; }, { confirmed: [] }) : null;
-  if (policyApproval) Object.assign(policyApproval, { confirm: async (validity) => { policyApproval.confirmed.push(validity); return true; }, retained: (await import('../../../dacs-client/test/helpers/payment-evidence-approval-double.mjs')).recordingApproval() });
+  // In policy mode the approval is the kit's own composition: the policy decides none of a Listing, and the manual approval is the
+  // real exact-approval ledger in the world's directory, which records each answer it gives.
+  const manualAsk = async (ask) => { asks.push('operator'); return operator(ask); };
+  const manual = policy ? manualApprovalFor({ t, directory, operator: manualAsk }).exact : null;
+  const confirmed = [];
+  const policyDecider = Object.assign(async () => assert.fail('the policy was asked to decide a Listing'), { confirm: async (validity) => { confirmed.push(validity); return true; } });
+  const policyApproval = policy ? composeSellerApproval({ mode: 'policy', policy: policyDecider, manual }) : null;
   let stopHook = null;
   const stopCheck = stopped ?? (() => false);
   const world = await walletSessionWorld(t, { directory, node, stopped: () => { stopHook?.(); return stopCheck(); },
-    ...(policy ? {} : { manualOperator: async (ask) => { asks.push('operator'); return operator(ask); } }),
+    ...(policy ? {} : { manualOperator: manualAsk }),
     options: { journalMode, signer: countedSigner, readDeploymentEvidence, ...(policy ? { approve: policyApproval, approvalMode: 'policy' } : {}) } });
   const { session } = await world.finalize();
   const anchor = world.port.artifactAnchor;
@@ -86,7 +92,7 @@ export async function listingResumeWorld(t, { directory = privateDataDirectory(t
       lane: await session.transport.journal.get(lane) }),
     snapshot: async () => ({ transport: JSON.stringify(await session.transport.journal.entries()), artifact: JSON.stringify(await session.artifactJournal.entries()) }),
     effects: () => ({ signatures: signatures.length, rpcSignatures: rpcSignatures.length, confirmTx: node.confirms.length, broadcastTx: node.broadcasts.length }),
-    approvals: () => (policy ? { asks: asks.length, confirmed: policyApproval.confirmed.length } : { asks: asks.length, decisions: world.ledgerLines().filter((line) => line.decision !== undefined).length }),
+    approvals: () => ({ asks: asks.length, ...(policy ? { confirmed: confirmed.length } : {}), decisions: world.ledgerLines().filter((line) => line.decision !== undefined).length }),
     async withhold() {
       let held = false;
       w.onNode((message) => { if (!held && message === 'confirmTx') { held = true; setPurchaseAdmission('held'); } });
@@ -115,7 +121,8 @@ export async function assertWithheld(w, outcome) {
 
 /**
  * Asserts one resume that sent the retained CREATE: it resolved the publisher's `{ address, txRef }` for that transaction, the node
- * got one broadcast byte-equal to `retained` and `confirms` confirmations in all, and nothing new was signed or approved.
+ * got one broadcast byte-equal to `retained` and `confirms` confirmations in all, and nothing new was signed. `approvals` are the
+ * approvals before the resume: it asked for exactly one new approval of the retained CREATE, and a decision recorded for it.
  */
 export function assertSentOnce(w, outcome, { retained, before, approvals, confirms }) {
   assert.equal(outcome.error, undefined, `the resume resolved: ${outcome.error?.code} ${outcome.error?.message}`);
@@ -123,7 +130,7 @@ export function assertSentOnce(w, outcome, { retained, before, approvals, confir
   assert.match(outcome.value.address, /^stor-/);
   assert.deepEqual(w.node.broadcasts, [retained], 'one broadcast of the identical retained transaction');
   assert.deepEqual({ signatures: w.signatures.length, confirmTx: w.node.confirms.length }, { signatures: before.signatures, confirmTx: confirms }, 'no new transaction signature');
-  assert.deepEqual(w.approvals(), approvals, 'no new approval');
+  assert.deepEqual(w.approvals(), { ...approvals, asks: approvals.asks + 1, ...(approvals.decisions === undefined ? {} : { decisions: approvals.decisions + 1 }) }, 'one new approval was asked for and decided');
 }
 
 /**

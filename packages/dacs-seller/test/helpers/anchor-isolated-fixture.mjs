@@ -20,6 +20,7 @@ export async function anchorFixture({writer,signRpc=null,artifactKinds=['Finalit
  writer??={claim:fixtureSeller.claim,sign:fixtureSeller.signBytes};
  const owner='0x'+writer.claim.slice(16),seller=writer.claim,journal=memoryJournal(),sourceJournal=memoryJournal(),captured=[],heldChecks=new WeakMap();
  // The write's own check, when it has one, must answer exactly true; a throw is a refusal.
+ const heldApproval=request=>{const requestText=JSON.stringify(request),approvalHash=core.sha256Hex(requestText);return Object.freeze({requestText,approvalHash,revision:()=>approvalHash,release:async()=>{},finish:async()=>{}});};
  const checked=authorize=>{if(!authorize)return true;try{return authorize()===true;}catch{return false;}};
  // controls.qualify: the composition's qualification step the anchor preflights; by default it answers one fixed generation.
  // This local-only source has no TP-1 binding, so node qualification itself is tested in node-qualification.test.mjs.
@@ -27,15 +28,18 @@ export async function anchorFixture({writer,signRpc=null,artifactKinds=['Finalit
  const source={pins:{...pins,endpoint:'https://unused.invalid'},demoArtifactPublication:{authority:'local',artifactKinds},transportBinding:{},journal:sourceJournal,withWalletNonceLock:({owner,network,chainIdentity},work)=>sourceJournal.withWalletLock(`nonce/${network}/${chainIdentity}/${owner}`,work),readRpc:async()=>({result:200,response:controls.nonce,require_reply:false,extra:null})};
  const buyerAccess=createOperatorBuyerAccess({openBuyerAccess:false,custodyBuyer:fixtureBuyer.claim,buyerForJob:()=>controls.accessClosed?null:fixtureBuyer.address});
  // controls.runCreate, controls.stopped and controls.withheldReopen (optional): the runCreate, the host stop check and the
- // wallet's withheld-broadcast reopen of anchors opened after they are set.
+ // wallet's withheld-broadcast reopen of anchors opened after they are set. controls.approvedCreateRequests (optional) is the
+ // anchor's reader of recorded approvals; controls.approveRecorded (optional) the wallet's new approval of one of them, which
+ // by default gives a hold.
  const open=()=>withPassDefaults(assembleArtifactAnchor({runCreate:controls.runCreate??passThroughRunCreate,stopped:controls.stopped??(()=>false),qualify:input=>controls.qualify(input),
-  withheldReopen:Object.hasOwn(controls,'withheldReopen')?controls.withheldReopen:unreachableReopen(),sourceCapability:source,journal,buyerAccess,walletFactory:()=>({getPublicAccount:()=>({address:owner}),getWriteProfile:()=>({demoArtifactPublication:{policy:DEVNET_DEMO_ARTIFACT_POLICY}}),guardsSigning:controls.guardsSigning!==false,
+  withheldReopen:Object.hasOwn(controls,'withheldReopen')?controls.withheldReopen:unreachableReopen(),sourceCapability:source,journal,buyerAccess,approvedCreateRequests:controls.approvedCreateRequests??null,walletFactory:()=>({getPublicAccount:()=>({address:owner}),getWriteProfile:()=>({demoArtifactPublication:{policy:DEVNET_DEMO_ARTIFACT_POLICY}}),guardsSigning:controls.guardsSigning!==false,
   // As the operator custody wallet: approveAhead captures the request and awaits the operator's approval (controls.approval),
   // then the write's own check runs; a refusal is its answer, an acceptance a hold. The request run on that hold asks the
   // write's check again before anything is signed; a request without a hold is approved and checked in the request.
+  approveRecorded:async request=>controls.approveRecorded?controls.approveRecorded(request):{approval:heldApproval(request)},
   approveAhead:async(request,{authorize}={})=>{captured.push(structuredClone(request.params[0]));await controls.approval?.(request.params[0]);
    if(!checked(authorize))return {answer:WITHDRAWN};
-   const requestText=JSON.stringify(request),approvalHash=core.sha256Hex(requestText),approval=Object.freeze({requestText,approvalHash,revision:()=>approvalHash,release:async()=>{}});
+   const approval=heldApproval(request);
    heldChecks.set(approval,authorize);return {approval};},
   request:async(request,{authorize,approval}={})=>{
    if(approval===undefined){captured.push(structuredClone(request.params[0]));await controls.approval?.(request.params[0]);}

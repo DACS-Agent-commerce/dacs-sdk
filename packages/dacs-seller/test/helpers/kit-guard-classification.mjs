@@ -93,7 +93,7 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
   'src/devnet-demo/approval-ledger-append.mjs': { effect: {  }, pure: ['appendApprovalLedgerLine', 'assertApprovalLedgerDirectoryCreatable', 'syncApprovalLedger'] },
   'src/devnet-demo/approval-hold.mjs': { effect: {  }, pure: ['assertNotStoppedNow', 'createApprovalHold', 'endApprovalHold', 'takeApprovalHold'] },
   'src/devnet-demo/artifact-anchor.mjs': { effect: { createDevnetDemoArtifactAnchor: ['publish'] }, pure: ['refusedBeforeRegister'] },
-  'src/devnet-demo/retained-resume.mjs': { effect: { resumeRetainedCreate: ['resumeRetained'] }, pure: ['refusedBeforeRegister', 'withheldCreatesOf'] },
+  'src/devnet-demo/retained-resume.mjs': { effect: { resumeRetainedCreate: ['resumeRetained'] }, pure: ['refusedBeforeRegister', 'retainedApprovalIncluded', 'withheldCreatesOf'] },
   'src/devnet-demo/buyer-access.mjs': { effect: {  }, pure: ['createOperatorBuyerAccess', 'operatorBuyerAccessConfig'] },
   'src/devnet-demo/connection-authority.mjs': { effect: {}, pure: ['createConnectionAuthorityReader'] },
   'src/devnet-demo/create-pass.mjs': { effect: { createSellerCreatePass: ['effectBoundary'], lateSellerCreatePass: ['effectBoundary'] }, pure: ['currentAuthorizationFor', 'isSellerCreatePass'] },
@@ -202,8 +202,8 @@ export const RETURNED_CLASSIFICATION = Object.freeze({
   'src/dacs/host-stages.mjs#openSellerStages': { role: [], effect: { finalize: ['sellerWalletSession.finalize', 'effectBoundary'] }, pure: ['bootstrap.current', 'bootstrap.enter', 'close', 'local'] },
   'src/seller-key.mjs#loadKeyFile': { role: [], effect: {}, pure: ['bytes', 'destroy', 'redact', 'text', 'toJSON'] },
   'src/devnet-demo/create-pass.mjs#currentAuthorizationFor': { role: [], effect: {}, pure: ['()'] },
-  // The hold signs and sends nothing: revision() reads it, release() settles an approval it never used.
-  'src/devnet-demo/approval-hold.mjs#createApprovalHold': { role: [], effect: {}, pure: ['release', 'revision'] },
+  // The hold signs and sends nothing: revision() reads it, release() and finish() settle an approval the pass did not use.
+  'src/devnet-demo/approval-hold.mjs#createApprovalHold': { role: [], effect: {}, pure: ['finish', 'release', 'revision'] },
   'src/dacs/seller-http.mjs#createSellerHttpHandler': { role: [], effect: { '()': ['effectBoundary', 'issue', 'reserveCoordinated'] }, pure: [] },
   'src/dacs/seller-http.mjs#createCompletedOutcomeReader': { role: [], effect: {}, pure: ['completedOutcomeWithoutReservation'] },
   'src/dacs/seller-http.mjs#createOrdinaryCompletionPort': { role: [], effect: {}, pure: ['capture'] },
@@ -281,7 +281,7 @@ export const RETURNED_CLASSIFICATION = Object.freeze({
   'src/dacs/authority-reader.mjs#createSellerAuthorityReader': { role: [], effect: {}, pure: ['()'] },
   'src/devnet-demo/artifact-anchor.mjs#createDevnetDemoArtifactAnchor': { role: [], effect: { publish: ['publish'], read: ['artifactAnchor.resend'], readRetained: ['artifactAnchor.resend'],
     resumeRetained: ['resumeRetained'] },
-    pure: ['hasIntent', 'retainedSignedCreate', 'verifyReceipt', 'withheldCreates'] },
+    pure: ['hasIntent', 'reconcileApprovals', 'retainedSignedCreate', 'verifyReceipt', 'withheldCreates'] },
   'src/devnet-demo/buyer-access.mjs#createOperatorBuyerAccess': { role: [], effect: {}, pure: ['allowsWallet', 'assertRelayWallet', 'assertSellerJob', 'assertSellerWallet', 'assertWallet', 'jobAccess', 'sellerNotice'] },
   'src/devnet-demo/deliverable.mjs#createDevnetPurchasedReportProducer': { role: [], effect: {}, pure: ['()'] },
   // The approval only decides: it signs and sends nothing, and the write it approves signs inside the guarded boundary.

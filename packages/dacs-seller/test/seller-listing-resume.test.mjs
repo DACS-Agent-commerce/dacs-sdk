@@ -107,11 +107,48 @@ test('a retained Listing whose dispatch history is unavailable refuses the expli
   await assertNothingRegistered(w, start, 'unavailable history');
 });
 
-test('in policy approval mode, a Listing CREATE withheld by a re-applied purchase hold is sent once by the explicit Listing resume: its restored confirmation passes without the policy, and the policy is not asked', async (t) => {
+test('in policy approval mode, a Listing CREATE withheld by a re-applied purchase hold is sent once by the explicit Listing resume: its restored confirmation passes once the policy is asked again for those exact bytes', async (t) => {
   const { w, retained, start, approvals } = await withheldListing(t, { policy: true });
-  assert.deepEqual(approvals, { asks: 1, confirmed: 0 }, 'the publication asked the policy once and confirmed through it nothing');
+  assert.deepEqual(approvals, { asks: 1, confirmed: 0, decisions: 1 }, 'the publication asked the operator once, which was recorded, and confirmed through the policy nothing');
   const outcome = await w.resume();
   assertSentOnce(w, outcome, { retained, before: start, approvals, confirms: start.confirmTx });
+});
+
+test('the recorded manual approval of a withheld Listing CREATE does not authorize its resume: a declined new approval refuses approval_required with nothing signed, registered or sent, and once the operator approves again the resume sends the retained transaction once', async (t) => {
+  let answer = true;
+  const { w, retained, start, approvals } = await withheldListing(t, { operator: async () => answer });
+  const approvedLines = () => w.world.ledgerLines().filter((line) => line.decision === 'approved');
+  const [first, ...others] = approvedLines();
+  assert.deepEqual(others, [], 'the publication\'s own decision is the one recorded for its CREATE');
+  answer = false;
+  const declined = await w.resume();
+  assert.equal(declined.code, 'approval_required', declined.error?.message);
+  assert.equal(w.approvals().asks, approvals.asks + 1, 'the resume asked for a new approval');
+  assert.equal(approvedLines().length, 1, 'the declined ask recorded no approval');
+  assert.deepEqual(w.effects(), start,'nothing was signed, confirmed or broadcast');
+  assert.equal(w.node.broadcasts.length, 0);
+  assert.equal(await w.eligibility(), 'never-transmitted');
+  const afterDeclined = w.approvals();
+  answer = true;
+  assertSentOnce(w, await w.resume(), { retained, before: start, approvals: afterDeclined, confirms: start.confirmTx });
+  const [, second, ...rest] = approvedLines();
+  assert.deepEqual(rest, [], 'one new approval was recorded');
+  assert.deepEqual([second.requestBytes, second.approvalHash], [first.requestBytes, first.approvalHash], 'it approves the same exact bytes');
+});
+
+test('an isolated Listing resume asks for a new approval of exactly the recorded request once the history shows the CREATE withheld, and registers nothing when none is given; a resume refused earlier asks no one', async () => {
+  const early = await isolatedListing();
+  const refused = await early.resume();
+  assert.equal(refused.code, 'resume_not_eligible', refused.error?.message);
+  assert.deepEqual(early.asked, [], 'a resume refused for its history asked no approval');
+
+  const f = await isolatedListing({ eligibility: async () => ({ status: 'never-transmitted' }), declined: true });
+  const before = f.snapshot();
+  const outcome = await f.resume();
+  assert.equal(outcome.code, 'approval_required', outcome.error?.message);
+  assert.deepEqual(f.asked, [f.request], 'the new approval asked is of the recorded request');
+  assert.deepEqual(f.released, [], 'no approval was given, so none is released');
+  assert.equal(f.snapshot(), before, 'nothing was written');
 });
 
 // The reopen hook point and the boundary's final stop check, found on a traced control resume of its own withheld Listing.
@@ -137,9 +174,11 @@ test('a Listing resume refused by a purchase hold applied inside the final stopp
   assert.equal(new Set(added.map((record) => record.passId)).size, 1, 'one pass');
   assert.equal(await w.eligibility(), 'never-transmitted');
   assert.deepEqual([w.node.broadcasts.length, await w.signedRecord()], [0, retained]);
+  assert.equal(w.approvals().asks, approvals.asks + 1, 'the refused resume had asked for its own new approval');
+  const refusedApprovals = w.approvals();
   setPurchaseAdmission('testnet-tp1');
   const outcome = await w.resume();
-  assertSentOnce(w, outcome, { retained, before: start, approvals, confirms: start.confirmTx });
+  assertSentOnce(w, outcome, { retained, before: start, approvals: refusedApprovals, confirms: start.confirmTx });
   assert.equal((await w.resume()).code, 'not_resumable', 'a repeated resume sends nothing');
   assert.equal(w.node.broadcasts.length, 1);
 });
@@ -196,10 +235,21 @@ test('a Listing resume whose sent CREATE has no authenticated finalized receipt,
   }
 });
 
+// The request the operator approved for a retained Listing CREATE, as the approval ledger records it, rebuilt from the signed transaction.
+function approvedListingRequest(signed, { logicalAddress, seller }) {
+  const { content } = signed, create = content.data[1], { metadata } = create, network = content.transaction_fee.network_fee, total = 2 + network;
+  const debit = { storageFeeDem: '1', sellerAmountDem: '0', sdkGasDem: '1', networkFeeDem: String(network), rpcFeeDem: '0', additionalFeeDem: '0', totalDem: String(total), totalOs: `${total}000000000`, note: 'TEST' };
+  return { method: 'sendTransaction', address: content.from, purpose: 'TEST approved Listing CREATE', content: { kind: 'devnet-demo-artifact-storage-create', action: 'immutable DACS storage anchor CREATE',
+    artifactKind: metadata.artifactKind, jobId: metadata.artifactBinding.jobId, owner: seller, wallet: content.from, logicalAddress, storageAddress: content.to, programName: create.programName,
+    contentHash: metadata.contentHash, envelopeHash: metadata.envelopeHash, exactStorageBytes: JSON.stringify(create.data), exactCreate: JSON.stringify(create), nonce: content.nonce,
+    timestamp: content.timestamp, network: content.network, chainIdentity: content.chainIdentity, debit } };
+}
+
 // An isolated anchor with one retained Listing CREATE, signed and withheld (stage issued), opened past the resume's shape checks:
 // a Listing kind and an RPC signer that must not be reached. Its withheldReopen is a stub: `eligibility(scope)` answers, and
-// register and reopen fail the test.
-async function isolatedListing({ eligibility = async () => ({ status: 'earlier-possible' }) } = {}) {
+// register and reopen fail the test. The operator's approval of that CREATE is on record, and `asked` lists each new approval the
+// resume asks for, answered with a hold (`released` lists the requests whose hold was released), or with none when `declined` is set.
+async function isolatedListing({ eligibility = async () => ({ status: 'earlier-possible' }), declined = false } = {}) {
   const w = await anchorFixture({ artifactKinds: ['Listing', 'FinalityCommitmentRecord', 'CompositeVerificationRecord'], signRpc: () => assert.fail('TEST no RPC signature before registration'),
     now: () => NOW });
   const reached = { eligibility: [] };
@@ -219,7 +269,14 @@ async function isolatedListing({ eligibility = async () => ({ status: 'earlier-p
   const resume = (overrides = {}) => settled(w.open().resumeRetained({ logicalAddress, artifactKind: 'Listing', explicit: LISTING_RESUME_ACTION, currentAuthorization: () => true, ...overrides }));
   const snapshot = () => JSON.stringify([[...w.journal.rows], [...w.sourceJournal.rows]]);
   const signed = w.journal.rows.get('demo/wallet/lane').signedTransaction;
-  return { w, reached, logicalAddress, intentKey, intent, signed, resume, snapshot };
+  const asked = [], released = [], request = approvedListingRequest(signed, { logicalAddress, seller: w.seller });
+  w.controls.approvedCreateRequests = async () => [{ request, approvalHash: 'TEST-approval' }];
+  w.controls.approveRecorded = async (recorded) => {
+    asked.push(recorded);
+    return declined ? { answer: { success: false, error: { code: 'approval_denied', message: 'TEST the operator declined' } } }
+      : { approval: Object.freeze({ requestText: JSON.stringify(recorded), approvalHash: 'TEST-new-approval', revision: () => 'TEST-new-approval', release: async () => { released.push(recorded); }, finish: async () => {} }) };
+  };
+  return { w, reached, logicalAddress, intentKey, intent, signed, resume, snapshot, asked, released, request };
 }
 // The isolated refusal `code` of `outcome`, with the eligibility stub never reached and both journals as they were.
 function assertIsolatedRefusal(f, outcome, code, before, label) {
@@ -312,7 +369,8 @@ test('an isolated retained Listing whose current authorization is withdrawn afte
   const outcome = await f.resume({ currentAuthorization: () => !answered });
   assert.deepEqual([outcome.code, outcome.error?.reason], ['not-authorized', 'authorization-withdrawn'], outcome.error?.message);
   assert.equal(f.snapshot(), before);
-  assert.equal(f.reached.eligibility.length, 1);
+  assert.deepEqual([f.asked.length, f.released.length], [1, 1], 'the new approval the resume asked for was released unused');
+  assert.equal(f.reached.eligibility.length, 2, 'the resume read the history, and so did the release of its unused approval');
   assert.deepEqual(f.reached.eligibility[0], { operationId: f.intentKey, lane: nativeWalletLaneKey(f.w.source.pins, f.w.owner), hash: f.signed.hash },
     'the read names the publication operation, the seller wallet lane and the retained hash');
 });
@@ -433,7 +491,7 @@ test('in a child process, a Listing publish stopped as the node answers its conf
   assert.notEqual(report.read.status, 'present', `the active read under the stop stays readback only: ${JSON.stringify(report.read)}`);
 });
 
-test('through the Listing publisher over the real session and its nonce lane, a first CREATE broadcast withheld by a re-applied purchase hold is sent by nothing but the explicit Listing resume after restart: reads, the retained publish, a second publish, timers and a startup pass send nothing and leave the history unchanged, and the resume broadcasts the identical retained transaction once with zero confirmTx, zero new transaction or Listing signatures and no new approval, and resolves after the publisher\'s authenticated finalized receipt and fresh independent readback', async (t) => {
+test('through the Listing publisher over the real session and its nonce lane, a first CREATE broadcast withheld by a re-applied purchase hold is sent by nothing but the explicit Listing resume after restart: reads, the retained publish, a second publish, timers and a startup pass send nothing and leave the history unchanged, and the resume broadcasts the identical retained transaction once with zero confirmTx, zero new transaction or Listing signatures and one new approval of those exact bytes, and resolves after the publisher\'s authenticated finalized receipt and fresh independent readback', async (t) => {
   const held = await reheldInChild(t);
   const w = await reopenedWorld(t, held.pair);
   assert.deepEqual(w.node.broadcasts, [], 'the startup pass sends nothing');
@@ -566,7 +624,7 @@ test('a resume of a retained intent the anchor holds invalid in its Vet mode ref
   const row = { stage: 'intent', input: { artifactKind: 'Listing', writer: 'TEST-claim', logicalAddress: 'TEST-address' } };
   const anchor = {
     kinds: new Set(['Listing']), signRpc: () => 'TEST-signature', claim: 'TEST-claim', owner: 'TEST-owner', pins: {},
-    keyFor: () => 'TEST-key', journal: { get: async () => row }, underPublicationLocks: (address, work) => work(),
+    keyFor: () => 'TEST-key', journal: { get: async () => row }, underPublicationLocks: (address, work) => work(), approvalQueue: (work) => work(),
     authorizeRetained: touched('authorizeRetained', () => undefined), retainedValidInVetMode: touched('retainedValidInVetMode', () => false),
     signedNothing: touched('signedNothing', async () => true), sourceJournal: { entries: touched('history', async () => []) },
     withheldReopen: { eligibility: touched('eligibility', async () => ({ status: 'never-transmitted' })), register: touched('register', () => ({})), reopen: touched('reopen', async () => ({})) },

@@ -140,6 +140,8 @@ function createApprovalAttempt(approve, diagnostics, stopped) {
       try { await approve.settle(request, outcomeOf(attempt, result)); } catch (error) { reportDiagnostic(diagnostics, error); }
     }
   }
+  // An attempt whose pass sent by a path that never took its hold (a withheld broadcast's reopen), settled from that pass's result.
+  const settleSentAttempt = (attempt, result) => { attempt.sent = true; return settleAttempt(attempt, result); };
   async function ask(request) {
     let accepted;
     try { accepted = await approve(request); } catch (error) {
@@ -198,12 +200,14 @@ function createApprovalAttempt(approve, diagnostics, stopped) {
       const answer = await scope.run(attempt, work);
       return attempt.capture ?? { answer };
     },
+    // Decides a request again after releasing what its earlier decision left held.
+    async redecide(request) { await approve.releaseUnsent?.(request); return this.decide(request, JSON.stringify(request)); },
     // Resolves { approval } (a hold) for an accepted decision, else { answer } with the attempt settled released.
     async decide(request, requestText, authorize) {
       const attempt = newAttempt(authorize);
       let accepted, failure;
       try { accepted = await scope.run(attempt, () => ask(request)); } catch (error) { failure = error; }
-      if (accepted === true && failure === undefined) return { approval: createApprovalHold({ requestText, attempt, stopped, settle: settleAttempt }) };
+      if (accepted === true && failure === undefined) return { approval: createApprovalHold({ requestText, attempt, stopped, settle: settleAttempt, settleSent: settleSentAttempt }) };
       await settleAttempt(attempt, undefined);
       return { answer: decisionAnswer(attempt, failure) };
     },
@@ -263,7 +267,9 @@ function approvedWalletFactory(walletFactory, approvalAttempt, stopped) {
     const selected = options.anchorJournal;
     if (selected !== undefined && typeof selected?.put !== 'function') throw new TypeError('the wallet factory needs an anchor journal');
     const wallet = walletFactory(selected === undefined ? options : { ...options, anchorJournal: issuingJournal(selected, approvalAttempt) });
-    return Object.freeze({ ...wallet, guardsSigning: true, request: guardedRequest(wallet, approvalAttempt), approveAhead: aheadApproval(wallet, approvalAttempt, stopped) });
+    return Object.freeze({ ...wallet, guardsSigning: true, request: guardedRequest(wallet, approvalAttempt), approveAhead: aheadApproval(wallet, approvalAttempt, stopped),
+      // The approval, before a resume's pass, of a request the ledger recorded as approved earlier: a new decision on that exact request, resolved as approveAhead resolves it.
+      approveRecorded: async (request) => { assertKitOperationAdmitted('approveRecorded'); assertNotStoppedNow(stopped); return approvalAttempt.redecide(request); } });
   };
 }
 

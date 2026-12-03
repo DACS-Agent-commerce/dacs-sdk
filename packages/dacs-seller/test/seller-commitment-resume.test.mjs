@@ -20,6 +20,7 @@ const guard = await import('../src/kit-operation-guard.mjs');
 const { createExplicitResume } = await import('../src/dacs/explicit-resume.mjs');
 const { createResumeProofLedger } = await import('../src/dacs/resume-proof-ledger.mjs');
 const { refusedBeforeRegister } = await import('../src/devnet-demo/artifact-anchor.mjs');
+const { SELLER_POLICY_WINDOW_MS, heldPolicyBudget, parsePolicyLedger } = await import('../src/devnet-demo/operator-approval.mjs');
 const { resumeBuyer } = await import('./helpers/seller-resume-buyer-world.mjs');
 
 // The wire's longest signed lifetime of a proof.
@@ -86,7 +87,7 @@ test('with no cut, an ordinary commitment request over the real host sends its C
   assert.deepEqual(await r.world.port.artifactAnchor.withheldCreates({ jobId }), [], 'nothing is withheld');
 });
 
-test('through the commitment route over the real host, a commitment CREATE withheld by a re-applied purchase hold is sent once, after restart, only by an admitted live recovery carrying a verified, durably consumed proof with the exact signed retained scope under the job\'s current authorization, in manual approval mode with the approval reader constructed without policy inputs and no new approval; the buyer first saves and reloads the coordinator\'s exact six-member agreementTransportIdentity, records the authenticated explicit_resume_required answer cause, and reads the signed agreementState resumeHint with that stored identity before clearing the withheld suspension; its shipped seller client sends the one-shot scoped authentication.resumeProof output accepted by the host; the recovery answers the committed commitment and the commitment readback reads it; exactly one broadcast occurs', RESUME_TEST, async (t) => {
+test('through the commitment route over the real host, a commitment CREATE withheld by a re-applied purchase hold is sent once, after restart, only by an admitted live recovery carrying a verified, durably consumed proof with the exact signed retained scope under the job\'s current authorization, in manual approval mode with a new exact approval of the retained bytes; the buyer first saves and reloads the coordinator\'s exact six-member agreementTransportIdentity, records the authenticated explicit_resume_required answer cause, and reads the signed agreementState resumeHint with that stored identity before clearing the withheld suspension; its shipped seller client sends the one-shot scoped authentication.resumeProof output accepted by the host; the recovery answers the committed commitment and the commitment readback reads it; exactly one broadcast occurs', RESUME_TEST, async (t) => {
   const r = await resumeHostWorld(t);
   const jobId = resumeJob(2);
   await r.agree(jobId);
@@ -124,8 +125,9 @@ test('through the commitment route over the real host, a commitment CREATE withh
   assert.equal(r.effects().confirmTx, before.confirmTx, 'the restored confirmation asks the node nothing');
   const read = await r.world.port.artifactAnchor.readRetained({ logicalAddress: finalityCommitmentAddress(jobId), artifactKind: 'FinalityCommitmentRecord' });
   assert.equal(read.status, 'present', 'the commitment readback reads it');
-  assert.deepEqual(r.approvals(), approvals, 'no approval line was added');
-  assert.deepEqual(r.world.trace.events().slice(since).filter((event) => event === 'approve'), [], 'no approval was asked');
+  const added = r.approvals().slice(approvals.length);
+  assert.deepEqual(added.map((line) => [line.decision, line.requestBytes]), [['approved', approvals.find((line) => isCommitmentApproval(line.requestBytes, jobId)).requestBytes]], 'one new exact approval of the same bytes was recorded');
+  assert.equal(r.world.trace.events().slice(since).filter((event) => event === 'approve').length, 1, 'the resume asked for that one approval');
 });
 
 test('with commitment on signature, a commitment CREATE withheld on the signature route is sent once by an admitted new request on the ordinary commitment route carrying a verified proof for that route, and that request answers the committed commitment', RESUME_TEST, async (t) => {
@@ -192,16 +194,32 @@ test('a refusal raised before the reopen registers answers 503 seller_stopped wi
   await assertSentOnce(r, jobId, await r.commit(jobId, { resume: true }), { retained, before: r.effects() });
 });
 
-test('in manual approval mode with the approval reader constructed without policy inputs, an explicit resume after the withheld attempt\'s approval hold ended sends the identical retained transaction once with exactly one broadcast, calls approve and approveAhead zero times and appends no approval ledger line', RESUME_TEST, async (t) => {
-  const r = await resumeHostWorld(t);
+test('in manual approval mode, the recorded APPROVE of a withheld commitment CREATE does not authorize its explicit resume once the attempt\'s approval hold ended (a re-applied purchase hold, one restart and the expired lease): a declined new approval broadcasts nothing and leaves the CREATE never-transmitted, and after a new exact APPROVE of the same bytes the identical retained transaction is sent once', RESUME_TEST, async (t) => {
+  let operatorSays = true;
+  const r = await resumeHostWorld(t, { operator: async () => operatorSays });
   const jobId = resumeJob(5);
   const retained = await withheldAfterRestart(r, jobId);
-  const lines = r.approvals(), decided = lines.filter((line) => isCommitmentApproval(line.requestBytes, jobId) && line.decision === 'approved');
-  assert.equal(decided.length, 1, 'the withheld attempt\'s own decision is the one recorded for its CREATE');
+  const isDecided = (line) => isCommitmentApproval(line.requestBytes, jobId) && line.decision === 'approved';
+  const [first, ...others] = r.approvals().filter(isDecided);
+  assert.deepEqual(others, [], 'the withheld attempt\'s own decision is the one recorded for its CREATE');
+  operatorSays = false;
   const before = r.effects(), since = r.world.trace.baseline();
-  await assertSentOnce(r, jobId, await r.commit(jobId, { resume: true }), { retained, before });
-  assert.deepEqual(r.world.trace.events().slice(since).filter((event) => event === 'approve'), [], 'approve and approveAhead were not called');
-  assert.deepEqual(r.approvals(), lines, 'no approval ledger line was appended');
+  const declined = await r.commit(jobId, { resume: true });
+  assert.deepEqual([declined.status, declined.body.error, declined.body.cause], [503, 'seller_stopped', 'approval_required'], JSON.stringify(declined.body));
+  assert.equal(r.world.trace.events().slice(since).filter((event) => event === 'approve').length, 1, 'the resume asked for a new approval');
+  assert.deepEqual(r.effects(), before, 'nothing was confirmed or broadcast without a new approval');
+  assert.deepEqual(r.broadcasts(jobId), []);
+  assert.equal(await r.eligibility(jobId), 'never-transmitted');
+  assert.equal(r.approvals().filter(isDecided).length, 1, 'the declined ask recorded no approval');
+
+  operatorSays = true;
+  r.clock.advance(PAST_LEASE_MS);
+  await assertWithheld(r, jobId, await r.commit(jobId));
+  r.clock.advance(PAST_LEASE_MS);
+  await assertSentOnce(r, jobId, await r.commit(jobId, { resume: true }), { retained, before: r.effects() });
+  const [, second, ...rest] = r.approvals().filter(isDecided);
+  assert.deepEqual(rest, [], 'one new approval was recorded');
+  assert.deepEqual([second.requestBytes, second.approvalHash], [first.requestBytes, first.approvalHash], 'it approves the same exact bytes');
 });
 
 // The job's commitment CREATE approval in the ledger: its approved line (the manual APPROVE or the policy's sign decision) and every
@@ -238,18 +256,6 @@ function approvalLines(r, jobId) {
   };
 }
 
-// A policy-mode job resume registers, and the reopen's restored confirmation refuses it (approval_required): the uncertain answer,
-// the proof used, nothing confirmed or broadcast, no dispatch of the reopen's pass in the history, and the CREATE never-transmitted.
-async function assertPolicyResumeRefused(r, jobId, label) {
-  const before = r.effects(), history = (await r.history(jobId)).map((record) => record.state);
-  const answer = await r.commit(jobId, { resume: true });
-  assert.deepEqual([answer.status, answer.body.error, answer.buyerClass], [503, 'operation_uncertain', 'unknown'], `${label}: ${JSON.stringify(answer.body)}`);
-  assert.equal(r.ledgerHas(answer.proof), true, `${label}: the proof was used`);
-  assert.deepEqual(r.effects(), before, `${label}: nothing reached the node`);
-  assert.deepEqual((await r.history(jobId)).map((record) => record.state), history, `${label}: the reopen's pass recorded no dispatch`);
-  assert.equal(await r.eligibility(jobId), 'never-transmitted', label);
-}
-
 // The host's own explicit resume over its wire binding and proof ledger, and a proof the buyer signs (with `sign`, the buyer's key by
 // default) for a new signed request of `jobId` on `path`, over the job's retained scope: `{ explicit, header, request, key }`.
 let signedProofs = 0;
@@ -279,7 +285,7 @@ function sessionKey(seed) {
     seller: request.seller, listingPin: request.listingPin, jobId: request.jobId, notBefore: now - 1, expiresAt: now + PROOF_LIFETIME_MS, profile: request.profile }) };
 }
 
-test('a commitment resume whose authenticated signed CREATE differs from the exact recorded and hash-checked APPROVE or policy sign request on nonce, timestamp, content hash or approved debit is refused with cause approval_bytes_mismatch before registration; a manual approver with the only matching ledger in manual passes the recorded-approval check and broadcasts once; identical duplicate approvals pass that check, while policy mode reaches approval_required after registration with zero confirmTx or broadcastTx and the CREATE still never-transmitted', RESUME_TEST, async (t) => {
+test('a commitment resume whose authenticated signed CREATE differs from the exact recorded and hash-checked APPROVE or policy sign request on nonce, timestamp, content hash or approved debit is refused with cause approval_bytes_mismatch before registration; identical duplicate approvals pass that check, and in each approval mode the resume then broadcasts once after a new approval of that request', RESUME_TEST, async (t) => {
   for (const mode of ['manual', 'policy']) {
     const r = await resumeHostWorld(t, { approval: mode });
     const jobId = resumeJob(mode === 'manual' ? 6 : 16);
@@ -300,33 +306,88 @@ test('a commitment resume whose authenticated signed CREATE differs from the exa
       r.clock.advance(PAST_LEASE_MS);
     }
     ledger.duplicate();
-    if (mode === 'manual') {
-      // The manual approver's own ledger is the only one; its reader supplies the recorded decision, and the resume sends once.
-      await assertSentOnce(r, jobId, await r.commit(jobId, { resume: true }), { retained, before });
-    } else {
-      await assertPolicyResumeRefused(r, jobId, 'policy, duplicate approvals');
-    }
+    // The recorded decision only names the request to approve again; the resume sends once, after that new approval.
+    await assertSentOnce(r, jobId, await r.commit(jobId, { resume: true }), { retained, before });
     await r.world.close();
   }
 });
 
-test('in policy approval mode, with the withheld attempt\'s policy reservation still outstanding after restart, an explicit commitment resume registers and is refused approval_required at the reopen\'s restored confirmation: it answers 503 operation_uncertain, nothing reaches the node, and the CREATE stays never-transmitted', RESUME_TEST, async (t) => {
+test('in policy approval mode, after a re-applied purchase hold, one restart and the expired lease, an explicit commitment resume sends the identical retained transaction once only after a new policy decision for the exact retained bytes is logged with their hash; the withheld attempt\'s own decision does not authorize it', RESUME_TEST, async (t) => {
   const r = await resumeHostWorld(t, { approval: 'policy' });
   const jobId = resumeJob(15);
-  await withheldAfterRestart(r, jobId);
+  const retained = await withheldAfterRestart(r, jobId);
   const { held } = await r.policy().reconcile();
   assert.deepEqual(held.map((reservation) => [reservation.jobId, reservation.artifactKind]), [[jobId, 'FinalityCommitmentRecord']],
     'the withheld attempt\'s reservation is outstanding after restart');
-  await assertPolicyResumeRefused(r, jobId, 'through the commitment route');
-  // The same refusal, read directly at the anchor: it is raised after registration.
+  const isDecided = (line) => isCommitmentApproval(line.requestBytes, jobId) && line.decision === 'approved';
+  const [first, ...others] = r.approvals().filter(isDecided);
+  assert.deepEqual(others, [], 'the withheld attempt\'s own decision is the one recorded for its CREATE');
+  // The policy refuses the new decision (the purchase is no longer the buyer's agreed one): nothing is sent though the old decision stands.
+  const { agreement } = r.job(jobId), before = r.effects();
+  r.job(jobId).agreement = null;
+  await assertRefusedBeforeRegister(r, jobId, await r.commit(jobId, { resume: true }), 'approval_required', before);
+  r.job(jobId).agreement = agreement;
   r.clock.advance(PAST_LEASE_MS);
-  const before = r.effects(), action = await mintAction(r, jobId);
-  const refused = await r.world.port.artifactAnchor.resumeRetained({ logicalAddress: finalityCommitmentAddress(jobId), artifactKind: 'FinalityCommitmentRecord', explicit: action,
-    currentAuthorization: () => true }).then(() => assert.fail('the resume resolved'), (error) => error);
-  assert.equal(refused.code, 'approval_required', refused.message);
-  assert.equal(refusedBeforeRegister(refused), false, 'the reopen refused it after registration');
-  assert.deepEqual(r.effects(), before, 'nothing reached the node');
-  assert.equal(await r.eligibility(jobId), 'never-transmitted');
+  await assertWithheld(r, jobId, await r.commit(jobId));
+  r.clock.advance(PAST_LEASE_MS);
+  await assertSentOnce(r, jobId, await r.commit(jobId, { resume: true }), { retained, before: r.effects() });
+  const [, second, ...rest] = r.approvals().filter(isDecided);
+  assert.deepEqual(rest, [], 'one new decision was recorded');
+  assert.deepEqual([second.requestBytes, second.approvalHash], [first.requestBytes, first.approvalHash], 'it decides the exact retained bytes, under their hash');
+  assert.notEqual(second.reservationId, first.reservationId, 'it is a new decision, not the withheld attempt\'s');
+});
+
+// The approval ledger of the world's data directory as the policy reads it (a malformed line rejects), and its approvals still open.
+const policyLedger = (r) => parsePolicyLedger(readFileSync(join(r.files.dataDirectory, APPROVAL_LEDGER), 'utf8'));
+const openApprovals = (ledger) => ledger.rows.filter((row) => row.policy && row.decision === 'approved' && row.outcome === null);
+
+for (const prePaymentOpen of [true, null]) test(`an included policy commitment killed before settlement closes its approval once on startup, including a held decision (${prePaymentOpen})`, RESUME_TEST, async (t) => {
+  const shared = sharedFiles(t), jobId = resumeJob(prePaymentOpen ? 31 : 32);
+  const child = await forkResumeChild(t, 'included-before-settlement', shared, { jobId, prePaymentOpen });
+  assert.equal(child.signal, 'SIGKILL', child.stderr);
+  assert.equal(child.report.outcome, 'spent');
+  assert.equal(child.report.broadcasts.length, 1);
+  const before = parsePolicyLedger(readFileSync(join(shared.files.dataDirectory, APPROVAL_LEDGER), 'utf8'));
+  const [pending] = openApprovals(before);
+  assert.equal(pending.jobId, jobId);
+  const r = await resumeHostWorld(t, { files: shared.files, stateFile: shared.stateFile, kept: child.report.kept, approval: 'policy', prePaymentOpen });
+  const recovered = policyLedger(r);
+  assert.deepEqual(openApprovals(recovered), [], 'startup reconciles the included retained CREATE');
+  const spent = recovered.rows.filter((row) => row.reservationId === pending.reservationId && row.outcome === 'spent');
+  assert.equal(spent.length, 1);
+  assert.equal(r.approvals().filter((line) => line.reservationId === pending.reservationId && line.outcome === 'spent').length, 1);
+  assert.equal(heldPolicyBudget(recovered.rows.filter((row) => row.reservationId === pending.reservationId), r.clock.now()).writes, 1);
+  await Promise.all([r.policy().reconcile(), r.policy().reconcile()]);
+  assert.equal(r.approvals().filter((line) => line.reservationId === pending.reservationId && line.outcome === 'spent').length, 1);
+  r.clock.advance(SELLER_POLICY_WINDOW_MS + 1);
+  assert.deepEqual(heldPolicyBudget(policyLedger(r).rows, r.clock.now()), { writes: 0, totalOs: 0n });
+  const next = await r.commit(resumeJob(prePaymentOpen ? 33 : 34));
+  assert.equal(policyLedger(r).rows.filter((row) => row.signAuthorized && row.artifactKind === 'FinalityCommitmentRecord' && row.jobId === resumeJob(prePaymentOpen ? 33 : 34)).length, 1,
+    `the next write is admitted by policy after the hour: ${JSON.stringify(next.body)}`);
+  assert.equal(r.broadcasts(jobId).length, 1, 'recovery never broadcasts the included CREATE again');
+});
+
+test('in policy approval mode over a purchase whose cancellation is unknown (the shipped purchase source\'s record), a resume whose first decision was a purchase hold releases that attempt\'s old sign line with its attempt id: the ledger stays readable, the resume sends once, and the policy reads its ledger and holds nothing', RESUME_TEST, async (t) => {
+  const r = await resumeHostWorld(t, { approval: 'policy', prePaymentOpen: null });
+  const jobId = resumeJob(17);
+  const retained = await withheldAfterRestart(r, jobId);
+  assert.ok(policyLedger(r).rows.some((row) => row.attemptId && row.jobId === jobId && row.outcome === null), 'the withheld attempt\'s sign line is open and belongs to a held attempt');
+  await assertSentOnce(r, jobId, await r.commit(jobId, { resume: true }), { retained, before: r.effects() });
+  assert.deepEqual(openApprovals(policyLedger(r)), [], 'no approval is left open: the old sign line was released and the new one spent');
+  assert.deepEqual((await r.policy().reconcile()).held, [], 'the policy still reads its ledger and holds nothing outstanding');
+});
+
+test('in policy approval mode, the new approval of an included resume is spent, so its write stops counting against the hourly limits once the hour has passed', RESUME_TEST, async (t) => {
+  const r = await resumeHostWorld(t, { approval: 'policy' });
+  const jobId = resumeJob(21);
+  const retained = await withheldAfterRestart(r, jobId);
+  await assertSentOnce(r, jobId, await r.commit(jobId, { resume: true }), { retained, before: r.effects() });
+  const ledger = policyLedger(r);
+  assert.deepEqual(openApprovals(ledger), [], 'the resumed approval is settled');
+  const later = r.clock.now() + SELLER_POLICY_WINDOW_MS + 1;
+  assert.deepEqual(heldPolicyBudget(ledger.rows, later), { writes: 0, totalOs: 0n }, 'an hour later no write of the ledger counts');
+  const spent = ledger.rows.filter((row) => row.jobId === jobId && row.artifactKind === 'FinalityCommitmentRecord' && row.outcome === 'spent');
+  assert.equal(spent.length, 1, 'the resumed write is recorded spent once');
 });
 
 test('an ordinary freshly authenticated retry, a read, a discovery request, a cached replay, a read-only recovery, the host\'s startup reconciliation and admission sweep, the running sweep timer, another job\'s request and a request field naming a capability register and transmit nothing for a withheld commitment; the next seller CREATE is refused and the retained publish branch sends nothing; a header on discovery, the context challenge or a signed read refuses explicit_resume_mismatch before any work, and a header on a cached replay, a read-only recovery, a proposal or a bundle request is ignored, unverified and unconsumed', RESUME_TEST, async (t) => {
@@ -611,7 +672,7 @@ test('a verified commitment resume action over a retained intent whose signature
   const row = { stage: 'intent', input: { artifactKind: 'FinalityCommitmentRecord', writer: 'TEST-claim', logicalAddress: address } };
   const anchor = {
     kinds: new Set(['FinalityCommitmentRecord']), signRpc: () => 'TEST-signature', claim: 'TEST-claim', owner: 'TEST-owner', pins: {},
-    keyFor: () => 'TEST-key', journal: { get: async () => row }, underPublicationLocks: (_address, work) => work(),
+    keyFor: () => 'TEST-key', journal: { get: async () => row }, underPublicationLocks: (_address, work) => work(), approvalQueue: (work) => work(),
     authorizeRetained: touched('authorizeRetained', () => undefined), retainedValidInVetMode: touched('retainedValidInVetMode', () => true),
     signedNothing: touched('signedNothing', async () => true), qualify: touched('qualify', async () => undefined),
     withheldReopen: { eligibility: touched('eligibility', async () => ({ status: 'never-transmitted' })), register: touched('register', () => ({})), reopen: touched('reopen', async () => ({})) },

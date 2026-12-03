@@ -752,8 +752,11 @@ protects it from one client. Put a proxy with a per-client limiter in front of t
   transaction once, and only when the client's dispatch history shows that no
   earlier attempt could have reached the node (`never-transmitted`); anything
   else refuses `resume_not_eligible` with the history's classification as
-  `eligibility`. The resume signs nothing and asks no approval: the operator
-  approved these exact bytes before the withheld attempt's pass. Each attempt
+  `eligibility`. The resume signs nothing, but the operator's approval of these
+  exact bytes ended with the withheld attempt's pass and only names the request:
+  the resume asks for a new approval of it (a new `APPROVE` or policy decision in
+  the ledger) and without one refuses `approval_required`, with nothing
+  registered or sent. Each attempt
   checks the node qualification, the operator's stop and the purchase hold
   again. The resume then applies the publisher's own authenticated receipt and
   fresh readback checks, in both approval modes. A repeated resume refuses
@@ -771,9 +774,14 @@ protects it from one client. Put a proxy with a per-client limiter in front of t
   or with an `explicit_resume_refused:` message (nothing registered); `503
   operation_uncertain` after registration; `401 explicit_resume_invalid`; `409
   explicit_resume_mismatch` on discovery, the challenge or a signed read. Other routes
-  ignore it. No new approval is asked, but an `APPROVE` or policy sign line must match the
-  signed CREATE and fees (else `approval_bytes_mismatch`); in policy mode the reopen's
-  confirmation refuses a job CREATE, answering `503 operation_uncertain` with nothing sent.
+  ignore it. An `APPROVE` or policy sign line must match the signed CREATE and fees (else
+  `approval_bytes_mismatch`) but only names the request: the resume asks for a new approval of
+  it (a new `APPROVE` or policy decision in the ledger), and without one answers `503
+  seller_stopped` with cause `approval_required`, nothing registered.
+  Startup and resume reconcile open policy approvals against authenticated
+  inclusion of their retained CREATE's hash. Inclusion records one spent
+  completion, including after a crash before the send's completion was saved;
+  unreadable or uncertain inclusion keeps the approval held. Recovery sends nothing.
 - Without the next option, a Deliverable CREATE the capability signed but did
   not broadcast (or that the node dropped) reads back as a plain absence, and the
   order stays held: only the capability's own journal could send it again.
