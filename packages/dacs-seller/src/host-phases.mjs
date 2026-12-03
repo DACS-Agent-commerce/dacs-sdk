@@ -7,17 +7,22 @@ const deadlineInvalid = () => new TypeError('deadlineMs must be a positive integ
 const notSettledBy = (pending) => Object.assign(new Error('owned work did not settle by the deadline'), { name: 'TimeoutError', pending: Object.freeze(pending) });
 
 /**
- * Returns `{ own(ownership), phase(), markStartFailed(), serve(hooks) }` for one start over `dataDirectory`, the host's effect `gate`
- * (createHostEffectGate) and `writers` (createOwnedWork), where registered stops and the host's own background work are tracked.
+ * Returns `{ own(ownership), phase(), markStartFailed(), abortForStartup(), finish(deadline), serve(hooks) }` for one start over
+ * `dataDirectory`, the host's effect `gate` (createHostEffectGate) and `writers` (createOwnedWork), where registered stops, startup
+ * steps and the host's own background work are tracked.
  * - `own(ownership)` keeps createHostOwnership's controller and returns its lease extended to a frozen `{ ...lease, register(close,
  *   settled, { stop }), signal, manualApprovalSignal, stopCheck, assertLocalEffectAdmission }`: `signal` aborts at `closed`,
  *   `manualApprovalSignal` at drain and with `signal`, and the last two are the gate's. `register` throws TypeError('register stop
  *   must be a function') for a malformed `stop`, before registering; a `stop` is called once at `closed` (at once after it).
- * - `phase()` is `running`, `draining` or `closed`; `markStartFailed()` enters `closed` for a failed start, without the gate.
+ * - `phase()` is `running`, `draining` or `closed`; `markStartFailed()` and `abortForStartup()` enter `closed` for a failed or an
+ *   aborted start, without the gate.
+ * - `finish(deadline)` ends the connections that owe nothing (once `serve` gave it the hook), then waits within `deadline` for the
+ *   writers, the requests and the controller's release, skipping the last two while no controller was kept. It resolves `{ settled: true }` or `{ settled: false, cause, pending }`: a TimeoutError whose `pending` names
+ *   what still ran, a stop's own error (`pending` `['stop']`) or the controller's cleanup AggregateError with its own `pending`.
  * - `serve(hooks)`, once the host listens, returns `{ drain(), close(options), idle({ deadlineMs }) }`.
  */
 export function createHostPhases({ dataDirectory, gate, writers }) {
-  let phase = 'running', ownership = null, stopsCalled = false;
+  let phase = 'running', ownership = null, stopsCalled = false, endIdle = () => {};
   const stops = [], closing = new AbortController(), approvals = new AbortController();
   const callStop = (stop) => writers.track('stop', Promise.resolve().then(stop));
   const enterClosed = () => {
@@ -39,13 +44,35 @@ export function createHostPhases({ dataDirectory, gate, writers }) {
       assertLocalEffectAdmission: gate.assertLocalEffectAdmission });
   };
 
+  const unsettled = (cause, pending) => ({ settled: false, cause, pending });
+  const finish = async (deadline) => {
+    endIdle();
+    const writersSettled = await writers.settled(deadline);
+    // Without a controller no lock was taken, so nothing was served and nothing is released.
+    const requests = ownership === null ? { timedOut: false } : await withinDeadline(ownership.settled(), deadline);
+    if (!writersSettled || requests.timedOut) {
+      const cause = notSettledBy([...writers.pending(), ...(requests.timedOut ? ['request'] : [])]);
+      return unsettled(cause, cause.pending);
+    }
+    const stopFailure = writers.failures().find((failure) => failure.name === 'stop');
+    if (stopFailure !== undefined) return unsettled(stopFailure.cause, Object.freeze(['stop']));
+    if (ownership === null) return { settled: true };
+    const released = await withinDeadline(ownership.release(), deadline);
+    if (released.timedOut) {
+      const cause = notSettledBy(['closer', 'state-lock']);
+      return unsettled(cause, cause.pending);
+    }
+    return 'error' in released ? unsettled(released.error, released.error.pending) : { settled: true };
+  };
+
   // The hooks are the host's: `markDraining()` signs discovery again, `endApprovalWaits()` ends the wallet session's approval waits,
   // `endUnstarted()`/`endIdle()` end connections that owe nothing, `servingWindow()` waits for the first idle moment or one request
   // deadline and sets the request gate, `setClosingGate()` sets it at once, `stopSweep()` stops the periodic sweep, `stopAccepting()`
   // stops the listener and returns the server's close, and `backgroundWork()` stops new provider steps and returns the wait for the
   // host's own work.
-  const serve = ({ markDraining, endApprovalWaits, endUnstarted, endIdle, servingWindow, setClosingGate, stopSweep, stopAccepting, backgroundWork }) => {
+  const serve = ({ markDraining, endApprovalWaits, endUnstarted, endIdle: endIdleConnections, servingWindow, setClosingGate, stopSweep, stopAccepting, backgroundWork }) => {
     let drained = null, closed = null;
+    endIdle = endIdleConnections;
     /** `running` to `draining`; resolves once discovery is signed again, or rejects with its error. Later calls get the first promise. */
     const startDrain = (endNow) => {
       if (drained !== null) return drained;
@@ -66,18 +93,6 @@ export function createHostPhases({ dataDirectory, gate, writers }) {
       if (!isDeadlineMs(deadlineMs)) throw deadlineInvalid();
       const deadline = startDeadline(deadlineMs);
       return withinDeadline(ownership.settled(), deadline).then((outcome) => { deadline.cancel(); return !outcome.timedOut; });
-    };
-    // The writers, the requests, then the controller's release, within `deadline`; resolves { settled, cause }.
-    const finish = async (deadline) => {
-      endIdle();
-      const writersSettled = await writers.settled(deadline);
-      const requests = await withinDeadline(ownership.settled(), deadline);
-      if (!writersSettled || requests.timedOut) return { settled: false, cause: notSettledBy([...writers.pending(), ...(requests.timedOut ? ['request'] : [])]) };
-      const stopFailure = writers.failures().find((failure) => failure.name === 'stop');
-      if (stopFailure !== undefined) return { settled: false, cause: stopFailure.cause };
-      const released = await withinDeadline(ownership.release(), deadline);
-      if (released.timedOut) return { settled: false, cause: notSettledBy(['closer', 'state-lock']) };
-      return 'error' in released ? { settled: false, cause: released.error } : { settled: true };
     };
     const closeWithin = async (deadlineMs) => {
       // Before any await: an approval the operator has not answered ends, no new payment-evidence signature is made and the sweep stops.
@@ -114,5 +129,5 @@ export function createHostPhases({ dataDirectory, gate, writers }) {
     };
     return Object.freeze({ drain, close, idle });
   };
-  return Object.freeze({ own, phase: () => phase, markStartFailed: enterClosed, serve });
+  return Object.freeze({ own, phase: () => phase, markStartFailed: enterClosed, abortForStartup: enterClosed, finish, serve });
 }

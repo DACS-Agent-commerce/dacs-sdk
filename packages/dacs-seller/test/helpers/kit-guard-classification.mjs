@@ -137,6 +137,7 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
   'src/host-effect-gate.mjs': { effect: {}, pure: ['createHostEffectGate'] },
   'src/host-owned-work.mjs': { effect: {}, pure: ['createOwnedWork', 'isDeadlineMs', 'startDeadline', 'withinDeadline'] },
   'src/host-phases.mjs': { effect: {}, pure: ['createHostPhases'] },
+  'src/host-startup-abort.mjs': { effect: {}, pure: ['watchStartupAbort'] },
   'src/host.mjs': { effect: { startSellerHost: ['startSellerHost'] }, pure: [] },
   'src/journal-directory-state.mjs': { effect: {}, pure: ['wireJournalState'] },
   'src/kill-switch.mjs': { effect: {}, pure: ['createStopCheck', 'killState', 'readStopPredicate'] },
@@ -234,7 +235,7 @@ export const RETURNED_CLASSIFICATION = Object.freeze({
   'src/readiness.mjs#createHostReadiness': { role: [], effect: {}, pure: ['current'] },
   'src/host-effect-gate.mjs#createHostEffectGate': { role: [], effect: {}, pure: ['assertLocalEffectAdmission', 'close', 'stopCheck'] },
   'src/host-owned-work.mjs#createOwnedWork': { role: [], effect: {}, pure: ['failures', 'pending', 'settled', 'track'] },
-  'src/host-phases.mjs#createHostPhases': { role: [], effect: {}, pure: ['markStartFailed', 'own', 'phase', 'serve'] },
+  'src/host-phases.mjs#createHostPhases': { role: [], effect: {}, pure: ['abortForStartup', 'finish', 'markStartFailed', 'own', 'phase', 'serve'] },
   // `journal` is the journal's data handle; only `current` is a function.
   'src/journal-directory-state.mjs#wireJournalState': { role: [], effect: {}, pure: ['current'] },
   // A ready document is signed only through the read-only role; times() and close() sign nothing.

@@ -12,6 +12,9 @@
 // - `close-unsettled`: the factory registers work that ignores cancellation (it ends, and writes `TEST-late-write` into the data
 //   directory, only once the file named by the fourth argument exists); the host closes with a 200 ms deadline and the child reports
 //   `closed` with the outcome and then stays alive until it is killed.
+// - `abort-unsettled`: a start with a 200 ms abort deadline whose factory reports `factory`, aborts the start and ignores that until
+//   the file named by the fourth argument exists; then it writes `TEST-late-write` into the data directory and registers a resource.
+//   The child reports `unsettled` with the start's error and then stays alive until it is killed.
 // The test starts this process with `--import` of count-database-opens.mjs; this is the same module instance.
 import { databaseOpens } from './count-database-opens.mjs';
 import { createInterface } from 'node:readline';
@@ -74,6 +77,20 @@ if (role === 'factory-hold') {
   const host = await f.start({ dataDirectory });
   const outcome = await host.close({ deadlineMs: 200 });
   report({ event: 'closed', settled: outcome.settled, name: outcome.cause?.name, pending: outcome.cause?.pending, lockPresent: existsSync(join(dataDirectory, SELLER_STATE_LOCK_FILE)) });
+  await never();
+} else if (role === 'abort-unsettled') {
+  const goFile = process.argv[4], controller = new AbortController();
+  const ignoring = () => new Promise((resolve) => { const poll = setInterval(() => { if (existsSync(goFile)) { clearInterval(poll); resolve(); } }, 20); });
+  const startAborting = (options) => startSellerHost({ ...options, signal: controller.signal, abortDeadlineMs: 200 });
+  const f = await contextHostFixture(childTest, { startHost: withFactory(startAborting, async (lease) => {
+    report({ event: 'factory' });
+    controller.abort();
+    await ignoring();
+    writeFileSync(join(dataDirectory, 'TEST-late-write'), '');
+    lease.register(() => {});
+  }) });
+  const error = await f.start({ dataDirectory }).then(() => null, (failure) => failure);
+  report({ event: 'unsettled', code: error?.code, causeCode: error?.cause?.code, pending: error?.pending, lockPresent: existsSync(join(dataDirectory, SELLER_STATE_LOCK_FILE)) });
   await never();
 } else if (role === 'answer-then-pause') {
   const spied = await importSpiedHost();

@@ -261,7 +261,8 @@ const host = await startSellerHost({
 // A buyer gets its challenge from the host's signed challenge route and presents it on the context route.
 ```
 
-`startSellerHost` takes two options. `dataDirectory` is checked and locked first: a second host on the same
+`startSellerHost` takes two options, and two optional ones for cancelling the start (see
+[What the host does and does not do](#what-the-host-does-and-does-not-do)). `dataDirectory` is checked and locked first: a second host on the same
 directory is refused `seller_state_locked`, and its factory never runs. Then the host calls
 `buildCapabilities(lease)` once, with the frozen lease `{ dataDirectory, register(close, settled, { stop }), sellerSessions,
 admissionBuyerForJob(jobId), admissionBuyerLookupReady(), signal, manualApprovalSignal, stopCheck, assertLocalEffectAdmission }`. Build every
@@ -681,6 +682,12 @@ must send the public `Host`, or it is answered 421.
 
 ## What the host does and does not do
 
+- A start can be cancelled. Pass an `AbortSignal` as `signal` with `abortDeadlineMs`, a positive whole number of milliseconds;
+  either one alone is refused with a TypeError before the lock. When the signal aborts, the start stops at its next step, refuses
+  every effect and request, and closes what it opened, newest first, waiting up to `abortDeadlineMs` for work it started. It then
+  rejects `host_start_aborted`, with the signal's reason as `cause`. If that work has not ended by the deadline, or a closer fails,
+  it rejects `host_start_unsettled` instead and keeps the state lock. The process that gets it must end before another start can
+  take the state over. A signal that aborts after the start returned changes nothing; stop that host with `drain()` and `close()`.
 - It stops every effect while an entry named `KILL` exists in the data directory
   (`<dataDirectory>/KILL`; any entry type, contents never read). Effect signatures and
   transmissions, challenge issuance and attempts, read-time CREATE resends, sweep row
