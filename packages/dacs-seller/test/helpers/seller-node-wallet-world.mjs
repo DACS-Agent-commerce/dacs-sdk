@@ -166,6 +166,29 @@ export async function spyTransactionSignatures(mocker, onSigned = () => {}, { on
   return signatures;
 }
 
+/**
+ * Records the RPC-authentication signatures (`signMessage(..., { raw: true })`) of every Node composition built after the call,
+ * through `mocker`: the result lists each signature's value in the order they were made. `onSigned(value)` runs after each one.
+ */
+export async function spyRpcSignatures(mocker, onSigned = () => {}) {
+  const { Demos } = await (await import('../../../dacs-client/src/wallet/node-demos-loading.mjs')).loadNodeDemos();
+  const spied = new WeakSet(), signatures = [], connectWallet = Demos.prototype.connectWallet;
+  mocker.method(Demos.prototype, 'connectWallet', function spyConnectWallet(...args) {
+    const prototype = Object.getPrototypeOf(this);
+    if (prototype !== Demos.prototype && !spied.has(prototype)) {
+      spied.add(prototype);
+      const signMessage = prototype.signMessage;
+      mocker.method(prototype, 'signMessage', async function spySignMessage(message, options) {
+        const answer = await Reflect.apply(signMessage, this, [message, options]);
+        if (options?.raw === true) { signatures.push(answer.data); onSigned(answer.data); }
+        return answer;
+      });
+    }
+    return Reflect.apply(connectWallet, this, args);
+  });
+  return signatures;
+}
+
 /** Answers `message` (a nodeCall message or an execute stage) with `respond(row)` and lets every other request through. */
 export const replyTo = (node, message, respond) => { node.reply = row => ((row.body?.params[0].message || row.body?.params[0].extra) === message ? respond(row) : undefined); };
 export const jsonResponse = answer;

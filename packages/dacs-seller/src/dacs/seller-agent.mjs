@@ -1576,12 +1576,10 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     return value?.jobId === session.jobId && value.agreementHash === contentHash(session.agreement) && value.settlementId === settlementId && reportProblem(value) === null;
   }
 
-  // The expiry of the job's current fulfilment lease when it has not ended and is `fence`'s (with a null fence, the lease of the runner
-  // calling now, which holds it), else null.
+  // The expiry of the job's current fulfilment lease when it has not ended and is `fence`'s, else null.
   async function fulfilmentFenceUntil(fence, jobId) {
     const loaded = await fulfilmentStore.load(jobId), lease = loaded.status === 'ok' ? loaded.record.lease : null;
-    const ours = fence === null || (lease?.owner === fence.owner && lease.generation === fence.generation);
-    return ours && lease?.expiresAt > now() ? lease.expiresAt : null;
+    return lease?.owner === fence.owner && lease.generation === fence.generation && lease.expiresAt > now() ? lease.expiresAt : null;
   }
   async function validCurrentFulfilmentFence(fence, jobId) {
     return (await fulfilmentFenceUntil(fence, jobId)) !== null;
@@ -1721,13 +1719,12 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     const request = { agreementRef: agreement.ref, agreementHash: agreement.contentHash, commitmentRef: agreement.commitment.ref,
       deliveryPhaseIndex: protocolSupport(listing).phases.delivery, paymentPermitId: work.intake.permitId };
     const deliveryBinding = (fulfilmentId) => nativeDeliveryBinding(session,work,fulfilmentId);
-    // With an unused payments resume, sends the withheld Deliverable CREATE once under the Deliverable's pass, only until the runner's
-    // lease (`fence`'s, or the current one with a null fence) ends as it was read here: a later heartbeat never extends it. Resolves
-    // null to go on to the readback, or the runner's indeterminate answer when the resume was refused or failed. The error is kept on
-    // the hand-off for the route to answer, before the runner's answer could replace the retained reconciliation that lets a later
-    // explicit resume reach this hook again.
+    // With an unused payments resume and a job that holds a withheld Deliverable, sends that CREATE once under the Deliverable's pass, only until the runner's
+    // lease (`fence`'s) ends as it was read here: a later heartbeat never extends it. Resolves null to go on to the readback, or the
+    // runner's indeterminate answer when the resume was refused or failed, which keeps the submission's intent for a later explicit
+    // resume. The error is kept on the hand-off for the route to answer.
     const resumeWithheldDeliverable = async (fulfilmentId, fence) => {
-      if (!unusedResumeFor(PAYMENT_PATHS)) return null;
+      if (!unusedResumeFor(PAYMENT_PATHS) || !(await withheldKind(session.jobId, 'Deliverable'))) return null;
       const until = await fulfilmentFenceUntil(fence, session.jobId), binding = deliveryBinding(fulfilmentId);
       const pass = jobCreatePass(session.jobId, canonicalize(binding), (current) => current.deliveryAdapter && canonicalize(current.deliveryAdapter.deliveryBinding)).currentAuthorization;
       const currentAuthorization = () => { if (!(now() < until)) throw new SellerAgentError('fulfilment_fence_expired', 'the fulfilment lease this resume was admitted under has ended', 503); return pass(); };
@@ -1814,9 +1811,9 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
         persist(session);return answer;
       },
       reconcileDelivery: async (input) => {
-        // An ambiguous submission is reconciled here: an explicit resume sends its withheld CREATE before the readback below.
-        const resumeRefused=await resumeWithheldDeliverable(input.fulfilmentId,null);
-        if(resumeRefused)return resumeRefused;
+        // A withheld Deliverable was never transmitted. With an explicit resume this read sends nothing and answers that absence, so
+        // the runner goes on to its submission, whose fenced reconciliation (reconcileDeliverySubmission) alone sends it.
+        if(unusedResumeFor(PAYMENT_PATHS)&&await withheldKind(session.jobId,'Deliverable'))return{status:'absent',reason:'the withheld Deliverable CREATE was never transmitted'};
         const report=deliveryReport(session,work.intake.settlementId);
         const binding=deliveryBinding(input.fulfilmentId);
         let answer;
