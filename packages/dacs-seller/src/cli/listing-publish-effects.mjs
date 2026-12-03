@@ -43,8 +43,8 @@ export function earlyPublicationRunning(dataDirectory) {
   return true;
 }
 
-// The command's stop check inside a pass, its `currentAuthorization` and local admission hook: KILL in `dataDirectory`
-// refuses the plain seller_stopped, a command stop the marked one; otherwise true.
+// The command's stop check inside a pass, its `currentAuthorization`: KILL in `dataDirectory` refuses the plain seller_stopped,
+// a command stop the marked one; otherwise true.
 function passRunning(dataDirectory) {
   return () => {
     if (killState(dataDirectory).present) throw new WireError('seller_stopped', 503);
@@ -158,7 +158,10 @@ export async function openListingPublication({ dataDirectory, config, expectedCl
     const publicationRunning = passRunning(dataDirectory);
     const stopped = stopAdapter(dataDirectory, isStopped, () => { throw operatorStopRefusal(); });
     const stopCheck = stopAdapter(dataDirectory, isStopped, () => false);
-    const { session } = await stages.finalize({ dataDirectory, stopped, stopCheck, assertLocalEffectAdmission: publicationRunning, stateLock, now });
+    // The local hook refuses only the command's own stop, and never while KILL is present: KILL is left to the stop reads and the
+    // pass's current authorization, which refuse it plainly, so it is recorded where the boundaries record it.
+    const assertLocalEffectAdmission = () => { earlyPublicationRunning(dataDirectory); };
+    const { session } = await stages.finalize({ dataDirectory, stopped, stopCheck, assertLocalEffectAdmission, stateLock, now });
     const publisher = createDevnetDemoListingPublisher({ anchor: port.artifactAnchor, runCreate: port.runCreate, reader, currentAuthorization: publicationRunning,
       earlyCheck: () => earlyPublicationRunning(dataDirectory), sign: storedListingSigner({ dataDirectory, listingId, key }), loadRailResolution,
       scanOwnListings: (prefix) => historyScanner({ owner: addressForClaim(key.claim), prefix }) });
