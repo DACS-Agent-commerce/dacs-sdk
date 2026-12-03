@@ -41,20 +41,22 @@ export function createHostPhases({ dataDirectory, gate, writers }) {
 
   // The hooks are the host's: `markDraining()` signs discovery again, `endApprovalWaits()` ends the wallet session's approval waits,
   // `endUnstarted()`/`endIdle()` end connections that owe nothing, `servingWindow()` waits for the first idle moment or one request
-  // deadline and sets the request gate, `setClosingGate()` sets it at once, `stopAccepting()` stops the sweep and the listener and
-  // returns the server's close, and `backgroundWork()` stops new provider steps and returns the wait for the host's own work.
-  const serve = ({ markDraining, endApprovalWaits, endUnstarted, endIdle, servingWindow, setClosingGate, stopAccepting, backgroundWork }) => {
+  // deadline and sets the request gate, `setClosingGate()` sets it at once, `stopSweep()` stops the periodic sweep, `stopAccepting()`
+  // stops the listener and returns the server's close, and `backgroundWork()` stops new provider steps and returns the wait for the
+  // host's own work.
+  const serve = ({ markDraining, endApprovalWaits, endUnstarted, endIdle, servingWindow, setClosingGate, stopSweep, stopAccepting, backgroundWork }) => {
     let drained = null, closed = null;
     /** `running` to `draining`; resolves once discovery is signed again, or rejects with its error. Later calls get the first promise. */
-    const drain = () => {
+    const startDrain = (endNow) => {
       if (drained !== null) return drained;
       if (phase === 'closed') return Promise.resolve();
       phase = 'draining';
       approvals.abort();
-      endUnstarted();
+      if (endNow) endUnstarted();
       drained = Promise.resolve().then(markDraining).then(() => {});
       return drained;
     };
+    const drain = () => startDrain(true);
     /**
      * Resolves true once the tracked requests settled (work they start included), false when `deadlineMs` passes first; never
      * rejects, closes nothing. Throws the deadline TypeError synchronously unless `deadlineMs` is a positive safe integer up to
@@ -78,11 +80,14 @@ export function createHostPhases({ dataDirectory, gate, writers }) {
       return 'error' in released ? { settled: false, cause: released.error } : { settled: true };
     };
     const closeWithin = async (deadlineMs) => {
-      // Before any await: an approval the operator has not answered ends, and no new payment-evidence signature is made.
+      // Before any await: an approval the operator has not answered ends, no new payment-evidence signature is made and the sweep stops.
       endApprovalWaits();
+      // No new sweep starts once close is called, including while the serving window is open.
+      stopSweep();
       const deadline = startDeadline(deadlineMs);
       try {
-        const draining = drain(), window = deadlineMs === null ? servingWindow() : null;
+        // A close with no deadline leaves a connection whose request is still arriving to the serving window; closing the server ends it.
+        const draining = startDrain(deadlineMs !== null), window = deadlineMs === null ? servingWindow() : null;
         await withinDeadline(draining, deadline);
         if (window === null) setClosingGate(); else await window;
         writers.track('connections', stopAccepting());

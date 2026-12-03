@@ -561,3 +561,28 @@ test("a Demos whose crypto cannot be put behind the class accessor (a non-config
     assert.deepEqual(signs, [], `${name}: no inner signature`);
   }
 });
+
+test("the host's local admission refuses a request before it is marked dispatched: not_dispatched for a request whose attempt sent nothing, dispatched_no_ack only after the node was already sent a request of its attempt, and nothing is sent after the refusal", async t => {
+  const hostClosed = () => Object.assign(new Error('TEST the host closed'), { code: 'seller_stopped', reason: 'host-closed' });
+  // Runs one signature, confirmation and broadcast; the host's admission refuses at its first call once `refuseWhen(node)` holds.
+  const run = async refuseWhen => {
+    let w, seen = null;
+    w = await qualifiedWorld(t, () => {}, { assertLocalEffectAdmission: () => { if (seen === null && refuseWhen(w.node)) { seen = w.node.calls.length; throw hostClosed(); } } });
+    const result = await (await openPass(w)).run(() => w.send());
+    return { w, result, seen, stage: causesOf(w, result).find(error => error.stage)?.stage };
+  };
+  const control = await run(() => false);
+  assert.equal(control.result.success, true, 'the control signs and sends');
+  const buyer = await gateWorld(t, { seller: false });
+  assert.equal((await (await openPass(buyer)).run(() => buyer.send())).success, true, 'the buyer composition, which has no host admission, sends as before');
+  const afterFirstRead = await run(node => node.calls.length === 1);
+  const afterTenReads = await run(node => node.calls.length === 10);
+  for (const [name, refused] of [['after the first node request', afterFirstRead], ['after the tenth node request', afterTenReads]]) {
+    assert.notEqual(refused.result.success, true, name);
+    assert.ok(refused.seen !== null, `${name}: the host's admission refused`);
+    assert.ok(causesOf(refused.w, refused.result).some(error => error.reason === 'host-closed'), `${name}: the refusal carries the host-closed reason`);
+    assert.equal(refused.w.node.calls.length, refused.seen, `${name}: no node request after the refusal`);
+  }
+  assert.equal(afterFirstRead.stage, 'not_dispatched', 'a request refused before its attempt sent anything is not dispatched');
+  assert.equal(afterTenReads.stage, 'dispatched_no_ack', 'a request refused after the node was sent a request of its attempt is dispatched without an acknowledgement');
+});
