@@ -103,6 +103,9 @@ export { createKeylessPurchaseSource } from './keyless-purchase-source.mjs';
 /** The keyless read-only settlement source the native payment evidence consumer reads; see `keyless-evidence-source.mjs`. */
 export { createKeylessEvidenceSource } from './keyless-evidence-source.mjs';
 
+/** The seller's read-only reader of a buyer's Agreement over a caller's SR-2 reader; see `seller-sr2-agreement-consumer.mjs`. */
+export { createSellerSr2AgreementAnchor } from '../dacs/seller-sr2-agreement-consumer.mjs';
+
 // `approveAhead`, `approveSendAhead`, `signCreate` and `broadcast` are active: each call refuses profile_not_admitted while held and checks the binding before it runs.
 // The two reads are passive and keep working while held.
 function createHeldAdapter(admission, adapter) {
