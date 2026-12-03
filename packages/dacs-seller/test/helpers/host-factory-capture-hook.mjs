@@ -14,8 +14,8 @@ export async function initialize(data) {
 const EDITS = [
   ['const { dataDirectory, buildCapabilities } = admitStartOptions(options);',
     '(globalThis.hostStartCalls ??= []).push(true);\n  const { dataDirectory, buildCapabilities } = admitStartOptions(options);'],
-  ['const result = await buildCapabilities(ownership.lease(dataDirectory));',
-    'const lease = ownership.lease(dataDirectory);\n    (globalThis.hostFactoryLeases ??= []).push(lease);\n    const result = await buildCapabilities(lease);\n    (globalThis.hostFactoryResults ??= []).push(result);'],
+  ['const result = await buildCapabilities(lease);',
+    '(globalThis.hostFactoryLeases ??= []).push(lease);\n    const result = await buildCapabilities(lease);\n    (globalThis.hostFactoryResults ??= []).push(result);'],
 ];
 
 /** Serves the listed host module with its records; every other module loads unchanged. Throws if an edit's text is not found once. */
