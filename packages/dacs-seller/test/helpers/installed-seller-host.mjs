@@ -275,14 +275,22 @@ if (readmeMode) {
     createArtifactAnchor: () => ({ ...doubles.artifactAnchor, close() {} }), createExampleWalletSession: () => walletSession(),
   });
   // Runs `source` as a module beside the installed packages, on a fresh data directory, and returns its exports.
+  // With `throughShim` false the source runs with its own package import, byte for byte.
   let runs = 0;
-  const runExample = async (source, directory) => {
+  const runExample = async (source, directory, throughShim = true) => {
     globalThis.dataDirectory = directory;
     const file = join(process.cwd(), `readme-example-${++runs}.mjs`);
-    writeFileSync(file, source.replace(`from '@kynesyslabs/dacs-seller';`, `from './readme-seller-shim.mjs';`));
+    writeFileSync(file, throughShim ? source.replace(`from '@kynesyslabs/dacs-seller';`, `from './readme-seller-shim.mjs';`) : source);
     try { return await import(pathToFileURL(file).href); } finally { rmSync(file, { force: true }); }
   };
   const freshDirectory = () => realpathSync(mkdtempSync(join(tmpdir(), 'dacs-seller-readme-')));
+  // First the example exactly as the README prints it, with only an export appended to reach its host.
+  const unchangedDirectory = freshDirectory();
+  const { host: unchangedHost } = await runExample(`${example}\nexport { host };\n`, unchangedDirectory, false);
+  const unchangedRun = { url: typeof unchangedHost.url === 'string', locked: existsSync(join(unchangedDirectory, 'seller-state.lock')) };
+  await unchangedHost.close();
+  unchangedRun.closed = !existsSync(join(unchangedDirectory, 'seller-state.lock'));
+  rmSync(unchangedDirectory, { recursive: true, force: true });
   const started = freshDirectory();
   const { host } = await runExample(`${example}\nexport { host };\n`, started);
   const running = { url: typeof host.url === 'string', publicOrigin: host.publicOrigin, locked: existsSync(join(started, 'seller-state.lock')) };
@@ -305,7 +313,7 @@ if (readmeMode) {
   try { await runExample(oldForm, old); } catch (error) { refusedCode = error.code ?? `${error.name}: ${error.message}`; }
   for (const close of closers.reverse()) close();
   rmSync(shim, { force: true });
-  out.readme = { ...running, buyerAccess, closed: !existsSync(join(started, 'seller-state.lock')), oldFormRefusal: refusedCode, oldFormTouchedLock: existsSync(join(old, 'seller-state.lock')) };
+  out.readme = { unchangedRun, ...running, buyerAccess, closed: !existsSync(join(started, 'seller-state.lock')), oldFormRefusal: refusedCode, oldFormTouchedLock: existsSync(join(old, 'seller-state.lock')) };
   rmSync(started, { recursive: true, force: true });
   rmSync(old, { recursive: true, force: true });
   process.stdout.write(`${JSON.stringify(out.readme)}\n`);

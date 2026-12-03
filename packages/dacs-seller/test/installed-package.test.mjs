@@ -316,7 +316,7 @@ test('the README host API example block, extracted and run unchanged from the pa
   assert.equal(result.status, 0, `the README example run failed\n${result.stdout}\n${result.stderr}`);
   assert.doesNotMatch(result.stderr, /ERR_MODULE_NOT_FOUND/, 'every import in the README example names a module the package ships');
   const readme = JSON.parse(result.stdout.trim().split('\n').at(-1));
-  assert.deepEqual(readme, { url: true, publicOrigin: readme.publicOrigin, buyerAccess: { fromLease: true, readyWhileRunning: true, buyerOfUnknownJob: null, readyAfterClose: false, unknownRefusal: 'buyer_access_closed' }, locked: true, closed: true, oldFormRefusal: 'host_capability_factory_required', oldFormTouchedLock: false });
+  assert.deepEqual(readme, { unchangedRun: { url: true, locked: true, closed: true }, url: true, publicOrigin: readme.publicOrigin, buyerAccess: { fromLease: true, readyWhileRunning: true, buyerOfUnknownJob: null, readyAfterClose: false, unknownRefusal: 'buyer_access_closed' }, locked: true, closed: true, oldFormRefusal: 'host_capability_factory_required', oldFormTouchedLock: false });
   assert.equal(typeof readme.publicOrigin, 'string');
 });
 
