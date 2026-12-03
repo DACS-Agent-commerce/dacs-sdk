@@ -10,7 +10,7 @@ import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
 import { DACS_SELLER_DISCOVERY_PATH, DACS_SELLER_HTTP_PATHS as PATHS, signExplicitCreateResume, wireRequestHash } from '@kynesyslabs/dacs/wire';
 import { buyer } from './helpers/protocol-fixture.mjs';
 import { setPurchaseAdmission } from './helpers/seller-node-wallet-world.mjs';
-import { PAST_LEASE_MS, REOPEN_POINTS, assertRefusedBeforeRegister, assertWithheld, atReopen, forkResumeChild, resumeHostWorld, resumeJob, sharedFiles } from './helpers/seller-resume-host-world.mjs';
+import { PAST_LEASE_MS, REOPEN_POINTS, approvedLines, assertRefusedBeforeRegister, assertWithheld, atReopen, forkResumeChild, resumeHostWorld, resumeJob, sharedFiles } from './helpers/seller-resume-host-world.mjs';
 import { APPROVAL_LEDGER } from './helpers/seller-wallet-session-world.mjs';
 
 // The kit's modules load after the helpers, which set up the client's purchase admission first.
@@ -141,6 +141,32 @@ test('an explicit resume of a withheld Deliverable is sent only by the delivery 
   const records = Object.values(JSON.parse(readFileSync(fulfilmentFile(r, jobId), 'utf8')).checkpoints)
     .map(({ key, stage }) => `${key.replace(/:\d+$/, '')} ${stage}`).filter((entry) => /^seller:delivery(-reconciliation)? /.test(entry));
   assert.deepEqual(records.slice(0, 3), ['seller:delivery intent', 'seller:delivery outcome', 'seller:delivery-reconciliation intent']);
+});
+
+test('in manual approval mode, an explicit payments resume of a withheld Deliverable, and separately of withheld delivery SettlementEvidence, asks the operator to approve the retained bytes again: a declined approval answers 503 seller_stopped with cause approval_required and sends nothing, and an approved one sends the identical retained transaction once and records one new approved ledger line for those exact bytes', RESUME_TEST, async (t) => {
+  for (const [index, lane] of LANES.entries()) {
+    let operatorSays = true;
+    const r = await resumeHostWorld(t, { operator: async () => operatorSays });
+    const jobId = resumeJob(260 + index);
+    const { address, retained } = await withheldPayment(r, jobId, lane);
+    const [first, ...others] = approvedLines(r, address);
+    assert.deepEqual(others, [], `${lane.name}: the withheld attempt's own approval is the one recorded for its CREATE`);
+    operatorSays = false;
+    const before = r.effects();
+    const declined = await r.payment(jobId, { resume: true, address });
+    assert.deepEqual([declined.status, declined.body.error, declined.body.cause], [503, 'seller_stopped', 'approval_required'], `${lane.name}: ${JSON.stringify(declined.body)}`);
+    assert.deepEqual(r.effects(), before, `${lane.name}: nothing was confirmed or broadcast without a new approval`);
+    assert.equal(await r.eligibility(jobId, address), 'never-transmitted');
+    assert.equal(approvedLines(r, address).length, 1, `${lane.name}: the declined ask recorded no approval`);
+    operatorSays = true;
+    r.clock.advance(PAST_LEASE_MS);
+    await assertWithheld(r, jobId, await r.payment(jobId), address);
+    r.clock.advance(PAST_LEASE_MS);
+    await assertSentOnce(r, jobId, lane, await r.payment(jobId, { resume: true, address }), { address, retained, before: r.effects() });
+    const [, second, ...rest] = approvedLines(r, address);
+    assert.deepEqual(rest, [], `${lane.name}: one new approval was recorded`);
+    assert.deepEqual([second.requestBytes, second.approvalHash], [first.requestBytes, first.approvalHash], `${lane.name}: it approves the same exact bytes`);
+  }
 });
 
 test('for a withheld Deliverable, alter the recorded approved request\'s CREATE fields or debit while keeping its ledger hash valid; step 5b refuses approval_bytes_mismatch before registration, consumes the proof and broadcasts nothing; the matching approval passes', RESUME_TEST, async (t) => {

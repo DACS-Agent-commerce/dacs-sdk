@@ -327,6 +327,9 @@ export async function forkResumeChild(t, mode, { files, stateFile, reportFile },
 /** A canonical job id ending in the six-digit `suffix`. */
 export const resumeJob = (suffix) => `${JOB_STEM}${String(suffix).padStart(6, '0')}`;
 
+/** The approved lines of `r`'s approval ledger for the CREATE at the logical `address`, in ledger order. */
+export const approvedLines = (r, address) => r.approvals().filter((line) => line.decision === 'approved' && line.requestBytes && JSON.parse(line.requestBytes).content?.logicalAddress === address);
+
 /** Two points of a reopen pass, both after its capability was registered and before its broadcast: 'reopen' is the first node request
  * after the pass recorded its dispatch-started, and 'authority' the kit's final authority read of that pass, the getBlockByNumber
  * right after its last getNetworkInfo, which the pass awaits before its last check and the broadcast. */
