@@ -10,6 +10,7 @@ import { OperationError } from '../client-errors.mjs';
 import { assertPurchaseActionsAdmitted } from '../dacs/action-admission.mjs';
 import { registryOfWireWrapper } from '../dacs/keyless-brands.mjs';
 import { AUTHORITY_READ_DEADLINE_MS } from '../public-admission.mjs';
+import { operationMetadata } from './effect-history.mjs';
 
 const UINT = /^(0|[1-9][0-9]*)$/;
 const OPERATION_KINDS = new Set(['native', 'confirm', 'create', 'wire', 'signature']);
@@ -22,7 +23,6 @@ const STAGES = ['dispatch', 'confirm', 'recovery-confirm', 'recovery-dispatch'];
 const STAGE_RECORDS = ['started', 'withheld', 'acknowledged', 'unknown'];
 const HISTORY_STATES = new Set(['signed', 'signed-held', 'observed', ...STAGES.flatMap((stage) => STAGE_RECORDS.map((record) => `${stage}-${record}`))]);
 const STAGE_ANSWER_NOT_ACCEPTED = 'stage_answer_not_accepted';
-const OPERATION_FIELDS = ['operationId', 'lane', 'kind', 'paidWrite', 'debitOs', 'approvalRef', 'needsApproval', 'k1Rev', 'pinVersion'];
 const FIRST_PASS = 'p1';
 const systemClock = { now: () => performance.now(), setTimer: setTimeout, clearTimer: clearTimeout };
 
@@ -37,7 +37,6 @@ const passKey = (state, passId) => `${stageOf(state)}:${passId}`;
 const failureCode = (cause) => ({ code: typeof cause?.code === 'string' ? cause.code : 'effect_failed' });
 // The operation as the fee check reads it: the fees of the confirmed transaction replace the declared debit when the caller has it.
 const feeView = (operation, confirmedDebitOs) => (confirmedDebitOs === undefined ? operation : { ...operation, debitOs: confirmedDebitOs });
-const operationMetadata = (record) => Object.fromEntries(OPERATION_FIELDS.filter((field) => record[field] !== undefined).map((field) => [field, record[field]]));
 
 // A private copy of the operation as it is authorized and retained: later changes by the caller change nothing.
 function snapshotOperation(operation) {
