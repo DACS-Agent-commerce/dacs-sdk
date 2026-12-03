@@ -114,7 +114,21 @@ test('for a withheld Deliverable and delivery SettlementEvidence, an action mint
   }
 });
 
-test('for a withheld Deliverable, keep the authenticated retained input and approved request unchanged but change the current work so nativeDeliveryBinding has a different payloadHash with the same agreementHash; the anchor compares the full bindings, refuses explicit_resume_mismatch before registration, consumes the proof and broadcasts nothing; an unchanged binding passes', RESUME_TEST, async (t) => {
+test('a payments resume whose proof the buyer signed for another Agreement than the job\'s is refused over the real host, for a withheld Deliverable and for withheld delivery SettlementEvidence: explicit_resume_mismatch before the proof is used, nothing registered or sent; a proof for the job\'s own Agreement then broadcasts the retained transaction once', RESUME_TEST, async (t) => {
+  for (const [index, lane] of LANES.entries()) {
+    const r = await resumeHostWorld(t);
+    const jobId = resumeJob(265 + index);
+    const { address, retained } = await withheldPayment(r, jobId, lane);
+    const before = r.effects();
+    // The request is signed under the job's Agreement; only the proof's own signed Agreement hash names another one.
+    const answer = await r.payment(jobId, { resume: { agreementHash: 'e'.repeat(64) }, address });
+    await assertRefusedBeforeRegister(r, jobId, answer, 'explicit_resume_mismatch', before, { address, consumed: false });
+    r.clock.advance(PAST_LEASE_MS);
+    await assertSentOnce(r, jobId, lane, await r.payment(jobId, { resume: true, address }), { address, retained, before });
+  }
+});
+
+test('for a withheld Deliverable, the anchor compares the caller\'s whole delivery binding with the retained CREATE\'s: a binding with a different payloadHash and the same agreementHash refuses explicit_resume_mismatch before registration, consumes the proof and broadcasts nothing; an unchanged binding passes', RESUME_TEST, async (t) => {
   const [lane] = LANES, r = await resumeHostWorld(t), jobId = resumeJob(125);
   const { address, retained } = await withheldPayment(r, jobId, lane);
   const before = r.effects(), { expectedAgreementHash, expectedDeliveryBinding } = laneScope(r, jobId, lane, retained);
