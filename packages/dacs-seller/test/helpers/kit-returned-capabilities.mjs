@@ -88,6 +88,12 @@ import { createListingHistoryScanner } from '../../src/cli/listing-history-scan.
 import { buildSessionCapabilities } from '../../src/cli/testnet-capabilities.mjs';
 import { openVerifiedEnrollmentReader } from '../../src/devnet-demo/seller-enrollment-reader.mjs';
 import { createSellerEnrollmentSource } from '../../src/cli/seller-enrollment-source.mjs';
+import { parseSellerConfig } from '../../src/cli/config.mjs';
+import { createSellerApprovers } from '../../src/cli/seller-approvers.mjs';
+import { createSellerCapabilityFactory } from '../../src/cli/seller-composition.mjs';
+import { loadServiceProducer } from '../../src/cli/service-producer.mjs';
+import { completeConfig } from './listing-publish-world.mjs';
+import { fixtureListing } from '../fixtures/listings.mjs';
 import { sellerRecordsPurchaseResolver } from '../../src/devnet-demo/seller-purchase-source.mjs';
 import { testOnlyNodeKey, trustedNodeFor } from './enrollment-signing.mjs';
 import { storageWriteRpcSigner } from '../../src/devnet-demo/storage-write-recovery.mjs';
@@ -112,6 +118,9 @@ const journalOptions = (directory, name) => ({ path: join(directory, name), sign
  */
 // A hold over an approval attempt that recorded no request, with a stop check that answers false.
 const UNUSED_HOLD = Object.freeze({ requestText: '{"method":"sendTransaction"}', attempt: Object.freeze({ requests: [] }), stopped: () => false, settle: async () => {} });
+// A parsed seller.json complete for `start`, over `dataDirectory`.
+const startConfig = (dataDirectory) => parseSellerConfig(Buffer.from(JSON.stringify({ ...completeConfig(dataDirectory),
+  enrollmentAttestationKey: trustedNodeFor(testOnlyNodeKey()).publicKey, receiptFeeCeilings: { payFeeCeilingOs: '1', anchorFeeCeilingOs: '1' } })));
 
 export function capabilityBuilders(t) {
   const signer = { claim: seller.claim, sign: seller.signBytes };
@@ -274,6 +283,17 @@ export function capabilityBuilders(t) {
     ['src/devnet-demo/seller-node-wallet.mjs#createSellerNodeWallet', (w) => w.nodeWallet.wallet],
     ['src/cli/seller-enrollment-source.mjs#createSellerEnrollmentSource', (w) => onClose(createSellerEnrollmentSource({ endpoint: 'https://rpc.example.invalid/',
       transportAuthority: 'TEST-inventory', fetchImpl: never('a fetch'), claim: seller.claim, listingPin: w.context.pin, trustedNode: trustedNodeFor(testOnlyNodeKey()) }))],
+    ['src/cli/seller-composition.mjs#createSellerCapabilityFactory', () => createSellerCapabilityFactory(startConfig(directory()), { identity: {}, authorizeManual: never('the operator'),
+      now: never('now'), railAuthority: null, readDeploymentEvidence: never('readDeploymentEvidence'), enrollmentSourceFactory: never('enrollmentSourceFactory'), fetchImpl: never('a fetch') })],
+    ['src/cli/seller-approvers.mjs#createSellerApprovers', () => {
+      const dataDirectory = directory();
+      const approvers = createSellerApprovers({ config: startConfig(dataDirectory), dataDirectory, claim: seller.claim, listing: fixtureListing(seller, { now: 0 }),
+        buyerAccess: createOperatorBuyerAccess({ openBuyerAccess: true }), sellerSessions: { durableSessionOf: never('durableSessionOf') }, observePayment: never('observePayment'),
+        artifactAuthority: 'TEST-inventory', authorizeManual: never('the operator'), manualApprovalSignal: new AbortController().signal, now: () => 0 });
+      t.after(() => approvers.stop());
+      return approvers;
+    }],
+    ['src/cli/service-producer.mjs#loadServiceProducer', () => loadServiceProducer({ kind: 'fixed-text', text: 'TEST inventory text' }, seller.claim)],
     ['src/devnet-demo/seller-enrollment-reader.mjs#openVerifiedEnrollmentReader', (w) => onClose(openVerifiedEnrollmentReader({ endpoint: 'https://rpc.example.invalid/',
       transportAuthority: 'TEST-inventory', fetchImpl: never('a fetch'), claim: seller.claim, listingPin: w.context.pin, trustedNode: trustedNodeFor(testOnlyNodeKey()) }))],
     ['src/devnet-demo/seller-purchase-source.mjs#sellerRecordsPurchaseResolver', () => sellerRecordsPurchaseResolver({ sessionOf: () => null, buyerAccess: createOperatorBuyerAccess({ openBuyerAccess: false, custodyBuyer: seller.claim }),
