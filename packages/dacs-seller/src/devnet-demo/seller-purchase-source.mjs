@@ -81,7 +81,10 @@ async function freshPaymentReading(observePayment, projection, agreement, now) {
 /** Resolve snapshots asynchronously; observePayment must return a fresh {disposition,jobId,agreementHash,observedAt},
  * and a verified reading also its paymentTxRef (isPaymentTxRef). paymentObserved is true for verified, false for
  * authoritative absence, and null for indeterminate authority (including a verified reading without a valid
- * paymentTxRef); paymentTxRef is the verified transaction when paymentObserved is true, else null. sourceBinding and
+ * paymentTxRef); paymentTxRef is the verified transaction when paymentObserved is true, else null. Before the
+ * commitment (a signed Agreement but no stored Agreement and no commitment) paymentObserved is false without calling
+ * observePayment: the seller stores the Agreement with its finalized commitment and accepts no payment before it, so
+ * no payment can be accepted yet. sourceBinding and
  * the frozen verifiedAgreementBinding are both the retained signed Agreement CREATE's checked transport binding, or
  * both null (a draft, or no valid signed binding); without one, observePayment is not called and payment stays null. */
 export function sellerRecordsPurchaseResolver({sessionOf,buyerAccess,now,observePayment}){
@@ -104,6 +107,10 @@ export function sellerRecordsPurchaseResolver({sessionOf,buyerAccess,now,observe
       agreementHash:session.agreementHash??null,amountOs:amount===null?null:amount.toString(),paymentObserved:null,paymentTxRef:null,prePaymentOpen:null};
     // Without a valid signed binding there is no purchase authority to read a payment for.
     if(binding===null)return projection;
+    // The agent stores the Agreement only with its finalized commitment and accepts no payment before then, so a session
+    // with neither has authoritatively no payment. A commitment without its Agreement is not that state: it stays null.
+    if((session.agreement??null)===null&&(session.commitment??null)===null&&typeof projection.agreementHash==='string')
+      return Object.assign(projection,{paymentObserved:false,paymentTxRef:null});
     const payment=await freshPaymentReading(observePayment,projection,session.agreement,now);
     Object.assign(projection,{paymentObserved:payment?.observed??null,paymentTxRef:payment?.txRef??null});
     return projection;

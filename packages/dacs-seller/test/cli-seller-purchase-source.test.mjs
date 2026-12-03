@@ -8,9 +8,10 @@ import { demosNetworkBindingId } from '@kynesyslabs/dacs-client/node-wallet';
 import { commitmentFixture } from './helpers/commitment-fixture.mjs';
 import { buyer, JOB, NOW } from './helpers/protocol-fixture.mjs';
 import { fixtureRef, fixtureTxRef } from './helpers/local-anchor-fixture.mjs';
-import { sourceBinding } from './helpers/d5-policy-fixtures.mjs';
+import { address, artifactAuthority, deliveredHashFor, requestFor, sourceBinding } from './helpers/d5-policy-fixtures.mjs';
 
 const { sellerRecordsPurchaseResolver } = await import('../src/devnet-demo/seller-purchase-source.mjs');
+const { policyRefusal, SELLER_POLICY_DEFAULTS } = await import('../src/devnet-demo/operator-approval.mjs');
 
 const SETTLEMENT_PUBLICATION = Object.freeze({ policy: 'dacs-native-settlement-publication/v1', artifactKind: 'SettlementEvidence', phase: 'pay-dem',
   railId: 'demos-native:DEM', phaseIndex: 2, authority: 'TEST-buyer-settlement' });
@@ -34,23 +35,47 @@ function signedAgreementCreate(agreement, binding) {
 const buyerSigned = (projection) => projection?.hash === sha256Hex(JSON.stringify(projection.content))
   && projection.signature?.data === `0x${buyer.signBytes(Buffer.from(projection.hash)).toString('hex')}`;
 
-// A real agent that committed after authenticating and retaining the buyer's signed Agreement CREATE for `binding`, and the
-// shipped resolver over its durable session. `reads` counts payment observations.
-async function retainedWorld(t, binding) {
-  const f = await commitmentFixture(t), { agent, agreement } = await f.prepare();
+// The agent's Agreement read authenticates only a CREATE the buyer signed.
+function readOnlyBuyerSigned(f) {
   f.controls.read = (query) => {
     if (!buyerSigned(query.signedProjection)) return { disposition: 'rejected' };
     const row = f.controls.agreement;
     return { disposition: 'present', artifact: structuredClone(row.artifact), ref: fixtureRef(query.logicalAddress, contentHash(row.artifact)),
       native: { source: 'TEST-native-agreement', evidenceMode: 'TEST-writer-proof', nativeAddress: row.receipt.nativeAddress, txRef: fixtureTxRef(row.receipt) } };
   };
+}
+// The shipped resolver over `sessionOf`. `reads` counts payment observations, each an authoritative absence.
+function observedResolver(sessionOf) {
+  const reads = { count: 0 };
+  const resolve = sellerRecordsPurchaseResolver({ sessionOf, buyerAccess: () => ({ allowsWallet: () => true }), now: () => NOW,
+    observePayment: (query) => { reads.count += 1; return { disposition: 'absent', jobId: query.jobId, agreementHash: query.agreementHash, observedAt: query.observedAt }; } });
+  return { resolve, reads };
+}
+
+// A real agent that committed after authenticating and retaining the buyer's signed Agreement CREATE for `binding`, and the
+// shipped resolver over its durable session.
+async function retainedWorld(t, binding) {
+  const f = await commitmentFixture(t), { agent, agreement } = await f.prepare();
+  readOnlyBuyerSigned(f);
   const projection = signedAgreementCreate(agreement, binding);
   assert.equal((await agent.commit({ jobId: JOB, signedProjection: projection })).status, 'committed');
   assert.deepEqual(agent.durableSessionOf(JOB).agreementSignedProjection, projection, 'the agent retained the signed CREATE it authenticated');
-  const reads = { count: 0 };
-  const resolve = sellerRecordsPurchaseResolver({ sessionOf: (jobId) => agent.durableSessionOf(jobId), buyerAccess: () => ({ allowsWallet: () => true }), now: () => NOW,
-    observePayment: (query) => { reads.count += 1; return { disposition: 'absent', jobId: query.jobId, agreementHash: query.agreementHash, observedAt: query.observedAt }; } });
-  return { f, agent, agreement, resolve, reads };
+  return { f, agent, agreement, ...observedResolver((jobId) => agent.durableSessionOf(jobId)) };
+}
+
+// The durable session of a real agent while its commitment write is in flight, where the start factory's approver holds it:
+// the agent has authenticated and retained the buyer's signed Agreement CREATE for `binding`, and stores no Agreement or
+// commitment until the commitment is finalized.
+async function heldCommitmentSession(t, binding) {
+  const f = await commitmentFixture(t);
+  let agent, held;
+  f.native.publish = async () => { held = structuredClone(agent.durableSessionOf(JOB)); throw new Error('TEST commitment write held'); };
+  const prepared = await f.prepare();
+  agent = prepared.agent;
+  readOnlyBuyerSigned(f);
+  await assert.rejects(agent.commit({ jobId: JOB, signedProjection: signedAgreementCreate(prepared.agreement, binding) }));
+  assert.deepEqual([typeof held.agreementHash, buyerSigned(held.agreementSignedProjection), held.agreement, held.commitment], ['string', true, undefined, undefined]);
+  return held;
 }
 
 test('the shipped seller purchase resolver validates each independently mutated signed Agreement binding member before payment observation, keeps both draft bindings null, and projects a valid matching Agreement', async (t) => {
@@ -101,4 +126,45 @@ test('the shipped seller purchase resolver validates each independently mutated 
     assert.deepEqual([projection.sourceBinding, projection.verifiedAgreementBinding, projection.paymentObserved, projection.paymentTxRef], [null, null, null, null]);
     assert.equal(w.reads.count, 0, 'observePayment is never called');
   });
+});
+
+// The agent accepts a payment only once its commitment is finalized, so before then the absence of a payment is authoritative.
+test('before the commitment, a session with a verified signed Agreement CREATE and no stored Agreement reads payment not observed without calling the observer', async (t) => {
+  const session = await heldCommitmentSession(t, BUYER_BINDING);
+  for (const agreement of [undefined, null]) {
+    const { resolve, reads } = observedResolver(() => ({ ...session, agreement }));
+    const projection = await resolve(JOB);
+    assert.deepEqual(projection.sourceBinding, BUYER_BINDING);
+    assert.equal(projection.agreementHash, session.agreementHash);
+    assert.deepEqual([projection.paymentObserved, projection.paymentTxRef, reads.count], [false, null, 0], `stored Agreement ${agreement}`);
+  }
+});
+
+// Regression coverage: the agent stores the Agreement with the commitment, so a commitment without it is not read as unpaid.
+test('a session with a commitment but no stored Agreement still reads payment as unknown', async (t) => {
+  const w = await retainedWorld(t, BUYER_BINDING), session = w.agent.durableSessionOf(JOB);
+  assert.ok(session.commitment);
+  const projection = await observedResolver(() => ({ ...session, agreement: undefined })).resolve(JOB);
+  assert.deepEqual([projection.paymentObserved, projection.paymentTxRef], [null, null]);
+});
+
+// Regression coverage: without a valid signed binding there is no purchase authority, before the commitment as after it.
+test('before the commitment, a session with an agreementHash but an absent or invalid signed binding reads payment as unknown without calling the observer', async (t) => {
+  const session = await heldCommitmentSession(t, BUYER_BINDING), invalid = structuredClone(session.agreementSignedProjection);
+  invalid.content.data[1].metadata.networkBinding.bindingId = sha256Hex('TEST another pin');
+  for (const [label, signed] of [['absent', undefined], ['invalid', invalid]]) {
+    const { resolve, reads } = observedResolver(() => ({ ...session, agreementSignedProjection: signed }));
+    const projection = await resolve(JOB);
+    assert.deepEqual([projection.agreementHash, projection.sourceBinding, projection.paymentObserved, projection.paymentTxRef, reads.count],
+      [session.agreementHash, null, null, null, 0], label);
+  }
+});
+
+test('the policy holds, not refuses, a pre-payment commit write for a pre-commitment session the resolver reads as payment not observed', async (t) => {
+  const session = await heldCommitmentSession(t, BUYER_BINDING), { resolve } = observedResolver(() => session), p = await resolve(JOB);
+  const policy = { address, seller: p.seller, sourceBinding, artifactAuthority, listingPin: () => p.listingPin, resolvePurchase: resolve,
+    paymentPhaseIndex: () => 2, deliveryPhaseIndex: () => 3, deliveredPayloadHash: deliveredHashFor };
+  const commit = requestFor({ artifactKind: 'FinalityCommitmentRecord', job: JOB, writer: p.seller, artifact: { agreementHash: p.agreementHash,
+    listingRef: p.listingPin, parties: [p.buyer, p.seller], signature: { algorithm: 'ed25519', signer: p.seller, value: 'A'.repeat(86) } } });
+  assert.equal(await policyRefusal(commit, policy, SELLER_POLICY_DEFAULTS), 'cancellation-unknown');
 });
