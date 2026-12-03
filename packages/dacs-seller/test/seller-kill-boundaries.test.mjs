@@ -923,7 +923,7 @@ test('KILL during a read-time CREATE recovery: at each of three cuts the current
   }
 });
 
-const ANCHOR_METHODS = ['publish', 'read', 'readRetained', 'retainedSignedCreate', 'hasIntent', 'verifyReceipt'];
+const ANCHOR_METHODS = ['publish', 'read', 'readRetained', 'retainedSignedCreate', 'hasIntent', 'verifyReceipt', 'reconcileApprovals'];
 // The port's own `artifactAnchor`, the handle the host is given, after the host's stages finalized the port over the host's stop
 // check for `directory`. The anchor the port composes there keeps the composition's runCreate and stop check; its source, journal and
 // wallet are a `pendingCreate` fixture's, so a retained CREATE eligible for its one resend is read through the port. `anchorStop`
@@ -937,7 +937,8 @@ async function portAnchorOverPendingCreate(t, { anchorStop = (stopped) => stoppe
     composed.push(options);
     p.w.controls.stopped = anchorStop(options.stopped);
     p.w.controls.runCreate = countedRunCreate(options.runCreate, p.counts);
-    return Object.fromEntries(ANCHOR_METHODS.map((name) => [name, (...args) => p.w.open()[name](...args)]));
+    // The fixture holds no approval ledger, so the finalize-time reconciliation the port awaits has nothing to do.
+    return { ...Object.fromEntries(ANCHOR_METHODS.map((name) => [name, (...args) => p.w.open()[name](...args)])), reconcileApprovals: async () => {} };
   };
   try {
     const world = await walletSessionWorld(t, { directory, createPort: spiedPort });
@@ -1815,4 +1816,28 @@ test('the shutdown stop flag still stops the host, and KILL is checked in additi
   await job.verify(stopped);
   assert.equal(w.effects(), effects);
   assert.equal(createStopCheck(w.dataDirectory)(), true, 'the stop check reads the shutdown flag with no KILL present');
+});
+
+// Also last in the file: it needs the stop flag the test above set.
+test('a pass stopped only by the shutdown flag records no suspension, whether the kit check or the client gate refuses; with KILL present as well it records one', async (t) => {
+  const e = await ebWorld(t), stop = killDirectory(t);
+  e.control.shutdownOnly = stop.isStopped.shutdownOnly;
+  assert.equal(stop.isStopped.shutdownOnly(), true, 'the shutdown flag is set and KILL is absent');
+  const { boundary } = e.build();
+  e.control.stopHook = () => stop.isStopped();
+  await assert.rejects(boundary.pass(e.op({ operationId: 'op-close', lane: 'lane-close' }), e.sign(), e.send()), { code: 'seller_stopped' });
+  assert.deepEqual([e.counts.signer, e.counts.transport], [0, 0], 'nothing was signed or sent');
+  assert.deepEqual(await suspensionState(e.dataDirectory), [], 'the kit check recorded nothing');
+  // The client gate's own refusal, rethrown by the pass's work after the kit's checks passed.
+  e.control.stopHook = null;
+  const op = { operationId: 'op-close-gate', lane: 'lane-close-gate', operationClass: 'job-create', currentAuthorization: () => true };
+  const innerStop = Object.assign(new Error('TEST the client boundary refused: writes are stopped'), { code: 'writes_stopped' });
+  await assert.rejects(testRunCreate({ effectBoundary: e.build().boundary }).runCreate(op, () => { throw gateWrapped(innerStop); }), { code: 'writes_stopped' });
+  assert.deepEqual(await suspensionState(e.dataDirectory), [], 'the client gate\'s refusal recorded nothing');
+  // With KILL present as well the stop is the operator's and is recorded.
+  stop.createKill();
+  assert.equal(stop.isStopped.shutdownOnly(), false);
+  e.control.stopHook = () => stop.isStopped();
+  await assert.rejects(e.build().boundary.pass(e.op({ operationId: 'op-close-kill', lane: 'lane-close-kill' }), e.sign(), e.send()), { code: 'seller_stopped' });
+  assert.deepEqual(await suspensionRows(e.dataDirectory), [['op-close-kill', 'suspended', 'seller_stopped', 'EB2', true]]);
 });
