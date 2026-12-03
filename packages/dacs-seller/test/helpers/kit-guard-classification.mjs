@@ -40,7 +40,9 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
   'src/dacs/demos-sr2-adapter.mjs': { effect: {  }, pure: ['DemosSr2Error', 'createDemosSr2Adapter', 'createInMemoryDemosSr2Journal', 'demosSr2TxRef', 'refuseSimulatedReply'] },
   'src/dacs/devnet-source.mjs': { effect: {  }, pure: ['isDevnetAgreementTransport', 'isDevnetDemoTransport', 'isDevnetSettlementTransport', 'isQualificationObserverSource'] },
   'src/dacs/effect-boundary.mjs': { effect: { createEffectBoundary: ['effectBoundary'] }, pure: ['effectBoundaryBinding', 'effectPassRemainingMs', 'jobPassContext'] },
-  'src/dacs/effect-history.mjs': { effect: {  }, pure: ['createEffectHistory', 'initHistory'] },
+  'src/dacs/effect-history.mjs': { effect: {  }, pure: ['createAppendOnlyLanes', 'createEffectHistory', 'initHistory'] },
+  // Suspension records are written only by the guarded effect boundary's passes; the store itself signs and sends nothing.
+  'src/dacs/operation-suspension.mjs': { effect: {}, pure: ['createOperationSuspensions', 'isOperationId', 'suspensionState'] },
   // A resume proof is verified and claimed in the proof ledger; nothing is signed or sent. The resume it runs is the anchor's
   // guarded resumeRetained, which the caller passes in.
   'src/dacs/explicit-resume.mjs': { effect: {}, pure: ['carryResumeHeader', 'createExplicitResume', 'isResumeAction', 'isResumeAnswer', 'refuseResume', 'resumeRequired',
@@ -249,8 +251,10 @@ export const RETURNED_CLASSIFICATION = Object.freeze({
   'src/dacs/agent-effect-signer.mjs#createAgentEffectSigner': { role: [], effect: { '()': ['effectBoundary'] }, pure: [] },
   'src/dacs/effect-boundary.mjs#createEffectBoundary': { role: [],
     effect: Object.fromEntries(['checkNow', 'dispatchPass', 'pass', 'refresh', 'signPass', 'signerFor', 'withFence'].map((name) => [name, ['effectBoundary']])),
-    pure: ['connectionGeneration', 'recordObserved', 'replaceConnection'] },
+    pure: ['connectionGeneration', 'recordFinalStop', 'recordObserved', 'replaceConnection'] },
   'src/dacs/effect-history.mjs#createEffectHistory': { role: [], effect: {}, pure: ['append', 'read'] },
+  'src/dacs/operation-suspension.mjs#createOperationSuspensions': { role: [], effect: {}, pure: ['latest', 'resumeIfLatest', 'suspend'] },
+  'src/dacs/effect-history.mjs#createAppendOnlyLanes': { role: [], effect: {}, pure: ['append', 'read', 'readExisting'] },
   // The admit it makes verifies a proof and claims it in the ledger; the ledger only writes its own one-use files.
   'src/dacs/explicit-resume.mjs#createExplicitResume': { role: [], effect: {}, pure: ['admitterFor'] },
   'src/dacs/resume-proof-ledger.mjs#createResumeProofLedger': { role: [], effect: {}, pure: ['claim', 'init'] },

@@ -18,6 +18,7 @@ import * as seller from '@kynesyslabs/dacs-seller';
 import { createSellerAgent } from '@kynesyslabs/dacs-seller/src/dacs/seller-agent.mjs';
 import { createEffectBoundary } from '@kynesyslabs/dacs-seller/src/dacs/effect-boundary.mjs';
 import { createEffectHistory } from '@kynesyslabs/dacs-seller/src/dacs/effect-history.mjs';
+import { createOperationSuspensions } from '@kynesyslabs/dacs-seller/src/dacs/operation-suspension.mjs';
 import { createSellerTransportStore } from '@kynesyslabs/dacs-seller/src/dacs/seller-transport-auth.mjs';
 import { AGREEMENT_CONTEXT_SOURCE } from '@kynesyslabs/dacs-seller/src/dacs/agreement-context-consumer.mjs';
 import { purchaseSupport } from '@kynesyslabs/dacs-seller/src/dacs/listing.mjs';
@@ -227,7 +228,8 @@ const agentRefusal = async (options) => {
   // The agent signs only inside an effect boundary, built here over the approved record as the host's stages build it.
   const binding = await wire.bindTp1Profile({ record: approvedRecord, local: buyerNetwork.connection(), readAuthority: buyerNetwork.readAuthority });
   const effectBoundary = createEffectBoundary({ stopped: () => false, binding, currentLocal: () => buyerNetwork.connection(), history: createEffectHistory({ dataDirectory: journalDirectory }),
-    clock: { now: () => performance.now(), after: (ms, callback) => { const timer = setTimeout(callback, ms); return () => clearTimeout(timer); } } });
+    clock: { now: () => performance.now(), after: (ms, callback) => { const timer = setTimeout(callback, ms); return () => clearTimeout(timer); } },
+    suspensions: createOperationSuspensions({ dataDirectory: journalDirectory, now: Date.now }) });
   try { const agent = await createSellerAgent({ challengeLedger: store.challenges, effectSigner: signer, integritySigner: signer.integritySigner, readOnlyAnswerSigner: signer.readOnlyAnswerSigner, effectBoundary, ...options }); agent.close(); return null; } catch (error) { return `${error.name}: ${error.message}`; } finally { store.close(); }
 };
 if (second !== null) {

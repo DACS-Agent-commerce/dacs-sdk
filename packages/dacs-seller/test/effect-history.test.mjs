@@ -9,7 +9,7 @@ import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, sy
 import { tmpdir } from 'node:os';
 import { dirname, join, relative } from 'node:path';
 import { DEFAULT_HISTORY_IO, MAX_RECORDS_PER_LANE, MAX_RECORD_BYTES, createEffectHistory, initHistory } from '../src/dacs/effect-history.mjs';
-import { DRIVERS, LANE, PATH_OWNERS, SIGNED, STARTED, tracedIo } from './helpers/effect-path-owners.mjs';
+import { DRIVERS, LANE, PATH_OWNERS, SIGNED, STARTED, applyPowerLoss, tracedIo, uncovered } from './helpers/effect-path-owners.mjs';
 
 const PIN = 'dacs-demos-testnet-identity/2026-10-21';
 const record = (state, extra = {}) => ({ state, operationId: 'op-1', pinVersion: PIN, artifactHash: createHash('sha256').update(Buffer.from('AQIDBA==', 'base64')).digest('hex'), ...extra });
@@ -23,19 +23,6 @@ function newDirectory(t) {
   return directory;
 }
 
-const createdPath = (event) => (event.type === 'link' || event.type === 'mkdir' ? event.path : null);
-// Created paths that no later completed sync of their parent covers, within `events`.
-function uncovered(events) {
-  return events.flatMap((event, index) => {
-    const path = createdPath(event);
-    return path !== null && !events.slice(index + 1).some((later) => later.type === 'syncDirectory' && later.path === dirname(path)) ? [path] : [];
-  });
-}
-// The model of power loss: keep only what a completed parent sync covers (files first, then directories, deepest first).
-function applyPowerLoss(events) {
-  const lost = uncovered(events).sort((a, b) => b.length - a.length);
-  for (const path of lost) rmSync(path, { recursive: true, force: true });
-}
 const relativeTo = (directory, paths) => paths.map((path) => relative(directory, path)).sort();
 
 // The distinct drivers of the owner table, each once.

@@ -8,9 +8,12 @@ import { TP1_APPROVED_IDENTITY_RECORD, bindTp1Profile } from '@kynesyslabs/dacs/
 import * as guard from '../../src/kit-operation-guard.mjs';
 import { WRITE_FEE_CEILING_OS, createEffectBoundary } from '../../src/dacs/effect-boundary.mjs';
 import { createEffectHistory } from '../../src/dacs/effect-history.mjs';
+import { createOperationSuspensions, suspensionState } from '../../src/dacs/operation-suspension.mjs';
 import { TEST_CONNECTION, authorityReader } from './wire-authority-fixture.mjs';
 
 export const FEE_CEILING_OS = String(WRITE_FEE_CEILING_OS);
+// The wall-clock time, in milliseconds, a suspension records at the fake clock's zero.
+const SUSPENSION_TIME = 1_780_000_000_000;
 export const SIGNED_BYTES = Uint8Array.from([1, 2, 3, 4, 5, 6, 7, 8]);
 export const NEVER = new Promise(() => {});
 
@@ -59,7 +62,7 @@ export function gate() {
  * each history append; `build()` makes a boundary over the same directory, as after a restart. The guard
  * is set to admit when the world is made and again when the test ends.
  */
-export async function ebWorld(t, { historyIo } = {}) {
+export async function ebWorld(t, { historyIo, suspensionIo } = {}) {
   guard.setKitOperationGuardForTest('testnet-tp1');
   const dataDirectory = await mkdtemp(join(tmpdir(), 'TEST-effect-boundary-'));
   const clock = fakeClock();
@@ -82,6 +85,8 @@ export async function ebWorld(t, { historyIo } = {}) {
     trace.push('stop');
     return control.stopHook ? control.stopHook(control.stops) : control.stopped;
   };
+  // A test that stands the real stop check in sets `control.shutdownOnly` to the check's own `shutdownOnly`.
+  stopped.shutdownOnly = () => control.shutdownOnly?.() ?? false;
   const world = {
     dataDirectory, clock, control, counts, sent, trace, binding, guard,
     sign: (bytes = SIGNED_BYTES) => () => { counts.signer += 1; trace.push('sign'); return bytes; },
@@ -95,11 +100,28 @@ export async function ebWorld(t, { historyIo } = {}) {
         if (control.appendHook) await control.appendHook(record);
         return realHistory.append(lane, record);
       } };
-      const boundary = createEffectBoundary({ stopped, binding, currentLocal: () => ({ ...control.local }), feeCeilingOs, history, clock });
-      return { boundary, history: realHistory };
+      const suspensions = createOperationSuspensions({ dataDirectory, now: () => SUSPENSION_TIME + clock.now(), io: suspensionIo });
+      const boundary = createEffectBoundary({ stopped, binding, currentLocal: () => ({ ...control.local }), feeCeilingOs, history, clock, suspensions });
+      return { boundary, history: realHistory, suspensions };
     },
   };
   return world;
+}
+
+/** Clears `operationId`'s latest suspension through the store's compare-and-set, as an explicit resume does; resolves the resumed record. */
+export async function resumeSuspended(suspensions, operationId) {
+  const latest = await suspensions.latest(operationId);
+  return suspensions.resumeIfLatest({ operationId, of: latest.seq, requestHash: 'e'.repeat(64) });
+}
+
+/** Clears every suspension recorded under `dataDirectory`, as an explicit resume of each does; resolves the cleared operation ids. */
+export async function resumeAllSuspended(dataDirectory) {
+  const suspensions = createOperationSuspensions({ dataDirectory, now: () => SUSPENSION_TIME });
+  const cleared = [];
+  for (const { operationId, state } of await suspensionState(dataDirectory)) {
+    if (state === 'suspended') { await resumeSuspended(suspensions, operationId); cleared.push(operationId); }
+  }
+  return cleared;
 }
 
 /** Settles a promise that must still be pending (the pass is parked or the process "crashed"). */

@@ -9,6 +9,7 @@ const { createPaymentEvidenceWalletJournal } = await import('../../src/dacs/paym
 const { createPaymentEvidencePass } = await import('../../src/dacs/payment-evidence-pass.mjs');
 const { createEffectBoundary } = await import('../../src/dacs/effect-boundary.mjs');
 const { createEffectHistory } = await import('../../src/dacs/effect-history.mjs');
+const { createOperationSuspensions } = await import('../../src/dacs/operation-suspension.mjs');
 const { createSellerCreatePass } = await import('../../src/devnet-demo/create-pass.mjs');
 const { composeSellerApproval, createExactOperatorApproval } = await import('../../src/devnet-demo/operator-approval.mjs');
 const { MONOTONIC_CLOCK } = await import('./agent-signing.mjs');
@@ -45,7 +46,8 @@ export function journalOverPass(world, { readTimeoutMs, adapter = world.wallet.p
   const effects = join(world.directory, 'effects');
   mkdirSync(effects, { recursive: true, mode: 0o700 });
   const effectBoundary = createEffectBoundary({ stopped: () => false, binding, currentLocal: world.admission.currentLocal,
-    feeCeilingOs: finalization.feeCeilingOs, history: createEffectHistory({ dataDirectory: effects }), clock: MONOTONIC_CLOCK });
+    feeCeilingOs: finalization.feeCeilingOs, history: createEffectHistory({ dataDirectory: effects }), clock: MONOTONIC_CLOCK,
+    suspensions: createOperationSuspensions({ dataDirectory: world.directory, now: () => T0 }) });
   const session = { effectPass: world.wallet.effectPass, runInEffectPass: world.wallet.runInEffectPass, acquireConnectionFence: () => world.owner.acquireConnectionFence() };
   const { runCreate } = createSellerCreatePass({ effectBoundary, session, stopped, feeCeilingOs: finalization.feeCeilingOs, clock: world.options.clock });
   const pass = createPaymentEvidencePass({ runCreate, adapter });

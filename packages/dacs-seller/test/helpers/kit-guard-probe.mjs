@@ -159,7 +159,8 @@ async function effectEntries() {
   await attempt('submitNativeDemDelivery', () => submitNativeDemDelivery({}, {}));
   await attempt('signatureCommitmentAnchor', () => signatureCommitmentAnchor({ onCreateAuthorized: () => { effects.sends++; }, anchorAgreement: async () => { effects.sends++; } }, {}, true).anchorAgreement({}));
   const probeBoundary = createEffectBoundary({ stopped: () => { effects.sends++; return false; }, binding: { profile: { pinVersion: 'probe' }, localDigest: 'probe' }, currentLocal: () => ({}),
-    history: { read: async () => { effects.sends++; return []; }, append: async () => { effects.sends++; } }, clock: { now: () => 0, after: () => () => {} } });
+    history: { read: async () => { effects.sends++; return []; }, append: async () => { effects.sends++; } }, clock: { now: () => 0, after: () => () => {} },
+    suspensions: { latest: async () => { effects.sends++; return null; }, suspend: async () => { effects.sends++; }, resumeIfLatest: async () => { effects.sends++; return null; } } });
   // The publisher is built with an issued runCreate over the probe boundary, so its call, not its construction, reaches the guard.
   const { createSellerCreatePass } = await import('../../src/devnet-demo/create-pass.mjs');
   const probeSession = { acquireConnectionFence: async () => { effects.sends++; }, effectPass: () => { effects.sends++; }, runInEffectPass: async () => { effects.sends++; } };

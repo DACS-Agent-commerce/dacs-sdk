@@ -20,6 +20,7 @@ import { heldOperator, manualSellerApproval, PAYMENT_EVIDENCE_JOURNAL } from './
 const guard = await import('../src/kit-operation-guard.mjs');
 const { createEffectBoundary, effectBoundaryBinding } = await import('../src/dacs/effect-boundary.mjs');
 const { createEffectHistory } = await import('../src/dacs/effect-history.mjs');
+const { createOperationSuspensions } = await import('../src/dacs/operation-suspension.mjs');
 const { isBoundedCallTimeout } = await import('../src/dacs/bounded-call.mjs');
 const { acquireSellerStateLock } = await import('../src/devnet-demo/seller-state-lock.mjs');
 const { fixtureListing } = await import('./fixtures/listings.mjs');
@@ -66,7 +67,7 @@ async function inSessionPass(session, wallet, request) {
 
 // A kit effect boundary over `binding`, with its history in `directory`.
 const boundaryOver = (binding, directory) => createEffectBoundary({ stopped: () => false, binding, currentLocal: () => binding.local, feeCeilingOs: finalization.feeCeilingOs,
-  history: createEffectHistory({ dataDirectory: directory }), clock: BOUNDARY_CLOCK });
+  history: createEffectHistory({ dataDirectory: directory }), clock: BOUNDARY_CLOCK, suspensions: createOperationSuspensions({ dataDirectory: directory, now: Date.now }) });
 
 // The input the host's stages give the port's finalize, for `world`, with `changes`.
 const finalizeInput = (world, changes = {}) => ({ binding: world.stages.binding, stopped: () => false, feeCeilingOs: finalization.feeCeilingOs, stateLock: world.lock,
