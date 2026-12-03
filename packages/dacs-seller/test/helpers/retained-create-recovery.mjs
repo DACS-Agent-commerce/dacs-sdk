@@ -58,20 +58,31 @@ export async function pendingCreate(t, stopped, { afterSign = null, publishThrou
 }
 
 /**
+ * The real stop check of `directory` with a shutdown flag a test can set and clear (the process-wide one cannot be undone): the
+ * answers and `shutdownOnly` of createStopCheck, plus `close()` and `reopen()`. Pass it as `recoveryHost`'s `stopCheck`.
+ */
+export function closableStopCheck(directory) {
+  const real = createStopCheck(directory);
+  let closing = false;
+  const isStopped = () => real() || closing;
+  return Object.assign(isStopped, { shutdownOnly: () => closing && !real(), close: () => { closing = true; }, reopen: () => { closing = false; } });
+}
+
+/**
  * The production session finalized over the real KILL check of a private data directory, through the wallet-session module
  * copy whose composed anchor options are recorded. `runCreate` is the runCreate that session's last finalize gave its anchor
  * (createSellerCreatePass's, with its pre-pass stop hook), so a restart's is used after it. `stop(operationId)` has a pass of
  * that id observe KILL at its EB2 and removes KILL again; `restart()` restarts the host's stages over the same files.
  */
-export async function recoveryHost(t) {
+export async function recoveryHost(t, { stopCheck = createStopCheck } = {}) {
   const { createSellerWalletSession: spiedPort } = await importSpiedWalletSession();
-  const directory = privateDataDirectory(t), kill = join(directory, 'KILL');
-  const world = await walletSessionWorld(t, { directory, createPort: spiedPort, stopped: createStopCheck(directory) });
+  const directory = privateDataDirectory(t), kill = join(directory, 'KILL'), isStopped = stopCheck(directory);
+  const world = await walletSessionWorld(t, { directory, createPort: spiedPort, stopped: isStopped });
   await world.finalize();
   const current = () => anchorOptions.at(-1).runCreate;
   const runCreate = Object.assign((op, work) => current()(op, work), { recordStoppedBeforePass: (stop) => current().recordStoppedBeforePass(stop) });
   const createKill = () => writeFileSync(kill, ''), removeKill = () => rmSync(kill, { force: true });
-  return { world, directory, runCreate, createKill, removeKill, isStopped: createStopCheck(directory), restart: () => world.restart(),
+  return { world, directory, runCreate, createKill, removeKill, isStopped, restart: () => world.restart(),
     async stop(operationId) {
       createKill();
       try {

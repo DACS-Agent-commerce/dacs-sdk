@@ -11,12 +11,12 @@ const NOT_USABLE_CAUSES = ['stage_answer_not_accepted', 'signed_bytes_changed'];
 
 const stageOf = (record, stages) => stages.find((stage) => record.state.startsWith(`${stage}-`));
 
-// Whether a record of one of `stages` may have reached the node: a started pass its own withheld record does not discharge,
+// The records of `stages`, in order, that may have reached the node: a started pass its own withheld record does not discharge,
 // or an unknown or acknowledged answer.
-function mayHaveReached(records, stages) {
+function reachedRecords(records, stages) {
   const withheld = new Set(records.filter((record) => stageOf(record, stages) && record.state.endsWith('-withheld'))
     .map((record) => `${stageOf(record, stages)}:${record.passId}`));
-  return records.some((record) => {
+  return records.filter((record) => {
     const stage = stageOf(record, stages);
     if (stage === undefined) return false;
     if (record.state === `${stage}-started`) return !withheld.has(`${stage}:${record.passId}`);
@@ -32,19 +32,20 @@ const usableConfirmation = (record, tx) => record.state === 'confirm-acknowledge
 /**
  * Returns what the retained Listing CREATE history `{ signed: { tx }, records }` allows, deciding by stage before anything else:
  * `{ action: 'readback' }` when a send may have reached the node or the CREATE was observed (only a passive readback may follow);
- * `{ action: 'dispatch' }` for one explicit send of the retained bytes, after a usable confirmation or when nothing may have
- * reached the node; otherwise a refusal `{ code, detail }` that sends nothing: `listing_publication_unresolved` with
+ * `{ action: 'dispatch' }` for one explicit send of the retained bytes, when the latest confirmation that may have reached the
+ * node is usable or nothing may have reached it; otherwise a refusal `{ code, detail }` that sends nothing: `listing_publication_unresolved` with
  * `confirmation-not-usable` or `confirmation-unknown` for a confirmation that may have reached the node, and
  * `listing_publication_held` with `outcome_unknown` for a CREATE held after its signature. A usable confirmation only selects the
  * send: the send asks the node to confirm the bytes again. Reads nothing; never throws for a well-formed history.
  */
 export function retainedCreateAction({ signed, records }) {
-  if (records.some((record) => record.state === 'observed') || mayHaveReached(records, BROADCAST_STAGES)) return { action: 'readback' };
-  if (records.some((record) => usableConfirmation(record, signed.tx))) return { action: 'dispatch' };
-  const confirmations = records.filter((record) => stageOf(record, CONFIRM_STAGES) !== undefined);
-  if (mayHaveReached(confirmations, CONFIRM_STAGES)) {
-    const notUsable = confirmations.some((record) => record.state.endsWith('-acknowledged')
-      || (record.state.endsWith('-unknown') && NOT_USABLE_CAUSES.includes(record.cause?.code)));
+  if (records.some((record) => record.state === 'observed') || reachedRecords(records, BROADCAST_STAGES).length > 0) return { action: 'readback' };
+  // The latest confirmation that may have reached the node decides: a later lost, refused or changed answer overrides an
+  // earlier usable one, whose bytes the node was since asked about again.
+  const latest = reachedRecords(records, CONFIRM_STAGES).at(-1);
+  if (latest !== undefined) {
+    if (usableConfirmation(latest, signed.tx)) return { action: 'dispatch' };
+    const notUsable = latest.state.endsWith('-acknowledged') || NOT_USABLE_CAUSES.includes(latest.cause?.code);
     return { code: 'listing_publication_unresolved', detail: notUsable ? 'confirmation-not-usable' : 'confirmation-unknown' };
   }
   if (records.some((record) => record.state === 'signed-held')) return { code: 'listing_publication_held', detail: 'outcome_unknown' };

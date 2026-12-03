@@ -1,7 +1,7 @@
 // Seller-owned purchase projections. Only a trusted fresh observer can establish payment; nothing here writes or signs.
 import { contentHash } from '@kynesyslabs/dacs';
 import { canonicalNodeEndpoint } from '@kynesyslabs/dacs/wire';
-import { DEVNET_AGREEMENT_SOURCE, DEVNET_DELIVERY_POLICY, DEVNET_DEMO_ARTIFACT_POLICY, DEVNET_DEMO_ARTIFACT_TYPES, DEVNET_SETTLEMENT_POLICY,
+import { authorityLabelOf, DEVNET_AGREEMENT_SOURCE, DEVNET_DELIVERY_POLICY, DEVNET_DEMO_ARTIFACT_POLICY, DEVNET_DEMO_ARTIFACT_TYPES, DEVNET_SETTLEMENT_POLICY,
   demosNetworkBindingId } from '@kynesyslabs/dacs-client/node-wallet';
 import { addressForClaim } from '../dacs/demos-claims.mjs';
 import { deepFreeze } from '../dacs/seller-challenge-ledger.mjs';
@@ -23,7 +23,15 @@ const PUBLICATIONS={
   demoArtifactPublication:(d)=>keysAre(d,['artifactKinds','authority','policy'])&&d.policy===DEVNET_DEMO_ARTIFACT_POLICY
     &&[DEVNET_DEMO_ARTIFACT_TYPES,[...DEVNET_DEMO_ARTIFACT_TYPES,'SettlementEvidence']].some((kinds)=>JSON.stringify(d.artifactKinds)===JSON.stringify(kinds)),
 };
-const publicationValid=(key,declaration)=>Object.hasOwn(PUBLICATIONS,key)&&PUBLICATIONS[key](declaration)&&matches(IDENTIFIER,declaration.authority);
+// A declared authority is a label the client's transport can declare: a canonical `TP1-` label or a `TEST-` fixture label, and for
+// the demo artifact policy a run-scoped `TEST-RUN-` one.
+const RUN_LABEL=/^TEST-RUN-[A-Za-z0-9._-]{8,80}$/;
+function authorityLabelValid(key,authority){
+  if(!matches(IDENTIFIER,authority))return false;
+  try{authorityLabelOf(authority);}catch{return false;}
+  return key!=='demoArtifactPublication'||!authority.startsWith('TEST-')||RUN_LABEL.test(authority);
+}
+const publicationValid=(key,declaration)=>Object.hasOwn(PUBLICATIONS,key)&&PUBLICATIONS[key](declaration)&&authorityLabelValid(key,declaration.authority);
 
 // The buyer's signed Agreement CREATE, which the seller authenticated on its
 // own chain readback before committing and retained. Its binding names the
