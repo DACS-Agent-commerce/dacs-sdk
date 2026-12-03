@@ -7,6 +7,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
+import fsp from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { commandWorld, openedPublication, stopCallKind, storeDraft, storeIntent } from './helpers/listing-publish-command-world.mjs';
@@ -91,6 +93,49 @@ test('for each canonical base64url text, 0x hex text and byte signer answer, the
       assert.equal(published.readback.receipt.state, 'finalized', label);
     } finally { await opened.close(); }
   }
+});
+
+test('a failed stage-file write after a component signer answers exposes no signature to the next stage, and the rerun signs the stored bytes once under a fresh pass', async (t) => {
+  for (const name of ['2-presentation.json', '4-listing-signature.json']) {
+    const w = await commandWorld(t);
+    await storeIntent(w);
+    const link = fsp.link;
+    fsp.link = async (existing, newPath) => { if (String(newPath).endsWith(name)) throw Object.assign(new Error('TEST link failed'), { code: 'EIO' }); return link(existing, newPath); };
+    syncBuiltinESMExports();
+    const failing = await openedPublication(w);
+    try {
+      await assert.rejects(publishThrough(w, failing), { code: 'listing_durability_failed' }, name);
+    } finally {
+      fsp.link = link;
+      syncBuiltinESMExports();
+      await failing.close();
+    }
+    assert.equal(existsSync(stagePath(w.dataDirectory, name)), false, name);
+    const kind = name.startsWith('2') ? 'presentation' : 'listing';
+    assert.equal(w.keySignatures[kind], 1, `${name}: signed once`);
+    assert.deepEqual({ creates: w.signatures.length, confirms: w.node.confirms.length }, { creates: 0, confirms: 0 }, `${name}: nothing was sent`);
+    const rerun = await openedPublication(w);
+    try { await publishThrough(w, rerun); } finally { await rerun.close(); }
+    assert.equal(w.keySignatures[kind], 2, `${name}: the rerun signed the stored bytes once more`);
+    assert.deepEqual({ creates: w.signatures.length, broadcasts: w.node.broadcasts.length }, { creates: 1, broadcasts: 1 }, name);
+  }
+});
+
+test('a failure while the publication\'s effects open, after the key, approval, port and stages are open, closes the key once and signs and sends nothing, and the next opening publishes', async (t) => {
+  const w = await commandWorld(t);
+  await storeIntent(w);
+  let closes = 0;
+  const openKey = async (input) => {
+    const key = await openSellerKey(input);
+    return { ...key, close: () => { closes += 1; return key.close(); } };
+  };
+  // The wallet session refuses a missing state lock inside the stages' finalize, after the port and stages are open.
+  await assert.rejects(openedPublication(w, { openKey, stateLock: null }), { code: 'state_ownership_required' });
+  assert.equal(closes, 1, 'the key closed once');
+  assert.deepEqual(effectsOf(w), NOTHING);
+  const opened = await openedPublication(w);
+  try { await publishThrough(w, opened); } finally { await opened.close(); }
+  assert.deepEqual({ creates: w.signatures.length, broadcasts: w.node.broadcasts.length }, { creates: 1, broadcasts: 1 });
 });
 
 test('openListingPublication passes one injected now function to the wallet session clock, the exact approver and stages.finalize: with a fixed clock the approval ledger lines carry that clock\'s value; omitting now uses Date.now; a non-function now refuses listing_input_invalid with zero key, port or stage opens', async (t) => {
