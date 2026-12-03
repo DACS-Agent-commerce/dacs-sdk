@@ -253,7 +253,11 @@ async function publishedWorld(t, { journals = true } = {}) {
   let { dataDirectory } = publisher;
   if (!journals) {
     dataDirectory = await initializedDirectory(t);
-    for (const { format, stage, listingId, ...fields } of await readListingPublication(publisher.dataDirectory, LISTING_ID)) await publishListingStage(dataDirectory, listingId, stage, fields);
+    // Each stage record, published again as its own fields: the record's format, stage and listing id are the stage file's.
+    for (const record of await readListingPublication(publisher.dataDirectory, LISTING_ID)) {
+      const fields = Object.fromEntries(Object.entries(record).filter(([key]) => !['format', 'stage', 'listingId'].includes(key)));
+      await publishListingStage(dataDirectory, record.listingId, record.stage, fields);
+    }
   }
   const config = { ...publisher.config, dataDirectory, keyPath: join(dataDirectory, 'seller-key.json'), enrollmentAttestationKey: TEST_ENROLLMENT_KEY.trustedNode.publicKey,
     receiptFeeCeilings: { ...FIXTURE_RECEIPT_FEE_CEILINGS }, listener: { ...publisher.config.listener, port: await freePort() } };
