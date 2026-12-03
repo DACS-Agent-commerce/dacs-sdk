@@ -41,9 +41,10 @@ export function createHostPhases({ dataDirectory, gate, writers }) {
 
   // The hooks are the host's: `markDraining()` signs discovery again, `endApprovalWaits()` ends the wallet session's approval waits,
   // `endUnstarted()`/`endIdle()` end connections that owe nothing, `servingWindow()` waits for the first idle moment or one request
-  // deadline and sets the request gate, `setClosingGate()` sets it at once, `stopAccepting()` stops the sweep and the listener and
-  // returns the server's close, and `backgroundWork()` stops new provider steps and returns the wait for the host's own work.
-  const serve = ({ markDraining, endApprovalWaits, endUnstarted, endIdle, servingWindow, setClosingGate, stopAccepting, backgroundWork }) => {
+  // deadline and sets the request gate, `setClosingGate()` sets it at once, `stopSweep()` stops the periodic sweep, `stopAccepting()`
+  // stops the listener and returns the server's close, and `backgroundWork()` stops new provider steps and returns the wait for the
+  // host's own work.
+  const serve = ({ markDraining, endApprovalWaits, endUnstarted, endIdle, servingWindow, setClosingGate, stopSweep, stopAccepting, backgroundWork }) => {
     let drained = null, closed = null;
     /** `running` to `draining`; resolves once discovery is signed again, or rejects with its error. Later calls get the first promise. */
     const startDrain = (endNow) => {
@@ -79,8 +80,10 @@ export function createHostPhases({ dataDirectory, gate, writers }) {
       return 'error' in released ? { settled: false, cause: released.error } : { settled: true };
     };
     const closeWithin = async (deadlineMs) => {
-      // Before any await: an approval the operator has not answered ends, and no new payment-evidence signature is made.
+      // Before any await: an approval the operator has not answered ends, no new payment-evidence signature is made and the sweep stops.
       endApprovalWaits();
+      // No new sweep starts once close is called, including while the serving window is open.
+      stopSweep();
       const deadline = startDeadline(deadlineMs);
       try {
         // A close with no deadline leaves a connection whose request is still arriving to the serving window; closing the server ends it.

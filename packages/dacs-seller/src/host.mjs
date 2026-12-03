@@ -659,7 +659,7 @@ export async function startSellerHost(options) {
     // rejects with an AggregateError whose `pending` names what is still held.
     const { drain, close, idle } = phases.serve({ markDraining: () => discovery.serve(), endApprovalWaits: () => { if (productionPort) session.endApprovalWaits(); },
       endUnstarted: () => connections.endUnstarted(), endIdle: () => connections.endIdle(), servingWindow, setClosingGate: () => { closingGate = true; },
-      stopAccepting: () => { clearInterval(sweepTimer); return connections.closeServer(); }, backgroundWork: stopHostWork });
+      stopSweep: () => clearInterval(sweepTimer), stopAccepting: () => connections.closeServer(), backgroundWork: stopHostWork });
     return Object.freeze({
       url: `${listenerPolicy.mode === 'tls' ? 'https' : 'http'}://${listenerPolicy.host.includes(':') ? `[${listenerPolicy.host}]` : listenerPolicy.host}:${server.address().port}`,
       publicOrigin: listenerPolicy.publicOrigin,

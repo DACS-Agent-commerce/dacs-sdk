@@ -29,13 +29,15 @@ import { SELLER_STATE_LOCK_FILE, acquireSellerStateLock } from '../src/devnet-de
 import { sellerRecordsPurchaseResolver } from '../src/devnet-demo/seller-purchase-source.mjs';
 import { trackConnections } from '../src/host-connections.mjs';
 import { HOST_CLOSED, createHostEffectGate } from '../src/host-effect-gate.mjs';
+import { createOwnedWork } from '../src/host-owned-work.mjs';
+import { createHostPhases } from '../src/host-phases.mjs';
 import { createStopCheck } from '../src/kill-switch.mjs';
 import { ebWorld } from './helpers/effect-boundary-fixture.mjs';
 import { fixtureIdentityBundle } from './fixtures/listings.mjs';
 import { keyRecordBytes, replayNode } from './helpers/seller-node-wallet-world.mjs';
 import { createSellerWalletSession, portOptions } from './helpers/seller-wallet-session-world.mjs';
 import { commitmentFixture, paymentEvidenceFor } from './helpers/commitment-fixture.mjs';
-import { contextCapability, contextHostFixture } from './helpers/host-context-client.mjs';
+import { contextCapability, contextHostFixture, hostBuyer, presentContextAnswer } from './helpers/host-context-client.mjs';
 import * as d5 from './helpers/d5-policy-fixtures.mjs';
 import { T0, requestFor } from './helpers/d5-policy-fixtures.mjs';
 import { events, faults, importSpiedHost, records, releaseRetainedState, resetSpies } from './helpers/host-start-spies.mjs';
@@ -1715,6 +1717,102 @@ test('a context request aborted through the lease signal at a deadline close is 
   const applied = admit.mock.calls.filter((call) => call.arguments[0]?.jobId === heldJob).length;
   assert.deepEqual([appliedBefore, applied], [1, 1], 'the admission was applied once, and the resent request did not apply it again');
   await restarted.close();
+});
+
+const WIRE_LEASE_MS = 300_000;
+const ADMISSION_STATE = 'SELECT state FROM kit_context_admissions WHERE jobId = ?';
+
+/**
+ * A spied host whose context provider applies its write for the job, then parks until the lease's signal aborts (a cooperative
+ * capability), and a deadline close that aborts it. `applied` counts the provider's writes; `answer` is what the aborted request got.
+ * `restart(changes)` starts a host over the same directory with a provider that writes again if it is ever run, and captures its sweep.
+ */
+async function contextAbortedMidEffect(t) {
+  resetSpies();
+  const f = await contextHostFixture(t, { startHost: startSellerHost }), applied = [], parked = deferred();
+  const provider = (park) => contextCapability({ resolveBuyer: async (input, options) => {
+    if (options.writable() !== true) throw Object.assign(new Error('the purchase is no longer pending'), { code: 'not-pending' });
+    applied.push(input.jobId);
+    if (!park) return presentContextAnswer(input);
+    parked.resolve();
+    await new Promise((resolve) => records.hostLeases.at(-1).signal.addEventListener('abort', resolve, { once: true }));
+    throw Object.assign(new Error('TEST the provider stopped with the host'), { code: 'aborted' });
+  } });
+  const host = await f.start({ demDeliveryContext: provider(true) }), client = await f.buyerFor(host);
+  const issued = await client.challenge(JOB);
+  const request = client.post(PATHS.context, await client.signContext(JOB, issued.body.sessionNonce));
+  await Promise.race([parked.promise, request.then((ended) => { throw new Error(`TEST the request ended first: ${ended.status} ${ended.text}`); })]);
+  const closed = await host.close({ deadlineMs: 60_000 });
+  const timers = [], setIntervalReal = globalThis.setInterval;
+  const restart = async (changes = {}) => {
+    t.mock.method(globalThis, 'setInterval', (callback, ms, ...rest) => { timers.push({ callback, ms }); return setIntervalReal(callback, ms, ...rest); });
+    const started = await f.start({ demDeliveryContext: provider(false), ...changes });
+    return { host: started, sweep: async () => { timers.findLast(({ ms }) => ms === SWEEP_INTERVAL_MS).callback(); for (let turn = 0; turn < 20; turn++) await flush(); } };
+  };
+  return { f, closed, answer: await request, applied, restart, rows: () => storeRows(f, 'SELECT state FROM kit_reservations'), state: () => storeRows(f, ADMISSION_STATE, JOB)[0]?.state };
+}
+
+test('a context request whose provider applied its write and parks cooperatively is aborted by a deadline close and answered uncertain; after one restart its row keeps its hold and the startup sweep, the first sweep and a sweep after the wire lease lapsed apply no second effect', async (t) => {
+  const w = await contextAbortedMidEffect(t);
+  assert.deepEqual(w.closed, { settled: true }, 'the close aborts the parked provider and settles before its deadline');
+  assert.deepEqual([w.answer.status, w.answer.signed, w.answer.body.error], [503, true, 'operation_uncertain'], `the aborted request is answered uncertain: ${w.answer.text}`);
+  assert.equal(events.at(-1), 'release:state-lock', 'the lock is released last');
+  assert.deepEqual([w.applied.length, w.state(), w.rows()], [1, 'compensating', [{ state: 'new' }]], 'the effect was applied once and its row keeps the hold');
+  const restarted = await w.restart();
+  assert.deepEqual([w.applied.length, w.state()], [1, 'compensating'], 'the startup sweep applies no second effect and releases nothing it cannot prove');
+  await restarted.sweep();
+  assert.deepEqual([w.applied.length, w.state(), w.rows()], [1, 'compensating', [{ state: 'new' }]], 'the first sweep after the restart');
+  w.f.advance(WIRE_LEASE_MS);
+  await restarted.sweep();
+  assert.deepEqual([w.applied.length, w.state(), w.rows()], [1, 'compensating', [{ state: 'new' }]], 'a sweep once the wire lease has lapsed keeps the hold and applies no second effect');
+});
+
+test('a native readback the sweep parked cooperatively is aborted through the lease signal by close({ deadlineMs }), which settles before its deadline, counts the readback uncertain, keeps the row\'s hold and releases the lock last', async (t) => {
+  const w = await contextAbortedMidEffect(t), anchor = w.f.native, parked = deferred();
+  let parking = false, aborted = 0;
+  const artifactAnchor = Object.freeze({ ...anchor, readRetained: async (query, options) => {
+    if (!parking) return anchor.readRetained(query, options);
+    parked.resolve();
+    await new Promise((resolve) => { if (options.signal.aborted) resolve(); else options.signal.addEventListener('abort', resolve, { once: true }); });
+    aborted++;
+    throw new Error('TEST the readback was stopped');
+  } });
+  const restarted = await w.restart({ artifactAnchor });
+  parking = true;
+  const sweeping = restarted.sweep();
+  await parked.promise;
+  const applied = w.applied.length;
+  assert.deepEqual(await restarted.host.close({ deadlineMs: 60_000 }), { settled: true }, 'the close aborts the parked readback and settles before its deadline');
+  await sweeping;
+  assert.ok(aborted >= 1, 'the readback was told to stop through the lease signal');
+  assert.deepEqual([w.applied.length - applied, w.state(), w.rows()], [0, 'compensating', [{ state: 'new' }]], 'the uncertain readback proves nothing, so the row keeps its hold and nothing is applied');
+  assert.equal(events.at(-1), 'release:state-lock', 'the lock is released last');
+  assert.equal(lockPresent(w.f.dataDirectory), false);
+});
+
+test('a close, with or without a deadline, ends the wallet session\'s approval waits and stops the sweep before it awaits anything, ahead of the listener and the gate; a drain alone ends no approval wait', async (t) => {
+  const f = await spiedHostFixture(t);
+  const phasesOver = async (order) => {
+    const gate = createHostEffectGate(() => false), lock = await acquireSellerStateLock(f.dataDirectory);
+    const phases = createHostPhases({ dataDirectory: f.dataDirectory, gate, writers: createOwnedWork() });
+    phases.own(createHostOwnership(lock));
+    const host = phases.serve({ markDraining: async () => {}, endApprovalWaits: () => order.push('approvals'), endUnstarted: () => order.push('unstarted'), endIdle: () => {},
+      servingWindow: async () => {}, setClosingGate: () => order.push('window'), stopSweep: () => order.push('sweep'), stopAccepting: async () => { order.push('listener'); },
+      backgroundWork: async () => { order.push('host-work'); } });
+    return { host, gate };
+  };
+  for (const options of [undefined, { deadlineMs: 1000 }]) {
+    const order = [], { host, gate } = await phasesOver(order);
+    const closing = host.close(options);
+    assert.deepEqual(order.slice(0, 2), ['approvals', 'sweep'], `${JSON.stringify(options)}: both ran first, inside the call, before anything was awaited`);
+    await closing;
+    assert.ok(order.indexOf('approvals') < order.indexOf('listener') && order.includes('host-work'), `${JSON.stringify(options)}: the approvals ended before the listener stopped`);
+    assert.throws(() => gate.assertLocalEffectAdmission(), { code: 'seller_stopped', reason: HOST_CLOSED });
+  }
+  const order = [], { host } = await phasesOver(order);
+  await host.drain();
+  assert.deepEqual(order, ['unstarted'], 'a drain ends connections that owe nothing and no approval wait');
+  assert.equal(await host.close(), undefined);
 });
 
 test('a failed approver release is retried for the same held attempt and leaves exactly one terminal record', async (t) => {
