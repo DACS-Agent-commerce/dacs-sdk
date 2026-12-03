@@ -292,15 +292,16 @@ test('the Listing CREATE history read returns the one signed Listing CREATE of t
   }
 });
 
-test('after a normal operator stop and one clean restart, retained dispatch validates the canonical signed amount and each signed network_fee, rpc_fee and additional_fee before approval and passes that same total as runCreate.debitOs in one paid pass; the exact request has method sendTransaction, artifactKind Listing, logicalAddress, hash and nonce, and content.debit.totalOs equals the signed amount plus all three fees for decimal-OS and integer-DEM fee cases; the ledger records that approval hash and total; signed-only or withheld history confirms and broadcasts once, acknowledged confirmation broadcasts once without new confirmation or signature; a non-default configured ceiling below that total refuses write-fee-cap before send and this test fails if debitOs is removed; malformed debit, declined approval, possible earlier dispatch, signed-held or unavailable history and a final stop send nothing', async (t) => {
-  await t.test('an acknowledged confirmation after a normal operator stop and one clean restart broadcasts once with no new confirmation', async (t) => {
+test('after a normal operator stop and one clean restart, retained dispatch validates the canonical signed amount and each signed network_fee, rpc_fee and additional_fee before approval and passes that same total as runCreate.debitOs in one paid pass; the exact request has method sendTransaction, artifactKind Listing, logicalAddress, hash and nonce, and content.debit.totalOs equals the signed amount plus all three fees for decimal-OS and integer-DEM fee cases; the ledger records that approval hash and total; signed-only, withheld or acknowledged-confirmation history makes exactly one fresh node confirmation of the retained bytes before at most one broadcast, with zero new CREATE signatures; a non-default configured ceiling below that total refuses write-fee-cap before send and this test fails if debitOs is removed; malformed debit, declined approval, possible earlier dispatch, signed-held or unavailable history and a final stop send nothing', async (t) => {
+  await t.test('an acknowledged confirmation after a normal operator stop and one clean restart is confirmed by the node once more, then broadcast once', async (t) => {
     const r = await restartedRetained(t, 'broadcast');
     assert.deepEqual(r.history.records.map((record) => record.state).slice(1, 3), ['confirm-started', 'confirm-acknowledged'], 'an old acknowledgement is retained');
     const approval = exactApproval(t, r.world.directory);
     const answer = await dispatch(r, approval.approve);
     assert.equal(answer?.result, 200, JSON.stringify(answer));
     const { tx } = r.history.signed;
-    assert.deepEqual(sent(r.world.node), { confirms: r.before.confirms, broadcasts: r.before.broadcasts + 1 }, 'the retained confirmation is used: one broadcast, no new confirmation');
+    assert.deepEqual(sent(r.world.node), { confirms: r.before.confirms + 1, broadcasts: r.before.broadcasts + 1 }, 'the old acknowledgement is not reused: one fresh confirmation, one broadcast');
+    assert.deepEqual(r.world.node.confirms.at(-1), tx, 'the node confirmed the retained bytes');
     assert.deepEqual(r.world.node.broadcasts.at(-1), tx, 'the broadcast carried the retained bytes');
     assert.equal(r.signatures.length, r.signed, 'no transaction was signed again');
     assert.equal(approval.asked.length, 1);
@@ -394,7 +395,7 @@ test('after a normal operator stop and one clean restart, retained dispatch vali
       assert.equal(approval.asked[0].request.content.debit.totalOs, totalOs);
       assert.deepEqual(approval.ledger().map((line) => ({ decision: line.decision, totalOs: line.totalOs })), [{ decision: 'approved', totalOs }], `${totalOs}: the ledger records the signed debit`);
       assert.deepEqual(debits, [totalOs], `${totalOs}: the paid pass carries the same total`);
-      assert.deepEqual(sent(paid.world.node), { confirms: paid.before.confirms, broadcasts: paid.before.broadcasts + 1 }, `${totalOs}: one broadcast`);
+      assert.deepEqual(sent(paid.world.node), { confirms: paid.before.confirms + 1, broadcasts: paid.before.broadcasts + 1 }, `${totalOs}: one fresh confirmation, one broadcast`);
       assert.equal(paid.signatures.length, paid.signed, `${totalOs}: no new signature`);
     }
     // Why the vectors above change the retained history in memory: the wallet signs a Listing CREATE only with no amount and no fees
@@ -422,7 +423,7 @@ test('after a normal operator stop and one clean restart, retained dispatch vali
     await assert.rejects(dispatch(r, asked(true).approve, { currentAuthorization: () => false }));
     assert.deepEqual(sent(r.world.node), r.before, 'nothing was confirmed or broadcast');
     assert.equal((await dispatch(r, asked(true).approve))?.result, 200, 'an approved dispatch that sent nothing leaves the bytes sendable');
-    assert.deepEqual(sent(r.world.node), { confirms: r.before.confirms, broadcasts: r.before.broadcasts + 1 }, 'the later dispatch broadcast them once');
+    assert.deepEqual(sent(r.world.node), { confirms: r.before.confirms + 1, broadcasts: r.before.broadcasts + 1 }, 'the later dispatch confirmed and broadcast them once');
     const sentEarlier = await restartedRetained(t, 'none');
     await assert.rejects(dispatch(sentEarlier, asked(true).approve), { code: 'outcome_unknown' });
     assert.deepEqual(sent(sentEarlier.world.node), sentEarlier.before, 'a possible earlier dispatch is never sent again');
@@ -450,7 +451,7 @@ test('neither the finalized session nor the port carries the reopen; the kit src
   await assert.rejects(inPass(() => reopen.reopen({ capability, signRpc })), { code: 'reopen_capability_invalid' });
   const again = reopen.register({ operationId, lane, hash: tx.hash, operationClass: 'job-create', currentAuthorization: () => true });
   await assert.rejects(inPass(() => reopen.reopen({ capability: again, signRpc })), { code: 'outcome_unknown' });
-  assert.deepEqual(sent(r.world.node), { confirms: r.before.confirms, broadcasts: r.before.broadcasts + 1 }, 'one send in all');
+  assert.deepEqual(sent(r.world.node), { confirms: r.before.confirms + 1, broadcasts: r.before.broadcasts + 1 }, 'one fresh confirmation and one send in all');
 });
 
 // The modules a `help` run of the shipped bin imports, and what that run left in its working directory.
