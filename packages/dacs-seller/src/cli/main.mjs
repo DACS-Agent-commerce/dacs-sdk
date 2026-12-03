@@ -3,7 +3,6 @@ import { basename, dirname, isAbsolute, join, normalize } from 'node:path';
 import { sellerDiagnostic } from '../seller-diagnostics.mjs';
 import { SellerConfigError } from './config.mjs';
 import { runInit } from './init.mjs';
-import { runListingPublish } from './listing-publish.mjs';
 
 const EXIT_OK = 0, EXIT_REFUSED = 1, EXIT_USAGE = 2;
 const MAX_REPORTED_FIELD_LENGTH = 128;
@@ -11,14 +10,22 @@ const MAX_REPORTED_FIELD_LENGTH = 128;
 const REPORTED_FILESYSTEM_CODES = ['ENOENT', 'ENOTDIR', 'EACCES', 'EPERM', 'ELOOP', 'ENAMETOOLONG', 'EIO'];
 // Refusals whose filesystem cause is reported beside their code.
 const FILESYSTEM_REFUSAL_CODES = ['seller_data_directory_unavailable', 'init_durability_failed', 'listing_durability_failed'];
+
+// `listing publish` with the package's own rail and deployment evidence loader. Its modules, which build the seller wallet, load
+// only when it runs.
+async function runPackagedListingPublish(input) {
+  const [{ runListingPublish }, { readPackagedListingEvidence }] = await Promise.all([import('./listing-publish.mjs'), import('./seller-composition.mjs')]);
+  return runListingPublish({ ...input, readPackagedListingEvidence });
+}
+
 // The closed command table, { name: { run({ dataDirectory, stdout, identity }), effect } }; a name is one or two words.
 const COMMANDS = Object.freeze({ init: Object.freeze({ run: runInit, effect: false }),
-  'listing publish': Object.freeze({ run: runListingPublish, effect: true }) });
+  'listing publish': Object.freeze({ run: runPackagedListingPublish, effect: true }) });
 const MAX_COMMAND_WORDS = 2;
 const USAGE = 'Usage: dacs-seller <command> --data-dir <absolute canonical path>\n'
   + '       dacs-seller --help\nCommands:\n'
   + '  init             create the private data directory, the seller key and seller.json\n'
-  + '  listing publish  confirm the stored Listing publication from the chain and report it\n';
+  + '  listing publish  publish the Listing seller.json describes, or resume or confirm it, and report it\n';
 const usageError = message => Object.assign(new TypeError(message), { code: 'cli_usage' });
 
 async function canonicalDirectory(value) {
@@ -82,7 +89,7 @@ function refusalReport(error) {
     const reason = REPORTED_FILESYSTEM_CODES.includes(error.cause?.code) ? error.cause.code : 'filesystem-error';
     return { code: error.code, reason };
   }
-  return sellerDiagnostic(error.code, { detail: error.detail });
+  return sellerDiagnostic(error.code, { detail: error.detail ?? error.details });
 }
 
 /**

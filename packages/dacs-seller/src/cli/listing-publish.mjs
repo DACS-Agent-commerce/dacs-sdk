@@ -1,31 +1,41 @@
-// `dacs-seller listing publish`: reads a stored stage 5 back freshly through the passive Listing reader against its exact
-// Listing, CREATE reference and signed projection, and reports it. With no stage and no wallet CREATE for this Listing, it
-// scans the seller's complete Listing history on the node and adopts the highest version as stage 5 once it reads back. It
-// signs and sends nothing, and writes only an adopted stage 5. Terms no TP-1 Listing may carry are refused on every path,
-// before any state is chosen. Every other state is refused: records that disagree, a wallet CREATE for this Listing without stage records, a
-// history it cannot read whole, a stored intent of another seller or other terms, a new Listing past the seller's 32 Listing
-// pins, an empty history and an unfinished publication.
+// `dacs-seller listing publish`: publishes the seller's Listing once and reports it. A new Listing goes through five stage
+// files, each published before it is used: the intent (version, terms, times and the presentation message), the presentation
+// signature, the draft, the Listing signature and, only after an authenticated finalized readback, the published Listing. A
+// rerun resumes at the first missing stage from the stored bytes, and once the Listing signature is stored it first reads the
+// Listing CREATE's dispatch history: it sends the retained CREATE once when only its signature is recorded, reads back only
+// when a send may have reached the node, and refuses otherwise. It never signs or sends a second CREATE. With a stored stage 5
+// it reads the Listing back and reports it; with no stage and the Listing already on chain it adopts it.
 import { join } from 'node:path';
 import { canonicalize, contentHash, listingAddress, sha256Hex } from '@kynesyslabs/dacs';
-import { TP1_APPROVED_IDENTITY_RECORD, isPublicEndpoint } from '@kynesyslabs/dacs/wire';
+import { TP1_APPROVED_IDENTITY_RECORD, WireError, isPublicEndpoint } from '@kynesyslabs/dacs/wire';
 import { addressForClaim } from '../dacs/demos-claims.mjs';
 import { createEffectHistory } from '../dacs/effect-history.mjs';
-import { isReportableTitle, normalizeDemAmount } from '../dacs/listing.mjs';
+import { attachIdentityPresentation, attachListingSignature, buildListingDraft, buildUnsignedIdentityBundle, isReportableTitle, logicalListingAddress, normalizeDemAmount,
+  purchaseSupport } from '../dacs/listing.mjs';
 import { SELLER_WALLET_LANE } from '../devnet-demo/artifact-anchor.mjs';
 import { authenticatedListingReadback } from '../devnet-demo/listing.mjs';
 import { createPassiveListingReader } from '../devnet-demo/passive-listing-reader.mjs';
 import { acquireSellerStateLock } from '../devnet-demo/seller-state-lock.mjs';
+import { requestStop, stopRequested, stopSignal } from '../devnet-demo/stop-request.mjs';
 import { assertKitOperationAdmitted } from '../kit-operation-guard.mjs';
 import { runtimeSupported } from '../seller-key.mjs';
 import { SELLER_CONFIG_FILE, SellerConfigError, assertConfigBindsDirectory, assertSellerConfigComplete, listingTermsFromConfig, listingTermsFromListing,
   parseSellerConfig } from './config.mjs';
 import { readConfigBytes, readStoredIdentity } from './init.mjs';
 import { createListingHistoryScanner, scanListingHistory } from './listing-history-scan.mjs';
+import { LISTING_COMMAND_STOPPED, openListingPublication, publicationRunning } from './listing-publish-effects.mjs';
 import { LISTING_HISTORY_SCAN_LIMIT, listingRefusal, publishListingStage, readListingPublication, syncListingStages } from './listing-publication-record.mjs';
+import { readRetainedListingPins, sellerNodeConnection } from './seller-composition.mjs';
 
 const PUBLISHED_STAGE = 5;
+// A new Listing's validity starts this long before its presentation and lasts NEW_LISTING_VALIDITY_MS.
+const NOT_BEFORE_LEAD_MS = 60_000;
+const NEW_LISTING_VALIDITY_MS = 30 * 24 * 3600_000;
 // A seller's discovery document names at most this many Listing pins.
 const MAX_RETAINED_LISTING_PINS = 32;
+const STOP_SIGNALS = ['SIGINT', 'SIGTERM'];
+// A retained CREATE's broadcast record that may have reached the node.
+const POSSIBLE_BROADCAST = /^(recovery-)?dispatch-(started|unknown|acknowledged)$/;
 
 // The artifact anchor's operation ID of a wallet CREATE at `logicalAddress` for `claim` on the approved TP-1 chain, the only
 // chain the seller's wallet and the passive reader accept.
@@ -66,24 +76,23 @@ export function assertTp1ListingTerms(terms) {
 }
 
 // Refuses listing_pin_capacity when a new Listing would take the seller past MAX_RETAINED_LISTING_PINS published ones; an
-// unreadable or inconsistent pin view refuses listing_publication_unresolved{history-unavailable}. The view's module also builds
-// the seller wallet, so it is loaded only here, where it is needed.
+// unreadable or inconsistent pin view refuses listing_publication_unresolved{history-unavailable}.
 async function assertPinCapacity(dataDirectory) {
-  const { readRetainedListingPins } = await import('./seller-composition.mjs');
   if ((await readRetainedListingPins(dataDirectory)).size >= MAX_RETAINED_LISTING_PINS) throw listingRefusal('listing_pin_capacity');
 }
 
 // Adopts the highest version of the seller's complete on-chain history: its seller and terms must be the config's, and a fresh
 // authenticated readback yields the reference that stage 5 keeps. A history with no version is a new Listing: a full set of
-// pins refuses it, and otherwise it stops, because new publication is not built here. Returns the published stage 5 after the
-// stage barrier.
-async function adoptPublishedListing({ dataDirectory, config, claim, reader }) {
-  const { listingId } = config.listing;
-  const scanOwnedListings = createListingHistoryScanner({ endpoint: config.rpcUrl });
-  const { highest } = await scanListingHistory({ scanOwnedListings, owner: addressForClaim(claim), claim, listingId });
+// pins refuses it, and otherwise it is published at the next version. Returns the published stage 5 after the stage barrier.
+async function adoptOrPublishListing(run) {
+  const { dataDirectory, config, claim, reader } = run, { listingId } = config.listing;
+  const { size, highest } = await scanListingHistory({ scanOwnedListings: run.scanOwnedListings, owner: addressForClaim(claim), claim, listingId });
   if (highest === null) {
     await assertPinCapacity(dataDirectory);
-    throw listingRefusal('listing_publication_unresolved');
+    // The evidence is loaded before the intent, so a refused load leaves no attempt behind.
+    const evidence = await publicationEvidence(run);
+    await publishIntent(run, listingTermsFromConfig(config, claim), size + 1);
+    return resumePublication(run, size + 1, evidence);
   }
   const { listing, logicalAddress } = highest;
   if (!sameTerms(listing, config, claim)) throw listingRefusal('listing_already_published');
@@ -101,10 +110,120 @@ function assertSameAttempt([intent], config, claim) {
   if (canonicalize(intent.terms) !== canonicalize(listingTermsFromConfig(config, claim))) throw listingRefusal('listing_terms_differ_from_attempt');
 }
 
-// The stored publication's stage 5 after a fresh authenticated readback and the stage barrier, or an adopted one when there
-// is no stage and no wallet CREATE for this Listing; refuses every other state.
-async function confirmStoredPublication({ dataDirectory, config, claim, reader }) {
-  const { listingId } = config.listing;
+// Publishes stage 1 of a new Listing at `version`: one clock reading gives the presentation time and the validity, and the
+// unsigned identity bundle and its presentation message are built from it. Nothing is signed.
+async function publishIntent({ dataDirectory, config, claim }, terms, version) {
+  const { listingId } = config.listing, presentedAt = Date.now(), notBefore = presentedAt - NOT_BEFORE_LEAD_MS;
+  const { bundle, bundleHash, message } = buildUnsignedIdentityBundle({ address: addressForClaim(claim), presentedAt, sessionSeed: `dacs-seller-listing:${listingId}:${version}` });
+  publicationRunning();
+  await publishListingStage(dataDirectory, listingId, 1, { listingVersion: version, terms, presentedAt, notBefore, notAfter: notBefore + NEW_LISTING_VALIDITY_MS,
+    unsignedIdentityBundle: bundle, bundleHash, message });
+}
+
+// The signed rail record and verified deployment reader the effects need: the loader's, or the explicit pair. A mixed or
+// incomplete set refuses listing_evidence_unavailable before any effect.
+async function publicationEvidence({ railAuthority, readDeploymentEvidence, readPackagedListingEvidence }) {
+  const explicit = railAuthority !== undefined || readDeploymentEvidence !== undefined;
+  if (readPackagedListingEvidence !== null && !explicit) return readPackagedListingEvidence({ signal: stopSignal });
+  if (readPackagedListingEvidence !== null || railAuthority == null || typeof readDeploymentEvidence !== 'function') throw listingRefusal('listing_evidence_unavailable');
+  return { railAuthority, readDeploymentEvidence };
+}
+
+// What a retained Listing CREATE's history `{ signed, records }` allows: `readback` once a send may have reached the node or the
+// CREATE was observed, one `dispatch` of the retained bytes when nothing but its signature is recorded, and otherwise the
+// refusal listing_publication_unresolved, which sends nothing.
+function retainedCreateAction({ signed, records }) {
+  if (records.some((record) => record.state === 'observed' || POSSIBLE_BROADCAST.test(record.state))) return { action: 'readback' };
+  if (signed !== null && records.every((record) => record.state === 'signed')) return { action: 'dispatch' };
+  return { code: 'listing_publication_unresolved' };
+}
+
+// The signed CREATE `tx` in the public form `{ hash, content, signature }` a readback compares.
+const publicProjection = ({ hash, content, signature }) => ({ hash, content, signature });
+
+// Reads the Listing back for a retained CREATE whose send may have reached the node. Throws listing_publication_unresolved
+// (`broadcast-not-accepted` when the node's answer to the send did not prove acceptance) with the readback's refusal as cause.
+async function readBackRetained({ reader }, { listing, logicalAddress, history }) {
+  try {
+    return await authenticatedListingReadback({ reader, logicalAddress, listing, expectedReference: null, signedProjection: publicProjection(history.signed.tx) });
+  } catch (cause) {
+    throw listingRefusal('listing_publication_unresolved', { cause, ...(history.submission === 'not-accepted' ? { detail: 'broadcast-not-accepted' } : {}) });
+  }
+}
+
+// Follows the retained CREATE history of `listing` to an authenticated readback: one explicit send when the history allows it,
+// then the history again decides. Resolves the readback; throws listing_publication_unresolved or listing_publication_held.
+async function settleRetainedCreate(run, effects, { listing, logicalAddress, history }) {
+  const choice = retainedCreateAction(history);
+  if (choice.code !== undefined) throw listingRefusal(choice.code);
+  if (choice.action === 'readback') return readBackRetained(run, { listing, logicalAddress, history });
+  let sendFailure = null;
+  try {
+    publicationRunning();
+    await effects.dispatchRetained(history);
+  } catch (error) { sendFailure = error; }
+  const after = await effects.readCreateHistory(logicalAddress);
+  if (after.signed !== null && retainedCreateAction(after).action === 'readback') return readBackRetained(run, { listing, logicalAddress, history: after });
+  if (sendFailure?.eligibility === 'unavailable') throw listingRefusal('listing_publication_unresolved', { detail: 'history-unavailable', cause: sendFailure });
+  throw listingRefusal('listing_publication_held', { detail: sendFailure?.code ?? 'outcome_unknown', cause: sendFailure ?? undefined });
+}
+
+// Signs and publishes what stages 2 to 4 still miss, then sends the CREATE or follows its retained history, and resolves the
+// stage-5 fields after an authenticated finalized readback.
+async function publishStoredStages(run, effects) {
+  const { dataDirectory, config } = run, { listingId } = config.listing;
+  const stage = async (number) => (await readListingPublication(dataDirectory, listingId)).find((record) => record.stage === number);
+  const intent = await stage(1);
+  if ((await stage(3)) === undefined) {
+    publicationRunning();
+    const presentationSignature = await effects.signPresentation(intent);
+    const identityBundle = attachIdentityPresentation({ bundle: intent.unsignedIdentityBundle, bundleHash: intent.bundleHash }, presentationSignature);
+    const draft = buildListingDraft({ ...intent.terms, identityBundle, listingVersion: intent.listingVersion, notBefore: intent.notBefore, notAfter: intent.notAfter });
+    if (!purchaseSupport(draft).supported) throw new SellerConfigError('seller_config_invalid', 'listing');
+    await publishListingStage(dataDirectory, listingId, 3, { draft });
+  }
+  const { draft } = await stage(3), signature = await stage(4);
+  if (signature !== undefined) {
+    const listing = attachListingSignature(draft, signature.signature.value), logicalAddress = logicalListingAddress(listing);
+    const history = await effects.readCreateHistory(logicalAddress);
+    if (history.signed !== null || history.records.length > 0) {
+      const readback = await settleRetainedCreate(run, effects, { listing, logicalAddress, history });
+      return { listing, logicalAddress, readback };
+    }
+  }
+  publicationRunning();
+  let published;
+  try { published = await effects.publisher(draft); } catch (error) {
+    // The core reports a refused CREATE as an indeterminate publication; once the command was asked to stop, the stop is the cause.
+    if (stopRequested() && error?.code !== 'seller_stopped') throw new WireError('seller_stopped', 503, LISTING_COMMAND_STOPPED, error);
+    throw error;
+  }
+  return { listing: published.listing, logicalAddress: published.logicalAddress, readback: published.readback };
+}
+
+// Resumes the stored stages 1 to 4 of `run`'s Listing under effects opened with `evidence` and publishes stage 5 once the
+// Listing reads back. The stage barrier runs first; the effects close before any error is reported.
+async function resumePublication(run, version, { railAuthority, readDeploymentEvidence }) {
+  const { dataDirectory, config } = run, { listingId } = config.listing;
+  await syncListingStages(dataDirectory, listingId);
+  const effects = await openListingPublication({ dataDirectory, config, expectedClaim: run.claim, identity: run.identity, stateLock: run.lock, authorize: run.authorize,
+    version, historyScanner: run.scanOwnedListings, railAuthority, readDeploymentEvidence, connection: run.connection, reader: run.reader });
+  let fields;
+  try { fields = await publishStoredStages(run, effects); } catch (error) {
+    await effects.close().catch(() => {});
+    throw error;
+  }
+  await effects.close();
+  const { listing, logicalAddress, readback: { reference, receipt, signedProjection } } = fields;
+  const published = await publishListingStage(dataDirectory, listingId, PUBLISHED_STAGE, { origin: 'local-stages', listing, logicalAddress,
+    listingVersion: listing.listingVersion, reference, signedProjection, contentHash: contentHash(listing), observedAt: receipt.observedAt });
+  await syncListingStages(dataDirectory, listingId);
+  return published;
+}
+
+// The publication stage 5 holds after this run: a stored one read back again, an adopted one, or one this run published.
+async function settlePublication(run) {
+  const { dataDirectory, config, claim, reader } = run, { listingId } = config.listing;
   const stages = await readListingPublication(dataDirectory, listingId);
   const laneHoldsCreate = await laneHoldsListingCreate(dataDirectory, claim, listingId);
   assertTp1ListingTerms(listingTermsFromConfig(config, claim));
@@ -112,10 +231,11 @@ async function confirmStoredPublication({ dataDirectory, config, claim, reader }
   if (published === undefined) {
     if (stages.length > 0) {
       assertSameAttempt(stages, config, claim);
-      throw listingRefusal('listing_publication_unresolved');
+      await assertPinCapacity(dataDirectory);
+      return resumePublication(run, stages[0].listingVersion, await publicationEvidence(run));
     }
     if (laneHoldsCreate) throw listingRefusal('listing_records_disagree');
-    return adoptPublishedListing({ dataDirectory, config, claim, reader });
+    return adoptOrPublishListing(run);
   }
   if (!sameTerms(published.listing, config, claim)) throw listingRefusal('listing_already_published');
   await authenticatedListingReadback({ reader, logicalAddress: published.logicalAddress, listing: published.listing,
@@ -125,33 +245,42 @@ async function confirmStoredPublication({ dataDirectory, config, claim, reader }
 }
 
 /**
- * Confirms the Listing publication stored in `dataDirectory` for its seller.json, or adopts the seller's Listing already on
- * chain when nothing is stored, and writes `listing: <logical address>` and `version: <listing version>` to `stdout`. It reads
- * seller.json and checks it before it takes the seller state lock, then holds the lock until the passive reader has closed; a
- * reader that fails to close keeps the lock until this process exits. `identity` supplies `validateMnemonic` and
- * `deriveWalletIdentity`. It signs and sends nothing. Throws, among others, kit_operation_guard_off, runtime_unsupported,
- * SellerConfigError refusals (assertTp1ListingTerms' included), seller_state_locked, seller_identity_unavailable, seller_key_*,
- * listing_records_disagree, listing_already_published, listing_terms_differ_from_attempt, listing_pin_capacity,
- * listing_publication_unconfirmed{detail}, listing_publication_unresolved (with detail history-unavailable when the history or
- * the retained pins cannot be read whole), listing_durability_failed and eb_history_unavailable.
+ * Publishes the Listing seller.json in `dataDirectory` describes, or confirms or adopts the one already published, and writes
+ * `listing: <logical address>` and `version: <listing version>` to `stdout`. It reads and checks seller.json before it takes the
+ * seller state lock, and holds the lock until the passive reader has closed; a reader that fails to close keeps the lock until
+ * this process exits. SIGINT and SIGTERM ask it to stop while it runs: no stage file or dispatch record is removed, and what was
+ * not yet signed or sent is not. `identity` supplies `validateMnemonic` and `deriveWalletIdentity`; `authorize({ approvalHash,
+ * request })` answers the CREATE approval (without it the operator is asked on the TTY). Only a branch that signs or sends loads
+ * the rail and deployment evidence: from `readPackagedListingEvidence({ signal })`, or the explicit `railAuthority` and
+ * `readDeploymentEvidence`. `fetchImpl` is the node connection's fetch; `historyScanner` replaces the keyless history scanner.
+ * Throws, among others, kit_operation_guard_off, runtime_unsupported, SellerConfigError refusals (assertTp1ListingTerms'
+ * included), transport_mismatch, seller_state_locked, seller_identity_unavailable, seller_key_*, listing_records_disagree,
+ * listing_already_published, listing_terms_differ_from_attempt, listing_pin_capacity, listing_evidence_unavailable,
+ * listing_evidence_invalid, deployment_unqualified, listing_publication_unconfirmed{detail}, listing_publication_unresolved
+ * (detail history-unavailable or broadcast-not-accepted), listing_publication_held{cause}, seller_stopped,
+ * listing_durability_failed and eb_history_unavailable.
  */
-export async function runListingPublish({ dataDirectory, stdout, identity }) {
+export async function runListingPublish({ dataDirectory, stdout, identity, authorize, railAuthority, readDeploymentEvidence, readPackagedListingEvidence = null,
+  fetchImpl = globalThis.fetch, historyScanner = null }) {
   assertKitOperationAdmitted('runListingPublish');
   if (!runtimeSupported(process.version)) throw listingRefusal('runtime_unsupported');
   const config = parseSellerConfig(await readConfigBytes(join(dataDirectory, SELLER_CONFIG_FILE)));
   assertConfigBindsDirectory(config, dataDirectory);
   assertSellerConfigComplete(config);
-  const lock = await acquireSellerStateLock(dataDirectory);
-  let reader = null, published;
+  const connection = sellerNodeConnection(config, { fetchImpl });
+  for (const signal of STOP_SIGNALS) process.on(signal, requestStop);
+  let lock = null, reader = null, published;
   try {
+    lock = await acquireSellerStateLock(dataDirectory);
     if (identity === undefined) throw listingRefusal('seller_identity_unavailable');
     const { claim } = await readStoredIdentity(config.keyPath, identity);
-    reader = createPassiveListingReader({ endpoint: config.rpcUrl, fetchImpl: globalThis.fetch });
-    published = await confirmStoredPublication({ dataDirectory, config, claim, reader });
+    reader = createPassiveListingReader({ endpoint: connection.endpoint, fetchImpl: connection.fetchImpl });
+    const scanOwnedListings = historyScanner ?? createListingHistoryScanner({ endpoint: connection.endpoint });
+    published = await settlePublication({ dataDirectory, config, claim, identity, lock, authorize, railAuthority, readDeploymentEvidence, readPackagedListingEvidence,
+      connection, reader, scanOwnedListings });
   } finally {
     // A close that throws skips the release: the lock stays until this process exits.
-    await reader?.close();
-    lock.release();
+    try { await reader?.close(); lock?.release(); } finally { for (const signal of STOP_SIGNALS) process.off(signal, requestStop); }
   }
   stdout.write(`listing: ${published.logicalAddress}\nversion: ${published.listingVersion}\n`);
 }

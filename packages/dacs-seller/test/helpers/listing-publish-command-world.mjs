@@ -1,4 +1,4 @@
-// Unshipped test world for publishing a new Listing through the effects `listing publish` opens: a data directory `runInit`
+// Unshipped test world for publishing a new Listing through `listing publish` and the effects it opens: a data directory `runInit`
 // made with the fixture mnemonic and the kit's real derivation, a complete seller.json, the client's scripted TP-1 node (which
 // confirms, applies and serves what it is sent, so the production passive reader reads it back), a complete keyless history
 // scanner that records its calls, a test-signed DEM rail record, the reviewed build's deployment evidence and an exact approval
@@ -17,6 +17,7 @@ const { railSteward } = await import('./rail-authority-fixture.mjs');
 const { runInit } = await import('../../src/cli/init.mjs');
 const nodeIdentity = await import('../../src/cli/node-identity.mjs');
 const { openListingPublication } = await import('../../src/cli/listing-publish-effects.mjs');
+const { runListingPublish } = await import('../../src/cli/listing-publish.mjs');
 const { publishListingStage, readListingPublication } = await import('../../src/cli/listing-publication-record.mjs');
 const { sellerNodeConnection } = await import('../../src/cli/seller-composition.mjs');
 const { listingTermsFromConfig } = await import('../../src/cli/config.mjs');
@@ -76,10 +77,13 @@ export const chainFile = (dataDirectory) => join(dirname(dataDirectory), 'chain.
  * `listing`), over a replayNode keeping its chain in `chainFile(dataDirectory)`. With `dataDirectory`, that existing one and its
  * seller.json and chain are used again, as a restart does. Resolves the world:
  * - `dataDirectory`, `parent`, `config`, `node`, `claim`, `address`;
- * - `historyScanner`: a complete, empty scan of the seller's own anchors, refusing any other owner; `authorize`: the exact
- *   approval callback, answering `answer` (true by default), which a test may change;
+ * - `historyScanner`: a complete, empty scan of the seller's own anchors, refusing any other owner, which records each
+ *   `{ owner, prefix }` in `scans`; `authorize`: the exact approval callback, answering `answer` (true by default), which a
+ *   test may change, and recording each request shown in `asked`;
  * - `signatures`: the nonce of each transaction the client signed; `keySignatures`: the key's signatures by kind;
- * - `onTransactionSigned`: a hook a test may set, run after each transaction signature.
+ * - `onScan`, `onAsk` and `onTransactionSigned`: hooks a test may set, run before the scan or the approval answers and after
+ *   each transaction signature;
+ * - `run(options)`: one `runListingPublish` over the world, `options` replacing any input; resolves its stdout text.
  * The client's purchase hold is lifted for the test.
  */
 export async function commandWorld(t, { dataDirectory: existing = null, listing: changes = {}, onKeySign } = {}) {
@@ -98,15 +102,24 @@ export async function commandWorld(t, { dataDirectory: existing = null, listing:
   const config = JSON.parse(readFileSync(join(dataDirectory, 'seller.json'), 'utf8'));
   const node = replayNode(chainFile(dataDirectory));
   const { claim } = await nodeIdentity.deriveWalletIdentity(FIXTURE_MNEMONIC);
-  const world = { dataDirectory, parent, config, node, claim, address: addressForClaim(claim), answer: true, onTransactionSigned: null };
+  const world = { dataDirectory, parent, config, node, claim, address: addressForClaim(claim), scans: [], asked: [], answer: true, onScan: null, onAsk: null,
+    onTransactionSigned: null };
   world.signatures = await spyTransactionSignatures(t.mock, () => world.onTransactionSigned?.());
   world.keySignatures = countKeySignatures(t, (kind) => onKeySign?.(kind));
-  world.historyScanner = async ({ owner }) => {
+  world.historyScanner = async ({ owner, prefix }) => {
+    world.scans.push({ owner, prefix });
+    world.onScan?.();
     if (owner !== world.address) throw new Error(`TEST-unexpected-scan-owner:${owner}`);
     return { status: 'ok', anchors: [] };
   };
-  world.authorize = () => world.answer;
+  world.authorize = (shown) => { world.asked.push(shown); world.onAsk?.(shown); return world.answer; };
   world.evidence = () => ({ railAuthority: STEWARD.railAuthority(), readDeploymentEvidence: shippedEvidenceReader({ endpoint: ENDPOINT, clock: { now: () => Date.now() } }) });
+  world.run = async (options = {}) => {
+    const stdout = sink();
+    await runListingPublish({ dataDirectory, stdout, identity: fixtureIdentity, authorize: world.authorize, ...world.evidence(), fetchImpl: node.fetch,
+      historyScanner: world.historyScanner, ...options });
+    return stdout.text;
+  };
   return world;
 }
 
