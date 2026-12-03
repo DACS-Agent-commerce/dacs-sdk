@@ -21,13 +21,13 @@ export const recoveryKeyOf = (hash) => `demo/recovery/${hash}`;
  * resolves false, asking and sending nothing, unless the read asked for a resend, its readback `observed` is pending (or
  * absent for a CREATE the node `refused`), there is an RPC signer and `projection` is a storage CREATE. A stop, checked first,
  * or the guard switched off then also resolves false, after queuing the suspension of the recovery id (its record may still be
- * pending when the read answers). Otherwise it runs the resend step and resolves true, so the caller reads back again; the
+ * pending when the read answers; a graceful close, the shutdown flag without KILL, records nothing). Otherwise it runs the resend step and resolves true, so the caller reads back again; the
  * step rejects `indeterminate` for a CREATE that does not authenticate for `hash` or belongs to no operation it can consult,
  * `invalid` for a recovery row of other bytes, and with the caller's check's or runCreate's own error.
  */
 export function createRetainedCreateRecovery({ journal, sourceCapability, runCreate, stopped, qualify, signRpc, claim, keyFor, projectionAuthentic, lane }) {
-  // The host's stop check, read before a recovery pass of `hash` would start: a stop queues that recovery's suspension. True when
-  // stopped. A stop check that throws with the host-closed reason (the host is closing gracefully) is a stop that suspends nothing.
+  // The host's stop check, read before a recovery pass of `hash` would start: a stop queues that recovery's suspension, except a
+  // graceful close (a stop check that throws with the host-closed reason), which records nothing. True when stopped.
   function stoppedBeforeRecovery(hash) {
     let hostClosed = false;
     const stop = readStopPredicate(() => {

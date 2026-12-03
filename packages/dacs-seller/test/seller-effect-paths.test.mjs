@@ -9,7 +9,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import * as core from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_DOMAINS, TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/wire';
-import { ENDPOINT, T0, evidenceInput, inWalletPass, jsonResponse, privateDataDirectory, replyTo, runWalletChild, sellerApproval, sellerWalletWorld,
+import { ARTIFACT_JOURNAL, COMPOSITION_JOURNAL, ENDPOINT, T0, evidenceInput, inWalletPass, jsonResponse, privateDataDirectory, replyTo, runWalletChild, sellerApproval, sellerWalletWorld,
   spyTransactionSignatures } from './helpers/seller-node-wallet-world.mjs';
 import { walletSessionWorld } from './helpers/seller-wallet-session-world.mjs';
 import { shippedBuildEvidence } from './helpers/shipped-build-evidence.mjs';
@@ -920,8 +920,320 @@ test('read-only and refusal answers are signed after the binding check only, thr
   });
 });
 
-test('run the final pause-and-resume subcases at the real final authority and stop awaits through the composed host and the real seller routes: issuance and reclamation, rollback, closure and restart, each with its expected outcome and refusal cause; closed authority grants no signature or transmission, and the unchanged authorized control succeeds; the payment-evidence leg and the CREATE-lane matrix included',
-  (t) => finalPauseSubcases(t, 'the stop flag'));
+const KEPT_UNSENT = 'payment-evidence approvals have ended because the seller host or this journal is closing: this call did not send the signed, kept evidence CREATE; '
+  + 'it keeps the seller wallet reserved until it executes, and an authorized claim can send it';
+const GATE_REFUSED = 'the effect gate refused; nothing was signed or sent';
+const PASSIVE_PENDING = 'the original demo CREATE has no authenticated inclusion readback (pending: no reason)';
+const lifetimeMargin = 3000, delegationMargin = 4000;
+
+// The payment-evidence leg over the production port, a fresh world per subcase, every count scoped to the job's evidence CREATE.
+async function paymentEvidenceLeg(t) {
+  const { paymentEvidenceHostWorld, evidenceCut, otherChainAnswer: otherChain } = await import('./helpers/payment-evidence-host-world.mjs');
+  await t.test('issuance and reclamation: an approval taken and spent, and an unused one released', async (t) => {
+    await t.test('the claim ends unsigned', async (t) => {
+      const world = await paymentEvidenceHostWorld(t);
+      const [job] = world.jobs, txHash = await job.pay(), hold = world.holdNext(evidenceCut('signature', txHash));
+      const claim = job.claim(txHash);
+      await hold.reached;
+      hold.release(otherChain());
+      assert.equal((await claim).status, 'held');
+      assert.deepEqual(world.ledgerLines(job.jobId).map((line) => line.outcome), ['released']);
+    });
+    await t.test('the claim signs', async (t) => {
+      const world = await paymentEvidenceHostWorld(t, { purchases: 2 });
+      const [one, two] = world.jobs;
+      assert.equal((await one.claim(await one.pay())).status, 'payment-evidenced');
+      // The signer's next reservation ends the executed one, and settles its approval spent.
+      assert.equal((await two.claim(await two.pay())).status, 'payment-evidenced');
+      assert.deepEqual(world.ledgerLines(one.jobId).map((line) => line.outcome), ['spent']);
+    });
+  });
+
+  await t.test('rollback: the round that needs the operator\'s approval is rolled back and redone after it', async (t) => {
+    const world = await paymentEvidenceHostWorld(t, { approvalMode: 'manual' });
+    const [job] = world.jobs, txHash = await job.pay(), asked = world.nextAsk(job.jobId), claim = job.claim(txHash);
+    await asked;
+    assert.deepEqual([world.counts(job.jobId).transactionSignatures, world.counts(job.jobId).evidenceRows], [0, 0], 'round 1 signed and kept nothing');
+    world.answer(job.jobId, true);
+    assert.equal((await claim).status, 'payment-evidenced');
+    assert.deepEqual([world.counts(job.jobId).transactionSignatures, world.counts(job.jobId).evidenceRows], [1, 1]);
+  });
+
+  await t.test('closure: a close during the signature pass, during the send pass, and after the signature', async (t) => {
+    await t.test('a held signature pass', async (t) => {
+      const world = await paymentEvidenceHostWorld(t);
+      const [job] = world.jobs, txHash = await job.pay(), hold = world.holdNext(evidenceCut('signature', txHash));
+      const claim = job.claim(txHash);
+      await hold.reached;
+      const closing = world.host.close();
+      hold.release();
+      assert.equal((await claim).status, 'held');
+      await closing;
+      assert.equal(world.counts(job.jobId).transactionSignatures, 0);
+      assert.deepEqual(world.ledgerLines(job.jobId).map((line) => line.outcome), ['released'], 'the hold was taken and released once');
+      const { anchorError } = await world.work(job);
+      assert.deepEqual([anchorError.code, anchorError.message], ['operator_closing', GATE_REFUSED], 'the gate\'s own refusal, which does not say a CREATE was kept');
+      assert.equal((await job.claim(txHash)).status, 'payment-evidenced');
+      assert.equal(world.ledgerLines(job.jobId).length, 2, 'asked once more');
+      assert.deepEqual([world.counts(job.jobId).transactionSignatures, world.counts(job.jobId).broadcasts], [1, 1]);
+    });
+    await t.test('a held send pass', async (t) => {
+      const world = await paymentEvidenceHostWorld(t);
+      const [job] = world.jobs, txHash = await job.pay(), hold = world.holdNext(evidenceCut('confirm', txHash));
+      const claim = job.claim(txHash);
+      await hold.reached;
+      const closing = world.host.close();
+      hold.release();
+      await claim;
+      await closing;
+      assert.deepEqual([world.counts(job.jobId).confirms, world.counts(job.jobId).broadcasts], [1, 1], 'the send runs and the close finishes after it');
+    });
+    await t.test('a signature already past its last check', async (t) => {
+      let closing = null, world;
+      // Runs after the inner signature and before the bytes are stored; the close is started, not awaited.
+      const closeAfterSignature = (transaction) => {
+        if (closing === null && world !== undefined && transaction.content.data[1].metadata.logicalAddress === world.evidenceAddress(world.jobs[0].jobId)) closing = world.host.close();
+      };
+      await spyTransactionSignatures(t.mock, closeAfterSignature);
+      world = await paymentEvidenceHostWorld(t, { purchases: 2 });
+      const [one, two] = world.jobs, txHash = await one.pay();
+      assert.equal((await one.claim(txHash)).status, 'held');
+      await closing;
+      const prepared = world.ledgerLines(one.jobId).length;
+      assert.deepEqual([world.counts(one.jobId).transactionSignatures, world.counts(one.jobId).evidenceRows, world.counts(one.jobId).broadcasts], [1, 1, 0]);
+      assert.equal(prepared, 1, 'no send ask was made after the signature');
+      const { anchorError } = await world.work(one);
+      assert.deepEqual([anchorError.code, anchorError.message], ['operator_closing', KEPT_UNSENT]);
+      await world.reopen();
+      const otherTx = await two.pay();
+      assert.equal((await two.claim(otherTx)).status, 'held');
+      assert.equal((await world.work(two)).anchorError.code, 'signer_lane_busy');
+      assert.deepEqual([world.ledgerLines(two.jobId).length, world.counts(two.jobId).transactionSignatures, world.counts(two.jobId).broadcasts], [0, 0, 0]);
+      assert.equal((await one.claim(txHash)).status, 'payment-evidenced');
+      assert.deepEqual([world.counts(one.jobId).transactionSignatures, world.counts(one.jobId).broadcasts], [1, 1], 'the kept bytes are sent once, with no new signature');
+      assert.equal((await two.claim(otherTx)).status, 'payment-evidenced');
+      assert.deepEqual([world.counts(two.jobId).transactionSignatures, world.counts(two.jobId).broadcasts], [1, 1]);
+    });
+  });
+
+  await t.test('restart: a reopen sends nothing new', async (t) => {
+    const world = await paymentEvidenceHostWorld(t);
+    const [job] = world.jobs;
+    assert.equal((await job.claim(await job.pay())).status, 'payment-evidenced');
+    const effects = () => world.events.filter((event) => event.kind !== 'request' || event.stage === 'broadcastTx').length;
+    const before = effects();
+    await world.reopen();
+    assert.equal(effects(), before, 'no transaction or RPC-authentication signature and no broadcastTx');
+  });
+}
+
+// The two artifact CREATEs a buyer's request makes through the port's anchor: the commitment, made by the commit step of a purchase
+// stopped after its Agreement, and the Deliverable, made by the payment claim after its evidence CREATE. `send()` is that request;
+// `retry()` sends it again after the open attempt's lease, as a buyer's retry does; `lapsing(d)` is the same request signed to end
+// `d + 3000` ms after signing (the commit, with no delegation) or with a delegation that ends `d + 4000` ms after signing (the
+// claim), and `endsAt()` is that end. `repeatAdopts` is whether a repeat of a request whose CREATE was stopped before its
+// broadcast adopts the retained CREATE into the anchor's one resend slot: the claim's repeat does, while the commit's repeat is a
+// readback of the retained hash only and never resends.
+const MATRIX_KINDS = Object.freeze({
+  commitment: { purchases: 0, artifactKind: 'FinalityCommitmentRecord', lapseCode: 'peer_expired', repeatAdopts: false, build: async (world) => {
+    const job = await world.purchase({ commit: false });
+    return { address: `dacs3:commit:${job.jobId}`, startAfter: null, send: () => job.commitOnWire({ lapse: false }), retry: () => job.commitOnWire(), lapsing: (d) => {
+      let endsAt;
+      return { answer: job.commitOnWire({ lapse: false, lifetimeMs: d + lifetimeMargin, onSigned: ({ expiresAt }) => { endsAt = expiresAt; } }), endsAt: () => endsAt };
+    } };
+  } },
+  deliverable: { purchases: 1, artifactKind: 'Deliverable', lapseCode: 'peer_delegation_expired', repeatAdopts: true, build: async (world) => {
+    const [job] = world.jobs, txHash = await job.pay();
+    return { address: `dacs4:deliverable:${job.jobId}`, startAfter: world.evidenceAddress(job.jobId), send: () => job.claimOnWire(txHash, { lapse: false }),
+      retry: () => job.claimOnWire(txHash), lapsing: (d) => {
+      const endsAt = world.clock() + d + delegationMargin;
+      return { answer: job.claimOnWire(txHash, { delegated: true, lapse: false, lifetimeMs: d + lifetimeMargin, delegationEndsAt: endsAt }), endsAt: () => endsAt };
+    } };
+  } },
+});
+
+// The anchor's row for `address`, the packaged wallet's retained signed rows for it and its resend slots, read on a second handle.
+async function anchorReads(world, address) {
+  const entries = await world.journalEntries(ARTIFACT_JOURNAL);
+  const row = entries.find(([key, value]) => key.startsWith('demo/artifact/') && value?.input?.logicalAddress === address)?.[1] ?? null;
+  const wallet = entries.filter(([key, value]) => key.startsWith('demo/wallet/') && value?.signedTransaction?.content?.data?.[1]?.metadata?.logicalAddress === address).map(([, value]) => value);
+  return { row, wallet, recovery: Object.fromEntries(entries.filter(([key]) => key.startsWith('demo/recovery/'))) };
+}
+// The transport's own record of the signed CREATE `hash` and the dispatch history of the artifact `artifactHash`.
+async function transportReads(world, hash, artifactHash) {
+  const entries = await world.journalEntries(COMPOSITION_JOURNAL);
+  return { record: entries.find(([key]) => key === `devnet/native-transfer/${hash}`)?.[1] ?? null,
+    history: entries.filter(([, value]) => value?.state !== undefined && value.artifactHash === artifactHash).map(([, value]) => value.state) };
+}
+const effectsAt = (world, address) => { const counts = world.createCounts(address); return [counts.transactionSignatures, counts.confirms, counts.broadcasts + counts.resends]; };
+const unsignedRow = (row, error) => { assert.deepEqual([row.stage, row.error], ['unsigned', error]); assert.equal(row.hash, undefined); };
+
+// The through-publish CREATE-lane matrix, per kind: an unheld pass measures the kind's cuts, then each row runs in a fresh world.
+async function createLaneMatrix(t) {
+  const { paymentEvidenceHostWorld, createCut, otherChainAnswer: otherChain } = await import('./helpers/payment-evidence-host-world.mjs');
+  for (const [name, kind] of Object.entries(MATRIX_KINDS)) {
+    const fresh = async (t) => { const world = await paymentEvidenceHostWorld(t, { purchases: kind.purchases, live: null }); return { world, create: await kind.build(world) }; };
+    const cut = (create, which, pair) => createCut(create.address, { cut: which, pair, startAfter: create.startAfter });
+    let pairs, reach;
+    await t.test(`${name}: the unheld pass the cuts are measured on`, async (t) => {
+      const world = await paymentEvidenceHostWorld(t, { purchases: kind.purchases, live: null });
+      const from = world.trace.length, create = await kind.build(world);
+      await create.send();
+      pairs = world.calibrate(create.address, { from, startAfter: create.startAfter });
+      t.diagnostic(`${name} cut pairs: ${JSON.stringify(pairs)}`);
+    });
+    await t.test(`${name}: the authorized control signs only after its last authority read, and once`, async (t) => {
+      const { world, create } = await fresh(t);
+      const hold = world.holdNext(cut(create, 'signature', pairs.signature)), nonce = cut(create, 'nonce');
+      const signedAt = world.clock();
+      let nonceAt = null;
+      world.holdNext((row) => { if (nonceAt === null && nonce(row)) nonceAt = world.clock() - signedAt; return false; });
+      const answer = create.send();
+      await hold.reached;
+      reach = { signature: world.clock() - signedAt, nonce: nonceAt };
+      assert.ok(reach.signature + lifetimeMargin <= 30_000 && reach.nonce + lifetimeMargin <= 30_000, JSON.stringify(reach));
+      assert.deepEqual(effectsAt(world, create.address), [0, 0, 0], 'nothing signed or sent while the read is held');
+      hold.release();
+      await answer;
+      assert.deepEqual(effectsAt(world, create.address), [1, 1, 1]);
+      const { row } = await anchorReads(world, create.address), [sent] = world.events.filter((event) => event.stage === 'broadcastTx' && event.address === create.address);
+      assert.deepEqual([row.stage, row.hash], ['verified', sent.hash]);
+      const retained = await world.artifactAnchor().readRetained({ logicalAddress: create.address, artifactKind: kind.artifactKind });
+      assert.deepEqual([retained.status, retained.receipt.transactionRef.value], ['present', sent.hash]);
+    });
+    await t.test(`${name}: an authority read that names another chain refuses before the signature`, async (t) => {
+      const { world, create } = await fresh(t);
+      const hold = world.holdNext(cut(create, 'signature', pairs.signature)), answer = create.send();
+      await hold.reached;
+      const { row: intent } = await anchorReads(world, create.address);
+      hold.release(otherChain());
+      await answer;
+      assert.deepEqual(effectsAt(world, create.address), [0, 0, 0]);
+      const { row } = await anchorReads(world, create.address);
+      unsignedRow(row, row.error);
+      assert.match(row.error, /^tp1_/);
+      assert.deepEqual(row.transaction, intent.transaction);
+      await create.retry();
+      const { row: resumed } = await anchorReads(world, create.address);
+      assert.deepEqual([resumed.stage, resumed.transaction.content.nonce], ['verified', intent.transaction.content.nonce], 'a new intent at the same account nonce');
+      assert.deepEqual(effectsAt(world, create.address), [1, 1, 1]);
+    });
+    await t.test(`${name}: a stop at the final stop check refuses before the signature`, async (t) => {
+      const { world, create } = await fresh(t);
+      const hold = world.holdNext(cut(create, 'signature', pairs.signature)), answer = create.send(), kill = join(world.dataDirectory, 'KILL');
+      await hold.reached;
+      writeFileSync(kill, '');
+      hold.release();
+      await answer;
+      assert.deepEqual(effectsAt(world, create.address), [0, 0, 0]);
+      unsignedRow((await anchorReads(world, create.address)).row, 'seller_stopped');
+      rmSync(kill);
+      await create.retry();
+      assert.notEqual((await anchorReads(world, create.address)).row.stage, 'verified', 'the stop suspended the CREATE: the retry once KILL is removed is refused');
+      assert.deepEqual(effectsAt(world, create.address), [0, 0, 0], 'the refused retry signed and sent nothing');
+      assert.equal((await resumeAllSuspended(world.dataDirectory)).length, 1, 'one operation was suspended');
+      await create.retry();
+      assert.equal((await anchorReads(world, create.address)).row.stage, 'verified', 'after an explicit resume the retry sends it');
+      assert.deepEqual(effectsAt(world, create.address), [1, 1, 1]);
+    });
+    await t.test(`${name}: the request lapses while the signature pass holds its last authority read`, async (t) => {
+      const { world, create } = await fresh(t);
+      const hold = world.holdNext(cut(create, 'signature', pairs.signature)), { answer, endsAt } = create.lapsing(reach.signature);
+      await hold.reached;
+      await world.lapseAcross(hold, endsAt());
+      const result = await answer;
+      assert.deepEqual(effectsAt(world, create.address), [0, 0, 0]);
+      assert.deepEqual([result.status, result.code], [503, 'operation_uncertain']);
+      unsignedRow((await anchorReads(world, create.address)).row, kind.lapseCode);
+      assert.deepEqual(world.writeApprovals(create.address), ['released'], 'the approval was taken and released, none spent');
+    });
+    await t.test(`${name}: the request lapses while the account nonce is read, before the intent is stored`, async (t) => {
+      const { world, create } = await fresh(t);
+      const hold = world.holdNext(cut(create, 'nonce')), { answer, endsAt } = create.lapsing(reach.nonce);
+      await hold.reached;
+      await world.lapseAcross(hold, endsAt());
+      const result = await answer;
+      assert.deepEqual(effectsAt(world, create.address), [0, 0, 0]);
+      assert.deepEqual([result.status, result.code], [503, 'operation_uncertain']);
+      assert.deepEqual(await anchorReads(world, create.address), { row: null, wallet: [], recovery: {} }, 'no intent and no wallet record');
+      assert.deepEqual(world.writeApprovals(create.address), [], 'nothing was asked for the CREATE');
+    });
+    await t.test(`${name}: a stop before the broadcast leaves the signed CREATE retained, never sent, and sent by no later request`, (t) => stoppedBeforeBroadcast(t, { fresh, cut, pairs, kind }));
+  }
+}
+
+// A stop at the send pass's last check, then a reopen and two repeats of the same buyer request.
+async function stoppedBeforeBroadcast(t, { fresh, cut, pairs, kind }) {
+  const { world, create } = await fresh(t);
+  const { address } = create, hold = world.holdNext(cut(create, 'broadcast', pairs.broadcast)), answer = create.send(), kill = join(world.dataDirectory, 'KILL');
+  await hold.reached;
+  writeFileSync(kill, '');
+  hold.release();
+  await answer;
+  const reads = async () => {
+    const anchor = await anchorReads(world, address);
+    assert.equal(anchor.wallet.length, 1, 'one retained signed row for the address');
+    const [{ hash, signedTransaction }] = anchor.wallet;
+    return { ...anchor, transport: await transportReads(world, hash, core.sha256Hex(JSON.stringify(signedTransaction))) };
+  };
+  const passive = () => world.artifactAnchor().readRetained({ logicalAddress: address, artifactKind: kind.artifactKind });
+  const stopped = await reads(), [wallet] = stopped.wallet;
+  assert.deepEqual([stopped.row.stage, stopped.row.error], ['issued', 'outcome_unknown']);
+  assert.deepEqual([stopped.row.hash, stopped.row.signedTransaction, stopped.row.issuedAt], [undefined, undefined, undefined]);
+  assert.deepEqual([wallet.stage, wallet.signedTransaction.content.nonce], ['broadcast-started', stopped.row.transaction.content.nonce]);
+  assert.deepEqual([stopped.transport.record.stage, stopped.transport.record.hash, stopped.transport.record.failure], ['broadcast-started', wallet.hash, undefined]);
+  assert.deepEqual(stopped.transport.record.signedTransaction, wallet.signedTransaction);
+  assert.deepEqual(stopped.transport.history.filter((state) => state.startsWith('dispatch-')), ['dispatch-started', 'dispatch-unknown']);
+  assert.equal(await world.artifactAnchor().retainedSignedCreate({ logicalAddress: address, artifactKind: kind.artifactKind }), null);
+  assert.deepEqual(await passive(), { status: 'indeterminate', reason: PASSIVE_PENDING, noResend: true });
+  assert.deepEqual(effectsAt(world, address), [1, 1, 0]);
+
+  rmSync(kill);
+  await world.reopen();
+  assert.deepEqual(await reads(), stopped, 'a reopen alone changes nothing');
+  assert.deepEqual(effectsAt(world, address), [1, 1, 0]);
+  const readbacks = () => world.trace.filter((entry) => entry.stage === 'getTransactionStatus' && entry.row.body.params[0].data.hash === wallet.hash).length;
+  const readBefore = readbacks();
+  const again = await create.retry();
+  assert.ok(readbacks() > readBefore, 'the repeat reaches the anchor and reads the retained CREATE\'s hash back from the node');
+  let repeated = await reads();
+  if (kind.repeatAdopts) {
+    // The claim's repeat adopts the one retained hash and its bytes and reads it back pending. The stop suspended the publication,
+    // so the repeat takes no resend slot until an explicit resume; then it uses its one slot: the transport resends only a CREATE
+    // the node had accepted, so nothing is sent.
+    assert.deepEqual([repeated.row.stage, repeated.row.error, repeated.row.hash], ['issued', 'outcome_unknown', wallet.hash]);
+    assert.deepEqual(repeated.row.signedTransaction, wallet.signedTransaction);
+    assert.deepEqual(repeated.recovery, {}, 'the suspended publication takes no resend slot');
+    assert.equal((await resumeAllSuspended(world.dataDirectory)).length, 1, 'one operation was suspended');
+    await create.retry();
+    repeated = await reads();
+    assert.equal(repeated.recovery[`demo/recovery/${wallet.hash}`]?.stage, 'issued', 'after an explicit resume the one resend slot is used, with nothing sent');
+  } else {
+    // The commit's repeat is the reconcile of the retained operation: it reads the one retained hash back and, while the node does
+    // not report it, is answered uncertain. It resends nothing and takes no resend slot, and the anchor's row is untouched.
+    assert.deepEqual([again.status, again.code], [503, 'operation_uncertain']);
+    assert.deepEqual(repeated, stopped);
+    // The retained CREATE keeps its one hash and its exact bytes, and no resend slot is used for it.
+    assert.deepEqual([repeated.wallet.length, repeated.wallet[0].hash, repeated.wallet[0].signedTransaction], [1, wallet.hash, wallet.signedTransaction]);
+    assert.deepEqual(repeated.recovery, {}, 'a commit readback takes no resend slot');
+  }
+  assert.deepEqual([repeated.wallet, repeated.transport], [stopped.wallet, stopped.transport]);
+  assert.equal(await world.artifactAnchor().retainedSignedCreate({ logicalAddress: address, artifactKind: kind.artifactKind }), null);
+  assert.deepEqual(await passive(), { status: 'indeterminate', reason: PASSIVE_PENDING, noResend: true });
+  await create.retry();
+  assert.deepEqual(await reads(), repeated, 'a third identical request changes nothing');
+  assert.deepEqual(effectsAt(world, address), [1, 1, 0], 'one signature, one confirmation, and no broadcastTx body for the address');
+  assert.equal(world.node.broadcasts.filter((transaction) => transaction.content.data[1]?.metadata?.logicalAddress === address).length, 0);
+}
+
+test('run the final pause-and-resume subcases at the real final authority and stop awaits through the composed host and the real seller routes: issuance and reclamation, rollback, closure and restart, each with its expected outcome and refusal cause; closed authority grants no signature or transmission, and the unchanged authorized control succeeds; the payment-evidence leg and reachable CREATE-lane matrix included',
+  { timeout: 1_800_000 }, async (t) => {
+    await t.test('the Vet component signature subcases', (t) => finalPauseSubcases(t, 'the stop flag'));
+    await t.test('the payment-evidence leg', paymentEvidenceLeg);
+    // The matrix runs over the scripted node only: a live-node run makes no funded transfer for it.
+    const { liveFromEnvironment } = await import('./helpers/live-node-forwarder.mjs');
+    if (await liveFromEnvironment() === null) await t.test('the CREATE-lane matrix through publish', createLaneMatrix);
+  });
 
 // Runs `change(w)` at the boundary's stop read inside the dispatch pass of the world's next answer: after the answer is stored,
 // while the pass awaits its reads, and before its synchronous callback.

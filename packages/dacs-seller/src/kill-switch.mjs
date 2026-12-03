@@ -38,11 +38,11 @@ export function killState(dataDirectory) {
 /**
  * Returns `isStopped()`, a synchronous boolean: the process shutdown flag, or KILL present in `dataDirectory` (read again on
  * every call). Each change of the observed cause writes one `seller_stop_observed` line to stderr through the closed diagnostic
- * projection; the first absent state writes nothing. Never throws.
+ * projection; the first absent state writes nothing. Never throws. `isStopped.shutdownOnly()` is true for a graceful close: the shutdown flag set, KILL absent.
  */
 export function createStopCheck(dataDirectory) {
   let seen = ABSENT;
-  return function isStopped() {
+  const isStopped = function isStopped() {
     const state = killState(dataDirectory);
     if (state.cause !== seen.cause || state.fsCode !== seen.fsCode) {
       seen = state;
@@ -52,6 +52,7 @@ export function createStopCheck(dataDirectory) {
     }
     return stopRequested() || state.present;
   };
+  return Object.assign(isStopped, { shutdownOnly: () => stopRequested() && !killState(dataDirectory).present });
 }
 
 /**

@@ -85,6 +85,8 @@ export async function ebWorld(t, { historyIo, suspensionIo } = {}) {
     trace.push('stop');
     return control.stopHook ? control.stopHook(control.stops) : control.stopped;
   };
+  // A test that stands the real stop check in sets `control.shutdownOnly` to the check's own `shutdownOnly`.
+  stopped.shutdownOnly = () => control.shutdownOnly?.() ?? false;
   const world = {
     dataDirectory, clock, control, counts, sent, trace, binding, guard,
     sign: (bytes = SIGNED_BYTES) => () => { counts.signer += 1; trace.push('sign'); return bytes; },

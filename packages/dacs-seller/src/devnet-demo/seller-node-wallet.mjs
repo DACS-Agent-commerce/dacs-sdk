@@ -140,6 +140,8 @@ function createApprovalAttempt(approve, diagnostics, stopped) {
       try { await approve.settle(request, outcomeOf(attempt, result)); } catch (error) { reportDiagnostic(diagnostics, error); }
     }
   }
+  // An attempt whose pass sent by a path that never took its hold (a withheld broadcast's reopen), settled from that pass's result.
+  const settleSentAttempt = (attempt, result) => { attempt.sent = true; return settleAttempt(attempt, result); };
   async function ask(request) {
     let accepted;
     try { accepted = await approve(request); } catch (error) {
@@ -205,7 +207,7 @@ function createApprovalAttempt(approve, diagnostics, stopped) {
       const attempt = newAttempt(authorize);
       let accepted, failure;
       try { accepted = await scope.run(attempt, () => ask(request)); } catch (error) { failure = error; }
-      if (accepted === true && failure === undefined) return { approval: createApprovalHold({ requestText, attempt, stopped, settle: settleAttempt }) };
+      if (accepted === true && failure === undefined) return { approval: createApprovalHold({ requestText, attempt, stopped, settle: settleAttempt, settleSent: settleSentAttempt }) };
       await settleAttempt(attempt, undefined);
       return { answer: decisionAnswer(attempt, failure) };
     },

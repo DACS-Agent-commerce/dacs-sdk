@@ -5,7 +5,7 @@
 // was never stopped. The world that builds the client wallet is imported first, as in cli-listing-publish-stages.test.mjs.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -15,7 +15,6 @@ const { canonicalize, sha256Hex } = await import('@kynesyslabs/dacs');
 const { TP1_APPROVED_IDENTITY_RECORD, WireError } = await import('@kynesyslabs/dacs/wire');
 const { sink } = await import('./helpers/listing-publish-world.mjs');
 const { readListingPublication } = await import('../src/cli/listing-publication-record.mjs');
-const { earlyPublicationRunning } = await import('../src/cli/listing-publish-effects.mjs');
 const { runListingPublish } = await import('../src/cli/listing-publish.mjs');
 const { main } = await import('../src/cli/main.mjs');
 const { assertRetainedKitSignaturesReusable } = await import('../src/cli/seller-composition.mjs');
@@ -93,6 +92,25 @@ async function assertNoSuspension(w, operations, label) {
 
 // The plain stop codes KILL refuses with: the kit boundary's and the pass's, and the client boundary's.
 const KILL_CAUSES = ['seller_stopped', 'writes_stopped'];
+
+/**
+ * Runs `earlyPublicationRunning` over each of `directories` in a child process that was asked to stop first (the stop flag is
+ * process-wide and never resets): resolves one `{ answer }` or `{ code, reason }` per directory, in order.
+ */
+function earlyChecksAfterStop(directories) {
+  const effects = new URL('../src/cli/listing-publish-effects.mjs', import.meta.url).href;
+  const stopRequest = new URL('../src/devnet-demo/stop-request.mjs', import.meta.url).href;
+  const code = `import { earlyPublicationRunning } from ${JSON.stringify(effects)};
+import { requestStop } from ${JSON.stringify(stopRequest)};
+requestStop();
+const outcomes = ${JSON.stringify(directories)}.map((directory) => {
+  try { return { answer: earlyPublicationRunning(directory) }; } catch (error) { return { code: error.code, reason: error.reason }; }
+});
+process.stdout.write('RESULT ' + JSON.stringify(outcomes) + '\\n');`;
+  const child = spawnSync(process.execPath, ['--input-type=module', '-e', code], { encoding: 'utf8', timeout: CHILD_TIMEOUT_MS });
+  assert.equal(child.status, 0, child.stderr);
+  return JSON.parse(child.stdout.split('\n').find((text) => text.startsWith('RESULT ')).slice('RESULT '.length));
+}
 
 /** Asserts that `w`'s data directory holds exactly one suspension, of `operationId` with a plain KILL cause, and returns it. */
 async function assertOneKillSuspension(w, operationId, label) {
@@ -229,7 +247,10 @@ test('Listing stop adapters preserve KILL and ordinary stop-check failures while
   // KILL that cannot be read, or a data directory that is not one, counts as KILL, never as the command's signal.
   const w = await commandWorld(t);
   writeFileSync(join(w.parent, 'TEST-not-a-directory'), '');
-  for (const dataDirectory of [join(w.parent, 'TEST-missing'), join(w.parent, 'TEST-not-a-directory')]) assert.equal(earlyPublicationRunning(dataDirectory), true, dataDirectory);
+  // The check runs after the command was asked to stop: a readable data directory without KILL refuses with the command's own
+  // marked stop, and an unreadable one answers true like KILL.
+  assert.deepEqual(earlyChecksAfterStop([w.dataDirectory, join(w.parent, 'TEST-missing'), join(w.parent, 'TEST-not-a-directory')]),
+    [{ code: 'seller_stopped', reason: HOST_CLOSED }, { answer: true }, { answer: true }]);
   // With no signal, a stop check that throws, rejects or answers a non-boolean keeps its own outcome: at the kit boundary its own
   // code; at the wallet's final stop the error itself, which carries no stop code and is not recorded, or stop_check_invalid,
   // which is recorded as the CREATE's suspension.
@@ -305,6 +326,14 @@ test('before a Listing publication signature, SIGINT refuses without suspension,
     await assertRerunCompletes(t, w, added, label);
     await assertKillSuspends(t, cut, operationOf, label);
   }
+  // KILL written after the wallet's first final stop read answered false, before the CREATE signature: the gate's own synchronous
+  // check refuses with write-fee-cap, nothing is signed or sent, and no suspension is recorded.
+  const killed = await cutAt(t, { flow: 'publish', read: 'wallet-final', nth: 1, window: 'after', cut: 'kill' });
+  assert.equal(markedStop(killed.outcome), false, JSON.stringify(killed.outcome));
+  assert.ok(killed.outcome.causes.some((error) => error.message.startsWith('write-fee-cap')), JSON.stringify(killed.outcome));
+  assert.deepEqual({ transactions: killed.outcome.transactions, confirms: killed.outcome.confirms, broadcasts: killed.outcome.broadcasts, gateHookRuns: killed.outcome.gateHookRuns },
+    { transactions: 0, confirms: 0, broadcasts: 0, gateHookRuns: 1 });
+  await assertNoSuspension(killed.w, [await createOf(killed.w)], 'KILL before the CREATE signature');
 });
 
 test('after the Listing and CREATE signatures before CREATE transmission, SIGTERM retains signed bytes without suspension, a fresh rerun completes once, and KILL at that cut suspends', async (t) => {
@@ -519,5 +548,5 @@ test('KILL at a publisher early check reaches the next boundary pass and records
   assert.deepEqual({ code: outcome.code, reason: outcome.reason, listing: outcome.keySignatures.listing }, { code: 'seller_stopped', reason: null, listing: 0 }, JSON.stringify(outcome));
   await assertOneKillSuspension(w, await listingOf(w), 'early KILL');
   assert.equal((await suspensionState(w.dataDirectory))[0].boundary, 'EB2');
-  assert.equal(earlyPublicationRunning(w.dataDirectory), true, 'with KILL present the early check does not refuse');
+  assert.deepEqual(earlyChecksAfterStop([w.dataDirectory]), [{ answer: true }], 'with KILL present the early check does not refuse, even after a stop request');
 });
