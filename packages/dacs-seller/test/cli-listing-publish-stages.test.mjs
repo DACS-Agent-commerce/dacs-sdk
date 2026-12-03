@@ -21,7 +21,7 @@ const { authenticatedListingReceipt } = await import('../src/devnet-demo/listing
 const { createPassiveListingReader } = await import('../src/devnet-demo/passive-listing-reader.mjs');
 const { openSellerKey } = await import('../src/seller-key.mjs');
 
-const stopChild = fileURLToPath(new URL('./helpers/listing-publish-stop-child.mjs', import.meta.url));
+const effectsChild = fileURLToPath(new URL('./helpers/listing-publish-effects-child.mjs', import.meta.url));
 const CHILD_TIMEOUT_MS = 120_000;
 // The effect boundary's deadline for one stop check answer.
 const STOP_CHECK_DEADLINE_MS = 10_000;
@@ -45,12 +45,12 @@ async function publishThrough(w, opened) {
   return opened.effects.publisher(await storeDraft(w));
 }
 
-/** Runs the stop child: resolves `{ code, signal, stderr, result }`, `result` being its RESULT line, or null. */
-function runStopChild(dataDirectory, options) {
+/** Runs the effects child in `mode`: resolves `{ code, signal, stderr, result }`, `result` being its RESULT line, or null. */
+function runEffectsChild(mode, dataDirectory, options) {
   return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, [stopChild, dataDirectory, JSON.stringify(options)], { stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn(process.execPath, [effectsChild, mode, dataDirectory, JSON.stringify(options)], { stdio: ['ignore', 'pipe', 'pipe'] });
     let stdout = '', stderr = '';
-    const timer = setTimeout(() => { child.kill('SIGKILL'); reject(new Error(`the stop child did not finish\n${stderr}`)); }, CHILD_TIMEOUT_MS);
+    const timer = setTimeout(() => { child.kill('SIGKILL'); reject(new Error(`the effects child did not finish\n${stderr}`)); }, CHILD_TIMEOUT_MS);
     child.stdout.on('data', (chunk) => { stdout += chunk; });
     child.stderr.on('data', (chunk) => { stderr += chunk; });
     child.on('exit', (code, signal) => {
@@ -118,6 +118,23 @@ test('a failed stage-file write after a component signer answers exposes no sign
     try { await publishThrough(w, rerun); } finally { await rerun.close(); }
     assert.equal(w.keySignatures[kind], 2, `${name}: the rerun signed the stored bytes once more`);
     assert.deepEqual({ creates: w.signatures.length, broadcasts: w.node.broadcasts.length }, { creates: 1, broadcasts: 1 }, name);
+  }
+});
+
+test('a process killed after a component signer answers and before its stage file is linked leaves no stage and sends nothing, and the restart signs the stored bytes once and publishes once', async (t) => {
+  for (const stage of ['2-presentation.json', '4-listing-signature.json']) {
+    const first = await commandWorld(t);
+    await storeIntent(first);
+    const killed = await runEffectsChild('kill', first.dataDirectory, { stage });
+    assert.equal(killed.signal, 'SIGKILL', `${stage}: ${killed.stderr}`);
+    assert.equal(existsSync(stagePath(first.dataDirectory, stage)), false, stage);
+    const w = await commandWorld(t, { dataDirectory: first.dataDirectory });
+    assert.deepEqual({ confirms: w.node.confirms.length, broadcasts: w.node.broadcasts.length }, { confirms: 0, broadcasts: 0 }, `${stage}: the killed process sent nothing`);
+    const opened = await openedPublication(w);
+    try { await publishThrough(w, opened); } finally { await opened.close(); }
+    const kind = stage.startsWith('2') ? 'presentation' : 'listing';
+    assert.equal(w.keySignatures[kind], 1, `${stage}: the restart signed once`);
+    assert.deepEqual({ creates: w.signatures.length, broadcasts: w.node.broadcasts.length }, { creates: 1, broadcasts: 1 }, stage);
   }
 });
 
@@ -204,7 +221,7 @@ async function stopCheckNumbers(t) {
 async function stoppedAt(t, target, window, at) {
   const w = await commandWorld(t);
   await storeIntent(w);
-  const child = await runStopChild(w.dataDirectory, { target, window, at, depth: AFTER_CHECK_DEPTH });
+  const child = await runEffectsChild('stop', w.dataDirectory, { target, window, at, depth: AFTER_CHECK_DEPTH });
   assert.equal(child.code, 0, child.stderr);
   return child.result;
 }
