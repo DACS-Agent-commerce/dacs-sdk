@@ -15,7 +15,8 @@
 //   proof of `nonce`, and is killed as soon as the resume pass's own acknowledged check returned true for the node's accepted
 //   reopen answer, before the boundary could record the resume. The report says so;
 // - 'resumed-write-die': the same request, killed as the suspension store opens the file of its next record (the resume's),
-//   after the node accepted the reopen. Both exit 1 if they were never killed.
+//   after the node accepted the reopen. Both exit 1 if they were never killed;
+// - 'included-before-settlement': resumes a withheld policy commitment and is killed after inclusion, before its approval completion.
 // The anchor's runCreate spy is loaded first, so the resume pass's input can be wrapped where the anchor is assembled.
 import { runCreateHooks } from './anchor-run-create-spy.mjs';
 import { mock } from 'node:test';
@@ -26,7 +27,7 @@ import { compositeVerificationAddress, finalityCommitmentAddress } from '@kynesy
 
 const [mode, dataDirectory, vetDirectory, stateFile, reportFile, inputText] = process.argv.slice(2);
 const RESUME_CUTS = ['acknowledged-then-die', 'resumed-write-die'];
-if (!['claim-then-die', 'host-stop', 'vet-stop', ...RESUME_CUTS].includes(mode)) throw new TypeError(`unknown mode ${mode}`);
+if (!['claim-then-die', 'host-stop', 'vet-stop', 'included-before-settlement', ...RESUME_CUTS].includes(mode)) throw new TypeError(`unknown mode ${mode}`);
 const input = JSON.parse(inputText);
 const killNow = () => process.kill(process.pid, 'SIGKILL');
 const report = (value) => writeFileSync(reportFile, JSON.stringify(value));
@@ -78,6 +79,23 @@ if (RESUME_CUTS.includes(mode)) {
   const r = await resumeHostWorld(context, { files, stateFile, kept: input.kept });
   const answer = await r.commit(input.jobId, { resume: { nonce: input.nonce } });
   report({ killed: false, answer: { status: answer.status, body: answer.body } });
+  process.exit(1);
+}
+
+if (mode === 'included-before-settlement') {
+  const { PAST_LEASE_MS } = await import('./seller-resume-host-world.mjs');
+  const r = await resumeHostWorld(context, { files, stateFile, approval: 'policy', prePaymentOpen: input.prePaymentOpen });
+  await r.commit(input.jobId, { withhold: true });
+  r.clock.advance(PAST_LEASE_MS);
+  const policy = r.policy(), settle = policy.settle;
+  policy.settle = async (request, outcome, ...rest) => {
+    if (request.content.jobId === input.jobId && request.content.artifactKind === 'FinalityCommitmentRecord' && outcome === 'spent') {
+      report({ kept: r.snapshot(), broadcasts: r.broadcasts(input.jobId), outcome });
+      killNow();
+    }
+    return settle(request, outcome, ...rest);
+  };
+  await r.commit(input.jobId, { resume: true });
   process.exit(1);
 }
 
