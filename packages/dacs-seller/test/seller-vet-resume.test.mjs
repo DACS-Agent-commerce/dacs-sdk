@@ -206,22 +206,23 @@ test('in manual approval mode, an explicit context resume of a withheld seller V
   }
 });
 
-test('for each seller and buyer Vet, a release of the job\'s context that begins while its explicit resume awaits the node, at the first node request after the reopen recorded its dispatch and at the reopen\'s final authority read, revokes that resume: its last check before the broadcast refuses and nothing is sent for the ended context', RESUME_TEST, async (t) => {
+test('for each seller and buyer Vet, a release of the job\'s context that begins while its explicit resume awaits the node, at the first node request after the reopen recorded its dispatch and at the reopen\'s final authority read, and a sweep of the job at that final read, revoke that resume: its last check before the broadcast refuses and nothing is sent for the ended context', RESUME_TEST, async (t) => {
   const observed = [], expected = [];
+  const cases = [...REOPEN_POINTS.map((point) => ({ point, end: 'release' })), { point: 'authority', end: 'sweep' }];
   for (const [index, vet] of VETS.entries()) {
-    for (const [at, point] of REOPEN_POINTS.entries()) {
-      let provider = null, release = null;
+    for (const [at, { point, end }] of cases.entries()) {
+      let provider = null, ending = null;
       const r = await resumeHostWorld(t, { vetResume: (composed) => { provider = composed; return composed.resumeWithheldVet; } });
-      const jobId = resumeJob(245 + 2 * index + at);
+      const jobId = resumeJob(270 + 3 * index + at);
       const { address, body } = await withheldVet(r, jobId, vet);
       const before = r.effects();
-      // The release revokes the job's running work as it is called; its durable end completes on its own.
-      const armed = await atReopen(r, jobId, address, point, () => { release = provider.release({ jobId }); });
+      // The release or sweep revokes the job's running work as it is called; its durable end completes on its own.
+      const armed = await atReopen(r, jobId, address, point, () => { ending = end === 'release' ? provider.release({ jobId }) : provider.sweep((ended) => ended === jobId); });
       let answer;
       try { answer = await r.send(PATHS.context, jobId, body, { resume: true, address }); } finally { armed.remove(); }
-      await release?.catch(() => {});
-      observed.push({ vet: vet.name, point, released: armed.fired(), answer: [answer.status, answer.body.error], proofUsed: r.ledgerHas(answer.proof), broadcasts: r.effects().broadcastTx - before.broadcastTx });
-      expected.push({ vet: vet.name, point, released: true, answer: [503, 'operation_uncertain'], proofUsed: true, broadcasts: 0 });
+      await ending?.catch(() => {});
+      observed.push({ vet: vet.name, point, end, ended: armed.fired(), answer: [answer.status, answer.body.error], proofUsed: r.ledgerHas(answer.proof), broadcasts: r.effects().broadcastTx - before.broadcastTx });
+      expected.push({ vet: vet.name, point, end, ended: true, answer: [503, 'operation_uncertain'], proofUsed: true, broadcasts: 0 });
     }
   }
   assert.deepEqual(observed, expected);
