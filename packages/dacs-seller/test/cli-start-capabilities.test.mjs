@@ -127,6 +127,20 @@ test('the party Vet store is created on first construction, opened on restart, a
   assert.deepEqual(await storeRows(path), written, 'the row is unchanged');
 });
 
+test('a build that fails after the party Vet store opened leaves the store to the lease, and the next start opens it with its row', async (t) => {
+  const first = await sessionCapabilityInputs(t, startCliFixtureNode(t));
+  const path = storePath(first.lease), input = buyerContext(first.inputs);
+  await resolveBuyer(await buildSessionCapabilities(first.inputs), input);
+  const refusal = await refusalOf(buildSessionCapabilities({ ...first.inputs, key: { claim: first.inputs.key.claim } }));
+  assert.equal(refusal.name, 'TypeError', 'the provider refused after the store opened');
+  await first.lease.closeAll();
+  const written = await storeRows(path);
+  const restarted = await first.restart();
+  assert.equal((await resolveBuyer(await buildSessionCapabilities(restarted.inputs), input)).disposition, 'present');
+  await restarted.lease.closeAll();
+  assert.deepEqual(await storeRows(path), written, 'the row the first build wrote is kept');
+});
+
 test('the live Agreement adapter receives the host\'s observeIdentity callback and calls it during readAgreement; omitting it makes adapter construction throw a live or passive adapter needs observeIdentity', async (t) => {
   const fixture = startCliFixtureNode(t);
   const { inputs, world, identityReads } = await sessionCapabilityInputs(t, fixture);
