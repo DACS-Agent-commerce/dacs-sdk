@@ -1,7 +1,8 @@
 // Unshipped test stand-ins for `dacs-seller start`'s capability factory, reached only through the test-only import redirect of
 // cli-start-hooks.mjs. installFactoryStandIns() points the composition's import of buildSessionCapabilities, the approvers' import
 // of sellerRecordsPurchaseResolver and the composition's import of createSellerWalletSession here; each calls the real export
-// and records what it was given and what it answered. Imported from any other module, each of the three is the real one. This
+// and records what it was given and what it answered. Imported from any other module, each of the three is the real one. It
+// also records the approvers the composition builds and the seller agent the host creates. This
 // module loads the real ones only when first called, so a test can register the redirects before any seller module loads.
 //
 // One stand-in changes an answer, and only for a data directory a test registers with standInFor(): the scripted node cannot
@@ -11,8 +12,9 @@
 import { redirectImport, recordCalls } from './cli-start-hooks.mjs';
 
 const COMPOSITION = '/src/cli/seller-composition.mjs';
+const APPROVERS = '/src/cli/seller-approvers.mjs';
 const registered = new Map();
-let walletSessions = null;
+let walletSessions = null, approvers = null, sellerAgents = null;
 
 /** Each session-capability build the composition made, `{ args, result }`; `result` is the build's promise. */
 export const sessionBuilds = [];
@@ -22,14 +24,25 @@ export const sessionBuilds = [];
  * or `{ query, error }`.
  */
 export const resolutions = [];
+/** The options of each purchase resolver the approvers built, in order. */
+export const resolverBuilds = [];
 /** Each wallet session the composition created, `{ args, result }`, once installFactoryStandIns() ran. */
 export const walletSessionCalls = () => walletSessions;
+/** Each approvers object the composition built (createSellerApprovers), `{ args, result }`, once installFactoryStandIns() ran. */
+export const approverCalls = () => approvers;
+/** Each seller agent the host created (createSellerAgent), `{ args, result }`, once installFactoryStandIns() ran. */
+export const sellerAgentCalls = () => sellerAgents;
 
-/** Registers the three redirects. Call it once, before the composition module is first imported. */
+/**
+ * Registers the redirects: the three stand-ins above, and the recorded calls the composition makes to createSellerApprovers and
+ * the host makes to createSellerAgent. Call it once, before the composition module and the host are first imported.
+ */
 export function installFactoryStandIns() {
   redirectImport({ target: '/src/cli/testnet-capabilities.mjs', from: COMPOSITION, replacement: import.meta.url });
-  redirectImport({ target: '/src/devnet-demo/seller-purchase-source.mjs', from: '/src/cli/seller-approvers.mjs', replacement: import.meta.url });
+  redirectImport({ target: '/src/devnet-demo/seller-purchase-source.mjs', from: APPROVERS, replacement: import.meta.url });
   walletSessions = recordCalls({ target: '/src/devnet-demo/seller-wallet-session.mjs', from: COMPOSITION, name: 'createSellerWalletSession' });
+  approvers = recordCalls({ target: APPROVERS, from: COMPOSITION, name: 'createSellerApprovers' });
+  sellerAgents = recordCalls({ target: '/src/dacs/seller-agent.mjs', from: '/src/host.mjs', name: 'createSellerAgent' });
 }
 
 /**
@@ -59,6 +72,7 @@ export function buildSessionCapabilities(inputs, options) {
 
 /** sellerRecordsPurchaseResolver as the approvers call it: the real resolver over the same options, each resolution recorded. */
 export function sellerRecordsPurchaseResolver(options) {
+  resolverBuilds.push(options);
   return async (jobId) => {
     const observations = [], resolution = { sessionOf: options.sessionOf, jobId, observations };
     resolutions.push(resolution);
