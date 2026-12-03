@@ -632,7 +632,7 @@ export async function createSellerSessionHostWorld(t, { now = () => T0, node = r
   const options = await portOptions(node, async () => keyRecordBytes(), { approve: publishTrace.approval(chosen.approve), approvalMode: chosen.approvalMode, clock: movingPortClock ? { now } : { now: () => portNow }, readDeploymentEvidence,
     buyerAccess, participantImplementations, publications: publicationsWithEvidence(), journalMode });
   const { signer } = options;
-  const sign = publishTrace.wrapSigner(signer.sign), effectRole = { claim: signer.claim, sign };
+  const sign = publishTrace.wrapSigner(signer.sign), effectRole = { claim: signer.claim, sign }, integritySigner = integrityRoleOf(effectRole);
   const deliverableProducer = createDevnetPurchasedReportProducer({ producer: signer.claim, produce: () => 'A report bought from the seller session host world.' });
   const listing = sellerListing(signer, deliverableProducer);
   // Runs once the host holds the state lock. The port and the Vet store open here and are registered with the lease. Until the
@@ -654,7 +654,7 @@ export async function createSellerSessionHostWorld(t, { now = () => T0, node = r
         release: provider.release, recoverBuyer: provider.recoverBuyer, resumableBuyer: provider.resumableBuyer, bindRetainedScope: provider.bindRetainedScope,
         ...(vetResume ? { withheldVet: provider.withheldVet, resumeWithheldVet: vetResume === true ? provider.resumeWithheldVet : vetResume(provider) } : {}) });
       const capabilities = { walletSession: opened, artifactAnchor: opened.artifactAnchor, listing, listener: proxyListener(),
-        signer: { ...effectRole, integritySigner: integrityRoleOf(effectRole), readOnlyAnswerSigner: readOnlyRoleOf(effectRole) },
+        signer: { ...effectRole, integritySigner, readOnlyAnswerSigner: readOnlyRoleOf(effectRole) },
         buyerAccess, agreementAnchor: agreementReadback(anchored), deliverableProducer, demDeliveryContext, deliveryEvidenceEnabled: true,
         nativeDemDelivery: createDevnetDemoDeliveryCapability({ authority: opened.artifactAnchor.authority, anchor: opened.artifactAnchor, deliveryEvidenceEnabled: true }),
         railAuthority, sessionAdmission: listingAdmissionOver(opened, now), participantImplementations, readCommitmentReceipt: opened.readCommitmentReceipt,

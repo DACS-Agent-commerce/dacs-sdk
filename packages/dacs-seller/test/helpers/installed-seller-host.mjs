@@ -258,11 +258,9 @@ if (readmeMode) {
   const call = readme.indexOf('await startSellerHost({'), fence = readme.lastIndexOf('```js', call);
   const example = readme.slice(readme.indexOf('\n', fence) + 1, readme.indexOf('```', call));
   const doubles = capabilities();
-  // The example's buyer lookups, counted, and the one job they retain for the buyer. The package import is read through a module that
-  // re-exports it and keeps the buyerAccess the example builds, so the run can ask that object about a retained and an unknown job.
+  // The example's buyer lookups, counted, and the one job they retain for the buyer. The unshipped host loader keeps what the
+  // example's factory returns (globalThis.hostFactoryResults), so the run asks that buyerAccess about a retained and an unknown job.
   const lookups = { buyerForJob: 0, buyerLookupReady: 0 }, retainedJobId = 'readme-retained-job';
-  const shim = join(process.cwd(), 'readme-seller-shim.mjs');
-  writeFileSync(shim, `export * from '@kynesyslabs/dacs-seller';\nimport { createOperatorBuyerAccess as build } from '@kynesyslabs/dacs-seller';\nexport const createOperatorBuyerAccess = (options) => (globalThis.readmeBuyerAccess = build(options));\n`);
   // The names the example leaves to the operator, answered by the same doubles as the negotiation run. Optional ones are left undefined.
   Object.assign(globalThis, {
     walletOperations, signer, listing, contextSessionState: undefined, buyerForJob: (id) => { lookups.buyerForJob += 1; return id === retainedJobId ? buyerKey.address : null; }, buyerLookupReady: () => { lookups.buyerLookupReady += 1; return true; },
@@ -275,44 +273,38 @@ if (readmeMode) {
     createArtifactAnchor: () => ({ ...doubles.artifactAnchor, close() {} }), createExampleWalletSession: () => walletSession(),
   });
   // Runs `source` as a module beside the installed packages, on a fresh data directory, and returns its exports.
-  // With `throughShim` false the source runs with its own package import, byte for byte.
   let runs = 0;
-  const runExample = async (source, directory, throughShim = true) => {
+  const runExample = async (source, directory) => {
     globalThis.dataDirectory = directory;
     const file = join(process.cwd(), `readme-example-${++runs}.mjs`);
-    writeFileSync(file, throughShim ? source.replace(`from '@kynesyslabs/dacs-seller';`, `from './readme-seller-shim.mjs';`) : source);
+    writeFileSync(file, source);
     try { return await import(pathToFileURL(file).href); } finally { rmSync(file, { force: true }); }
   };
   const freshDirectory = () => realpathSync(mkdtempSync(join(tmpdir(), 'dacs-seller-readme-')));
-  // First the example exactly as the README prints it, with only an export appended to reach its host.
-  const unchangedDirectory = freshDirectory();
-  const { host: unchangedHost } = await runExample(`${example}\nexport { host };\n`, unchangedDirectory, false);
-  const unchangedRun = { url: typeof unchangedHost.url === 'string', locked: existsSync(join(unchangedDirectory, 'seller-state.lock')) };
-  await unchangedHost.close();
-  unchangedRun.closed = !existsSync(join(unchangedDirectory, 'seller-state.lock'));
-  rmSync(unchangedDirectory, { recursive: true, force: true });
+  // The example exactly as the README prints it, with only an export appended to reach its host.
   const started = freshDirectory();
   const { host } = await runExample(`${example}\nexport { host };\n`, started);
-  const running = { url: typeof host.url === 'string', publicOrigin: host.publicOrigin, locked: existsSync(join(started, 'seller-state.lock')) };
-  // The buyerAccess the example returned: its retained job is allowed through the example's two lookups, and an unknown job is refused.
-  const access = globalThis.readmeBuyerAccess;
+  const running = { factoryResults: globalThis.hostFactoryResults?.length ?? 0, url: typeof host.url === 'string', publicOrigin: host.publicOrigin, locked: existsSync(join(started, 'seller-state.lock')) };
+  // The buyerAccess the example's factory returned: its retained job is allowed through the example's two lookups, and an unknown job is refused.
+  const ready = globalThis.hostFactoryResults[0];
+  const access = ready.buyerAccess;
   lookups.buyerForJob = lookups.buyerLookupReady = 0;
   let retainedRefusal = null, unknownRefusal = null;
   try { access.assertSellerJob(retainedJobId); } catch (error) { retainedRefusal = error.code ?? String(error); }
   try { access.assertSellerJob('readme-unknown-job'); } catch (error) { unknownRefusal = error.code ?? String(error); }
   const buyerAccess = { retainedRefusal, unknownRefusal, lookupsUsed: lookups.buyerForJob > 0 && lookups.buyerLookupReady > 0 };
   await host.close();
-  // The old form: the same block with its factory called by the example itself and its capabilities handed to startSellerHost beside dataDirectory.
-  const oldHead = 'buildCapabilities: async (lease) => {', oldTail = '\n  },\n});';
-  assert.ok(example.includes(oldHead) && example.includes(oldTail), 'the example has the factory shape the old-form variant rewrites');
-  const closers = [], old = freshDirectory();
-  globalThis.readmeLease = { dataDirectory: old, register: (close) => closers.push(close) };
-  const oldForm = example.replace(oldHead, '...await (async (lease) => {').replace(oldTail, '\n  })(readmeLease),\n});');
+  // The old form: the same block with its whole `buildCapabilities` property replaced by the capabilities the factory above returned,
+  // handed to startSellerHost beside dataDirectory. The host's refusal is read from the same run; its factory is never called.
+  const propertyStart = example.indexOf('buildCapabilities: async (lease) => {'), propertyEnd = example.indexOf('\n  },\n});', propertyStart);
+  assert.ok(propertyStart > 0 && propertyEnd > propertyStart, 'the example has the factory property the old form replaces');
+  const old = freshDirectory(), startsBefore = globalThis.hostStartCalls.length, factoriesBefore = globalThis.hostFactoryResults.length;
+  globalThis.readyCapabilities = ready;
+  const oldForm = `${example.slice(0, propertyStart)}...readyCapabilities,${example.slice(propertyEnd + '\n  },'.length)}`;
   let refusedCode = null;
   try { await runExample(oldForm, old); } catch (error) { refusedCode = error.code ?? `${error.name}: ${error.message}`; }
-  for (const close of closers.reverse()) close();
-  rmSync(shim, { force: true });
-  out.readme = { unchangedRun, ...running, buyerAccess, closed: !existsSync(join(started, 'seller-state.lock')), oldFormRefusal: refusedCode, oldFormTouchedLock: existsSync(join(old, 'seller-state.lock')) };
+  const oldFormRun = { startReached: globalThis.hostStartCalls.length === startsBefore + 1, refusal: refusedCode, factoryRuns: globalThis.hostFactoryResults.length - factoriesBefore, touchedLock: existsSync(join(old, 'seller-state.lock')) };
+  out.readme = { ...running, buyerAccess, closed: !existsSync(join(started, 'seller-state.lock')), oldForm: oldFormRun };
   rmSync(started, { recursive: true, force: true });
   rmSync(old, { recursive: true, force: true });
   process.stdout.write(`${JSON.stringify(out.readme)}\n`);
