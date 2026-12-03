@@ -505,7 +505,7 @@ test('a crash after the signed CREATE is persisted and before dispatch intent tr
   assert.equal((await storedStages(w))[4].origin, 'local-stages');
 });
 
-test('a declined approval of the retained CREATE\'s send refuses listing_publication_held and sends nothing, and the next approved run sends the retained bytes once', async (t) => {
+test('a declined approval of the send of the retained CREATE refuses listing_publication_held and sends nothing, and the next approved run sends the retained bytes once', async (t) => {
   const w = await killedAt(t, 'signed-create', { requests: SIGNED_ONLY_REQUEST });
   const before = chainSends(w);
   w.answer = false;
@@ -658,7 +658,7 @@ test('SIGTERM stops the real listing publish command like SIGINT: at the Listing
   assert.deepEqual(listeners(), before);
 });
 
-test('with the real exclusive-publication helper, a failed directory sync while stage 4 is published leaves stage 4 present and the CREATE lane empty; on rerun every directory barrier from listing/<listingId>/ to the data directory\'s parent finishes before any new signer or CREATE egress, and a barrier that fails once refuses listing_durability_failed with zero such calls', async (t) => {
+test('with the real exclusive-publication helper, a failed directory sync while stage 4 is published leaves stage 4 present and the CREATE lane empty; on rerun every directory barrier from listing/<listingId>/ to the parent of the data directory finishes before any new signer or CREATE egress, and a barrier that fails once refuses listing_durability_failed with zero such calls', async (t) => {
   const w = await commandWorld(t);
   const events = [];
   const open = fsp.open;
