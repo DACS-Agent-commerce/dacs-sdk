@@ -218,7 +218,9 @@ test('a KILL observed in a Listing publication\'s CREATE pass after its signatur
   assert.deepEqual([w.node.broadcasts.length, (await states(w.directory, operationId)).length], [1, 2], 'and sends and appends nothing');
 });
 
-test('a KILL observed at a Listing\'s signature pass is recorded under its listing-signature id; after restart the explicit Listing resume refuses not_resumable and appends nothing, the record stays suspended, and publishing the same draft is refused operation_suspended with zero signer calls, while a changed draft signs once', RESUME_TEST, async (t) => {
+// A Listing's signature pass that observes KILL, then KILL removed and the host restarted. Resolves the world, the suspended record
+// and a publisher over the restarted host's anchor whose Listing signer is counted.
+async function stoppedListingSignature(t) {
   let stop = true;
   const w = await listingResumeWorld(t, { stopped: () => stop });
   const draft = fixtureListing(w.world.signer, { now: T0 });
@@ -231,24 +233,32 @@ test('a KILL observed at a Listing\'s signature pass is recorded under its listi
   stop = false;
   await w.world.restart();
   const anchor = w.world.port.artifactAnchor;
+  const counted = { signerCalls: 0 };
+  // The restarted host's publisher, as the world composes one.
+  const publisher = createDevnetDemoListingPublisher({ anchor, sign: (bytes) => { counted.signerCalls += 1; return w.world.signer.signBytes(bytes); },
+    scanOwnListings: async () => ({ status: 'ok', anchors: [] }), loadRailResolution: railAuthority, runCreate: w.world.port.runCreate });
+  return { w, draft, anchor, suspension, publisher, counted };
+}
+
+test('a KILL observed at a Listing\'s signature pass is recorded under its listing-signature id; after restart the explicit Listing resume refuses not_resumable and appends nothing, the record stays suspended, and publishing the same draft is refused operation_suspended with zero signer calls', RESUME_TEST, async (t) => {
+  const { w, draft, anchor, suspension, publisher, counted } = await stoppedListingSignature(t);
   const before = laneBytes(w.directory, suspension.operationId);
   const resumed = await settled(resumeDevnetDemoListingPublication({ anchor, logicalAddress: logicalListingAddress(draft) }));
   assert.equal(resumed.code, 'not_resumable', resumed.error?.message);
   assert.deepEqual(laneBytes(w.directory, suspension.operationId), before, 'the signature lane is unchanged');
-  // The restarted host's publisher, as the world composes one, with its Listing signer counted.
-  let signerCalls = 0;
-  const publisher = createDevnetDemoListingPublisher({ anchor, sign: (bytes) => { signerCalls += 1; return w.world.signer.signBytes(bytes); },
-    scanOwnListings: async () => ({ status: 'ok', anchors: [] }), loadRailResolution: railAuthority, runCreate: w.world.port.runCreate });
   const unsigned = () => { const value = fixtureListing(w.world.signer, { now: T0 }); delete value.signature; return value; };
   const again = await settled(publisher(unsigned()));
   assert.deepEqual([again.error?.code, again.error?.cause], [SUSPENDED.code, SUSPENDED.cause], 'the same draft is refused by its consult');
-  assert.deepEqual([signerCalls, w.signatures.length], [0, 0], 'with zero signer calls');
+  assert.deepEqual([counted.signerCalls, w.signatures.length], [0, 0], 'with zero signer calls');
   assert.equal((await storeOver(w.directory).latest(suspension.operationId)).state, 'suspended');
-  // The control: a changed draft is another signature pass under another id, so it signs once and is not refused.
-  const changed = () => { const value = fixtureListing(w.world.signer, { now: T0, title:'Fixture market report, changed title' }); delete value.signature; return value; };
+});
+
+test('after a Listing signature pass was stopped and the host restarted, a changed draft is another signature pass under another id: it signs once under its new operation id, and the first suspension stays', RESUME_TEST, async (t) => {
+  const { w, suspension, publisher, counted } = await stoppedListingSignature(t);
+  const changed = () => { const value = fixtureListing(w.world.signer, { now: T0, title: 'Fixture market report, changed title' }); delete value.signature; return value; };
   const published = await settled(publisher(changed()));
   assert.equal(published.error, undefined, published.error?.message);
-  assert.equal(signerCalls, 1, 'the changed draft signs once');
+  assert.equal(counted.signerCalls, 1, 'the changed draft signs once');
   const lanes = (await suspensionState(w.directory)).map(({ operationId, state }) => [operationId, state]);
   assert.deepEqual(lanes, [[suspension.operationId, 'suspended']], 'the changed draft recorded no suspension and the first one stays');
 });
