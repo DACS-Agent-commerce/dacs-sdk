@@ -22,8 +22,8 @@ jobs:
 
       - name: Install
         run: |
-          npm ci --ignore-scripts
-          npm ci --prefix tools/lint --ignore-scripts
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm ci --prefix tools/lint --ignore-scripts --no-audit --no-fund
 
       - name: Lint
         run: npm run lint --prefix tools/lint
