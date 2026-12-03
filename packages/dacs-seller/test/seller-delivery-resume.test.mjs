@@ -128,6 +128,35 @@ test('a payments resume whose proof the buyer signed for another Agreement than 
   }
 });
 
+// The work the job's retained session holds, changed after the CREATE was withheld. The request admission and the wire take the job's
+// Agreement hash from this session, so the buyer's signed request and a proof for it can no longer name what the session holds, and
+// the resume is never reached.
+const CHANGED_WORK = Object.freeze([
+  { name: 'a recorded Agreement hash that is not its Agreement\'s', lanes: ['Deliverable', 'SettlementEvidence'], change: (session) => { session.agreementHash = sha256Hex(`TEST-${session.agreementHash}`); } },
+  { name: 'an Agreement that no longer hashes to its recorded hash', lanes: ['Deliverable', 'SettlementEvidence'], change: (session) => { session.agreement = { ...session.agreement, terms: { ...session.agreement.terms, note: 'another' } }; } },
+  { name: 'a sent report that is another one', lanes: ['Deliverable'],
+    change: (session) => { session.deliverySentReport = { ...session.deliverySentReport, canonical: canonicalize({ ...JSON.parse(session.deliverySentReport.canonical), note: 'another' }) }; } },
+]);
+
+test('a payments resume of a withheld Deliverable or delivery SettlementEvidence is not reached when the job\'s stored work has changed since the CREATE was withheld (another recorded Agreement hash, an Agreement that no longer hashes to it, or for the Deliverable another sent report): after restart the buyer\'s request and its proof answer without being used, nothing is registered, confirmed or broadcast, and the retained CREATE is unchanged', RESUME_TEST, async (t) => {
+  let jobs = 0;
+  for (const lane of LANES) {
+    for (const changed of CHANGED_WORK.filter((entry) => entry.lanes.includes(lane.artifactKind))) {
+      const r = await resumeHostWorld(t), jobId = resumeJob(270 + jobs++);
+      const { address, retained } = await withheldPayment(r, jobId, lane), before = r.effects();
+      await r.world.replaceSignedJobRevision(jobId, changed.change);
+      await r.restart();
+      r.clock.advance(PAST_LEASE_MS);
+      const answer = await r.payment(jobId, { resume: true, address });
+      assert.notEqual(answer.status, 200, `${lane.name} with ${changed.name}: ${JSON.stringify(answer.body)}`);
+      assert.equal(r.ledgerHas(answer.proof), false, `${lane.name} with ${changed.name}: the proof was not used`);
+      assert.deepEqual(r.effects(), before, `${lane.name} with ${changed.name}: nothing was confirmed or broadcast`);
+      assert.deepEqual(r.withheldTransaction(jobId, address), retained, `${lane.name} with ${changed.name}: the retained CREATE is unchanged`);
+      assert.equal(await r.eligibility(jobId, address), 'never-transmitted');
+    }
+  }
+});
+
 test('for a withheld Deliverable, the anchor compares the caller\'s whole delivery binding with the retained CREATE\'s: a binding with a different payloadHash and the same agreementHash refuses explicit_resume_mismatch before registration, consumes the proof and broadcasts nothing; an unchanged binding passes', RESUME_TEST, async (t) => {
   const [lane] = LANES, r = await resumeHostWorld(t), jobId = resumeJob(125);
   const { address, retained } = await withheldPayment(r, jobId, lane);
