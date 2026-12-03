@@ -13,6 +13,8 @@ import { signedContentDebitOs } from './operator-approval.mjs';
 export const LISTING_RESUME_ACTION = Object.freeze({});
 
 const refuse = (code, message, fields = {}, cause = undefined) => { throw Object.assign(new Error(message, cause === undefined ? undefined : { cause }), { code, ...fields }); };
+// The kinds whose Agreement scope is not a field of the artifact: the caller's lane passes the hash it holds as `expectedAgreementHash`.
+const LANE_SCOPED_KINDS = new Set(['Deliverable', 'SettlementEvidence', 'CompositeVerificationRecord']);
 // The errors a resume raised before it asked the wallet to register its reopen: nothing was registered or sent for them.
 const beforeRegister = new WeakSet();
 
@@ -20,10 +22,11 @@ const beforeRegister = new WeakSet();
 export const refusedBeforeRegister = (error) => beforeRegister.has(error);
 
 /**
- * The anchor's `resumeRetained({ logicalAddress, artifactKind, explicit, currentAuthorization })`, over `anchor`, the artifact
- * anchor's own parts: `journal`, `keyFor`, `claim`, `owner`, `pins`, `kinds`, `signRpc`, `underPublicationLocks`,
- * `authorizeRetained`, `retainedValidInVetMode`, `signedNothing`, `retainedHash`, `publicProjection`, `projectionAuthentic`,
- * `createBinding`, `qualify`, `withheldReopen`, `runCreate`, `observe`, `approvedCreateRequests`, `approveRecorded` and `approvalQueue`.
+ * The anchor's `resumeRetained({ logicalAddress, artifactKind, explicit, currentAuthorization, expectedAgreementHash,
+ * expectedDeliveryBinding, awaitInclusion, authorize })`, over `anchor`, the artifact anchor's own parts: `journal`,
+ * `keyFor`, `claim`, `owner`, `pins`, `kinds`, `signRpc`, `underPublicationLocks`, `authorizeRetained`, `retainedValidInVetMode`,
+ * `signedNothing`, `retainedHash`, `publicProjection`, `projectionAuthentic`, `createBinding`, `qualify`, `withheldReopen`,
+ * `runCreate`, `observe`, `lateWriteWatch`, `now`, `approvedCreateRequests`, `approveRecorded` and `approvalQueue`.
  * Only `explicit === LISTING_RESUME_ACTION` with a Listing, or a verified action whose route and job are the CREATE's, is accepted.
  * Under the publication locks it requires the retained row (in scope, signed, not denied, closing or verified), its unique
  * authenticated signed CREATE bound to the row's input, a qualified node, a history the client classifies 'never-transmitted' and
@@ -35,6 +38,9 @@ export const refusedBeforeRegister = (error) => beforeRegister.has(error);
  * resume asks for a new approval of it (a new APPROVE or policy decision in the ledger), and its pass carries that hold and the CREATE's
  * debit besides its `{ requestHash, operationId }` as `resume`. A hold the pass leaves with nothing sent is released; one whose
  * pass the transport proved included is spent; one whose send is uncertain stays held.
+ * A commitment's Agreement is its record's own field; a Deliverable's, delivery SettlementEvidence's or Vet's is the caller's required
+ * `expectedAgreementHash`, and a Deliverable's retained delivery binding must also equal the caller's `expectedDeliveryBinding`.
+ * With `awaitInclusion` and `authorize`, the readback waits for the sent CREATE as publish's late-write wait does, from now.
  * Resolves what the passive readback (`observe`) resolves. Every refusal before the pass is thrown with its `code`
  * (kit_operation_guard_off, invalid, not-authorized, explicit_resume_mismatch, not_resumable, rejected, indeterminate, approval_bytes_mismatch, approval_required (no new approval was given), deployment_unqualified,
  * resume_not_eligible with `eligibility`) and sends nothing (approval decisions and recovered completions may be recorded in the approval ledger); the eligibility read's own rejection, the lock's, the pass's and
@@ -48,7 +54,7 @@ export async function resumeRetainedCreate(anchor, request = {}) {
   }
 }
 
-async function resumeOnce(anchor, { logicalAddress, artifactKind, explicit, currentAuthorization } = {}, registers) {
+async function resumeOnce(anchor, { logicalAddress, artifactKind, explicit, currentAuthorization, expectedAgreementHash, expectedDeliveryBinding, awaitInclusion = false, authorize } = {}, registers) {
   assertKitOperationAdmitted('resumeRetained');
   if (!anchor.kinds.has(artifactKind) || typeof currentAuthorization !== 'function' || !anchor.signRpc) refuse('invalid', 'a resume needs a published kind, the caller\'s current-authorization check and an RPC signer; nothing was read or sent');
   const action = isResumeAction(explicit);
@@ -62,7 +68,7 @@ async function resumeOnce(anchor, { logicalAddress, artifactKind, explicit, curr
     if (projection.content.from !== anchor.owner || canonicalize(anchor.createBinding(projection)) !== canonicalize(anchor.createBinding(retained.transaction))
       || canonicalize(projection.content.data?.[1]?.data) !== canonicalize(retained.input.artifact)) refuse('invalid', 'the retained signed CREATE differs from its intent; nothing was sent');
     const scope = { ...operation, hash };
-    if (action) assertRetainedScope(anchor, explicit, scope, retained, projection);
+    if (action) assertRetainedScope(anchor, explicit, scope, retained, projection, { expectedAgreementHash, expectedDeliveryBinding });
     const recorded = await assertApprovedCreate(anchor, retained, projection);
     await anchor.reconcileApprovals?.();
     try { await anchor.qualify({ phase: 'recovery' }); } catch (cause) { refuse('deployment_unqualified', 'the node is not qualified for this resume; nothing was sent', {}, cause); }
@@ -82,7 +88,8 @@ async function resumeOnce(anchor, { logicalAddress, artifactKind, explicit, curr
       });
       await approval.hold.finish({ data: { writeProof: includedProof(reopened, hash) } });
     } finally { await releaseIfUnsent(anchor, approval.hold, scope); }
-    return anchor.observe(structuredClone(retained.input), { ...retained, hash }, reopened?.writeProof, { fresh: true });
+    const watch = awaitInclusion && typeof authorize === 'function' ? { watch: anchor.lateWriteWatch(anchor.now(), authorize) } : {};
+    return anchor.observe(structuredClone(retained.input), { ...retained, hash }, reopened?.writeProof, { fresh: true, ...watch });
   });
   return anchor.approvalQueue(underLocks);
 }
@@ -107,10 +114,14 @@ async function releaseIfUnsent(anchor, hold, scope) {
   try { if ((await anchor.withheldReopen.eligibility(scope)).status === 'never-transmitted') await hold.release(); } catch { /* the hold stays held */ }
 }
 
-// The action's signed job, Agreement, operation id, seller lane and hash must be those of the one selected retained CREATE.
-function assertRetainedScope(anchor, explicit, scope, retained, projection) {
-  const artifact = retained.input.artifact;
-  if (explicit.jobId !== artifact.jobId || explicit.jobId !== anchor.createBinding(projection).jobId || explicit.agreementHash !== artifact.agreementHash
+// The action's signed job, Agreement, operation id, seller lane and hash must be those of the one selected retained CREATE. The
+// Agreement of a lane-scoped kind is the one its lane holds, and a Deliverable's retained binding must be its lane's current one.
+function assertRetainedScope(anchor, explicit, scope, retained, projection, { expectedAgreementHash, expectedDeliveryBinding }) {
+  const { artifact, artifactKind } = retained.input, laneScoped = LANE_SCOPED_KINDS.has(artifactKind);
+  const agreementHash = laneScoped ? expectedAgreementHash : artifact.agreementHash;
+  const bindingDiffers = artifactKind === 'Deliverable' && (expectedDeliveryBinding == null || canonicalize(retained.input.deliveryBinding ?? null) !== canonicalize(expectedDeliveryBinding));
+  if (typeof agreementHash !== 'string' || agreementHash === '' || bindingDiffers || explicit.agreementHash !== agreementHash
+    || explicit.jobId !== anchor.createBinding(projection).jobId || (!laneScoped && explicit.jobId !== artifact.jobId)
     || explicit.operationId !== scope.operationId || explicit.lane !== scope.lane || explicit.hash !== scope.hash) {
     refuse('explicit_resume_mismatch', 'the explicit resume names another retained CREATE than the one this seller holds; nothing was sent');
   }

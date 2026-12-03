@@ -31,7 +31,7 @@ const NOT_SHIPPED = ['src/devnet-demo/operator-custody.mjs', 'src/devnet-demo/se
 // flips the guard off after construction and pins its four entries. The same holds for the wallet's `withheldReopen` and its two
 // effect members, which seller-effect-paths.test.mjs pins the same way.
 const WITHHELD_REOPEN_ENTRIES = ['withheldReopen.register', 'withheldReopen.reopen'];
-const PROVIDER_ENTRIES = ['agreementContextProvider.resolveBuyer', 'agreementContextProvider.recoverBuyer', 'agreementContextProvider.resolveSeller'];
+const PROVIDER_ENTRIES = ['agreementContextProvider.resolveBuyer', 'agreementContextProvider.recoverBuyer', 'agreementContextProvider.resolveSeller', 'agreementContextProvider.resumeWithheldVet'];
 const CLIENT_METHODS = ['propose', 'agreementState', 'commit', 'commitOnSignature', 'submitPayment', 'bundleRequest', 'countersign', 'confirmBuyerCopy', 'agreementContext',
   'contextChallenge'].map((method) => `sellerAgentClient.${method}`);
 const TOKEN_CONSTRUCTORS = ['createDemDeliveryContext', 'createNativeDemDeliveryCapability', 'createDevnetDemoDeliveryCapability'];

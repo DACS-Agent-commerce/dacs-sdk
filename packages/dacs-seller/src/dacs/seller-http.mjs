@@ -253,7 +253,8 @@ function readRequest(req, timeoutMs) {
 // limits, a missing, repeated or other `Host` (421), a repeated content-type, content-encoding or peer header (400), then route and method.
 // With `explicitResume` (createExplicitResume) a malformed resume header is refused 401 explicit_resume_invalid, and one on discovery, the
 // context challenge or a signed read 409 explicit_resume_mismatch; a new or live recovered attempt of a route that can resume hands
-// the agent a one-use `admitResume`, and every other request ignores it. Without it the header is neither read nor refused.
+// the agent a one-use `admitResume`, the context step hands the header to its route (which uses it only to recover an accepted
+// admission), and every other request ignores it. Without it the header is neither read nor refused.
 export function createSellerHttpHandler(agent, { authentication, bodyTimeoutMs = 5000, maxRequestsPerWindow = 120, rateWindowMs = 60000, maxConcurrent = SELLER_HTTP_MAX_CONCURRENT, commitOnSignature = false, publicSignedCreates = null, context = null, wire, listener, now = () => performance.now(), explicitResume = null } = {}) {
   assertKitOperationAdmitted('createSellerHttpHandler');
   if (authentication !== undefined) throw new TypeError('createSellerHttpHandler no longer takes `authentication`: the `wire` context is its only authenticator');
@@ -425,7 +426,7 @@ export function createSellerHttpHandler(agent, { authentication, bodyTimeoutMs =
       bootstrapScope = wire.bootstrap?.enter(req.headers[DACS_SELLER_HTTP_HEADER]);
       // The context step answers unsigned text; it is signed here under the opened request, and a request that never opened is sent unsigned.
       if (contextStep) {
-        const answer = await context.handleContext({ rawBody, header: req.headers[DACS_SELLER_HTTP_HEADER], method: req.method, path: req.url });
+        const answer = await context.handleContext({ rawBody, header: req.headers[DACS_SELLER_HTTP_HEADER], method: req.method, path: req.url, resumeHeader });
         return await send(res, answer.status, null, answer.request, { text: answer.text });
       }
       if (contextChallenge) {

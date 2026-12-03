@@ -8,8 +8,11 @@ const HEADER_TEXT = /^[A-Za-z0-9_-]+$/;
 const REFUSAL_DETAIL_MAX = 240;
 const RESUME_REQUIRED = 'explicit_resume_required';
 // The artifact kinds each effect route resumes. A buyer never reads the signature route's answer, so its hint names the ordinary route.
-const ROUTE_KINDS = Object.freeze({ [PATHS.commitments]: Object.freeze(['FinalityCommitmentRecord']), [PATHS.commitmentSignature]: Object.freeze(['FinalityCommitmentRecord']) });
-const KIND_ROUTE = Object.freeze({ FinalityCommitmentRecord: PATHS.commitments });
+// The payments route sends the Deliverable and the delivery SettlementEvidence; the context route sends the seller's and buyer's Vets.
+const ROUTE_KINDS = Object.freeze({ [PATHS.commitments]: Object.freeze(['FinalityCommitmentRecord']), [PATHS.commitmentSignature]: Object.freeze(['FinalityCommitmentRecord']),
+  [PATHS.payments]: Object.freeze(['Deliverable', 'SettlementEvidence']), [PATHS.context]: Object.freeze(['CompositeVerificationRecord']) });
+const KIND_ROUTE = Object.freeze({ FinalityCommitmentRecord: PATHS.commitments, Deliverable: PATHS.payments, SettlementEvidence: PATHS.payments,
+  CompositeVerificationRecord: PATHS.context });
 const actions = new WeakSet(), answers = new WeakSet();
 
 /** Node `headers`' resume header, or null; throws WireError explicit_resume_invalid (401) unless it is one bounded base64url string. */

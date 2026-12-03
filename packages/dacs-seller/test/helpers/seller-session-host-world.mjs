@@ -117,9 +117,18 @@ function replyChain(node) {
     restore: () => { node.reply = prior; } };
 }
 
-// The buyer's shared transfers, each answered on the node by its hash and its own block.
-function paymentFixture() {
-  const transfers = new Map(), blocks = new Map();
+/** The buyer's paid state that outlives one host world: its transfers (as the node answers them) and each job's commitment evidence.
+ * `saved` (an earlier paid state's `saved()`, JSON) opens it with that state's transfers and evidence, for a host in another process. */
+export function paidState(saved = null) {
+  const evidence = new Map((saved?.evidence ?? []).map(([jobId, files]) => [jobId, mapValues(files, (text) => Buffer.from(text, 'base64'))]));
+  const payments = paymentFixture(saved?.payments);
+  return { payments, evidence, saved: () => ({ payments: payments.saved(), evidence: [...evidence].map(([jobId, files]) => [jobId, mapValues(files, (bytes) => Buffer.from(bytes).toString('base64'))]) }) };
+}
+const mapValues = (object, change) => Object.fromEntries(Object.entries(object).map(([key, value]) => [key, change(value)]));
+
+// The buyer's shared transfers, each answered on the node by its hash and its own block; `saved` holds an earlier fixture's `saved()`.
+function paymentFixture(saved = null) {
+  const transfers = new Map(saved?.transfers ?? []), blocks = new Map(saved?.blocks ?? []);
   const callOf = (row) => row.body?.params?.[0] ?? {};
   const isPaymentRead = (row) => {
     const { message, data } = callOf(row);
@@ -146,7 +155,7 @@ function paymentFixture() {
     blocks.set(blockNumber, { number: blockNumber, includedAt, txHash });
     return txHash;
   };
-  return { isPaymentRead, answer, include };
+  return { isPaymentRead, answer, include, saved: () => ({ transfers: [...transfers], blocks: [...blocks] }) };
 }
 
 // Records each request of `node` before the hooks it replaces see it: `{ readIndex, message, kept, txHash, logicalAddress, row }`, where
@@ -390,25 +399,33 @@ function replaceJobOwner(dataDirectory, jobId) {
 const BOUND_FIELD = Object.freeze({ commitment: ['agreementHash'], deliverable: ['deliveryAdapter', 'deliveryBinding', 'payloadHash'], evidence: ['deliveryEvidenceWork', 'evidenceHash'] });
 
 // Re-signs `jobId`'s `seller_jobs` row with only `lane`'s bound hash changed, keeping the row's SQL and body revisions; reads the row
-// back and verifies it. Returns `{ before, after }`, the old and new hash.
+// back and verifies it. Returns `{ before, after }`, the old and new hash. A function as `lane` edits the stored session itself
+// instead, and the call resolves undefined.
 function replaceSignedJobRevision({ dataDirectory, seller, integritySigner }, jobId, lane) {
   const path = BOUND_FIELD[lane];
-  if (path === undefined) throw new TypeError(`the bound revision of lane ${String(lane)} is unknown; use commitment, deliverable or evidence`);
+  if (path === undefined && typeof lane !== 'function') throw new TypeError(`the bound revision of lane ${String(lane)} is unknown; use commitment, deliverable, evidence or a function that edits the session`);
   return onSecondConnection(sellerStatePath(dataDirectory), (db) => {
     const read = () => db.prepare('SELECT revision, value FROM seller_jobs WHERE job = ?').get(jobId);
     const row = read();
     if (row === undefined) throw new TypeError(`job ${jobId} has no seller_jobs row`);
-    const payload = verifiedPayload(row.value, seller), holder = path.slice(0, -1).reduce((at, key) => at?.[key], payload.body.session), field = path.at(-1);
-    const before = holder?.[field];
-    if (!/^[0-9a-f]{64}$/.test(before ?? '')) throw new TypeError(`job ${jobId} has no 64-hex ${path.join('.')} to move`);
-    holder[field] = sha256Hex(`TEST-moved:${before}`);
+    const payload = verifiedPayload(row.value, seller);
+    let result;
+    if (path === undefined) {
+      lane(payload.body.session);
+    } else {
+      const holder = path.slice(0, -1).reduce((at, key) => at?.[key], payload.body.session), field = path.at(-1);
+      const before = holder?.[field];
+      if (!/^[0-9a-f]{64}$/.test(before ?? '')) throw new TypeError(`job ${jobId} has no 64-hex ${path.join('.')} to move`);
+      holder[field] = sha256Hex(`TEST-moved:${before}`);
+      result = { before, after: holder[field] };
+    }
     const signature = Buffer.from(integritySigner.sign(Buffer.from(SELLER_STATE_SIGNING_DOMAIN + canonicalize(payload)))).toString('base64url');
     const changed = db.prepare('UPDATE seller_jobs SET value = ? WHERE job = ? AND revision = ? AND value = ?').run(JSON.stringify({ payload, signature }), jobId, row.revision, row.value).changes;
     if (changed !== 1) throw new TypeError(`job ${jobId}'s seller_jobs row changed before the move`);
     const stored = read();
     assert.deepEqual([stored.revision, canonicalize(verifiedPayload(stored.value, seller))], [row.revision, canonicalize(payload)], 'the moved row reads back signed, with its revision kept');
     assert.equal(payload.body.revision, row.revision, 'the moved body keeps the row\'s revision');
-    return { before, after: holder[field] };
+    return result;
   });
 }
 
@@ -430,8 +447,8 @@ function replaceK1Revision(dataDirectory, jobId) {
 
 // The buyer's jobs over HTTP: `runTo(lane, { jobId })` starts a job and drives it to `lane`, `repeatCommit(jobId)` sends a job's
 // commit request again, `payShared(jobs)` includes one transfer for the jobs, and each job handle's `runTo(lane)` drives it on.
-async function jobDriver({ host, listing, signer, now, port, anchored, payments, addresses }) {
-  const states = new Map(), evidence = new Map();
+async function jobDriver({ host, listing, signer, now, port, anchored, payments, addresses, evidence }) {
+  const states = new Map();
   let sequence = 0;
   const http = await hostBuyer(host, listing, { buyer, seller: signer, clock: now });
   const wire = await wireBuyer({ buyer: { claim: buyer.claim, sign: buyer.signBytes }, seller: signer, listingPin: host.listingPin, clock: now,
@@ -565,7 +582,8 @@ async function jobDriver({ host, listing, signer, now, port, anchored, payments,
  *   real caller's CREATE check reads, each one statement on its own second connection, made while that CREATE is held. The first
  *   replaces the owner of the job's seller-state lock row and resolves undefined. The second re-signs the job's `seller_jobs` row
  *   with only the hash `lane` binds changed ('commitment': the Agreement hash, 'deliverable': the delivery binding's payload hash,
- *   'evidence': the delivery evidence hash), keeping its revisions, and resolves `{ before, after }`. The third increments the
+ *   'evidence': the delivery evidence hash), keeping its revisions, and resolves `{ before, after }`; a function as `lane` edits the
+ *   stored session in place instead and resolves undefined. The third increments the
  *   running K1 admission row's revision and resolves `{ oldRev, newRev, attempt, attemptFence, state }` as read back. Each rejects
  *   with a TypeError when its row is missing or changed under it.
  * A job step the host refuses rejects with an Error whose `answer` is the refused HTTP answer, `{ status, body }`.
@@ -574,13 +592,15 @@ async function jobDriver({ host, listing, signer, now, port, anchored, payments,
  * whose deployment evidence reader moves with the same clock. `readDeploymentEvidence` goes to the port; `receiptFeeCeilings` and
  * `afterPaymentObservation` go to the host unchanged, `null` included. `files` (`{ dataDirectory, vetDirectory, journalMode }`)
  * reopens a host over directories an earlier world left, `approval(dataDirectory)` answers `{ approve, approvalMode }` in place of
- * the policy double, `anchored` is the buyer's anchored Agreements and `railAuthority` the host's rail authority, each kept by a
- * caller that restarts the host. The host's own errors pass through unchanged. `t.after`
+ * the policy double, `anchored` is the buyer's anchored Agreements, `railAuthority` the host's rail authority and `paid` (paidState())
+ * the buyer's transfers and commitment evidence, each kept by a caller that restarts the host. `vetResume: true` composes the context
+ * capability with the provider's withheldVet and resumeWithheldVet; a function `(provider) => resumeWithheldVet` composes that member
+ * as the function returns it. The host's own errors pass through unchanged. `t.after`
  * un-parks every hold (failing the test when a CREATE released with a refusal was sent), closes the host, the Vet store, the port
  * and the node watch, also after a start that failed, and then holds the client's purchases again.
  */
 export async function createSellerSessionHostWorld(t, { now = () => T0, node = replayNode(), readDeploymentEvidence, trace = true, afterPaymentObservation = null,
-  receiptFeeCeilings = HOST_RECEIPT_FEE_CEILINGS, movingPortClock = false, files = null, approval = null, anchored = new Map(), railAuthority = railSteward().railAuthority() } = {}) {
+  receiptFeeCeilings = HOST_RECEIPT_FEE_CEILINGS, movingPortClock = false, files = null, approval = null, anchored = new Map(), railAuthority = railSteward().railAuthority(), paid = paidState(), vetResume = false } = {}) {
   const publishTrace = trace === true ? createPublishTrace() : trace;
   let host = null, port = null, vetStore = null, holds = null, addresses = null, replies = null, unwatch = () => {}, unregisterPayments = () => {}, closing = null;
   const close = () => closing ??= (async () => {
@@ -596,7 +616,7 @@ export async function createSellerSessionHostWorld(t, { now = () => T0, node = r
   const { dataDirectory, vetDirectory, journalMode } = files ?? { dataDirectory: privateDataDirectory(t), vetDirectory: privateDataDirectory(t), journalMode: 'create' };
   await publishTrace.spySignatures(t.mock);
   // The trace, the payment reads and the address observer start together, at the node's first request.
-  const payments = paymentFixture();
+  const { payments } = paid;
   unwatch = publishTrace.watchNode(node);
   unregisterPayments = publishTrace.payReads(payments.isPaymentRead);
   addresses = observeAddresses(node, payments.isPaymentRead);
@@ -618,7 +638,8 @@ export async function createSellerSessionHostWorld(t, { now = () => T0, node = r
   const provider = createDevnetDemoAgreementContextProvider({ anchor: port.artifactAnchor, wallet: { claim: signer.claim, signBytes: sign }, listing, store: vetStore,
     runCreate: port.runCreate, buyerAccess, vetMode: KIT_TP1_VET_MODE, now, log: () => {} });
   const demDeliveryContext = createDemDeliveryContext({ authority: CONTEXT_AUTHORITY, vetMode: provider.vetMode, resolveBuyer: provider.resolveBuyer, resolveSeller: provider.resolveSeller,
-    release: provider.release, recoverBuyer: provider.recoverBuyer, resumableBuyer: provider.resumableBuyer, bindRetainedScope: provider.bindRetainedScope });
+    release: provider.release, recoverBuyer: provider.recoverBuyer, resumableBuyer: provider.resumableBuyer, bindRetainedScope: provider.bindRetainedScope,
+    ...(vetResume ? { withheldVet: provider.withheldVet, resumeWithheldVet: vetResume === true ? provider.resumeWithheldVet : vetResume(provider) } : {}) });
   host = await startSellerHost({ walletSession: port, artifactAnchor: port.artifactAnchor, dataDirectory, listing, listener: proxyListener(),
     signer: { ...effectRole, integritySigner, readOnlyAnswerSigner: readOnlyRoleOf(effectRole) },
     buyerAccess, agreementAnchor: agreementReadback(anchored), deliverableProducer, demDeliveryContext, deliveryEvidenceEnabled: true,
@@ -626,7 +647,7 @@ export async function createSellerSessionHostWorld(t, { now = () => T0, node = r
     railAuthority, sessionAdmission: listingAdmissionOver(port, now), participantImplementations, readCommitmentReceipt: port.readCommitmentReceipt,
     receiptFeeCeilings, afterPaymentObservation, now });
   holds = authorityHolds({ addresses, trace: publishTrace, replies });
-  const driverInputs = { host, listing, signer, now, port, anchored, payments, addresses };
+  const driverInputs = { host, listing, signer, now, port, anchored, payments, addresses, evidence: paid.evidence };
   // The buyer's jobs; renewBuyer() starts them again, with a fresh discovery proof, once the test clock has moved on.
   let driver = await jobDriver(driverInputs);
   return { port, node, signer, trace: publishTrace, settlementRow: (settlementId) => readSettlementRow(dataDirectory, signer.claim, settlementId),
