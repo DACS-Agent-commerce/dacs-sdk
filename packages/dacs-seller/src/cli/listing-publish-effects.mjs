@@ -1,7 +1,9 @@
 // The effects `listing publish` opens for one publication: the seller key, the exact operator approval, the production
 // wallet-session port and the host's stages finalized with the command's own stop, the Listing publisher over that port, and
 // the Listing CREATE lane's history read and retained send. The command's stop is read synchronously right before every
-// signature and transmission these effects make.
+// signature and transmission these effects make. Two stops are told apart: KILL is the plain seller_stopped that the effect
+// boundary records as the operation's suspension, while SIGINT or SIGTERM is seller_stopped carrying the host's graceful-close
+// reason, which records none, so a rerun in a fresh process continues from the stored stages.
 import { join } from 'node:path';
 import { WireError } from '@kynesyslabs/dacs/wire';
 import { addressForClaim, decodeSignature } from '../dacs/demos-claims.mjs';
@@ -13,45 +15,58 @@ import { createSellerWalletSession } from '../devnet-demo/seller-wallet-session.
 import { stopRequested } from '../devnet-demo/stop-request.mjs';
 import { signRetainedInPass } from '../devnet-demo/wallet-signature-pass.mjs';
 import { HOST_CLOSED } from '../host-effect-gate.mjs';
-import { createStopCheck } from '../kill-switch.mjs';
+import { createStopCheck, killState } from '../kill-switch.mjs';
 import { SELLER_KEY_FORMAT, loadKeyFile, openSellerKey } from '../seller-key.mjs';
 import { listingRefusal, publishListingStage, readListingPublication } from './listing-publication-record.mjs';
-import { dispatchRetainedListingCreate, readListingCreateHistory, sellerJournalMode, sellerListingRailResolution, sellerPublicationAuthority, sellerPublications,
-  sellerStageInputs } from './seller-composition.mjs';
+import { LISTING_PRESENTATION_LANE, dispatchRetainedListingCreate, readListingCreateHistory, sellerJournalMode, sellerListingRailResolution, sellerPublicationAuthority,
+  sellerPublications, sellerStageInputs } from './seller-composition.mjs';
 
 /** The detail of a refusal caused by the command's own stop (SIGINT or SIGTERM). */
 export const LISTING_COMMAND_STOPPED = 'listing-command-stopped';
 // The approval ledger the exact operator approval writes, the one `start` writes too.
 const APPROVAL_LEDGER = 'seller-approvals.jsonl';
-// The kit lane and pass class of the identity presentation's signature; a Listing has no job.
-const PRESENTATION_LANE = 'seller-listing';
+// The pass class of the identity presentation's signature; a Listing has no job.
 const LISTING_PASS_CLASS = 'job-create';
 
+// A new refusal for the command's own stop: seller_stopped with an own host-closed reason. Each call makes a new object, as
+// the effect boundary handles each refusal object once.
+const operatorStopRefusal = () => Object.assign(new WireError('seller_stopped', 503, LISTING_COMMAND_STOPPED), { reason: HOST_CLOSED });
+
 /**
- * The command's synchronous stop check, the `currentAuthorization` of every pass it composes: returns true until SIGINT or
- * SIGTERM asked the command to stop, then throws WireError `seller_stopped` (503) with detail `listing-command-stopped`.
+ * The command's stop check before a pass is open: returns true when KILL is present in `dataDirectory` (the next pass records
+ * it) or nothing asked the command to stop; throws WireError `seller_stopped` (503, detail `listing-command-stopped`) with own
+ * `reason: 'host-closed'` once SIGINT or SIGTERM asked it to stop.
  */
-export function publicationRunning() {
-  if (stopRequested()) throw new WireError('seller_stopped', 503, LISTING_COMMAND_STOPPED);
+export function earlyPublicationRunning(dataDirectory) {
+  if (killState(dataDirectory).present) return true;
+  if (stopRequested()) throw operatorStopRefusal();
   return true;
 }
 
-// The one boundary's local admission hook: a command stop refuses seller_stopped with the host-closed reason, without an await.
-function assertLocalEffectAdmission() {
-  if (stopRequested()) throw Object.assign(new WireError('seller_stopped', 503, HOST_CLOSED), { reason: HOST_CLOSED });
+// The command's stop check inside a pass, its `currentAuthorization` and local admission hook: KILL in `dataDirectory`
+// refuses the plain seller_stopped, a command stop the marked one; otherwise true.
+function passRunning(dataDirectory) {
+  return () => {
+    if (killState(dataDirectory).present) throw new WireError('seller_stopped', 503);
+    if (stopRequested()) throw operatorStopRefusal();
+    return true;
+  };
 }
 
-/**
- * Returns the command's awaited stop check over `isStopped` (the KILL check): true at once once the command stops; otherwise
- * `isStopped()`'s answer, synchronously when it answers synchronously, and true when a stop arrived while an answer that is a
- * promise was awaited. A rejection or a non-boolean answer passes through unchanged, so the boundary keeps its own codes.
- */
-function composedStop(isStopped) {
+// Wraps `isStopped` (the KILL check) so it is called once per read. KILL, seen before the call or after its answer, answers
+// true. Otherwise a command stop seen after the answer gives `onCommandStop()`. With neither, the answer or failure passes
+// through unchanged, so the boundary keeps its own codes. A synchronous answer is decided synchronously, a promise when it settles.
+function stopAdapter(dataDirectory, isStopped, onCommandStop) {
   return () => {
-    if (stopRequested()) return true;
-    const answer = isStopped();
-    if (typeof answer?.then !== 'function') return stopRequested() || answer;
-    return Promise.resolve(answer).then((value) => (stopRequested() ? true : value));
+    const killedBefore = killState(dataDirectory).present;
+    const decide = (settle) => {
+      if (killedBefore || killState(dataDirectory).present) return true;
+      return stopRequested() ? onCommandStop() : settle();
+    };
+    let answer;
+    try { answer = isStopped(); } catch (error) { return decide(() => { throw error; }); }
+    if (typeof answer?.then !== 'function') return decide(() => answer);
+    return Promise.resolve(answer).then((value) => decide(() => value), (error) => decide(() => { throw error; }));
   };
 }
 
@@ -78,9 +93,9 @@ function storedListingSigner({ dataDirectory, listingId, key }) {
 
 // Signs stage 1's presentation message once in its retained pass and resolves the signature stage 2 holds. Inside the pass's
 // signer, a stored stage 2 is reused; otherwise the key signs, the presentation is verified and stage 2 is published first.
-async function signStoredPresentation({ runCreate, dataDirectory, listingId, key, intent }) {
-  const op = { runCreate, operationId: `listing-presentation-${intent.bundleHash}`, lane: PRESENTATION_LANE, operationClass: LISTING_PASS_CLASS,
-    currentAuthorization: publicationRunning };
+async function signStoredPresentation({ runCreate, dataDirectory, listingId, key, intent, currentAuthorization }) {
+  const op = { runCreate, operationId: `listing-presentation-${intent.bundleHash}`, lane: LISTING_PRESENTATION_LANE, operationClass: LISTING_PASS_CLASS,
+    currentAuthorization };
   const value = await signRetainedInPass(op, async () => {
     const stored = await storedStage(dataDirectory, listingId, 2);
     if (stored !== undefined) return stored.presentationSignature;
@@ -107,8 +122,10 @@ async function closeInOrder(steps) {
  * Opens one Listing publication's effects for the stored stage-1 `version`, in this order: the seller key at `config.keyPath`
  * (its claim must be `expectedClaim`), the exact operator approval (`authorize`, or the TTY prompt without it) in
  * `<dataDirectory>/seller-approvals.jsonl`, the production wallet-session port over `connection`, the host's stages finalized
- * under `stateLock` with the command's composed stop and local hook, and the Listing publisher over the port, `reader` and
- * `historyScanner`. `now` is the one wall clock of the wallet, the approval and the stages; `openKey`, `isStopped` and
+ * under `stateLock` with the command's stop checks and local hook, and the Listing publisher over the port, `reader` and
+ * `historyScanner`. The wallet's stop check answers true for KILL and throws the marked seller_stopped for a command stop; the
+ * kit boundary's answers false for a command stop, so its local hook right after refuses with the mark. `now` is the one wall
+ * clock of the wallet, the approval and the stages; `openKey`, `isStopped` and
  * `policyApproval` replace the key opener, the KILL check and the policy approval slot. Resolves `{ publisher,
  * signPresentation(intent), readCreateHistory(logicalAddress), dispatchRetained(history), close() }`; `close()` stops
  * the approval, closes the stages and the port, then the key, each once. Rejects listing_input_invalid for a `now` that is not a
@@ -138,15 +155,17 @@ export async function openListingPublication({ dataDirectory, config, expectedCl
     port = createSellerWalletSession({ ...connection, signer: { claim: key.claim, sign: key.sign }, loadKeyRecord, approve, approvalMode: 'manual',
       journalMode: sellerJournalMode(dataDirectory), publications: sellerPublications(sellerPublicationAuthority()), readDeploymentEvidence, clock: { now }, buyerAccess: null });
     stages = await openSellerStages({ walletSession: port, ...sellerStageInputs({ claim: key.claim, listingId, version }), retainedJob: () => null, maxConcurrent: 1 });
-    const stopped = composedStop(isStopped);
-    const { session } = await stages.finalize({ dataDirectory, stopped, stopCheck: stopped, assertLocalEffectAdmission, stateLock, now });
+    const publicationRunning = passRunning(dataDirectory);
+    const stopped = stopAdapter(dataDirectory, isStopped, () => { throw operatorStopRefusal(); });
+    const stopCheck = stopAdapter(dataDirectory, isStopped, () => false);
+    const { session } = await stages.finalize({ dataDirectory, stopped, stopCheck, assertLocalEffectAdmission: publicationRunning, stateLock, now });
     const publisher = createDevnetDemoListingPublisher({ anchor: port.artifactAnchor, runCreate: port.runCreate, reader, currentAuthorization: publicationRunning,
-      sign: storedListingSigner({ dataDirectory, listingId, key }), loadRailResolution,
+      earlyCheck: () => earlyPublicationRunning(dataDirectory), sign: storedListingSigner({ dataDirectory, listingId, key }), loadRailResolution,
       scanOwnListings: (prefix) => historyScanner({ owner: addressForClaim(key.claim), prefix }) });
     const opened = { key, exact, stages };
     return Object.freeze({
       publisher,
-      signPresentation: (intent) => signStoredPresentation({ runCreate: port.runCreate, dataDirectory, listingId, key, intent }),
+      signPresentation: (intent) => signStoredPresentation({ runCreate: port.runCreate, dataDirectory, listingId, key, intent, currentAuthorization: publicationRunning }),
       readCreateHistory: (logicalAddress) => readListingCreateHistory({ transport: session.transport, address: session.address, logicalAddress }),
       dispatchRetained: (history) => dispatchRetainedListingCreate({ session, runCreate: port.runCreate, history, approve, signer: key, currentAuthorization: publicationRunning }),
       close: () => closeInOrder([() => opened.exact.stop(), () => opened.stages.close(), () => opened.key.close()]),

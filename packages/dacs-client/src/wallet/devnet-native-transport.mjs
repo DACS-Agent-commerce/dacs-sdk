@@ -1513,7 +1513,11 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
             // The wallet's broadcast is a fresh request of its own: a dispatch an earlier lease withheld before its send goes on.
             // The pass's authority is checked before the lane and intent are retained, so a job withdrawn by now leaves the lane free.
             const confirmedDebitOs=networkFeeCeilingOnly ? feeCeilingDebitOs(tx) : signedFeesOs(tx.content.transaction_fee);
-            return l.fence.hold.run(() => boundary.dispatchPass(artifact,dispatch,{ explicit:true,stage:'dispatch',confirmedDebitOs,authorize:() => assertCurrentAuthorization(pass) }));
+            // A Listing CREATE the node accepted is followed by one more stop check, so a stop during its answer ends the run
+            // before readback; the acknowledgement stays recorded and the bytes are never sent again.
+            const listingCreate=create && tx.content.data?.[1]?.metadata?.artifactKind==='Listing';
+            const postAcknowledgedStop=listingCreate ? (answer) => answer?.result === 200 : undefined;
+            return l.fence.hold.run(() => boundary.dispatchPass(artifact,dispatch,{ explicit:true,stage:'dispatch',confirmedDebitOs,authorize:() => assertCurrentAuthorization(pass),postAcknowledgedStop }));
           });
         });
         if (accepted?.result === 200) {

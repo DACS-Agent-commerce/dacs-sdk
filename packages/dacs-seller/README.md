@@ -1720,8 +1720,12 @@ authenticated finalized readback of the signed Listing, the published record.
 It asks for manual approval of the Listing CREATE on the TTY, also when
 `sellerApproval.mode` is `policy`. It reports `listing` and `version` only once
 the Listing reads back. SIGINT or SIGTERM stops it before its next signature or
-send (`seller_stopped`, detail `listing-command-stopped`); run it again to resume
-from the stored steps. A stop that lands after the CREATE was sent is reported
+send (`seller_stopped`, detail `listing-command-stopped`; while the wallet checks
+the stop it may be `stop_check_failed` with that refusal as its cause). Such a stop
+suspends no operation: run the command again in a new process to resume from the
+stored steps. A `KILL` entry is different: it is recorded as the operation's
+suspension, which stays after `KILL` is removed and follows the suspension rules
+above. A stop that lands after the CREATE was sent is reported
 the same way. A rerun never signs or sends a second CREATE: when a send may have
 reached the node it only reads the Listing back. When nothing may have reached
 the node, or the node confirmed the stored CREATE and it was never sent, a rerun
@@ -1738,7 +1742,13 @@ CREATE, or one held with `outcome_unknown`, may still have reached the node:
 investigate it, then publish with a new `listingId`. A `confirmation-unknown` or
 `confirmation-not-usable` CREATE was never broadcast, but its confirmation may
 have reached the node without a usable answer, so a rerun sends nothing for it;
-publish with a new `listingId`. Until a release carries the reviewed rail and deployment
+publish with a new `listingId`. `listing_publication_held` with detail
+`signed-held-nothing-sent` is a CREATE the wallet signed and held back before any
+send: nothing was sent for it and its bytes are never sent; investigate, then
+publish with a new `listingId`. Detail `retained-signature` is a presentation or
+Listing signature that was held back after it was made, or a signature record that
+cannot be read: the outcome is unknown, so do not publish again; read the Listing
+back first. Until a release carries the reviewed rail and deployment
 records, publishing a new Listing refuses `listing_evidence_unavailable`.
 
 ### Seller key custody
