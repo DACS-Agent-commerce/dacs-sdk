@@ -1723,16 +1723,22 @@ the Listing reads back. SIGINT or SIGTERM stops it before its next signature or
 send (`seller_stopped`, detail `listing-command-stopped`); run it again to resume
 from the stored steps. A stop that lands after the CREATE was sent is reported
 the same way. A rerun never signs or sends a second CREATE: when a send may have
-reached the node it only reads the Listing back.
+reached the node it only reads the Listing back. When nothing may have reached
+the node, or the node confirmed the stored CREATE and it was never sent, a rerun
+asks for approval of it again and asks the node to confirm those same bytes once
+more before it sends them; an earlier confirmation is not reused.
 
 It refuses, among others: `listing_terms_differ_from_attempt` (seller.json changed
 during an unfinished attempt), `listing_pin_capacity` (32 published Listings),
 `listing_publication_held{cause}`, `listing_publication_unresolved` (with no
-detail, `broadcast-not-accepted` or `history-unavailable`),
-`listing_evidence_unavailable`, `listing_evidence_invalid` and
-`deployment_unqualified`. A `broadcast-not-accepted` CREATE, or one held with
-`outcome_unknown`, may still have reached the node: investigate it, then publish
-with a new `listingId`. Until a release carries the reviewed rail and deployment
+detail, `broadcast-not-accepted`, `history-unavailable`, `confirmation-unknown`
+or `confirmation-not-usable`), `listing_evidence_unavailable`,
+`listing_evidence_invalid` and `deployment_unqualified`. A `broadcast-not-accepted`
+CREATE, or one held with `outcome_unknown`, may still have reached the node:
+investigate it, then publish with a new `listingId`. A `confirmation-unknown` or
+`confirmation-not-usable` CREATE was never broadcast, but its confirmation may
+have reached the node without a usable answer, so a rerun sends nothing for it;
+publish with a new `listingId`. Until a release carries the reviewed rail and deployment
 records, publishing a new Listing refuses `listing_evidence_unavailable`.
 
 ### Seller key custody

@@ -229,8 +229,8 @@ export const decodeSignedTransaction = (bytes) => JSON.parse(Buffer.from(bytes, 
 // capabilities (withheld-reopen-grants.mjs). With it the transport has `reopenWithheldBroadcast({ capability, signRpc })`, the
 // one explicit send of a broadcast whose whole dispatch history shows it never reached the node (a withheld pass,
 // not an acknowledged, unknown or unpaired one): the lease, a new confirmation (an earlier acknowledged one is not reused) and
-// the broadcast of the retained bytes, under the retained operation's id. Every other issued native hash stays readback-only. It also has
-// `reopenEligibility({ operationId, lane, hash })`, the read-only classification that reopen reads first.
+// the broadcast of the retained bytes, under the retained operation's id. Every other issued native hash stays readback-only.
+// It also has `reopenEligibility({ operationId, lane, hash })`, the read-only classification that reopen reads first.
 //
 // A demo transport also has `withWalletNonceLock({owner, network, chainIdentity}, work)`, the wallet nonce lane: it runs `work`
 // holding the lock row of `nativeWalletLaneKey(pins, owner)` in this journal, the row every native write of that wallet takes,
