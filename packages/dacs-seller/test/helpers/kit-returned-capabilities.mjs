@@ -104,7 +104,7 @@ const journalOptions = (directory, name) => ({ path: join(directory, name), sign
  * A builder answers the capability its constructor returned.
  */
 // A hold over an approval attempt that recorded no request, with a stop check that answers false.
-const UNUSED_HOLD = Object.freeze({ requestText: '{"method":"sendTransaction"}', attempt: Object.freeze({ requests: [] }), stopped: () => false, settle: async () => {} });
+const UNUSED_HOLD = Object.freeze({ requestText: '{"method":"sendTransaction"}', attempt: Object.freeze({ requests: [] }), stopped: () => false, settle: async () => {}, settleSent: async () => {} });
 
 export function capabilityBuilders(t) {
   const signer = { claim: seller.claim, sign: seller.signBytes };
