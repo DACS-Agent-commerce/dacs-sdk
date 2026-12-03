@@ -17,7 +17,8 @@ const DIAGNOSTIC_CODES = new Set([
   'tp1_local_binding_changed', 'tp1_fence_timeout', 'context_admission_closed', 'effect_pass_invalid', 'eb_sign_timeout',
   // A change in what the KILL check observed (kill-switch.mjs).
   'seller_stop_observed',
-  'seller_suspension_unrecorded',
+  // An observed stop whose operation suspension could not be recorded, and an acknowledged resume whose clear was lost (dacs/effect-boundary.mjs).
+  'seller_suspension_unrecorded', 'seller_suspension_resume_lost',
   // The Listing publication command and its records (cli/listing-publish.mjs), and the effect history it reads.
   'seller_state_locked', 'listing_publication_unconfirmed', 'listing_already_published', 'listing_records_disagree', 'listing_stage_conflict',
   'listing_durability_failed', 'listing_publication_unresolved', 'eb_history_unavailable', 'eb_persist_failed',

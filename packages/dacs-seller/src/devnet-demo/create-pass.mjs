@@ -54,7 +54,7 @@ export function currentAuthorizationFor({ held, revision }) {
  * `session`, the host's `stopped()` check, the session pass's `feeCeilingOs` and the port's wall `clock`.
  * `runCreate({ operationId, lane, operationClass, currentAuthorization, approvalRef, k1Rev, debitOs, resume, suspensionOf }, work)`, where `approvalRef`
  * is the operator approval hold the artifact anchor's publish passes (approval-hold.mjs), or null for a write with no approval
- * (`resume`, an explicit resume's `{ requestHash, operationId }`, goes to jobPassContext; `suspensionOf`, other operation ids
+ * (`resume`, an explicit resume's `{ operationId, requestHash | retainedHash, acknowledged }`, goes to jobPassContext; `suspensionOf`, other operation ids
  * whose suspension also refuses this pass, goes to the boundary's op):
  * 1. runs the boundary's `withFence` for a 'seller-create' operation stamped with the binding's pin version (a paid write
  *    when `debitOs` is given), under the job context of `operationClass` and `currentAuthorization`;

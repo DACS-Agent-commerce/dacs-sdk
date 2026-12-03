@@ -11,7 +11,14 @@
 // - 'vet-stop': the input is `{ jobId }`; the same for a new job's first context request, with the context capability's Vet resume
 //   members and KILL written as the node answers the first confirmTx of the seller's Vet CREATE; the report also holds the accepted
 //   request's body.
+// - 'acknowledged-then-die': the input is `{ kept, jobId, nonce }`; sends the job's commitment request with an explicit resume
+//   proof of `nonce`, and is killed as soon as the resume pass's own acknowledged check returned true for the node's accepted
+//   reopen answer, before the boundary could record the resume. The report says so;
+// - 'resumed-write-die': the same request, killed as the suspension store opens the file of its next record (the resume's),
+//   after the node accepted the reopen. Both exit 1 if they were never killed;
 // - 'included-before-settlement': resumes a withheld policy commitment and is killed after inclusion, before its approval completion.
+// The anchor's runCreate spy is loaded first, so the resume pass's input can be wrapped where the anchor is assembled.
+import { runCreateHooks } from './anchor-run-create-spy.mjs';
 import { mock } from 'node:test';
 import { readdirSync, writeFileSync } from 'node:fs';
 import { createRequire, syncBuiltinESMExports } from 'node:module';
@@ -19,7 +26,8 @@ import { join } from 'node:path';
 import { compositeVerificationAddress, finalityCommitmentAddress } from '@kynesyslabs/dacs';
 
 const [mode, dataDirectory, vetDirectory, stateFile, reportFile, inputText] = process.argv.slice(2);
-if (!['claim-then-die', 'host-stop', 'vet-stop', 'included-before-settlement'].includes(mode)) throw new TypeError(`unknown mode ${mode}`);
+const RESUME_CUTS = ['acknowledged-then-die', 'resumed-write-die'];
+if (!['claim-then-die', 'host-stop', 'vet-stop', 'included-before-settlement', ...RESUME_CUTS].includes(mode)) throw new TypeError(`unknown mode ${mode}`);
 const input = JSON.parse(inputText);
 const killNow = () => process.kill(process.pid, 'SIGKILL');
 const report = (value) => writeFileSync(reportFile, JSON.stringify(value));
@@ -40,11 +48,39 @@ if (mode === 'claim-then-die') {
   };
   syncBuiltinESMExports();
 }
+if (mode === 'acknowledged-then-die') {
+  // The resume pass's acknowledged check, wrapped: the original decides, and an accepted answer ends the process at once.
+  runCreateHooks.input = (input) => {
+    if (input.operationClass !== 'job-resume') return input;
+    const { acknowledged } = input.resume;
+    return { ...input, resume: { ...input.resume, acknowledged: (answer) => {
+      const accepted = acknowledged(answer);
+      if (accepted === true) { report({ killed: 'acknowledged' }); killNow(); }
+      return accepted;
+    } } };
+  };
+}
+if (mode === 'resumed-write-die') {
+  // A suspension record is written through a temporary file first; opening the resume's is the cut.
+  const promises = createRequire(import.meta.url)('node:fs/promises'), open = promises.open;
+  promises.open = async (path, ...rest) => {
+    if (String(path).includes(join('effects', 'suspensions')) && String(path).endsWith('.tmp')) { report({ killed: 'resumed-write' }); killNow(); }
+    return open(path, ...rest);
+  };
+  syncBuiltinESMExports();
+}
 
 const { resumeHostWorld } = await import('./seller-resume-host-world.mjs');
 // The child is killed, so the world's cleanups never run: a test context whose after() keeps nothing.
 const context = { after() {}, mock };
 const files = { dataDirectory, vetDirectory };
+
+if (RESUME_CUTS.includes(mode)) {
+  const r = await resumeHostWorld(context, { files, stateFile, kept: input.kept });
+  const answer = await r.commit(input.jobId, { resume: { nonce: input.nonce } });
+  report({ killed: false, answer: { status: answer.status, body: answer.body } });
+  process.exit(1);
+}
 
 if (mode === 'included-before-settlement') {
   const { PAST_LEASE_MS } = await import('./seller-resume-host-world.mjs');

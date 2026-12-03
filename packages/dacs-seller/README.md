@@ -556,10 +556,22 @@ protects it from one client. Put a proxy with a per-client limiter in front of t
   returns readback only; the record may still be pending when that read answers.
   Removing KILL, restarting or switching the guard back on resumes nothing: a suspended operation stays suspended, a withheld
   CREATE included. Passive readback stays available; an Agreement co-signature read or replay that observed a stop stays refused.
-  This version cannot resume a suspended operation, including an answer or a paid job's CREATE. Leave `effects/suspensions/`
-  as it is: `suspensionState` lists what is suspended, and an edited lane counts as suspended too. Known fault in this version:
-  a paid job's CREATE that is suspended while it waits for its transaction stays suspended, and later publications on the same
-  seller lane wait behind it. Plan for a manual stop and restart of that seller's publishing until resume is supported.
+  Only an explicit resume clears a suspension, at most once, and only for a CREATE that was signed and never sent:
+  - A suspended job CREATE resumes on the buyer's new explicit request, the public
+    `protocolRecheck({ operationId, token, resumeSuspensionId })`, whose request carries the scoped resume proof this host's
+    effect routes verify and use up once (below). Authentication, a retry, a timer or a restart clears nothing.
+  - A suspended Listing CREATE resumes only through `resumeDevnetDemoListingPublication({ anchor, logicalAddress })` from the
+    kit's `src/devnet-demo/listing.mjs`. This host exposes no operator command that supplies its anchor, so Listing resume is
+    unavailable in this host.
+  - The suspension is cleared only after the node accepted the resent CREATE. A refused broadcast, or a 200 answer with a failed
+    body or another hash, keeps it suspended, and the history of that send makes a second resume ineligible.
+  Nothing else resumes. A Listing stopped at its signature pass stays refused for that draft; change the draft to publish again.
+  `answer-`, `vet-signature-`, `presentation-`, `signature-`, `payment-evidence-*` and `demo/recovery/` suspensions stay
+  suspended, and so does any CREATE stopped before its first signature. Leave `effects/suspensions/` as it is:
+  `suspensionState` lists what is suspended, and an edited lane counts as suspended too. Known fault in this version: a paid
+  job's CREATE that stopped before its first signature, or whose resent broadcast the node refused, stays suspended, and later
+  publications on the same seller lane wait behind it; a job stopped before its first seller commitment (whose buyer has not
+  paid) keeps its capacity allocation. Plan for a manual stop and restart of that seller's publishing.
 - It fails closed on configuration: unknown options, a missing capability, a
   malformed `listener` (proxy mode on a non-loopback host, a `publicOrigin` that is not the
   Listing's endpoint), a relative, shared or symlinked data directory, or a
