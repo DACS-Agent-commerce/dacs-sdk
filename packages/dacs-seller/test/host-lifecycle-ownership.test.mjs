@@ -210,6 +210,11 @@ test('a failure at each startup stage closes everything opened before it in reve
     assert.throws(() => port.owner.currentLocal(), { code: 'transport_closed' }, `${row.stage}: the port's owner handle is closed`);
     assert.equal(intervals.mock.calls.some((call) => call.arguments[1] === SWEEP_INTERVAL_MS), false, `${row.stage}: no sweep was scheduled`);
     assert.equal(records.signals.at(-1).aborted, true, `${row.stage}: the host's shutdown signal is aborted`);
+    if (row.opened.includes('agent')) {
+      // The admission buyer lookup is bound before the agent step; a start that fails after it leaves the lookup closed.
+      const lease = records.leases.at(-1);
+      assert.deepEqual([lease.admissionBuyerForJob(JOB), lease.admissionBuyerLookupReady()], [null, false], `${row.stage}: the buyer lookup answers nothing after release`);
+    }
     intervals.mock.restore();
     undo?.();
     const fresh = await f.start();
