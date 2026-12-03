@@ -1,15 +1,12 @@
 // Seller-owned purchase projections. Only a trusted fresh observer can establish payment; nothing here writes or signs.
 import { contentHash } from '@kynesyslabs/dacs';
 import { canonicalNodeEndpoint } from '@kynesyslabs/dacs/wire';
+import { DEVNET_AGREEMENT_SOURCE, DEVNET_DELIVERY_POLICY, DEVNET_DEMO_ARTIFACT_POLICY, DEVNET_DEMO_ARTIFACT_TYPES, DEVNET_SETTLEMENT_POLICY,
+  demosNetworkBindingId } from '@kynesyslabs/dacs-client/node-wallet';
 import { addressForClaim } from '../dacs/demos-claims.mjs';
 import { deepFreeze } from '../dacs/seller-challenge-ledger.mjs';
 
 const demOs=(value)=>typeof value==='string'&&/^(0|[1-9][0-9]*)(\.[0-9]{1,9})?$/.test(value)?BigInt(value.split('.')[0])*1_000_000_000n+BigInt((value.split('.')[1]??'').padEnd(9,'0')):null;
-
-// The client's wallet entry (the binding hash and the transport's declaration constants) loads on the first resolution, not
-// with this module: operator-approval.mjs, and through it the seller.json parser every command loads, imports this module.
-let clientWalletEntry=null;
-const walletEntry=()=>(clientWalletEntry??=import('@kynesyslabs/dacs-client/node-wallet'));
 
 // A transport binding's members (the client's devnet transport declaration) and the forms of its labels: a network label, a
 // lowercase 64-hex chain identity, and a bounded version or authority identifier, as the client's network binder admits them.
@@ -17,34 +14,31 @@ const BINDING_CORE_KEYS=['source','bindingVersion','bindingId','network','chainI
 const NETWORK=/^[a-z0-9][a-z0-9._-]{0,63}$/,IDENTIFIER=/^[A-Za-z0-9][A-Za-z0-9._:/-]{0,159}$/,HEX64=/^[0-9a-f]{64}$/;
 const matches=(pattern,value)=>typeof value==='string'&&pattern.test(value);
 const keysAre=(value,keys)=>value!==null&&typeof value==='object'&&!Array.isArray(value)&&Object.keys(value).sort().join()===[...keys].sort().join();
-// Whether `key` names one of the optional publication declarations a binding may carry and `d` has its fixed members and the
-// declaring transport's authority. `w` is the client's wallet entry.
-function publicationValid(key,d,w){
-  const fixed={
-    settlementPublication:()=>keysAre(d,['artifactKind','authority','phase','phaseIndex','policy','railId'])&&d.policy===w.DEVNET_SETTLEMENT_POLICY
-      &&d.artifactKind==='SettlementEvidence'&&d.phase==='pay-dem'&&d.railId==='demos-native:DEM'&&d.phaseIndex===2,
-    deliveryPublication:()=>keysAre(d,['artifactKind','authority','phase','phaseIndex','policy'])&&d.policy===w.DEVNET_DELIVERY_POLICY&&d.artifactKind==='Deliverable'
-      &&d.phase==='deliver-storage-program'&&Number.isSafeInteger(d.phaseIndex)&&d.phaseIndex>=0,
-    demoArtifactPublication:()=>keysAre(d,['artifactKinds','authority','policy'])&&d.policy===w.DEVNET_DEMO_ARTIFACT_POLICY
-      &&[w.DEVNET_DEMO_ARTIFACT_TYPES,[...w.DEVNET_DEMO_ARTIFACT_TYPES,'SettlementEvidence']].some((kinds)=>JSON.stringify(d.artifactKinds)===JSON.stringify(kinds)),
-  };
-  return Object.hasOwn(fixed,key)&&fixed[key]()&&matches(IDENTIFIER,d.authority);
-}
+// The optional publication declarations a binding may carry, each with its fixed members and the declaring transport's authority.
+const PUBLICATIONS={
+  settlementPublication:(d)=>keysAre(d,['artifactKind','authority','phase','phaseIndex','policy','railId'])&&d.policy===DEVNET_SETTLEMENT_POLICY
+    &&d.artifactKind==='SettlementEvidence'&&d.phase==='pay-dem'&&d.railId==='demos-native:DEM'&&d.phaseIndex===2,
+  deliveryPublication:(d)=>keysAre(d,['artifactKind','authority','phase','phaseIndex','policy'])&&d.policy===DEVNET_DELIVERY_POLICY&&d.artifactKind==='Deliverable'
+    &&d.phase==='deliver-storage-program'&&Number.isSafeInteger(d.phaseIndex)&&d.phaseIndex>=0,
+  demoArtifactPublication:(d)=>keysAre(d,['artifactKinds','authority','policy'])&&d.policy===DEVNET_DEMO_ARTIFACT_POLICY
+    &&[DEVNET_DEMO_ARTIFACT_TYPES,[...DEVNET_DEMO_ARTIFACT_TYPES,'SettlementEvidence']].some((kinds)=>JSON.stringify(d.artifactKinds)===JSON.stringify(kinds)),
+};
+const publicationValid=(key,declaration)=>Object.hasOwn(PUBLICATIONS,key)&&PUBLICATIONS[key](declaration)&&matches(IDENTIFIER,declaration.authority);
 
 // The buyer's signed Agreement CREATE, which the seller authenticated on its
 // own chain readback before committing and retained. Its binding names the
 // network and chain identity the purchase runs on and the buyer's own node
 // connection. Returns that binding when every member has its form, the closed
 // key set holds and bindingId is the hash of its pin; null otherwise, and when
-// none is retained. `w` is the client's wallet entry.
-function agreementBinding(projection,w){
+// none is retained.
+function agreementBinding(projection){
   const content=projection?.content,binding=content?.data?.[1]?.metadata?.networkBinding;
   if(typeof content?.network!=='string'||typeof content.chainIdentity!=='string'||binding?.network!==content.network||binding.chainIdentity!==content.chainIdentity)return null;
   const publications=Object.keys(binding).filter((key)=>!BINDING_CORE_KEYS.includes(key));
-  const valid=BINDING_CORE_KEYS.every((key)=>Object.hasOwn(binding,key))&&publications.every((key)=>publicationValid(key,binding[key],w))
-    &&binding.source===w.DEVNET_AGREEMENT_SOURCE&&matches(IDENTIFIER,binding.bindingVersion)&&matches(NETWORK,binding.network)&&matches(HEX64,binding.chainIdentity)
+  const valid=BINDING_CORE_KEYS.every((key)=>Object.hasOwn(binding,key))&&publications.every((key)=>publicationValid(key,binding[key]))
+    &&binding.source===DEVNET_AGREEMENT_SOURCE&&matches(IDENTIFIER,binding.bindingVersion)&&matches(NETWORK,binding.network)&&matches(HEX64,binding.chainIdentity)
     &&matches(IDENTIFIER,binding.pinVersion)&&matches(IDENTIFIER,binding.transportAuthority)&&typeof binding.endpoint==='string'
-    &&canonicalNodeEndpoint(binding.endpoint,{chainIdentity:binding.chainIdentity})===binding.endpoint&&binding.bindingId===w.demosNetworkBindingId(binding);
+    &&canonicalNodeEndpoint(binding.endpoint,{chainIdentity:binding.chainIdentity})===binding.endpoint&&binding.bindingId===demosNetworkBindingId(binding);
   return valid?binding:null;
 }
 
@@ -104,7 +98,7 @@ export function sellerRecordsPurchaseResolver({sessionOf,buyerAccess,now,observe
     } catch { return false; }
     if(!buyerAccess().allowsWallet(buyerAddress))return false;
     const ref=agreement?.listingRef,price=agreement?.terms?.price,amount=price?.currency==='DEM'?demOs(price.amount):null;
-    const binding=agreementBinding(session.agreementSignedProjection,await walletEntry());
+    const binding=agreementBinding(session.agreementSignedProjection);
     const projection={jobId:session.jobId,seller:party('seller'),buyer,listingPin:ref?{listingId:ref.listingId,version:ref.version,contentHash:ref.contentHash}:null,
       sourceBinding:binding===null?null:structuredClone(binding),verifiedAgreementBinding:binding===null?null:deepFreeze(structuredClone(binding)),
       agreementHash:session.agreementHash??null,amountOs:amount===null?null:amount.toString(),paymentObserved:null,paymentTxRef:null,prePaymentOpen:null};
