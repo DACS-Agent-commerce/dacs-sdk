@@ -541,6 +541,32 @@ test('a held kit signature is not reused when a Listing CREATE is stored or may 
   assert.deepEqual(effectsOf(refused.w), NOTHING);
 });
 
+test('a held Listing signature is not reused when a Listing CREATE is stored or may have been sent, when the CREATE history cannot be read, when its stored step differs or is missing, or when its lane cannot be read', async (t) => {
+  const { w } = await cutAt(t, { flow: 'publish', read: 'kit', after: 'listing', nth: 1, window: 'pending', cut: 'signal' });
+  const stages = await storedStages(w);
+  const reusable = (changes) => assertRetainedKitSignaturesReusable({ dataDirectory: w.dataDirectory, stages, readCreateHistory: async () => EMPTY_CREATE_HISTORY, ...changes });
+  await reusable({});
+  const histories = {
+    'a stored CREATE': { ...EMPTY_CREATE_HISTORY, signed: { tx: { hash: 'a'.repeat(64) } }, records: [{ state: 'signed' }, { state: 'signed-held' }] },
+    'a possible broadcast': { ...EMPTY_CREATE_HISTORY, signed: { tx: { hash: 'a'.repeat(64) } }, records: [{ state: 'signed' }, { state: 'dispatch-started' }] },
+    'a broadcast answer': { ...EMPTY_CREATE_HISTORY, submission: 'accepted' },
+  };
+  for (const [label, history] of Object.entries(histories)) await assert.rejects(reusable({ readCreateHistory: async () => history }), isRetainedSignature, label);
+  const unavailable = Object.assign(new Error('TEST history'), { code: 'listing_publication_unresolved', detail: 'history-unavailable' });
+  await assert.rejects(reusable({ readCreateHistory: async () => { throw unavailable; } }), (error) => error === unavailable, 'an unreadable CREATE history');
+  const changed = stages.map((record) => (record.stage === 4 ? { ...record, signature: { ...record.signature, value: 'A'.repeat(record.signature.value.length) } } : record));
+  await assert.rejects(reusable({ stages: changed }), isRetainedSignature, 'a stored Listing signature that differs');
+  await assert.rejects(reusable({ stages: stages.filter((record) => record.stage !== 4) }), isRetainedSignature, 'a Listing signature with no stored step');
+  assert.deepEqual(effectsOf(w), NOTHING);
+
+  // A Listing signature lane that cannot be read holds, with the read error kept as the cause, also through the real dispatcher.
+  writeFileSync(join(w.dataDirectory, 'effects', await listingOf(w), '00000001.json'), 'TEST not a record');
+  await assert.rejects(reusable({}), (error) => isRetainedSignature(error) && error.cause?.code === 'eb_history_unavailable');
+  const refused = await mainRerun(t, w);
+  assert.deepEqual({ status: refused.status, stderr: refused.stderr }, { status: 1, stderr: `${JSON.stringify({ code: 'listing_publication_held', detail: 'retained-signature' })}\n` });
+  assert.deepEqual(effectsOf(refused.w), NOTHING);
+});
+
 test('KILL at a publisher early check reaches the next boundary pass and records a suspension', async (t) => {
   // KILL and the command's signal both arrive right before the publisher's first early check: the early check lets KILL through,
   // and the Listing signature's pass records it at its first boundary.
