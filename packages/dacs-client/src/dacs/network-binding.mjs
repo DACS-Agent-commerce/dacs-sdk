@@ -120,7 +120,11 @@ function sameContext(left, right) {
   return CONTEXT_KEYS.every((key) => left[key] === right[key]);
 }
 
-function bindingId(expected) {
+/**
+ * The binding id of a Demos network pin: lowercase SHA-256 hex of the JSON array of the binding version and the pin's
+ * `network`, `chainIdentity`, `pinVersion`, `endpoint` and `transportAuthority`, in that order. Pure; checks no member.
+ */
+export function bindingId(expected) {
   return createHash('sha256').update(JSON.stringify([
     DEMOS_NETWORK_BINDING_VERSION, ...EXPECTED_KEYS.map((key) => expected[key]),
   ])).digest('hex');

@@ -133,6 +133,10 @@ async function effectEntries() {
   await attempt('startSellerHost', () => startSellerHost({}));
   const { runListingPublish } = await import('../../src/cli/listing-publish.mjs');
   await attempt('runListingPublish', () => runListingPublish({ dataDirectory: directory, stdout: { write: () => { effects.sends++; } } }));
+  const { createSellerEnrollmentSource } = await import('../../src/cli/seller-enrollment-source.mjs');
+  await attempt('createSellerEnrollmentSource', () => createSellerEnrollmentSource({ endpoint: 'https://rpc.example.invalid/', transportAuthority: 'TEST-probe',
+    fetchImpl: () => { effects.sends++; }, claim: seller.claim, listingPin: { listingId: 'TEST-probe', version: 1, contentHash: 'b'.repeat(64) },
+    trustedNode: { chainIdentity: 'c'.repeat(64), publicKey: 'A'.repeat(43) } }));
   await attempt('createSellerAgent', () => createSellerAgent({}));
   await attempt('issue', () => ledger.issue());
   ledgerDb.close();

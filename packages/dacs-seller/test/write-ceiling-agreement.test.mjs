@@ -12,7 +12,7 @@ import { address, seller, buyer, pin, agreementHash, sourceBinding, artifactAuth
 import { deliverableInput, walletChain } from './helpers/payment-evidence-wallet-chain.mjs';
 import { readInactiveForkNetworkInfo } from './helpers/network-info.mjs';
 
-const paid = () => ({ jobId: JOBS[0], seller, buyer, listingPin: pin, sourceBinding, agreementHash, amountOs: '1000000000', paymentObserved: true, paymentTxRef: { ...PAYMENT_TX_REF }, prePaymentOpen: null });
+const paid = () => ({ jobId: JOBS[0], seller, buyer, listingPin: pin, sourceBinding, verifiedAgreementBinding: sourceBinding, agreementHash, amountOs: '1000000000', paymentObserved: true, paymentTxRef: { ...PAYMENT_TX_REF }, prePaymentOpen: null });
 const policy = { address, seller, sourceBinding, artifactAuthority, listingPin: () => pin, resolvePurchase: paid, paymentPhaseIndex: () => 2, deliveryPhaseIndex: () => 3, deliveredPayloadHash: deliveredHashFor };
 const oneOsMore = (content) => { content.transaction_fee.rpc_fee = String(BigInt(content.transaction_fee.rpc_fee) + 1n); };
 

@@ -1,23 +1,31 @@
 import { isAbsolute, join, normalize } from 'node:path';
 import { types as nodeTypes } from 'node:util';
-import { admitRawJson, canonicalize } from '@kynesyslabs/dacs';
-import { canonicalNodeEndpoint, isPublicEndpoint } from '@kynesyslabs/dacs/wire';
+import { admitRawJson, canonicalize, isCanonicalBase64Url } from '@kynesyslabs/dacs';
+import { canonicalNodeEndpoint, isPublicEndpoint, TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/wire';
 import { buildListingDraft, normalizeDemAmount } from '../dacs/listing.mjs';
 import { DEFAULT_SELLER_MAX_JOBS } from '../dacs/seller-capacity-defaults.mjs';
+import { receiptFeeCeilingsConfig } from '../dacs/receipt-fee-ceilings.mjs';
 import { sellerApprovalSettings, SELLER_POLICY_DEFAULTS } from '../devnet-demo/operator-approval.mjs';
 
-// The size limit of seller.json, the format string it carries and the names of the two files in the data directory.
+// The size limit of seller.json, the format string it carries and the names of the three files in the data directory:
+// the key, the config and the approval ledger both seller approvers share.
 export const CONFIG_MAX_BYTES = 65_536;
 export const SELLER_CONFIG_FORMAT = 'dacs-seller-config/v1';
 export const SELLER_KEY_FILE = 'seller-key.json';
 export const SELLER_CONFIG_FILE = 'seller.json';
+export const SELLER_APPROVAL_LEDGER_FILE = 'seller-approvals.jsonl';
 const NULL_IS_A_CHOICE_FIELD = 'directoryOrigin';
 const SERVICE_TEXT_MAX_BYTES = 16_384;
 const MAX_TAGS = 16, MAX_TAG_LENGTH = 32, MAX_SHORT_TEXT = 200, MAX_DESCRIPTION = 2000;
 const MAX_PRICE_SIGNIFICANT_DIGITS = 15, MAX_PORT = 65535;
 const APPROVAL_MODES = ['manual', 'policy'];
 const LISTING_KEYS =['listingId', 'displayName', 'title', 'description', 'category', 'tags', 'priceDem', 'deadlineSecAfterCommit'];
-const CONFIG_KEYS = ['format', 'dataDirectory', 'keyPath', 'rpcUrl', 'publicOrigin', 'listener', 'directoryOrigin', 'listing', 'service', 'sellerApproval', 'maxRecords', 'maxJobs'];
+// Operator fields a config may leave out: `init` writes none of them. The two start fields have no default.
+const OPTIONAL_KEYS = ['maxRecords', 'maxJobs', 'enrollmentAttestationKey', 'receiptFeeCeilings'];
+const CONFIG_KEYS = ['format', 'dataDirectory', 'keyPath', 'rpcUrl', 'publicOrigin', 'listener', 'directoryOrigin', 'listing', 'service', 'sellerApproval', ...OPTIONAL_KEYS];
+// An Ed25519 public key in canonical base64url: 32 bytes are 43 characters.
+const ATTESTATION_KEY_LENGTH = 43, ATTESTATION_KEY_BYTES = 32;
+const RECEIPT_FEE_CEILING_KEYS = ['payFeeCeilingOs', 'anchorFeeCeilingOs'];
 
 /**
  * A refused seller.json or Listing: `code` says why, `field` is the key path at
@@ -144,6 +152,18 @@ function approvalConfig(value) {
   if (settings.mode === 'policy') requireValue(BigInt(settings.maxWriteTotalOs) <= BigInt(SELLER_POLICY_DEFAULTS.maxWriteTotalOs), 'sellerApproval.maxWriteTotalOs');
   return settings;
 }
+// The node's enrollment attestation key, as the verified enrollment reader requires its trusted node pin's key.
+function attestationKey(value) {
+  requireValue(typeof value === 'string' && value.length === ATTESTATION_KEY_LENGTH && isCanonicalBase64Url(value)
+    && Buffer.from(value, 'base64url').length === ATTESTATION_KEY_BYTES, 'enrollmentAttestationKey');
+}
+// The host's own ceiling check (exact pair, canonical OS text, combined bound), and above zero. Returns its frozen copy.
+function receiptFeeCeilings(value) {
+  let ceilings;
+  try { ceilings = receiptFeeCeilingsConfig(value); } catch (cause) { fail('receiptFeeCeilings', cause); }
+  requireValue(ceilings !== null && RECEIPT_FEE_CEILING_KEYS.every((key) => ceilings[key] !== '0'), 'receiptFeeCeilings');
+  return ceilings;
+}
 
 /** Parses bounded closed seller.json bytes, returning validated settings and capacity defaults; throws field refusals with causes. */
 export function parseSellerConfig(bytes) {
@@ -155,7 +175,7 @@ export function parseSellerConfig(bytes) {
     fail('$', cause);
   }
   checkRawValues(bytes);
-  closed(config, CONFIG_KEYS, '', CONFIG_KEYS.filter(key => key !== 'maxRecords' && key !== 'maxJobs'));
+  closed(config, CONFIG_KEYS, '', CONFIG_KEYS.filter(key => !OPTIONAL_KEYS.includes(key)));
   requireValue(config.format === SELLER_CONFIG_FORMAT, 'format');
   absolutePath(config.dataDirectory, 'dataDirectory');
   absolutePath(config.keyPath, 'keyPath');
@@ -167,6 +187,8 @@ export function parseSellerConfig(bytes) {
   if (config.listing !== null) listingConfig(config.listing);
   if (config.service !== null) serviceConfig(config.service);
   const sellerApproval = config.sellerApproval === null ? null : approvalConfig(config.sellerApproval);
+  if (Object.hasOwn(config, 'enrollmentAttestationKey')) attestationKey(config.enrollmentAttestationKey);
+  if (Object.hasOwn(config, 'receiptFeeCeilings')) receiptFeeCeilings(config.receiptFeeCeilings);
   const capacity = {};
   for (const key of ['maxRecords', 'maxJobs']) {
     capacity[key] = config[key] === undefined ? DEFAULT_SELLER_MAX_JOBS : config[key];
@@ -180,6 +202,27 @@ export function assertConfigBindsDirectory(config, dataDirectory) {
   for (const [field, expected] of [['dataDirectory', dataDirectory], ['keyPath', join(dataDirectory, SELLER_KEY_FILE)]]) {
     if (config[field] !== expected) fail(field, undefined, 'seller_config_directory_mismatch');
   }
+}
+
+/**
+ * The verified enrollment reader's trusted node pin from a parsed config: frozen `{ chainIdentity, publicKey }`, the approved
+ * TP-1 chain identity and the operator's hand-reviewed `enrollmentAttestationKey`. There is no default key.
+ * Throws seller_config_incomplete{enrollmentAttestationKey} when the field is absent.
+ */
+export function sellerEnrollmentTrustPin(config) {
+  if (!Object.hasOwn(config, 'enrollmentAttestationKey')) fail('enrollmentAttestationKey', undefined, 'seller_config_incomplete');
+  return Object.freeze({ chainIdentity: TP1_APPROVED_IDENTITY_RECORD.chainIdentity, publicKey: config.enrollmentAttestationKey });
+}
+
+/**
+ * The host's receipt fee ceilings from a parsed config: the frozen exact `{ payFeeCeilingOs, anchorFeeCeilingOs }`. There is no
+ * default. Throws seller_config_incomplete naming each absent `receiptFeeCeilings.<member>`, comma-separated, and
+ * seller_config_invalid{receiptFeeCeilings} for a pair the parser would refuse.
+ */
+export function sellerReceiptFeeCeilings(config) {
+  const absent = RECEIPT_FEE_CEILING_KEYS.filter((key) => !Object.hasOwn(config.receiptFeeCeilings ?? {}, key));
+  if (absent.length > 0) fail(absent.map((key) => `receiptFeeCeilings.${key}`).join(','), undefined, 'seller_config_incomplete');
+  return receiptFeeCeilings(config.receiptFeeCeilings);
 }
 
 // The paths of the null fields in a parsed config, except those where null is a real choice.

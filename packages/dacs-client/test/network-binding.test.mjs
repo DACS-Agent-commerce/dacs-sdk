@@ -108,6 +108,17 @@ test('the string-zero genesis is cross-checked against block one and the approve
   });
 });
 
+test('the node-wallet demosNetworkBindingId is the binder\'s own binding id function and names the id a bound record carries', async () => {
+  const { bindingId } = await import('../src/dacs/network-binding.mjs');
+  const { demosNetworkBindingId } = await import('@kynesyslabs/dacs-client/node-wallet');
+  assert.equal(demosNetworkBindingId, bindingId);
+  const blockZero = { number: 0, status: 'confirmed', hash: record.chainIdentity, content: {} };
+  const bound = await createDemosNetworkBinder({ expected, now: () => NOW, reader: { getContext: () => ({ ...local }),
+    getBlockByNumber: async () => ({ value: structuredClone(blockZero), context: { ...local }, observedAt: NOW, fromCache: false, redirected: false }) } }).bind();
+  assert.equal(bound.bindingId, demosNetworkBindingId(expected));
+  assert.equal(demosNetworkBindingId({ ...expected, endpoint: 'https://other-node.example.invalid/' }) === bound.bindingId, false, 'the endpoint is bound');
+});
+
 test('overlapping observations on one binder each finish, and only an exclusive binder refuses the second with binding_busy', async () => {
   const blockZero = { number: 0, status: 'confirmed', hash: record.chainIdentity, content: {} };
   const binderOver = (gate, exclusive) => createDemosNetworkBinder({ expected, now: () => NOW, exclusive, reader: {

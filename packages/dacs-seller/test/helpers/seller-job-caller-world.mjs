@@ -56,9 +56,9 @@ export async function jobCallerWorld(t, { manualOperator = null, limits = {}, on
   const fixture = await commitmentFixture(t, { early: true, publisher: world.port.artifactAnchor, seller });
   state.pin = listingPin(fixture.listing);
   const { agent, request, agreement } = await fixture.prepare();
+  const buyerBinding = { ...buyerBindingBase, ...Object.fromEntries(SHARED_BINDING_MEMBERS.map((key) => [key, sellerBinding[key]])) };
   purchases.set(JOB, { jobId: JOB, seller: seller.claim, buyer: buyer.claim, listingPin: state.pin, agreementHash: request.proposal.plan.agreementHash,
-    sourceBinding: { ...buyerBindingBase, ...Object.fromEntries(SHARED_BINDING_MEMBERS.map((key) => [key, sellerBinding[key]])) },
-    amountOs: PURCHASE_AMOUNT_OS, paymentObserved: false, paymentTxRef: null, prePaymentOpen: true });
+    sourceBinding: buyerBinding, verifiedAgreementBinding: { ...buyerBinding }, amountOs: PURCHASE_AMOUNT_OS, paymentObserved: false, paymentTxRef: null, prePaymentOpen: true });
   const paidEvidence = (jobId) => {
     purchases.set(jobId, { ...purchases.get(JOB), jobId, paymentObserved: true, paymentTxRef: { ...PAYMENT_TX_REF }, prePaymentOpen: false });
     return evidenceInputFor(seller.claim, jobId);

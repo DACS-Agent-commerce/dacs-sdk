@@ -1303,14 +1303,19 @@ const rowAdmits=(row,kind)=>row?.kind===kind||(row?.kind===SETTLEMENT_EVIDENCE_K
 // parties are the Agreement's primary claims, checked as the SDK compares
 // them: a canonical Demos agent buyer, this seller by CF-3 identity, and two
 // distinct identities. The Agreement's transport binding is the buyer's own and shares only the policy's network, chain
-// identity, pin version and binding version (sharesBindingTuple). Payment names the transaction the observer verified, and only then.
-function purchaseState(p,policy,jobId){
+// identity, pin version and binding version (sharesBindingTuple); its endpoint and transport authority are the ones the
+// buyer's verified Agreement CREATE signed (sameBuyerConnection). The admitted write `c` shares the same tuple: its own
+// networkBinding, or for the payment-evidence adapter (which carries none) the policy's binding its request was checked
+// against. Payment names the transaction the observer verified, and only then.
+function purchaseState(p,policy,jobId,c){
+  if(!sharesBindingTuple(c.kind===PAYMENT_EVIDENCE_CREATE_KIND?policy.sourceBinding:c.networkBinding,policy.sourceBinding))return 'indeterminate';
   if(p===null)return 'none';
   if(p===false)return 'closed';
   if(!exact(p,PURCHASE_KEYS)||p.jobId!==jobId||canonicalDemosAgentPublicKey(p.buyer)===null||!sameCanonicalClaimIdentity(p.seller,policy.seller)||sameCanonicalClaimIdentity(p.buyer,p.seller)
     ||!same(p.listingPin,policy.listingPin())||typeof p.amountOs!=='string'||!POSITIVE_OS.test(p.amountOs)||![true,false,null].includes(p.prePaymentOpen))return 'indeterminate';
-  if(p.agreementHash===null)return p.sourceBinding===null&&p.paymentObserved===null&&p.paymentTxRef===null?'draft':'indeterminate';
-  if(typeof p.agreementHash!=='string'||!HASH.test(p.agreementHash)||!sharesBindingTuple(p.sourceBinding,policy.sourceBinding)||typeof p.paymentObserved!=='boolean'
+  if(p.agreementHash===null)return p.sourceBinding===null&&p.verifiedAgreementBinding===null&&p.paymentObserved===null&&p.paymentTxRef===null?'draft':'indeterminate';
+  if(typeof p.agreementHash!=='string'||!HASH.test(p.agreementHash)||!sharesBindingTuple(p.sourceBinding,policy.sourceBinding)
+    ||!sameBuyerConnection(p.sourceBinding,p.verifiedAgreementBinding)||typeof p.paymentObserved!=='boolean'
     ||(p.paymentObserved?!isPaymentTxRef(p.paymentTxRef):p.paymentTxRef!==null))return 'indeterminate';
   return p.paymentObserved?'paid':p.prePaymentOpen===false?'closed':'agreed-unpaid';
 }
@@ -1332,7 +1337,7 @@ function stateRefusal(state,p,c,held){
 // record, the bindings its artifact names (row.bound). A hold is returned only
 // when every other check passes.
 async function purchaseRefusal(row,c,artifact,policy,held){
-  const p=await policy.resolvePurchase(c.jobId),state=purchaseState(p,policy,c.jobId),reason=stateRefusal(state,p,c,held);
+  const p=await policy.resolvePurchase(c.jobId),state=purchaseState(p,policy,c.jobId,c),reason=stateRefusal(state,p,c,held);
   if(reason&&!HOLD_REASONS.has(reason))return reason;
   return (state==='none'?null:row.bound(artifact,p,c,policy))??reason;
 }
@@ -1477,7 +1482,7 @@ const PAYMENT_EVIDENCE_KEYS=['evidenceVersion','jobId','phase','outcome','paymen
 const DELIVERY_EVIDENCE_KEYS=['evidenceVersion','jobId','phase','outcome','dacsSdkAuditSourceHash','deliverableContentHash','deliverableAnchor','observedAt','signature'];
 
 // The purchase resolver's projection members (seller-purchase-source.mjs).
-const PURCHASE_KEYS=['jobId','seller','buyer','listingPin','sourceBinding','agreementHash','amountOs','paymentObserved','paymentTxRef','prePaymentOpen'];
+const PURCHASE_KEYS=['jobId','seller','buyer','listingPin','sourceBinding','verifiedAgreementBinding','agreementHash','amountOs','paymentObserved','paymentTxRef','prePaymentOpen'];
 
 // The executed CREATE content keys (Node 61b8e75, as the client checks them), the payment-evidence adapter's included.
 const CONFIRMED_CONTENT_KEYS=['type','from','from_ed25519_address','to','amount','data','nonce','timestamp','transaction_fee','network','chainIdentity','gcr_edits'];
@@ -1487,6 +1492,9 @@ const CONFIRMED_CONTENT_KEYS=['type','from','from_ed25519_address','to','amount'
 // publications are its own.
 const SHARED_BINDING_MEMBERS=['network','chainIdentity','pinVersion','bindingVersion'];
 const sharesBindingTuple=(buyer,seller)=>SHARED_BINDING_MEMBERS.every(key=>typeof buyer?.[key]==='string'&&buyer[key].length>0&&buyer[key]===seller?.[key]);
+// The buyer's own node connection in its Agreement binding, which must be exactly the one its verified Agreement CREATE signed.
+const BUYER_CONNECTION_MEMBERS=['endpoint','transportAuthority'];
+const sameBuyerConnection=(buyer,verified)=>BUYER_CONNECTION_MEMBERS.every(key=>typeof buyer?.[key]==='string'&&buyer[key]===verified?.[key]);
 
 // Canonical equality; anything that is not JSON is unequal.
 const same=(a,b)=>{try{return canonicalize(a)===canonicalize(b);}catch{return false;}};

@@ -11,7 +11,7 @@ const { sellerRecordsPurchaseResolver,sellerHeldEvidenceJobs }=await import('../
 const { sellerJournalIssuance }=await import('../src/devnet-demo/seller-issuance.mjs');
 const { acquireSellerStateLock,SELLER_STATE_LOCK_REFUSALS }=await import('../src/devnet-demo/seller-state-lock.mjs');
 async function directory(t){const root=await mkdtemp(join(tmpdir(),'d5-unit-'));t.after(()=>rm(root,{recursive:true,force:true}));return root;}
-const purchase=()=>({jobId:JOBS[0],seller,buyer,listingPin:pin,sourceBinding,agreementHash:'e'.repeat(64),amountOs:'1000000000',paymentObserved:true,paymentTxRef:{...PAYMENT_TX_REF},prePaymentOpen:false});
+const purchase=()=>({jobId:JOBS[0],seller,buyer,listingPin:pin,sourceBinding,verifiedAgreementBinding:sourceBinding,agreementHash:'e'.repeat(64),amountOs:'1000000000',paymentObserved:true,paymentTxRef:{...PAYMENT_TX_REF},prePaymentOpen:false});
 const unpaid=(prePaymentOpen)=>({...purchase(),paymentObserved:false,paymentTxRef:null,prePaymentOpen});
 const policyInputs=(resolvePurchase,paymentPhaseIndex)=>({address,seller,sourceBinding,artifactAuthority,listingPin:()=>pin,resolvePurchase,paymentPhaseIndex,deliveryPhaseIndex:()=>3,deliveredPayloadHash:deliveredHashFor});
 async function policy(t,{resolvePurchase=()=>null,limits={},paymentPhaseIndex=()=>2}={}){
