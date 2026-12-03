@@ -38,7 +38,7 @@ const { publishListingStage, readListingPublication } = await import('../src/cli
 const { createOperatorBuyerAccess } = await import('../src/devnet-demo/buyer-access.mjs');
 const { createPassiveListingReader } = await import('../src/devnet-demo/passive-listing-reader.mjs');
 const { SELLER_STATE_LOCK_FILE } = await import('../src/devnet-demo/seller-state-lock.mjs');
-const { assertConfigMatchesListing, capabilityStep, createSellerCapabilityFactory } = await import('../src/cli/seller-composition.mjs');
+const { assertConfigMatchesListing, capabilityStep, createSellerCapabilityFactory, listenerOptions } = await import('../src/cli/seller-composition.mjs');
 const { createSellerApprovers } = await import('../src/cli/seller-approvers.mjs');
 const { loadServiceProducer } = await import('../src/cli/service-producer.mjs');
 const { createSellerEnrollmentSource } = await import('../src/cli/seller-enrollment-source.mjs');
@@ -508,4 +508,20 @@ test('before its binding the approval cell refuses every authorization member na
   await stop();
   assert.throws(() => bindSourceBinding(sourceBinding), unavailable, 'a bind after stop');
   assert.equal(approve.retained.revocationGeneration(), generation + 1, 'the generation still answers after stop');
+});
+
+test('the listener options carry seller.json\'s publicOrigin, and a tls listener reads its certificate and key files, refusing one over 64 KiB', async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), 'TEST-listener-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const [certificatePath, privateKeyPath] = ['TEST-cert.pem', 'TEST-key.pem'].map((name) => join(directory, name));
+  writeFileSync(certificatePath, 'TEST certificate');
+  writeFileSync(privateKeyPath, 'TEST private key');
+  const publicOrigin = 'https://seller.example.invalid';
+  assert.deepEqual(await listenerOptions({ publicOrigin, listener: { mode: 'proxy', host: '127.0.0.1', port: 8080 } }), { mode: 'proxy', host: '127.0.0.1', port: 8080, publicOrigin });
+  const tls = { publicOrigin, listener: { mode: 'tls', host: '192.0.2.1', port: 8443, certificatePath, privateKeyPath } };
+  const options = await listenerOptions(tls);
+  assert.deepEqual({ ...options, tls: { cert: options.tls.cert.toString(), key: options.tls.key.toString() } },
+    { mode: 'tls', host: '192.0.2.1', port: 8443, publicOrigin, tls: { cert: 'TEST certificate', key: 'TEST private key' } });
+  writeFileSync(privateKeyPath, 'x'.repeat(65_537));
+  await assert.rejects(listenerOptions(tls), { name: 'TypeError', message: /over its 65536-byte limit/ });
 });

@@ -361,13 +361,16 @@ export function assertConfigMatchesListing(config, listing) {
 /**
  * Resolves the host's listener from seller.json: `{ mode, host, port, publicOrigin }` in proxy mode, and in tls mode also
  * `tls: { cert, key }`, the bytes of `certificatePath` and `privateKeyPath`. Rejects with the read's own error for a PEM file
- * that is missing, a link or not a regular file. A file over 64 KiB is read to one byte past that limit, and the host's TLS
- * check then refuses it.
+ * that is missing, a link or not a regular file, and a TypeError for one over 64 KiB.
  */
 export async function listenerOptions(config) {
   const { mode, host, port, certificatePath, privateKeyPath } = config.listener, listener = { mode, host, port, publicOrigin: config.publicOrigin };
   if (mode !== 'tls') return listener;
-  const [cert, key] = await Promise.all([certificatePath, privateKeyPath].map((path) => readFileUpTo(path, PEM_FILE_MAX_BYTES)));
+  const [cert, key] = await Promise.all([certificatePath, privateKeyPath].map(async (path) => {
+    const bytes = await readFileUpTo(path, PEM_FILE_MAX_BYTES);
+    if (bytes.length > PEM_FILE_MAX_BYTES) throw new TypeError(`${path} is over its ${PEM_FILE_MAX_BYTES}-byte limit`);
+    return bytes;
+  }));
   return { ...listener, tls: { cert, key } };
 }
 
