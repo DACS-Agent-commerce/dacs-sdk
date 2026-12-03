@@ -7,7 +7,7 @@ import test from 'node:test';
 import { canonicalize, compositeVerificationAddress, sha256Hex } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_PATHS as PATHS, DACS_SELLER_RESUME_HEADER, signExplicitCreateResume, wireRequestHash } from '@kynesyslabs/dacs/wire';
 import { buyer } from './helpers/protocol-fixture.mjs';
-import { PAST_LEASE_MS, assertRefusedBeforeRegister, assertWithheld, forkResumeChild, resumeHostWorld, resumeJob, sharedFiles } from './helpers/seller-resume-host-world.mjs';
+import { PAST_LEASE_MS, REOPEN_POINTS, assertRefusedBeforeRegister, assertWithheld, atReopen, forkResumeChild, resumeHostWorld, resumeJob, sharedFiles } from './helpers/seller-resume-host-world.mjs';
 
 // The kit's modules load after the helpers, which set up the client's purchase admission first.
 const { createExplicitResume } = await import('../src/dacs/explicit-resume.mjs');
@@ -178,6 +178,27 @@ test('for each seller and buyer Vet, a live context recovery whose provider call
     r.clock.advance(PAST_LEASE_MS);
     await assertSentOnce(r, jobId, await r.send(PATHS.context, jobId, body, { resume: true, address }), { address, retained });
   }
+});
+
+test('for each seller and buyer Vet, a release of the job\'s context that begins while its explicit resume awaits the node, at the first node request after the reopen recorded its dispatch and at the reopen\'s final authority read, revokes that resume: its last check before the broadcast refuses and nothing is sent for the ended context', RESUME_TEST, async (t) => {
+  const observed = [], expected = [];
+  for (const [index, vet] of VETS.entries()) {
+    for (const [at, point] of REOPEN_POINTS.entries()) {
+      let provider = null, release = null;
+      const r = await resumeHostWorld(t, { vetResume: (composed) => { provider = composed; return composed.resumeWithheldVet; } });
+      const jobId = resumeJob(245 + 2 * index + at);
+      const { address, body } = await withheldVet(r, jobId, vet);
+      const before = r.effects();
+      // The release revokes the job's running work as it is called; its durable end completes on its own.
+      const armed = await atReopen(r, jobId, address, point, () => { release = provider.release({ jobId }); });
+      let answer;
+      try { answer = await r.send(PATHS.context, jobId, body, { resume: true, address }); } finally { armed.remove(); }
+      await release?.catch(() => {});
+      observed.push({ vet: vet.name, point, released: armed.fired(), answer: [answer.status, answer.body.error], proofUsed: r.ledgerHas(answer.proof), broadcasts: r.effects().broadcastTx - before.broadcastTx });
+      expected.push({ vet: vet.name, point, released: true, answer: [503, 'operation_uncertain'], proofUsed: true, broadcasts: 0 });
+    }
+  }
+  assert.deepEqual(observed, expected);
 });
 
 test('a Vet withheld by an operator stop in a child-process host, an admission ended by the host\'s startup sweep and a direct request\'s admission fenced by the running sweep each refuse an explicit context resume after restart as an ended admission, with the proof unused; none transmits', RESUME_TEST, async (t) => {
