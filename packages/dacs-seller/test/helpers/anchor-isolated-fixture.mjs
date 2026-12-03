@@ -6,7 +6,8 @@ import { createOperatorBuyerAccess } from '../../src/devnet-demo/buyer-access.mj
 import { DEVNET_DEMO_ARTIFACT_POLICY } from '../../src/dacs/devnet-source.mjs';
 const {assembleArtifactAnchor}=await privateModule(new URL('../../src/devnet-demo/artifact-anchor.mjs',import.meta.url),['assembleArtifactAnchor']);
 // The isolated anchor has no wallet session: its runCreate calls the work at once, with RPC-authentication signers unchanged.
-export const passThroughRunCreate=async(op,work)=>work({guardedSigner:sign=>sign});
+// It has no effect boundary either, so a stop the anchor sees before a recovery pass is recorded nowhere.
+export const passThroughRunCreate=Object.assign(async(op,work)=>work({guardedSigner:sign=>sign}),{recordStoppedBeforePass:()=>{}});
 const WITHDRAWN=Object.freeze({success:false,error:Object.freeze({code:'internal_error',message:'TEST withdrawn after approval'})});
 // The anchor with publish's pass class and check filled in when a test gives none (the isolated wallet never asks the check).
 export const withPassDefaults=anchor=>Object.freeze({...anchor,publish:input=>anchor.publish({operationClass:'job-create',currentAuthorization:()=>true,...input})});

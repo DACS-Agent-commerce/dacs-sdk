@@ -96,6 +96,7 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
   'src/devnet-demo/approval-hold.mjs': { effect: {  }, pure: ['assertNotStoppedNow', 'createApprovalHold', 'endApprovalHold', 'takeApprovalHold'] },
   'src/devnet-demo/artifact-anchor.mjs': { effect: { createDevnetDemoArtifactAnchor: ['publish'] }, pure: ['refusedBeforeRegister'] },
   'src/devnet-demo/retained-resume.mjs': { effect: { resumeRetainedCreate: ['resumeRetained'] }, pure: ['refusedBeforeRegister', 'retainedApprovalIncluded', 'withheldCreatesOf'] },
+  'src/devnet-demo/retained-create-recovery.mjs': { effect: {}, pure: ['createRetainedCreateRecovery', 'recoveryKeyOf'] },
   'src/devnet-demo/buyer-access.mjs': { effect: {  }, pure: ['createOperatorBuyerAccess', 'operatorBuyerAccessConfig'] },
   'src/devnet-demo/connection-authority.mjs': { effect: {}, pure: ['createConnectionAuthorityReader'] },
   'src/devnet-demo/create-pass.mjs': { effect: { createSellerCreatePass: ['effectBoundary'], lateSellerCreatePass: ['effectBoundary'] }, pure: ['currentAuthorizationFor', 'isSellerCreatePass'] },
@@ -153,7 +154,7 @@ const PROVIDER_CALLS = ['agreementContextProvider.resolveBuyer', 'agreementConte
 export const OTHER_GUARDS = Object.freeze({
   clientPurchaseHold: [['../dacs-client/src/wallet/effect-boundary.mjs', 'assertPurchaseActionsAdmitted();'],
     ['../dacs-client/src/wallet/node-wallet-session.mjs', 'assertAdmitted: assertPurchaseActionsAdmitted']],
-  'artifactAnchor.resend': [['src/devnet-demo/artifact-anchor.mjs', 'resend && kitOperationAdmitted()']],
+  'artifactAnchor.resend': [['src/devnet-demo/retained-create-recovery.mjs', 'if (!kitOperationAdmitted()) {']],
 });
 const CLIENT_HOLD = ['clientPurchaseHold'];
 const prefixed = (prefix, names) => names.map((name) => `${prefix}.${name}`);
@@ -251,7 +252,7 @@ export const RETURNED_CLASSIFICATION = Object.freeze({
   'src/dacs/agent-effect-signer.mjs#createAgentEffectSigner': { role: [], effect: { '()': ['effectBoundary'] }, pure: [] },
   'src/dacs/effect-boundary.mjs#createEffectBoundary': { role: [],
     effect: Object.fromEntries(['checkNow', 'dispatchPass', 'pass', 'refresh', 'signPass', 'signerFor', 'withFence'].map((name) => [name, ['effectBoundary']])),
-    pure: ['connectionGeneration', 'recordFinalStop', 'recordObserved', 'replaceConnection'] },
+    pure: ['connectionGeneration', 'recordClientStop', 'recordFinalStop', 'recordObserved', 'recordStoppedBeforePass', 'replaceConnection'] },
   'src/dacs/effect-history.mjs#createEffectHistory': { role: [], effect: {}, pure: ['append', 'read'] },
   'src/dacs/operation-suspension.mjs#createOperationSuspensions': { role: [], effect: {}, pure: ['latest', 'resumeIfLatest', 'suspend'] },
   'src/dacs/effect-history.mjs#createAppendOnlyLanes': { role: [], effect: {}, pure: ['append', 'read', 'readExisting'] },
@@ -286,6 +287,7 @@ export const RETURNED_CLASSIFICATION = Object.freeze({
   'src/devnet-demo/artifact-anchor.mjs#createDevnetDemoArtifactAnchor': { role: [], effect: { publish: ['publish'], read: ['artifactAnchor.resend'], readRetained: ['artifactAnchor.resend'],
     resumeRetained: ['resumeRetained'] },
     pure: ['hasIntent', 'reconcileApprovals', 'retainedSignedCreate', 'verifyReceipt', 'withheldCreates'] },
+  'src/devnet-demo/retained-create-recovery.mjs#createRetainedCreateRecovery': { role: [], effect: { resendIfEligible: ['artifactAnchor.resend'] }, pure: [] },
   'src/devnet-demo/buyer-access.mjs#createOperatorBuyerAccess': { role: [], effect: {}, pure: ['allowsWallet', 'assertRelayWallet', 'assertSellerJob', 'assertSellerWallet', 'assertWallet', 'jobAccess', 'sellerNotice'] },
   'src/devnet-demo/deliverable.mjs#createDevnetPurchasedReportProducer': { role: [], effect: {}, pure: ['()'] },
   // The approval only decides: it signs and sends nothing, and the write it approves signs inside the guarded boundary.

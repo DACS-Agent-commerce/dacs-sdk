@@ -552,6 +552,8 @@ protects it from one client. Put a proxy with a per-client limiter in front of t
   When an effect pass sees KILL, the operation guard switched off, or a stop check that fails, the operation it was about to act
   for is recorded as suspended under `<dataDirectory>/effects/suspensions/`. A graceful host close records nothing, and neither
   does a pass that simply ran out of time. A stop seen while another pass is still running is recorded when that pass ends.
+  A recovery check that could resend a retained CREATE queues a suspension when it sees KILL or the guard switched off and
+  returns readback only; the record may still be pending when that read answers.
   Removing KILL, restarting or switching the guard back on resumes nothing: a suspended operation stays suspended, a withheld
   CREATE included. Passive readback stays available; an Agreement co-signature read or replay that observed a stop stays refused.
   This version cannot resume a suspended operation, including an answer or a paid job's CREATE. Leave `effects/suspensions/`

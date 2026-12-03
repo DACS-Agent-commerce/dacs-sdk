@@ -185,6 +185,12 @@ function assertStage(stage) {
  *   (`created: false`) instead of adding another.
  * - `replaceConnection(replace, capability)` replaces the connection under the fence and bumps `connectionGeneration()`.
  * - `recordFinalStop(held, error)` records a stop the pass's own final stop check refused with, then rethrows `error`.
+ * - `recordClientStop(held, error)` records a stop on the cause chain of a request the client wallet refused inside the pass,
+ *   and resolves without changing the wallet's answer.
+ * - `recordStoppedBeforePass({ operationId, cause })` queues the suspension of an operation whose pass a caller did not start
+ *   because it saw a stop (`cause`, one of SUSPENSION_CAUSES) first: it is written at EB1 under the fence once the fence is
+ *   free, or logged once when the pending stops are at their bound. A graceful close (the shutdown flag, no KILL) records nothing.
+ *   Returns nothing and starts no pass. Throws `eb_operation_invalid` for an operation id or cause the boundary refuses.
  */
 export function createEffectBoundary({ stopped, binding, currentLocal, feeCeilingOs = null, history, clock, suspensions }) {
   for (const [name, value] of Object.entries({ stopped, currentLocal })) if (typeof value !== 'function') throw new TypeError(`${name} must be a function`);
@@ -247,14 +253,16 @@ export function createEffectBoundary({ stopped, binding, currentLocal, feeCeilin
 
   // The stop code on `error`'s cause chain to record for `op` at `boundary`, or null: none, the consult's own refusal, a timeout
   // of a check whose window other work had spent (all but EB2), an id the boundary refuses, or an error already handled.
-  // A stop answered by the check that `stopped.shutdownOnly()` calls a graceful close (the shutdown flag, no KILL) is not recorded.
+  // A stop answered by the check that `stopped.shutdownOnly()` calls a graceful close (the shutdown flag, no KILL) is not recorded,
+  // whichever way it is observed; a failed, timed-out or invalid check, or a guard switched off, is.
+  const gracefulClose = (code) => ['seller_stopped', 'writes_stopped'].includes(code) && stopped.shutdownOnly?.() === true;
   function observedStop(op, boundary, error) {
     const chain = [];
     for (let link = error; link !== null && typeof link === 'object' && chain.length < MAX_STOP_CAUSE_DEPTH; link = link.cause) chain.push(link);
     const stop = chain.find((link) => SUSPENSION_CAUSES.includes(link.code));
     if (stop === undefined || chain.some((link) => handledStops.has(link)) || !isOperationId(op?.operationId)
       || stop.cause === OPERATION_SUSPENDED || (stop.code === 'stop_check_timeout' && boundary !== 'EB2')) return null;
-    if (['seller_stopped', 'writes_stopped'].includes(stop.code) && stopped.shutdownOnly?.() === true) return null;
+    if (gracefulClose(stop.code)) return null;
     for (const link of chain) handledStops.add(link);
     return stop.code;
   }
@@ -528,6 +536,16 @@ export function createEffectBoundary({ stopped, binding, currentLocal, feeCeilin
       ownedPass(op);
       await noteStop(op, 'EB5r', error);
       throw error;
+    },
+    async recordClientStop(op, error) {
+      ownedPass(op);
+      await noteStop(op, 'EB5r', error);
+    },
+    recordStoppedBeforePass({ operationId, cause } = {}) {
+      if (!isOperationId(operationId)) throw refuse('eb_operation_invalid', 'operationId is missing or malformed');
+      if (!SUSPENSION_CAUSES.includes(cause)) throw refuse('eb_operation_invalid', `cause must be one of ${SUSPENSION_CAUSES.join(', ')}`);
+      if (gracefulClose(cause)) return;
+      queuePendingStop({ operationId, cause, boundary: 'EB1' });
     },
     checkNow(op) {
       recheckNow(ownedPass(op), op);

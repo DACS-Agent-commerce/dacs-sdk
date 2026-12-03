@@ -26,7 +26,7 @@ const { LISTING_AUTHORITY, proxyListener } = await import('./helpers/listener-ho
 const { integrityRoleOf, readOnlyRoleOf } = await import('./helpers/agent-signing.mjs');
 const { hostBuyer } = await import('./helpers/host-context-client.mjs');
 const { SIGNED_BYTES, ebWorld, flush, gate, resumeSuspended } = await import('./helpers/effect-boundary-fixture.mjs');
-const { anchorFixture, passThroughRunCreate, signSdkCreate } = await import('./helpers/anchor-isolated-fixture.mjs');
+const { signSdkCreate } = await import('./helpers/anchor-isolated-fixture.mjs');
 const { privateDataDirectory, spyTransactionSignatures } = await import('./helpers/seller-node-wallet-world.mjs');
 const { anchorOptions, anchorSubstitute, importSpiedWalletSession } = await import('./helpers/artifact-anchor-spy.mjs');
 const { challengeWorld, watchSql } = await import('./helpers/challenge-route-fixture.mjs');
@@ -59,6 +59,8 @@ const { evidenceInput, sellerWalletWorld } = await import('./helpers/seller-node
 const { evidenceAt, executeCounts } = await import('./helpers/effect-path-controls.mjs');
 const { PAST_LEASE_MS, resumeHostWorld, resumeJob } = await import('./helpers/seller-resume-host-world.mjs');
 const { manualApprovalFor } = await import('./helpers/seller-wallet-session-world.mjs');
+// A retained CREATE the source reports pending, so its one read-time resend is open (as devnet-storage-write-recovery.test.mjs builds it).
+const { RETAINED_JOB, countedRunCreate, pendingCreate, recoveryHost } = await import('./helpers/retained-create-recovery.mjs');
 
 const PROPOSALS = '/dacs/v1/agreements/proposals';
 const STATE = '/dacs/v1/agreements/state';
@@ -240,7 +242,7 @@ test('KILL after signing and before broadcast: signed-held, zero transmissions',
   // only the explicit authorized resend sends the kept transaction, once.
   const anchorStop = killDirectory(t);
   const p = await pendingCreate(t, anchorStop.isStopped, { afterSign: anchorStop.createKill });
-  const kept = await p.w.sourceJournal.get(`source/${JOB}`);
+  const kept = await p.w.sourceJournal.get(`source/${RETAINED_JOB}`);
   assert.deepEqual([kept.stage, kept.hash], ['signed', p.signed.hash], 'the signed CREATE is kept under its hash');
   assert.equal(typeof (await p.read()).status, 'string', 'a read under KILL answers its readback');
   assert.deepEqual([p.counts.runCreates, p.counts.recoveries, p.resends.length, p.recoveryRow()], [0, 0, 0, null], 'nothing was sent or recorded under KILL');
@@ -250,34 +252,6 @@ test('KILL after signing and before broadcast: signed-held, zero transmissions',
   await p.read();
   assert.deepEqual(p.resends.map((sent) => sent.hash), [p.signed.hash], 'the authorized resend sends the kept transaction, once');
 });
-
-// A retained CREATE the source reports pending, so its one read-time resend is open (as devnet-storage-write-recovery.test.mjs builds it).
-const JOB = '01ARZ3NDEKTSV4RRFFQ69G5FAW';
-async function pendingCreate(t, stopped, { afterSign = null } = {}) {
-  const counts = { recoveries: 0, runCreates: 0 }, resends = [];
-  const w = await anchorFixture({ signRpc: async () => 'rpc-auth' });
-  w.controls.stopped = stopped;
-  w.source.binding = async () => ({ disposition: 'pending' });
-  w.source.recoverStorageWrite = async ({ signedTransaction }) => { counts.recoveries++; resends.push(structuredClone(signedTransaction)); return {}; };
-  w.controls.request = async (request) => {
-    const signedTransaction = await signSdkCreate(request.transaction);
-    await w.sourceJournal.put(`source/${request.jobId}`, { stage: 'signed', hash: signedTransaction.hash, signedTransaction });
-    afterSign?.();
-    return { success: false, error: { code: 'internal_error' } };
-  };
-  await w.publish(w.open(), JOB);
-  const [key, row] = [...w.journal.rows].find(([name]) => name.startsWith('demo/artifact/'));
-  const signed = await w.sourceJournal.get(`source/${JOB}`);
-  await w.journal.put(key, { ...await w.journal.get(key), stage: 'issued', hash: signed.hash });
-  w.controls.runCreate = (op, work) => { counts.runCreates++; return passThroughRunCreate(op, work); };
-  const recoveryRow = () => w.journal.rows.get(`demo/recovery/${signed.hash}`) ?? null;
-  const input = { logicalAddress: row.input.logicalAddress, artifactKind: row.input.artifactKind };
-  const read = (authorizeResend = async () => true) => w.open().readRetained(input, { resend: true, authorizeResend });
-  const passive = () => w.open().readRetained(input, { resend: false });
-  // The same read with the caller's own options, as a host passes them to its anchor.
-  const readWith = (options) => w.open().readRetained(input, options);
-  return { w, counts, resends, recoveryRow, read, passive, readWith, signed, input };
-}
 
 test('KILL during recovery: readback only', async (t) => {
   // A restarted host with KILL present answers signed readback and refuses effects.
@@ -930,7 +904,7 @@ async function portAnchorOverPendingCreate(t, { anchorStop = (stopped) => stoppe
   anchorSubstitute.build = (options) => {
     composed.push(options);
     p.w.controls.stopped = anchorStop(options.stopped);
-    p.w.controls.runCreate = (op, work) => { p.counts.runCreates++; return options.runCreate(op, work); };
+    p.w.controls.runCreate = countedRunCreate(options.runCreate, p.counts);
     // The fixture holds no approval ledger, so the finalize-time reconciliation the port awaits has nothing to do.
     return { ...Object.fromEntries(ANCHOR_METHODS.map((name) => [name, (...args) => p.w.open()[name](...args)])), reconcileApprovals: async () => {} };
   };
@@ -954,7 +928,7 @@ test('KILL at each read-time recovery cut, read through the port\'s own artifact
     assert.deepEqual([a.p.counts.runCreates, a.p.counts.recoveries, a.p.recoveryRow()], [0, 0, null], 'cut 1: the pass never ran and nothing was recorded or sent');
     a.removeKill();
     await a.read();
-    assert.deepEqual(a.p.resends.map((sent) => sent.hash), [a.p.signed.hash], 'cut 1 used nothing: without KILL the next read resends the kept CREATE once');
+    assert.deepEqual([a.p.counts.recoveries, a.p.recoveryRow()], [0, null], 'cut 1 queued the recovery\'s suspension: without KILL the next read still resends nothing');
   }
   // Cut 2: KILL appears right after the anchor's own check answered open; the port's pass checks the host's stop and refuses before any work.
   {
@@ -1559,6 +1533,73 @@ test('startup recovery, timers and automatic continuations consult the suspensio
   assert.deepEqual([p.counts.recoveries, p.resends.length, p.recoveryRow()], [0, 0, null], 'no recovery intent, signature or send');
 });
 
+const OTHER_JOB = '01ARZ3NDEKTSV4RRFFQ69G5FAV';
+// `p`'s retained CREATE replaced by its intent's own CREATE with `edit(op)` applied to the CREATE's operation, signed again with the
+// same key and kept as the issued intent's CREATE.
+async function retainEdited(p, edit) {
+  const row = await p.w.journal.get(p.publicationKey);
+  const transaction = structuredClone(row.transaction);
+  edit(transaction.content.data[1]);
+  const signedTransaction = await signSdkCreate(transaction);
+  await p.w.sourceJournal.put(`source/${RETAINED_JOB}`, { stage: 'signed', hash: signedTransaction.hash, signedTransaction });
+  await p.w.journal.put(p.publicationKey, { ...row, hash: signedTransaction.hash });
+}
+const recoveryRows = (p) => [...p.w.journal.rows.keys()].filter((key) => key.startsWith('demo/recovery/'));
+
+test('a signed CREATE withheld by a stop cannot be resent by read-time recovery after restart, even though recovery has another operation id', async (t) => {
+  // The publication's pass signs the CREATE, then the wallet's own stop check sees KILL and refuses its send: the pass records the
+  // publication as suspended, and the signed CREATE stays retained under its hash.
+  const h = await recoveryHost(t);
+  const walletStop = Object.assign(new Error('TEST the client boundary refused: writes are stopped'), { code: 'writes_stopped' });
+  const p = await pendingCreate(t, h.isStopped, { publishThrough: h.runCreate, afterSign: () => { h.createKill(); throw walletStop; } });
+  assert.equal(p.published?.code, 'writes_stopped');
+  assert.deepEqual(await suspensionRows(h.directory), [[p.publicationKey, 'suspended', 'writes_stopped', 'EB5r', true]]);
+  h.removeKill();
+  await h.restart();
+  p.w.controls.runCreate = countedRunCreate(h.runCreate, p.counts);
+  // The same publication with its ordinary authorize callback, a resend-enabled read, and the prior source and wallet lanes'
+  // reconcilers (run by a publication of another job) each open the resend's pass under the recovery id; it consults the publication.
+  const again = await p.w.open().publish({ logicalAddress: p.input.logicalAddress, artifact: await p.w.artifact(RETAINED_JOB), artifactKind: p.input.artifactKind, authorize: () => true });
+  assert.equal(again.status, 'indeterminate', JSON.stringify(again));
+  assert.equal(typeof (await p.read()).status, 'string', 'the read answers its readback');
+  await assert.rejects(p.w.publish(p.w.open(), OTHER_JOB), { code: 'indeterminate', message: /source transaction requires readback \(pending\)/ });
+  p.w.sourceJournal.rows.delete(`source/${RETAINED_JOB}`);
+  await p.w.journal.put('demo/wallet/lane', { stage: 'broadcast-started', hash: p.signed.hash, signedTransaction: p.signed.signedTransaction });
+  await assert.rejects(p.w.publish(p.w.open(), OTHER_JOB), { code: 'indeterminate', message: /wallet CREATE requires readback \(pending\)/ });
+  assert.deepEqual([p.counts.runCreates, p.counts.recoveries, recoveryRows(p)], [4, 0, []], 'each pass was refused before the recovery intent, and nothing was sent');
+  assert.deepEqual((await suspensionRows(h.directory)).map(([operationId]) => operationId), [p.publicationKey], 'only the publication is suspended');
+
+  // The control: a retained CREATE with neither its recovery id nor its publication suspended makes its one resend, of the same
+  // retained bytes. The same CREATE with its publication suspended sends nothing and writes no recovery row.
+  const controlHost = await recoveryHost(t);
+  const control = await pendingCreate(t, controlHost.isStopped);
+  control.w.controls.runCreate = countedRunCreate(controlHost.runCreate, control.counts);
+  await control.read();
+  assert.deepEqual([control.resends, control.recoveryRow()?.stage], [[control.signed.signedTransaction], 'issued'], 'the retained bytes are resent once');
+  const held = await pendingCreate(t, controlHost.isStopped);
+  held.w.controls.runCreate = countedRunCreate(controlHost.runCreate, held.counts);
+  await controlHost.stop(held.publicationKey);
+  await controlHost.restart();
+  await held.read();
+  assert.deepEqual([held.counts.runCreates, held.resends, recoveryRows(held)], [1, [], []], 'a suspended publication holds a resend that would be sent');
+
+  // A retained CREATE with no usable signed address, or whose binding names another authority, address or writer, belongs to no
+  // operation the recovery can consult: the read rejects before any pass, so it never answers as a recovery that only read back.
+  const edits = {
+    'no logical address': (op) => { delete op.metadata.logicalAddress; },
+    'an empty logical address': (op) => { op.metadata.logicalAddress = ''; },
+    'another authority': (op) => { op.metadata.artifactBinding.authority = 'TEST-other-authority'; },
+    'another bound address': (op) => { op.metadata.artifactBinding.logicalAddress = `${op.metadata.logicalAddress}:TEST-other`; },
+    'another writer': (op) => { op.metadata.artifactBinding.writer = BUYER.claim; },
+  };
+  for (const [label, edit] of Object.entries(edits)) {
+    const r = await pendingCreate(t, () => false);
+    await retainEdited(r, edit);
+    await assert.rejects(r.read(), { code: 'indeterminate', message: /^the retained CREATE / }, label);
+    assert.deepEqual([r.counts.runCreates, r.counts.recoveries, recoveryRows(r)], [0, 0, []], label);
+  }
+});
+
 test('a final stop seen by the shipped wallet gate and a rethrown fixture stop each record a durable suspension and refuse the next pass', async (t) => {
   // The shipped path: KILL appears inside the gate's own final stop check, after the kit's refresh passed. The phase's last stop
   // read is the approval hold's, right after the gate's final stop check, so that check is the one before it.
@@ -1588,6 +1629,60 @@ test('a final stop seen by the shipped wallet gate and a rethrown fixture stop e
   assert.deepEqual(await suspensionRows(e.dataDirectory), [['demo/artifact/TEST-inner', 'suspended', 'writes_stopped', 'EB5r', true]]);
   await assert.rejects(testRunCreate({ effectBoundary: e.build().boundary }).runCreate(op, () => { innerCalls += 1; }), SUSPENDED, 'refused after a restart');
   assert.equal(innerCalls, 1, 'the retry was refused before any inner call');
+});
+
+// In a phase of the shipped wallet path, the index of the wallet's own stop check before the gate's: the phase's last four stop reads
+// are the kit's refresh and approval hold, then its final stop check and approval hold again.
+const walletStopIndex = (trace, phase) => trace.finalStopIndex(phase) - 4;
+
+test('a stop seen by the shipped wallet after the kit final stop records before its envelope or recovery readback settles and refuses after restart', async (t) => {
+  const control = await authorizedControl(t);
+  // Before the signature: the kit pass's own checks read clear, then the wallet's own stop check sees KILL. The wallet answers a
+  // failed envelope, and the pass has recorded the stop before that answer reached the anchor.
+  const l = await killableListingWorld(t);
+  l.world.trace.stopAt('sign', l.kill, { index: walletStopIndex(control.world.trace, 'sign') });
+  const first = await l.publish();
+  assert.match(first.value?.reason ?? '', /^writes_stopped: /, JSON.stringify(first.value ?? first.error?.code));
+  assert.deepEqual(l.effects(), [0, 0, 0], 'nothing was signed or sent');
+  const [suspension, ...others] = await suspensionRows(l.directory);
+  assert.match(suspension[0], /^demo\/artifact\//);
+  assert.deepEqual([suspension.slice(1), others], [['suspended', 'writes_stopped', 'EB5r', true], []]);
+  l.unkill();
+  await l.world.restart();
+  const again = await l.publish();
+  assert.deepEqual([again.error?.code, again.error?.cause], ['seller_stopped', 'operation_suspended'], 'the repeated publication is refused by the consult');
+  assert.deepEqual(l.effects(), [0, 0, 0], 'the repeat signed and sent nothing');
+
+  // After the kit's refresh and final stop let the signature through: the wallet's own stop check before the confirmation sees KILL.
+  const late = await killableListingWorld(t);
+  late.world.trace.stopAt('confirmTx', late.kill, { index: walletStopIndex(control.world.trace, 'confirmTx') });
+  await late.publish();
+  assert.deepEqual(late.effects(), [1, 0, 0], 'signed, and nothing was sent');
+  const [lateSuspension] = await suspensionRows(late.directory);
+  assert.deepEqual(lateSuspension.slice(1), ['suspended', 'writes_stopped', 'EB5r', true]);
+  late.unkill();
+  await late.world.restart();
+  await assert.rejects(late.world.port.runCreate({ operationId: lateSuspension[0], lane: 'seller-wallet', operationClass: 'job-create', currentAuthorization: () => true },
+    () => assert.fail('TEST the suspended publication ran')), SUSPENDED, 'a pass of the same operation is refused after restart');
+
+  // A request outside any pass reaches no pass's callback: its failed answer records nothing.
+  late.kill();
+  const outside = await late.world.session.walletFactory({ anchorJournal: late.world.session.artifactJournal }).request({ method: 'sendTransaction', params: [{ kind: 'TEST-outside-a-pass' }] });
+  late.unkill();
+  assert.equal(outside.success, false, JSON.stringify(outside));
+  assert.equal((await suspensionState(late.directory)).length, 1, 'only the confirmation\'s stop is suspended');
+  // The callback records only a stop: a timeout of a check whose window other work had spent is the ordinary pass timeout.
+  const e = await ebWorld(t);
+  const { boundary } = e.build();
+  const timedOut = Object.assign(new Error('TEST the stop check did not answer in time'), { code: 'stop_check_timeout' });
+  const op = e.op({ operationId: 'demo/artifact/TEST-late-timeout', lane: 'lane-late' });
+  assert.equal(await boundary.withFence(op, (held) => boundary.recordClientStop(held, gateWrapped(timedOut))), undefined, 'the answer is unchanged');
+  assert.deepEqual(await suspensionState(e.dataDirectory), [], 'a late stop_check_timeout records nothing');
+  let released = null;
+  assert.equal(await boundary.withFence(op, async (held) => { released = held; return 'ran'; }), 'ran', 'the operation is not suspended');
+  await assert.rejects(boundary.recordClientStop(released, gateWrapped(Object.assign(new Error('TEST writes are stopped'), { code: 'writes_stopped' }))),
+    { code: 'tp1_fence_not_owned' }, 'a pass that has ended records nothing more');
+  assert.deepEqual(await suspensionState(e.dataDirectory), []);
 });
 
 test('a repeated general wallet message sign cannot bypass the seller operation\'s prior suspension', async (t) => {
