@@ -2,7 +2,9 @@
 // `node listing-operator-stop-child.mjs <data directory> <options JSON>`. It opens the publication's effects with the real KILL
 // check, wrapped so the cut lands at a chosen read, and runs `options.flow`:
 // `presentation` (signs the stored presentation), `publish` (also stores the draft and publishes it) or `retained` (sends the
-// retained CREATE of the stored stages through the effects' retained dispatch).
+// retained CREATE of the stored stages through the effects' retained dispatch, as the signed-held first send when
+// `options.signedHeld`). With `options.exit` `broadcastTx` the process exits while the node holds that request, before it is
+// applied or answered: a crash during the send.
 // The cut lands at the `options.nth` stop read of `options.read` that comes after `options.after` (null: from the start;
 // `presentation` or `listing`: that key signature; `transaction`: the first transaction signature). The reads are `kit` (the kit
 // boundary's), `wallet-final` (the wallet's final stop of a session pass) and `client-held` (the client boundary's check that
@@ -14,7 +16,7 @@
 // case runs in its own process.
 // The outcome is one `RESULT <JSON>` line: the refusal's code, detail and own reason, each error of its cause chain with its own
 // reason, the key and transaction signatures, the node's confirmations and broadcasts, and how many times the wallet's
-// synchronous gate ran the local hook after the cut.
+// synchronous gate ran the local hook after the cut, and how many approvals the operator was asked.
 import fs, { writeFileSync } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
@@ -100,13 +102,23 @@ if (['confirmTx', 'broadcastTx'].includes(options.read)) {
   };
 }
 
+// The crash: the RESULT line is written synchronously, as the process ends at once.
+if (options.exit === 'broadcastTx') {
+  w.node.reply = async (row) => {
+    if (row.body?.params[0].extra !== 'broadcastTx') return undefined;
+    fs.writeSync(1, `RESULT ${JSON.stringify({ cut: true, exited: true, asked: w.asked.length })}\n`);
+    process.exit(0);
+  };
+}
+
 const result = { cut: false };
 try {
   const opened = await openedPublication(w, { isStopped: stopCheck() });
   try {
     if (options.flow === 'retained') {
       const [, , { draft }, { signature }] = await readListingPublication(dataDirectory, w.config.listing.listingId);
-      await opened.effects.dispatchRetained(await opened.effects.readCreateHistory(logicalListingAddress(attachListingSignature(draft, signature.value))));
+      const history = await opened.effects.readCreateHistory(logicalListingAddress(attachListingSignature(draft, signature.value)));
+      await opened.effects.dispatchRetained(history, { signedHeldListingCreate: options.signedHeld === true });
     } else {
       await opened.effects.signPresentation(opened.intent);
       const draft = options.flow === 'publish' ? await storeDraft(w) : null;
@@ -122,6 +134,6 @@ try {
   await opened.close();
 } finally {
   Object.assign(result, { cut: cutDone, gateHookRuns, keySignatures: w.keySignatures, transactions: w.signatures.length, confirms: w.node.confirms.length,
-    broadcasts: w.node.broadcasts.length });
+    broadcasts: w.node.broadcasts.length, asked: w.asked.length });
   process.stdout.write(`RESULT ${JSON.stringify(result)}\n`);
 }
