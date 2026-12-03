@@ -9,7 +9,9 @@ import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import { existsSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
-import { createServer } from 'node:net';
+import { createServer as createHttpServer } from 'node:http';
+import { createServer as createHttpsServer } from 'node:https';
+import { connect, createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -23,6 +25,7 @@ import { agreementInput } from '../src/dacs/purchase-protocol.mjs';
 import { createOperatorBuyerAccess } from '../src/devnet-demo/buyer-access.mjs';
 import { SELLER_STATE_LOCK_FILE, acquireSellerStateLock } from '../src/devnet-demo/seller-state-lock.mjs';
 import { sellerRecordsPurchaseResolver } from '../src/devnet-demo/seller-purchase-source.mjs';
+import { trackConnections } from '../src/host-connections.mjs';
 import { fixtureIdentityBundle } from './fixtures/listings.mjs';
 import { keyRecordBytes, replayNode } from './helpers/seller-node-wallet-world.mjs';
 import { createSellerWalletSession, portOptions } from './helpers/seller-wallet-session-world.mjs';
@@ -30,7 +33,7 @@ import { commitmentFixture, paymentEvidenceFor } from './helpers/commitment-fixt
 import { contextCapability, contextHostFixture } from './helpers/host-context-client.mjs';
 import { events, faults, importSpiedHost, records, releaseRetainedState, resetSpies } from './helpers/host-start-spies.mjs';
 import { enrollment, testWalletSession } from './helpers/kit-wallet-session.mjs';
-import { proxyListener } from './helpers/listener-host.mjs';
+import { proxyListener, tlsListener } from './helpers/listener-host.mjs';
 import { proposalForInput } from './helpers/proposal-admission-fixture.mjs';
 import { JOB, NOW, buyer, seller } from './helpers/protocol-fixture.mjs';
 import { FIXTURE_ENDPOINT, wireBuyer } from './helpers/wire-buyer.mjs';
@@ -690,6 +693,178 @@ test('close keeps the serving window for a retained continuation and signs a new
   late.release();
   assert.deepEqual(refusal(await lateHeld.answer), NOT_READY, 'the held request is still answered');
   await lateClosing;
+});
+
+/** Whether `promise` settles within `turns` event-loop turns; no timer is involved. */
+async function settlesWithin(promise, turns = 5000) {
+  let settled = false;
+  promise.then(() => { settled = true; }, () => { settled = true; });
+  for (let turn = 0; turn < turns && !settled; turn++) await new Promise((resolve) => setImmediate(resolve));
+  return settled;
+}
+const until = async (condition) => assert.ok(await settlesWithin((async () => { while (!condition()) await new Promise((resolve) => setImmediate(resolve)); })()), 'TEST condition not reached');
+const getRequest = (path) => `GET ${path} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n`;
+
+/**
+ * A loopback server whose connections `trackConnections` tracks; each request is counted as started and held, its response pushed
+ * onto `responses`. `gate.closed` is the closing gate. `open(text)` connects a raw client socket, waits until the server accepted
+ * it, writes `text`, and returns `{ closed, isClosed() }`, `closed` resolving once the socket has closed.
+ */
+async function trackedServer(t, tls) {
+  const gate = { closed: false }, responses = [], notices = { owedChanges: 0 }, clients = [];
+  const onRequest = (req, res) => { tracker.requestStarted(req, res); responses.push(res); };
+  const server = tls === undefined ? createHttpServer(onRequest) : createHttpsServer(tls, onRequest);
+  const tracker = trackConnections(server, { closingGate: () => gate.closed, onOwedChange: () => { notices.owedChanges++; } });
+  t.after(() => { for (const socket of clients) socket.destroy(); server.close(); });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const open = async (text = '') => {
+    const accepted = once(server, 'connection'), socket = connect({ host: '127.0.0.1', port: server.address().port }).resume();
+    let isClosed = false;
+    const closed = once(socket, 'close').then(() => { isClosed = true; });
+    clients.push(socket);
+    await accepted;
+    if (text !== '') socket.write(text);
+    return { closed, isClosed: () => isClosed };
+  };
+  return { server, tracker, gate, responses, notices, open };
+}
+
+test('endUnstarted ends every accepted connection that owes no response, one that sent no bytes, one with an incomplete header and an idle keep-alive one, and keeps a connection whose response is owed', async (t) => {
+  const s = await trackedServer(t);
+  const silent = await s.open(), partial = await s.open('GET /partial HTTP/1.1\r\nHost: 127.0.0.1\r\n'), idle = await s.open(getRequest('/idle'));
+  await until(() => s.responses.length === 1);
+  s.responses[0].end('idle');
+  await until(() => s.tracker.owedCount() === 0);
+  const busy = await s.open(getRequest('/busy'));
+  await until(() => s.responses.length === 2);
+  assert.equal(s.tracker.owedCount(), 1, 'one response is owed');
+  s.tracker.endUnstarted();
+  await Promise.all([silent.closed, partial.closed, idle.closed]);
+  await flush();
+  assert.equal(busy.isClosed(), false, 'the connection that owes a response stays open');
+  s.responses[1].end('busy');
+  await until(() => s.tracker.owedCount() === 0);
+  await flush();
+  assert.equal(busy.isClosed(), false, 'with the closing gate open a connection outlives its last response');
+  assert.equal(s.notices.owedChanges, 2, 'each finished response notified the owed change');
+});
+
+test('a connection owing two pipelined responses keeps its socket when the first finishes after the closing gate is set, and is ended when the last one finishes', async (t) => {
+  const s = await trackedServer(t);
+  const client = await s.open(getRequest('/first') + getRequest('/second'));
+  await until(() => s.responses.length === 2);
+  assert.equal(s.tracker.owedCount(), 2, 'both responses are owed on one connection');
+  s.gate.closed = true;
+  s.responses[0].end('first');
+  await until(() => s.tracker.owedCount() === 1);
+  await flush();
+  assert.equal(client.isClosed(), false, 'the first response leaves the socket open: a second is still owed');
+  s.responses[1].end('second');
+  await client.closed;
+  assert.equal(s.tracker.owedCount(), 0);
+});
+
+test('endUnstarted ends a tls connection whose handshake never finished', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'TEST-tracked-tls-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const s = await trackedServer(t, tlsListener(directory).listener.tls);
+  const unfinished = await s.open('\x16\x03\x01');
+  await flush();
+  assert.equal(unfinished.isClosed(), false, 'a partial handshake holds the connection open');
+  s.tracker.endUnstarted();
+  await unfinished.closed;
+});
+
+test('closeServer stops accepting, ends the connections that owe nothing and answers each call with one promise that resolves once the server has closed', async (t) => {
+  const s = await trackedServer(t);
+  const silent = await s.open(), busy = await s.open(getRequest('/busy'));
+  await until(() => s.responses.length === 1);
+  s.gate.closed = true;
+  const closing = s.tracker.closeServer();
+  assert.equal(s.tracker.closeServer(), closing, 'a second call returns the same promise');
+  await silent.closed;
+  assert.equal(s.server.listening, false, 'the server no longer accepts');
+  assert.equal(busy.isClosed(), false, 'a connection that owes a response is kept');
+  s.responses[0].end('busy');
+  await Promise.all([busy.closed, closing]);
+});
+
+/** Holds `res`'s 'finish' and 'close' events until the returned function is called, which emits the held ones in order. */
+function holdResponseEnd(res) {
+  const held = [], emit = res.emit;
+  res.emit = function heldEmit(event, ...args) {
+    if (event !== 'finish' && event !== 'close') return emit.call(this, event, ...args);
+    held.push([event, args]);
+    return true;
+  };
+  return () => { res.emit = emit; for (const [event, args] of held.splice(0)) emit.call(res, event, ...args); };
+}
+
+test('the host tracks its accepted connections through trackConnections: the closing gate and the owed-change notice reach the serving window, and close ends held sockets through the helper', async (t) => {
+  const h = await hostHoldingWork(t);
+  assert.equal(records.connections.length, 1, 'one start tracks its connections once');
+  const [{ server, options, real, tracker, responses, counts }] = records.connections;
+  assert.equal(server, records.servers.at(-1), 'the tracked server is the one the host listens on');
+  assert.deepEqual(Object.entries(options).map(([name, value]) => [name, typeof value]).sort(), [['closingGate', 'function'], ['onOwedChange', 'function']]);
+  assert.deepEqual(['requestStarted', 'owedCount', 'endUnstarted', 'endIdle', 'closeServer'].map((name) => typeof tracker[name]), Array(5).fill('function'));
+  assert.equal(options.closingGate(), false, 'the gate is open while the host runs');
+  const held = await h.hold();
+  server.on('connection', (socket) => {
+    const destroy = socket.destroy, port = socket.remotePort;
+    socket.destroy = function recordedDestroy(...args) { events.push(`socket-destroyed:${port}`); return destroy.apply(this, args); };
+  });
+  const raw = [connect({ host: '127.0.0.1', port: server.address().port }).resume(), connect({ host: '127.0.0.1', port: server.address().port }).resume()];
+  t.after(() => { for (const socket of raw) socket.destroy(); });
+  const rawClosed = raw.map((socket) => once(socket, 'close'));
+  await Promise.all(raw.map((socket) => once(socket, 'connect')));
+  raw[1].write('POST /partial HTTP/1.1\r\nHost: 127.0.0.1\r\n');
+  await flush();
+  const rawDestroyed = raw.map((socket) => `socket-destroyed:${socket.localPort}`);
+  assert.equal(real.owedCount(), 1, 'the held request owes one response');
+  const releaseEnd = holdResponseEnd(responses.at(-1));
+
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const setTimer = t.mock.method(globalThis, 'setTimeout'), clearTimer = t.mock.method(globalThis, 'clearTimeout');
+  const owedReads = counts.owedCount;
+  const closing = h.host.close();
+  try {
+    await flush();
+    assert.ok(counts.owedCount > owedReads, "the serving window reads the helper's owed count");
+    assert.equal(options.closingGate(), false, 'the gate stays open while the window waits');
+    assert.equal(await settlesWithin(closing, 50), false, 'close waits for the held request');
+    assert.deepEqual(rawDestroyed.filter((event) => events.includes(event)), [], 'the raw sockets are still open');
+
+    h.release();
+    assert.deepEqual(refusal(await held.answer), NOT_READY, 'the held request is answered');
+    await flush();
+    assert.equal(records.ownerships.at(-1).trackedCount(), 0, 'the tracked work has settled');
+    assert.equal(real.owedCount(), 1, 'its response is still owed');
+    assert.equal(options.closingGate(), false);
+    assert.equal(await settlesWithin(closing, 50), false, 'close still waits for the owed response');
+    const notices = counts.onOwedChange;
+    releaseEnd();
+    assert.equal(await settlesWithin(closing), true, 'the finished response alone ends the window, with the mocked timer never advanced');
+    assert.equal(await closing, undefined, 'a no-argument close fulfils with undefined');
+    assert.ok(counts.onOwedChange > notices, 'the owed-change notice reached the window');
+    assert.equal(real.owedCount(), 0);
+    const deadline = setTimer.mock.calls.find((call) => call.arguments[1] === REQUEST_DEADLINE_MS);
+    assert.ok(deadline && clearTimer.mock.calls.some((call) => call.arguments[0] === deadline.result), 'the window armed its deadline and cleared it');
+  } finally {
+    // A failed assertion above must not leave close() waiting on the held work, the held response or the mocked window deadline.
+    h.release();
+    releaseEnd();
+    setTimer.mock.restore();
+    clearTimer.mock.restore();
+    t.mock.timers.tick(REQUEST_DEADLINE_MS);
+    t.mock.timers.reset();
+  }
+  assert.equal(options.closingGate(), true, 'the gate is closed once the window ended');
+  assert.ok(counts.closeServer >= 1, "close closes the server through the helper's closeServer");
+  await Promise.all(rawClosed);
+  assert.equal(server.listening, false, 'the server no longer listens');
+  assert.equal(count('release:state-lock'), 1, 'the lock is released once');
+  for (const event of ['connections:closeServer', ...rawDestroyed]) assert.ok(before(event, 'release:state-lock'), `${event} precedes the lock release`);
+  assert.equal(counts.endUnstarted, 0, 'the host itself never calls endUnstarted');
 });
 
 /**

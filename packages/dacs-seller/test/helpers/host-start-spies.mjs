@@ -1,5 +1,5 @@
 // Spies for the seller host's start, served by host-start-spies-hook.mjs to a spied copy of src/host.mjs. The copy's ownership
-// controller, stages, state lock, durable syncs, discovery publisher and HTTP servers come from here: each records what the host did
+// controller, stages, state lock, durable syncs, discovery publisher, HTTP servers and connection tracker come from here: each records what the host did
 // with it, in order, and a test can make one step fail. Unshipped, like the guard hook.
 import { register } from 'node:module';
 import { createServer as createRealHttpServer } from 'node:http';
@@ -10,20 +10,25 @@ import { createSellerAgent as createRealAgent } from '../../src/dacs/seller-agen
 import { DURABLE_SYNC as REAL_SYNC } from '../../src/devnet-demo/durable-file.mjs';
 import { acquireSellerStateLock as acquireRealLock } from '../../src/devnet-demo/seller-state-lock.mjs';
 import { createDiscoveryPublisher as createRealPublisher } from '../../src/discovery-document.mjs';
+import { trackConnections as trackRealConnections } from '../../src/host-connections.mjs';
 export { hostStartUnsettled } from '../../src/dacs/host-ownership.mjs';
 export { receiptFeeCeilingsConfig } from '../../src/dacs/seller-agent.mjs';
 
 const SPY_QUERY = '?host-start-spy';
 
-/** What the spied host did, in order: `ownership`, `adopt:<name>`, `close:<name>`, `release:state-lock`, `sync:<path>` and `listen`. */
+/**
+ * What the spied host did, in order: `ownership`, `adopt:<name>`, `close:<name>`, `release:state-lock`, `sync:<path>`, `listen`
+ * and `connections:closeServer`.
+ */
 export const events = [];
 /**
  * What the spied host made, in order: its state-lock handles, discovery publishers, HTTP servers and shutdown signals, the
  * `serve()` outcomes the publisher spy started, the real store closers a `storeClose` fault kept from running, the leases its
- * controllers gave out, 'open' and 'close' for each opening and close() of its stages, and each input of its seller agent and
- * each agent made from it.
+ * controllers gave out, 'open' and 'close' for each opening and close() of its stages, each input of its seller agent and
+ * each agent made from it, its ownership controllers, and each trackConnections call (see `trackConnections` below).
  */
-export const records = { locks: [], publishers: [], servers: [], signals: [], serves: [], unclosedStores: [], leases: [], stages: [], agentInputs: [], agents: [] };
+export const records = { locks: [], publishers: [], servers: [], signals: [], serves: [], unclosedStores: [], leases: [], stages: [], agentInputs: [], agents: [],
+  ownerships: [], connections: [] };
 /**
  * Faults a test sets. `beforeSync(path)`, awaited before each directory sync, fails that sync by throwing. `storeClose` is the
  * error the adopted store's closer rejects with, its real close left unrun. `artifactDrain` is the error the host's artifact
@@ -56,6 +61,7 @@ export function releaseRetainedState() {
 export function createHostOwnership(lock) {
   events.push('ownership');
   const ownership = createRealOwnership(Object.freeze({ ...lock, release: () => { faults.beforeLockRelease?.(); lock.release(); events.push('release:state-lock'); } }));
+  records.ownerships.push(ownership);
   const adopt = (name, close, settled) => {
     events.push(`adopt:${name}`);
     const failure = name === 'store' ? faults.storeClose : null;
@@ -128,8 +134,26 @@ export const createHttpServer = (...args) => recorded(createRealHttpServer(...ar
 /** node:https's createServer, the server recorded and its listen() calls recorded. */
 export const createHttpsServer = (...args) => recorded(createRealHttpsServer(...args));
 
+/**
+ * The real connection tracker, each call pushed onto `records.connections` as `{ server, options, real, tracker, responses, counts }`:
+ * `tracker` is what the host gets, the real one with each request's response pushed onto `responses` and its `onOwedChange`,
+ * `owedCount`, `endUnstarted` and `closeServer` calls counted in `counts`; each closeServer call is also the event
+ * `connections:closeServer`. A test reads `real` so its own reads are not counted.
+ */
+export function trackConnections(server, options) {
+  const counts = { onOwedChange: 0, owedCount: 0, endUnstarted: 0, closeServer: 0 }, responses = [];
+  const real = trackRealConnections(server, { ...options, onOwedChange: () => { counts.onOwedChange++; options.onOwedChange(); } });
+  const tracker = Object.freeze({ ...real,
+    requestStarted: (req, res) => { responses.push(res); real.requestStarted(req, res); },
+    owedCount: () => { counts.owedCount++; return real.owedCount(); },
+    endUnstarted: () => { counts.endUnstarted++; real.endUnstarted(); },
+    closeServer: () => { counts.closeServer++; events.push('connections:closeServer'); return real.closeServer(); } });
+  records.connections.push({ server, options, real, tracker, responses, counts });
+  return tracker;
+}
+
 let spiedHost = null;
-/** A copy of src/host.mjs whose ownership, lock, syncs, publisher and servers come from this module. */
+/** A copy of src/host.mjs whose ownership, lock, syncs, publisher, servers and connection tracker come from this module. */
 export async function importSpiedHost() {
   if (spiedHost === null) {
     register('./host-start-spies-hook.mjs', import.meta.url, { data: { spyUrl: import.meta.url, query: SPY_QUERY } });

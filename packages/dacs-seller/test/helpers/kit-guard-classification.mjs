@@ -129,6 +129,7 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
   'src/devnet-demo/write-exclusion.mjs': { effect: {  }, pure: ['createWriteExclusionRule'] },
   // Discovery signs only through the read-only role, which enforces the guard for a ready document itself.
   'src/discovery-document.mjs': { effect: {}, pure: ['createDiscoveryPublisher'] },
+  'src/host-connections.mjs': { effect: {}, pure: ['trackConnections'] },
   'src/host.mjs': { effect: { startSellerHost: ['startSellerHost'] }, pure: [] },
   'src/journal-directory-state.mjs': { effect: {}, pure: ['wireJournalState'] },
   'src/kill-switch.mjs': { effect: {}, pure: ['createStopCheck', 'killState', 'readStopPredicate'] },
