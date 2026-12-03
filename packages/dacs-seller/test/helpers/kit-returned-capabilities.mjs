@@ -1,7 +1,8 @@
 // Builds, with the guard on, the capability each constructor in RETURNED_CLASSIFICATION returns, over fixtures that already build
 // it, so kit-operation-guard.test.mjs can enumerate what each one hands out. Keys are '<file>#<constructor>', and
 // '<file>#<constructor>.<method>()' for the capability a returned method resolves.
-// The wallet-session world comes first: it installs the client's purchase-admission hook before any module reaches the client.
+// The importing test installs the client's purchase-admission hook before it loads this module: this module's static imports
+// link before any of them runs, so a hook installed by one of them comes too late for the others.
 import { walletSessionWorld } from './seller-wallet-session-world.mjs';
 import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';

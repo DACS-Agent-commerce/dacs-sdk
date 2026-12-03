@@ -2,6 +2,9 @@
 // sends nothing. The off-state cases run in a probe child without the guard
 // fixture loader (helpers/kit-guard-fixture.mjs); the cases that flip the guard
 // run the probe with it.
+// The client's purchase-admission hook is installed first, before any kit or client module links, so the returned-capability
+// worlds that lift the client's purchase hold reach the test double rather than the shipped hold constant.
+import '../../dacs-client/test/helpers/tp1-node-fixture.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
