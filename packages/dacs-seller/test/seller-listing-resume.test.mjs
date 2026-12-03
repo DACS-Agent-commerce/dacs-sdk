@@ -109,7 +109,7 @@ test('a retained Listing whose dispatch history is unavailable refuses the expli
 
 test('in policy approval mode, a Listing CREATE withheld by a re-applied purchase hold is sent once by the explicit Listing resume: its restored confirmation passes once the policy is asked again for those exact bytes', async (t) => {
   const { w, retained, start, approvals } = await withheldListing(t, { policy: true });
-  assert.deepEqual(approvals, { asks: 1, confirmed: 0 }, 'the publication asked the policy once and confirmed through it nothing');
+  assert.deepEqual(approvals, { asks: 1, confirmed: 0, decisions: 1 }, 'the publication asked the operator once, which was recorded, and confirmed through the policy nothing');
   const outcome = await w.resume();
   assertSentOnce(w, outcome, { retained, before: start, approvals, confirms: start.confirmTx });
 });
@@ -274,7 +274,7 @@ async function isolatedListing({ eligibility = async () => ({ status: 'earlier-p
   w.controls.approveRecorded = async (recorded) => {
     asked.push(recorded);
     return declined ? { answer: { success: false, error: { code: 'approval_denied', message: 'TEST the operator declined' } } }
-      : { approval: Object.freeze({ requestText: JSON.stringify(recorded), approvalHash: 'TEST-new-approval', revision: () => 'TEST-new-approval', release: async () => { released.push(recorded); } }) };
+      : { approval: Object.freeze({ requestText: JSON.stringify(recorded), approvalHash: 'TEST-new-approval', revision: () => 'TEST-new-approval', release: async () => { released.push(recorded); }, finish: async () => {} }) };
   };
   return { w, reached, logicalAddress, intentKey, intent, signed, resume, snapshot, asked, released, request };
 }

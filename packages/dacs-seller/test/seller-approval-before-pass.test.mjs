@@ -7,7 +7,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
-import { inWalletPass, jsonResponse, ok, privateDataDirectory, replayNode, replyTo, settlingApproval, spyTransactionSignatures, T0 } from './helpers/seller-node-wallet-world.mjs';
+import { inWalletPass, jsonResponse, ok, privateDataDirectory, replayNode, replyTo, settlingApproval, spyTransactionSignatures, T0, writesOf } from './helpers/seller-node-wallet-world.mjs';
 import { approvalLedgerLines, forkUntilKilled, manualApprovalFor, walletSessionWorld } from './helpers/seller-wallet-session-world.mjs';
 
 // Imported after the world helpers, which install the client's purchase-admission hook first.
@@ -144,6 +144,23 @@ test('an approval is used once by its own publication\'s request: another job\'s
   assert.match(refusedEarly.text ?? '', /nonce lane changed during CREATE reservation/, refusedEarly.text);
   assert.equal(early.holds.length, 1, 'the publication was given one hold');
   await assertHoldEnded(early, early.holds[0], 'a publication that refused before its pass');
+});
+
+test('a hold finished for a pass that sent without using it settles its approval from that pass\'s proof: spent for an included write, still held for no proof, released when released unused, and settled once', async (t) => {
+  const included = { disposition: 'included', receipt: { hash: 'TEST-hash' } };
+  for (const [label, end, expected] of [['included', (hold) => hold.finish({ data: { writeProof: included } }), ['spent']], ['no proof', (hold) => hold.finish({ data: { writeProof: undefined } }), ['unknown']],
+    ['released unused', (hold) => hold.release(), ['released']]]) {
+    const approve = settlingApproval();
+    const w = await listingWorld(t, { approve });
+    const wallet = w.session.walletFactory({ anchorJournal: w.session.artifactJournal });
+    const { approval } = await wallet.approveAhead(await agreementRequest({ session: { wallet }, node: w.world.node }, { jobId: '01M5YKPJG0248H248H248H248H' }));
+    assert.equal(typeof approval?.finish, 'function', `${label}: the decision gave a hold`);
+    await end(approval);
+    await approval.finish({ data: { writeProof: included } });
+    await approval.release();
+    assert.deepEqual(writesOf(approve).map(({ outcome }) => outcome), expected, `${label}: the approval was settled once`);
+    assert.equal(approval.revision(), null, `${label}: the hold is ended`);
+  }
 });
 
 test('a shutdown that ends the approval before the pass leaves the intent askable as closing and signs nothing', async (t) => {
