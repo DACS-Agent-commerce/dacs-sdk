@@ -8,7 +8,7 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
   'src/cli/init.mjs': { effect: {}, pure: ['readConfigBytes', 'readStoredIdentity', 'runInit'] },
   'src/cli/listing-history-scan.mjs': { effect: {}, pure: ['createListingHistoryScanner', 'scanListingHistory'] },
   'src/cli/listing-publication-record.mjs': { effect: {}, pure: ['isListingBody', 'listingRefusal', 'publishListingStage', 'readListingPublication', 'syncListingStages', 'validateListingStageRecord'] },
-  'src/cli/listing-publish.mjs': { effect: { runListingPublish: ['runListingPublish'] }, pure: [] },
+  'src/cli/listing-publish.mjs': { effect: { runListingPublish: ['runListingPublish'] }, pure: ['assertTp1ListingTerms'] },
   'src/cli/main.mjs': { effect: {}, pure: ['main', 'parseCliArguments'] },
   'src/cli/node-identity.mjs': { effect: {}, pure: ['deriveWalletIdentity', 'generateWalletMnemonic', 'validateMnemonic'] },
   // The retained Listing CREATE is sent only inside a pass of the guarded effect boundary; the other pieces read or build values.

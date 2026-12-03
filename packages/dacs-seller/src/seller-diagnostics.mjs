@@ -22,6 +22,7 @@ const DIAGNOSTIC_CODES = new Set([
   // The Listing publication command and its records (cli/listing-publish.mjs), and the effect history it reads.
   'seller_state_locked', 'listing_publication_unconfirmed', 'listing_already_published', 'listing_records_disagree', 'listing_stage_conflict',
   'listing_durability_failed', 'listing_publication_unresolved', 'eb_history_unavailable', 'eb_persist_failed',
+  'listing_terms_differ_from_attempt', 'listing_pin_capacity',
   // The revocation proof verifier's verdict on a node's storage proof of an authenticated marker (node-chain-readers.mjs).
   'revocation_proof_present', 'revocation_proof_unproven',
 ]);

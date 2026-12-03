@@ -24,7 +24,9 @@ const { identityDouble } = await import('./helpers/init-identity-fixture.mjs');
 const { anchorFixture } = await import('./helpers/anchor-isolated-fixture.mjs');
 const { publishListingStage, readListingPublication, validateListingStageRecord } = await import('../src/cli/listing-publication-record.mjs');
 const { scanListingHistory } = await import('../src/cli/listing-history-scan.mjs');
-const { runListingPublish } = await import('../src/cli/listing-publish.mjs');
+const { assertTp1ListingTerms, runListingPublish } = await import('../src/cli/listing-publish.mjs');
+const { logicalListingAddress } = await import('../src/dacs/listing.mjs');
+const { listingTermsFromConfig } = await import('../src/cli/config.mjs');
 const { main } = await import('../src/cli/main.mjs');
 const { authenticatedListingReadback, signedListingValid } = await import('../src/devnet-demo/listing.mjs');
 const { createPassiveListingReader } = await import('../src/devnet-demo/passive-listing-reader.mjs');
@@ -843,4 +845,103 @@ test('a history-unavailable refusal reaches stderr with its detail', (t) => {
   assert.equal(refused.status, 1, refused.stderr);
   assert.equal(refused.stdout, '');
   assert.deepEqual(JSON.parse(refused.stderr), { code: 'listing_publication_unresolved', detail: 'history-unavailable' });
+});
+
+// Every entry of the data directory but seller.json, which these tests rewrite.
+const withoutConfig = (dataDirectory) => directorySnapshot(dataDirectory).filter(([name]) => name !== 'seller.json');
+
+test('each refused public endpoint form (a path, query, fragment, credentials, http, a missing //, a trailing space, a backslash, a doubled slash) and each invalid price in seller.json, an otherwise valid seller.json with an empty listing.title, and the exported term guard refuse their seller_config_invalid field before any read, signature or send; the empty title parses and refuses at the command\'s term guard', async (t) => {
+  const w = await publishWorld(t, { holds: false });
+  const before = withoutConfig(w.dataDirectory);
+  const endpoints = ['https://seller.example.invalid/path', 'https://seller.example.invalid?a=1', 'https://seller.example.invalid#f', 'https://user@seller.example.invalid',
+    'http://seller.example.invalid', 'https:seller.example.invalid', 'https://seller.example.invalid ', 'https://seller\\example.invalid', 'https://seller.example.invalid//'];
+  const vectors = [...endpoints.map((publicOrigin) => [{ ...w.config, publicOrigin }, 'publicOrigin']),
+    ...['0', '-1', 'TEST', '1e400'].map((priceDem) => [{ ...w.config, listing: { ...w.config.listing, priceDem } }, 'listing.priceDem']),
+    [{ ...w.config, listing: { ...w.config.listing, title: '' } }, 'listing.title']];
+  for (const [config, field] of vectors) {
+    writeConfig(w.dataDirectory, config);
+    const { stdout, error } = await publish(w);
+    assert.deepEqual({ code: error?.code, field: error?.field }, { code: 'seller_config_invalid', field }, JSON.stringify([config.publicOrigin, config.listing.priceDem]));
+    assert.equal(stdout, '');
+  }
+  assert.deepEqual(w.node.calls, [], 'every refusal came before the history scan and any readback');
+  assert.deepEqual(withoutConfig(w.dataDirectory), before, 'no stage, journal or effect history was written');
+  assertSentNothing(w);
+  const terms = (changes) => ({ ...listingTermsFromConfig(w.config, seller.claim), ...changes });
+  assert.doesNotThrow(() => assertTp1ListingTerms(terms({})));
+  for (const [changes, field] of [[{ publicEndpoint: 'https://seller.example.invalid/' }, 'publicOrigin'], [{ publicEndpoint: 'http://seller.example.invalid' }, 'publicOrigin'],
+    [{ publicEndpoint: 'not a URL' }, 'publicOrigin'], [{ priceDem: '0' }, 'listing.priceDem'], [{ priceDem: '9'.repeat(30) }, 'listing.priceDem'],
+    [{ title: '' }, 'listing.title'], [{ title: 'a'.repeat(201) }, 'listing.title']]) {
+    assert.throws(() => assertTp1ListingTerms(terms(changes)), { code: 'seller_config_invalid', field }, JSON.stringify(changes));
+  }
+});
+
+test('a stage-1 intent written with publishListingStage and reloaded through readListingPublication whose terms.seller differs from the opened key\'s claim is refused seller_key_claim_mismatch before any signature', async (t) => {
+  const w = await publishWorld(t);
+  await publishListingStage(w.dataDirectory, LISTING_ID, 1, { ...w.built.intent, terms: { ...w.built.intent.terms, seller: buyer.claim } });
+  const before = directorySnapshot(w.dataDirectory);
+  const { stdout, error } = await publish(w);
+  assert.equal(error?.code, 'seller_key_claim_mismatch');
+  assert.equal(stdout, '');
+  assert.deepEqual(directorySnapshot(w.dataDirectory), before, 'the attempt was kept as it is');
+  assert.deepEqual(w.node.calls, []);
+  assertSentNothing(w);
+});
+
+test('the reachable listing publish command under the state lock reads 32 valid retained stage-5 pins and refuses a distinct new Listing with listing_pin_capacity before any intent or signature; repeating a pin already in the set remains allowed, and an unreadable pin view fails closed', async (t) => {
+  const w = await publishWorld(t);
+  await storeAdopted(w);
+  for (let index = 0; index < 31; index += 1) {
+    const listingId = `TEST-pin-${index}`, { listing } = signedListing({ ...w.config, listing: { ...w.config.listing, listingId } });
+    await publishListingStage(w.dataDirectory, listingId, 5, { origin: 'adopted', listing, logicalAddress: logicalListingAddress(listing), listingVersion: 1,
+      reference: { nativeAddress: `0x${sha256Hex(listingId)}`, transactionRef: { value: sha256Hex(`TEST ${listingId}`) } }, signedProjection: null, contentHash: contentHash(listing), observedAt: 0 });
+  }
+  const repeat = await publish(w);
+  assert.equal(repeat.error, null, repeat.error?.stack);
+  assert.equal(repeat.stdout, report(w.logicalAddress), 'the 32nd pin, already published, is read back again');
+
+  writeConfig(w.dataDirectory, { ...w.config, listing: { ...w.config.listing, listingId: 'TEST-new' } });
+  w.node.scanRows = [];
+  const before = withoutConfig(w.dataDirectory);
+  const full = await publish(w);
+  assert.equal(full.error?.code, 'listing_pin_capacity');
+  assert.ok(w.node.calls.includes('searchStoragePrograms'), 'the capacity is checked once the complete history shows a new Listing');
+  assert.deepEqual(withoutConfig(w.dataDirectory), before, 'no intent was written');
+  assertSentNothing(w);
+
+  rmSync(join(w.dataDirectory, 'listing', 'TEST-pin-0'), { recursive: true });
+  assert.equal((await publish(w)).error?.code, 'listing_publication_unresolved', 'with a free pin the new Listing reaches the unfinished-publication stop');
+  writeFileSync(join(w.dataDirectory, 'listing', 'TEST-not-a-directory'), '', { mode: 0o600 });
+  const unreadable = await publish(w);
+  assert.deepEqual({ code: unreadable.error?.code, detail: unreadable.error?.detail }, { code: 'listing_publication_unresolved', detail: 'history-unavailable' });
+});
+
+test('each represented term changed after a stage-5 publication from local stages is refused listing_already_published before any read, and a term changed during an unfinished attempt is refused listing_terms_differ_from_attempt without changing the attempt, also through the real dispatcher\'s refusal report', async (t) => {
+  const w = await publishWorld(t);
+  await storeLocalStages(w);
+  const changes = { title: 'TEST other', description: 'TEST other', displayName: 'TEST other', category: 'test.other', tags: ['other'], priceDem: '2', deadlineSecAfterCommit: 60 };
+  for (const config of [...Object.entries(changes).map(([key, value]) => ({ ...w.config, listing: { ...w.config.listing, [key]: value } })),
+    { ...w.config, publicOrigin: 'https://other.example.invalid' }]) {
+    writeConfig(w.dataDirectory, config);
+    const { error } = await publish(w);
+    assert.equal(error?.code, 'listing_already_published', JSON.stringify(config.listing));
+  }
+  assert.deepEqual(w.node.calls, [], 'the terms are compared before any read');
+
+  const attempt = await publishWorld(t);
+  const { built } = attempt;
+  await publishListingStage(attempt.dataDirectory, LISTING_ID, 1, built.intent);
+  await publishListingStage(attempt.dataDirectory, LISTING_ID, 2, { presentationSignature: built.presentationSignature });
+  await publishListingStage(attempt.dataDirectory, LISTING_ID, 3, { draft: built.draft });
+  await publishListingStage(attempt.dataDirectory, LISTING_ID, 4, { signature: built.signature });
+  writeConfig(attempt.dataDirectory, { ...attempt.config, listing: { ...attempt.config.listing, title: 'TEST changed' } });
+  const before = directorySnapshot(attempt.dataDirectory);
+  const { stdout, error } = await publish(attempt);
+  assert.equal(error?.code, 'listing_terms_differ_from_attempt');
+  assert.equal(stdout, '');
+  assert.deepEqual(directorySnapshot(attempt.dataDirectory), before, 'the attempt was not changed or replaced');
+  const reported = await dispatchPublish(attempt);
+  assert.deepEqual({ status: reported.status, report: JSON.parse(reported.stderr) }, { status: 1, report: { code: 'listing_terms_differ_from_attempt' } });
+  assert.deepEqual(attempt.node.calls, []);
+  assertSentNothing(attempt);
 });
