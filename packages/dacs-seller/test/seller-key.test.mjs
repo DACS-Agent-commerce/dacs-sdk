@@ -281,10 +281,10 @@ test('two concurrent opens of one key file each zero-fill their own copies, and 
   reopened.close();
 });
 
-test('no shipped module calls openSellerKey at this head', () => {
+test('only the Listing publication effects open the seller key', () => {
   const callers = readdirSync(sourceDirectory, { recursive: true }).filter((name) => name.endsWith('.mjs') && name !== 'seller-key.mjs')
     .filter((name) => readFileSync(join(sourceDirectory, name), 'utf8').includes('openSellerKey'));
-  assert.deepEqual(callers, []);
+  assert.deepEqual(callers, [join('cli', 'listing-publish-effects.mjs')]);
 });
 
 test('a signer opened while admitted signs once (control); after a re-hold the same retained capability refuses kit_operation_guard_off with zero signer calls', async (t) => {
