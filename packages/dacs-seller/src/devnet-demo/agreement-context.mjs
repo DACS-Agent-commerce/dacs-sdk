@@ -327,6 +327,8 @@ export function createDevnetDemoAgreementContextProvider({anchor,wallet,listing,
   const sellerPresentedBy=listing.seller.identity.presentedBy;
   const ownTerms=t=>Boolean((!orchestrator||purchaseSupport(listing).supported)&&t?.listingPin&&t.price&&same(t.listingPin,listingPin(listing))&&t.seller===wallet.claim&&t.payee===addressForClaim(wallet.claim)&&same(t.price,purchaseSupport(listing).price));
   const contexts=new Map(),invocations=[],vets=new Map(),running=new Map(),drops=new Set(),releasing=new Map();
+  // The explicit Vet resumes running now, by job id; a release or sweep of the job revokes them (evict).
+  const resumes=new Map();
   const rememberInvocation=value=>{invocations.push(value);if(invocations.length>INVOCATION_DIAGNOSTIC_LIMIT)invocations.shift();};
   const verifier={isSignerAuthorized:(_artifact,signature)=>signature.signer===wallet.claim,resolvePublicKey:(signature)=>signature.signer===wallet.claim?signature.signer:null,verify:({signedBytes,signature})=>verifyComponent({signedBytes,signature})};
   // This profile admits a parsed single-claim bundle before Vet and invokes no
@@ -1189,28 +1191,37 @@ export function createDevnetDemoAgreementContextProvider({anchor,wallet,listing,
   // answers null (the proof unused) for the counterparty mode, a row that is not admissible or a job with no withheld Vet. Before
   // `admitResume` uses the proof it requires the route's `expectedAgreementHash` to be this scope's hash and the row to bind this
   // request (explicit_resume_mismatch), then the job's effect authority and its Vet pass. It then sends the retained CREATE once
-  // (runExplicitResume, anchor.resumeRetained) and waits for its inclusion; refusals reject as the resume answers.
+  // (runExplicitResume, anchor.resumeRetained) and waits for its inclusion; refusals reject as the resume answers. Like the job's
+  // own Vet producer, the resume holds only the admission it started under: a release or sweep of the job that is running as it
+  // starts, or begins before it ends, makes each later check refuse, the reopen's last check before its broadcast included.
   async function resumeWithheldVet({scope,buyerIdentityBundle},{writable,admitResume,expectedAgreementHash}={}){
     assertKitOperationAdmitted('agreementContextProvider.resumeWithheldVet');
     if(!orchestrator)return null;
     validate(scope);assertAccess(buyerIdentityBundle.presentedBy);
     if(typeof writable!=='function'||typeof admitResume!=='function')throw new TypeError('a Vet resume needs the attempt\'s writable check and the request\'s resume');
-    const row=await state.read(scope.jobId);
-    if(!row?.binding||!row.lifecycle||!admissible(row,ticketFor(row,scope.generatedAt)))return null;
-    const [candidate]=(await anchor.withheldCreates({jobId:scope.jobId})).filter(withheld=>withheld.artifactKind==='CompositeVerificationRecord');
-    if(!candidate)return null;
-    const job={jobId:scope.jobId,incarnation:row.lifecycle.incarnation,binding:bindingFor(scope,buyerIdentityBundle),open:writable};
-    const {currentAuthorization}=vetCreatePass(job);
-    const check=()=>{
-      if(expectedAgreementHash!==sellerContextScopeHash(scope)||!same(row.binding,job.binding))fail('explicit_resume_mismatch','the resume names another context scope than the admitted one; nothing was sent');
-      return authorizeEffect(job);
-    };
-    return runExplicitResume({check,currentAuthorization,admit:admitResume,resume:(action)=>anchor.resumeRetained({logicalAddress:candidate.logicalAddress,
-      artifactKind:'CompositeVerificationRecord',explicit:action,expectedAgreementHash,currentAuthorization,awaitInclusion:true,authorize:()=>authorizeEffect(job)})});
+    const ending=releasing.has(scope.jobId)||drops.has(scope.jobId);
+    const job={jobId:scope.jobId,generatedAt:scope.generatedAt,binding:bindingFor(scope,buyerIdentityBundle),open:ending?()=>false:writable};
+    const live=resumes.get(job.jobId)??new Set();resumes.set(job.jobId,live.add(job));
+    try{
+      const row=await state.read(scope.jobId);
+      if(!row?.binding||!row.lifecycle||!admissible(row,ticketFor(row,scope.generatedAt)))return null;
+      const [candidate]=(await anchor.withheldCreates({jobId:scope.jobId})).filter(withheld=>withheld.artifactKind==='CompositeVerificationRecord');
+      if(!candidate)return null;
+      job.incarnation=row.lifecycle.incarnation;
+      const {currentAuthorization}=vetCreatePass(job);
+      const check=()=>{
+        if(expectedAgreementHash!==sellerContextScopeHash(scope)||!same(row.binding,job.binding))fail('explicit_resume_mismatch','the resume names another context scope than the admitted one; nothing was sent');
+        return authorizeEffect(job);
+      };
+      return await runExplicitResume({check,currentAuthorization,admit:admitResume,resume:(action)=>anchor.resumeRetained({logicalAddress:candidate.logicalAddress,
+        artifactKind:'CompositeVerificationRecord',explicit:action,expectedAgreementHash,currentAuthorization,awaitInclusion:true,authorize:()=>authorizeEffect(job)})});
+    }finally{live.delete(job);if(live.size===0&&resumes.get(job.jobId)===live)resumes.delete(job.jobId);}
   }
   const logged=(operation,jobId)=>()=>log(`party-vet-store: ${JSON.stringify(sellerDiagnostic('party_vet_store_failed',{jobId,operation}))}\n`);
   function evict(jobId,generatedAt){
     const job=vets.get(jobId);if(job){if(generatedAt===null)job.open=()=>false;job.evicted=true;if(!job.running||job.finished)forget(job);}
+    // A Vet resume is revoked when its job ends or another of the job's requests is selected.
+    for(const resume of resumes.get(jobId)??[])if(generatedAt!==resume.generatedAt)resume.open=()=>false;
     for(const [key,entry] of contexts)if(entry.input.jobId===jobId&&entry.input.generatedAt!==generatedAt)contexts.delete(key);
   }
   // A signature can be lost with no anchor intent to show for it: the signer
