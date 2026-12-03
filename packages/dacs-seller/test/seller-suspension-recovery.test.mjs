@@ -16,7 +16,7 @@ const { ebWorld, flush, gate } = await import('./helpers/effect-boundary-fixture
 const { testRunCreate } = await import('./helpers/agent-signing.mjs');
 const { suspensionLines } = await import('./helpers/suspension-world.mjs');
 const { signSdkCreate } = await import('./helpers/anchor-isolated-fixture.mjs');
-const { RETAINED_JOB, countedRunCreate, pendingCreate, recoveryHost } = await import('./helpers/retained-create-recovery.mjs');
+const { RETAINED_JOB, closableStopCheck, countedRunCreate, pendingCreate, recoveryHost } =await import('./helpers/retained-create-recovery.mjs');
 
 const SUSPENDED = { code: 'seller_stopped', cause: 'operation_suspended' };
 const REQUEST_HASH = 'c'.repeat(64);
@@ -191,6 +191,81 @@ test('a stop observed before a recovery pass records its recovery id and keeps i
   }
   await controls.restart();
   assert.deepEqual([await suspensionState(controls.directory), lines.length], [[], 1], 'the controls recorded and logged nothing');
+});
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+// The suspension rows of `directory` once `count` are written, at most `ms` of real time (the write is file I/O, so event-loop turns do not bound it).
+async function rowsWithin(directory, count, ms = 5000) {
+  const end = Date.now() + ms;
+  for (;;) {
+    const rows = await suspensionRows(directory);
+    if (rows.length >= count || Date.now() > end) return rows;
+    await sleep(20);
+  }
+}
+
+test('a graceful close before a recovery pass records nothing and its resend is made after one clean restart, while KILL, a failed check and the guard switched off are still recorded', async (t) => {
+  t.after(() => guard.setKitOperationGuardForTest('testnet-tp1'));
+  const lines = suspensionLines(t);
+  // The hook alone, over a real boundary whose stop check answers a graceful close: nothing is queued, and an id or cause the
+  // boundary refuses still throws first.
+  const e = await ebWorld(t);
+  e.control.shutdownOnly = () => true;
+  const { boundary } = e.build();
+  const { runCreate } = testRunCreate({ effectBoundary: boundary });
+  for (const cause of ['seller_stopped', 'writes_stopped']) {
+    assert.equal(runCreate.recordStoppedBeforePass({ operationId: `demo/recovery/TEST-close-${cause}`, cause }), undefined, cause);
+  }
+  assert.throws(() => runCreate.recordStoppedBeforePass({ operationId: '', cause: 'seller_stopped' }), { code: 'eb_operation_invalid' });
+  assert.throws(() => runCreate.recordStoppedBeforePass({ operationId: 'demo/recovery/TEST-close', cause: 'operation_suspended' }), { code: 'eb_operation_invalid' });
+  await boundary.withFence(e.op({ operationId: 'op-after', lane: 'lane-after' }), async () => {});
+  assert.deepEqual([await suspensionState(e.dataDirectory), lines], [[], []], 'the close was not recorded, and nothing was logged');
+  // A cause that is not a close is recorded under the same flag.
+  for (const cause of ['stop_check_failed', 'stop_check_invalid', 'stop_check_timeout', 'kit_operation_guard_off']) {
+    runCreate.recordStoppedBeforePass({ operationId: `demo/recovery/TEST-${cause}`, cause });
+  }
+  await boundary.withFence(e.op({ operationId: 'op-last', lane: 'lane-last' }), async () => {});
+  assert.deepEqual((await suspensionRows(e.dataDirectory)).map(([id, state, cause]) => [id, state, cause]),
+    ['kit_operation_guard_off', 'stop_check_failed', 'stop_check_invalid', 'stop_check_timeout'].map((cause) => [`demo/recovery/TEST-${cause}`, 'suspended', cause]));
+
+  // The anchor's first stop check under a graceful close: the read answers its readback with no caller check and no kit pass,
+  // records nothing, and after the flag is cleared and one clean restart the retained CREATE is resent once.
+  let asked = 0;
+  const first = await recoveryHost(t, { stopCheck: closableStopCheck });
+  const p = await retainedOver(t, first);
+  first.isStopped.close();
+  assert.equal(typeof (await p.read(async () => { asked += 1; return true; })).status, 'string', 'the read under the close answers its readback');
+  assert.deepEqual([asked, p.counts.runCreates], [0, 0], 'no caller check and no kit pass');
+  await sleep(300);
+  assert.deepEqual(await suspensionRows(first.directory), [], 'the close left no suspension');
+  first.isStopped.reopen();
+  await first.restart();
+  await p.read();
+  assert.deepEqual([p.counts.recoveries, p.resends.length, p.recoveryRow()?.stage], [1, 1, 'issued'], 'the one resend is made after the restart');
+  assert.deepEqual(p.resends[0], p.signed.signedTransaction, 'it sent the retained bytes');
+  // The second stop check, right after the caller's check: the same.
+  const second = await recoveryHost(t, { stopCheck: closableStopCheck });
+  const q = await retainedOver(t, second);
+  assert.equal(typeof (await q.read(async () => { asked += 1; second.isStopped.close(); return true; })).status, 'string');
+  assert.equal(q.counts.runCreates, 0, 'the close was seen before the pass');
+  await sleep(300);
+  assert.deepEqual([await suspensionRows(second.directory), q.recoveryRow()], [[], null]);
+  second.isStopped.reopen();
+  await second.restart();
+  await q.read();
+  assert.deepEqual([q.counts.recoveries, q.resends.length, q.recoveryRow()?.stage], [1, 1, 'issued'], 'the second check\'s close did not hold the resend');
+  // KILL present with the flag set is not a graceful close: it is recorded, and removing KILL, clearing the flag and a restart resend nothing.
+  const both = await recoveryHost(t, { stopCheck: closableStopCheck });
+  const r = await retainedOver(t, both);
+  both.isStopped.close();
+  both.createKill();
+  await r.read();
+  assert.deepEqual(await rowsWithin(both.directory, 1), [[`demo/recovery/${r.signed.hash}`, 'suspended', 'seller_stopped', 'EB1', true]]);
+  both.removeKill();
+  both.isStopped.reopen();
+  await both.restart();
+  await r.read();
+  assert.deepEqual([r.counts.recoveries, r.resends.length, r.recoveryRow()], [0, 0, null], 'KILL\'s record holds the resend');
 });
 
 const PAYMENT_RAIL = 'demos-native:DEM', PAYMENT_PHASE = 2;

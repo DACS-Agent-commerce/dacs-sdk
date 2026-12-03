@@ -1750,7 +1750,7 @@ async function contextAbortedMidEffect(t) {
   } });
   const host = await f.start({ demDeliveryContext: provider(true) }), client = await f.buyerFor(host);
   const issued = await client.challenge(JOB);
-  const request = client.post(PATHS.context, await client.signContext(JOB, issued.body.sessionNonce));
+  const signed = await client.signContext(JOB, issued.body.sessionNonce), request = client.post(PATHS.context, signed);
   await Promise.race([parked.promise, request.then((ended) => { throw new Error(`TEST the request ended first: ${ended.status} ${ended.text}`); })]);
   const closed = await host.close({ deadlineMs: 60_000 });
   const timers = [], setIntervalReal = globalThis.setInterval;
@@ -1759,7 +1759,7 @@ async function contextAbortedMidEffect(t) {
     const started = await f.start({ demDeliveryContext: provider(false), ...changes });
     return { host: started, sweep: async () => { timers.findLast(({ ms }) => ms === SWEEP_INTERVAL_MS).callback(); for (let turn = 0; turn < 20; turn++) await flush(); } };
   };
-  return { f, closed, answer: await request, applied, restart, rows: () => storeRows(f, 'SELECT state FROM kit_reservations'), state: () => storeRows(f, ADMISSION_STATE, JOB)[0]?.state };
+  return { f, closed, signed, answer: await request, applied, restart, rows: () => storeRows(f, 'SELECT state FROM kit_reservations'), state: () => storeRows(f, ADMISSION_STATE, JOB)[0]?.state };
 }
 
 test('a context request whose provider applied its write and parks cooperatively is aborted by a deadline close and answered uncertain; after one restart its row keeps its hold and the startup sweep, the first sweep and a sweep after the wire lease lapsed apply no second effect', async (t) => {
@@ -1768,13 +1768,20 @@ test('a context request whose provider applied its write and parks cooperatively
   assert.deepEqual([w.answer.status, w.answer.signed, w.answer.body.error], [503, true, 'operation_uncertain'], `the aborted request is answered uncertain: ${w.answer.text}`);
   assert.equal(events.at(-1), 'release:state-lock', 'the lock is released last');
   assert.deepEqual([w.applied.length, w.state(), w.rows()], [1, 'compensating', [{ state: 'new' }]], 'the effect was applied once and its row keeps the hold');
-  const restarted = await w.restart();
+  const restarted = await w.restart(), resend = async () => {
+    const answer = await (await w.f.buyerFor(restarted.host)).post(PATHS.context, w.signed);
+    return [answer.status, answer.signed, answer.body.error];
+  };
   assert.deepEqual([w.applied.length, w.state()], [1, 'compensating'], 'the startup sweep applies no second effect and releases nothing it cannot prove');
+  // The host reads its authority from the job's own row, which the aborted request ended, so the same signed request is refused (the base's answer).
+  assert.deepEqual(await resend(), [500, false, 'tp1_participant_profile_mismatch'], 'the same signed request, resent before the wire lease lapsed, is refused');
   await restarted.sweep();
   assert.deepEqual([w.applied.length, w.state(), w.rows()], [1, 'compensating', [{ state: 'new' }]], 'the first sweep after the restart');
   w.f.advance(WIRE_LEASE_MS);
   await restarted.sweep();
   assert.deepEqual([w.applied.length, w.state(), w.rows()], [1, 'compensating', [{ state: 'new' }]], 'a sweep once the wire lease has lapsed keeps the hold and applies no second effect');
+  assert.deepEqual(await resend(), [500, false, 'tp1_participant_profile_mismatch'], 'and so is the same signed request resent after it lapsed');
+  assert.deepEqual([w.applied.length, w.state()], [1, 'compensating'], 'neither resend applied a second effect');
 });
 
 test('a native readback the sweep parked cooperatively is aborted through the lease signal by close({ deadlineMs }), which settles before its deadline, counts the readback uncertain, keeps the row\'s hold and releases the lock last', async (t) => {
