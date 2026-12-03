@@ -83,6 +83,28 @@ test('a buyer endpoint or transport authority differing from the verified Agreem
   }
 });
 
+test('a buyer binding differing from the verified Agreement in any member, publication declarations and binding identity included, refuses purchase before any payment effect', async (t) => {
+  const SETTLEMENT = { policy: 'dacs-native-settlement-publication/v1', artifactKind: 'SettlementEvidence', phase: 'pay-dem', railId: 'demos-native:DEM', phaseIndex: 2, authority: 'TEST-buyer-settlement' };
+  const verified = await resolvedBindings({ ...BUYER_BINDING, settlementPublication: SETTLEMENT });
+  assert.deepEqual(await purchaseAnswers(verified), [null, null, null, null], 'the verified binding with its publication passes');
+  const projected = verified.sourceBinding;
+  for (const [label, changed] of [
+    ['a changed publication authority', { ...projected, settlementPublication: { ...SETTLEMENT, authority: 'TEST-another-settlement' } }],
+    ['a changed publication member', { ...projected, settlementPublication: { ...SETTLEMENT, phaseIndex: 3 } }],
+    ['a dropped publication', without(projected, 'settlementPublication')],
+    ['an added publication', { ...projected, deliveryPublication: { ...SETTLEMENT, artifactKind: 'Deliverable' } }],
+    ['another binding source', { ...projected, source: 'devnet-agreement-transport/v2' }],
+    ['another binding id', { ...projected, bindingId: 'e'.repeat(64) }],
+  ]) {
+    const bindings = { sourceBinding: changed, verifiedAgreementBinding: verified.verifiedAgreementBinding };
+    assert.deepEqual(await purchaseAnswers(bindings), ALL_PURCHASE, label);
+    assert.deepEqual(await approverDecision(t, () => openPurchase(bindings), requestFor({ artifactKind: 'FinalityCommitmentRecord' })), REFUSED, label);
+    assert.deepEqual(await approverDecision(t, () => paidPurchase(bindings), requestFor()), REFUSED, `${label}, paid`);
+  }
+  const unverified = { sourceBinding: projected, verifiedAgreementBinding: null };
+  assert.deepEqual(await purchaseAnswers(unverified), ALL_PURCHASE, 'no verified binding');
+});
+
 test('a shared chain tuple mismatch on either the seller write or buyer Agreement refuses before payment', async (t) => {
   const verified = await resolvedBindings(BUYER_BINDING);
   for (const key of TUPLE) {
