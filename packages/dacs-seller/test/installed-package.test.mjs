@@ -11,6 +11,7 @@ import { isBuiltin } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, relative } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { parse } from 'yaml';
 
 const root = fileURLToPath(new URL('../../../', import.meta.url));
 // The unshipped guard loader (K11 fixture bypass); the packed archive never carries it.
@@ -25,6 +26,7 @@ const ADDED_HELPERS = ['src/dacs/process-lease.mjs', 'src/devnet-demo/approval-l
 // Operator-side sources that need the operator's wallet, journal or custody.
 const NOT_SHIPPED = ['src/devnet-demo/operator-custody.mjs', 'src/devnet-demo/seller-issuance.mjs'];
 const SELLER_BIN = 'bin/dacs-seller.mjs';
+const TEMPLATES = ['templates/Caddyfile', 'templates/dacs-seller.service'];
 const DOCUMENTS = ['ADMISSION.md', 'LICENSE', 'PROFILE.json', 'README.md', 'SOURCES.md', 'package.json',
   ...['deployer-public-key.json', 'deployment-record.json', 'deployment.sha256', 'rail-record.json', 'rail.sha256', 'steward-public-key.json'].map((name) => `vectors/testnet-records/${name}`)];
 const PUBLIC_API = ['SellerAgentError', 'agreementInput', 'attachIdentityPresentation', 'attachListingSignature', 'buildListingDraft', 'buildUnsignedIdentityBundle',
@@ -83,12 +85,21 @@ function readmeLoaderOptions(app, work, loaderOptions) {
   return `${loaderOptions} --import=${pathToFileURL(registerCapture).href}`;
 }
 
-test('every executable seller test has one complete CLI and CI entry',()=>{
- const actual=readdirSync(join(packageDirectory,'test')).filter(name=>name.endsWith('.test.mjs')).sort();
- const listed=JSON.parse(execFileSync(process.execPath,['scripts/run-seller-tests.mjs','--list'],{cwd:root,encoding:'utf8'}));
+test('the seller test registry has two entries: every test/*.test.mjs is in seller:test, every test/templates/*.test.mjs is in seller:templates-test, CI runs each exactly once, and the template entry runs only in the seller-templates job',()=>{
+ const testFiles=dir=>readdirSync(join(packageDirectory,dir)).filter(name=>name.endsWith('.test.mjs')).sort();
+ const list=script=>JSON.parse(execFileSync(process.execPath,[script,'--list'],{cwd:root,encoding:'utf8'}));
+ const actual=testFiles('test'),listed=list('scripts/run-seller-tests.mjs');
  assert.deepEqual(listed,actual);assert.equal(new Set(listed).size,actual.length);assert.ok(listed.includes('seller-wire-client-auth.test.mjs'));
- const script=JSON.parse(readFileSync(join(root,'package.json'),'utf8')).scripts['seller:test'];assert.equal(script,'node scripts/run-seller-tests.mjs');
+ const templateTests=testFiles('test/templates'),templateListed=list('scripts/run-seller-template-tests.mjs');
+ assert.ok(templateTests.length>0);assert.deepEqual(templateListed,templateTests);assert.deepEqual(listed.filter(name=>templateTests.includes(name)),[]);
+ const scripts=JSON.parse(readFileSync(join(root,'package.json'),'utf8')).scripts;
+ assert.equal(scripts['seller:test'],'node scripts/run-seller-tests.mjs');assert.equal(scripts['seller:templates-test'],'node scripts/run-seller-template-tests.mjs');
  const ci=readFileSync(join(root,'.github/workflows/ci.yml'),'utf8');assert.equal((ci.match(/run: npm run seller:test/g)??[]).length,1);assert.doesNotMatch(ci,/run: node[^\n]+packages\/dacs-seller\/test\/\*/);
+ const jobs=parse(ci).jobs,stepsRunning=command=>Object.entries(jobs).flatMap(([id,job])=>(job.steps??[]).filter(step=>(step.run??'').includes(command)).map(step=>({id,job,step})));
+ const [seller,...moreSeller]=stepsRunning('npm run seller:test');assert.deepEqual(moreSeller,[]);assert.equal(seller.id,'build-test');
+ const [templates,...moreTemplates]=stepsRunning('npm run seller:templates-test');assert.deepEqual(moreTemplates,[]);assert.equal(templates.id,'seller-templates');
+ assert.match(templates.step.run,/ --caddy /);assert.doesNotMatch(templates.step.run,/--test-name-pattern/);
+ for(const field of['if','continue-on-error'])assert.equal(Object.hasOwn(templates.step,field)||Object.hasOwn(templates.job,field),false,field);
  assert.equal(existsSync(join(root,'test/seller/standalone.test.ts')),false);
 });
 
@@ -137,7 +148,7 @@ test('operator-custody.mjs stays out of the packed files and no shipped module i
 test('the seller pack ships every source module but the operator ones, and everything each shipped module imports', () => {
   const packed = sellerPackFiles().sort();
   assert.deepEqual(packed.filter((path) => path.startsWith('src/')), shippedModules());
-  assert.deepEqual(packed.filter((path) => !path.startsWith('src/')), [SELLER_BIN, ...DOCUMENTS].sort());
+  assert.deepEqual(packed.filter((path) => !path.startsWith('src/')), [SELLER_BIN, ...TEMPLATES, ...DOCUMENTS].sort());
   for (const file of ADDED_HELPERS) assert.ok(packed.includes(file), `${file} ships`);
   for (const file of NOT_SHIPPED) assert.ok(!packed.includes(file), `${file} is not part of the package`);
   for (const path of packed) assert.doesNotMatch(path, /(?:^|\/)(?:wallet|embedded-wallet|test|port-sources)\/|operator-custody|seller-issuance/, `${path} is a run-time seller module`);
@@ -325,7 +336,7 @@ test('the packed host test passes with the wire buyer helper; the packed seller 
 
   // Exactly the shipped modules, the bin, the governing documents, the manifest, README and LICENSE.
   const packed = sellerPack.files.map((entry) => entry.path).sort();
-  assert.deepEqual(packed, [...shippedModules(), SELLER_BIN, ...DOCUMENTS].sort());
+  assert.deepEqual(packed, [...shippedModules(), SELLER_BIN, ...TEMPLATES, ...DOCUMENTS].sort());
   for (const file of ENTRY_MODULES) assert.ok(packed.includes(file), `${file} is shipped`);
 
   assert.ok(!existsSync(join(app,'node_modules','@kynesyslabs','dacs-seller','test')),'test files are not shipped');
