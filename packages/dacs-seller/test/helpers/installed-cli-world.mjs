@@ -33,8 +33,9 @@ const LISTING_LEAD_MS = 60_000;
 const LISTING_VALIDITY_MS = 7 * 24 * 3600_000;
 const EXPECTED_SIZE_BYTES = 1024;
 const FUNDING_DEM = 1000;
-/** The published test-only enrollment attestation key and the testnet receipt fee ceilings every installed `start` here runs with. */
+/** The published test-only enrollment attestation key (base64url) that every installed `start` here pins. */
 export const FIXTURE_ENROLLMENT_KEY = JSON.parse(readFileSync(new URL('../vectors/enrollment/test-public-key.json', import.meta.url), 'utf8')).trustedNode.publicKey;
+/** The testnet receipt fee ceilings, in OS, that every installed `start` here runs with. */
 export const FIXTURE_START_CEILINGS = Object.freeze({ payFeeCeilingOs: '4000000000', anchorFeeCeilingOs: '4000000000' });
 const LISTENING_LINE = /^listening: (\S+)$/m;
 
@@ -120,7 +121,7 @@ export async function runSellerUserChild({ operation, input, env, mode, dryRun =
  * replacing the file atomically. Resolves `{ configPath, mode: 384, config }` (the public config). Rejects with the child's refusal
  * `code` and `field`: `fixture_start_config_unavailable` (a missing, linked or non-private seller.json, or a failed write),
  * `fixture_start_config_invalid` (a key or ceiling pair outside its form) or the installed parser's own code; the file is then
- * unchanged. `app` and `work` name the install and its work directory, as for the other helpers.
+ * unchanged. An `app` or `work` member is accepted and not read: the child runs the install `loader` was made for.
  */
 export function rewriteSellerStartConfig({ dataDirectory, loader, enrollmentAttestationKey, receiptFeeCeilings }) {
   return runSellerUserChild({ operation: 'writeStartConfig', input: { dataDirectory, enrollmentAttestationKey, receiptFeeCeilings }, env: loader.env,
@@ -220,8 +221,9 @@ export async function startFromUnit({ unitText, app, work, dataDirectory, loader
 /**
  * One close order for a test's fixtures. `defer(close)` adds a closer; after the test, whether it passed, failed an assertion or
  * stopped part way through setup, each added closer runs once, last added first: Caddy stops before the start child it proxies
- * to, the start child before its world is removed, and the world before its node closes. Every closer runs even when one fails; the failures are then thrown together as
- * one AggregateError `TEST-fixture-close-failed`, so a failed close fails the test instead of being lost. Returns `defer`.
+ * to, the start child before its world is removed, and the world before its node closes. Every closer runs even when one fails;
+ * the failures are then thrown together as one AggregateError `TEST-fixture-close-failed`, so a failed close fails the test
+ * instead of being lost. Returns `defer`.
  */
 export function closeInReverse(t) {
   const closers = [];

@@ -1,7 +1,7 @@
 // Unshipped loader for children that run the installed seller package (the prepared consumer's `dacs-seller` bin and the
 // seller-user child): a register file, loaded through NODE_OPTIONS, that admits the installed copy of the kit's operation guard,
 // records every module served substituted, and installs the network trap with only the fixture node's loopback ports admitted
-// and every DNS lookup refused. The child's refused and admitted connections are written to the same transcript as it exits.
+// and every lookup of a name refused. The child's refused and admitted connections are written to the same transcript as it exits.
 // With a fixture deployment record, for `start` children, it also serves the installed node-qualification module pinned to that
 // record and the installed client's purchase hold admitted (cli-fixture-loader-hook.mjs).
 import { existsSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
@@ -12,7 +12,7 @@ import { admittedPurchaseHoldSource, substitutedQualificationSource } from './cl
 const KIT_GUARD_FIXTURE_URL = new URL('./kit-guard-fixture.mjs', import.meta.url).href;
 const NO_NETWORK_TRAP_URL = new URL('./no-network-trap.mjs', import.meta.url).href;
 const TRANSCRIPT_HOOK_URL = new URL('./cli-fixture-transcript-hook.mjs', import.meta.url).href;
-const RECORD_HOOK_URL = new URL('./cli-fixture-loader-hook.mjs', import.meta.url).href;
+const START_HOOK_URL = new URL('./cli-fixture-loader-hook.mjs', import.meta.url).href;
 const INSTALLED_SELLER = ['node_modules', '@kynesyslabs', 'dacs-seller'];
 const INSTALLED_QUALIFICATION = ['src', 'devnet-demo', 'deployment-qualification.mjs'];
 const INSTALLED_PURCHASE_HOLD = ['node_modules', '@kynesyslabs', 'dacs-client', 'src', 'dacs', 'purchase-admission-state.mjs'];
@@ -46,14 +46,14 @@ function startSubstitution(app, { digest, publicKeyHex, paths }) {
     purchaseHoldUrl: checkedModuleUrl(app, INSTALLED_PURCHASE_HOLD, admittedPurchaseHoldSource) };
 }
 
-// The register file's text: guard admission, the fixture record's hook when given, then the recorder (registered last, so it sees
+// The register file's text: guard admission, the start children's hook when there is a fixture record, then the recorder (registered last, so it sees
 // what the other hooks served), then the trap, whose calls are appended to the transcript when the child exits.
-const registerSource = ({ guardUrl, transcriptFile, allowedPorts, recordSubstitution }) => `import { appendFileSync } from 'node:fs';
+const registerSource = ({ guardUrl, transcriptFile, allowedPorts, startHookData }) => `import { appendFileSync } from 'node:fs';
 import { register } from 'node:module';
 import { registerKitGuardFixture } from ${JSON.stringify(KIT_GUARD_FIXTURE_URL)};
 import { installNoNetworkTrap } from ${JSON.stringify(NO_NETWORK_TRAP_URL)};
 registerKitGuardFixture([${JSON.stringify(guardUrl)}]);
-${recordSubstitution === null ? '' : `register(${JSON.stringify(RECORD_HOOK_URL)}, import.meta.url, { data: ${JSON.stringify(recordSubstitution)} });`}
+${startHookData === null ? '' : `register(${JSON.stringify(START_HOOK_URL)}, import.meta.url, { data: ${JSON.stringify(startHookData)} });`}
 register(${JSON.stringify(TRANSCRIPT_HOOK_URL)}, import.meta.url, { data: { transcriptFile: ${JSON.stringify(transcriptFile)} } });
 const trap = installNoNetworkTrap({ allowLoopbackPorts: ${JSON.stringify(allowedPorts)}, trapDns: true });
 process.on('exit', () => {
@@ -74,9 +74,9 @@ process.on('exit', () => {
  */
 export function cliFixtureLoader({ app, work, allowedPorts, nodeCa, fixtureRecord }) {
   const guardUrl = installedGuardUrl(app);
-  const recordSubstitution = fixtureRecord === undefined ? null : startSubstitution(app, fixtureRecord);
+  const startHookData = fixtureRecord === undefined ? null : startSubstitution(app, fixtureRecord);
   const transcriptFile = join(work, 'transcript.jsonl'), registerFile = join(work, 'register-cli-fixture.mjs');
-  writeFileSync(registerFile, registerSource({ guardUrl, transcriptFile, allowedPorts, recordSubstitution }));
+  writeFileSync(registerFile, registerSource({ guardUrl, transcriptFile, allowedPorts, startHookData }));
   const env = { NODE_OPTIONS: `--import=${pathToFileURL(registerFile).href}`, DACS_SELLER_APP: app, ...(nodeCa === undefined ? {} : { NODE_EXTRA_CA_CERTS: nodeCa }) };
   const transcript = () => {
     const lines = existsSync(transcriptFile) ? readFileSync(transcriptFile, 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line)) : [];

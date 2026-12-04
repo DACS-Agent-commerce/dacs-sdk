@@ -413,11 +413,11 @@ test('installed `start` loads the test-only signed record and reaches the HTTPS 
   assert.deepEqual(await started.stop(), { status: 0, signal: null });
   // The start child ran exactly the guard, the record-pinned qualification module and the admitted purchase hold substituted, and
   // connected only to the node's port, looking up nothing but its own listener's IP literal (the trap writes these as it exits).
-  const { moduleSubstitutions, connections } = trusted.loader.transcript();
+  const { moduleSubstitutions, connections } = trusted.loader.transcript(), [{ pid: startPid }] = moduleSubstitutions;
   assert.deepEqual(moduleSubstitutions.map((record) => record.url).sort(),
     [installedGuardUrl(app), installedUrl(app, QUALIFICATION_MODULE), installedUrl(app, PURCHASE_HOLD_MODULE)].sort());
-  assert.equal(new Set(moduleSubstitutions.map((record) => record.pid)).size, 1);
-  assert.deepEqual(new Set(connections.map(({ pid, ...call }) => canonicalize(call))), new Set([canonicalize({ call: 'net.Socket.connect', admitted: true, host: '127.0.0.1', port: portOf(node) }),
+  assert.ok(moduleSubstitutions.every((record) => record.pid === startPid) && connections.every((record) => record.pid === startPid), 'one start child');
+  assert.deepEqual(new Set(connectionsOf(trusted.loader, startPid).map(canonicalize)), new Set([canonicalize({ call: 'net.Socket.connect', admitted: true, host: '127.0.0.1', port: portOf(node) }),
     canonicalize({ call: 'dns.lookup', admitted: true, hostname: '127.0.0.1' })]));
 
   // No trusted CA, or another node's: start stops at TLS, before any node read, with no write and no listener.

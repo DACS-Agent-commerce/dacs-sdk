@@ -1,6 +1,6 @@
 // Unshipped test child that does, as the seller's own user, what an operator's install does by hand around the installed
-// `dacs-seller` bin: stage a fresh seller key, write seller.json or set its start fields, sign a Listing and its storage CREATE with the installed key
-// custody, and report the publication stages and file modes. Run as `node seller-user-child.mjs <operation>` with one JSON
+// `dacs-seller` bin: stage a fresh seller key, write seller.json or set its start fields, sign a Listing and its storage CREATE
+// with the installed key custody, and report the publication stages and file modes. Run as `node seller-user-child.mjs <operation>` with one JSON
 // object of at most 64 KiB on stdin; it writes one JSON object to stdout. It imports the installed packages by absolute URL
 // only (under DACS_SELLER_APP, else /opt/dacs-seller) and returns no mnemonic, private key or key-record byte.
 // A refused request is the stdout line {"refusal":"<code>"} (protocol) or {"refusal":"<code>","field":<string|null>}
@@ -18,7 +18,7 @@ const ATTESTATION_KEY = /^[A-Za-z0-9_-]{43}$/;
 const OS_TEXT = /^(?:0|[1-9][0-9]*)$/;
 const CEILING_FIELDS = ['payFeeCeilingOs', 'anchorFeeCeilingOs'];
 const CONFIG_MAX_BYTES = 64 * 1024;
-const app =process.env.DACS_SELLER_APP ?? '/opt/dacs-seller';
+const app = process.env.DACS_SELLER_APP ?? '/opt/dacs-seller';
 
 class ChildRefusal extends Error {
   constructor(code, field) {

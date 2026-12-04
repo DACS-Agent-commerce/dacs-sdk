@@ -219,6 +219,6 @@ export async function startHttpsCliFixtureNode({ directory, stateFile, genesisHa
       enrollments.set(participantClaim, structuredClone(entries));
       return structuredClone(entries);
     },
-    close:() => new Promise((resolve) => { server.close(resolve); server.closeAllConnections(); }),
+    close: () => new Promise((resolve) => { server.close(resolve); server.closeAllConnections(); }),
   };
 }
