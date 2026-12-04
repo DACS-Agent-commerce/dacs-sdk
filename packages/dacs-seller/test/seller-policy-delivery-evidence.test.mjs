@@ -6,10 +6,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { chmodSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { replyTo, spyTransactionSignatures } from './helpers/seller-node-wallet-world.mjs';
+import { privateDataDirectory, replyTo, spyTransactionSignatures } from './helpers/seller-node-wallet-world.mjs';
 import { ledgerWorld, policyApprovalFor } from './helpers/seller-node-wallet-ledger-world.mjs';
 import { address, artifactAuthority, buyer, confirmationFor, deliveredHashFor, JOBS, PAYMENT_TX_REF, pin, requestFor, seller, sourceBinding, T0 } from './helpers/d5-policy-fixtures.mjs';
 
@@ -24,19 +23,13 @@ const paidPurchase = () => ({ jobId: JOBS[0], seller, buyer, listingPin: pin, so
 const policyInputs = { address, seller, sourceBinding, artifactAuthority, listingPin: () => pin, resolvePurchase: async () => paidPurchase(), paymentPhaseIndex: () => 2,
   deliveryPhaseIndex: () => 3, deliveredPayloadHash: deliveredHashFor };
 
-function privateDirectory(t) {
-  const directory = realpathSync(mkdtempSync(join(tmpdir(), 'TEST-seller-policy-')));
-  chmodSync(directory, 0o700);
-  t.after(() => rmSync(directory, { recursive: true, force: true }));
-  return directory;
-}
 const ledgerLines = (evidencePath) => readFileSync(evidencePath, 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line));
 const ledgerRows = (evidencePath) => parsePolicyLedger(readFileSync(evidencePath, 'utf8')).rows;
 // The exact request of a post-payment Deliverable write whose whole debit is `totalDem` (three 1 DEM fees and the RPC fee).
 const writeOf = (totalDem, nonce) => requestFor({ rpcFeeDem: String(totalDem - 3), nonce });
 
 test('two seller approval instances share one write budget under concurrent requests', async (t) => {
-  const evidencePath = join(privateDirectory(t), SELLER_APPROVAL_LEDGER_FILE);
+  const evidencePath = join(privateDataDirectory(t), SELLER_APPROVAL_LEDGER_FILE);
   // A budget of one write an hour, so the second write anywhere is over it.
   const instance = () => {
     const approval = createExactOperatorApproval({ maxTotalOs: '10000000000', evidencePath, now: () => T0, policy: policyInputs,
@@ -57,7 +50,7 @@ test('two seller approval instances share one write budget under concurrent requ
 });
 
 test('a 50 DEM seller write is admitted and one OS more refuses write-fee-cap', async (t) => {
-  const directory = privateDirectory(t);
+  const directory = privateDataDirectory(t);
   // Each limit setting gets its own ledger; the operator maximum is above both caps, so only the policy cap decides.
   const decide = async (name, sellerApproval, requests) => {
     const evidencePath = join(directory, `${name}.jsonl`);
@@ -83,7 +76,7 @@ test('a 50 DEM seller write is admitted and one OS more refuses write-fee-cap', 
 // declared debit is exactly the cap. `confirm(edit)` confirms it with the node answer `edit` changed and returns
 // whether the confirmation was accepted.
 async function writeAtCap(t) {
-  const evidencePath = join(privateDirectory(t), 'approvals.jsonl'), cap = 20n * DEM;
+  const evidencePath = join(privateDataDirectory(t), 'approvals.jsonl'), cap = 20n * DEM;
   const { approve } = policyApprovalFor({ t, evidencePath, inputs: policyInputs, now: () => T0, limits: { maxWriteTotalOs: cap.toString() } });
   const request = writeOf(20, 1);
   assert.equal(BigInt(request.content.debit.totalOs), cap, 'the write declares exactly the cap');
