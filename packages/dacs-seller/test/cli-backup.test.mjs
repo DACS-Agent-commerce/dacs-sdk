@@ -545,7 +545,7 @@ test('under umask 0277 and 0000 the output directory is exactly 0700 and every f
 });
 
 describe('durability order of a backup child', () => {
-  test('every output file and directory is synced before the manifest\'s temporary is renamed into place, and the output\'s parent is synced after it', async (t) => {
+  test("every output file and directory is synced before the manifest's temporary is renamed into place, and the output's parent is synced after it", async (t) => {
     const seller = await storesSeller(t);
     const run = await runBackupChild(seller);
     assert.equal(run.code, 0, run.stderr);
