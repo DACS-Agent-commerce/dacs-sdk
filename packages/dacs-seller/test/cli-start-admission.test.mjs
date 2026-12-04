@@ -2,17 +2,22 @@
 // passive reader over the CLI start world's fixture node holding the seller's signed CREATE, and decide admission with the core's
 // own revocation check (listingRevocationProblem: null admits, 409 revoked, 503 unavailable). The revoked and production rows use
 // the kit's real chain readers over a source serving the seller's signed revocation marker. Three rows also load a changed copy
-// of the wrapper and require their own assertions to fail under it.
+// of the wrapper and require their own assertions to fail under it. The rows "through the bin" run the shipped bin from a test
+// copy of the package in a child (helpers/cli-start-child.mjs), whose finalized production port reads the fixture node over
+// HTTPS; a buyer in this process sends the context request, and the changed wrapper goes into a second copy.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
+import { canonicalize, contentHash, encodeAddressSegment, logicalToStorageProgramName, sha256Hex, signComponentArtifact } from '@kynesyslabs/dacs';
 import { TP1_APPROVED_IDENTITY_RECORD as RECORD } from '@kynesyslabs/dacs/wire';
 
-const { startWorld } = await import('./helpers/cli-start-world.mjs');
+const { serveStorageProgram, startWorld } = await import('./helpers/cli-start-world.mjs');
+const { packageCopy, runStartChild, startChildWorld } = await import('./helpers/cli-start-child.mjs');
+const { T0 } = await import('./helpers/seller-node-wallet-world.mjs');
+const { buildStorageProgramCreatePayload, deriveStorageAddress } = await import('../src/dacs/wallet-transactions.mjs');
 const { markerWorld } = await import('./helpers/revocation-marker-world.mjs');
 const { NOW, protocolFixture } = await import('./helpers/protocol-fixture.mjs');
 const { createTestnetAdmission } = await import('../src/cli/testnet-admission.mjs');
@@ -255,4 +260,153 @@ test('the seller bin\'s start refuses a plain http RPC root for every chain iden
   const admitted = run();
   assert.equal(admitted.status, 1, 'the unreachable test node refuses later');
   assert.notEqual(JSON.parse(admitted.stderr.split('\n').find((line) => line.startsWith('{'))).code, 'seller_config_invalid', 'the https root passes the config');
+});
+
+// The rows below run the bin in a child (helpers/cli-start-child.mjs).
+const CHILD_TEST = { timeout: 120_000 };
+const CHILD_JOBS = ['01J8N4YV7YVYQ4DB7M8T000001', '01J8N4YV7YVYQ4DB7M8T000002'];
+const PROOF_READS = ['getStorageProof', 'getFinalizedHead'];
+const ADMISSION_RECORD = /"testnetListingAdmission"/;
+const ADMITS_ANY_ONE = ['if (!isNameIndexMiss(surfaces)) return surfaces;', 'if (!Array.isArray(surfaces) || surfaces.length !== 1) return surfaces;'];
+const ADMITS_UNAVAILABLE = ['if (!isNameIndexMiss(surfaces)) return surfaces;', 'if (surfaces?.[0]?.readStatus !== \'unavailable\') return surfaces;'];
+const nodeAnswer = (value) => new Response(JSON.stringify(value), { headers: { 'content-type': 'application/json' } });
+
+/** A package copy for `world` (startChildWorld's) whose testnet admission wrapper has `from` replaced by `to` once. */
+function changedCopy(world, [from, to]) {
+  const { kit } = packageCopy(world.t, { endpoint: world.https.endpoint }), wrapper = join(kit, 'src', 'cli', 'testnet-admission.mjs');
+  const source = readFileSync(wrapper, 'utf8');
+  assert.equal(source.split(from).length, 2, 'the wrapper holds the changed text once');
+  writeFileSync(wrapper, source.replace(from, to));
+  return kit;
+}
+
+/**
+ * Puts on `world`'s fixture node the seller's signed revocation marker of its Listing, in a CREATE the seller signed on its
+ * port's own transport `binding`, as a TP-1 node holds it once confirmed. Resolves the marker program's storage address.
+ */
+async function serveRevokedMarker(world, binding) {
+  const { signer, node } = world, pin = listingPin(world.listing);
+  const marker = await signComponentArtifact({ listingId: pin.listingId, listingVersion: pin.version, listingContentHash: pin.contentHash, revokedAt: T0 - 1,
+    reason: 'TEST withdrawn' }, 'dacs-revocation:v1:', { algorithm: 'ed25519', signer: signer.claim, sign: signer.signBytes });
+  const logicalAddress = `dacs1-revoked:${encodeAddressSegment(signer.claim)}:${pin.listingId}:v${pin.version}`, programName = logicalToStorageProgramName(logicalAddress);
+  const storageAddress = deriveStorageAddress(signer.address, programName, 1);
+  const tx = buildStorageProgramCreatePayload({ from: signer.address, storageAddress, programName, logicalAddress, signedListing: marker, nonce: 1, timestamp: T0 });
+  Object.assign(tx.content, { from_ed25519_address: signer.address, network: RECORD.network, chainIdentity: RECORD.chainIdentity });
+  tx.content.data[1].metadata = { logicalAddress, artifactKind: 'RevocationMarker', contentHash: contentHash(marker), envelopeHash: sha256Hex(canonicalize(marker)), networkBinding: binding };
+  tx.hash = sha256Hex(JSON.stringify(tx.content));
+  tx.signature = { type: 'ed25519', data: `0x${signer.signBytes(Buffer.from(tx.hash)).toString('hex')}` };
+  node.applied.set(tx.hash, { ...structuredClone(tx), status: 'confirmed', blockNumber: 1 });
+  serveStorageProgram(node, { success: true, storageAddress, owner: signer.address, programName, data: structuredClone(marker),
+    metadata: structuredClone(tx.content.data[1].metadata), createdByTx: tx.hash, interactionTxs: [tx.hash] });
+  return storageAddress;
+}
+
+/**
+ * Sends `jobId`'s challenge and context request, with `pin` as the query's Listing pin when given, to the listening `child`.
+ * Resolves `{ status, surfaces, readbacks, admissions }`: the answer's status, or 'admitted' once the request passed admission and
+ * its seller Vet write waits for the manual answer; the port's revocation surfaces for the request; the Listing readbacks it
+ * made; and the admission records start printed for it.
+ */
+async function contextOutcome(world, child, jobId, { pin } = {}) {
+  const asks = child.recordsOf('manualAsk').length, surfaces = child.recordsOf('revocationSurfaces').length, readbacks = world.listingProgram.reads;
+  const admissions = () => child.stdout.text.split('\n').filter((line) => ADMISSION_RECORD.test(line));
+  const printed = admissions().length;
+  const buyer = await child.buyer({ pin }), issued = await buyer.challenge(jobId);
+  assert.equal(issued.status, 200, issued.text);
+  const answered = buyer.context(jobId, issued.body.sessionNonce).then(({ status }) => status);
+  const status = await Promise.race([answered, child.recorded('manualAsk', asks + 1).then(() => 'admitted')]);
+  return { status, surfaces: child.recordsOf('revocationSurfaces').slice(surfaces).map((entry) => entry.surfaces), readbacks: world.listingProgram.reads - readbacks,
+    admissions: admissions().slice(printed).map((line) => JSON.parse(line)) };
+}
+
+/** Stops `child` and waits for its exit, which must be clean. */
+async function stopChild(child) {
+  child.signal('SIGTERM');
+  assert.deepEqual(await child.exited, { code: 0, signal: null });
+}
+
+test('a matching live Listing admits a testnet buyer when the port\'s own revocation read answers exactly `name-index-miss`, keeping the port\'s other five methods, with one readback and one admission record; an unverified-enrollment answer refuses the same buyer (through the bin)', CHILD_TEST, async (t) => {
+  const world = await startChildWorld(t), child = runStartChild(world);
+  await child.host();
+  const admitted = await contextOutcome(world, child, CHILD_JOBS[0]);
+  assert.deepEqual({ status: admitted.status, surfaces: admitted.surfaces, readbacks: admitted.readbacks }, { status: 'admitted', surfaces: [missAnswer()], readbacks: 1 });
+  assert.deepEqual(admitted.admissions.map(({ testnetListingAdmission: { endpoint, listingCanonical } }) => ({ endpoint, listingCanonical })),
+    [{ endpoint: world.https.endpoint, listingCanonical: canonicalize(world.listing) }], 'one admission record for the node and the exact Listing');
+  // Without the node's signed enrollment proof the same buyer's next job is refused at its challenge.
+  world.https.answer = ({ message }) => (message === 'getParticipantEnrollmentProof' ? nodeAnswer({ result: 500, response: 'TEST no enrollment proof' }) : undefined);
+  assert.equal((await (await child.buyer()).challenge(CHILD_JOBS[1])).status, 503);
+  await stopChild(child);
+});
+
+test('start passes no production `trustedFinality` and no fixture trust wiring, and on a production chain identity the wrapper is the readers\' own admission: an ordinary missing marker refuses 503 and a core-verified present revoked marker refuses 409, both with zero `getStorageProof` and `getFinalizedHead` RPCs (through the bin)', CHILD_TEST, async (t) => {
+  const proofReads = (world) => world.https.requests.filter(({ method, message }) => PROOF_READS.includes(method) || PROOF_READS.includes(message));
+  const missingWorld = await startChildWorld(t), missing = runStartChild(missingWorld);
+  await missing.host();
+  assert.deepEqual((await contextOutcome(missingWorld, missing, CHILD_JOBS[0])).surfaces, [missAnswer()], 'the port\'s own answer for a missing marker');
+  await stopChild(missing);
+  assert.deepEqual(proofReads(missingWorld), [], 'missing marker: no storage proof or finalized head was read');
+
+  const revokedWorld = await startChildWorld(t), revoked = runStartChild(revokedWorld);
+  await serveRevokedMarker(revokedWorld, (await revoked.recorded('sourceBinding')).binding);
+  await revoked.host();
+  const outcome = await contextOutcome(revokedWorld, revoked, CHILD_JOBS[0]);
+  assert.equal(outcome.status, 409);
+  assert.deepEqual(outcome.surfaces.map((surfaces) => surfaces.map(({ status, readStatus }) => ({ status, readStatus }))), [[{ status: 'revoked', readStatus: 'ok' }]]);
+  await stopChild(revoked);
+  assert.deepEqual(proofReads(revokedWorld), [], 'revoked marker: no storage proof or finalized head was read');
+});
+
+test('on testnet, over the kit\'s real revocation readers, an authenticated present revoked marker keeps its 409 with zero active catalog surfaces, no Listing readback and no admission record; treating it as active fails this test (through the bin)', CHILD_TEST, async (t) => {
+  // Each run is a fresh world whose package copy `kitOf(world)` names.
+  const keepsRevoked = async (kitOf) => {
+    const world = await startChildWorld(t), child = runStartChild(world, { kit: kitOf(world) });
+    await serveRevokedMarker(world, (await child.recorded('sourceBinding')).binding);
+    await child.host();
+    const outcome = await contextOutcome(world, child, CHILD_JOBS[0]);
+    assert.deepEqual({ status: outcome.status, readbacks: outcome.readbacks, admissions: outcome.admissions }, { status: 409, readbacks: 0, admissions: [] });
+    assert.deepEqual(outcome.surfaces.flat().filter(({ status }) => status === 'active'), [], 'no active catalog surface');
+    await stopChild(child);
+  };
+  await keepsRevoked((world) => world.kit);
+  await assert.rejects(keepsRevoked((world) => changedCopy(world, ADMITS_ANY_ONE)), (error) => error.actual?.status === 'admitted',
+    'a wrapper that treats the revoked surface as a miss admits the buyer and fails this row');
+});
+
+test('on testnet, an unavailable revocation result whose reason is not `name-index-miss` is returned unchanged and keeps its 503 with zero active catalog surfaces, no Listing readback and no admission record; treating it as active fails this test (through the bin)', CHILD_TEST, async (t) => {
+  // Each run is a fresh world whose package copy `kitOf(world)` names.
+  const staysUnavailable = async (kitOf) => {
+    const world = await startChildWorld(t), child = runStartChild(world, { kit: kitOf(world) });
+    const marker = await serveRevokedMarker(world, (await child.recorded('sourceBinding')).binding);
+    await child.host();
+    const answers = [
+      ['native-address-miss', ({ path }) => (path === `/storage-program/${marker}` ? new Response('{}', { status: 404 }) : undefined)],
+      ['indeterminate', ({ message }) => (message === 'searchStoragePrograms' ? nodeAnswer({ result: 200, response: 'TEST not a page' }) : undefined)],
+    ];
+    for (const [index, [reason, answer]] of answers.entries()) {
+      world.https.answer = answer;
+      const outcome = await contextOutcome(world, child, CHILD_JOBS[index]);
+      assert.deepEqual({ status: outcome.status, readbacks: outcome.readbacks, admissions: outcome.admissions }, { status: 503, readbacks: 0, admissions: [] }, reason);
+      assert.deepEqual(outcome.surfaces.map((surfaces) => surfaces.map(({ status, readStatus, readFailureReason }) => ({ status, readStatus, readFailureReason }))),
+        [[{ status: 'active', readStatus: 'unavailable', readFailureReason: reason }]], `${reason}: the port's own answer, unchanged`);
+    }
+    world.https.answer = null;
+    await stopChild(child);
+  };
+  await staysUnavailable((world) => world.kit);
+  await assert.rejects(staysUnavailable((world) => changedCopy(world, ADMITS_UNAVAILABLE)), (error) => error.actual?.status === 'admitted',
+    'a wrapper that admits any unavailable answer admits the buyer and fails this row');
+});
+
+test('on testnet, changing only the query\'s full Listing pin keeps the unavailable answer with no active catalog surface and no admission record while the unchanged pin admits; deleting the pin comparison fails this row (through the bin)', CHILD_TEST, async (t) => {
+  // Through the bin a buyer naming another Listing pin is refused at its challenge, before any revocation read: the session's
+  // participant profile is bound to the served Listing. The wrapper's own pin comparison and its deletion are the row above.
+  const world = await startChildWorld(t), child = runStartChild(world);
+  await child.host();
+  const issued = await (await child.buyer({ pin: { ...listingPin(world.listing), version: 2 } })).challenge(CHILD_JOBS[0]);
+  assert.deepEqual({ status: issued.status, error: issued.body.error }, { status: 500, error: 'tp1_participant_profile_mismatch' }, 'another pin is refused');
+  assert.deepEqual({ surfaces: child.recordsOf('revocationSurfaces'), admitted: ADMISSION_RECORD.test(child.stdout.text) }, { surfaces: [], admitted: false },
+    'with no revocation read and no admission record');
+  const control = await contextOutcome(world, child, CHILD_JOBS[1]);
+  assert.deepEqual({ status: control.status, admissions: control.admissions.length }, { status: 'admitted', admissions: 1 }, 'the unchanged pin admits');
+  await stopChild(child);
 });

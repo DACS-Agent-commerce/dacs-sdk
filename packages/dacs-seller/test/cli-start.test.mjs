@@ -1,22 +1,27 @@
 // `dacs-seller start`: the command's order, refusals, printed lines, signals and exits, and the stores a start leaves. Start runs
 // in this process over the purchase world's CLI fixture node (helpers/cli-start-run.mjs), through `main` where the printed line
 // matters; a SIGTERM is emitted to this process, which only start listens for. Where start ends the process, `process.exit` is a
-// recording double. The guard-off bin row runs the bin in a child with no guard loader.
+// recording double. The guard-off bin row runs the bin in a child with no guard loader. The rows "through the bin", and the
+// signal, lock and held-write rows, run the shipped bin from a test copy of the package in a child against the same fixture
+// node served over HTTPS (helpers/cli-start-child.mjs), and drive its buyer from this process.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { callbackSink, fixtureIdentity, hostStarts, routeStatus, runStart, runStartOver, sendStop, startEvidence, useWorldNode } from './helpers/cli-start-run.mjs';
 
 const { purchaseWorld } = await import('./helpers/cli-start-purchase-world.mjs');
+const { DEPLOYMENT_MAX_AGE_MS, packageCopy, runStartChild, startChildWorld } = await import('./helpers/cli-start-child.mjs');
+const { T0 } = await import('./helpers/seller-node-wallet-world.mjs');
 const { approverCalls, walletSessionCalls } = await import('./helpers/cli-start-factory-stand-ins.mjs');
 const { FIXTURE_RECEIPT_FEE_CEILINGS } = await import('./helpers/cli-start-world.mjs');
 const { FIXTURE_MNEMONIC, keyRecordBytes } = await import('./helpers/seller-node-wallet-world.mjs');
 const { writeConfig } = await import('./helpers/listing-publish-world.mjs');
 const { main } = await import('../src/cli/main.mjs');
-const { START_DRAIN_DEADLINE_MS } = await import('../src/cli/start.mjs');
+const { START_DRAIN_DEADLINE_MS, START_DRAIN_PERIOD_MS } = await import('../src/cli/start.mjs');
 const { START_SOURCE_STORE_INVENTORY } = await import('../src/cli/start-source-stores.mjs');
 const { SELLER_CONFIG_FILE, SELLER_KEY_FILE, parseSellerConfig } = await import('../src/cli/config.mjs');
 const { createSellerCapabilityFactory } = await import('../src/cli/seller-composition.mjs');
@@ -321,3 +326,176 @@ function inventoryPattern(path, kind, listingId) {
     .replace(/\{([^}]*)\}/g, (_, names) => `(?:${names.split(',').join('|')})`);
   return new RegExp(`^${escaped}${kind === 'sqlite' ? '(?:-wal|-shm|-journal)?' : ''}$`);
 }
+
+// The rows below run the bin in a child (helpers/cli-start-child.mjs).
+const CHILD_JOBS = ['01J8N4YV7YVYQ4DB7M8T000001', '01J8N4YV7YVYQ4DB7M8T000002'];
+// The policy's hold of a seller Vet record before the seller holds an Agreement, and the stop's release of that hold.
+const VET_HOLD = 'refused:seller-record-missing';
+const OPERATOR_RELEASE = 'released:operator-released';
+const ATTEMPT_FORMAT = 'dacs-node2-seller-policy-attempt/v1';
+const SIGN_FORMAT = 'dacs-node2-seller-policy-sign-authorization/v1';
+const EXITED_CLEANLY = { code: 0, signal: null };
+const SIGNING_STEPS = ['confirmTx', 'broadcastTx'];
+// A child row's bound: its starts, requests and stops take seconds.
+const CHILD_TEST = { timeout: 120_000 };
+
+// What each approval-ledger line records: a policy decision, a manual answer, a sign authorization or an attempt's outcome.
+const ledgerSteps = (world) => world.ledger().lines.map((line) => {
+  if (line.format === SIGN_FORMAT) return 'sign';
+  if (line.format === ATTEMPT_FORMAT) return `${line.outcome}:${line.reason}`;
+  if (line.approvalMode !== 'policy') return `manual:${line.decision}`;
+  return line.decision === 'approved' ? 'confirmed' : `refused:${line.policyReason}`;
+});
+
+// The fixture node's signing or broadcast requests: none may come from a held write.
+const signingRequests = (world) => world.https.requests.filter(({ message }) => SIGNING_STEPS.includes(message));
+
+/**
+ * Sends `jobId`'s challenge and context request to the listening `child` and resolves once the child asked its manual approver
+ * for the request's seller Vet write. Resolves `{ ask, answer }`: the recorded ask and the promise of the context request's
+ * `{ status, body }`, which settles once the held write ends.
+ */
+async function heldContext(child, jobId) {
+  const buyer = await child.buyer(), issued = await buyer.challenge(jobId);
+  assert.equal(issued.status, 200, issued.text);
+  const answer = buyer.context(jobId, issued.body.sessionNonce).then(({ status, body }) => ({ status, body }));
+  return { ask: await child.recorded('manualAsk'), answer };
+}
+
+test('start composes the host from seller.json with every required capability and serves /ready on the fixture node (through the bin)', CHILD_TEST, async (t) => {
+  const world = await startChildWorld(t), child = runStartChild(world), host = await child.host();
+  assert.equal(await routeStatus(host, '/ready'), 200);
+  assert.equal(child.stdout.text, `listening: ${host.url}\npublic origin: ${world.config.publicOrigin}\n`);
+  assert.deepEqual(child.recordsOf('startSellerHost').map(({ dataDirectory }) => dataDirectory), [world.dataDirectory]);
+  const [factory] = child.recordsOf('factoryResult'), [walletSession] = child.recordsOf('walletSession');
+  assert.deepEqual(factory.signerRoles, ['sign', 'readOnlyAnswerSigner', 'integritySigner'], 'the host\'s signer is the key\'s roles object');
+  assert.deepEqual(walletSession.signerKeys, ['claim', 'sign'], 'the wallet session signs with { claim, sign } only');
+  assert.deepEqual(factory.receiptFeeCeilings, FIXTURE_RECEIPT_FEE_CEILINGS, 'the explicit seller.json fee ceilings reach the host');
+  for (const member of ['nativePaymentEvidence', 'reconcilePaymentEvidence']) assert.equal(factory.members.includes(member), false, member);
+  child.signal('SIGTERM');
+  assert.deepEqual(await child.exited, EXITED_CLEANLY);
+  assert.equal(existsSync(lockPath(world)), false, 'the stop released the lock');
+});
+
+test('start passes dataDirectory to startSellerHost, which validates and locks it before the factory runs; the factory cannot replace it; and drain aborts the exact signal the manual approver was given (through the bin)', CHILD_TEST, async (t) => {
+  const world = await startChildWorld(t), child = runStartChild(world);
+  await child.host();
+  assert.deepEqual(child.recordsOf('startSellerHost').map(({ dataDirectory }) => dataDirectory), [world.dataDirectory], 'the canonical --data-dir reaches the host');
+  const [factory] = child.recordsOf('factoryResult');
+  assert.equal(factory.lockHeld, true, 'the host held the lock when the factory ran');
+  assert.equal(factory.members.includes('dataDirectory'), false, 'the factory result names no data directory');
+  child.signal('SIGTERM');
+  assert.deepEqual(await child.exited, EXITED_CLEANLY);
+  const [exit] = child.recordsOf('exit');
+  assert.deepEqual({ same: exit.manualSignalIsLeaseSignal, aborted: exit.manualSignalAborted }, { same: true, aborted: true },
+    'the manual approver had the lease\'s own signal, and the stop aborted it');
+});
+
+test('SIGTERM drains within the bound, lets committed work finish, closes journal and agent, releases the lock and exits 0 (through the bin)', { timeout: START_DRAIN_DEADLINE_MS * 2 }, async (t) => {
+  const world = await startChildWorld(t), child = runStartChild(world), host = await child.host(), buyer = await child.buyer();
+  // The context request's fresh Listing readback (its admission) is held at the node until the drain has begun.
+  const readback = world.https.hold(({ path }) => path.startsWith('/storage-program/'));
+  const issued = await buyer.challenge(CHILD_JOBS[0]);
+  const answer = buyer.context(CHILD_JOBS[0], issued.body.sessionNonce).then(({ status }) => status);
+  await readback.reached;
+  const stoppedAt = performance.now();
+  child.signal('SIGTERM');
+  while (await routeStatus(host, '/ready') === 200);
+  readback.release();
+  assert.equal(await answer, 503, 'the committed context request ended with the host\'s own answer');
+  assert.deepEqual(await child.exited, EXITED_CLEANLY);
+  assert.ok(performance.now() - stoppedAt < START_DRAIN_DEADLINE_MS, 'within the stop\'s bound');
+  assert.deepEqual(child.recordsOf('approversStop').map(({ lockHeld }) => lockHeld), [true], 'the approvers stopped once, before the lock was released');
+  assert.equal(existsSync(lockPath(world)), false, 'the lock is released');
+});
+
+test('SIGTERM ends a pending manual ask undecided before signing', CHILD_TEST, async (t) => {
+  const world = await startChildWorld(t), child = runStartChild(world);
+  const { ask, answer } = await heldContext(child, CHILD_JOBS[0]);
+  const [hold] = world.ledger().lines;
+  assert.equal(ask.approvalHash, hold.approvalHash, 'the manual approver was asked for the held write');
+  assert.deepEqual(ledgerSteps(world), [VET_HOLD]);
+  child.signal('SIGTERM');
+  assert.equal((await answer).status, 503);
+  assert.deepEqual(await child.exited, EXITED_CLEANLY);
+  assert.deepEqual(ledgerSteps(world), [VET_HOLD, OPERATOR_RELEASE], 'the ask ended with no manual answer');
+  assert.equal(child.recordsOf('exit')[0].manualSignalAborted, true, 'the stop aborted the ask');
+  assert.deepEqual(signingRequests(world), [], 'nothing was signed or sent');
+});
+
+test('a stop while a write is held ends it undecided and unsigned; through the bin before the approval channel exists a held write stays undecided until shutdown', CHILD_TEST, async (t) => {
+  const world = await startChildWorld(t), child = runStartChild(world), host = await child.host();
+  const { answer } = await heldContext(child, CHILD_JOBS[0]);
+  let settled = false;
+  answer.then(() => { settled = true; });
+  // The host goes on answering other requests while the write waits.
+  assert.equal(await routeStatus(host, '/ready'), 200);
+  assert.equal((await (await child.buyer()).challenge(CHILD_JOBS[1])).status, 200);
+  assert.equal(settled, false, 'the held write was not decided');
+  assert.deepEqual(ledgerSteps(world), [VET_HOLD]);
+  child.signal('SIGTERM');
+  assert.equal((await answer).status, 503);
+  assert.deepEqual(await child.exited, EXITED_CLEANLY);
+  assert.deepEqual(ledgerSteps(world), [VET_HOLD, OPERATOR_RELEASE], 'the stop ended the hold with no decision and no signature');
+  assert.deepEqual(signingRequests(world), []);
+});
+
+test('both approvers stop on every way down: a stop releases a held unsigned attempt as operator-released and exits 0, a failed start stops them before the lock is released, and a release that fails keeps the attempt held, the lock kept and the exit 1', { timeout: START_DRAIN_DEADLINE_MS * 2 }, async (t) => {
+  const released = await startChildWorld(t), releasing = runStartChild(released);
+  await heldContext(releasing, CHILD_JOBS[0]);
+  const stoppedAt = performance.now();
+  releasing.signal('SIGTERM');
+  assert.deepEqual(await releasing.exited, EXITED_CLEANLY);
+  assert.ok(performance.now() - stoppedAt < START_DRAIN_PERIOD_MS, 'no pause timer kept the process alive');
+  assert.deepEqual(ledgerSteps(released), [VET_HOLD, OPERATOR_RELEASE]);
+  assert.deepEqual(signingRequests(released), []);
+
+  const failed = await startChildWorld(t), failing = runStartChild(failed, { failures: ['demDeliveryContext'] });
+  assert.deepEqual({ ...await failing.exited, stderr: failing.stderr.text },
+    { code: 1, signal: null, stderr: '{"code":"seller_capability_unavailable","capability":"demDeliveryContext"}\n' });
+  assert.deepEqual(failing.recordsOf('approversStop').map(({ lockHeld }) => lockHeld), [true], 'both approvers stopped, once, while the lock was held');
+  assert.equal(existsSync(lockPath(failed)), false, 'then the lock was released');
+
+  const kept = await startChildWorld(t), keeping = runStartChild(kept, { failures: ['ledgerReleaseAfterStop'] });
+  await heldContext(keeping, CHILD_JOBS[0]);
+  keeping.signal('SIGTERM');
+  assert.equal((await keeping.exited).code, 1);
+  assert.equal(keeping.stderr.text.split('\n').filter(Boolean).at(-1), '{"code":"drain_deadline_exceeded"}');
+  assert.ok(existsSync(lockPath(kept)), 'the lock is kept');
+  assert.deepEqual(ledgerSteps(kept), [VET_HOLD], 'the attempt is still held, with no outcome');
+  assert.deepEqual(signingRequests(kept), [], 'and unsigned');
+});
+
+test('after SIGKILL the next start takes the lock only when the holder is proven gone', CHILD_TEST, async (t) => {
+  const world = await startChildWorld(t), holder = runStartChild(world);
+  await holder.host();
+  const refused = runStartChild(world);
+  assert.deepEqual({ ...await refused.exited, stderr: refused.stderr.text }, { code: 1, signal: null, stderr: '{"code":"seller_state_locked"}\n' }, 'a live holder keeps the lock');
+  holder.signal('SIGKILL');
+  assert.deepEqual(await holder.exited, { code: null, signal: 'SIGKILL' });
+  assert.ok(existsSync(lockPath(world)), 'the killed holder left its lock file');
+  const next = runStartChild(world);
+  assert.equal(await routeStatus(await next.host(), '/ready'), 200, 'the next start took the lock of the gone holder');
+  next.signal('SIGTERM');
+  assert.deepEqual(await next.exited, EXITED_CLEANLY);
+  assert.equal(existsSync(lockPath(world)), false);
+});
+
+test('through the packaged evidence loader, start hands the wallet session a verified deployment reader built from the exact packaged bytes with the 30-day bound; evidence that expires after load refuses at the native-write gate with zero signatures and transmissions, while evidence already expired at load refuses before start', CHILD_TEST, async (t) => {
+  const world = await startChildWorld(t), child = runStartChild(world);
+  await child.host();
+  const packaged = readFileSync(join(world.kit, 'vectors', 'testnet-records', 'deployment-record.json'));
+  assert.deepEqual(child.recordsOf('deploymentReader').map(({ recordSha256, evidenceMaxAgeMs }) => ({ recordSha256, evidenceMaxAgeMs })),
+    [{ recordSha256: createHash('sha256').update(packaged).digest('hex'), evidenceMaxAgeMs: DEPLOYMENT_MAX_AGE_MS }], 'one reader over the packaged bytes, 30 days');
+  assert.equal(child.recordsOf('walletSession')[0].deploymentReaderIsLoaded, true, 'the wallet session got that very reader');
+  child.signal('SIGTERM');
+  assert.deepEqual(await child.exited, EXITED_CLEANLY);
+
+  const expired = packageCopy(t, { endpoint: world.https.endpoint, observedAt: T0 - DEPLOYMENT_MAX_AGE_MS - 1 });
+  const refused = runStartChild(world, { kit: expired.kit });
+  assert.deepEqual({ ...await refused.exited, stderr: refused.stderr.text },
+    { code: 1, signal: null, stderr: '{"code":"deployment_unqualified","detail":"node_build_unverified"}\n' });
+  assert.deepEqual(refused.recordsOf('startSellerHost'), [], 'refused before startSellerHost, the key and the wallet');
+  assert.deepEqual(refused.recordsOf('walletSession'), []);
+  assert.equal(existsSync(lockPath(world)), false);
+});
