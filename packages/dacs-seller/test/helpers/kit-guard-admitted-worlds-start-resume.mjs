@@ -2,8 +2,8 @@
 // the groups of kit-guard-admitted-worlds.mjs and run the same way: every module is imported inside a run, and `target`
 // measures each call. Every target gets a fresh world built while admitted, so its held call is set up, then made with the
 // guard off. The start entries run over the start command's purchase world (cli-start-purchase-world.mjs); `start` itself runs
-// the copied package's bin in a child (runGuardedStartChild). `signs` counts transaction signatures and `sends` the world
-// node's broadcasts, the start child's included, since the child reaches that node over HTTPS.
+// the copied package's bin in a child (runGuardedStartChild). For them `signs` counts this process's transaction signatures
+// (not the child's) and `sends` the world node's broadcasts, the child's included, since it reaches that node over HTTPS.
 import { spawn } from 'node:child_process';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { get } from 'node:http';
@@ -164,8 +164,8 @@ async function cliFactoryGroup(context) {
 
 // The two explicit resumes of a CREATE withheld by a re-applied purchase hold. resumeRetained runs on the resume host world's
 // withheld commitment CREATE (seller-resume-host-world.mjs) with a verified action minted from the buyer's proof over the scope
-// the state answer names; the Listing resume runs on the Listing world (seller-withheld-world.mjs). `sends` counts broadcasts
-// of the withheld CREATE.
+// the state answer names; the Listing resume runs on the Listing world (seller-withheld-world.mjs). `signs` counts transaction
+// signatures and `sends` broadcasts of the withheld CREATE.
 async function resumeGroup(context) {
   const hosts = await import('./seller-resume-host-world.mjs');
   const listings = await import('./seller-withheld-world.mjs');
