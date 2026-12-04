@@ -15,6 +15,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 const root = fileURLToPath(new URL('../../../', import.meta.url));
 // The unshipped guard loader (K11 fixture bypass); the packed archive never carries it.
 const KIT_GUARD_FIXTURE_URL = new URL('./helpers/kit-guard-fixture.mjs', import.meta.url).href;
+const HOST_CAPTURE_HOOK_URL = new URL('./helpers/host-factory-capture-hook.mjs', import.meta.url).href;
 const packageDirectory = join(root, 'packages', 'dacs-seller');
 // Entry modules that could not be imported without test hooks before the run-time port.
 const ENTRY_MODULES = ['src/dacs/seller-transport-auth.mjs', 'src/dacs/seller-context-route.mjs', 'src/dacs/seller-http.mjs', 'src/dacs/seller-agent.mjs',
@@ -71,6 +72,15 @@ function kitGuardLoaderOptions(app, work) {
   const registerLoader = join(work, 'register-kit-guard-fixture.mjs');
   writeFileSync(registerLoader, `import { registerKitGuardFixture } from ${JSON.stringify(KIT_GUARD_FIXTURE_URL)};\nregisterKitGuardFixture([${JSON.stringify(installedGuard)}]);\n`);
   return `--import=${pathToFileURL(registerLoader).href}`;
+}
+
+// The guard loader's NODE_OPTIONS and a second loader that records what the installed host's capability factory returns, so the
+// README example runs unchanged and the run can read the capabilities the host was given.
+function readmeLoaderOptions(app, work, loaderOptions) {
+  const hostUrl = pathToFileURL(realpathSync(join(app, 'node_modules', '@kynesyslabs', 'dacs-seller', 'src', 'host.mjs'))).href;
+  const registerCapture = join(work, 'register-host-factory-capture.mjs');
+  writeFileSync(registerCapture, `import { register } from 'node:module';\nregister(${JSON.stringify(HOST_CAPTURE_HOOK_URL)}, import.meta.url, { data: { hostUrl: ${JSON.stringify(hostUrl)} } });\n`);
+  return `${loaderOptions} --import=${pathToFileURL(registerCapture).href}`;
 }
 
 test('every executable seller test has one complete CLI and CI entry',()=>{
@@ -313,14 +323,26 @@ test('the packed host test passes with the wire buyer helper; the packed seller 
   assertInstalledRun(out, loaderOptions);
 });
 
-// Beyond the title's claims, the run also asks the example's buyerAccess, built from the lease's admission readers, about a job with no admission.
-test('the README host API example block, extracted and run unchanged from the packed consumer in factory form against doubles, imports and starts; the same example in the old ready-capability form is refused host_capability_factory_required; an import that fails with ERR_MODULE_NOT_FOUND fails the test', { timeout: INSTALLED_TEST_TIMEOUT_MS }, () => {
+test('the README run\'s host capture finds each of its edits once in the shipped host source and records the lease and the factory result', async () => {
+  const hostPath = join(packageDirectory, 'src', 'host.mjs');
+  const hostUrl = pathToFileURL(hostPath).href;
+  const hook = await import(HOST_CAPTURE_HOOK_URL);
+  await hook.initialize({ hostUrl });
+  const served = await hook.load(hostUrl, {}, async () => ({ source: readFileSync(hostPath, 'utf8') }));
+  assert.match(served.source, /hostStartCalls \?\?= \[\]\)\.push\(true\)/);
+  assert.equal(served.source.split('hostCapture(admitStartOptions(options))').length, 2, 'the admitted options pass through the capture wrapper once');
+  assert.match(served.source, /hostFactoryLeases \?\?= \[\]\)\.push\(lease\);\s+return Promise\.resolve\(factory\(lease\)\)\.then\(\(result\) => \{\s+\(globalThis\.hostFactoryResults \?\?= \[\]\)\.push\(result\)/);
+});
+
+// Beyond the title's claims, the run also asks the lease's admission readers, which the example's buyerAccess is built from, and that buyerAccess, about a job with no admission.
+test('the README host API example block, extracted and run unchanged from the packed consumer in factory form against doubles, imports and starts; a valid old ready-capability form is refused host_capability_factory_required; an import that fails with ERR_MODULE_NOT_FOUND fails the test', { timeout: INSTALLED_TEST_TIMEOUT_MS }, () => {
   const { app, loaderOptions, env } = packedHostRun();
-  const result = spawnSync(process.execPath, ['run.mjs', '--readme'], { cwd: app, env: { ...env, NODE_OPTIONS: loaderOptions }, encoding: 'utf8', timeout: INSTALLED_RUN_TIMEOUT_MS, maxBuffer: 8 * 1024 * 1024 });
+  const result = spawnSync(process.execPath, ['run.mjs', '--readme'], { cwd: app, env: { ...env, NODE_OPTIONS: readmeLoaderOptions(app, env.TMPDIR, loaderOptions) }, encoding: 'utf8', timeout: INSTALLED_RUN_TIMEOUT_MS, maxBuffer: 8 * 1024 * 1024 });
   assert.equal(result.status, 0, `the README example run failed\n${result.stdout}\n${result.stderr}`);
   assert.doesNotMatch(result.stderr, /ERR_MODULE_NOT_FOUND/, 'every import in the README example names a module the package ships');
   const readme = JSON.parse(result.stdout.trim().split('\n').at(-1));
-  assert.deepEqual(readme, { unchangedRun: { url: true, locked: true, closed: true }, url: true, publicOrigin: readme.publicOrigin, buyerAccess: { fromLease: true, readyWhileRunning: true, buyerOfUnknownJob: null, readyAfterClose: false, unknownRefusal: 'buyer_access_closed' }, locked: true, closed: true, oldFormRefusal: 'host_capability_factory_required', oldFormTouchedLock: false });
+  assert.deepEqual(readme, { factoryResults: 1, url: true, publicOrigin: readme.publicOrigin, buyerAccess: { fromLease: true, readyWhileRunning: true, buyerOfUnknownJob: null, readyAfterClose: false, unknownRefusal: 'buyer_access_closed' }, locked: true, closed: true,
+    oldForm: { startReached: true, refusal: 'host_capability_factory_required', factoryRuns: 0, touchedLock: false } });
   assert.equal(typeof readme.publicOrigin, 'string');
 });
 
