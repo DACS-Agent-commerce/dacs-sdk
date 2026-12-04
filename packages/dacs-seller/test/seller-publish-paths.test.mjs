@@ -190,7 +190,7 @@ test('a reconnect that does not take the fence while a seller lane\'s signer is 
 
   // Unfenced: the connection changes while the CREATE signature is still awaited. The confirmation's own refresh then refuses
   // at the binding check, before its kit read, inside the confirm stage: the wallet reports a confirmation that never reached
-  // the node, and the client history keeps the signed bytes with an unfinished confirm stage, so they are only read back.
+  // the node, and the client history keeps the signed bytes with the confirm stage withheld.
   const unfenced = await listingWorld(t);
   const since = unfenced.world.trace.baseline();
   unfenced.world.trace.when('sign', () => unfenced.world.trace.switchConnection());
@@ -200,7 +200,7 @@ test('a reconnect that does not take the fence while a seller lane\'s signer is 
   assert.deepEqual([windows.S, windows.sign, windows.confirmTx].map((window) => countOf(window, 'kit-read')), [1, 1, 0], 'S = 1, F(sign) = 1, F(confirmTx) = 0');
   assert.equal(windows.confirmTx.filter((event) => PASS_EVENTS.has(event)).at(-1), 'stop', 'the confirmation ended at its refresh, after the stop check and before the read');
   const states = [...await unfenced.session.transport.journal.entries()].map(([, row]) => row?.state).filter(Boolean);
-  assert.deepEqual(states, ['signed', 'confirm-started', 'confirm-unknown'], 'the signed bytes are kept and never confirmed or released');
+  assert.deepEqual(states, ['signed', 'confirm-started', 'confirm-withheld'], 'the signed bytes are kept and never confirmed or released');
 
   // Fenced: a replacement started while the pass waits on its sign read runs only after the pass and its approval settled.
   const fenced = await listingWorld(t, { approve: settlingApproval() });
