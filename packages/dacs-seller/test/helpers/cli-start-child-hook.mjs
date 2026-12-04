@@ -26,6 +26,8 @@ const LEDGER_FILE = 'seller-approvals.jsonl';
 const LOCK_FILE = 'seller-state.lock';
 // The objects a later record compares: the lease the factory ran on, the manual approver's signal, the verified deployment reader.
 const seen = {};
+// Whether the first ask has moved the pinned clock (advanceAtFirstAskMs).
+let clockAdvanced = false;
 
 registerKitGuardFixture([new URL('src/kit-operation-guard.mjs', kit).href]);
 // The client holds purchase actions until a release admits them; the child lifts that hold through the client's own test hook,
@@ -56,8 +58,8 @@ const recorders = {
     seen.manualSignal = options.signal;
     // Each ask the manual approver makes of the approval channel.
     const authorize = (shown) => {
-      if (advanceAtFirstAskMs > 0 && !seen.advanced) {
-        seen.advanced = true;
+      if (advanceAtFirstAskMs > 0 && !clockAdvanced) {
+        clockAdvanced = true;
         const later = Date.now() + advanceAtFirstAskMs;
         Date.now = () => later;
       }
