@@ -964,6 +964,11 @@ test('the real seller wallet, closed by the host while its transaction signature
   assert.deepEqual(await suspensionState(world.directory), [], 'a close records no suspension');
   // The client's history holds nothing that went out: no stage started, and a signature it kept is never followed by a send.
   const history = transactionStates(world.directory);
+  // The close came before the boundary retained the signature: the history and the transport keep nothing that could send it,
+  // and the caller is told the CREATE was not broadcast, never that its outcome is unknown.
+  assert.deepEqual([history, signedTransactionRows(world.directory)], [[], []], 'nothing was retained, so nothing can send it later');
+  assert.notEqual(outcome?.error?.code, 'outcome_unknown', 'the outcome is not reported as unknown');
+  assert.match(outcome?.error?.message ?? '', /it was not broadcast/, 'the caller is told the CREATE was not broadcast');
   assert.equal(history.flat().some((state) => STARTED_STATE.test(state)), false, 'no stage of the transaction started');
   for (const states of history) assert.equal(states.findIndex((state, at) => HELD_STATE.test(state) && states.slice(at + 1).some((later) => STARTED_STATE.test(later))), -1, 'nothing is sent after a held record');
   // One clean restart: the reopened wallet signs and sends nothing by itself and adds nothing to the history.
