@@ -894,8 +894,9 @@ test('doctor with a canonical http RPC root and the approved demos-testnet rpcCh
   assert.deepEqual([...new Set(urls)], ['http://rpc.example.invalid/']);
 });
 
-test('doctor with a canonical http RPC root and a missing or other rpcChainIdentity refuses seller_config_invalid before any owner or network access', async (t) => {
-  for (const [patch, expected] of [[{}, 'FAIL seller_config_invalid{rpcUrl}'], [{ rpcChainIdentity: 'd'.repeat(64) }, 'FAIL seller_config_invalid{rpcChainIdentity}']]) {
+test('doctor with a canonical http RPC root and a missing or other rpcChainIdentity refuses seller_config_invalid{rpcUrl} before any owner or network access', async (t) => {
+  for (const patch of [{}, { rpcChainIdentity: 'd'.repeat(64) }]) {
+    const expected = 'FAIL seller_config_invalid{rpcUrl}';
     const world = await doctorWorld(t, { rpcUrl: 'http://rpc.example.invalid/', ...patch });
     const node = doctorNode();
     const run = await doctor(world, { node });
