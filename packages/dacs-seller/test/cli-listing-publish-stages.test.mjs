@@ -694,7 +694,8 @@ test('with the real exclusive-publication helper, a failed directory sync while 
 });
 
 test('a repeat after success confirms through the production passive reader alone and leaves the wallet journals byte-identical, and a readback-only recovery after a crash before stage 5 completes from the passive reader with zero new signatures or sends and no new journal', async (t) => {
-  const journals = (w) => directorySnapshot(w.dataDirectory).filter(([name]) => name.endsWith('.sqlite'));
+  // A journal is a database file of the wallet or the sources; a lock's per-process lease file is not one.
+  const journals = (w) => directorySnapshot(w.dataDirectory).filter(([name]) => name.endsWith('.sqlite') && !name.includes('/holders/'));
   const w = await commandWorld(t);
   await w.run();
   const repeated = journals(w);
@@ -702,7 +703,9 @@ test('a repeat after success confirms through the production passive reader alon
   assert.deepEqual(journals(w), repeated, 'a repeat opens no journal');
   const recovered = await killedAt(t, 'stage5');
   const before = journals(recovered);
+  const ledger = approvalLines(recovered);
   await recovered.run();
   assert.deepEqual(journals(recovered).map(([name]) => name), before.map(([name]) => name));
+  assert.deepEqual(approvalLines(recovered), ledger, 'the recovery adds no approval record');
   assert.deepEqual(effectsOf(recovered), { presentation: 0, listing: 0, creates: 0, ...chainSends(recovered) });
 });
