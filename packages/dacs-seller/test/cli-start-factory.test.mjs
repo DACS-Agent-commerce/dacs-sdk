@@ -543,6 +543,29 @@ test('before its binding the approval cell refuses every authorization member na
   assert.equal(approve.retained.revocationGeneration(), generation + 1, 'the generation still answers after stop');
 });
 
+test('the approval cell carries every member of the composed approval, and before its binding reconcile completes an included approval from the shared ledger', async (t) => {
+  const dataDirectory = await initializedDirectory(t);
+  const config = parsed({ ...completeConfig(dataDirectory), enrollmentAttestationKey: TEST_ENROLLMENT_KEY.trustedNode.publicKey, receiptFeeCeilings: { ...FIXTURE_RECEIPT_FEE_CEILINGS } });
+  const evidencePath = join(dataDirectory, APPROVAL_LEDGER);
+  const seedPolicy = createExactOperatorApproval({ maxTotalOs: '10000000000', evidencePath, now: () => T0, sellerApproval: { mode: 'policy' },
+    policy: policyOver(() => paidPurchase(bindings)) });
+  const bindings = await resolvedBindings(sourceBinding), request = requestFor();
+  const composed = composeSellerApproval({ mode: 'policy', policy: seedPolicy, manual: () => true });
+  assert.equal(await composed(request), true, 'a policy-approved write opens an approval that is not yet completed');
+  await seedPolicy.stop();
+  const never = (name) => () => assert.fail(`TEST ${name} is not called before the binding`);
+  const { approve, stop } = createSellerApprovers({ config, dataDirectory, claim: fixtureSeller.claim, listing: fixtureListing(fixtureSeller, { now: T0 }),
+    buyerAccess: createOperatorBuyerAccess({ openBuyerAccess: true }), sellerSessions: { durableSessionOf: never('sessionOf') }, observePayment: never('observePayment'),
+    artifactAuthority, authorizeManual: never('the operator'), manualApprovalSignal: new AbortController().signal, now: () => T0 });
+  t.after(() => stop());
+  assert.deepEqual(Object.keys(approve).sort(), Object.keys(composed).sort(), 'the cell has each member of the composed approval');
+  assert.deepEqual(Object.keys(approve.retained).sort(), Object.keys(composed.retained).sort(), 'and of its retained lifecycle');
+  const openRows = () => parsePolicyLedger(readFileSync(evidencePath, 'utf8')).rows.filter((row) => row.signAuthorized);
+  assert.equal(openRows()[0].outcome, null);
+  assert.deepEqual(await approve.reconcile(async (included) => { assert.deepEqual(included, request); return true; }), { released: [], held: [] });
+  assert.equal(openRows()[0].outcome, 'spent', 'the included approval is completed from the ledger the policy decided in');
+});
+
 test('the listener options carry seller.json\'s publicOrigin, and a tls listener reads its certificate and key files, refusing one over 64 KiB', async (t) => {
   const directory = mkdtempSync(join(tmpdir(), 'TEST-listener-'));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
