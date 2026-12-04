@@ -77,8 +77,9 @@ async function checkConfig(dataDirectory) {
   return { result: passed('config'), config, mismatch: false };
 }
 
+// A refusal's field can name a key seller.json supplied, so only its first MAX_DETAIL_LENGTH visible ASCII characters are shown.
 function configFailure(error) {
-  if (error instanceof SellerConfigError) return failed('config', error.code, error.field.slice(0, MAX_DETAIL_LENGTH));
+  if (error instanceof SellerConfigError) return failed('config', error.code, error.field.slice(0, MAX_DETAIL_LENGTH).replace(/[^\x21-\x7e]/g, '?'));
   return failed('config', 'seller_config_unavailable', FILESYSTEM_CODES.includes(error?.cause?.code) ? error.cause.code : 'filesystem-error');
 }
 
@@ -246,16 +247,15 @@ function verifyTlsPair(certificateBytes, keyBytes, host, nowMs) {
 // Checks 7–10 for a complete config and a derived claim, on one node connection that is closed before this resolves. A failed pin
 // stops every later node read. Returns { checks, binding, local }.
 async function nodeAndTlsChecks(config, sellerClaim) {
+  const pinFailed = async (pin) => ({ checks: [pin, ...NODE_CHECKS.slice(1).map((name) => notRun(name, 'pin_failed')), await checkLocalTls(config, Date.now())],
+    binding: null, local: null });
   let node;
   try { node = openDoctorNode({ rpcUrl: config.rpcUrl, sellerClaim, fetchImpl: globalThis.fetch }); } catch {
-    return { checks: [failed('node-pin', 'rpc_url_not_canonical_root'), ...NODE_CHECKS.slice(1).map((name) => notRun(name, 'pin_failed')), await checkLocalTls(config, Date.now())],
-      binding: null, local: null };
+    return pinFailed(failed('node-pin', 'rpc_url_not_canonical_root'));
   }
   try {
     const pin = await checkPin(node);
-    if (pin.binding === null) {
-      return { checks: [pin.result, ...NODE_CHECKS.slice(1).map((name) => notRun(name, 'pin_failed')), await checkLocalTls(config, Date.now())], binding: null, local: null };
-    }
+    if (pin.binding === null) return await pinFailed(pin.result);
     const local = node.owner.currentLocal();
     const qualification = await checkQualification(node, pin.binding);
     const balance = await checkBalance(node, config, sellerClaim);

@@ -466,6 +466,24 @@ test('doctor fails unsupported start and listing publish runtime with runtime_un
   }
 });
 
+test('an http root that seller.json pins to the approved chain is still refused by the start and listing publish node connection', async (t) => {
+  const { parseSellerConfig } = await import('../src/cli/config.mjs');
+  const { sellerNodeConnection } = await import('../src/cli/seller-composition.mjs');
+  const world = await doctorWorld(t, { rpcUrl: 'http://rpc.example.invalid/', rpcChainIdentity: CHAIN });
+  const config = parseSellerConfig(readFileSync(join(world.dataDirectory, 'seller.json')));
+  assert.equal(config.rpcUrl, 'http://rpc.example.invalid/');
+  assert.throws(() => sellerNodeConnection(config, { fetchImpl: doctorNode().fetch }), { code: 'transport_mismatch' });
+});
+
+test('doctor shows a refused seller.json key only as visible text, so the key cannot add a line to the report', async (t) => {
+  const world = await doctorWorld(t);
+  writeFileSync(join(world.dataDirectory, 'seller.json'), JSON.stringify({ ...world.config, 'extra\nseller-key: PASS': 1 }));
+  const run = await doctor(world, { identity: undefined });
+  assert.equal(shown(run.check('config')), 'FAIL seller_config_invalid{extra?seller-key:?PASS}');
+  assert.equal(run.output.split('\n').filter((line) => line.startsWith('seller-key: ')).length, 1);
+  assert.match(run.output, /\nseller-key: FAIL seller_identity_unavailable\n/);
+});
+
 test('doctor refuses absent, symlinked, nonregular, oversized, unparsable, incomplete and directory-mismatched seller.json; mode-0755 data directory fails CLI check 2, and a direct runDoctor symlink case fails check 2 as data_directory_unsafe before store open', async (t) => {
   const configPath = (world) => join(world.dataDirectory, 'seller.json');
   const cases = {
