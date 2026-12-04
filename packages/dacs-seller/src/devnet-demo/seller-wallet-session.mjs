@@ -4,10 +4,10 @@
 // owner, binds the one artifact anchor handle the operator gave the host and builds the payment-evidence journal over its passes.
 import { join } from 'node:path';
 import { SELLER_FULFILMENT_VET_MODES } from '@kynesyslabs/dacs';
-import { WireError, assertTp1Binding } from '@kynesyslabs/dacs/wire';
+import { assertTp1Binding } from '@kynesyslabs/dacs/wire';
 import { admitTp1Authority, createNodeTransportOwner, tp1AuthorityLabel } from '@kynesyslabs/dacs-client/node-wallet';
-import { boundedCall, isBoundedCallTimeout } from '../dacs/bounded-call.mjs';
 import { effectBoundaryBinding } from '../dacs/effect-boundary.mjs';
+import { connectionIdentityObserver } from '../dacs/host-start-options.mjs';
 import { createNativePaymentEvidenceConsumer } from '../dacs/native-payment-evidence-consumer.mjs';
 import { createPaymentEvidencePass } from '../dacs/payment-evidence-pass.mjs';
 import { createPaymentEvidenceWalletJournal } from '../dacs/payment-evidence-wallet-journal.mjs';
@@ -28,8 +28,6 @@ const ANCHOR_METHODS = Object.freeze(['publish', 'read', 'readRetained', 'resume
 const ARTIFACT_SOURCE = 'dacs-devnet-demo-native-artifacts/v1';
 // The kit host's one Vet mode (KIT_TP1_VET_MODE in host.mjs).
 const VET_MODE = SELLER_FULFILMENT_VET_MODES.tp1G3Orchestrator;
-// The connection read the anchor's readback asks ends within this many milliseconds, as each of the host stages' authority reads does.
-const AUTHORITY_READ_TIMEOUT_MS = 10000;
 const PAYMENT_EVIDENCE_JOURNAL = 'seller-payment-evidence.sqlite';
 const APPROVALS_ENDED = 'the seller host is closing: no new payment-evidence approval or signature is made, and nothing was signed or kept for this call';
 const ports = new WeakSet();
@@ -183,16 +181,9 @@ export function createSellerWalletSession(options) {
     if (anchor === null) throw notFinalized();
     return signer.claim;
   }, chain, participantImplementations, sessionOf, trustedFinality, diagnostics });
-  // The anchor readback's observeIdentity({ signal, timeoutMs }): the chain identity of the connection decision, which the readback
-  // compares with the binding, or undefined for a connection the reader cannot authenticate. An aborted signal refuses before the read;
-  // the wait ends at the readback's remaining time, at most AUTHORITY_READ_TIMEOUT_MS. Any other read error is the reader's own.
-  const observeConnectionIdentity = async ({ signal, timeoutMs } = {}) => {
-    signal?.throwIfAborted();
-    const bound = Number.isSafeInteger(timeoutMs) && timeoutMs > 0 ? Math.min(timeoutMs, AUTHORITY_READ_TIMEOUT_MS) : AUTHORITY_READ_TIMEOUT_MS;
-    const decision = await boundedCall(() => connectionAuthority({ local: owner.currentLocal(), sessionId: null, participants: [] }), { timeoutMs: bound })
-      .catch((error) => { throw isBoundedCallTimeout(error) ? new WireError('tp1_authority_timeout', 500, undefined, error) : error; });
-    return decision?.chainIdentity;
-  };
+  // The anchor readback's observeIdentity({ signal, timeoutMs }): the chain identity of this port's connection decision, which the
+  // readback compares with the binding; the host gives its afterFinalize hook the same observer.
+  const observeConnectionIdentity = connectionIdentityObserver({ connectionAuthority, local: owner.currentLocal });
   const boundAnchor = () => {
     if (closed) throw sessionClosed();
     if (anchor === null) throw notFinalized();

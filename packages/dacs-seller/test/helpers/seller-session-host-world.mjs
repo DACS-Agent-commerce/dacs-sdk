@@ -544,6 +544,16 @@ async function jobDriver({ host, listing, signer, now, port, anchored, payments,
   return { runTo, repeatCommit, secondJob, payShared, buyer: { http, wire, state: (jobId) => states.get(jobId) } };
 }
 
+// The session capabilities an afterFinalize hook supplies beside the production port.
+const SESSION_HOOK_MEMBERS = Object.freeze(['agreementAnchor', 'demDeliveryContext', 'railAuthority', 'sessionAdmission', 'readCommitmentReceipt', 'nativeDemDelivery']);
+
+// `capabilities` without its session capabilities, which its `afterFinalize(input)` resolves as `hook(input, members)` instead.
+function withSessionHook(capabilities, hook) {
+  const members = Object.fromEntries(SESSION_HOOK_MEMBERS.map((name) => [name, capabilities[name]]));
+  const factory = Object.fromEntries(Object.entries(capabilities).filter(([name]) => !SESSION_HOOK_MEMBERS.includes(name)));
+  return { ...factory, afterFinalize: async (input) => hook(input, members) };
+}
+
 /**
  * Starts the production seller host over a new registered wallet-session port on `node` and resolves the world:
  * - `port`, `node`, `signer` (the port's seller key, `{ claim, sign, signBytes }`) and `trace` (a new publish trace for `trace: true`,
@@ -596,8 +606,11 @@ async function jobDriver({ host, listing, signer, now, port, anchored, payments,
  * the buyer's transfers and commitment evidence, each kept by a caller that restarts the host. `vetResume: true` composes the context
  * capability with the provider's withheldVet and resumeWithheldVet; a function `(provider) => resumeWithheldVet` composes that member
  * as the function returns it. `beforeProvider({ lease, port, vetStore })`, when given, is awaited inside the host's capability
- * factory once the port and the Vet store are open and registered, just before the context provider is made. The host's own
- * errors pass through unchanged. `onLease({ lease, startAnother })` is awaited first inside the factory, before the port opens, and
+ * factory once the port and the Vet store are open and registered, just before the context provider is made. `afterFinalize(input,
+ * members)`, when given, makes the factory leave the six session capabilities (`members`) out of its result and pass an
+ * afterFinalize hook that resolves what this function returns for the host's hook input. `resumeDeliverableCreate`, when given,
+ * goes to the host in the factory's result. The host's own errors pass through unchanged.
+ * `onLease({ lease, startAnother })` is awaited first inside the factory, before the port opens, and
  * `onPortOpen({ lease, port, startAnother })` right after the port is open and registered. `startAnother()` starts one more host
  * over the same directory through the same factory and resolves that host, whose factory opens its own port (and which the world's
  * close() closes); `stopHost()` closes the host the world started and resolves once it has. The port and the Vet store open only inside the factory, after the host holds the state lock,
@@ -607,7 +620,7 @@ async function jobDriver({ host, listing, signer, now, port, anchored, payments,
  */
 export async function createSellerSessionHostWorld(t, { now = () => T0, node = replayNode(), readDeploymentEvidence, trace = true, afterPaymentObservation = null,
   receiptFeeCeilings = HOST_RECEIPT_FEE_CEILINGS, movingPortClock = false, files = null, approval = null, anchored = new Map(), railAuthority = railSteward().railAuthority(), paid = paidState(), vetResume = false,
-  beforeProvider = null, onLease = null, onPortOpen = null } = {}) {
+  beforeProvider = null, afterFinalize = null, resumeDeliverableCreate = undefined, onLease = null, onPortOpen = null } = {}) {
   const publishTrace = trace === true ? createPublishTrace() : trace;
   let host = null, port = null, opens = 0, others = [], holds = null, addresses = null, replies = null, unwatch = () => {}, unregisterPayments = () => {}, closing = null;
   // The port and the Vet store belong to the host's lease: the host closes them, also after a start that failed.
@@ -664,9 +677,9 @@ export async function createSellerSessionHostWorld(t, { now = () => T0, node = r
         buyerAccess, agreementAnchor: agreementReadback(anchored), deliverableProducer, demDeliveryContext, deliveryEvidenceEnabled: true,
         nativeDemDelivery: createDevnetDemoDeliveryCapability({ authority: opened.artifactAnchor.authority, anchor: opened.artifactAnchor, deliveryEvidenceEnabled: true }),
         railAuthority, sessionAdmission: listingAdmissionOver(opened, now), participantImplementations, readCommitmentReceipt: opened.readCommitmentReceipt,
-        receiptFeeCeilings, afterPaymentObservation, now };
+        receiptFeeCeilings, afterPaymentObservation, now, ...(resumeDeliverableCreate === undefined ? {} : { resumeDeliverableCreate }) };
       handedOff = true;
-      return capabilities;
+      return afterFinalize === null ? capabilities : withSessionHook(capabilities, afterFinalize);
     } catch (error) {
       // A failed close is the registered fallback's to report; the construction error stays the start's.
       await closePort().catch(() => {});
