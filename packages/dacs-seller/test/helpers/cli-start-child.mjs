@@ -176,7 +176,8 @@ function streamText(stream, ended) {
  * /ready answers 200 (at once when it listens, with `ready: false`), and rejects when it ended without listening; `buyer({ pin,
  * ready })` resolves a context buyer (host-context-client.mjs) of that listening child, whose requests name `pin` (the world's
  * Listing pin by default); `buyerJobs({ clock })` resolves the purchase world's buyer driver (buyerDriver) of the ready child, on
- * the binding the child's approvers were given, for jobs up to their commit. A child still running after the test is killed.
+ * the binding the child's approvers were given. Its payment carries the commitment the child last read back as present, so a job
+ * is paid after a second commit request, which reads it back. A child still running after the test is killed.
  */
 export function runStartChild(world, { kit = world.kit, dataDirectory = world.dataDirectory, nowMs = T0, failures = [], advanceAtFirstAskMs = 0, haltAt = null, hold = null } = {}) {
   const { t } = world;
