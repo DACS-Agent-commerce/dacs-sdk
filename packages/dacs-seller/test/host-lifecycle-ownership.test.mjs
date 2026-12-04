@@ -2110,8 +2110,8 @@ test('each inbound state a startup abort can meet on a late listener ends or is 
 
 test('startSellerHost admits signal with abortDeadlineMs, and refuses either one alone or malformed with a TypeError before the lock', async (t) => {
   const f = await spiedHostFixture(t), options = f.optionsFor(), signal = new AbortController().signal, locksBefore = records.locks.length;
-  assert.deepEqual(admitStartOptions({ ...options, signal, abortDeadlineMs: 1000 }), { ...options, signal, abortDeadlineMs: 1000, beforeListen: undefined });
-  assert.deepEqual(admitStartOptions(options), { ...options, signal: undefined, abortDeadlineMs: undefined, beforeListen: undefined }, 'both are optional');
+  assert.deepEqual(admitStartOptions({ ...options, signal, abortDeadlineMs: 1000 }), { ...options, signal, abortDeadlineMs: 1000, beforeListen: undefined, delegatedSessions: undefined });
+  assert.deepEqual(admitStartOptions(options), { ...options, signal: undefined, abortDeadlineMs: undefined, beforeListen: undefined, delegatedSessions: undefined }, 'both are optional');
   const deadlineInvalid = { name: 'TypeError', message: 'abortDeadlineMs must be a positive integer number of milliseconds' };
   const refusals = [
     ['a signal alone', { signal }, deadlineInvalid],

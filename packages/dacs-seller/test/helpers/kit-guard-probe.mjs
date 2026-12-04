@@ -250,13 +250,28 @@ async function effectEntries() {
   readable.readyFalseSigned = cryptoCalls.signs - keySignaturesBefore - keySignatures;
   sellerKey.close();
 
+  // Making a delegated key is not an effect and works while off; signing with it refuses before any row is read.
+  const { openDelegatedCustody } = await import('../../src/dacs/seller-delegated-keys.mjs');
+  const { createSellerTransportStore } = await import('../../src/dacs/seller-transport-auth.mjs');
+  const { buyer: probeBuyer } = await import('./protocol-fixture.mjs');
+  const { sha256Hex } = await import('@kynesyslabs/dacs');
+  const custodyStore = createSellerTransportStore({ path: join(directory, 'delegated-keys.sqlite'), delegatedKeys: true });
+  const listingPin = { listingId: 'TEST-guard-probe', version: 1, contentHash: sha256Hex('TEST guard probe') };
+  const custody = openDelegatedCustody({ store: custodyStore, lockHeld: () => true, stopped: () => false, closing: () => false, now: () => 1,
+    encryptionKey: new Uint8Array(32).fill(9), seller: seller.claim, listingPin });
+  custody.sessions.begin({ jobId: ARTIFACT_JOB, buyer: probeBuyer.claim, listingPin, expiresAt: 2 });
+  const delegatedSignaturesBefore = cryptoCalls.signs;
+  await attempt('sellerDelegatedKey.sign', () => custody.internals.signDelegatedRequest({ jobId: ARTIFACT_JOB, request: {}, generation: 0, lease: custody.hostLease }));
+  const delegatedKeySignatures = cryptoCalls.signs - delegatedSignaturesBefore;
+  custodyStore.close();
+
   const anchors = await anchorFixture();
   await attempt('publish', () => anchors.publish(anchors.open(), ARTIFACT_JOB));
   const { LISTING_RESUME_ACTION } = await import('../../src/devnet-demo/artifact-anchor.mjs');
   await attempt('resumeRetained', () => anchors.open().resumeRetained({ logicalAddress: 'dacs4:probe', artifactKind: 'Listing', explicit: LISTING_RESUME_ACTION,
     currentAuthorization: () => { effects.sends++; return true; } }));
   readable.anchorRead = (await anchors.open().read({ logicalAddress: 'dacs4:probe', artifactKind: 'FinalityCommitmentRecord', artifact: {} }).catch((error) => ({ error: error.code ?? error.name }))).error ?? 'answered';
-  return { refused, refusedWithoutInput, signsBeforeStore, storeSignaturesAtOpen, storeSignaturesAfterWrite, readable, effects, keySignatures, walletRequests: anchors.captured.length, anchorJournalRows: anchors.journal.rows.size };
+  return { refused, refusedWithoutInput, signsBeforeStore, storeSignaturesAtOpen, storeSignaturesAfterWrite, readable, effects, keySignatures, delegatedKeySignatures, walletRequests: anchors.captured.length, anchorJournalRows: anchors.journal.rows.size };
 }
 
 const CASES = { startWithHostileOptions, concurrentStarts, namedGuardInputs, guardValues, fixtureAdmits, artifactReadRecovery, effectEntries };
