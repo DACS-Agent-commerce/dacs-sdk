@@ -260,6 +260,7 @@ test('a failed, empty or oversized DNS answer refuses before connecting with its
     [async () => { throw lookupFailure; }, 'public-tls-dns-unavailable'],
     [async () => [], 'public-tls-dns-empty'],
     [async () => Array.from({ length: 33 }, (_, index) => `1.2.3.${index + 1}`), 'public-tls-dns-oversized'],
+    [async () => Array.from({ length: 33 }, () => '1.2.3.4'), 'public-tls-dns-oversized'],
   ];
   for (const [resolveHost, code] of cases) {
     const run = withAdmittedTlsConnection({ origin: ORIGIN, deadlineMs: DEADLINE_MS }, { resolveHost, connectTls: () => assert.fail('no connection') }, () => assert.fail('no socket'));

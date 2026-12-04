@@ -56,9 +56,9 @@ async function admittedAddress(hostname, resolveHost, signal) {
     if (signal.aborted) throw error;
     throw new PublicTlsError('public-tls-dns-unavailable', error);
   }
+  if (answers.length === 0) throw new PublicTlsError('public-tls-dns-empty');
+  if (answers.length > MAX_DNS_ANSWERS) throw new PublicTlsError('public-tls-dns-oversized');
   const addresses = [...new Set(answers)];
-  if (addresses.length === 0) throw new PublicTlsError('public-tls-dns-empty');
-  if (addresses.length > MAX_DNS_ANSWERS) throw new PublicTlsError('public-tls-dns-oversized');
   if (!addresses.every(isDacsPublicAddressV1)) throw new PublicTlsError('public-tls-address-unsafe');
   return addresses[0];
 }
