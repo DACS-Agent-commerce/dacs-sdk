@@ -102,7 +102,9 @@ async function signHeldListing(input) {
   const key = await openSellerKey({ filePath: config.keyPath, dataDirectory, keyFormat: SELLER_KEY_FORMAT, listingSeller: claim, validateMnemonic: identity.validateMnemonic, derive: identity.derive });
   try {
     const sign = (text) => key.sign(Buffer.from(text));
-    const { seller, ...terms } = listingTermsFromConfig(config, claim);
+    // The draft takes every term but the seller, whose identity is the presented bundle.
+    const terms = listingTermsFromConfig(config, claim);
+    delete terms.seller;
     const unsigned = buildUnsignedIdentityBundle({ address, presentedAt, sessionNonce });
     const identityBundle = attachIdentityPresentation(unsigned, sign(unsigned.message).toString('base64url'));
     const draft = buildListingDraft({ ...terms, identityBundle, listingVersion, notBefore, notAfter, expectedSizeBytes });

@@ -93,7 +93,11 @@ async function adoptionVariant(t, { app, node, directory, nodeCa }) {
 }
 
 // The trap's records of one child, in order.
-const connectionsOf = (loader, pid) => loader.transcript().connections.filter((record) => record.pid === pid).map(({ pid: _, ...record }) => record);
+const connectionsOf = (loader, pid) => loader.transcript().connections.filter((record) => record.pid === pid).map((record) => {
+  const destination = { ...record };
+  delete destination.pid;
+  return destination;
+});
 
 // Runs, under `loader`, a child that looks up a name, fetches an unlisted loopback port and connects to an outside address.
 function runTrapProbe(work, loader, unlistedPort) {
@@ -254,7 +258,8 @@ test('call `getNetworkInfo` through the fixture and assert `nodeVersion.version`
   assertReviewedVersion(reply);
   assert.deepEqual(node.reads(), ['getNetworkInfo']);
   assert.throws(() => assertReviewedVersion({ ...reply, response: { ...reply.response, nodeVersion: { version: `${reviewed.reportedVersion}-other` } } }), assert.AssertionError);
-  const { nodeVersion: _, ...missing } = reply.response;
+  const missing = { ...reply.response };
+  delete missing.nodeVersion;
   assert.throws(() => assertReviewedVersion({ ...reply, response: missing }), assert.AssertionError);
 });
 

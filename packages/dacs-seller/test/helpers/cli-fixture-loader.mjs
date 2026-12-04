@@ -53,8 +53,12 @@ export function cliFixtureLoader({ app, work, allowedPorts, nodeCa }) {
   const env = { NODE_OPTIONS: `--import=${pathToFileURL(registerFile).href}`, DACS_SELLER_APP: app, ...(nodeCa === undefined ? {} : { NODE_EXTRA_CA_CERTS: nodeCa }) };
   const transcript = () => {
     const lines = existsSync(transcriptFile) ? readFileSync(transcriptFile, 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line)) : [];
-    const strip = ({ kind, ...record }) => record;
-    return { moduleSubstitutions: lines.filter((line) => line.kind === 'module').map(strip), connections: lines.filter((line) => line.kind === 'connection').map(strip) };
+    const ofKind = (kind) => lines.filter((line) => line.kind === kind).map((line) => {
+      const record = { ...line };
+      delete record.kind;
+      return record;
+    });
+    return { moduleSubstitutions: ofKind('module'), connections: ofKind('connection') };
   };
   return { env, transcript };
 }
