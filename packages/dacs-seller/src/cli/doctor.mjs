@@ -114,7 +114,8 @@ function derivedClaim(derived) {
   } catch { return null; }
 }
 
-function keyFailure(error) {
+/** The seller-key check result for a failure: its own code and closed detail, else `seller_key_unavailable` or no detail. */
+export function keyFailure(error) {
   const details = error instanceof SellerKeyError && Object.hasOwn(KEY_DETAILS, error.code) ? KEY_DETAILS[error.code] : null;
   if (details === null) return failed('seller-key', 'seller_key_unavailable');
   return failed('seller-key', error.code, details.includes(error.details) ? error.details : undefined);
@@ -216,7 +217,7 @@ async function readTlsFile(path) {
 // Check 10: in tls mode, the configured certificate and private key are read, parsed and matched without signing, and the
 // certificate must cover the public origin's host and be valid now with more than CERT_RENEWAL_MARGIN_DAYS left.
 async function checkLocalTls(config, nowMs) {
-  if (config.listener.mode !== 'tls') return notYet('tls', 'served_certificate_checked_when_running');
+  if (config.listener.mode !== 'tls') return notYet('tls', 'served certificate checked by doctor --running');
   const [certificate, key] = await Promise.all([readTlsFile(config.listener.certificatePath), readTlsFile(config.listener.privateKeyPath)]);
   try {
     if (certificate.problem) return failed('tls', `tls_certificate_${certificate.problem}`);

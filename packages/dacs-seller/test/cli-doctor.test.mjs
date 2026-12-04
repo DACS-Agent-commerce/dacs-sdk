@@ -15,7 +15,8 @@ import { identityDouble, mnemonicFor } from './helpers/init-identity-fixture.mjs
 import { CEILING_OS, RECORD_ENDPOINT, RECORD_NOW_MS, doctorNode, doctorWorld, makeCertificate, makePrivateKey, nodeAnswer, runDoctorWith } from './helpers/doctor-world.mjs';
 import { SELLER_SEED } from './helpers/listing-publish-world.mjs';
 
-const { CERT_RENEWAL_MARGIN_DAYS, doctorExitCode, renderDoctorReport, runDoctor } = await import('../src/cli/doctor.mjs');
+const { CERT_RENEWAL_MARGIN_DAYS, doctorExitCode, keyFailure, renderDoctorReport, runDoctor } = await import('../src/cli/doctor.mjs');
+const { SellerKeyError } = await import('../src/seller-key.mjs');
 const { runtimeSupported } = await import('../src/seller-runtime.mjs');
 
 const PACKAGE_DIRECTORY = fileURLToPath(new URL('../', import.meta.url));
@@ -104,7 +105,7 @@ test('doctor refuses the r2 fixture endpoint against reviewed signed evidence as
   assert.deepEqual(run.context.checks.map((check) => check.name), PREFLIGHT);
   const runtime = runtimeSupported(process.version) ? 'PASS' : 'FAIL runtime_unsupported';
   assert.deepEqual(run.context.checks.map(shown), ['PASS', 'PASS', 'PASS', 'PASS', 'PASS', runtime, 'PASS tp1_pin_ok', 'FAIL node_build_unverified', 'PASS',
-    'NOT-APPLICABLE-YET served_certificate_checked_when_running', 'NOT-APPLICABLE-YET running_check', 'NOT-APPLICABLE-YET running_check']);
+    'NOT-APPLICABLE-YET served certificate checked by doctor --running', 'NOT-APPLICABLE-YET running_check', 'NOT-APPLICABLE-YET running_check']);
   assert.equal(run.passed, false);
   assert.equal(doctorExitCode(run.passed), 1);
   assert.equal(run.context.sellerClaim, (await IDENTITY.deriveWalletIdentity(mnemonicFor(SELLER_SEED))).claim);
@@ -395,7 +396,7 @@ test('doctor reports KILL as present for a file, a directory, a broken symlink a
   assert.equal(shown(clean.check('kill')), 'PASS');
 });
 
-test('doctor reports reachable key loader, parser and derivation codes, signs nothing and prints no secret', async (t) => {
+test('doctor reports reachable key loader, parser and derivation codes, maps unknown details to a fixed code, signs nothing and prints no secret', async (t) => {
   const keyPath = (world) => join(world.dataDirectory, 'seller-key.json');
   const cases = {
     'a missing key file, whose loader reason is outside the shown set': [(world) => unlinkSync(keyPath(world)), IDENTITY, 'FAIL seller_key_unavailable'],
@@ -422,6 +423,15 @@ test('doctor reports reachable key loader, parser and derivation codes, signs no
       assert.doesNotMatch(run.output, SECRET_TEXT);
     });
   }
+  await t.test('an unknown detail or code maps to a fixed result and shows nothing from the error', () => {
+    const shownFailure = (error) => shown(keyFailure(error));
+    assert.equal(shownFailure(new SellerKeyError('seller_key_unavailable', 'TEST-unlisted-reason')), 'FAIL seller_key_unavailable');
+    assert.equal(shownFailure(new SellerKeyError('seller_key_unavailable', 'secret-file-symlink')), 'FAIL seller_key_unavailable{secret-file-symlink}');
+    assert.equal(shownFailure(new SellerKeyError('seller_key_format_invalid', 'TEST-unlisted-step')), 'FAIL seller_key_format_invalid');
+    assert.equal(shownFailure(new SellerKeyError('seller_key_derivation_failed', 'pkcs8')), 'FAIL seller_key_derivation_failed');
+    assert.equal(shownFailure(new SellerKeyError('seller_key_role_refused', 'TEST-detail')), 'FAIL seller_key_unavailable');
+    assert.equal(shownFailure(new Error('TEST mnemonic seed 17')), 'FAIL seller_key_unavailable');
+  });
   await t.test('the derived private key is zeroed', async (t) => {
     const world = await doctorWorld(t);
     let derived;
@@ -538,17 +548,27 @@ test('doctor refuses absent, symlinked, nonregular, oversized, unparsable, incom
     'an http root with the approved chain pin': [{ rpcUrl: 'http://rpc.example.invalid/', rpcChainIdentity: CHAIN }, 'PASS'],
     'an http root without the pin': [{ rpcUrl: 'http://rpc.example.invalid/' }, 'FAIL seller_config_invalid{rpcUrl}'],
     'an http root with another pin': [{ rpcUrl: 'http://rpc.example.invalid/', rpcChainIdentity: 'd'.repeat(64) }, 'FAIL seller_config_invalid{rpcChainIdentity}'],
-    'an http path with the pin': [{ rpcUrl: 'http://rpc.example.invalid/rpc', rpcChainIdentity: CHAIN }, 'FAIL seller_config_invalid{rpcUrl}'],
-    'http credentials with the pin': [{ rpcUrl: 'http://user:pw@rpc.example.invalid/', rpcChainIdentity: CHAIN }, 'FAIL seller_config_invalid{rpcUrl}'],
+    'an https root without the closing slash': [{ rpcUrl: 'https://rpc.example.invalid' }, 'PASS', 'https://rpc.example.invalid/'],
+    'an https root with the closing slash': [{ rpcUrl: 'https://rpc.example.invalid/' }, 'PASS', 'https://rpc.example.invalid/'],
+    'an http root without the closing slash under the pin': [{ rpcUrl: 'http://rpc.example.invalid', rpcChainIdentity: CHAIN }, 'PASS', 'http://rpc.example.invalid/'],
+    'an https path': [{ rpcUrl: 'https://rpc.example.invalid/rpc' }, 'FAIL rpc_url_not_canonical_root{rpcUrl}'],
+    'an https query': [{ rpcUrl: 'https://rpc.example.invalid/?q=1' }, 'FAIL rpc_url_not_canonical_root{rpcUrl}'],
+    'an https fragment': [{ rpcUrl: 'https://rpc.example.invalid/#f' }, 'FAIL rpc_url_not_canonical_root{rpcUrl}'],
+    'https credentials': [{ rpcUrl: 'https://user:pw@rpc.example.invalid' }, 'FAIL rpc_url_not_canonical_root{rpcUrl}'],
+    'an http path with the pin': [{ rpcUrl: 'http://rpc.example.invalid/rpc', rpcChainIdentity: CHAIN }, 'FAIL rpc_url_not_canonical_root{rpcUrl}'],
+    'http credentials with the pin': [{ rpcUrl: 'http://user:pw@rpc.example.invalid/', rpcChainIdentity: CHAIN }, 'FAIL rpc_url_not_canonical_root{rpcUrl}'],
+    'another scheme': [{ rpcUrl: 'ftp://rpc.example.invalid/' }, 'FAIL seller_config_invalid{rpcUrl}'],
   };
-  for (const [name, [patch, expected]] of Object.entries(rpc)) {
+  for (const [name, [patch, expected, root]] of Object.entries(rpc)) {
     await t.test(name, async (t) => {
       const world = await doctorWorld(t, patch);
       const node = doctorNode();
       const run = await doctor(world, { node });
       assert.equal(shown(run.check('config')), expected);
-      if (expected === 'PASS') assert.equal(run.check('node-pin').status, 'PASS');
-      else assert.deepEqual(node.calls, [], 'refused before any node read');
+      if (expected === 'PASS') {
+        assert.equal(run.check('node-pin').status, 'PASS');
+        if (root !== undefined) assert.equal(run.context.config.rpcUrl, root);
+      } else assert.deepEqual(node.calls, [], 'refused before any node read');
     });
   }
 });

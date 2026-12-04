@@ -49,6 +49,17 @@ function httpsUrl(value, field) {
   requireValue(url.protocol === 'https:' && !url.username && !url.password && !url.search && !url.hash, field);
   return url;
 }
+// The node root `rpcUrl` names, with its closing `/` (`https://h` and `https://h/` are one root); http only under the approved chain
+// identity. A refusal is rpc_url_not_canonical_root when the scheme is allowed but credentials, a path, a query or a fragment follow.
+function nodeRoot(rpcUrl, chainIdentity) {
+  const options = { chainIdentity };
+  const root = typeof rpcUrl === 'string' ? canonicalNodeEndpoint(rpcUrl, options) ?? canonicalNodeEndpoint(`${rpcUrl}/`, options) : null;
+  if (root !== null) return root;
+  let protocol;
+  try { ({ protocol } = new URL(rpcUrl)); } catch { protocol = null; }
+  const schemeAllowed = typeof rpcUrl === 'string' && (protocol === 'https:' || (protocol === 'http:' && chainIdentity === TP1_APPROVED_IDENTITY_RECORD.chainIdentity));
+  return fail('rpcUrl', undefined, schemeAllowed ? 'rpc_url_not_canonical_root' : 'seller_config_invalid');
+}
 function origin(value, field) {
   const url = httpsUrl(value, field);
   if (!isPublicEndpoint(value) || value !== url.origin) fail(field, undefined, 'seller_config_invalid', url.origin);
@@ -170,7 +181,7 @@ export function parseSellerConfig(bytes) {
   requireValue(config.keyPath === join(config.dataDirectory, SELLER_KEY_FILE), 'keyPath');
   // An https root; an http root only when seller.json pins the approved testnet chain identity, whose public nodes serve plain http.
   if (Object.hasOwn(config, 'rpcChainIdentity')) requireValue(config.rpcChainIdentity === TP1_APPROVED_IDENTITY_RECORD.chainIdentity, 'rpcChainIdentity');
-  if (config.rpcUrl !== null) requireValue(canonicalNodeEndpoint(config.rpcUrl, { chainIdentity: config.rpcChainIdentity }) !== null, 'rpcUrl');
+  if (config.rpcUrl !== null) config.rpcUrl = nodeRoot(config.rpcUrl, config.rpcChainIdentity);
   for (const key of ['publicOrigin', 'directoryOrigin']) if (config[key] !== null) origin(config[key], key);
   if (config.listener !== null) listenerConfig(config.listener);
   if (config.listing !== null) listingConfig(config.listing);
