@@ -1,6 +1,6 @@
 // Packs the core, client and dacs-node archives and installs them offline in an empty app
-// directory (no registry, no source-tree import). DC-CW11: `switchedCopy` makes
-// the one-line diff P35 will make, in a temporary copy that is never committed.
+// directory (no registry, no source-tree import). `copyWithAdmission` packs a temporary,
+// never committed copy of the client whose hold constant is set to a state the test names.
 import { createHash } from 'node:crypto';
 import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
@@ -13,6 +13,8 @@ export const packageDir = fileURLToPath(new URL('../..', import.meta.url));
 export const sdkDir = resolve(packageDir, '../..');
 const nodeDir = join(sdkDir, 'packages/dacs-node');
 const STATE_MODULE = 'src/dacs/purchase-admission-state.mjs';
+const ADMISSION_STATES = ['held', 'testnet-tp1'];
+const SHIPPED_DECLARATION = /^export const PURCHASE_ADMISSION = '(?:held|testnet-tp1)';$/gm;
 // The lock records a version as published ("1.0.01" for pqcrypto); the installed manifest holds npm's normalized form ("1.0.1").
 const canonicalVersion = version => version.replace(/(^|\.)0+(?=\d)/g, '$1');
 
@@ -47,15 +49,21 @@ function dropUninstalledOptionalNames(lock) {
   }
 }
 
-/** A temporary copy of the client package whose hold constant reads "testnet-tp1". Removed after the test. */
-export function switchedCopy(t) {
-  const directory = mkdtempSync(join(tmpdir(), 'dacs-client-switched-'));
+/**
+ * A temporary copy of the client package whose hold constant reads `state` ('held' or 'testnet-tp1'), whichever of the two
+ * the checkout declares. Removed after the test. Throws TypeError for any other state, and fails unless the copy's state module
+ * holds exactly one declaration of either value.
+ */
+export function copyWithAdmission(t, state) {
+  if (!ADMISSION_STATES.includes(state)) throw new TypeError(`copyWithAdmission takes 'held' or 'testnet-tp1', not ${String(state)}`);
+  const directory = mkdtempSync(join(tmpdir(), 'dacs-client-admission-'));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   for (const path of ['src', 'package.json', 'README.md', 'LICENSE']) cpSync(join(packageDir, path), join(directory, path), { recursive: true });
-  const state = join(directory, STATE_MODULE);
-  const source = readFileSync(state, 'utf8');
-  assert.match(source, /PURCHASE_ADMISSION = 'held'/);
-  writeFileSync(state, source.replace("PURCHASE_ADMISSION = 'held'", "PURCHASE_ADMISSION = 'testnet-tp1'"));
+  const stateModule = join(directory, STATE_MODULE);
+  const source = readFileSync(stateModule, 'utf8');
+  const declarations = source.match(SHIPPED_DECLARATION) ?? [];
+  assert.equal(declarations.length, 1, `${STATE_MODULE} holds exactly one shipped PURCHASE_ADMISSION declaration`);
+  writeFileSync(stateModule, source.replace(declarations[0], `export const PURCHASE_ADMISSION = '${state}';`));
   return directory;
 }
 

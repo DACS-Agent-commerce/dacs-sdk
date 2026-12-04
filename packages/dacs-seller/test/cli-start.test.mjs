@@ -12,6 +12,7 @@ import { existsSync, readdirSync, readFileSync, renameSync, rmSync, statSync, wr
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { callbackSink, fixtureIdentity, hostStarts, routeStatus, runStart, runStartOver, sendStop, startEvidence, useWorldNode } from './helpers/cli-start-run.mjs';
+import { heldNodeOptions } from './helpers/kit-guard-fixture-register.mjs';
 
 const { purchaseWorld } = await import('./helpers/cli-start-purchase-world.mjs');
 const { DEPLOYMENT_MAX_AGE_MS, approveAsk, packageCopy, runStartChild, startChildWorld } = await import('./helpers/cli-start-child.mjs');
@@ -83,9 +84,8 @@ function holdFactory(t) {
 test('start refuses with the guard off before the journal or listener opens, through the bin, a direct import of start and a direct import of the capability factory', async (t) => {
   const world = await purchaseWorld(t);
   const before = snapshot(world.dataDirectory);
-  const nodeOptions = (process.env.NODE_OPTIONS ?? '').split(' ').filter((option) => option !== '' && !option.includes('kit-guard-fixture.mjs')).join(' ');
   const child = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', binPath, 'start', '--data-dir', world.dataDirectory],
-    { cwd: packageDirectory, encoding: 'utf8', timeout: CHILD_TIMEOUT_MS, env: { ...process.env, NODE_OPTIONS: nodeOptions } });
+    { cwd: packageDirectory, encoding: 'utf8', timeout: CHILD_TIMEOUT_MS, env: { ...process.env, NODE_OPTIONS: heldNodeOptions() } });
   assert.deepEqual({ status: child.status, stdout: child.stdout, stderr: child.stderr }, { status: 1, stdout: '', stderr: '{"code":"kit_operation_guard_off"}\n' });
 
   const config = parseSellerConfig(readFileSync(join(world.dataDirectory, SELLER_CONFIG_FILE)));

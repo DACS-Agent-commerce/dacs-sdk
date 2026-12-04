@@ -4,11 +4,16 @@ import assert from 'node:assert/strict';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { bindFixture } from './fixtures/tp1-authority-reader.mjs';
-import { installPackedPair } from './helpers/packed-install.mjs';
-import { runFreshChild } from './helpers/fresh-node-child.mjs';
-import { openDatabase } from './helpers/purchase-integrity-database.mjs';
-import { createOperationStore } from './helpers/purchase-integrity-operations.mjs';
+import { installPurchaseAdmissionHook, loadAdmissionDouble } from './helpers/purchase-admission-hook.mjs';
+
+// These cases run with purchase actions held, set through the test seam, whatever the shipped constant says.
+installPurchaseAdmissionHook();
+(await loadAdmissionDouble()).setPurchaseAdmission('held');
+const { bindFixture } = await import('./fixtures/tp1-authority-reader.mjs');
+const { installPackedPair } = await import('./helpers/packed-install.mjs');
+const { runFreshChild } = await import('./helpers/fresh-node-child.mjs');
+const { openDatabase } = await import('./helpers/purchase-integrity-database.mjs');
+const { createOperationStore } = await import('./helpers/purchase-integrity-operations.mjs');
 function declaresPublicContract(source, line) {
   const preceding = source.slice(0, source.indexOf(line)).trimEnd();
   const comment = /\/\*\*(?:(?!\*\/)[\s\S])*\*\/$/.exec(preceding)?.[0];

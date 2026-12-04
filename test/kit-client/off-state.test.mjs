@@ -137,7 +137,10 @@ test('preload drift fails closed and child processes retain real public admissio
   assert.equal(admittedIn({ NODE_OPTIONS: '' }), false, 'a child without the preload stays held: the shipped source is unchanged');
   const held = readFileSync(CLIENT_ADMISSION_STATE, 'utf8');
   assert.equal(admitPurchases(held, 'checkout').includes(ADMITTED_DECLARATION), true);
-  for (const drifted of [held.replace(HELD_DECLARATION, "export const PURCHASE_ADMISSION = 'held' ;"), '', held + held.slice(held.indexOf(HELD_DECLARATION))]) {
+  const admitted = held.replace(HELD_DECLARATION, ADMITTED_DECLARATION);
+  assert.equal(admitPurchases(admitted, 'admitted'), admitted, 'an admitted declaration is accepted and served as it is');
+  for (const drifted of [held.replace(HELD_DECLARATION, "export const PURCHASE_ADMISSION = 'held' ;"), '', held + held.slice(held.indexOf(HELD_DECLARATION)),
+    `${admitted}\n${HELD_DECLARATION}`, admitted.replace(ADMITTED_DECLARATION, "export const PURCHASE_ADMISSION = 'on';")]) {
     assert.throws(() => admitPurchases(drifted, 'drifted'), /cannot find the one hold declaration in drifted/);
   }
 });

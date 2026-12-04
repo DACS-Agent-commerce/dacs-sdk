@@ -13,9 +13,11 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
 import { open } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { canonicalize, encodeAddressSegment, logicalToStorageProgramName } from '@kynesyslabs/dacs';
 import { approverCalls, installFactoryStandIns, sessionBuilds, walletSessionCalls } from './helpers/cli-start-factory-stand-ins.mjs';
+import { heldNodeOptions } from './helpers/kit-guard-fixture-register.mjs';
 
 // Registered before the composition module is first imported, as cli-start-factory.test.mjs does.
 installFactoryStandIns();
@@ -179,8 +181,8 @@ test('a switched-off public write has no line and a non-waivable policy refusal 
   // Each seller write here debits 3 DEM; seller.json sets the policy's per-write ceiling one OS below that.
   const world = await startChildWorld(t, { config: (config) => ({ ...config, sellerApproval: { mode: 'policy', maxWriteTotalOs: '2999999999' } }) });
   const ledgerBefore = existsSync(ledgerPath(world)) ? readFileSync(ledgerPath(world), 'utf8') : null;
-  // The bin with no guard loader: refused before the ledger, the approval files or the key.
-  const nodeOptions = (process.env.NODE_OPTIONS ?? '').split(' ').filter((option) => option !== '' && !option.includes('kit-guard-fixture.mjs')).join(' ');
+  // The bin re-held by the held preload, which serves the copy's guard starting off: refused before the ledger, the approval files or the key.
+  const nodeOptions = heldNodeOptions([pathToFileURL(join(world.kit, 'src', 'kit-operation-guard.mjs')).href]);
   const off = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', join(world.kit, 'bin', 'dacs-seller.mjs'), 'start', '--data-dir', world.dataDirectory],
     { cwd: world.kit, encoding: 'utf8', timeout: CHILD_TIMEOUT_MS, env: { ...process.env, NODE_OPTIONS: nodeOptions } });
   assert.deepEqual({ status: off.status, stderr: off.stderr }, { status: 1, stderr: '{"code":"kit_operation_guard_off"}\n' });

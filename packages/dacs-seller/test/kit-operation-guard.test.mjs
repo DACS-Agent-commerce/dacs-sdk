@@ -1,7 +1,9 @@
-// The kit's operation guard (K11, DC12): while it is off, the kit signs and
-// sends nothing. The off-state cases run in a probe child without the guard
-// fixture loader (helpers/kit-guard-fixture.mjs); the cases that flip the guard
-// run the probe with it.
+// The kit's operation guard: while it is off, the kit signs and sends nothing.
+// The off-state cases run in a probe child under the held preload
+// (helpers/kit-guard-fixture-held.mjs), so they hold whatever the shipped switch
+// says; the cases that flip the guard run the probe under the admitted preload
+// (helpers/kit-guard-fixture.mjs); the cases about the shipped switch itself run
+// with neither.
 // The client's purchase-admission hook is installed first, before any kit or client module links, so the returned-capability
 // worlds that lift the client's purchase hold reach the test double rather than the shipped hold constant.
 import '../../dacs-client/test/helpers/tp1-node-fixture.mjs';
@@ -17,6 +19,10 @@ import { ALSO_CONSTRUCTORS, EXPORT_CLASSIFICATION, NO_CAPABILITY, OTHER_GUARDS, 
 const packageDirectory = fileURLToPath(new URL('../', import.meta.url));
 const probePath = fileURLToPath(new URL('./helpers/kit-guard-probe.mjs', import.meta.url));
 const fixtureUrl = new URL('./helpers/kit-guard-fixture.mjs', import.meta.url).href;
+const heldFixtureUrl = new URL('./helpers/kit-guard-fixture-held.mjs', import.meta.url).href;
+const FIXTURE_FILES = ['kit-guard-fixture.mjs', 'kit-guard-fixture-held.mjs'];
+// The preload each probe guard state starts the child with.
+const GUARD_PRELOADS = { held: [heldFixtureUrl], admitted: [fixtureUrl], shipped: [] };
 const PROBE_TIMEOUT_MS = 120000;
 const GUARD_CODE = 'kit_operation_guard_off';
 const GUARD_EXPORTS = ['KIT_OPERATION_GUARD', 'KitOperationGuardError', 'assertKitOperationAdmitted', 'kitOperationAdmitted'];
@@ -76,14 +82,16 @@ const GUARD_SITES = {
   'src/seller-key.mjs': ['sellerKey.sign', 'sellerKey.readOnlyAnswerSigner'],
 };
 
-// A probe child's NODE_OPTIONS: whatever the runner passed, minus the guard fixture loader, plus it when asked.
-function probeNodeOptions(withFixtureLoader) {
-  const kept = (process.env.NODE_OPTIONS ?? '').split(' ').filter((option) => option !== '' && !option.includes('kit-guard-fixture.mjs'));
-  return [...kept, ...(withFixtureLoader ? [`--import=${fixtureUrl}`] : [])].join(' ');
+// A probe child's NODE_OPTIONS: whatever the runner passed, minus both guard fixture preloads, plus the one `guard` selects:
+// 'held' (switch off), 'admitted' (switch on) or 'shipped' (neither, so the shipped switch decides).
+function probeNodeOptions(guard) {
+  if (!Object.hasOwn(GUARD_PRELOADS, guard)) throw new TypeError(`unknown probe guard state ${guard}`);
+  const kept = (process.env.NODE_OPTIONS ?? '').split(' ').filter((option) => option !== '' && !FIXTURE_FILES.some((file) => option.includes(file)));
+  return [...kept, ...GUARD_PRELOADS[guard].map((url) => `--import=${url}`)].join(' ');
 }
-function runProbe(name, { withFixtureLoader = false, environment = {}, args = [] } = {}) {
+function runProbe(name, { guard, environment = {}, args = [] }) {
   const child = spawnSync(process.execPath, ['--experimental-vm-modules', probePath, name, ...args], { cwd: packageDirectory, encoding: 'utf8', timeout: PROBE_TIMEOUT_MS,
-    env: { ...process.env, ...environment, NODE_OPTIONS: probeNodeOptions(withFixtureLoader) } });
+    env: { ...process.env, ...environment, NODE_OPTIONS: probeNodeOptions(guard) } });
   assert.equal(child.status, 0, `probe ${name} failed\n${child.stdout}\n${child.stderr}`);
   return JSON.parse(child.stdout.trim().split('\n').at(-1));
 }
@@ -143,14 +151,14 @@ const missingRows = (named, rows, noCapability) => named.filter((key) => {
 });
 
 test('while the guard is off, startSellerHost refuses kit_operation_guard_off before it reads options or opens any file', () => {
-  const { refusal, optionReads, fsCalls } = runProbe('startWithHostileOptions');
+  const { refusal, optionReads, fsCalls } = runProbe('startWithHostileOptions', { guard: 'held' });
   assert.deepEqual({ name: refusal.name, code: refusal.code, entry: refusal.entry }, { name: 'KitOperationGuardError', code: GUARD_CODE, entry: 'startSellerHost' });
   assert.deepEqual(optionReads, [], 'no option was read');
   assert.deepEqual(fsCalls, [], 'no file was opened, created or inspected');
 });
 
 test('while the guard is off, every directly reachable effect entry under ./src/* refuses before it reads, signs or sends', () => {
-  const answer = runProbe('effectEntries');
+  const answer = runProbe('effectEntries', { guard: 'held' });
   assert.deepEqual(Object.keys(answer.refused).sort(), [...new Set(Object.values(GUARD_SITES).flat())].filter((entry) => !SEPARATELY_PROBED_GUARD_ENTRIES.includes(entry)).sort(), 'every guarded entry was reached');
   for (const [entry, refusal] of Object.entries(answer.refused)) assert.deepEqual({ name: refusal?.name, code: refusal?.code, entry: refusal?.entry }, { name: 'KitOperationGuardError', code: GUARD_CODE, entry }, entry);
   assert.deepEqual(answer.effects, { signs: 0, sends: 0 });
@@ -251,7 +259,7 @@ test('every capability a shipped constructor returns, whatever its export class,
 });
 
 test('an environment variable, a CLI argument or a host option naming the guard changes nothing', () => {
-  const answer = runProbe('namedGuardInputs', { environment: { DACS_KIT_GUARD: 'testnet-tp1' }, args: ['--guard=testnet-tp1'] });
+  const answer = runProbe('namedGuardInputs', { guard: 'held', environment: { DACS_KIT_GUARD: 'testnet-tp1' }, args: ['--guard=testnet-tp1'] });
   assert.equal(answer.environment, 'testnet-tp1', 'the probe did carry the environment variable');
   assert.deepEqual(answer.argv, ['namedGuardInputs', '--guard=testnet-tp1']);
   assert.equal(answer.admitted, false);
@@ -259,7 +267,7 @@ test('an environment variable, a CLI argument or a host option naming the guard 
 });
 
 test("a guard value other than exactly testnet-tp1 refuses: empty, upper case, 'on', undefined", () => {
-  const answers = runProbe('guardValues', { withFixtureLoader: true });
+  const answers = runProbe('guardValues', { guard: 'admitted' });
   assert.deepEqual(answers.map(({ value, admitted }) => [value, admitted]), [['testnet-tp1', true], ['', false], ['TESTNET-TP1', false], ['on', false], ['testnet-tp1 ', false], ['undefined', false], ['null', false], ['true', false], ['1', false]]);
   for (const { value, refusal } of answers) assert.equal(refusal?.code ?? null, value === 'testnet-tp1' ? null : GUARD_CODE, value);
   assert.match(sourceOf('src/kit-operation-guard.mjs'), /KIT_OPERATION_GUARD === 'testnet-tp1'/);
@@ -274,7 +282,7 @@ test('the guard module imports nothing and reads no environment, file or option'
 
 test('two concurrent starts while off both refuse and neither takes the state lock', (t) => {
   const dataDirectory = privateDirectory(t);
-  const { results, entries } = runProbe('concurrentStarts', { args: [dataDirectory] });
+  const { results, entries } = runProbe('concurrentStarts', { guard: 'held', args: [dataDirectory] });
   assert.deepEqual(results.map((refusal) => refusal?.code), [GUARD_CODE, GUARD_CODE]);
   assert.deepEqual(entries, [], 'no lock file or state was created');
 });
@@ -284,24 +292,24 @@ test('a refused start leaves the data directory byte-identical', (t) => {
   mkdirSync(join(dataDirectory, 'seller'), { mode: 0o700 });
   writeFileSync(join(dataDirectory, 'seller', 'state.bin'), 'TEST retained state', { mode: 0o600 });
   const before = snapshot(dataDirectory);
-  for (let repeat = 0; repeat < 2; repeat++) assert.equal(runProbe('concurrentStarts', { args: [dataDirectory] }).results[0].code, GUARD_CODE);
+  for (let repeat = 0; repeat < 2; repeat++) assert.equal(runProbe('concurrentStarts', { guard: 'held', args: [dataDirectory] }).results[0].code, GUARD_CODE);
   assert.deepEqual(snapshot(dataDirectory), before);
 });
 
 test('while off, an artifact read that would recover a pending CREATE stays readback-only and sends nothing', () => {
-  const answer = runProbe('artifactReadRecovery', { withFixtureLoader: true });
+  const answer = runProbe('artifactReadRecovery', { guard: 'admitted' });
   assert.deepEqual({ resends: answer.admitted.resends, walletRequests: answer.admitted.walletRequests }, { resends: 1, walletRequests: 1 }, 'control: the same read recovers while admitted');
   assert.deepEqual({ resends: answer.off.resends, walletRequests: answer.off.walletRequests }, { resends: 0, walletRequests: 1 }, 'off: the read resends nothing and signs nothing new');
   assert.notEqual(answer.off.status, 'present', 'a pending CREATE is not reported as landed');
 });
 
 test('under the unshipped fixture loader the guard admits, and the loader lives outside files and src', () => {
-  const answer = runProbe('fixtureAdmits', { withFixtureLoader: true });
+  const answer = runProbe('fixtureAdmits', { guard: 'admitted' });
   assert.deepEqual({ guard: answer.guard, admitted: answer.admitted, startRefusal: answer.startRefusal }, { guard: 'testnet-tp1', admitted: true, startRefusal: 'host_capability_factory_required' });
   assert.deepEqual(answer.exports, [...GUARD_EXPORTS, LOADER_SETTER].sort(), 'only the loader adds the test setter');
-  assert.equal(runProbe('namedGuardInputs').admitted, false, 'without the loader the same checkout is off');
+  assert.equal(runProbe('namedGuardInputs', { guard: 'shipped' }).admitted, false, 'without the loader the same checkout is off');
   const manifest = JSON.parse(sourceOf('package.json'));
-  for (const helper of ['kit-guard-fixture.mjs', 'kit-guard-fixture-hook.mjs']) {
+  for (const helper of ['kit-guard-fixture.mjs', 'kit-guard-fixture-hook.mjs', 'kit-guard-fixture-register.mjs', 'kit-guard-fixture-held.mjs']) {
     assert.ok(!sourceFiles().some((file) => file.endsWith(helper)), `${helper} is not under src`);
     assert.ok(!manifest.files.some((entry) => entry.includes(helper) || /(?:^|\/)test(?:\/|$)/.test(entry)), `${helper} is outside files`);
   }
@@ -309,4 +317,62 @@ test('under the unshipped fixture loader the guard admits, and the loader lives 
   const runner = readFileSync(join(packageDirectory, '../../scripts/run-seller-tests.mjs'), 'utf8');
   assert.match(runner, /NODE_OPTIONS/);
   assert.ok(runner.includes(relative(join(packageDirectory, '../..'), fileURLToPath(fixtureUrl)).replaceAll('\\', '/')), 'the runner preloads the loader into every test process');
+});
+
+test('the guard fixture loader serves its setter over either shipped declaration, starts at the value it was registered with, and fails on any other declaration', async (t) => {
+  const hook = await import('./helpers/kit-guard-fixture-hook.mjs');
+  const { registerKitGuardFixture } = await import('./helpers/kit-guard-fixture-register.mjs');
+  const offSource = sourceOf('src/kit-operation-guard.mjs');
+  const offDeclaration = "export const KIT_OPERATION_GUARD = 'off';";
+  const admittedSource = offSource.replace(offDeclaration, "export const KIT_OPERATION_GUARD = 'testnet-tp1';");
+  const serve = async (url, source) => (await hook.load(url, {}, async () => ({ format: 'module', source, shortCircuit: true }))).source;
+  // The trailing comment names the guard URL, so two equal served sources still link as separate modules.
+  const linked = (source, url) => import(`data:text/javascript,${encodeURIComponent(`${source}\n// ${url}`)}`);
+  let guardCount = 0;
+  const registered = async (initial) => {
+    const url = `file:///TEST-guard-${guardCount++}.mjs`;
+    await hook.initialize({ guardUrls: [url], initial });
+    return url;
+  };
+
+  for (const [declared, source] of [['off', offSource], ['testnet-tp1', admittedSource]]) for (const initial of ['off', 'testnet-tp1']) {
+    const url = await registered(initial);
+    const served = await serve(url, source);
+    const guard = await linked(served, url);
+    assert.equal(guard.KIT_OPERATION_GUARD, initial, `declared ${declared}, registered ${initial}`);
+    guard.setKitOperationGuardForTest(initial === 'off' ? 'testnet-tp1' : 'off');
+    assert.equal(guard.kitOperationAdmitted(), initial === 'off', `the setter flips the guard declared ${declared}, registered ${initial}`);
+    assert.equal(await serve(url, served), served, 'a source already served is returned unchanged');
+  }
+  assert.equal(await serve('file:///TEST-unregistered.mjs', offSource), offSource, 'a module that was not registered loads unchanged');
+  const drifted = [offSource.replace(offDeclaration, ''), offSource.replace(offDeclaration, "export const KIT_OPERATION_GUARD = 'on';"),
+    offSource.replace(offDeclaration, "export const KIT_OPERATION_GUARD = 'off' ;"), `${offSource}\n${offDeclaration}`, `${admittedSource}\n${offDeclaration}`];
+  for (const source of drifted) await assert.rejects(serve(await registered('off'), source), /the guard fixture cannot find the switch declaration in file:\/\/\/TEST-guard-/);
+
+  const first = await registered('off');
+  await assert.rejects(hook.initialize({ guardUrls: ['file:///TEST-other.mjs', first], initial: 'testnet-tp1' }), /already serves file:\/\/\/TEST-guard-\d+\.mjs starting at 'off'/);
+  assert.equal((await linked(await serve(first, offSource), first)).KIT_OPERATION_GUARD, 'off', 'the first registered value stays in force');
+  assert.equal(await serve('file:///TEST-other.mjs', offSource), offSource, 'a refused registration serves none of its URLs');
+  await hook.initialize({ guardUrls: [first], initial: 'off' });
+  for (const initial of ['on', null, 'TESTNET-TP1']) assert.throws(() => registerKitGuardFixture([], { initial }), TypeError);
+
+  const runnerOptions = process.env.NODE_OPTIONS;
+  t.after(() => { if (runnerOptions === undefined) delete process.env.NODE_OPTIONS; else process.env.NODE_OPTIONS = runnerOptions; });
+  process.env.NODE_OPTIONS = [runnerOptions, `--import=${fixtureUrl}`].filter(Boolean).join(' ');
+  assert.equal(probeNodeOptions('held').includes(fixtureUrl), false, 'the held child drops the runner\'s admitted preload');
+  assert.ok(probeNodeOptions('held').includes(`--import=${heldFixtureUrl}`), 'the held child starts with the held preload');
+  const held = runProbe('fixtureAdmits', { guard: 'held' });
+  assert.deepEqual({ guard: held.guard, admitted: held.admitted, startRefusal: held.startRefusal }, { guard: 'off', admitted: false, startRefusal: GUARD_CODE });
+  assert.deepEqual(held.exports, [...GUARD_EXPORTS, LOADER_SETTER].sort(), 'the held preload serves the test setter');
+
+  const conflict = spawnSync(process.execPath, ['--input-type=module', '-e', [
+    `const { registerKitGuardFixture } = await import(${JSON.stringify(new URL('./helpers/kit-guard-fixture-register.mjs', import.meta.url).href)});`,
+    "let refusal = null; try { registerKitGuardFixture([], { initial: 'off' }); } catch (error) { refusal = error.message; }",
+    `const guard = await import(${JSON.stringify(new URL('../src/kit-operation-guard.mjs', import.meta.url).href)});`,
+    'process.stdout.write(JSON.stringify({ refusal, guard: guard.KIT_OPERATION_GUARD }));'].join('\n')],
+  { cwd: packageDirectory, encoding: 'utf8', timeout: PROBE_TIMEOUT_MS, env: { ...process.env, NODE_OPTIONS: probeNodeOptions('admitted') } });
+  assert.equal(conflict.status, 0, conflict.stderr);
+  const answer = JSON.parse(conflict.stdout);
+  assert.match(answer.refusal ?? '', /already serves .*kit-operation-guard\.mjs starting at 'testnet-tp1', not 'off'/, 'a held registration over the admitted preload throws');
+  assert.equal(answer.guard, 'testnet-tp1', 'the admitted preload\'s value stays in force');
 });
