@@ -12,7 +12,7 @@ export async function initialize(data) {
   urls = data;
 }
 
-const module = (source) => ({ format: 'module', source, shortCircuit: true });
+const servedModule = (source) => ({ format: 'module', source, shortCircuit: true });
 const SUBSTITUTES = {
   dependencies: (real) => `import { PUBLIC_TLS_DEPENDENCIES as real } from ${real};
 const pair = () => ${SLOT}?.pair ?? real;
@@ -27,7 +27,7 @@ export function withAdmittedTlsConnection(options, dependencies, useSocket) {
 /** Serves the substitutes; every other module, the REAL copies included, loads unchanged. Throws if the bound line changed shape. */
 export async function load(url, context, nextLoad) {
   const substitute = Object.keys(SUBSTITUTES).find((name) => urls[name] === url);
-  if (substitute !== undefined) return module(SUBSTITUTES[substitute](JSON.stringify(url + REAL)));
+  if (substitute !== undefined) return servedModule(SUBSTITUTES[substitute](JSON.stringify(url + REAL)));
   const [path, query] = url.split('?');
   if (path !== urls.hint || !/^limit=\d+$/.test(query ?? '')) return nextLoad(url, context);
   const loaded = await nextLoad(url, context);

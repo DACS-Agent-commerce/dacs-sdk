@@ -48,7 +48,7 @@ test("the harness receives POST /api/dacs/register with exactly the fixed header
     assert.equal(harness.requests.length, 1);
     const [request] = harness.requests;
     assert.deepEqual({ method: request.method, url: request.url }, { method: 'POST', url: '/api/dacs/register' });
-    assert.deepEqual(headerNames(request), ['accept', 'connection', 'content-length', 'content-type', 'host'], 'only the fixed headers and Node\'s connection header');
+    assert.deepEqual(headerNames(request), ['accept', 'connection', 'content-length', 'content-type', 'host'], "only the fixed headers and Node's connection header");
     assert.deepEqual({ host: headerValue(request, 'host'), type: headerValue(request, 'content-type'), accept: headerValue(request, 'accept'),
       length: headerValue(request, 'content-length'), connection: headerValue(request, 'connection') },
     { host, type: 'application/json', accept: 'application/json', length: String(request.body.byteLength), connection: 'close' });
@@ -118,7 +118,7 @@ test('the real POST reaches the harness over the admitted socket with one lookup
   assert.deepEqual({ count: posts.count, admitted: posts.sockets[0] === pair.sockets[0] }, { count: 1, admitted: true }, 'the one POST is written on the admitted socket');
 });
 
-test('the request never opens its own connection: no lookup or connection besides the test pair\'s one admitted connection', async (t) => {
+test("the request never opens its own connection: no lookup or connection besides the test pair's one admitted connection", async (t) => {
   const { harness, pair } = await servedHarness(t);
   const guard = installConnectionGuard(t);
   guard.allow(harness.port);

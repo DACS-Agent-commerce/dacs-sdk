@@ -259,9 +259,9 @@ async function reportDirectoryHint(stdout, { directoryOrigin, listing }, claim, 
  * `listing: <logical address>` and `version: <listing version>` to `stdout`. When seller.json names a `directoryOrigin`, it then
  * posts the unsigned Directory hint, after the lock is released, and writes one JSON line: `{"directoryHint":"registered"}` or
  * `{"directoryHint":"already-registered"}`, `{"code":"directory_hint_failed","cause":...}` or, if the guard was turned off
- * meanwhile, `{"code":"kit_operation_guard_off","entry":"postDirectoryHint"}`; none of them changes the command's result. It reads and checks seller.json before it takes the
- * seller state lock, and holds the lock until the passive reader has closed; a reader that fails to close keeps the lock until
- * this process exits. SIGINT and SIGTERM ask it to stop while it runs: no stage file or dispatch record is removed, and what was
+ * meanwhile, `{"code":"kit_operation_guard_off","entry":"postDirectoryHint"}`; none of them changes the command's result.
+ * It reads and checks seller.json before it takes the seller state lock, and holds the lock until the passive reader has closed;
+ * a reader that fails to close keeps the lock until this process exits. SIGINT and SIGTERM ask it to stop while it runs: no stage file or dispatch record is removed, and what was
  * not yet signed or sent is not. `identity` supplies `validateMnemonic` and `deriveWalletIdentity`; `authorize({ approvalHash,
  * request })` answers the CREATE approval (without it the operator is asked on the TTY). Only a branch that signs or sends loads
  * the rail and deployment evidence: from `readPackagedListingEvidence({ signal })`, or the explicit `railAuthority` and
