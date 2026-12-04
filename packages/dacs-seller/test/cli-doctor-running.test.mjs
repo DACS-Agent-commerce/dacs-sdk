@@ -109,7 +109,7 @@ test("withAdmittedTlsConnection's one deadline runs from before DNS through the 
     assert.equal(pair.sockets[0].destroyed, true);
   });
 
-  await t.test('the production pair keeps an untrusted chain\'s platform code and sends the DNS name as SNI', async (t) => {
+  await t.test("the production pair keeps an untrusted chain's platform code and sends the DNS name as SNI", async (t) => {
     const { guard, harness } = await guardedHarness(t);
     const connect = t.mock.method(tls, 'connect');
     const attempt = PUBLIC_TLS_DEPENDENCIES.connectTls({ address: LOOPBACK, hostname: SELLER_HOST, port: harness.port, signal: new AbortController().signal });
@@ -162,8 +162,8 @@ test("withAdmittedTlsConnection's one deadline runs from before DNS through the 
   });
 });
 
-test('a callback failure, a handshake timeout, and a DNS answer or connection that completes after cancellation each end with a destroyed socket, no usable socket handed out, no second lookup and the phase\'s own cause', async (t) => {
-  await t.test('a callback failure ends with the callback\'s own error and one lookup', async (t) => {
+test("a callback failure, a handshake timeout, and a DNS answer or connection that completes after cancellation each end with a destroyed socket, no usable socket handed out, no second lookup and the phase's own cause", async (t) => {
+  await t.test("a callback failure ends with the callback's own error and one lookup", async (t) => {
     const { harness } = await guardedHarness(t);
     const pair = harnessTlsPair(harness);
     const failure = new Error('TEST callback failed');
@@ -191,7 +191,7 @@ test('a callback failure, a handshake timeout, and a DNS answer or connection th
     assert.deepEqual(guard.refused, []);
   });
 
-  await t.test('a DNS answer after cancellation connects nothing and the run fails public-tls-cancelled with the caller\'s reason', async (t) => {
+  await t.test("a DNS answer after cancellation connects nothing and the run fails public-tls-cancelled with the caller's reason", async (t) => {
     const { harness } = await guardedHarness(t);
     const answer = deferred(), looked = deferred();
     const pair = harnessTlsPair(harness, { lookup: () => { looked.resolve(); return answer.promise; } });
