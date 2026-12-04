@@ -1,6 +1,7 @@
 // The shipped templates as the packed package installs them, checked by the programs that run them: the pinned Caddy
-// binary (DACS_SELLER_CADDY, set by the template entry) and systemd-analyze. These tests run only through
-// npm run seller:templates-test, which checks those prerequisites and the prepared consumer first.
+// binary (DACS_SELLER_CADDY, set by the template entry) and systemd-analyze, and the harness that runs that binary on the
+// packed Caddyfile with recorded test-only lines. These tests run only through npm run seller:templates-test, which checks
+// those prerequisites and the prepared consumer first.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';

@@ -174,7 +174,8 @@ function onlyValue(entries, key) {
  * The packed unit's command line run as the unit would run it: its one ExecStart with `<node-path>` as this Node binary,
  * `/opt/dacs-seller` as the prepared consumer `app` and `/var/lib/dacs-seller` as `dataDirectory`, under its UMask through
  * `/bin/sh -c 'umask <mask>; exec "$@"'`, with the environment childEnvironment(work, loader). With `dryRun` resolves
- * `{ argv, env, umask }` and spawns nothing; otherwise also `child` and `exit`, a promise of `{ status, signal }`. Throws
+ * `{ argv, env, umask }` and spawns nothing; otherwise also `child`, whose stdout and stderr are pipes the caller reads, and
+ * `exit`, a promise of `{ status, signal }`. Throws
  * TEST-unit-mapping:<what> for a unit without exactly one ExecStart and UMask, or with a word it cannot map.
  */
 export async function startFromUnit({ unitText, app, work, dataDirectory, loader, dryRun = false }) {
