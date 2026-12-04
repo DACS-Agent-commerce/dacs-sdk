@@ -28,6 +28,8 @@ export const START_SOURCE_STORE_INVENTORY = Object.freeze([
   row('resume-proofs/<key>', 'plain', 'optional', 'host resume proof ledger'),
   row('seller/seller-state.sqlite', 'sqlite', 'after-marker', 'seller durable state'),
   row(SELLER_APPROVAL_LEDGER_FILE, 'plain', 'optional', 'approval ledger'),
+  // The approval channel's directories; the asks and decisions in them belong to one host run, and the next start clears them.
+  ...['pending', 'decisions', 'aborts'].map((name) => row(`approvals/${name}/`, 'directory', 'after-marker', 'approval channel')),
   row('effects/<lane>/<8-digit>.json', 'plain', 'optional', 'effect history'),
   row('effects/suspensions/<key>/<8-digit>.json', 'plain', 'optional', 'operation suspension writer'),
   row('listing/<listingId>/<known-stage>.json', 'plain', 'optional', 'Listing publication writer'),

@@ -869,7 +869,8 @@ test('with the real factory and host, omission of `participantImplementations` o
   };
   for (const [label, buildCapabilities, refused] of [
     ['participantImplementations left out of the result', async (lease) => without(await build(lease), 'participantImplementations'), { name: 'TypeError', message: /participantImplementations/ }],
-    ['a lease without its seller session reader', (lease) => build(Object.create(lease, { sellerSessions: { value: undefined } })), { name: 'TypeError', message: /durableSessionOf/ }],
+    ['a lease without its seller session reader', (lease) => build(Object.create(lease, { sellerSessions: { value: undefined } })),
+      (error) => error.code === UNAVAILABLE && error.capability === 'approval' && error.cause?.name === 'TypeError' && /durableSessionOf/.test(error.cause.message)],
     ['an unbound enrollment wrapper', createSellerCapabilityFactory(config, factoryOptions(world, { enrollmentSourceFactory: unbound })), { code: UNAVAILABLE, capability: 'walletSession' }],
   ]) {
     await assert.rejects(startSellerHost({ dataDirectory: world.dataDirectory, buildCapabilities }), refused, label);

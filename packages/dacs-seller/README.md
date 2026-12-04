@@ -906,9 +906,11 @@ must send the public `Host`, or it is answered 421.
   is refused `not-authorized` before it is signed. A fee or fork change between
   the approval and the pass changes the bytes, so it is refused this way and
   the next publication asks the operator again. Publications of one seller
-  wallet go one at a time: while one waits for its approval, another `publish`
-  for the same wallet waits up to 2 seconds, then rejects `journal-busy` with
-  nothing stored, asked or sent, and the caller publishes again later. A job's
+  wallet are prepared one at a time, but no lock is held while the operator
+  decides, so another `publish` for the same wallet is prepared and asked
+  meanwhile. The first then takes its locks again and refuses
+  `approval_request_changed`, with nothing signed, when its stored intent
+  changed while it was asked. A job's
   CREATE keeps its job lock while the operator decides, so another operation
   on that job answers `seller_state_busy` meanwhile. The anchor passes the
   approval to the kit boundary as `approvalRef`, so a CREATE whose approval is
