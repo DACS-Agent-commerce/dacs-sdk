@@ -19,7 +19,8 @@ import { OperationError } from '../operations.mjs';
 import { isPrivateDirectory } from '../private-directory.mjs';
 import { SellerKeyError, loadKeyFile, parseSellerKeyRecord } from '../seller-key.mjs';
 import { runtimeSupported } from '../seller-runtime.mjs';
-import { SELLER_CONFIG_FILE, SELLER_KEY_FILE, SellerConfigError, assertConfigBindsDirectory, assertSellerConfigComplete, parseSellerConfig } from './config.mjs';
+import { SELLER_CONFIG_FILE, SELLER_KEY_FILE, SellerConfigError, assertConfigBindsDirectory, assertSellerConfigComplete, parseSellerConfig,
+  sellerEnrollmentTrustPin, sellerReceiptFeeCeilings } from './config.mjs';
 import { MAX_REPORT_BYTES, MAX_REPORT_ROWS, readAdmissionCleanupReport, readSellerCapacityReport } from './doctor-reports.mjs';
 import { readConfigBytes } from './init.mjs';
 
@@ -74,7 +75,7 @@ async function checkConfig(dataDirectory) {
   try {
     config = parseSellerConfig(await readConfigBytes(join(dataDirectory, SELLER_CONFIG_FILE)));
     assertConfigBindsDirectory(config, dataDirectory);
-    assertSellerConfigComplete(config);
+    assertStartFieldsSet(config);
   } catch (error) {
     return { result: configFailure(error), config: null, mismatch: error?.code === 'seller_config_directory_mismatch' };
   }
@@ -83,6 +84,19 @@ async function checkConfig(dataDirectory) {
 
 // The first MAX_DETAIL_LENGTH characters of `value`, each one outside visible ASCII shown as `?`, so it cannot add a line to the report.
 const visibleText = (value) => value.slice(0, MAX_DETAIL_LENGTH).replace(/[^\x21-\x7e]/g, '?');
+
+// The fields `start` and `listing publish` need set: every operator field, the enrollment attestation key and both receipt fee
+// ceilings. Every unset field is named in one seller_config_incomplete refusal.
+function assertStartFieldsSet(config) {
+  const unset = [];
+  for (const check of [assertSellerConfigComplete, sellerEnrollmentTrustPin, sellerReceiptFeeCeilings]) {
+    try { check(config); } catch (error) {
+      if (!(error instanceof SellerConfigError) || error.code !== 'seller_config_incomplete') throw error;
+      unset.push(error.field);
+    }
+  }
+  if (unset.length > 0) throw new SellerConfigError('seller_config_incomplete', unset.join(','));
+}
 
 // A refusal's field can name a key seller.json supplied, so it is shown only as visible text.
 function configFailure(error) {
@@ -121,7 +135,8 @@ function derivedClaim(derived) {
   } catch { return null; }
 }
 
-function keyFailure(error) {
+/** The seller-key check result for a failure: its own code and closed detail, else `seller_key_unavailable` or no detail. */
+export function keyFailure(error) {
   const details = error instanceof SellerKeyError && Object.hasOwn(KEY_DETAILS, error.code) ? KEY_DETAILS[error.code] : null;
   if (details === null) return failed('seller-key', 'seller_key_unavailable');
   return failed('seller-key', error.code, details.includes(error.details) ? error.details : undefined);
@@ -223,7 +238,7 @@ async function readTlsFile(path) {
 // Check 10: in tls mode, the configured certificate and private key are read, parsed and matched without signing, and the
 // certificate must cover the public origin's host and be valid now with more than CERT_RENEWAL_MARGIN_DAYS left.
 async function checkLocalTls(config, nowMs) {
-  if (config.listener.mode !== 'tls') return notYet('tls', 'served_certificate_checked_when_running');
+  if (config.listener.mode !== 'tls') return notYet('tls', 'served certificate checked by doctor --running');
   const [certificate, key] = await Promise.all([readTlsFile(config.listener.certificatePath), readTlsFile(config.listener.privateKeyPath)]);
   try {
     if (certificate.problem) return failed('tls', `tls_certificate_${certificate.problem}`);
