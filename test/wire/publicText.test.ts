@@ -78,6 +78,7 @@ it("public seller text scan catches a planted private term", () => {
   const texts = sellerAdmissionTexts();
   for (const { what, text, sourceFiles } of texts) expect(publicTextFindings(text, { sourceFiles }), what).toEqual([]);
   const [readme] = texts;
+  if (readme === undefined) throw new Error("the README section is missing");
   expect(publicTextFindings(`${readme.text} ${["Co", "dex"].join("")}`), "a planted internal name in a copy").toEqual(["an internal name"]);
 });
 

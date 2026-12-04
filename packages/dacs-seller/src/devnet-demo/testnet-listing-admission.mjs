@@ -117,13 +117,15 @@ function completeIds(text) {
 // it is kept as that error's cause.
 async function withFile(path, flags, work) {
   const handle = await open(path, flags, 0o600);
-  let failure = null;
-  try { return await work(handle); } catch (error) { failure = error; throw error; } finally {
-    try { await handle.close(); } catch (error) {
-      if (failure === null) throw error;
-      failure.cause ??= error;
-    }
+  let result;
+  try {
+    result = await work(handle);
+  } catch (error) {
+    await handle.close().catch((closeError) => { error.cause ??= closeError; });
+    throw error;
   }
+  await handle.close();
+  return result;
 }
 
 /**
