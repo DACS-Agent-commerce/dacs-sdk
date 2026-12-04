@@ -43,11 +43,9 @@ function replaceOnce(path, from, to) {
   writeFileSync(path, text.replace(from, to));
 }
 
-/**
- * Writes into the package copy `kit` a fixture-signed rail record and a deployment record for `endpoint` observed at
- * `observedAt`, each with its digest and signer key file, and rewrites the copy's four pins to match them.
- */
-export function writeFixtureEvidence(kit, { endpoint, observedAt }) {
+// Writes into the package copy `kit` a fixture-signed rail record and a deployment record for `endpoint` observed at
+// `observedAt`, each with its digest and signer key file, and rewrites the copy's four pins to match them.
+function writeFixtureEvidence(kit, { endpoint, observedAt }) {
   const records = join(kit, RECORDS), steward = railSteward(`TEST start child ${observedAt}`), rail = Buffer.from(canonicalize(steward.railAuthority()));
   writeFileSync(join(records, 'rail-record.json'), rail);
   writeFileSync(join(records, 'rail.sha256'), `${sha256Hex(rail)}\n`);
@@ -61,15 +59,18 @@ export function writeFixtureEvidence(kit, { endpoint, observedAt }) {
   replaceOnce(composition, `'${PINNED_STEWARD_PUBLIC_KEY}'`, `'${steward.stewardPublicKey}'`);
   replaceOnce(qualification, `'${PINNED_DEPLOYMENT_SHA256}'`, `'${deployment.digest}'`);
   replaceOnce(qualification, `'${PINNED_DEPLOYER_PUBLIC_KEY}'`, `'${deployer.publicKey}'`);
-  return { recordSha256: deployment.digest };
 }
 
-/** A copy of this package under test/, removed after the test, with fixture evidence for `endpoint` observed at `observedAt`. */
+/**
+ * A copy of this package under test/, removed after the test, with fixture evidence for `endpoint` observed at `observedAt`
+ * (the fixture chain's time by default). Returns `{ kit }`, the copy's root.
+ */
 export function packageCopy(t, { endpoint, observedAt = T0 }) {
   const kit = mkdtempSync(join(PACKAGE_DIRECTORY, 'test', 'TEST-start-child-'));
   t.after(() => rmSync(kit, { recursive: true, force: true }));
   for (const part of PACKAGE_PARTS) cpSync(join(PACKAGE_DIRECTORY, part), join(kit, part), { recursive: true });
-  return { kit, ...writeFixtureEvidence(kit, { endpoint, observedAt }) };
+  writeFixtureEvidence(kit, { endpoint, observedAt });
+  return { kit };
 }
 
 // A self-signed certificate for 127.0.0.1 made with openssl in `directory`: `{ key, cert }` file paths.
@@ -87,7 +88,7 @@ function loopbackCertificate(directory) {
  * `message` the nodeCall message or execute stage), and `hold(match)`, which holds the next request `match(request)` accepts until
  * its `release()` and answers `{ reached, release }`. A test may set `answer(request)` to a Response that replaces the node's.
  */
-export async function serveNodeOverHttps(t, node, directory) {
+async function serveNodeOverHttps(t, node, directory) {
   const { key, cert } = loopbackCertificate(directory), requests = [], holds = [];
   const server = createServer({ key: readFileSync(key), cert: readFileSync(cert) }, async (request, response) => {
     const chunks = [];
@@ -120,7 +121,7 @@ export async function serveNodeOverHttps(t, node, directory) {
 /**
  * The purchase world (cli-start-purchase-world.mjs, `options` as it takes them) made ready for runStartChild: its fixture node
  * served over HTTPS (`https`, serveNodeOverHttps's), seller.json's rpcUrl that HTTPS root, and a package copy holding evidence
- * for it (`kit`, with `recordSha256`, the deployment record's digest); `t` is kept for runStartChild's cleanup.
+ * for it (`kit`); `t` is kept for runStartChild's cleanup.
  */
 export async function startChildWorld(t, options) {
   const world = await purchaseWorld(t, options);

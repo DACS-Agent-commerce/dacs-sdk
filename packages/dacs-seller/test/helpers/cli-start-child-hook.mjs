@@ -1,8 +1,8 @@
 // Unshipped preload for a `dacs-seller start` child that runs from a test copy of the package (cli-start-child.mjs). Loaded with
 // --import, it admits the copy's operation guard and the client's purchase actions, pins the clock (pinned-deployment-clock.mjs)
-// and points a few of the copy's own
-// imports at recording stand-ins, each of which calls the real export. Each recorder appends one JSON line to the record file; a
-// failure the test names makes one step fail. Its options are the JSON of DACS_SELLER_TEST_START_CHILD:
+// and points a few of the copy's own imports at recording stand-ins, each of which calls the real export. Each recorder appends
+// one JSON line to the record file; a failure the test names makes one step fail. Its options are the JSON of
+// DACS_SELLER_TEST_START_CHILD:
 // `{ kit, recordFile, failures }`, `kit` being the copy's root URL and `failures` a list of:
 // - 'demDeliveryContext': building the DEM delivery context throws, after the approvers exist;
 // - 'ledgerReleaseAfterStop': after the first SIGTERM, every append to the approval ledger fails.
