@@ -17,7 +17,8 @@ import { OperationError } from '../operations.mjs';
 import { isPrivateDirectory } from '../private-directory.mjs';
 import { SellerKeyError, loadKeyFile, parseSellerKeyRecord } from '../seller-key.mjs';
 import { runtimeSupported } from '../seller-runtime.mjs';
-import { SELLER_CONFIG_FILE, SELLER_KEY_FILE, SellerConfigError, assertConfigBindsDirectory, assertSellerConfigComplete, parseSellerConfig } from './config.mjs';
+import { SELLER_CONFIG_FILE, SELLER_KEY_FILE, SellerConfigError, assertConfigBindsDirectory, assertSellerConfigComplete, parseSellerConfig,
+  sellerEnrollmentTrustPin, sellerReceiptFeeCeilings } from './config.mjs';
 import { readConfigBytes } from './init.mjs';
 
 /** Days before a certificate's end at which doctor fails it as near expiry: 30 days left fails, 31 passes. */
@@ -70,11 +71,24 @@ async function checkConfig(dataDirectory) {
   try {
     config = parseSellerConfig(await readConfigBytes(join(dataDirectory, SELLER_CONFIG_FILE)));
     assertConfigBindsDirectory(config, dataDirectory);
-    assertSellerConfigComplete(config);
+    assertStartFieldsSet(config);
   } catch (error) {
     return { result: configFailure(error), config: null, mismatch: error?.code === 'seller_config_directory_mismatch' };
   }
   return { result: passed('config'), config, mismatch: false };
+}
+
+// The fields `start` and `listing publish` need set: every operator field, the enrollment attestation key and both receipt fee
+// ceilings. Every unset field is named in one seller_config_incomplete refusal.
+function assertStartFieldsSet(config) {
+  const unset = [];
+  for (const check of [assertSellerConfigComplete, sellerEnrollmentTrustPin, sellerReceiptFeeCeilings]) {
+    try { check(config); } catch (error) {
+      if (!(error instanceof SellerConfigError) || error.code !== 'seller_config_incomplete') throw error;
+      unset.push(error.field);
+    }
+  }
+  if (unset.length > 0) throw new SellerConfigError('seller_config_incomplete', unset.join(','));
 }
 
 // A refusal's field can name a key seller.json supplied, so only its first MAX_DETAIL_LENGTH visible ASCII characters are shown.

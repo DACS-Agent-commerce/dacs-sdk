@@ -2,6 +2,7 @@
 // seller.json, a scripted TP-1 node that also answers the balance and node build reads, and a run of the real runDoctor with
 // that node as the process fetch behind the no-network trap. Certificates and keys are made at test time with openssl.
 import { spawnSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { jsonResponse, scriptedNode } from './kit-wallet-session.mjs';
 import { installNoNetworkTrap } from './no-network-trap.mjs';
@@ -37,10 +38,16 @@ export function doctorNode({ balance = () => ({ balance: CEILING_OS }), version 
   return node;
 }
 
+/** The two start-required seller.json fields `completeConfig` leaves out: the enrollment attestation key and both receipt fee ceilings. */
+export const START_FIELDS = Object.freeze({
+  enrollmentAttestationKey: JSON.parse(readFileSync(new URL('../vectors/enrollment/test-public-key.json', import.meta.url), 'utf8')).trustedNode.publicKey,
+  receiptFeeCeilings: Object.freeze({ payFeeCeilingOs: '2000000000', anchorFeeCeilingOs: '3000000000' }),
+});
+
 /** A data directory with a complete seller.json, `patch` merged into it; returns `{ parent, dataDirectory, identity, config }`. */
 export async function doctorWorld(t, patch = {}) {
   const world = await sellerDataDirectory(t);
-  const config = { ...completeConfig(world.dataDirectory), ...patch };
+  const config = { ...completeConfig(world.dataDirectory), ...START_FIELDS, ...patch };
   writeConfig(world.dataDirectory, config);
   return { ...world, config };
 }

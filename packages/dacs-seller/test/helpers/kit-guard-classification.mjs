@@ -8,7 +8,7 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
     'sellerEnrollmentTrustPin', 'sellerReceiptFeeCeilings'] },
   'src/cli/config-error.mjs': { effect: {}, pure: ['SellerConfigError'] },
   // The preflight reads the config, key, node and TLS files; it signs, sends and writes nothing.
-  'src/cli/doctor.mjs': { effect: {}, pure: ['doctorExitCode', 'renderDoctorReport', 'runDoctor'] },
+  'src/cli/doctor.mjs': { effect: {}, pure: ['doctorExitCode', 'keyFailure', 'renderDoctorReport', 'runDoctor'] },
   'src/cli/init.mjs': { effect: {}, pure: ['readConfigBytes', 'readStoredIdentity', 'runInit'] },
   'src/cli/listing-create-history.mjs': { effect: {}, pure: ['retainedCreateAction'] },
   'src/cli/listing-history-scan.mjs': { effect: {}, pure: ['createListingHistoryScanner', 'scanListingHistory'] },

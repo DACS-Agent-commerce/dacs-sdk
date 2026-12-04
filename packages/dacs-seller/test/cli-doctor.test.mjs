@@ -494,6 +494,8 @@ test('doctor shows a refused seller.json key only as visible text, so the key ca
   assert.match(run.output, /\nseller-key: FAIL seller_identity_unavailable\n/);
 });
 
+const withoutKeys = (config, keys) => Object.fromEntries(Object.entries(config).filter(([key]) => !keys.includes(key)));
+
 test('doctor refuses absent, symlinked, nonregular, oversized, unparsable, incomplete and directory-mismatched seller.json; mode-0755 data directory fails CLI check 2, and a direct runDoctor symlink case fails check 2 as data_directory_unsafe before store open', async (t) => {
   const configPath = (world) => join(world.dataDirectory, 'seller.json');
   const cases = {
@@ -504,6 +506,14 @@ test('doctor refuses absent, symlinked, nonregular, oversized, unparsable, incom
     'oversized': [(world) => writeFileSync(configPath(world), ' '.repeat(65_537)), 'FAIL seller_config_invalid{$}'],
     'unparsable': [(world) => writeFileSync(configPath(world), '{'), 'FAIL seller_config_invalid{$}'],
     'incomplete': [(world) => writeFileSync(configPath(world), JSON.stringify({ ...world.config, listing: null, service: null })), 'FAIL seller_config_incomplete{listing,service}'],
+    // Fields `start` needs that the parser leaves optional: a config without them must not pass doctor's config check.
+    'without the enrollment attestation key': [(world) => writeFileSync(configPath(world), JSON.stringify(withoutKeys(world.config, ['enrollmentAttestationKey']))),
+      'FAIL seller_config_incomplete{enrollmentAttestationKey}'],
+    'without the receipt fee ceilings': [(world) => writeFileSync(configPath(world), JSON.stringify(withoutKeys(world.config, ['receiptFeeCeilings']))),
+      'FAIL seller_config_incomplete{receiptFeeCeilings.payFeeCeilingOs,receiptFeeCeilings.anchorFeeCeilingOs}'],
+    'unset fields together with both start fields absent': [(world) => writeFileSync(configPath(world),
+      JSON.stringify({ ...withoutKeys(world.config, ['enrollmentAttestationKey', 'receiptFeeCeilings']), listing: null })),
+      'FAIL seller_config_incomplete{listing,enrollmentAttestationKey,receiptFeeCeilings.payFeeCeilingOs,receiptFeeCeilings.anchorFeeCeilingOs}'],
   };
   for (const [name, [change, expected]] of Object.entries(cases)) {
     await t.test(name, async (t) => {
