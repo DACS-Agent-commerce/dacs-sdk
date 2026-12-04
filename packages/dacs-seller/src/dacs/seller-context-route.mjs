@@ -63,8 +63,29 @@ const expiryRecheck = (now, request, delegationExpiresAt) => ({
  */
 function assertOpenForChallenges(stopped) {
   if (!kitOperationAdmitted()) throw new SellerTransportError('kit_operation_guard_off', 503);
+  assertNotStopped(stopped);
+}
+
+// The stop predicate alone (process stop flag or KILL, never an ordinary close): throws `seller_stopped` (503) while it holds.
+function assertNotStopped(stopped) {
   const stop = readStopPredicate(stopped);
   if (stop.stopped) throw new SellerTransportError('seller_stopped', 503, stop.cause === null ? undefined : { cause: stop.cause });
+}
+
+/**
+ * Awaits a pre-agreement admission, then reads the stop predicate again, so a stop that appeared during the await refuses
+ * `seller_stopped` before the next ledger step, also in place of the `seller_not_ready` the stop made readiness answer. Resolves
+ * with the admission; rejects with its refusal or `seller_stopped`.
+ */
+async function admittedUnlessStopped(admission, stopped) {
+  try {
+    const admitted = await admission;
+    assertNotStopped(stopped);
+    return admitted;
+  } catch (error) {
+    if (error?.code === 'seller_not_ready') assertNotStopped(stopped);
+    throw error;
+  }
 }
 
 function bundleAuthentic(bundle) {
@@ -157,13 +178,14 @@ export function createSellerContextRoute({ listing, assertBuyerAccess, knownJob 
         retained: { jobId: body.scope.jobId, agreementHash: scopeHash, buyer: body.scope.buyer, seller } });
       try {
         assertOpenForChallenges(wire.stopped);
-        const admitted = await admit();
+        const admitted = await admittedUnlessStopped(admit(), wire.stopped);
         const problem = challengeScopeProblem(admitted.body.scope);
         if (problem) refuse(problem);
         await checkPolicy(request);
+        assertNotStopped(wire.stopped);
         // The two callbacks above may each take their full deadline, and nothing after this admission awaits: authority, the
         // delegation or readiness that closed meanwhile refuses here, before the ledger's insert.
-        const current = await admit();
+        const current = await admittedUnlessStopped(admit(), wire.stopped);
         return wire.store.challenges.issue(request, scopeHash, expiryRecheck(wire.now, request, current.delegationExpiresAt));
       } catch (error) {
         throw error instanceof KitOperationGuardError ? new SellerTransportError(error.code, 503, { cause: error }) : error;
@@ -271,8 +293,8 @@ export function createWireSellerContextRoute({ listing, wire, store, ledger, adm
     if (row === null && !isCanonicalClaimReference(body.scope.buyer)) refuse('peer_agreement_party_mismatch');
     const retained = row === null ? { jobId: request.jobId, agreementHash: sellerContextScopeHash(body.scope), buyer: body.scope.buyer, seller, accepted: false }
       : { jobId: row.jobId, agreementHash: row.contextScopeHash, buyer: row.buyer, seller: row.seller, accepted: continuesAccepted(row) };
-    const admitted = await admitPreAgreementRequest(opened, { route: 'context', binding: wire.binding, local: wire.local(), purchaseProfile: wire.tuple(request.jobId), seller, listingPin: pin,
-      method, path, rawBody, now: now(), requireDelegation: wire.requireDelegation, ready: ready(), requestJournal: wire.journal, retained });
+    const admitted = await admittedUnlessStopped(admitPreAgreementRequest(opened, { route: 'context', binding: wire.binding, local: wire.local(), purchaseProfile: wire.tuple(request.jobId),
+      seller, listingPin: pin, method, path, rawBody, now: now(), requireDelegation: wire.requireDelegation, ready: ready(), requestJournal: wire.journal, retained }), stopped);
     return { ...admitted, delegation: opened.delegation?.payload ?? null };
   }
 

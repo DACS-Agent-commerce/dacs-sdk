@@ -10,6 +10,7 @@ import { boundedCall } from './bounded-call.mjs';
 import { effectBoundaryBinding } from './effect-boundary.mjs';
 import { isSmallOrderPublicKey } from './demos-claims.mjs';
 import { paymentTxHash } from './seller-agent.mjs';
+import { readStopPredicate } from '../kill-switch.mjs';
 import { endWireAttempt } from './seller-http.mjs';
 import { plannedStateRecords } from './seller-planned-agreement.mjs';
 import { SELLER_EFFECT_ROUTES } from './seller-effect-routes.mjs';
@@ -186,13 +187,14 @@ export async function openWireRequest(wire, header, onOpened) {
  * and the retained parties, then the tuple gate and the seller's body checks. The checked request's deferred reserve
  * rechecks current authority and expiry after accounting commits. Nothing is reserved here and the wire journal is never
  * written. Calls `onOpened(request)` as soon
- * as the envelope is verified, so a refusal after it can be signed.
+ * as the envelope is verified, so a refusal after it can be signed. A stopped host (`wire.stopped()`) refuses an effect route
+ * `seller_stopped` (503) right after the envelope opens.
  * Returns `{ checked, body, readbackOnly, recheck, retainedWork, delegation }`: the wire's checked request, the admitted body, whether only an
  * expired delegation authenticated the request, `recheck()`, which admits the same request again on a fresh clock for work that
  * follows without a reservation (a cached refresh), whether the host retains a purchase stage of this route for the job, and the delegation payload or null.
  * Records in `limits` the times the admitted request and its delegation expire, for the store calls that follow admission.
  * A state read of a job the agent holds no session for is admitted against the draft the job's completed context plans, when there is one.
- * Throws the wire's own refusal with its code, status and cause, `peer_unknown_job` 404 for a job the host holds nothing for
+ * Throws the wire's own refusal with its code, status and cause, `seller_stopped` 503, `peer_unknown_job` 404 for a job the host holds nothing for
  * (only after the exchange checks pass), `seller_source_unavailable` 503 for such a state read whose context cannot be read back (after the
  * same checks), `tp1_purchase_profile_mismatch` 500 (cause `missing`) for a held job with neither
  * a kept tuple nor a bound completed operation after retirement, or the seller's body refusal.
@@ -200,6 +202,11 @@ export async function openWireRequest(wire, header, onOpened) {
 async function admitWireRoute(wire, agent, limits, { header, method, path, rawBody, body, onOpened }) {
   const opened = await openWireRequest(wire, header, onOpened);
   const request = opened.payload;
+  // KILL or the process stop flag refuses an effect route here, before readiness would answer it `seller_not_ready`.
+  if (!isReadRoute(path)) {
+    const stop = readStopPredicate(wire.stopped);
+    if (stop.stopped) throw new SellerTransportError('seller_stopped', 503, stop.cause === null ? undefined : { cause: stop.cause });
+  }
   // An initial proposal whose draft cannot be derived is refused after the exchange checks, so that a prefix refusal keeps its own code.
   let records = null, invalidDraft = null, unreadablePlan = null;
   try { records = wire.retainedFor({ path, request, body }); } catch (error) {

@@ -7,6 +7,7 @@ import { canonicalize, identityBundleHash, sha256Hex } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_DOMAINS, DACS_SELLER_HTTP_HEADER, DACS_SELLER_HTTP_PATHS, TP1_APPROVED_IDENTITY_RECORD, bindTp1Profile } from '@kynesyslabs/dacs/wire';
 import { AGREEMENT_CONTEXT_SOURCE } from '../../src/dacs/agreement-context-consumer.mjs';
 import { createDemDeliveryContext } from '../../src/dacs/dem-delivery-context-consumer.mjs';
+import { provenUnsignedAbsence } from '../../src/dacs/native-dem-delivery-consumer.mjs';
 import { purchaseSupport } from '../../src/dacs/listing.mjs';
 import { KIT_TP1_VET_MODE, startSellerHost } from '../../src/host.mjs';
 import { commitmentFixture } from './commitment-fixture.mjs';
@@ -23,6 +24,12 @@ const DELEGATION_LIFETIME_MS = 3_600_000;
 const signerOf = (wallet) => ({ claim: wallet.claim, sign: wallet.signBytes });
 
 export { presentContextAnswer };
+
+/** The fixture's artifact anchor with the devnet anchor's no-intent proof: an address with no retained CREATE is proven unsigned. */
+export const provingNoIntent = (anchor) => ({ ...anchor, readRetained: async (query, options) => {
+  const read = await anchor.readRetained(query, options);
+  return query.proofOfNoIntent === true && read.status === 'absent' ? provenUnsignedAbsence('TEST no CREATE intent') : read;
+} });
 
 /** A registered context capability in the host's Vet mode; `overrides` replace only the callbacks they name. */
 export const contextCapability = (overrides = {}) => createDemDeliveryContext({ authority: 'TEST-host-context', vetMode: KIT_TP1_VET_MODE, resolveSeller: async () => null,
