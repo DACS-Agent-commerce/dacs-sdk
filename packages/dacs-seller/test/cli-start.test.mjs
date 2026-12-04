@@ -694,3 +694,49 @@ test('a second admissible job binding the same settlement while the first job\'s
   ]);
 });
 
+// The records of `jobId`'s effect lane that belong to `operationId`, in order.
+const operationRecords = (world, jobId, operationId) => {
+  const lane = join(world.dataDirectory, 'effects', `job-${jobId}`);
+  return readdirSync(lane).sort().map((name) => JSON.parse(readFileSync(join(lane, name), 'utf8'))).filter((record) => record.operationId === operationId);
+};
+// The fixture node's confirm and broadcast requests from the `from`-th request on.
+const signingRequestsFrom = (world, from) => world.https.requests.slice(from).filter(({ message }) => SIGNING_STEPS.includes(message));
+// The hook's records of a signature hold, in the order each hold must show them: the gate closes while the signer's answer, or the
+// stop check after it, is still pending.
+const HOLD_EVENTS = ['signatureHeld', 'signatureReturned', 'stopCheckHeld', 'stopCheckAnswered', 'gateClosed'];
+const HELD_UNTIL_CLOSE = { 'evidence-signature': ['signatureHeld', 'gateClosed', 'signatureReturned'], 'final-stop-check': ['signatureHeld', 'stopCheckHeld', 'gateClosed', 'stopCheckAnswered'] };
+// The cause the boundary keeps for a signature the closed host gate refused.
+const GATE_CLOSED_CAUSE = { code: 'seller_stopped', message: 'seller_stopped: host-closed' };
+
+// A paid job's settlement evidence signature held by the child's hook (`hold`) across SIGTERM until the host's effect gate closed,
+// then the next start on the same directory.
+async function signatureAtClosedGate(t, hold) {
+  const world = await startChildWorld(t), [jobId] = CHILD_JOBS, child = runStartChild(world, { hold });
+  const { jobs } = await committedJobs(world, child, [jobId]);
+  const sentBefore = world.https.requests.length, paying = jobs.pay(jobId);
+  paying.catch(() => {});
+  const { operationId } = await child.recorded('signatureHeld');
+  child.signal('SIGTERM');
+  assert.deepEqual(await child.exited, EXITED_CLEANLY);
+  assert.deepEqual(child.records().map(({ event }) => event).filter((event) => HOLD_EVENTS.includes(event)), HELD_UNTIL_CLOSE[hold], `${hold}: the gate closed while the hold was pending`);
+  const records = operationRecords(world, jobId, operationId);
+  assert.deepEqual(records.map(({ state }) => state), ['signed', 'signed-held'], `${hold}: the signature is kept, then held`);
+  const [signed, held] = records, bytes = Buffer.from(signed.bytes, 'base64');
+  assert.ok(bytes.length > 0 && createHash('sha256').update(bytes).digest('hex') === signed.artifactHash, `${hold}: the signed record keeps the exact signed bytes`);
+  assert.deepEqual({ artifactHash: held.artifactHash, ...held.cause }, { artifactHash: signed.artifactHash, ...GATE_CLOSED_CAUSE }, `${hold}: the closed gate, not a timer, refused it`);
+  assert.deepEqual(signingRequestsFrom(world, sentBefore), [], `${hold}: no confirmTx or broadcastTx after the payment`);
+  assert.deepEqual(paidWrites(world, jobId), { evidence: 0, deliverable: 0 }, `${hold}: nothing was broadcast for it`);
+
+  const restartedFrom = world.https.requests.length, next = runStartChild(world);
+  await next.host();
+  next.signal('SIGTERM');
+  assert.deepEqual(await next.exited, EXITED_CLEANLY);
+  assert.deepEqual(operationRecords(world, jobId, operationId), records, `${hold}: after restart the signature is still kept and held`);
+  assert.deepEqual(signingRequestsFrom(world, restartedFrom), [], `${hold}: and the next start transmits nothing`);
+  assert.deepEqual(paidWrites(world, jobId), { evidence: 0, deliverable: 0 });
+}
+
+test('a signature that returns after the gate closed at shutdown, including a gate closure while the final stop check is pending, is retained and never transmitted', { timeout: START_DRAIN_DEADLINE_MS * 5 }, async (t) => {
+  await Promise.all(['evidence-signature', 'final-stop-check'].map((hold) => signatureAtClosedGate(t, hold)));
+});
+

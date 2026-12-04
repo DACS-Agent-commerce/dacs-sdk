@@ -20,9 +20,9 @@
 // - 'delivery': the first Deliverable submission's answer reaches the agent only after SIGUSR2, so the agent keeps that
 //   settlement's signing gate until then (`deliveryHeld`);
 // - 'evidence-signature': the first settlement evidence signature (`signatureHeld`) starts its sign pass PASS_LEAD_MS before the
-//   stop's drain period ends, and the signer's answer returns only once the host's effect gate has closed;
+//   stop's drain period ends, and the signer's answer returns only once the host's effect gate has closed (`signatureReturned`);
 // - 'final-stop-check': the same signature starts as late, returns at once, and the host's stop check that follows it answers
-//   only once the gate has closed (`stopCheckHeld`).
+//   only once the gate has closed (`stopCheckHeld`, then `stopCheckAnswered`).
 // Each close of the host's effect gate is recorded (`gateClosed`).
 import './pinned-deployment-clock.mjs';
 import fs, { appendFileSync, existsSync } from 'node:fs';
@@ -92,7 +92,7 @@ const recorders = {
       if (!holdNextStopCheck) return stopCheck();
       holdNextStopCheck = false;
       record({ event: 'stopCheckHeld' });
-      return gateClosed.then(() => stopCheck());
+      return gateClosed.then(() => { record({ event: 'stopCheckAnswered' }); return stopCheck(); });
     };
     const gate = real(askStopCheck);
     const close = () => {
@@ -114,7 +114,7 @@ const recorders = {
       return options.effectBoundary.signPass(op, () => {
         const signature = innerSign();
         if (hold === 'final-stop-check') { holdNextStopCheck = true; return signature; }
-        return gateClosed.then(() => signature);
+        return gateClosed.then(() => { record({ event: 'signatureReturned' }); return signature; });
       });
     };
     const sign = real({ ...options, effectBoundary: { signPass } });
