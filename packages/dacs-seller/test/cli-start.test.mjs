@@ -52,6 +52,9 @@ function rewriteConfig(world, change) {
   writeConfig(world.dataDirectory, change(config));
 }
 
+// seller.json with every operator field set and no enrollment attestation key.
+const withoutEnrollmentPin = (config) => Object.fromEntries(Object.entries(config).filter(([key]) => key !== 'enrollmentAttestationKey'));
+
 /** Runs `dacs-seller start` through main in this process over `world`: `{ status, stdout, stderr }`. */
 async function dispatchStart(t, world, { identity = fixtureIdentity } = {}) {
   useWorldNode(t, world);
@@ -111,7 +114,7 @@ test('start composes the host from seller.json with every required capability an
 test('start refuses an incomplete seller.json, a missing key and a key whose claim differs from the published Listing\'s seller', async (t) => {
   const world = await purchaseWorld(t);
   const builds = startEvidence.builds.length, sessions = walletSessionCalls().length;
-  rewriteConfig(world, ({ enrollmentAttestationKey, ...config }) => config);
+  rewriteConfig(world, withoutEnrollmentPin);
   assert.deepEqual(await dispatchStart(t, world), { status: 1, stdout: '', stderr: '{"code":"seller_config_incomplete","field":"enrollmentAttestationKey"}\n' });
   assert.equal(startEvidence.builds.length, builds, 'the factory never ran: no key read');
   assert.equal(existsSync(lockPath(world)), false);
@@ -157,7 +160,7 @@ test('every startup failure logs only the closed diagnostic projection', async (
   const world = await purchaseWorld(t);
   const keyFile = join(world.dataDirectory, SELLER_KEY_FILE), reserved = join(world.dataDirectory, 'seller-wallet.sqlite');
   const failures = [
-    ['incomplete seller.json', () => rewriteConfig(world, ({ enrollmentAttestationKey, ...config }) => config), { code: 'seller_config_incomplete', field: 'enrollmentAttestationKey' }],
+    ['incomplete seller.json', () => rewriteConfig(world, withoutEnrollmentPin), { code: 'seller_config_incomplete', field: 'enrollmentAttestationKey' }],
     ['another data directory', () => rewriteConfig(world, (config) => ({ ...config, dataDirectory: `${config.dataDirectory}-other`, keyPath: join(`${config.dataDirectory}-other`, SELLER_KEY_FILE) })),
       { code: 'seller_config_directory_mismatch', field: 'dataDirectory' }],
     ['packaged rail evidence refused', () => { startEvidence.refuseLoad = listingRefusal('listing_evidence_invalid'); }, { code: 'listing_evidence_invalid' }],
