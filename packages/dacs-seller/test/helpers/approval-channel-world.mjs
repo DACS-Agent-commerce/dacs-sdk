@@ -11,7 +11,7 @@ import { SELLER_APPROVAL_LEDGER_FILE } from '../../src/cli/config.mjs';
 import { runAheadApproval, runAheadOperation } from '../../src/devnet-demo/create-operation.mjs';
 import { publishFileExclusive } from '../../src/devnet-demo/durable-file.mjs';
 import { composeSellerApproval, createExactOperatorApproval, parsePolicyLedger } from '../../src/devnet-demo/operator-approval.mjs';
-import { address, artifactAuthority, deliveredHashFor, JOBS, PAYMENT_TX_REF, pin, seller, buyer, sourceBinding, T0 } from './d5-policy-fixtures.mjs';
+import { address, artifactAuthority, deliveredHashFor, JOBS, pin, seller, buyer, sourceBinding, T0 } from './d5-policy-fixtures.mjs';
 
 const MAX_TOTAL_OS = '10000000000';
 // How many event-loop turns a bounded wait gives file operations and their syncs before it fails the test.
@@ -20,8 +20,6 @@ const WAIT_TURNS = 200_000;
 /** A purchase the seller's records show as agreed and unpaid, whose cancellation is unknown: its commitment is held. */
 export const unpaidPurchase = () => ({ jobId: JOBS[0], seller, buyer, listingPin: pin, sourceBinding, verifiedAgreementBinding: sourceBinding, agreementHash: 'e'.repeat(64),
   amountOs: '1000000000', paymentObserved: false, paymentTxRef: null, prePaymentOpen: null });
-/** The same purchase, paid. */
-export const paidPurchase = () => ({ ...unpaidPurchase(), paymentObserved: true, paymentTxRef: { ...PAYMENT_TX_REF }, prePaymentOpen: false });
 
 /** A new private (0700) data directory, removed after the test. */
 export function privateDirectory(t) {

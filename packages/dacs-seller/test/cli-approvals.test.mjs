@@ -14,7 +14,7 @@ import { REPORT_DIRECTORY_MAX_ENTRIES } from '../src/cli/report-limits.mjs';
 import { currentCreateOperation, runAheadApproval, runAheadOperation, runCreateOperation } from '../src/devnet-demo/create-operation.mjs';
 import { currentAuthorizationFor } from '../src/devnet-demo/create-pass.mjs';
 import { OPERATOR_CLOSING } from '../src/devnet-demo/operator-approval.mjs';
-import { channelWorld, jobOperation, paidPurchase, privateDirectory, until, watched } from './helpers/approval-channel-world.mjs';
+import { channelWorld, jobOperation, privateDirectory, until, watched } from './helpers/approval-channel-world.mjs';
 import { JOBS, requestFor } from './helpers/d5-policy-fixtures.mjs';
 import { anchorFixture } from './helpers/anchor-isolated-fixture.mjs';
 import { finalityCommitmentAddress } from '@kynesyslabs/dacs';
