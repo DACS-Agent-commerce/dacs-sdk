@@ -95,8 +95,11 @@ export async function createSellerApprovers({ config, dataDirectory, claim, list
   // The same-job fence: while the testnet admission is bound, one approval of a job's two pre-payment kinds runs at a time.
   // A second one that starts before the first settles answers false at once and calls nothing.
   const inFlight = new Map(), pinHash = sha256Hex(canonicalize(pin));
-  const fenceKey = ({ content } = {}) => (policyInputs.testnetListingAdmission !== undefined && typeof content?.jobId === 'string'
-    && TESTNET_ADMISSION_KINDS.includes(content.artifactKind) ? `${content.jobId}\n${pinHash}` : null);
+  const fenceKey = (request) => {
+    const content = request?.content;
+    return policyInputs.testnetListingAdmission !== undefined && typeof content?.jobId === 'string' && TESTNET_ADMISSION_KINDS.includes(content.artifactKind)
+      ? `${content.jobId}\n${pinHash}` : null;
+  };
   const fenced = async (request, ...rest) => {
     const key = fenceKey(request);
     if (key === null) return composed(request, ...rest);
