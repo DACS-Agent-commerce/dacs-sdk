@@ -487,7 +487,10 @@ function railEvidence(record) {
     pinnedRailSha256: digest, pinnedStewardPublicKey: record.stewardPublicKey };
 }
 
-/** A copy of the kit's src and vectors with this node_modules, whose seller-composition.mjs pins `evidence`'s digest and key. */
+/**
+ * A copy of the kit's src and vectors with this node_modules and no rail record, whose seller-composition.mjs pins
+ * `evidence`'s digest and key (null leaves a pin unset).
+ */
 function pinnedPackageCopy(t, evidence) {
   const root = mkdtempSync(join(tmpdir(), 'TEST-seller-package-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -495,16 +498,18 @@ function pinnedPackageCopy(t, evidence) {
   cpSync(join(KIT, 'src'), join(root, 'src'), { recursive: true });
   cpSync(join(KIT, 'vectors'), join(root, 'vectors'), { recursive: true });
   const module = join(root, 'src', 'cli', 'seller-composition.mjs');
-  writeFileSync(module, readFileSync(module, 'utf8').replace('const PINNED_RAIL_SHA256 = null;', `const PINNED_RAIL_SHA256 = '${evidence.pinnedRailSha256}';`)
-    .replace('const PINNED_STEWARD_PUBLIC_KEY = null;', `const PINNED_STEWARD_PUBLIC_KEY = '${evidence.pinnedStewardPublicKey}';`));
+  const source = readFileSync(module, 'utf8'), pinned = source.replace(/^export const PINNED_RAIL_SHA256 = .*;$/m, `export const PINNED_RAIL_SHA256 = ${JSON.stringify(evidence.pinnedRailSha256)};`)
+    .replace(/^export const PINNED_STEWARD_PUBLIC_KEY = .*;$/m, `export const PINNED_STEWARD_PUBLIC_KEY = ${JSON.stringify(evidence.pinnedStewardPublicKey)};`);
+  assert.notEqual(pinned, source, 'the copy pins its own rail');
+  writeFileSync(module, pinned);
   const records = join(root, 'vectors', 'testnet-records');
+  rmSync(join(records, 'rail-record.json'));
   writeFileSync(join(records, 'rail.sha256'), evidence.digestBytes);
   writeFileSync(join(records, 'steward-public-key.json'), evidence.keyBytes);
   return { records, load: () => import(pathToFileURL(module).href) };
 }
 
 test('readPackagedListingEvidence refuses listing_evidence_unavailable with no installed rail files or unset production pins; test-signed bytes and test pins through the internal byte seam verify the rail, construct the verified deployment reader, await its read before any key, wallet or effect opens, and return that same reader; missing deployment package node_build_unavailable and reader refusals node_build_unverified, node_build_drift, node_build_unavailable, node_build_timeout and node_build_fixture each map to deployment_unqualified with the original code in details and the original error as cause, with zero key, wallet and effect opens; changed digest, key, signature or rail state refuses listing_evidence_invalid; symlink and over-4-MiB fixed-path files refuse at the bounded loader read; the seam is unavailable through the shipped bin', async (t) => {
-  await assert.rejects(composition.readPackagedListingEvidence(), { code: 'listing_evidence_unavailable' });
   const steward = railSteward('composition evidence'), record = steward.railAuthority();
   let now = DEPLOYMENT_OBSERVED_AT + DAY_MS;
   const verify = (evidence, changes = {}) => composition.verifyPackagedListingEvidence({ ...evidence, readDeploymentRecord: readPackagedDeploymentRecord, clock: { now: () => now }, ...changes });
@@ -550,6 +555,9 @@ test('readPackagedListingEvidence refuses listing_evidence_unavailable with no i
     'malformed bytes': { ...railEvidence(record), railBytes: Buffer.from('{"rail":'), pinnedRailSha256: sha256Hex(Buffer.from('{"rail":')), digestBytes: Buffer.from(`${sha256Hex(Buffer.from('{"rail":'))}\n`) },
   };
   for (const [label, evidence] of Object.entries(changed)) await assert.rejects(verify(evidence), { code: 'listing_evidence_invalid' }, label);
+  const unpinned = pinnedPackageCopy(t, { ...good, pinnedRailSha256: null, pinnedStewardPublicKey: null });
+  writeFileSync(join(unpinned.records, 'rail-record.json'), good.railBytes);
+  await assert.rejects((await unpinned.load()).readPackagedListingEvidence(), { code: 'listing_evidence_unavailable', detail: 'unpinned' });
   const copy = pinnedPackageCopy(t, good), loader = await copy.load();
   const railFile = join(copy.records, 'rail-record.json');
   await assert.rejects(loader.readPackagedListingEvidence(), { code: 'listing_evidence_unavailable', detail: 'missing' });

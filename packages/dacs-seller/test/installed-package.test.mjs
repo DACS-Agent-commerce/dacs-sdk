@@ -5,6 +5,7 @@ import test, { after } from 'node:test';
 import {sellerPackFiles,staleSetupReason}from'../../../scripts/prepare-seller-consumer.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { isBuiltin } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -24,7 +25,7 @@ const ADDED_HELPERS = ['src/dacs/process-lease.mjs', 'src/devnet-demo/approval-l
 const NOT_SHIPPED = ['src/devnet-demo/operator-custody.mjs', 'src/devnet-demo/seller-issuance.mjs'];
 const SELLER_BIN = 'bin/dacs-seller.mjs';
 const DOCUMENTS = ['ADMISSION.md', 'LICENSE', 'PROFILE.json', 'README.md', 'SOURCES.md', 'package.json',
-  ...['deployer-public-key.json', 'deployment-record.json', 'deployment.sha256'].map((name) => `vectors/testnet-records/${name}`)];
+  ...['deployer-public-key.json', 'deployment-record.json', 'deployment.sha256', 'rail-record.json', 'rail.sha256', 'steward-public-key.json'].map((name) => `vectors/testnet-records/${name}`)];
 const PUBLIC_API = ['SellerAgentError', 'agreementInput', 'attachIdentityPresentation', 'attachListingSignature', 'buildListingDraft', 'buildUnsignedIdentityBundle',
   'contributionVerifier', 'createDeliverableWalletJournal', 'createOperatorBuyerAccess', 'createPaymentEvidenceWalletJournal', 'createSellerAgentClient', 'createSellerAuthorityReader', 'createSellerContextRoute', 'createSellerHttpHandler',
   'createSellerTransportStore', 'createSellerWalletSession', 'createWireSellerContextRoute', 'listingPin', 'listingSigningMessage', 'openVerifiedEnrollmentReader', 'startSellerHost', 'validateListing'];
@@ -493,6 +494,139 @@ test('the packed seller ships the signed testnet deployment record, and from the
   assert.equal(child.status, 0, `the installed deployment record run failed\n${child.stdout}\n${child.stderr}`);
   assert.deepEqual(JSON.parse(child.stdout.trim().split('\n').at(-1)), { bytes: readFileSync(new URL('../vectors/testnet-records/deployment-record.json', import.meta.url)).byteLength,
     keys: ['artifactSha256', 'chainIdentity', 'commit', 'dirty', 'endpoint', 'observedAt', 'qualifiedOperations', 'reportedVersion'], same: true });
+});
+
+const TESTNET_RECORDS = 'vectors/testnet-records';
+const RAIL_FILES = ['rail-record.json', 'rail.sha256', 'steward-public-key.json'];
+// The testnet-only key the deployment record is signed with, as 64 lowercase hex.
+const TESTNET_DEPLOYER_ED25519_HEX = '99937d163c9aa5e723e76860cc2e991c0ad17260ce96f0fa70ca9270a25ba1bc';
+const DEPLOYMENT_EVIDENCE_MAX_AGE_MS = 2_592_000_000;
+const PINNED_CLOCK_URL = new URL('./helpers/pinned-deployment-clock.mjs', import.meta.url).href;
+const INSTALLED_COMPOSITION = '@kynesyslabs/dacs-seller/src/cli/seller-composition.mjs';
+const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex');
+// `text` with its character at `index` changed; 'a' and 'b' are in both the hex and the base64url alphabet.
+const changedAt = (text, index) => text.slice(0, index) + (text[index] === 'a' ? 'b' : 'a') + text.slice(index + 1);
+
+// Replaces the one occurrence of `from` in the file at `path` with `to`.
+function replaceOnce(path, from, to) {
+  const text = readFileSync(path, 'utf8');
+  assert.equal(text.split(from).length, 2, `${path} holds ${from} once`);
+  writeFileSync(path, text.replace(from, to));
+}
+
+// Runs `script` as a module in a child in `app` with Date.now() pinned to `nowMs` by the test-only clock and no other hook;
+// returns the JSON of its last stdout line.
+function pinnedClockRun(app, work, nowMs, script, args) {
+  const child = spawnSync(process.execPath, [`--import=${PINNED_CLOCK_URL}`, '--input-type=module', '-e', script, ...args], { cwd: app, encoding: 'utf8',
+    timeout: INSTALLED_RUN_TIMEOUT_MS, maxBuffer: 8 * 1024 * 1024, env: { PATH: process.env.PATH, TMPDIR: work, DACS_SELLER_TEST_NOW_MS: String(nowMs) } });
+  assert.equal(child.status, 0, `the pinned-clock child failed\n${child.stdout}\n${child.stderr}`);
+  return JSON.parse(child.stdout.trim().split('\n').at(-1));
+}
+
+// The four pins as named exports of the installed modules, and both records verified through the installed byte seam on the child's clock.
+const PINS_SCRIPT = `
+  import { readFileSync } from 'node:fs';
+  const { PINNED_RAIL_SHA256, PINNED_STEWARD_PUBLIC_KEY, verifyPackagedListingEvidence } = await import(${JSON.stringify(INSTALLED_COMPOSITION)});
+  const { PINNED_DEPLOYMENT_SHA256, PINNED_DEPLOYER_PUBLIC_KEY, readPackagedDeploymentRecord } = await import('@kynesyslabs/dacs-seller/src/devnet-demo/deployment-qualification.mjs');
+  const [railBytes, digestBytes, keyBytes] = JSON.parse(process.argv[1]).map((path) => readFileSync(path));
+  const verified = await verifyPackagedListingEvidence({ railBytes, digestBytes, keyBytes, pinnedRailSha256: PINNED_RAIL_SHA256, pinnedStewardPublicKey: PINNED_STEWARD_PUBLIC_KEY,
+    readDeploymentRecord: readPackagedDeploymentRecord, clock: { now: () => Date.now() } });
+  process.stdout.write(JSON.stringify({ pins: { rail: PINNED_RAIL_SHA256, steward: PINNED_STEWARD_PUBLIC_KEY, deployment: PINNED_DEPLOYMENT_SHA256, deployer: PINNED_DEPLOYER_PUBLIC_KEY },
+    railAuthority: verified.railAuthority, evidence: await verified.readDeploymentEvidence({}) }) + '\\n');`;
+
+// For each [label, specifier] given, the packaged evidence loader's answer, then the returned reader's, or the first refusal.
+const LOADER_SCRIPT = `
+  const results = {};
+  for (const [label, specifier] of JSON.parse(process.argv[1])) {
+    const { readPackagedListingEvidence } = await import(specifier);
+    const { signal } = new AbortController();
+    try {
+      const { railAuthority, readDeploymentEvidence } = await readPackagedListingEvidence({ signal });
+      results[label] = { railAuthority, evidence: await readDeploymentEvidence({ signal }) };
+    } catch (error) { results[label] = error.code === 'deployment_unqualified' ? { code: error.code, details: error.details } : { code: error.code }; }
+  }
+  process.stdout.write(JSON.stringify(results) + '\\n');`;
+
+test('from the packed install under a test-only child clock near signed observedAt, the checked-in rail and deployment records match their digest files and all four reviewed module pins, each signature verifies against its pinned signer key, and the installed packaged evidence loader loads them; one changed byte, key or pin refuses; with the operation guard off the shipped listing publish bin refuses before reading any record', { timeout: INSTALLED_TEST_TIMEOUT_MS }, (t) => {
+  const app = preparedConsumer();
+  const installed = realpathSync(join(app, 'node_modules', '@kynesyslabs', 'dacs-seller'));
+  const work = realpathSync(mkdtempSync(join(tmpdir(), 'dacs-seller-testnet-records-')));
+  t.after(() => rmSync(work, { recursive: true, force: true }));
+  const recordPath = (kit, name) => join(kit, TESTNET_RECORDS, name), read = (name) => readFileSync(recordPath(installed, name));
+  for (const name of RAIL_FILES) assert.deepEqual(read(name), readFileSync(new URL(`../${TESTNET_RECORDS}/${name}`, import.meta.url)), `${name} is installed byte for byte`);
+  const railBytes = read('rail-record.json'), rail = JSON.parse(railBytes), railDigest = sha256(railBytes), steward = JSON.parse(read('steward-public-key.json'));
+  const deploymentBytes = read('deployment-record.json'), deployment = JSON.parse(deploymentBytes), deploymentDigest = sha256(deploymentBytes);
+  assert.equal(read('rail.sha256').toString('latin1'), `${railDigest}\n`);
+  assert.deepEqual(steward, { stewardClaim: rail.stewardClaim, stewardPublicKey: rail.stewardPublicKey });
+  assert.equal(read('deployment.sha256').toString('latin1'), deploymentDigest);
+  assert.equal(read('deployer-public-key.json').toString('latin1'), JSON.stringify(TESTNET_DEPLOYER_ED25519_HEX));
+  const { observedAt } = deployment.payload;
+  assert.deepEqual(pinnedClockRun(app, work, observedAt, PINS_SCRIPT, [JSON.stringify(RAIL_FILES.map((name) => recordPath(installed, name)))]), {
+    pins: { rail: railDigest, steward: steward.stewardPublicKey, deployment: deploymentDigest, deployer: TESTNET_DEPLOYER_ED25519_HEX }, railAuthority: rail, evidence: deployment.payload });
+
+  // Isolated copies of the installed package, each with one change. A changed signature character alone is caught by the digest;
+  // with its digest file and digest pin following it, only the signature check can refuse.
+  const composition = (kit) => join(kit, 'src', 'cli', 'seller-composition.mjs'), qualification = (kit) => join(kit, 'src', 'devnet-demo', 'deployment-qualification.mjs');
+  const railSignature = rail.rail.signature.value, deploymentSignature = deployment.signature.value;
+  const changeRailSignature = (kit) => { replaceOnce(recordPath(kit, 'rail-record.json'), railSignature, changedAt(railSignature, 10)); return sha256(readFileSync(recordPath(kit, 'rail-record.json'))); };
+  const changeDeploymentSignature = (kit) => {
+    replaceOnce(recordPath(kit, 'deployment-record.json'), deploymentSignature, changedAt(deploymentSignature, 10));
+    return sha256(readFileSync(recordPath(kit, 'deployment-record.json')));
+  };
+  const changes = {
+    'rail-byte': changeRailSignature,
+    'rail-digest': (kit) => writeFileSync(recordPath(kit, 'rail.sha256'), `${changedAt(railDigest, 0)}\n`),
+    'steward-key': (kit) => replaceOnce(recordPath(kit, 'steward-public-key.json'), steward.stewardPublicKey, changedAt(steward.stewardPublicKey, 10)),
+    'rail-digest-pin': (kit) => replaceOnce(composition(kit), `'${railDigest}'`, `'${changedAt(railDigest, 0)}'`),
+    'steward-key-pin': (kit) => replaceOnce(composition(kit), `'${steward.stewardPublicKey}'`, `'${changedAt(steward.stewardPublicKey, 10)}'`),
+    'rail-signature': (kit) => {
+      const digest = changeRailSignature(kit);
+      writeFileSync(recordPath(kit, 'rail.sha256'), `${digest}\n`);
+      replaceOnce(composition(kit), `'${railDigest}'`, `'${digest}'`);
+    },
+    'rail-pins-unset': (kit) => { replaceOnce(composition(kit), `'${railDigest}'`, 'null'); replaceOnce(composition(kit), `'${steward.stewardPublicKey}'`, 'null'); },
+    'deployment-byte': changeDeploymentSignature,
+    'deployment-digest': (kit) => writeFileSync(recordPath(kit, 'deployment.sha256'), changedAt(deploymentDigest, 0)),
+    'deployer-key': (kit) => writeFileSync(recordPath(kit, 'deployer-public-key.json'), JSON.stringify(changedAt(TESTNET_DEPLOYER_ED25519_HEX, 0))),
+    'deployment-digest-pin': (kit) => replaceOnce(qualification(kit), `'${deploymentDigest}'`, `'${changedAt(deploymentDigest, 0)}'`),
+    'deployer-key-pin': (kit) => replaceOnce(qualification(kit), `'${TESTNET_DEPLOYER_ED25519_HEX}'`, `'${changedAt(TESTNET_DEPLOYER_ED25519_HEX, 0)}'`),
+    'deployment-signature': (kit) => {
+      const digest = changeDeploymentSignature(kit);
+      writeFileSync(recordPath(kit, 'deployment.sha256'), digest);
+      replaceOnce(qualification(kit), `'${deploymentDigest}'`, `'${digest}'`);
+    },
+  };
+  const copies = Object.entries(changes).map(([label, change]) => {
+    const kit = join(work, label, 'kit');
+    cpSync(installed, kit, { recursive: true });
+    symlinkSync(join(app, 'node_modules'), join(work, label, 'node_modules'));
+    change(kit);
+    return [label, pathToFileURL(composition(kit)).href];
+  });
+
+  const invalid = { code: 'listing_evidence_invalid' }, unverified = { code: 'deployment_unqualified', details: 'node_build_unverified' };
+  assert.deepEqual(pinnedClockRun(app, work, observedAt + 1, LOADER_SCRIPT, [JSON.stringify([['installed', INSTALLED_COMPOSITION], ...copies])]), {
+    installed: { railAuthority: rail, evidence: deployment.payload },
+    'rail-byte': invalid, 'rail-digest': invalid, 'steward-key': invalid, 'rail-digest-pin': invalid, 'steward-key-pin': invalid, 'rail-signature': invalid,
+    'rail-pins-unset': { code: 'listing_evidence_unavailable' },
+    'deployment-byte': unverified, 'deployment-digest': unverified, 'deployer-key': unverified, 'deployment-digest-pin': unverified, 'deployer-key-pin': unverified,
+    'deployment-signature': unverified });
+  assert.deepEqual(pinnedClockRun(app, work, observedAt + DEPLOYMENT_EVIDENCE_MAX_AGE_MS + 1, LOADER_SCRIPT, [JSON.stringify([['installed', INSTALLED_COMPOSITION]])]),
+    { installed: unverified }, 'one millisecond past its 30-day bound the deployment record refuses');
+
+  // With no hooks the shipped bin refuses at the operation guard. The copy whose rail pins are unset refuses with the same line,
+  // which it could not do had it read its rail record first. Node's warning about its experimental SQLite module is silenced
+  // so that stderr is the refusal line alone.
+  const dataDirectory = realpathSync(mkdtempSync(join(work, 'seller-')));
+  const publishWith = (bin) => {
+    const child = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', bin, 'listing', 'publish', '--data-dir', dataDirectory], { cwd: app, encoding: 'utf8', timeout: INSTALLED_RUN_TIMEOUT_MS,
+      env: { PATH: process.env.PATH, TMPDIR: work } });
+    return { status: child.status, stdout: child.stdout, stderr: child.stderr };
+  };
+  const guardOff = { status: 1, stdout: '', stderr: '{"code":"kit_operation_guard_off"}\n' };
+  assert.deepEqual(publishWith(join(app, 'node_modules', '.bin', 'dacs-seller')), guardOff);
+  assert.deepEqual(publishWith(join(work, 'rail-pins-unset', 'kit', 'bin', 'dacs-seller.mjs')), guardOff);
+  assert.deepEqual(readdirSync(dataDirectory), [], 'the refused runs left the data directory empty');
 });
 
 test('the packed seller also ships node-chain-readers.mjs and the installed port exposes the three chain readers and options', { timeout: INSTALLED_TEST_TIMEOUT_MS }, (t) => {
