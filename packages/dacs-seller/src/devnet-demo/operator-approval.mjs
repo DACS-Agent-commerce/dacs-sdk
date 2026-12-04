@@ -527,9 +527,9 @@ const stoppedError=(message)=>Object.assign(new Error(message),{code:'seller_app
 // A shutdown that ends a manual approval does not decide it: the approval
 // throws this code, records no evidence line, and the wallet signs nothing.
 export const OPERATOR_CLOSING='operator_closing';
+const closingError=()=>Object.assign(new Error('the operator is closing: this seller approval was not decided, nothing was signed, and the next start asks again'),{code:OPERATOR_CLOSING});
 /** Returns the OPERATOR_CLOSING error of an approval that ends undecided, with `detail` (why it ended) and `cause` when given. */
-export const operatorClosingError=(detail,cause)=>Object.assign(new Error('the operator is closing: this seller approval was not decided, nothing was signed, and the next start asks again',cause===undefined?undefined:{cause}),
-  {code:OPERATOR_CLOSING},detail===undefined?{}:{detail});
+export const operatorClosingError=(detail,cause)=>Object.assign(closingError(),detail===undefined?{}:{detail},cause===undefined?{}:{cause});
 
 /** Create exact manual approval, or bounded seller policy approval with durable attempts and sign reservations.
  * Manual mode: approve(request, undefined, {attemptId}) asks authorize (or the TTY) and records the answer.
@@ -766,7 +766,7 @@ export function createExactOperatorApproval({maxTotalOs,evidencePath,authorize,s
     if(request?.method!=='sendTransaction'||declared===null||declared>BigInt(maxTotalOs))return false;
     const requestBytes=JSON.stringify(request),copy=JSON.parse(requestBytes),approvalHash=sha(requestBytes),notice=sellerNotice(copy);
     const closeSignal=AbortSignal.any([askSignal()??halt.signal,halt.signal]);
-    if(closeSignal.aborted)throw operatorClosingError();
+    if(closeSignal.aborted)throw closingError();
     let accepted;
     if(authorize){
       // The operation this ask belongs to, by reference: the channel ends the ask once it closes.
@@ -775,7 +775,7 @@ export function createExactOperatorApproval({maxTotalOs,evidencePath,authorize,s
         const stop=()=>done(STOPPED);closeSignal.addEventListener('abort',stop,{once:true});
         Promise.resolve(authorize(Object.freeze({approvalHash,request:copy,...(notice?{notice}:{}),...(operation?{operation}:{}),...(attemptId?{attemptId}:{})}))).then(done,fail).finally(()=>closeSignal.removeEventListener('abort',stop));
       });
-      if(answer===STOPPED||closeSignal.aborted)throw operatorClosingError();
+      if(answer===STOPPED||closeSignal.aborted)throw closingError();
       accepted=answer===true;
     }else{
       if(!process.stdin.isTTY||!process.stderr.isTTY)throw new Error('exact seller approval requires an interactive TTY');
@@ -785,15 +785,15 @@ export function createExactOperatorApproval({maxTotalOs,evidencePath,authorize,s
       process.stderr.write(`${JSON.stringify({approvalHash,request:copy})}\n`);
       const ui=createInterface({input:process.stdin,output:process.stderr});
       try{accepted=(await ui.question(`Type APPROVE ${approvalHash} to authorize this exact seller transaction: `,{signal:listing?AbortSignal.any([stopSignal,closeSignal]):closeSignal}))===`APPROVE ${approvalHash}`;}
-      catch(error){if(listing&&stopRequested())return false;if(!closeSignal.aborted)throw error;throw operatorClosingError();}
+      catch(error){if(listing&&stopRequested())return false;if(!closeSignal.aborted)throw error;throw closingError();}
       finally{ui.close();}
     }
     live();
-    if(closeSignal.aborted)throw operatorClosingError();
+    if(closeSignal.aborted)throw closingError();
     accepted&&=JSON.stringify(request)===requestBytes;
     const record=()=>{
       const recordedAt=clock();
-      if(closeSignal.aborted)throw operatorClosingError();
+      if(closeSignal.aborted)throw closingError();
       if(accepted)freezeRequest(request);
       appendApprovalLedgerLine(evidencePath,{format:EVIDENCE_FORMAT,approvalHash,requestBytes,method:copy.method,address:copy.address??null,totalOs:declared.toString(),decision:accepted?'approved':'rejected',...(attemptId?{attemptId}:{}),...(waiverId?{waiverId}:{}),recordedAt});
       return accepted;
