@@ -28,9 +28,6 @@ const { contextHostFixture } = await import('./helpers/host-context-client.mjs')
 const { anchorOptions, importSpiedWalletSession } = await import('./helpers/artifact-anchor-spy.mjs');
 const { isSellerCreatePass } = await import('../src/devnet-demo/create-pass.mjs');
 const { HOST_CLOSED: HOST_CLOSED_REASON, createHostEffectGate: createGate } = await import('../src/host-effect-gate.mjs');
-const { createHostOwnership } = await import('../src/dacs/host-ownership.mjs');
-const { createOwnedWork } = await import('../src/host-owned-work.mjs');
-const { createHostPhases } = await import('../src/host-phases.mjs');
 const CRASH_CHILD = new URL('./helpers/seller-wallet-session-crash-child.mjs', import.meta.url);
 const { default: Database } = await import('better-sqlite3');
 
@@ -653,29 +650,6 @@ test('the finalized session builds its payment-evidence journal and consumer ove
   assert.equal(signatures.length, 1, 'a yes given after the close signs nothing');
 });
 
-test('the host\'s close with a deadline, while a payment-evidence approval waits for the operator, ends it undecided before anything else is awaited, signs and sends nothing new, settles and releases the lock', async (t) => {
-  const signatures = await spyTransactionSignatures(t.mock);
-  const manual = await manualSession(t), { outcome: pending } = await waitingForTheOperator(manual);
-  const before = { signatures: signatures.length, transmissions: transmissions(manual.world.node) };
-  const hostDirectory = privateDataDirectory(t), gate = createGate(() => false), phases = createHostPhases({ dataDirectory: hostDirectory, gate, writers: createOwnedWork() });
-  phases.own(createHostOwnership(await acquireSellerStateLock(hostDirectory)));
-  let ended = 0;
-  // The host's hook for a production port is the session's own endApprovalWaits (host.mjs).
-  const host = phases.serve({ markDraining: async () => {}, endApprovalWaits: () => { ended += 1; manual.session.endApprovalWaits(); }, endUnstarted: () => {}, endIdle: () => {},
-    servingWindow: async () => {}, setClosingGate: () => {}, stopSweep: () => {}, stopAccepting: async () => {}, backgroundWork: async () => {} });
-  const closing = host.close({ deadlineMs: 60_000 });
-  assert.equal(ended, 1, 'the approval waits ended inside the call, before anything was awaited');
-  assert.equal((await pending).error?.code, 'signer_reservation_uncertain', 'the pending approval ended without the operator\'s answer');
-  assert.deepEqual(await closing, { settled: true }, 'the close settles before its deadline');
-  assert.equal(await keptOf(manual.session), null, 'nothing was kept');
-  assert.equal(manual.operator.asked.length, 1, 'the operator was asked once');
-  manual.operator.asked[0].answer(true);
-  await flush();
-  assert.deepEqual({ signatures: signatures.length, transmissions: transmissions(manual.world.node) }, before, 'a yes given after the close signs and sends nothing');
-  assert.throws(() => gate.assertLocalEffectAdmission(), { code: 'seller_stopped', reason: HOST_CLOSED_REASON }, 'the gate is closed');
-  (await acquireSellerStateLock(hostDirectory)).release();
-});
-
 test('a signed CREATE kept unsent is not sent once the approval waits have ended, and says so', async (t) => {
   for (const ended of [true, false]) {
     const world = await walletSessionWorld(t);
@@ -885,55 +859,6 @@ test('the real seller wallet refuses signatures and transmissions when the host 
   assert.deepEqual([...seenLabels].sort(), ['confirm-unknown', 'dispatch-unknown', 'none', 'sent'], 'the close points leave each of the labels the wallet writes');
 });
 
-// The host's own deadline close, through the phase controller over `gate`, with every other hook a no-op.
-async function hostOver(t, gate) {
-  const directory = privateDataDirectory(t), phases = createHostPhases({ dataDirectory: directory, gate, writers: createOwnedWork() });
-  phases.own(createHostOwnership(await acquireSellerStateLock(directory)));
-  const host = phases.serve({ markDraining: async () => {}, endApprovalWaits: () => {}, endUnstarted: () => {}, endIdle: () => {}, servingWindow: async () => {},
-    setClosingGate: () => {}, stopSweep: () => {}, stopAccepting: async () => {}, backgroundWork: async () => {} });
-  return { host, phases };
-}
-
-test('the real seller wallet, closed by the host while its transaction signature completes, sends nothing, and after one restart the same request signs and broadcasts once', async (t) => {
-  let closing = null;
-  const signatures = await spyTransactionSignatures(t.mock, () => closing?.());
-  const world = await walletSessionWorld(t), hook = await admissionLog(world);
-  const { session } = await world.finalize(undefined, hook);
-  const { host, phases } = await hostOver(t, hook.gate);
-  let closed = null;
-  closing = () => { closing = null; closed = host.close({ deadlineMs: 60_000 }); return closed; };
-  const wallet = session.walletFactory({ anchorJournal: session.artifactJournal });
-  const request = await agreementRequest({ session: { wallet }, node: world.node });
-  hook.log.length = 0;
-  const outcome = await inSessionPass(session, wallet, request).then((answer) => answer, (error) => error);
-  assert.deepEqual(await closed, { settled: true }, 'the host closed during the client signature');
-  assert.equal(phases.phase(), 'closed');
-  assert.notEqual(outcome?.success, true, 'the pass does not succeed');
-  assert.ok(hook.refusals.length > 0 && hook.refusals.every((reason) => reason === HOST_CLOSED_REASON), 'every refusal carries the host-closed reason');
-  assert.equal(signatures.length, 1, 'the one signature was made before the close');
-  assert.deepEqual([world.executeStages(), hook.log.filter((entry) => entry === 'node:confirmTx' || entry === 'node:broadcastTx')], [0, []], 'nothing was sent after the close');
-  assert.deepEqual(await suspensionState(world.directory), [], 'a close records no suspension');
-  // The client's history holds nothing that went out: no stage started, and a signature it kept is never followed by a send.
-  const history = transactionStates(world.directory);
-  assert.equal(history.flat().some((state) => STARTED_STATE.test(state)), false, 'no stage of the transaction started');
-  for (const states of history) assert.equal(states.findIndex((state, at) => HELD_STATE.test(state) && states.slice(at + 1).some((later) => STARTED_STATE.test(later))), -1, 'nothing is sent after a held record');
-  // One clean restart: the reopened wallet signs and sends nothing by itself and adds nothing to the history.
-  const before = { stages: world.executeStages(), signatures: signatures.length };
-  const reopened = await world.restart();
-  await flush();
-  assert.deepEqual([world.executeStages() - before.stages, signatures.length - before.signatures], [0, 0], 'the restart signs and sends nothing');
-  assert.deepEqual(transactionStates(world.directory), history, 'the restart adds nothing to the history');
-  // The same request through the reopened wallet completes once: the confirm stage and the broadcast, one CREATE in all.
-  const reopenedWallet = reopened.session.walletFactory({ anchorJournal: reopened.session.artifactJournal });
-  const retry = await agreementRequest({ session: { wallet: reopenedWallet }, node: world.node });
-  const retried = await inSessionPass(reopened.session, reopenedWallet, retry).then((answer) => answer, (error) => error);
-  assert.equal(retried?.success, true, 'the retry completes');
-  assert.equal(world.executeStages() - before.stages, 2, 'the retry sends the confirm stage and the broadcast');
-  assert.ok(signatures.length - before.signatures <= 1, 'the retry makes at most one signature');
-  assert.equal(world.node.reads.filter((read) => read === 'broadcastTx').length, 1, 'the CREATE is broadcast once in all');
-  assert.deepEqual(transactionStates(world.directory), [CREATE_STATES], 'the history ends with one confirmed and dispatched CREATE');
-});
-
 // The states of the general message signatures in the client's own history, which the seller wallet keeps in its composition journal.
 function messageSignatureStates(directory) {
   const db = new Database(join(directory, COMPOSITION_JOURNAL), { readonly: true });
@@ -1006,42 +931,4 @@ test('a signature completed after host close causes no later seller-host send', 
   await flush();
   assert.deepEqual([late.world.executeStages() - before.stages, innerSigns - before.inner, signatures.length - before.signatures], [0, 0, 0], 'the restart signs and sends nothing');
   assert.deepEqual(messageSignatureStates(late.world.directory), states, 'and the held signature stays as it was in the history');
-});
-
-test('the real seller wallet\'s final stop read, held while the host closes, ends host-closed with no inner signature and no send, and a restart of its journals sends nothing', async (t) => {
-  let current = null, innerSigns = 0;
-  const signatures = await spyTransactionSignatures(t.mock, undefined, { onInnerSign: () => { innerSigns += 1; current?.log.push('sign'); } });
-  let answerStop, reads = 0;
-  const heldStop = new Promise((resolve) => { answerStop = resolve; });
-  const world = await walletSessionWorld(t), hook = await admissionLog(world, () => { reads += 1; return reads === 1 ? heldStop : false; });
-  current = hook;
-  const { session } = await world.finalize(undefined, hook);
-  hook.log.length = 0;
-  const sign = () => session.walletFactory({ anchorJournal: session.artifactJournal }).request({ method: 'sign', params: ['TEST general message'] });
-  const pass = world.port.runCreate({ operationId: 'demo/artifact/TEST-held-stop', lane: 'seller-wallet', operationClass: 'job-create', currentAuthorization: () => true }, sign)
-    .then((answer) => answer, (error) => error);
-  for (let turn = 0; turn < 100 && reads === 0; turn++) await flush();
-  assert.equal(reads, 1, 'the wallet\'s final stop read is pending');
-  // The host's own deadline close, over the gate the wallet was finalized with, while the stop read is still pending.
-  const hostDirectory = privateDataDirectory(t), phases = createHostPhases({ dataDirectory: hostDirectory, gate: hook.gate, writers: createOwnedWork() });
-  phases.own(createHostOwnership(await acquireSellerStateLock(hostDirectory)));
-  const host = phases.serve({ markDraining: async () => {}, endApprovalWaits: () => {}, endUnstarted: () => {}, endIdle: () => {}, servingWindow: async () => {},
-    setClosingGate: () => {}, stopSweep: () => {}, stopAccepting: async () => {}, backgroundWork: async () => {} });
-  assert.deepEqual(await host.close({ deadlineMs: 60_000 }), { settled: true }, 'the host closes while the stop read is pending');
-  assert.equal(reads, 1, 'the stop read is still the one pending');
-  answerStop(false);
-  const outcome = await pass;
-  assert.notEqual(outcome?.success, true, 'the signature is not returned');
-  assert.ok(hostClosedOnChain(outcome) || hostClosedOnChain(outcome?.error), `the caller gets the host-closed refusal: ${JSON.stringify(outcome)}`);
-  assert.equal(hook.log.includes('sign'), false, 'no inner signature after the close');
-  assert.deepEqual(hook.log.filter((entry) => EFFECTS.includes(entry)), [], 'nothing is signed or sent');
-  assert.ok(hook.refusals.length > 0 && hook.refusals.every((reason) => reason === HOST_CLOSED_REASON), 'the refusal is the host\'s, with its reason');
-  assert.deepEqual(messageSignatureStates(world.directory).filter((state) => state === 'signed'), [], 'nothing was signed');
-  assert.deepEqual(await suspensionState(world.directory), [], 'no suspension is recorded');
-  // One clean restart over the same journals and node: the reopened wallet signs and sends nothing of that operation.
-  const before = { stages: world.executeStages(), inner: innerSigns, signatures: signatures.length }, states = messageSignatureStates(world.directory);
-  await world.restart();
-  await flush();
-  assert.deepEqual([world.executeStages() - before.stages, innerSigns - before.inner, signatures.length - before.signatures], [0, 0, 0], 'the restart signs and sends nothing');
-  assert.deepEqual(messageSignatureStates(world.directory), states, 'and adds nothing to the history');
 });

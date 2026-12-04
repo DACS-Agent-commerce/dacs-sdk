@@ -16,9 +16,8 @@ import {hostAuthority,testWalletSession} from './helpers/kit-wallet-session.mjs'
 import {seller,buyer,NOW,fixtureRecord,RECEIPT_FEE_CEILINGS} from './helpers/protocol-fixture.mjs';
 import {contributionVerifier} from '../src/dacs/purchase-protocol.mjs';
 import {startSellerHost,KIT_TP1_VET_MODE} from '../src/host.mjs';
-import {provingNoIntent} from './helpers/host-context-client.mjs';
 import {signedBuyerClient} from './helpers/signed-buyer-driver.mjs';
-import {DACS_SELLER_DISCOVERY_PATH,DACS_SELLER_HTTP_HEADER} from '@kynesyslabs/dacs/wire';
+import {DACS_SELLER_DISCOVERY_PATH} from '@kynesyslabs/dacs/wire';
 import {FIXTURE_ENDPOINT,wireAuthentication,wireBuyer} from './helpers/wire-buyer.mjs';
 import {LISTING_AUTHORITY,fetchAsHost,proxyListener} from './helpers/listener-host.mjs';
 import {PROCESS_LEASE_ID,PROCESS_NAMESPACE} from '../src/dacs/process-lease.mjs';
@@ -269,31 +268,25 @@ test('host issues no session challenge once close has begun',async t=>{
  await pending;await closing;
 });
 
-test('while close waits for a dispatched request, a request whose body is still arriving is answered, and a connection with an incomplete header or no bytes is ended',async t=>{
+test('while close waits for a dispatched request, a request still arriving on an accepted connection is answered',async t=>{
  const entered=defer(),release=defer();
  const f=await fixture(t,{wrap:agent=>({...agent,receiveProposal:async request=>{entered.resolve();await release.promise;return agent.receiveProposal(request);}})}),host=await f.start();
- const port=Number(new URL(host.url).port),body='{"transportIdentity":{}}';
- const head=`POST /dacs/v1/agreements/state HTTP/1.1\r\nHost: ${LISTING_AUTHORITY}\r\nContent-Type: application/json\r\nContent-Length: ${Buffer.byteLength(body)}\r\n\r\n`;
- const arriving=connect({host:'127.0.0.1',port}),halfHeader=connect({host:'127.0.0.1',port}),silent=connect({host:'127.0.0.1',port}),chunks=[];
- arriving.on('data',chunk=>chunks.push(chunk));
- for(const socket of [arriving,halfHeader,silent])socket.on('error',()=>{});
+ const port=Number(new URL(host.url).port),head=`GET ${DACS_SELLER_DISCOVERY_PATH} HTTP/1.1\r\nHost: ${LISTING_AUTHORITY}\r\n`;
+ const partial=connect({host:'127.0.0.1',port}),chunks=[];
+ partial.on('data',chunk=>chunks.push(chunk));partial.on('error',()=>{});
  try{
-  await Promise.all([arriving,halfHeader,silent].map(socket=>once(socket,'connect')));
-  arriving.write(head+body.slice(0,5));
-  halfHeader.write(`POST /dacs/v1/agreements/state HTTP/1.1\r\nHost: ${LISTING_AUTHORITY}\r\n`);
-  await new Promise(resolve=>setTimeout(resolve,50));
+  await once(partial,'connect');
+  partial.write(head);
   const request=await f.proposal(host),pending=f.client(host,request).propose(request).catch(error=>error);
   await entered.promise;
   const closing=host.close();
-  await Promise.all([once(halfHeader,'close'),once(silent,'close')]);
-  assert.equal(arriving.destroyed,false,'a request whose header was complete when close began keeps its connection');
-  arriving.write(body.slice(5));
+  partial.write('\r\n');
   const deadline=Date.now()+5000;
-  while(!Buffer.concat(chunks).toString().includes('\r\n\r\n')&&!arriving.destroyed&&Date.now()<deadline)await new Promise(resolve=>setImmediate(resolve));
-  assert.match(Buffer.concat(chunks).toString(),/^HTTP\/1\.1 \d{3} /,'a request whose last bytes arrive after close began is answered during the window');
+  while(!Buffer.concat(chunks).toString().includes('\r\n\r\n')&&!partial.destroyed&&Date.now()<deadline)await new Promise(resolve=>setImmediate(resolve));
+  assert.match(Buffer.concat(chunks).toString(),/^HTTP\/1\.1 200 /,'a request whose last bytes arrive after close began is served during the window');
   release.resolve();
   await pending;await closing;
- }finally{release.resolve();for(const socket of [arriving,halfHeader,silent])socket.destroy();}
+ }finally{release.resolve();partial.destroy();}
 });
 
 test('host close closes an idle keep-alive connection instead of waiting for its expiry',async t=>{
@@ -474,37 +467,4 @@ test('a host does not start for a Listing that names no HTTPS origin, so it neve
  const endpoint='https://seller.example/agent',f=await fixture(t,{publicEndpoint:endpoint});
  await assert.rejects(f.start({listener:proxyListener({publicOrigin:endpoint})}),{name:'TypeError',code:'listener_origin_mismatch'});
  await assert.rejects(access(join(f.dataDirectory,'seller-state.lock')),{code:'ENOENT'});
-});
-test('a request parked on a cooperative native readback is aborted by close({ deadlineMs }), answered uncertain and signed, and after one restart its authenticated retry is held out by the wire lease and then reconciled, with no second effect and the lock released at close',async t=>{
- const parked=defer(),path='/dacs/v1/commitments';let park=true,aborted=0,publishes=0;
- const f=await fixture(t),native=provingNoIntent(f.native);
- const artifactAnchor=Object.freeze({...native,publish:async(...args)=>{publishes++;return native.publish(...args);},readRetained:async(input,options)=>{
-  if(park&&input.artifactKind==='FinalityCommitmentRecord'){
-   parked.resolve();
-   await new Promise(resolve=>{if(options.signal.aborted)resolve();else options.signal.addEventListener('abort',resolve,{once:true});});
-   aborted++;throw new Error('TEST the readback was stopped');
-  }
-  return native.readRetained(input,options);
- }});
- const host=await f.start({artifactAnchor}),request=await f.proposal(host),jobId=request.transportIdentity.jobId,body={jobId},text=JSON.stringify(body);
- await anchorAgreement(f,request,await f.client(host,request).propose(request));
- let skew=0;
- const auth=wireAuthentication({buyer:{claim:buyer.claim,sign:buyer.signBytes},seller:{claim:seller.claim,sign:seller.signBytes},listingPin:host.listingPin,clock:()=>NOW+skew},()=>request.proposal.plan.agreementHash),fetchHost=fetchAsHost();
- // Each call is a new signed request of the same operation: the buyer's retry.
- const send=async h=>{
-  const signed=await auth.request(path,body,text),response=await fetchHost(`${new URL(h.url).origin}${path}`,{method:'POST',headers:{accept:'application/json','content-type':'application/json',[DACS_SELLER_HTTP_HEADER]:signed.header},body:text});
-  return{status:response.status,signed:response.headers.has(DACS_SELLER_HTTP_HEADER),error:JSON.parse(await response.text()).error};
- };
- const pending=send(host);
- await parked.promise;
- assert.deepEqual(await host.close({deadlineMs:60000}),{settled:true},'close aborts the parked readback and settles before its deadline');
- assert.equal(aborted,1,'the readback was told to stop through the host signal');
- assert.deepEqual(await pending,{status:503,signed:true,error:'operation_uncertain'},'the aborted request is answered uncertain, signed');
- await assert.rejects(access(join(f.dataDirectory,'seller-state.lock')),{code:'ENOENT'});
- park=false;
- const restarted=await f.start();
- assert.deepEqual(await send(restarted),{status:503,signed:true,error:'seller_effect_pending'},'while the wire lease is open the retry is held out');
- f.advance(300000);skew+=300000;
- assert.deepEqual(await send(restarted),{status:503,signed:true,error:'operation_uncertain'},'once it lapsed the retry is reconciled, and the aborted effect is still not established');
- assert.equal(publishes,0,'no CREATE was published by the retries');
 });

@@ -9,13 +9,10 @@
 // - `start`: one start with a counting factory; reports `refused` with the error code and the factory's call count.
 // - `answer-then-pause`: starts the spied host, answers one proposal, reports `answered` with the proposal and the answer,
 //   closes the host and reports `paused` immediately before the controller releases the state lock, where it blocks.
-// - `close-unsettled`: the factory registers work that ignores cancellation (it ends, and writes `TEST-late-write` into the data
-//   directory, only once the file named by the fourth argument exists); the host closes with a 200 ms deadline and the child reports
-//   `closed` with the outcome and then stays alive until it is killed.
 // The test starts this process with `--import` of count-database-opens.mjs; this is the same module instance.
 import { databaseOpens } from './count-database-opens.mjs';
 import { createInterface } from 'node:readline';
-import { existsSync, writeFileSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { startSellerHost } from '../../src/host.mjs';
 import { SELLER_STATE_LOCK_FILE } from '../../src/devnet-demo/seller-state-lock.mjs';
@@ -67,14 +64,6 @@ if (role === 'factory-hold') {
   const f = await contextHostFixture(childTest, { startHost: withFactory(startSellerHost, () => { factory++; }) });
   const code = await f.start({ dataDirectory }).then(async (host) => { await host.close(); return null; }, (error) => error.code);
   report({ event: 'refused', code, factory, opens: writableOpens() });
-} else if (role === 'close-unsettled') {
-  const goFile = process.argv[4], lateWrite = join(dataDirectory, 'TEST-late-write');
-  const ignoring = new Promise((resolve) => { const poll = setInterval(() => { if (existsSync(goFile)) { clearInterval(poll); writeFileSync(lateWrite, ''); resolve(); } }, 20); });
-  const f = await contextHostFixture(childTest, { startHost: withFactory(startSellerHost, (lease) => { lease.register(() => {}, ignoring); }) });
-  const host = await f.start({ dataDirectory });
-  const outcome = await host.close({ deadlineMs: 200 });
-  report({ event: 'closed', settled: outcome.settled, name: outcome.cause?.name, pending: outcome.cause?.pending, lockPresent: existsSync(join(dataDirectory, SELLER_STATE_LOCK_FILE)) });
-  await never();
 } else if (role === 'answer-then-pause') {
   const spied = await importSpiedHost();
   const f = await contextHostFixture(childTest, { startHost: spied.startSellerHost });

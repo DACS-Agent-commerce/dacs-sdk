@@ -22,14 +22,13 @@ const SPY_QUERY = '?host-start-spy';
  */
 export const events = [];
 /**
- * What the spied host made, in order: its state-lock handles, discovery publishers, HTTP servers and lease signals, the
+ * What the spied host made, in order: its state-lock handles, discovery publishers, HTTP servers and shutdown signals, the
  * `serve()` outcomes the publisher spy started, the real store closers a `storeClose` fault kept from running, the leases its
  * controllers gave out, 'open' and 'close' for each opening and close() of its stages, each input of its seller agent and
- * each agent made from it, its ownership controllers, each trackConnections call (see `trackConnections` below), and each lease the
- * host's phases extended (`hostLeases`: with its signals, stop check and local admission hook).
+ * each agent made from it, its ownership controllers, and each trackConnections call (see `trackConnections` below).
  */
 export const records = { locks: [], publishers: [], servers: [], signals: [], serves: [], unclosedStores: [], leases: [], stages: [], agentInputs: [], agents: [],
-  ownerships: [], connections: [], hostLeases: [] };
+  ownerships: [], connections: [] };
 /**
  * Faults a test sets. `beforeSync(path)`, awaited before each directory sync, fails that sync by throwing. `storeClose` is the
  * error the adopted store's closer rejects with, its real close left unrun. `artifactDrain` is the error the host's artifact

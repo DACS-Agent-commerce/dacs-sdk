@@ -252,23 +252,18 @@ const host = await startSellerHost({
 // held still runs. Rarely a claim's evidence is signed just before the close: that claim does not send the
 // signed CREATE, its error says so (operator_closing, "this call did not send the signed, kept evidence
 // CREATE"), and the kept CREATE holds the seller wallet (other jobs' evidence and native sends are refused
-// until then) until that buyer sends the claim again. host.drain() refuses new purchases and ends pending manual asks
-// while committed work continues. host.close() then waits for real outcomes with no overall deadline: a context step
-// already admitted runs to its own outcome (or its 240-second deadline) before the state closes. host.close({ deadlineMs })
-// closes the effect path at once and resolves { settled, cause }, so it can abort an admitted step (its uncertain outcome
-// is reconciled on restart); call host.idle({ deadlineMs }), which changes nothing, after drain() for a drain period.
-// A close that is not settled keeps the state lock. After a crash during a step, the next start ends that step or marks it uncertain.
+// until then) until that buyer sends the claim again. Then host.close() drains requests and closes the state.
+// A context step already admitted runs to its own outcome (or its 240-second deadline) before the state
+// closes; after a crash during a step, the next start ends that step or marks it uncertain.
 // A buyer gets its challenge from the host's signed challenge route and presents it on the context route.
 ```
 
 `startSellerHost` takes two options. `dataDirectory` is checked and locked first: a second host on the same
 directory is refused `seller_state_locked`, and its factory never runs. Then the host calls
-`buildCapabilities(lease)` once, with the frozen lease `{ dataDirectory, register(close, settled, { stop }), sellerSessions,
-admissionBuyerForJob(jobId), admissionBuyerLookupReady(), signal, manualApprovalSignal, stopCheck, assertLocalEffectAdmission }`. Build every
+`buildCapabilities(lease)` once, with the frozen lease `{ dataDirectory, register(close, settled), sellerSessions,
+admissionBuyerForJob(jobId), admissionBuyerLookupReady() }`. Build every
 writable journal and live capability inside it and register each one's closer, with an optional promise for its
-work still running and an optional `stop` called once when the host closes or its start fails. Every effect boundary the
-factory builds takes the lease's `stopCheck` and `assertLocalEffectAdmission`: once the host is closed it refuses
-`seller_stopped` with `reason` `'host-closed'`. The factory's result is the capabilities object; it must not carry `dataDirectory`. Any other top-level
+work still running. The factory's result is the capabilities object; it must not carry `dataDirectory`. Any other top-level
 option is refused `host_capability_factory_required` before any file is touched. On a failed start and at
 `close()` the host closes what it opened and what was registered, newest first (registrations before its own
 store), and releases the lock last. A failed start whose cleanup also failed rejects `host_start_unsettled`, with the
@@ -638,7 +633,7 @@ protects it from one client. Put a proxy with a per-client limiter in front of t
 The host takes a new purchase (a challenge, a first context request, a new proposal or commitment) only while none of
 these causes holds:
 
-- `draining`: `drain()` or `close()` has begun.
+- `draining`: `close()` has begun.
 - `kill_present`: `<dataDirectory>/KILL` exists, or the host cannot inspect it.
 - `journal_unavailable`: the wire journal's directory is gone, replaced or unreadable.
 - `kit_admission_cleanup_pending`: a context row has unfinished cleanup: a compensation, a hold release or policy call
@@ -654,10 +649,13 @@ already retains goes on: an accepted context, a purchase stage with its allocati
 refuses every effect `seller_stopped` (503); drain refuses only new purchases.
 
 `close()` keeps the listener serving while a request it already dispatched is still running or owes its response, for
-at most 15,000 ms, so a retained stage sent meanwhile can finish. An idle host closes at once, and
-`close({ deadlineMs })` skips the window. This window is for an
+at most 15,000 ms, so a retained stage sent meanwhile can finish. An idle host closes at once. This window is for an
 embedder that calls `close()` with requests in flight. SIGINT and SIGTERM set the process stop flag instead, and effect
 stages then refuse `seller_stopped`.
+
+Once the requests in progress have settled, `close()` closes the host's effect gate. The host's effect boundary and its
+wallet check that gate last before every signature and transmission, so from then on each effect is refused
+`seller_stopped` with `reason` `'host-closed'`. That refusal records no suspension.
 
 ## Discovery and health routes
 
