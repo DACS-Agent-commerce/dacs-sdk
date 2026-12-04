@@ -355,15 +355,13 @@ test('while a CREATE confirmation node call is awaited, SIGINT refuses without s
   await assertNoSuspension(w, [await createOf(w)], 'confirmation answer');
   await assertRerunCompletes(t, w, { confirms: 1, broadcasts: 1 }, 'fresh confirmation, one broadcast');
   // The paired window: a signal while the wallet's final stop of the confirmation request is read refuses at that final stop. The
-  // confirmation may have been asked, so the rerun refuses confirmation-unknown and sends nothing; no suspension is recorded.
+  // confirmation was never sent, so the pass is recorded withheld; the rerun confirms and broadcasts the retained bytes once;
+  // no suspension is recorded.
   const paired = await cutAt(t, { flow: 'publish', read: 'wallet-final', after: 'transaction', nth: 1, window: 'pending', cut: 'signal' });
   assert.equal(paired.outcome.gateHookRuns, 0, 'the wallet\'s final stop refused first');
-  assert.equal((await createStates(t, paired.w)).at(-1), 'confirm-unknown');
+  assert.equal((await createStates(t, paired.w)).at(-1), 'confirm-withheld');
   await assertNoSuspension(paired.w, [await createOf(paired.w)], 'paired');
-  const before = effectsOf(paired.w);
-  const unresolved = await rerun(t, paired.w);
-  assert.deepEqual({ code: unresolved.error?.code, detail: unresolved.error?.detail }, { code: 'listing_publication_unresolved', detail: 'confirmation-unknown' });
-  assert.deepEqual(effectsOf(unresolved.w), { ...NOTHING, confirms: before.confirms, broadcasts: before.broadcasts });
+  await assertRerunCompletes(t, paired.w, { confirms: 1, broadcasts: 1 }, 'paired: retained signed bytes');
   await assertKillSuspends(t, { flow: 'publish', read: 'confirmTx' }, createOf, 'confirmation answer');
 });
 
