@@ -7,7 +7,7 @@ import {join}from'node:path';
 import {fileURLToPath}from'node:url';
 import {staleSetupReason}from'../../../scripts/prepare-seller-consumer.mjs';
 import {networkTrapLogs,networkTrapNodeOptions}from'./helpers/network-trap-log.mjs';
-import {caddyTestLines,readmeInstallSteps}from'./helpers/readme-steps.mjs';
+import {caddyTestLines,readmeInstallSteps,readmeOwnedParts}from'./helpers/readme-steps.mjs';
 const readme=()=>readFileSync(new URL('../README.md',import.meta.url),'utf8');
 const INSTALLED_RUN_TIMEOUT_MS=120000;
 test("SOURCES.md names the CLI's port source and states its deltas",()=>{
@@ -48,16 +48,9 @@ test('the installed listing publish command refuses with the operation guard cod
 // The README's documentation of the shipped CLI and its install, checked against the packed package and the code. The runnable
 // CLI probes and the README install run on a disposable runner live in test/templates/.
 const INSTALL_HEADING = '## Install a testnet seller';
-const README_SCRIPT_ROOT = fileURLToPath(new URL('../../../', import.meta.url));
+const rootScripts = () => JSON.parse(readFileSync(new URL('../../../package.json', import.meta.url), 'utf8')).scripts;
 const INSTALL_PREFIX = '/opt/dacs-seller';
 
-// The README's introduction (before the install heading), install section, and key custody through package checks.
-function readmeParts(text) {
-  const install = text.indexOf(`\n${INSTALL_HEADING}\n`), afterInstall = text.indexOf('\n## ', install + 1);
-  const custody = text.indexOf('\n### Seller key custody\n');
-  assert.ok(install > 0 && afterInstall > install && custody > afterInstall, 'the README has its introduction, install section and custody section in order');
-  return { intro: text.slice(0, install), install: text.slice(install, afterInstall), custody: text.slice(custody) };
-}
 const oneLine = (text) => text.replace(/\s+/g, ' ');
 const sentences = (text) => oneLine(text).split(/(?<=\.) (?=[A-Z`])/);
 const proseOf = (steps, number) => oneLine(steps.find((step) => step.number === number).lines.filter((line) => line.kind === 'prose').map((line) => line.text).join(' '));
@@ -94,14 +87,14 @@ test('the README introduction names exactly the commands the packed dacs-seller 
   assert.equal(help.status, 0, help.stderr);
   const commands = [...help.stdout.split('\nCommands:\n')[1].matchAll(/^ {2}([a-z]+(?: [a-z]+)?) {2,}/gm)].map((match) => match[1]);
   assert.ok(commands.length > 0, help.stdout);
-  const claim = sentences(readmeParts(readme()).intro).find((sentence) => sentence.startsWith('The `dacs-seller` command line has'));
+  const claim = sentences(readmeOwnedParts(readme()).intro).find((sentence) => sentence.startsWith('The `dacs-seller` command line has'));
   assert.ok(claim, 'the introduction lists the commands');
   assert.deepEqual([...claim.matchAll(/`([a-z]+(?: [a-z]+)?)`/g)].map((match) => match[1]).sort(), [...commands].sort());
 });
 
 test('the README opening sentence, install heading and packed description say testnet, and the README claims neither package-wide fixture-only status nor mainnet availability', () => {
   const app = preparedConsumer();
-  const { intro, install, custody } = readmeParts(readme());
+  const { intro, install, custody } = readmeOwnedParts(readme());
   const opening = sentences(intro.replace(/^# .*\n/, '').trim())[0];
   assert.match(opening, /\btestnet\b/, opening);
   assert.match(INSTALL_HEADING, /\btestnet\b/);
@@ -115,8 +108,8 @@ test('the README opening sentence, install heading and packed description say te
 
 test('every function, installed path and root script the README introduction, install, custody and package checks name resolves in the packed consumer or the checkout', () => {
   const app = preparedConsumer();
-  const text = readme(), { intro, install, custody } = readmeParts(text), owned = intro + install + custody;
-  const named = new Set([...owned.matchAll(/`((?:create|open|load|start)[A-Z]\w*)`/g)].map((match) => match[1]).filter((name) => name !== 'startSellerHost'));
+  const text = readme(), { intro, install, custody } = readmeOwnedParts(text), owned = intro + install + custody;
+  const named = new Set([...owned.matchAll(/`((?:create|open|load|start)[A-Z]\w*)`/g)].map((match) => match[1]));
   assert.deepEqual([...named].sort(), Object.keys(README_EXPORTS).sort(), 'each named function has a module to resolve it from');
   const types = runInConsumer(app, `const names = ${JSON.stringify(README_EXPORTS)}; const types = {};
     for (const [name, specifier] of Object.entries(names)) types[name] = typeof (await import(specifier))[name];
@@ -125,8 +118,8 @@ test('every function, installed path and root script the README introduction, in
   const paths = [...new Set(shellLines(readmeInstallSteps(text).steps).flatMap((line) => line.text.split(' ')).filter((word) => word.startsWith(`${INSTALL_PREFIX}/`)))];
   assert.ok(paths.length > 0);
   for (const path of paths) assert.ok(existsSync(join(app, path.slice(INSTALL_PREFIX.length))), `${path} exists in the packed consumer`);
-  const scripts = JSON.parse(readFileSync(join(README_SCRIPT_ROOT, 'package.json'), 'utf8')).scripts;
-  const runs = [...new Set([...owned.matchAll(/npm run ([\w:-]+)/g)].map((match) => match[1]))];
+  const scripts = rootScripts();
+  const runs =[...new Set([...owned.matchAll(/npm run ([\w:-]+)/g)].map((match) => match[1]))];
   assert.ok(runs.includes('seller:templates-test'), 'the package checks name the template test entry');
   for (const name of runs) assert.ok(Object.hasOwn(scripts, name), `root script ${name}`);
 });
@@ -150,7 +143,7 @@ test('the README guard sentence names start, listing publish and the refusal cod
   const app = preparedConsumer();
   const { admitted } = runInConsumer(app, `const { kitOperationAdmitted } = await import('@kynesyslabs/dacs-seller/src/kit-operation-guard.mjs');
     console.log(JSON.stringify({ admitted: kitOperationAdmitted() }));`);
-  const guard = sentences(readmeParts(readme()).intro).filter((sentence) => sentence.includes('`kit_operation_guard_off`'));
+  const guard = sentences(readmeOwnedParts(readme()).intro).filter((sentence) => sentence.includes('`kit_operation_guard_off`'));
   assert.equal(guard.length, admitted ? 0 : 1, guard.join('\n'));
   if (!admitted) for (const command of ['`start`', '`listing publish`']) assert.ok(guard[0].includes(command), `${command}: ${guard[0]}`);
 });
@@ -202,8 +195,7 @@ test('the README install creates the unit\'s user and 0700 state directory, copi
   for (const [step, text, classification] of expected) {
     assert.deepEqual(lines.filter((line) => line.text === text).map((line) => [line.step, line.classification]), [[step, classification]], text);
   }
-  const scripts = JSON.parse(readFileSync(join(README_SCRIPT_ROOT, 'package.json'), 'utf8')).scripts;
-  assert.equal(scripts['seller:prepare'], 'node scripts/prepare-seller-consumer.mjs', 'the README prepares with the script seller:prepare runs');
+  assert.equal(rootScripts()['seller:prepare'],'node scripts/prepare-seller-consumer.mjs', 'the README prepares with the script seller:prepare runs');
   for (const line of lines) assert.equal(line.text.startsWith('sudo '), ['privileged-ci', 'release-alternative'].includes(line.classification), line.text);
   const restart = proseOf(steps, 12);
   for (const part of [`${unitValue(unit, 'TimeoutStopSec')} seconds`, `systemctl reset-failed ${service}`]) assert.ok(restart.includes(part), `step 12 names ${part}`);

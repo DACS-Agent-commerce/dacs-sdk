@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { wordlist } from '@scure/bip39/wordlists/english.js';
 import { exactPattern } from '../../../scripts/ci-test-names.mjs';
 import { networkTrapLogs, networkTrapNodeOptions } from './helpers/network-trap-log.mjs';
-import { INSTALL_PLACEHOLDERS } from './helpers/readme-steps.mjs';
+import { INSTALL_PLACEHOLDERS, readmeOwnedParts } from './helpers/readme-steps.mjs';
 
 const root = fileURLToPath(new URL('../../../', import.meta.url));
 const packageDirectory = fileURLToPath(new URL('../', import.meta.url));
@@ -21,7 +21,6 @@ const RUN_TIMEOUT_MS = 120000;
 const PROXY_TITLE = 'the pinned Caddy binary running the shipped Caddyfile, with only its enumerated placeholders and the test certificate configuration substituted, routes to the packed installed CLI: discovery and /ready are served, a wrong Host and forged forwarding headers are refused, and a bad certificate fails';
 const README_INSTALL_TITLE = 'the README adoption path runs from an empty directory with recorded fixture seeding of the externally held Listing prerequisite, through init, listing publish and start on the fixture node; publishing a Listing for a fresh key is outside this test';
 const DELEGATED = 'delegated to seller-templates';
-const INSTALL_HEADING = '## Install a testnet seller';
 const template = (path) => readFileSync(join(packageDirectory, path), 'utf8');
 
 // The unit file as { section: { key: [values] } }; comment and blank lines are skipped.
@@ -138,16 +137,9 @@ test('the Caddy template terminates TLS for the placeholder domain, proxies to t
   assert.doesNotMatch(body.join('\n'), /header_up|trusted_proxies|\btls\b|:\/\//);
 });
 
-// The README parts the install documentation owns: the introduction with its guard sentence, the install section, and key
-// custody through package checks. The host API example between them stays outside the scan: its `standardRevision` is a long
-// literal that belongs there.
-function readmeScanSpans() {
-  const text = readFileSync(join(packageDirectory, 'README.md'), 'utf8');
-  const install = text.indexOf(`\n${INSTALL_HEADING}\n`), afterInstall = text.indexOf('\n## ', install + 1);
-  const custody = text.indexOf('\n### Seller key custody\n');
-  assert.ok(install > 0 && afterInstall > install && custody > afterInstall, 'the README has its introduction, install section and custody section in order');
-  return { intro: text.slice(0, install), install: text.slice(install, afterInstall), custody: text.slice(custody) };
-}
+// The README parts the install documentation owns. The host API example between them stays outside the scan: its
+// `standardRevision` is a long literal that belongs there.
+const readmeScanSpans = () => readmeOwnedParts(readFileSync(join(packageDirectory, 'README.md'), 'utf8'));
 
 test('templates and README name no host, address or account and contain no key-like value', () => {
   for (const path of [UNIT, CADDYFILE]) assert.deepEqual(forbiddenValues(template(path)), [], path);

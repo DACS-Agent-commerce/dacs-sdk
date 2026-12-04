@@ -59,6 +59,18 @@ function sectionLines(readmeText) {
   return lines.slice(start + 1, end < 0 ? lines.length : end);
 }
 
+/**
+ * The README parts the install documentation owns, as text: `intro` (up to the install heading, with the guard sentence),
+ * `install` (the install section) and `custody` (from "Seller key custody" to the end, with Package checks). The host text and
+ * API example between them are left out. Throws Error('readme_install_malformed') unless all three are found in that order.
+ */
+export function readmeOwnedParts(readmeText) {
+  const install = readmeText.indexOf(`\n${SECTION_HEADING}\n`), afterInstall = readmeText.indexOf('\n## ', install + 1);
+  const custody = readmeText.indexOf('\n### Seller key custody\n');
+  if (!(install > 0 && afterInstall > install && custody > afterInstall)) throw malformed('owned parts');
+  return { intro: readmeText.slice(0, install), install: readmeText.slice(install, afterInstall), custody: readmeText.slice(custody) };
+}
+
 const placeholderKind = (text) => (text.match(PLACEHOLDER) === null ? null : PLACEHOLDERS);
 
 function fenceLines(kind, body) {
