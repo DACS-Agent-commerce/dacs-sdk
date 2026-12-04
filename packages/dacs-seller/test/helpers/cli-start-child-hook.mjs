@@ -35,11 +35,7 @@ const recorders = {
     return real(options);
   },
   createSellerCapabilityFactory: (real) => (config, options) => {
-    const authorizeManual = (shown) => {
-      record({ event: 'manualAsk', approvalHash: shown.approvalHash });
-      return options.authorizeManual(shown);
-    };
-    const build = real(config, { ...options, authorizeManual });
+    const build = real(config, options);
     return async (lease) => {
       seen.lease = lease;
       const lockHeld = existsSync(join(lease.dataDirectory, LOCK_FILE));
@@ -50,11 +46,17 @@ const recorders = {
     };
   },
   createExactOperatorApproval: (real) => (options) => {
-    if (options.sellerApproval.mode === 'manual') seen.manualSignal = options.signal;
-    return real(options);
+    if (options.sellerApproval.mode !== 'manual') return real(options);
+    seen.manualSignal = options.signal;
+    // Each ask the manual approver makes of the approval channel.
+    const authorize = (shown) => {
+      record({ event: 'manualAsk', approvalHash: shown.approvalHash });
+      return options.authorize(shown);
+    };
+    return real({ ...options, authorize });
   },
-  createSellerApprovers: (real) => (options) => {
-    const approvers = real(options);
+  createSellerApprovers: (real) => async (options) => {
+    const approvers = await real(options);
     const stop = () => {
       record({ event: 'approversStop', lockHeld: existsSync(join(options.dataDirectory, LOCK_FILE)) });
       return approvers.stop();
