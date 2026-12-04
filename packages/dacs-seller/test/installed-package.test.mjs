@@ -228,7 +228,8 @@ test('the packed seller ships the dacs-seller bin, the CLI modules and durable-f
   assert.deepEqual(manifest.bin, { 'dacs-seller': './' + SELLER_BIN });
   const packed = sellerPackFiles();
   for (const file of [SELLER_BIN, 'src/cli/main.mjs', 'src/cli/config.mjs', 'src/cli/init.mjs', 'src/cli/testnet-capabilities.mjs', 'src/cli/seller-enrollment-source.mjs',
-    'src/cli/seller-composition.mjs', 'src/cli/seller-approvers.mjs', 'src/cli/service-producer.mjs', 'src/dacs/receipt-fee-ceilings.mjs', 'src/devnet-demo/durable-file.mjs']) {
+    'src/cli/seller-composition.mjs', 'src/cli/seller-approvers.mjs', 'src/cli/service-producer.mjs', 'src/dacs/receipt-fee-ceilings.mjs', 'src/devnet-demo/durable-file.mjs',
+    'src/cli/start.mjs', 'src/cli/testnet-admission.mjs', 'src/cli/start-source-stores.mjs']) {
     assert.ok(packed.includes(file), file);
   }
   const app = process.env.DACS_SELLER_SMOKE_DIR;
@@ -627,6 +628,92 @@ test('from the packed install under a test-only child clock near signed observed
   assert.deepEqual(publishWith(join(app, 'node_modules', '.bin', 'dacs-seller')), guardOff);
   assert.deepEqual(publishWith(join(work, 'rail-pins-unset', 'kit', 'bin', 'dacs-seller.mjs')), guardOff);
   assert.deepEqual(readdirSync(dataDirectory), [], 'the refused runs left the data directory empty');
+});
+
+const CLI_START_HOOKS_URL = new URL('./helpers/cli-start-hooks.mjs', import.meta.url).href;
+const EVIDENCE_CODES = ['listing_evidence_unavailable', 'listing_evidence_invalid', 'deployment_unqualified'];
+// The modules of an installed kit that load the packaged evidence: start, and main for listing publish.
+const EVIDENCE_CALLERS = ['src/cli/start.mjs', 'src/cli/main.mjs'];
+
+// A preload for children running the kit at `kit` (the installed package or a copy): it admits that kit's guard, and records each
+// packaged evidence load its start and listing publish make in `recordFile` as `{ outcome: 'loaded', rail, evidence }` or
+// `{ outcome: <code>, details }`. Returns the --import option.
+function evidenceRecorderOptions(work, kit, label, recordFile) {
+  const composition = JSON.stringify(pathToFileURL(join(kit, 'src', 'cli', 'seller-composition.mjs')).href);
+  const standIn = `import * as real from ${composition};\nexport * from ${composition};\nimport { appendFileSync } from 'node:fs';\n`
+    + `const record = (entry) => appendFileSync(${JSON.stringify(recordFile)}, JSON.stringify(entry) + '\\n');\n`
+    + 'export async function readPackagedListingEvidence(options) {\n'
+    + '  try { const loaded = await real.readPackagedListingEvidence(options); record({ outcome: \'loaded\', rail: loaded.railAuthority, evidence: await loaded.readDeploymentEvidence({}) }); return loaded; }\n'
+    + '  catch (error) { record({ outcome: error.code, details: error.details ?? null }); throw error; }\n}\n';
+  const redirects = EVIDENCE_CALLERS.map((from) => `redirectImport(${JSON.stringify({ target: '/src/cli/seller-composition.mjs', from: `${kit}/${from}`,
+    replacement: `data:text/javascript,${encodeURIComponent(standIn)}` })});`);
+  const preload = join(work, `register-${label}.mjs`);
+  writeFileSync(preload, `import { registerKitGuardFixture } from ${JSON.stringify(KIT_GUARD_FIXTURE_URL)};\nimport { redirectImport } from ${JSON.stringify(CLI_START_HOOKS_URL)};\n`
+    + `registerKitGuardFixture([${JSON.stringify(pathToFileURL(join(kit, 'src', 'kit-operation-guard.mjs')).href)}]);\n${redirects.join('\n')}\n`);
+  return `--import=${pathToFileURL(preload).href}`;
+}
+
+test('from one packed install outside the checkout under a test-only child clock near signed observedAt, listing publish and start load the same packaged rail and deployment bytes through the one packaged evidence loader with its reviewed pins; missing or changed installed bytes, or a changed pin, refuse both commands before any key, lock or Listing confirmation; it runs under the unshipped guard fixture loader (`installed-package.test.mjs:68-73`) and owns the installed positive `listing publish` path', { timeout: INSTALLED_TEST_TIMEOUT_MS }, async (t) => {
+  const app = preparedConsumer();
+  const installed = realpathSync(join(app, 'node_modules', '@kynesyslabs', 'dacs-seller'));
+  const work = realpathSync(mkdtempSync(join(tmpdir(), 'dacs-seller-evidence-commands-')));
+  t.after(() => rmSync(work, { recursive: true, force: true }));
+  // A data directory outside the checkout holding an earlier attempt's stage 1: listing publish loads the evidence before any node
+  // read, and start, finding no stage 5, refuses after its evidence load without one.
+  const { commandWorld, storeIntent } = await import('./helpers/listing-publish-command-world.mjs');
+  const { TEST_ENROLLMENT_KEY, FIXTURE_RECEIPT_FEE_CEILINGS } = await import('./helpers/cli-start-world.mjs');
+  const world = await commandWorld(t);
+  writeFileSync(join(world.dataDirectory, 'seller.json'), `${JSON.stringify({ ...world.config, enrollmentAttestationKey: TEST_ENROLLMENT_KEY.trustedNode.publicKey,
+    receiptFeeCeilings: { ...FIXTURE_RECEIPT_FEE_CEILINGS } }, null, 2)}\n`);
+  const deployment = JSON.parse(readFileSync(join(installed, TESTNET_RECORDS, 'deployment-record.json')));
+  await storeIntent(world, { presentedAt: deployment.payload.observedAt });
+  const listingStages = () => readdirSync(world.dataDirectory, { recursive: true }).filter((name) => name.startsWith('listing')).sort();
+  const stages = listingStages();
+
+  // Each command from `kit`'s bin under the pinned clock: its exit, its printed refusal and its recorded evidence loads.
+  const run = (label, kit, command) => {
+    const recordFile = join(work, `${label}-${command.join('-')}.jsonl`);
+    const child = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', join(kit, SELLER_BIN), ...command, '--data-dir', world.dataDirectory], { cwd: app,
+      encoding: 'utf8', timeout: INSTALLED_RUN_TIMEOUT_MS, env: { PATH: process.env.PATH, TMPDIR: work, DACS_SELLER_TEST_NOW_MS: String(deployment.payload.observedAt + 1),
+        NODE_OPTIONS: `--import=${PINNED_CLOCK_URL} ${evidenceRecorderOptions(work, kit, label, recordFile)}` } });
+    const printed = JSON.parse(child.stderr.split('\n').filter((line) => line.startsWith('{')).at(-1) ?? 'null');
+    const loads = existsSync(recordFile) ? readFileSync(recordFile, 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line)) : [];
+    return { status: child.status, printed, loads, lockLeft: existsSync(join(world.dataDirectory, 'seller-state.lock')) };
+  };
+  const commands = [['listing', 'publish'], ['start']];
+
+  // Isolated copies of the installed package, each with one change; every one refuses both commands with the loader's own code.
+  const changes = {
+    'rail-missing': [(kit) => rmSync(join(kit, TESTNET_RECORDS, 'rail-record.json')), { outcome: 'listing_evidence_unavailable', details: null }],
+    'deployment-byte': [(kit) => replaceOnce(join(kit, TESTNET_RECORDS, 'deployment-record.json'), deployment.signature.value, changedAt(deployment.signature.value, 10)),
+      { outcome: 'deployment_unqualified', details: 'node_build_unverified' }],
+    'deployer-key': [(kit) => writeFileSync(join(kit, TESTNET_RECORDS, 'deployer-public-key.json'), JSON.stringify(changedAt(TESTNET_DEPLOYER_ED25519_HEX, 0))),
+      { outcome: 'deployment_unqualified', details: 'node_build_unverified' }],
+    'rail-pin': [(kit) => { const pin = readFileSync(join(kit, TESTNET_RECORDS, 'rail.sha256'), 'latin1').trim(); replaceOnce(join(kit, 'src', 'cli', 'seller-composition.mjs'), `'${pin}'`, `'${changedAt(pin, 0)}'`); },
+      { outcome: 'listing_evidence_invalid', details: null }],
+  };
+  for (const [label, [change, refusal]] of Object.entries(changes)) {
+    const kit = join(work, label, 'kit');
+    cpSync(installed, kit, { recursive: true });
+    symlinkSync(join(app, 'node_modules'), join(work, label, 'node_modules'));
+    change(kit);
+    for (const command of commands) {
+      const refused = run(label, kit, command);
+      assert.deepEqual({ status: refused.status, code: refused.printed?.code, loads: refused.loads }, { status: 1, code: refusal.outcome, loads: [refusal] }, `${label}: ${command.join(' ')}`);
+      assert.equal(refused.lockLeft, false, `${label}: ${command.join(' ')} holds no lock`);
+      assert.deepEqual(listingStages(), stages, `${label}: ${command.join(' ')} confirmed and wrote no Listing stage`);
+    }
+  }
+
+  // The unchanged install: both commands load the same checked-in rail record and deployment evidence, then refuse for a reason
+  // that is not the evidence's.
+  const rail = JSON.parse(readFileSync(join(installed, TESTNET_RECORDS, 'rail-record.json')));
+  for (const command of commands) {
+    const passed = run('installed', installed, command);
+    assert.deepEqual(passed.loads, [{ outcome: 'loaded', rail, evidence: deployment.payload }], `${command.join(' ')} loaded the packaged records`);
+    assert.equal(passed.status, 1, `${command.join(' ')} refuses later, at the unreachable test node or the missing stage 5`);
+    assert.equal(EVIDENCE_CODES.includes(passed.printed?.code), false, `${command.join(' ')} got past the evidence: ${JSON.stringify(passed.printed)}`);
+  }
 });
 
 test('the packed seller also ships node-chain-readers.mjs and the installed port exposes the three chain readers and options', { timeout: INSTALLED_TEST_TIMEOUT_MS }, (t) => {
