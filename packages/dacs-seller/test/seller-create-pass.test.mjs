@@ -428,11 +428,11 @@ test('a stop raised during the session pass\'s final stop await at the broadcast
   assert.deepEqual(w.passes.map(({ reads }) => reads), [1]);
   assert.deepEqual(w.refreshes, CREATE_PHASES.map((phase) => [phase, 1]));
   assert.deepEqual({ signatures: w.signatures.length, executes: w.executes() }, { signatures: 1, executes: ['confirmTx'] }, 'confirmed, never broadcast');
-  // The transport's lane state, as observed: the lane row stays broadcast-started and its boundary history ends dispatch-unknown,
-  // so the bytes are only read back from here on.
+  // The transport's lane state, as observed: the wallet's gate refused before its transport ran, so the lane and intent rows are
+  // finished withheld and the boundary history ends dispatch-withheld.
   const rows = (await w.real.transport.journal.entries()).map(([, row]) => row);
-  assert.deepEqual(rows.filter((row) => row?.signedTransaction).map(({ stage }) => stage), ['broadcast-started', 'broadcast-started']);
-  assert.equal(rows.findLast((row) => typeof row?.state === 'string')?.state, 'dispatch-unknown');
+  assert.deepEqual(rows.filter((row) => row?.signedTransaction).map(({ stage, failure }) => [stage, failure]), [['failed', { withheld: true }], ['failed', { withheld: true }]]);
+  assert.equal(rows.findLast((row) => typeof row?.state === 'string')?.state, 'dispatch-withheld');
 
   await turns(50);
   assert.deepEqual({ signatures: w.signatures.length, executes: w.executes(), refreshes: w.refreshes.length }, { signatures: 1, executes: ['confirmTx'], refreshes: 3 },

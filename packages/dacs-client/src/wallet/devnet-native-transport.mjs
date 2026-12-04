@@ -15,6 +15,7 @@ import { verifyDemosSignature } from '../signatures.mjs';
 import { canonicalChainIdentity, createEffectHistory, nativeWalletLaneKey } from './effect-history.mjs';
 import { assertCurrentAuthorization, currentPassContext, insideEffectPass, runInPassContext } from './pass-context.mjs';
 import { classifyDispatchHistory, nothingSent } from './native-dispatch-history.mjs';
+import { wasNotSent } from './not-sent-refusal.mjs';
 import { signerReservationKey } from './signer-reservation.mjs';
 import { authorityLabel } from '../dacs/tp1-authority-token.mjs';
 import { createDemosChainReader, nonceFromNode, nodeProjectedNonce } from '../dacs/chain.mjs';
@@ -1487,9 +1488,10 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
               }
               const started=monotonicNow();
               let answer,sending=false,withheld=false;
-              // Notes a refusal by the last check, which comes before the request: then nothing was sent.
+              // Notes a refusal by the last check, which comes before the request, or by the wallet's gate before its transport ran:
+              // then nothing was sent.
               const last=async(check,effect)=>{
-                try { return await final(check,() => { sending=true; return effect(); }); } catch(error) { withheld=!sending; throw error; }
+                try { return await final(check,() => { sending=true; return effect(); }); } catch(error) { withheld=!sending || wasNotSent(error); throw error; }
               };
               try { answer=await transmitWithoutWriteProof(body,headers,{ final:last,pass }); } // one call, never retry on unknown; the inclusion poll below is the only source of a writeProof
               catch(error){

@@ -340,11 +340,10 @@ async function claimInsideResume(t) {
     }
   }
   // The claim lands after the proof was used and the reopen registered: the pass's current-authorization check finds the settlement
-  // contested and refuses before the broadcast. At the final authority read that check runs as the broadcast's RPC header is signed,
-  // after the transport marked the send started, so the CREATE then reads back only.
-  const eligibility = { reopen: 'never-transmitted', authority: 'earlier-possible' };
+  // contested and refuses before the broadcast. At the final authority read that refusal comes from the wallet's own gate, before
+  // its transport ran, so at both points the CREATE stays never-transmitted.
   assert.deepEqual(observed, LANES.flatMap((lane) => REOPEN_POINTS.map((point) => ({ lane: lane.name, point, claimed: true, answer: [503, 'operation_uncertain', 'unknown'], proofUsed: true,
-    broadcasts: 0, signatures: 0, eligibility: eligibility[point] }))));
+    broadcasts: 0, signatures: 0, eligibility: 'never-transmitted' }))));
 }
 
 // A purchase hold re-applied after the reopen's dispatch started and a fulfilment lease that ends after that dispatch started each
@@ -399,15 +398,15 @@ async function fenceLost(t) {
 }
 
 // A fulfilment lease that ends at the reopen's last node request before its broadcast, the kit's final authority read awaited as the
-// broadcast's RPC header is signed, is seen there: the resume answers 503 operation_uncertain and nothing is sent, and as the transport
-// had marked that send started, the CREATE reads back only from then on.
+// broadcast's RPC header is signed, is seen there: the resume answers 503 operation_uncertain and nothing is sent, and as the wallet's
+// own gate refused before its transport ran, the CREATE stays never-transmitted.
 async function leaseEndsAtAuthorityRead(t) {
   const observed = [], expected = [];
   for (const [index, lane] of LANES.entries()) {
     const r = await resumeHostWorld(t);
     const jobId = resumeJob(188 + index);
     const { address } = await withheldPayment(r, jobId, lane);
-    expected.push({ lane: lane.name, fired: true, answer: UNCERTAIN, proofUsed: true, broadcasts: 0, eligibility: 'earlier-possible' });
+    expected.push({ lane: lane.name, fired: true, answer: UNCERTAIN, proofUsed: true, broadcasts: 0, eligibility: 'never-transmitted' });
     observed.push({ lane: lane.name, ...await resumeWith(r, jobId, address, () => atReopen(r, jobId, address, 'authority', () => r.clock.advance(PAST_FULFILMENT_LEASE_MS)), r.effects()) });
   }
   assert.deepEqual(observed, expected);
