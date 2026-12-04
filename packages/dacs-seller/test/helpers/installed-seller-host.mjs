@@ -258,12 +258,13 @@ if (readmeMode) {
   const call = readme.indexOf('await startSellerHost({'), fence = readme.lastIndexOf('```js', call);
   const example = readme.slice(readme.indexOf('\n', fence) + 1, readme.indexOf('```', call));
   const doubles = capabilities();
-  // The example's buyer lookups, counted, and the one job they retain for the buyer. The unshipped host loader keeps what the
-  // example's factory returns (globalThis.hostFactoryResults), so the run asks that buyerAccess about a retained and an unknown job.
-  const lookups = { buyerForJob: 0, buyerLookupReady: 0 }, retainedJobId = 'readme-retained-job';
+  // The unshipped host loader keeps the lease the host gave the example's factory and what the factory returned
+  // (globalThis.hostFactoryLeases, globalThis.hostFactoryResults), so the run can ask the host's own readers, which the example
+  // takes from its lease, and the buyerAccess it built, about a job the host admitted none for.
+  const unknownJobId = 'readme-unknown-job';
   // The names the example leaves to the operator, answered by the same doubles as the negotiation run. Optional ones are left undefined.
   Object.assign(globalThis, {
-    walletOperations, signer, listing, contextSessionState: undefined, buyerForJob: (id) => { lookups.buyerForJob += 1; return id === retainedJobId ? buyerKey.address : null; }, buyerLookupReady: () => { lookups.buyerLookupReady += 1; return true; },
+    walletOperations, signer, listing, contextSessionState: undefined,
     agreementAnchor: doubles.agreementAnchor, publishSignedCreates: false, deliverableProducer: doubles.deliverableProducer, deliverySchemaVerifier: doubles.deliverySchemaVerifier,
     deliveryEvidenceEnabled: false, listener, now: doubles.now, observeDemosTransfer: doubles.observeDemosTransfer, afterPaymentObservation: undefined,
     paymentEvidenceReads: { rpcUrl: 'http://127.0.0.1:9/', fetchImpl: refuse('nativePaymentEvidence.fetch') },
@@ -285,15 +286,15 @@ if (readmeMode) {
   const started = freshDirectory();
   const { host } = await runExample(`${example}\nexport { host };\n`, started);
   const running = { factoryResults: globalThis.hostFactoryResults?.length ?? 0, url: typeof host.url === 'string', publicOrigin: host.publicOrigin, locked: existsSync(join(started, 'seller-state.lock')) };
-  // The buyerAccess the example's factory returned: its retained job is allowed through the example's two lookups, and an unknown job is refused.
-  const ready = globalThis.hostFactoryResults[0];
-  const access = ready.buyerAccess;
-  lookups.buyerForJob = lookups.buyerLookupReady = 0;
-  let retainedRefusal = null, unknownRefusal = null;
-  try { access.assertSellerJob(retainedJobId); } catch (error) { retainedRefusal = error.code ?? String(error); }
-  try { access.assertSellerJob('readme-unknown-job'); } catch (error) { unknownRefusal = error.code ?? String(error); }
-  const buyerAccess = { retainedRefusal, unknownRefusal, lookupsUsed: lookups.buyerForJob > 0 && lookups.buyerLookupReady > 0 };
+  // The lease's two admission readers, which the example's buyerAccess reads: ready while the host runs, answering no buyer for a job it
+  // admitted none for, so that job is refused; the buyer of an admitted job is covered by the host's own tests.
+  const ready = globalThis.hostFactoryResults[0], lease = globalThis.hostFactoryLeases[0];
+  let unknownRefusal = null;
+  try { ready.buyerAccess.assertSellerJob(unknownJobId); } catch (error) { unknownRefusal = error.code ?? String(error); }
+  const readers = { fromLease: typeof lease.admissionBuyerForJob === 'function' && typeof lease.admissionBuyerLookupReady === 'function', readyWhileRunning: lease.admissionBuyerLookupReady(), buyerOfUnknownJob: lease.admissionBuyerForJob(unknownJobId) };
   await host.close();
+  readers.readyAfterClose = lease.admissionBuyerLookupReady();
+  const buyerAccess = { ...readers, unknownRefusal };
   // The old form: the same block with its whole `buildCapabilities` property replaced by the capabilities the factory above returned,
   // handed to startSellerHost beside dataDirectory. The host's refusal is read from the same run; its factory is never called.
   const propertyStart = example.indexOf('buildCapabilities: async (lease) => {'), propertyEnd = example.indexOf('\n  },\n});', propertyStart);

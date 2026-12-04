@@ -259,7 +259,7 @@ export const RETURNED_CLASSIFICATION = Object.freeze({
   'src/dacs/bootstrap-scope.mjs#createBootstrapScopes': { role: [], effect: {}, pure: ['current', 'enter'] },
   'src/dacs/abandoned-purchase.mjs#createAbandonedPurchaseState': { role: [], effect: {}, pure: ['()'] },
   'src/dacs/context-work-registry.mjs#createContextWorkRegistry': { role: [], effect: {}, pure: ['drain', 'stop', 'track'] },
-  'src/dacs/host-ownership.mjs#createHostOwnership': { role: [], effect: {}, pure: ['adopt', 'lease', 'release', 'settled', 'track', 'trackedCount'] },
+  'src/dacs/host-ownership.mjs#createHostOwnership': { role: [], effect: {}, pure: ['adopt', 'bindAdmissionBuyerLookup', 'bindSellerSessions', 'lease', 'release', 'settled', 'track', 'trackedCount'] },
   'src/dacs/compensation-proof.mjs#createContextEffectEvidence': { role: [], effect: {}, pure: ['()'] },
   'src/dacs/cosignature-answer.mjs#createCosignatureAnswer': { role: [], effect: { send: ['effectBoundary'] }, pure: [] },
   'src/dacs/agent-effect-signer.mjs#createAgentEffectSigner': { role: [], effect: { '()': ['effectBoundary'] }, pure: [] },

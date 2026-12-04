@@ -18,15 +18,17 @@ import Database from 'better-sqlite3';
 import { generateCanonicalJobId } from '@kynesyslabs/dacs';
 import { createHostOwnership } from '../src/dacs/host-ownership.mjs';
 import { agreementInput } from '../src/dacs/purchase-protocol.mjs';
+import { createOperatorBuyerAccess } from '../src/devnet-demo/buyer-access.mjs';
 import { SELLER_STATE_LOCK_FILE, acquireSellerStateLock } from '../src/devnet-demo/seller-state-lock.mjs';
+import { sellerRecordsPurchaseResolver } from '../src/devnet-demo/seller-purchase-source.mjs';
 import { fixtureIdentityBundle } from './fixtures/listings.mjs';
 import { commitmentFixture, paymentEvidenceFor } from './helpers/commitment-fixture.mjs';
-import { contextHostFixture } from './helpers/host-context-client.mjs';
+import { contextCapability, contextHostFixture } from './helpers/host-context-client.mjs';
 import { events, faults, importSpiedHost, records, releaseRetainedState, resetSpies } from './helpers/host-start-spies.mjs';
 import { enrollment, testWalletSession } from './helpers/kit-wallet-session.mjs';
 import { proxyListener } from './helpers/listener-host.mjs';
 import { proposalForInput } from './helpers/proposal-admission-fixture.mjs';
-import { NOW, buyer, seller } from './helpers/protocol-fixture.mjs';
+import { JOB, NOW, buyer, seller } from './helpers/protocol-fixture.mjs';
 import { FIXTURE_ENDPOINT, wireBuyer } from './helpers/wire-buyer.mjs';
 import { PATHS } from './helpers/wire-routes-world.mjs';
 
@@ -249,7 +251,7 @@ test('a registered closer that resolves while its settled promise is still pendi
   t.after(() => lock.release());
   const ownership = createHostOwnership(lock), lease = ownership.lease(f.dataDirectory);
   assert.ok(Object.isFrozen(lease));
-  assert.deepEqual(Object.keys(lease).sort(), ['dataDirectory', 'register']);
+  assert.deepEqual(Object.keys(lease).sort(), ['admissionBuyerForJob', 'admissionBuyerLookupReady', 'dataDirectory', 'register', 'sellerSessions']);
   assert.equal(lease.dataDirectory, f.dataDirectory);
   assert.throws(() => lease.register(1), TypeError, 'a closer must be a function');
   assert.throws(() => lease.register(() => {}, 1), TypeError, 'a settled value must be a promise');
@@ -683,4 +685,148 @@ test('close keeps the serving window for a retained continuation and signs a new
   late.release();
   assert.deepEqual(refusal(await lateHeld.answer), NOT_READY, 'the held request is still answered');
   await lateClosing;
+});
+
+/**
+ * A context host on the spied host whose factory builds the operator's buyer access over the lease's admission buyer reader, as the
+ * README example does. `seen.leases` holds each lease the factory was given and `seen.access` the last buyer access it built;
+ * `seen.inFactory(lease)`, when set, runs as the factory starts.
+ */
+async function leaseReaderHost(t) {
+  resetSpies();
+  const seen = { leases: [], access: null, inFactory: null };
+  const f = await contextHostFixture(t, { startHost: (options) => startSellerHost({ ...options, buildCapabilities: async (lease) => {
+    seen.leases.push(lease);
+    seen.inFactory?.(lease);
+    seen.access = createOperatorBuyerAccess({ openBuyerAccess: true, buyerForJob: lease.admissionBuyerForJob, buyerLookupReady: lease.admissionBuyerLookupReady });
+    return { ...(await options.buildCapabilities(lease)), buyerAccess: seen.access };
+  } }) });
+  return { f, seen };
+}
+
+/** Writes one context admission row under `key` into the host's transport store, through a separate handle; `changes` replace its fields. */
+function writeAdmissionRow(f, key, changes) {
+  const record = { jobId: key, buyer: buyer.claim, seller: seller.claim, listingPin: null, contextScopeHash: '0'.repeat(64), nonce: '1'.repeat(64),
+    presentationHash: '2'.repeat(64), state: 'admitted', rev: 1, admittedAt: NOW, contextOutcome: null,
+    cleanup: { releasePending: false, holdCall: 'settled', cause: null, tries: 0 }, ...changes };
+  const db = new Database(join(f.dataDirectory, 'transport', 'transport.sqlite'));
+  try {
+    db.prepare('DELETE FROM kit_context_admissions WHERE jobId = ?').run(key);
+    db.prepare('INSERT INTO kit_context_admissions VALUES (?, ?, ?, ?, ?, ?)').run(key, record.buyer, record.admittedAt, record.state, record.rev, JSON.stringify(record));
+  } finally { db.close(); }
+}
+
+/** A context row's state, its record as stored, and the state of the purchase allocation that holds its slot. */
+const contextRow = (f, jobId) => {
+  const [row] = storeRows(f, 'SELECT state, record FROM kit_context_admissions WHERE jobId = ?', jobId);
+  const [allocation] = storeRows(f, 'SELECT state FROM kit_allocations WHERE jobId = ?', jobId);
+  return { state: row.state, record: row.record, allocation: allocation?.state ?? null };
+};
+
+test('once release begins the lease readers answer null and the buyer lookup is not ready, also after a failed closer kept the lock, and a later bind is refused host_ownership_closed', async (t) => {
+  const directory = await privateDirectory(t, 'lease-readers'), lock = await acquireSellerStateLock(directory);
+  t.after(() => { if (lock.held()) lock.release(); });
+  const ownership = createHostOwnership(lock), lease = ownership.lease(directory), reads = [];
+  const answers = () => [lease.sellerSessions.durableSessionOf(JOB), lease.admissionBuyerForJob(JOB), lease.admissionBuyerLookupReady()];
+  ownership.bindSellerSessions((jobId) => { reads.push(jobId); return { jobId }; });
+  ownership.bindAdmissionBuyerLookup((jobId) => { reads.push(jobId); return buyer.address; });
+  assert.deepEqual(answers(), [{ jobId: JOB }, buyer.address, true], 'while bound');
+  lease.register(() => { throw new Error('TEST writer close failed'); });
+  const releasing = ownership.release();
+  assert.deepEqual(answers(), [null, null, false], 'from the moment release begins');
+  await assert.rejects(releasing, { pending: ['lease:1', 'state-lock'] });
+  assert.equal(lock.held(), true, 'the failed closer keeps the lock');
+  assert.deepEqual(answers(), [null, null, false], 'after a release that kept the lock');
+  assert.throws(() => ownership.bindAdmissionBuyerLookup(() => buyer.address), { code: 'host_ownership_closed' });
+  assert.deepEqual([answers(), reads], [[null, null, false], [JOB, JOB]], 'no reader ran once release began');
+});
+
+test("the host binds its agent's durable-session reader to the lease once the agent is adopted: the lease answers null before the bind and once release begins, and the agent's own read-only copy while the host runs", async (t) => {
+  const { f, seen } = await leaseReaderHost(t), jobId = jobOf('durable-session'), start = () => f.start({ demDeliveryContext: f.config.demDeliveryContext });
+  const host = await start(), lease = seen.leases.at(-1), agent = records.agents.at(-1);
+  assert.deepEqual([Object.keys(lease.sellerSessions), Object.isFrozen(lease.sellerSessions)], [['durableSessionOf'], true], 'one frozen reader, with no payment reader beside it');
+  assert.equal('observePayment' in lease, false, 'the lease reads no payment');
+  const observePayment = t.mock.fn();
+  const resolvePurchase = sellerRecordsPurchaseResolver({ sessionOf: lease.sellerSessions.durableSessionOf, buyerAccess: () => seen.access, now: () => NOW, observePayment });
+  assert.equal(await resolvePurchase(jobId), null, 'the purchase resolver answers null before a durable session exists');
+  assert.equal(observePayment.mock.callCount(), 0, 'and reads no payment');
+
+  const client = await f.buyerFor(host), body = await f.proposal(host, jobId);
+  const wire = await wireBuyer({ buyer: { claim: buyer.claim, sign: buyer.signBytes }, seller: { claim: seller.claim, sign: seller.signBytes }, listingPin: host.listingPin, clock: () => NOW });
+  const answer = await client.post(PATHS.proposals, await wire.signRequest(PATHS.proposals, body, { jobId, agreementHash: body.transportIdentity.agreementHash }));
+  assert.equal(answer.status, 200, answer.text);
+  const copy = lease.sellerSessions.durableSessionOf(jobId);
+  assert.deepEqual(copy, agent.durableSessionOf(jobId), 'the agent\'s own view of the session');
+  assert.equal(copy.agreementHash, body.transportIdentity.agreementHash);
+  copy.agreementHash = 'TEST-changed';
+  assert.equal(lease.sellerSessions.durableSessionOf(jobId).agreementHash, body.transportIdentity.agreementHash, 'a copy: changing it changes nothing kept');
+
+  await host.close();
+  assert.equal(lease.sellerSessions.durableSessionOf(jobId), null, 'after release the lease reads nothing');
+  let beforeBind;
+  seen.inFactory = (next) => { beforeBind = next.sellerSessions.durableSessionOf(jobId); };
+  const restarted = await start();
+  assert.equal(beforeBind, null, 'before the bind the kept session is not read');
+  assert.equal(seen.leases.at(-1).sellerSessions.durableSessionOf(jobId).agreementHash, body.transportIdentity.agreementHash, 'once bound, the next host reads it');
+  await restarted.close();
+});
+
+test("the lease's admission buyer reader answers the buyer only from the current admission row of the same job, seller and Listing pin in a granting state, answers null for every other row, and is not ready before its bind or once release begins", async (t) => {
+  const { f, seen } = await leaseReaderHost(t);
+  let beforeBind;
+  seen.inFactory = (lease) => { beforeBind = [lease.admissionBuyerForJob(JOB), lease.admissionBuyerLookupReady()]; };
+  const host = await f.start(), lease = seen.leases.at(-1), pin = host.listingPin;
+  assert.deepEqual(beforeBind, [null, false], 'before the bind');
+  const rows = [
+    ['admitted', {}, buyer.address],
+    ['running', { state: 'running' }, buyer.address],
+    ['settled with a successful context', { state: 'settled', contextOutcome: 'success' }, buyer.address],
+    ['another job\'s record', { jobId: jobOf('another job') }, null],
+    ['another seller', { seller: buyer.claim }, null],
+    ['another Listing version', { listingPin: { ...pin, version: pin.version + 1 } }, null],
+    ['a pin with a fourth field', { listingPin: { ...pin, extra: 1 } }, null],
+    ['no pin', { listingPin: null }, null],
+    ['intent', { state: 'intent' }, null],
+    ['compensating', { state: 'compensating' }, null],
+    ['aborted', { state: 'aborted' }, null],
+    ['settled with another context outcome', { state: 'settled', contextOutcome: 'other' }, null],
+    ['settled with no context outcome', { state: 'settled', contextOutcome: null }, null],
+    ['a malformed buyer', { buyer: 'TEST-not-a-claim' }, null],
+  ];
+  for (const [label, changes] of rows) writeAdmissionRow(f, jobOf(label), { listingPin: pin, ...changes });
+  for (const [label, , expected] of rows) assert.equal(lease.admissionBuyerForJob(jobOf(label)), expected, label);
+  assert.equal(lease.admissionBuyerForJob(jobOf('no row')), null, 'no row');
+  assert.equal(lease.admissionBuyerLookupReady(), true, 'ready once bound, whatever a row answers');
+  writeAdmissionRow(f, jobOf('admitted'), { listingPin: pin, state: 'compensating' });
+  assert.equal(lease.admissionBuyerForJob(jobOf('admitted')), null, 'the current row is read on each call');
+
+  await host.close();
+  assert.deepEqual([lease.admissionBuyerForJob(jobOf('running')), lease.admissionBuyerLookupReady()], [null, false], 'after release');
+});
+
+test("a context step whose provider fails leaves a compensating row that keeps its hold and slot, and the operator's buyer access over the lease refuses that job buyer_access_closed, before and after a sweep", async (t) => {
+  const timers = [], setInterval = globalThis.setInterval;
+  t.mock.method(globalThis, 'setInterval', (callback, ms, ...rest) => { const timer = setInterval(callback, ms, ...rest); timers.push({ callback, ms }); return timer; });
+  const { f, seen } = await leaseReaderHost(t);
+  const host = await f.start({ demDeliveryContext: contextCapability({ resolveBuyer: async (input, options) => { options.writable(); throw new Error('TEST the Vet readback failed'); } }) });
+  const lease = seen.leases.at(-1), failed = await (await f.buyerFor(host)).requestContext();
+  assert.equal(failed.status >= 500, true, failed.text);
+  const kept = contextRow(f, JOB);
+  assert.deepEqual([kept.state, JSON.parse(kept.record).cleanup.releasePending, kept.allocation], ['compensating', false, 'live'], 'the row keeps its hold and its slot');
+  const refusedAccess = (label) => {
+    assert.deepEqual([lease.admissionBuyerForJob(JOB), lease.admissionBuyerLookupReady()], [null, true], `${label}: the reader answers no buyer`);
+    assert.throws(() => seen.access.assertSellerJob(JOB), { code: 'buyer_access_closed' }, `${label}: the buyer access refuses the job`);
+  };
+  refusedAccess('after the failure');
+
+  // The row's recorded cause is cleared first: a sweep that cannot finish the row records it again, which shows the sweep ran.
+  const db = new Database(join(f.dataDirectory, 'transport', 'transport.sqlite'));
+  try { db.prepare('UPDATE kit_context_admissions SET record = json_set(record, \'$.cleanup.cause\', json(\'null\')) WHERE jobId = ?').run(JOB); } finally { db.close(); }
+  const causeOf = () => JSON.parse(contextRow(f, JOB).record).cleanup.cause;
+  timers.find(({ ms }) => ms === SWEEP_INTERVAL_MS).callback();
+  for (let turn = 0; turn < 200 && causeOf() === null; turn++) await flush();
+  const swept = contextRow(f, JOB);
+  assert.notEqual(causeOf(), null, 'the sweep visited the row');
+  assert.deepEqual([swept.state, JSON.parse(swept.record).cleanup.releasePending, swept.allocation], ['compensating', false, 'live'], 'the sweep leaves the hold and the slot');
+  refusedAccess('after the sweep');
 });

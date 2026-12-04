@@ -20,9 +20,10 @@ export const events = [];
 /**
  * What the spied host made, in order: its state-lock handles, discovery publishers, HTTP servers and shutdown signals, the
  * `serve()` outcomes the publisher spy started, the real store closers a `storeClose` fault kept from running, the leases its
- * controllers gave out, 'open' and 'close' for each opening and close() of its stages, and each input of its seller agent.
+ * controllers gave out, 'open' and 'close' for each opening and close() of its stages, and each input of its seller agent and
+ * each agent made from it.
  */
-export const records = { locks: [], publishers: [], servers: [], signals: [], serves: [], unclosedStores: [], leases: [], stages: [], agentInputs: [] };
+export const records = { locks: [], publishers: [], servers: [], signals: [], serves: [], unclosedStores: [], leases: [], stages: [], agentInputs: [], agents: [] };
 /**
  * Faults a test sets. `beforeSync(path)`, awaited before each directory sync, fails that sync by throwing. `storeClose` is the
  * error the adopted store's closer rejects with, its real close left unrun. `artifactDrain` is the error the host's artifact
@@ -77,10 +78,12 @@ export function createHostOwnership(lock) {
   return Object.freeze({ ...ownership, adopt, lease });
 }
 
-/** The real seller agent, the input it is made with pushed onto `records.agentInputs`. */
-export function createSellerAgent(input) {
+/** The real seller agent, the input it is made with pushed onto `records.agentInputs` and the agent onto `records.agents`. */
+export async function createSellerAgent(input) {
   records.agentInputs.push(input);
-  return createRealAgent(input);
+  const agent = await createRealAgent(input);
+  records.agents.push(agent);
+  return agent;
 }
 
 /** The real stages, each opening counted as `records.stages` 'open' and each call of their close() as 'close'. */
