@@ -15,16 +15,25 @@ const { productionPaymentPairOptionError } = await import('../src/dacs/host-star
 const VET_STORE_FILE = 'party-vet.sqlite';
 const lockPresent = (directory) => existsSync(join(directory, SELLER_STATE_LOCK_FILE));
 
-/** A world over its own directories; `opened` records, for each factory entry, the lease, the port and the Vet store and whether the lock was held then. */
+/** A world over its own directories; `opened` records, for each factory entry that got that far, the lease, the port and the Vet store and whether the lock was held then;
+ *  `entries` and `ports` count the factory entries and the ports opened (each with whether the lock was held), including those of starts that raced the first. */
 async function sessionWorld(t, options = {}) {
-  const files = { dataDirectory: privateDataDirectory(t), vetDirectory: privateDataDirectory(t), journalMode: 'create' }, opened = [];
+  const files = { dataDirectory: privateDataDirectory(t), vetDirectory: privateDataDirectory(t), journalMode: 'create' }, opened = [], entries = [], ports = [];
   const readDeploymentEvidence = shippedEvidenceReader({ endpoint: ENDPOINT, clock: { now: () => T0 } });
   const beforeProvider = async ({ lease, port, vetStore }) => {
     opened.push({ lease, port, vetStore, lockHeld: lockPresent(lease.dataDirectory) });
     await options.beforeProvider?.();
   };
-  const start = () => createSellerSessionHostWorld(t, { ...options, files, readDeploymentEvidence, beforeProvider });
-  return { files, opened, start };
+  const onLease = async (hooks) => {
+    entries.push({ lockHeld: lockPresent(hooks.lease.dataDirectory) });
+    await options.onLease?.(hooks);
+  };
+  const onPortOpen = async (hooks) => {
+    ports.push({ port: hooks.port, lockHeld: lockPresent(hooks.lease.dataDirectory) });
+    await options.onPortOpen?.(hooks);
+  };
+  const start = () => createSellerSessionHostWorld(t, { ...options, files, readDeploymentEvidence, beforeProvider, onLease, onPortOpen });
+  return { files, opened, entries, ports, start };
 }
 
 /** Asserts that the host closed the port and the Vet store the factory opened, and released the lock. */
@@ -65,6 +74,37 @@ test('the seller session host world opens its port and Vet store only under its 
     const w = await sessionWorld(row, { receiptFeeCeilings: null });
     await assert.rejects(w.start(), { name: 'TypeError', message: 'the seller host requires receiptFeeCeilings' });
     await assertDisposed('a refused result', w);
+  });
+
+  await t.test('a start that races the running one inside its factory is refused before it opens a port or a Vet store', async (row) => {
+    let race = null;
+    const w = await sessionWorld(row, { onLease: async ({ startAnother }) => {
+      if (race !== null) return;
+      race = { ports: w.ports.length, error: null };
+      // The first start holds the lock and has opened nothing yet: a second start now must be turned away at the lock.
+      race.error = await startAnother().then(() => null, (error) => error);
+    } });
+    const world = await w.start();
+    assert.equal(race.error?.code, 'seller_state_locked', 'the racing start was refused the lock');
+    assert.equal(race.ports, 0, 'it was refused before the first start opened its port');
+    assert.deepEqual([w.entries.length, w.ports.length, w.opened.length], [1, 1, 1], 'one factory entry, one port and one Vet store opened in all');
+    assert.deepEqual([w.entries[0].lockHeld, w.ports[0].lockHeld], [true, true], 'the factory and the port opened under the lock');
+    await world.close();
+    await assertDisposed('a closed host', w);
+  });
+
+  await t.test('a second start on the running host\'s directory opens no port, and once the host stops exactly one more port opens under the lock', async (row) => {
+    const w = await sessionWorld(row), world = await w.start();
+    await assert.rejects(world.startAnother(), { code: 'seller_state_locked' });
+    assert.deepEqual([w.entries.length, w.ports.length, lockPresent(w.files.dataDirectory)], [1, 1, true], 'the refused start ran no factory and opened no port; the host keeps its lock');
+    await world.stopHost();
+    await assertDisposed('a stopped host', w);
+    const another = await world.startAnother();
+    assert.deepEqual([w.entries.length, w.ports.length, w.ports[1].lockHeld, lockPresent(w.files.dataDirectory)], [2, 2, true, true], 'the next start took the lock first and opened one port');
+    assert.notEqual(w.ports[1].port, w.ports[0].port, 'it opened a fresh port');
+    await another.close();
+    await assert.rejects(w.ports[1].port.artifactAnchor.read({}), { code: 'wallet_session_closed' }, 'the second host closed its port');
+    assert.equal(lockPresent(w.files.dataDirectory), false, 'the lock is released');
   });
 });
 
