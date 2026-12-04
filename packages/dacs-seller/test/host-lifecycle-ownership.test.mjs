@@ -1845,6 +1845,23 @@ test('a close, with or without a deadline, ends the wallet session\'s approval w
   assert.equal(await host.close(), undefined);
 });
 
+test('a deadline close closes the request gate and the effect gate before discovery is signed again', async (t) => {
+  const f = await spiedHostFixture(t), gate = createHostEffectGate(() => false), signed = deferred();
+  const phases = createHostPhases({ dataDirectory: f.dataDirectory, gate, writers: createOwnedWork() });
+  phases.own(createHostOwnership(await acquireSellerStateLock(f.dataDirectory)));
+  let requestGate = 'open', signing = 0;
+  const host = phases.serve({ markDraining: () => { signing += 1; return signed.promise; }, endApprovalWaits: () => {}, endUnstarted: () => {}, endIdle: () => {},
+    servingWindow: async () => {}, setClosingGate: () => { requestGate = 'closed'; }, stopSweep: () => {}, stopAccepting: async () => {}, backgroundWork: async () => {} });
+  const closing = host.close({ deadlineMs: 5000 });
+  assert.equal(requestGate, 'closed', 'the request gate closed inside the call, before anything was awaited');
+  assert.throws(() => gate.assertLocalEffectAdmission(), hostClosed, 'the effect gate closed inside the call, before anything was awaited');
+  await until(() => signing === 1);
+  assert.equal(await settlesWithin(closing, 50), false, 'the close waits while discovery is signed again');
+  assert.equal(await gate.stopCheck(), true, 'the effect gate stays closed meanwhile');
+  signed.resolve();
+  assert.deepEqual(await closing, { settled: true });
+});
+
 test('a failed approver release is retried for the same held attempt and leaves exactly one terminal record', async (t) => {
   const a = await approverHost(t);
   assert.equal((await a.approve.decide(vetRequest())).outcome, 'held');

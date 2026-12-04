@@ -659,8 +659,8 @@ at most 15,000 ms, so a retained stage sent meanwhile can finish. An idle host c
 embedder that calls `close()` with requests in flight. SIGINT and SIGTERM set the process stop flag instead, and effect
 stages then refuse `seller_stopped`.
 
-Once the requests in progress have settled, `close()` closes the host's effect gate; `close({ deadlineMs })` closes it
-without waiting for them. The host's effect boundary and its wallet check that gate last before every signature and
+Once the requests in progress have settled, `close()` closes the host's effect gate. `close({ deadlineMs })` stops taking
+requests and closes the effect gate at once, before it waits for discovery or for any request. The host's effect boundary and its wallet check that gate last before every signature and
 transmission, so from then on each effect is refused `seller_stopped` with `reason` `'host-closed'`. That refusal records
 no suspension, and a send it stopped before the request went out is recorded withheld, not unknown.
 
