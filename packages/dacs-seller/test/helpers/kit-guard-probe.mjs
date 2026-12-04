@@ -3,6 +3,7 @@
 // decides whether the guard fixture loader is present (it removes it for the
 // off-state cases).
 import fs from 'node:fs';
+import https from 'node:https';
 import { mkdtempSync, readdirSync, realpathSync, writeFileSync } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -133,6 +134,14 @@ async function effectEntries() {
   await attempt('startSellerHost', () => startSellerHost({}));
   const { runListingPublish } = await import('../../src/cli/listing-publish.mjs');
   await attempt('runListingPublish', () => runListingPublish({ dataDirectory: directory, stdout: { write: () => { effects.sends++; } } }));
+  const { postDirectoryHint } = await import('../../src/cli/directory-hint.mjs');
+  const directoryHintNetwork = { lookups: 0, connects: 0, requests: 0 };
+  const request = https.request;
+  https.request = (...args) => { directoryHintNetwork.requests++; return Reflect.apply(request, https, args); };
+  await attempt('postDirectoryHint', () => postDirectoryHint({ directoryOrigin: 'https://directory.example.invalid',
+    hint: { primaryClaim: seller.claim, displayName: 'TEST probe', listingAnchors: [`stor-${'c'.repeat(40)}`] } },
+  { resolveHost: () => { directoryHintNetwork.lookups++; return ['1.2.3.4']; }, connectTls: () => { directoryHintNetwork.connects++; throw new Error('TEST no connection'); } }));
+  https.request = request;
   const { createSellerEnrollmentSource } = await import('../../src/cli/seller-enrollment-source.mjs');
   await attempt('createSellerEnrollmentSource', () => createSellerEnrollmentSource({ endpoint: 'https://rpc.example.invalid/', transportAuthority: 'TEST-probe',
     fetchImpl: () => { effects.sends++; }, claim: seller.claim, listingPin: { listingId: 'TEST-probe', version: 1, contentHash: 'b'.repeat(64) },
@@ -256,7 +265,8 @@ async function effectEntries() {
   await attempt('resumeRetained', () => anchors.open().resumeRetained({ logicalAddress: 'dacs4:probe', artifactKind: 'Listing', explicit: LISTING_RESUME_ACTION,
     currentAuthorization: () => { effects.sends++; return true; } }));
   readable.anchorRead = (await anchors.open().read({ logicalAddress: 'dacs4:probe', artifactKind: 'FinalityCommitmentRecord', artifact: {} }).catch((error) => ({ error: error.code ?? error.name }))).error ?? 'answered';
-  return { refused, refusedWithoutInput, signsBeforeStore, storeSignaturesAtOpen, storeSignaturesAfterWrite, readable, effects, keySignatures, walletRequests: anchors.captured.length, anchorJournalRows: anchors.journal.rows.size };
+  return { refused, refusedWithoutInput, signsBeforeStore, storeSignaturesAtOpen, storeSignaturesAfterWrite, readable, effects, keySignatures, walletRequests: anchors.captured.length, anchorJournalRows: anchors.journal.rows.size,
+    directoryHintNetwork };
 }
 
 const CASES = { startWithHostileOptions, concurrentStarts, namedGuardInputs, guardValues, fixtureAdmits, artifactReadRecovery, effectEntries };

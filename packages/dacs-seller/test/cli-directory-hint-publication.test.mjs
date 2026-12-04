@@ -1,0 +1,264 @@
+// `listing publish` posting the Directory hint after each successful publication outcome: a confirmed earlier stage 5, an
+// adoption, a new publication and a resumed one, through the real command, readback and publication worlds. The production TLS
+// pair is routed to a loopback HTTPS harness by the unshipped routing hook, registered first, before any kit module loads; the
+// admitted-connection helper and the request are the real ones.
+import { routeDirectoryHint, wrapTlsHelper } from './helpers/directory-hint-routing.mjs';
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { deferred, flush, harnessTlsPair } from './helpers/doctor-running-world.mjs';
+import { DIRECTORY_ANSWERS, DIRECTORY_ORIGIN, answerJson, countPostWrites, reHoldingPair, startHttpsHarness } from './helpers/public-tls-harness.mjs';
+import { commandWorld, storeIntent } from './helpers/listing-publish-command-world.mjs';
+
+const { LISTING_ID, adoptedStageFields, installNodeFetch, publishedCreate, scriptedNode, sellerDataDirectory, signedListing, sink, writeConfig } = await import('./helpers/listing-publish-world.mjs');
+const { readListingPublication, publishListingStage } = await import('../src/cli/listing-publication-record.mjs');
+const { runListingPublish } = await import('../src/cli/listing-publish.mjs');
+const { postDirectoryHint } = await import('../src/cli/directory-hint.mjs');
+const { KitOperationGuardError, setKitOperationGuardForTest } = await import('../src/kit-operation-guard.mjs');
+
+const PUBLISHED_STAGE = 5;
+const DEADLINE_MS = 10_000;
+const MAX_BYTES = 16_384;
+const CHILD_TIMEOUT_MS = 120_000;
+const RULES = DIRECTORY_ANSWERS.registration;
+const killChild = fileURLToPath(new URL('./helpers/directory-hint-publish-child.mjs', import.meta.url));
+const DIRECT_HINT = Object.freeze({ primaryClaim: `did:demos:agent:${'a1'.repeat(32)}`, displayName: 'TEST seller', listingAnchors: [`stor-${'b2'.repeat(20)}`] });
+
+const report = (stage5) => `listing: ${stage5.logicalAddress}\nversion: ${stage5.listingVersion}\n`;
+const failureLine = (cause, status) => `${JSON.stringify({ code: 'directory_hint_failed', cause, ...(status === undefined ? {} : { status }) })}\n`;
+const REGISTERED = '{"directoryHint":"registered"}\n';
+const stage5Of = async (dataDirectory) => (await readListingPublication(dataDirectory, LISTING_ID)).find((record) => record.stage === PUBLISHED_STAGE);
+const refusal = (promise) => promise.then(() => assert.fail('expected a refusal'), (error) => error);
+const effectsOf = (w) => ({ presentation: w.keySignatures.presentation, listing: w.keySignatures.listing, transactions: w.signatures.length, broadcasts: w.node.broadcasts.length });
+
+/** Names the test Directory in `dataDirectory`'s seller.json. */
+const nameDirectory = (dataDirectory, config) => writeConfig(dataDirectory, { ...config, directoryOrigin: DIRECTORY_ORIGIN });
+
+/**
+ * A seller data directory naming the Directory, over a scripted node holding its signed Listing; with `stored`, its adopted stage 5
+ * is stored first, so the command confirms it, and without it the command adopts the Listing. `run(stdout)` runs the command here.
+ */
+async function heldListingWorld(t, { stored }) {
+  const w = await sellerDataDirectory(t);
+  nameDirectory(w.dataDirectory, w.config);
+  const built = signedListing(w.config);
+  const node = scriptedNode(publishedCreate(built.listing));
+  installNodeFetch(t, node);
+  if (stored) await publishListingStage(w.dataDirectory, LISTING_ID, PUBLISHED_STAGE, await adoptedStageFields(node, built.listing));
+  return { ...w, node, run: (stdout) => runListingPublish({ dataDirectory: w.dataDirectory, stdout, identity: w.identity }) };
+}
+
+/** The new-publication world of listing-publish-command-world.mjs naming the Directory; with `resume`, stage 1 is stored first. */
+async function newListingWorld(t, { resume = false, dataDirectory = null } = {}) {
+  const w = await commandWorld(t, { dataDirectory });
+  nameDirectory(w.dataDirectory, w.config);
+  if (resume) await storeIntent(w);
+  const run = w.run;
+  return Object.assign(w, { run: (stdout) => run({ stdout }) });
+}
+
+/**
+ * The harness the hint reaches and its pair, routed as the production pair until the test ends. Each POST is answered by the next of
+ * `answers` (200 `{"ok":true}` once they run out) and records `stdoutAtArrival`, the text `stdout()` holds when it arrives.
+ */
+async function routedDirectory(t, stdout, answers = []) {
+  const queue = [...answers];
+  const harness = await startHttpsHarness(t, { respond: (request, response, record) => {
+    record.stdoutAtArrival = stdout().text;
+    (queue.shift() ?? ((reply) => answerJson(reply, 200, { ok: true })))(response, record);
+  } });
+  const pair = harnessTlsPair(harness);
+  routeDirectoryHint(t, pair);
+  return { harness, pair };
+}
+
+/** Asserts `body` is exactly the unsigned three-member hint for `stage5`, as the Directory's pinned registration rules admit it. */
+function assertHintFor(body, stage5, displayName) {
+  const expected = { primaryClaim: stage5.listing.seller.identity.presentedBy, displayName, listingAnchors: [stage5.reference.nativeAddress] };
+  assert.equal(body.toString('utf8'), JSON.stringify(expected));
+  assert.match(expected.primaryClaim, new RegExp(RULES.primaryClaim));
+  assert.match(expected.listingAnchors[0], new RegExp(RULES.listingAnchor));
+  assert.ok(displayName.trim() !== '' && displayName.length <= RULES.displayNameMaxUnits);
+}
+
+test('the Directory hint is posted only after authenticated publication, unsigned, carrying only primaryClaim, displayName and the anchor', async (t) => {
+  // The publication worlds run first: the seller wallet must load the chain SDK before anything else in this process does.
+  const outcomes = [
+    ['a new publication', 'local-stages', (st) => newListingWorld(st)],
+    ['a resumed publication', 'local-stages', (st) => newListingWorld(st, { resume: true })],
+    ['a confirmed earlier stage 5', 'adopted', (st) => heldListingWorld(st, { stored: true })],
+    ['an adoption', 'adopted', (st) => heldListingWorld(st, { stored: false })],
+  ];
+  for (const [label, origin, makeWorld] of outcomes) {
+    await t.test(`${label} posts one hint after its report`, async (st) => {
+      const w = await makeWorld(st);
+      const stdout = sink();
+      const { harness } = await routedDirectory(st, () => stdout);
+      await w.run(stdout);
+      const stage5 = await stage5Of(w.dataDirectory);
+      assert.equal(stage5.origin, origin);
+      assert.equal(stdout.text, `${report(stage5)}${REGISTERED}`);
+      assert.equal(harness.requests.length, 1);
+      assert.equal(harness.requests[0].stdoutAtArrival, report(stage5), 'the POST arrives after the publication report');
+      assertHintFor(harness.requests[0].body, stage5, w.config.listing.displayName);
+      if (origin === 'local-stages') assert.equal(w.node.broadcasts.length, 1, 'one CREATE, sent before the hint');
+    });
+  }
+});
+
+test('a failed, slow, oversized, compressed or redirected Directory answer is reported and publication stays successful', async (t) => {
+  const w = await heldListingWorld(t, { stored: true });
+  let stdout = sink();
+  const stalled = deferred();
+  const variants = [
+    ['status', 507, (response) => answerJson(response, 507, { error: 'the Directory is full' })],
+    ['response-too-large', undefined, (response) => { response.writeHead(200, { 'content-type': 'application/json' }); response.end(Buffer.alloc(MAX_BYTES + 1, 0x20)); }],
+    ['encoding', undefined, (response) => { response.writeHead(200, { 'content-type': 'application/json', 'content-encoding': 'gzip' }); response.end('TEST'); }],
+    ['redirect', undefined, (response) => { response.writeHead(302, { location: 'https://elsewhere.example.test/' }); response.end(); }],
+    ['public-tls-timeout', undefined, (response) => { response.writeHead(200, { 'content-type': 'application/json' }); response.write('{'); stalled.resolve(); }],
+  ];
+  const { harness } = await routedDirectory(t, () => stdout, variants.map(([, , answer]) => answer));
+  const stage5 = await stage5Of(w.dataDirectory);
+  for (const [cause, status] of variants.slice(0, -1)) {
+    stdout = sink();
+    await w.run(stdout);
+    assert.equal(stdout.text, `${report(stage5)}${failureLine(cause, status)}`, cause);
+  }
+  // The deadline runs on mocked timers from the moment the hint starts, after the publication report.
+  wrapTlsHelper(t, (real, options, dependencies, useSocket) => {
+    assert.equal(options.deadlineMs, DEADLINE_MS);
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    return real(options, dependencies, useSocket);
+  });
+  stdout = sink();
+  const run = w.run(stdout);
+  await stalled.promise;
+  await flush();
+  t.mock.timers.tick(DEADLINE_MS);
+  await run;
+  assert.equal(stdout.text, `${report(stage5)}${failureLine('public-tls-timeout')}`);
+  assert.equal(harness.requests.length, variants.length);
+});
+
+test('a rerun after a failed hint posts the hint again and creates nothing on chain', async (t) => {
+  const w = await newListingWorld(t);
+  let stdout = sink();
+  const { harness } = await routedDirectory(t, () => stdout, [(response) => answerJson(response, 507, { error: 'the Directory is full' })]);
+  await w.run(stdout);
+  const stage5 = await stage5Of(w.dataDirectory);
+  assert.equal(stdout.text, `${report(stage5)}${failureLine('status', 507)}`);
+  const published = effectsOf(w);
+  assert.equal(published.broadcasts, 1);
+  stdout = sink();
+  await w.run(stdout);
+  assert.equal(stdout.text, `${report(stage5)}${REGISTERED}`);
+  assert.deepEqual(effectsOf(w), published, 'the rerun signed and sent nothing');
+  assert.equal(harness.requests.length, 2);
+  assert.deepEqual(harness.requests[1].body, harness.requests[0].body, 'the same unsigned hint');
+});
+
+test('a callback failure, a handshake timeout, a body that stalls past the deadline and a DNS answer arriving after cancellation each give directory_hint_failed with its own cause, no second connection and a destroyed socket, and publication stays successful', async (t) => {
+  await t.test('a callback failure through listing publish', async (st) => {
+    const w = await heldListingWorld(st, { stored: true });
+    const stdout = sink();
+    const { harness, pair } = await routedDirectory(st, () => stdout);
+    wrapTlsHelper(st, (real, options, dependencies, useSocket) => real(options, dependencies,
+      (socket) => useSocket(socket, { addEventListener() { throw new Error('TEST callback fault: private detail'); }, removeEventListener() {} })));
+    await w.run(stdout);
+    assert.equal(stdout.text, `${report(await stage5Of(w.dataDirectory))}${failureLine('callback')}`);
+    assert.deepEqual({ connections: harness.connections, requests: harness.requests.length, destroyed: pair.sockets[0].destroyed }, { connections: 1, requests: 0, destroyed: true });
+  });
+  await t.test('a handshake that completes after the deadline', async (st) => {
+    const harness = await startHttpsHarness(st);
+    const late = deferred();
+    const pair = harnessTlsPair(harness, { gate: late.promise });
+    st.mock.timers.enable({ apis: ['setTimeout'] });
+    const run = refusal(postDirectoryHint({ directoryOrigin: DIRECTORY_ORIGIN, hint: DIRECT_HINT }, pair.dependencies));
+    await pair.secured;
+    st.mock.timers.tick(DEADLINE_MS);
+    assert.equal((await run).cause, 'public-tls-handshake-timeout');
+    late.resolve();
+    await flush();
+    assert.deepEqual({ connects: pair.connects.length, destroyed: pair.sockets[0].destroyed, requests: harness.requests.length }, { connects: 1, destroyed: true, requests: 0 });
+  });
+  await t.test('a body that stalls past the deadline', async (st) => {
+    const stalled = deferred();
+    const harness = await startHttpsHarness(st, { respond: (request, response) => { response.writeHead(200, { 'content-length': '11' }); response.write('{"ok":'); stalled.resolve(); } });
+    const pair = harnessTlsPair(harness);
+    st.mock.timers.enable({ apis: ['setTimeout'] });
+    const run = refusal(postDirectoryHint({ directoryOrigin: DIRECTORY_ORIGIN, hint: DIRECT_HINT }, pair.dependencies));
+    await stalled.promise;
+    await flush();
+    st.mock.timers.tick(DEADLINE_MS);
+    assert.equal((await run).cause, 'public-tls-timeout');
+    assert.deepEqual({ connects: pair.connects.length, connections: harness.connections, destroyed: pair.sockets[0].destroyed }, { connects: 1, connections: 1, destroyed: true });
+  });
+  await t.test('a DNS answer arriving after the deadline', async (st) => {
+    const late = deferred();
+    const pair = harnessTlsPair({ port: 1, ca: '' }, { lookup: () => late.promise });
+    st.mock.timers.enable({ apis: ['setTimeout'] });
+    const run = refusal(postDirectoryHint({ directoryOrigin: DIRECTORY_ORIGIN, hint: DIRECT_HINT }, pair.dependencies));
+    await flush();
+    st.mock.timers.tick(DEADLINE_MS);
+    assert.equal((await run).cause, 'public-tls-dns-timeout');
+    late.resolve(['1.2.3.4']);
+    await flush();
+    assert.equal(pair.connects.length, 0, 'the late answer is never connected to');
+  });
+});
+
+test('with the fixture guard on, the real POST reaches the harness; a re-hold during the TLS await makes zero POST calls and destroys the socket; through listing publish that refusal prints kit_operation_guard_off on its own line and publication still exits 0', async (t) => {
+  const w = await heldListingWorld(t, { stored: true });
+  const stdout = sink();
+  const { harness, pair } = await routedDirectory(t, () => stdout);
+  assert.deepEqual(await postDirectoryHint({ directoryOrigin: DIRECTORY_ORIGIN, hint: DIRECT_HINT }, pair.dependencies), { outcome: 'registered', status: 200 });
+  assert.equal(harness.requests.length, 1, 'the guard admits the real POST');
+
+  const direct = reHoldingPair(t, harness);
+  const directPosts = countPostWrites(direct);
+  const refused = await refusal(postDirectoryHint({ directoryOrigin: DIRECTORY_ORIGIN, hint: DIRECT_HINT }, direct.dependencies));
+  assert.ok(refused instanceof KitOperationGuardError);
+  assert.deepEqual({ code: refused.code, entry: refused.entry, posts: directPosts.count, destroyed: direct.sockets[0].destroyed }, { code: 'kit_operation_guard_off', entry: 'postDirectoryHint', posts: 0, destroyed: true });
+  setKitOperationGuardForTest('testnet-tp1');
+
+  const command = reHoldingPair(t, harness);
+  const commandPosts = countPostWrites(command);
+  routeDirectoryHint(t, command);
+  await w.run(stdout);
+  assert.equal(stdout.text, `${report(await stage5Of(w.dataDirectory))}{"code":"kit_operation_guard_off","entry":"postDirectoryHint"}\n`);
+  assert.deepEqual({ posts: commandPosts.count, requests: harness.requests.length, destroyed: command.sockets[0].destroyed }, { posts: 0, requests: 1, destroyed: true });
+});
+
+test('a process killed after publication and before the hint never republishes: the rerun signs and sends nothing and posts the hint once', async (t) => {
+  const first = await newListingWorld(t);
+  const child = spawnSync(process.execPath, [killChild, first.dataDirectory], { encoding: 'utf8', timeout: CHILD_TIMEOUT_MS });
+  assert.equal(child.signal, 'SIGKILL', child.stderr);
+  const stage5 = await stage5Of(first.dataDirectory);
+  const reported = child.stdout.split('\n').find((line) => line.startsWith('REPORTED '));
+  assert.equal(JSON.parse(reported.slice('REPORTED '.length)), report(stage5), 'killed at the hint, after the publication report');
+  const rerun = await newListingWorld(t, { dataDirectory: first.dataDirectory });
+  const stdout = sink();
+  const { harness } = await routedDirectory(t, () => stdout);
+  await rerun.run(stdout);
+  assert.equal(stdout.text, `${report(stage5)}${REGISTERED}`);
+  assert.deepEqual({ ...effectsOf(rerun), posts: harness.requests.length }, { presentation: 0, listing: 0, transactions: 0, broadcasts: 1, posts: 1 });
+});
+
+test('a refused publication never posts a hint: an unconfirmed readback, a held publication and a command guard refusal make no lookup, connection or POST', async (t) => {
+  const stdout = sink();
+  const { harness, pair } = await routedDirectory(t, () => stdout);
+  // The publication world runs first: the seller wallet must load the chain SDK before anything else in this process does.
+  const held = await newListingWorld(t);
+  held.answer = false;
+  await assert.rejects(held.run(stdout));
+  assert.equal(held.node.broadcasts.length, 0);
+  const unconfirmed = await heldListingWorld(t, { stored: true });
+  unconfirmed.node.published = null;
+  await assert.rejects(unconfirmed.run(stdout), { code: 'listing_publication_unconfirmed' });
+  t.after(() => setKitOperationGuardForTest('testnet-tp1'));
+  setKitOperationGuardForTest('off');
+  await assert.rejects(held.run(stdout), { code: 'kit_operation_guard_off', entry: 'runListingPublish' });
+  setKitOperationGuardForTest('testnet-tp1');
+  assert.deepEqual({ lookups: pair.lookups, connects: pair.connects.length, requests: harness.requests.length, stdout: stdout.text }, { lookups: [], connects: 0, requests: 0, stdout: '' });
+});
