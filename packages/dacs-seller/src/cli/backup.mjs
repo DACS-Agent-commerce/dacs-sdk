@@ -66,8 +66,9 @@ const TRAVERSABLE_PREFIXES = [...new Set(INVENTORY_PATHS.flatMap(({ path }) => {
 
 const isTraversable = (segments) => TRAVERSABLE_PREFIXES.some((matchers) => matchers.length === segments.length
   && matchers.every((matches, index) => matches(segments[index])));
-// An effect lane's directory, whose published records are bounded like the lane writer bounds them.
-const isEffectLane = (segments) => segments.length === 2 && segments[0] === SUSPENSIONS_ROOT[0];
+// An effect lane's directory, whose published records are bounded like the lane writer bounds them. The suspensions directory
+// holds one directory per suspended operation and is not a lane.
+const isEffectLane = (segments) => segments.length === 2 && segments[0] === SUSPENSIONS_ROOT[0] && segments[1] !== SUSPENSIONS_ROOT[1];
 
 // What the walk does with one entry: 'excluded' or 'unclassified' (left alone), 'directory' (entered), 'plain' or 'sqlite'
 // (copied). An inventory directory row is entered; otherwise a named exclusion wins, so an excluded directory is never entered.
@@ -191,18 +192,17 @@ async function copyBytes(from, to) {
 async function backupDatabase(run, from, to) {
   const target = await at('copy', () => open(to, NEW_FILE, PRIVATE_FILE_MODE));
   try { await at('chmod', () => target.chmod(PRIVATE_FILE_MODE)); } finally { await at('copy', () => target.close()); }
-  let database;
-  try {
-    await at('sqlite-backup', async () => {
-      database = new Database(from, { readonly: true, fileMustExist: true });
-      await database.backup(to);
-    });
-  } finally {
-    try { database?.close(); } catch (error) {
-      run.sourceCloseFailed = true;
-      throw failure('sqlite-close', causeOf(error));
-    }
+  let database = null;
+  // The backup's own failure is kept until the source has closed; a failed close is reported instead.
+  const backupFailure = await at('sqlite-backup', async () => {
+    database = new Database(from, { readonly: true, fileMustExist: true });
+    await database.backup(to);
+  }).then(() => null, (error) => error);
+  try { database?.close(); } catch (error) {
+    run.sourceCloseFailed = true;
+    throw failure('sqlite-close', causeOf(error));
   }
+  if (backupFailure !== null) throw backupFailure;
   await assertMode(to, (stat) => stat.isFile(), PRIVATE_FILE_MODE);
   const written = await at('file-sync', () => open(to, READ_FILE));
   try { await settleFile(written); } finally { await at('file-sync', () => written.close()); }

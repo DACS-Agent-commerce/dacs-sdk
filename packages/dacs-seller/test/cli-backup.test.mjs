@@ -362,6 +362,17 @@ test('backup copies an effect lane of 1024 published records beside a crash-left
   assert.equal(existsSync(join(over, MANIFEST)), false);
 });
 
+test('the suspensions directory is not bounded like an effect lane: more suspended operations than a lane holds records are copied', async (t) => {
+  const seller = await initSeller(t);
+  const suspensions = createOperationSuspensions({ dataDirectory: seller.dataDirectory, now: Date.now });
+  for (let index = 0; index <= MAX_RECORDS_PER_LANE; index += 1) await suspensions.suspend({ operationId: `TEST-operation-${index}`, cause: 'seller_stopped', boundary: 'EB2' });
+  assert.equal(readdirSync(join(seller.dataDirectory, 'effects', 'suspensions')).length, MAX_RECORDS_PER_LANE + 1);
+  const run = await backup(seller.dataDirectory, seller.output);
+  assert.equal(run.status, 0, run.stderr);
+  const copied = readSnapshot(seller.output, seller.dataDirectory).files.filter(({ path }) => path.startsWith('effects/suspensions/'));
+  assert.equal(copied.length, MAX_RECORDS_PER_LANE + 1);
+});
+
 test('backup refuses an output path inside the data directory, an existing path, a relative path and a path whose parent is missing', async (t) => {
   const seller = await initSeller(t);
   const { parent, dataDirectory } = seller;
