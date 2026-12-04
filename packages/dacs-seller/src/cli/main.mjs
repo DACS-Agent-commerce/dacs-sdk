@@ -43,7 +43,7 @@ const COMMANDS = Object.freeze({ init: Object.freeze({ run: runInitCommand, effe
   'listing publish': Object.freeze({ run: runPackagedListingPublish, effect: true }),
   start: Object.freeze({ run: runStartCommand, effect: true }) });
 const MAX_COMMAND_WORDS = 2;
-// The one command option, and the command that takes it.
+// The option only doctor takes.
 const RUNNING_OPTION = '--running', RUNNING_COMMAND = 'doctor';
 const USAGE = 'Usage: dacs-seller <command> --data-dir <absolute canonical path>\n'
   + '       dacs-seller doctor --data-dir <absolute canonical path> [--running]\n'
@@ -105,7 +105,7 @@ function parseSyntax(argv) {
 }
 
 /**
- * Returns `{ command, dataDirectory }`, with `running: true` for `doctor --running`, (or `{ help: true }` for a lone --help)
+ * Returns `{ command, dataDirectory }` (and `running: true` for `doctor --running`), or `{ help: true }` for a lone --help,
  * from explicit arguments; the directory must be absolute and equal its real path.
  * Throws a `cli_usage` error for bad arguments and `seller_data_directory_unavailable`
  * (with the filesystem cause) when the directory cannot be inspected.
