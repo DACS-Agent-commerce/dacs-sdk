@@ -259,5 +259,26 @@ async function effectEntries() {
   return { refused, refusedWithoutInput, signsBeforeStore, storeSignaturesAtOpen, storeSignaturesAfterWrite, readable, effects, keySignatures, walletRequests: anchors.captured.length, anchorJournalRows: anchors.journal.rows.size };
 }
 
-const CASES = { startWithHostileOptions, concurrentStarts, namedGuardInputs, guardValues, fixtureAdmits, artifactReadRecovery, effectEntries };
+// One group of kit-guard-admitted-worlds.mjs, admitted or held as the preload registered the guard: the mode is read from the
+// loaded guard module, never from an argument. `clientStates` is the client's purchase admission seen before each target. The
+// answer is serialised before the group's cleanups run, in reverse order, whether or not a target failed.
+async function admittedGroup([name]) {
+  const guard = await import('../../src/kit-operation-guard.mjs');
+  const mode = guard.kitOperationAdmitted() ? 'admitted' : 'held';
+  const clientState = await import('../../../dacs-client/src/dacs/purchase-admission-state.mjs');
+  const { purchaseActionsAdmitted } = await import('../../../dacs-client/src/public-admission.mjs');
+  const { ADMITTED_GROUPS } = await import('./kit-guard-admitted-worlds.mjs');
+  const cleanups = [], controls = {}, clientStates = new Set();
+  const after = (cleanup) => cleanups.push(cleanup);
+  // The context stands in for a node:test context in the fixtures a group copies: `after` and `mock.method` collect their cleanups here.
+  const mock = { method: (object, name, implementation) => { const original = object[name]; object[name] = implementation; after(() => { object[name] = original; }); } };
+  const context = { guard: mode, setGuard: guard.setKitOperationGuardForTest, after, mock, controls,
+    noteClient: () => clientStates.add(`${clientState.PURCHASE_ADMISSION}:${purchaseActionsAdmitted()}`) };
+  try {
+    const entries = await ADMITTED_GROUPS[name].run(context);
+    return JSON.parse(JSON.stringify({ group: name, guard: mode, clientStates: [...clientStates], controls, entries }));
+  } finally { for (const cleanup of cleanups.reverse()) await cleanup(); }
+}
+
+const CASES = { startWithHostileOptions, concurrentStarts, namedGuardInputs, guardValues, fixtureAdmits, artifactReadRecovery, effectEntries, admittedGroup };
 process.stdout.write(JSON.stringify(await CASES[caseName](caseArguments)) + '\n');

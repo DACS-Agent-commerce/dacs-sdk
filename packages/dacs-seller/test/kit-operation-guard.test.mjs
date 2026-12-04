@@ -15,86 +15,17 @@ import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { ALSO_CONSTRUCTORS, EXPORT_CLASSIFICATION, NO_CAPABILITY, OTHER_GUARDS, RETURNED_CLASSIFICATION } from './helpers/kit-guard-classification.mjs';
+import { GUARD_SITES, SEPARATELY_PROBED_GUARD_ENTRIES, probeNodeOptions, runProbe } from './helpers/kit-guard-sites.mjs';
 
 const packageDirectory = fileURLToPath(new URL('../', import.meta.url));
-const probePath = fileURLToPath(new URL('./helpers/kit-guard-probe.mjs', import.meta.url));
 const fixtureUrl = new URL('./helpers/kit-guard-fixture.mjs', import.meta.url).href;
 const heldFixtureUrl = new URL('./helpers/kit-guard-fixture-held.mjs', import.meta.url).href;
-const FIXTURE_FILES = ['kit-guard-fixture.mjs', 'kit-guard-fixture-held.mjs'];
-// The preload each probe guard state starts the child with.
-const GUARD_PRELOADS = { held: [heldFixtureUrl], admitted: [fixtureUrl], shipped: [] };
 const PROBE_TIMEOUT_MS = 120000;
 const GUARD_CODE = 'kit_operation_guard_off';
 const GUARD_EXPORTS = ['KIT_OPERATION_GUARD', 'KitOperationGuardError', 'assertKitOperationAdmitted', 'kitOperationAdmitted'];
 // Exported only by the fixture loader's copy of the guard.
 const LOADER_SETTER = 'setKitOperationGuardForTest';
 const NOT_SHIPPED = ['src/devnet-demo/operator-custody.mjs', 'src/devnet-demo/seller-issuance.mjs'];
-// Guarded entries that exist only on a capability the guarded `reserveContext` issues, or on the store's internal adapter, so the
-// off-state probe cannot reach them; context-admission-transaction.test.mjs flips the guard off after the capability exists and pins
-// `complete`, and helpers/coordinator-guard-off-probe.mjs pins `terminalSession`. The wallet-session port's `finalize` exists only on
-// a port built while the guard is on; seller-wallet-session.test.mjs flips the guard off after construction and pins it. The Vet
-// provider's entries and the kit client's methods exist only on a capability built while the guard is on;
-// seller-effect-paths.test.mjs flips the guard off after construction and pins each refusal. The three delivery constructors guard
-// only a TP-1 token, which the off-state probe cannot make; tp1-authority.test.mjs builds each with one while the guard is off.
-// The seller Node wallet's `paymentEvidenceAdapter` exists only on a wallet built while the guard is on; seller-effect-paths.test.mjs
-// flips the guard off after construction and pins its four entries. The same holds for the wallet's `withheldReopen` and its two
-// effect members, which seller-effect-paths.test.mjs pins the same way.
-const WITHHELD_REOPEN_ENTRIES = ['withheldReopen.register', 'withheldReopen.reopen'];
-const PROVIDER_ENTRIES = ['agreementContextProvider.resolveBuyer', 'agreementContextProvider.recoverBuyer', 'agreementContextProvider.resolveSeller', 'agreementContextProvider.resumeWithheldVet'];
-const CLIENT_METHODS = ['propose', 'agreementState', 'commit', 'commitOnSignature', 'submitPayment', 'bundleRequest', 'countersign', 'confirmBuyerCopy', 'agreementContext',
-  'contextChallenge'].map((method) => `sellerAgentClient.${method}`);
-const TOKEN_CONSTRUCTORS = ['createDemDeliveryContext', 'createNativeDemDeliveryCapability', 'createDevnetDemoDeliveryCapability'];
-const EVIDENCE_EFFECTS = ['approveAhead', 'signCreate', 'approveSendAhead', 'broadcast'];
-const WALLET_ADAPTER_ENTRIES = EVIDENCE_EFFECTS.map((member) => `paymentEvidenceAdapter.${member}`);
-const SEPARATELY_PROBED_GUARD_ENTRIES = ['complete', 'terminalSession', 'sellerWalletSession.finalize', ...PROVIDER_ENTRIES, ...CLIENT_METHODS, ...TOKEN_CONSTRUCTORS,
-  ...WALLET_ADAPTER_ENTRIES, ...WITHHELD_REOPEN_ENTRIES];
-// The entries each module guards, named as the error's `entry` (51-2, 51-3).
-const GUARD_SITES = {
-  'src/host.mjs': ['startSellerHost'],
-  'src/cli/listing-publish.mjs': ['runListingPublish'],
-  'src/cli/seller-enrollment-source.mjs': ['createSellerEnrollmentSource'],
-  'src/cli/seller-composition.mjs': ['createSellerCapabilityFactory'],
-  'src/cli/start.mjs': ['runStart'],
-  'src/cli/testnet-admission.mjs': ['createTestnetAdmission'],
-  'src/dacs/seller-agent.mjs': ['createSellerAgent'],
-  'src/dacs/seller-admission-transaction.mjs': ['begin', 'runningCheck', 'reserveContext', 'complete', 'compensate'],
-  'src/dacs/seller-challenge-ledger.mjs': ['issue'],
-  'src/dacs/seller-http.mjs': ['createSellerHttpHandler', 'createSellerAgentClient', ...CLIENT_METHODS],
-  'src/dacs/seller-transport-auth.mjs': ['terminalSession'],
-  'src/dacs/seller-reservation-accounting.mjs': ['reserveAccounted', 'reserveCoordinated'],
-  'src/dacs/seller-durable-state.mjs': ['signOnce', 'anchor'],
-  'src/dacs/effect-boundary.mjs': ['effectBoundary'],
-  'src/dacs/payment-evidence-wallet-journal.mjs': ['anchorEvidence', 'reconcilePaymentEvidence', 'ensureEvidence', 'guardedCreate'],
-  'src/dacs/payment-evidence-pass.mjs': EVIDENCE_EFFECTS.map((member) => `paymentEvidence.${member}`),
-  'src/dacs/native-payment-evidence-consumer.mjs': ['createNativePaymentEvidenceConsumer'],
-  'src/dacs/dem-delivery-context-consumer.mjs': ['createDemDeliveryContext'],
-  'src/dacs/native-dem-delivery-consumer.mjs': ['submitNativeDemDelivery', 'createNativeDemDeliveryCapability'],
-  'src/dacs/fixture-anchors.mjs': ['signAnchorWrite'],
-  'src/dacs/commit-on-signature.mjs': ['signatureCommitmentAnchor'],
-  'src/devnet-demo/agreement-context.mjs': ['createDevnetDemoAgreementContextProvider', ...PROVIDER_ENTRIES],
-  'src/devnet-demo/artifact-anchor.mjs': ['publish'],
-  'src/devnet-demo/retained-resume.mjs': ['resumeRetained'],
-  'src/devnet-demo/listing.mjs': ['createDevnetDemoListingPublisher', 'resumeDevnetDemoListingPublication'],
-  'src/devnet-demo/native-delivery.mjs': ['createDevnetDemoDeliveryCapability', 'createDevnetDemoDeliveryCapability.submit'],
-  'src/devnet-demo/seller-node-wallet.mjs': ['createSellerNodeWallet', ...WALLET_ADAPTER_ENTRIES, ...WITHHELD_REOPEN_ENTRIES],
-  'src/devnet-demo/seller-wallet-session.mjs': ['createSellerWalletSession', 'sellerWalletSession.finalize'],
-  'src/devnet-demo/storage-write-recovery.mjs': ['storageWriteRpcSigner'],
-  'src/seller-key.mjs': ['sellerKey.sign', 'sellerKey.readOnlyAnswerSigner'],
-};
-
-// A probe child's NODE_OPTIONS: whatever the runner passed, minus both guard fixture preloads, plus the one `guard` selects:
-// 'held' (switch off), 'admitted' (switch on) or 'shipped' (neither, so the shipped switch decides).
-function probeNodeOptions(guard) {
-  if (!Object.hasOwn(GUARD_PRELOADS, guard)) throw new TypeError(`unknown probe guard state ${guard}`);
-  const kept = (process.env.NODE_OPTIONS ?? '').split(' ').filter((option) => option !== '' && !FIXTURE_FILES.some((file) => option.includes(file)));
-  return [...kept, ...GUARD_PRELOADS[guard].map((url) => `--import=${url}`)].join(' ');
-}
-function runProbe(name, { guard, environment = {}, args = [] }) {
-  const child = spawnSync(process.execPath, ['--experimental-vm-modules', probePath, name, ...args], { cwd: packageDirectory, encoding: 'utf8', timeout: PROBE_TIMEOUT_MS,
-    env: { ...process.env, ...environment, NODE_OPTIONS: probeNodeOptions(guard) } });
-  assert.equal(child.status, 0, `probe ${name} failed\n${child.stdout}\n${child.stderr}`);
-  return JSON.parse(child.stdout.trim().split('\n').at(-1));
-}
 function privateDirectory(t) {
   const directory = realpathSync(mkdtempSync(join(tmpdir(), 'TEST-kit-guard-')));
   chmodSync(directory, 0o700);
@@ -309,7 +240,8 @@ test('under the unshipped fixture loader the guard admits, and the loader lives 
   assert.deepEqual(answer.exports, [...GUARD_EXPORTS, LOADER_SETTER].sort(), 'only the loader adds the test setter');
   assert.equal(runProbe('namedGuardInputs', { guard: 'shipped' }).admitted, false, 'without the loader the same checkout is off');
   const manifest = JSON.parse(sourceOf('package.json'));
-  for (const helper of ['kit-guard-fixture.mjs', 'kit-guard-fixture-hook.mjs', 'kit-guard-fixture-register.mjs', 'kit-guard-fixture-held.mjs']) {
+  for (const helper of ['kit-guard-fixture.mjs', 'kit-guard-fixture-hook.mjs', 'kit-guard-fixture-register.mjs', 'kit-guard-fixture-held.mjs', 'kit-guard-sites.mjs',
+    'kit-guard-admitted-worlds.mjs', 'kit-guard-client-admitted.mjs']) {
     assert.ok(!sourceFiles().some((file) => file.endsWith(helper)), `${helper} is not under src`);
     assert.ok(!manifest.files.some((entry) => entry.includes(helper) || /(?:^|\/)test(?:\/|$)/.test(entry)), `${helper} is outside files`);
   }

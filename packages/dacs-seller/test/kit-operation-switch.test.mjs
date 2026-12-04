@@ -1,0 +1,108 @@
+// The kit operation guard switched on: each guarded seller entry proceeds on valid input in its own world
+// (helpers/kit-guard-admitted-worlds.mjs), and the same call in the same world refuses kit_operation_guard_off, signing and
+// sending nothing, once the guard is off. Each group runs in a probe child under the admitted or the held preload.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { ADMITTED_GROUPS } from './helpers/kit-guard-admitted-worlds.mjs';
+import { GUARD_SITES, SEPARATELY_PROBED_GUARD_ENTRIES, runProbe } from './helpers/kit-guard-sites.mjs';
+
+const GUARD_CODE = 'kit_operation_guard_off';
+// The guarded entries the worlds cover, pinned apart from the worlds and from the inventory. `createSellerWireClientAuth` is no
+// longer a guarded entry: the signed-request setup it gave moved to the signed-buyer test driver.
+const BASE_GUARD_ENTRIES = ['startSellerHost', 'createSellerAgent', 'createSellerHttpHandler', 'createSellerAgentClient', 'issue', 'begin', 'runningCheck', 'reserveContext',
+  'complete', 'compensate', 'reserveAccounted', 'reserveCoordinated', 'terminalSession', 'signOnce', 'anchor', 'anchorEvidence', 'reconcilePaymentEvidence', 'ensureEvidence',
+  'guardedCreate', 'createNativePaymentEvidenceConsumer', 'submitNativeDemDelivery', 'createDevnetDemoDeliveryCapability.submit', 'signatureCommitmentAnchor', 'signAnchorWrite',
+  'createDevnetDemoAgreementContextProvider', 'createDevnetDemoListingPublisher', 'effectBoundary', 'publish', 'storageWriteRpcSigner', 'createSellerNodeWallet',
+  'createSellerWalletSession', 'sellerWalletSession.finalize', 'sellerKey.sign', 'sellerKey.readOnlyAnswerSigner'];
+const REMOVED_GUARD_ENTRIES = ['createSellerWireClientAuth'];
+// The entries the off-state probe cannot reach, in order: the capability-only and token entries, then the Vet provider's, the kit
+// client's and the wallet adapter's, then the Vet resume and the withheld-reopen members.
+const SEPARATELY_PROBED = ['complete', 'terminalSession', 'sellerWalletSession.finalize', 'createDemDeliveryContext', 'createNativeDemDeliveryCapability',
+  'createDevnetDemoDeliveryCapability', 'agreementContextProvider.resolveBuyer', 'agreementContextProvider.recoverBuyer', 'agreementContextProvider.resolveSeller',
+  ...['propose', 'agreementState', 'commit', 'commitOnSignature', 'submitPayment', 'bundleRequest', 'countersign', 'confirmBuyerCopy', 'agreementContext', 'contextChallenge']
+    .map((method) => `sellerAgentClient.${method}`),
+  ...['approveAhead', 'signCreate', 'approveSendAhead', 'broadcast'].map((member) => `paymentEvidenceAdapter.${member}`),
+  'agreementContextProvider.resumeWithheldVet', 'withheldReopen.register', 'withheldReopen.reopen'];
+const GROUPS = ['host', 'admission', 'state', 'journal', 'evidence', 'agreement', 'boundary', 'anchor', 'wallet', 'key'];
+// The worlds whose valid call crosses the client's purchase gate; their children start with the client admitted.
+const CLIENT_CROSSING_GROUPS = ['wallet'];
+const ADMITTED_CLIENT = 'testnet-tp1:true';
+// What each entry's valid call answers with the guard on, and the signatures and sends it made.
+const ADMITTED = {
+  startSellerHost: { outcome: { listening: true, closed: true }, signs: 0, sends: 0 },
+  createSellerAgent: { outcome: { receivesProposals: true }, signs: 0, sends: 0 },
+  createSellerHttpHandler: { outcome: { status: 200 }, signs: 0, sends: 0 },
+  createSellerAgentClient: { outcome: { answer: { ok: true }, reads: 1 }, signs: 0, sends: 0 },
+  issue: { outcome: { issued: true }, signs: 0, sends: 0 },
+  begin: { outcome: { state: 'admitted' }, signs: 0, sends: 0 },
+  runningCheck: { outcome: { running: true }, signs: 0, sends: 0 },
+  reserveContext: { outcome: { state: 'running' }, signs: 0, sends: 0 },
+  complete: { outcome: { state: 'settled' }, signs: 0, sends: 0 },
+  compensate: { outcome: { state: 'aborted' }, signs: 0, sends: 0 },
+  reserveAccounted: { outcome: { state: 'new' }, signs: 0, sends: 0 },
+  reserveCoordinated: { outcome: { state: 'new' }, signs: 0, sends: 0 },
+  terminalSession: { outcome: { terminal: true, state: 'finalised' }, signs: 0, sends: 0 },
+  signOnce: { outcome: { signatureMatches: true }, signs: 1, sends: 0 },
+  anchor: { outcome: { receipt: 'finalized', hasAnchor: true }, signs: 0, sends: 1 },
+  anchorEvidence: { outcome: { status: 'submitted' }, signs: 1, sends: 1 },
+  reconcilePaymentEvidence: { outcome: { status: 'applied' }, signs: 0, sends: 0 },
+  ensureEvidence: { outcome: { status: 'applied' }, signs: 0, sends: 0 },
+  guardedCreate: { outcome: { status: 'accepted' }, signs: 1, sends: 1 },
+  createNativePaymentEvidenceConsumer: { outcome: { disposition: 'indeterminate', nodeRead: true }, signs: 0, sends: 0 },
+  submitNativeDemDelivery: { outcome: { status: 'accepted' }, signs: 0, sends: 1 },
+  'createDevnetDemoDeliveryCapability.submit': { outcome: { status: 'accepted' }, signs: 0, sends: 1 },
+  signAnchorWrite: { outcome: { receipt: 'finalized' }, signs: 1, sends: 0 },
+  signatureCommitmentAnchor: { outcome: { anchored: 'TEST anchored' }, signs: 0, sends: 1 },
+  createDevnetDemoAgreementContextProvider: { outcome: { disposition: 'present' }, signs: 2, sends: 2 },
+  createDevnetDemoListingPublisher: { outcome: { listingPinned: true }, signs: 1, sends: 1 },
+  effectBoundary: { outcome: { transmitted: 'accepted' }, signs: 1, sends: 1 },
+  publish: { outcome: { status: 'indeterminate', unsignedRows: 1, capturedRequests: 1 }, signs: 0, sends: 2 },
+  storageWriteRpcSigner: { outcome: { hexSignature: true }, signs: 1, sends: 0 },
+  createSellerNodeWallet: { outcome: { address: true, clientRequestAnswered: true }, signs: 0, sends: 0 },
+  createSellerWalletSession: { outcome: { finalize: true }, signs: 0, sends: 0 },
+  'sellerWalletSession.finalize': { outcome: { finalized: true }, signs: 0, sends: 0 },
+  'sellerKey.sign': { outcome: { signatureBytes: 64 }, signs: 1, sends: 0 },
+  'sellerKey.readOnlyAnswerSigner': { outcome: { readyTrueSignatureBytes: 64 }, signs: 1, sends: 0 },
+};
+// A structured copy of the approved binding, which bindTp1Profile never made: the boundary and the key's read-only role refuse it.
+const COPIED_BINDING = { boundary: { name: 'WireError', code: 'tp1_binding_required' }, key: { name: 'SellerKeyError', code: 'seller_key_role_refused' } };
+
+const groupChild = (group, guard, clientAdmission = CLIENT_CROSSING_GROUPS.includes(group)) => runProbe('admittedGroup', { guard, args: [group], clientAdmission });
+
+test('with the guard on, each seller inventory path proceeds under the approved binding', () => {
+  const inventory = Object.values(GUARD_SITES).flat();
+  assert.deepEqual(Object.keys(ADMITTED_GROUPS), GROUPS);
+  const owned = GROUPS.flatMap((group) => ADMITTED_GROUPS[group].entries);
+  for (const entry of BASE_GUARD_ENTRIES) {
+    assert.ok(inventory.includes(entry), `${entry} is a guarded entry`);
+    assert.equal(owned.filter((name) => name === entry).length, 1, `${entry} has exactly one world`);
+  }
+  for (const entry of owned) assert.ok(BASE_GUARD_ENTRIES.includes(entry) && inventory.includes(entry), `${entry} is a pinned guarded entry`);
+  for (const entry of REMOVED_GUARD_ENTRIES) assert.equal(inventory.includes(entry), false, `${entry} is no longer guarded`);
+  assert.deepEqual(SEPARATELY_PROBED_GUARD_ENTRIES, SEPARATELY_PROBED);
+  for (const entry of SEPARATELY_PROBED_GUARD_ENTRIES) assert.ok(inventory.includes(entry), `${entry} is a guarded entry`);
+
+  for (const group of GROUPS) {
+    const { entries } = ADMITTED_GROUPS[group];
+    const admitted = groupChild(group, 'admitted'), held = groupChild(group, 'held');
+    assert.deepEqual([admitted.guard, held.guard], ['admitted', 'held'], group);
+    assert.deepEqual([Object.keys(admitted.entries), Object.keys(held.entries)], [entries, entries], `${group} measured every entry it owns`);
+    if (CLIENT_CROSSING_GROUPS.includes(group)) {
+      // The client stays admitted in the held child too, so the refusal there is the kit guard's and not the client's hold.
+      assert.deepEqual([admitted.clientStates, held.clientStates], [[ADMITTED_CLIENT], [ADMITTED_CLIENT]], `${group}: the client is admitted before each target`);
+    }
+    for (const entry of entries) {
+      assert.deepEqual(admitted.entries[entry], { refusal: null, ...ADMITTED[entry] }, `${group} › ${entry} proceeds with the guard on`);
+      assert.deepEqual(held.entries[entry], { refusal: { name: 'KitOperationGuardError', code: GUARD_CODE, entry }, outcome: null, signs: 0, sends: 0 },
+        `${group} › ${entry} refuses with the guard off, before it signs or sends`);
+    }
+    if (Object.hasOwn(COPIED_BINDING, group)) {
+      assert.deepEqual(admitted.controls.copiedBinding, { refusal: COPIED_BINDING[group], outcome: null, signs: 0, sends: 0 }, `${group}: a copied binding refuses`);
+    }
+  }
+
+  // Ordering control: without the client preload the same wallet child links the client's real hold, so the wallet's request through the client gate refuses.
+  const unadmitted = groupChild('wallet', 'admitted', false);
+  assert.deepEqual(unadmitted.clientStates, ['held:false'], 'the client reads its held state');
+  assert.equal(unadmitted.entries.createSellerNodeWallet.refusal?.code, 'profile_not_admitted', 'the client hold refuses the wallet request');
+});
