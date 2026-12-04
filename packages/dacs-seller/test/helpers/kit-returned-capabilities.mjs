@@ -83,6 +83,7 @@ import { createNodeAuthorityReader } from '../../src/devnet-demo/seller-wallet-s
 import { createNodeChainReaders, createReadOnlyDemosSr2Journal } from '../../src/devnet-demo/node-chain-readers.mjs';
 import { composeSellerApproval, createExactOperatorApproval, createSellerContextAdmission } from '../../src/devnet-demo/operator-approval.mjs';
 import { lateWriteWatchOpen } from '../../src/devnet-demo/late-write-watch.mjs';
+import { createPrivateDirectory } from '../../src/private-directory.mjs';
 import { createInMemoryPartyVetStore, openPartyVetStore } from '../../src/devnet-demo/party-vet-store.mjs';
 import { createPassiveListingReader } from '../../src/devnet-demo/passive-listing-reader.mjs';
 import { createListingHistoryScanner } from '../../src/cli/listing-history-scan.mjs';
@@ -271,6 +272,7 @@ export function capabilityBuilders(t) {
       read: never('read'), verifyReceipt: never('verifyReceipt') })],
     ['src/dacs/dem-delivery-context-consumer.mjs#createDemDeliveryContext', (w) => w.demContext],
     ['src/devnet-demo/late-write-watch.mjs#lateWriteWatchOpen', () => lateWriteWatchOpen(0, 1)],
+    ['src/private-directory.mjs#createPrivateDirectory', () => createPrivateDirectory(join(directory(), 'private'))],
     ['src/dacs/demos-sr2-adapter.mjs#createInMemoryDemosSr2Journal', () => createInMemoryDemosSr2Journal()],
     ['src/devnet-demo/node-chain-readers.mjs#createNodeChainReaders', () => createNodeChainReaders({ claim: () => seller.claim, chain: never('the finalized session') })],
     ['src/devnet-demo/node-chain-readers.mjs#createReadOnlyDemosSr2Journal', () => createReadOnlyDemosSr2Journal()],

@@ -431,6 +431,8 @@ export const NO_CAPABILITY = Object.freeze({
   'src/devnet-demo/approval-hold.mjs': ['takeApprovalHold'],
   // Whether a late write is still watched.
   'src/devnet-demo/late-write-watch.mjs': ['lateWriteWatchOpen'],
+  // Nothing: it makes a private directory.
+  'src/private-directory.mjs': ['createPrivateDirectory'],
 });
 
 // Exports outside the constructor name rule that return a function or an object with function members, read from each
