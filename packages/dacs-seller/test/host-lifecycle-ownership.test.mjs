@@ -7,8 +7,9 @@ import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
-import { existsSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
-import { mkdtemp, rm } from 'node:fs/promises';
+import fs, { existsSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import { createServer as createHttpServer } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
 import { connect, createServer } from 'node:net';
@@ -23,17 +24,22 @@ import { createHostOwnership } from '../src/dacs/host-ownership.mjs';
 import { productionPaymentPairOptionError } from '../src/dacs/host-start-options.mjs';
 import { agreementInput } from '../src/dacs/purchase-protocol.mjs';
 import { createOperatorBuyerAccess } from '../src/devnet-demo/buyer-access.mjs';
+import { OPERATOR_CLOSING, createExactOperatorApproval, parsePolicyLedger } from '../src/devnet-demo/operator-approval.mjs';
 import { SELLER_STATE_LOCK_FILE, acquireSellerStateLock } from '../src/devnet-demo/seller-state-lock.mjs';
 import { sellerRecordsPurchaseResolver } from '../src/devnet-demo/seller-purchase-source.mjs';
 import { trackConnections } from '../src/host-connections.mjs';
 import { HOST_CLOSED, createHostEffectGate } from '../src/host-effect-gate.mjs';
+import { createOwnedWork } from '../src/host-owned-work.mjs';
+import { createHostPhases } from '../src/host-phases.mjs';
 import { createStopCheck } from '../src/kill-switch.mjs';
 import { ebWorld } from './helpers/effect-boundary-fixture.mjs';
 import { fixtureIdentityBundle } from './fixtures/listings.mjs';
 import { keyRecordBytes, replayNode } from './helpers/seller-node-wallet-world.mjs';
 import { createSellerWalletSession, portOptions } from './helpers/seller-wallet-session-world.mjs';
 import { commitmentFixture, paymentEvidenceFor } from './helpers/commitment-fixture.mjs';
-import { contextCapability, contextHostFixture } from './helpers/host-context-client.mjs';
+import { contextCapability, contextHostFixture, presentContextAnswer } from './helpers/host-context-client.mjs';
+import * as d5 from './helpers/d5-policy-fixtures.mjs';
+import { T0, requestFor } from './helpers/d5-policy-fixtures.mjs';
 import { events, faults, importSpiedHost, records, releaseRetainedState, resetSpies } from './helpers/host-start-spies.mjs';
 import { enrollment, testWalletSession } from './helpers/kit-wallet-session.mjs';
 import { proxyListener, tlsListener } from './helpers/listener-host.mjs';
@@ -416,7 +422,7 @@ test('a direct startSellerHost call in the old ready-capability form is refused 
 /** Resolves once the spied publisher's signer is asked for; fails at once if its `serve()` ends first. */
 const signingReached = (reached) => Promise.race([reached.promise, records.serves.at(-1).then((outcome) => { throw new Error(`TEST serve ended first: ${outcome}`); })]);
 
-test('the discovery publisher is adopted as readiness right after it is built: with a discovery attempt in flight, normal close and startup failure close it before host work, the agent and the store, answer the waiting serve discovery_closed, leave no publisher timer and release the lock last', async (t) => {
+test('the discovery publisher is adopted as readiness right after it is built: with a discovery attempt in flight, normal close and startup failure close it before host work, the agent and the store, answer the waiting serve (discovery_superseded once close drains and signs not ready, discovery_closed on a failed start), leave no publisher timer and release the lock last', async (t) => {
   const setTimer = t.mock.method(globalThis, 'setTimeout'), clearTimer = t.mock.method(globalThis, 'clearTimeout');
   const timers = [];
   const stallSigning = () => {
@@ -424,9 +430,9 @@ test('the discovery publisher is adopted as readiness right after it is built: w
     faults.discoverySigning = () => { timers.push(setTimer.mock.calls.findLast((call) => call.arguments[1] === SIGNING_DEADLINE_MS).result); reached.resolve(); };
     return reached;
   };
-  const assertPublisherClosed = async (label) => {
+  const assertPublisherClosed = async (label, cause) => {
     const served = await records.serves.at(-1);
-    assert.deepEqual([served.code, served.cause], ['discovery_unavailable', 'discovery_closed'], label);
+    assert.deepEqual([served.code, served.cause], ['discovery_unavailable', cause], label);
     assert.ok(timers.length > 0 && timers.every((timer) => clearTimer.mock.calls.some((call) => call.arguments[0] === timer)), `${label}: no publisher timer is left`);
     for (const later of ['close:host-work', 'close:agent', 'close:store']) assert.ok(before('close:readiness', later), `${label}: readiness closes before ${later}`);
     assert.equal(events.at(-1), 'release:state-lock', label);
@@ -439,14 +445,14 @@ test('the discovery publisher is adopted as readiness right after it is built: w
   assert.ok(before('shutdown:abort', 'close:sweep'), 'close() stops the host work before release begins');
   assert.equal(count('close:host-work'), 1, 'release calls the memoized host-work closer once');
   assert.ok(before('close:listener', 'close:readiness'), 'the listener closes first');
-  await assertPublisherClosed('normal close');
+  await assertPublisherClosed('normal close', 'discovery_superseded');
 
   const g = await spiedHostFixture(t), failed = new Error('TEST data directory sync failed'), held = stallSigning();
   faults.beforeSync = async (path) => { if (path === g.dataDirectory && records.publishers.length > 0) { await signingReached(held); throw failed; } };
   await assert.rejects(g.start(), (error) => error === failed);
   assert.equal(adoptions().includes('listener'), false, 'the failure came before the server was made');
   assert.ok(before('close:store', 'close:wallet-session'));
-  await assertPublisherClosed('startup failure');
+  await assertPublisherClosed('startup failure', 'discovery_closed');
 });
 
 test('a rejecting host-work drain is accounted for by release on runtime close', async (t) => {
@@ -636,7 +642,7 @@ async function hostHoldingWork(t, members = {}) {
   const host = await f.start({ demDeliveryContext: f.config.demDeliveryContext, sessionAdmission: holding, ...members }), client = await f.buyerFor(host);
   const wire = await wireBuyer({ buyer: { claim: buyer.claim, sign: buyer.signBytes }, seller: { claim: seller.claim, sign: seller.signBytes }, listingPin: host.listingPin, clock: () => NOW });
   const send = async (path, body, jobId, agreementHash) => client.post(path, await wire.signRequest(path, body, { jobId, agreementHash }));
-  return { f, host, client, release: () => gate.resolve(),
+  return { f, host, client, release: () => gate.resolve(), entered: entered.promise,
     hold: async () => {
       const answer = client.requestContext(heldJob);
       await Promise.race([entered.promise, answer.then((ended) => { throw new Error(`TEST the held request ended first: ${ended.status} ${ended.text}`); })]);
@@ -653,7 +659,7 @@ async function hostHoldingWork(t, members = {}) {
     } };
 }
 
-test('close keeps the serving window for a retained continuation and signs a new-request refusal', async (t) => {
+test("close keeps the host's serving drain for a retained continuation and signs a new-request refusal", async (t) => {
   const h = await hostHoldingWork(t), retainedJob = jobOf('window-retained'), kill = join(h.f.dataDirectory, 'KILL');
   const retained = await h.admittedProposal(retainedJob), stopped = await h.admittedProposal(jobOf('window-stopped'));
   const held = await h.hold();
@@ -830,7 +836,14 @@ test('the host tracks its accepted connections through trackConnections: the clo
   const releaseEnd = holdResponseEnd(responses.at(-1));
 
   t.mock.timers.enable({ apis: ['setTimeout'] });
-  const setTimer = t.mock.method(globalThis, 'setTimeout'), clearTimer = t.mock.method(globalThis, 'clearTimeout');
+  // Plain wrappers over the mocked timers, undone in order below: the tracker's own restore at the end of the test would put the
+  // mocked timers back after the reset and leave them in place for every later row.
+  const spyOn = (name) => {
+    const target = globalThis[name], calls = [];
+    globalThis[name] = function recorded(...args) { const result = target.apply(this, args); calls.push({ arguments: args, result }); return result; };
+    return { mock: { calls, restore: () => { globalThis[name] = target; } } };
+  };
+  const setTimer = spyOn('setTimeout'), clearTimer = spyOn('clearTimeout');
   const owedReads = counts.owedCount;
   const closing = h.host.close();
   try {
@@ -838,7 +851,7 @@ test('the host tracks its accepted connections through trackConnections: the clo
     assert.ok(counts.owedCount > owedReads, "the serving window reads the helper's owed count");
     assert.equal(options.closingGate(), false, 'the gate stays open while the window waits');
     assert.equal(await settlesWithin(closing, 50), false, 'close waits for the held request');
-    assert.deepEqual(rawDestroyed.filter((event) => events.includes(event)), [], 'the raw sockets are still open');
+    assert.deepEqual(rawDestroyed.filter((event) => events.includes(event)), rawDestroyed, 'the drain ended the raw sockets (no bytes, incomplete header), which owe no response');
 
     h.release();
     assert.deepEqual(refusal(await held.answer), NOT_READY, 'the held request is answered');
@@ -870,7 +883,7 @@ test('the host tracks its accepted connections through trackConnections: the clo
   assert.equal(server.listening, false, 'the server no longer listens');
   assert.equal(count('release:state-lock'), 1, 'the lock is released once');
   for (const event of ['connections:closeServer', ...rawDestroyed]) assert.ok(before(event, 'release:state-lock'), `${event} precedes the lock release`);
-  assert.equal(counts.endUnstarted, 0, 'the host itself never calls endUnstarted');
+  assert.equal(counts.endUnstarted, 1, 'a close with no deadline begins with the drain, which ends the unstarted connections once');
 });
 
 /**
@@ -1086,6 +1099,7 @@ test("the identity observer afterFinalize gets reads the wallet session's connec
   await flush();
   t.mock.timers.reset();
   assert.deepEqual({ code: outcome.code, deadline: isBoundedCallTimeout(outcome.cause) }, { code: 'tp1_authority_timeout', deadline: true });
+  answer = null;
   await host.close();
 });
 
@@ -1159,8 +1173,10 @@ test("a start killed inside afterFinalize, after the wallet session is finalized
   assert.equal(lockPresent(f.dataDirectory), false);
 });
 
-// ---------------------------------------------------------------- the effect gate
+// ---------------------------------------------------------------- the effect gate, drain, idle and close
 
+const DEADLINE_INVALID = { name: 'TypeError', message: 'deadlineMs must be a positive integer number of milliseconds' };
+const MALFORMED_DEADLINES = [0, -1, 1.5, Number.NaN, '1000', 2 ** 31];
 const hostClosed = (error) => error?.code === 'seller_stopped' && Object.hasOwn(error, 'reason') && error.reason === HOST_CLOSED;
 const statesOf = async (history, lane) => (await history.read(lane)).map((record) => record.state);
 
@@ -1253,13 +1269,17 @@ test("the gate closing while the stop check's final answer is pending refuses at
   await assert.rejects(q.boundary.pass(q.op('after-close'), q.e.sign(), q.e.send()), hostClosed);
   assert.equal(q.e.control.stops, stops, 'the stop check was not asked');
   assert.deepEqual([p.e.counts.signer + q.e.counts.signer, p.e.counts.transport + q.e.counts.transport], [0, 0]);
-  // The host's own boundary, read from the wallet-session double's finalize input, carries the host's hook.
+
+  // The host's own boundary, read from the wallet-session double's finalize input, carries the lease's hook.
   const f = await spiedHostFixture(t), port = testWalletSession();
   const host = await f.start({ walletSession: port.walletSession });
   const { finalize: input } = port.events.find((event) => event.finalize !== undefined);
+  const lease = records.hostLeases.at(-1);
+  assert.equal(input.assertLocalEffectAdmission, lease.assertLocalEffectAdmission, 'the wallet session gets the lease\'s hook');
   assert.equal(input.assertLocalEffectAdmission(), undefined, 'open while the host runs');
-  await host.close();
+  assert.deepEqual(await host.close({ deadlineMs: 60_000 }), { settled: true });
   assert.throws(() => input.assertLocalEffectAdmission(), hostClosed, 'closed with the host');
+  assert.equal(await lease.stopCheck(), true, 'the lease\'s stop check answers true once closed');
   let signed = 0;
   const hostOp = { operationId: 'host-op', lane: 'host-lane', kind: 'seller-create', paidWrite: false, approvalRef: null, k1Rev: null, pinVersion: input.binding.profile.pinVersion };
   await assert.rejects(input.effectBoundary.signPass(hostOp, () => { signed++; return new Uint8Array([1]); }), hostClosed);
@@ -1369,4 +1389,515 @@ test('a signature that returns after the gate closed is retained as signed-held 
   d.rebuild();
   await flush();
   assert.deepEqual([s.e.counts.signer, s.e.counts.transport, d.e.counts.signer, d.e.counts.transport], [1, 0, 1, 0], 'signed once each, never transmitted');
+});
+
+/**
+ * A spied host whose factory, as a winning direct caller, builds an effect boundary from the lease's stopCheck and hook over an
+ * effect boundary world. `runPass(op, sign, send)` registers the pass's lifetime with the lease, then runs it: the registration's
+ * settled promise ends once the pass, and so its last history write, settled. A registration refused because release began starts
+ * no pass.
+ */
+async function directCallerHost(t) {
+  const f = await spiedHostFixture(t), e = await ebWorld(t), built = {};
+  const host = await f.start((lease, members) => { built.lease = lease; Object.assign(built, e.build({ hostGate: lease })); return members; });
+  const runPass = (op, sign, send) => {
+    let settle;
+    const settled = new Promise((resolve) => { settle = resolve; });
+    built.lease.register(() => settled, settled);
+    const pass = built.boundary.pass(op, sign, send);
+    pass.then(settle, settle);
+    return pass;
+  };
+  return { f, e, host, built, runPass, op: (id, changes = {}) => e.op({ operationId: id, lane: `lane-${id}`, ...changes }) };
+}
+
+test("the winning direct caller's real EB paths, built inside its factory from the lease, receive the lease's stopCheck and hook: after close, and with the gate closing while the stop check's final answer is pending, zero new inner signer and transport calls are made, and the evidence is signed-held or dispatch-withheld", async (t) => {
+  const d = await directCallerHost(t);
+  await d.runPass(d.op('running', { kind: 'seller-create' }), d.e.sign(), d.e.send());
+  assert.deepEqual([d.e.counts.signer, d.e.counts.transport], [1, 1], 'a pass while the host runs signs and sends');
+  // A signature still running when the host closes is held and never sent.
+  const signer = deferred(), reached = deferred();
+  const pending = failureOf(d.runPass(d.op('closing'), async () => { reached.resolve(); await signer.promise; return d.e.sign()(); }, d.e.send()));
+  await reached.promise;
+  const closing = d.host.close({ deadlineMs: 60_000 });
+  await until(() => d.host.phase() === 'closed');
+  signer.resolve();
+  assert.ok(hostClosed(await pending), 'the late signature refuses as host-closed');
+  assert.deepEqual(await statesOf(d.built.history, 'lane-closing'), ['signed', 'signed-held']);
+  assert.deepEqual(await closing, { settled: true });
+  // After close the same boundary refuses before the stop check or any signer.
+  const stops = d.e.control.stops;
+  await assert.rejects(d.built.boundary.pass(d.op('after-close'), d.e.sign(), d.e.send()), hostClosed);
+  assert.equal(d.e.control.stops, stops, 'the stop check was not asked');
+  assert.deepEqual([d.e.counts.signer, d.e.counts.transport], [2, 1], 'no new inner signer or transport call after the close');
+});
+
+test("a direct caller's lease-built effect pass keeps the state lock through close until its held record is durable", async (t) => {
+  const d = await directCallerHost(t), signer = deferred(), reached = deferred(), appendHeld = deferred();
+  d.e.control.appendHook = async (record) => { if (record.state === 'signed-held') { events.push('append:signed-held'); await appendHeld.promise; } };
+  const pass = failureOf(d.runPass(d.op('direct'), async () => { reached.resolve(); await signer.promise; return d.e.sign()(); }, d.e.send()));
+  await reached.promise;
+  let closed = false;
+  const closing = d.host.close().then(() => { closed = true; });
+  await until(() => d.host.phase() === 'closed');
+  await flush();
+  assert.ok(lockPresent(d.f.dataDirectory) && count('close:store') === 0 && !closed, 'the lock and the store stay while the signer is pending');
+  assert.ok(lockedOut(await failureOf(d.f.start())), 'a second start is refused meanwhile');
+  signer.resolve();
+  await until(() => events.includes('append:signed-held'));
+  await flush();
+  assert.ok(lockPresent(d.f.dataDirectory) && count('close:store') === 0, 'the store stays open while the held record is written');
+  appendHeld.resolve();
+  await closing;
+  assert.ok(hostClosed(await pass));
+  assert.ok(before('append:signed-held', 'close:store'), 'the held record was written before the store closed');
+  assert.deepEqual(await statesOf(d.built.history, 'lane-direct'), ['signed', 'signed-held']);
+  assert.equal(events.at(-1), 'release:state-lock');
+  // Once release began a pass is refused before its signer runs.
+  const signs = d.e.counts.signer;
+  assert.throws(() => d.runPass(d.op('late'), d.e.sign(), d.e.send()), { code: 'host_ownership_closed' });
+  assert.equal(d.e.counts.signer, signs);
+});
+
+test('idle resolves true once the tracked requests settle and false at the deadline, never rejects, and closes nothing and changes no phase', async (t) => {
+  const h = await hostHoldingWork(t), lease = records.hostLeases.at(-1);
+  for (const deadlineMs of MALFORMED_DEADLINES) assert.throws(() => h.host.idle({ deadlineMs }), DEADLINE_INVALID, String(deadlineMs));
+  assert.throws(() => h.host.idle(), DEADLINE_INVALID, 'absent');
+  const held = await h.hold();
+  const setTimer = t.mock.method(globalThis, 'setTimeout'), clearTimer = t.mock.method(globalThis, 'clearTimeout');
+  try {
+    assert.equal(await h.host.idle({ deadlineMs: 50 }), false, 'the held request has not settled at the deadline');
+    assert.deepEqual([h.host.phase(), closes(), lease.signal.aborted, lease.manualApprovalSignal.aborted], ['running', [], false, false], 'nothing closed or aborted');
+    assert.equal(lease.assertLocalEffectAdmission(), undefined, 'the gate is open');
+    const settling = h.host.idle({ deadlineMs: 1000 });
+    h.release();
+    await held.answer;
+    assert.equal(await settling, true, 'true once the request settled');
+    await h.host.drain();
+    assert.equal(h.host.phase(), 'draining');
+    assert.equal(await h.host.idle({ deadlineMs: 1000 }), true, 'also while draining');
+    const failing = deferred();
+    records.ownerships.at(-1).track(failing.promise.then(() => { throw new Error('TEST request failed'); }));
+    const afterRejection = h.host.idle({ deadlineMs: 1000 });
+    failing.resolve();
+    assert.equal(await afterRejection, true, 'a request that rejects still answers true');
+    const closing = h.host.close(), besideClose = h.host.idle({ deadlineMs: 1000 });
+    await closing;
+    assert.equal(await besideClose, true, 'an idle beside close changes neither outcome');
+    assert.equal(await h.host.idle({ deadlineMs: 1000 }), true, 'after the close it answers true at once');
+    const deadlines = setTimer.mock.calls.filter((call) => call.arguments[1] === 1000 || call.arguments[1] === 50).map((call) => call.result);
+    assert.ok(deadlines.length >= 5 && deadlines.every((timer) => clearTimer.mock.calls.some((call) => call.arguments[0] === timer)), 'every idle deadline was cancelled');
+  } finally {
+    h.release();
+    setTimer.mock.restore();
+    clearTimer.mock.restore();
+  }
+});
+
+test('drain is idempotent and deadline close validates its deadline and leaves no timer', async (t) => {
+  const f = await spiedHostFixture(t), host = await f.start();
+  for (const deadlineMs of MALFORMED_DEADLINES) await assert.rejects(host.close({ deadlineMs }), DEADLINE_INVALID, String(deadlineMs));
+  assert.deepEqual([host.phase(), closes()], ['running', []], 'a refused deadline changes nothing');
+  const first = host.drain(), second = host.drain(), drained = failureOf(first);
+  assert.equal(first, second, 'both calls return the same promise, so one re-sign runs');
+  assert.equal(host.phase(), 'draining');
+  const setTimer = t.mock.method(globalThis, 'setTimeout'), clearTimer = t.mock.method(globalThis, 'clearTimeout');
+  try {
+    assert.deepEqual(await host.close({ deadlineMs: 120_000 }), { settled: true });
+    const deadline = setTimer.mock.calls.find((call) => call.arguments[1] === 120_000)?.result;
+    assert.ok(deadline && clearTimer.mock.calls.some((call) => call.arguments[0] === deadline), 'the settled close cancelled its deadline');
+  } finally {
+    setTimer.mock.restore();
+    clearTimer.mock.restore();
+  }
+  assert.equal(await drained, null, 'the drain signed discovery again');
+  assert.equal(await host.close(), undefined, 'a later no-argument close gets the first outcome in its own form');
+  assert.equal(events.at(-1), 'release:state-lock');
+});
+
+test('ordinary startup failure waits for registered stops before closing stores', async (t) => {
+  const f = await spiedHostFixture(t), failed = new Error('TEST data directory sync failed'), stopping = deferred(), called = deferred();
+  let stops = 0;
+  faults.beforeSync = async (path) => { if (path === f.dataDirectory) throw failed; };
+  const registerStop = (stop) => (lease, members) => { lease.register(() => {}, undefined, { stop }); return members; };
+  const starting = failureOf(f.start(registerStop(() => { stops += 1; called.resolve(); return stopping.promise; })));
+  await called.promise;
+  await flush();
+  assert.equal(stops, 1, 'the stop ran once');
+  assert.deepEqual(closes(), [], 'no resource closes while the stop is pending');
+  assert.ok(lockPresent(f.dataDirectory), 'the lock is held');
+  assert.equal(records.signals.at(-1).aborted, true, 'the lease signal aborted at the failure');
+  stopping.resolve();
+  assert.equal(await starting, failed, 'the startup error, unchanged');
+  assertReleasedInReverse('a stop that resolved');
+  assert.equal(stops, 1);
+
+  // A stop that rejects, after a result the host refuses before any store of its own: the factory's registration and port stay open.
+  const g = await spiedHostFixture(t), stopFailure = new Error('TEST stop failed');
+  const refusedResult = (lease, members) => { lease.register(() => {}, undefined, { stop: async () => { throw stopFailure; } }); return { ...members, maxRecords: 0 }; };
+  const unsettled = await failureOf(g.start(refusedResult));
+  assert.deepEqual([unsettled?.code, unsettled?.cause?.message, unsettled?.pending, unsettled?.errors], ['host_start_unsettled', 'maxRecords must be a positive integer', ['stop', 'state-lock'], [stopFailure]]);
+  assert.deepEqual(closes(), [], 'a stop that failed leaves every store open');
+  assert.ok(lockPresent(g.dataDirectory), 'and keeps the lock');
+  assert.ok(lockedOut(await failureOf(g.start())), 'a second start is refused');
+});
+
+test('the extended lease preserves the seller-session and buyer readers through binding, drain and release', async (t) => {
+  const f = await spiedHostFixture(t), job = jobOf('lease-readers');
+  let extended = null, stops = 0, beforeBind = null;
+  const host = await f.start((lease, members) => {
+    extended = lease;
+    beforeBind = [lease.admissionBuyerForJob(job), lease.admissionBuyerLookupReady(), lease.sellerSessions.durableSessionOf(job)];
+    assert.throws(() => lease.register(() => {}, undefined, { stop: 'stop' }), { name: 'TypeError', message: 'register stop must be a function' });
+    lease.register(() => {}, undefined, { stop: () => { stops += 1; } });
+    return members;
+  });
+  const inner = records.leases.at(-1);
+  assert.equal(extended, records.hostLeases.at(-1));
+  for (const name of ['dataDirectory', 'sellerSessions', 'admissionBuyerForJob', 'admissionBuyerLookupReady']) assert.equal(extended[name], inner[name], `${name} is the controller's own`);
+  assert.notEqual(extended.register, inner.register, 'only register is wrapped');
+  assert.ok(Object.isFrozen(extended));
+  const { admissionBuyerForJob, admissionBuyerLookupReady, sellerSessions: { durableSessionOf } } = extended;
+  assert.deepEqual(beforeBind, [null, false, null], 'unbound before the host binds them');
+  assert.deepEqual([admissionBuyerForJob(job), admissionBuyerLookupReady(), durableSessionOf(job)], [null, true, null], 'bound while the host runs');
+  await host.drain();
+  assert.equal(admissionBuyerLookupReady(), true, 'still bound through drain');
+  assert.equal(stops, 0, 'a drain calls no stop');
+  await host.close();
+  assert.deepEqual([admissionBuyerForJob(job), admissionBuyerLookupReady(), durableSessionOf(job)], [null, false, null], 'unbound once released');
+  assert.equal(stops, 1, 'the registered stop ran once, at close');
+});
+
+test('during drain a committed continuation completes, a new purchase is refused and a pending manual ask ends undecided', async (t) => {
+  const h = await hostHoldingWork(t), lease = records.hostLeases.at(-1), retainedJob = jobOf('drain-retained');
+  const retained = await h.admittedProposal(retainedJob);
+  const ledger = join(h.f.dataDirectory, 'TEST-manual-ledger');
+  let asked = 0;
+  const manual = createExactOperatorApproval({ maxTotalOs: '10000000000', evidencePath: ledger, now: () => T0, signal: lease.manualApprovalSignal,
+    authorize: () => { asked += 1; return new Promise(() => {}); } });
+  t.after(() => manual.stop());
+  const ask = failureOf(manual(requestFor()));
+  await until(() => asked === 1);
+  await h.host.drain();
+  await flush();
+  assert.equal(h.host.phase(), 'draining');
+  assert.equal((await ask)?.code, OPERATOR_CLOSING, 'the pending manual ask ends undecided');
+  assert.equal(existsSync(ledger), false, 'and records no decision');
+  const answer = await retained.send();
+  assert.deepEqual([answer.status, answer.signed], [200, true], `the committed continuation completes: ${answer.text}`);
+  assert.deepEqual(refusal(await h.client.challenge(jobOf('drain-new'))), NOT_READY, 'a new purchase is refused');
+  assert.deepEqual(refusal(await h.newProposal(jobOf('drain-new-proposal'))), NOT_READY, 'and so is a new proposal');
+  assert.equal(lease.assertLocalEffectAdmission(), undefined, 'the gate stays open in drain');
+});
+
+test("KILL during drain blocks the committed continuation's effects through the stop check's unchanged answer", async (t) => {
+  const h = await hostHoldingWork(t), kill = join(h.f.dataDirectory, 'KILL');
+  const stopped = await h.admittedProposal(jobOf('drain-kill'));
+  await h.host.drain();
+  await flush();
+  writeFileSync(kill, '');
+  t.after(() => rmSync(kill, { force: true }));
+  assert.deepEqual(refusal(await stopped.send()), STOPPED, 'KILL refuses the committed continuation seller_stopped');
+  const lease = records.hostLeases.at(-1);
+  assert.equal(await lease.stopCheck(), true, "the stop check's own answer, with the gate open");
+  assert.equal(lease.assertLocalEffectAdmission(), undefined, 'the gate is still open: KILL, not the drain, refused it');
+});
+
+test('close waits for child work a committed continuation registers after the first wait began, before it declares settlement or closes that work\'s stores', async (t) => {
+  const h = await hostHoldingWork(t), held = await h.hold(), child = deferred();
+  let outcome = null;
+  const closing = h.host.close({ deadlineMs: 120_000 }).then((settled) => { outcome = settled; });
+  await until(() => h.host.phase() === 'closed');
+  // The request wait has begun on the held request; the child is tracked after it.
+  records.ownerships.at(-1).track(child.promise);
+  h.release();
+  await held.answer.catch(() => {});
+  await flush();
+  assert.equal(outcome, null, 'close has not declared settlement');
+  assert.equal(count('close:store'), 0, 'and has not closed the stores');
+  assert.ok(lockPresent(h.f.dataDirectory));
+  child.resolve();
+  await closing;
+  assert.deepEqual(outcome, { settled: true });
+  assert.equal(events.at(-1), 'release:state-lock');
+});
+
+test('work that ignores cancellation at the deadline leaves close unsettled with stores and lock in place, and after the process ends the next start takes over only on proof and the old work can no longer write or transmit', async (t) => {
+  const directory = await privateDirectory(t, 'unsettled-close'), signals = await privateDirectory(t, 'unsettled-signal'), go = join(signals, 'go');
+  const holder = hostChild(t, 'close-unsettled', directory, go), ended = await holder.next('closed');
+  assert.deepEqual([ended.settled, ended.name, ended.lockPresent], [false, 'TimeoutError', true], 'close returned unsettled at its deadline with the lock held');
+  assert.ok(ended.pending.length > 0, `the report names what still ran: ${ended.pending}`);
+  assert.ok(existsSync(join(directory, 'transport')), 'the stores are in place');
+  const f = await contextHostFixture(t);
+  await assert.rejects(f.start({ dataDirectory: directory }), lockedOut, 'a live holder keeps the lock');
+  await holder.kill();
+  // The work the dead process was waiting for is released; it can no longer write.
+  writeFileSync(go, '');
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  assert.equal(existsSync(join(directory, 'TEST-late-write')), false, 'the old work wrote nothing after its process ended');
+  const host = await f.start({ dataDirectory: directory });
+  assert.equal(existsSync(join(directory, 'TEST-late-write')), false, 'and nothing wrote after the takeover');
+  await host.close();
+  assert.equal(lockPresent(directory), false);
+});
+
+const paidPurchase = () => ({ jobId: d5.JOBS[0], seller: d5.seller, buyer: d5.buyer, listingPin: d5.pin, sourceBinding: d5.sourceBinding, agreementHash: 'e'.repeat(64), amountOs: '1000000000',
+  paymentObserved: true, paymentTxRef: { ...d5.PAYMENT_TX_REF }, prePaymentOpen: false });
+const vetRequest = () => requestFor({ artifactKind: 'CompositeVerificationRecord' });
+const payDem = () => requestFor({ artifactKind: 'SettlementEvidence', phase: 'pay-dem' });
+
+/** A spied host whose factory registers a real policy approver's `stop` with the lease; its ledger is read through `ledger()`. */
+async function approverHost(t, resolvePurchase = () => null) {
+  const f = await spiedHostFixture(t), directory = await privateDirectory(t, 'approver'), evidencePath = join(directory, 'ledger');
+  const approve = createExactOperatorApproval({ maxTotalOs: '10000000000', evidencePath, now: () => T0, sellerApproval: { mode: 'policy' },
+    policy: { address: d5.address, seller: d5.seller, sourceBinding: d5.sourceBinding, artifactAuthority: d5.artifactAuthority, listingPin: () => d5.pin, resolvePurchase,
+      paymentPhaseIndex: () => 2, deliveryPhaseIndex: () => 3, deliveredPayloadHash: d5.deliveredHashFor } });
+  const host = await f.start((lease, members) => { lease.register(() => {}, undefined, { stop: approve.stop }); return members; });
+  const ledger = async () => parsePolicyLedger(await readFile(evidencePath, 'utf8'));
+  return { f, host, approve, ledger, evidencePath,
+    openAttempts: async () => [...(await ledger()).attempts.values()].filter((attempt) => attempt.outcome === null),
+    attemptReasons: async () => [...(await ledger()).attempts.values()].map((attempt) => attempt.reason),
+    openSignRows: async () => (await ledger()).rows.filter((row) => row.signAuthorized && row.outcome === null) };
+}
+
+/** The next ledger append opens fail once with EIO until the returned function restores them. */
+function failingAppend(t) {
+  const { openSync } = fs;
+  let armed = true;
+  fs.openSync = (path, flags, ...rest) => {
+    if (armed && flags === 'a+') { armed = false; throw Object.assign(new Error('TEST append failed'), { code: 'EIO' }); }
+    return openSync(path, flags, ...rest);
+  };
+  syncBuiltinESMExports();
+  const restore = () => { fs.openSync = openSync; syncBuiltinESMExports(); };
+  t.after(restore);
+  return restore;
+}
+
+/** A raw client socket on the host's own listener; `closed` resolves once the socket closes. */
+async function openRawClient(t, server, text) {
+  const socket = connect({ host: '127.0.0.1', port: server.address().port }).resume(), closed = once(socket, 'close').then(() => true);
+  t.after(() => socket.destroy());
+  await once(socket, 'connect');
+  if (text !== '') socket.write(text);
+  return { socket, closed };
+}
+const INBOUND_WITHOUT_RESPONSE = [['no bytes', ''], ['an incomplete HTTP header', 'POST /partial HTTP/1.1\r\nHost: 127.0.0.1\r\n']];
+
+test('each inbound state held open at drain and at close ends or settles: connections owing nothing end, a request with an admitted effect keeps running in drain and is aborted through the lease signal only at close, close({ deadlineMs }) returns settled before the deadline and the lock is released last', async (t) => {
+  // Running, then drain.
+  const h = await hostHoldingWork(t), lease = records.hostLeases.at(-1), server = records.servers.at(-1);
+  lease.signal.addEventListener('abort', h.release, { once: true });
+  const accepted = [];
+  server.on('connection', (socket) => accepted.push(socket));
+  const held = await h.hold();
+  const idleAnswer = await h.client.challenge(jobOf('idle-connection'));
+  assert.equal(idleAnswer.status, 200, `a response was sent on a connection that is now idle: ${idleAnswer.text}`);
+  assert.equal(accepted.length, 2, 'the held request and the idle connection each have their own socket');
+  const idleClosed = once(accepted[1], 'close').then(() => true);
+  const raw = [];
+  for (const [, text] of INBOUND_WITHOUT_RESPONSE) raw.push(await openRawClient(t, server, text));
+  await flush();
+  await h.host.drain();
+  for (const [index, [state]] of INBOUND_WITHOUT_RESPONSE.entries()) assert.equal(await settlesWithin(raw[index].closed), true, `drain ends a connection with ${state}`);
+  assert.equal(await settlesWithin(idleClosed), true, 'drain ends the idle connection that was sent a response');
+  assert.equal(accepted[0].destroyed, false, 'and keeps the connection that owes the held request its response');
+  assert.equal(lease.signal.aborted, false, 'drain aborts no work');
+  assert.equal(h.host.phase(), 'draining');
+  assert.equal(await h.host.idle({ deadlineMs: 50 }), false, 'the held request is still running in drain');
+  // Draining, then close: connections opened in drain end at close too, and the held request is aborted through the signal.
+  const lateRaw = [];
+  for (const [, text] of INBOUND_WITHOUT_RESPONSE) lateRaw.push(await openRawClient(t, server, text));
+  await flush();
+  const closing = h.host.close({ deadlineMs: 60_000 });
+  assert.deepEqual(await closing, { settled: true }, 'close settles before its deadline');
+  assert.equal(lease.signal.aborted, true, 'the lease signal aborted at close');
+  const answered = await held.answer;
+  assert.equal(answered.signed, true, 'the held request ended with a signed answer');
+  for (const [index, [state]] of INBOUND_WITHOUT_RESPONSE.entries()) assert.equal(await settlesWithin(lateRaw[index].closed), true, `close ends a connection with ${state} opened in drain`);
+  assert.equal(server.listening, false);
+  assert.equal(events.at(-1), 'release:state-lock', 'the lock is released last');
+});
+
+test('a context request aborted through the lease signal at a deadline close is refused signed, and after one restart the same signed request gets the retained refusal with its admission applied at most once', async (t) => {
+  const h = await hostHoldingWork(t), heldJob = jobOf('held-work'), lease = records.hostLeases.at(-1);
+  const admit = t.mock.method(h.f.config.sessionAdmission, 'admit');
+  lease.signal.addEventListener('abort', h.release, { once: true });
+  const issued = await h.client.challenge(heldJob);
+  assert.equal(issued.status, 200, issued.text);
+  const first = h.client.context(heldJob, issued.body.sessionNonce);
+  await Promise.race([h.entered, first.then((ended) => { throw new Error(`TEST the request ended first: ${ended.status} ${ended.text}`); })]);
+  assert.deepEqual(await h.host.close({ deadlineMs: 60_000 }), { settled: true }, 'the close aborts the parked request and settles');
+  const ended = await first;
+  assert.equal(ended.signed, true, `the aborted request got a signed answer: ${ended.text}`);
+  const appliedBefore = admit.mock.callCount();
+  assert.equal(lockPresent(h.f.dataDirectory), false);
+  // One clean restart over the same directory; the buyer sends the same signed request again.
+  const restarted = await h.f.start({ dataDirectory: h.f.dataDirectory, demDeliveryContext: h.f.config.demDeliveryContext });
+  const again = await (await h.f.buyerFor(restarted)).context(heldJob, issued.body.sessionNonce);
+  assert.deepEqual([ended.status, ended.body.error], [503, 'seller_not_ready'], 'the aborted request is refused as the draining host refuses it');
+  assert.deepEqual([again.status, again.body.error], [409, 'context_challenge_failed'], `the resent request is answered with the retained refusal: ${again.text}`);
+  const applied = admit.mock.calls.filter((call) => call.arguments[0]?.jobId === heldJob).length;
+  assert.deepEqual([appliedBefore, applied], [1, 1], 'the admission was applied once, and the resent request did not apply it again');
+  await restarted.close();
+});
+
+const WIRE_LEASE_MS = 300_000;
+const ADMISSION_STATE = 'SELECT state FROM kit_context_admissions WHERE jobId = ?';
+
+/**
+ * A spied host whose context provider applies its write for the job, then parks until the lease's signal aborts (a cooperative
+ * capability), and a deadline close that aborts it. `applied` counts the provider's writes; `answer` is what the aborted request got.
+ * `restart(changes)` starts a host over the same directory with a provider that writes again if it is ever run, and captures its sweep.
+ */
+async function contextAbortedMidEffect(t) {
+  resetSpies();
+  const f = await contextHostFixture(t, { startHost: startSellerHost }), applied = [], parked = deferred();
+  const provider = (park) => contextCapability({ resolveBuyer: async (input, options) => {
+    if (options.writable() !== true) throw Object.assign(new Error('the purchase is no longer pending'), { code: 'not-pending' });
+    applied.push(input.jobId);
+    if (!park) return presentContextAnswer(input);
+    parked.resolve();
+    await new Promise((resolve) => records.hostLeases.at(-1).signal.addEventListener('abort', resolve, { once: true }));
+    throw Object.assign(new Error('TEST the provider stopped with the host'), { code: 'aborted' });
+  } });
+  const host = await f.start({ demDeliveryContext: provider(true) }), client = await f.buyerFor(host);
+  const issued = await client.challenge(JOB);
+  const signed = await client.signContext(JOB, issued.body.sessionNonce), request = client.post(PATHS.context, signed);
+  await Promise.race([parked.promise, request.then((ended) => { throw new Error(`TEST the request ended first: ${ended.status} ${ended.text}`); })]);
+  const closed = await host.close({ deadlineMs: 60_000 });
+  const timers = [], setIntervalReal = globalThis.setInterval;
+  const restart = async (changes = {}) => {
+    t.mock.method(globalThis, 'setInterval', (callback, ms, ...rest) => { timers.push({ callback, ms }); return setIntervalReal(callback, ms, ...rest); });
+    const started = await f.start({ demDeliveryContext: provider(false), ...changes });
+    return { host: started, sweep: async () => { timers.findLast(({ ms }) => ms === SWEEP_INTERVAL_MS).callback(); for (let turn = 0; turn < 20; turn++) await flush(); } };
+  };
+  return { f, closed, signed, answer: await request, applied, restart, rows: () => storeRows(f, 'SELECT state FROM kit_reservations'), state: () => storeRows(f, ADMISSION_STATE, JOB)[0]?.state };
+}
+
+test('a context request whose provider applied its write and parks cooperatively is aborted by a deadline close and answered uncertain; after one restart its row keeps its hold and the startup sweep, the first sweep and a sweep after the wire lease lapsed apply no second effect', async (t) => {
+  const w = await contextAbortedMidEffect(t);
+  assert.deepEqual(w.closed, { settled: true }, 'the close aborts the parked provider and settles before its deadline');
+  assert.deepEqual([w.answer.status, w.answer.signed, w.answer.body.error], [503, true, 'operation_uncertain'], `the aborted request is answered uncertain: ${w.answer.text}`);
+  assert.equal(events.at(-1), 'release:state-lock', 'the lock is released last');
+  assert.deepEqual([w.applied.length, w.state(), w.rows()], [1, 'compensating', [{ state: 'new' }]], 'the effect was applied once and its row keeps the hold');
+  const restarted = await w.restart(), resend = async () => {
+    const answer = await (await w.f.buyerFor(restarted.host)).post(PATHS.context, w.signed);
+    return [answer.status, answer.signed, answer.body.error];
+  };
+  assert.deepEqual([w.applied.length, w.state()], [1, 'compensating'], 'the startup sweep applies no second effect and releases nothing it cannot prove');
+  // The host reads its authority from the job's own row, which the aborted request ended, so the same signed request is refused (the base's answer).
+  assert.deepEqual(await resend(), [500, false, 'tp1_participant_profile_mismatch'], 'the same signed request, resent before the wire lease lapsed, is refused');
+  await restarted.sweep();
+  assert.deepEqual([w.applied.length, w.state(), w.rows()], [1, 'compensating', [{ state: 'new' }]], 'the first sweep after the restart');
+  w.f.advance(WIRE_LEASE_MS);
+  await restarted.sweep();
+  assert.deepEqual([w.applied.length, w.state(), w.rows()], [1, 'compensating', [{ state: 'new' }]], 'a sweep once the wire lease has lapsed keeps the hold and applies no second effect');
+  assert.deepEqual(await resend(), [500, false, 'tp1_participant_profile_mismatch'], 'and so is the same signed request resent after it lapsed');
+  assert.deepEqual([w.applied.length, w.state()], [1, 'compensating'], 'neither resend applied a second effect');
+});
+
+test('a native readback the sweep parked cooperatively is aborted through the lease signal by close({ deadlineMs }), which settles before its deadline, counts the readback uncertain, keeps the row\'s hold and releases the lock last', async (t) => {
+  const w = await contextAbortedMidEffect(t), anchor = w.f.native, parked = deferred();
+  let parking = false, aborted = 0;
+  const artifactAnchor = Object.freeze({ ...anchor, readRetained: async (query, options) => {
+    if (!parking) return anchor.readRetained(query, options);
+    parked.resolve();
+    await new Promise((resolve) => { if (options.signal.aborted) resolve(); else options.signal.addEventListener('abort', resolve, { once: true }); });
+    aborted++;
+    throw new Error('TEST the readback was stopped');
+  } });
+  const restarted = await w.restart({ artifactAnchor });
+  parking = true;
+  const sweeping = restarted.sweep();
+  await parked.promise;
+  const applied = w.applied.length;
+  assert.deepEqual(await restarted.host.close({ deadlineMs: 60_000 }), { settled: true }, 'the close aborts the parked readback and settles before its deadline');
+  await sweeping;
+  assert.ok(aborted >= 1, 'the readback was told to stop through the lease signal');
+  assert.deepEqual([w.applied.length - applied, w.state(), w.rows()], [0, 'compensating', [{ state: 'new' }]], 'the uncertain readback proves nothing, so the row keeps its hold and nothing is applied');
+  assert.equal(events.at(-1), 'release:state-lock', 'the lock is released last');
+  assert.equal(lockPresent(w.f.dataDirectory), false);
+});
+
+test('a close, with or without a deadline, ends the wallet session\'s approval waits and stops the sweep before it awaits anything, ahead of the listener and the gate; a drain alone ends no approval wait', async (t) => {
+  const f = await spiedHostFixture(t);
+  const phasesOver = async (order) => {
+    const gate = createHostEffectGate(() => false), lock = await acquireSellerStateLock(f.dataDirectory);
+    const phases = createHostPhases({ dataDirectory: f.dataDirectory, gate, writers: createOwnedWork() });
+    phases.own(createHostOwnership(lock));
+    const host = phases.serve({ markDraining: async () => {}, endApprovalWaits: () => order.push('approvals'), endUnstarted: () => order.push('unstarted'), endIdle: () => {},
+      servingWindow: async () => {}, setClosingGate: () => order.push('window'), stopSweep: () => order.push('sweep'), stopAccepting: async () => { order.push('listener'); },
+      backgroundWork: async () => { order.push('host-work'); } });
+    return { host, gate };
+  };
+  for (const options of [undefined, { deadlineMs: 1000 }]) {
+    const order = [], { host, gate } = await phasesOver(order);
+    const closing = host.close(options);
+    assert.deepEqual(order.slice(0, 2), ['approvals', 'sweep'], `${JSON.stringify(options)}: both ran first, inside the call, before anything was awaited`);
+    await closing;
+    assert.ok(order.indexOf('approvals') < order.indexOf('listener') && order.includes('host-work'), `${JSON.stringify(options)}: the approvals ended before the listener stopped`);
+    assert.throws(() => gate.assertLocalEffectAdmission(), { code: 'seller_stopped', reason: HOST_CLOSED });
+  }
+  const order = [], { host } = await phasesOver(order);
+  await host.drain();
+  assert.deepEqual(order, ['unstarted'], 'a drain ends connections that owe nothing and no approval wait');
+  assert.equal(await host.close(), undefined);
+});
+
+test('a deadline close closes the request gate and the effect gate before discovery is signed again', async (t) => {
+  const f = await spiedHostFixture(t), gate = createHostEffectGate(() => false), signed = deferred();
+  const phases = createHostPhases({ dataDirectory: f.dataDirectory, gate, writers: createOwnedWork() });
+  phases.own(createHostOwnership(await acquireSellerStateLock(f.dataDirectory)));
+  let requestGate = 'open', signing = 0;
+  const host = phases.serve({ markDraining: () => { signing += 1; return signed.promise; }, endApprovalWaits: () => {}, endUnstarted: () => {}, endIdle: () => {},
+    servingWindow: async () => {}, setClosingGate: () => { requestGate = 'closed'; }, stopSweep: () => {}, stopAccepting: async () => {}, backgroundWork: async () => {} });
+  const closing = host.close({ deadlineMs: 5000 });
+  assert.equal(requestGate, 'closed', 'the request gate closed inside the call, before anything was awaited');
+  assert.throws(() => gate.assertLocalEffectAdmission(), hostClosed, 'the effect gate closed inside the call, before anything was awaited');
+  await until(() => signing === 1);
+  assert.equal(await settlesWithin(closing, 50), false, 'the close waits while discovery is signed again');
+  assert.equal(await gate.stopCheck(), true, 'the effect gate stays closed meanwhile');
+  signed.resolve();
+  assert.deepEqual(await closing, { settled: true });
+});
+
+test('a failed approver release is retried for the same held attempt and leaves exactly one terminal record', async (t) => {
+  const a = await approverHost(t);
+  assert.equal((await a.approve.decide(vetRequest())).outcome, 'held');
+  const restore = failingAppend(t);
+  const outcome = await a.host.close({ deadlineMs: 60_000 });
+  restore();
+  assert.equal(outcome.settled, false, 'close is unsettled');
+  assert.equal(outcome.cause?.code, 'EIO', "with the release's own error");
+  assert.equal((await a.openAttempts()).length, 1, 'the attempt is still held');
+  assert.ok(lockPresent(a.f.dataDirectory), 'and the lock is kept');
+  assert.ok(lockedOut(await failureOf(a.f.start())), 'a second start is refused');
+  await a.approve.stop();
+  assert.equal((await a.openAttempts()).length, 0, 'the retried stop releases it');
+  assert.deepEqual(await a.attemptReasons(), ['operator-released'], 'with exactly one terminal record for the attempt');
+  const lines = (await readFile(a.evidencePath, 'utf8')).split('\n').length;
+  await a.approve.stop();
+  assert.equal((await readFile(a.evidencePath, 'utf8')).split('\n').length, lines, 'a further stop writes nothing');
+});
+
+test('a reservation settled after the approvers stopped is still recorded, and a release that fails leaves close unsettled with the attempt held and the lock kept', async (t) => {
+  const paid = await approverHost(t, paidPurchase), request = payDem();
+  assert.equal(await paid.approve.prepare(request), true, 'a sign line is open');
+  assert.deepEqual(await paid.host.close({ deadlineMs: 60_000 }), { settled: true });
+  assert.equal((await paid.openSignRows()).length, 1, 'the approvers stopped with the sign line still open');
+  await paid.approve.settle(request, 'spent');
+  assert.equal((await paid.openSignRows()).length, 0, 'the settlement after the stop is recorded');
+  assert.equal((await paid.ledger()).rows.find((row) => row.signAuthorized).outcome, 'spent');
+  // A release that fails at close leaves it unsettled with the attempt held and the lock kept; a later settlement still ends the attempt.
+  const held = await approverHost(t), heldRequest = vetRequest();
+  assert.equal((await held.approve.decide(heldRequest)).outcome, 'held');
+  const restore = failingAppend(t);
+  const outcome = await held.host.close({ deadlineMs: 60_000 });
+  restore();
+  assert.deepEqual([outcome.settled, outcome.cause?.code], [false, 'EIO']);
+  assert.equal((await held.openAttempts()).length, 1, 'the attempt stays held');
+  assert.ok(lockPresent(held.f.dataDirectory), 'and the lock is kept');
+  await held.approve.settle(heldRequest, 'released');
+  assert.equal((await held.openAttempts()).length, 0, 'a late settlement ends it');
 });
