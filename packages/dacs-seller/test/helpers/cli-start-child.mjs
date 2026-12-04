@@ -156,9 +156,10 @@ function streamText(stream, ended) {
  * Returns `{ pid, stdout, stderr, signal(name), exited, records(), recordsOf(event), recorded(event, count), host(), buyer({ pin }) }`:
  * both streams as `{ text, written(pattern) }`; `exited` resolves `{ code, signal }`; `records()` lists the hook's records,
  * `recordsOf(event)` those of one event and `recorded(event, count)` resolves the count-th of that event (the first by default)
- * or undefined once the child ended without it; `host()` resolves the listening child's `{ url, publicOrigin }` once its /ready
- * answers 200, and rejects when it ended without listening; `buyer()` resolves a context buyer (host-context-client.mjs) of the listening child, whose requests name `pin`
- * (the world's Listing pin by default). A child still running after the test is killed.
+ * or undefined once the child ended without it; `host({ ready })` resolves the listening child's `{ url, publicOrigin }` once its
+ * /ready answers 200 (at once when it listens, with `ready: false`), and rejects when it ended without listening; `buyer({ pin,
+ * ready })` resolves a context buyer (host-context-client.mjs) of that listening child, whose requests name `pin` (the world's
+ * Listing pin by default). A child still running after the test is killed.
  */
 export function runStartChild(world, { kit = world.kit, dataDirectory = world.dataDirectory, nowMs = T0, failures = [] } = {}) {
   const { t } = world;
@@ -174,15 +175,15 @@ export function runStartChild(world, { kit = world.kit, dataDirectory = world.da
   const recordsOf = (event) => records().filter((entry) => entry.event === event);
   const recorded = async (event, count = 1) => { await until(() => ended || recordsOf(event).length >= count); return recordsOf(event)[count - 1]; };
   const stdout = streamText(child.stdout, () => ended), stderr = streamText(child.stderr, () => ended);
-  const host = async () => {
+  const host = async ({ ready = true } = {}) => {
     await stdout.written(/^public origin: /m);
     const url = stdout.text.match(/^listening: (\S+)$/m)?.[1];
     if (url === undefined) throw new Error(`TEST the start child did not listen: ${stderr.text}`);
     const listening = { url, publicOrigin: world.config.publicOrigin };
-    while (!ended && await readyStatus(listening) !== READY);
+    while (ready && !ended && await readyStatus(listening) !== READY);
     return listening;
   };
-  const buyer = async ({ pin = listingPin(world.listing) } = {}) => hostBuyer({ ...await host(), listingPin: pin }, world.listing,
+  const buyer = async ({ pin = listingPin(world.listing), ready = true } = {}) => hostBuyer({ ...await host({ ready }), listingPin: pin }, world.listing,
     { buyer: fixtureBuyer, seller: world.signer, clock: () => T0 });
   return { pid: child.pid, stdout, stderr, signal: (name) => child.kill(name), exited, records, recordsOf, recorded, host, buyer };
 }

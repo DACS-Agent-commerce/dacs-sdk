@@ -14,7 +14,7 @@ import { assertWithheld, listingResumeWorld, settled } from './helpers/seller-wi
 import { T0 } from './helpers/seller-node-wallet-world.mjs';
 
 // Imported after the world helpers, which install the client's purchase-admission hook before any client module loads.
-const { openApprovalChannel, serveApprovalAborts } = await import('../src/cli/approval-channel.mjs');
+const { openApprovalChannel } = await import('../src/cli/approval-channel.mjs');
 const { APPROVAL_ASK_MAX_LIFETIME_MS, APPROVAL_DECISION_TTL_MS, abortRecord, approvalPaths, decisionRecord } = await import('../src/cli/approval-files.mjs');
 const { createOperatorAbort } = await import('../src/dacs/operator-abort.mjs');
 const { contextWireWorld, JOB } = await import('./helpers/context-wire-world.mjs');
@@ -22,7 +22,7 @@ const { REPORT_DIRECTORY_MAX_ENTRIES } = await import('../src/cli/report-limits.
 const { currentCreateOperation, runAheadApproval, runAheadOperation, runCreateOperation } = await import('../src/devnet-demo/create-operation.mjs');
 const { currentAuthorizationFor } = await import('../src/devnet-demo/create-pass.mjs');
 const { OPERATOR_CLOSING } = await import('../src/devnet-demo/operator-approval.mjs');
-const { channelWorld, jobOperation, privateDirectory, until, watched } = await import('./helpers/approval-channel-world.mjs');
+const { abortPath, abortServer, channelWorld, jobOperation, privateDirectory, requestAbort, until, watched } = await import('./helpers/approval-channel-world.mjs');
 const { JOBS, requestFor } = await import('./helpers/d5-policy-fixtures.mjs');
 const { anchorFixture } = await import('./helpers/anchor-isolated-fixture.mjs');
 const { fixtureListing } = await import('./fixtures/listings.mjs');
@@ -51,24 +51,6 @@ async function approveAsk(world, ask) {
   return ask.answer;
 }
 const decisionFile = (world, approvalId) => join(world.paths.decisions, `${approvalId}.json`);
-
-// The abort server over `dataDirectory`'s aborts/ (created here) with a poll timer the test ticks. Each compensation call is
-// counted in `calls` and answered by `answer(jobId)`. Returns `{ served, calls, tick() }`; `tick()` resolves once its pass settled.
-function abortServer(t, dataDirectory, answer = async () => ({ code: 'unknown_job' })) {
-  mkdirSync(approvalPaths(dataDirectory).aborts, { recursive: true, mode: 0o700 });
-  const calls = [], stopping = new AbortController(), timer = { ticks: [], every(ms, run) { this.ticks.push(run); return () => {}; } };
-  const served = serveApprovalAborts({ dataDirectory, signal: stopping.signal, timer,
-    requestCompensation: async (jobId, options) => { calls.push({ jobId, options }); return answer(jobId); } });
-  served.initial.catch(() => {});
-  t.after(() => { stopping.abort(); return served.closed; });
-  return { served, calls, tick: () => timer.ticks.at(-1)() };
-}
-const abortPath = (dataDirectory, name) => join(approvalPaths(dataDirectory).aborts, name);
-// Writes an abort request file `name` (the job's own name by default) holding `record` (the job's abort record by default).
-function requestAbort(dataDirectory, jobId, { name = `${jobId}.json`, record = abortRecord(jobId, T0) } = {}) {
-  mkdirSync(approvalPaths(dataDirectory).aborts, { recursive: true, mode: 0o700 });
-  writeFileSync(abortPath(dataDirectory, name), JSON.stringify(record));
-}
 
 test('a decision for another approvalId or hash, an expired decision, a decision with an over-long or non-positive lifetime, an unsafe timestamp or a malformed or oversized file signs nothing', async (t) => {
   const world = await channelWorld(t);
@@ -281,7 +263,7 @@ test('many closed decision files and many abort files are read only up to REPORT
 test('the abort pass ignores an abort file whose name or record is not canonical, leaves it in place and calls no compensation', async (t) => {
   const directory = privateDirectory(t);
   const ignored = [
-    ['not-a-job.json', abortRecord(JOBS[0], T0)],
+    ['not-a-job.json', abortRecord('not-a-job', T0)],
     [`${JOBS[1]}.json`, abortRecord(JOBS[2], T0)],
     [`${JOBS[3]}.json`, { ...abortRecord(JOBS[3], T0), note: 'TEST' }],
     [`${JOBS[4]}.json`, abortRecord(JOBS[4], -1)],
