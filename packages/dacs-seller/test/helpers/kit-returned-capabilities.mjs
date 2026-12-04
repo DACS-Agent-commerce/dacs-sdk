@@ -118,7 +118,7 @@ const journalOptions = (directory, name) => ({ path: join(directory, name), sign
  * A builder answers the capability its constructor returned.
  */
 // A hold over an approval attempt that recorded no request, with a stop check that answers false.
-const UNUSED_HOLD = Object.freeze({ requestText: '{"method":"sendTransaction"}', attempt: Object.freeze({ requests: [] }), stopped: () => false, settle: async () => {} });
+const UNUSED_HOLD = Object.freeze({ requestText: '{"method":"sendTransaction"}', attempt: Object.freeze({ requests: [] }), stopped: () => false, settle: async () => {}, settleSent: async () => {} });
 // A parsed seller.json complete for `start`, over `dataDirectory`.
 const startConfig = (dataDirectory) => parseSellerConfig(Buffer.from(JSON.stringify({ ...completeConfig(dataDirectory),
   enrollmentAttestationKey: trustedNodeFor(testOnlyNodeKey()).publicKey, receiptFeeCeilings: { payFeeCeilingOs: '1', anchorFeeCeilingOs: '1' } })));

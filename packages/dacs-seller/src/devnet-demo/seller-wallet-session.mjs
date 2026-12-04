@@ -87,7 +87,7 @@ function composeSellerArtifactAnchor({ session, signer, buyerAccess, clock, bind
     ? () => approve.approvedCreateRequests({ seller: signer.claim, address: session.address, sourceBinding: session.transport.transportBinding }) : null;
   return createDevnetDemoArtifactAnchor({ sourceCapability: session.transport, journal: session.artifactJournal, walletFactory: session.walletFactory,
     network: session.transport.pins.network, signer, buyerAccess, now: () => clock.now(), vetMode: VET_MODE, binding, observeIdentity, runCreate, stopped, qualify, withheldReopen,
-    approvedCreateRequests });
+    approvedCreateRequests, reconcileApprovals: approve?.reconcile });
 }
 
 // The session's payment-evidence journal, which signs and sends only in runCreate passes and asks its approvals before them,
@@ -257,6 +257,7 @@ export function createSellerWalletSession(options) {
         evidence = composeSellerPaymentEvidence({ runCreate, wallet, dataDirectory, clock, binding, observeIdentity: observeConnectionIdentity });
         const composedAnchor = composeSellerArtifactAnchor({ session: finalized, signer, buyerAccess, clock, binding, observeIdentity: observeConnectionIdentity, runCreate, stopped, qualify: wallet.qualify,
           withheldReopen: wallet.withheldReopen, approve });
+        await composedAnchor.reconcileApprovals();
         const composed = withPaymentEvidence(finalized, evidence);
         anchor = composedAnchor;
         finalizedRunCreate = runCreate;

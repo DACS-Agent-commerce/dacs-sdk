@@ -123,6 +123,13 @@ test('start refuses an incomplete seller.json, a missing key and a key whose cla
   assert.deepEqual(await dispatchStart(t, world), { status: 1, stdout: '', stderr: '{"code":"seller_config_incomplete","field":"enrollmentAttestationKey"}\n' });
   assert.equal(startEvidence.builds.length, builds, 'the factory never ran: no key read');
   assert.equal(existsSync(lockPath(world)), false);
+
+  const loads = startEvidence.loads.length;
+  rewriteConfig(world, (config) => ({ ...config, publicOrigin: null }));
+  assert.deepEqual(await dispatchStart(t, world), { status: 1, stdout: '', stderr: '{"code":"seller_config_incomplete","field":"publicOrigin"}\n' });
+  assert.equal(startEvidence.loads.length, loads, 'start refused the unset operator field itself, before it read the packaged evidence');
+  assert.equal(startEvidence.builds.length, builds, 'the factory never ran');
+  assert.equal(existsSync(lockPath(world)), false);
   writeConfig(world.dataDirectory, world.config);
 
   const keyFile = join(world.dataDirectory, SELLER_KEY_FILE);
