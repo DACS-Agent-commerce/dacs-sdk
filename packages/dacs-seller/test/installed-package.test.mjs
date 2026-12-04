@@ -326,7 +326,8 @@ test('the README run\'s host capture finds each of its edits once in the shipped
   await hook.initialize({ hostUrl });
   const served = await hook.load(hostUrl, {}, async () => ({ source: readFileSync(hostPath, 'utf8') }));
   assert.match(served.source, /hostStartCalls \?\?= \[\]\)\.push\(true\)/);
-  assert.match(served.source, /hostFactoryLeases \?\?= \[\]\)\.push\(lease\);\s+const result = await buildCapabilities\(lease\);\s+\(globalThis\.hostFactoryResults \?\?= \[\]\)\.push\(result\)/);
+  assert.equal(served.source.split('hostCapture(admitStartOptions(options))').length, 2, 'the admitted options pass through the capture wrapper once');
+  assert.match(served.source, /hostFactoryLeases \?\?= \[\]\)\.push\(lease\);\s+return Promise\.resolve\(factory\(lease\)\)\.then\(\(result\) => \{\s+\(globalThis\.hostFactoryResults \?\?= \[\]\)\.push\(result\)/);
 });
 
 // Beyond the title's claims, the run also asks the lease's admission readers, which the example's buyerAccess is built from, and that buyerAccess, about a job with no admission.
