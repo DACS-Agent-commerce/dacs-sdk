@@ -3,7 +3,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { sha256Hex } from '@kynesyslabs/dacs';
-import { commitmentFixture } from '../../packages/dacs-seller/test/helpers/commitment-fixture.mjs';
+import { commitmentFixture, paymentEvidenceFor, withoutPaymentEvidence } from '../../packages/dacs-seller/test/helpers/commitment-fixture.mjs';
 import { NOW, buyer, seller } from '../../packages/dacs-seller/test/helpers/protocol-fixture.mjs';
 import { hostAuthority } from '../../packages/dacs-seller/test/helpers/kit-wallet-session.mjs';
 import { KIT_TP1_VET_MODE, startSellerHost } from '../../packages/dacs-seller/src/host.mjs';
@@ -12,7 +12,11 @@ import { fetchAsHost, proxyListener } from '../../packages/dacs-seller/test/help
 import { createSellerTransportClientAuth } from '../../packages/dacs-client/test/helpers/legacy-seller-client-auth.mjs';
 import { SELLER_TRANSPORT_HEADER } from '../../packages/dacs-client/test/helpers/old-seller-transport.mjs';
 
-/** Starts the kit's composed host over the kit's fixture capabilities, with `changes` replacing host options; both are released when the test ends, whether it passes or fails. */
+/**
+ * Starts the kit's composed host over the kit's fixture capabilities in the factory form: a `dataDirectory` in `changes` replaces the
+ * top-level one, every other member of `changes` replaces a member of the factory's result, and the factory opens the wallet-session port
+ * and the payment-evidence journal under the host's lease. Both are released when the test ends, whether it passes or fails.
+ */
 export async function composedKitHost(t, changes = {}) {
   const fixture = await commitmentFixture(t, { vetMode: KIT_TP1_VET_MODE, publicEndpoint: FIXTURE_ENDPOINT });
   const dataDirectory = await mkdtemp(join(tmpdir(), 'TEST-kit-client-host-'));
@@ -20,7 +24,9 @@ export async function composedKitHost(t, changes = {}) {
   const config = { ...fixture.config };
   const { nativeArtifactAnchor } = config;
   for (const key of ['durableDirectory', 'commitOnSignature', 'nativeArtifactAnchor', 'challengeLedger', 'vetMode']) delete config[key];
-  const host = await startSellerHost({ ...config, artifactAnchor: nativeArtifactAnchor, dataDirectory, ...hostAuthority(), listener: proxyListener(), ...changes });
+  const { dataDirectory: directory = dataDirectory, ...members } = changes;
+  const host = await startSellerHost({ dataDirectory: directory, buildCapabilities: async (lease) => ({ ...withoutPaymentEvidence(config), ...paymentEvidenceFor(lease),
+    artifactAnchor: nativeArtifactAnchor, ...hostAuthority(), listener: proxyListener(), ...members }) });
   t.after(async () => { await host.close(); await rm(dataDirectory, { recursive: true, force: true }); });
   return { fixture, host, dataDirectory };
 }

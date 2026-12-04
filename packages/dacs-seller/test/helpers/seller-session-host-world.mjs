@@ -595,19 +595,25 @@ async function jobDriver({ host, listing, signer, now, port, anchored, payments,
  * the policy double, `anchored` is the buyer's anchored Agreements, `railAuthority` the host's rail authority and `paid` (paidState())
  * the buyer's transfers and commitment evidence, each kept by a caller that restarts the host. `vetResume: true` composes the context
  * capability with the provider's withheldVet and resumeWithheldVet; a function `(provider) => resumeWithheldVet` composes that member
- * as the function returns it. The host's own errors pass through unchanged. `t.after`
- * un-parks every hold (failing the test when a CREATE released with a refusal was sent), closes the host, the Vet store, the port
- * and the node watch, also after a start that failed, and then holds the client's purchases again.
+ * as the function returns it. `beforeProvider({ lease, port, vetStore })`, when given, is awaited inside the host's capability
+ * factory once the port and the Vet store are open and registered, just before the context provider is made. The host's own
+ * errors pass through unchanged. `onLease({ lease, startAnother })` is awaited first inside the factory, before the port opens, and
+ * `onPortOpen({ lease, port, startAnother })` right after the port is open and registered. `startAnother()` starts one more host
+ * over the same directory through the same factory and resolves that host, whose factory opens its own port (and which the world's
+ * close() closes); `stopHost()` closes the host the world started and resolves once it has. The port and the Vet store open only inside the factory, after the host holds the state lock,
+ * and are closed by the host (the port by a registered fallback until the factory returns it). `t.after` un-parks every hold
+ * (failing the test when a CREATE released with a refusal was sent), closes the host and the node watch, and then holds the
+ * client's purchases again.
  */
 export async function createSellerSessionHostWorld(t, { now = () => T0, node = replayNode(), readDeploymentEvidence, trace = true, afterPaymentObservation = null,
-  receiptFeeCeilings = HOST_RECEIPT_FEE_CEILINGS, movingPortClock = false, files = null, approval = null, anchored = new Map(), railAuthority = railSteward().railAuthority(), paid = paidState(), vetResume = false } = {}) {
+  receiptFeeCeilings = HOST_RECEIPT_FEE_CEILINGS, movingPortClock = false, files = null, approval = null, anchored = new Map(), railAuthority = railSteward().railAuthority(), paid = paidState(), vetResume = false,
+  beforeProvider = null, onLease = null, onPortOpen = null } = {}) {
   const publishTrace = trace === true ? createPublishTrace() : trace;
-  let host = null, port = null, vetStore = null, holds = null, addresses = null, replies = null, unwatch = () => {}, unregisterPayments = () => {}, closing = null;
+  let host = null, port = null, opens = 0, others = [], holds = null, addresses = null, replies = null, unwatch = () => {}, unregisterPayments = () => {}, closing = null;
+  // The port and the Vet store belong to the host's lease: the host closes them, also after a start that failed.
   const close = () => closing ??= (async () => {
     try { holds?.endAll(); } finally {
-      try { await host?.close(); } finally {
-        try { vetStore?.close(); await port?.close(); } finally { replies?.restore(); addresses?.restore(); unregisterPayments(); unwatch(); setPurchaseAdmission('held'); }
-      }
+      try { await Promise.all([host, ...others].map((running) => running?.close())); } finally { replies?.restore(); addresses?.restore(); unregisterPayments(); unwatch(); setPurchaseAdmission('held'); }
     }
   })();
   // Registered before the directories, so it runs before they are removed.
@@ -629,23 +635,50 @@ export async function createSellerSessionHostWorld(t, { now = () => T0, node = r
   const options = await portOptions(node, async () => keyRecordBytes(), { approve: publishTrace.approval(chosen.approve), approvalMode: chosen.approvalMode, clock: movingPortClock ? { now } : { now: () => portNow }, readDeploymentEvidence,
     buyerAccess, participantImplementations, publications: publicationsWithEvidence(), journalMode });
   const { signer } = options;
-  port = createSellerWalletSession(options);
-  assert.ok(isSellerWalletSession(port), 'the host world starts the host over the registered production port');
   const sign = publishTrace.wrapSigner(signer.sign), effectRole = { claim: signer.claim, sign }, integritySigner = integrityRoleOf(effectRole);
   const deliverableProducer = createDevnetPurchasedReportProducer({ producer: signer.claim, produce: () => 'A report bought from the seller session host world.' });
   const listing = sellerListing(signer, deliverableProducer);
-  vetStore = openPartyVetStore({ path: join(vetDirectory, 'party-vet.sqlite'), mode: journalMode });
-  const provider = createDevnetDemoAgreementContextProvider({ anchor: port.artifactAnchor, wallet: { claim: signer.claim, signBytes: sign }, listing, store: vetStore,
-    runCreate: port.runCreate, buyerAccess, vetMode: KIT_TP1_VET_MODE, now, log: () => {} });
-  const demDeliveryContext = createDemDeliveryContext({ authority: CONTEXT_AUTHORITY, vetMode: provider.vetMode, resolveBuyer: provider.resolveBuyer, resolveSeller: provider.resolveSeller,
-    release: provider.release, recoverBuyer: provider.recoverBuyer, resumableBuyer: provider.resumableBuyer, bindRetainedScope: provider.bindRetainedScope,
-    ...(vetResume ? { withheldVet: provider.withheldVet, resumeWithheldVet: vetResume === true ? provider.resumeWithheldVet : vetResume(provider) } : {}) });
-  host = await startSellerHost({ walletSession: port, artifactAnchor: port.artifactAnchor, dataDirectory, listing, listener: proxyListener(),
-    signer: { ...effectRole, integritySigner, readOnlyAnswerSigner: readOnlyRoleOf(effectRole) },
-    buyerAccess, agreementAnchor: agreementReadback(anchored), deliverableProducer, demDeliveryContext, deliveryEvidenceEnabled: true,
-    nativeDemDelivery: createDevnetDemoDeliveryCapability({ authority: port.artifactAnchor.authority, anchor: port.artifactAnchor, deliveryEvidenceEnabled: true }),
-    railAuthority, sessionAdmission: listingAdmissionOver(port, now), participantImplementations, readCommitmentReceipt: port.readCommitmentReceipt,
-    receiptFeeCeilings, afterPaymentObservation, now });
+  // Runs once the host holds the state lock. The port and the Vet store open here and are registered with the lease. Until the
+  // factory returns the port, the registered fallback closes it; from the return on the host owns it, and the fallback does nothing.
+  const buildCapabilities = async (lease) => {
+    await onLease?.({ lease, startAnother });
+    // Every start after the first reopens the journals the first one made.
+    const opened = createSellerWalletSession(opens++ === 0 ? options : { ...options, journalMode: 'open' });
+    let handedOff = false, portClosing = null;
+    const closePort = () => portClosing ??= Promise.resolve().then(() => opened.close());
+    lease.register(() => (handedOff ? undefined : closePort()));
+    port = opened;
+    try {
+      assert.ok(isSellerWalletSession(opened), 'the host world starts the host over the registered production port');
+      await onPortOpen?.({ lease, port: opened, startAnother });
+      const vetStore = openPartyVetStore({ path: join(vetDirectory, 'party-vet.sqlite'), mode: opens === 1 ? journalMode : 'open' });
+      lease.register(() => vetStore.close());
+      await beforeProvider?.({ lease, port: opened, vetStore });
+      const provider = createDevnetDemoAgreementContextProvider({ anchor: opened.artifactAnchor, wallet: { claim: signer.claim, signBytes: sign }, listing, store: vetStore,
+        runCreate: opened.runCreate, buyerAccess, vetMode: KIT_TP1_VET_MODE, now, log: () => {} });
+      const demDeliveryContext = createDemDeliveryContext({ authority: CONTEXT_AUTHORITY, vetMode: provider.vetMode, resolveBuyer: provider.resolveBuyer, resolveSeller: provider.resolveSeller,
+        release: provider.release, recoverBuyer: provider.recoverBuyer, resumableBuyer: provider.resumableBuyer, bindRetainedScope: provider.bindRetainedScope,
+        ...(vetResume ? { withheldVet: provider.withheldVet, resumeWithheldVet: vetResume === true ? provider.resumeWithheldVet : vetResume(provider) } : {}) });
+      const capabilities = { walletSession: opened, artifactAnchor: opened.artifactAnchor, listing, listener: proxyListener(),
+        signer: { ...effectRole, integritySigner, readOnlyAnswerSigner: readOnlyRoleOf(effectRole) },
+        buyerAccess, agreementAnchor: agreementReadback(anchored), deliverableProducer, demDeliveryContext, deliveryEvidenceEnabled: true,
+        nativeDemDelivery: createDevnetDemoDeliveryCapability({ authority: opened.artifactAnchor.authority, anchor: opened.artifactAnchor, deliveryEvidenceEnabled: true }),
+        railAuthority, sessionAdmission: listingAdmissionOver(opened, now), participantImplementations, readCommitmentReceipt: opened.readCommitmentReceipt,
+        receiptFeeCeilings, afterPaymentObservation, now };
+      handedOff = true;
+      return capabilities;
+    } catch (error) {
+      // A failed close is the registered fallback's to report; the construction error stays the start's.
+      await closePort().catch(() => {});
+      throw error;
+    }
+  };
+  const startAnother = async () => {
+    const another = await startSellerHost({ dataDirectory, buildCapabilities });
+    others.push(another);
+    return another;
+  };
+  host = await startSellerHost({ dataDirectory, buildCapabilities });
   holds = authorityHolds({ addresses, trace: publishTrace, replies });
   const driverInputs = { host, listing, signer, now, port, anchored, payments, addresses, evidence: paid.evidence };
   // The buyer's jobs; renewBuyer() starts them again, with a fresh discovery proof, once the test clock has moved on.
@@ -654,7 +687,7 @@ export async function createSellerSessionHostWorld(t, { now = () => T0, node = r
     reservationCount: (jobId) => countReservations(dataDirectory, jobId),
     payShared: (jobs) => driver.payShared(jobs), job: { runTo: (lane, options) => driver.runTo(lane, options), repeatCommit: (jobId) => driver.repeatCommit(jobId) },
     secondJob: () => driver.secondJob(),
-    holdAuthority: holds.holdAuthority, authorityCalibration: holds.authorityCalibration, addReply: (reply) => replies.add(reply, { first: true }), close,
+    stopHost: () => host.close(), startAnother, holdAuthority: holds.holdAuthority, authorityCalibration: holds.authorityCalibration, addReply: (reply) => replies.add(reply, { first: true }), close,
     get driver() { return driver.buyer; }, renewBuyer: async () => { driver = await jobDriver(driverInputs); }, url: host.url, listing,
     replaceJobOwner: async (jobId) => { replaceJobOwner(dataDirectory, jobId); },
     replaceSignedJobRevision: async (jobId, lane) => replaceSignedJobRevision({ dataDirectory, seller: signer.claim, integritySigner }, jobId, lane),

@@ -307,11 +307,11 @@ export async function paymentEvidenceHostWorld(t, { approvalMode = 'policy', pur
       return currentPort;
     };
     let addedOnce = {};
-    // A host that refuses to start leaves its new port to the world, which closes it.
-    const startWithPort = async (options) => {
+    // The host closes the port it was handed, and the fixture's lease registration closes it when the factory fails first.
+    const startWithPort = async ({ dataDirectory, buildCapabilities }) => {
       const added = addedOnce;
       addedOnce = {};
-      try { return await startHost({ ...options, afterPaymentObservation: hostCallback(), ...added }); } catch (error) { await options.walletSession.close(); throw error; }
+      return startHost({ dataDirectory, buildCapabilities: async (lease) => ({ ...(await buildCapabilities(lease)), afterPaymentObservation: hostCallback(), ...added }) });
     };
     const walletSession = { signer, roles, open, startHost: startWithPort, pay: liveRun ? liveRun.pay : transfers.pay, buyer: liveRun?.buyer ?? null };
     // A live node checks request stamps against real time, so a live world's clock ticks from the run's start.

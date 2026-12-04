@@ -43,12 +43,18 @@ async function sellerProviderHost(t) {
   t.after(async () => { for (const store of stores) store.close(); await rm(directory, { recursive: true, force: true }); });
   const sellerAnchor = { ...anchor, publish: async (input) => { host.published++; return anchor.publish(input); } };
   host.vetWrites = () => host.published;
-  host.start = async (options) => {
+  // The fixture's start is in the factory form: this host's factory runs the fixture's factory under the host's lease, then
+  // replaces its wallet session, enrollment and DEM context with this test's own.
+  host.start = async ({ dataDirectory, buildCapabilities }) => startSellerHost({ dataDirectory, buildCapabilities: async (lease) => {
+    const members = await buildCapabilities(lease);
+    // The host owns only the port it is returned, so the fixture's superseded one is closed here.
+    await members.walletSession.close?.();
     const finalized = {};
     const { walletSession } = testWalletSession({ finalize: async (input) => { Object.assign(finalized, input); return { close: async () => {} }; } });
     const store = openPartyVetStore({ path: join(directory, 'party.sqlite'), mode: stores.length ? 'open' : 'create' });
     stores.push(store);
-    host.provider = createDevnetDemoAgreementContextProvider({ anchor: sellerAnchor, vetMode: KIT_TP1_VET_MODE, listing: options.listing, store, log: () => {}, now: () => Date.now(),
+    lease.register(() => store.close());
+    host.provider = createDevnetDemoAgreementContextProvider({ anchor: sellerAnchor, vetMode: KIT_TP1_VET_MODE, listing: members.listing, store, log: () => {}, now: () => Date.now(),
       wallet: { claim: seller.claim, signBytes: async (bytes) => seller.signBytes(bytes) },
       runCreate: lateSellerCreatePass(() => createSellerCreatePass({ effectBoundary: finalized.effectBoundary, session: TEST_PASS_SESSION, stopped: () => finalized.stopped(),
         feeCeilingOs: finalized.feeCeilingOs, clock: { now: () => Date.now() } }).runCreate),
@@ -57,8 +63,8 @@ async function sellerProviderHost(t) {
     const { provider } = host;
     const demDeliveryContext = sellerContext.createDemDeliveryContext({ authority: 'TEST-route-caller-seller', vetMode: provider.vetMode, resolveSeller: provider.resolveSeller,
       release: provider.release, resolveBuyer: provider.resolveBuyer, recoverBuyer: provider.recoverBuyer, resumableBuyer: provider.resumableBuyer, bindRetainedScope: provider.bindRetainedScope });
-    return startSellerHost({ ...options, walletSession, participantImplementations: enrollment(), demDeliveryContext });
-  };
+    return { ...members, walletSession, participantImplementations: enrollment(), demDeliveryContext };
+  } });
   return host;
 }
 

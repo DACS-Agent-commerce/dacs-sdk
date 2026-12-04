@@ -444,7 +444,7 @@
   },
   "packages/dacs-seller/test/helpers/installed-seller-host.mjs": {
     "no-unused-vars": {
-      "count": 6
+      "count": 3
     }
   },
   "packages/dacs-seller/test/helpers/proposal-admission-fixture.mjs": {

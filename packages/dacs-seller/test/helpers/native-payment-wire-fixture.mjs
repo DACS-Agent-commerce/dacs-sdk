@@ -113,8 +113,8 @@ let jobSequence = 0;
  *
  * With `walletSession` (`{ signer, roles, open, pay, startHost, buyer }`) the seller is the production wallet-session port: `signer`
  * is the port's key for the purchase side and `roles` that key's roles for the host. Each host start awaits `open({ buyerAccess, now,
- * hostAdvancedMs })` for a new port and starts the host with `startHost`, the port and its own artifact anchor, and no payment-evidence
- * pair, so the host takes the session's. The world then has no wallet journal or anchor of its own, `pay()` is `walletSession.pay`,
+ * hostAdvancedMs })` for a new port, inside the capability factory that it passes to `startHost({ dataDirectory, buildCapabilities })`;
+ * the capabilities carry the port and its own artifact anchor and no payment-evidence pair, so the host takes the session's. The world then has no wallet journal or anchor of its own, `pay()` is `walletSession.pay`,
  * and `lookupWith` throws. `buyer` (`{ claim, signBytes }`, optional) replaces the fixture's buyer key.
  */
 export async function nativePaymentWorld(t, worldOptions = {}) {
@@ -345,19 +345,23 @@ export async function nativePaymentWorld(t, worldOptions = {}) {
     agreementAnchor, deliverableProducer: produce, deliveryEvidenceEnabled: true, ...evidencePair(), demDeliveryContext,
     nativeDemDelivery: createDevnetDemoDeliveryCapability({ authority: AUTHORITY, anchor: { ...artifactAnchor, authority: AUTHORITY }, deliveryEvidenceEnabled: true }),
     railAuthority: rails.authority, sessionAdmission: admission.sessionAdmission, ...hostAuthority(), listener: proxyListener({ publicOrigin: listing.seller.publicEndpoint }), now: clock,
-    artifactAnchor: walletSession === null ? hostAnchor() : artifactAnchor, dataDirectory,
+    artifactAnchor: walletSession === null ? hostAnchor() : artifactAnchor,
     receiptFeeCeilings: RECEIPT_FEE_CEILINGS, ...(publishSignedCreates === undefined ? {} : { publishSignedCreates }),
     ...(afterPaymentObservation === null ? {} : { afterPaymentObservation }) });
-  // Over the production port each start opens a new port first; the host requires exactly that port's anchor.
+  // The host calls the factory once it holds the state lock, so the capabilities are built under it. Over the production port the
+  // factory opens a new port first, and the host requires exactly that port's anchor; the host owns the port once the factory returns it.
+  const buildCapabilities = async (lease) => {
+    if (walletSession === null) return capabilities();
+    const port = await walletSession.open({ buyerAccess, now: clock, hostAdvancedMs: () => advancedMs });
+    let handedOff = false;
+    lease.register(() => (handedOff ? undefined : port.close()));
+    artifactAnchor = port.artifactAnchor;
+    const built = { ...capabilities(), walletSession: port };
+    handedOff = true;
+    return built;
+  };
   const start = async () => {
-    if (walletSession !== null) {
-      const port = await walletSession.open({ buyerAccess, now: clock, hostAdvancedMs: () => advancedMs });
-      artifactAnchor = port.artifactAnchor;
-      const running = await walletSession.startHost({ ...capabilities(), walletSession: port });
-      hosts.push(running);
-      return running;
-    }
-    const running = await startSellerHost(capabilities());
+    const running = await (walletSession === null ? startSellerHost : walletSession.startHost)({ dataDirectory, buildCapabilities });
     hosts.push(running);
     return running;
   };

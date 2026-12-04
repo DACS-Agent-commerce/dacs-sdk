@@ -315,15 +315,18 @@ test('with the guard off, createSellerWalletSession and a constructed port\'s fi
   assert.deepEqual({ reads: world.node.calls.length - reads, keyLoads: world.keyLoads, entries: readdirSync(world.directory).sort() }, { reads: 0, keyLoads: 0, entries });
 });
 
-test('startSellerHost refuses a production port given with an artifactAnchor that is not the port\'s own with a TypeError before any node read, lock or file, and leaves the port unfinalized', async (t) => {
+// What a start refused after the state lock may leave: the lock's own holders entry and the factory's payment-evidence journal.
+const hostOwnEntries = (directory) => readdirSync(directory).filter((name) => !['holders', 'TEST-payment-evidence.sqlite'].includes(name));
+
+test('startSellerHost refuses a production port given with an artifactAnchor that is not the port\'s own with a TypeError before any node read or state of the host\'s own, closes the port unfinalized and releases the lock', async (t) => {
   const f = await contextHostFixture(t);
   const node = replayNode();
   let keyLoads = 0;
   const port = createSellerWalletSession(await portOptions(node, async () => { keyLoads += 1; return keyRecordBytes(); }));
   t.after(() => port.close());
   await assert.rejects(f.start({ walletSession: port }), (error) => error instanceof TypeError && /artifactAnchor must be walletSession\.artifactAnchor/.test(error.message));
-  assert.deepEqual({ calls: node.calls.length, keyLoads, entries: readdirSync(f.dataDirectory) }, { calls: 0, keyLoads: 0, entries: [] });
-  await assert.rejects(port.artifactAnchor.read({}), { code: 'wallet_session_not_finalized' }, 'the port was not finalized');
+  assert.deepEqual({ calls: node.calls.length, keyLoads, entries: hostOwnEntries(f.dataDirectory) }, { calls: 0, keyLoads: 0, entries: [] }, 'no node read, key load or state of the host\'s own, and the lock is released');
+  await assert.rejects(port.artifactAnchor.read({}), { code: 'wallet_session_closed' }, 'the host closed the port it was given, which no key load ever finalized');
 });
 
 test('startSellerHost finalizes the production port under the state lock and hands the agent the port\'s anchor: a Listing seller other than the port\'s key refuses startup at the agent\'s writer check, after which the session, the port and the lock are closed and the anchor refuses wallet_session_closed', async (t) => {
@@ -344,18 +347,23 @@ test('startSellerHost finalizes the production port under the state lock and han
   assert.throws(() => port.authority.claim(), { code: 'wallet_session_closed' });
 });
 
-test('with the production wallet session the host refuses operator-supplied payment-evidence options with a TypeError before the lock, admits them left out and finalizes the port under the lock, and with any other walletSession still requires both from one journal', async (t) => {
+test('with the production wallet session the host refuses operator-supplied payment-evidence options with a TypeError after the state lock, closes factory resources and releases the lock, admits them left out and finalizes the port under the lock, and with any other walletSession still requires both from one journal', async (t) => {
   const f = await contextHostFixture(t);
   const node = replayNode();
-  const port = createSellerWalletSession(await portOptions(node, async () => keyRecordBytes()));
-  t.after(() => port.close());
-  const production = { walletSession: port, artifactAnchor: port.artifactAnchor };
+  // Each production start gets its own port: the host closes the port it was given when it refuses the start.
+  const production = async () => {
+    const port = createSellerWalletSession(await portOptions(node, async () => keyRecordBytes()));
+    t.after(() => port.close());
+    return { walletSession: port, artifactAnchor: port.artifactAnchor };
+  };
   const productionRefusal = { name: 'TypeError', message: 'with the production walletSession, the payment-evidence journal is the session\'s: do not pass nativePaymentEvidence or reconcilePaymentEvidence' };
   for (const pair of [{ reconcilePaymentEvidence: undefined }, { nativePaymentEvidence: undefined }, {}]) {
-    await assert.rejects(f.start({ ...production, ...pair }), productionRefusal, `refused with ${JSON.stringify(Object.keys(pair))} left out`);
-    assert.deepEqual({ calls: node.calls.length, entries: readdirSync(f.dataDirectory) }, { calls: 0, entries: [] }, 'refused before any node read, the lock or a file');
+    const given = await production();
+    await assert.rejects(f.start({ ...given, ...pair }), productionRefusal, `refused with ${JSON.stringify(Object.keys(pair))} left out`);
+    assert.deepEqual({ calls: node.calls.length, entries: hostOwnEntries(f.dataDirectory) }, { calls: 0, entries: [] }, 'refused before any node read or state of the host\'s own, and the lock is released');
+    await assert.rejects(given.artifactAnchor.read({}), { code: 'wallet_session_closed' }, 'the host closed the port it was given');
   }
-  await assert.rejects(f.start({ walletSession: port }), /artifactAnchor must be walletSession\.artifactAnchor/, 'the anchor check stays first');
+  await assert.rejects(f.start({ walletSession: (await production()).walletSession }), /artifactAnchor must be walletSession\.artifactAnchor/, 'the anchor check stays first');
 
   await assert.rejects(f.start({ nativePaymentEvidence: undefined }), { name: 'TypeError', message: 'the seller host requires nativePaymentEvidence' });
   await assert.rejects(f.start({ reconcilePaymentEvidence: undefined }), { name: 'TypeError', message: 'the seller host requires reconcilePaymentEvidence' });
@@ -365,7 +373,7 @@ test('with the production wallet session the host refuses operator-supplied paym
 
   setPurchaseAdmission('testnet-tp1');
   t.after(() => setPurchaseAdmission('held'));
-  const refused = await refusalOf(f.start({ ...production, nativePaymentEvidence: undefined, reconcilePaymentEvidence: undefined }));
+  const refused = await refusalOf(f.start({ ...(await production()), nativePaymentEvidence: undefined, reconcilePaymentEvidence: undefined }));
   assert.match(refused?.message ?? '', /belongs to another seller/, `left out, the options pass and the agent's writer check refuses: ${refused?.stack}`);
   assert.ok(readdirSync(f.dataDirectory).includes(COMPOSITION_JOURNAL), 'finalize built the wallet under the lock');
 });

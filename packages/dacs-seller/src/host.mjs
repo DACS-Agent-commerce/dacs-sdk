@@ -9,7 +9,9 @@
 // the `Host` that origin names. No option other than `listener` and no environment
 // variable changes the mode.
 //
-// The host only composes package modules. The operator supplies the signer
+// The host only composes package modules. It takes the data directory's state
+// lock first, then calls the operator's capability factory, which opens its
+// journals and capabilities under that lock. The factory supplies the signer
 // (the seller key's signing roles: the agent signs its
 // effects with `sign` inside the host's effect boundary, its durable state
 // signs its journal with `integritySigner`, and discovery, read answers and
@@ -47,10 +49,10 @@
 // work can outlive its answer, so `close()` waits for it before it releases
 // the stores and the state lock. The host takes no policy hold for a context
 // step: it has no approval ledger.
-// Before it opens anything the host binds the SDK's approved TP-1 identity
-// record through its production authority reader over the operator's
+// After the lock and the factory, before any state of its own, the host binds the SDK's approved TP-1 identity
+// record through its production authority reader over the factory's
 // `walletSession` and `participantImplementations`; no option, environment
-// variable or file names a record. Under the state lock it checks the data
+// variable or file names a record. Then it checks the data
 // directory's format marker (kit-format.json), finalizes the wallet session with
 // its one effect boundary over <dataDirectory>/effects (with the production port,
 // createSellerWalletSession, `artifactAnchor` must be the port's own handle, which
@@ -65,7 +67,7 @@ import { randomBytes } from 'node:crypto';
 import { createServer as createHttpServer } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
 import { isIP } from 'node:net';
-import { isAbsolute, join } from 'node:path';
+import { join } from 'node:path';
 import { createSecureContext } from 'node:tls';
 import { SELLER_FULFILMENT_VET_MODES } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_PATHS, admitWireArtifact, isPublicEndpoint, completeWireEffect, inspectWireOperation, openWireRequestJournal } from '@kynesyslabs/dacs/wire';
@@ -79,6 +81,7 @@ import { addressForClaim } from './dacs/demos-claims.mjs';
 import { createExplicitResume } from './dacs/explicit-resume.mjs';
 import { createHostOwnership, hostStartUnsettled } from './dacs/host-ownership.mjs';
 import { openSellerStages } from './dacs/host-stages.mjs';
+import { admitCapabilityNames, admitStartOptions, productionPaymentPairOptionError } from './dacs/host-start-options.mjs';
 import { assertKitDataFormat } from './dacs/kit-data-format.mjs';
 import { PASSIVE_RETAINED_READ, isDeadRefusedCreate, isProvenUnsignedAbsence } from './dacs/native-dem-delivery-consumer.mjs';
 import { isPaymentEvidenceWalletJournalPair } from './dacs/payment-evidence-wallet-journal.mjs';
@@ -102,7 +105,6 @@ import { createStopCheck, killState } from './kill-switch.mjs';
 import { acquireSellerStateLock } from './devnet-demo/seller-state-lock.mjs';
 import { wireJournalState } from './journal-directory-state.mjs';
 import { assertKitOperationAdmitted, kitOperationAdmitted } from './kit-operation-guard.mjs';
-import { isPrivateDirectory } from './private-directory.mjs';
 import { createPublicRoutes } from './public-routes.mjs';
 import { createHostReadiness } from './readiness.mjs';
 
@@ -110,12 +112,6 @@ import { createHostReadiness } from './readiness.mjs';
  * in which the seller verifies and signs both Vet records. No option, environment
  * variable, Listing member or request field selects another. */
 export const KIT_TP1_VET_MODE = SELLER_FULFILMENT_VET_MODES.tp1G3Orchestrator;
-const REQUIRED = Object.freeze(['signer', 'listing', 'listener', 'dataDirectory', 'buyerAccess', 'agreementAnchor', 'artifactAnchor', 'deliverableProducer',
-  'demDeliveryContext', 'nativeDemDelivery', 'railAuthority', 'sessionAdmission', 'walletSession', 'participantImplementations', 'readCommitmentReceipt', 'receiptFeeCeilings']);
-// The production wallet session builds the payment-evidence pair itself; any other walletSession needs both from the operator.
-const PAYMENT_EVIDENCE_PAIR = Object.freeze(['nativePaymentEvidence', 'reconcilePaymentEvidence']);
-const OPTIONAL = Object.freeze([...PAYMENT_EVIDENCE_PAIR, 'afterPaymentObservation', 'observeDemosTransfer', 'resumeDeliverableCreate', 'deliveryEvidenceEnabled', 'deliverySchemaVerifier', 'maxJobs', 'maxRecords',
-  'maxReservationUnits', 'now', 'contextSessionState', 'publishSignedCreates']);
 // One journal for every seller route; its lease must exceed the 240 s context step.
 const KIT_JOURNAL_LEASE_MS = 300000;
 // The reservation budget of the wire accounting rows that still count.
@@ -272,7 +268,7 @@ const listenerInvalid = (detail, cause) => Object.assign(new TypeError(`listener
 const listenerOriginMismatch = (detail) => Object.assign(new TypeError(`listener_origin_mismatch: ${detail}`), { code: 'listener_origin_mismatch' });
 const hasExactKeys = (value, keys) => value !== null && typeof value === 'object' && !Array.isArray(value) && Object.keys(value).length === keys.length && keys.every((key) => Object.hasOwn(value, key));
 
-// The listener option, checked before the state lock or any socket: a closed set of members for the mode, a bind host the mode allows, a port,
+// The listener capability, checked after the state lock and the capability factory, before a socket or any state of the host's own: a closed set of members for the mode, a bind host the mode allows, a port,
 // a `publicOrigin` that the wire accepts as an endpoint and that is the Listing's own endpoint byte for byte, and for `tls` a certificate and
 // key that make a usable pair. Returns the mode's bind address, the `Host` the Listing's endpoint names, and the TLS options.
 function admitListener(listener, listing) {
@@ -295,29 +291,35 @@ function admitListener(listener, listing) {
 // Resolves once the host listens: { url, publicOrigin, listingPin, seller, timeouts, close() }.
 // `url` is the local listener's address (http in proxy mode, https in tls mode) and
 // `publicOrigin` the origin the Listing advertises.
+// It takes two options, `{ dataDirectory, buildCapabilities }`, and starts in this order: the kit's operation guard, the Node
+// runtime, those two options and the private data directory, the directory's state lock, then one call of
+// `buildCapabilities(lease)`. The factory runs only while this host holds the lock, so it is where every writable journal and
+// live capability is opened. `lease` is frozen `{ dataDirectory, register(close, settled) }`: `register` hands the host
+// a closer for what the factory opened (with an optional promise for its work still running), and the host closes
+// registrations newest first, before its own store, and releases the lock last. The factory resolves the capabilities
+// object (every member the host takes, but never `dataDirectory`); the host owns its `walletSession` port from the
+// factory's return, before it checks the rest, and may call the port's close() twice, so a second call must return the first outcome.
 // Rejects with KitOperationGuardError (kit_operation_guard_off) first of all,
-// before reading the options, while the kit's operation guard is off.
-// Rejects with a TypeError before opening anything when an option is missing,
-// unknown, malformed or not private (`listener_invalid` or `listener_origin_mismatch`
-// for the listener option), and with the startup error otherwise, unchanged
-// once everything opened before it closed. After the state lock is held, a
-// failed start whose cleanup also fails rejects with an AggregateError of
-// code `host_start_unsettled`: its `cause` is the startup error, its
-// `errors` the cleanup failures and its `pending` the names still held, the
-// state lock last, which stays held. Before the lock, a binding error may
-// carry the stages' failed close as `cleanupError`, and a refused lock whose
-// stages also fail to close rejects with AggregateError([closeError],
-// 'seller host startup failed', { cause: lockError }).
+// before reading the options, while the kit's operation guard is off; then with
+// OperationError `runtime_unsupported` on an unsupported Node; then, before any file, with a TypeError of code
+// `host_capability_factory_required` when the options are anything but those two (a capability passed beside them
+// included), and a TypeError for a data directory that is not private. A second host on a held
+// directory is refused `seller_state_locked` and its factory never runs. A factory's error is the startup error
+// itself. After the lock and the factory, and before any state of the host's own, it refuses with a TypeError a result
+// member that is missing, unknown, malformed or not private (`listener_invalid` or `listener_origin_mismatch` for the listener).
+// It rejects with the startup error, unchanged, once everything opened before it closed. A failed start whose cleanup
+// also fails rejects with an AggregateError of code `host_start_unsettled`: its `cause` is the startup error, its
+// `errors` the cleanup failures and its `pending` the names still held, the state lock last, which stays held.
 // The host runs in KIT_TP1_VET_MODE only: a `demDeliveryContext` made in another
-// mode is refused with a TypeError (code `vet_mode_mismatch`) before the lock.
+// mode is refused with a TypeError (code `vet_mode_mismatch`) before any state of the host's own.
 // `publishSignedCreates: true` (default false) puts the seller's own retained signed
 // CREATEs, read from `artifactAnchor.retainedSignedCreate`, in its answers: the job's
 // commitment in the commit answer, and the job's Deliverable in a payments answer
 // that reports its delivery ready. A value that is not a boolean, and `true` over an anchor without
-// `retainedSignedCreate`, are refused with a TypeError before the lock.
+// `retainedSignedCreate`, are refused with a TypeError before any state of the host's own.
 // The startup errors include the binding's own (`tp1_*`, with the reader's
 // error kept as the cause; `tp1_authority_timeout` after 10,000 ms), which come
-// before the state lock and any file; the effect history's or the wallet
+// after the lock and the factory and before any state of the host's own; the effect history's or the wallet
 // session's finalization error, after the lock; `kit_store_format_unsupported` for a data
 // directory from an older kit format; `kit_journal_accounting_mismatch` for a
 // new kit store over a journal that already holds reservations; and the
@@ -327,7 +329,7 @@ function admitListener(listener, listing) {
 // with the same `kit_journal_accounting_mismatch`, and a store that cannot commit its
 // reconciliation refuses startup. A demDeliveryContext that is not a complete
 // constructed capability (it needs `recoverBuyer`, `resumableBuyer` and
-// `bindRetainedScope`) is refused with a TypeError before the lock, and a startup
+// `bindRetainedScope`) is refused with a TypeError before any state of the host's own, and a startup
 // sweep that cannot record a row it visited refuses startup with its AggregateError.
 // The host takes a new purchase only while none of its readiness causes holds, and its admission transaction, signed routes and
 // discovery document all read that one answer: `draining` (close() has begun), `kill_present`, `journal_unavailable` (the journal
@@ -339,74 +341,78 @@ function admitListener(listener, listing) {
 // signed reads, refusals and readback stay available.
 export async function startSellerHost(options) {
   assertKitOperationAdmitted('startSellerHost');
-  if (options === null || typeof options !== 'object' || Array.isArray(options)) throw new TypeError('seller host options must be an object');
-  const unknown = Object.keys(options).filter((key) => !REQUIRED.includes(key) && !OPTIONAL.includes(key));
-  if (unknown.length) throw new TypeError(`unknown seller host option: ${unknown.join(', ')}`);
-  const productionPort = isSellerWalletSession(options.walletSession);
-  const missing = [...REQUIRED, ...(productionPort ? [] : PAYMENT_EVIDENCE_PAIR)].filter((key) => options[key] == null);
-  if (missing.length) throw new TypeError(`the seller host requires ${missing.join(', ')}`);
-  const { signer, listing, dataDirectory, buyerAccess, agreementAnchor, artifactAnchor, deliverableProducer, observeDemosTransfer, afterPaymentObservation = null,
-    nativePaymentEvidence, reconcilePaymentEvidence, resumeDeliverableCreate = null, demDeliveryContext, nativeDemDelivery, railAuthority, sessionAdmission, walletSession, participantImplementations, readCommitmentReceipt, deliveryEvidenceEnabled = false, deliverySchemaVerifier = null, maxJobs = DEFAULT_SELLER_MAX_JOBS, maxRecords = DEFAULT_MAX_RECORDS,
-    maxReservationUnits = maxRecords, now = () => Date.now(), contextSessionState = null, publishSignedCreates = false } = options;
-  if (typeof signer.sign !== 'function' || typeof signer.integritySigner?.sign !== 'function' || typeof signer.readOnlyAnswerSigner !== 'function') {
-    throw new TypeError('signer must be the seller key\'s signing roles (sign, integritySigner and readOnlyAnswerSigner)');
-  }
-  if (typeof readCommitmentReceipt !== 'function') throw new TypeError('readCommitmentReceipt must be a function');
-  // The ceilings every committed answer's seller receipt adds to the Agreement price; there is no default.
-  const receiptFeeCeilings = receiptFeeCeilingsConfig(options.receiptFeeCeilings);
-  if (contextSessionState !== null && typeof contextSessionState !== 'function') throw new TypeError('contextSessionState must be a function');
-  if (typeof publishSignedCreates !== 'boolean') throw new TypeError('publishSignedCreates must be boolean');
-  if (publishSignedCreates && typeof artifactAnchor.retainedSignedCreate !== 'function') throw new TypeError('publishSignedCreates needs an artifactAnchor with retainedSignedCreate');
-  // The wire accepts the Listing of a continuing request only as its own admission returned it: admitted once per start.
-  const signedListing = admitWireArtifact(Buffer.from(JSON.stringify(listing), 'utf8'));
-  const listenerPolicy = admitListener(options.listener, listing);
-  if (!Number.isSafeInteger(maxRecords) || maxRecords < 1) throw new TypeError('maxRecords must be a positive integer');
-  if (!Number.isSafeInteger(maxReservationUnits) || maxReservationUnits < 1) throw new TypeError('maxReservationUnits must be a positive integer');
-  if (typeof dataDirectory !== 'string' || !isAbsolute(dataDirectory)) throw new TypeError('dataDirectory must be an absolute path');
-  if (!isPrivateDirectory(dataDirectory)) throw new TypeError('dataDirectory must be an existing private (mode 0700) directory owned by this user, given as its absolute real path');
+  const { dataDirectory, buildCapabilities } = admitStartOptions(options);
   // The process stop flag or `<dataDirectory>/KILL`, read again at every boundary that makes or admits an effect.
   const isStopped = createStopCheck(dataDirectory);
-  if ((observeDemosTransfer !== undefined && typeof observeDemosTransfer !== 'function') || typeof now !== 'function') throw new TypeError('now and any supplied observeDemosTransfer must be functions');
-  if (afterPaymentObservation !== null && typeof afterPaymentObservation !== 'function') throw new TypeError('afterPaymentObservation must be a function');
-  // DACS-4 PC-7(b): the answers that let the agent sign the same evidence
-  // again (`unsigned`) come only from the package's wallet journal,
-  // which keeps every signed CREATE and reads its fate from the chain.
-  if (!productionPort && !isPaymentEvidenceWalletJournalPair(nativePaymentEvidence?.anchorEvidence, reconcilePaymentEvidence)) {
-    throw new TypeError('the seller host takes the payment-evidence anchor and reconcilePaymentEvidence only from one createPaymentEvidenceWalletJournal: nativePaymentEvidence must anchor with its anchorEvidence');
-  }
-  // CORE §5.1: the Deliverable resume, when there is one, comes only from the journal whose guarded submit the capability is.
-  deliverableJournalFor(nativeDemDelivery, resumeDeliverableCreate);
-  if (demDeliveryContextVetMode(demDeliveryContext) !== KIT_TP1_VET_MODE) {
-    throw Object.assign(new TypeError(`the seller host runs in the ${KIT_TP1_VET_MODE} Vet mode: demDeliveryContext must be created with vetMode: KIT_TP1_VET_MODE`), { code: 'vet_mode_mismatch' });
-  }
-  // The context route's provider handoff: a copied or incomplete capability is refused here, before the lock and any file.
-  const provider = demDeliveryContextHost(demDeliveryContext);
-  // The production port's anchor handle is bound when the port is finalized; no other anchor can stand in for it.
-  if (productionPort && artifactAnchor !== walletSession.artifactAnchor) {
-    throw new TypeError('with the production walletSession, artifactAnchor must be walletSession.artifactAnchor');
-  }
-  if (productionPort && PAYMENT_EVIDENCE_PAIR.some((key) => options[key] != null)) {
-    throw new TypeError('with the production walletSession, the payment-evidence journal is the session\'s: do not pass nativePaymentEvidence or reconcilePaymentEvidence');
-  }
-  const sellerClaim = listing.seller.identity.presentedBy;
-  // The production reader reads a job's context admission row; the transaction that keeps those rows exists only under
-  // the lock, and no request is served before it does.
-  let admissionRecord = () => null;
-  // Stages one to three refuse an unbindable connection before the lock and any file; the signed routes keep the binding.
-  const stages = await openSellerStages({ walletSession, participantImplementations, sellerClaim, listingPin: listingPin(listing),
-    retainedJob: (jobId) => admissionRecord(jobId), maxConcurrent: SELLER_HTTP_MAX_CONCURRENT });
-  const { binding } = stages;
   const shutdown = new AbortController();
   // Set first by close() and by a failed start: the host drains and takes no new purchase.
   let stopping = false;
-  // Owns the state lock and everything opened under it; null until the lock is held.
-  let ownership = null;
+  // One live process owns the state for its lifetime (this one too, for a second start); taken before the capability factory
+  // runs or any state is opened, and released after all of it. A refused lock runs no factory and leaves nothing to close.
+  const lock = await acquireSellerStateLock(dataDirectory);
+  // Owns the state lock and everything opened under it.
+  const ownership = createHostOwnership(lock);
   try {
-    // One live process owns the state for its lifetime (this one too, for a
-    // second start); taken before any state is opened, released after all of it.
-    const lock = await acquireSellerStateLock(dataDirectory);
-    ownership = createHostOwnership(lock);
-    ownership.adopt('wallet-session', () => stages.close());
+    const result = await buildCapabilities(ownership.lease(dataDirectory));
+    // The host owns the returned port from here, before it reads anything else of the result, and closes it on every path: itself
+    // until the stages own it, then through the stages. A port's close() may be called twice and returns its first outcome.
+    const walletSession = result !== null && typeof result === 'object' ? result.walletSession : undefined;
+    const productionPort = isSellerWalletSession(walletSession);
+    const closePort = () => (typeof walletSession?.close === 'function' ? walletSession.close() : undefined);
+    let stagesOpening = null;
+    ownership.adopt('wallet-session', () => (stagesOpening === null ? closePort() : stagesOpening.then((opened) => opened.close(), (error) => {
+      // The stages closed the port when the binding failed; a failed close there is the one to report.
+      if (error?.cleanupError !== undefined) throw error.cleanupError;
+      return closePort();
+    })));
+    const capabilities = admitCapabilityNames(result, { productionPort });
+    const { signer, listing, listener, buyerAccess, agreementAnchor, artifactAnchor, deliverableProducer, observeDemosTransfer, afterPaymentObservation = null,
+      nativePaymentEvidence, reconcilePaymentEvidence, resumeDeliverableCreate = null, demDeliveryContext, nativeDemDelivery, railAuthority, sessionAdmission, participantImplementations, readCommitmentReceipt, deliveryEvidenceEnabled = false, deliverySchemaVerifier = null, maxJobs = DEFAULT_SELLER_MAX_JOBS, maxRecords = DEFAULT_MAX_RECORDS,
+      maxReservationUnits = maxRecords, now = () => Date.now(), contextSessionState = null, publishSignedCreates = false } = capabilities;
+    if (typeof signer.sign !== 'function' || typeof signer.integritySigner?.sign !== 'function' || typeof signer.readOnlyAnswerSigner !== 'function') {
+      throw new TypeError('signer must be the seller key\'s signing roles (sign, integritySigner and readOnlyAnswerSigner)');
+    }
+    if (typeof readCommitmentReceipt !== 'function') throw new TypeError('readCommitmentReceipt must be a function');
+    // The ceilings every committed answer's seller receipt adds to the Agreement price; there is no default.
+    const receiptFeeCeilings = receiptFeeCeilingsConfig(capabilities.receiptFeeCeilings);
+    if (contextSessionState !== null && typeof contextSessionState !== 'function') throw new TypeError('contextSessionState must be a function');
+    if (typeof publishSignedCreates !== 'boolean') throw new TypeError('publishSignedCreates must be boolean');
+    if (publishSignedCreates && typeof artifactAnchor.retainedSignedCreate !== 'function') throw new TypeError('publishSignedCreates needs an artifactAnchor with retainedSignedCreate');
+    // The wire accepts the Listing of a continuing request only as its own admission returned it: admitted once per start.
+    const signedListing = admitWireArtifact(Buffer.from(JSON.stringify(listing), 'utf8'));
+    const listenerPolicy = admitListener(listener, listing);
+    if (!Number.isSafeInteger(maxRecords) || maxRecords < 1) throw new TypeError('maxRecords must be a positive integer');
+    if (!Number.isSafeInteger(maxReservationUnits) || maxReservationUnits < 1) throw new TypeError('maxReservationUnits must be a positive integer');
+    if ((observeDemosTransfer !== undefined && typeof observeDemosTransfer !== 'function') || typeof now !== 'function') throw new TypeError('now and any supplied observeDemosTransfer must be functions');
+    if (afterPaymentObservation !== null && typeof afterPaymentObservation !== 'function') throw new TypeError('afterPaymentObservation must be a function');
+    // DACS-4 PC-7(b): the answers that let the agent sign the same evidence
+    // again (`unsigned`) come only from the package's wallet journal,
+    // which keeps every signed CREATE and reads its fate from the chain.
+    if (!productionPort && !isPaymentEvidenceWalletJournalPair(nativePaymentEvidence?.anchorEvidence, reconcilePaymentEvidence)) {
+      throw new TypeError('the seller host takes the payment-evidence anchor and reconcilePaymentEvidence only from one createPaymentEvidenceWalletJournal: nativePaymentEvidence must anchor with its anchorEvidence');
+    }
+    // CORE §5.1: the Deliverable resume, when there is one, comes only from the journal whose guarded submit the capability is.
+    deliverableJournalFor(nativeDemDelivery, resumeDeliverableCreate);
+    if (demDeliveryContextVetMode(demDeliveryContext) !== KIT_TP1_VET_MODE) {
+      throw Object.assign(new TypeError(`the seller host runs in the ${KIT_TP1_VET_MODE} Vet mode: demDeliveryContext must be created with vetMode: KIT_TP1_VET_MODE`), { code: 'vet_mode_mismatch' });
+    }
+    // The context route's provider handoff: a copied or incomplete capability is refused here, before the stages and any state of the host's own.
+    const provider = demDeliveryContextHost(demDeliveryContext);
+    // The production port's anchor handle is bound when the port is finalized; no other anchor can stand in for it.
+    if (productionPort && artifactAnchor !== walletSession.artifactAnchor) {
+      throw new TypeError('with the production walletSession, artifactAnchor must be walletSession.artifactAnchor');
+    }
+    if (productionPort && (nativePaymentEvidence != null || reconcilePaymentEvidence != null)) throw productionPaymentPairOptionError();
+    const sellerClaim = listing.seller.identity.presentedBy;
+    // The production reader reads a job's context admission row; the transaction that keeps those rows exists only under
+    // the lock, and no request is served before it does.
+    let admissionRecord = () => null;
+    // Stages one to three refuse an unbindable connection after the lock and the factory, before any state of the host's own;
+    // the signed routes keep the binding.
+    stagesOpening = openSellerStages({ walletSession, participantImplementations, sellerClaim, listingPin: listingPin(listing),
+      retainedJob: (jobId) => admissionRecord(jobId), maxConcurrent: SELLER_HTTP_MAX_CONCURRENT });
+    const stages = await stagesOpening;
+    const { binding } = stages;
     const generation = randomBytes(16).toString('hex');
     await assertKitDataFormat(dataDirectory, DURABLE_SYNC);
     // Stages four and five: the effect history, the host's one effect boundary and the finalized wallet session, under the lock.
@@ -670,11 +676,6 @@ export async function startSellerHost(options) {
   } catch (error) {
     stopping = true;
     shutdown.abort();
-    // The lock was refused or failed: nothing but the stages is open, and nothing is held.
-    if (ownership === null) {
-      try { await stages.close(); } catch (closeError) { throw new AggregateError([closeError], 'seller host startup failed', { cause: error }); }
-      throw error;
-    }
     await ownership.release().catch((cleanupError) => { throw hostStartUnsettled(error, cleanupError); });
     throw error;
   }

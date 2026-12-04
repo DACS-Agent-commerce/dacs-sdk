@@ -1,5 +1,5 @@
 // Module-customization hook behind importSpiedHost: the copy of src/host.mjs loaded with the spy query takes its ownership
-// controller, state lock, durable syncs, discovery publisher and HTTP servers from host-start-spies.mjs, records its shutdown
+// controller, stages, state lock, durable syncs, discovery publisher and HTTP servers from host-start-spies.mjs, records its shutdown
 // signal, and lets a test make its artifact drain reject. Unshipped, like the guard hook.
 let spy = null;
 
@@ -14,6 +14,8 @@ const edits = (spyUrl) => [
     `import { createHttpServer, createHttpsServer } from '${spyUrl}';`],
   ["import { createDiscoveryPublisher } from './discovery-document.mjs';", `import { createDiscoveryPublisher } from '${spyUrl}';`],
   ["import { createHostOwnership, hostStartUnsettled } from './dacs/host-ownership.mjs';", `import { createHostOwnership, hostStartUnsettled } from '${spyUrl}';`],
+  ["import { openSellerStages } from './dacs/host-stages.mjs';", `import { openSellerStages } from '${spyUrl}';`],
+  ["import { createSellerAgent, receiptFeeCeilingsConfig } from './dacs/seller-agent.mjs';", `import { createSellerAgent, receiptFeeCeilingsConfig } from '${spyUrl}';`],
   ["import { DURABLE_SYNC } from './devnet-demo/durable-file.mjs';",
     `import { DURABLE_SYNC, records as spiedRecords, faults as spiedFaults } from '${spyUrl}';`],
   ["import { acquireSellerStateLock } from './devnet-demo/seller-state-lock.mjs';", `import { acquireSellerStateLock } from '${spyUrl}';`],

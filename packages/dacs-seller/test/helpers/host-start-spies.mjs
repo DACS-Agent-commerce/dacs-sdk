@@ -1,14 +1,17 @@
 // Spies for the seller host's start, served by host-start-spies-hook.mjs to a spied copy of src/host.mjs. The copy's ownership
-// controller, state lock, durable syncs, discovery publisher and HTTP servers come from here: each records what the host did
+// controller, stages, state lock, durable syncs, discovery publisher and HTTP servers come from here: each records what the host did
 // with it, in order, and a test can make one step fail. Unshipped, like the guard hook.
 import { register } from 'node:module';
 import { createServer as createRealHttpServer } from 'node:http';
 import { createServer as createRealHttpsServer } from 'node:https';
 import { createHostOwnership as createRealOwnership } from '../../src/dacs/host-ownership.mjs';
+import { openSellerStages as openRealStages } from '../../src/dacs/host-stages.mjs';
+import { createSellerAgent as createRealAgent } from '../../src/dacs/seller-agent.mjs';
 import { DURABLE_SYNC as REAL_SYNC } from '../../src/devnet-demo/durable-file.mjs';
 import { acquireSellerStateLock as acquireRealLock } from '../../src/devnet-demo/seller-state-lock.mjs';
 import { createDiscoveryPublisher as createRealPublisher } from '../../src/discovery-document.mjs';
 export { hostStartUnsettled } from '../../src/dacs/host-ownership.mjs';
+export { receiptFeeCeilingsConfig } from '../../src/dacs/seller-agent.mjs';
 
 const SPY_QUERY = '?host-start-spy';
 
@@ -16,16 +19,18 @@ const SPY_QUERY = '?host-start-spy';
 export const events = [];
 /**
  * What the spied host made, in order: its state-lock handles, discovery publishers, HTTP servers and shutdown signals, the
- * `serve()` outcomes the publisher spy started, and the real store closers a `storeClose` fault kept from running.
+ * `serve()` outcomes the publisher spy started, the real store closers a `storeClose` fault kept from running, the leases its
+ * controllers gave out, 'open' and 'close' for each opening and close() of its stages, and each input of its seller agent.
  */
-export const records = { locks: [], publishers: [], servers: [], signals: [], serves: [], unclosedStores: [] };
+export const records = { locks: [], publishers: [], servers: [], signals: [], serves: [], unclosedStores: [], leases: [], stages: [], agentInputs: [] };
 /**
  * Faults a test sets. `beforeSync(path)`, awaited before each directory sync, fails that sync by throwing. `storeClose` is the
  * error the adopted store's closer rejects with, its real close left unrun. `artifactDrain` is the error the host's artifact
  * drain rejects with. `discoverySigning()`, when set, is called as the publisher's read-only signer is asked for: the signer
- * then never answers, and the spy starts one `serve()` on each publisher as it is made.
+ * then never answers, and the spy starts one `serve()` on each publisher as it is made. `beforeLockRelease()`, when set, is
+ * called synchronously just before the controller releases the state lock.
  */
-export const faults = { beforeSync: null, storeClose: null, artifactDrain: null, discoverySigning: null };
+export const faults = { beforeSync: null, storeClose: null, artifactDrain: null, discoverySigning: null, beforeLockRelease: null };
 
 // Kept across resetSpies(): what a failed cleanup left open, which releaseRetainedState() ends.
 const RETAINED = new Set(['locks', 'unclosedStores']);
@@ -43,17 +48,46 @@ export function releaseRetainedState() {
   for (const lock of records.locks.splice(0)) if (lock.held()) lock.release();
 }
 
-/** The real controller over a lock whose release is recorded, with each adopted closer recorded as it is called. */
+/**
+ * The real controller over a lock whose release is recorded, with each adopted closer recorded as it is called. Its lease records
+ * each registration as `adopt:lease:<n>` and its closer as `close:lease:<n>`, and each lease it makes is pushed onto `records.leases`.
+ */
 export function createHostOwnership(lock) {
   events.push('ownership');
-  const ownership = createRealOwnership(Object.freeze({ ...lock, release: () => { lock.release(); events.push('release:state-lock'); } }));
+  const ownership = createRealOwnership(Object.freeze({ ...lock, release: () => { faults.beforeLockRelease?.(); lock.release(); events.push('release:state-lock'); } }));
   const adopt = (name, close, settled) => {
     events.push(`adopt:${name}`);
     const failure = name === 'store' ? faults.storeClose : null;
     if (failure !== null) records.unclosedStores.push(close);
     ownership.adopt(name, () => { events.push(`close:${name}`); return failure === null ? close() : Promise.reject(failure); }, settled);
   };
-  return Object.freeze({ ...ownership, adopt });
+  let registered = 0;
+  const lease = (dataDirectory) => {
+    const real = ownership.lease(dataDirectory);
+    const register = (close, settled) => {
+      const name = `lease:${registered + 1}`;
+      real.register(typeof close === 'function' ? () => { events.push(`close:${name}`); return close(); } : close, settled);
+      registered += 1;
+      events.push(`adopt:${name}`);
+    };
+    const recorded = Object.freeze({ ...real, register });
+    records.leases.push(recorded);
+    return recorded;
+  };
+  return Object.freeze({ ...ownership, adopt, lease });
+}
+
+/** The real seller agent, the input it is made with pushed onto `records.agentInputs`. */
+export function createSellerAgent(input) {
+  records.agentInputs.push(input);
+  return createRealAgent(input);
+}
+
+/** The real stages, each opening counted as `records.stages` 'open' and each call of their close() as 'close'. */
+export async function openSellerStages(input) {
+  records.stages.push('open');
+  const stages = await openRealStages(input);
+  return Object.freeze({ ...stages, close: () => { records.stages.push('close'); return stages.close(); } });
 }
 
 /** The real state lock, its handle recorded. */

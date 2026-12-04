@@ -227,7 +227,7 @@ async function world(t, { guardedDelivery = true, deliveryJournal = false, buyer
   const cutAgent = (agent, wire) => { hostAgent = agent; hostWire = wire; return Object.assign(agent, { submitPayment: beforeWork(agent.submitPayment), reconcileTransport: beforeWork(agent.reconcileTransport) }); };
   const agentUrl = agentTransform ? await privateModuleUrl(new URL('../src/dacs/seller-agent.mjs', import.meta.url), [], agentTransform) : null;
   const hostModule = await privateModule(new URL('../src/host.mjs', import.meta.url), ['setCutAgent'], source => {
-    const cut = source.replace('const REQUIRED =', 'let cutAgent = (agent) => agent; function setCutAgent(value) { cutAgent = value; }\nconst REQUIRED =')
+    const cut = source.replace('const KIT_JOURNAL_LEASE_MS =', 'let cutAgent = (agent) => agent; function setCutAgent(value) { cutAgent = value; }\nconst KIT_JOURNAL_LEASE_MS =')
       .replace('createSellerHttpHandler(agent, { wire, context, ', 'createSellerHttpHandler(cutAgent(agent, wire), { wire, context, ');
     return agentUrl === null ? cut : cut.replace("from './dacs/seller-agent.mjs'", `from '${agentUrl}'`);
   });
@@ -626,7 +626,8 @@ async function world(t, { guardedDelivery = true, deliveryJournal = false, buyer
     sessionAdmission: admission.sessionAdmission, ...hostAuthority(), listener: proxyListener({ publicOrigin: listing.seller.publicEndpoint }), now: clock, contextSessionState, ...(reconcile ? { reconcilePaymentEvidence: journal.reconcilePaymentEvidence } : {}),
     ...(journalInUse ? { resumeDeliverableCreate: deliveryJournalWallet.resume } : {}) });
   const start = async () => {
-    const host = await startHost({ ...capabilities(), dataDirectory, artifactAnchor, ...hostOptions });
+    // The factory builds the capabilities, the wallet-session port among them, once the host holds the state lock.
+    const host = await startHost({ dataDirectory, buildCapabilities: async () => ({ ...capabilities(), artifactAnchor, ...hostOptions }) });
     hosts.push(host);
     return host;
   };
@@ -716,8 +717,8 @@ async function world(t, { guardedDelivery = true, deliveryJournal = false, buyer
   // Ends the 'work-before-completion' cut: the next response is signed.
   const endFinishCut = () => { lostBeforeCompletion = false; };
   // startSellerHost over these capabilities with `changes` (for refusals).
-  const startShipped = async (changes) => {
-    const running = await startHost({ ...capabilities(), dataDirectory, artifactAnchor, ...changes });
+  const startShipped = async ({ dataDirectory: directory = dataDirectory, ...changes } = {}) => {
+    const running = await startHost({ dataDirectory: directory, buildCapabilities: async () => ({ ...capabilities(), artifactAnchor, ...changes }) });
     hosts.push(running);
     return running;
   };
@@ -909,6 +910,13 @@ test('the host does not start without the wallet\'s journal question: a paid ord
 // only from one package wallet journal, which keeps every signed CREATE and
 // reads its fate from the chain. A wallet that would answer falsely never
 // reaches the host (nor an agent composed directly: seller-settlement-profile).
+// The host refuses a malformed capability after it holds the state lock, so a refused start needs a directory no running host holds.
+const unheldDirectory = (t) => {
+  const directory = realpathSync(mkdtempSync(join(tmpdir(), 'seller-host-refused-')));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  return directory;
+};
+
 test('the host takes the evidence anchor and its reconciliation only from one wallet journal: a scripted \'refused\' or \'unsigned\' answer cannot authorize a second signature', async (t) => {
   const w = await world(t);
   const journal = w.walletJournal(), other = w.openJournal('other-journal.sqlite');
@@ -918,7 +926,7 @@ test('the host takes the evidence anchor and its reconciliation only from one wa
   for (const [label, nativeAnchor, reconcilePaymentEvidence] of [['a scripted anchor and reconciliation', refused, unsigned],
     ['the journal\'s anchor with a scripted reconciliation', journal.anchorEvidence, unsigned], ['a scripted anchor with the journal\'s reconciliation', refused, journal.reconcilePaymentEvidence],
     ['the anchor and the reconciliation of two journals', journal.anchorEvidence, other.reconcilePaymentEvidence], ['the reconciliation as the anchor', journal.reconcilePaymentEvidence, journal.reconcilePaymentEvidence]]) {
-    await assert.rejects(w.startShipped({ nativePaymentEvidence: w.evidenceConsumer(nativeAnchor), reconcilePaymentEvidence }),
+    await assert.rejects(w.startShipped({ dataDirectory: unheldDirectory(t), nativePaymentEvidence: w.evidenceConsumer(nativeAnchor), reconcilePaymentEvidence }),
       { name: 'TypeError', message: /only from one createPaymentEvidenceWalletJournal/ }, label);
   }
   // The running host's own journal still takes the order to delivery, signed once.
@@ -2080,7 +2088,7 @@ test('the host takes the Deliverable resume only from the journal whose guarded 
     ['a capability whose submitAuthorized is a wrapper', { nativeDemDelivery: capability({ submit: journal.submitAuthorized, submitAuthorized: (input, authorize) => journal.submitAuthorized(input, authorize) }) }],
     ['a capability with no guarded submit', { nativeDemDelivery: capability({ submit: journal.submitAuthorized }) }],
     ['a capability whose submit is not the guarded one', { nativeDemDelivery: capability({ submitAuthorized: journal.submitAuthorized, submit: async () => ({ status: 'accepted', reconciliationId: 'TEST' }) }) }]]) {
-    await assert.rejects(w.startShipped(changes), { name: 'TypeError', message: /resumeDeliverableCreate/ }, label);
+    await assert.rejects(w.startShipped({ dataDirectory: unheldDirectory(t), ...changes }), { name: 'TypeError', message: /resumeDeliverableCreate/ }, label);
   }
 });
 

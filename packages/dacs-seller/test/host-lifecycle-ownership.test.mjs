@@ -4,20 +4,23 @@
 // src/host.mjs (helpers/host-start-spies.mjs), which records each adoption, closer call, sync, listen and lock release.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
-import { existsSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { createInterface } from 'node:readline';
+import { fileURLToPath } from 'node:url';
 import Database from 'better-sqlite3';
 import { generateCanonicalJobId } from '@kynesyslabs/dacs';
 import { createHostOwnership } from '../src/dacs/host-ownership.mjs';
 import { agreementInput } from '../src/dacs/purchase-protocol.mjs';
 import { SELLER_STATE_LOCK_FILE, acquireSellerStateLock } from '../src/devnet-demo/seller-state-lock.mjs';
 import { fixtureIdentityBundle } from './fixtures/listings.mjs';
-import { commitmentFixture } from './helpers/commitment-fixture.mjs';
+import { commitmentFixture, paymentEvidenceFor } from './helpers/commitment-fixture.mjs';
 import { contextHostFixture } from './helpers/host-context-client.mjs';
 import { events, faults, importSpiedHost, records, releaseRetainedState, resetSpies } from './helpers/host-start-spies.mjs';
 import { enrollment, testWalletSession } from './helpers/kit-wallet-session.mjs';
@@ -28,6 +31,7 @@ import { FIXTURE_ENDPOINT, wireBuyer } from './helpers/wire-buyer.mjs';
 import { PATHS } from './helpers/wire-routes-world.mjs';
 
 const { startSellerHost, KIT_TP1_VET_MODE } = await importSpiedHost();
+const { receiptFeeCeilingsConfig } = await import('../src/dacs/seller-agent.mjs');
 const REQUEST_DEADLINE_MS = 15_000;
 const SIGNING_DEADLINE_MS = 10_000;
 const SWEEP_INTERVAL_MS = 60_000;
@@ -49,10 +53,21 @@ const adoptions = () => events.filter((event) => event.startsWith('adopt:')).map
 const closes = () => events.filter((event) => event.startsWith('close:')).map((event) => event.slice('close:'.length));
 const count = (event) => events.filter((seen) => seen === event).length;
 const before = (first, second) => events.indexOf(first) >= 0 && events.indexOf(first) < events.indexOf(second);
+// The test runner's NODE_OPTIONS without the kit-guard fixture loader: a child started with it runs with the guard off.
+const withoutGuardLoader = () => (process.env.NODE_OPTIONS ?? '').split(' ').filter((option) => option !== '' && !option.includes('kit-guard-fixture.mjs')).join(' ');
 
-/** Asserts that the closers ran newest adoption first and that the state lock was released after all of them. */
+/** Newest adoption first, except that once a store was adopted every lease registration closes just before it. */
+function reverseWithWriterBarrier() {
+  const reversed = adoptions().reverse();
+  if (!reversed.includes('store')) return reversed;
+  const registered = reversed.filter((name) => name.startsWith('lease:')), others = reversed.filter((name) => !name.startsWith('lease:'));
+  others.splice(others.indexOf('store'), 0, ...registered);
+  return others;
+}
+
+/** Asserts that the closers ran newest adoption first, registered writers before the store, and the lock was released after all of them. */
 function assertReleasedInReverse(label) {
-  assert.deepEqual(closes(), adoptions().reverse(), `${label}: every adopted resource closed, newest first`);
+  assert.deepEqual(closes(), reverseWithWriterBarrier(), `${label}: every adopted resource closed, newest first`);
   assert.equal(events.at(-1), 'release:state-lock', `${label}: the state lock is released last`);
 }
 
@@ -64,18 +79,31 @@ function ownedPort(options) {
   return owned;
 }
 
-/** Starts hosts through the spied copy over one commitment fixture and one data directory; the spies start cleared. */
+/**
+ * Starts hosts through the spied copy over one commitment fixture and one data directory, in the factory form; the spies start
+ * cleared. The factory opens a payment-evidence journal (`lease:1`) and a wallet-session port under the lease. `start(changes)`
+ * puts a `dataDirectory` in `changes` at the top level and every other member in the factory's result; `start(build)` with a
+ * function makes the factory return `build(lease, members)` instead. `counts.factory` counts the factory's calls.
+ */
 async function spiedHostFixture(t) {
   resetSpies();
-  const f = await commitmentFixture(t, { vetMode: KIT_TP1_VET_MODE, publicEndpoint: FIXTURE_ENDPOINT });
+  const f = await commitmentFixture(t, { vetMode: KIT_TP1_VET_MODE, publicEndpoint: FIXTURE_ENDPOINT, deferPaymentEvidence: true });
   const dataDirectory = await mkdtemp(join(tmpdir(), 'TEST-host-ownership-'));
   const { nativeArtifactAnchor, ...config } = f.config;
   // The host owns its durable directory, Vet mode and challenge ledger and has no early commit.
   for (const key of ['durableDirectory', 'commitOnSignature', 'vetMode', 'challengeLedger']) delete config[key];
-  const hosts = [];
-  const start = async (changes = {}) => {
-    const host = await startSellerHost({ ...config, artifactAnchor: nativeArtifactAnchor, dataDirectory, walletSession: testWalletSession().walletSession,
-      participantImplementations: enrollment(), listener: proxyListener(), ...changes });
+  const hosts = [], counts = { factory: 0 };
+  const optionsFor = (changes = {}) => {
+    const { dataDirectory: directory = dataDirectory, ...members } = typeof changes === 'function' ? {} : changes;
+    return { dataDirectory: directory, buildCapabilities: async (lease) => {
+      counts.factory++;
+      const result = { ...config, ...paymentEvidenceFor(lease), artifactAnchor: nativeArtifactAnchor, walletSession: testWalletSession().walletSession,
+        participantImplementations: enrollment(), listener: proxyListener(), ...members };
+      return typeof changes === 'function' ? changes(lease, result) : result;
+    } };
+  };
+  const start = async (changes) => {
+    const host = await startSellerHost(optionsFor(changes));
     hosts.push(host);
     return host;
   };
@@ -84,7 +112,7 @@ async function spiedHostFixture(t) {
     releaseRetainedState();
     await rm(dataDirectory, { recursive: true, force: true });
   });
-  return { ...f, dataDirectory, start };
+  return { ...f, config, dataDirectory, start, optionsFor, counts };
 }
 
 /** Starts and closes a host once, so the directory carries its format marker, then puts a file where the wire journal goes. */
@@ -106,29 +134,57 @@ function storeDouble(order) {
 }
 
 test('a failure at each startup stage closes everything opened before it in reverse order, except registered writers close before the store, and releases the lock last', async (t) => {
+  // A port the stages refuse by shape, and one whose connection names an endpoint the binding refuses.
+  const withoutFinalize = (port) => ({ ...port.walletSession, finalize: undefined });
+  const unbindable = (port) => ({ ...port.walletSession, authority: { ...port.walletSession.authority, context: () => ({ ...port.walletSession.authority.context(), endpoint: 'http://rpc.example.invalid/rpc' }) } });
   const rows = [
-    { stage: 'finalize rejects', opened: ['wallet-session'], arrange: () => {
-      const original = new Error('TEST finalize failed');
-      return { port: ownedPort({ finalize: async () => { throw original; } }), refused: (error) => error === original };
+    { stage: 'the factory throws after two registrations, having closed its port', opened: ['lease:1', 'lease:2'], arrange: () => {
+      const original = new Error('TEST factory failed'), port = ownedPort();
+      return { port, build: (lease) => { lease.register(() => {}); port.walletSession.close(); throw original; }, refused: (error) => error === original };
     } },
-    { stage: 'the agent refuses an incomplete native artifact anchor', opened: ['wallet-session', 'store'], arrange: (f) => {
-      const incomplete = { ...f.native };
+    { stage: 'the result carries dataDirectory', opened: ['lease:1', 'wallet-session'], arrange: () => {
+      const port = ownedPort();
+      return { port, build: (lease, members) => ({ ...members, walletSession: port.walletSession, dataDirectory: lease.dataDirectory }), refused: /must not carry dataDirectory/ };
+    } },
+    { stage: 'the result has an unknown member', opened: ['lease:1', 'wallet-session'], arrange: () => {
+      const port = ownedPort();
+      return { port, changes: { walletSession: port.walletSession, TEST_unknown: true }, refused: /unknown seller host option: TEST_unknown/ };
+    } },
+    { stage: 'the listener is invalid', opened: ['lease:1', 'wallet-session'], arrange: () => {
+      const port = ownedPort();
+      return { port, changes: { walletSession: port.walletSession, listener: { mode: 'proxy' } }, refused: { code: 'listener_invalid' } };
+    } },
+    { stage: 'the stages refuse the port by shape', opened: ['lease:1', 'wallet-session'], arrange: () => {
+      const port = ownedPort();
+      return { port, changes: { walletSession: withoutFinalize(port) }, refused: /walletSession needs authority/ };
+    } },
+    { stage: 'the binding refuses the connection', opened: ['lease:1', 'wallet-session'], arrange: () => {
+      const port = ownedPort();
+      return { port, changes: { walletSession: unbindable(port) }, refused: { code: 'tp1_local_binding_invalid' } };
+    } },
+    { stage: 'finalize rejects', opened: ['lease:1', 'wallet-session'], arrange: () => {
+      const original = new Error('TEST finalize failed'), port = ownedPort({ finalize: async () => { throw original; } });
+      return { port, changes: { walletSession: port.walletSession }, refused: (error) => error === original };
+    } },
+    { stage: 'the agent refuses an incomplete native artifact anchor', opened: ['lease:1', 'wallet-session', 'store'], arrange: (f) => {
+      const incomplete = { ...f.native }, port = ownedPort();
       delete incomplete.readRetained;
-      return { port: ownedPort(), changes: { artifactAnchor: incomplete }, refused: /native demo artifact capability is incomplete/ };
+      return { port, changes: { walletSession: port.walletSession, artifactAnchor: incomplete }, refused: /native demo artifact capability is incomplete/ };
     } },
-    { stage: 'the wire journal path is a file', opened: ['wallet-session', 'store', 'agent', 'host-work'], arrange: async (f) => {
-      const planted = await plantJournalFile(f);
-      return { port: ownedPort(), refused: (error) => error?.code === 'seller_replay_guard_invalid', undo: () => rmSync(planted) };
+    { stage: 'the wire journal path is a file', opened: ['lease:1', 'wallet-session', 'store', 'agent', 'host-work'], arrange: async (f) => {
+      const planted = await plantJournalFile(f), port = ownedPort();
+      return { port, changes: { walletSession: port.walletSession }, refused: (error) => error?.code === 'seller_replay_guard_invalid', undo: () => rmSync(planted) };
     } },
   ];
   for (const row of rows) {
     const f = await spiedHostFixture(t);
-    const { port, changes = {}, refused, undo } = await row.arrange(f), intervals = t.mock.method(globalThis, 'setInterval');
-    await assert.rejects(f.start({ walletSession: port.walletSession, ...changes }), refused, row.stage);
+    const { port, build, changes, refused, undo } = await row.arrange(f), intervals = t.mock.method(globalThis, 'setInterval');
+    await assert.rejects(f.start(build ?? changes), refused, row.stage);
     assert.deepEqual(adoptions(), row.opened, `${row.stage}: what the host had opened`);
     assertReleasedInReverse(row.stage);
     assert.equal(lockPresent(f.dataDirectory), false, `${row.stage}: no lock file is left`);
-    assert.equal(port.closes, 1, `${row.stage}: the port was closed once`);
+    // The host may close a port the stages refused or already closed a second time.
+    assert.ok(port.closes >= 1, `${row.stage}: the port was closed`);
     assert.throws(() => port.owner.currentLocal(), { code: 'transport_closed' }, `${row.stage}: the port's owner handle is closed`);
     assert.equal(intervals.mock.calls.some((call) => call.arguments[1] === SWEEP_INTERVAL_MS), false, `${row.stage}: no sweep was scheduled`);
     assert.equal(records.signals.at(-1).aborted, true, `${row.stage}: the host's shutdown signal is aborted`);
@@ -139,17 +195,29 @@ test('a failure at each startup stage closes everything opened before it in reve
   }
 });
 
-test('a pre-listen EADDRINUSE refusal closes the constructed server before lock release', async (t) => {
-  const f = await spiedHostFixture(t), taken = createServer();
+/** The process's active handles of the kinds a host leaves behind when it does not clean up: servers, sockets and timers. */
+const hostHandles = () => process.getActiveResourcesInfo().filter((kind) => ['TCPServerWrap', 'TCPSocketWrap', 'Timeout'].includes(kind)).sort();
+
+test('a listen failure after the wallet and journals are built closes them and the server, then releases the lock', async (t) => {
+  const f = await spiedHostFixture(t), taken = createServer(), port = ownedPort();
   taken.listen({ host: '127.0.0.1', port: 0 });
   await once(taken, 'listening');
   t.after(() => taken.close());
-  await assert.rejects(f.start({ listener: proxyListener({ port: taken.address().port }) }), { code: 'EADDRINUSE' });
-  assert.deepEqual(adoptions(), ['wallet-session', 'store', 'agent', 'host-work', 'readiness', 'listener']);
+  const handlesBefore = hostHandles();
+  const signalListeners = { added: 0, removed: 0 };
+  t.mock.method(AbortSignal.prototype, 'addEventListener', function added(...args) { signalListeners.added++; return EventTarget.prototype.addEventListener.apply(this, args); });
+  t.mock.method(AbortSignal.prototype, 'removeEventListener', function removed(...args) { signalListeners.removed++; return EventTarget.prototype.removeEventListener.apply(this, args); });
+  await assert.rejects(f.start({ walletSession: port.walletSession, listener: proxyListener({ port: taken.address().port }) }), { code: 'EADDRINUSE' });
+  assert.deepEqual(adoptions(), ['lease:1', 'wallet-session', 'store', 'agent', 'host-work', 'readiness', 'listener']);
   assertReleasedInReverse('a refused listen');
+  assert.ok(before('close:listener', 'release:state-lock') && before('close:lease:1', 'close:store'), 'the server and the journal closed before the lock was released');
   assert.equal(records.servers.length, 1, 'one server was constructed');
   assert.equal(records.servers[0].listening, false, 'and it is closed');
-  assert.equal(lockPresent(f.dataDirectory), false);
+  assert.deepEqual([port.closes, lockPresent(f.dataDirectory)], [1, false], 'the port is closed and the lock is gone');
+  await flush();
+  assert.deepEqual(hostHandles(), handlesBefore, 'no server, socket or timer of the failed start is left');
+  assert.equal(signalListeners.added, signalListeners.removed, 'every abort listener the start added was removed');
+  t.mock.restoreAll();
   const host = await f.start();
   await host.close();
 });
@@ -274,19 +342,62 @@ test('a failed adopted store closer keeps the lock at startup and runtime close'
   await assert.rejects(runtime.start(), lockedOut);
 });
 
-test('a refused state lock followed by a failed pre-ownership stages close preserves both errors', async (t) => {
+test('a refused state lock runs no factory, calls no openSellerStages and closes no stages', async (t) => {
   const f = await spiedHostFixture(t), holder = await f.start();
   resetSpies();
-  const closeError = new Error('TEST stages close failed'), port = testWalletSession();
-  const failure = await failureOf(f.start({ walletSession: { ...port.walletSession, close: () => Promise.reject(closeError) } }));
-  assert.ok(failure instanceof AggregateError, String(failure));
-  assert.equal(failure.message, 'seller host startup failed');
-  assert.ok(lockedOut(failure.cause), 'the lock refusal is the cause');
-  assert.deepEqual([failure.errors, failure.cause.cleanupError], [[closeError], undefined], 'the close error is reported, not attached');
-  assert.deepEqual(events, [], 'the refused start made no controller and released nothing');
-  assert.equal(records.locks.at(-1).held(), true, 'the holder keeps its lock');
+  const factoryBefore = f.counts.factory;
   await assert.rejects(f.start(), lockedOut);
+  assert.deepEqual([f.counts.factory - factoryBefore, records.stages], [0, []], 'the refused start ran no factory and opened and closed no stages');
+  assert.deepEqual(events, [], 'it made no controller and released nothing');
+  assert.equal(records.locks.at(-1).held(), true, 'the holder keeps its lock');
   await holder.close();
+});
+
+test('two simultaneous starts on one data directory run exactly one capability factory; the other refuses seller_state_locked before any journal is built', async (t) => {
+  const f = await spiedHostFixture(t);
+  const [first, second] = await Promise.allSettled([f.start(), f.start()]);
+  const winners = [first, second].filter((outcome) => outcome.status === 'fulfilled');
+  const losers = [first, second].filter((outcome) => outcome.status === 'rejected');
+  assert.deepEqual([winners.length, losers.length, lockedOut(losers[0]?.reason)], [1, 1, true], 'one start won and the other was refused the lock');
+  assert.equal(f.counts.factory, 1, 'one factory ran');
+  assert.equal(count('adopt:lease:1'), 1, 'one payment-evidence journal was opened, by the winner');
+  await winners[0].value.close();
+  assert.equal(lockPresent(f.dataDirectory), false);
+});
+
+test('a direct startSellerHost call in the old ready-capability form is refused host_capability_factory_required after the guard and the runtime check and before any file opens, with zero database opens and no lock taken; with the guard off, or on an unsupported runtime, that refusal comes first', async (t) => {
+  const f = await spiedHostFixture(t), empty = await mkdtemp(join(tmpdir(), 'TEST-host-old-form-'));
+  t.after(() => rm(empty, { recursive: true, force: true }));
+  const { buildCapabilities } = f.optionsFor();
+  const oldForm = { ...f.config, artifactAnchor: f.native, dataDirectory: empty, walletSession: testWalletSession().walletSession, participantImplementations: enrollment(), listener: proxyListener() };
+  const cases = [
+    ['the old ready-capability form', oldForm],
+    ['a data directory alone', { dataDirectory: empty }],
+    ['a capability beside the factory', { dataDirectory: empty, buildCapabilities, listener: proxyListener() }],
+    ['a factory that is not a function', { dataDirectory: empty, buildCapabilities: {} }],
+  ];
+  const locksBefore = records.locks.length;
+  for (const [label, options] of cases) {
+    await assert.rejects(startSellerHost(options), (error) => error instanceof TypeError && error.code === 'host_capability_factory_required'
+      && error.message.startsWith('host_capability_factory_required: startSellerHost takes { dataDirectory, buildCapabilities }'), label);
+  }
+  assert.deepEqual([readdirSync(empty), records.locks.length - locksBefore, f.counts.factory], [[], 0, 0], 'no file, no lock and no factory');
+  const version = Object.getOwnPropertyDescriptor(process, 'version');
+  Object.defineProperty(process, 'version', { value: 'v22.12.0', configurable: true });
+  try {
+    await assert.rejects(startSellerHost(oldForm), (error) => error.code === 'runtime_unsupported' && error.message.includes('^22.22.2 || ^24.15.0'), 'the runtime is checked before the options');
+  } finally { Object.defineProperty(process, 'version', version); }
+  assert.deepEqual(readdirSync(empty), []);
+  // With the guard off (no fixture loader), the guard refuses first, also on an unsupported runtime.
+  const probe = spawnSync(process.execPath, ['--input-type=module', '-e', `
+    Object.defineProperty(process, 'version', { value: 'v22.12.0', configurable: true });
+    const { startSellerHost } = await import(${JSON.stringify(new URL('../src/host.mjs', import.meta.url).href)});
+    const codes = [];
+    for (const options of [{ dataDirectory: ${JSON.stringify(empty)} }, {}]) await startSellerHost(options).catch((error) => codes.push(error.code));
+    console.log(JSON.stringify(codes));`], { encoding: 'utf8', env: { ...process.env, NODE_OPTIONS: withoutGuardLoader() } });
+  assert.equal(probe.status, 0, probe.stderr);
+  assert.deepEqual(JSON.parse(probe.stdout.trim().split('\n').at(-1)), ['kit_operation_guard_off', 'kit_operation_guard_off']);
+  assert.deepEqual(readdirSync(empty), []);
 });
 
 /** Resolves once the spied publisher's signer is asked for; fails at once if its `serve()` ends first. */
@@ -336,6 +447,158 @@ test('a rejecting host-work drain is accounted for by release on runtime close',
   assert.ok(before('close:host-work', 'close:agent') && before('close:host-work', 'close:store'), 'the agent and the store were still closed');
   assert.deepEqual([count('release:state-lock'), records.locks.at(-1).held()], [0, true], 'the lock is kept');
   await assert.rejects(f.start(), lockedOut);
+});
+
+test('no capability builder acquires the state lock; one acquisition per start is counted', async (t) => {
+  const f = await spiedHostFixture(t);
+  for (const run of ['first', 'restart']) {
+    const locksBefore = records.locks.length;
+    let inFactory = null;
+    const host = await f.start((lease, members) => { inFactory = [records.locks.length - locksBefore, records.locks.at(-1).held(), lockPresent(lease.dataDirectory)]; return members; });
+    assert.deepEqual(inFactory, [1, true, true], `${run}: the factory runs under the one lock the host took`);
+    assert.equal(records.locks.length - locksBefore, 1, `${run}: one acquisition for the start`);
+    await host.close();
+  }
+});
+
+test('a resource closer that throws while its work is still alive, at startup and at runtime close, keeps the lock and that store and reports unsettled with its cause, never a cleaned-up failure', async (t) => {
+  const injected = new Error('TEST writer close failed'), work = deferred();
+  t.after(() => work.resolve());
+  const withLiveWriter = (lease, members) => { lease.register(() => { throw injected; }, work.promise); return members; };
+  const startup = await spiedHostFixture(t);
+  await plantJournalFile(startup);
+  const unsettled = await failureOf(startup.start(withLiveWriter));
+  assert.equal(unsettled?.code, 'host_start_unsettled', String(unsettled));
+  assert.equal(unsettled.cause?.code, 'seller_replay_guard_invalid', 'the startup error stays the cause');
+  assert.deepEqual([unsettled.errors.includes(injected), unsettled.pending], [true, ['lease:2', 'store', 'state-lock']]);
+  assert.deepEqual([count('close:store'), count('release:state-lock'), lockPresent(startup.dataDirectory)], [0, 0, true], 'the store stays open and the lock is kept');
+  await assert.rejects(startup.start(), lockedOut);
+
+  const runtime = await spiedHostFixture(t), host = await runtime.start(withLiveWriter), failure = await failureOf(host.close());
+  assert.ok(failure instanceof AggregateError, String(failure));
+  assert.deepEqual([failure.message, failure.cause, failure.pending], ['seller host cleanup failed', injected, ['lease:2', 'store', 'state-lock']]);
+  assert.deepEqual([count('close:store'), count('release:state-lock'), lockPresent(runtime.dataDirectory)], [0, 0, true]);
+  await assert.rejects(runtime.start(), lockedOut);
+});
+
+test('a wallet-session port whose close rejects is never treated as closed: after a factory-result refusal, a stage-shape refusal and a frozen binding error the start rejects host_start_unsettled, keeps the lock and reports wallet-session pending', async (t) => {
+  const frozen = Object.freeze(new Error('TEST enrollment source failed'));
+  const rows = [
+    ['the result carries dataDirectory', (port) => (lease, members) => ({ ...members, walletSession: port, dataDirectory: lease.dataDirectory }),
+      (cause) => /must not carry dataDirectory/.test(cause.message)],
+    ['the port has no finalize', (port) => ({ walletSession: { ...port, finalize: undefined } }), (cause) => /walletSession needs authority/.test(cause.message)],
+    ['the enrollment source throws a frozen error', (port) => ({ walletSession: port, participantImplementations: { get entriesFor() { throw frozen; } } }), (cause) => cause === frozen],
+  ];
+  for (const [label, changesFor, isCause] of rows) {
+    const f = await spiedHostFixture(t), closeError = new Error('TEST port close failed');
+    let closing = null;
+    const port = { ...testWalletSession().walletSession, close: () => closing ??= Promise.reject(closeError) };
+    const failure = await failureOf(f.start(changesFor(port)));
+    assert.equal(failure?.code, 'host_start_unsettled', `${label}: ${failure}`);
+    assert.ok(isCause(failure.cause), `${label}: the cause is the row's own error`);
+    assert.deepEqual([failure.pending, failure.errors.includes(closeError)], [['wallet-session', 'state-lock'], true], label);
+    assert.deepEqual([count('release:state-lock'), lockPresent(f.dataDirectory)], [0, true], `${label}: the lock is kept`);
+    await assert.rejects(f.start(), lockedOut, label);
+  }
+});
+
+test('the factory\'s receipt fee ceilings reach the native agent through the host, and missing or invalid ceilings refuse startup', async (t) => {
+  const f = await spiedHostFixture(t), ceilings = { payFeeCeilingOs: '0', anchorFeeCeilingOs: '0' };
+  const host = await f.start({ receiptFeeCeilings: ceilings });
+  assert.deepEqual(records.agentInputs.at(-1).receiptFeeCeilings, receiptFeeCeilingsConfig(ceilings), 'the agent is made with the host-validated pair');
+  assert.ok(Object.isFrozen(records.agentInputs.at(-1).receiptFeeCeilings));
+  await host.close();
+  const validatorMessage = (value) => { try { receiptFeeCeilingsConfig(value); } catch (error) { return error.message; } throw new Error('TEST the value is valid'); };
+  const noncanonical = { ...ceilings, payFeeCeilingOs: '01' }, extraKey = { ...ceilings, TEST_extra: '0' };
+  const rows = [
+    ['omitted', (lease, members) => Object.fromEntries(Object.entries(members).filter(([key]) => key !== 'receiptFeeCeilings')), 'the seller host requires receiptFeeCeilings'],
+    ['a noncanonical amount', { receiptFeeCeilings: noncanonical }, validatorMessage(noncanonical)],
+    ['an extra key', { receiptFeeCeilings: extraKey }, validatorMessage(extraKey)],
+  ];
+  for (const [label, changes, message] of rows) {
+    resetSpies();
+    const port = ownedPort(), build = (lease, members) => ({ ...(typeof changes === 'function' ? changes(lease, members) : { ...members, ...changes }), walletSession: port.walletSession });
+    await assert.rejects(f.start(build), { name: 'TypeError', message }, label);
+    assert.deepEqual([adoptions(), records.agentInputs.length], [['lease:1', 'wallet-session'], 0], `${label}: no store or agent was made`);
+    assertReleasedInReverse(label);
+    assert.deepEqual([port.closes, lockPresent(f.dataDirectory)], [1, false], `${label}: the port is closed and the lock released`);
+  }
+});
+
+const CHILD = fileURLToPath(new URL('./helpers/host-ownership-child.mjs', import.meta.url));
+// Loaded before the child's own imports, so that every `import 'better-sqlite3'` in it reaches the counted constructor.
+const COUNT_OPENS = new URL('./helpers/count-database-opens.mjs', import.meta.url).href;
+/** Starts helpers/host-ownership-child.mjs in `role`. `next(event)` resolves with its first JSON line of that event, and fails once it exited without one. */
+function hostChild(t, role, ...args) {
+  const child = spawn(process.execPath, [`--import=${COUNT_OPENS}`, CHILD, role, ...args], { stdio: ['pipe', 'pipe', 'pipe'] });
+  const lines = [], waiters = [];
+  let stderr = '';
+  child.stderr.on('data', (chunk) => { stderr += chunk; });
+  createInterface({ input: child.stdout }).on('line', (line) => { lines.push(JSON.parse(line)); for (const wake of waiters.splice(0)) wake('line'); });
+  const exited = once(child, 'exit').then(() => 'exited');
+  t.after(() => { if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL'); });
+  const next = async (event) => {
+    for (;;) {
+      const found = lines.find((line) => line.event === event);
+      if (found) return found;
+      if (await Promise.race([new Promise((wake) => waiters.push(wake)), exited]) === 'exited' && !lines.some((line) => line.event === event)) {
+        throw new Error(`TEST the ${role} child exited before ${event}: ${stderr}`);
+      }
+    }
+  };
+  return { child, next, kill: async () => { child.kill('SIGKILL'); await exited; } };
+}
+const privateDirectory = async (t, label) => {
+  const directory = await mkdtemp(join(tmpdir(), `TEST-host-${label}-`));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  return directory;
+};
+
+test('a start killed after it takes the state lock and before its capability factory opens anything leaves no state but the lock record, and the next start takes over only on proof of the holder\'s death, runs its factory once, and a concurrent loser runs none', async (t) => {
+  const f = await spiedHostFixture(t), holder = hostChild(t, 'factory-hold', f.dataDirectory);
+  await holder.next('factory');
+  await assert.rejects(f.start(), lockedOut, 'a live holder keeps the lock');
+  assert.equal(f.counts.factory, 0, 'and the refused start ran no factory');
+  await holder.kill();
+  assert.deepEqual(readdirSync(f.dataDirectory).sort(), ['holders', SELLER_STATE_LOCK_FILE], 'the killed start left its lock record (with the lock\'s own holders entry) and nothing else');
+  const outcomes = await Promise.allSettled([f.start(), f.start()]);
+  const winners = outcomes.filter((outcome) => outcome.status === 'fulfilled'), losers = outcomes.filter((outcome) => outcome.status === 'rejected');
+  assert.deepEqual([winners.length, losers.length, lockedOut(losers[0]?.reason)], [1, 1, true], 'one start took the lock over and the other was refused');
+  assert.equal(f.counts.factory, 1, 'one factory ran');
+  await winners[0].value.close();
+});
+
+test('two direct factory callers in two child processes sharing one data directory open exactly one writable journal (counted at the database constructor), invoke the losing caller\'s factory zero times, and the loser refuses seller_state_locked', async (t) => {
+  const directory = await privateDirectory(t, 'two-callers'), winner = hostChild(t, 'journal-hold', directory);
+  const opened = await winner.next('journal');
+  const refused = await hostChild(t, 'start', directory).next('refused');
+  assert.deepEqual([refused.code, refused.factory, refused.opens], ['seller_state_locked', 0, 0], 'the loser was refused before its factory ran, and opened no database');
+  assert.equal(opened.opens, 1, 'the winner opened one writable database');
+  winner.child.stdin.write('go\n');
+  const ended = await winner.next('ended');
+  assert.deepEqual([ended.opens, ended.outcome, ended.lockPresent], [1, 'TEST the factory failed after opening its journal', false], 'the winner opened nothing more, closed its journal and released the lock');
+  assert.deepEqual(readdirSync(directory).filter((name) => name.endsWith('.sqlite')), ['TEST-payment-evidence.sqlite'], 'one journal exists, the winner\'s');
+});
+
+test('a host killed after its last store closed and before it removed its lock leaves only a stale lock record, and the next start takes over on proof of the holder\'s death and reopens the retained state without sending any effect again', async (t) => {
+  const jobId = jobOf('killed-before-unlock'), directory = await privateDirectory(t, 'killed-before-unlock'), holder = hostChild(t, 'answer-then-pause', directory, jobId);
+  const answered = await holder.next('answered');
+  assert.deepEqual([answered.status, typeof JSON.parse(answered.text).contribution], [200, 'object'], `the proposal was answered: ${answered.text}`);
+  assert.equal((await holder.next('paused')).lockPresent, true, 'every closer ran and the lock is still recorded');
+  await holder.kill();
+  assert.ok(lockPresent(directory), 'the killed host left a stale lock record');
+  // The anchor, the session admission and the buyer contexts stand in for the chain and the operator's records, which outlive the killed process.
+  const f = await contextHostFixture(t), publishes = t.mock.method(f.native, 'publish'), { anchorRows, admission, contexts } = answered.retained;
+  for (const [address, row] of anchorRows) f.local.rows.set(address, row);
+  for (const [jobOfContext, context] of contexts) f.contexts.set(jobOfContext, context);
+  f.admission.restore(admission);
+  const host = await f.start({ dataDirectory: directory, demDeliveryContext: f.config.demDeliveryContext }), client = await f.buyerFor(host);
+  const wire = await wireBuyer({ buyer: { claim: buyer.claim, sign: buyer.signBytes }, seller: { claim: seller.claim, sign: seller.signBytes }, listingPin: host.listingPin, clock: () => NOW });
+  const replay = await client.post(PATHS.proposals, await wire.signRequest(PATHS.proposals, answered.body, { jobId, agreementHash: answered.body.transportIdentity.agreementHash }));
+  assert.deepEqual([replay.status, replay.text], [answered.status, answered.text], 'the proposal sent again gets the retained answer, byte for byte');
+  assert.deepEqual([publishes.mock.callCount(), f.local.rows.size], [0, anchorRows.length], 'and no anchor write was sent again');
+  await host.close();
+  assert.equal(lockPresent(directory), false);
 });
 
 /** Rows of the composed host's transport store, through a separate read-only handle. */

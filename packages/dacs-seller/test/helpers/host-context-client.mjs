@@ -10,7 +10,7 @@ import { createDemDeliveryContext } from '../../src/dacs/dem-delivery-context-co
 import { provenUnsignedAbsence } from '../../src/dacs/native-dem-delivery-consumer.mjs';
 import { purchaseSupport } from '../../src/dacs/listing.mjs';
 import { KIT_TP1_VET_MODE, startSellerHost } from '../../src/host.mjs';
-import { commitmentFixture } from './commitment-fixture.mjs';
+import { commitmentFixture, paymentEvidenceFor } from './commitment-fixture.mjs';
 import { presentationFor } from './context-wire-world.mjs';
 import { HOST_CONTEXT_CALLBACKS, presentContextAnswer } from './host-context-callbacks.mjs';
 import { JOB, NOW, buyer, seller, testWallet } from './protocol-fixture.mjs';
@@ -37,18 +37,21 @@ export const contextCapability = (overrides = {}) => createDemDeliveryContext({ 
 
 /**
  * The kit's commitment fixture composed through `startSellerHost` with a complete context capability. `start(changes)` starts a host on the one
- * data directory (`changes` replace host options); every host it started is closed, and the directory removed, when the test ends.
+ * data directory in the factory form, `startHost({ dataDirectory, buildCapabilities })`: a `dataDirectory` in `changes` replaces the top-level
+ * one, and every other member of `changes` replaces a member of the factory's result. The factory opens the wallet-session port and the
+ * payment-evidence journal under the host's lease. Every host it started is closed, and the directory removed, when the test ends.
  * A `publicEndpoint` is put in the Listing, so the host serves its discovery document there.
  */
 export async function contextHostFixture(t, { publicEndpoint = FIXTURE_ENDPOINT, startHost = startSellerHost } = {}) {
-  const f = await commitmentFixture(t, { vetMode: KIT_TP1_VET_MODE, publicEndpoint });
+  const f = await commitmentFixture(t, { vetMode: KIT_TP1_VET_MODE, publicEndpoint, deferPaymentEvidence: true });
   const dataDirectory = await mkdtemp(join(tmpdir(), 'TEST-host-context-'));
   // The agent options the host does not take: it owns its directory, Vet mode and challenge ledger and has no early commit.
   const { nativeArtifactAnchor, ...config } = f.config;
   for (const key of ['durableDirectory', 'commitOnSignature', 'vetMode', 'challengeLedger']) delete config[key];
   const hosts = [];
-  const start = async (changes = {}) => {
-    const host = await startHost({ ...config, artifactAnchor: nativeArtifactAnchor, dataDirectory, ...hostAuthority(), demDeliveryContext: contextCapability(), listener: proxyListener(), ...changes });
+  const start = async ({ dataDirectory: directory = dataDirectory, ...changes } = {}) => {
+    const host = await startHost({ dataDirectory: directory, buildCapabilities: async (lease) => ({ ...config, ...paymentEvidenceFor(lease), artifactAnchor: nativeArtifactAnchor,
+      ...hostAuthority(), demDeliveryContext: contextCapability(), listener: proxyListener(), ...changes }) });
     hosts.push(host);
     return host;
   };
