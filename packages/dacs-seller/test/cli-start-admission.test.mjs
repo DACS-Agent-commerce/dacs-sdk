@@ -88,7 +88,7 @@ async function changedWrapper(t, from, to) {
   return (await import(pathToFileURL(file).href)).createTestnetAdmission;
 }
 
-test('a fresh signed enrollment and a matching live Listing admit a testnet buyer through the finalized production port, whose own revocation read answers exactly `name-index-miss`; removing the authenticated enrollment read refuses the same buyer', async (t) => {
+test('a matching live Listing admits a testnet buyer when the port\'s own revocation read answers exactly `name-index-miss`, keeping the port\'s other five methods, with one readback and one admission record; an unverified-enrollment answer refuses the same buyer', async (t) => {
   const world = await startWorld(t);
   const { calls, admission: port } = sessionAdmissionAnswering(missAnswer);
   const reader = countingReader(t, world), stdout = recordSink();
@@ -168,7 +168,7 @@ test('the live Listing exception refuses on a production chain and leaves the co
   assert.equal(await admissionStatus(admission, world.listing), 503, 'the miss stays unavailable on production');
 });
 
-test('through runStartChild and the finalized production port on testnet, an authenticated present revoked marker keeps its 409 with zero active catalog surfaces, no Listing readback and no admission record; treating it as active fails this test', async (t) => {
+test('on testnet, over the kit\'s real revocation readers, an authenticated present revoked marker keeps its 409 with zero active catalog surfaces, no Listing readback and no admission record; treating it as active fails this test', async (t) => {
   const world = await startWorld(t), marker = await markerWorld(t);
   // The wrapper is pinned to the marker world's own Listing, so only the surface decides whether a readback starts.
   const { listing } = await protocolFixture();
@@ -187,7 +187,7 @@ test('through runStartChild and the finalized production port on testnet, an aut
   await assert.rejects(keepsRevoked(admitsAnyOne), 'a wrapper that treats the revoked surface as a miss fails this row');
 });
 
-test('through runStartChild and the finalized production port on testnet, an unavailable revocation result whose reason is not `name-index-miss` keeps its 503 with zero active catalog surfaces, no Listing readback and no admission record; treating it as active fails this test', async (t) => {
+test('on testnet, an unavailable revocation result whose reason is not `name-index-miss` is returned unchanged and keeps its 503 with zero active catalog surfaces, no Listing readback and no admission record; treating it as active fails this test', async (t) => {
   const world = await startWorld(t);
   const answers = [
     ['a native address miss', () => [{ ...NAME_INDEX_MISS, readFailureReason: 'native-address-miss' }]],
@@ -210,7 +210,7 @@ test('through runStartChild and the finalized production port on testnet, an una
   await assert.rejects(staysUnavailable(admitsUnavailable), 'a wrapper that admits any unavailable answer fails this row');
 });
 
-test('through runStartChild and the finalized production port on testnet, changing only the query\'s full Listing pin refuses 503 with no active catalog surface and no admission record; deleting the pin comparison fails this row', async (t) => {
+test('on testnet, changing only the query\'s full Listing pin keeps the unavailable answer with no active catalog surface and no admission record while the unchanged pin admits; deleting the pin comparison fails this row', async (t) => {
   const world = await startWorld(t);
   const refusesOtherPin = async (create) => {
     for (const change of [{ version: 2 }, { contentHash: 'c'.repeat(64) }, { listingId: 'TEST-other-listing' }]) {
@@ -228,7 +228,7 @@ test('through runStartChild and the finalized production port on testnet, changi
   await assert.rejects(refusesOtherPin(withoutPinCheck), 'a wrapper without the pin comparison fails this row');
 });
 
-test('start passes no production `trustedFinality` and no fixture trust wiring: through runStartChild and the finalized production port both an ordinary missing marker and a core-verified present revoked marker issue zero `getStorageProof` and `getFinalizedHead` RPCs; the miss stays unavailable and refuses 503 on a production chain identity, while the revoked marker refuses 409 when its marker re-read succeeds, with no signature or wallet write', async (t) => {
+test('start passes no production `trustedFinality` and no fixture trust wiring, and on a production chain identity the wrapper is the readers\' own admission: an ordinary missing marker refuses 503 and a core-verified present revoked marker refuses 409, both with zero `getStorageProof` and `getFinalizedHead` RPCs', async (t) => {
   const world = await startWorld(t);
   const proofReads = (marker) => marker.rpc.filter(({ body }) => ['getStorageProof', 'getFinalizedHead'].includes(body?.params?.[0]?.message ?? body?.method));
   const revokedMarker = await markerWorld(t), missingMarker = await markerWorld(t, { storageMiss: true });
@@ -243,7 +243,7 @@ test('start passes no production `trustedFinality` and no fixture trust wiring: 
   for (const wiring of ['trustedFinality', 'absenceProofTestContext']) assert.equal(startSource.includes(wiring), false, `start passes no ${wiring}`);
 });
 
-test('the installed seller bin start refuses a plain http RPC root for every chain identity, the approved testnet one included, before opening the node owner, and admits an https root', async (t) => {
+test('the seller bin\'s start refuses a plain http RPC root for every chain identity, the approved testnet one included, before opening the node owner, and admits an https root', async (t) => {
   const world = await startWorld(t, { config: (config) => ({ ...config, rpcUrl: 'http://rpc.example.invalid/' }) });
   const run = () => spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', binPath, 'start', '--data-dir', world.dataDirectory],
     { cwd: packageDirectory, encoding: 'utf8', timeout: CHILD_TIMEOUT_MS, env: process.env });

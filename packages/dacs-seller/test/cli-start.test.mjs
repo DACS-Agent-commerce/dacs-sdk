@@ -201,7 +201,7 @@ test('a seller.json naming another data directory is refused before the lock is 
   assert.equal(existsSync(lockPath(world)), false);
 });
 
-test('the packed CLI passes dataDirectory to startSellerHost, which validates and locks it before the factory runs; the factory cannot replace it; and drain aborts the exact signal the manual approver was given', async (t) => {
+test('start passes dataDirectory to startSellerHost, which validates and locks it before the factory runs; the factory cannot replace it; and drain aborts the exact signal the manual approver was given', async (t) => {
   const world = await purchaseWorld(t);
   const run = await runStartOver(t, world);
   const [{ dataDirectory }] = hostStarts.at(-1).args;
@@ -243,7 +243,7 @@ test('SIGTERM drains within the bound, lets committed work finish, closes journa
   assert.deepEqual(listenerCounts(), counts.map((count) => count - 1), 'start removed its handlers');
 });
 
-test('a SIGTERM during an awaited startup stage with a cooperative builder aborts and cleans up, prints `host_start_aborted`, removes both handlers, and the bin child exits 1 without arming forced `process.exit`', async (t) => {
+test('a SIGTERM during an awaited startup stage with a cooperative builder aborts and cleans up, prints `host_start_aborted`, removes both handlers, and main exits 1 without arming forced `process.exit`', async (t) => {
   const world = await purchaseWorld(t);
   const exits = t.mock.method(process, 'exit', () => {});
   const counts = listenerCounts();
