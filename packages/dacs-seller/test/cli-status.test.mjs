@@ -1,0 +1,299 @@
+// `dacs-seller status`: what it shows of a seller data directory, the bounds on what it reads, and that it only reads. Status runs
+// through `main` in this process under the guard fixture, unless a test runs the bin in a child. The read spy is imported first,
+// so every SQLite open of the seller modules loaded below is recorded; the start harness runs `start` in this process, which
+// then holds the state lock itself.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { createHash, randomUUID } from 'node:crypto';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, truncateSync, utimesSync, writeFileSync } from 'node:fs';
+import fsp from 'node:fs/promises';
+import { hostname, tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { installStatusReadSpy, snapshotTree, writesWith } from './helpers/status-read-spy.mjs';
+import { importSellerKey, loaderSpy } from './helpers/seller-key-fixture.mjs';
+
+// The key module loads first, with its secret loader served by the spy; then the start harness registers its redirects.
+await importSellerKey();
+const { runStartOver } = await import('./helpers/cli-start-run.mjs');
+const { purchaseWorld } = await import('./helpers/cli-start-purchase-world.mjs');
+const { holdSellerStateLock } = await import('./helpers/status-lock-holder.mjs');
+const { identityDouble, mnemonicFor } = await import('./helpers/init-identity-fixture.mjs');
+const { main } = await import('../src/cli/main.mjs');
+const { runInit } = await import('../src/cli/init.mjs');
+const { CONFIG_MAX_BYTES, SELLER_CONFIG_FILE, SELLER_KEY_FILE } = await import('../src/cli/config.mjs');
+const { REPORT_DIRECTORY_MAX_ENTRIES, REPORT_FILE_MAX_BYTES, STATUS_ROW_LIMIT, readBoundedFile } = await import('../src/cli/report-limits.mjs');
+const { createOperationSuspensions } = await import('../src/dacs/operation-suspension.mjs');
+const { leaseFile, PROCESS_NAMESPACE } = await import('../src/dacs/process-lease.mjs');
+const { HOLDER_LEASE_PROBE_MAX_BYTES, SELLER_STATE_LOCK_FILE } = await import('../src/devnet-demo/seller-state-lock.mjs');
+
+const binPath = fileURLToPath(new URL('../bin/dacs-seller.mjs', import.meta.url));
+const packageDirectory = fileURLToPath(new URL('..', import.meta.url));
+const CHILD_TIMEOUT_MS = 60_000;
+const LOCK_FORMAT = 'dacs-seller-state-lock/v2';
+// A read that returns at most this many bytes, standing for a file system that answers short reads.
+const SHORT_READ_BYTES = 64;
+const FRESH = ['guard: on', 'kill: absent', 'suspensions: ok', '  none', 'lock: absent', 'approvals: ok', '  none'];
+const host = /^[A-Za-z0-9._:/-]{1,128}$/.test(hostname()) ? hostname() : JSON.stringify(hostname());
+
+const sink = () => { const out = { text: '' }; out.write = (chunk) => { out.text += chunk; return true; }; return out; };
+const askName = () => `${randomUUID()}.json`;
+const pendingAsks = (dataDirectory) => join(dataDirectory, 'approvals', 'pending');
+const suspensionsRoot = (dataDirectory) => join(dataDirectory, 'effects', 'suspensions');
+const suspend = (dataDirectory, operationId) => createOperationSuspensions({ dataDirectory, now: Date.now }).suspend({ operationId, cause: 'seller_stopped', boundary: 'EB2' });
+const suspensionRow = (operationId) => `  ${operationId} suspended cause=seller_stopped boundary=EB2 acknowledged=yes`;
+const withoutGuardFixture = () => (process.env.NODE_OPTIONS ?? '').split(' ').filter((option) => option !== '' && !option.includes('kit-guard-fixture.mjs')).join(' ');
+
+/** Runs `dacs-seller status` through main in this process: `{ status, stdout, stderr, lines }`. */
+async function status(dataDirectory) {
+  const stdout = sink(), stderr = sink();
+  const code = await main(['status', '--data-dir', dataDirectory], { stdout, stderr });
+  return { status: code, stdout: stdout.text, stderr: stderr.text, lines: stdout.text.split('\n').filter((line) => line !== '') };
+}
+
+/** A private parent and its data directory, made by init unless `init` is false: `{ parent, dataDirectory }`. */
+async function seller(t, { init = true } = {}) {
+  const parent = realpathSync(mkdtempSync(join(tmpdir(), 'TEST-status-')));
+  chmodSync(parent, 0o700);
+  t.after(() => rmSync(parent, { recursive: true, force: true }));
+  const dataDirectory = join(parent, 'seller');
+  if (init) await runInit({ dataDirectory, identity: identityDouble(), stdout: sink() });
+  return { parent, dataDirectory };
+}
+
+/** Runs status under the read spy and checks it opened nothing for writing and changed nothing: `{ run, spy }`. */
+async function readOnlyStatus(t, ...trees) {
+  const before = trees.map(snapshotTree), spy = installStatusReadSpy();
+  t.after(spy.restore);
+  let run;
+  try { run = await status(trees.at(-1)); } finally { spy.restore(); }
+  assert.deepEqual(spy.opens.filter((open) => writesWith(open.flags)), [], 'no open asks to write');
+  assert.deepEqual(spy.changes, [], 'no entry was created, renamed, linked, removed or truncated');
+  assert.deepEqual(trees.map(snapshotTree), before, 'the trees are unchanged');
+  return { run, spy };
+}
+
+// A lock record in the lock's own format for `fields` over this host and boot.
+const lockRecord = (fields) => `${JSON.stringify({ format: LOCK_FORMAT, host: hostname(), process: randomUUID(), pid: process.pid,
+  namespace: { ns: PROCESS_NAMESPACE.ns, boot: PROCESS_NAMESPACE.boot, start: PROCESS_NAMESPACE.start }, acquiredAt: Date.now(), ...fields })}\n`;
+
+test('status reports guard, KILL, lock holder and pending asks, while start runs and while it is stopped', async (t) => {
+  const world = await purchaseWorld(t);
+  const run = await runStartOver(t, world);
+  assert.ok(run.host, 'start listens');
+  const now = Date.now(), asks = join(world.dataDirectory, 'approvals', 'pending');
+  writeFileSync(join(world.dataDirectory, 'KILL'), '');
+  mkdirSync(asks, { recursive: true, mode: 0o700 });
+  const ages = new Map([[askName(), 5], [askName(), 90]]);
+  for (const [name, age] of ages) {
+    writeFileSync(join(asks, name), '{}');
+    const at = (now - age * 1000 - 500) / 1000;
+    utimesSync(join(asks, name), at, at);
+  }
+  writeFileSync(join(asks, `${randomUUID()}.json.${process.pid}.${'0a'.repeat(6)}.tmp`), '{');
+  const askRows = [...ages].sort(([left], [right]) => (left < right ? -1 : 1)).map(([name, age]) => `  ask ${name.slice(0, -'.json'.length)} age=${age}s`);
+
+  const running = await status(world.dataDirectory);
+  assert.equal(running.status, 0, running.stderr);
+  assert.deepEqual(running.lines.filter((line) => !line.startsWith('lock: ')), ['guard: on', 'kill: present{kill-present}', 'suspensions: ok', '  none', 'approvals: ok', ...askRows]);
+  assert.equal(running.lines[4].replace(/ age=\d+s /, ' age=<n>s '), `lock: held host=${host} pid=${process.pid} age=<n>s liveness=this-process`);
+
+  assert.deepEqual(await run.stop(), { error: null });
+  assert.deepEqual(readdirSync(world.dataDirectory).filter((name) => name === SELLER_STATE_LOCK_FILE), [], 'the stop removed the lock');
+  await suspend(world.dataDirectory, 'TEST-operation');
+  const stopped = await status(world.dataDirectory);
+  assert.equal(stopped.status, 0, stopped.stderr);
+  assert.deepEqual(stopped.lines, ['guard: on', 'kill: present{kill-present}', 'suspensions: ok', suspensionRow('TEST-operation'), 'lock: absent', 'approvals: ok', ...askRows]);
+});
+
+test('status opens every store read-only and creates no file, before init too', async (t) => {
+  const { parent, dataDirectory } = await seller(t, { init: false });
+  const before = snapshotTree(parent);
+  assert.deepEqual(await status(dataDirectory), { status: 1, stdout: '', stderr: '{"code":"seller_data_directory_unavailable","reason":"ENOENT"}\n', lines: [] });
+  assert.deepEqual(snapshotTree(parent), before, 'no data directory was created');
+
+  await runInit({ dataDirectory, identity: identityDouble(), stdout: sink() });
+  const fresh = await readOnlyStatus(t, parent, dataDirectory);
+  assert.deepEqual({ status: fresh.run.status, lines: fresh.run.lines }, { status: 0, lines: FRESH });
+  assert.deepEqual(fresh.spy.sqliteOpens(), []);
+
+  const holder = await holdSellerStateLock(t, dataDirectory);
+  assert.deepEqual(await holder.stop(), { code: 0, signal: null });
+  writeFileSync(join(dataDirectory, 'KILL'), '');
+  mkdirSync(pendingAsks(dataDirectory), { recursive: true, mode: 0o700 });
+  const ask = askName();
+  writeFileSync(join(pendingAsks(dataDirectory), ask), '{}');
+  await suspend(dataDirectory, 'TEST-operation');
+  const used = await readOnlyStatus(t, parent, dataDirectory);
+  assert.equal(used.run.status, 0, used.run.stderr);
+  assert.deepEqual(used.run.lines, ['guard: on', 'kill: present{kill-present}', 'suspensions: ok', suspensionRow('TEST-operation'), 'lock: absent', 'approvals: ok',
+    `  ask ${ask.slice(0, -'.json'.length)} age=0s`]);
+  assert.deepEqual(used.spy.sqliteOpens(), [], 'no lock file, so no lease was probed');
+
+  const unguarded = snapshotTree(parent);
+  const child = spawnSync(process.execPath, [binPath, 'status', '--data-dir', dataDirectory],
+    { cwd: packageDirectory, encoding: 'utf8', timeout: CHILD_TIMEOUT_MS, env: { ...process.env, NODE_OPTIONS: withoutGuardFixture() } });
+  assert.equal(child.status, 0, child.stderr);
+  assert.equal(child.stdout.split('\n')[0], 'guard: off');
+  assert.deepEqual(snapshotTree(parent), unguarded);
+
+  assert(PROCESS_NAMESPACE?.boot && PROCESS_NAMESPACE.start, 'TEST requires Linux boot identity');
+  const live = await holdSellerStateLock(t, dataDirectory);
+  for (const [liveness, state] of [['live', 'held'], ['exited', 'exited']]) {
+    if (liveness === 'exited') await live.kill();
+    const { run, spy } = await readOnlyStatus(t, parent, dataDirectory);
+    assert.match(run.lines[4], new RegExp(`^lock: ${state} host=\\S+ pid=${live.pid} age=\\d+s liveness=${liveness}$`));
+    assert.deepEqual(spy.sqliteOpens(), [{ path: leaseFile(dataDirectory, live.leaseId), readonly: true }], 'only the lease probe opens SQLite, read-only');
+  }
+});
+
+test('status shows at most STATUS_ROW_LIMIT rows per section with an elided count from a bounded aggregate, and the bytes and rows it reads stay within their bounds', async (t) => {
+  const { parent, dataDirectory } = await seller(t);
+  const spy = installStatusReadSpy();
+  t.after(spy.restore);
+  mkdirSync(pendingAsks(dataDirectory), { recursive: true, mode: 0o700 });
+  for (let index = 0; index < STATUS_ROW_LIMIT + 3; index += 1) writeFileSync(join(pendingAsks(dataDirectory), askName()), '{}');
+  for (let index = 0; index < STATUS_ROW_LIMIT + 2; index += 1) await suspend(dataDirectory, `TEST-operation-${String(index).padStart(2, '0')}`);
+  const rows = await status(dataDirectory);
+  const at = (name) => rows.lines.indexOf(`${name}: ok`);
+  assert.equal(rows.lines[at('suspensions') + STATUS_ROW_LIMIT + 1], '  ... and 2 more');
+  assert.equal(rows.lines[at('approvals') + STATUS_ROW_LIMIT + 1], '  ... and 3 more');
+  assert.equal(rows.lines.length, 3 + 2 * (STATUS_ROW_LIMIT + 2), 'guard, kill, lock and two full sections, each with its count');
+
+  const lockPath = join(dataDirectory, SELLER_STATE_LOCK_FILE);
+  writeFileSync(lockPath, 'x'.repeat(REPORT_FILE_MAX_BYTES + 1));
+  assert.ok((await status(dataDirectory)).lines.includes('lock: incomplete{report_limit_exceeded}'));
+  rmSync(lockPath);
+
+  for (let index = STATUS_ROW_LIMIT + 3; index <= REPORT_DIRECTORY_MAX_ENTRIES; index += 1) writeFileSync(join(pendingAsks(dataDirectory), askName()), '{}');
+  for (let index = STATUS_ROW_LIMIT + 2; index <= REPORT_DIRECTORY_MAX_ENTRIES; index += 1) {
+    mkdirSync(join(suspensionsRoot(dataDirectory), createHash('sha256').update(`TEST-empty-lane-${index}`).digest('hex')), { mode: 0o700 });
+  }
+  const over = await status(dataDirectory);
+  assert.deepEqual(over.lines, ['guard: on', 'kill: absent', 'suspensions: incomplete{report_limit_exceeded}', 'lock: absent', 'approvals: incomplete{report_limit_exceeded}']);
+
+  assert(PROCESS_NAMESPACE?.boot && PROCESS_NAMESPACE.start, 'TEST requires Linux boot identity');
+  const leaseId = randomUUID(), lease = leaseFile(dataDirectory, leaseId);
+  writeFileSync(lockPath, lockRecord({ process: leaseId }));
+  mkdirSync(join(lease, '..'), { recursive: true, mode: 0o700 });
+  writeFileSync(lease, Buffer.alloc(HOLDER_LEASE_PROBE_MAX_BYTES + 1), { mode: 0o600 });
+  const unbounded = new RegExp(`^lock: doubt host=\\S+ pid=${process.pid} age=\\d+s liveness=lease-unbounded$`);
+  const sqliteBefore = spy.sqliteOpens().length;
+  assert.match((await status(dataDirectory)).lines[3], unbounded);
+  truncateSync(lease, 0);
+  writeFileSync(`${lease}-wal`, 'w', { mode: 0o600 });
+  const tree = snapshotTree(parent);
+  assert.match((await status(dataDirectory)).lines[3], unbounded);
+  assert.deepEqual(snapshotTree(parent), tree, 'the side file is left as it was');
+  assert.equal(readFileSync(`${lease}-wal`, 'utf8'), 'w');
+  assert.equal(spy.sqliteOpens().length, sqliteBefore, 'the lease over its bound or with a side file was never opened');
+
+  spy.restore();
+  const statusReads = spy.reads.filter((read) => read.requested !== undefined);
+  assert.ok(statusReads.length > 0, 'the spy saw the handle reads');
+  assert.deepEqual(spy.reads.filter((read) => read.read > REPORT_FILE_MAX_BYTES + 1), [], 'no read passed the file bound');
+  assert.deepEqual(spy.listings.filter((listing) => listing.entries > REPORT_DIRECTORY_MAX_ENTRIES + 1), [], 'no listing passed the directory bound');
+  assert.ok(spy.listings.some((listing) => listing.entries === REPORT_DIRECTORY_MAX_ENTRIES + 1), 'the listing stopped one past the bound');
+});
+
+test('status output contains no secret and no key material', async (t) => {
+  const { parent, dataDirectory } = await seller(t);
+  assert.ok(loaderSpy.calls.length > 0, 'init loaded the key through the spied loader');
+  const holder = await holdSellerStateLock(t, dataDirectory);
+  await holder.stop();
+  loaderSpy.reset();
+  const { run, spy } = await readOnlyStatus(t, parent, dataDirectory);
+  assert.equal(run.status, 0, run.stderr);
+  assert.deepEqual(loaderSpy.calls, [], 'the secret loader was never called');
+  assert.deepEqual(spy.opens.filter((open) => open.path.endsWith(SELLER_KEY_FILE)), [], 'the key file was never opened');
+  const config = JSON.parse(readFileSync(join(dataDirectory, SELLER_CONFIG_FILE), 'utf8'));
+  const secrets = [readFileSync(join(dataDirectory, SELLER_KEY_FILE), 'utf8').trim(), mnemonicFor(3), config.dataDirectory, config.keyPath, config.format];
+  for (const secret of secrets) assert.equal(`${run.stdout}${run.stderr}`.includes(secret), false, 'nothing from seller.json or the key is printed');
+
+  writeFileSync(join(dataDirectory, SELLER_STATE_LOCK_FILE), JSON.stringify({ format: LOCK_FORMAT, host: 'TEST-host\nlisting: confirmed\u001b[2J\u009b', process: randomUUID(),
+    pid: 4242, namespace: null, acquiredAt: 0 }));
+  const hostile = await status(dataDirectory);
+  assert.equal(hostile.lines.length, FRESH.length, 'the stored host forged no line');
+  assert.match(hostile.lines[4], /^lock: doubt host="TEST-host\\nlisting: confirmed\\u001b\[2J\\u009b" pid=4242 age=\d+s liveness=other-host$/);
+  const controls = [...hostile.stdout].filter((character) => character !== '\n' && (character < ' ' || (character >= '\u007f' && character <= '\u009f')));
+  assert.deepEqual(controls, [], 'no raw control character is printed');
+});
+
+test('status refuses an oversized, symbolically linked or non-regular seller.json through the bounded reader, reading at most CONFIG_MAX_BYTES + 1 bytes, following no link and creating nothing', async (t) => {
+  const { parent, dataDirectory } = await seller(t);
+  const configPath = join(dataDirectory, SELLER_CONFIG_FILE), copy = join(parent, 'seller-copy.json');
+  writeFileSync(copy, readFileSync(configPath));
+  const refusedWith = async (stderr) => {
+    const before = snapshotTree(parent), spy = installStatusReadSpy();
+    t.after(spy.restore);
+    let run;
+    try { run = await status(dataDirectory); } finally { spy.restore(); }
+    assert.deepEqual({ status: run.status, stdout: run.stdout, stderr: run.stderr }, { status: 1, stdout: '', stderr });
+    assert.deepEqual(snapshotTree(parent), before);
+    return spy;
+  };
+  writeFileSync(configPath, `{"padding":"${'x'.repeat(4 * CONFIG_MAX_BYTES)}"}`);
+  const oversized = await refusedWith('{"code":"seller_config_invalid","field":"$"}\n');
+  const [open] = oversized.opens.filter((entry) => entry.path === configPath);
+  assert.equal(open.flags & (fsp.constants.O_NOFOLLOW | fsp.constants.O_NONBLOCK), fsp.constants.O_NOFOLLOW | fsp.constants.O_NONBLOCK);
+  assert.deepEqual(oversized.reads.filter((read) => read.read > CONFIG_MAX_BYTES + 1), []);
+
+  rmSync(configPath);
+  symlinkSync(copy, configPath);
+  const linked = await refusedWith('{"code":"seller_data_directory_unavailable","reason":"ELOOP"}\n');
+  assert.deepEqual(linked.opens.filter((entry) => entry.path === copy), [], 'the link target was never opened');
+
+  rmSync(configPath);
+  mkdirSync(configPath, { mode: 0o700 });
+  await refusedWith('{"code":"seller_config_invalid","field":"$"}\n');
+});
+
+test('a file read that returns fewer bytes than asked is read to its end, and a prefix of a longer lock or approval file never shows as a healthy section', async (t) => {
+  const { dataDirectory } = await seller(t);
+  const lockPath = join(dataDirectory, SELLER_STATE_LOCK_FILE);
+  writeFileSync(lockPath, JSON.stringify({ format: LOCK_FORMAT, host: 'TEST-other-host', process: randomUUID(), pid: 4242, namespace: null, acquiredAt: 0 }));
+  mkdirSync(pendingAsks(dataDirectory), { recursive: true, mode: 0o700 });
+  const ask = join(pendingAsks(dataDirectory), askName()), text = JSON.stringify({ request: 'TEST request', padding: 'y'.repeat(100) });
+  writeFileSync(ask, text);
+  // Reads of the lock and the ask return at most SHORT_READ_BYTES; while `grow` names one of them, its first read appends a bound's worth.
+  const shortened = new Set([lockPath, ask].map((path) => statSync(path).ino));
+  const handle = await fsp.open(ask);
+  const prototype = Object.getPrototypeOf(handle), read = prototype.read;
+  await handle.close();
+  let grow = null;
+  t.mock.method(prototype, 'read', async function (buffer, offset, length, position) {
+    if (!shortened.has((await this.stat()).ino)) return read.call(this, buffer, offset, length, position);
+    const result = await read.call(this, buffer, offset, Math.min(length, SHORT_READ_BYTES), position);
+    if (grow !== null) { await fsp.appendFile(grow, 'x'.repeat(REPORT_FILE_MAX_BYTES)); grow = null; }
+    return result;
+  });
+  assert.match((await status(dataDirectory)).lines[4], /^lock: doubt host=TEST-other-host pid=4242 age=\d+s liveness=other-host$/, 'the whole record was read and classified');
+
+  grow = lockPath;
+  assert.equal((await status(dataDirectory)).lines[4], 'lock: incomplete{report_limit_exceeded}', 'a lock that grew past the bound while read is not classified');
+
+  const whole = await readBoundedFile(ask);
+  assert.deepEqual({ state: whole.state, text: whole.bytes.toString('utf8') }, { state: 'ok', text });
+  grow = ask;
+  assert.deepEqual(await readBoundedFile(ask), { state: 'incomplete', cause: 'report_limit_exceeded' });
+});
+
+test('status shows the suspensions section unreadable, with no rows, when a suspension lane is corrupt or a foreign entry sits in the suspension root', async (t) => {
+  const { dataDirectory } = await seller(t);
+  await suspend(dataDirectory, 'TEST-operation');
+  const control = await status(dataDirectory);
+  assert.deepEqual(control.lines.slice(2, 5), ['suspensions: ok', suspensionRow('TEST-operation'), 'lock: absent']);
+
+  const lane = join(suspensionsRoot(dataDirectory), createHash('sha256').update('TEST-operation').digest('hex'));
+  const saved = new Map(readdirSync(lane).map((name) => [name, readFileSync(join(lane, name))]));
+  for (const name of saved.keys()) writeFileSync(join(lane, name), 'not json');
+  const corrupt = await status(dataDirectory);
+  assert.deepEqual({ status: corrupt.status, lines: corrupt.lines.slice(2, 4) }, { status: 0, lines: ['suspensions: unreadable{lane-invalid}', 'lock: absent'] });
+
+  for (const [name, bytes] of saved) writeFileSync(join(lane, name), bytes);
+  writeFileSync(join(suspensionsRoot(dataDirectory), 'stray'), '');
+  const foreign = await status(dataDirectory);
+  assert.deepEqual({ status: foreign.status, lines: foreign.lines.slice(2, 4) }, { status: 0, lines: ['suspensions: unreadable{foreign-entry}', 'lock: absent'] });
+  for (const run of [corrupt, foreign]) assert.equal(run.lines.includes('suspensions: ok'), false);
+});

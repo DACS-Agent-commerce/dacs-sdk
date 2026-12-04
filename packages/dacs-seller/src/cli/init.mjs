@@ -1,14 +1,12 @@
-import { constants } from 'node:fs';
-import { chmod, lstat, mkdir, open, realpath } from 'node:fs/promises';
+import { chmod, lstat, mkdir, realpath } from 'node:fs/promises';
 import { dirname, isAbsolute, join } from 'node:path';
 import { DURABLE_SYNC, publishFileExclusive, syncDirectory, syncFile } from '../devnet-demo/durable-file.mjs';
 import { isPrivateDirectory } from '../private-directory.mjs';
 import { SELLER_KEY_ALGORITHM, SELLER_KEY_FORMAT, SellerKeyError, loadKeyFile, parseSellerKeyRecord } from '../seller-key.mjs';
-import { CONFIG_MAX_BYTES, SELLER_CONFIG_FILE, SELLER_CONFIG_FORMAT, SELLER_KEY_FILE, SellerConfigError, assertConfigBindsDirectory, parseSellerConfig } from './config.mjs';
+import { SELLER_CONFIG_FILE, SELLER_CONFIG_FORMAT, SELLER_KEY_FILE, readBoundSellerConfig } from './config.mjs';
 
 const PRIVATE_DIRECTORY_MODE = 0o700;
 const GROUP_AND_OTHER_BITS = 0o077;
-const CONFIG_READ_FLAGS = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
 const CLAIM_PATTERN = /^did:demos:agent:[0-9a-f]{64}$/;
 const ADDRESS_PATTERN = /^(?:0x)?[0-9a-f]{1,128}$/;
 // Operator-specific fields start unset; `assertSellerConfigComplete` refuses them until the operator fills them in.
@@ -76,21 +74,6 @@ async function publishIfAbsent(path, textOf) {
   if (await lstatOrNull(path) === null) await publish(path, await textOf());
 }
 
-/** Reads at most CONFIG_MAX_BYTES + 1 bytes of a regular file that is not a symbolic link; parseSellerConfig refuses an oversized result.
- * Throws SellerConfigError `seller_config_invalid` (field `$`) for a non-file and `seller_data_directory_unavailable` with the cause otherwise. */
-export async function readConfigBytes(path) {
-  let handle;
-  try {
-    handle = await open(path, CONFIG_READ_FLAGS);
-    if (!(await handle.stat()).isFile()) throw new SellerConfigError('seller_config_invalid', '$');
-    const buffer = Buffer.alloc(CONFIG_MAX_BYTES + 1);
-    const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
-    return buffer.subarray(0, bytesRead);
-  } catch (cause) {
-    throw cause instanceof SellerConfigError ? cause : unavailable(cause);
-  } finally { await handle?.close(); }
-}
-
 /** Loads the key file that is now stored, whoever published it, and derives its identity through `identity.deriveWalletIdentity`.
  * Copies of the secret are zeroed. Returns `{ claim, address }`; throws SellerKeyError (`seller_key_*`). */
 export async function readStoredIdentity(keyPath, identity) {
@@ -149,7 +132,7 @@ export async function runInit({ dataDirectory, identity, stdout }) {
   await publishIfAbsent(keyPath, () => generatedKeyRecordText(identity));
   const { claim, address } = await readStoredIdentity(keyPath, identity);
   await publishIfAbsent(configPath, () => configTemplateText(dataDirectory));
-  assertConfigBindsDirectory(parseSellerConfig(await readConfigBytes(configPath)), dataDirectory);
+  await readBoundSellerConfig(dataDirectory);
   await syncBarrier(keyPath, configPath, dataDirectory);
   stdout.write(`claim: ${claim}\naddress: ${address}\n`);
 }

@@ -1,3 +1,4 @@
+import { constants, open } from 'node:fs/promises';
 import { isAbsolute, join, normalize } from 'node:path';
 import { types as nodeTypes } from 'node:util';
 import { admitRawJson, canonicalize, isCanonicalBase64Url } from '@kynesyslabs/dacs';
@@ -14,6 +15,7 @@ export const SELLER_CONFIG_FORMAT = 'dacs-seller-config/v1';
 export const SELLER_KEY_FILE = 'seller-key.json';
 export const SELLER_CONFIG_FILE = 'seller.json';
 export const SELLER_APPROVAL_LEDGER_FILE = 'seller-approvals.jsonl';
+const CONFIG_READ_FLAGS = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
 const NULL_IS_A_CHOICE_FIELD = 'directoryOrigin';
 const SERVICE_TEXT_MAX_BYTES = 16_384;
 const MAX_TAGS = 16, MAX_TAG_LENGTH = 32, MAX_SHORT_TEXT = 200, MAX_DESCRIPTION = 2000;
@@ -202,6 +204,35 @@ export function assertConfigBindsDirectory(config, dataDirectory) {
   for (const [field, expected] of [['dataDirectory', dataDirectory], ['keyPath', join(dataDirectory, SELLER_KEY_FILE)]]) {
     if (config[field] !== expected) fail(field, undefined, 'seller_config_directory_mismatch');
   }
+}
+
+// Reads at most CONFIG_MAX_BYTES + 1 bytes of the regular file at `path`, never following a link (ELOOP) and never blocking on a
+// FIFO; parseSellerConfig refuses an oversized result. Throws seller_config_invalid (field `$`) for a non-file and
+// seller_data_directory_unavailable with the filesystem error as its cause.
+async function readConfigBytes(path) {
+  let handle;
+  try {
+    handle = await open(path, CONFIG_READ_FLAGS);
+    if (!(await handle.stat()).isFile()) fail('$');
+    const buffer = Buffer.alloc(CONFIG_MAX_BYTES + 1);
+    const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
+    return buffer.subarray(0, bytesRead);
+  } catch (cause) {
+    if (cause instanceof SellerConfigError) throw cause;
+    throw Object.assign(new Error('seller_data_directory_unavailable', { cause }), { code: 'seller_data_directory_unavailable' });
+  } finally { await handle?.close(); }
+}
+
+/**
+ * Reads `<dataDirectory>/seller.json` bounded, parses it and checks that it names `dataDirectory`, creating nothing. Operator
+ * fields may still be unset: completeness is the caller's check. Resolves the parsed config. Rejects seller_config_invalid
+ * (field `$` for an oversized file or anything but a regular file), seller_config_directory_mismatch naming `dataDirectory` or
+ * `keyPath`, and seller_data_directory_unavailable with the filesystem error as `cause` (ENOENT before init, ELOOP for a link).
+ */
+export async function readBoundSellerConfig(dataDirectory) {
+  const config = parseSellerConfig(await readConfigBytes(join(dataDirectory, SELLER_CONFIG_FILE)));
+  assertConfigBindsDirectory(config, dataDirectory);
+  return config;
 }
 
 /**
