@@ -20,11 +20,12 @@ const packageFiles = (path) => JSON.parse(repositoryFile(path)).files;
 const HARNESS_PATHS = ['test/kit-client', 'scripts/run-kit-client-tests.mjs'];
 const HARNESS_STEP = 'npm run kit-client:test';
 const SELLER_STEP = 'npm run seller:test';
-const NODE_22_ONLY = "matrix.node-version == '22'";
+const KIT_CLIENT_SHARD_ONLY = "matrix.suite == 'kit-client'";
 
 const entryReaches = (entry, path) => { const base = entry.replace(/\/+$/, ''); return path === base || path.startsWith(`${base}/`); };
 const workflowJobs = () => Object.values(parse(repositoryFile('.github/workflows/ci.yml')).jobs);
 const stepsRunning = (command, steps) => steps.filter((step) => step.run === command);
+const shardPlan = async () => (await import(new URL('../../scripts/ci-shards.mjs', import.meta.url).href)).plan;
 
 test("P06 off state: no package's files list reaches test/kit-client or the runner", () => {
   for (const entry of packageFiles('package.json')) {
@@ -38,11 +39,17 @@ test("P06 off state: no package's files list reaches test/kit-client or the runn
   }
 });
 
-test('P06 CI wiring: ci.yml gains exactly one `run: npm run kit-client:test` step, on the Node 22 leg only, and keeps `run: npm run seller:test` exactly once', () => {
+test('P06 CI wiring: ci.yml gains exactly one `run: npm run kit-client:test` step, on the Node 22 leg only, and keeps `run: npm run seller:test` exactly once', async () => {
   const jobs = workflowJobs();
   const harness = stepsRunning(HARNESS_STEP, jobs.flatMap((job) => job.steps));
   assert.equal(harness.length, 1);
-  assert.equal(harness[0].if, NODE_22_ONLY);
+  // The step runs only in the kit-client job of the build-test shard matrix, and the shard plan has that job once per
+  // event, on the Node 22 leg only.
+  assert.equal(harness[0].if, KIT_CLIENT_SHARD_ONLY);
+  const plan = await shardPlan();
+  for (const event of ['pull_request', 'push', 'merge_group', 'workflow_dispatch']) {
+    assert.deepEqual(plan(event).filter((entry) => entry.suite === 'kit-client').map((entry) => entry['node-version']), ['22'], event);
+  }
   assert.equal(stepsRunning(SELLER_STEP, jobs.flatMap((job) => job.steps)).length, 1);
   const { steps } = jobs.find((job) => job.steps.includes(harness[0]));
   const position = (command) => steps.indexOf(stepsRunning(command, steps)[0]);

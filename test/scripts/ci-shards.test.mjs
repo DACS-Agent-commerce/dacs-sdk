@@ -9,7 +9,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import {
   EVENTS, SHARDS, SPLIT_FILES, WEIGHTS, assign, assignUnits, checkPartition, checkPlan, clientDir, clientFiles, plan, sellerDir,
-  sellerFiles, splitTests,
+  sellerFiles, splitTests, unitDir, unitFiles,
 } from "../../scripts/ci-shards.mjs";
 import { exactPattern, listTests, runSome } from "../../scripts/ci-test-names.mjs";
 
@@ -156,4 +156,33 @@ test("the seller runner refuses a shard count other than the planned one before 
   assert.notEqual(child.status, 0);
   assert.match(child.stderr, new RegExp(`is not K/${SHARDS.seller} for the seller suite`));
   assert.doesNotMatch(child.stdout, /^TAP version/m);
+});
+
+test("this checkout: the plan has every unit shard on both legs and the kit-client job once on node 22", () => {
+  for (const event of EVENTS) {
+    const unit = plan(event).filter((entry) => entry.suite === "unit");
+    assert.deepEqual(unit.map((entry) => `${entry["node-version"]} ${entry.part} ${entry.shard}`),
+      ["22", "24"].flatMap((node) => Array.from({ length: SHARDS.unit }, (_, i) => `${node} unit-${i + 1} ${i + 1}/${SHARDS.unit}`)), event);
+    assert.deepEqual(plan(event).filter((entry) => entry.suite === "kit-client")
+      .map((entry) => `${entry["node-version"]} ${entry.part} ${entry.shard}`), ["22 kit-client-1 1/1"], event);
+  }
+});
+
+test("this checkout: Vitest's own file list is split with every unit file in exactly one shard", () => {
+  const files = unitFiles();
+  assert.ok(files.length > 0);
+  assert.ok(files.every((file) => /^test\/.+\.test\.ts$/.test(file)), "every file is a root test/**/*.test.ts file");
+  assert.deepEqual(SPLIT_FILES.unit, []);
+  assert.deepEqual(checkPartition("unit", files, splitTests("unit", files, unitDir)).failures, []);
+  assert.deepEqual(assign("unit", files).flat().sort(), files);
+  for (const file of Object.keys(WEIGHTS.unit)) assert.ok(files.includes(file), `${file} has a weight but is not a unit test file`);
+});
+
+test("the unit runner refuses a shard count other than the planned one before it runs any test", () => {
+  const child = spawnSync(process.execPath, [join(repoRoot, "scripts/run-unit-tests.mjs")], {
+    cwd: repoRoot, encoding: "utf8", env: { ...process.env, DACS_UNIT_TEST_SHARD: `1/${SHARDS.unit + 1}` },
+  });
+  assert.notEqual(child.status, 0);
+  assert.match(child.stderr, new RegExp(`is not K/${SHARDS.unit} for the unit suite`));
+  assert.doesNotMatch(child.stdout, /RUN|Test Files/);
 });

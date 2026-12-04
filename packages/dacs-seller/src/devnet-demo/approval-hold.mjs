@@ -32,15 +32,19 @@ export function assertNotStoppedNow(stopped) {
 
 /**
  * Holds an accepted approval of the exact request text `requestText`, decided in the approval `attempt`. `stopped` is the
- * wallet's synchronous stop check, and `settle(attempt)` settles the attempt's accepted requests (released, as nothing was
- * sent) and never rejects. Returns a frozen hold `{ approvalHash, requestText, revision(), release() }`:
+ * wallet's synchronous stop check, `settle(attempt)` settles the attempt's accepted requests (released, as nothing was
+ * sent) and `settleSent(attempt, result)` settles them for a pass that sent, from that pass's wallet-shaped result (spent when it
+ * proves inclusion, otherwise still held); both never reject. Returns a frozen hold
+ * `{ approvalHash, requestText, revision(), release(), finish(result) }`:
  * - `approvalHash` is the sha256 hex of `requestText`, the hash the approval ledger records for those bytes;
  * - `revision()` answers `approvalHash` while the hold is held or taken and `stopped()` answers exactly false, otherwise
  *   null; it never throws;
  * - `release()` ends a hold that is still held and resolves `settle(attempt)`'s promise; it resolves at once for a hold
- *   already taken or ended, and never rejects.
+ *   already taken or ended, and never rejects;
+ * - `finish(result)` ends a hold that is still held, for a pass that sent without taking it, and resolves `settleSent(attempt,
+ *   result)`'s promise; it resolves at once for a hold already taken or ended, and never rejects.
  */
-export function createApprovalHold({ requestText, attempt, stopped, settle }) {
+export function createApprovalHold({ requestText, attempt, stopped, settle, settleSent }) {
   const approvalHash = sha256Hex(requestText);
   const hold = Object.freeze({
     approvalHash,
@@ -51,6 +55,12 @@ export function createApprovalHold({ requestText, attempt, stopped, settle }) {
       if (state.stage !== HELD) return;
       state.stage = ENDED;
       await settle(state.attempt);
+    },
+    finish: async (result) => {
+      const state = holds.get(hold);
+      if (state.stage !== HELD) return;
+      state.stage = ENDED;
+      await settleSent(state.attempt, result);
     },
   });
   holds.set(hold, { stage: HELD, attempt });
