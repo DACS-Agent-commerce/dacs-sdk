@@ -1,5 +1,5 @@
 // Module-customization hook behind importSpiedHost: the copy of src/host.mjs loaded with the spy query takes its ownership
-// controller, stages, state lock, durable syncs, discovery publisher and HTTP servers from host-start-spies.mjs, records its shutdown
+// controller, stages, state lock, durable syncs, discovery publisher, HTTP servers and connection tracker from host-start-spies.mjs, records its shutdown
 // signal, and lets a test make its artifact drain reject. Unshipped, like the guard hook.
 let spy = null;
 
@@ -13,6 +13,7 @@ const edits = (spyUrl) => [
   ["import { createServer as createHttpServer } from 'node:http';\nimport { createServer as createHttpsServer } from 'node:https';",
     `import { createHttpServer, createHttpsServer } from '${spyUrl}';`],
   ["import { createDiscoveryPublisher } from './discovery-document.mjs';", `import { createDiscoveryPublisher } from '${spyUrl}';`],
+  ["import { trackConnections } from './host-connections.mjs';", `import { trackConnections } from '${spyUrl}';`],
   ["import { createHostOwnership, hostStartUnsettled } from './dacs/host-ownership.mjs';", `import { createHostOwnership, hostStartUnsettled } from '${spyUrl}';`],
   ["import { openSellerStages } from './dacs/host-stages.mjs';", `import { openSellerStages } from '${spyUrl}';`],
   ["import { createSellerAgent, receiptFeeCeilingsConfig } from './dacs/seller-agent.mjs';", `import { createSellerAgent, receiptFeeCeilingsConfig } from '${spyUrl}';`],

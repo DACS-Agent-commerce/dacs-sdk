@@ -104,6 +104,7 @@ import { DURABLE_SYNC } from './devnet-demo/durable-file.mjs';
 import { isSellerWalletSession } from './devnet-demo/seller-wallet-session.mjs';
 import { createStopCheck, killState } from './kill-switch.mjs';
 import { acquireSellerStateLock } from './devnet-demo/seller-state-lock.mjs';
+import { trackConnections } from './host-connections.mjs';
 import { wireJournalState } from './journal-directory-state.mjs';
 import { assertKitOperationAdmitted, kitOperationAdmitted } from './kit-operation-guard.mjs';
 import { createPublicRoutes } from './public-routes.mjs';
@@ -601,67 +602,22 @@ export async function startSellerHost(options) {
     const publicSignedCreates = publishSignedCreates ? publicSignedCreatesFor(artifact.anchor) : null;
     const handler = createSellerHttpHandler(agent, { wire, context, listener: { mode: listenerPolicy.mode, expectedHost: listenerPolicy.expectedHost }, publicSignedCreates, now, explicitResume,
       publicRoutes: createPublicRoutes({ readiness, discovery, listingPin: agent.listingPin }) });
-    // Connections with no dispatched request cannot be drained: a buyer that
-    // stops after a partial request line (or, in tls mode, never finishes its
-    // handshake) would hold server.close() forever, because close() clears
-    // Node's connections-checking interval and closeIdleConnections() skips a
-    // socket with a partial request. Track the accepted connections and the
-    // responses they still owe so shutdown can destroy only connections with
-    // nothing left to answer, and close a connection whose last response has
-    // been handed off. A tls connection is known to the server twice, as the
-    // accepted TCP socket and as the TLS socket a request arrives on; both
-    // name it by its remote address and port.
-    const sockets = new Map();
-    const owed = new Map();
-    const connectionOf = (socket) => `${socket.remoteAddress}|${socket.remotePort}`;
-    // Set by close() once its serving window ends: from then on a request reaches no handler.
+    // Set by close() once its serving window ends: from then on a request reaches no handler, and a connection closes after its last response.
     let closingGate = false;
-    // close()'s serving window, while it is open: called each time dispatched work settles or a connection's last response is handed off.
+    // close()'s serving window, while it is open: called each time dispatched work settles or an owed response is handed off.
     let windowIdle = null;
-    const checkIdle = () => { if (windowIdle !== null && ownership.trackedCount() === 0 && owed.size === 0) windowIdle(); };
+    const servingIdle = () => connections.owedCount() === 0 && ownership.trackedCount() === 0;
+    const checkIdle = () => { if (windowIdle !== null && servingIdle()) windowIdle(); };
     const serverOptions = { maxHeaderSize: MAX_HEADER_SIZE, connectionsCheckingInterval: CONNECTIONS_CHECKING_INTERVAL_MS,
       ...(listenerPolicy.tls === undefined ? {} : { ...listenerPolicy.tls, handshakeTimeout: TLS_HANDSHAKE_TIMEOUT_MS }) };
     const server = (listenerPolicy.mode === 'tls' ? createHttpsServer : createHttpServer)(serverOptions, (req, res) => {
       if (closingGate) { res.writeHead(503, { connection: 'close' }); res.end(); return; }
-      const socket = req.socket;
-      const connection = connectionOf(socket);
-      owed.set(connection, (owed.get(connection) ?? 0) + 1);
-      let counted = true;
-      const answered = () => {
-        if (!counted) return;
-        counted = false;
-        const remaining = (owed.get(connection) ?? 1) - 1;
-        if (remaining > 0) { owed.set(connection, remaining); return; }
-        owed.delete(connection);
-        // The response was handed to the operating system; once the listener
-        // closes, no further request is served on this connection.
-        if (closingGate) socket.destroy();
-        checkIdle();
-      };
-      res.once('finish', answered);
-      res.once('close', answered);
+      connections.requestStarted(req, res);
       const work = Promise.resolve().then(() => handler(req, res));
       ownership.track(work).catch(() => res.destroy()).finally(checkIdle);
     });
-    server.on('connection', (socket) => {
-      const connection = connectionOf(socket);
-      sockets.set(connection, socket);
-      socket.once('close', () => sockets.delete(connection));
-    });
-    const destroyUndispatched = () => {
-      for (const [connection, socket] of sockets) if (!(owed.get(connection) > 0)) socket.destroy();
-    };
-    // Stops accepting and destroys every connection with nothing left to answer. Called again, it sweeps once more: a connection
-    // that became idle while its last response was written could only be seen busy before. Resolves once the server has closed,
-    // which a server that never listened does at once.
-    let socketsClosed = null;
-    const closeSockets = () => {
-      socketsClosed ??= new Promise((resolve) => server.close(resolve));
-      server.closeIdleConnections();
-      destroyUndispatched();
-      return socketsClosed;
-    };
-    ownership.adopt('listener', closeSockets);
+    const connections = trackConnections(server, { closingGate: () => closingGate, onOwedChange: checkIdle });
+    ownership.adopt('listener', connections.closeServer);
     Object.assign(server, { headersTimeout: TIMEOUTS.headersTimeout, requestTimeout: TIMEOUTS.requestTimeout, keepAliveTimeout: TIMEOUTS.keepAliveTimeout, maxHeadersCount: MAX_HEADERS_COUNT });
     await new Promise((resolve, reject) => {
       server.once('error', reject);
@@ -678,7 +634,7 @@ export async function startSellerHost(options) {
     // The serving window of close(): resolves at once when no dispatched request is active or owes a response, and otherwise at the first
     // moment both are empty or after one request deadline, whichever comes first.
     const servingWindow = () => new Promise((resolve) => {
-      if (ownership.trackedCount() === 0 && owed.size === 0) { resolve(); return; }
+      if (servingIdle()) { resolve(); return; }
       const deadline = setTimeout(() => { windowIdle = null; resolve(); }, TIMEOUTS.requestTimeout);
       deadline.unref();
       windowIdle = () => { windowIdle = null; clearTimeout(deadline); resolve(); };
@@ -705,7 +661,7 @@ export async function startSellerHost(options) {
       clearInterval(sweepTimer);
       await servingWindow();
       closingGate = true;
-      closeSockets();
+      connections.closeServer();
       // Drain accepted requests with their real outcomes before stopping the
       // capability work they may still depend on: a readback that completes
       // inside its deadline is answered and journaled, not turned into a
