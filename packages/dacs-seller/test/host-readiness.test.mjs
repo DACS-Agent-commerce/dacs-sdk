@@ -154,9 +154,9 @@ test('during drain the authorized retained context, retry and next stage proceed
   assert.deepEqual([first.status, first.signed], [200, true], first.text);
   const held = await h.hold();
   const setTimer = t.mock.method(globalThis, 'setTimeout'), clearTimer = t.mock.method(globalThis, 'clearTimeout');
-  let closed = false;
-  const closing = h.host.close().then(() => { closed = true; });
-  await flush();
+  // The explicit drain first: it ends the connections that owe nothing, so each request below arrives on a new connection.
+  await h.host.drain();
+  assert.equal(h.host.phase(), 'draining');
 
   const answer = await proposal.send();
   assert.deepEqual([answer.status, answer.signed], [200, true], answer.text);
@@ -172,6 +172,9 @@ test('during drain the authorized retained context, retry and next stage proceed
   assert.deepEqual([replay.status, replay.signed, replay.text], [first.status, true, first.text], 'the accepted context sent again is answered with its stored signed outcome');
   assert.deepEqual(contextRecords(), recordsBefore, 'and it changed no admission row, reservation or allocation');
   assert.deepEqual(refusal(await h.b.client.challenge(jobOf('drain-other'))), NOT_READY, 'a new job in the same window is refused');
+  let closed = false;
+  const closing = h.host.close().then(() => { closed = true; });
+  await flush();
   assert.equal(closed, false, 'close waits while the held work keeps its window open');
 
   h.release();
