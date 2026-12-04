@@ -1765,6 +1765,20 @@ steward and the deployment record. Each must match its digest file and the relea
 Once the deployment record is more than 30 days old, publishing a new Listing refuses
 `deployment_unqualified` until a release carries a newer record.
 
+### Seller approval
+
+`init` writes `"sellerApproval": null` to `seller.json`. Null is a complete choice: the
+seller policy decides each write, at most 50 DEM per write, 24 writes and 1,200 DEM per
+hour. Set `{ "mode": "policy", ... }` to change those limits, or `{ "mode": "manual" }` to
+approve every write by hand. Every decision is one line in `seller-approvals.jsonl` with
+the exact request bytes and their SHA-256 hash. A write the policy holds, and every write in
+manual mode, waits for the operator. When `dacs-seller start` runs with stdin and stderr on
+a terminal, it shows each such write there, one at a time, and only the line
+`APPROVE <hash>` typed after that write is shown approves it; any other line declines it.
+Run it in the foreground: the shell stops a background process that reads the terminal.
+Otherwise the operator answers with `dacs-seller approvals`. A stop leaves a waiting write
+undecided, with nothing signed, and the next start asks again.
+
 ### Seller key custody
 
 `openSellerKey` (`src/seller-key.mjs`; Node ^22.22.2 or ^24.15.0) loads the

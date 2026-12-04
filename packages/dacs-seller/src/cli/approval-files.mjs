@@ -13,6 +13,10 @@ export const APPROVAL_DECISION_TTL_MS = 600_000;
 export const APPROVAL_ASK_MAX_LIFETIME_MS = 600_000;
 /** How often the host reads the decision of each open ask, in milliseconds. */
 export const APPROVAL_POLL_INTERVAL_MS = 1_000;
+/** The system's clocks as an ask reads them: `wall()` (Date.now) and `monotonic()` (performance.now), in milliseconds. */
+export const SYSTEM_CLOCK = Object.freeze({ wall: () => Date.now(), monotonic: () => performance.now() });
+/** An ask's poll timer: `every(ms, run)` runs `run` every `ms` on an unref'd interval and returns its cancel function. */
+export const UNREF_TIMER = Object.freeze({ every(ms, run) { const handle = setInterval(run, ms); handle.unref(); return () => clearInterval(handle); } });
 /** The formats of a pending ask summary, of an operator's decision and of an operator's abort request. */
 export const APPROVAL_ASK_FORMAT = 'dacs-seller-approval-ask/v1';
 export const APPROVAL_DECISION_FORMAT = 'dacs-seller-approval-decision/v1';

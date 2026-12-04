@@ -32,6 +32,8 @@ const DIAGNOSTIC_CODES = new Set([
   // The operator's approval files and abort requests (cli/approval-channel.mjs), and a write whose approval no longer holds.
   'approval_not_open', 'approval_ambiguous', 'approval_already_decided', 'approval_host_not_running', 'approval_abort_already_requested',
   'approval_ask_cleanup_failed', 'operator_abort_pending', 'report_limit_exceeded', 'approval_request_changed', 'approval_ask_expired',
+  // The terminal's ask source closed: its input ended, failed or closed (devnet-demo/terminal-approval-prompt.mjs).
+  'approval_terminal_closed',
   // A start stopped during startup, a startup or stop that did not settle in time (cli/start.mjs).
   'host_start_aborted', 'host_start_unsettled', 'drain_deadline_exceeded',
   // The revocation proof verifier's verdict on a node's storage proof of an authenticated marker (node-chain-readers.mjs).
