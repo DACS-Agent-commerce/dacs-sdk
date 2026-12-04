@@ -23,24 +23,25 @@ const JOB_ID = '01J8N4YV7YVYQ4DB7M8TRRRRRR';
 const ALLOW = Object.freeze({ sign: 1, 'node:confirmTx': 1 });
 const HEX64 = /^[0-9a-f]{64}$/;
 const CREATE_ID = /^demo\/artifact\/[0-9a-f]{64}$/;
-// The host's answer to a request whose CREATE was refused before its broadcast. The delivery evidence's owner row answers its
-// paid request instead, with the evidence held for readback only.
+// The host's answer to a request whose CREATE was refused before its broadcast. A refusal the wallet's own gate raises before
+// its transport runs is recorded as withheld, and the rows that stop there (the commitment and Deliverable checks, the
+// evidence owner check and the process stop) answer stopped; every other row answers uncertain.
 const UNCERTAIN = Object.freeze({ status: 503, code: 'operation_uncertain' });
+const STOPPED = Object.freeze({ status: 503, code: 'seller_stopped' });
 // Each row: its lane, the first refusal its record must show, and the revert that removes that check.
 const ROWS = Object.freeze({
-  'commitment-owner': { lane: 'commitment', caller: 'commitment', code: 'seller_state_fenced', revert: { mode: 'revert-check', caller: 'commitment' } },
-  'commitment-revision': { lane: 'commitment', caller: 'commitment', code: 'job_revision_changed', revert: { mode: 'revert-revision', caller: 'commitment' } },
+  'commitment-owner': { lane: 'commitment', caller: 'commitment', code: 'seller_state_fenced', revert: { mode: 'revert-check', caller: 'commitment' }, answer: STOPPED },
+  'commitment-revision': { lane: 'commitment', caller: 'commitment', code: 'job_revision_changed', revert: { mode: 'revert-revision', caller: 'commitment' }, answer: STOPPED },
   'vet-seller-lease': { lane: 'vet-seller', caller: 'vet-seller', code: 'not-pending', revert: { mode: 'revert-check', caller: 'vet-seller' } },
   'vet-buyer-lease': { lane: 'vet-buyer', caller: 'vet-buyer', code: 'not-pending', revert: { mode: 'revert-check', caller: 'vet-buyer' } },
   'vet-seller-k1': { lane: 'vet-seller', caller: 'vet-seller', code: 'not-pending', revert: { mode: 'revert-k1', caller: null } },
   'vet-buyer-k1': { lane: 'vet-buyer', caller: 'vet-buyer', code: 'not-pending', revert: { mode: 'revert-k1', caller: null } },
-  'deliverable-owner': { lane: 'deliverable', caller: 'deliverable', code: 'seller_state_fenced', revert: { mode: 'revert-check', caller: 'deliverable' } },
-  'deliverable-revision': { lane: 'deliverable', caller: 'deliverable', code: 'job_revision_changed', revert: { mode: 'revert-revision', caller: 'deliverable' } },
-  'evidence-owner': { lane: 'evidence', caller: 'evidence', code: 'seller_state_fenced', revert: { mode: 'revert-check', caller: 'evidence' },
-    answer: { status: 200, code: 'held-readback-only' } },
+  'deliverable-owner': { lane: 'deliverable', caller: 'deliverable', code: 'seller_state_fenced', revert: { mode: 'revert-check', caller: 'deliverable' }, answer: STOPPED },
+  'deliverable-revision': { lane: 'deliverable', caller: 'deliverable', code: 'job_revision_changed', revert: { mode: 'revert-revision', caller: 'deliverable' }, answer: STOPPED },
+  'evidence-owner': { lane: 'evidence', caller: 'evidence', code: 'seller_state_fenced', revert: { mode: 'revert-check', caller: 'evidence' }, answer: STOPPED },
   'evidence-revision': { lane: 'evidence', caller: 'evidence', code: 'job_revision_changed', revert: { mode: 'revert-revision', caller: 'evidence' } },
   'evidence-claim': { lane: 'evidence', caller: 'evidence', code: 'settlement_collision', revert: { mode: 'revert-check', caller: 'evidence' } },
-  stop: { lane: 'commitment', caller: 'process-stop', code: 'seller_stopped', revert: { mode: 'revert-check', caller: 'process-stop' } },
+  stop: { lane: 'commitment', caller: 'process-stop', code: 'seller_stopped', revert: { mode: 'revert-check', caller: 'process-stop' }, answer: STOPPED },
 });
 
 // The cuts the reachability test runs first: the process stop, the commitment owner, each lane's revision, and both Vet roles'
