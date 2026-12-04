@@ -17,6 +17,10 @@ installFactoryStandIns();
 const { purchaseWorld } = await import('./helpers/cli-start-purchase-world.mjs');
 const { approvalIdOfName, approvalPaths, decisionRecord, parseAskSummary } = await import('../src/cli/approval-files.mjs');
 const { publishFileExclusive } = await import('../src/devnet-demo/durable-file.mjs');
+const { evidenceInput, sellerWalletWorld, spyTransactionSignatures } = await import('./helpers/seller-node-wallet-world.mjs');
+const { createPaymentEvidencePass } = await import('../src/dacs/payment-evidence-pass.mjs');
+const { OPERATOR_CLOSING } = await import('../src/devnet-demo/operator-approval.mjs');
+const { channelWorld, until, watched } = await import('./helpers/approval-channel-world.mjs');
 
 const ATTEMPT_FORMAT = 'dacs-node2-seller-policy-attempt/v1';
 const SIGN_FORMAT = 'dacs-node2-seller-policy-sign-authorization/v1';
@@ -268,4 +272,56 @@ test('an ahead job ask may wait up to the channel\'s ten-minute monotonic deadli
   assert.equal(writeLines(world, 'FinalityCommitmentRecord', job.jobId).filter((line) => ledgerStep(line) === 'manual:approved' || line.format === SIGN_FORMAT).length, 0,
     'no approval line and no sign authorization');
   assert.equal(world.signatures.length, signedWithFirstOpen, 'the expired ask signed nothing');
+});
+
+test('a payment-evidence ask made ahead of its pass through the kit pass and the real adapter ends undecided when its ahead call is cancelled or its authorization ends: pending is removed and a late decision grants nothing; cancellation before prepare settles returns signer_reservation_uncertain and blocks same-byte retry until restart recovery; settled OPERATOR_CLOSING returns public operator_closing and retires the unsigned reservation, so an explicit same-byte retry receives a fresh approvalId; neither case signs', async (t) => {
+  const signatures = await spyTransactionSignatures(t.mock), operator = await channelWorld(t), approve = operator.composed('manual');
+  const world = await sellerWalletWorld(t, { directory: operator.dataDirectory, options: { approve, approvalMode: 'manual' } });
+  const pass = () => createPaymentEvidencePass({ runCreate: () => assert.fail('TEST no pass runs'), adapter: world.wallet.paymentEvidenceAdapter });
+  const input = evidenceInput(world), asked = [];
+  const askAhead = (options) => {
+    const answer = watched(pass().approveAhead(input, options));
+    return operator.nextAsk(asked).then((approvalId) => { asked.push(approvalId); return { answer, approvalId, approvalHash: operator.summary(approvalId).approvalHash }; });
+  };
+
+  // Cancelled while the operator decides: the adapter keeps the reservation it cannot prove unprepared.
+  const cancel = new AbortController(), cancelled = await askAhead({ signal: cancel.signal, authorize: () => true });
+  assert.deepEqual([operator.seen.at(-1).operation.operationClass, operator.seen.at(-1).operation.operationId], ['payment-evidence', null], 'the ask carries its ahead call\'s view');
+  cancel.abort(new Error('TEST the caller cancelled'));
+  await cancelled.answer.done;
+  assert.equal(cancelled.answer.error?.code, 'signer_reservation_uncertain');
+  await operator.tick();
+  await until(() => operator.pendingIds().length === 0, 'the cancelled ask\'s pending summary removed');
+  await operator.decide(cancelled.approvalId, cancelled.approvalHash);
+  await operator.tick();
+  await assert.rejects(pass().approveAhead(input, { signal: new AbortController().signal, authorize: () => true }), { code: 'signer_reservation_uncertain' },
+    'the same bytes are refused before any ask');
+  assert.deepEqual(operator.pendingIds(), [], 'and nothing was asked');
+
+  // Restart recovery retires the reservation; the same bytes are asked afresh, and an authorization that ends closes the ask.
+  await world.restart();
+  let current = true;
+  const ended = await askAhead({ signal: new AbortController().signal, authorize: () => current });
+  assert.notEqual(ended.approvalId, cancelled.approvalId, 'a fresh approvalId after restart recovery');
+  current = false;
+  await operator.tick();
+  await ended.answer.done;
+  assert.equal(ended.answer.error?.code, 'operator_closing', `the public code of a settled undecided ending: ${ended.answer.error?.message}`);
+  assert.equal(ended.answer.error.cause?.code, OPERATOR_CLOSING, 'with the closing error as its cause');
+  await until(() => operator.pendingIds().length === 0, 'the ended ask\'s pending summary removed');
+
+  // The unsigned reservation was retired: the same bytes, asked again, get a fresh approvalId and can proceed.
+  const retried = await askAhead({ signal: new AbortController().signal, authorize: () => true });
+  await operator.decide(retried.approvalId, retried.approvalHash);
+  await operator.tick();
+  await retried.answer.done;
+  assert.ok(retried.answer.value?.approval, `the retry is approved: ${retried.answer.error?.message}`);
+  await retried.answer.value.approval.release();
+  // An explicit decline is still a refusal.
+  const declined = await askAhead({ signal: new AbortController().signal, authorize: () => true });
+  await operator.decide(declined.approvalId, declined.approvalHash, 'decline');
+  await operator.tick();
+  await declined.answer.done;
+  assert.equal(declined.answer.error?.code, 'user_rejected');
+  assert.equal(signatures.length, 0, 'neither case signs');
 });
