@@ -4,7 +4,8 @@
 // rewritten to match, so the child's start loads them through the real packaged evidence loader. The purchase world's fixture
 // node is served over HTTPS on loopback with a certificate the child trusts only through NODE_EXTRA_CA_CERTS, so a buyer driven
 // from the test and the child share one chain. The child preloads cli-start-child-hook.mjs: the operation guard fixture, a clock
-// pinned at the fixture chain's time and the call recorders. None of these is a production input.
+// pinned at the fixture chain's time and the call recorders. None of these is a production input. A test approves the child's
+// held writes as an operator does, with the `approvals` command (approveAsk).
 import { spawn, spawnSync } from 'node:child_process';
 import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { get } from 'node:http';
@@ -201,17 +202,20 @@ async function approvalsCommand(dataDirectory, operands) {
 
 /**
  * The operator's approval of `ask`, a `manualAsk` record of a runStartChild child over `world`: `approvals list` until the ask
- * is listed as open, then `approvals approve <approvalHash>`, both through main in this process. The child's pinned clock is
- * behind the wall clock, so the decision the command dates now has not expired for the host. Resolves the printed decision;
- * rejects when a command refused.
+ * is listed as open, then `approvals approve <approvalHash>`, both through main in this process. The decision is dated on the
+ * host's clock when it asked (`ask.nowMs`), as an operator beside the host would date it, so it is fresh for the host whatever
+ * this process's clock reads. Resolves the printed decision; rejects when a command refused.
  */
 export async function approveAsk(world, ask) {
-  const isListed = (listed) => JSON.parse(listed.stdout).asks.entries?.some((entry) => entry.approvalHash === ask.approvalHash);
+  const isListed = (listed) => listed.status === 0 && JSON.parse(listed.stdout).asks.entries?.some((entry) => entry.approvalHash === ask.approvalHash);
   for (let listed = await approvalsCommand(world.dataDirectory, ['list']); !isListed(listed); listed = await approvalsCommand(world.dataDirectory, ['list'])) {
     if (listed.status !== 0) throw new Error(`TEST approvals list refused: ${listed.stderr}`);
     await new Promise((resolve) => { setTimeout(resolve, POLL_MS); });
   }
-  const approved = await approvalsCommand(world.dataDirectory, ['approve', ask.approvalHash]);
+  const wallNow = Date.now;
+  Date.now = () => ask.nowMs;
+  let approved;
+  try { approved = await approvalsCommand(world.dataDirectory, ['approve', ask.approvalHash]); } finally { Date.now = wallNow; }
   if (approved.status !== 0) throw new Error(`TEST approvals approve refused: ${approved.stderr}`);
   return JSON.parse(approved.stdout);
 }
