@@ -9,7 +9,7 @@ import { isPrivateDirectory } from '../private-directory.mjs';
 import { runtimeSupported } from '../seller-key.mjs';
 import { boundedCall, isBoundedCallTimeout } from './bounded-call.mjs';
 
-const START_OPTIONS = Object.freeze(['dataDirectory', 'buildCapabilities', 'signal', 'abortDeadlineMs', 'beforeListen']);
+const START_OPTIONS = Object.freeze(['dataDirectory', 'buildCapabilities', 'signal', 'abortDeadlineMs', 'beforeListen', 'delegatedSessions']);
 const REQUIRED = Object.freeze(['signer', 'listing', 'listener', 'buyerAccess', 'agreementAnchor', 'artifactAnchor', 'deliverableProducer',
   'demDeliveryContext', 'nativeDemDelivery', 'railAuthority', 'sessionAdmission', 'walletSession', 'participantImplementations', 'readCommitmentReceipt', 'receiptFeeCeilings']);
 // The production wallet session builds the payment-evidence pair itself; any other walletSession needs both in the factory's result.
@@ -23,18 +23,18 @@ const PRODUCTION_SESSION_CAPABILITIES = Object.freeze([...SESSION_CAPABILITIES, 
 // The longest an identity observation waits for its connection read.
 const IDENTITY_READ_TIMEOUT_MS = 10000;
 
-const factoryRequired = (detail) => Object.assign(new TypeError(`host_capability_factory_required: startSellerHost takes { dataDirectory, buildCapabilities, signal?, abortDeadlineMs?, beforeListen? }; ${detail}`),
+const factoryRequired = (detail) => Object.assign(new TypeError(`host_capability_factory_required: startSellerHost takes { dataDirectory, buildCapabilities, signal?, abortDeadlineMs?, beforeListen?, delegatedSessions? }; ${detail}`),
   { code: 'host_capability_factory_required' });
 const isPlainObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 const hookNames = (productionPort) => (productionPort ? PRODUCTION_SESSION_CAPABILITIES : SESSION_CAPABILITIES);
 
 /**
  * Admits startSellerHost's own options before any file is touched, and returns `{ dataDirectory, buildCapabilities, signal,
- * abortDeadlineMs, beforeListen }`, `signal` and `abortDeadlineMs` undefined when absent and not checked here (watchStartupAbort
- * checks them), and `beforeListen` undefined when absent.
+ * abortDeadlineMs, beforeListen, delegatedSessions }`, `signal` and `abortDeadlineMs` undefined when absent and not checked here
+ * (watchStartupAbort checks them), `delegatedSessions` likewise (the host's key copy checks it), and `beforeListen` undefined when absent.
  * Throws OperationError `runtime_unsupported` on a Node version the seller does not support; then a TypeError with code
  * `host_capability_factory_required` when `options` is not an object holding only `dataDirectory`, a `buildCapabilities`
- * function and the optional `signal`, `abortDeadlineMs` and `beforeListen` function (a capability passed beside them, as the
+ * function and the optional `signal`, `abortDeadlineMs`, `beforeListen` function and `delegatedSessions` (a capability passed beside them, as the
  * host once took them, is refused this way); then a TypeError when `dataDirectory` is not the absolute real path of an existing
  * private directory owned by this user.
  */
@@ -45,10 +45,10 @@ export function admitStartOptions(options) {
   if (extra.length) throw factoryRequired(`the capabilities come from buildCapabilities, not beside it: ${extra.join(', ')}`);
   if (typeof options.buildCapabilities !== 'function') throw factoryRequired('buildCapabilities must be a function');
   if (options.beforeListen !== undefined && typeof options.beforeListen !== 'function') throw factoryRequired('beforeListen must be a function');
-  const { dataDirectory, buildCapabilities, signal, abortDeadlineMs, beforeListen } = options;
+  const { dataDirectory, buildCapabilities, signal, abortDeadlineMs, beforeListen, delegatedSessions } = options;
   if (typeof dataDirectory !== 'string' || !isAbsolute(dataDirectory)) throw new TypeError('dataDirectory must be an absolute path');
   if (!isPrivateDirectory(dataDirectory)) throw new TypeError('dataDirectory must be an existing private (mode 0700) directory owned by this user, given as its absolute real path');
-  return { dataDirectory, buildCapabilities, signal, abortDeadlineMs, beforeListen };
+  return { dataDirectory, buildCapabilities, signal, abortDeadlineMs, beforeListen, delegatedSessions };
 }
 
 /**

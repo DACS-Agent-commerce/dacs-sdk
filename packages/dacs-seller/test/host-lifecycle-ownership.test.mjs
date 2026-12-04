@@ -407,7 +407,7 @@ test('a direct startSellerHost call in the old ready-capability form is refused 
   const locksBefore = records.locks.length;
   for (const [label, options] of cases) {
     await assert.rejects(startSellerHost(options), (error) => error instanceof TypeError && error.code === 'host_capability_factory_required'
-      && error.message.startsWith('host_capability_factory_required: startSellerHost takes { dataDirectory, buildCapabilities, signal?, abortDeadlineMs?, beforeListen? }'), label);
+      && error.message.startsWith('host_capability_factory_required: startSellerHost takes { dataDirectory, buildCapabilities, signal?, abortDeadlineMs?, beforeListen?, delegatedSessions? }'), label);
   }
   assert.deepEqual([readdirSync(empty), records.locks.length - locksBefore, f.counts.factory], [[], 0, 0], 'no file, no lock and no factory');
   const version = Object.getOwnPropertyDescriptor(process, 'version');
@@ -2121,7 +2121,7 @@ test('startSellerHost admits signal with abortDeadlineMs, and refuses either one
   ];
   for (const [label, extra, refused] of refusals) await assert.rejects(startSellerHost({ ...options, ...extra }), refused, label);
   await assert.rejects(startSellerHost({ ...options, TEST_unknown: true }), (error) => error.code === 'host_capability_factory_required'
-    && error.message.startsWith('host_capability_factory_required: startSellerHost takes { dataDirectory, buildCapabilities, signal?, abortDeadlineMs?, beforeListen? }'), 'an unknown key');
+    && error.message.startsWith('host_capability_factory_required: startSellerHost takes { dataDirectory, buildCapabilities, signal?, abortDeadlineMs?, beforeListen?, delegatedSessions? }'), 'an unknown key');
   const reason = new Error('TEST aborted before the start');
   await assert.rejects(startSellerHost({ ...options, signal: AbortSignal.abort(reason), abortDeadlineMs: 1000 }), abortedBy(reason), 'an aborted signal');
   assert.deepEqual([records.locks.length - locksBefore, f.counts.factory, readdirSync(f.dataDirectory)], [0, 0, []], 'no lock, no factory and no file');

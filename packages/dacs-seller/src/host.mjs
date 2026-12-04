@@ -98,7 +98,8 @@ import { completedContextOutcome, contextOperationView, createSellerContextRecor
 import { SELLER_HTTP_MAX_CONCURRENT, createOrdinaryCompletionPort, createSellerHttpHandler } from './dacs/seller-http.mjs';
 import { createPurchaseCapacity } from './dacs/seller-purchase-capacity.mjs';
 import { createLiveAttemptGate, createReservationCoordinator } from './dacs/seller-reservation-accounting.mjs';
-import { createSellerTransportStore, pinValid, sellerStoreInternals } from './dacs/seller-transport-auth.mjs';
+import { copyDelegatedKey, openDelegatedCustody } from './dacs/seller-delegated-keys.mjs';
+import { SellerTransportError, createSellerTransportStore, pinValid, sellerStoreInternals } from './dacs/seller-transport-auth.mjs';
 import { createWireContext } from './dacs/seller-wire-requests.mjs';
 import { operatorBuyerAccessConfig } from './devnet-demo/buyer-access.mjs';
 import { DURABLE_SYNC } from './devnet-demo/durable-file.mjs';
@@ -177,6 +178,14 @@ function admissionBuyerReader({ admissionRecord, sellerClaim, sellerListingPin }
       throw error;
     }
   };
+}
+
+// The startup pass over the delegated session keys, before the host listens. Under KILL or a stop request it writes nothing and
+// the start goes on, as every other effect refuses then; any other failure fails the start.
+function sweepDelegatedKeysAtStartup(sessions, isStopped) {
+  try { sessions.sweep(); } catch (error) {
+    if (!(error instanceof SellerTransportError && error.code === 'seller_stopped' && isStopped())) throw error;
+  }
 }
 
 // A native artifact readback is an operator capability. Every accepted read
@@ -317,12 +326,18 @@ function admitListener(listener, listing) {
 }
 
 // Resolves once the host listens: { url, publicOrigin, listingPin, seller, timeouts, drain(), close(options), idle({ deadlineMs }), phase() }
-// (host-phases.mjs). Once the host is closed every effect refuses `seller_stopped` with `reason` 'host-closed'.
+// (host-phases.mjs), plus `sessions` { begin, state, sweep, reports } when `delegatedSessions` is given. Once the host is closed
+// every effect refuses `seller_stopped` with `reason` 'host-closed'.
+// The optional `delegatedSessions: { encryptionKey }`, a seller-supplied Uint8Array of exactly 32 bytes, makes the host the owner of
+// the session keys buyers delegate to (seller-delegated-keys.mjs). Any other value is refused with a TypeError of code
+// `seller_session_key_invalid` before the lock. The host copies the key before it takes the lock, keeps the keys sealed under that
+// copy in its transport store, reports every key once at startup and after each periodic sweep, and zero-fills the copy on a
+// failed start and on close, after the store closed and before the lock is released.
 // `url` is the local listener's address (http in proxy mode, https in tls mode) and
 // `publicOrigin` the origin the Listing advertises.
-// It takes two options, `{ dataDirectory, buildCapabilities }`, and three optional ones: an AbortSignal `signal` with
-// `abortDeadlineMs` (milliseconds; each refused alone or malformed with a TypeError before the lock), and a `beforeListen`
-// function. The host awaits `beforeListen({ requestAdmissionCompensation, register })` under the lock, after its startup sweep and
+// It takes two options, `{ dataDirectory, buildCapabilities }`, and four optional ones: an AbortSignal `signal` with
+// `abortDeadlineMs` (milliseconds; each refused alone or malformed with a TypeError before the lock), a `beforeListen`
+// function and `delegatedSessions` (above). The host awaits `beforeListen({ requestAdmissionCompensation, register })` under the lock, after its startup sweep and
 // before it listens: `requestAdmissionCompensation(jobId, { trigger: 'operator-abort' })` is the operator's abort of one job
 // (operator-abort.mjs) and `register` is the lease's. A hook that rejects fails the start with its error. When `signal` aborts, the start
 // stops at its next awaited step, the effect gate and request gate close, the host enters `closed` and closes what it opened,
@@ -346,7 +361,7 @@ function admitListener(listener, listing) {
 // Rejects with KitOperationGuardError (kit_operation_guard_off) first of all,
 // before reading the options, while the kit's operation guard is off; then with
 // OperationError `runtime_unsupported` on an unsupported Node; then, before any file, with a TypeError of code
-// `host_capability_factory_required` when the options are anything but those five (a capability passed beside them
+// `host_capability_factory_required` when the options are anything but those six (a capability passed beside them
 // included), and a TypeError for a data directory that is not private. A second host on a held
 // directory is refused `seller_state_locked` and its factory never runs. A factory's error is the startup error
 // itself. After the lock and the factory, and before any state of the host's own, it refuses with a TypeError a result
@@ -387,7 +402,7 @@ function admitListener(listener, listing) {
 // signed reads, refusals and readback stay available.
 export async function startSellerHost(options) {
   assertKitOperationAdmitted('startSellerHost');
-  const { dataDirectory, buildCapabilities, signal, abortDeadlineMs, beforeListen } = admitStartOptions(options);
+  const { dataDirectory, buildCapabilities, signal, abortDeadlineMs, beforeListen, delegatedSessions } = admitStartOptions(options);
   // The caller's startup abort; a signal already aborted refuses here, before the lock.
   const startup = watchStartupAbort({ signal, abortDeadlineMs });
   // The process stop flag or `<dataDirectory>/KILL`, read again at every boundary that makes or admits an effect.
@@ -401,8 +416,9 @@ export async function startSellerHost(options) {
   let closingGate = false;
   const setClosingGate = () => { closingGate = true; };
   startup.attach({ gate, phases, writers, setClosingGate });
-  let lock = null, ownership = null, lease = null;
+  let lock = null, ownership = null, lease = null, delegatedKey = null;
   try {
+    delegatedKey = delegatedSessions === undefined ? null : copyDelegatedKey(delegatedSessions);
     // One live process owns the state for its lifetime (this one too, for a second start); taken before the capability factory
     // runs or any state is opened, and released after all of it. A refused lock runs no factory and leaves nothing to close.
     // The controller owns the lock and everything opened under it from the moment the lock arrives, also after an abort.
@@ -412,6 +428,8 @@ export async function startSellerHost(options) {
       // The factory and the afterFinalize hook register what they open through this one lease.
       lease = phases.own(ownership);
     });
+    // Adopted first, so it closes last: after the store, before the lock.
+    if (delegatedKey !== null) ownership.adopt('delegated-key', delegatedKey.zero);
     let walletSession, productionPort = false, stagesOpening = null;
     // The host owns the returned port as the factory returns, before it reads anything else of the result, and closes it on every
     // path: itself until the stages own it, then through the stages. A port's close() may be called twice and returns its first outcome.
@@ -509,7 +527,7 @@ export async function startSellerHost(options) {
     let abandonedPurchaseState = () => null;
     const store = createSellerTransportStore({ path: join(dataDirectory, TRANSPORT_STORE_FILE), maxJobs, maxRecords, now, generation, stopped: isStopped,
       contextSessionState: contextSessionState ?? ((target) => abandonedPurchaseState(target)),
-      wireOperationView: (target) => inspectWireOperation(journal, target), retainsUnfinishedWork: (target) => agent.retainsUnfinishedWork(target) });
+      wireOperationView: (target) => inspectWireOperation(journal, target), retainsUnfinishedWork: (target) => agent.retainsUnfinishedWork(target), delegatedKeys: delegatedKey !== null });
     ownership.adopt('store', () => store.close());
     // The lease's admission buyer reader reads the store's committed admission rows, so it is bound before the agent restores its
     // retained sessions: restoring a session past Vet reads its buyer's Vet record through buyer access over this reader.
@@ -617,6 +635,11 @@ export async function startSellerHost(options) {
     capacity.releaseTerminalAllocations(keepPaidJobOpen);
     // Rows an earlier process left unfinished are settled or fenced before any route is mounted.
     await startup.step('sweep', admission.sweep({ startup: true }));
+    // The delegated session keys' lease ends once the host is closed, the lock is lost, or KILL or a stop request is seen.
+    const custodyOptions = { store, lockHeld: lock.held, stopped: isStopped, closing: () => phases.phase() === 'closed', now,
+      encryptionKey: delegatedKey?.bytes, seller: sellerClaim, listingPin: sellerListingPin };
+    const custody = delegatedKey === null ? null : openDelegatedCustody(custodyOptions);
+    if (custody !== null) sweepDelegatedKeysAtStartup(custody.sessions, isStopped);
     // The caller's last step before anything is served, such as delivering the operator's queued abort requests.
     if (beforeListen !== undefined) {
       await startup.step('beforeListen', beforeListen({ requestAdmissionCompensation: createOperatorAbort(admission), register: lease.register }));
@@ -660,7 +683,7 @@ export async function startSellerHost(options) {
     // failed pass has nothing more to report here.
     const sweepTimer = setInterval(() => {
       sweeping ??= admission.sweep({ startup: false }).catch(() => {}).then(() => capacity.releaseTerminalAllocations(keepPaidJobOpen)).catch(() => {})
-        .finally(() => { sweeping = null; });
+        .then(() => custody?.sessions.sweep()).catch(() => {}).finally(() => { sweeping = null; });
     }, SWEEP_INTERVAL_MS).unref();
     ownership.adopt('sweep', () => clearInterval(sweepTimer));
     // The serving window of close(): resolves at once when no dispatched request is active or owes a response, and otherwise at the first
@@ -698,8 +721,11 @@ export async function startSellerHost(options) {
       close,
       idle,
       phase: phases.phase,
+      ...(custody === null ? {} : { sessions: custody.sessions }),
     });
   } catch (error) {
+    // No host is returned, so nothing uses the key copy again.
+    delegatedKey?.zero();
     // An aborted start answers with its cleanup's outcome: host_start_aborted, or host_start_unsettled with the lock kept.
     if (startup.aborted()) throw await startup.settle();
     // A refused lock opened nothing.
