@@ -1,7 +1,6 @@
-// Child process for kit-operation-guard.test.mjs: runs one named case against
-// the real modules and prints its answer as one line of JSON. The parent
-// decides whether the guard fixture loader is present (it removes it for the
-// off-state cases).
+// Child process for kit-operation-guard.test.mjs and kit-operation-switch.test.mjs: runs one named case against
+// the real modules and prints its answer as one line of JSON. The parent starts it through runProbe
+// (kit-guard-sites.mjs), which picks the held, admitted or no guard preload.
 import fs from 'node:fs';
 import { mkdtempSync, readdirSync, realpathSync, writeFileSync } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';

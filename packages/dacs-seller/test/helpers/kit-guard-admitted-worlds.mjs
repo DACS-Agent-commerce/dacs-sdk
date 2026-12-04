@@ -9,6 +9,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 const ARTIFACT_JOB = '01ARZ3NDEKTSV4RRFFQ69G5FAW';
+// The commitment fixture's config members that are not host options (host-lifecycle.test.mjs drops the same ones).
+const NOT_HOST_OPTIONS = ['durableDirectory', 'commitOnSignature', 'nativeArtifactAnchor', 'vetMode', 'challengeLedger'];
 
 function privateDirectory(context) {
   const directory = realpathSync(mkdtempSync(join(tmpdir(), 'TEST-kit-guard-world-')));
@@ -51,8 +53,9 @@ async function hostGroup(context) {
   entries.startSellerHost = await target(context, counts, { issued: true,
     prepare: async () => {
       const { config } = await commitmentFixture(context, { vetMode: KIT_TP1_VET_MODE, publicEndpoint: FIXTURE_ENDPOINT });
-      const { durableDirectory, commitOnSignature, nativeArtifactAnchor, vetMode, challengeLedger, ...hostConfig } = config;
-      const options = { ...withoutPaymentEvidence(hostConfig), artifactAnchor: nativeArtifactAnchor, listener: proxyListener() };
+      // The host fixes the Vet mode, builds its own ledger and takes the native anchor as its artifact anchor.
+      const hostConfig = Object.fromEntries(Object.entries(config).filter(([key]) => !NOT_HOST_OPTIONS.includes(key)));
+      const options = { ...withoutPaymentEvidence(hostConfig), artifactAnchor: config.nativeArtifactAnchor, listener: proxyListener() };
       return { dataDirectory: privateDirectory(context), buildCapabilities: async (lease) => ({ ...options, ...paymentEvidenceFor(lease), ...hostAuthority() }) };
     },
     call: async (options) => { const host = await startSellerHost(options); const listening = typeof host.url === 'string'; await host.close(); return { listening, closed: true }; } });
@@ -264,7 +267,7 @@ async function agreementGroup(context) {
   };
   const railAuthority = () => ({ trustPhase: 'PA-1', trustPolicyAcceptsPA1: true, registry: { state: 'not-used', entries: [], definitions: [] },
     inCodeDefinitions: [{ railId: 'demos-native:DEM', railVersion: 1, phaseHandler: 'pay-dem', governanceAnchoring: 'in-code', signatureValid: true }] });
-  const { signature: _signature, ...draft } = fixtureListing(wallet, { now: NOW });
+  const draft = Object.fromEntries(Object.entries(fixtureListing(wallet, { now: NOW })).filter(([key]) => key !== 'signature'));
   const createDevnetDemoListingPublisherEntry = await target(context, counts, { issued: true, prepare: () => testRunCreate().runCreate, call: async (runCreate) => {
     const publish = createDevnetDemoListingPublisher({ anchor, sign: (bytes) => { published.sign++; return wallet.signBytes(bytes); }, scanOwnListings: async () => ({ status: 'ok', anchors: [] }),
       loadRailResolution: railAuthority, runCreate });
@@ -296,8 +299,9 @@ async function anchorGroup(context) {
 
 // The seller Node wallet over helpers/seller-node-wallet-world.mjs's scripted node, connection and options, and the production
 // wallet-session port over helpers/seller-wallet-session-world.mjs; `finalize` runs on a port that world built while admitted.
-// These cross the client's purchase gate. The client admission is left to the probe's preload: nothing here sets it, so a
-// child started without the preload sees the client held. Both fixture modules install the client hook, so they load here.
+// The wallet's one request crosses the client's purchase gate. The client admission is left to the probe's preload: the wallet
+// target sets none, so a child started without the preload sees the client held. Both fixture modules install the client
+// hook, so they load here.
 async function walletGroup(context) {
   const { keyRecordBytes, nodeConnection, privateDataDirectory, replayNode, walletOptions } = await import('./seller-node-wallet-world.mjs');
   const { portOptions, walletSessionWorld } = await import('./seller-wallet-session-world.mjs');
