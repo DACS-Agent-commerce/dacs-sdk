@@ -85,9 +85,11 @@ const BACKUP_NEVER_COPIED = Object.freeze([
   // The SDK stores' temporaries and candidates, their lock directories, and the receipt store's lock, reclaim gate and quarantines.
   'seller/sdk-(?:agreements|fulfilment|receipts)/(?:[^/]+/)*(?:tmp-[^/]*|\\.[^/]+\\.[0-9a-f]+\\.tmp|[^/]+\\.candidate)',
   below('seller/sdk-agreements/locks'), below('seller/sdk-fulfilment/locks'),
-  `seller/sdk-receipts/seller-receipts\\.(?:lock|reclaim(?:\\.${UUID}\\.quarantine)?)`,
-  // The wire journal's write probe and its two kinds of temporary.
-  'wire-journal/(?:probe|tmp|tmp-restart)-[0-9a-f]{32}',
+  // Each is a directory on disk, so it is excluded as a directory and with the owner file inside it.
+  below('seller/sdk-receipts/seller-receipts.lock'), below('seller/sdk-receipts/seller-receipts.reclaim'),
+  `seller/sdk-receipts/seller-receipts\\.(?:lock|reclaim)\\.${UUID}\\.(?:candidate|stale|released|quarantine)(?:/.*)?`,
+  // The wire journal's write probe and temporary, and the same two the restart check writes.
+  'wire-journal/(?:probe|tmp)(?:-restart)?-[0-9a-f]{32}',
 ].map((source) => new RegExp(`^(?:${source})$`)));
 
 // A relative POSIX path of named segments; a directory's path ends in `/`.
