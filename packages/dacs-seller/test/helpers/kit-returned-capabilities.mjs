@@ -36,6 +36,7 @@ import { createDemDeliveryContext, demDeliveryContextHost } from '../../src/dacs
 import { createDemosSr2Adapter, createInMemoryDemosSr2Journal } from '../../src/dacs/demos-sr2-adapter.mjs';
 import { createAppendOnlyLanes, createEffectHistory } from '../../src/dacs/effect-history.mjs';
 import { createExplicitResume } from '../../src/dacs/explicit-resume.mjs';
+import { createHostOwnership } from '../../src/dacs/host-ownership.mjs';
 import { createResumeProofLedger } from '../../src/dacs/resume-proof-ledger.mjs';
 import { createOperationSuspensions } from '../../src/dacs/operation-suspension.mjs';
 import { createFixtureSettlement } from '../../src/dacs/fixture-settlement.mjs';
@@ -191,6 +192,7 @@ export function capabilityBuilders(t) {
     ['src/dacs/abandoned-purchase.mjs#createAbandonedPurchaseState', () => createAbandonedPurchaseState({ admissionRecord: () => null, operationState: () => null, retainsCommitmentWork: () => false,
       holdsPayment: () => false, agreementDeadline: () => null, now: () => 0 })],
     ['src/dacs/context-work-registry.mjs#createContextWorkRegistry', () => createContextWorkRegistry()],
+    ['src/dacs/host-ownership.mjs#createHostOwnership', () => createHostOwnership({ release: never('release') })],
     ['src/dacs/compensation-proof.mjs#createContextEffectEvidence', () => createContextEffectEvidence({ readRetained: async () => ({ status: 'absent' }) })],
     ['src/dacs/cosignature-answer.mjs#createCosignatureAnswer', () => createCosignatureAnswer({ effectBoundary: testEffectBoundary().effectBoundary })],
     ['src/dacs/agent-effect-signer.mjs#createAgentEffectSigner', (w) => createAgentEffectSigner({ effectBoundary: testEffectBoundary().effectBoundary, effectSigner: signer, durable: w.durable.store,

@@ -1,0 +1,102 @@
+// Spies for the seller host's start, served by host-start-spies-hook.mjs to a spied copy of src/host.mjs. The copy's ownership
+// controller, state lock, durable syncs, discovery publisher and HTTP servers come from here: each records what the host did
+// with it, in order, and a test can make one step fail. Unshipped, like the guard hook.
+import { register } from 'node:module';
+import { createServer as createRealHttpServer } from 'node:http';
+import { createServer as createRealHttpsServer } from 'node:https';
+import { createHostOwnership as createRealOwnership } from '../../src/dacs/host-ownership.mjs';
+import { DURABLE_SYNC as REAL_SYNC } from '../../src/devnet-demo/durable-file.mjs';
+import { acquireSellerStateLock as acquireRealLock } from '../../src/devnet-demo/seller-state-lock.mjs';
+import { createDiscoveryPublisher as createRealPublisher } from '../../src/discovery-document.mjs';
+export { hostStartUnsettled } from '../../src/dacs/host-ownership.mjs';
+
+const SPY_QUERY = '?host-start-spy';
+
+/** What the spied host did, in order: `ownership`, `adopt:<name>`, `close:<name>`, `release:state-lock`, `sync:<path>` and `listen`. */
+export const events = [];
+/**
+ * What the spied host made, in order: its state-lock handles, discovery publishers, HTTP servers and shutdown signals, the
+ * `serve()` outcomes the publisher spy started, and the real store closers a `storeClose` fault kept from running.
+ */
+export const records = { locks: [], publishers: [], servers: [], signals: [], serves: [], unclosedStores: [] };
+/**
+ * Faults a test sets. `beforeSync(path)`, awaited before each directory sync, fails that sync by throwing. `storeClose` is the
+ * error the adopted store's closer rejects with, its real close left unrun. `artifactDrain` is the error the host's artifact
+ * drain rejects with. `discoverySigning()`, when set, is called as the publisher's read-only signer is asked for: the signer
+ * then never answers, and the spy starts one `serve()` on each publisher as it is made.
+ */
+export const faults = { beforeSync: null, storeClose: null, artifactDrain: null, discoverySigning: null };
+
+// Kept across resetSpies(): what a failed cleanup left open, which releaseRetainedState() ends.
+const RETAINED = new Set(['locks', 'unclosedStores']);
+
+/** Clears the events, the records other than the retained state, and every fault. */
+export function resetSpies() {
+  events.length = 0;
+  for (const [name, list] of Object.entries(records)) if (!RETAINED.has(name)) list.length = 0;
+  for (const name of Object.keys(faults)) faults[name] = null;
+}
+
+/** Closes each store a `storeClose` fault left open, then releases each lock handle still held, and forgets both. */
+export function releaseRetainedState() {
+  for (const close of records.unclosedStores.splice(0)) close();
+  for (const lock of records.locks.splice(0)) if (lock.held()) lock.release();
+}
+
+/** The real controller over a lock whose release is recorded, with each adopted closer recorded as it is called. */
+export function createHostOwnership(lock) {
+  events.push('ownership');
+  const ownership = createRealOwnership(Object.freeze({ ...lock, release: () => { lock.release(); events.push('release:state-lock'); } }));
+  const adopt = (name, close, settled) => {
+    events.push(`adopt:${name}`);
+    const failure = name === 'store' ? faults.storeClose : null;
+    if (failure !== null) records.unclosedStores.push(close);
+    ownership.adopt(name, () => { events.push(`close:${name}`); return failure === null ? close() : Promise.reject(failure); }, settled);
+  };
+  return Object.freeze({ ...ownership, adopt });
+}
+
+/** The real state lock, its handle recorded. */
+export async function acquireSellerStateLock(...args) {
+  const lock = await acquireRealLock(...args);
+  records.locks.push(lock);
+  return lock;
+}
+
+/** The real durable syncs; each completed directory sync is recorded, after `faults.beforeSync` had its say. */
+export const DURABLE_SYNC = Object.freeze({ ...REAL_SYNC, directory: async (path) => {
+  await faults.beforeSync?.(path);
+  await REAL_SYNC.directory(path);
+  events.push(`sync:${path}`);
+} });
+
+/** The real discovery publisher, recorded; with `faults.discoverySigning` set its signer stalls and one `serve()` starts. */
+export function createDiscoveryPublisher(options) {
+  const signing = faults.discoverySigning;
+  const stalled = signing === null ? options : { ...options, readSigner: () => { signing(); return new Promise(() => {}); } };
+  const publisher = createRealPublisher(stalled);
+  records.publishers.push(publisher);
+  if (signing !== null) records.serves.push(publisher.serve().then(() => 'served', (error) => error));
+  return publisher;
+}
+
+const recorded = (server) => {
+  records.servers.push(server);
+  const listen = server.listen;
+  server.listen = function recordedListen(...args) { events.push('listen'); return listen.apply(this, args); };
+  return server;
+};
+/** node:http's createServer, the server recorded and its listen() calls recorded. */
+export const createHttpServer = (...args) => recorded(createRealHttpServer(...args));
+/** node:https's createServer, the server recorded and its listen() calls recorded. */
+export const createHttpsServer = (...args) => recorded(createRealHttpsServer(...args));
+
+let spiedHost = null;
+/** A copy of src/host.mjs whose ownership, lock, syncs, publisher and servers come from this module. */
+export async function importSpiedHost() {
+  if (spiedHost === null) {
+    register('./host-start-spies-hook.mjs', import.meta.url, { data: { spyUrl: import.meta.url, query: SPY_QUERY } });
+    spiedHost = await import(`../../src/host.mjs${SPY_QUERY}`);
+  }
+  return spiedHost;
+}
