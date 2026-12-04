@@ -4,6 +4,7 @@
 // explicit resume proof, and reads what the rows assert: the operation's dispatch history and classification, the node's
 // confirmations and broadcasts, the proof ledger and the approval ledger.
 import assert from 'node:assert/strict';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { fork } from 'node:child_process';
 import { once } from 'node:events';
 import { chmodSync, existsSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync } from 'node:fs';
@@ -58,7 +59,8 @@ const proofKey = (payload) => sha256Hex(canonicalize({ buyer: payload.buyer, sel
  * The resume world. `approval` is 'manual' (the kit's manual approval over the real ledger in the data directory, every ask
  * answered by `operator`, yes by default),'policy' (the kit's policy approval over the real ledger there, policyApprovalOver), or a function
  * `(dataDirectory) => ({ approve, approvalMode })`. `files` (`{ dataDirectory, vetDirectory }`) and
- * `stateFile` (the scripted node's state) open a world over what another process left, and `kept` (an earlier world's
+ * `stateFile` (the scripted node's state) open a world over what another process left, `prePaymentOpen` (true, or null as the shipped
+ * purchase source records it) is the policy's view of the buyer's cancellation, and `kept` (an earlier world's
  * `snapshot()`) gives it that world's clock, driven jobs, anchored Agreements and paid transfers; the host then starts over the
  * existing files.
  * Resolves:
@@ -73,8 +75,9 @@ const proofKey = (payload) => sha256Hex(canonicalize({ buyer: payload.buyer, sel
  * - `agree(jobId)`: drives a new job to its anchored Agreement and sends no commit request; `withholding(jobId, work)` runs `work()`
  *   with that job's commitment CREATE withheld as `withhold` withholds it;
  * - `send(path, jobId, body, options)`: the same for any route; `state(jobId, options)`: the signed Agreement state read;
- * - `pay(jobId, { withhold, sharing })`: drives a new job (and each new job of `sharing`) to committed, includes one transfer for them
- *   all and sends the first job's first payments request, with the CREATE at the logical address `withhold` (the Deliverable or
+ * - `pay(jobId, { withhold, sharing, resume })`: drives a new job (and each new job of `sharing`) to committed, includes one transfer for them
+ *   all and sends the first job's first payments request (with `resume`, the changes to a newly signed proof's payload, as `send`
+ *   adds it), with the CREATE at the logical address `withhold` (the Deliverable or
  *   delivery evidence) withheld as `withholding` withholds it; resolves that request's answer; `payment(jobId, options)`: a fresh
  *   payments request for a paid job, as `send` sends it;
  * - `firstContext(jobId, { withhold })`: a challenge and the first context request of a new job (with the CREATE at `withhold`
@@ -82,13 +85,14 @@ const proofKey = (payload) => sha256Hex(canonicalize({ buyer: payload.buyer, sel
  * - `onCalls(count, hook)`: runs `hook(record)` at the `count`th node request from now; `calls()`: node requests so far;
  * - `history(jobId, address)`, `eligibility(jobId, address)`, `scope(jobId, address)`: the dispatch records, the client's
  *   classification and `{ operationId, lane, hash }` of the job's CREATE at `address` (its commitment by default);
- *   `withheldTransaction(jobId, address)` (the signed CREATE the node confirmed) and `broadcasts(jobId, address)`. `send`'s `address`
+ *   `withheldTransaction(jobId, address)` (the signed CREATE the node confirmed), `broadcasts(jobId, address)` and `confirms(jobId, address)`,
+ *   and `signatures(jobId, address)` (the transaction signatures so far, `{ total, resumed }`: all, and those of that CREATE). `send`'s `address`
  *   names the CREATE whose scope a proof signs, and `withholding(jobId, work, address)` the CREATE it withholds;
  * - `ledgerHas(key)`, `ledgerFiles()`, `effects()` (confirmTx and broadcastTx counts), `approvals()` (the manual ledger's lines).
  * `vetResume: true` composes the host's context capability with the provider's Vet resume members, and a function
  * `(provider) => resumeWithheldVet` composes its resume member as that function returns it.
  */
-export async function resumeHostWorld(t, { approval = 'manual', operator = async () => true, files: given = null, stateFile = undefined, kept = null, vetResume = false } = {}) {
+export async function resumeHostWorld(t, { approval = 'manual', operator = async () => true, files: given = null, stateFile = undefined, kept = null, vetResume = false, prePaymentOpen = true } = {}) {
   // `r` is the world returned below; a reopened host may read an Agreement back while it starts, before `r` is made.
   let world = null, at = kept?.at ?? T0, r = null;
   t.after(() => world?.close());
@@ -102,7 +106,7 @@ export async function resumeHostWorld(t, { approval = 'manual', operator = async
   const chosen = approval === 'manual'
     ? (dataDirectory) => ({ approve: manualApprovalFor({ t, directory: dataDirectory, operator, now: clock.now }).approve, approvalMode: 'manual' })
     : approval === 'policy' ? (dataDirectory) => {
-      const composed = policyApprovalOver({ t, dataDirectory, claim: sellerClaim, now: clock.now, purchaseOf: (jobId, sourceBinding) => purchaseOf(world?.driver.state(jobId)?.agreement ? world.driver.state(jobId) : jobs.get(jobId), jobId, sellerClaim, sourceBinding) });
+      const composed = policyApprovalOver({ t, dataDirectory, claim: sellerClaim, now: clock.now, purchaseOf: (jobId, sourceBinding) => purchaseOf(world?.driver.state(jobId)?.agreement ? world.driver.state(jobId) : jobs.get(jobId), jobId, sellerClaim, sourceBinding, prePaymentOpen) });
       decider = composed.decider;
       return { approve: composed.approve, approvalMode: 'policy' };
     } : approval;
@@ -110,7 +114,7 @@ export async function resumeHostWorld(t, { approval = 'manual', operator = async
   let renewedAt = at;
   const paid = paidState(kept?.paid);
   const start = async (journalMode) => {
-    world = await createSellerSessionHostWorld(t, { node, now: clock.now, files: { ...files, journalMode }, approval: chosen, anchored, readDeploymentEvidence, railAuthority, paid, vetResume });
+    world = await createSellerSessionHostWorld(t, { node, now: clock.now, movingPortClock: true, files: { ...files, journalMode }, approval: chosen, anchored, readDeploymentEvidence, railAuthority, paid, vetResume });
     renewedAt = clock.now();
   };
   // `jobs`: each driven job's Agreement hash and transport identity, kept across restarts for its later requests.
@@ -156,7 +160,7 @@ export async function resumeHostWorld(t, { approval = 'manual', operator = async
       });
       try { return await work(); } finally { remove(); setPurchaseAdmission('testnet-tp1'); }
     },
-    async pay(jobId, { withhold = null, sharing = [] } = {}) {
+    async pay(jobId, { withhold = null, sharing = [], resume = null } = {}) {
       await renewStaleBuyer();
       const driven = [];
       for (const id of [jobId, ...sharing]) driven.push((await world.job.runTo('commitment', { jobId: id })).job);
@@ -165,7 +169,7 @@ export async function resumeHostWorld(t, { approval = 'manual', operator = async
         const { agreementHash, transportIdentity } = world.driver.state(id);
         jobs.set(id, { agreementHash, transportIdentity, txHash });
       }
-      const payOnce = async () => answerOf(await driven[0].runTo('deliverable'), PATHS.payments);
+      const payOnce = async () => (resume === null ? answerOf(await driven[0].runTo('deliverable'), PATHS.payments) : r.payment(jobId, { resume }));
       return withhold === null ? payOnce() : r.withholding(jobId, payOnce, withhold);
     },
     payment: (jobId, options) => r.send(PATHS.payments, jobId, { jobId, txHash: jobs.get(jobId).txHash, payerPayingKey: buyer.claim, nativePaymentEvidence: NATIVE_PAYMENT_EVIDENCE }, options),
@@ -233,6 +237,13 @@ export async function resumeHostWorld(t, { approval = 'manual', operator = async
     },
     withheldTransaction: (jobId, address = finalityCommitmentAddress(jobId)) => node.confirms.find(isCreateAt(address)),
     broadcasts: (jobId, address = finalityCommitmentAddress(jobId)) => node.broadcasts.filter(isCreateAt(address)),
+    confirms: (jobId, address = finalityCommitmentAddress(jobId)) => node.confirms.filter(isCreateAt(address)),
+    // The transaction signatures made so far: all of them, and those of the job's CREATE at `address`.
+    async signatures(jobId, address = finalityCommitmentAddress(jobId)) {
+      const { operationId } = await r.scope(jobId, address), events = world.trace.events(), details = world.trace.eventDetails();
+      const signed = events.flatMap((event, index) => (event === 'sign' ? [details[index]?.operationId ?? null] : []));
+      return { total: signed.length, resumed: signed.filter((id) => id === operationId).length };
+    },
     ledgerHas: (key) => existsSync(join(files.dataDirectory, 'resume-proofs', key)),
     ledgerFiles: () => readdirSync(join(files.dataDirectory, 'resume-proofs')),
     effects: () => ({ confirmTx: node.confirms.length, broadcastTx: node.broadcasts.length }),
@@ -266,13 +277,14 @@ function policyApprovalOver({ t, dataDirectory, claim, now, purchaseOf }) {
 }
 
 // The buyer's view of `jobId` (`state`, as the driver last held it, which a restart keeps) as the policy's purchase projection: agreed and
-// unpaid with buyer cancellation still open, or null before the buyer holds an Agreement.
-function purchaseOf(state, jobId, sellerClaim, sourceBinding) {
+// unpaid, with buyer cancellation known open (`prePaymentOpen` true) or unknown (null, as the shipped purchase source records it), or
+// null before the buyer holds an Agreement.
+function purchaseOf(state, jobId, sellerClaim, sourceBinding, prePaymentOpen) {
   if (!state?.agreement) return null;
   const { listingId, version, contentHash } = state.agreement.listingRef;
   return { jobId, seller: sellerClaim, buyer: buyer.claim, listingPin: { listingId, version, contentHash }, sourceBinding: { ...sourceBinding },
     verifiedAgreementBinding: { ...sourceBinding }, agreementHash: state.agreementHash,
-    amountOs: state.amountOs, paymentObserved: false, paymentTxRef: null, prePaymentOpen: true };
+    amountOs: state.amountOs, paymentObserved: false, paymentTxRef: null, prePaymentOpen };
 }
 
 // The answer as the rows assert it, with the shipped buyer's class of it.
@@ -324,3 +336,68 @@ export async function forkResumeChild(t, mode, { files, stateFile, reportFile },
 
 /** A canonical job id ending in the six-digit `suffix`. */
 export const resumeJob = (suffix) => `${JOB_STEM}${String(suffix).padStart(6, '0')}`;
+
+/** The approved lines of `r`'s approval ledger for the CREATE at the logical `address`, in ledger order. */
+export const approvedLines = (r, address) => r.approvals().filter((line) => line.decision === 'approved' && line.requestBytes && JSON.parse(line.requestBytes).content?.logicalAddress === address);
+
+/** Every decision line (approved or not) of `r`'s approval ledger for the CREATE at the logical `address`, in ledger order. */
+export const decisionLines = (r, address) => r.approvals().filter((line) => line.requestBytes && JSON.parse(line.requestBytes).content?.logicalAddress === address);
+
+/** What a successful resume is measured against: taken just before the request that resumes the CREATE at `address`. */
+export async function resumeSnapshot(r, jobId, address) {
+  return { confirms: r.confirms(jobId, address).length, signatures: await r.signatures(jobId, address), decisions: decisionLines(r, address), recorded: approvedLines(r, address)[0] };
+}
+
+/** Asserts what every successful resume of the retained CREATE at `address` did since `snapshot` (resumeSnapshot): one broadcast of
+ * the identical retained bytes, no new confirmation of that CREATE, no new signature of it (`signedAfter` is the number of signatures the
+ * artifact the resume leads to makes), and exactly one new approval decision, an approved ledger line for the exact bytes of the approval
+ * recorded for the withheld attempt. */
+export async function assertResumeSent(r, jobId, address, retained, snapshot, { signedAfter = 0 } = {}) {
+  assert.deepEqual(r.broadcasts(jobId, address), [retained], 'one broadcast of the identical retained CREATE');
+  assert.equal(r.confirms(jobId, address).length, snapshot.confirms, 'the resume made no new confirmation of the CREATE');
+  const signatures = await r.signatures(jobId, address);
+  assert.equal(signatures.resumed, snapshot.signatures.resumed, 'the resumed CREATE was not signed again');
+  assert.equal(signatures.total - snapshot.signatures.total, signedAfter, 'only the artifact the resume leads to was signed');
+  const decisions = decisionLines(r, address), added = decisions.slice(snapshot.decisions.length);
+  assert.equal(added.length, 1, 'exactly one new approval decision');
+  assert.equal(added[0].decision, 'approved', 'and it is an approved ledger line');
+  assert.ok(snapshot.recorded, 'the withheld attempt has a recorded approval');
+  assert.deepEqual([added[0].requestBytes, added[0].approvalHash], [snapshot.recorded.requestBytes, snapshot.recorded.approvalHash], 'it matches the approval recorded for the withheld attempt');
+}
+
+/** Hands the production host's next explicit-resume hand-off (the one a request with a resume header makes to its route's lane hook)
+ * the admission `admit` in place of the request's own, so the lane hook runs with the action `admit` answers: a verified action
+ * for another scope than the one the request carries. Returns `{ swapped(), restore() }`; `swapped()` counts the hand-offs replaced. */
+export function swapNextAdmission(t, admit) {
+  const run = AsyncLocalStorage.prototype.run;
+  let swapped = 0;
+  const mocked = t.mock.method(AsyncLocalStorage.prototype, 'run', function (store, ...rest) {
+    if (swapped === 0 && typeof store?.admit === 'function' && typeof store.check === 'function' && typeof store.path === 'string') { swapped++; store.admit = admit; }
+    return run.call(this, store, ...rest);
+  });
+  return { swapped: () => swapped, restore: () => mocked.mock.restore() };
+}
+
+/** Two points of a reopen pass, both after its capability was registered and before its broadcast: 'reopen' is the first node request
+ * after the pass recorded its dispatch-started, and 'authority' the kit's final authority read of that pass, the getBlockByNumber
+ * right after its last getNetworkInfo, which the pass awaits before its last check and the broadcast. */
+export const REOPEN_POINTS = Object.freeze(['reopen', 'authority']);
+
+/** Runs `hook()` once, at `point` (REOPEN_POINTS) of the next reopen pass of the job's CREATE at `address`; the node answers that
+ * request only after `hook()` settles. Resolves `{ fired(), remove() }`. */
+export async function atReopen(r, jobId, address, point, hook) {
+  const started = async () => (await r.history(jobId, address)).filter((record) => record.state === 'dispatch-started').length;
+  const before = await started();
+  let fired = false, previous = null;
+  const remove = r.world.addReply(async (row) => {
+    const message = row.body?.params?.[0]?.message, last = previous;
+    previous = message;
+    if (fired || (await started()) === before) return undefined;
+    if (point === 'authority' && !(message === 'getBlockByNumber' && last === 'getNetworkInfo')) return undefined;
+    fired = true;
+    remove();
+    await hook();
+    return undefined;
+  });
+  return { fired: () => fired, remove };
+}
