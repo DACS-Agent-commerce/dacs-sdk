@@ -370,7 +370,7 @@ test('start composes the host from seller.json with every required capability an
   assert.equal(existsSync(lockPath(world)), false, 'the stop released the lock');
 });
 
-test('the packed CLI passes dataDirectory to startSellerHost, which validates and locks it before the factory runs; the factory cannot replace it; and drain aborts the exact signal the manual approver was given (through the bin)', CHILD_TEST, async (t) => {
+test('start passes dataDirectory to startSellerHost, which validates and locks it before the factory runs; the factory cannot replace it; and drain aborts the exact signal the manual approver was given (through the bin)', CHILD_TEST, async (t) => {
   const world = await startChildWorld(t), child = runStartChild(world);
   await child.host();
   assert.deepEqual(child.recordsOf('startSellerHost').map(({ dataDirectory }) => dataDirectory), [world.dataDirectory], 'the canonical --data-dir reaches the host');
