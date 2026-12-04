@@ -33,8 +33,8 @@ const K1_CHECK = 'return closed ? false : admissionTransaction.runningCheck(jobI
 
 // Per served file: each exact text, and what it becomes in record mode and in each revert mode of its caller (absent: as recorded).
 const SERVED = Object.freeze([
-  { url: source('devnet-demo/listing.mjs'), texts: [{ caller: 'listing', text: 'const currentAuthorization=runningAuthorization();',
-    record: "const currentAuthorization=refusalRecorded('listing',runningAuthorization());", 'revert-check': 'const currentAuthorization=()=>true;' }] },
+  { url: source('devnet-demo/listing.mjs'), texts: [{ caller: 'listing', text: 'const currentAuthorization=running ?? runningAuthorization();',
+    record: "const currentAuthorization=refusalRecorded('listing',running ?? runningAuthorization());", 'revert-check': 'const currentAuthorization=()=>true;' }] },
   { url: source('devnet-demo/create-pass.mjs'), texts: [{ caller: 'process-stop', text: FINAL_STOP,
     record: FINAL_STOP.replace('async () => {', "refusalRecordedAsync('process-stop', async () => {").replace(/\};$/, '});'),
     'revert-check': FINAL_STOP.split('\n').map((line) => (line.includes('throw new OperationError') ? '' : line)).join('\n') }] },
