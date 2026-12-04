@@ -8,16 +8,24 @@ import { randomUUID } from 'node:crypto';
 import fs, { existsSync, mkdirSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
-import { openApprovalChannel } from '../src/cli/approval-channel.mjs';
-import { APPROVAL_ASK_MAX_LIFETIME_MS, APPROVAL_DECISION_TTL_MS, approvalPaths, decisionRecord } from '../src/cli/approval-files.mjs';
-import { REPORT_DIRECTORY_MAX_ENTRIES } from '../src/cli/report-limits.mjs';
-import { currentCreateOperation, runAheadApproval, runAheadOperation, runCreateOperation } from '../src/devnet-demo/create-operation.mjs';
-import { currentAuthorizationFor } from '../src/devnet-demo/create-pass.mjs';
-import { OPERATOR_CLOSING } from '../src/devnet-demo/operator-approval.mjs';
-import { channelWorld, jobOperation, privateDirectory, until, watched } from './helpers/approval-channel-world.mjs';
-import { JOBS, requestFor } from './helpers/d5-policy-fixtures.mjs';
-import { anchorFixture } from './helpers/anchor-isolated-fixture.mjs';
 import { finalityCommitmentAddress } from '@kynesyslabs/dacs';
+import { assertWithheld, listingResumeWorld, settled } from './helpers/seller-withheld-world.mjs';
+import { T0 } from './helpers/seller-node-wallet-world.mjs';
+
+// Imported after the world helpers, which install the client's purchase-admission hook before any client module loads.
+const { openApprovalChannel } = await import('../src/cli/approval-channel.mjs');
+const { APPROVAL_ASK_MAX_LIFETIME_MS, APPROVAL_DECISION_TTL_MS, approvalPaths, decisionRecord } = await import('../src/cli/approval-files.mjs');
+const { REPORT_DIRECTORY_MAX_ENTRIES } = await import('../src/cli/report-limits.mjs');
+const { currentCreateOperation, runAheadApproval, runAheadOperation, runCreateOperation } = await import('../src/devnet-demo/create-operation.mjs');
+const { currentAuthorizationFor } = await import('../src/devnet-demo/create-pass.mjs');
+const { OPERATOR_CLOSING } = await import('../src/devnet-demo/operator-approval.mjs');
+const { channelWorld, jobOperation, privateDirectory, until, watched } = await import('./helpers/approval-channel-world.mjs');
+const { JOBS, requestFor } = await import('./helpers/d5-policy-fixtures.mjs');
+const { anchorFixture } = await import('./helpers/anchor-isolated-fixture.mjs');
+const { fixtureListing } = await import('./fixtures/listings.mjs');
+const { logicalListingAddress } = await import('../src/dacs/listing.mjs');
+const { LISTING_RESUME_ACTION, refusedBeforeRegister } = await import('../src/devnet-demo/retained-resume.mjs');
+const { createEffectHistory } = await import('../../dacs-client/src/wallet/effect-history.mjs');
 
 const commitment = () => requestFor({ artifactKind: 'FinalityCommitmentRecord' });
 const closing = (detail) => ({ code: OPERATOR_CLOSING, detail });
@@ -397,4 +405,138 @@ test('an ahead operation with no approvalRef remains open while its job authoriz
     assert.equal(pass.isOpen(), label === 'current', `a ${label} hold revision`);
   }
   assert.equal(currentCreateOperation(), null, 'no operation outside every scope');
+});
+
+// A Listing CREATE withheld at its first broadcast over the real wallet session, dispatch history and node (seller-withheld-world.mjs),
+// whose resumes ask the operator through a real approval channel (a channelWorld in its own directory). `stop.on` is the seller's
+// stop check, and `cw.afterAnswer`, when set, runs once the channel answered and before the wallet takes the answer. `settlements`
+// lists each settlement the wallet makes of an approval it holds ('released', 'spent' or 'unknown') and `releases` each release
+// of the recorded request's unsent sign lines. `resume(check, extra)` resumes with `check` as the current authorization,
+// resolving a watched outcome whose `ask()` resolves its pending ask; `answer(ask, outcome)` approves it through the channel.
+async function channelResumeWorld(t) {
+  const cw = await channelWorld(t), stop = { on: false }, route = { toChannel: false };
+  const operator = async (ask) => {
+    if (!route.toChannel) return true;
+    const answer = await cw.channel.authorize(ask);
+    await cw.afterAnswer?.(answer, ask);
+    return answer;
+  };
+  const w = await listingResumeWorld(t, { stopped: () => stop.on, operator });
+  const retained = await assertWithheld(w, await w.withhold());
+  route.toChannel = true;
+  const approve = w.world.options.approve, { settle, releaseUnsent } = approve, settlements = [], releases = [];
+  approve.settle = (request, outcome) => { settlements.push(outcome); return settle(request, outcome); };
+  approve.releaseUnsent = (request) => { releases.push(request); return releaseUnsent(request); };
+  const logicalAddress = await w.logicalAddress();
+  return { cw, w, stop, retained, settlements, releases, approve,
+    resume(currentAuthorization = () => true, extra = {}) {
+      const known = cw.pendingIds();
+      const outcome = watched(w.anchor.resumeRetained({ logicalAddress, artifactKind: 'Listing', explicit: LISTING_RESUME_ACTION, currentAuthorization, ...extra }));
+      outcome.ask = async () => { const approvalId = await cw.nextAsk(known); return { approvalId, approvalHash: cw.summary(approvalId).approvalHash }; };
+      return outcome;
+    },
+    async answer({ approvalId, approvalHash }, outcome) { await cw.decide(approvalId, approvalHash); await cw.tick(); await outcome.done; },
+    dispatches: async () => (await w.history()).filter((record) => record.state === 'dispatch-started').length };
+}
+// The anchor's publication of another signed Listing by the same seller: a write of another operation.
+const otherPublication = (w) => {
+  const artifact = fixtureListing(w.world.signer, { listingId: 'TEST-other-listing', now: T0 });
+  return w.anchor.publish({ logicalAddress: logicalListingAddress(artifact), artifact, artifactKind: 'Listing', operationClass: 'job-create', currentAuthorization: () => true });
+};
+
+test('a retained resume asks with no lock held: another write reaches its own preparation while the answer waits, a second resume of the same operation with the same or other arguments refuses resume_in_progress before any ask or release, and the answer sends the retained CREATE once in one pass whose approval ends spent; a later resume is refused and sends nothing', async (t) => {
+  const r = await channelResumeWorld(t), signatures = r.w.signatures.length, dispatches = await r.dispatches();
+  const first = r.resume(), ask = await first.ask();
+  assert.equal(r.releases.length, 1, 'the earlier decision\'s unsent lines were released once, before the ask');
+  const other = await settled(otherPublication(r.w));
+  // Its preparation reads the withheld CREATE back for the wallet nonce under the locks, which refuses it; a held lock would be journal-busy.
+  assert.equal(other.code, 'not_issued', `the other write prepared under the locks while the answer waited: ${other.error?.message}`);
+  assert.equal(first.settled, false, 'the answer still waits');
+  for (const second of [r.resume(), r.resume(() => true, { expectedAgreementHash: 'f'.repeat(64) })]) {
+    await second.done;
+    assert.equal(second.error?.code, 'resume_in_progress', second.error?.message);
+  }
+  assert.deepEqual([r.releases.length, r.cw.pendingIds()], [1, [ask.approvalId]], 'the refused resumes released and asked nothing');
+  await r.answer(ask, first);
+  assert.equal(first.error, undefined, first.error?.message);
+  assert.deepEqual(r.w.node.broadcasts, [r.retained], 'one broadcast of the identical retained transaction');
+  assert.deepEqual([r.w.signatures.length, await r.dispatches()], [signatures, dispatches + 1], 'no new signature, and one pass');
+  assert.deepEqual(r.settlements, ['spent'], 'the included send spent the hold, which was never released');
+  const retry = r.resume();
+  await retry.done;
+  assert.deepEqual([retry.error?.code, retry.error?.reason], ['not_resumable', 'already-verified'], retry.error?.message);
+  assert.deepEqual([r.w.node.broadcasts.length, r.releases.length, r.cw.pendingIds()], [1, 1, []], 'the retry released, asked and sent nothing');
+});
+
+test('after the operator answers, a retained resume repeats its checks under its locks: a changed retained row, signed projection, recorded approval, current authorization or eligibility, or a hold revoked after acceptance, refuses approval_request_changed; an approval ledger that cannot be read keeps approval_bytes_mismatch with its read error as cause; each sends nothing and releases the unused hold', async (t) => {
+  const r = await channelResumeWorld(t), journal = r.w.session.artifactJournal, auth = { ok: true }, readFailure = new Error('TEST the approval ledger cannot be read');
+  const changeRow = (test, change) => async () => {
+    const [key, row] = (await journal.entries()).find(test);
+    await journal.put(key, change(row));
+    return () => journal.put(key, row);
+  };
+  const replaceRead = (read) => () => { const own = r.approve.approvedCreateRequests; r.approve.approvedCreateRequests = read(own); return () => { r.approve.approvedCreateRequests = own; }; };
+  const afterAnswer = (change) => () => { r.cw.afterAnswer = change; return () => { r.cw.afterAnswer = null; }; };
+  const cases = [
+    ['the retained row', changeRow(([key]) => key.startsWith('demo/artifact/'), (row) => ({ ...row, inputHash: 'f'.repeat(64) }))],
+    ['the signed projection', changeRow(([key]) => key.startsWith('demo/wallet/'), (row) => ({ ...row, signedTransaction: { ...row.signedTransaction, signature: { ...row.signedTransaction.signature, data: `0x${'0'.repeat(128)}` } } }))],
+    ['the recorded approval', replaceRead((own) => async (scope) => (await own(scope)).map((approved) => ({ ...approved, approvalHash: 'f'.repeat(64) })))],
+    ['current authorization withdrawn after the answer', afterAnswer(() => { auth.ok = false; })],
+    ['a hold revoked after acceptance', afterAnswer(() => { r.stop.on = true; })],
+    ['an unreadable approval ledger', replaceRead(() => async () => { throw readFailure; }), 'approval_bytes_mismatch'],
+    ['the eligibility', async () => {
+      const { operationId, lane, kind, paidWrite, debitOs, pinVersion, artifactHash } = (await r.w.history()).find((record) => record.state === 'signed');
+      await createEffectHistory({ journal: r.w.session.transport.journal }).append({ operationId, lane, kind, paidWrite, debitOs, pinVersion, artifactHash,
+        passId: 'TEST-unpaired-pass', state: 'dispatch-withheld', cause: { code: 'TEST-unpaired' } });
+      return () => {};
+    }],
+  ];
+  for (const [label, change, code = 'approval_request_changed'] of cases) {
+    Object.assign(auth, { ok: true });
+    r.stop.on = false;
+    const outcome = r.resume(() => auth.ok), ask = await outcome.ask(), earlier = r.settlements.length;
+    const restore = await change();
+    await r.answer(ask, outcome);
+    await restore();
+    assert.equal(outcome.error?.code, code, `${label}: ${outcome.error?.message}`);
+    if (code === 'approval_bytes_mismatch') assert.equal(outcome.error.cause, readFailure, `${label}: the read error is the cause`);
+    assert.deepEqual(r.settlements.slice(earlier), ['released'], `${label}: the unused hold was released`);
+    assert.deepEqual([r.w.node.broadcasts.length, refusedBeforeRegister(outcome.error)], [0, true], `${label}: nothing was registered or sent`);
+  }
+});
+
+test('a retained resume whose ask ends undecided gets no hold: expiry after the ask lifetime refuses approval_ask_expired; current authorization withdrawn while the answer is pending, a seller stop and a channel close each refuse operation_closed; each sends nothing', async (t) => {
+  const r = await channelResumeWorld(t), auth = { ok: true };
+  const endings = [
+    ['the ask lifetime passed', () => { r.cw.clock.monoMs += APPROVAL_ASK_MAX_LIFETIME_MS; return r.cw.tick(); }, 'approval_ask_expired'],
+    ['current authorization withdrawn while pending', () => { auth.ok = false; return r.cw.tick(); }, 'operation_closed'],
+    ['a seller stop', () => r.cw.lifecycle.abort(), 'operation_closed'],
+    ['a channel close', () => r.cw.channel.close(), 'operation_closed'],
+  ];
+  for (const [label, end, code] of endings) {
+    auth.ok = true;
+    const outcome = r.resume(() => auth.ok);
+    await outcome.ask();
+    await end();
+    await outcome.done;
+    assert.equal(outcome.error?.code, code, `${label}: ${outcome.error?.message}`);
+    assert.deepEqual([r.settlements, r.w.node.broadcasts.length], [[], 0], `${label}: no hold was given and nothing was sent`);
+    await until(() => r.cw.pendingIds().length === 0, `${label}: the ask's pending file removed`);
+    if (r.cw.channel.endSignal.aborted) await r.cw.reopen();
+  }
+});
+
+test('a matching answer whose pass is refused by current authorization at the reopen\'s check before its broadcast releases the unused hold and sends nothing, and the next resume of the same CREATE asks again and sends it once', async (t) => {
+  const r = await channelResumeWorld(t), gate = { armed: false, checks: 0 };
+  // After the answer, the recheck under the locks sees the authorization once; the pass's check is the next to ask, and is refused.
+  const outcome = r.resume(() => !gate.armed || gate.checks++ < 1), ask = await outcome.ask();
+  r.cw.afterAnswer = () => { gate.armed = true; };
+  await r.answer(ask, outcome);
+  r.cw.afterAnswer = null;
+  assert.equal(outcome.error?.code, 'context_authorization_refused', outcome.error?.message);
+  assert.deepEqual([r.settlements, r.w.node.broadcasts.length, await r.w.eligibility()], [['released'], 0, 'never-transmitted'], 'the unused hold was released and nothing was sent');
+  const next = r.resume(), again = await next.ask();
+  await r.answer(again, next);
+  assert.equal(next.error, undefined, next.error?.message);
+  assert.deepEqual([r.w.node.broadcasts, r.settlements], [[r.retained], ['released', 'spent']], 'the next resume sent the retained CREATE once');
 });
