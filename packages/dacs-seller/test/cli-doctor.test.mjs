@@ -570,7 +570,9 @@ test('doctor refuses absent, symlinked, nonregular, oversized, unparsable, incom
     'an https root with a port': [{ rpcUrl: 'https://rpc.example.invalid:8443/' }, 'PASS'],
     'an http root with the approved chain pin': [{ rpcUrl: 'http://rpc.example.invalid/', rpcChainIdentity: CHAIN }, 'PASS'],
     'an http root without the pin': [{ rpcUrl: 'http://rpc.example.invalid/' }, 'FAIL seller_config_invalid{rpcUrl}'],
-    'an http root with another pin': [{ rpcUrl: 'http://rpc.example.invalid/', rpcChainIdentity: 'd'.repeat(64) }, 'FAIL seller_config_invalid{rpcChainIdentity}'],
+    'an http root with another pin': [{ rpcUrl: 'http://rpc.example.invalid/', rpcChainIdentity: 'd'.repeat(64) }, 'FAIL seller_config_invalid{rpcUrl}'],
+    'an https root with another pin': [{ rpcUrl: 'https://rpc.example.invalid/', rpcChainIdentity: 'd'.repeat(64) }, 'FAIL seller_config_invalid{rpcChainIdentity}'],
+    'no node root with another pin': [{ rpcUrl: null, rpcChainIdentity: 'd'.repeat(64) }, 'FAIL seller_config_invalid{rpcChainIdentity}'],
     'an https root without the closing slash': [{ rpcUrl: 'https://rpc.example.invalid' }, 'PASS', 'https://rpc.example.invalid/'],
     'an https root with the closing slash': [{ rpcUrl: 'https://rpc.example.invalid/' }, 'PASS', 'https://rpc.example.invalid/'],
     'an http root without the closing slash under the pin': [{ rpcUrl: 'http://rpc.example.invalid', rpcChainIdentity: CHAIN }, 'PASS', 'http://rpc.example.invalid/'],
@@ -892,8 +894,9 @@ test('doctor with a canonical http RPC root and the approved demos-testnet rpcCh
   assert.deepEqual([...new Set(urls)], ['http://rpc.example.invalid/']);
 });
 
-test('doctor with a canonical http RPC root and a missing or other rpcChainIdentity refuses seller_config_invalid before any owner or network access', async (t) => {
-  for (const [patch, expected] of [[{}, 'FAIL seller_config_invalid{rpcUrl}'], [{ rpcChainIdentity: 'd'.repeat(64) }, 'FAIL seller_config_invalid{rpcChainIdentity}']]) {
+test('doctor with a canonical http RPC root and a missing or other rpcChainIdentity refuses seller_config_invalid{rpcUrl} before any owner or network access', async (t) => {
+  for (const patch of [{}, { rpcChainIdentity: 'd'.repeat(64) }]) {
+    const expected = 'FAIL seller_config_invalid{rpcUrl}';
     const world = await doctorWorld(t, { rpcUrl: 'http://rpc.example.invalid/', ...patch });
     const node = doctorNode();
     const run = await doctor(world, { node });
