@@ -60,7 +60,7 @@ test('systemd-analyze verifies the packed installed unit with only its Node-path
 
 test('with valid prerequisites the template entry starts the packed-template syntax test exactly once and returns a nested test failure', () => {
   // The nested entry is started as CI starts it: without this test process's loaders or its test-runner context.
-  const { NODE_OPTIONS, NODE_TEST_CONTEXT, ...env } = process.env;
+  const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !['NODE_OPTIONS', 'NODE_TEST_CONTEXT'].includes(name)));
   const nested = (extra) => spawnSync('npm', ['run', '--silent', 'seller:templates-test', '--', '--caddy', process.env.DACS_SELLER_CADDY,
     '--test-name-pattern', exactPattern(SYNTAX_TITLE)], { cwd: root, encoding: 'utf8', env: { ...env, ...extra }, timeout: RUN_TIMEOUT_MS });
   const title = exactPattern(SYNTAX_TITLE).slice(1, -1);
