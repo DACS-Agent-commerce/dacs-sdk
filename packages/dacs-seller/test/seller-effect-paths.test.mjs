@@ -922,7 +922,7 @@ test('read-only and refusal answers are signed after the binding check only, thr
 const KEPT_UNSENT = 'payment-evidence approvals have ended because the seller host or this journal is closing: this call did not send the signed, kept evidence CREATE; '
   + 'it keeps the seller wallet reserved until it executes, and an authorized claim can send it';
 const GATE_REFUSED = 'the effect gate refused; nothing was signed or sent';
-const PASSIVE_WITHHELD = 'the original demo CREATE has no authenticated inclusion readback (failed: no reason)';
+const PASSIVE_PENDING = 'the original demo CREATE has no authenticated inclusion readback (pending: no reason)';
 const lifetimeMargin = 3000, delegationMargin = 4000;
 
 // The payment-evidence leg over the production port, a fresh world per subcase, every count scoped to the job's evidence CREATE.
@@ -1180,12 +1180,11 @@ async function stoppedBeforeBroadcast(t, { fresh, cut, pairs, kind }) {
   assert.deepEqual([stopped.row.stage, stopped.row.error], ['issued', 'outcome_unknown']);
   assert.deepEqual([stopped.row.hash, stopped.row.signedTransaction, stopped.row.issuedAt], [undefined, undefined, undefined]);
   assert.deepEqual([wallet.stage, wallet.signedTransaction.content.nonce], ['broadcast-started', stopped.row.transaction.content.nonce]);
-  // The wallet's own gate refused before its transport ran: the transport's record and history say withheld.
-  assert.deepEqual([stopped.transport.record.stage, stopped.transport.record.hash, stopped.transport.record.failure], ['failed', wallet.hash, { withheld: true }]);
+  assert.deepEqual([stopped.transport.record.stage, stopped.transport.record.hash, stopped.transport.record.failure], ['broadcast-started', wallet.hash, undefined]);
   assert.deepEqual(stopped.transport.record.signedTransaction, wallet.signedTransaction);
-  assert.deepEqual(stopped.transport.history.filter((state) => state.startsWith('dispatch-')), ['dispatch-started', 'dispatch-withheld']);
+  assert.deepEqual(stopped.transport.history.filter((state) => state.startsWith('dispatch-')), ['dispatch-started', 'dispatch-unknown']);
   assert.equal(await world.artifactAnchor().retainedSignedCreate({ logicalAddress: address, artifactKind: kind.artifactKind }), null);
-  assert.deepEqual(await passive(), { status: 'indeterminate', reason: PASSIVE_WITHHELD, noResend: true });
+  assert.deepEqual(await passive(), { status: 'indeterminate', reason: PASSIVE_PENDING, noResend: true });
   assert.deepEqual(effectsAt(world, address), [1, 1, 0]);
 
   rmSync(kill);
@@ -1198,16 +1197,16 @@ async function stoppedBeforeBroadcast(t, { fresh, cut, pairs, kind }) {
   assert.ok(readbacks() > readBefore, 'the repeat reaches the anchor and reads the retained CREATE\'s hash back from the node');
   let repeated = await reads();
   if (kind.repeatAdopts) {
-    // The claim's repeat adopts the one retained hash and its bytes. The stop suspended the publication, so the repeat takes no
-    // resend slot; after an explicit resume it still takes none, because the transport recorded the broadcast withheld, and
-    // nothing is sent.
+    // The claim's repeat adopts the one retained hash and its bytes and reads it back pending. The stop suspended the publication,
+    // so the repeat takes no resend slot until an explicit resume; then it uses its one slot: the transport resends only a CREATE
+    // the node had accepted, so nothing is sent.
     assert.deepEqual([repeated.row.stage, repeated.row.error, repeated.row.hash], ['issued', 'outcome_unknown', wallet.hash]);
     assert.deepEqual(repeated.row.signedTransaction, wallet.signedTransaction);
     assert.deepEqual(repeated.recovery, {}, 'the suspended publication takes no resend slot');
     assert.equal((await resumeAllSuspended(world.dataDirectory)).length, 1, 'one operation was suspended');
     await create.retry();
     repeated = await reads();
-    assert.deepEqual(repeated.recovery, {}, 'the transport recorded the broadcast withheld, so even after an explicit resume no resend slot is taken');
+    assert.equal(repeated.recovery[`demo/recovery/${wallet.hash}`]?.stage, 'issued', 'after an explicit resume the one resend slot is used, with nothing sent');
   } else {
     // The commit's repeat is the reconcile of the retained operation: it reads the one retained hash back and, while the node does
     // not report it, is answered uncertain. It resends nothing and takes no resend slot, and the anchor's row is untouched.
@@ -1219,7 +1218,7 @@ async function stoppedBeforeBroadcast(t, { fresh, cut, pairs, kind }) {
   }
   assert.deepEqual([repeated.wallet, repeated.transport], [stopped.wallet, stopped.transport]);
   assert.equal(await world.artifactAnchor().retainedSignedCreate({ logicalAddress: address, artifactKind: kind.artifactKind }), null);
-  assert.deepEqual(await passive(), { status: 'indeterminate', reason: PASSIVE_WITHHELD, noResend: true });
+  assert.deepEqual(await passive(), { status: 'indeterminate', reason: PASSIVE_PENDING, noResend: true });
   await create.retry();
   assert.deepEqual(await reads(), repeated, 'a third identical request changes nothing');
   assert.deepEqual(effectsAt(world, address), [1, 1, 0], 'one signature, one confirmation, and no broadcastTx body for the address');
