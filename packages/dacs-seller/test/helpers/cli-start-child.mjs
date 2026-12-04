@@ -21,6 +21,7 @@ const { purchaseWorld } = await import('./cli-start-purchase-world.mjs');
 const { hostBuyer } = await import('./host-context-client.mjs');
 const { buyer: fixtureBuyer } = await import('./protocol-fixture.mjs');
 const { writeConfig } = await import('./listing-publish-world.mjs');
+const { main } = await import('../../src/cli/main.mjs');
 const { listingPin } = await import('../../src/dacs/purchase-protocol.mjs');
 const { PINNED_RAIL_SHA256, PINNED_STEWARD_PUBLIC_KEY } = await import('../../src/cli/seller-composition.mjs');
 const { PINNED_DEPLOYMENT_SHA256, PINNED_DEPLOYER_PUBLIC_KEY } = await import('../../src/devnet-demo/deployment-qualification.mjs');
@@ -85,7 +86,7 @@ function loopbackCertificate(directory) {
 /**
  * Serves `node` (a replayNode) over HTTPS on loopback until the test ends. Resolves `{ endpoint, ca, requests, hold(match), answer }`:
  * the https root, the certificate file the child trusts, each request's `{ path, method, message }` (`method` the JSON-RPC method,
- * `message` the nodeCall message or execute stage), and `hold(match)`, which holds the next request `match(request)` accepts until
+ * `message` the nodeCall message or the execute stage), and `hold(match)`, which holds the next request `match(request)` accepts until
  * its `release()` and answers `{ reached, release }`. A test may set `answer(request)` to a Response that replaces the node's.
  */
 async function serveNodeOverHttps(t, node, directory) {
@@ -95,7 +96,9 @@ async function serveNodeOverHttps(t, node, directory) {
     for await (const chunk of request) chunks.push(chunk);
     const body = chunks.length === 0 ? undefined : Buffer.concat(chunks).toString('utf8'), parsed = body === undefined ? null : JSON.parse(body);
     const call = parsed?.params?.[0];
-    const seen = { path: new URL(request.url, ENDPOINT).pathname, method: parsed?.method ?? null, message: call?.message ?? call?.extra ?? null };
+    // An execute names its stage (confirmTx or broadcastTx) in `extra`; its `message` is empty.
+    const message = parsed?.method === 'execute' ? call?.extra : call?.message;
+    const seen = { path: new URL(request.url, ENDPOINT).pathname, method: parsed?.method ?? null, message: message ?? null };
     requests.push(seen);
     const held = holds.find((entry) => !entry.used && entry.match(seen));
     if (held) { held.used = true; held.reach(); await held.released; }
@@ -152,7 +155,8 @@ function streamText(stream, ended) {
 
 /**
  * Runs `dacs-seller start --data-dir <dataDirectory>` as the copy's bin in a child, over `world` (startChildWorld's). Options:
- * `kit` (world.kit), `dataDirectory` (world.dataDirectory), `nowMs` (the child's clock, T0) and `failures` (cli-start-child-hook.mjs).
+ * `kit` (world.kit), `dataDirectory` (world.dataDirectory), `nowMs` (the child's clock, T0), and `failures` and `advanceAtFirstAskMs`
+ * (cli-start-child-hook.mjs).
  * Returns `{ pid, stdout, stderr, signal(name), exited, records(), recordsOf(event), recorded(event, count), host(), buyer({ pin }) }`:
  * both streams as `{ text, written(pattern) }`; `exited` resolves `{ code, signal }`; `records()` lists the hook's records,
  * `recordsOf(event)` those of one event and `recorded(event, count)` resolves the count-th of that event (the first by default)
@@ -161,12 +165,12 @@ function streamText(stream, ended) {
  * ready })` resolves a context buyer (host-context-client.mjs) of that listening child, whose requests name `pin` (the world's
  * Listing pin by default). A child still running after the test is killed.
  */
-export function runStartChild(world, { kit = world.kit, dataDirectory = world.dataDirectory, nowMs = T0, failures = [] } = {}) {
+export function runStartChild(world, { kit = world.kit, dataDirectory = world.dataDirectory, nowMs = T0, failures = [], advanceAtFirstAskMs = 0 } = {}) {
   const { t } = world;
   const recordFile = join(mkdtempSync(join(world.dataDirectory, '..', 'records-')), 'records.jsonl');
   const child = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', `--import=${HOOK_URL}`, join(kit, 'bin', 'dacs-seller.mjs'), 'start', '--data-dir', dataDirectory], {
     cwd: kit, stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, NODE_EXTRA_CA_CERTS: world.https.ca, DACS_SELLER_TEST_NOW_MS: String(nowMs),
-      DACS_SELLER_TEST_START_CHILD: JSON.stringify({ kit: pathToFileURL(`${kit}/`).href, recordFile, failures }) } });
+      DACS_SELLER_TEST_START_CHILD: JSON.stringify({ kit: pathToFileURL(`${kit}/`).href, recordFile, failures, advanceAtFirstAskMs }) } });
   const exited = new Promise((resolve) => { child.once('exit', (code, signal) => resolve({ code, signal })); });
   let ended = false;
   exited.then(() => { ended = true; });
@@ -186,4 +190,28 @@ export function runStartChild(world, { kit = world.kit, dataDirectory = world.da
   const buyer = async ({ pin = listingPin(world.listing), ready = true } = {}) => hostBuyer({ ...await host({ ready }), listingPin: pin }, world.listing,
     { buyer: fixtureBuyer, seller: world.signer, clock: () => T0 });
   return { pid: child.pid, stdout, stderr, signal: (name) => child.kill(name), exited, records, recordsOf, recorded, host, buyer };
+}
+
+// Runs `dacs-seller approvals <operands> --data-dir <dataDirectory>` through main in this process: `{ status, stdout, stderr }`.
+async function approvalsCommand(dataDirectory, operands) {
+  const sink = () => ({ text: '', write(chunk) { this.text += chunk; } }), stdout = sink(), stderr = sink();
+  const status = await main(['approvals', ...operands, '--data-dir', dataDirectory], { stdout, stderr });
+  return { status, stdout: stdout.text, stderr: stderr.text };
+}
+
+/**
+ * The operator's approval of `ask`, a `manualAsk` record of a runStartChild child over `world`: `approvals list` until the ask
+ * is listed as open, then `approvals approve <approvalHash>`, both through main in this process. The child's pinned clock is
+ * behind the wall clock, so the decision the command dates now has not expired for the host. Resolves the printed decision;
+ * rejects when a command refused.
+ */
+export async function approveAsk(world, ask) {
+  const isListed = (listed) => JSON.parse(listed.stdout).asks.entries?.some((entry) => entry.approvalHash === ask.approvalHash);
+  for (let listed = await approvalsCommand(world.dataDirectory, ['list']); !isListed(listed); listed = await approvalsCommand(world.dataDirectory, ['list'])) {
+    if (listed.status !== 0) throw new Error(`TEST approvals list refused: ${listed.stderr}`);
+    await new Promise((resolve) => { setTimeout(resolve, POLL_MS); });
+  }
+  const approved = await approvalsCommand(world.dataDirectory, ['approve', ask.approvalHash]);
+  if (approved.status !== 0) throw new Error(`TEST approvals approve refused: ${approved.stderr}`);
+  return JSON.parse(approved.stdout);
 }
