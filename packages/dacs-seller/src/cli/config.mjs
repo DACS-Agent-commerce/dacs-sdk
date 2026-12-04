@@ -6,6 +6,7 @@ import { buildListingDraft, normalizeDemAmount } from '../dacs/listing.mjs';
 import { DEFAULT_SELLER_MAX_JOBS } from '../dacs/seller-capacity-defaults.mjs';
 import { receiptFeeCeilingsConfig } from '../dacs/receipt-fee-ceilings.mjs';
 import { sellerApprovalSettings, SELLER_POLICY_DEFAULTS } from '../devnet-demo/operator-approval.mjs';
+import { SellerConfigError } from './config-error.mjs';
 
 // The size limit of seller.json, the format string it carries and the names of the three files in the data directory:
 // the key, the config and the approval ledger both seller approvers share.
@@ -21,26 +22,13 @@ const MAX_PRICE_SIGNIFICANT_DIGITS = 15, MAX_PORT = 65535;
 const APPROVAL_MODES = ['manual', 'policy'];
 const LISTING_KEYS =['listingId', 'displayName', 'title', 'description', 'category', 'tags', 'priceDem', 'deadlineSecAfterCommit'];
 // Operator fields a config may leave out: `init` writes none of them. The two start fields have no default.
-const OPTIONAL_KEYS = ['maxRecords', 'maxJobs', 'enrollmentAttestationKey', 'receiptFeeCeilings'];
+const OPTIONAL_KEYS = ['maxRecords', 'maxJobs', 'enrollmentAttestationKey', 'receiptFeeCeilings', 'rpcChainIdentity'];
 const CONFIG_KEYS = ['format', 'dataDirectory', 'keyPath', 'rpcUrl', 'publicOrigin', 'listener', 'directoryOrigin', 'listing', 'service', 'sellerApproval', ...OPTIONAL_KEYS];
 // An Ed25519 public key in canonical base64url: 32 bytes are 43 characters.
 const ATTESTATION_KEY_LENGTH = 43, ATTESTATION_KEY_BYTES = 32;
 const RECEIPT_FEE_CEILING_KEYS = ['payFeeCeilingOs', 'anchorFeeCeilingOs'];
 
-/**
- * A refused seller.json or Listing: `code` says why, `field` is the key path at
- * fault ('$' for the whole document), `cause` keeps the underlying error and
- * `canonical` (origins only) gives the spelling that would have been accepted.
- */
-export class SellerConfigError extends TypeError {
-  constructor(code, field, cause, canonical) {
-    super(`${code}{${field}}`, cause === undefined ? undefined : { cause });
-    this.name = 'SellerConfigError';
-    this.code = code;
-    this.field = field;
-    if (canonical !== undefined) this.canonical = canonical;
-  }
-}
+export { SellerConfigError };
 const fail = (field, cause, code = 'seller_config_invalid', canonical) => {
   throw new SellerConfigError(code, field, cause, canonical);
 };
@@ -180,8 +168,9 @@ export function parseSellerConfig(bytes) {
   absolutePath(config.dataDirectory, 'dataDirectory');
   absolutePath(config.keyPath, 'keyPath');
   requireValue(config.keyPath === join(config.dataDirectory, SELLER_KEY_FILE), 'keyPath');
-  // seller.json pins no chain identity, so canonicalNodeEndpoint admits an https root only.
-  if (config.rpcUrl !== null) requireValue(canonicalNodeEndpoint(config.rpcUrl) !== null, 'rpcUrl');
+  // An https root; an http root only when seller.json pins the approved testnet chain identity, whose public nodes serve plain http.
+  if (Object.hasOwn(config, 'rpcChainIdentity')) requireValue(config.rpcChainIdentity === TP1_APPROVED_IDENTITY_RECORD.chainIdentity, 'rpcChainIdentity');
+  if (config.rpcUrl !== null) requireValue(canonicalNodeEndpoint(config.rpcUrl, { chainIdentity: config.rpcChainIdentity }) !== null, 'rpcUrl');
   for (const key of ['publicOrigin', 'directoryOrigin']) if (config[key] !== null) origin(config[key], key);
   if (config.listener !== null) listenerConfig(config.listener);
   if (config.listing !== null) listingConfig(config.listing);
