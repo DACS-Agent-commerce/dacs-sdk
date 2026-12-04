@@ -18,7 +18,6 @@ const { KitOperationGuardError, setKitOperationGuardForTest } = await import('..
 const CLAIM = `did:demos:agent:${'a1'.repeat(32)}`;
 const ANCHOR = `stor-${'b2'.repeat(20)}`;
 const HINT = Object.freeze({ primaryClaim: CLAIM, displayName: 'TEST seller', listingAnchors: [ANCHOR] });
-const DEADLINE_MS = 10_000;
 const MAX_BYTES = 16_384;
 const RULES = DIRECTORY_ANSWERS.registration;
 const INSTALLED_RUN_TIMEOUT_MS = 60_000;
