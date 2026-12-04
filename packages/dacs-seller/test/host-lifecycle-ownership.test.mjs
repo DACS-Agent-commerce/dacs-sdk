@@ -629,8 +629,11 @@ const storeRows = (f, sql, ...args) => {
   try { return db.prepare(sql).all(...args).map((row) => ({ ...row })); } finally { db.close(); }
 };
 
-/** A spied host whose session admission holds one job's first context until `release()`, keeping close()'s serving window open. */
-async function hostHoldingWork(t) {
+/**
+ * A spied host whose session admission holds one job's first context until `release()`, keeping close()'s serving window open.
+ * `members` replace members of the factory's result.
+ */
+async function hostHoldingWork(t, members = {}) {
   const heldJob = jobOf('held-work'), gate = deferred(), entered = deferred();
   t.after(() => gate.resolve());
   resetSpies();
@@ -639,7 +642,7 @@ async function hostHoldingWork(t) {
     if (query?.jobId === heldJob) { entered.resolve(); await gate.promise; }
     return sessionAdmission.admit(query);
   } };
-  const host = await f.start({ demDeliveryContext: f.config.demDeliveryContext, sessionAdmission: holding }), client = await f.buyerFor(host);
+  const host = await f.start({ demDeliveryContext: f.config.demDeliveryContext, sessionAdmission: holding, ...members }), client = await f.buyerFor(host);
   const wire = await wireBuyer({ buyer: { claim: buyer.claim, sign: buyer.signBytes }, seller: { claim: seller.claim, sign: seller.signBytes }, listingPin: host.listingPin, clock: () => NOW });
   const send = async (path, body, jobId, agreementHash) => client.post(path, await wire.signRequest(path, body, { jobId, agreementHash }));
   return { f, host, client, release: () => gate.resolve(), entered: entered.promise,
@@ -857,7 +860,7 @@ test('the host tracks its accepted connections through trackConnections: the clo
     assert.ok(counts.owedCount > owedReads, "the serving window reads the helper's owed count");
     assert.equal(options.closingGate(), false, 'the gate stays open while the window waits');
     assert.equal(await settlesWithin(closing, 50), false, 'close waits for the held request');
-    assert.deepEqual(rawDestroyed.filter((event) => events.includes(event)), [], 'the raw sockets are still open');
+    assert.deepEqual(rawDestroyed.filter((event) => events.includes(event)), rawDestroyed, 'the drain ended the raw sockets (no bytes, incomplete header), which owe no response');
 
     h.release();
     assert.deepEqual(refusal(await held.answer), NOT_READY, 'the held request is answered');
@@ -889,7 +892,7 @@ test('the host tracks its accepted connections through trackConnections: the clo
   assert.equal(server.listening, false, 'the server no longer listens');
   assert.equal(count('release:state-lock'), 1, 'the lock is released once');
   for (const event of ['connections:closeServer', ...rawDestroyed]) assert.ok(before(event, 'release:state-lock'), `${event} precedes the lock release`);
-  assert.equal(counts.endUnstarted, 0, 'a close with no deadline never ends the unstarted connections itself');
+  assert.equal(counts.endUnstarted, 1, 'a close with no deadline begins with the drain, which ends the unstarted connections once');
 });
 
 /**
@@ -1289,6 +1292,26 @@ test("the gate closing while the stop check's final answer is pending refuses at
   let signed = 0;
   const hostOp = { operationId: 'host-op', lane: 'host-lane', kind: 'seller-create', paidWrite: false, approvalRef: null, k1Rev: null, pinVersion: input.binding.profile.pinVersion };
   await assert.rejects(input.effectBoundary.signPass(hostOp, () => { signed++; return new Uint8Array([1]); }), hostClosed);
+  assert.equal(signed, 0, 'the host\'s boundary signs nothing once closed');
+});
+
+test("the host's close closes the effect gate after its requests settled", async (t) => {
+  const port = testWalletSession(), h = await hostHoldingWork(t, { walletSession: port.walletSession });
+  const { finalize: input } = port.events.find((event) => event.finalize !== undefined);
+  const held = await h.hold();
+  let closed = false;
+  const closing = h.host.close().then(() => { closed = true; });
+  await flush();
+  assert.equal(closed, false, 'close waits for the held request');
+  assert.equal(input.assertLocalEffectAdmission(), undefined, 'the gate stays open while the held request runs');
+  h.release();
+  const answer = await held.answer;
+  assert.deepEqual(refusal(answer), NOT_READY, `the held request is answered with its real outcome, not host-closed: ${answer.text}`);
+  await closing;
+  assert.throws(() => input.assertLocalEffectAdmission(), hostClosed, 'closed once close() resolved');
+  let signed = 0;
+  const op = { operationId: 'after-close', lane: 'after-close', kind: 'seller-create', paidWrite: false, approvalRef: null, k1Rev: null, pinVersion: input.binding.profile.pinVersion };
+  await assert.rejects(input.effectBoundary.signPass(op, () => { signed++; return new Uint8Array([1]); }), hostClosed);
   assert.equal(signed, 0, 'the host\'s boundary signs nothing once closed');
 });
 
@@ -1830,6 +1853,23 @@ test('a close, with or without a deadline, ends the wallet session\'s approval w
   await host.drain();
   assert.deepEqual(order, ['unstarted'], 'a drain ends connections that owe nothing and no approval wait');
   assert.equal(await host.close(), undefined);
+});
+
+test('a deadline close closes the request gate and the effect gate before discovery is signed again', async (t) => {
+  const f = await spiedHostFixture(t), gate = createHostEffectGate(() => false), signed = deferred();
+  const phases = createHostPhases({ dataDirectory: f.dataDirectory, gate, writers: createOwnedWork() });
+  phases.own(createHostOwnership(await acquireSellerStateLock(f.dataDirectory)));
+  let requestGate = 'open', signing = 0;
+  const host = phases.serve({ markDraining: () => { signing += 1; return signed.promise; }, endApprovalWaits: () => {}, endUnstarted: () => {}, endIdle: () => {},
+    servingWindow: async () => {}, setClosingGate: () => { requestGate = 'closed'; }, stopSweep: () => {}, stopAccepting: async () => {}, backgroundWork: async () => {} });
+  const closing = host.close({ deadlineMs: 5000 });
+  assert.equal(requestGate, 'closed', 'the request gate closed inside the call, before anything was awaited');
+  assert.throws(() => gate.assertLocalEffectAdmission(), hostClosed, 'the effect gate closed inside the call, before anything was awaited');
+  await until(() => signing === 1);
+  assert.equal(await settlesWithin(closing, 50), false, 'the close waits while discovery is signed again');
+  assert.equal(await gate.stopCheck(), true, 'the effect gate stays closed meanwhile');
+  signed.resolve();
+  assert.deepEqual(await closing, { settled: true });
 });
 
 test('a failed approver release is retried for the same held attempt and leaves exactly one terminal record', async (t) => {
