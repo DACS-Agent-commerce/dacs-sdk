@@ -40,7 +40,8 @@ async function assertParentExists(parent) {
 }
 
 // Only the directory this run creates is ever chmod-ed. EEXIST means a concurrent init created it: validate it like any existing one.
-async function ensurePrivateDirectory(path) {
+/** Creates `path` private (0700) or checks an existing one is; throws data_directory_unsafe, _parent_missing or seller_data_directory_unavailable. */
+export async function ensurePrivateDirectory(path) {
   if (!isAbsolute(path)) throw refusal('data_directory_unsafe', 'not-canonical');
   if (await lstatOrNull(path) !== null) return assertPrivateDirectory(path);
   await assertParentExists(dirname(path));

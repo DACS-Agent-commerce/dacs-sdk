@@ -9,6 +9,7 @@ import { addressForClaim } from '../dacs/demos-claims.mjs';
 import { listingPin, protocolSupport } from '../dacs/purchase-protocol.mjs';
 import { SELLER_POLICY_DEFAULTS, composeSellerApproval, createExactOperatorApproval } from '../devnet-demo/operator-approval.mjs';
 import { sellerRecordsPurchaseResolver } from '../devnet-demo/seller-purchase-source.mjs';
+import { openApprovalChannel } from './approval-channel.mjs';
 import { SELLER_APPROVAL_LEDGER_FILE } from './config.mjs';
 import { listingRefusal } from './listing-publication-record.mjs';
 
@@ -22,35 +23,36 @@ export function capabilityUnavailable(capability, cause) {
 
 /**
  * Builds the policy approver and the exact manual approver over `<dataDirectory>/seller-approvals.jsonl`, both with the per-write
- * ceiling `config.sellerApproval.maxWriteTotalOs` (the policy default when unset), and returns frozen `{ approve, bindSourceBinding,
- * stop }`:
+ * ceiling `config.sellerApproval.maxWriteTotalOs` (the policy default when unset), then opens the approval channel
+ * (openApprovalChannel), and resolves frozen `{ approve, bindSourceBinding, stop }`:
  * - The policy decides for the seller `claim` and its address, with `artifactAuthority`, the pin and the payment and delivery phase
  *   indexes of the confirmed `listing`, and a purchase resolver over `sellerSessions.durableSessionOf`, `buyerAccess`, `now` and
- *   `observePayment`. The manual approver asks `authorizeManual`, and its asks end when `manualApprovalSignal` aborts.
- * - `approve` is composeSellerApproval's approval in policy mode, with the same members. `approve.retained.open`,
+ *   `observePayment`. The manual approver asks the channel, and its asks end when `manualApprovalSignal` aborts.
+ * - `approve` is composeSellerApproval's approval in `config.sellerApproval.mode`, with the same members and `endSignal`, the
+ *   channel's end signal. `approve.retained.open`,
  *   `approve.retained.settle`, `approve.retained.revocationGeneration` and `approve.approvedCreateRequests` are forwarded at once.
  *   `approve` itself, `confirm`, `settle`, `releaseUnsent` and the retained `prepare`, `reopen` and `confirm` reject
  *   seller_capability_unavailable{approval} until the binding is installed, then forward.
  * - `bindSourceBinding(binding)` installs the finalized session's exact transport binding, by reference, once. Throws
  *   seller_capability_unavailable{approval} for a binding that is not an object, a second bind, or a bind after `stop()`.
- * - `stop()` stops both approvers, each even when the other fails, and rejects with the first failure.
- * Throws OperationError `seller_manual_approval_unavailable` for manual mode, before either approver is built, and the
- * approvers' own TypeErrors.
+ * - `stop()` stops both approvers and closes the channel, each even when another fails, and rejects with the first failure.
+ * Rejects with the approvers' own TypeErrors before the channel opens, and with the channel's refusals.
  */
-export function createSellerApprovers({ config, dataDirectory, claim, listing, buyerAccess, sellerSessions, observePayment, artifactAuthority, authorizeManual,
+export async function createSellerApprovers({ config, dataDirectory, claim, listing, buyerAccess, sellerSessions, observePayment, artifactAuthority,
   manualApprovalSignal, now }) {
-  if (config.sellerApproval.mode !== 'policy') throw listingRefusal('seller_manual_approval_unavailable');
-  const evidencePath = join(dataDirectory, SELLER_APPROVAL_LEDGER_FILE);
+  const { mode } = config.sellerApproval, evidencePath = join(dataDirectory, SELLER_APPROVAL_LEDGER_FILE);
+  let channel = null;
   const maxTotalOs = config.sellerApproval.maxWriteTotalOs ?? SELLER_POLICY_DEFAULTS.maxWriteTotalOs;
   const { phases } = protocolSupport(listing), pin = listingPin(listing);
   // The policy reads `sourceBinding` from this object on every decision; until the binding it is an inert frozen value.
   const policyInputs = { address: addressForClaim(claim), seller: claim, sourceBinding: Object.freeze({}), artifactAuthority, listingPin: () => pin,
     resolvePurchase: sellerRecordsPurchaseResolver({ sessionOf: sellerSessions.durableSessionOf, buyerAccess: () => buyerAccess, now, observePayment }),
     paymentPhaseIndex: () => phases.payment, deliveryPhaseIndex: () => phases.delivery };
-  const policy = createExactOperatorApproval({ maxTotalOs, evidencePath, sellerApproval: config.sellerApproval, policy: policyInputs, now });
-  const manual = createExactOperatorApproval({ maxTotalOs, evidencePath, sellerApproval: { mode: 'manual' }, authorize: authorizeManual,
+  // In manual mode the policy approver keeps only the ledger's confirmation and settlement.
+  const policy = createExactOperatorApproval({ maxTotalOs, evidencePath, sellerApproval: mode === 'policy' ? config.sellerApproval : { mode: 'policy' }, policy: policyInputs, now });
+  const manual = createExactOperatorApproval({ maxTotalOs, evidencePath, sellerApproval: { mode: 'manual' }, authorize: (record) => channel.authorize(record),
     signal: manualApprovalSignal, now });
-  const composed = composeSellerApproval({ mode: 'policy', policy, manual });
+  const composed = composeSellerApproval({ mode, policy, manual });
   let bound = false, stopped = false;
   const gated = (member) => async (...args) => {
     if (!bound) throw capabilityUnavailable('approval');
@@ -69,8 +71,11 @@ export function createSellerApprovers({ config, dataDirectory, claim, listing, b
   };
   const stop = async () => {
     stopped = true;
-    const failed = (await Promise.allSettled([policy.stop(), manual.stop()])).find((result) => result.status === 'rejected');
+    const failed = (await Promise.allSettled([policy.stop(), manual.stop(), channel.close()])).find((result) => result.status === 'rejected');
     if (failed) throw failed.reason;
   };
+  // Opened last, so nothing that can fail runs after it before the caller holds `stop`.
+  channel = await openApprovalChannel({ dataDirectory, signal: manualApprovalSignal });
+  approve.endSignal = channel.endSignal;
   return Object.freeze({ approve: Object.freeze(approve), bindSourceBinding, stop });
 }

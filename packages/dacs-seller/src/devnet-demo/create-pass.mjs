@@ -5,6 +5,7 @@
 import { passContext } from '@kynesyslabs/dacs-client/node-wallet';
 import { effectBoundaryBinding, effectPassRemainingMs, jobPassContext } from '../dacs/effect-boundary.mjs';
 import { OperationError } from '../operations.mjs';
+import { runCreateOperation } from './create-operation.mjs';
 
 // The longest session pass the client accepts, in milliseconds.
 const SESSION_PASS_MAX_MS = 10000;
@@ -81,14 +82,15 @@ export function createSellerCreatePass({ effectBoundary, session, stopped, feeCe
     if (answer !== false) throw new OperationError(answer === true ? 'seller_stopped' : 'stop_check_invalid', 'the seller is stopping or its stop check did not answer false');
   };
 
-  async function inSessionPass(held, { operationId, operationClass, currentAuthorization }, work) {
+  async function inSessionPass(held, { operationId, operationClass, currentAuthorization, approvalRef = null }, work) {
     const lease = await session.acquireConnectionFence();
     try {
       const remaining = effectPassRemainingMs(held);
       if (!(remaining > 0)) throw new OperationError('effect_pass_invalid', 'the kit pass window ended before the session fence was granted; nothing was signed or sent');
+      const deadline = clock.now() + Math.min(remaining, SESSION_PASS_MAX_MS);
       // The boundary records a stop the final check refuses with as this pass's suspension, then rethrows it; a stop the wallet
       // itself refused a request with in this pass is recorded before that request's failed answer is returned.
-      const handle = session.effectPass({ fence: lease, deadline: clock.now() + Math.min(remaining, SESSION_PASS_MAX_MS), refreshAuthority: () => effectBoundary.refresh(held),
+      const handle = session.effectPass({ fence: lease, deadline, refreshAuthority: () => effectBoundary.refresh(held),
         finalStop: () => finalStop().catch((refusal) => effectBoundary.recordFinalStop(held, refusal)), synchronousChecks: [() => effectBoundary.checkNow(held)], feeCeilingOs, context: passContext({ operationClass, operationId, currentAuthorization }),
         onRequestRefusal: (error) => effectBoundary.recordClientStop(held, error) });
       const guardedSigner = (sign) => {
@@ -96,7 +98,9 @@ export function createSellerCreatePass({ effectBoundary, session, stopped, feeCe
         return (message) => signer.sign(message);
       };
       const signPass = (innerSign) => effectBoundary.signPass(held, innerSign).then(({ bytes }) => bytes);
-      return await session.runInEffectPass(handle, () => work({ guardedSigner, signPass }));
+      // An approval asked inside the pass belongs to this operation and may wait only for what is left of the pass.
+      const operation = { operationId, operationClass, currentAuthorization, approvalRef, askWindowMs: () => deadline - clock.now() };
+      return await session.runInEffectPass(handle, () => runCreateOperation(operation, () => work({ guardedSigner, signPass })));
     } finally { lease.release(); }
   }
 
