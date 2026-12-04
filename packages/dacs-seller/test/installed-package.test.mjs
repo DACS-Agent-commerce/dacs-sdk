@@ -319,6 +319,16 @@ test('the packed host test passes with the wire buyer helper; the packed seller 
   assertInstalledRun(out, loaderOptions);
 });
 
+test('the README run\'s host capture finds each of its edits once in the shipped host source and records the lease and the factory result', async () => {
+  const hostPath = join(packageDirectory, 'src', 'host.mjs');
+  const hostUrl = pathToFileURL(hostPath).href;
+  const hook = await import(HOST_CAPTURE_HOOK_URL);
+  await hook.initialize({ hostUrl });
+  const served = await hook.load(hostUrl, {}, async () => ({ source: readFileSync(hostPath, 'utf8') }));
+  assert.match(served.source, /hostStartCalls \?\?= \[\]\)\.push\(true\)/);
+  assert.match(served.source, /hostFactoryLeases \?\?= \[\]\)\.push\(lease\);\s+const result = await buildCapabilities\(lease\);\s+\(globalThis\.hostFactoryResults \?\?= \[\]\)\.push\(result\)/);
+});
+
 // Beyond the title's claims, the run also asks the lease's admission readers, which the example's buyerAccess is built from, and that buyerAccess, about a job with no admission.
 test('the README host API example block, extracted and run unchanged from the packed consumer in factory form against doubles, imports and starts; a valid old ready-capability form is refused host_capability_factory_required; an import that fails with ERR_MODULE_NOT_FOUND fails the test', { timeout: INSTALLED_TEST_TIMEOUT_MS }, () => {
   const { app, loaderOptions, env } = packedHostRun();
