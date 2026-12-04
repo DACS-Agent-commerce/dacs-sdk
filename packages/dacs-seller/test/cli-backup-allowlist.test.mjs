@@ -56,6 +56,12 @@ test('backup classifier derives its methods and requirements from the start inve
     'seller\\seller-state.sqlite'], UNCLASSIFIED);
 });
 
+// The directories the receipt store can leave when a process dies while it holds or reclaims its lock.
+const UUID_SAMPLE = '123e4567-e89b-12d3-a456-426614174000';
+const RECEIPT_LOCK_LEFTOVERS = ['seller-receipts.lock', 'seller-receipts.reclaim',
+  ...['candidate', 'stale', 'released'].map((suffix) => `seller-receipts.lock.${UUID_SAMPLE}.${suffix}`),
+  ...['candidate', 'stale', 'quarantine'].map((suffix) => `seller-receipts.reclaim.${UUID_SAMPLE}.${suffix}`)];
+
 // One representative path for each family of entries a backup never copies.
 const NEVER_COPIED = [
   ['seller key and its copies', ['seller-key.json', 'seller-key.json.1.tmp']],
@@ -73,8 +79,10 @@ const NEVER_COPIED = [
     'seller/sdk-fulfilment/locks/reclaim-3-job.123e4567-e89b-12d3-a456-426614174000.quarantine']],
   ['receipt lock and reclaim', ['seller/sdk-receipts/seller-receipts.lock', 'seller/sdk-receipts/seller-receipts.reclaim',
     'seller/sdk-receipts/seller-receipts.reclaim.123e4567-e89b-12d3-a456-426614174000.quarantine']],
-  ['wire journal probes and temporaries', ['wire-journal/probe-0123456789abcdef0123456789abcdef',
-    'wire-journal/tmp-restart-0123456789abcdef0123456789abcdef', 'wire-journal/tmp-0123456789abcdef0123456789abcdef']],
+  // These are directories on disk, so their paths end in `/` and the owner file inside is excluded with them.
+  ['receipt lock directories and what they hold', RECEIPT_LOCK_LEFTOVERS.flatMap((name) => [`seller/sdk-receipts/${name}/`, `seller/sdk-receipts/${name}/owner.json`])],
+  ['wire journal probes and temporaries', ['wire-journal/probe-0123456789abcdef0123456789abcdef', 'wire-journal/tmp-0123456789abcdef0123456789abcdef',
+    'wire-journal/probe-restart-0123456789abcdef0123456789abcdef', 'wire-journal/tmp-restart-0123456789abcdef0123456789abcdef']],
 ];
 
 test('backup classifier excludes every named non-store family and counts unknown entries', () => {
