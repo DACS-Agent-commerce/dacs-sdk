@@ -182,7 +182,7 @@ function createKeyedQueue() {
  *   runs the admission, fee, connection and revision checks and `check()` synchronously, and calls
  *   `effect()` in that same run. A refusal there (nothing was transmitted) records `<stage>-withheld`
  *   with its cause, and so does a failure whose cause chain holds a refusal marked not sent (markNotSent:
- *   a gate refused before the transport was invoked); any other failure of `send` records `<stage>-unknown`.
+ *   the host's local admission refused in a gate before the transport was invoked); any other failure of `send` records `<stage>-unknown`.
  *   `confirmedDebitOs` (decimal OS, or `null` for a debit that could not be read) replaces the
  *   artifact's own `debitOs` in the fee check only, so `null` refuses `write-fee-cap`; the records
  *   keep the artifact's own fields. After `send` returns, `material(result)` (optional, called once)
@@ -542,7 +542,7 @@ export function createEffectBoundary({ binding, currentLocal, stopped, feeCeilin
       try {
         result = await send(bytes, finalCheck(frame, read, feeView(operation, confirmedDebitOs), refused));
       } catch (cause) {
-        // Withheld when this boundary's last check refused, or when a gate further down refused before its transport was invoked.
+        // Withheld when this boundary's last check refused, or when the host's admission in a gate further down refused before its transport was invoked.
         if (refused.cause === undefined && !wasNotSent(cause)) await recordUnknown(cause);
         else await persist({ ...operation, passId, state: `${stage}-withheld`, cause: failureCode(refused.cause ?? notSentRefusal(cause)) }).catch(() => {});
         throw cause;
