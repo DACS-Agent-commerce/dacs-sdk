@@ -223,7 +223,7 @@ test('doctor projects typed wrapped causes for declared and streamed 4 MiB exces
   }
 });
 
-test('doctor verifies the returned balance address, validates canonical decimal balanceOs and converts it to bigint on the pinned owner; it refuses 65,537 bytes, timeout and invalid decimal, fails below the per-write ceiling and passes at equality', async (t) => {
+test('doctor reads the balance once on the pinned connection and compares it exactly; it refuses 65,537 bytes, timeout, an unavailable read and an invalid decimal, fails below the per-write ceiling in force and passes at equality', async (t) => {
   // A balance reply of exactly `bytes` bytes, padded in its `extra` text.
   const sized = (bytes) => () => {
     const body = (pad) => JSON.stringify({ result: 200, response: { balance: CEILING_OS }, require_reply: false, extra: 'x'.repeat(pad) });
