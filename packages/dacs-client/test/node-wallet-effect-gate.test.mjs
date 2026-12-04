@@ -413,14 +413,14 @@ test("serialized old pass cannot authorize a reopened composition", async t => {
   await old.run(async () => {});
 });
 
-test("a broadcast refused by the gate after the dispatch intent leaves that intent unchanged across a restart, and a refused recovery keeps its single resend consumed", async t => {
+test("a broadcast refused by the gate after the dispatch intent finishes that intent withheld across a restart, and a refused recovery keeps its single resend consumed", async t => {
   const w = await qualifiedWorld(t, phase => { if (phase === 'broadcastTx') throw sentinel(); });
   await (await openPass(w)).run(() => w.send());
   const before = await w.lane();
-  assert.equal(before.stage, 'broadcast-started', 'the lane still records the dispatch intent it wrote before the refusal');
+  assert.deepEqual([before.stage, before.failure], ['failed', { withheld: true }], 'the gate refused before its transport ran, so the lane is finished withheld');
   assert.equal(w.node.broadcasts.length, 0);
   await w.restart();
-  assert.deepEqual(await w.lane(), before, 'a process death here leaves the earlier intent untouched: the artifact stays possibly dispatched');
+  assert.deepEqual(await w.lane(), before, 'a restart leaves the finished lane as it was');
   const recovery = await qualifiedWorld(t), signer = await signingWallet(recovery), create = listingCreate(recovery, signer);
   await retainAcceptedCreate(recovery, signer, create);
   recovery.node.intercept = scriptedRecoveryNode(recovery);
@@ -430,18 +430,18 @@ test("a broadcast refused by the gate after the dispatch intent leaves that inte
   assert.equal((await recovery.lane()).storageWriteResends, 1, "the recovery's reserved single resend stays consumed after the refusal, so no later pass resends");
 });
 
-test("after a broadcast refusal, a restart transmits nothing by itself and a later pass keeps the retained signed bytes unsent", async t => {
+test("after a broadcast the gate refused before its transport ran, a restart transmits nothing by itself and a later pass broadcasts once", async t => {
   let allow = false;
   const w = await qualifiedWorld(t, phase => { if (phase === 'broadcastTx' && !allow) throw sentinel(); });
   await (await openPass(w)).run(() => w.send());
-  const held = await w.lane();
+  assert.equal((await w.lane()).failure?.withheld, true, 'the refused broadcast is finished withheld');
   await w.restart();
   allow = true;
   await new Promise(setImmediate);
   assert.equal(w.node.broadcasts.length, 0, 'nothing is transmitted on reopen, although the checks would now pass');
   const again = await (await openPass(w)).run(() => w.send());
-  assert.equal(w.node.broadcasts.length, 0, JSON.stringify(again));
-  assert.equal((await w.lane()).signedTransaction.hash, held.signedTransaction.hash, 'the retained bytes are unchanged');
+  assert.equal(again.success, true, JSON.stringify(again));
+  assert.equal(w.node.broadcasts.length, 1, 'the withheld transfer is broadcast once');
 });
 
 test("a pass that holds the exported owner's own fence completes native sends and session anchors: the transport's nested acquisitions inside the pass reuse that fence, and it is free once the pass ends", { timeout: 20_000 }, async t => {
