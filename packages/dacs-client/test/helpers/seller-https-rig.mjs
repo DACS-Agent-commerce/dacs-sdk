@@ -15,14 +15,15 @@ const HOUR_MS = 3_600_000;
 
 /**
  * Starts a TLS seller on loopback that answers each request through `respond(req, res, record)`, where
- * `record` is `{method, path, headers, body}`. Returns the origin to give the client, a real connector
- * that reaches it, and `seen` (`requests`, `connections`). Everything closes when the test ends.
+ * `record` is `{method, path, headers, body}`. Its certificate names `host` (default SELLER_HOST). Returns
+ * the origin to give the client, a real connector that reaches it, that connector's `resolveHost` and
+ * `request` dependencies, and `seen` (`requests`, `connections`). Everything closes when the test ends.
  */
-export async function startHttpsSeller(t, respond) {
+export async function startHttpsSeller(t, respond, { host = SELLER_HOST } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'seller-https-rig-'));
   const pki = createLoopbackTestCa(root);
   const seen = { requests: [], connections: 0, sockets: new Set() };
-  const server = https.createServer(pki.issue(Date.now() + HOUR_MS, { san: `DNS:${SELLER_HOST}` }), (req, res) => {
+  const server = https.createServer(pki.issue(Date.now() + HOUR_MS, { san: `DNS:${host}` }), (req, res) => {
     const chunks = [];
     req.on('data', (chunk) => chunks.push(chunk));
     req.on('end', () => {
@@ -37,8 +38,9 @@ export async function startHttpsSeller(t, respond) {
   t.after(() => { seen.sockets.forEach((socket) => socket.destroy()); server.close(); rmSync(root, { recursive: true, force: true }); });
   const request = (options, callback) => https.request({ ...options, ca: pki.ca,
     lookup: (_host, lookupOptions, done) => (lookupOptions.all ? done(null, [{ address: '127.0.0.1', family: 4 }]) : done(null, '127.0.0.1', 4)) }, callback);
-  const connector = createSellerHttpsConnector({ resolveHost: async () => [PUBLIC_ADDRESS], request });
-  return { origin: `https://${SELLER_HOST}:${server.address().port}`, connector, seen };
+  const resolveHost = async () => [PUBLIC_ADDRESS];
+  const connector = createSellerHttpsConnector({ resolveHost, request });
+  return { origin: `https://${host}:${server.address().port}`, connector, resolveHost, request, seen };
 }
 
 /** The last checks a stand-in authentication hands the client with its signed request: none refuse. */

@@ -57,8 +57,12 @@ test('A5 malformed bytes, a closed job, wrong chain, or excessive fee cannot be 
   assert.equal(await a(r),false,kind);assert.equal(prompts,0,kind);
  }
 });
-test('A6 Listing and manual-mode writes always need exact seller approval',async t=>{
- for(const [mode,artifactKind] of [['policy','Listing'],...['Listing','CompositeVerificationRecord','Deliverable'].map(kind=>['manual',kind])]){let called=0;const a=composeSellerApproval({mode,policy:{prepare:()=>assert.fail('policy ran')},manual:()=>{called++;return false;}});assert.equal(await a({content:{artifactKind}}),false);assert.equal(called,1);}
+test('A6 manual-mode writes always need exact seller approval, and a policy-mode Listing needs one that records its answers',async t=>{
+ for(const kind of ['Listing','CompositeVerificationRecord','Deliverable']){let called=0;const a=composeSellerApproval({mode:'manual',policy:{prepare:()=>assert.fail('policy ran')},manual:()=>{called++;return false;}});assert.equal(await a({content:{artifactKind:kind}}),false,kind);assert.equal(called,1,kind);}
+ let plain=0;const refusing=composeSellerApproval({mode:'policy',policy:{prepare:()=>assert.fail('policy ran')},manual:()=>{plain++;return true;}});
+ await assert.rejects(refusing({content:{artifactKind:'Listing'}}),{code:'approval_refused',reason:'listing-answer-not-recorded'});assert.equal(plain,0,'a callback that records nothing is never asked');
+ let recording=0;const recorded=composeSellerApproval({mode:'policy',policy:{prepare:()=>assert.fail('policy ran')},manual:Object.assign(()=>{recording++;return false;},{approvedCreateRequests:async()=>[]})});
+ assert.equal(await recorded({content:{artifactKind:'Listing'}}),false);assert.equal(recording,1);
 });
 test('A7 paid-job policy refusal remains held for exact seller approval, which confirms and settles',async t=>{
  const {p,evidencePath}=await policy(t,{resolvePurchase:purchase,limits:{maxWriteTotalOs:'1000000000'}});let prompts=0;const a=composeSellerApproval({mode:'policy',policy:p,manual:()=>{prompts++;return true;}});
