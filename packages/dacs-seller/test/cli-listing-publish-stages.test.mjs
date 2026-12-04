@@ -891,7 +891,9 @@ test('with the real exclusive-publication helper, a failed directory sync while 
 });
 
 test('a repeat after success confirms through the production passive reader alone and leaves the wallet journals byte-identical, and a readback-only recovery after a crash before stage 5 completes from the passive reader with zero new signatures or sends and no new journal', async (t) => {
-  const journals = (w) => directorySnapshot(w.dataDirectory).filter(([name]) => name.endsWith('.sqlite'));
+  // A process takes one lease file under each lock directory it opens (`holders/<process>.sqlite`) and holds it until it exits,
+  // so a rerun in a new process adds its own; those are not journals.
+  const journals = (w) => directorySnapshot(w.dataDirectory).filter(([name]) => name.endsWith('.sqlite') && !name.includes('/holders/'));
   const w = await commandWorld(t);
   await w.run();
   const repeated = journals(w);
