@@ -620,8 +620,11 @@ const storeRows = (f, sql, ...args) => {
   try { return db.prepare(sql).all(...args).map((row) => ({ ...row })); } finally { db.close(); }
 };
 
-/** A spied host whose session admission holds one job's first context until `release()`, keeping close()'s serving window open. */
-async function hostHoldingWork(t) {
+/**
+ * A spied host whose session admission holds one job's first context until `release()`, keeping close()'s serving window open.
+ * `members` replace members of the factory's result.
+ */
+async function hostHoldingWork(t, members = {}) {
   const heldJob = jobOf('held-work'), gate = deferred(), entered = deferred();
   t.after(() => gate.resolve());
   resetSpies();
@@ -630,7 +633,7 @@ async function hostHoldingWork(t) {
     if (query?.jobId === heldJob) { entered.resolve(); await gate.promise; }
     return sessionAdmission.admit(query);
   } };
-  const host = await f.start({ demDeliveryContext: f.config.demDeliveryContext, sessionAdmission: holding }), client = await f.buyerFor(host);
+  const host = await f.start({ demDeliveryContext: f.config.demDeliveryContext, sessionAdmission: holding, ...members }), client = await f.buyerFor(host);
   const wire = await wireBuyer({ buyer: { claim: buyer.claim, sign: buyer.signBytes }, seller: { claim: seller.claim, sign: seller.signBytes }, listingPin: host.listingPin, clock: () => NOW });
   const send = async (path, body, jobId, agreementHash) => client.post(path, await wire.signRequest(path, body, { jobId, agreementHash }));
   return { f, host, client, release: () => gate.resolve(),
@@ -1263,6 +1266,25 @@ test("the gate closing while the stop check's final answer is pending refuses at
   assert.equal(signed, 0, 'the host\'s boundary signs nothing once closed');
 });
 
+test("the host's close closes the effect gate after its requests settled", async (t) => {
+  const port = testWalletSession(), h = await hostHoldingWork(t, { walletSession: port.walletSession });
+  const { finalize: input } = port.events.find((event) => event.finalize !== undefined);
+  const held = await h.hold();
+  let closed = false;
+  const closing = h.host.close().then(() => { closed = true; });
+  await flush();
+  assert.equal(closed, false, 'close waits for the held request');
+  assert.equal(input.assertLocalEffectAdmission(), undefined, 'the gate stays open while the held request runs');
+  h.release();
+  const answer = await held.answer;
+  assert.deepEqual(refusal(answer), NOT_READY, `the held request is answered with its real outcome, not host-closed: ${answer.text}`);
+  await closing;
+  assert.throws(() => input.assertLocalEffectAdmission(), hostClosed, 'closed once close() resolved');
+  let signed = 0;
+  const op = { operationId: 'after-close', lane: 'after-close', kind: 'seller-create', paidWrite: false, approvalRef: null, k1Rev: null, pinVersion: input.binding.profile.pinVersion };
+  await assert.rejects(input.effectBoundary.signPass(op, () => { signed++; return new Uint8Array([1]); }), hostClosed);
+  assert.equal(signed, 0, 'the host\'s boundary signs nothing once closed');
+});
 
 test('the gate closing after the final stop check resolved false and before the EB continuation runs is refused by the synchronous hook at EB5r and at EB8f: zero new signatures or transmissions after closure, and the retained evidence is signed-held or dispatch-withheld', async (t) => {
   const s = await gatedWorld(t);
