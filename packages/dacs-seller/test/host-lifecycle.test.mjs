@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs, {chmodSync} from 'node:fs';
-import {createServer} from 'node:http';
+import {Server,createServer} from 'node:http';
 import {connect} from 'node:net';
 import {once} from 'node:events';
 import {mkdtemp,rm,chmod,access,writeFile,symlink,readdir} from 'node:fs/promises';
@@ -275,13 +275,16 @@ test('while close waits for a dispatched request, a request whose body is still 
  const port=Number(new URL(host.url).port),body='{"transportIdentity":{}}';
  const head=`POST /dacs/v1/agreements/state HTTP/1.1\r\nHost: ${LISTING_AUTHORITY}\r\nContent-Type: application/json\r\nContent-Length: ${Buffer.byteLength(body)}\r\n\r\n`;
  const arriving=connect({host:'127.0.0.1',port}),halfHeader=connect({host:'127.0.0.1',port}),silent=connect({host:'127.0.0.1',port}),chunks=[];
+ // The server's own `request` event marks the moment it parsed the arriving request's complete header.
+ const headerParsed=defer(),emit=Server.prototype.emit;
+ t.mock.method(Server.prototype,'emit',function recorded(name,...args){if(name==='request')headerParsed.resolve();return emit.call(this,name,...args);});
  arriving.on('data',chunk=>chunks.push(chunk));
  for(const socket of [arriving,halfHeader,silent])socket.on('error',()=>{});
  try{
   await Promise.all([arriving,halfHeader,silent].map(socket=>once(socket,'connect')));
   arriving.write(head+body.slice(0,5));
   halfHeader.write(`POST /dacs/v1/agreements/state HTTP/1.1\r\nHost: ${LISTING_AUTHORITY}\r\n`);
-  await new Promise(resolve=>setTimeout(resolve,50));
+  await headerParsed.promise;
   const request=await f.proposal(host),pending=f.client(host,request).propose(request).catch(error=>error);
   await entered.promise;
   const closing=host.close();
