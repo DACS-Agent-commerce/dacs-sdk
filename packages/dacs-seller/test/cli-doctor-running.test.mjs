@@ -72,6 +72,8 @@ test("withAdmittedTlsConnection's one deadline runs from before DNS through the 
     assert.equal(outcome.settled, false);
     assert.equal(pair.sockets[0].destroyed, false);
     t.mock.timers.tick(1);
+    await flush();
+    assert.equal(outcome.settled, true);
     await rejectsWithCode(run, 'public-tls-timeout');
     assert.equal(callbackSignal.reason.code, 'public-tls-timeout');
     assert.equal(pair.sockets[0].destroyed, true);
@@ -84,8 +86,11 @@ test("withAdmittedTlsConnection's one deadline runs from before DNS through the 
     let connects = 0;
     const dependencies = { resolveHost: () => { looked.resolve(); return answer.promise; }, connectTls: async () => { connects += 1; } };
     const run = withAdmittedTlsConnection({ origin: ORIGIN, deadlineMs: DEADLINE_MS }, dependencies, () => assert.fail('no socket is handed out'));
+    const outcome = watch(run);
     await looked.promise;
     t.mock.timers.tick(DEADLINE_MS);
+    await flush();
+    assert.equal(outcome.settled, true);
     await rejectsWithCode(run, 'public-tls-dns-timeout');
     answer.resolve([ADMITTED_ADDRESS]);
     await flush();
@@ -174,8 +179,11 @@ test('a callback failure, a handshake timeout, and a DNS answer or connection th
     const pair = harnessTlsPair(harness);
     let handedOut = false;
     const run = withAdmittedTlsConnection({ origin: ORIGIN, deadlineMs: DEADLINE_MS }, pair.dependencies, () => { handedOut = true; });
+    const outcome = watch(run);
     await harness.connected;
     t.mock.timers.tick(DEADLINE_MS);
+    await flush();
+    assert.equal(outcome.settled, true);
     await rejectsWithCode(run, 'public-tls-handshake-timeout');
     assert.equal(pair.sockets[0].destroyed, true);
     assert.equal(handedOut, false);
