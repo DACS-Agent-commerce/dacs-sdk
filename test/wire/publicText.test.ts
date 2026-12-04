@@ -3,25 +3,16 @@ import { createHash } from "node:crypto";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { canonicalize } from "../../src/canonical/index.js";
+import { INTERNAL_NAMES, PRIVATE_COORDINATES, pluginSourceFiles, publicTextFindings } from "./publicTextScan.js";
 
 const root = new URL("../../", import.meta.url);
 const PUBLIC_TEXTS = [
   "conformance/tp1-register.json", "conformance/tp1-provenance-ids.json",
   "docs/testnet-profile-tp1.md", "docs/dacs-seller-http-v1.md", "docs/about-the-testnet-release.md",
-  "README.md", "test/wire/publicText.test.ts",
+  "README.md", "test/wire/publicText.test.ts", "test/wire/publicTextScan.ts",
   ...readdirSync(new URL("src/wire/", root)).filter(name => name.endsWith(".ts")).map(name => `src/wire/${name}`),
 ];
 const read = (path: string) => readFileSync(new URL(path, root), "utf8");
-const INTERNAL_NAMES = new RegExp(`\\b(?:${[
-  ["Ha", "yk"], ["Day", "break"], ["Co", "dex"], ["As", "tra"], ["Clau", "de worker"],
-].map(parts => parts.join("")).join("|")})\\b`, "i");
-const PRIVATE_COORDINATES: ReadonlyArray<readonly [string, RegExp]> = [
-  ["a frontend commit citation", /\b[Ff]rontend\b[^\n]{0,80}?\b(?=[0-9a-f]*\d)[0-9a-f]{7,40}\b/],
-  ["a frontend repository entry", /"repo"\s*:\s*"frontend"/],
-  ["a frontend pull request", /\bfrontend\b\s*(?:PR\s*|pull request\s*)?#\d+/i],
-];
-const pluginSourceFiles = (text: string) => [...text.matchAll(new RegExp("[\\w./-]*\\." + "mjs\\b", "g"))]
-  .map(m => m[0]).filter(name => !name.startsWith("scripts/wire/"));
 const citationPattern = () => new RegExp("\\b" + "prov" + "-\\d{2}\\b", "g");
 const citedIds = () => new Set(PUBLIC_TEXTS.flatMap(path => [...read(path).matchAll(citationPattern())].map(m => m[0])));
 
@@ -63,6 +54,31 @@ describe("public TP-1 and wire texts", () => {
       expect(read(path).includes(coordinate), `${path}: exact private coordinate`).toBe(false);
     }
   });
+});
+
+// The seller's testnet Listing admission wording: its README section, the three ADMISSION.md rows naming it (by their first
+// cell) and the terminal prompt module. Only the README prose takes the source-file check: the rows cite test files and the
+// module imports its own.
+const SELLER = "packages/dacs-seller/";
+const ADMISSION_ROWS = ["Fresh authenticated context, seller-issued challenge", "Pre-payment commitment with an open seller record",
+  "Listing, or any write in manual mode"];
+function sellerAdmissionTexts(): Array<{ what: string; text: string; sourceFiles: boolean }> {
+  const section = /^### Testnet Listing admission\n[\s\S]*?(?=^### )/m.exec(read(`${SELLER}README.md`))?.[0];
+  const rows = read(`${SELLER}ADMISSION.md`).split("\n");
+  const texts = [{ what: "the README section", text: section, sourceFiles: true },
+    ...ADMISSION_ROWS.map(first => ({ what: `the ADMISSION row "${first}"`, text: rows.find(row => row.startsWith(`| ${first}`)), sourceFiles: false })),
+    { what: "the terminal prompt", text: read(`${SELLER}src/devnet-demo/${["terminal-approval-prompt", "mjs"].join(".")}`), sourceFiles: false }];
+  return texts.map(({ what, text, sourceFiles }) => {
+    if (text === undefined) throw new Error(`${what} is missing`);
+    return { what, text, sourceFiles };
+  });
+}
+
+it("public seller text scan catches a planted private term", () => {
+  const texts = sellerAdmissionTexts();
+  for (const { what, text, sourceFiles } of texts) expect(publicTextFindings(text, { sourceFiles }), what).toEqual([]);
+  const [readme] = texts;
+  expect(publicTextFindings(`${readme.text} ${["Co", "dex"].join("")}`), "a planted internal name in a copy").toEqual(["an internal name"]);
 });
 
 it("register local evidence exists at this prefix", () => {
