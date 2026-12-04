@@ -461,8 +461,8 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
   // presents), with no lane or fence held; the pass uses it once, only for the same bytes. Its rejections (guard off, a
   // stop, a stop check that is not synchronous) reject publish with the intent askable; a policy refusal for another
   // write's open sign line on the nonce (sign-authorization-open) keeps it askable as unsigned, never a denial. One
-  // wallet's publications go one at a time under this queue: another waits up to the journal's 2 s lock wait, then
-  // rejects journal-busy with nothing stored, asked or sent, and the caller publishes again later.
+  // wallet's publications are prepared and issued one at a time under this queue, but it is not held while the operator
+  // decides: another publication is prepared and asked meanwhile, and only one of them is signed at a nonce.
   const approvalQueueKey=`demo/approval/${exactHash([network,sourceCapability.pins.chainIdentity,owner])}`;
   // authorize (optional): the caller's own check, called under this address's
   // lock and awaited immediately before storing the intent. Anything but true refuses:
