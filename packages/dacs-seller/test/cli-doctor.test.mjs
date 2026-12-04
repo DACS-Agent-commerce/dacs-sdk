@@ -6,14 +6,13 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import { chmodSync, cpSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
-import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import Database from 'better-sqlite3';
 import { DACS_SELLER_HTTP_PATHS as PATHS, TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/wire';
 import { identityDouble, mnemonicFor } from './helpers/init-identity-fixture.mjs';
-import { CEILING_OS, RECORD_ENDPOINT, RECORD_NOW_MS, doctorNode, doctorWorld, makeCertificate, makePrivateKey, nodeAnswer, runDoctorWith } from './helpers/doctor-world.mjs';
+import { CEILING_OS, RECORD_ENDPOINT, RECORD_NOW_MS, countingSignatures, doctorNode, doctorWorld, makeCertificate, makePrivateKey, nodeAnswer, runDoctorWith } from './helpers/doctor-world.mjs';
 import { openLiveStore, storeJob } from './helpers/doctor-store-world.mjs';
 import { LISTING_ID, RPC_URL, SELLER_SEED, scriptedNode, signedListing, writeConfig } from './helpers/listing-publish-world.mjs';
 import { privateModule } from './helpers/private-module.mjs';
@@ -84,19 +83,6 @@ function treeState(root) {
   };
   visit(root);
   return entries;
-}
-
-// Counts every node:crypto signature made while `run` runs.
-async function countingSignatures(run) {
-  const original = { sign: crypto.sign, createSign: crypto.createSign };
-  let signatures = 0;
-  crypto.sign = (...args) => { signatures += 1; return original.sign(...args); };
-  crypto.createSign = (...args) => { signatures += 1; return original.createSign(...args); };
-  syncBuiltinESMExports();
-  try { return { result: await run(), signatures: () => signatures }; } finally {
-    Object.assign(crypto, original);
-    syncBuiltinESMExports();
-  }
 }
 
 // Runs the packed-layout bin in a child: `doctor --data-dir <dataDirectory>`, with the scripted node preloaded and, when
