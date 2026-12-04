@@ -38,6 +38,8 @@ const DIAGNOSTIC_CODES = new Set([
   'host_start_aborted', 'host_start_unsettled', 'drain_deadline_exceeded',
   // The revocation proof verifier's verdict on a node's storage proof of an authenticated marker (node-chain-readers.mjs).
   'revocation_proof_present', 'revocation_proof_unproven',
+  // A backup's refused output, a failure before its manifest was published, and one after (cli/backup.mjs).
+  'backup_output_invalid', 'backup_failed', 'backup_durability_uncertain',
 ]);
 const CONTEXT_VALUES = Object.freeze({
   role: ['buyer', 'seller'],
@@ -57,6 +59,12 @@ const CONTEXT_VALUES = Object.freeze({
     'proof_invalid', 'marker_address_determinism_unresolved', 'marker_mismatch'],
   capability: ['listener', 'buyerAccess', 'approval', 'deliverableProducer', 'enrollmentSource', 'walletSession', 'railAuthority', 'agreementAnchor',
     'nativeDemDelivery', 'demDeliveryContext', 'sessionAdmission', 'readCommitmentReceipt'],
+  // The step a backup failed at, its bounded cause, and why its output was refused.
+  step: ['mkdir', 'copy', 'sqlite-backup', 'sqlite-close', 'chmod', 'file-sync', 'hash', 'dir-sync', 'manifest', 'rename', 'output-sync',
+    'parent-sync', 'lock-release', 'response'],
+  cause: ['ENOENT', 'ENOTDIR', 'EACCES', 'EPERM', 'ELOOP', 'ENAMETOOLONG', 'EIO', 'filesystem-error', 'sqlite-readonly-rollback', 'sqlite-error',
+    'source-invalid', 'source-changed', 'required-store-missing', 'output-mode-invalid', 'unknown-error'],
+  reason: ['not-absolute', 'exists', 'inside-data-directory', 'parent-missing', 'not-canonical-parent'],
 });
 
 /**
