@@ -83,7 +83,6 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
   'src/dacs/seller-purchase-capacity.mjs': { effect: {  }, pure: ['createPurchaseCapacity', 'ownsPurchaseCapacity'] },
   'src/dacs/seller-reservation-accounting.mjs': { effect: { createReservationAccounting: ['reserveAccounted'], createReservationCoordinator: ['reserveCoordinated'] }, pure: ['createLiveAttemptGate', 'requestNonceKey'] },
   'src/dacs/seller-transport-auth.mjs': { effect: {  }, pure: ['SellerTransportError', 'createSellerTransportStore', 'pinValid', 'readSellerSessionState', 'sellerContextChallengeScope', 'sellerContextScopeHash', 'sellerStoreInternals', 'validateBody'] },
-  'src/dacs/seller-wire-discovery.mjs': { effect: {  }, pure: ['signedDiscovery'] },
   'src/dacs/seller-wire-requests.mjs': { effect: {  }, pure: ['createWireContext', 'openWireRequest', 'wireAuthenticator'] },
   'src/dacs/session-admission.mjs': { effect: {  }, pure: ['hasPresenceOnlyClaim', 'identityPresentationValid', 'isOrchestratorVetMode', 'listingRevocationProblem', 'readAdmissionCapability', 'sellerBundleProblem', 'sellerRecordVerifier', 'sellerSessionPresentationProblem', 'sessionAdmissionConfig', 'sessionAdmissionProblem', 'vetAnchorReceiptProblem', 'vetRecordProblem'] },
   'src/dacs/signing-gate-bind.mjs': { effect: {  }, pure: ['bindWhenNoSigningGate'] },
@@ -126,6 +125,8 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
   'src/devnet-demo/storage-write-recovery.mjs': { effect: { storageWriteRpcSigner: ['storageWriteRpcSigner'] }, pure: ['classifyStorageWriteSubmission', 'rpcEnvelope', 'storageWriteAbsent', 'storageWriteAccountNonce', 'storageWriteConfirmationMatches', 'storageWriteIdentityMatches'] },
   'src/devnet-demo/wallet-signature-pass.mjs': { effect: { signInPass: ['effectBoundary'], signRetainedInPass: ['effectBoundary'] }, pure: [] },
   'src/devnet-demo/write-exclusion.mjs': { effect: {  }, pure: ['createWriteExclusionRule'] },
+  // Discovery signs only through the read-only role, which enforces the guard for a ready document itself.
+  'src/discovery-document.mjs': { effect: {}, pure: ['createDiscoveryPublisher'] },
   'src/host.mjs': { effect: { startSellerHost: ['startSellerHost'] }, pure: [] },
   'src/journal-directory-state.mjs': { effect: {}, pure: ['wireJournalState'] },
   'src/kill-switch.mjs': { effect: {}, pure: ['createStopCheck', 'killState', 'readStopPredicate'] },
@@ -133,6 +134,7 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
   'src/mcp/seller-content.mjs': { effect: {  }, pure: ['escapeJson', 'sellerData'] },
   'src/operations.mjs': { effect: {  }, pure: ['OperationError'] },
   'src/private-directory.mjs': { effect: {  }, pure: ['isPrivateDirectory'] },
+  'src/public-routes.mjs': { effect: {}, pure: ['createPublicRoutes'] },
   'src/readiness.mjs': { effect: {}, pure: ['createHostReadiness'] },
   'src/seller-diagnostics.mjs': { effect: {  }, pure: ['sellerDiagnostic'] },
   'src/seller-key.mjs': { effect: { openSellerKey: ['sellerKey.sign', 'sellerKey.readOnlyAnswerSigner'] }, pure: ['SellerKeyError', 'loadKeyFile', 'parseSellerKeyRecord', 'runtimeSupported'] },
@@ -222,6 +224,9 @@ export const RETURNED_CLASSIFICATION = Object.freeze({
   'src/readiness.mjs#createHostReadiness': { role: [], effect: {}, pure: ['current'] },
   // `journal` is the journal's data handle; only `current` is a function.
   'src/journal-directory-state.mjs#wireJournalState': { role: [], effect: {}, pure: ['current'] },
+  // A ready document is signed only through the read-only role; times() and close() sign nothing.
+  'src/discovery-document.mjs#createDiscoveryPublisher': { role: ['serve'], effect: {}, pure: ['close', 'times'] },
+  'src/public-routes.mjs#createPublicRoutes': { role: ['answer'], effect: {}, pure: ['serves'] },
   // The production readDeploymentEvidence verifies the packaged record; it reads and signs nothing else.
   'src/devnet-demo/deployment-qualification.mjs#createVerifiedDeploymentEvidenceReader': { role: [], effect: {}, pure: ['()'] },
   'src/dacs/seller-context-route.mjs#contextOperationView': { role: [], effect: {}, pure: ['()'] },

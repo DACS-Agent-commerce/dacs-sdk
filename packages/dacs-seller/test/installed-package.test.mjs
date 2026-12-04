@@ -5,7 +5,7 @@ import test, { after } from 'node:test';
 import {sellerPackFiles,staleSetupReason}from'../../../scripts/prepare-seller-consumer.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { isBuiltin } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, relative } from 'node:path';
@@ -158,27 +158,68 @@ test('the seller-effect-routes module ships: the manifest lists every local runt
 });
 
 test('a packed kit installed outside the checkout imports its new modules', (t) => {
-  const modules = ['src/readiness.mjs', 'src/journal-directory-state.mjs'], packed = sellerPackFiles();
+  const modules = ['src/readiness.mjs', 'src/journal-directory-state.mjs', 'src/discovery-document.mjs', 'src/public-routes.mjs'], packed = sellerPackFiles();
   for (const file of modules) assert.ok(packed.includes(file), `${file} ships`);
   const preparedPath = process.env.DACS_SELLER_SMOKE_DIR;
   assert.ok(preparedPath, 'set DACS_SELLER_SMOKE_DIR to a directory made by npm run seller:prepare -- <dir>');
   const app = realpathSync(preparedPath), installed = join(app, 'node_modules', '@kynesyslabs', 'dacs-seller');
-  const [readinessUrl, journalStateUrl] = modules.map((file) => JSON.stringify(pathToFileURL(join(installed, file)).href));
+  const [readinessUrl, journalStateUrl, discoveryUrl, routesUrl] = modules.map((file) => JSON.stringify(pathToFileURL(join(installed, file)).href));
   const parent = realpathSync(mkdtempSync(join(tmpdir(), 'TEST-installed-journal-'))), directory = join(parent, 'wire-journal');
   t.after(() => rmSync(parent, { recursive: true, force: true }));
   mkdirSync(directory, { mode: 0o700 });
-  // Seven providers that each answer false, and the journal state over a fresh private directory and the wire's own journal.
+  // Seven providers that each answer false, and the journal state over a fresh private directory and the wire's own journal. The
+  // publisher signs over a TP-1 binding whose test-only reader admits every scope, with a key made here; the routes serve it twice.
   const probe = `const { createHostReadiness } = await import(${readinessUrl});
     const { wireJournalState } = await import(${journalStateUrl});
-    const { openWireRequestJournal } = await import('@kynesyslabs/dacs/wire');
+    const { createDiscoveryPublisher } = await import(${discoveryUrl});
+    const { createPublicRoutes } = await import(${routesUrl});
+    const wire = await import('@kynesyslabs/dacs/wire');
+    const crypto = await import('node:crypto');
     const causes = ['draining', 'kill_present', 'journal_unavailable', 'kit_admission_cleanup_pending', 'kit_journal_accounting_mismatch', 'kit_capacity_drain', 'kit_operation_guard_off'];
-    const readiness = createHostReadiness(Object.fromEntries(causes.map((cause) => [cause, () => false]))).current();
+    const readiness = createHostReadiness(Object.fromEntries(causes.map((cause) => [cause, () => false])));
     const directory = ${JSON.stringify(directory)};
-    const state = wireJournalState(directory, () => openWireRequestJournal(directory, { leaseMs: 300000, clock: () => 0 }));
-    console.log(JSON.stringify({ readiness, journal: state.current() }));`;
+    const state = wireJournalState(directory, () => wire.openWireRequestJournal(directory, { leaseMs: 300000, clock: () => 0 }));
+    const record = wire.TP1_APPROVED_IDENTITY_RECORD, local = { endpoint: 'https://rpc.example.invalid/', transportAuthority: 'TEST-authority', connectionId: 'TEST-connection' };
+    const profile = { id: wire.TP1_PROFILE_ID, revision: wire.TP1_PROFILE_REVISION, base: wire.TP1_BASE_REVISION, chainIdentity: record.chainIdentity, pinVersion: record.pinVersion };
+    const readAuthority = async (scope) => ({ local: { ...scope.local }, chainIdentity: profile.chainIdentity, provenance: 'test-only-independent-authority/v1', sessionId: scope.sessionId,
+      participants: scope.participants.map((claim) => ({ claim, profile, modules: wire.TESTNET_PROFILE_TP1.tuple })) });
+    const binding = await wire.bindTp1Profile({ record, local, readAuthority });
+    const { publicKey, privateKey } = crypto.generateKeyPairSync('ed25519');
+    const seller = 'did:demos:agent:' + publicKey.export({ format: 'der', type: 'spki' }).subarray(-32).toString('hex');
+    let signs = 0;
+    const readSigner = async () => ({ claim: seller, sign: async (bytes) => { signs++; return crypto.sign(null, bytes, privateKey); } });
+    const listingPin = { listingId: 'TEST-installed-listing', version: 1, contentHash: '0'.repeat(64) };
+    const discovery = createDiscoveryPublisher({ seller, readSigner, binding, local: () => ({ ...local }), publicOrigin: 'https://seller.example.invalid', listingPin, readiness, now: () => 1793102400000, monotonicNow: () => 0 });
+    const routes = createPublicRoutes({ readiness, discovery, listingPin });
+    const first = await routes.answer(wire.DACS_SELLER_DISCOVERY_PATH), again = await routes.answer(wire.DACS_SELLER_DISCOVERY_PATH), ready = await routes.answer('/ready');
+    discovery.close();
+    console.log(JSON.stringify({ readiness: readiness.current(), journal: state.current(), discovery: { status: first.status, cached: first.bytes.equals(again.bytes), signs, ready: JSON.parse(first.bytes).payload.ready },
+      ready: { status: ready.status, body: JSON.parse(ready.bytes) } }));`;
   const result = spawnSync(process.execPath, ['--input-type=module', '-e', probe], { cwd: app, env: { PATH: process.env.PATH }, encoding: 'utf8', timeout: INSTALLED_RUN_TIMEOUT_MS });
   assert.equal(result.status, 0, result.stderr);
-  assert.deepEqual(JSON.parse(result.stdout.trim().split('\n').at(-1)), { readiness: { ready: true, causes: [] }, journal: { usable: true, cause: null } });
+  assert.deepEqual(JSON.parse(result.stdout.trim().split('\n').at(-1)), { readiness: { ready: true, causes: [] }, journal: { usable: true, cause: null },
+    discovery: { status: 200, cached: true, signs: 1, ready: true }, ready: { status: 200, body: { ready: true, causes: [] } } });
+});
+
+test('a packed kit installed outside the checkout imports the package root and exposes startSellerHost, and with the guard off start still refuses kit_operation_guard_off', (t) => {
+  const app = preparedConsumer(), installed = join(app, 'node_modules', '@kynesyslabs', 'dacs-seller');
+  const probe = `const kit = await import('@kynesyslabs/dacs-seller');
+    const start = await kit.startSellerHost({}).then(() => 'started', (error) => ({ name: error.name, code: error.code }));
+    console.log(JSON.stringify({ startSellerHost: typeof kit.startSellerHost, start }));`;
+  const result = spawnSync(process.execPath, ['--input-type=module', '-e', probe], { cwd: app, env: { PATH: process.env.PATH }, encoding: 'utf8', timeout: INSTALLED_RUN_TIMEOUT_MS });
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(JSON.parse(result.stdout.trim().split('\n').at(-1)), { startSellerHost: 'function', start: { name: 'KitOperationGuardError', code: 'kit_operation_guard_off' } });
+  // A copy of the installed package, resolving its dependencies from the consumer, with one of the host's readiness modules removed.
+  for (const missing of ['src/readiness.mjs', 'src/discovery-document.mjs']) {
+    const parent = realpathSync(mkdtempSync(join(tmpdir(), 'TEST-installed-missing-')));
+    t.after(() => rmSync(parent, { recursive: true, force: true }));
+    cpSync(installed, join(parent, 'kit'), { recursive: true });
+    symlinkSync(join(app, 'node_modules'), join(parent, 'node_modules'));
+    rmSync(join(parent, 'kit', missing));
+    const rootImport = `await import(${JSON.stringify(pathToFileURL(join(parent, 'kit', 'src', 'index.mjs')).href)}).then(() => console.log('imported'), (error) => console.log(error.code));`;
+    const copy = spawnSync(process.execPath, ['--input-type=module', '-e', rootImport], { cwd: parent, env: { PATH: process.env.PATH }, encoding: 'utf8', timeout: INSTALLED_RUN_TIMEOUT_MS });
+    assert.equal(copy.stdout.trim().split('\n').at(-1), 'ERR_MODULE_NOT_FOUND', `without ${missing}: ${copy.stderr}`);
+  }
 });
 
 test('the packed seller ships the dacs-seller bin, the CLI modules and durable-file.mjs, and the installed bin prints usage', () => {

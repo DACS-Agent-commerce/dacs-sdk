@@ -212,10 +212,10 @@ async function wireAuthority(check) {
 
 // The request's inputs, read once and copied, after the wire's binding check passes for them.
 async function readOnlyScope(request) {
-  const { purpose, binding, local, body } = isPlainRecord(request) ? request : {};
+  const { purpose, binding, local, body, live } = isPlainRecord(request) ? request : {};
   if (!READ_ONLY_PURPOSES.includes(purpose)) throw refusedRole('purpose');
   if (purpose === 'discovery' ? body !== undefined : typeof body !== 'string' || Buffer.byteLength(body) > DACS_SELLER_HTTP_LIMITS.maxResponseBodyBytes) throw refusedRole('body');
-  const scope = Object.freeze({ purpose, binding, local: isPlainRecord(local) ? Object.freeze({ ...local }) : local, body });
+  const scope = Object.freeze({ purpose, binding, local: isPlainRecord(local) ? Object.freeze({ ...local }) : local, body, live });
   await wireAuthority(() => assertTp1Binding(scope.binding, scope.local));
   return scope;
 }
@@ -229,6 +229,14 @@ function assertSigningAuthority({ purpose, binding, local }, payload) {
 
 // A discovery document that says ready lets buyers start purchases, so it signs only while the kit operation guard admits.
 const assertReadyAdmitted = ({ purpose }, { ready }) => { if (purpose === 'discovery' && ready !== false) assertKitOperationAdmitted('sellerKey.readOnlyAnswerSigner'); };
+
+// A caller's `live`, when given, answers whether its signature is still wanted: a throw or any answer but `true` refuses.
+function assertCallerLive({ live }) {
+  if (live === undefined) return;
+  let answer;
+  try { answer = live(); } catch (cause) { throw refusedRole('not-live', cause); }
+  if (answer !== true) throw refusedRole('not-live');
+}
 
 // The three signing roles over one key object. `close()` drops the key, after which every role refuses.
 function createSigningRoles(keyObject, claim) {
@@ -262,7 +270,8 @@ function createSigningRoles(keyObject, claim) {
           await assertSigningAuthority(scope, payload);
           requireOpen(); // custody may have closed while the authority check was pending
           assertReadyAdmitted(scope, payload); // and the guard may have re-held
-          return signBytes(owned); // no await between the two rechecks and the signature
+          assertCallerLive(scope); // and the caller may no longer want this signature
+          return signBytes(owned); // no await between the three rechecks and the signature
         },
       });
     },
@@ -294,6 +303,7 @@ function reportFailure(log, failure, loader) {
  * closed-record parse with `validateMnemonic`, `derive(mnemonic)` (which hands over `{ claim, ed25519PrivateKey,
  * cleanup }`), then `claim === listingSeller`. Returns `{ claim, sign(bytes), readOnlyAnswerSigner(request), integritySigner, close() }`;
  * `readOnlyAnswerSigner` returns a Promise of `{ claim, sign(bytes) }` whose `sign` returns a Promise of the signature: await both.
+ * A request may carry `live`, which the role calls right before it signs; a throw or any answer but `true` refuses `not-live`.
  * Throws TypeError without the three functions, else SellerKeyError, whose fixed code and nonsecret details alone go to
  * `log`. The roles throw `seller_key_closed` after close() and `seller_key_role_refused` outside their purpose.
  */
