@@ -11,6 +11,7 @@ import { assertPurchaseActionsAdmitted } from '../dacs/action-admission.mjs';
 import { registryOfWireWrapper } from '../dacs/keyless-brands.mjs';
 import { AUTHORITY_READ_DEADLINE_MS } from '../public-admission.mjs';
 import { operationMetadata } from './effect-history.mjs';
+import { notSentRefusal, wasNotSent } from './not-sent-refusal.mjs';
 
 const UINT = /^(0|[1-9][0-9]*)$/;
 const OPERATION_KINDS = new Set(['native', 'confirm', 'create', 'wire', 'signature']);
@@ -179,7 +180,8 @@ function createKeyedQueue() {
  *   them, then calls `final(check, effect)` and returns what it returns: `final` awaits the stop check,
  *   runs the admission, fee, connection and revision checks and `check()` synchronously, and calls
  *   `effect()` in that same run. A refusal there (nothing was transmitted) records `<stage>-withheld`
- *   with its cause, where any other failure of `send` records `<stage>-unknown`.
+ *   with its cause, and so does a failure whose cause chain holds a refusal marked not sent (markNotSent:
+ *   a gate refused before the transport was invoked); any other failure of `send` records `<stage>-unknown`.
  *   `confirmedDebitOs` (decimal OS, or `null` for a debit that could not be read) replaces the
  *   artifact's own `debitOs` in the fee check only, so `null` refuses `write-fee-cap`; the records
  *   keep the artifact's own fields. After `send` returns, `material(result)` (optional, called once)
@@ -541,8 +543,9 @@ export function createEffectBoundary({ binding, currentLocal, stopped, feeCeilin
       try {
         result = await send(bytes, finalCheck(frame, read, feeView(operation, confirmedDebitOs), refused));
       } catch (cause) {
-        if (refused.cause === undefined) await recordUnknown(cause);
-        else await persist({ ...operation, passId, state: `${stage}-withheld`, cause: failureCode(refused.cause) }).catch(() => {});
+        // Withheld when this boundary's last check refused, or when a gate further down refused before its transport was invoked.
+        if (refused.cause === undefined && !wasNotSent(cause)) await recordUnknown(cause);
+        else await persist({ ...operation, passId, state: `${stage}-withheld`, cause: failureCode(refused.cause ?? notSentRefusal(cause)) }).catch(() => {});
         throw cause;
       }
       const acknowledged = material ? material(result) : {};
