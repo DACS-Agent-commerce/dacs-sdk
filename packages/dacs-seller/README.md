@@ -655,7 +655,8 @@ stages then refuse `seller_stopped`.
 
 Once the requests in progress have settled, `close()` closes the host's effect gate. The host's effect boundary and its
 wallet check that gate last before every signature and transmission, so from then on each effect is refused
-`seller_stopped` with `reason` `'host-closed'`. That refusal records no suspension.
+`seller_stopped` with `reason` `'host-closed'`. That refusal records no suspension, and a send it stopped before the
+request went out is recorded withheld, not unknown.
 
 ## Discovery and health routes
 
