@@ -38,8 +38,10 @@ const STOP_SIGNALS = ['SIGTERM', 'SIGINT'];
 const PROJECTION_KEYS = new Set(['code', 'field', 'capability', 'detail', 'reason']);
 // The settle time a startup stall is held past its signal: long enough for the host to see the abort first.
 const RELEASE_AFTER_MS = 50;
-// The key, the host lock and the lock machinery beside the stores, which the inventory leaves out.
-const NOT_SOURCE_STORES = /^(?:seller-key\.json|seller-state\.lock|(?:seller\/)?holders(?:\/.*)?|seller\/sdk-(?:agreements|fulfilment)\/locks(?:\/.*)?)$/;
+// The key, the host lock and the lock machinery beside the stores, which the inventory leaves out. The approval ledger's lock
+// directory stays after every ledger write (only the lock file inside it is removed on release), so the directory and its holder
+// records are expected; a lock file left inside it is not.
+const NOT_SOURCE_STORES = /^(?:seller-key\.json|seller-state\.lock|(?:seller\/)?holders(?:\/.*)?|seller\/sdk-(?:agreements|fulfilment)\/locks(?:\/.*)?|seller-approvals\.jsonl\.policy-lock(?:\/holders(?:\/.*)?)?)$/;
 
 const lockPath = (world) => join(world.dataDirectory, SELLER_STATE_LOCK_FILE);
 const listenerCounts = () => STOP_SIGNALS.map((name) => process.listenerCount(name));
@@ -315,6 +317,7 @@ test('after a real fixture start and stop, every created source store matches th
   for (const row of START_SOURCE_STORE_INVENTORY.filter(({ requirement }) => requirement !== 'optional')) {
     assert.ok(existsSync(join(world.dataDirectory, row.path)), `${row.path} exists`);
   }
+  assert.equal(existsSync(join(world.dataDirectory, 'seller-approvals.jsonl.policy-lock', SELLER_STATE_LOCK_FILE)), false, 'the ledger lock is released');
 });
 
 // The pattern an inventory path matches: each `<...>` placeholder by its validated form, `{a,b}` as one of the names, and a SQLite
