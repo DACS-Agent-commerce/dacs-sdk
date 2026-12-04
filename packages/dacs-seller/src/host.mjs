@@ -331,8 +331,8 @@ function admitListener(listener, listing) {
 // The optional `delegatedSessions: { encryptionKey }`, a seller-supplied Uint8Array of exactly 32 bytes, makes the host the owner of
 // the session keys buyers delegate to (seller-delegated-keys.mjs). Any other value is refused with a TypeError of code
 // `seller_session_key_invalid` before the lock. The host copies the key before it takes the lock, keeps the keys sealed under that
-// copy in its transport store, reports every key once at startup and after each periodic sweep, and zero-fills the copy on a
-// failed start and on close, after the store closed and before the lock is released.
+// copy in its transport store, and reports every key once at startup and after each periodic sweep. It zero-fills the copy as
+// soon as a start fails, and on close after the store closed and before the lock is released.
 // `url` is the local listener's address (http in proxy mode, https in tls mode) and
 // `publicOrigin` the origin the Listing advertises.
 // It takes two options, `{ dataDirectory, buildCapabilities }`, and four optional ones: an AbortSignal `signal` with
