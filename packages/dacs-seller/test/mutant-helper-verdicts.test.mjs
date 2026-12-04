@@ -1,6 +1,6 @@
 // Mutation controls for the seller's write path and the exact bytes of its approval decisions. Each mutant changes one guard in
-// a new copy of this package under test/ (its imports then resolve from the package's own node_modules) and runs the one existing
-// test that must catch it, by its exact title, in a child `node --test` that preloads package-under-test.mjs, so the test's src/
+// a new copy of this package under test/ (its imports then resolve from the package's own node_modules) and runs the one test
+// that must catch it, by its exact title, in a child `node --test` that preloads package-under-test.mjs, so the test's src/
 // and bin/ come from that copy. Each mapped test first passes against a clean copy, with evidence that it loaded the copy's src/
 // files (and, for a test that starts `dacs-seller`, the copy's bin); then it must fail against each of its mutants. Every copy
 // is removed after its run, and the checkout's own src/ and bin/ are unchanged afterwards.
@@ -20,7 +20,7 @@ const PRELOAD = new URL('./helpers/package-under-test.mjs', import.meta.url).hre
 const CHILD_BOUND_MS = 1_000_000;
 const BIN = '/bin/dacs-seller.mjs';
 
-// The mapped tests, each an existing test file and one exact test title in it. `bin`: the test starts `dacs-seller` as a child.
+// The mapped tests, each a test file and one exact test title in it. `bin`: the test starts `dacs-seller` as a child.
 const PUBLIC = 'cli-approval-public.test.mjs';
 const SWITCHED_OFF = { file: PUBLIC, title: 'a switched-off public write has no line and a non-waivable policy refusal has no ask', bin: true };
 const NO_REQUEST = { file: 'request-validation.test.mjs', title: 'request validation refuses no request' };
@@ -29,8 +29,8 @@ const CONFIRMATION_FIELDS = { file: 'seller-policy-delivery-evidence.test.mjs', 
 const EFFECT_FENCE = { file: 'helpers/mutant-effect-fence.mjs', title: 'seller effect boundary refuses with operation guard off before any effect callback' };
 const OVERLAP = { file: PUBLIC, title: 'two overlapping testnet Listing admissions for one job and pin produce one admission and one sign authority' };
 const DELIVERY_READY = { file: PUBLIC, title: 'default seller policy reaches delivery-ready with seven accepted transactions and no delivery evidence CREATE' };
-// A paid write the fixture node includes is settled 'unknown', which writes no line; a dropped settle shows where a write is
-// released unsent.
+// The fixture node's broadcast answers carry no inclusion proof, so the wallet settles a sent write 'unknown', which writes no
+// ledger line; a dropped settle shows only where a write is released unsent.
 const UNSENT_RELEASED = { file: PUBLIC, title: 'testnet pre-payment approval requires an admitted Listing and exact named kinds' };
 const POLICY_BYTES = { file: PUBLIC, title: 'seller.json null approval starts in policy mode and records exact bytes and hash for every write' };
 const MANUAL_BYTES = { file: 'terminal-approval.test.mjs', title: 'manual public start displays the exact request and one APPROVE hash authorizes only that write', bin: true };
