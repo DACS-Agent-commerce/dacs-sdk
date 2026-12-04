@@ -7,7 +7,7 @@ import './helpers/seller-node-wallet-world.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { existsSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 const { main } = await import('../src/cli/main.mjs');
@@ -195,6 +195,15 @@ test('approve and decline by a missing approvalId or hash refuse approval_not_op
   report = await listed(dataDirectory);
   assert.deepEqual([report.complete, report.asks], [false, overBound], 'so does a directory over its bound');
   assert.deepEqual(refused(await approvals(dataDirectory, 'approve', hash)), [1, { code: 'report_limit_exceeded' }]);
+  assert.deepEqual(decisionNames(world), [], 'nothing was published');
+});
+
+test('approve refuses data_directory_unsafe when the decisions directory is not private, and publishes nothing', async (t) => {
+  const world = await commandWorld(t), { dataDirectory } = world;
+  await holdSellerStateLock(t, dataDirectory);
+  const ask = await asked(world);
+  chmodSync(world.paths.decisions, 0o750);
+  assert.deepEqual(refused(await approvals(dataDirectory, 'approve', ask.approvalId)), [1, { code: 'data_directory_unsafe', detail: 'not-private' }]);
   assert.deepEqual(decisionNames(world), [], 'nothing was published');
 });
 
