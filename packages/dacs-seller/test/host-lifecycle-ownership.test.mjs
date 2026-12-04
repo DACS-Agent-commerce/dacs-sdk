@@ -626,8 +626,11 @@ const storeRows = (f, sql, ...args) => {
   try { return db.prepare(sql).all(...args).map((row) => ({ ...row })); } finally { db.close(); }
 };
 
-/** A spied host whose session admission holds one job's first context until `release()`, keeping close()'s serving window open. */
-async function hostHoldingWork(t) {
+/**
+ * A spied host whose session admission holds one job's first context until `release()`, keeping close()'s serving window open.
+ * `members` replace members of the factory's result.
+ */
+async function hostHoldingWork(t, members = {}) {
   const heldJob = jobOf('held-work'), gate = deferred(), entered = deferred();
   t.after(() => gate.resolve());
   resetSpies();
@@ -636,7 +639,7 @@ async function hostHoldingWork(t) {
     if (query?.jobId === heldJob) { entered.resolve(); await gate.promise; }
     return sessionAdmission.admit(query);
   } };
-  const host = await f.start({ demDeliveryContext: f.config.demDeliveryContext, sessionAdmission: holding }), client = await f.buyerFor(host);
+  const host = await f.start({ demDeliveryContext: f.config.demDeliveryContext, sessionAdmission: holding, ...members }), client = await f.buyerFor(host);
   const wire = await wireBuyer({ buyer: { claim: buyer.claim, sign: buyer.signBytes }, seller: { claim: seller.claim, sign: seller.signBytes }, listingPin: host.listingPin, clock: () => NOW });
   const send = async (path, body, jobId, agreementHash) => client.post(path, await wire.signRequest(path, body, { jobId, agreementHash }));
   return { f, host, client, release: () => gate.resolve(), entered: entered.promise,
@@ -848,7 +851,7 @@ test('the host tracks its accepted connections through trackConnections: the clo
     assert.ok(counts.owedCount > owedReads, "the serving window reads the helper's owed count");
     assert.equal(options.closingGate(), false, 'the gate stays open while the window waits');
     assert.equal(await settlesWithin(closing, 50), false, 'close waits for the held request');
-    assert.deepEqual(rawDestroyed.filter((event) => events.includes(event)), [], 'the raw sockets are still open');
+    assert.deepEqual(rawDestroyed.filter((event) => events.includes(event)), rawDestroyed, 'the drain ended the raw sockets (no bytes, incomplete header), which owe no response');
 
     h.release();
     assert.deepEqual(refusal(await held.answer), NOT_READY, 'the held request is answered');
@@ -880,7 +883,7 @@ test('the host tracks its accepted connections through trackConnections: the clo
   assert.equal(server.listening, false, 'the server no longer listens');
   assert.equal(count('release:state-lock'), 1, 'the lock is released once');
   for (const event of ['connections:closeServer', ...rawDestroyed]) assert.ok(before(event, 'release:state-lock'), `${event} precedes the lock release`);
-  assert.equal(counts.endUnstarted, 0, 'a close with no deadline never ends the unstarted connections itself');
+  assert.equal(counts.endUnstarted, 1, 'a close with no deadline begins with the drain, which ends the unstarted connections once');
 });
 
 /**
@@ -1280,6 +1283,26 @@ test("the gate closing while the stop check's final answer is pending refuses at
   let signed = 0;
   const hostOp = { operationId: 'host-op', lane: 'host-lane', kind: 'seller-create', paidWrite: false, approvalRef: null, k1Rev: null, pinVersion: input.binding.profile.pinVersion };
   await assert.rejects(input.effectBoundary.signPass(hostOp, () => { signed++; return new Uint8Array([1]); }), hostClosed);
+  assert.equal(signed, 0, 'the host\'s boundary signs nothing once closed');
+});
+
+test("the host's close closes the effect gate after its requests settled", async (t) => {
+  const port = testWalletSession(), h = await hostHoldingWork(t, { walletSession: port.walletSession });
+  const { finalize: input } = port.events.find((event) => event.finalize !== undefined);
+  const held = await h.hold();
+  let closed = false;
+  const closing = h.host.close().then(() => { closed = true; });
+  await flush();
+  assert.equal(closed, false, 'close waits for the held request');
+  assert.equal(input.assertLocalEffectAdmission(), undefined, 'the gate stays open while the held request runs');
+  h.release();
+  const answer = await held.answer;
+  assert.deepEqual(refusal(answer), NOT_READY, `the held request is answered with its real outcome, not host-closed: ${answer.text}`);
+  await closing;
+  assert.throws(() => input.assertLocalEffectAdmission(), hostClosed, 'closed once close() resolved');
+  let signed = 0;
+  const op = { operationId: 'after-close', lane: 'after-close', kind: 'seller-create', paidWrite: false, approvalRef: null, k1Rev: null, pinVersion: input.binding.profile.pinVersion };
+  await assert.rejects(input.effectBoundary.signPass(op, () => { signed++; return new Uint8Array([1]); }), hostClosed);
   assert.equal(signed, 0, 'the host\'s boundary signs nothing once closed');
 });
 
@@ -1740,7 +1763,7 @@ async function contextAbortedMidEffect(t) {
   } });
   const host = await f.start({ demDeliveryContext: provider(true) }), client = await f.buyerFor(host);
   const issued = await client.challenge(JOB);
-  const request = client.post(PATHS.context, await client.signContext(JOB, issued.body.sessionNonce));
+  const signed = await client.signContext(JOB, issued.body.sessionNonce), request = client.post(PATHS.context, signed);
   await Promise.race([parked.promise, request.then((ended) => { throw new Error(`TEST the request ended first: ${ended.status} ${ended.text}`); })]);
   const closed = await host.close({ deadlineMs: 60_000 });
   const timers = [], setIntervalReal = globalThis.setInterval;
@@ -1749,7 +1772,7 @@ async function contextAbortedMidEffect(t) {
     const started = await f.start({ demDeliveryContext: provider(false), ...changes });
     return { host: started, sweep: async () => { timers.findLast(({ ms }) => ms === SWEEP_INTERVAL_MS).callback(); for (let turn = 0; turn < 20; turn++) await flush(); } };
   };
-  return { f, closed, answer: await request, applied, restart, rows: () => storeRows(f, 'SELECT state FROM kit_reservations'), state: () => storeRows(f, ADMISSION_STATE, JOB)[0]?.state };
+  return { f, closed, signed, answer: await request, applied, restart, rows: () => storeRows(f, 'SELECT state FROM kit_reservations'), state: () => storeRows(f, ADMISSION_STATE, JOB)[0]?.state };
 }
 
 test('a context request whose provider applied its write and parks cooperatively is aborted by a deadline close and answered uncertain; after one restart its row keeps its hold and the startup sweep, the first sweep and a sweep after the wire lease lapsed apply no second effect', async (t) => {
@@ -1758,13 +1781,20 @@ test('a context request whose provider applied its write and parks cooperatively
   assert.deepEqual([w.answer.status, w.answer.signed, w.answer.body.error], [503, true, 'operation_uncertain'], `the aborted request is answered uncertain: ${w.answer.text}`);
   assert.equal(events.at(-1), 'release:state-lock', 'the lock is released last');
   assert.deepEqual([w.applied.length, w.state(), w.rows()], [1, 'compensating', [{ state: 'new' }]], 'the effect was applied once and its row keeps the hold');
-  const restarted = await w.restart();
+  const restarted = await w.restart(), resend = async () => {
+    const answer = await (await w.f.buyerFor(restarted.host)).post(PATHS.context, w.signed);
+    return [answer.status, answer.signed, answer.body.error];
+  };
   assert.deepEqual([w.applied.length, w.state()], [1, 'compensating'], 'the startup sweep applies no second effect and releases nothing it cannot prove');
+  // The host reads its authority from the job's own row, which the aborted request ended, so the same signed request is refused (the base's answer).
+  assert.deepEqual(await resend(), [500, false, 'tp1_participant_profile_mismatch'], 'the same signed request, resent before the wire lease lapsed, is refused');
   await restarted.sweep();
   assert.deepEqual([w.applied.length, w.state(), w.rows()], [1, 'compensating', [{ state: 'new' }]], 'the first sweep after the restart');
   w.f.advance(WIRE_LEASE_MS);
   await restarted.sweep();
   assert.deepEqual([w.applied.length, w.state(), w.rows()], [1, 'compensating', [{ state: 'new' }]], 'a sweep once the wire lease has lapsed keeps the hold and applies no second effect');
+  assert.deepEqual(await resend(), [500, false, 'tp1_participant_profile_mismatch'], 'and so is the same signed request resent after it lapsed');
+  assert.deepEqual([w.applied.length, w.state()], [1, 'compensating'], 'neither resend applied a second effect');
 });
 
 test('a native readback the sweep parked cooperatively is aborted through the lease signal by close({ deadlineMs }), which settles before its deadline, counts the readback uncertain, keeps the row\'s hold and releases the lock last', async (t) => {
@@ -1813,6 +1843,23 @@ test('a close, with or without a deadline, ends the wallet session\'s approval w
   await host.drain();
   assert.deepEqual(order, ['unstarted'], 'a drain ends connections that owe nothing and no approval wait');
   assert.equal(await host.close(), undefined);
+});
+
+test('a deadline close closes the request gate and the effect gate before discovery is signed again', async (t) => {
+  const f = await spiedHostFixture(t), gate = createHostEffectGate(() => false), signed = deferred();
+  const phases = createHostPhases({ dataDirectory: f.dataDirectory, gate, writers: createOwnedWork() });
+  phases.own(createHostOwnership(await acquireSellerStateLock(f.dataDirectory)));
+  let requestGate = 'open', signing = 0;
+  const host = phases.serve({ markDraining: () => { signing += 1; return signed.promise; }, endApprovalWaits: () => {}, endUnstarted: () => {}, endIdle: () => {},
+    servingWindow: async () => {}, setClosingGate: () => { requestGate = 'closed'; }, stopSweep: () => {}, stopAccepting: async () => {}, backgroundWork: async () => {} });
+  const closing = host.close({ deadlineMs: 5000 });
+  assert.equal(requestGate, 'closed', 'the request gate closed inside the call, before anything was awaited');
+  assert.throws(() => gate.assertLocalEffectAdmission(), hostClosed, 'the effect gate closed inside the call, before anything was awaited');
+  await until(() => signing === 1);
+  assert.equal(await settlesWithin(closing, 50), false, 'the close waits while discovery is signed again');
+  assert.equal(await gate.stopCheck(), true, 'the effect gate stays closed meanwhile');
+  signed.resolve();
+  assert.deepEqual(await closing, { settled: true });
 });
 
 test('a failed approver release is retried for the same held attempt and leaves exactly one terminal record', async (t) => {

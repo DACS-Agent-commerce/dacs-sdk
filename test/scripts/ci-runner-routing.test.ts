@@ -271,8 +271,9 @@ describe("build-test runs-on routing (.github/workflows/ci.yml)", () => {
   });
 });
 
-// The seller and client suites run in build-test, one job per shard as `scripts/ci-shards.mjs plan` lists them for the
-// event; every other build-test step runs in build-test-main, once per Node leg. build-test-result carries the
+// The seller, client and unit suites and the kit-client harness run in build-test, one job per shard as
+// `scripts/ci-shards.mjs plan` lists them for the event; every other build-test step runs in build-test-main, once per
+// Node leg. build-test-result carries the
 // required check names and passes a leg only when that leg's main job and each of its planned shards succeeded.
 const shardsPath = "../../scripts/ci-shards.mjs";
 const shards = await import(shardsPath);
@@ -366,25 +367,38 @@ describe("build-test shards (.github/workflows/ci.yml, scripts/ci-shards.mjs)", 
   it("gives each suite step its shard from the matrix and runs it only in that suite's shards", () => {
     const seller = (SHARD.steps ?? []).find((s) => s.run === "npm run seller:test");
     const client = (SHARD.steps ?? []).find((s) => s.run === "node scripts/run-client-tests.mjs");
+    const unit = (SHARD.steps ?? []).find((s) => s.run === "node scripts/run-unit-tests.mjs");
+    const kitClient = (SHARD.steps ?? []).find((s) => s.run === "npm run kit-client:test");
     expect(seller?.env?.DACS_SELLER_TEST_SHARD).toBe("${{ matrix.shard }}");
     expect(client?.env?.DACS_CLIENT_TEST_SHARD).toBe("${{ matrix.shard }}");
+    expect(unit?.env?.DACS_UNIT_TEST_SHARD).toBe("${{ matrix.shard }}");
+    expect(kitClient).toBeDefined();
     for (const event of EVENTS) {
       for (const entry of shards.plan(event) as Entry[]) {
         expect(holds(seller?.if, { matrix: entry })).toBe(entry.suite === "seller");
         expect(holds(client?.if, { matrix: entry })).toBe(entry.suite === "client");
+        expect(holds(unit?.if, { matrix: entry })).toBe(entry.suite === "unit");
+        expect(holds(kitClient?.if, { matrix: entry })).toBe(entry.suite === "kit-client");
       }
     }
-    // Neither suite runs in build-test-main.
-    expect((MAIN.steps ?? []).filter((s) => /seller:test|run-client-tests|dacs-client$/.test(s.run ?? ""))).toEqual([]);
+    // None of them runs in build-test-main, and nothing there runs the whole root Vitest suite.
+    expect((MAIN.steps ?? []).filter((s) => /seller:test|run-client-tests|dacs-client$|run-unit-tests|kit-client:test|^npm test$|^npx vitest run$/
+      .test(s.run ?? ""))).toEqual([]);
+  });
+
+  // The kit-client harness ran on the node 22 leg of build-test-main before it moved to its own job.
+  it("runs the kit-client harness on node 22 only, for every event", () => {
+    for (const event of EVENTS) expect(legsRunning("Test the kit-client contract harness", event), event).toEqual(["22"]);
   });
 
   it("plans every shard of each suite wherever the suite runs, and only there", () => {
     expect(shards.checkPlan()).toEqual([]);
     expect(shards.plan("pull_request").map((e: Entry) => `${e["node-version"]} ${e.part}`)).toEqual([
       "22 seller-1", "22 seller-2", "22 seller-3", "22 seller-4", "22 client-1", "22 client-2", "22 client-3", "22 client-4",
-      "24 seller-1", "24 seller-2", "24 seller-3", "24 seller-4",
+      "22 unit-1", "22 unit-2", "22 kit-client-1",
+      "24 seller-1", "24 seller-2", "24 seller-3", "24 seller-4", "24 unit-1", "24 unit-2",
     ]);
-    for (const event of EVENTS) expect(shards.plan(event)).toHaveLength(12);
+    for (const event of EVENTS) expect(shards.plan(event)).toHaveLength(17);
   });
 
   it("keeps the required check names on build-test-result only, one job per leg that needs every build-test job", () => {
