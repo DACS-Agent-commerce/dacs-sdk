@@ -1,8 +1,12 @@
 // The kit operation guard switched on: each guarded seller entry proceeds on valid input in its own world
 // (helpers/kit-guard-admitted-worlds.mjs), and the same call in the same world refuses kit_operation_guard_off, signing and
-// sending nothing, once the guard is off. Each group runs in a probe child under the admitted or the held preload.
+// sending nothing, once the guard is off. Each group runs in a probe child under the admitted or the held preload. The worlds own
+// exactly the inventory (helpers/kit-guard-sites.mjs), which names exactly the literal guards the source makes.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync, readdirSync } from 'node:fs';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { ADMITTED_GROUPS } from './helpers/kit-guard-admitted-worlds.mjs';
 import { GUARD_SITES, SEPARATELY_PROBED_GUARD_ENTRIES, runProbe } from './helpers/kit-guard-sites.mjs';
 
@@ -28,19 +32,25 @@ const PAYMENT_GUARD_ENTRIES = [...PAYMENT_OWNERS.flatMap((owner) => PAYMENT_EFFE
 const START_ENTRIES = ['createSellerCapabilityFactory', 'createSellerEnrollmentSource', 'runStart', 'createTestnetAdmission'];
 // The start command's entries and the two explicit resumes of a withheld CREATE, pinned the same way.
 const START_AND_RESUME_GUARD_ENTRIES = [...START_ENTRIES, 'resumeRetained', 'resumeDevnetDemoListingPublication'];
+const RECORDED_APPROVAL_ENTRIES = ['approveRecorded', 'releaseRecordedUnsent'];
+// The Vet provider's resume of a withheld Vet, the withheld-broadcast reopen and the issued wallet's recorded approval, pinned the same way.
+const WITHHELD_AND_RECORDED_GUARD_ENTRIES = ['agreementContextProvider.resumeWithheldVet', 'withheldReopen.register', 'withheldReopen.reopen', ...RECORDED_APPROVAL_ENTRIES];
 // The entries the off-state probe cannot reach, in order: the capability-only and token entries, then the Vet provider's, the kit
-// client's and the wallet adapter's, then the Vet resume, the withheld-reopen members and the issued wallet's own approveAhead.
+// client's and the wallet adapter's, then the Vet resume, the withheld-reopen members and the issued wallet's own approveAhead,
+// approveRecorded and releaseRecordedUnsent.
 const SEPARATELY_PROBED = ['complete', 'terminalSession', 'sellerWalletSession.finalize', 'createDemDeliveryContext', 'createNativeDemDeliveryCapability',
   'createDevnetDemoDeliveryCapability', 'agreementContextProvider.resolveBuyer', 'agreementContextProvider.recoverBuyer', 'agreementContextProvider.resolveSeller',
   ...CLIENT_METHODS.map((method) => `sellerAgentClient.${method}`),
   ...PAYMENT_EFFECTS.map((member) => `paymentEvidenceAdapter.${member}`),
-  'agreementContextProvider.resumeWithheldVet', 'withheldReopen.register', 'withheldReopen.reopen', 'approveAhead'];
+  'agreementContextProvider.resumeWithheldVet', 'withheldReopen.register', 'withheldReopen.reopen', 'approveAhead', ...RECORDED_APPROVAL_ENTRIES];
 const PAYMENT_GROUPS = ['payment-pass', 'payment-adapter'];
 const START_AND_RESUME_GROUPS = ['cli-factory', 'resume'];
+const WITHHELD_AND_RECORDED_GROUPS = ['vet-resume', 'withheld-reopen', 'recorded-approval'];
 const GROUPS = ['host', 'admission', 'state', 'journal', 'evidence', 'agreement', 'boundary', 'anchor', 'wallet', 'key', 'context-provider', 'agent-client', 'authority',
-  'listing-publish', ...PAYMENT_GROUPS, ...START_AND_RESUME_GROUPS];
+  'listing-publish', ...PAYMENT_GROUPS, ...START_AND_RESUME_GROUPS, ...WITHHELD_AND_RECORDED_GROUPS];
 // The worlds whose valid call crosses the client's purchase gate; their children start with the client admitted.
-const CLIENT_CROSSING_GROUPS = ['wallet', 'context-provider', 'agent-client', 'authority', 'listing-publish', ...PAYMENT_GROUPS, ...START_AND_RESUME_GROUPS];
+const CLIENT_CROSSING_GROUPS = ['wallet', 'context-provider', 'agent-client', 'authority', 'listing-publish', ...PAYMENT_GROUPS, ...START_AND_RESUME_GROUPS,
+  ...WITHHELD_AND_RECORDED_GROUPS];
 // The members the start command's capability factory hands the host.
 const FACTORY_MEMBERS = ['afterFinalize', 'artifactAnchor', 'buyerAccess', 'deliverableProducer', 'deliverySchemaVerifier', 'listener', 'listing', 'maxJobs', 'maxRecords', 'now',
   'participantImplementations', 'receiptFeeCeilings', 'signer', 'walletSession'];
@@ -105,6 +115,12 @@ const ADMITTED = {
   createTestnetAdmission: { outcome: { frozen: true, passedThrough: true, readStatus: 'ok', records: 1 }, signs: 0, sends: 0 },
   resumeRetained: { outcome: { status: 'present', artifact: true, receipt: true, retainedSent: true }, signs: 0, sends: 1 },
   resumeDevnetDemoListingPublication: { outcome: { stored: true, retainedTx: true, retainedSent: true }, signs: 0, sends: 1 },
+  'agreementContextProvider.resumeWithheldVet': { outcome: { status: 'present', retainedSent: true }, signs: 0, sends: 1 },
+  'withheldReopen.register': { outcome: { frozenCapability: true, eligibility: 'never-transmitted' }, signs: 0, sends: 0 },
+  'withheldReopen.reopen': { outcome: { disposition: 'included', retainedSent: true }, signs: 0, sends: 1 },
+  // A new approval of the recorded request asks the operator once; the manual ledger holds no sign line for the release to end.
+  approveRecorded: { outcome: { ...APPROVAL_HOLD, asked: 1, decided: 1 }, signs: 0, sends: 0 },
+  releaseRecordedUnsent: { outcome: { ledgerLinesAdded: 0 }, signs: 0, sends: 0 },
 };
 // The approval asks of each payment call: each approval taken ahead of a CREATE asks once (the send's reopens the CREATE's), and
 // a call the guard refuses asks nothing.
@@ -116,11 +132,27 @@ const COPIED_BINDING = { boundary: { name: 'WireError', code: 'tp1_binding_requi
 
 const groupChild = (group, guard, clientAdmission = CLIENT_CROSSING_GROUPS.includes(group)) => runProbe('admittedGroup', { guard, args: [group], clientAdmission });
 
+const sourceDirectory = fileURLToPath(new URL('../src/', import.meta.url));
+const LITERAL_GUARD = /assertKitOperationAdmitted\('([^']+)'\)/g;
+// The entry of every literal assertKitOperationAdmitted('<entry>') under src/, once per module that names it.
+const literalGuardEntries = () => readdirSync(sourceDirectory, { recursive: true }).filter((name) => name.endsWith('.mjs'))
+  .flatMap((name) => [...new Set([...readFileSync(join(sourceDirectory, name), 'utf8').matchAll(LITERAL_GUARD)].map(([, entry]) => entry))]);
+const sorted = (names) => [...names].sort();
+// Fails unless `inventory` names each entry once, and is exactly the entries the worlds own (each owned by one group) and exactly
+// the literal guards the source makes.
+function assertFullInventory(inventory) {
+  assert.equal(new Set(inventory).size, inventory.length, 'the inventory names each entry once');
+  assert.deepEqual(sorted(Object.values(ADMITTED_GROUPS).flatMap(({ entries }) => entries)), sorted(inventory), 'each guarded entry is owned by exactly one world');
+  assert.deepEqual(sorted(literalGuardEntries()), sorted(inventory), 'each literal guard in src is a guarded entry, and each guarded entry is a literal guard');
+}
+
 test('with the guard on, each seller inventory path proceeds under the approved binding', () => {
   const inventory = Object.values(GUARD_SITES).flat();
   assert.deepEqual(Object.keys(ADMITTED_GROUPS), GROUPS);
+  assertFullInventory(inventory);
+  assert.equal(literalGuardEntries().filter((entry) => entry === 'approveAhead').length, 1, 'the issued wallet\'s approveAhead is one literal guard, apart from the two qualified ones');
   const owned = GROUPS.flatMap((group) => ADMITTED_GROUPS[group].entries);
-  const pinned = [...BASE_GUARD_ENTRIES, ...CAPABILITY_AND_COMMAND_GUARD_ENTRIES, ...PAYMENT_GUARD_ENTRIES, ...START_AND_RESUME_GUARD_ENTRIES];
+  const pinned = [...BASE_GUARD_ENTRIES, ...CAPABILITY_AND_COMMAND_GUARD_ENTRIES, ...PAYMENT_GUARD_ENTRIES, ...START_AND_RESUME_GUARD_ENTRIES, ...WITHHELD_AND_RECORDED_GUARD_ENTRIES];
   for (const entry of pinned) {
     assert.ok(inventory.includes(entry), `${entry} is a guarded entry`);
     assert.equal(owned.filter((name) => name === entry).length, 1, `${entry} has exactly one world`);
@@ -167,4 +199,12 @@ test('with the guard on, each seller inventory path proceeds under the approved 
   const unadmitted = groupChild('wallet', 'admitted', false);
   assert.deepEqual(unadmitted.clientStates, ['held:false'], 'the client reads its held state');
   assert.equal(unadmitted.entries.createSellerNodeWallet.refusal?.code, 'profile_not_admitted', 'the client hold refuses the wallet request');
+});
+
+test('omitting the wallet approveAhead guard from the inventory fails the full guard equality', () => {
+  const inventory = Object.values(GUARD_SITES).flat();
+  assertFullInventory(inventory);
+  const omitted = inventory.filter((entry) => entry !== 'approveAhead');
+  assert.deepEqual(inventory.filter((entry) => !omitted.includes(entry)), ['approveAhead'], 'only the wallet\'s approveAhead is left out; both qualified approveAhead entries stay');
+  assert.throws(() => assertFullInventory(omitted), assert.AssertionError);
 });
