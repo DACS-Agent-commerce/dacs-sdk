@@ -35,17 +35,22 @@ async function runStartCommand(input) {
   return runStart(input);
 }
 
-// The closed command table, { name: { run({ dataDirectory, stdout, identity }), effect } }; a name is one or two words. A `run`
-// that resolves EXIT_REFUSED has reported its failure itself; any other answer is success.
+// The closed command table, { name: { run({ dataDirectory, stdout, identity, running? }), effect } }; a name is one or two words,
+// and only doctor is given `running`. A `run` that resolves EXIT_REFUSED has reported its failure itself; any other answer is
+// success.
 const COMMANDS = Object.freeze({ init: Object.freeze({ run: runInitCommand, effect: false }),
   doctor: Object.freeze({ run: runDoctorCommand, effect: false }),
   'listing publish': Object.freeze({ run: runPackagedListingPublish, effect: true }),
   start: Object.freeze({ run: runStartCommand, effect: true }) });
 const MAX_COMMAND_WORDS = 2;
+// The one command option, and the command that takes it.
+const RUNNING_OPTION = '--running', RUNNING_COMMAND = 'doctor';
 const USAGE = 'Usage: dacs-seller <command> --data-dir <absolute canonical path>\n'
+  + '       dacs-seller doctor --data-dir <absolute canonical path> [--running]\n'
   + '       dacs-seller --help\nCommands:\n'
   + '  init             create the private data directory, the seller key and seller.json\n'
-  + '  doctor           check the setup without signing or writing, print each check, and exit 1 if one fails\n'
+  + '  doctor           check the setup without signing or writing, print each check, and exit 1 if one fails;\n'
+  + '                   --running also checks the certificate and signed discovery the public origin serves\n'
   + '  listing publish  publish the Listing seller.json describes, or resume or confirm it, and report it\n'
   + '  start            run the seller from seller.json until SIGTERM or SIGINT\n';
 const usageError = message => Object.assign(new TypeError(message), { code: 'cli_usage' });
@@ -76,12 +81,15 @@ async function canonicalDirectory(value) {
 function parseSyntax(argv) {
   if (argv.length === 1 && argv[0] === '--help') return { help: true };
   const words = [];
-  let dataDirectory;
+  let dataDirectory, running = false;
   for (let index = 0; index < argv.length; index += 1) {
     const argument = argv[index];
     if (argument === '--data-dir') {
       if (dataDirectory !== undefined || !argv[index + 1] || argv[index + 1].startsWith('--')) throw usageError('--data-dir requires one path');
       dataDirectory = argv[++index];
+    } else if (argument === RUNNING_OPTION) {
+      if (running) throw usageError('--running may be given once');
+      running = true;
     } else if (argument.startsWith('-')) {
       throw usageError('unknown option');
     } else if (words.length < MAX_COMMAND_WORDS) {
@@ -91,11 +99,13 @@ function parseSyntax(argv) {
     }
   }
   if (words.length === 0 || dataDirectory === undefined) throw usageError('a command and --data-dir are required');
-  return { command: words.join(' '), dataDirectory };
+  const command = words.join(' ');
+  if (running && command !== RUNNING_COMMAND) throw usageError('--running is an option of doctor only');
+  return { command, dataDirectory, ...(running ? { running } : {}) };
 }
 
 /**
- * Returns `{ command, dataDirectory }` (or `{ help: true }` for a lone --help)
+ * Returns `{ command, dataDirectory }`, with `running: true` for `doctor --running`, (or `{ help: true }` for a lone --help)
  * from explicit arguments; the directory must be absolute and equal its real path.
  * Throws a `cli_usage` error for bad arguments and `seller_data_directory_unavailable`
  * (with the filesystem cause) when the directory cannot be inspected.
@@ -127,7 +137,8 @@ export async function main(argv, { stdout = process.stdout, stderr = process.std
     const parsed = parseSyntax(argv);
     if (parsed.help) { stdout.write(USAGE); return EXIT_OK; }
     if (!Object.hasOwn(commands, parsed.command)) throw usageError('unknown command');
-    const status = await commands[parsed.command].run({ dataDirectory: await canonicalDirectory(parsed.dataDirectory), stdout, identity });
+    const dataDirectory = await canonicalDirectory(parsed.dataDirectory);
+    const status = await commands[parsed.command].run({ dataDirectory, stdout, identity, ...(parsed.running ? { running: true } : {}) });
     return status === EXIT_REFUSED ? EXIT_REFUSED : EXIT_OK;
   } catch (error) {
     if (error?.code === 'cli_usage') { stderr.write(error.message + '\n' + USAGE); return EXIT_USAGE; }

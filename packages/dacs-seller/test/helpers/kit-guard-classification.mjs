@@ -11,6 +11,10 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
   'src/cli/doctor.mjs': { effect: {}, pure: ['doctorExitCode', 'renderDoctorReport', 'runDoctor'] },
   // The doctor's transport store reports open the store read-only and write, sign and send nothing.
   'src/cli/doctor-reports.mjs': { effect: {}, pure: ['readAdmissionCleanupReport', 'readSellerCapacityReport'] },
+  // The Listing check reads stage records and the chain through the passive reader; the running checks read the public origin.
+  'src/cli/doctor-listing-check.mjs': { effect: {}, pure: ['checkPublishedListing'] },
+  'src/cli/doctor-result.mjs': { effect: {}, pure: ['certificateDaysLeft', 'checkResult', 'failedCheck'] },
+  'src/cli/doctor-running.mjs': { effect: {}, pure: ['checkRunningSeller'] },
   'src/cli/init.mjs': { effect: {}, pure: ['readConfigBytes', 'readStoredIdentity', 'runInit'] },
   'src/cli/listing-create-history.mjs': { effect: {}, pure: ['retainedCreateAction'] },
   'src/cli/listing-history-scan.mjs': { effect: {}, pure: ['createListingHistoryScanner', 'scanListingHistory'] },

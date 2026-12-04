@@ -15,13 +15,20 @@ import { DACS_SELLER_HTTP_PATHS as PATHS, TP1_APPROVED_IDENTITY_RECORD } from '@
 import { identityDouble, mnemonicFor } from './helpers/init-identity-fixture.mjs';
 import { CEILING_OS, RECORD_ENDPOINT, RECORD_NOW_MS, doctorNode, doctorWorld, makeCertificate, makePrivateKey, nodeAnswer, runDoctorWith } from './helpers/doctor-world.mjs';
 import { openLiveStore, storeJob } from './helpers/doctor-store-world.mjs';
-import { SELLER_SEED } from './helpers/listing-publish-world.mjs';
+import { LISTING_ID, RPC_URL, SELLER_SEED, scriptedNode, signedListing, writeConfig } from './helpers/listing-publish-world.mjs';
 import { privateModule } from './helpers/private-module.mjs';
+import { buyer, seller } from './helpers/protocol-fixture.mjs';
 
 const { CERT_RENEWAL_MARGIN_DAYS, doctorExitCode, renderDoctorReport, runDoctor } = await import('../src/cli/doctor.mjs');
 const { readAdmissionCleanupReport, readSellerCapacityReport } = await import('../src/cli/doctor-reports.mjs');
 const { createOperationSuspensions } = await import('../src/dacs/operation-suspension.mjs');
 const { runtimeSupported } = await import('../src/seller-runtime.mjs');
+const { contentHash } = await import('@kynesyslabs/dacs');
+const { publishListingStage } = await import('../src/cli/listing-publication-record.mjs');
+const { signedListingValid } = await import('../src/devnet-demo/listing.mjs');
+const { logicalListingAddress } = await import('../src/dacs/listing.mjs');
+const { createPassiveListingReader } = await import('../src/devnet-demo/passive-listing-reader.mjs');
+const { runRunner, runnerWorld } = await import('./helpers/doctor-runner-world.mjs');
 const DOCTOR_SOURCE = new URL('../src/cli/doctor.mjs', import.meta.url);
 const SUSPENSION_IMPORT = "import { suspensionState } from '../dacs/operation-suspension.mjs';";
 // runDoctor from a copy of doctor.mjs whose suspension read answers globalThis.TEST_SUSPENSION_ITEMS, the producer's items as given.
@@ -41,7 +48,7 @@ const AUTHORITY_REPLY_MAX_BYTES = 4 * 1024 * 1024;
 const BALANCE_REPLY_MAX_BYTES = 65_536;
 const TLS_FILE_MAX_BYTES = 65_536;
 const PREFLIGHT = ['config', 'data-directory', 'seller-key', 'operation-guard', 'kill', 'runtime', 'node-pin', 'node-qualification', 'balance', 'tls',
-  'readiness', 'served-certificate', 'signed-discovery'];
+  'listing', 'readiness', 'served-certificate', 'signed-discovery'];
 const NODE_CHECKS = ['node-pin', 'node-qualification', 'balance'];
 const IDENTITY = identityDouble(SELLER_SEED);
 const SECRET_TEXT = /PRIVATE KEY|BEGIN CERTIFICATE|mnemonic|TEST mnemonic seed/;
@@ -116,7 +123,8 @@ test('doctor refuses the r2 fixture endpoint against reviewed signed evidence as
   assert.deepEqual(run.context.checks.map((check) => check.name), PREFLIGHT);
   const runtime = runtimeSupported(process.version) ? 'PASS' : 'FAIL runtime_unsupported';
   assert.deepEqual(run.context.checks.map(shown), ['PASS', 'PASS', 'PASS', 'PASS', 'PASS', runtime, 'PASS tp1_pin_ok', 'FAIL node_build_unverified', 'PASS',
-    'NOT-APPLICABLE-YET served_certificate_checked_when_running', 'NOT-APPLICABLE-YET store_not_initialized', 'NOT-APPLICABLE-YET running_check', 'NOT-APPLICABLE-YET running_check']);
+    'NOT-APPLICABLE-YET served_certificate_checked_when_running', 'NOT-APPLICABLE-YET listing_unpublished', 'NOT-APPLICABLE-YET store_not_initialized',
+    'NOT-APPLICABLE-YET running_check', 'NOT-APPLICABLE-YET running_check']);
   assert.equal(run.passed, false);
   assert.equal(doctorExitCode(run.passed), 1);
   assert.equal(run.context.sellerClaim, (await IDENTITY.deriveWalletIdentity(mnemonicFor(SELLER_SEED))).claim);
@@ -134,7 +142,7 @@ test('doctor passes every preflight check against the reviewed endpoint and buil
   assert.equal(run.check('balance').status, 'PASS');
   assert.equal(run.passed, runtimeSupported(process.version));
   if (run.passed) assert.equal(doctorExitCode(run.passed), 0);
-  assert.ok(run.context.checks.filter((check) => check.status === 'NOT-APPLICABLE-YET').every((check) => ['tls', 'readiness', 'served-certificate', 'signed-discovery'].includes(check.name)));
+  assert.ok(run.context.checks.filter((check) => check.status === 'NOT-APPLICABLE-YET').every((check) => ['tls', 'listing', 'readiness', 'served-certificate', 'signed-discovery'].includes(check.name)));
 });
 
 test('doctor reports the operation guard off as a failed check and exits 1', async (t) => {
@@ -515,7 +523,7 @@ test('doctor refuses absent, symlinked, nonregular, oversized, unparsable, incom
       const run = await doctor(world, { node });
       assert.equal(shown(run.check('config')), expected);
       assert.equal(shown(run.check('seller-key')), 'PASS', 'the key check reads its fixed path');
-      assert.deepEqual([...NODE_CHECKS, 'tls', 'readiness'].map((check) => shown(run.check(check))), [...NODE_CHECKS, 'tls', 'readiness'].map(() => 'NOT-RUN config_unavailable'));
+      assert.deepEqual([...NODE_CHECKS, 'tls', 'listing', 'readiness'].map((check) => shown(run.check(check))), [...NODE_CHECKS, 'tls', 'listing', 'readiness'].map(() => 'NOT-RUN config_unavailable'));
       assert.deepEqual(node.calls, []);
     });
   }
@@ -608,7 +616,7 @@ test('doctor shows bounded cleanup, capacity and suspension results after TLS an
   assert.equal(shown(run.check('node-qualification')), 'FAIL node_build_unverified');
   assert.equal(shown(run.check('readiness')), 'FAIL operation_suspended{TEST-operation-1}');
   assert.equal(doctorExitCode(run.passed), 1);
-  assert.match(run.output, /\ntls: NOT-APPLICABLE-YET served_certificate_checked_when_running\nreadiness: FAIL operation_suspended\{TEST-operation-1\} used=0 allotted=68\n/);
+  assert.match(run.output, /\ntls: NOT-APPLICABLE-YET served_certificate_checked_when_running\nlisting: NOT-APPLICABLE-YET listing_unpublished\nreadiness: FAIL operation_suspended\{TEST-operation-1\} used=0 allotted=68\n/);
   assert.deepEqual(itemLines(run.output, 'cleanup'), [`  item: kind=cleanup jobId=${storeJob(2)} code=cleanup_compensating`]);
   assert.deepEqual(itemLines(run.output, 'allocation'), [`  item: kind=allocation jobId=${storeJob(1)} ageMs=${ADMISSION_AGE_MS}`]);
   assert.deepEqual(itemLines(run.output, 'suspension'), ['  item: kind=suspension operationId=TEST-operation-1 state=suspended acknowledged=true problem=none']);
@@ -938,4 +946,129 @@ test('doctor and live capacityReport agree on used and allotted at one clock acr
   assert.equal(host.includes('/^[ko]-/'), false, 'no second copy of the journal name rule');
   const reports = source('cli/doctor-reports.mjs');
   for (const name of ['retainedReservationRead', 'admissionCleanupRead', 'SLOT_UNITS', 'unspent', 'JOURNAL_ACCOUNTING_FILE']) assert.match(reports, new RegExp(`\\b${name}\\b[^\\n]*\\n[\\s\\S]*\\b${name}\\(?`), `doctor reports use ${name}`);
+});
+
+// Runs doctor without its running checks over `world` (a runner world), check 11 reading the world's scripted Listing node.
+const listingRun = (world) => runRunner(world, { running: false, dependencies: { listingFetchImpl: world.listingNode.fetch } });
+const listingShown = async (world) => shown((await listingRun(world)).check('listing'));
+// A Listing whose component signature is missing, malformed, by another signer or invalid, each a change of a signed copy.
+const UNSIGNED_VARIANTS = {
+  missing: (listing) => { delete listing.signature; },
+  malformed: (listing) => { listing.signature = { algorithm: 'ed25519', signer: seller.claim, value: 'TEST-not-a-signature' }; },
+  'another signer': (listing) => {
+    const { signature, ...draft } = listing;
+    listing.signature = { ...signature, signer: buyer.claim, value: buyer.signBytes(Buffer.from(`dacs-listing:v1:${contentHash(draft)}`)).toString('base64url') };
+  },
+  invalid: (listing) => { listing.signature = { ...listing.signature, value: seller.signBytes(Buffer.from('TEST other bytes')).toString('base64url') }; },
+};
+
+test('doctor treats an unpublished Listing as not yet applicable, a recorded but unconfirmed Listing as a failure and an attempt in progress as incomplete', async (t) => {
+  const unpublished = { ...(await doctorWorld(t)), listingNode: scriptedNode(null) };
+  const notYet = await listingRun(unpublished);
+  assert.equal(shown(notYet.check('listing')), 'NOT-APPLICABLE-YET listing_unpublished');
+  assert.deepEqual(unpublished.listingNode.calls, [], 'nothing is read for an unpublished Listing');
+
+  const unconfirmed = await runnerWorld(t);
+  unconfirmed.listingNode.published = null;
+  const failed = await listingRun(unconfirmed);
+  assert.equal(shown(failed.check('listing')), 'FAIL listing_publication_unconfirmed{read-failed}');
+  assert.match(failed.output, /\nlisting: FAIL listing_publication_unconfirmed\{read-failed\} readCause=\S+\n/);
+  assert.equal(doctorExitCode(failed.passed), 1);
+
+  const inProgress = { ...(await doctorWorld(t)), listingNode: scriptedNode(null) };
+  const built = signedListing(inProgress.config);
+  await publishListingStage(inProgress.dataDirectory, LISTING_ID, 1, built.intent);
+  await publishListingStage(inProgress.dataDirectory, LISTING_ID, 2, { presentationSignature: built.presentationSignature });
+  const incomplete = await listingRun(inProgress);
+  assert.equal(shown(incomplete.check('listing')), 'FAIL listing_publication_incomplete');
+  assert.deepEqual(inProgress.listingNode.calls, [], 'an attempt in progress is not read back');
+  assert.equal(doctorExitCode(incomplete.passed), 1);
+
+  const disagreeing = await runnerWorld(t);
+  await publishListingStage(disagreeing.dataDirectory, LISTING_ID, 1, disagreeing.built.intent);
+  assert.equal(await listingShown(disagreeing), 'FAIL listing_records_disagree', 'a stage reader refusal keeps its code');
+  assert.deepEqual(disagreeing.listingNode.calls, []);
+});
+
+test('a configured publicOrigin or represented term that differs from the authenticated published Listing fails doctor with listing_terms_differ naming it', async (t) => {
+  const changes = [
+    [{ publicOrigin: 'https://other.example.test' }, 'publicEndpoint'],
+    [{ listing: { title: 'TEST changed title' } }, 'title'],
+    [{ listing: { priceDem: '2.00' } }, 'priceDem'],
+    [{ publicOrigin: 'https://other.example.test', listing: { description: 'TEST changed description', tags: ['other'] } }, 'description,publicEndpoint,tags'],
+  ];
+  for (const [change, named] of changes) {
+    const world = await runnerWorld(t);
+    writeConfig(world.dataDirectory, { ...world.config, ...change, listing: { ...world.config.listing, ...change.listing } });
+    const run = await listingRun(world);
+    assert.equal(shown(run.check('listing')), `FAIL listing_terms_differ{${named}}`);
+    assert.ok(world.listingNode.calls.includes('getTxByHash'), `${named}: the Listing was read back before its terms were compared`);
+    assert.ok(run.output.includes(`\nlisting: FAIL listing_terms_differ{${named}}\n`));
+    assert.equal(doctorExitCode(run.passed), 1);
+  }
+  assert.equal(await listingShown(await runnerWorld(t)), 'PASS', 'the unchanged control passes');
+});
+
+test("doctor's Listing check uses stage 5's retained Listing and reference for both origins, re-reads it freshly, and fails on a reference, seller or terms mismatch; an adopted stage 5 without stages 1–4, with every local anchor, source and wallet journal empty, passes and is not reported incomplete", async (t) => {
+  for (const origin of ['adopted', 'local-stages']) {
+    const world = await runnerWorld(t, { origin });
+    for (const round of [1, 2]) {
+      world.listingNode.calls.length = 0;
+      const run = await listingRun(world);
+      assert.equal(shown(run.check('listing')), 'PASS', `${origin}, run ${round}`);
+      assert.deepEqual(run.check('listing').evidence, { version: 1, address: world.published.logicalAddress, origin });
+      assert.ok(world.listingNode.calls.includes('getTxByHash'), `${origin}, run ${round}: the CREATE is read afresh`);
+    }
+  }
+
+  const otherReference = await runnerWorld(t, { stage5: (fields) => { fields.reference = { ...fields.reference, transactionRef: { ...fields.reference.transactionRef, value: 'e'.repeat(64) } }; } });
+  assert.equal(await listingShown(otherReference), 'FAIL listing_publication_unconfirmed{reference-differs}');
+
+  const otherSeller = await runnerWorld(t, { stage5: (fields, world) => {
+    const listing = signedListing(world.config, { signer: buyer }).listing;
+    Object.assign(fields, { listing, logicalAddress: logicalListingAddress(listing), contentHash: contentHash(listing) });
+  } });
+  assert.equal(await listingShown(otherSeller), 'FAIL listing_terms_differ{seller}');
+  assert.deepEqual(otherSeller.listingNode.calls, [], "another seller's Listing is not read back");
+
+  const otherTerms = await runnerWorld(t);
+  writeConfig(otherTerms.dataDirectory, { ...otherTerms.config, listing: { ...otherTerms.config.listing, title: 'TEST changed title' } });
+  assert.equal(await listingShown(otherTerms), 'FAIL listing_terms_differ{title}');
+
+  const adopted = await runnerWorld(t);
+  assert.deepEqual(readdirSync(adopted.dataDirectory, { recursive: true }).sort(),
+    ['listing', join('listing', LISTING_ID), join('listing', LISTING_ID, '5-published.json'), 'seller-key.json', 'seller.json'], 'stage 5 alone, and no anchor, source or wallet journal');
+  const run = await listingRun(adopted);
+  assert.equal(shown(run.check('listing')), 'PASS');
+  assert.equal(run.check('listing').evidence.origin, 'adopted');
+});
+
+test('check 11 fails, never reporting a confirmed Listing, when stage 5 and the chain hold a Listing whose component signature is missing, malformed, by another signer or cryptographically invalid, inside an authentically signed CREATE whose receipt authenticates; the valid control passes', async (t) => {
+  for (const [name, change] of Object.entries(UNSIGNED_VARIANTS)) {
+    const world = await runnerWorld(t, { change });
+    assert.equal(signedListingValid(world.stored, seller.claim), false, name);
+    const reader = createPassiveListingReader({ endpoint: RPC_URL, fetchImpl: world.listingNode.fetch });
+    const outer = await reader.readPublishedListing({ logicalAddress: world.published.logicalAddress, writer: seller.claim });
+    await reader.close();
+    assert.deepEqual({ status: outer.status, state: outer.receipt.state, disposition: outer.receipt.observationDisposition },
+      { status: 'present', state: 'finalized', disposition: 'established' }, `${name}: the CREATE authenticates`);
+    const run = await listingRun(world);
+    assert.equal(shown(run.check('listing')), 'FAIL listing_publication_unconfirmed{listing-invalid}', name);
+    assert.equal(run.output.includes('listing: PASS'), false, `${name}: no confirmed Listing is reported`);
+  }
+  assert.equal(await listingShown(await runnerWorld(t)), 'PASS', 'the valid control passes');
+});
+
+test("doctor's Listing check reads seller.json's node at its https root, and an http root that seller.json pins to the approved chain fails listing_publication_unconfirmed before any Listing read", async (t) => {
+  const secure = await runnerWorld(t);
+  const urls = [], answer = secure.listingNode.fetch;
+  secure.listingNode.fetch = (url, init) => { urls.push(String(url)); return answer(url, init); };
+  assert.equal(await listingShown(secure), 'PASS');
+  assert.ok(urls.length > 0 && urls.every((url) => url.startsWith(RPC_URL)), 'every Listing read goes to the https root');
+
+  const plain = await runnerWorld(t, { config: { rpcUrl: 'http://rpc.example.invalid/', rpcChainIdentity: CHAIN } });
+  const run = await listingRun(plain);
+  assert.equal(shown(run.check('node-pin')), 'PASS tp1_pin_ok');
+  assert.equal(shown(run.check('listing')), 'FAIL listing_publication_unconfirmed{node-endpoint-refused}');
+  assert.deepEqual(plain.listingNode.calls, [], 'no Listing read');
 });
