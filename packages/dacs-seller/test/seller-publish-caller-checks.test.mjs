@@ -10,7 +10,9 @@ import { ENDPOINT, T0 } from './helpers/seller-node-wallet-world.mjs';
 import { shippedEvidenceReader } from './helpers/shipped-build-evidence.mjs';
 import { buyer } from './helpers/protocol-fixture.mjs';
 import { createSellerSessionHostWorld } from './helpers/seller-session-host-world.mjs';
-import { assertFirstRefusal, assertRefusedWithoutEffects, runRefusalChild } from './helpers/seller-refusal-record-hook.mjs';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { REFUSAL_MODES, SERVED_URLS, assertFirstRefusal, assertRefusedWithoutEffects, initialize, load as loadHook, resolve as resolveHook, runRefusalChild } from './helpers/seller-refusal-record-hook.mjs';
 
 const { deliverableAddress, deliveryEvidenceAddress } = await import('../src/dacs/purchase-protocol.mjs');
 const { stopRequested } = await import('../src/devnet-demo/stop-request.mjs');
@@ -149,6 +151,24 @@ test('the refusal assertions accept a row\'s own refusal and reject a wrong firs
   for (const counted of [{ ...effects, 'node:broadcastTx': 1 }, { ...effects, sign: 2 }, { sign: 1, 'node:confirmTx': 1 }]) {
     assert.throws(() => assertRefusedWithoutEffects(chain, { effects: counted, allow: ALLOW }), assert.AssertionError, JSON.stringify(counted));
   }
+});
+
+test('the refusal-record hook finds each text it changes exactly once in the shipped sources, in every mode and for every caller', async () => {
+  const callers = ['listing', 'process-stop', 'commitment', 'deliverable', 'evidence', 'vet-seller', 'vet-buyer', 'k1'];
+  let served = 0;
+  for (const mode of REFUSAL_MODES) {
+    for (const caller of callers) {
+      await initialize({ mode, caller });
+      for (const url of SERVED_URLS) {
+        const resolved = await resolveHook(url, {}, async (specifier) => ({ url: specifier }));
+        if (resolved.url === url) continue;
+        const loaded = await loadHook(resolved.url, {}, async (original) => ({ source: readFileSync(fileURLToPath(original)) }));
+        assert.equal(loaded.format, 'module', `${mode} ${caller} ${url}`);
+        served += 1;
+      }
+    }
+  }
+  assert.ok(served >= SERVED_URLS.length * REFUSAL_MODES.length, `every served file is served in each mode, not ${served} times`);
 });
 
 test('the refusal-record hook passes every host caller\'s check through unchanged and records nothing when no check refuses', CALLER_TEST, async (t) => {
