@@ -932,7 +932,13 @@ must send the public `Host`, or it is answered 421.
   exact bytes ended with the withheld attempt's pass and only names the request:
   the resume asks for a new approval of it (a new `APPROVE` or policy decision in
   the ledger) and without one refuses `approval_required`, with nothing
-  registered or sent. Each attempt
+  registered or sent. It asks while it holds no lock, so other writes of the
+  wallet go on meanwhile; an ask that expires refuses `approval_ask_expired`,
+  and one ended by a stop or a closed operation refuses `operation_closed`.
+  After the answer it takes its locks again and repeats its checks: a retained
+  row, signed CREATE, recorded approval, node or history that changed refuses
+  `approval_request_changed`, and the unused approval is released. Another
+  resume of the same CREATE while one runs refuses `resume_in_progress`. Each attempt
   checks the node qualification, the operator's stop and the purchase hold
   again. The resume then applies the publisher's own authenticated receipt and
   fresh readback checks, in both approval modes. A repeated resume refuses

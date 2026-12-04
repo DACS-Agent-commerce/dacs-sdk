@@ -1,6 +1,7 @@
 // The host's approval channel: asks published under approvals/pending/, decisions read only for live asks under their own
 // random approvalId, and every undecided ending an OPERATOR_CLOSING that grants nothing. The rows here run the real channel
-// with the real policy and manual approvers (approval-channel-world.mjs).
+// with the real policy and manual approvers (approval-channel-world.mjs); the retained-resume rows ask through it from the real
+// wallet session over a withheld Listing CREATE (seller-withheld-world.mjs).
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { AsyncLocalStorage } from 'node:async_hooks';
