@@ -1,0 +1,187 @@
+// Unshipped test fixture: `dacs-seller start` as the shipped bin, in a child process, from a test copy of this package. The copy
+// lives under test/ so its imports resolve from the package's own node_modules, and is removed after the test; the checked-in
+// package is never changed. The copy holds a fixture-signed rail record and deployment record, with its four evidence pins
+// rewritten to match, so the child's start loads them through the real packaged evidence loader. The purchase world's fixture
+// node is served over HTTPS on loopback with a certificate the child trusts only through NODE_EXTRA_CA_CERTS, so a buyer driven
+// from the test and the child share one chain. The child preloads cli-start-child-hook.mjs: the operation guard fixture, a clock
+// pinned at the fixture chain's time and the call recorders. None of these is a production input.
+import { spawn, spawnSync } from 'node:child_process';
+import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { get } from 'node:http';
+import { createServer } from 'node:https';
+import { join } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
+import { ENDPOINT, T0 } from './seller-node-wallet-world.mjs';
+import { shippedBuildEvidence } from './shipped-build-evidence.mjs';
+import { signedDeploymentRecord, testDeployerKey } from './qualification-inputs.mjs';
+
+const { railSteward } = await import('./rail-authority-fixture.mjs');
+const { purchaseWorld } = await import('./cli-start-purchase-world.mjs');
+const { hostBuyer } = await import('./host-context-client.mjs');
+const { buyer: fixtureBuyer } = await import('./protocol-fixture.mjs');
+const { writeConfig } = await import('./listing-publish-world.mjs');
+const { listingPin } = await import('../../src/dacs/purchase-protocol.mjs');
+const { PINNED_RAIL_SHA256, PINNED_STEWARD_PUBLIC_KEY } = await import('../../src/cli/seller-composition.mjs');
+const { PINNED_DEPLOYMENT_SHA256, PINNED_DEPLOYER_PUBLIC_KEY } = await import('../../src/devnet-demo/deployment-qualification.mjs');
+
+const PACKAGE_DIRECTORY = fileURLToPath(new URL('../..', import.meta.url));
+const PACKAGE_PARTS = ['bin', 'src', 'vectors', 'package.json'];
+const RECORDS = 'vectors/testnet-records';
+const HOOK_URL = new URL('./cli-start-child-hook.mjs', import.meta.url).href;
+const OPENSSL_TIMEOUT_MS = 30_000;
+// How often a wait for a child's line or record looks again.
+const POLL_MS = 20;
+const READY = 200;
+/** The age bound of packaged deployment evidence: 30 days, in milliseconds. */
+export const DEPLOYMENT_MAX_AGE_MS = 2_592_000_000;
+
+// Replaces the one occurrence of `from` in the file at `path` with `to`.
+function replaceOnce(path, from, to) {
+  const text = readFileSync(path, 'utf8');
+  if (text.split(from).length !== 2) throw new Error(`TEST ${path} does not hold ${from} once`);
+  writeFileSync(path, text.replace(from, to));
+}
+
+/**
+ * Writes into the package copy `kit` a fixture-signed rail record and a deployment record for `endpoint` observed at
+ * `observedAt`, each with its digest and signer key file, and rewrites the copy's four pins to match them.
+ */
+export function writeFixtureEvidence(kit, { endpoint, observedAt }) {
+  const records = join(kit, RECORDS), steward = railSteward(`TEST start child ${observedAt}`), rail = Buffer.from(canonicalize(steward.railAuthority()));
+  writeFileSync(join(records, 'rail-record.json'), rail);
+  writeFileSync(join(records, 'rail.sha256'), `${sha256Hex(rail)}\n`);
+  writeFileSync(join(records, 'steward-public-key.json'), JSON.stringify({ stewardClaim: steward.stewardClaim, stewardPublicKey: steward.stewardPublicKey }));
+  const deployer = testDeployerKey(), deployment = signedDeploymentRecord(shippedBuildEvidence({ endpoint, observedAt }), deployer.privateKey);
+  writeFileSync(join(records, 'deployment-record.json'), deployment.bytes);
+  writeFileSync(join(records, 'deployment.sha256'), deployment.digest);
+  writeFileSync(join(records, 'deployer-public-key.json'), JSON.stringify(deployer.publicKey));
+  const composition = join(kit, 'src/cli/seller-composition.mjs'), qualification = join(kit, 'src/devnet-demo/deployment-qualification.mjs');
+  replaceOnce(composition, `'${PINNED_RAIL_SHA256}'`, `'${sha256Hex(rail)}'`);
+  replaceOnce(composition, `'${PINNED_STEWARD_PUBLIC_KEY}'`, `'${steward.stewardPublicKey}'`);
+  replaceOnce(qualification, `'${PINNED_DEPLOYMENT_SHA256}'`, `'${deployment.digest}'`);
+  replaceOnce(qualification, `'${PINNED_DEPLOYER_PUBLIC_KEY}'`, `'${deployer.publicKey}'`);
+  return { recordSha256: deployment.digest };
+}
+
+/** A copy of this package under test/, removed after the test, with fixture evidence for `endpoint` observed at `observedAt`. */
+export function packageCopy(t, { endpoint, observedAt = T0 }) {
+  const kit = mkdtempSync(join(PACKAGE_DIRECTORY, 'test', 'TEST-start-child-'));
+  t.after(() => rmSync(kit, { recursive: true, force: true }));
+  for (const part of PACKAGE_PARTS) cpSync(join(PACKAGE_DIRECTORY, part), join(kit, part), { recursive: true });
+  return { kit, ...writeFixtureEvidence(kit, { endpoint, observedAt }) };
+}
+
+// A self-signed certificate for 127.0.0.1 made with openssl in `directory`: `{ key, cert }` file paths.
+function loopbackCertificate(directory) {
+  const files = { key: join(directory, 'node.key'), cert: join(directory, 'node.crt') };
+  const made = spawnSync('/usr/bin/openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1', '-subj', '/CN=TEST-fixture-node',
+    '-addext', 'subjectAltName=IP:127.0.0.1', '-keyout', files.key, '-out', files.cert], { encoding: 'utf8', timeout: OPENSSL_TIMEOUT_MS });
+  if (made.status !== 0) throw new Error(`TEST openssl failed: ${made.stderr}`);
+  return files;
+}
+
+/**
+ * Serves `node` (a replayNode) over HTTPS on loopback until the test ends. Resolves `{ endpoint, ca, requests, hold(match), answer }`:
+ * the https root, the certificate file the child trusts, each request's `{ path, method, message }` (`method` the JSON-RPC method,
+ * `message` the nodeCall message or execute stage), and `hold(match)`, which holds the next request `match(request)` accepts until
+ * its `release()` and answers `{ reached, release }`. A test may set `answer(request)` to a Response that replaces the node's.
+ */
+export async function serveNodeOverHttps(t, node, directory) {
+  const { key, cert } = loopbackCertificate(directory), requests = [], holds = [];
+  const server = createServer({ key: readFileSync(key), cert: readFileSync(cert) }, async (request, response) => {
+    const chunks = [];
+    for await (const chunk of request) chunks.push(chunk);
+    const body = chunks.length === 0 ? undefined : Buffer.concat(chunks).toString('utf8'), parsed = body === undefined ? null : JSON.parse(body);
+    const call = parsed?.params?.[0];
+    const seen = { path: new URL(request.url, ENDPOINT).pathname, method: parsed?.method ?? null, message: call?.message ?? call?.extra ?? null };
+    requests.push(seen);
+    const held = holds.find((entry) => !entry.used && entry.match(seen));
+    if (held) { held.used = true; held.reach(); await held.released; }
+    try {
+      const answer = served.answer?.(seen) ?? await node.fetch(new URL(request.url, ENDPOINT).href, { method: request.method, headers: { 'content-type': 'application/json' }, body });
+      response.writeHead(answer.status, { 'content-type': answer.headers.get('content-type') ?? 'application/json' });
+      response.end(Buffer.from(await answer.arrayBuffer()));
+    } catch (error) { response.writeHead(500).end(String(error?.message)); }
+  });
+  await new Promise((resolve) => { server.listen(0, '127.0.0.1', resolve); });
+  t.after(() => { for (const entry of holds) entry.release(); server.closeAllConnections(); server.close(); });
+  const hold = (match) => {
+    const entry = { match, used: false };
+    entry.reached = new Promise((resolve) => { entry.reach = resolve; });
+    entry.released = new Promise((resolve) => { entry.release = resolve; });
+    holds.push(entry);
+    return { reached: entry.reached, release: () => entry.release() };
+  };
+  const served = { endpoint: `https://127.0.0.1:${server.address().port}/`, ca: cert, requests, hold, answer: null };
+  return served;
+}
+
+/**
+ * The purchase world (cli-start-purchase-world.mjs, `options` as it takes them) made ready for runStartChild: its fixture node
+ * served over HTTPS (`https`, serveNodeOverHttps's), seller.json's rpcUrl that HTTPS root, and a package copy holding evidence
+ * for it (`kit`, with `recordSha256`, the deployment record's digest); `t` is kept for runStartChild's cleanup.
+ */
+export async function startChildWorld(t, options) {
+  const world = await purchaseWorld(t, options);
+  const https = await serveNodeOverHttps(t, world.node, join(world.dataDirectory, '..'));
+  world.config = { ...world.config, rpcUrl: https.endpoint };
+  writeConfig(world.dataDirectory, world.config);
+  return Object.assign(world, { t, https }, packageCopy(t, { endpoint: https.endpoint }));
+}
+
+// Resolves once `check()` is true, looking again every POLL_MS.
+const until = (check) => new Promise((resolve) => {
+  const look = () => (check() ? resolve() : setTimeout(look, POLL_MS));
+  look();
+});
+
+// The status of the listening host's /ready, asked with its public origin's Host header.
+const readyStatus = ({ url, publicOrigin }) => new Promise((resolve, reject) => {
+  get(new URL('/ready', url), { headers: { host: new URL(publicOrigin).host } }, (response) => { response.resume(); resolve(response.statusCode); }).on('error', reject);
+});
+
+// A text sink over a child's stream: `{ text, written(pattern) }`, `written` resolving once the text matches or `ended()`.
+function streamText(stream, ended) {
+  const sink = { text: '' };
+  stream.setEncoding('utf8').on('data', (chunk) => { sink.text += chunk; });
+  sink.written = (pattern) => until(() => ended() || pattern.test(sink.text));
+  return sink;
+}
+
+/**
+ * Runs `dacs-seller start --data-dir <dataDirectory>` as the copy's bin in a child, over `world` (startChildWorld's). Options:
+ * `kit` (world.kit), `dataDirectory` (world.dataDirectory), `nowMs` (the child's clock, T0) and `failures` (cli-start-child-hook.mjs).
+ * Returns `{ pid, stdout, stderr, signal(name), exited, records(), recordsOf(event), recorded(event, count), host(), buyer({ pin }) }`:
+ * both streams as `{ text, written(pattern) }`; `exited` resolves `{ code, signal }`; `records()` lists the hook's records,
+ * `recordsOf(event)` those of one event and `recorded(event, count)` resolves the count-th of that event (the first by default)
+ * or undefined once the child ended without it; `host()` resolves the listening child's `{ url, publicOrigin }` once its /ready
+ * answers 200, and rejects when it ended without listening; `buyer()` resolves a context buyer (host-context-client.mjs) of the listening child, whose requests name `pin`
+ * (the world's Listing pin by default). A child still running after the test is killed.
+ */
+export function runStartChild(world, { kit = world.kit, dataDirectory = world.dataDirectory, nowMs = T0, failures = [] } = {}) {
+  const { t } = world;
+  const recordFile = join(mkdtempSync(join(world.dataDirectory, '..', 'records-')), 'records.jsonl');
+  const child = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', `--import=${HOOK_URL}`, join(kit, 'bin', 'dacs-seller.mjs'), 'start', '--data-dir', dataDirectory], {
+    cwd: kit, stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, NODE_EXTRA_CA_CERTS: world.https.ca, DACS_SELLER_TEST_NOW_MS: String(nowMs),
+      DACS_SELLER_TEST_START_CHILD: JSON.stringify({ kit: pathToFileURL(`${kit}/`).href, recordFile, failures }) } });
+  const exited = new Promise((resolve) => { child.once('exit', (code, signal) => resolve({ code, signal })); });
+  let ended = false;
+  exited.then(() => { ended = true; });
+  t.after(() => { if (!ended) child.kill('SIGKILL'); return exited; });
+  const records = () => (existsSync(recordFile) ? readFileSync(recordFile, 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line)) : []);
+  const recordsOf = (event) => records().filter((entry) => entry.event === event);
+  const recorded = async (event, count = 1) => { await until(() => ended || recordsOf(event).length >= count); return recordsOf(event)[count - 1]; };
+  const stdout = streamText(child.stdout, () => ended), stderr = streamText(child.stderr, () => ended);
+  const host = async () => {
+    await stdout.written(/^public origin: /m);
+    const url = stdout.text.match(/^listening: (\S+)$/m)?.[1];
+    if (url === undefined) throw new Error(`TEST the start child did not listen: ${stderr.text}`);
+    const listening = { url, publicOrigin: world.config.publicOrigin };
+    while (!ended && await readyStatus(listening) !== READY);
+    return listening;
+  };
+  const buyer = async ({ pin = listingPin(world.listing) } = {}) => hostBuyer({ ...await host(), listingPin: pin }, world.listing,
+    { buyer: fixtureBuyer, seller: world.signer, clock: () => T0 });
+  return { pid: child.pid, stdout, stderr, signal: (name) => child.kill(name), exited, records, recordsOf, recorded, host, buyer };
+}

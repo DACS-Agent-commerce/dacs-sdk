@@ -1,0 +1,129 @@
+// Unshipped preload for a `dacs-seller start` child that runs from a test copy of the package (cli-start-child.mjs). Loaded with
+// --import, it admits the copy's operation guard and the client's purchase actions, pins the clock (pinned-deployment-clock.mjs)
+// and points a few of the copy's own
+// imports at recording stand-ins, each of which calls the real export. Each recorder appends one JSON line to the record file; a
+// failure the test names makes one step fail. Its options are the JSON of DACS_SELLER_TEST_START_CHILD:
+// `{ kit, recordFile, failures }`, `kit` being the copy's root URL and `failures` a list of:
+// - 'demDeliveryContext': building the DEM delivery context throws, after the approvers exist;
+// - 'ledgerReleaseAfterStop': after the first SIGTERM, every append to the approval ledger fails.
+import './pinned-deployment-clock.mjs';
+import fs, { appendFileSync, existsSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
+import { createHash } from 'node:crypto';
+import { join } from 'node:path';
+import { registerKitGuardFixture } from './kit-guard-fixture.mjs';
+import { redirectImport } from './cli-start-hooks.mjs';
+import { installPurchaseAdmissionHook, loadAdmissionDouble } from '../../../dacs-client/test/helpers/purchase-admission-hook.mjs';
+
+const { kit, recordFile, failures } = JSON.parse(process.env.DACS_SELLER_TEST_START_CHILD);
+const LEDGER_FILE = 'seller-approvals.jsonl';
+const LOCK_FILE = 'seller-state.lock';
+// The objects a later record compares: the lease the factory ran on, the manual approver's signal, the verified deployment reader.
+const seen = {};
+
+registerKitGuardFixture([new URL('src/kit-operation-guard.mjs', kit).href]);
+// The client holds purchase actions until a release admits them; the child lifts that hold through the client's own test hook,
+// as the in-process purchase world does.
+installPurchaseAdmissionHook();
+(await loadAdmissionDouble()).setPurchaseAdmission('testnet-tp1');
+const record = (entry) => appendFileSync(recordFile, `${JSON.stringify(entry)}\n`);
+
+// Each recorder, by the export it stands in for: given the real export, it returns the stand-in.
+const recorders = {
+  startSellerHost: (real) => (options) => {
+    record({ event: 'startSellerHost', dataDirectory: options.dataDirectory });
+    return real(options);
+  },
+  createSellerCapabilityFactory: (real) => (config, options) => {
+    const authorizeManual = (shown) => {
+      record({ event: 'manualAsk', approvalHash: shown.approvalHash });
+      return options.authorizeManual(shown);
+    };
+    const build = real(config, { ...options, authorizeManual });
+    return async (lease) => {
+      seen.lease = lease;
+      const lockHeld = existsSync(join(lease.dataDirectory, LOCK_FILE));
+      const result = await build(lease);
+      record({ event: 'factoryResult', lockHeld, members: Object.keys(result).sort(), signerRoles: ['sign', 'readOnlyAnswerSigner', 'integritySigner'].filter((role) => result.signer[role]),
+        receiptFeeCeilings: { ...result.receiptFeeCeilings } });
+      return result;
+    };
+  },
+  createExactOperatorApproval: (real) => (options) => {
+    if (options.sellerApproval.mode === 'manual') seen.manualSignal = options.signal;
+    return real(options);
+  },
+  createSellerApprovers: (real) => (options) => {
+    const approvers = real(options);
+    const stop = () => {
+      record({ event: 'approversStop', lockHeld: existsSync(join(options.dataDirectory, LOCK_FILE)) });
+      return approvers.stop();
+    };
+    const bindSourceBinding = (binding) => {
+      record({ event: 'sourceBinding', binding });
+      return approvers.bindSourceBinding(binding);
+    };
+    return { ...approvers, bindSourceBinding, stop };
+  },
+  createDemDeliveryContext: (real) => (...args) => {
+    if (failures.includes('demDeliveryContext')) throw new TypeError('TEST the DEM delivery context cannot be built');
+    return real(...args);
+  },
+  createVerifiedDeploymentEvidenceReader: (real) => (options) => {
+    seen.deploymentReader = real(options);
+    record({ event: 'deploymentReader', recordSha256: createHash('sha256').update(options.recordBytes).digest('hex'), evidenceMaxAgeMs: options.evidenceMaxAgeMs });
+    return seen.deploymentReader;
+  },
+  createSellerWalletSession: (real) => (options) => {
+    record({ event: 'walletSession', signerKeys: Object.keys(options.signer).sort(), deploymentReaderIsLoaded: options.readDeploymentEvidence === seen.deploymentReader });
+    return real(options);
+  },
+  createTestnetAdmission: (real) => (options) => {
+    const port = options.sessionAdmission;
+    const readRevocationSurfaces = async (...args) => {
+      const surfaces = await port.readRevocationSurfaces(...args);
+      record({ event: 'revocationSurfaces', surfaces });
+      return surfaces;
+    };
+    return real({ ...options, sessionAdmission: { ...port, readRevocationSurfaces } });
+  },
+};
+
+/** The stand-in module source's entry: the recorder of `name` over the real export. */
+export const standIn = (name, real) => recorders[name](real);
+
+// [importing module, imported module, export] for each recorder.
+const RECORDED = [
+  ['/src/cli/start.mjs', '/src/host.mjs', 'startSellerHost'],
+  ['/src/cli/start.mjs', '/src/cli/seller-composition.mjs', 'createSellerCapabilityFactory'],
+  ['/src/cli/start.mjs', '/src/cli/testnet-admission.mjs', 'createTestnetAdmission'],
+  ['/src/cli/seller-approvers.mjs', '/src/devnet-demo/operator-approval.mjs', 'createExactOperatorApproval'],
+  ['/src/cli/seller-composition.mjs', '/src/cli/seller-approvers.mjs', 'createSellerApprovers'],
+  ['/src/cli/seller-composition.mjs', '/src/devnet-demo/deployment-qualification.mjs', 'createVerifiedDeploymentEvidenceReader'],
+  ['/src/cli/seller-composition.mjs', '/src/devnet-demo/seller-wallet-session.mjs', 'createSellerWalletSession'],
+  ['/src/cli/testnet-capabilities.mjs', '/src/dacs/dem-delivery-context-consumer.mjs', 'createDemDeliveryContext'],
+];
+for (const [from, target, name] of RECORDED) {
+  const realUrl = JSON.stringify(new URL(`.${target}`, kit).href);
+  const source = `import * as real from ${realUrl};\nexport * from ${realUrl};\nimport { standIn } from ${JSON.stringify(import.meta.url)};\n`
+    + `export const ${name} = standIn(${JSON.stringify(name)}, real.${name});\n`;
+  redirectImport({ target, from, replacement: `data:text/javascript,${encodeURIComponent(source)}` });
+}
+
+process.on('exit', () => {
+  record({ event: 'exit', manualSignalIsLeaseSignal: seen.manualSignal !== undefined && seen.manualSignal === seen.lease?.manualApprovalSignal,
+    manualSignalAborted: seen.manualSignal?.aborted ?? null });
+});
+
+// From the first SIGTERM on, every approval-ledger append fails: both the manual approver's release, whose failure it ignores,
+// and the stop's own release. Start's handler, added later, runs after this one.
+if (failures.includes('ledgerReleaseAfterStop')) {
+  process.once('SIGTERM', () => {
+    const { openSync } = fs;
+    fs.openSync = (path, flags, ...rest) => {
+      if (flags === 'a+' && String(path).endsWith(LEDGER_FILE)) throw Object.assign(new Error('TEST the approval ledger append failed'), { code: 'EIO' });
+      return openSync(path, flags, ...rest);
+    };
+    syncBuiltinESMExports();
+  });
+}
