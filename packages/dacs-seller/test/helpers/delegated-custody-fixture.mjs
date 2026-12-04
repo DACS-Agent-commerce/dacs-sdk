@@ -115,15 +115,16 @@ const testSweepBarrier = (run) => globalThis[Symbol.for('TEST-host-seams')].test
  */
 export async function delegatedHostWorld(t) {
   const f = await commitmentFixture(t, { vetMode: KIT_TP1_VET_MODE, publicEndpoint: FIXTURE_ENDPOINT });
-  const { durableDirectory, commitOnSignature, nativeArtifactAnchor, ...config } = f.config;
-  delete config.vetMode; delete config.challengeLedger;
+  // The agent's own options, which the host fixes or builds itself, are not host capabilities.
+  const agentOnly = ['durableDirectory', 'commitOnSignature', 'nativeArtifactAnchor', 'vetMode', 'challengeLedger'];
+  const config = Object.fromEntries(Object.keys(f.config).filter((key) => !agentOnly.includes(key)).map((key) => [key, f.config[key]]));
   const dataDirectory = privateDirectory(t), clock = { time: NOW }, captured = [];
   let barrier = null, heldSweeps = 0;
   globalThis[SEAMS] = { testCapture: (custody) => { captured.push({ internals: custody.internals, hostLease: custody.hostLease }); return custody; },
     testSweepBarrier: (run) => { if (barrier === null) return run(); heldSweeps++; return barrier.then(run); } };
   t.after(() => { delete globalThis[SEAMS]; });
   const api = await privateModule(new URL('../../src/host.mjs', import.meta.url), [], seamedHost);
-  const options = { ...withoutPaymentEvidence(config), artifactAnchor: nativeArtifactAnchor, listener: proxyListener(), now: () => clock.time };
+  const options = { ...withoutPaymentEvidence(config), artifactAnchor: f.config.nativeArtifactAnchor, listener: proxyListener(), now: () => clock.time };
   const hosts = [];
   t.after(async () => { for (const host of hosts) await host.close().catch(() => {}); });
   const start = async ({ key = KEY, delegatedSessions = { encryptionKey: Uint8Array.from(key) }, ...changes } = {}) => {
