@@ -392,11 +392,6 @@
       "count": 1
     }
   },
-  "packages/dacs-seller/src/devnet-demo/seller-state-lock.mjs": {
-    "no-useless-assignment": {
-      "count": 1
-    }
-  },
   "packages/dacs-seller/src/mcp/seller-content.mjs": {
     "no-misleading-character-class": {
       "count": 1
