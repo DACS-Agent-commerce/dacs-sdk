@@ -613,3 +613,84 @@ async function stopAtCommitmentReadback(t) {
 test('a stop at the deadline after each cut (before signing, after signature persistence, after dispatch intent, and after node acceptance with a lost response) exits 1, leaves the lock, never reports a sent effect as unsent, and the next start recovers from the journals while the old process can no longer change stores or transmit; for one more cut, a stop while a commitment readback is pending, the stop\'s exit follows the host\'s unsettled-close rule, and after restart the same authenticated request follows the host\'s restart rule for that route and completes once', { timeout: START_DRAIN_DEADLINE_MS * 5 }, async (t) => {
   await Promise.all([...WRITE_CUTS.map((cut) => stopAtWriteCut(t, cut)), stopAtCommitmentReadback(t)]);
 });
+
+// The rows below pay through the child: its buyer agrees, commits, commits again so the child reads its commitment back, and pays.
+// The operator approves each write the child asks about, in order, while it runs.
+function approveEachAsk(world, child) {
+  const approveFrom = async (count) => {
+    const ask = await child.recorded('manualAsk', count);
+    if (ask === undefined) return;
+    await approveAsk(world, ask);
+    await approveFrom(count + 1);
+  };
+  approveFrom(1).catch(() => {});
+}
+
+// The buyer driver of a ready child, with each job of `jobIds` committed and its commitment read back by the child.
+async function committedJobs(world, child, jobIds) {
+  approveEachAsk(world, child);
+  const jobs = await child.buyerJobs(), states = [];
+  for (const jobId of jobIds) {
+    states.push(await jobs.agree(jobId));
+    await jobs.commit(jobId);
+    await jobs.commit(jobId);
+  }
+  return { jobs, states };
+}
+
+// The payment evidence and Deliverable CREATEs the node took for `jobId`.
+const paidWrites = (world, jobId) => {
+  const addresses = world.node.broadcasts.map((tx) => tx.content?.data?.[1]?.metadata?.logicalAddress);
+  return { evidence: addresses.filter((address) => address?.startsWith(`dacs4:payment:${jobId}:`)).length, deliverable: addresses.filter((address) => address === `dacs4:deliverable:${jobId}`).length };
+};
+// The records of `jobId`'s lane of seller effect signatures.
+const effectRecords = (world, jobId) => readdirSync(join(world.dataDirectory, 'effects', `job-${jobId}`)).length;
+const SETTLEMENT_COLLISION = { status: 200, body: { status: 'indeterminate', reason: 'settlement-collision' } };
+// How long a claim that found the settlement held is watched for an answer; one that binds without waiting is answered well inside it.
+const GATE_WAIT_MS = 2_000;
+// The settlement wait taken out of a package copy: a claim that finds the settlement held binds at once.
+const WITHOUT_SETTLEMENT_WAIT = { file: 'src/dacs/signing-gate-bind.mjs', from: 'while (gates.has(settlementId)) await gates.get(settlementId);', to: '' };
+
+// Job 1 pays and the answer of its Deliverable submission is held, so job 1 keeps the settlement's signing gate past its final
+// signing check; job 2, bound to the same Agreement terms, then pays with job 1's transfer. Then one restart.
+async function settlementCollision(t, { changes = [] } = {}) {
+  const world = await startChildWorld(t), { kit } = packageCopy(t, { endpoint: world.https.endpoint, changes });
+  const [first, second] = CHILD_JOBS, child = runStartChild(world, { kit, hold: 'delivery' });
+  const { jobs, states: [firstJob] } = await committedJobs(world, child, CHILD_JOBS);
+  const secondRecords = effectRecords(world, second);
+  const paying = jobs.pay(first);
+  paying.catch(() => {});
+  assert.equal((await child.recorded('deliveryHeld'))?.address, `dacs4:deliverable:${first}`, 'job 1 sent its Deliverable and still holds the signing gate');
+  let answered = null;
+  const contesting = jobs.pay(second, { txHash: firstJob.txHash }).then((answer) => { answered = answer; return answer; });
+  contesting.catch(() => {});
+  assert.ok(await child.recorded('settlementWait'), 'job 2\'s claim found the settlement held by job 1\'s signing gate');
+  await delay(GATE_WAIT_MS);
+  assert.equal(answered, null, 'job 2\'s claim waits while job 1 holds the signing gate');
+  assert.deepEqual(paidWrites(world, second), { evidence: 0, deliverable: 0 }, 'no evidence or delivery for job 2 while job 1 holds the gate');
+  child.signal('SIGUSR2');
+  await paying;
+  assert.deepEqual(await contesting, SETTLEMENT_COLLISION, 'once the gate opened, job 2\'s claim bound and found the collision');
+  child.signal('SIGTERM');
+  assert.deepEqual(await child.exited, EXITED_CLEANLY);
+
+  const next = runStartChild(world, { kit });
+  await next.host();
+  assert.deepEqual(await jobs.pay(second, { txHash: firstJob.txHash }), SETTLEMENT_COLLISION, 'after restart the collision is kept: job 2 has no credit');
+  const repeated = await jobs.pay(first, { txHash: firstJob.txHash });
+  assert.deepEqual([repeated.status, repeated.body.error], [503, 'seller_effect_pending'], 'job 1\'s retry is held out, not delivered again');
+  assert.deepEqual([paidWrites(world, first), paidWrites(world, second)], [{ evidence: 1, deliverable: 1 }, { evidence: 0, deliverable: 0 }],
+    'the settlement has one evidence record and one delivery, both job 1\'s');
+  assert.equal(effectRecords(world, second), secondRecords, 'job 2 signed no evidence');
+  next.signal('SIGTERM');
+  assert.deepEqual(await next.exited, EXITED_CLEANLY);
+}
+
+test('a second admissible job binding the same settlement while the first job\'s delivery signing gate is closing waits atomically, and after restart the collision is kept with no second credit, evidence or delivery', { timeout: START_DRAIN_DEADLINE_MS * 5 }, async (t) => {
+  await Promise.all([
+    settlementCollision(t),
+    // Without the settlement wait, job 2's claim binds while job 1 holds the gate, and this row fails.
+    assert.rejects(settlementCollision(t, { changes: [WITHOUT_SETTLEMENT_WAIT] }), { message: /^job 2's claim waits while job 1 holds the signing gate/ }),
+  ]);
+});
+
