@@ -77,7 +77,7 @@ async function createWorld(t, { onSigned } = {}) {
   let switched = false;
   w.switchConnection = (on = true) => { switched = on; };
   const currentLocal = () => (switched ? { ...world.stages.local(), connectionId: 'TEST-other-connection' } : world.stages.local());
-  w.boundary = ({ clock = manualClock(), stopped = async () => false } = {}) => createEffectBoundary({ stopped, binding: world.stages.binding,
+  w.boundary = ({ clock = manualClock(), stopped = async () => false } = {}) => createEffectBoundary({ assertLocalEffectAdmission: () => {}, stopped, binding: world.stages.binding,
     currentLocal, feeCeilingOs: FEE_CEILING_OS, history: createEffectHistory({ dataDirectory: world.directory }), clock,
     suspensions: createOperationSuspensions({ dataDirectory: world.directory, now: Date.now }) });
   w.runCreate = (effectBoundary, { stopped = async () => false } = {}) => createSellerCreatePass({ effectBoundary, session: w.session, stopped, feeCeilingOs: FEE_CEILING_OS,
@@ -184,7 +184,7 @@ async function assertCreateControl(w, runCreate, op = createOp()) {
 test('effectPassRemainingMs returns the kit pass\'s remaining milliseconds on the boundary\'s clock for the held capability of a live pass, 0 after the pass is released and for any other value, and never throws; createSellerCreatePass refuses a boundary createEffectBoundary did not make', async (t) => {
   const world = await walletSessionWorld(t);
   const clock = manualClock();
-  const boundary = createEffectBoundary({ stopped: async () => false, binding: world.stages.binding, currentLocal: world.stages.local, feeCeilingOs: FEE_CEILING_OS,
+  const boundary = createEffectBoundary({ assertLocalEffectAdmission: () => {}, stopped: async () => false, binding: world.stages.binding, currentLocal: world.stages.local, feeCeilingOs: FEE_CEILING_OS,
     history: createEffectHistory({ dataDirectory: world.directory }), clock, suspensions: createOperationSuspensions({ dataDirectory: world.directory, now: Date.now }) });
   const op = { operationId: 'TEST-window', lane: 'seller-wallet', kind: 'seller-create', paidWrite: false, pinVersion: world.stages.binding.profile.pinVersion };
   let kept;
@@ -536,7 +536,7 @@ const refusedRecords = (sellerClaim) => [
 ];
 // A copy of the stages' real binding that carries `record`'s digest: bindTp1Profile never made it.
 const forgedBinding = (binding, record) => ({ ...structuredClone(binding), recordDigest: sha256Hex(canonicalize(record)) });
-const boundaryOver = (world, binding) => createEffectBoundary({ stopped: async () => false, binding, currentLocal: world.stages.local, feeCeilingOs: FEE_CEILING_OS,
+const boundaryOver = (world, binding) => createEffectBoundary({ assertLocalEffectAdmission: () => {}, stopped: async () => false, binding, currentLocal: world.stages.local, feeCeilingOs: FEE_CEILING_OS,
   history: createEffectHistory({ dataDirectory: world.directory }), clock: manualClock(), suspensions: createOperationSuspensions({ dataDirectory: world.directory, now: Date.now }) });
 
 test('bindTp1Profile refuses a mainnet-labelled record with tp1_identity_record_invalid, a self-approved record with tp1_identity_unapproved and an approved record whose chain identity is refused with tp1_identity_refused, each before its authority reader is called, so no binding exists', async (t) => {
@@ -556,7 +556,7 @@ test('the production port\'s finalize refuses a binding forged from each of the 
     const world = await walletSessionWorld(t, { countAuthority: true });
     const binding = forgedBinding(world.stages.binding, record), calls = world.node.calls.length;
     world.authorityReads = 0;
-    await assert.rejects(world.port.finalize({ binding, effectBoundary: boundaryOver(world, binding), stopped: async () => false, feeCeilingOs: FEE_CEILING_OS,
+    await assert.rejects(world.port.finalize({ binding, effectBoundary: boundaryOver(world, binding), stopped: async () => false, assertLocalEffectAdmission: () => {}, feeCeilingOs: FEE_CEILING_OS,
       stateLock: world.lock, dataDirectory: world.directory }), { code: 'tp1_binding_required' }, label);
     assert.deepEqual({ reads: world.authorityReads, nodeCalls: world.node.calls.length - calls, keyLoads: world.keyLoads, journals: world.issuanceJournals(), signatures: signatures.length },
       { reads: 0, nodeCalls: 0, keyLoads: 0, journals: [], signatures: 0 }, label);

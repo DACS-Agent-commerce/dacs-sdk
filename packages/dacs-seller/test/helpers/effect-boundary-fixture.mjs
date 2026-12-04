@@ -92,8 +92,9 @@ export async function ebWorld(t, { historyIo, suspensionIo } = {}) {
     sign: (bytes = SIGNED_BYTES) => () => { counts.signer += 1; trace.push('sign'); return bytes; },
     send: (answer = 'accepted') => (bytes) => { counts.transport += 1; trace.push('send'); sent.push(bytes); return answer; },
     op: (overrides = {}) => ({ operationId: 'op-1', lane: 'lane-1', kind: 'native-transaction', paidWrite: true, debitOs: '1000', approvalRef: null, k1Rev: null, pinVersion: binding.profile.pinVersion, ...overrides }),
-    /** A new boundary and history over the same data directory, as after a restart. */
-    build({ feeCeilingOs = FEE_CEILING_OS } = {}) {
+    stopped,
+    /** A new boundary and history over the same data directory, as after a restart; with `hostGate`, its stop check and hook (createHostEffectGate over `stopped`). */
+    build({ feeCeilingOs = FEE_CEILING_OS, hostGate = { stopCheck: stopped, assertLocalEffectAdmission: () => {} } } = {}) {
       const realHistory = createEffectHistory({ dataDirectory, io: historyIo });
       const history = { ...realHistory, append: async (lane, record) => {
         trace.push(`append:${record.state}`);
@@ -101,7 +102,8 @@ export async function ebWorld(t, { historyIo, suspensionIo } = {}) {
         return realHistory.append(lane, record);
       } };
       const suspensions = createOperationSuspensions({ dataDirectory, now: () => SUSPENSION_TIME + clock.now(), io: suspensionIo });
-      const boundary = createEffectBoundary({ stopped, binding, currentLocal: () => ({ ...control.local }), feeCeilingOs, history, clock, suspensions });
+      const boundary = createEffectBoundary({ stopped: hostGate.stopCheck, binding, currentLocal: () => ({ ...control.local }), assertLocalEffectAdmission: hostGate.assertLocalEffectAdmission,
+        feeCeilingOs, history, clock, suspensions });
       return { boundary, history: realHistory, suspensions };
     },
   };

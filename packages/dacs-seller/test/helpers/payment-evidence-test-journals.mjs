@@ -45,7 +45,7 @@ export function journalOverAdapter(world, { path = join(world.directory, PAYMENT
 export function journalOverPass(world, { readTimeoutMs, adapter = world.wallet.paymentEvidenceAdapter, stopped = () => false, approvalSignal, binding = world.admission.binding } = {}) {
   const effects = join(world.directory, 'effects');
   mkdirSync(effects, { recursive: true, mode: 0o700 });
-  const effectBoundary = createEffectBoundary({ stopped: () => false, binding, currentLocal: world.admission.currentLocal,
+  const effectBoundary = createEffectBoundary({ assertLocalEffectAdmission: () => {}, stopped: () => false, binding, currentLocal: world.admission.currentLocal,
     feeCeilingOs: finalization.feeCeilingOs, history: createEffectHistory({ dataDirectory: effects }), clock: MONOTONIC_CLOCK,
     suspensions: createOperationSuspensions({ dataDirectory: world.directory, now: () => T0 }) });
   const session = { effectPass: world.wallet.effectPass, runInEffectPass: world.wallet.runInEffectPass, acquireConnectionFence: () => world.owner.acquireConnectionFence() };

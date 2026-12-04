@@ -10,6 +10,7 @@ import { OperationError } from '../client-errors.mjs';
 import { assertPurchaseActionsAdmitted } from '../dacs/action-admission.mjs';
 import { registryOfWireWrapper } from '../dacs/keyless-brands.mjs';
 import { AUTHORITY_READ_DEADLINE_MS } from '../public-admission.mjs';
+import { notSentRefusal, wasNotSent } from './not-sent-refusal.mjs';
 
 const UINT = /^(0|[1-9][0-9]*)$/;
 const OPERATION_KINDS = new Set(['native', 'confirm', 'create', 'wire', 'signature']);
@@ -134,6 +135,9 @@ function createKeyedQueue() {
  * missing: `binding` (from bindTp1Profile), `currentLocal()`, `stopped()` (called with no
  * arguments; returns a boolean or a promise), the dispatch `history` and the actor `fence`. `feeCeilingOs` (decimal OS,
  * no default) is needed by a paid write and refuses `fee_ceiling_required` without it.
+ * The optional `assertLocalEffectAdmission()` is a seller host's synchronous local admission, which throws to refuse: it is
+ * called before and right after each awaited stop check and last in the synchronous checks before every effect, and its
+ * error passes through unchanged (a TypeError when it is given and is not a function).
  * `clock` is `{ now, setTimer, clearTimer }`, monotonic by default. An operation
  * carrying an `approvalRef` `{ rev }` needs a synchronous `currentApproval(approvalRef)`
  * that returns `{ rev, open, approved? }`; one carrying `k1Rev` needs a synchronous
@@ -177,7 +181,8 @@ function createKeyedQueue() {
  *   them, then calls `final(check, effect)` and returns what it returns: `final` awaits the stop check,
  *   runs the admission, fee, connection and revision checks and `check()` synchronously, and calls
  *   `effect()` in that same run. A refusal there (nothing was transmitted) records `<stage>-withheld`
- *   with its cause, where any other failure of `send` records `<stage>-unknown`.
+ *   with its cause, and so does a failure whose cause chain holds a refusal marked not sent (markNotSent:
+ *   the host's local admission refused in a gate before the transport was invoked); any other failure of `send` records `<stage>-unknown`.
  *   `confirmedDebitOs` (decimal OS, or `null` for a debit that could not be read) replaces the
  *   artifact's own `debitOs` in the fee check only, so `null` refuses `write-fee-cap`; the records
  *   keep the artifact's own fields. After `send` returns, `material(result)` (optional, called once)
@@ -220,8 +225,10 @@ function createKeyedQueue() {
  * - `replaceConnection(replace)`: the fence's connection replacement; rejects the
  *   fence's own release error if release fails after a successful replacement.
  */
-export function createEffectBoundary({ binding, currentLocal, stopped, feeCeilingOs, history, fence, clock = systemClock, currentApproval, currentRevision, replayPolicy, keylessRegistry } = {}) {
+export function createEffectBoundary({ binding, currentLocal, stopped, feeCeilingOs, history, fence, clock = systemClock, currentApproval, currentRevision, replayPolicy, keylessRegistry,
+  assertLocalEffectAdmission = () => {} } = {}) {
   requireSources({ binding, currentLocal, stopped, history, fence, clock });
+  if (typeof assertLocalEffectAdmission !== 'function') throw new TypeError('assertLocalEffectAdmission must be a function');
   const operations = new AsyncLocalStorage();
   // The history key of a signed record includes the artifact hash, so the store cannot
   // tell two different signatures of one operation apart. Signing is queued per
@@ -240,12 +247,15 @@ export function createEffectBoundary({ binding, currentLocal, stopped, feeCeilin
     assertNotStopped(isStopped);
   }
 
+  // The local admission runs before the stop check and again once its answer arrives, outside stop_check_failed.
   async function checkStop(read) {
     if (keylessRegistry) return checkStopNow();
+    assertLocalEffectAdmission();
     let isStopped;
     try { isStopped = await read(() => stopped(), 'stop_check_timeout'); } catch (cause) {
       throw cause?.code === 'stop_check_timeout' ? cause : refusal('stop_check_failed', cause);
     }
+    assertLocalEffectAdmission();
     assertNotStopped(isStopped);
   }
 
@@ -302,7 +312,7 @@ export function createEffectBoundary({ binding, currentLocal, stopped, feeCeilin
     await checkStop(read);
   }
 
-  // The synchronous half, run right before the effect: nothing may await between the two.
+  // The synchronous half, run right before the effect: nothing may await between the two. The host's local admission is last.
   function gate(frame, operation) {
     assertPurchaseActionsAdmitted();
     if (keylessRegistry) checkStopNow();
@@ -312,6 +322,7 @@ export function createEffectBoundary({ binding, currentLocal, stopped, feeCeilin
       const revision = currentRevision?.(operation.operationId);
       if (revision === undefined || isThenable(revision) || revision !== operation.k1Rev) throw refusal('context_admission_closed');
     }
+    assertLocalEffectAdmission();
   }
 
   // One pass under the operation's fence capability, its own or the enclosing operation's. `checked` is the operation the
@@ -531,8 +542,9 @@ export function createEffectBoundary({ binding, currentLocal, stopped, feeCeilin
       try {
         result = await send(bytes, finalCheck(frame, read, feeView(operation, confirmedDebitOs), refused));
       } catch (cause) {
-        if (refused.cause === undefined) await recordUnknown(cause);
-        else await persist({ ...operation, passId, state: `${stage}-withheld`, cause: failureCode(refused.cause) }).catch(() => {});
+        // Withheld when this boundary's last check refused, or when the host's admission in a gate further down refused before its transport was invoked.
+        if (refused.cause === undefined && !wasNotSent(cause)) await recordUnknown(cause);
+        else await persist({ ...operation, passId, state: `${stage}-withheld`, cause: failureCode(refused.cause ?? notSentRefusal(cause)) }).catch(() => {});
         throw cause;
       }
       const acknowledged = material ? material(result) : {};

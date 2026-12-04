@@ -130,6 +130,8 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
   // Discovery signs only through the read-only role, which enforces the guard for a ready document itself.
   'src/discovery-document.mjs': { effect: {}, pure: ['createDiscoveryPublisher'] },
   'src/host-connections.mjs': { effect: {}, pure: ['trackConnections'] },
+  // The gate only refuses, and signs or sends nothing.
+  'src/host-effect-gate.mjs': { effect: {}, pure: ['createHostEffectGate'] },
   'src/host.mjs': { effect: { startSellerHost: ['startSellerHost'] }, pure: [] },
   'src/journal-directory-state.mjs': { effect: {}, pure: ['wireJournalState'] },
   'src/kill-switch.mjs': { effect: {}, pure: ['createStopCheck', 'killState', 'readStopPredicate'] },
@@ -225,6 +227,7 @@ export const RETURNED_CLASSIFICATION = Object.freeze({
   'src/dacs/seller-context-route.mjs#createSellerContextRecords': { role: [], effect: {}, pure: ['completedScope', 'exactRequest', 'retainedBody'] },
   'src/kill-switch.mjs#createStopCheck': { role: [], effect: {}, pure: ['()'] },
   'src/readiness.mjs#createHostReadiness': { role: [], effect: {}, pure: ['current'] },
+  'src/host-effect-gate.mjs#createHostEffectGate': { role: [], effect: {}, pure: ['assertLocalEffectAdmission', 'close', 'stopCheck'] },
   // `journal` is the journal's data handle; only `current` is a function.
   'src/journal-directory-state.mjs#wireJournalState': { role: [], effect: {}, pure: ['current'] },
   // A ready document is signed only through the read-only role; times() and close() sign nothing.

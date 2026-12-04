@@ -561,3 +561,45 @@ test("a Demos whose crypto cannot be put behind the class accessor (a non-config
     assert.deepEqual(signs, [], `${name}: no inner signature`);
   }
 });
+
+test("the host's local admission refuses a request before it is marked dispatched: not_dispatched for a request whose attempt sent nothing, dispatched_no_ack only after the node was already sent a request of its attempt, and nothing is sent after the refusal", async t => {
+  const hostClosed = () => Object.assign(new Error('TEST the host closed'), { code: 'seller_stopped', reason: 'host-closed' });
+  // Runs one signature, confirmation and broadcast; the host's admission refuses at its first call once `refuseWhen(node)` holds.
+  const run = async refuseWhen => {
+    let w, seen = null;
+    w = await qualifiedWorld(t, () => {}, { assertLocalEffectAdmission: () => { if (seen === null && refuseWhen(w.node)) { seen = w.node.calls.length; throw hostClosed(); } } });
+    const result = await (await openPass(w)).run(() => w.send());
+    return { w, result, seen, stage: causesOf(w, result).find(error => error.stage)?.stage };
+  };
+  const control = await run(() => false);
+  assert.equal(control.result.success, true, 'the control signs and sends');
+  const buyer = await gateWorld(t, { seller: false });
+  assert.equal((await (await openPass(buyer)).run(() => buyer.send())).success, true, 'the buyer composition, which has no host admission, sends as before');
+  const afterFirstRead = await run(node => node.calls.length === 1);
+  const afterTenReads = await run(node => node.calls.length === 10);
+  for (const [name, refused] of [['after the first node request', afterFirstRead], ['after the tenth node request', afterTenReads]]) {
+    assert.notEqual(refused.result.success, true, name);
+    assert.ok(refused.seen !== null, `${name}: the host's admission refused`);
+    assert.ok(causesOf(refused.w, refused.result).some(error => error.reason === 'host-closed'), `${name}: the refusal carries the host-closed reason`);
+    assert.equal(refused.w.node.calls.length, refused.seen, `${name}: no node request after the refusal`);
+  }
+  assert.equal(afterFirstRead.stage, 'not_dispatched', 'a request refused before its attempt sent anything is not dispatched');
+  assert.equal(afterTenReads.stage, 'dispatched_no_ack', 'a request refused after the node was sent a request of its attempt is dispatched without an acknowledgement');
+});
+
+test("only the host's local admission finishes a refused broadcast withheld: a qualify or final stop refusal at the broadcast, in a seller or a buyer composition, leaves the lane at its dispatch intent, and the host's refusal at the same point finishes it withheld", async t => {
+  const refuseAtBroadcast = ({ phase }) => { if (phase === 'broadcastTx') throw sentinel(); };
+  const laneAfter = async (w, pass) => {
+    await (await openPass(w, { pass })).run(() => w.send());
+    assert.equal(w.node.broadcasts.length, 0, 'nothing is transmitted');
+    const { stage, failure } = await w.lane();
+    return [stage, failure];
+  };
+  const unknown = ['broadcast-started', undefined];
+  assert.deepEqual(await laneAfter(await qualifiedWorld(t, phase => { if (phase === 'broadcastTx') throw sentinel(); })), unknown, 'a seller qualify refusal');
+  assert.deepEqual(await laneAfter(await qualifiedWorld(t), { finalStop: refuseAtBroadcast }), unknown, 'a seller final stop refusal');
+  assert.deepEqual(await laneAfter(await gateWorld(t, { seller: false }), { finalStop: refuseAtBroadcast }), unknown, 'a buyer final stop refusal');
+  let hostClosed = false;
+  const host = await qualifiedWorld(t, () => {}, { assertLocalEffectAdmission: () => { if (hostClosed) throw Object.assign(new Error('TEST the host closed'), { code: 'seller_stopped', reason: 'host-closed' }); } });
+  assert.deepEqual(await laneAfter(host, { finalStop: ({ phase }) => { if (phase === 'broadcastTx') hostClosed = true; } }), ['failed', { withheld: true }], 'the host refusal');
+});

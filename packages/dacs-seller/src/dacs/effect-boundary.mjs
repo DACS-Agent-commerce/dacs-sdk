@@ -6,6 +6,7 @@
 import { createHash } from 'node:crypto';
 import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
 import { WireError, assertTp1Binding } from '@kynesyslabs/dacs/wire';
+import { HOST_CLOSED } from '../host-effect-gate.mjs';
 import { assertKitOperationAdmitted } from '../kit-operation-guard.mjs';
 import { sellerDiagnostic } from '../seller-diagnostics.mjs';
 import { MAX_SUSPENSION_RECORDS, SUSPENSION_CAUSES, isOperationId, resumeHashOf } from './operation-suspension.mjs';
@@ -157,9 +158,10 @@ function assertStage(stage) {
 }
 
 /**
- * Builds the kit's effect boundary over `{ stopped, binding, currentLocal, feeCeilingOs, history, clock, suspensions }`:
+ * Builds the kit's effect boundary over `{ stopped, binding, currentLocal, assertLocalEffectAdmission, feeCeilingOs, history, clock, suspensions }`:
  * `stopped()` the required stop check (boolean or promise of one), `binding` from bindTp1Profile,
- * `currentLocal()` the actor's connection, `feeCeilingOs` the per-write ceiling in OS (decimal string or
+ * `currentLocal()` the actor's connection, `assertLocalEffectAdmission()` the host's required synchronous admission (it throws to refuse,
+ * unchanged; called around every stop check's await and with no await before every signer and transport call), `feeCeilingOs` the per-write ceiling in OS (decimal string or
  * bigint; null refuses paid writes with fee_ceiling_required), `history` a createEffectHistory(), `clock`
  * `{ now(), after(ms, callback) -> cancel }` on a monotonic source. The kit guard is read at every check.
  * Throws TypeError for a missing or malformed input. An `op` is `{ operationId, lane, kind, paidWrite,
@@ -202,8 +204,8 @@ function assertStage(stage) {
  *   free, or logged once when the pending stops are at their bound. A graceful close (the shutdown flag, no KILL) records nothing.
  *   Returns nothing and starts no pass. Throws `eb_operation_invalid` for an operation id or cause the boundary refuses.
  */
-export function createEffectBoundary({ stopped, binding, currentLocal, feeCeilingOs = null, history, clock, suspensions }) {
-  for (const [name, value] of Object.entries({ stopped, currentLocal })) if (typeof value !== 'function') throw new TypeError(`${name} must be a function`);
+export function createEffectBoundary({ stopped, binding, currentLocal, assertLocalEffectAdmission, feeCeilingOs = null, history, clock, suspensions }) {
+  for (const [name, value] of Object.entries({ stopped, currentLocal, assertLocalEffectAdmission })) if (typeof value !== 'function') throw new TypeError(`${name} must be a function`);
   if (binding?.profile?.pinVersion === undefined || typeof binding.localDigest !== 'string') throw new TypeError('binding must come from bindTp1Profile');
   if (typeof history?.read !== 'function' || typeof history?.append !== 'function') throw new TypeError('history must be a createEffectHistory()');
   if (typeof clock?.now !== 'function' || typeof clock?.after !== 'function') throw new TypeError('clock must have now() and after()');
@@ -223,9 +225,12 @@ export function createEffectBoundary({ stopped, binding, currentLocal, feeCeilin
     try { return currentLocal(); } catch (cause) { throw connectionUnreadable(cause); }
   };
 
+  // The local admission runs before the stop check and again once its answer or timeout arrives, outside stop_check_failed.
   async function checkNotStopped(deadline) {
+    assertLocalEffectAdmission();
     let outcome;
     try { outcome = await within(clock, deadline, stopped); } catch (cause) { throw refuse('stop_check_failed', undefined, cause, NOT_STOPPED_STATUS); }
+    assertLocalEffectAdmission();
     if (outcome.timedOut) throw refuse('stop_check_timeout', undefined, timeoutCause(EFFECT_READ_DEADLINE_MS), NOT_STOPPED_STATUS);
     if (typeof outcome.value !== 'boolean') throw refuse('stop_check_invalid', `the stop check answered ${typeof outcome.value}`, undefined, NOT_STOPPED_STATUS);
     if (outcome.value) throw refuse('seller_stopped', undefined, undefined, NOT_STOPPED_STATUS);
@@ -263,14 +268,16 @@ export function createEffectBoundary({ stopped, binding, currentLocal, feeCeilin
 
   // The stop code on `error`'s cause chain to record for `op` at `boundary`, or null: none, the consult's own refusal, a timeout
   // of a check whose window other work had spent (all but EB2), an id the boundary refuses, or an error already handled.
-  // A stop answered by the check that `stopped.shutdownOnly()` calls a graceful close (the shutdown flag, no KILL) is not recorded,
-  // whichever way it is observed; a failed, timed-out or invalid check, or a guard switched off, is.
+  // A refusal that carries the host's graceful-close reason records no suspension. Nor does a stop answered by the check that
+  // `stopped.shutdownOnly()` calls a graceful close (the shutdown flag, no KILL), whichever way it is observed; a failed, timed-out
+  // or invalid check, or a guard switched off, is recorded.
   const gracefulClose = (code) => ['seller_stopped', 'writes_stopped'].includes(code) && stopped.shutdownOnly?.() === true;
   function observedStop(op, boundary, error) {
     const chain = [];
     for (let link = error; link !== null && typeof link === 'object' && chain.length < MAX_STOP_CAUSE_DEPTH; link = link.cause) chain.push(link);
     const stop = chain.find((link) => SUSPENSION_CAUSES.includes(link.code));
-    if (stop === undefined || chain.some((link) => handledStops.has(link)) || !isOperationId(op?.operationId)
+    if (stop === undefined || chain.some((link) => Object.hasOwn(link, 'reason') && link.reason === HOST_CLOSED)
+      || chain.some((link) => handledStops.has(link)) || !isOperationId(op?.operationId)
       || stop.cause === OPERATION_SUSPENDED || (stop.code === 'stop_check_timeout' && boundary !== 'EB2')) return null;
     if (gracefulClose(stop.code)) return null;
     for (const link of chain) handledStops.add(link);
@@ -392,13 +399,15 @@ export function createEffectBoundary({ stopped, binding, currentLocal, feeCeilin
     if (digest !== binding.localDigest || digest !== pass.digest || generation !== pass.generation) throw refuse('tp1_local_binding_changed', 'the connection changed during the pass');
   }
 
-  // The synchronous tail of EB5r and EB8f (approval hold, connection, K1 revision, current authorization): nothing awaits between it and the signer or the transmission.
+  // The synchronous tail of EB5r and EB8f (approval hold, connection, K1 revision, current authorization, the host's local
+  // admission): nothing awaits between it and the signer or the transmission.
   function recheckNow(pass, op) {
     assertAdmitted();
     checkApproval(op, pass.approvalRevision);
     checkLocal(pass);
     if (op.k1Rev != null && op.k1Rev.current() !== op.k1Rev.expected) throw refuse('context_admission_closed', 'the K1 revision moved');
     assertCurrentAuthorization(pass.context);
+    assertLocalEffectAdmission();
   }
 
   function livePass(capability) {
@@ -487,6 +496,8 @@ export function createEffectBoundary({ stopped, binding, currentLocal, feeCeilin
       await checkBinding(deadline);
       checkApproval(op, pass.approvalRevision);
       checkLocal(pass);
+      // The last check before the signature is returned, after the binding read's await.
+      assertLocalEffectAdmission();
     } catch (refusal) {
       // Recorded before the signed-held append, whose own failure would hide the stop behind an I/O cause.
       await noteStop(op, 'EB5r', refusal);

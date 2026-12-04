@@ -66,7 +66,7 @@ export function testEffectBoundary({ stopped = () => false, dataDirectory = null
     histories.push(dataDirectory);
   }
   mkdirSync(dataDirectory, { recursive: true, mode: 0o700 });
-  const effectBoundary = createEffectBoundary({ stopped, binding, currentLocal, feeCeilingOs: String(WRITE_FEE_CEILING_OS), history: createEffectHistory({ dataDirectory }), clock,
+  const effectBoundary = createEffectBoundary({ assertLocalEffectAdmission: () => {}, stopped, binding, currentLocal, feeCeilingOs: String(WRITE_FEE_CEILING_OS), history: createEffectHistory({ dataDirectory }), clock,
     suspensions: createOperationSuspensions({ dataDirectory, now: () => Date.now() }) });
   return { effectBoundary, dataDirectory };
 }

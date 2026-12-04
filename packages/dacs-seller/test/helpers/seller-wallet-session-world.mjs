@@ -89,7 +89,8 @@ export async function portOptions(node, loadKeyRecord, overrides = {}) {
  * host's stages over it and takes the seller state lock. Resolves the world:
  * - `port`, `stages`, `node`, `directory`, `stateLock` (the lock the host passes), `signer`;
  * - `returnedKeys`: every value `loadKeyRecord` returned, and `keyLoads`: how often it was called;
- * - `finalize()`: the host's `stages.finalize({ dataDirectory, stopped, stateLock })`, whose finalized session it keeps as `world.session`;
+ * - `finalize(stop, gateInputs)`: the host's `stages.finalize({ dataDirectory, stopped, stopCheck, assertLocalEffectAdmission, stateLock })`,
+ *   whose finalized session it keeps as `world.session`; `hostGate` (a createHostEffectGate) supplies the two gate inputs when given;
  * - `issuanceJournals()`: the issuance journals present in the directory; `executeStages()`: the node's execute stages so far.
  * Seams: `keyBytes()` is what `loadKeyRecord` returns (or throws); with `gateKeyLoad` it waits for `world.releaseKeyLoad()` and
  * `world.keyLoadStarted` resolves when it is called; with `closeInsideWalletBuild` the lock's `held()` closes the port on its first
@@ -112,7 +113,7 @@ export async function portOptions(node, loadKeyRecord, overrides = {}) {
  */
 export async function walletSessionWorld(t, { directory = privateDataDirectory(t), node = replayNode(), keyBytes = () => keyRecordBytes(), gateKeyLoad = false,
   closeInsideWalletBuild = false, nodeScript = null, options = {}, createPort = createSellerWalletSession, countAuthority = false, stopped = () => false,
-  approve = undefined, trace = false, manualOperator = null } = {}) {
+  approve = undefined, trace = false, manualOperator = null, hostGate = null } = {}) {
   setPurchaseAdmission('testnet-tp1');
   const world = { node, directory, returnedKeys: [], keyLoads: 0, stopped, trace: null, ledgerLines: () => approvalLedgerLines(directory) };
   if (manualOperator !== null) {
@@ -164,10 +165,12 @@ export async function walletSessionWorld(t, { directory = privateDataDirectory(t
     if (keyReturned && !closedInBuild) { closedInBuild = true; world.port.close(); }
     return lock.held();
   } };
-  // The stop check is synchronous: the session's payment-evidence adapter reads it before each approval ask.
-  world.finalize = async (stop = world.stopped) => {
-    const finalized = await world.stages.finalize({ dataDirectory: directory, stopped: world.trace ? world.trace.wrapStop(stop) : stop, stateLock: world.stateLock,
-      now: Date.now });
+  // The stop check is synchronous: the session's payment-evidence adapter reads it before each approval ask. The boundary's stop
+  // check and local admission are `gateInputs` (the world's `hostGate` by default), or that stop check and an open hook.
+  world.finalize = async (stop = world.stopped, gateInputs = hostGate) => {
+    const stopped = world.trace ? world.trace.wrapStop(stop) : stop;
+    const { stopCheck, assertLocalEffectAdmission } = gateInputs ?? { stopCheck: stopped, assertLocalEffectAdmission: () => {} };
+    const finalized = await world.stages.finalize({ dataDirectory: directory, stopped, stopCheck, assertLocalEffectAdmission, stateLock: world.stateLock, now: Date.now });
     world.session = finalized.session;
     return finalized;
   };

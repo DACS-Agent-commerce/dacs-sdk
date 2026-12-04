@@ -105,6 +105,7 @@ import { isSellerWalletSession } from './devnet-demo/seller-wallet-session.mjs';
 import { createStopCheck, killState } from './kill-switch.mjs';
 import { acquireSellerStateLock } from './devnet-demo/seller-state-lock.mjs';
 import { trackConnections } from './host-connections.mjs';
+import { createHostEffectGate } from './host-effect-gate.mjs';
 import { wireJournalState } from './journal-directory-state.mjs';
 import { assertKitOperationAdmitted, kitOperationAdmitted } from './kit-operation-guard.mjs';
 import { createPublicRoutes } from './public-routes.mjs';
@@ -311,7 +312,8 @@ function admitListener(listener, listing) {
   return { ...admitted, tls: { cert: listener.tls.cert, key: listener.tls.key } };
 }
 
-// Resolves once the host listens: { url, publicOrigin, listingPin, seller, timeouts, close() }.
+// Resolves once the host listens: { url, publicOrigin, listingPin, seller, timeouts, close() }. Once close() has let its requests
+// settle, every effect the host's boundary and wallet check refuses `seller_stopped` with `reason` 'host-closed'.
 // `url` is the local listener's address (http in proxy mode, https in tls mode) and
 // `publicOrigin` the origin the Listing advertises.
 // It takes two options, `{ dataDirectory, buildCapabilities }`, and starts in this order: the kit's operation guard, the Node
@@ -377,6 +379,8 @@ export async function startSellerHost(options) {
   const shutdown = new AbortController();
   // Set first by close() and by a failed start: the host drains and takes no new purchase.
   let stopping = false;
+  // The effect gate the host's boundary and wallet check last before every signer and transport call; close() closes it.
+  const gate = createHostEffectGate(isStopped);
   // One live process owns the state for its lifetime (this one too, for a second start); taken before the capability factory
   // runs or any state is opened, and released after all of it. A refused lock runs no factory and leaves nothing to close.
   const lock = await acquireSellerStateLock(dataDirectory);
@@ -457,7 +461,8 @@ export async function startSellerHost(options) {
     // Stages four and five: the effect history, the host's one effect boundary and the finalized wallet session, under the lock.
     // The stages close the finalized session; the host reads its payment-evidence members for the production port and hands it to
     // the afterFinalize hook, when there is one.
-    const { effectBoundary, session } = await stages.finalize({ dataDirectory, stopped: isStopped, stateLock: lock, now });
+    const { effectBoundary, session } = await stages.finalize({ dataDirectory, stopped: isStopped, stopCheck: gate.stopCheck,
+      assertLocalEffectAdmission: gate.assertLocalEffectAdmission, stateLock: lock, now });
     // The afterFinalize hook runs once here, under the lock and before any store of the host's own, with the finalized session, the
     // binding, an identity observer over the port's connection reader and the factory's lease. What it registers closes before
     // the wallet session. Its result supplies the session capabilities.
@@ -644,8 +649,8 @@ export async function startSellerHost(options) {
     // while the listener keeps serving: a retained context or purchase stage
     // still reaches its outcome while dispatched work holds the serving window
     // open (at most one request deadline; an idle host closes at once). Then
-    // it stops accepting, waits for the requests in progress, stops the
-    // provider work, the sweep and the readbacks and waits for them, and
+    // it stops accepting, waits for the requests in progress, closes the
+    // effect gate, stops the provider work, the sweep and the readbacks and waits for them, and
     // closes the listener, the discovery publisher, the agent, the store and
     // the wallet session, newest first, before it releases the state lock. A
     // context step already admitted runs to its own outcome or deadline. With
@@ -669,6 +674,8 @@ export async function startSellerHost(options) {
       // already answered uncertain, so this wait stays bounded. No request
       // is tracked once the gate is closed.
       await ownership.settled();
+      // The requests settled with their real outcomes; from here every effect is refused host-closed, before the host's own work stops.
+      gate.close();
       // A failure here is the host-work closer's own, which release() reports with the lock kept.
       await stopHostWork().catch(() => {});
       await ownership.release();

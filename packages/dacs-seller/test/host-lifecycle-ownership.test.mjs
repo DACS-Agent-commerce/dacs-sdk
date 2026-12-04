@@ -26,6 +26,9 @@ import { createOperatorBuyerAccess } from '../src/devnet-demo/buyer-access.mjs';
 import { SELLER_STATE_LOCK_FILE, acquireSellerStateLock } from '../src/devnet-demo/seller-state-lock.mjs';
 import { sellerRecordsPurchaseResolver } from '../src/devnet-demo/seller-purchase-source.mjs';
 import { trackConnections } from '../src/host-connections.mjs';
+import { HOST_CLOSED, createHostEffectGate } from '../src/host-effect-gate.mjs';
+import { createStopCheck } from '../src/kill-switch.mjs';
+import { ebWorld } from './helpers/effect-boundary-fixture.mjs';
 import { fixtureIdentityBundle } from './fixtures/listings.mjs';
 import { keyRecordBytes, replayNode } from './helpers/seller-node-wallet-world.mjs';
 import { createSellerWalletSession, portOptions } from './helpers/seller-wallet-session-world.mjs';
@@ -617,8 +620,11 @@ const storeRows = (f, sql, ...args) => {
   try { return db.prepare(sql).all(...args).map((row) => ({ ...row })); } finally { db.close(); }
 };
 
-/** A spied host whose session admission holds one job's first context until `release()`, keeping close()'s serving window open. */
-async function hostHoldingWork(t) {
+/**
+ * A spied host whose session admission holds one job's first context until `release()`, keeping close()'s serving window open.
+ * `members` replace members of the factory's result.
+ */
+async function hostHoldingWork(t, members = {}) {
   const heldJob = jobOf('held-work'), gate = deferred(), entered = deferred();
   t.after(() => gate.resolve());
   resetSpies();
@@ -627,7 +633,7 @@ async function hostHoldingWork(t) {
     if (query?.jobId === heldJob) { entered.resolve(); await gate.promise; }
     return sessionAdmission.admit(query);
   } };
-  const host = await f.start({ demDeliveryContext: f.config.demDeliveryContext, sessionAdmission: holding }), client = await f.buyerFor(host);
+  const host = await f.start({ demDeliveryContext: f.config.demDeliveryContext, sessionAdmission: holding, ...members }), client = await f.buyerFor(host);
   const wire = await wireBuyer({ buyer: { claim: buyer.claim, sign: buyer.signBytes }, seller: { claim: seller.claim, sign: seller.signBytes }, listingPin: host.listingPin, clock: () => NOW });
   const send = async (path, body, jobId, agreementHash) => client.post(path, await wire.signRequest(path, body, { jobId, agreementHash }));
   return { f, host, client, release: () => gate.resolve(),
@@ -1151,4 +1157,216 @@ test("a start killed inside afterFinalize, after the wallet session is finalized
   const host = await f.start();
   await host.close();
   assert.equal(lockPresent(f.dataDirectory), false);
+});
+
+// ---------------------------------------------------------------- the effect gate
+
+const hostClosed = (error) => error?.code === 'seller_stopped' && Object.hasOwn(error, 'reason') && error.reason === HOST_CLOSED;
+const statesOf = async (history, lane) => (await history.read(lane)).map((record) => record.state);
+
+/**
+ * An effect boundary world whose boundary takes a host gate over the world's stop check, as a factory builds one from the lease.
+ * `holdStop(n)` parks the pass's n-th stop check from now: `{ reached, answer(value) }`. `closeAfterStop(n)` closes the gate when the
+ * boundary clock's wait for the n-th stop check from now is cancelled, which happens once its answer arrived and before the pass
+ * continues. `rebuild()` is a restart: a new open gate and boundary over the same directory.
+ */
+async function gatedWorld(t) {
+  const e = await ebWorld(t), after = e.clock.after;
+  const w = { e, closeAt: null };
+  e.clock.after = (ms, callback) => {
+    const cancel = after(ms, callback);
+    return () => { cancel(); if (w.closeAt !== null && e.control.stops >= w.closeAt) { w.closeAt = null; w.hostGate.close(); } };
+  };
+  w.rebuild = () => { w.hostGate = createHostEffectGate(e.stopped); Object.assign(w, e.build({ hostGate: w.hostGate })); return w; };
+  w.op = (id, changes = {}) => e.op({ operationId: id, lane: `lane-${id}`, ...changes });
+  w.holdStop = (n) => {
+    const target = e.control.stops + n, reached = deferred(), held = deferred();
+    e.control.stopHook = (count) => { if (count !== target) return false; reached.resolve(); return held.promise; };
+    return { reached: reached.promise, answer: held.resolve };
+  };
+  w.closeAfterStop = (n) => { w.closeAt = e.control.stops + n; };
+  return w.rebuild();
+}
+
+test("the gate closing while the stop check's final answer is pending refuses at EB5r with no signature and at EB8f with dispatch-withheld and no transmission, including a retained-byte dispatch; the stop check's failure, timeout and non-boolean answers keep their own codes; the EB composition the host builds always carries the hook", async (t) => {
+  // EB5r: the pass's third stop check is the last one before the signer.
+  const s = await gatedWorld(t);
+  let hold = s.holdStop(3);
+  const signing = failureOf(s.boundary.pass(s.op('eb5r'), s.e.sign(), s.e.send()));
+  await hold.reached;
+  s.hostGate.close();
+  hold.answer(false);
+  assert.ok(hostClosed(await signing), 'EB5r refuses as host-closed');
+  assert.deepEqual([s.e.counts.signer, s.e.counts.transport], [0, 0], 'no signature at EB5r');
+
+  // EB8f: the fifth stop check is the dispatch's own, after the signed record and dispatch-started.
+  const d = await gatedWorld(t);
+  hold = d.holdStop(5);
+  const dispatching = failureOf(d.boundary.pass(d.op('eb8f', { kind: 'seller-create' }), d.e.sign(), d.e.send()));
+  await hold.reached;
+  d.hostGate.close();
+  hold.answer(false);
+  assert.ok(hostClosed(await dispatching), 'EB8f refuses as host-closed');
+  assert.deepEqual(await statesOf(d.history, 'lane-eb8f'), ['signed', 'dispatch-started', 'dispatch-withheld']);
+  assert.deepEqual([d.e.counts.signer, d.e.counts.transport], [1, 0], 'signed once, nothing sent');
+  // A retained-byte dispatch: a signature held at the post-sign stop check, then after a restart its kept bytes are dispatched with no
+  // new signature, and withheld when the gate closes while that dispatch's stop answer is pending.
+  const r = await gatedWorld(t);
+  hold = r.holdStop(4);
+  const heldSignature = failureOf(r.boundary.pass(r.op('retained', { kind: 'seller-create' }), r.e.sign(), r.e.send()));
+  await hold.reached;
+  r.hostGate.close();
+  hold.answer(false);
+  assert.ok(hostClosed(await heldSignature));
+  assert.deepEqual(await statesOf(r.history, 'lane-retained'), ['signed', 'signed-held']);
+  r.rebuild();
+  hold = r.holdStop(5);
+  const retained = failureOf(r.boundary.pass(r.op('retained', { kind: 'seller-create' }), r.e.sign(), r.e.send()));
+  await hold.reached;
+  r.hostGate.close();
+  hold.answer(false);
+  assert.ok(hostClosed(await retained), 'the retained-byte dispatch refuses as host-closed');
+  assert.deepEqual(await statesOf(r.history, 'lane-retained'), ['signed', 'signed-held', 'dispatch-started', 'dispatch-withheld']);
+  assert.deepEqual([r.e.counts.signer, r.e.counts.transport], [1, 0], 'no new signature and no transmission');
+
+  // With the gate open the stop check's own answers keep their codes.
+  const p = await gatedWorld(t);
+  p.e.control.stopHook = () => { throw new Error('TEST stop check failed'); };
+  await assert.rejects(p.boundary.pass(p.op('failed'), p.e.sign(), p.e.send()), { code: 'stop_check_failed' });
+  p.e.control.stopHook = () => 'yes';
+  await assert.rejects(p.boundary.pass(p.op('invalid'), p.e.sign(), p.e.send()), { code: 'stop_check_invalid' });
+  p.e.control.stopHook = () => new Promise(() => {});
+  const timing = failureOf(p.boundary.pass(p.op('timeout'), p.e.sign(), p.e.send()));
+  await flush();
+  await p.e.clock.advance(10_000);
+  assert.equal((await timing)?.code, 'stop_check_timeout');
+  // A read that timed out while the gate closed refuses as host-closed.
+  const q = await gatedWorld(t);
+  q.e.control.stopHook = () => new Promise(() => {});
+  const timedOutClosed = failureOf(q.boundary.pass(q.op('timeout-closed'), q.e.sign(), q.e.send()));
+  await flush();
+  q.hostGate.close();
+  await q.e.clock.advance(10_000);
+  assert.ok(hostClosed(await timedOutClosed), 'a timed-out read with the gate closed refuses as host-closed');
+  // A pass that starts after the close refuses before the stop check is asked.
+  const stops = q.e.control.stops;
+  await assert.rejects(q.boundary.pass(q.op('after-close'), q.e.sign(), q.e.send()), hostClosed);
+  assert.equal(q.e.control.stops, stops, 'the stop check was not asked');
+  assert.deepEqual([p.e.counts.signer + q.e.counts.signer, p.e.counts.transport + q.e.counts.transport], [0, 0]);
+  // The host's own boundary, read from the wallet-session double's finalize input, carries the host's hook.
+  const f = await spiedHostFixture(t), port = testWalletSession();
+  const host = await f.start({ walletSession: port.walletSession });
+  const { finalize: input } = port.events.find((event) => event.finalize !== undefined);
+  assert.equal(input.assertLocalEffectAdmission(), undefined, 'open while the host runs');
+  await host.close();
+  assert.throws(() => input.assertLocalEffectAdmission(), hostClosed, 'closed with the host');
+  let signed = 0;
+  const hostOp = { operationId: 'host-op', lane: 'host-lane', kind: 'seller-create', paidWrite: false, approvalRef: null, k1Rev: null, pinVersion: input.binding.profile.pinVersion };
+  await assert.rejects(input.effectBoundary.signPass(hostOp, () => { signed++; return new Uint8Array([1]); }), hostClosed);
+  assert.equal(signed, 0, 'the host\'s boundary signs nothing once closed');
+});
+
+test("the host's close closes the effect gate after its requests settled", async (t) => {
+  const port = testWalletSession(), h = await hostHoldingWork(t, { walletSession: port.walletSession });
+  const { finalize: input } = port.events.find((event) => event.finalize !== undefined);
+  const held = await h.hold();
+  let closed = false;
+  const closing = h.host.close().then(() => { closed = true; });
+  await flush();
+  assert.equal(closed, false, 'close waits for the held request');
+  assert.equal(input.assertLocalEffectAdmission(), undefined, 'the gate stays open while the held request runs');
+  h.release();
+  const answer = await held.answer;
+  assert.deepEqual(refusal(answer), NOT_READY, `the held request is answered with its real outcome, not host-closed: ${answer.text}`);
+  await closing;
+  assert.throws(() => input.assertLocalEffectAdmission(), hostClosed, 'closed once close() resolved');
+  let signed = 0;
+  const op = { operationId: 'after-close', lane: 'after-close', kind: 'seller-create', paidWrite: false, approvalRef: null, k1Rev: null, pinVersion: input.binding.profile.pinVersion };
+  await assert.rejects(input.effectBoundary.signPass(op, () => { signed++; return new Uint8Array([1]); }), hostClosed);
+  assert.equal(signed, 0, 'the host\'s boundary signs nothing once closed');
+});
+
+test('the gate closing after the final stop check resolved false and before the EB continuation runs is refused by the synchronous hook at EB5r and at EB8f: zero new signatures or transmissions after closure, and the retained evidence is signed-held or dispatch-withheld', async (t) => {
+  const s = await gatedWorld(t);
+  s.closeAfterStop(3);
+  await assert.rejects(s.boundary.pass(s.op('eb5r'), s.e.sign(), s.e.send()), hostClosed);
+  assert.deepEqual([s.e.counts.signer, s.e.counts.transport], [0, 0], 'no signature at EB5r');
+  assert.deepEqual(await statesOf(s.history, 'lane-eb5r'), [], 'nothing signed, nothing retained');
+  const d = await gatedWorld(t);
+  d.closeAfterStop(5);
+  await assert.rejects(d.boundary.pass(d.op('eb8f'), d.e.sign(), d.e.send()), hostClosed);
+  assert.deepEqual([d.e.counts.signer, d.e.counts.transport], [1, 0], 'signed before the close, never sent');
+  const records8f = await d.history.read('lane-eb8f');
+  assert.deepEqual(records8f.map((record) => record.state), ['signed', 'dispatch-started', 'dispatch-withheld']);
+  assert.equal(records8f.at(-1).cause.code, 'seller_stopped');
+});
+
+test('a close with a deadline while a pass waits at its stop check (EB2), at signing (EB5r) or at dispatch (EB8f) refuses it as host-closed with no suspension recorded, and after one restart the same operation completes once', async (t) => {
+  const w = await gatedWorld(t);
+  // The first, third and fifth stop checks of a pass: EB2 before the fence, EB5r before the signer, EB8f after dispatch-started.
+  for (const [id, n] of [['eb2', 1], ['eb5r', 3], ['eb8f', 5]]) {
+    w.rebuild();
+    const hold = w.holdStop(n);
+    const refused = failureOf(w.boundary.pass(w.op(id, { kind: 'seller-create' }), w.e.sign(), w.e.send()));
+    await hold.reached;
+    w.hostGate.close();
+    hold.answer(false);
+    assert.ok(hostClosed(await refused), `${id}: refused as host-closed`);
+    assert.equal(await w.suspensions.latest(id), null, `${id}: no suspension recorded`);
+  }
+  assert.equal((await statesOf(w.history, 'lane-eb8f')).at(-1), 'dispatch-withheld', 'the EB8f lane holds dispatch-withheld');
+  assert.deepEqual([w.e.counts.signer, w.e.counts.transport], [1, 0], 'only the EB8f pass signed, and nothing was sent');
+  // One restart: each operation completes once, with one signature and one transmission each.
+  w.rebuild();
+  w.e.control.stopHook = null;
+  for (const id of ['eb2', 'eb5r', 'eb8f']) await w.boundary.pass(w.op(id, { kind: 'seller-create' }), w.e.sign(), w.e.send());
+  assert.deepEqual([w.e.counts.signer, w.e.counts.transport], [3, 3], 'three operations, each signed once and sent once');
+  // KILL with the gate open records one suspension.
+  const stop = createStopCheck(w.e.dataDirectory);
+  w.e.control.stopHook = () => stop();
+  writeFileSync(join(w.e.dataDirectory, 'KILL'), '');
+  await assert.rejects(w.boundary.pass(w.op('killed'), w.e.sign(), w.e.send()), { code: 'seller_stopped' });
+  assert.equal((await w.suspensions.latest('killed'))?.state, 'suspended', 'KILL records its suspension');
+});
+
+test('a close during the post-sign binding read cannot return a signature', async (t) => {
+  const s = await gatedWorld(t), reached = deferred(), held = deferred();
+  let armed = false;
+  s.e.control.appendHook = (record) => { if (record.state === 'signed') armed = true; };
+  s.e.control.readHook = (n, scope, base) => {
+    if (!armed) return base(scope);
+    armed = false;
+    reached.resolve();
+    return held.promise.then(() => base(scope));
+  };
+  const signing = failureOf(s.boundary.signPass(s.op('post-sign'), s.e.sign()));
+  await reached.promise;
+  s.hostGate.close();
+  held.resolve();
+  const refusal = await signing;
+  assert.ok(hostClosed(refusal), `the pass refuses as host-closed, returning no signature: ${refusal}`);
+  const lane = await s.history.read('lane-post-sign');
+  assert.deepEqual(lane.map((record) => record.state), ['signed', 'signed-held'], 'the signature is durable and held');
+  assert.equal(lane[1].cause.code, 'seller_stopped');
+  assert.deepEqual([s.e.counts.signer, s.e.counts.transport], [1, 0], 'one signature, never sent');
+});
+
+test('a signature that returns after the gate closed is retained as signed-held or dispatch-withheld and never transmitted', async (t) => {
+  const s = await gatedWorld(t);
+  const signThenClose = () => { const bytes = s.e.sign()(); s.hostGate.close(); return bytes; };
+  await assert.rejects(s.boundary.pass(s.op('late-signer'), signThenClose, s.e.send()), hostClosed);
+  assert.deepEqual(await statesOf(s.history, 'lane-late-signer'), ['signed', 'signed-held']);
+  // A pass signed before the close whose dispatch runs after it: dispatch-withheld.
+  const d = await gatedWorld(t), op = d.op('late-dispatch');
+  await assert.rejects(d.boundary.withFence(op, async (held) => {
+    await d.boundary.signPass(held, d.e.sign());
+    d.hostGate.close();
+    return d.boundary.dispatchPass(held, d.e.send());
+  }), hostClosed);
+  assert.deepEqual(await statesOf(d.history, 'lane-late-dispatch'), ['signed', 'dispatch-started', 'dispatch-withheld']);
+  // A restart sends nothing on its own.
+  s.rebuild();
+  d.rebuild();
+  await flush();
+  assert.deepEqual([s.e.counts.signer, s.e.counts.transport, d.e.counts.signer, d.e.counts.transport], [1, 0, 1, 0], 'signed once each, never transmitted');
 });

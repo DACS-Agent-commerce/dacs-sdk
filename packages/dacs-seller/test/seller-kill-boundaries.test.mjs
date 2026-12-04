@@ -1819,7 +1819,7 @@ test('the shutdown stop flag still stops the host, and KILL is checked in additi
   assert.equal(createStopCheck(w.dataDirectory)(), true, 'the stop check reads the shutdown flag with no KILL present');
 });
 
-// Also last in the file: it needs the stop flag the test above set.
+// Also after the test above, and before the last one: it needs the stop flag the test above set.
 test('a pass stopped only by the shutdown flag records no suspension, whether the kit check or the client gate refuses; with KILL present as well it records one', async (t) => {
   const e = await ebWorld(t), stop = killDirectory(t);
   e.control.shutdownOnly = stop.isStopped.shutdownOnly;
@@ -1841,4 +1841,45 @@ test('a pass stopped only by the shutdown flag records no suspension, whether th
   e.control.stopHook = () => stop.isStopped();
   await assert.rejects(e.build().boundary.pass(e.op({ operationId: 'op-close-kill', lane: 'lane-close-kill' }), e.sign(), e.send()), { code: 'seller_stopped' });
   assert.deepEqual(await suspensionRows(e.dataDirectory), [['op-close-kill', 'suspended', 'seller_stopped', 'EB2', true]]);
+});
+
+test('a seller_stopped refusal whose reason is host-closed records no suspension, also when the client gate re-wraps it; the same refusal from KILL records one', async (t) => {
+  const { HOST_CLOSED, createHostEffectGate } = await import('../src/host-effect-gate.mjs');
+  const { EmbeddedWalletError } = await import('../../dacs-client/src/public/portal/embedded-wallet/sdk-provider.mjs');
+  // The refusal a closed host gate's hook throws, made fresh for each case.
+  const hostClosed = () => {
+    const closed = createHostEffectGate(() => false);
+    closed.close();
+    try { closed.assertLocalEffectAdmission(); } catch (refusal) { return refusal; }
+    throw new Error('TEST a closed gate admitted an effect');
+  };
+  const sample = hostClosed();
+  assert.deepEqual([sample.code, sample.status, Object.hasOwn(sample, 'reason') && sample.reason], ['seller_stopped', 503, HOST_CLOSED], 'the hook throws seller_stopped with own reason host-closed');
+  const e = await ebWorld(t), stop = killDirectory(t);
+  const { boundary, suspensions } = e.build();
+
+  // A signer inside the pass (EB5r) throws the refusal: the same error leaves and nothing is recorded.
+  const inSigner = hostClosed();
+  await assert.rejects(boundary.pass(e.op({ operationId: 'op-signer', lane: 'lane-signer' }), () => { throw inSigner; }, e.send()), (error) => error === inSigner);
+  assert.equal(await suspensions.latest('op-signer'), null, 'a refusal thrown by the signer records no suspension');
+
+  // The client gate's re-wrap: the same code, the hook's error only as its cause, recorded through the client stop path.
+  const rewrapped = new EmbeddedWalletError('seller_stopped', 'the effect gate refused; nothing was signed or sent', { cause: hostClosed() });
+  await boundary.withFence(e.op({ operationId: 'op-rewrapped', lane: 'lane-rewrapped' }), (held) => boundary.recordClientStop(held, rewrapped));
+  assert.equal(await suspensions.latest('op-rewrapped'), null, 'the re-wrapped refusal records no suspension');
+
+  // A stop predicate that throws the refusal: stop_check_failed whose cause is the refusal, and nothing is recorded.
+  const fromStop = hostClosed();
+  e.control.stopHook = () => { throw fromStop; };
+  await assert.rejects(boundary.pass(e.op({ operationId: 'op-stop-check', lane: 'lane-stop-check' }), e.sign(), e.send()),
+    (error) => error.code === 'stop_check_failed' && error.cause === fromStop);
+  assert.equal(await suspensions.latest('op-stop-check'), null, 'a stop_check_failed caused by the refusal records no suspension');
+  assert.deepEqual([e.counts.signer, e.counts.transport], [0, 0], 'nothing was signed or sent');
+
+  // Control: KILL with the gate open records one suspension for the same kind of pass.
+  e.control.stopHook = () => stop.isStopped();
+  stop.createKill();
+  await assert.rejects(boundary.pass(e.op({ operationId: 'op-kill', lane: 'lane-kill' }), e.sign(), e.send()), { code: 'seller_stopped' });
+  const killed = await suspensions.latest('op-kill');
+  assert.deepEqual([killed?.state, killed?.cause], ['suspended', 'seller_stopped'], 'KILL records one suspension');
 });

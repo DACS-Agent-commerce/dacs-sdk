@@ -252,7 +252,7 @@ test('an agent composed without the host\'s effect boundary refuses at construct
   const integritySigner = integrityRoleOf(effectSigner);
   const history = mkdtempSync(join(tmpdir(), 'TEST-agent-identity-'));
   t.after(() => rmSync(history, { recursive: true, force: true }));
-  const boundaryOver = (connection) => createEffectBoundary({ stopped: () => false, binding: TEST_BINDING, currentLocal: () => ({ ...connection }), feeCeilingOs: String(WRITE_FEE_CEILING_OS),
+  const boundaryOver = (connection) => createEffectBoundary({ assertLocalEffectAdmission: () => {}, stopped: () => false, binding: TEST_BINDING, currentLocal: () => ({ ...connection }), feeCeilingOs: String(WRITE_FEE_CEILING_OS),
     history: createEffectHistory({ dataDirectory: history }), clock: MONOTONIC_CLOCK, suspensions: createOperationSuspensions({ dataDirectory: history, now: Date.now }) });
   for (const [label, signing] of [
     ['no boundary', { effectSigner, integritySigner }],
