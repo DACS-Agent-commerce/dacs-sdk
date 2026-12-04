@@ -392,7 +392,7 @@ test('on the live host, the operator abort of a job after the host read the deci
   assert.deepEqual(operator.ids(), [], 'the pending file is removed');
 });
 
-test('on the live host, the operator abort of a job after the channel accepted the answer to its pre-payment Vet ask and before the write\'s pass refuses the write: the answer is recorded, the attempt is released and nothing is signed', async (t) => {
+test('on the live host, the operator abort of a job after the channel accepted the answer to its pre-payment Vet ask and before its write pass refuses the write: the answer is recorded, the attempt is released and nothing is signed', async (t) => {
   const asked = await askedVetWrite(t), { world, started, operator, jobId, ask } = asked;
   let aborted = null;
   // The manual approver's line for the accepted answer is the first append after the hold.
