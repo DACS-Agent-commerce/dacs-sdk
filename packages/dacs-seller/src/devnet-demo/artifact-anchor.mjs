@@ -583,9 +583,10 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
         return {status:'indeterminate',reason:`sign-authorization-open: ${answer.error.message ?? 'another write holds this wallet nonce'}`.slice(0,240),noResend:true};
       }
       if(ahead.approval) {
-        // The pass opens only while the approval hold is current. The wallet answers its signing hook only for the exact approved
-        // bytes, the stored intent was compared above, and the pass checks the operation's authorization last before it signs.
-        if(ahead.approval.revision()===null) fail('approval_ask_expired','the approval is no longer current; nothing was signed');
+        // The pass opens only while the approval hold is current. A hold that a stop ended is left to the pass, whose own stop
+        // check refuses it as seller_stopped and records the suspension. The wallet answers its signing hook only for the exact
+        // approved bytes, the stored intent was compared above, and the pass checks the operation's authorization last before it signs.
+        if(ahead.approval.revision()===null&&stopped()!==true) fail('approval_ask_expired','the approval is no longer current; nothing was signed');
         if(await nonceTakenBySource(nonce)||await nextCreateNonce()!==nonce) {
           await journal.put(keyFor(logicalAddress),{...intent,stage:'unsigned',error:'nonce-lane-changed'});
           fail('indeterminate','source wallet nonce lane changed during CREATE reservation');
