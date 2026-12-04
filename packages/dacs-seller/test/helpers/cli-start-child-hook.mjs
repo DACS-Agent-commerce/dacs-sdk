@@ -7,7 +7,9 @@
 // - 'demDeliveryContext': building the DEM delivery context throws, after the approvers exist;
 // - 'ledgerReleaseAfterStop': after the first SIGTERM, every append to the approval ledger fails;
 // - 'operatorAbortThrows': the host's operator-abort entry throws instead of compensating;
-// - 'killAfterOperatorAbort': the process is killed (SIGKILL) once the operator-abort entry first answered.
+// - 'killAfterOperatorAbort': the process is killed (SIGKILL) once the operator-abort entry first answered;
+// - 'killAfterAdmission': the process is killed (SIGKILL) once a context request's admission row is first admitted, before its
+//   context work runs.
 import './pinned-deployment-clock.mjs';
 import fs, { appendFileSync, existsSync } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
@@ -93,6 +95,18 @@ const recorders = {
       return answer;
     };
   },
+  // The host's admission transaction: with 'killAfterAdmission', each admitted row is recorded and the process dies there.
+  createContextAdmissionTransaction: (real) => (options) => {
+    const admission = real(options);
+    if (!failures.includes('killAfterAdmission')) return admission;
+    const begin = async (input) => {
+      const answer = await admission.begin(input);
+      record({ event: 'admitted', jobId: input.jobId, state: admission.admissionRecord(input.jobId)?.state ?? null });
+      process.kill(process.pid, 'SIGKILL');
+      return answer;
+    };
+    return Object.freeze({ ...admission, begin });
+  },
   // The abort server start runs: its stop, its first pass's outcome and its close, each with whether the lock was still held.
   serveApprovalAborts: (real) => (options) => {
     const lockHeld = () => existsSync(join(options.dataDirectory, LOCK_FILE));
@@ -124,6 +138,7 @@ const RECORDED = [
   ['/src/cli/start.mjs', '/src/cli/testnet-admission.mjs', 'createTestnetAdmission'],
   ['/src/cli/start.mjs', '/src/cli/approval-channel.mjs', 'serveApprovalAborts'],
   ['/src/host.mjs', '/src/dacs/operator-abort.mjs', 'createOperatorAbort'],
+  ['/src/host.mjs', '/src/dacs/seller-admission-transaction.mjs', 'createContextAdmissionTransaction'],
   ['/src/cli/seller-approvers.mjs', '/src/devnet-demo/operator-approval.mjs', 'createExactOperatorApproval'],
   ['/src/cli/seller-composition.mjs', '/src/cli/seller-approvers.mjs', 'createSellerApprovers'],
   ['/src/cli/seller-composition.mjs', '/src/devnet-demo/deployment-qualification.mjs', 'createVerifiedDeploymentEvidenceReader'],
