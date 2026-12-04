@@ -12,6 +12,8 @@
 //   context work runs;
 // - 'ledgerAppendAfterAnswer': once a manual ask is answered, every append to the approval ledger fails.
 // A child on a pseudo-terminal (terminal-approval-child.mjs) also records its pid and whether stdin and stderr are terminals.
+// With `advanceAtFirstAskMs`, the pinned clock moves that many milliseconds forward as the manual approver is first asked, so
+// time passes between the start's evidence load and the write the ask is for. Each `manualAsk` record carries the clock's `nowMs`.
 import './pinned-deployment-clock.mjs';
 import fs, { appendFileSync, existsSync } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
@@ -22,11 +24,13 @@ import { redirectImport } from './cli-start-hooks.mjs';
 import { TERMINAL_CHILD_ENV } from './terminal-approval-child.mjs';
 import { installPurchaseAdmissionHook, loadAdmissionDouble } from '../../../dacs-client/test/helpers/purchase-admission-hook.mjs';
 
-const { kit, recordFile, failures } = JSON.parse(process.env.DACS_SELLER_TEST_START_CHILD);
+const { kit, recordFile, failures, advanceAtFirstAskMs = 0 } = JSON.parse(process.env.DACS_SELLER_TEST_START_CHILD);
 const LEDGER_FILE = 'seller-approvals.jsonl';
 const LOCK_FILE = 'seller-state.lock';
 // The objects a later record compares: the lease the factory ran on, the manual approver's signal, the verified deployment reader.
 const seen = {};
+// Whether the first ask has moved the pinned clock (advanceAtFirstAskMs).
+let clockAdvanced = false;
 
 registerKitGuardFixture([new URL('src/kit-operation-guard.mjs', kit).href]);
 // The client holds purchase actions until a release admits them; the child lifts that hold through the client's own test hook,
@@ -69,7 +73,12 @@ const recorders = {
     // Each ask the manual approver makes of its ask source, and how the ask ended: its answer, or its error's code and detail.
     const authorize = (shown) => {
       const { approvalHash } = shown;
-      record({ event: 'manualAsk', approvalHash });
+      if (advanceAtFirstAskMs > 0 && !clockAdvanced) {
+        clockAdvanced = true;
+        const later = Date.now() + advanceAtFirstAskMs;
+        Date.now = () => later;
+      }
+      record({ event: 'manualAsk', approvalHash, nowMs: Date.now() });
       return Promise.resolve(options.authorize(shown)).then((answer) => {
         record({ event: 'manualAnswer', approvalHash, answer });
         if (failures.includes('ledgerAppendAfterAnswer')) failLedgerAppends();
@@ -97,8 +106,15 @@ const recorders = {
     if (failures.includes('demDeliveryContext')) throw new TypeError('TEST the DEM delivery context cannot be built');
     return real(...args);
   },
+  // The reader the loader builds; each of its reads that refuses is recorded with the clock it read.
   createVerifiedDeploymentEvidenceReader: (real) => (options) => {
-    seen.deploymentReader = real(options);
+    const read = real(options);
+    seen.deploymentReader = async (...args) => {
+      try { return await read(...args); } catch (error) {
+        record({ event: 'deploymentRefused', code: error?.code ?? null, details: error?.details ?? null, nowMs: Date.now() });
+        throw error;
+      }
+    };
     record({ event: 'deploymentReader', recordSha256: createHash('sha256').update(options.recordBytes).digest('hex'), evidenceMaxAgeMs: options.evidenceMaxAgeMs });
     return seen.deploymentReader;
   },
