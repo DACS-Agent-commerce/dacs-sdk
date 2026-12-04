@@ -37,8 +37,8 @@ const ledgerLines = (world) => (existsSync(ledgerPath(world)) ? readFileSync(led
 const policyLines = (world) => ledgerLines(world).filter((line) => line.format === DECISION_FORMAT && line.approvalMode === 'policy');
 const manualLines = (world) => ledgerLines(world).filter((line) => line.format === DECISION_FORMAT && line.approvalMode === undefined);
 const signLines = (world) => ledgerLines(world).filter((line) => line.format === SIGN_FORMAT);
-// The fixture node's signing and broadcast requests.
-const signingRequests = (world) => world.https.requests.filter(({ message }) => ['confirmTx', 'broadcastTx'].includes(message));
+// The transactions the child broadcast to the fixture node: a write is sent only once signed.
+const sentWrites = (world) => world.node.broadcasts;
 
 const sink = () => ({ text: '', write(chunk) { this.text += chunk; } });
 // Publishes the operator's `decision` (approve or decline) for `approvalHash` once the host has published that ask.
@@ -105,7 +105,7 @@ test('seller.json null approval resolves seller policy defaults before any effec
   // Unanswered, a stop leaves it undecided: no manual decision, no sign line and nothing signed.
   child.signal('SIGTERM');
   assert.deepEqual(await child.exited, { code: 0, signal: null });
-  assert.deepEqual([manualLines(world).length, signLines(world).length, signingRequests(world).length], [0, 0, 0]);
+  assert.deepEqual([manualLines(world).length, signLines(world).length, sentWrites(world).length], [0, 0, 0]);
 });
 
 test('missing approval key is incomplete while null is a complete policy choice', { timeout: CHILD_TIMEOUT_MS }, async (t) => {
@@ -182,7 +182,7 @@ test('a switched-off public write has no line and a non-waivable policy refusal 
   assert.equal(refusals.length, 1, 'one rejected policy line');
   assert.deepEqual([refusals[0].decision, refusals[0].attemptId, JSON.parse(refusals[0].requestBytes).content.artifactKind], ['rejected', undefined, 'CompositeVerificationRecord'],
     'refused outright, with no held attempt');
-  assert.deepEqual([child.recordsOf('manualAsk').length, manualLines(world).length, signLines(world).length, signingRequests(world).length], [0, 0, 0, 0],
+  assert.deepEqual([child.recordsOf('manualAsk').length, manualLines(world).length, signLines(world).length, sentWrites(world).length], [0, 0, 0, 0],
     'no ask, no manual decision and nothing signed');
   child.signal('SIGTERM');
   assert.deepEqual(await child.exited, { code: 0, signal: null });

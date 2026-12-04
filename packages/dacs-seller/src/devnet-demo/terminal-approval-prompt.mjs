@@ -9,14 +9,15 @@ import { APPROVAL_ASK_MAX_LIFETIME_MS, APPROVAL_POLL_INTERVAL_MS, SYSTEM_CLOCK, 
 import { sellerDiagnostic } from '../seller-diagnostics.mjs';
 import { operatorClosingError } from './operator-approval.mjs';
 
-// Each input stream's ask source: `{ input, output, queue, reader, closed, cause }`.
+// Each input stream's ask source: `{ input, output, queue, reader, primed, closed, cause }`; `primed` is false from the end of
+// the displayed ask until the next turn, while lines are discarded.
 const sources = new WeakMap();
 
 /** Whether `input` and `output` are both interactive terminals, so an ask can be shown and answered there. */
 export const terminalApprovalAvailable = ({ input, output }) => input?.isTTY === true && output?.isTTY === true;
 
 const sourceOf = (input, output) => {
-  if (!sources.has(input)) sources.set(input, { input, output, queue: [], reader: null, closed: false, cause: undefined });
+  if (!sources.has(input)) sources.set(input, { input, output, queue: [], reader: null, primed: false, closed: false, cause: undefined });
   return sources.get(input);
 };
 
@@ -37,16 +38,23 @@ function finish(source, ask, settle) {
   ask.cancelPoll();
   ask.signal?.removeEventListener('abort', ask.onAbort);
   settle();
-  if (at === 0) showHead(source);
+  if (at === 0) showNextTurn(source);
   if (source.queue.length === 0) source.input.unref?.();
 }
 const endUndecided = (source, ask, detail, cause) => finish(source, ask, () => ask.reject(operatorClosingError(detail, cause)));
+
+// Displays the head ask only after the input has had a full turn of the event loop to deliver what it already holds, so a line
+// read by then (typed ahead, or sent together with the last answer) finds no displayed ask and is discarded.
+function showNextTurn(source) {
+  source.primed = false;
+  setImmediate(() => setImmediate(() => { source.primed = true; showHead(source); }));
+}
 
 // Displays the ask at the head of the queue: its notice, the exact `{ approvalHash, request }` JSON, then the question. An ask
 // that may no longer be answered is ended undecided instead, and the next one is taken.
 function showHead(source) {
   const ask = source.queue[0];
-  if (ask === undefined || ask.shown) return;
+  if (!source.primed || ask === undefined || ask.shown) return;
   const ending = endingOf(ask);
   if (ending !== null) { endUndecided(source, ask, ending); return; }
   ask.shown = true;
@@ -83,6 +91,7 @@ function openReader(source) {
   source.reader.on('close', () => closeSource(source));
   source.reader.on('error', (cause) => closeSource(source, cause));
   source.input.on('close', () => closeSource(source));
+  showNextTurn(source);
 }
 
 /**
@@ -111,7 +120,6 @@ export function askTerminalApproval({ approvalHash, request, notice, operation =
     if (operation !== null) ask.cancelPoll = timer.every(APPROVAL_POLL_INTERVAL_MS, () => { const late = endingOf(ask); if (late !== null) endUndecided(source, ask, late); });
     source.queue.push(ask);
     source.input.ref?.();
-    if (source.reader === null) openReader(source);
-    showHead(source);
+    if (source.reader === null) openReader(source); else showHead(source);
   });
 }
