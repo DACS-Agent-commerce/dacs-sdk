@@ -437,6 +437,18 @@ test('an isolated Listing resume whose pass refuses before its work runs release
   assert.equal(f.snapshot(), before, 'nothing was written');
 });
 
+test('an isolated Listing resume whose node qualification moves to another connection generation, or is refused, while the operator answers refuses approval_request_changed and releases the unused hold', async () => {
+  const drift = Object.assign(new OperationError('deployment_unqualified', 'TEST the node reports another build'), { details: 'node_build_drift' });
+  for (const [label, qualify] of [['another generation', async () => 'TEST-other-generation'], ['a refused qualification', async () => { throw drift; }]]) {
+    const f = await isolatedListing({ eligibility: async () => ({ status: 'never-transmitted' }) });
+    const ask = f.w.controls.approveRecorded;
+    f.w.controls.approveRecorded = async (recorded) => { f.w.controls.qualify = qualify; return ask(recorded); };
+    const outcome = await f.resume();
+    assert.equal(outcome.code, 'approval_request_changed', `${label}: ${outcome.error?.message}`);
+    assert.deepEqual(f.released, [f.request], `${label}: the unused hold was released`);
+  }
+});
+
 test('the reopen\'s own refusals, an unknown capability and an outcome that may have been sent, reach the caller of resumeRetained unchanged with nothing written', async () => {
   for (const code of ['reopen_capability_invalid', 'outcome_unknown']) {
     const refusal = new OperationError(code, `TEST the reopen refused (${code})`);

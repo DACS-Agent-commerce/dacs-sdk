@@ -468,7 +468,7 @@ test('a retained resume asks with no lock held: another write reaches its own pr
   assert.deepEqual([r.w.node.broadcasts.length, r.releases.length, r.cw.pendingIds()], [1, 1, []], 'the retry released, asked and sent nothing');
 });
 
-test('after the operator answers, a retained resume repeats its checks under its locks: a changed retained row, signed projection, recorded approval, current authorization or eligibility, or a hold revoked after acceptance, refuses approval_request_changed; an approval ledger that cannot be read keeps approval_bytes_mismatch with its read error as cause; each sends nothing and releases the unused hold', async (t) => {
+test('after the operator answers, a retained resume repeats its checks under its locks: a changed retained row, signed projection, recorded approval, current authorization or eligibility, or a hold revoked after acceptance, refuses approval_request_changed; an approval ledger or node qualification that cannot be read keeps approval_bytes_mismatch or deployment_unqualified with its read error as cause; each sends nothing and releases the unused hold', async (t) => {
   const r = await channelResumeWorld(t), journal = r.w.session.artifactJournal, auth = { ok: true }, readFailure = new Error('TEST the approval ledger cannot be read');
   const changeRow = (test, change) => async () => {
     const [key, row] = (await journal.entries()).find(test);
@@ -484,6 +484,7 @@ test('after the operator answers, a retained resume repeats its checks under its
     ['current authorization withdrawn after the answer', afterAnswer(() => { auth.ok = false; })],
     ['a hold revoked after acceptance', afterAnswer(() => { r.stop.on = true; })],
     ['an unreadable approval ledger', replaceRead(() => async () => { throw readFailure; }), 'approval_bytes_mismatch'],
+    ['an unreadable node qualification', () => { r.w.controls.evidenceUnavailable = true; return () => { r.w.controls.evidenceUnavailable = false; }; }, 'deployment_unqualified'],
     ['the eligibility', async () => {
       const { operationId, lane, kind, paidWrite, debitOs, pinVersion, artifactHash } = (await r.w.history()).find((record) => record.state === 'signed');
       await createEffectHistory({ journal: r.w.session.transport.journal }).append({ operationId, lane, kind, paidWrite, debitOs, pinVersion, artifactHash,
@@ -500,6 +501,7 @@ test('after the operator answers, a retained resume repeats its checks under its
     await restore();
     assert.equal(outcome.error?.code, code, `${label}: ${outcome.error?.message}`);
     if (code === 'approval_bytes_mismatch') assert.equal(outcome.error.cause, readFailure, `${label}: the read error is the cause`);
+    if (code === 'deployment_unqualified') assert.equal(outcome.error.cause?.details, 'node_build_unavailable', `${label}: the read error is the cause`);
     assert.deepEqual(r.settlements.slice(earlier), ['released'], `${label}: the unused hold was released`);
     assert.deepEqual([r.w.node.broadcasts.length, refusedBeforeRegister(outcome.error)], [0, true], `${label}: nothing was registered or sent`);
   }
