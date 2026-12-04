@@ -334,7 +334,7 @@ test('the packed host test passes with the wire buyer helper; the packed seller 
   assert.equal(manifest.exports['./PROFILE.json'], './PROFILE.json');
   const { app, sellerPack, refused, out, loaderOptions } = packedHostRun();
 
-  // Exactly the shipped modules, the bin, the governing documents, the manifest, README and LICENSE.
+  // Exactly the shipped modules, the bin, the templates, the governing documents, the manifest, README and LICENSE.
   const packed = sellerPack.files.map((entry) => entry.path).sort();
   assert.deepEqual(packed, [...shippedModules(), SELLER_BIN, ...TEMPLATES, ...DOCUMENTS].sort());
   for (const file of ENTRY_MODULES) assert.ok(packed.includes(file), `${file} is shipped`);
