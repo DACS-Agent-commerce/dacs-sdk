@@ -4,12 +4,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { X509Certificate } from 'node:crypto';
 import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { connect } from 'node:tls';
 import { fileURLToPath } from 'node:url';
 import { parse } from 'yaml';
 import { exactPattern } from '../../../../scripts/ci-test-names.mjs';
+import { startCaddy } from '../helpers/caddy-harness.mjs';
+import { LISTING_AUTHORITY, tlsListener } from '../helpers/listener-host.mjs';
 
 const root = fileURLToPath(new URL('../../../../', import.meta.url));
 const PACKED_TEMPLATES = 'node_modules/@kynesyslabs/dacs-seller/templates';
@@ -56,6 +60,33 @@ test('systemd-analyze verifies the packed installed unit with only its Node-path
   writeFileSync(unit, packedTemplate('dacs-seller.service', /systemd-analyze verify /).replaceAll('<node-path>', process.execPath));
   const result = spawnSync('systemd-analyze', ['verify', unit], { cwd: work, encoding: 'utf8', env: { PATH: process.env.PATH }, timeout: RUN_TIMEOUT_MS });
   assert.equal(result.status, 0, result.stderr);
+});
+
+// The certificate a TLS client trusting `ca` is served at 127.0.0.1:`port` for the Listing's host.
+const servedCertificate = (port, ca) => new Promise((resolve, reject) => {
+  const socket = connect({ host: '127.0.0.1', port, servername: LISTING_AUTHORITY, ca }, () => { resolve(socket.getPeerCertificate()); socket.destroy(); });
+  socket.on('error', reject);
+});
+
+test('through the template entry with `DACS_SELLER_CADDY` set, `startCaddy` starts the pinned binary on free ports, serves the test-only certificate and stops it; removing the harness fails the row', async (t) => {
+  const caddy = process.env.DACS_SELLER_CADDY;
+  assert.ok(caddy, 'DACS_SELLER_CADDY names the pinned Caddy binary; run npm run seller:templates-test -- --caddy <path>');
+  const work = workDirectory(t, 'TEST-caddy-harness-');
+  const { ca } = tlsListener(work);
+  const certificate = join(work, 'listener-cert.pem'), key = join(work, 'listener-key.pem');
+  const caddyfile = packedTemplate('Caddyfile', /caddy" validate /).replaceAll('<your-domain>', LISTING_AUTHORITY).replaceAll('<listener-port>', '8080');
+  const testLines = { global: ['admin off', 'auto_https disable_certs', 'ocsp_stapling off'], site: [`tls ${certificate} ${key}`] };
+  const harness = await startCaddy({ caddyBinary: caddy, caddyfile, work, testLines });
+  let stopped = false;
+  t.after(() => (stopped ? undefined : harness.close()));
+  const port = Number(new URL(harness.origin).port);
+  assert.equal((await servedCertificate(port, ca)).fingerprint256, new X509Certificate(ca).fingerprint256, 'Caddy serves the test-only certificate');
+  const { addedLines } = harness.transcript();
+  assert.deepEqual(addedLines.filter((line) => !/^https?_port \d+$/.test(line)), [...testLines.global, ...testLines.site]);
+  assert.ok(addedLines.includes(`https_port ${port}`) && addedLines.some((line) => /^http_port \d+$/.test(line)));
+  await harness.close();
+  stopped = true;
+  await assert.rejects(servedCertificate(port, ca), { code: 'ECONNREFUSED' });
 });
 
 test('with valid prerequisites the template entry starts the packed-template syntax test exactly once and returns a nested test failure', () => {
