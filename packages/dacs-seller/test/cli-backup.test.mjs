@@ -224,10 +224,15 @@ test('backup writes a new 0700 directory of 0600 files whose manifest hashes mat
   for (const directory of ['seller/', 'seller/sdk-agreements/', 'seller/sdk-agreements/sessions/', 'transport/', 'wire-journal/', 'effects/', 'effects/suspensions/',
     `effects/suspensions/${derive('TEST-operation')}/`]) assert.ok(directories.includes(directory), directory);
   // Every exact store of the inventory is classified with its row's kind and requirement, and is copied or listed absent.
-  for (const { path, kind, requirement } of START_SOURCE_STORE_INVENTORY.filter((row) => !/[<{]/.test(row.path))) {
+  const channel = (path) => path.startsWith('approvals/');
+  for (const { path, kind, requirement } of START_SOURCE_STORE_INVENTORY.filter((row) => !/[<{]/.test(row.path) && !channel(row.path))) {
     assert.deepEqual(classifyDataDirectoryEntry(path), { disposition: 'copy', kind, requirement }, path);
     assert.ok(manifest.absent.includes(path) || (kind === 'directory' ? directories.includes(path) : kinds[path] === kind), path);
   }
+  // The approval channel is a store a start creates, and a backup neither copies, requires nor lists it.
+  assert.ok(existsSync(join(dataDirectory, 'approvals', 'pending')), 'the start made the approval channel');
+  assert.deepEqual([...directories, ...manifest.absent, ...manifest.files.map(({ path }) => path)].filter((path) => path.startsWith('approvals')), []);
+  assert.equal(existsSync(join(output, 'approvals')), false);
   assert.equal(existsSync(join(dataDirectory, SELLER_STATE_LOCK_FILE)), false, 'the lock is released');
 
   writeFileSync(join(dataDirectory, SELLER_APPROVAL_LEDGER_FILE), '{"TEST":"approval row"}\n', { mode: 0o600 });
@@ -255,7 +260,10 @@ test('backup never copies the key file, its temporary copies or any file outside
     mkdirSync(at(directory), { recursive: true });
     writeFileSync(at(directory, 'TEST-record.json'), '{}');
   }
-  const neverEntered = [...excludedDirectories, 'holders', 'seller/holders', 'seller/sdk-agreements/locks', 'TEST-stray'].map((directory) => at(directory));
+  // A start's approval channel directories are inventory rows, and are still never entered.
+  mkdirSync(at('approvals', 'pending'), { recursive: true });
+  writeFileSync(at('approvals', 'pending', 'TEST-ask.json'), '{}');
+  const neverEntered = [...excludedDirectories, 'approvals', 'holders', 'seller/holders', 'seller/sdk-agreements/locks', 'TEST-stray'].map((directory) => at(directory));
   assert.ok(existsSync(at('holders')), 'the lock left its process leases');
 
   const run = await runBackupChild({ parent, dataDirectory, output: world.output });
@@ -267,7 +275,7 @@ test('backup never copies the key file, its temporary copies or any file outside
   for (const directory of neverEntered) assert.ok(!entered.some((path) => path === directory || path.startsWith(`${directory}/`)), `${directory} is never entered`);
   assert.ok(entered.includes(at('wire-journal')) && entered.includes(at('seller', 'sdk-agreements', 'sessions')), 'the nested stores are entered');
   assert.deepEqual(treeOf(world.output).filter((name) => name.startsWith(SELLER_KEY_FILE)), [], 'no key file or copy of it');
-  for (const name of ['KILL', 'TEST-notes.txt', 'TEST-stray', 'holders', 'seller/holders', 'seller/sdk-agreements/locks', ...excludedDirectories]) {
+  for (const name of ['KILL', 'TEST-notes.txt', 'TEST-stray', 'approvals', 'holders', 'seller/holders', 'seller/sdk-agreements/locks', ...excludedDirectories]) {
     assert.equal(existsSync(join(world.output, name)), false, `${name} is not copied`);
   }
   const keyText = readFileSync(at(SELLER_KEY_FILE), 'utf8');
@@ -275,6 +283,21 @@ test('backup never copies the key file, its temporary copies or any file outside
     const text = readFileSync(join(world.output, name)).toString('latin1');
     assert.ok(!text.includes(FIXTURE_MNEMONIC) && !text.includes(keyText), `${name} holds no key material`);
   }
+});
+
+test('backup does not require or inspect the approval channel: a missing one and a link in its place both back up', async (t) => {
+  const world = await stoppedWorld(t);
+  const channel = join(world.dataDirectory, 'approvals');
+  rmSync(channel, { recursive: true });
+  const missing = await backup(world.dataDirectory, world.output);
+  assert.equal(missing.status, 0, missing.stderr);
+  assert.deepEqual(readSnapshot(world.output, world.dataDirectory).absent.filter((path) => path.startsWith('approvals')), []);
+
+  symlinkSync(dirname(world.dataDirectory), channel);
+  const linked = join(dirname(world.dataDirectory), 'backup-with-linked-channel');
+  const run = await backup(world.dataDirectory, linked);
+  assert.equal(run.status, 0, run.stderr);
+  assert.equal(existsSync(join(linked, 'approvals')), false);
 });
 
 test('with the format marker present, a missing payment evidence store fails the backup before any output is created', async (t) => {
@@ -292,7 +315,8 @@ test('an init-only directory needs only seller.json and lists every other exact 
   const manifest = readSnapshot(seller.output, seller.dataDirectory);
   assert.deepEqual(manifest.files.map(({ path, kind }) => [path, kind]), [[SELLER_CONFIG_FILE, 'plain']]);
   // The inventory's paths with no placeholder, a trailing `{a,b}` written out as one path per name.
-  const exact = START_SOURCE_STORE_INVENTORY.map(({ path }) => path).filter((path) => !path.includes('<')).flatMap((path) => {
+  // The approval channel is left out: a backup does not list it.
+  const exact = START_SOURCE_STORE_INVENTORY.map(({ path }) => path).filter((path) => !path.includes('<') && !path.startsWith('approvals/')).flatMap((path) => {
     const [base, names] = path.split(/[{}]/);
     return names === undefined ? [path] : names.split(',').map((name) => base + name);
   });
