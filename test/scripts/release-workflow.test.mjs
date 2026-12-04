@@ -16,7 +16,7 @@ const step = run => {
 };
 
 test("required build CI runs the workflow contract regression", () => {
-  // build-test-main holds every build-test step except the sharded seller and client suites (build-test).
+  // build-test-main holds every build-test step except the sharded suites (build-test).
   const contract = ci.jobs["build-test-main"].steps.find(step => step.run === "node --test test/scripts/release-workflow.test.mjs");
   assert.ok(contract);
   assert.equal(contract.if, undefined);

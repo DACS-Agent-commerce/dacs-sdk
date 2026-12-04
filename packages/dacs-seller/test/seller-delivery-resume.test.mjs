@@ -10,7 +10,7 @@ import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
 import { DACS_SELLER_DISCOVERY_PATH, DACS_SELLER_HTTP_PATHS as PATHS, signExplicitCreateResume, wireRequestHash } from '@kynesyslabs/dacs/wire';
 import { buyer } from './helpers/protocol-fixture.mjs';
 import { setPurchaseAdmission } from './helpers/seller-node-wallet-world.mjs';
-import { PAST_LEASE_MS, assertRefusedBeforeRegister, assertWithheld, forkResumeChild, resumeHostWorld, resumeJob, sharedFiles } from './helpers/seller-resume-host-world.mjs';
+import { PAST_LEASE_MS, REOPEN_POINTS, approvedLines, assertRefusedBeforeRegister, assertResumeSent, assertWithheld, atReopen, decisionLines, forkResumeChild, resumeHostWorld, resumeJob, resumeSnapshot, sharedFiles, swapNextAdmission } from './helpers/seller-resume-host-world.mjs';
 import { APPROVAL_LEDGER } from './helpers/seller-wallet-session-world.mjs';
 
 // The kit's modules load after the helpers, which set up the client's purchase admission first.
@@ -38,15 +38,19 @@ async function withheldPayment(r, jobId, lane) {
   return { address, retained };
 }
 
-// Asserts the one send of a payments resume: a 200 answer, one broadcast byte-equal to the withheld CREATE, no new confirmation
-// (the reopen restores the acknowledged one) and a readback of the CREATE that reads it present.
-async function assertSentOnce(r, jobId, lane, answer, { address, retained, before }) {
+// Sends the explicit payments resume `send()` of the withheld CREATE at `address` (by default a fresh request with a valid proof) and
+// asserts what a successful one does: a 200 answer, one broadcast byte-equal to the withheld CREATE, no new confirmation or signature of
+// it (the reopen restores the acknowledged confirmation; the Deliverable's resume leads to one signature, the evidence), exactly one new
+// approval decision for the recorded bytes, and a readback of the CREATE that reads it present. Resolves the answer.
+async function assertResumed(r, jobId, lane, { address, retained }, send = () => r.payment(jobId, { resume: true, address })) {
+  const snapshot = await resumeSnapshot(r, jobId, address);
+  const answer = await send();
   assert.equal(answer.status, 200, JSON.stringify(answer.body));
-  assert.deepEqual(r.broadcasts(jobId, address), [retained], 'one broadcast of the identical retained CREATE');
-  assert.equal(r.effects().confirmTx >= before.confirmTx, true);
+  await assertResumeSent(r, jobId, address, retained, snapshot, { signedAfter: lane.artifactKind === 'Deliverable' ? 1 : 0 });
   const read = await r.world.port.artifactAnchor.readRetained({ logicalAddress: address, artifactKind: lane.artifactKind });
   assert.equal(read.status, 'present', 'the readback reads it');
   assert.deepEqual(await r.world.port.artifactAnchor.withheldCreates({ jobId }), [], 'nothing is withheld any more');
+  return answer;
 }
 
 test('with delivery evidence enabled, a re-hold-withheld Deliverable and SettlementEvidence each reach their payments hook only through an authorized explicit recovery, broadcast the identical retained transaction once and return a present readback; ordinary recovery never registers a resume', RESUME_TEST, async (t) => {
@@ -58,8 +62,7 @@ test('with delivery evidence enabled, a re-hold-withheld Deliverable and Settlem
     await assertWithheld(r, jobId, await r.payment(jobId), address);
     assert.deepEqual(r.effects(), before, `${lane.name}: an ordinary recovery sends nothing`);
     r.clock.advance(PAST_LEASE_MS);
-    const answer = await r.payment(jobId, { resume: true, address });
-    await assertSentOnce(r, jobId, lane, answer, { address, retained, before });
+    const answer = await assertResumed(r, jobId, lane, { address, retained });
     assert.equal(r.ledgerHas(answer.proof), true, `${lane.name}: the proof was used`);
   }
 });
@@ -90,27 +93,67 @@ test('with a withheld Deliverable, and separately with withheld delivery Settlem
   }
 });
 
-test('for a withheld Deliverable and delivery SettlementEvidence, an action minted by the real wire verifier whose signed agreementHash is not the lane\'s Agreement (another or a missing lane hash, and for the Deliverable a binding of another Agreement) refuses explicit_resume_mismatch at the anchor before registration, consumes the proof and sends nothing; a matching re-hold route recovery then broadcasts the retained transaction once', RESUME_TEST, async (t) => {
+test('for a withheld Deliverable and delivery SettlementEvidence, a lane-hook action minted by the real wire verifier with a signed agreementHash different from the retained delivery binding or verified session/evidence binding refuses explicit_resume_mismatch before registration, consumes the proof and sends nothing; a matching re-hold route recovery reaches the job-resume pass context and broadcasts the retained transaction once', RESUME_TEST, async (t) => {
   for (const [index, lane] of LANES.entries()) {
     const r = await resumeHostWorld(t);
     const jobId = resumeJob(120 + index);
     const { address, retained } = await withheldPayment(r, jobId, lane);
-    const before = r.effects(), lanePass = laneScope(r, jobId, lane, retained);
-    // The buyer's wire signs a payments request only under the job's own Agreement, so the action keeps it and the lane holds
-    // another one (or none): the comparison is the same, the signed hash against the lane's.
-    const otherAgreement = 'e'.repeat(64), otherLanes = [{ ...lanePass, expectedAgreementHash: otherAgreement }, { ...lanePass, expectedAgreementHash: undefined }];
-    if (lane.artifactKind === 'Deliverable') otherLanes[0].expectedDeliveryBinding = { ...lanePass.expectedDeliveryBinding, agreementHash: otherAgreement };
-    for (const otherLane of otherLanes) {
-      const minted = await mintProof(r, jobId, address);
-      const action = await minted.explicit.admitterFor({ header: minted.header, request: minted.request, delegation: null })();
-      assert.equal(action.agreementHash, r.job(jobId).agreementHash, 'the real verifier admitted the proof');
-      await assert.rejects(r.world.port.artifactAnchor.resumeRetained({ logicalAddress: address, artifactKind: lane.artifactKind, explicit: action, currentAuthorization: () => true, ...otherLane }),
-        { code: 'explicit_resume_mismatch' }, lane.name);
-      assert.equal(r.ledgerHas(minted.key), true, `${lane.name}: the proof was consumed`);
+    const before = r.effects(), signatures = await r.signatures(jobId, address);
+    // The buyer signs a payments request under another Agreement hash and a proof for it; the real verifier admits that proof for its
+    // own request. The live host's next payments hand-off to its lane hook carries this admission instead of the request's own, so
+    // the hook runs with a correctly signed action for another scope while the retained lane and the current work are unchanged.
+    const other = await mintProof(r, jobId, address, { agreementHash: 'e'.repeat(64) });
+    const swap = swapNextAdmission(t, other.explicit.admitterFor({ header: other.header, request: other.request, delegation: null }));
+    let answer;
+    try { answer = await r.payment(jobId, { resume: true, address }); } finally { swap.restore(); }
+    assert.equal(swap.swapped(), 1, `${lane.name}: the request reached its payments hook`);
+    await assertRefusedBeforeRegister(r, jobId, answer, 'explicit_resume_mismatch', before, { address, consumed: false });
+    assert.equal(r.ledgerHas(other.key), true, `${lane.name}: the action's proof was consumed`);
+    assert.deepEqual(r.broadcasts(jobId, address), [], `${lane.name}: nothing was sent`);
+    assert.deepEqual(await r.signatures(jobId, address), signatures, `${lane.name}: nothing was signed`);
+    r.clock.advance(PAST_LEASE_MS);
+    await assertResumed(r, jobId, lane, { address, retained });
+  }
+});
+
+test('a payments resume whose proof the buyer signed for another Agreement than the job\'s is refused over the real host, for a withheld Deliverable and for withheld delivery SettlementEvidence: explicit_resume_mismatch before the proof is used, nothing registered or sent; a proof for the job\'s own Agreement then broadcasts the retained transaction once', RESUME_TEST, async (t) => {
+  for (const [index, lane] of LANES.entries()) {
+    const r = await resumeHostWorld(t);
+    const jobId = resumeJob(265 + index);
+    const { address, retained } = await withheldPayment(r, jobId, lane);
+    const before = r.effects();
+    // The request is signed under the job's Agreement; only the proof's own signed Agreement hash names another one.
+    const answer = await r.payment(jobId, { resume: { agreementHash: 'e'.repeat(64) }, address });
+    await assertRefusedBeforeRegister(r, jobId, answer, 'explicit_resume_mismatch', before, { address, consumed: false });
+    r.clock.advance(PAST_LEASE_MS);
+    await assertResumed(r, jobId, lane, { address, retained });
+  }
+});
+
+// The work the job's retained session holds, changed after the CREATE was withheld. The request admission and the wire take the job's
+// Agreement hash from this session, so the buyer's signed request and a proof for it can no longer name what the session holds, and
+// the resume is never reached.
+const CHANGED_WORK = Object.freeze([
+  { name: 'a recorded Agreement hash that is not its Agreement\'s', lanes: ['Deliverable', 'SettlementEvidence'], change: (session) => { session.agreementHash = sha256Hex(`TEST-${session.agreementHash}`); } },
+  { name: 'an Agreement that no longer hashes to its recorded hash', lanes: ['Deliverable', 'SettlementEvidence'], change: (session) => { session.agreement = { ...session.agreement, terms: { ...session.agreement.terms, note: 'another' } }; } },
+]);
+
+test('a payments resume of a withheld Deliverable or delivery SettlementEvidence is not reached when the job\'s stored work has changed since the CREATE was withheld (another recorded Agreement hash or an Agreement that no longer hashes to it): after restart the buyer\'s request and its proof answer without being used, nothing is registered, confirmed or broadcast, and the retained CREATE is unchanged', RESUME_TEST, async (t) => {
+  let jobs = 0;
+  for (const lane of LANES) {
+    for (const changed of CHANGED_WORK.filter((entry) => entry.lanes.includes(lane.artifactKind))) {
+      const r = await resumeHostWorld(t), jobId = resumeJob(270 + jobs++);
+      const { address, retained } = await withheldPayment(r, jobId, lane), before = r.effects();
+      await r.world.replaceSignedJobRevision(jobId, changed.change);
+      await r.restart();
+      r.clock.advance(PAST_LEASE_MS);
+      const answer = await r.payment(jobId, { resume: true, address });
+      assert.notEqual(answer.status, 200, `${lane.name} with ${changed.name}: ${JSON.stringify(answer.body)}`);
+      assert.equal(r.ledgerHas(answer.proof), false, `${lane.name} with ${changed.name}: the proof was not used`);
+      assert.deepEqual(r.effects(), before, `${lane.name} with ${changed.name}: nothing was confirmed or broadcast`);
+      assert.deepEqual(r.withheldTransaction(jobId, address), retained, `${lane.name} with ${changed.name}: the retained CREATE is unchanged`);
+      assert.equal(await r.eligibility(jobId, address), 'never-transmitted');
     }
-    assert.deepEqual(r.effects(), before, `${lane.name}: nothing was registered or sent`);
-    assert.equal(await r.eligibility(jobId, address), 'never-transmitted');
-    await assertSentOnce(r, jobId, lane, await r.payment(jobId, { resume: true, address }), { address, retained, before });
   }
 });
 
@@ -118,6 +161,7 @@ test('for a withheld Deliverable, keep the authenticated retained input and appr
   const [lane] = LANES, r = await resumeHostWorld(t), jobId = resumeJob(125);
   const { address, retained } = await withheldPayment(r, jobId, lane);
   const before = r.effects(), { expectedAgreementHash, expectedDeliveryBinding } = laneScope(r, jobId, lane, retained);
+  // The binding the lane hook would hold for changed work: the retained one with another payloadHash and the same agreementHash.
   const changed = { ...expectedDeliveryBinding, payloadHash: sha256Hex('TEST-another-report') };
   const resume = async (binding) => {
     const minted = await mintProof(r, jobId, address);
@@ -129,9 +173,61 @@ test('for a withheld Deliverable, keep the authenticated retained input and appr
   await assert.rejects(refused.sent, { code: 'explicit_resume_mismatch' });
   assert.equal(r.ledgerHas(refused.key), true, 'the proof was consumed');
   assert.deepEqual(r.effects(), before, 'nothing was registered or broadcast');
+  const snapshot = await resumeSnapshot(r, jobId, address);
   const passed = await resume(expectedDeliveryBinding);
   assert.equal((await passed.sent).status, 'present', 'an unchanged binding passes and reads back');
-  assert.deepEqual(r.broadcasts(jobId, address), [retained], 'one broadcast of the retained CREATE');
+  await assertResumeSent(r, jobId, address, retained, snapshot);
+
+  // The same change of work in the live host: the sent report the job holds is another one. The delivery runner does not reach its
+  // payments hook for a report other than the one it submitted, so the request is answered as a request without a resume and its
+  // proof is not used; nothing is registered, confirmed or broadcast.
+  const live = await resumeHostWorld(t), liveJob = resumeJob(128);
+  const withheld = await withheldPayment(live, liveJob, lane), liveBefore = live.effects();
+  await live.world.replaceSignedJobRevision(liveJob, (session) => { session.deliverySentReport = { ...session.deliverySentReport, canonical: canonicalize({ ...JSON.parse(session.deliverySentReport.canonical), note: 'another' }) }; });
+  await live.restart();
+  live.clock.advance(PAST_LEASE_MS);
+  const answer = await live.payment(liveJob, { resume: true, address: withheld.address });
+  assert.deepEqual([answer.status, answer.body.error, answer.body.cause], [503, 'seller_stopped', 'explicit_resume_required'], JSON.stringify(answer.body));
+  assert.equal(live.ledgerHas(answer.proof), false, 'the proof was not used');
+  assert.deepEqual(live.effects(), liveBefore, 'nothing was confirmed or broadcast');
+  assert.deepEqual(live.withheldTransaction(liveJob, withheld.address), withheld.retained, 'the retained CREATE is unchanged');
+  assert.equal(await live.eligibility(liveJob, withheld.address), 'never-transmitted');
+});
+
+test('an explicit resume of a withheld Deliverable is sent only by the delivery runner\'s fenced submission reconciliation: its read-only delivery reconciliation sends nothing, so the submission\'s durable outcome is recorded before any delivery reconciliation record, and the identical retained transaction is broadcast once', RESUME_TEST, async (t) => {
+  const [lane] = LANES, r = await resumeHostWorld(t), jobId = resumeJob(126);
+  const { address, retained } = await withheldPayment(r, jobId, lane);
+  await assertResumed(r, jobId, lane, { address, retained });
+  const records = Object.values(JSON.parse(readFileSync(fulfilmentFile(r, jobId), 'utf8')).checkpoints)
+    .map(({ key, stage }) => `${key.replace(/:\d+$/, '')} ${stage}`).filter((entry) => /^seller:delivery(-reconciliation)? /.test(entry));
+  assert.deepEqual(records.slice(0, 3), ['seller:delivery intent', 'seller:delivery outcome', 'seller:delivery-reconciliation intent']);
+});
+
+test('in manual approval mode, an explicit payments resume of a withheld Deliverable, and separately of withheld delivery SettlementEvidence, asks the operator to approve the retained bytes again: a declined approval answers 503 seller_stopped with cause approval_required and sends nothing, and an approved one sends the identical retained transaction once and records one new approved ledger line for those exact bytes', RESUME_TEST, async (t) => {
+  for (const [index, lane] of LANES.entries()) {
+    let operatorSays = true;
+    const r = await resumeHostWorld(t, { operator: async () => operatorSays });
+    const jobId = resumeJob(260 + index);
+    const { address, retained } = await withheldPayment(r, jobId, lane);
+    const [first, ...others] = approvedLines(r, address);
+    assert.deepEqual(others, [], `${lane.name}: the withheld attempt's own approval is the one recorded for its CREATE`);
+    operatorSays = false;
+    const before = r.effects();
+    const declined = await r.payment(jobId, { resume: true, address });
+    assert.deepEqual([declined.status, declined.body.error, declined.body.cause], [503, 'seller_stopped', 'approval_required'], `${lane.name}: ${JSON.stringify(declined.body)}`);
+    assert.deepEqual(r.effects(), before, `${lane.name}: nothing was confirmed or broadcast without a new approval`);
+    assert.equal(await r.eligibility(jobId, address), 'never-transmitted');
+    assert.equal(approvedLines(r, address).length, 1, `${lane.name}: the declined ask recorded no approval`);
+    operatorSays = true;
+    r.clock.advance(PAST_LEASE_MS);
+    await assertWithheld(r, jobId, await r.payment(jobId), address);
+    r.clock.advance(PAST_LEASE_MS);
+    // The resume asks once more and the operator approves: one new approved line for the exact bytes of the first approval.
+    await assertResumed(r, jobId, lane, { address, retained });
+    const [, second, ...rest] = approvedLines(r, address);
+    assert.deepEqual(rest, [], `${lane.name}: one new approval was recorded`);
+    assert.deepEqual([second.requestBytes, second.approvalHash], [first.requestBytes, first.approvalHash], `${lane.name}: it approves the same exact bytes`);
+  }
 });
 
 test('for a withheld Deliverable, alter the recorded approved request\'s CREATE fields or debit while keeping its ledger hash valid; step 5b refuses approval_bytes_mismatch before registration, consumes the proof and broadcasts nothing; the matching approval passes', RESUME_TEST, async (t) => {
@@ -145,53 +241,67 @@ test('for a withheld Deliverable, alter the recorded approved request\'s CREATE 
     ledger.restore();
     r.clock.advance(PAST_LEASE_MS);
   }
-  await assertSentOnce(r, jobId, lane, await r.payment(jobId, { resume: true, address }), { address, retained, before });
+  await assertResumed(r, jobId, lane, { address, retained });
 });
 
-test('for Deliverable and delivery SettlementEvidence, while the CREATE is withheld a new seller CREATE is refused; a fresh-proof retry after a refusal and two concurrent explicit recoveries send the retained transaction once, and a repeat after that answers without using its proof; nothing is broadcast or signed again', RESUME_TEST, async (t) => {
+test('for Deliverable and delivery SettlementEvidence, while the CREATE is withheld a new seller CREATE is refused indeterminate; after one authorized re-hold resume, a repeat, a fresh-proof retry after refusal and two concurrent explicit recoveries register and broadcast no second transaction and make no new signature', RESUME_TEST, async (t) => {
   for (const [index, lane] of LANES.entries()) {
     const r = await resumeHostWorld(t);
     const jobId = resumeJob(135 + index);
     const { address, retained } = await withheldPayment(r, jobId, lane);
     const before = r.effects(), signatures = signatureCount(r);
-    await assert.rejects(r.pay(resumeJob(140 + index)), /context request was refused: 503/, `${lane.name}: the next seller CREATE is refused while one is withheld`);
+    // The next seller CREATE, another job's Vet, is refused as indeterminate while this one is withheld.
+    const next = await r.firstContext(resumeJob(140 + index));
+    assert.deepEqual([next.answer.status, next.answer.body.error], [503, 'operation_uncertain'], `${lane.name}: the next seller CREATE is refused while one is withheld: ${JSON.stringify(next.answer.body)}`);
     assert.equal(r.effects().broadcastTx, before.broadcastTx, `${lane.name}: and it sends nothing`);
     r.clock.advance(PAST_LEASE_MS);
+    // A fresh proof after a refusal: the refused one named another operation and was used up; the withheld CREATE is still unsent.
     await assertRefusedBeforeRegister(r, jobId, await r.payment(jobId, { resume: { hash: 'f'.repeat(64) }, address }), 'explicit_resume_mismatch', r.effects(), { address });
     r.clock.advance(PAST_LEASE_MS);
+    const snapshot = await resumeSnapshot(r, jobId, address);
     const answers = await Promise.all([r.payment(jobId, { resume: true, address }), r.payment(jobId, { resume: true, address })]);
     assert.deepEqual(answers.map((answer) => answer.status).sort(), [200, 503], `${lane.name}: one of two concurrent recoveries resumes: ${JSON.stringify(answers.map((answer) => answer.body))}`);
-    assert.deepEqual(r.broadcasts(jobId, address), [retained], `${lane.name}: one broadcast of the retained CREATE`);
+    // The concurrent pair registered one send: one broadcast, one new approval decision and no new signature of the CREATE.
+    await assertResumeSent(r, jobId, address, retained, snapshot, { signedAfter: lane.artifactKind === 'Deliverable' ? 1 : 0 });
     r.clock.advance(PAST_LEASE_MS);
+    const after = { decisions: decisionLines(r, address).length, signatures: await r.signatures(jobId, address), effects: r.effects() };
     const repeat = await r.payment(jobId, { resume: true, address });
     assert.equal(repeat.status, 200, `${lane.name}: a repeat answers the resumed outcome: ${JSON.stringify(repeat.body)}`);
     assert.equal(r.ledgerHas(repeat.proof), false, `${lane.name}: a repeat uses no proof`);
     assert.deepEqual(r.broadcasts(jobId, address), [retained], `${lane.name}: still one broadcast`);
+    assert.deepEqual([decisionLines(r, address).length, await r.signatures(jobId, address), r.effects()], [after.decisions, after.signatures, after.effects], `${lane.name}: the repeat asked, signed, confirmed and sent nothing`);
     assert.equal(signatureCount(r), signatures + (lane.artifactKind === 'Deliverable' ? 1 : 0), `${lane.name}: no CREATE was signed again (only the evidence the resumed Deliverable leads to)`);
   }
 });
 
-test('with delivery evidence enabled, a withheld Deliverable and a withheld SettlementEvidence whose shared transfer a second job then claims, after restart, answer an explicit resume 503 operation_uncertain with the proof unused, zero broadcasts and no new evidence or delivery', RESUME_TEST, async (t) => {
+// A second job claims the transfer a withheld Deliverable's or evidence's job shares with it, before the resume request, in each order
+// against a restart: claimed and then restarted, and restarted and then claimed. The first job's credit is contested either way.
+async function claimBeforeResume(t) {
+  let jobs = 0;
   for (const [index, lane] of LANES.entries()) {
-    const r = await resumeHostWorld(t);
-    const jobId = resumeJob(145 + index), secondJob = resumeJob(150 + index);
-    const address = lane.address(jobId);
-    await assertWithheld(r, jobId, await r.pay(jobId, { withhold: address, sharing: [secondJob] }), address);
-    const before = r.effects();
-    // The second job claims the same transfer: the first job's credit is contested.
-    await r.payment(secondJob);
-    await r.restart();
-    r.clock.advance(PAST_LEASE_MS);
-    const answer = await r.payment(jobId, { resume: true, address });
-    assert.deepEqual([answer.status, answer.body.error, answer.buyerClass], [503, 'operation_uncertain', 'unknown'], `${lane.name}: ${JSON.stringify(answer.body)}`);
-    assert.equal(r.ledgerHas(answer.proof), false, `${lane.name}: the proof was not used`);
-    assert.deepEqual(r.broadcasts(jobId, address), [], `${lane.name}: nothing was broadcast`);
-    assert.equal(r.effects().broadcastTx, before.broadcastTx, `${lane.name}: no new evidence or delivery`);
-    assert.equal(await r.eligibility(jobId, address), 'never-transmitted');
+    for (const order of ['claimed then restarted', 'restarted then claimed']) {
+      const r = await resumeHostWorld(t);
+      const jobId = resumeJob(145 + 4 * index + jobs), secondJob = resumeJob(150 + 4 * index + jobs++);
+      const address = lane.address(jobId);
+      await assertWithheld(r, jobId, await r.pay(jobId, { withhold: address, sharing: [secondJob] }), address);
+      const before = r.effects();
+      if (order === 'claimed then restarted') { await r.payment(secondJob); await r.restart(); } else { await r.restart(); await r.payment(secondJob); }
+      r.clock.advance(PAST_LEASE_MS);
+      const signatures = signatureCount(r);
+      const answer = await r.payment(jobId, { resume: true, address });
+      assert.deepEqual([answer.status, answer.body.error, answer.buyerClass], [503, 'operation_uncertain', 'unknown'], `${lane.name} ${order}: ${JSON.stringify(answer.body)}`);
+      assert.equal(r.ledgerHas(answer.proof), false, `${lane.name} ${order}: the proof was not used`);
+      assert.deepEqual(r.broadcasts(jobId, address), [], `${lane.name} ${order}: nothing was broadcast`);
+      assert.equal(r.effects().broadcastTx, before.broadcastTx, `${lane.name} ${order}: no new evidence or delivery`);
+      assert.equal(signatureCount(r), signatures, `${lane.name} ${order}: nothing was signed`);
+      assert.equal(await r.eligibility(jobId, address), 'never-transmitted');
+    }
   }
-});
+}
 
-test('for Deliverable and SettlementEvidence, a fulfilment lease that ends inside the resume after the proof was used refuses before registration with the request\'s own expiry and sends nothing; an unchanged re-hold control then broadcasts once', RESUME_TEST, async (t) => {
+// A fulfilment lease that ends inside the resume after the proof was used refuses before registration with the request's own expiry and
+// sends nothing; an unchanged re-hold control then broadcasts once.
+async function leaseEndsInsideResume(t) {
   for (const [index, lane] of LANES.entries()) {
     const r = await resumeHostWorld(t);
     const jobId = resumeJob(155 + index);
@@ -205,11 +315,14 @@ test('for Deliverable and SettlementEvidence, a fulfilment lease that ends insid
     remove();
     assert.equal(fired, true, `${lane.name}: the lease ended inside the resume`);
     r.clock.advance(PAST_LEASE_MS);
-    await assertSentOnce(r, jobId, lane, await r.payment(jobId, { resume: true, address }), { address, retained, before });
+    await assertResumed(r, jobId, lane, { address, retained });
   }
-});
+}
 
-test('with delivery evidence enabled, a second job\'s claim on the shared transfer, made at the first node request after the reopen\'s dispatch started or while the reopen\'s final authority read is pending, answers the explicit resume 503 operation_uncertain with zero broadcasts and no new signature, evidence or delivery; the CREATE stays never-transmitted after the first and reads back only after the second', RESUME_TEST, async (t) => {
+// A second job's claim on the shared transfer, made at the first node request after the reopen's dispatch started or while the
+// reopen's final authority read is pending: the explicit resume answers 503 operation_uncertain with zero broadcasts and no new
+// signature, evidence or delivery.
+async function claimInsideResume(t) {
   const observed = [];
   for (const [index, lane] of LANES.entries()) {
     for (const [at, point] of REOPEN_POINTS.entries()) {
@@ -227,14 +340,15 @@ test('with delivery evidence enabled, a second job\'s claim on the shared transf
     }
   }
   // The claim lands after the proof was used and the reopen registered: the pass's current-authorization check finds the settlement
-  // contested and refuses before the broadcast. At the final authority read that check runs as the broadcast's RPC header is signed,
-  // after the transport marked the send started, so the CREATE then reads back only.
-  const eligibility = { reopen: 'never-transmitted', authority: 'earlier-possible' };
+  // contested and refuses before the broadcast. At the final authority read that refusal comes from the wallet's own gate, before
+  // its transport ran, so at both points the CREATE stays never-transmitted.
   assert.deepEqual(observed, LANES.flatMap((lane) => REOPEN_POINTS.map((point) => ({ lane: lane.name, point, claimed: true, answer: [503, 'operation_uncertain', 'unknown'], proofUsed: true,
-    broadcasts: 0, signatures: 0, eligibility: eligibility[point] }))));
-});
+    broadcasts: 0, signatures: 0, eligibility: 'never-transmitted' }))));
+}
 
-test('for Deliverable and SettlementEvidence, a purchase hold re-applied after the reopen\'s dispatch started and a fulfilment lease that ends after that dispatch started each answer the explicit resume 503 operation_uncertain with the proof used, send nothing and leave the CREATE never-transmitted', RESUME_TEST, async (t) => {
+// A purchase hold re-applied after the reopen's dispatch started and a fulfilment lease that ends after that dispatch started each
+// answer the explicit resume 503 operation_uncertain with the proof used, send nothing and leave the CREATE never-transmitted.
+async function holdOrLeaseAfterDispatch(t) {
   const observed = [], expected = [];
   for (const [index, lane] of LANES.entries()) {
     const cases = [
@@ -250,25 +364,30 @@ test('for Deliverable and SettlementEvidence, a purchase hold re-applied after t
     }
   }
   assert.deepEqual(observed, expected);
-});
+}
 
-test('for Deliverable and SettlementEvidence, a job owner removed or taken by another holder at the first node request after the proof was used refuses seller_state_fenced before registration with the proof used, and for the Deliverable a fulfilment lease generation replaced as the runner writes its lease answers the withheld answer with the proof unused; each sends nothing and leaves the CREATE never-transmitted', RESUME_TEST, async (t) => {
+// A job owner removed or taken by another holder at the first node request after the proof was used refuses seller_state_fenced before
+// registration with the proof used, and for the Deliverable a fulfilment lease generation replaced as the runner writes its lease
+// answers the withheld answer with the proof unused; each sends nothing and leaves the CREATE never-transmitted. An owner removed as the
+// node answers the readback of the payment evidence is seen before the hook: the request gets the withheld answer, its proof unused.
+async function fenceLost(t) {
   const fenced = { answer: [503, 'seller_stopped', 'seller_state_fenced'], proofUsed: true };
   // The runner's own fence check refuses before its hook, so the request's resume is never used and it gets the withheld answer. The
-  // delivery evidence is written after the Deliverable, outside the runner's lease, so that case is the Deliverable's only.
+  // delivery evidence is written after the Deliverable, outside the runner's lease, so a replaced generation is the Deliverable's only.
   const stale = { answer: [503, 'seller_stopped', 'explicit_resume_required'], proofUsed: false };
   const observed = [], expected = [];
   for (const [index, lane] of LANES.entries()) {
-    const losses = [['owner removed', fenced], ['owner taken', fenced], ...(lane.artifactKind === 'Deliverable' ? [['generation replaced', stale]] : [])];
+    const losses = [['owner removed', fenced], ['owner taken', fenced], ['owner removed at the payment readback', stale], ...(lane.artifactKind === 'Deliverable' ? [['generation replaced', stale]] : [])];
     for (const [at, [lose, measured]] of losses.entries()) {
       const r = await resumeHostWorld(t);
-      const jobId = resumeJob(191 + 3 * index + at);
+      const jobId = resumeJob(191 + 4 * index + at);
       const { address } = await withheldPayment(r, jobId, lane);
       const state = new Database(join(r.files.dataDirectory, 'seller', 'seller-state.sqlite'));
       t.after(() => state.close());
       const arms = {
         'owner removed': () => afterProofUsed(r, () => state.prepare('DELETE FROM seller_locks WHERE job=?').run(jobId)),
         'owner taken': () => afterProofUsed(r, () => state.prepare('UPDATE seller_locks SET owner=? WHERE job=?').run('TEST-another-holder', jobId)),
+        'owner removed at the payment readback': () => atPaymentRead(r, jobId, () => state.prepare('DELETE FROM seller_locks WHERE job=?').run(jobId)),
         'generation replaced': () => replaceLeaseGenerationOnWrite(r, jobId),
       };
       expected.push({ lane: lane.name, lose, fired: true, ...measured, broadcasts: 0, eligibility: 'never-transmitted' });
@@ -276,18 +395,36 @@ test('for Deliverable and SettlementEvidence, a job owner removed or taken by an
     }
   }
   assert.deepEqual(observed, expected);
-});
+}
 
-test('for Deliverable and SettlementEvidence, a fulfilment lease that ends at the reopen\'s last node request before its broadcast, the kit\'s final authority read awaited as the broadcast\'s RPC header is signed, is seen there: the resume answers 503 operation_uncertain and nothing is sent, and as the transport had marked that send started, the CREATE reads back only from then on', RESUME_TEST, async (t) => {
+// A fulfilment lease that ends at the reopen's last node request before its broadcast, the kit's final authority read awaited as the
+// broadcast's RPC header is signed, is seen there: the resume answers 503 operation_uncertain and nothing is sent, and as the wallet's
+// own gate refused before its transport ran, the CREATE stays never-transmitted.
+async function leaseEndsAtAuthorityRead(t) {
   const observed = [], expected = [];
   for (const [index, lane] of LANES.entries()) {
     const r = await resumeHostWorld(t);
     const jobId = resumeJob(188 + index);
     const { address } = await withheldPayment(r, jobId, lane);
-    expected.push({ lane: lane.name, fired: true, answer: UNCERTAIN, proofUsed: true, broadcasts: 0, eligibility: 'earlier-possible' });
+    expected.push({ lane: lane.name, fired: true, answer: UNCERTAIN, proofUsed: true, broadcasts: 0, eligibility: 'never-transmitted' });
     observed.push({ lane: lane.name, ...await resumeWith(r, jobId, address, () => atReopen(r, jobId, address, 'authority', () => r.clock.advance(PAST_FULFILMENT_LEASE_MS)), r.effects()) });
   }
   assert.deepEqual(observed, expected);
+}
+
+// A row of the required list runs its scenarios in order; one run of a payments world takes seconds, so the row's own limit is longer.
+const SCENARIOS_TEST = { timeout: 1_200_000 };
+
+test('with delivery evidence enabled, withhold a real Deliverable and SettlementEvidence, introduce a second admissible claim for the settlement in both orders before and after registration and after restart: settlement_collision on credit read, operation_uncertain to the buyer, zero broadcasts and no new evidence or delivery', SCENARIOS_TEST, async (t) => {
+  await claimBeforeResume(t);
+  await claimInsideResume(t);
+});
+
+test('for Deliverable and SettlementEvidence, a stale or replaced fulfilment-fence owner or generation before the hook, an expired fence there, and an expiry at the final check refuse before registration or send nothing after it; an unchanged re-hold control broadcasts once', SCENARIOS_TEST, async (t) => {
+  await fenceLost(t);
+  await leaseEndsInsideResume(t);
+  await holdOrLeaseAfterDispatch(t);
+  await leaseEndsAtAuthorityRead(t);
 });
 
 test('a payments resume killed between the durable claim and the registration leaves the proof consumed: replay registers nothing; a new explicit invocation with a fresh proof resumes the still-eligible Deliverable', RESUME_TEST, async (t) => {
@@ -312,7 +449,7 @@ test('a payments resume killed between the durable claim and the registration le
   assert.deepEqual([replayed.status, replayed.body.cause, replayed.buyerClass], [503, 'explicit_resume_used', 'suspended'], JSON.stringify(replayed.body));
   assert.deepEqual(r.effects(), before, 'the replay registered and sent nothing');
   r.clock.advance(PAST_LEASE_MS);
-  await assertSentOnce(r, jobId, lane, await r.payment(jobId, { resume: true, address }), { address, retained, before });
+  await assertResumed(r, jobId, lane, { address, retained });
 });
 
 test('with default host settings, a payments request carrying a fresh proof for a job whose only unsent evidence CREATE is the payment-evidence leg registers nothing with the reopen, leaves the proof unconsumed and answers as the same request without the header', RESUME_TEST, async (t) => {
@@ -325,32 +462,18 @@ test('with default host settings, a payments request carrying a fresh proof for 
   assert.deepEqual(r.effects(), before, 'nothing was registered or sent');
 });
 
+test('a first payments request carrying a proof for a job that holds no withheld CREATE delivers as the same request without the header, with the proof unused', RESUME_TEST, async (t) => {
+  const r = await resumeHostWorld(t), plainJob = resumeJob(161), carryingJob = resumeJob(162);
+  const plain = await r.pay(plainJob);
+  assert.equal(plain.status, 200, JSON.stringify(plain.body));
+  const carrying = await r.pay(carryingJob, { resume: { operationId: 'demo/artifact/TEST-payment-evidence', lane: 'TEST-lane', hash: 'f'.repeat(64) } });
+  assert.deepEqual([carrying.status, carrying.body.status], [plain.status, plain.body.status], JSON.stringify(carrying.body));
+  assert.equal(r.ledgerHas(carrying.proof), false, 'the proof was not used');
+  assert.deepEqual(await r.world.port.artifactAnchor.withheldCreates({ jobId: carryingJob }), [], 'nothing is withheld');
+});
+
 // The number of transaction signatures the host world has recorded.
 const signatureCount = (r) => r.world.trace.events().filter((event) => event === 'sign').length;
-
-// Two points of a reopen pass, both after its capability was registered and before its broadcast: 'reopen' is the first node request
-// after the pass recorded its dispatch-started, and 'authority' the kit's final authority read of that pass, the getBlockByNumber
-// right after its last getNetworkInfo, which the pass awaits before its last check and the broadcast.
-const REOPEN_POINTS = Object.freeze(['reopen', 'authority']);
-
-// Runs `hook()` once, at `point` of the next reopen pass of the job's CREATE at `address`; the node answers that request only after
-// `hook()` settles. Resolves `{ fired(), remove() }`.
-async function atReopen(r, jobId, address, point, hook) {
-  const started = async () => (await r.history(jobId, address)).filter((record) => record.state === 'dispatch-started').length;
-  const before = await started();
-  let fired = false, previous = null;
-  const remove = r.world.addReply(async (row) => {
-    const message = row.body?.params?.[0]?.message, last = previous;
-    previous = message;
-    if (fired || (await started()) === before) return undefined;
-    if (point === 'authority' && !(message === 'getBlockByNumber' && last === 'getNetworkInfo')) return undefined;
-    fired = true;
-    remove();
-    await hook();
-    return undefined;
-  });
-  return { fired: () => fired, remove };
-}
 
 // The answer to a resume refused after its reopen registered: the outcome is not established, and the shipped buyer classes it unknown.
 const UNCERTAIN = Object.freeze([503, 'operation_uncertain', null]);
@@ -378,10 +501,25 @@ function afterProofUsed(r, hook) {
   return { fired: () => fired, remove };
 }
 
+// Runs `hook()` once, as the node answers the first read of the job's paid transfer from now (the payment evidence the payments request
+// reads back). Returns `{ fired(), remove() }`.
+function atPaymentRead(r, jobId, hook) {
+  const { txHash } = r.job(jobId);
+  let fired = false;
+  const remove = r.world.addReply((row) => {
+    if (!fired && row.body?.params?.[0]?.data?.hash === txHash) { fired = true; remove(); hook(); }
+    return undefined;
+  });
+  return { fired: () => fired, remove };
+}
+
+// The file of the delivery runner's durable fulfilment record of `jobId`.
+const fulfilmentFile = (r, jobId) => join(r.files.dataDirectory, 'seller', 'sdk-fulfilment', 'sessions', `${encodeURIComponent(jobId)}.json`);
+
 // Gives the job's fulfilment lease another generation as soon as the delivery runner's next write of it lands, so the fence the
 // runner holds is stale before it reaches its hook. Returns `{ fired(), remove() }`.
 function replaceLeaseGenerationOnWrite(r, jobId) {
-  const file = join(r.files.dataDirectory, 'seller', 'sdk-fulfilment', 'sessions', `${encodeURIComponent(jobId)}.json`);
+  const file = fulfilmentFile(r, jobId);
   const promises = createRequire(import.meta.url)('node:fs/promises'), rename = promises.rename;
   let fired = false;
   const remove = () => { promises.rename = rename; syncBuiltinESMExports(); };
@@ -408,17 +546,20 @@ function laneScope(r, jobId, lane, retained) {
 }
 
 // A proof the buyer signs for a new payments request of `jobId` over its retained CREATE at `address`, with the host's own explicit
-// resume to verify it: `{ explicit, header, request, key }`.
+// resume to verify it: `{ explicit, header, request, key }`. The proof is signed under `agreementHash` (the job's own by default)
+// for a request that names the same hash: the buyer's wire signs a payments request only under the job's own Agreement, so for another
+// hash the verifier is given that request's payload with its Agreement hash replaced, and it admits the proof for it.
 let minted = 0;
-async function mintProof(r, jobId, address) {
-  const { wire } = r.world.driver, { agreementHash } = r.job(jobId);
+async function mintProof(r, jobId, address, { agreementHash = r.job(jobId).agreementHash } = {}) {
+  const { wire } = r.world.driver;
   const explicit = createExplicitResume({ wire: { binding: wire.binding, local: wire.connection, now: r.clock.now }, ledger: createResumeProofLedger({ dataDirectory: r.files.dataDirectory }) });
-  const signed = await wire.signRequest(PATHS.payments, { jobId }, { jobId, agreementHash });
+  const signed = await wire.signRequest(PATHS.payments, { jobId }, { jobId, agreementHash: r.job(jobId).agreementHash });
+  const request = agreementHash === r.job(jobId).agreementHash ? signed.payload : { ...signed.payload, agreementHash };
   const payload = { version: '1', kind: 'explicit-create-resume', buyer: buyer.claim, seller: r.world.signer.claim, listingPin: signed.payload.listingPin, jobId, path: PATHS.payments,
-    agreementHash, requestHash: wireRequestHash(signed.payload), nonce: Buffer.from(sha256Hex(`TEST-delivery-proof-${jobId}-${++minted}`).slice(0, 32), 'hex').toString('base64url'),
+    agreementHash, requestHash: wireRequestHash(request), nonce: Buffer.from(sha256Hex(`TEST-delivery-proof-${jobId}-${++minted}`).slice(0, 32), 'hex').toString('base64url'),
     expiresAt: r.clock.now() + PROOF_LIFETIME_MS, profile: wire.binding.profile, ...(await r.scope(jobId, address)) };
   const header = await signExplicitCreateResume(payload, { signer: { claim: buyer.claim, sign: buyer.signBytes }, binding: wire.binding, local: wire.connection(), now: r.clock.now() });
-  return { explicit, header, request: signed.payload, key: sha256Hex(canonicalize({ buyer: payload.buyer, seller: payload.seller, profile: payload.profile, nonce: payload.nonce })) };
+  return { explicit, header, request, key: sha256Hex(canonicalize({ buyer: payload.buyer, seller: payload.seller, profile: payload.profile, nonce: payload.nonce })) };
 }
 
 // The recorded approval of the job's Deliverable CREATE: `replace(change)` gives its lines the request whose content `change` edits,

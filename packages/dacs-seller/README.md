@@ -659,6 +659,11 @@ at most 15,000 ms, so a retained stage sent meanwhile can finish. An idle host c
 embedder that calls `close()` with requests in flight. SIGINT and SIGTERM set the process stop flag instead, and effect
 stages then refuse `seller_stopped`.
 
+Once the requests in progress have settled, `close()` closes the host's effect gate. `close({ deadlineMs })` stops taking
+requests and closes the effect gate at once, before it waits for discovery or for any request. The host's effect boundary and its wallet check that gate last before every signature and
+transmission, so from then on each effect is refused `seller_stopped` with `reason` `'host-closed'`. That refusal records
+no suspension, and a send it stopped before the request went out is recorded withheld, not unknown.
+
 ## Discovery and health routes
 
 The host serves four public GET routes from the readiness above. They are unsigned (discovery carries its own signature),
@@ -943,6 +948,10 @@ must send the public `Host`, or it is answered 421.
   `approval_bytes_mismatch`) but only names the request: the resume asks for a new approval of
   it (a new `APPROVE` or policy decision in the ledger), and without one answers `503
   seller_stopped` with cause `approval_required`, nothing registered.
+  Startup and resume reconcile open policy approvals against authenticated
+  inclusion of their retained CREATE's hash. Inclusion records one spent
+  completion, including after a crash before the send's completion was saved;
+  unreadable or uncertain inclusion keeps the approval held. Recovery sends nothing.
 - The payments route resumes a withheld Deliverable or delivery SettlementEvidence CREATE
   the same way, and the context route a withheld seller or buyer Vet. Before anything is
   registered the anchor compares the proof's signed Agreement with the one the lane holds:
