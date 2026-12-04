@@ -1,6 +1,7 @@
 // The one signal that a refused request never reached its transport. Internal: not exported by the package. The wallet's
-// effect gate marks each refusal it throws before it invokes the transport; the effect boundary and the native transport read
-// the mark through whatever wrappers the error passed on its way up, so they record that stage withheld, not unknown.
+// effect gate marks the seller host's local admission refusal, which it throws before it invokes the transport; the effect
+// boundary and the native transport read the mark through whatever wrappers the error passed on its way up, so they record that
+// stage withheld, not unknown. Every other gate refusal stays unmarked.
 
 // The deepest cause link a reader follows.
 const MAX_CAUSE_DEPTH = 8;
