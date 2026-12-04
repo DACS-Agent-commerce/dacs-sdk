@@ -4,7 +4,8 @@
 // rewritten to match, so the child's start loads them through the real packaged evidence loader. The purchase world's fixture
 // node is served over HTTPS on loopback with a certificate the child trusts only through NODE_EXTRA_CA_CERTS, so a buyer driven
 // from the test and the child share one chain. The child preloads cli-start-child-hook.mjs: the operation guard fixture, a clock
-// pinned at the fixture chain's time and the call recorders. None of these is a production input.
+// pinned at the fixture chain's time and the call recorders. None of these is a production input. A test approves the child's
+// held writes as an operator does, with the `approvals` command (approveAsk).
 import { spawn, spawnSync } from 'node:child_process';
 import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { get } from 'node:http';
@@ -17,10 +18,11 @@ import { shippedBuildEvidence } from './shipped-build-evidence.mjs';
 import { signedDeploymentRecord, testDeployerKey } from './qualification-inputs.mjs';
 
 const { railSteward } = await import('./rail-authority-fixture.mjs');
-const { purchaseWorld } = await import('./cli-start-purchase-world.mjs');
+const { buyerDriver, purchaseWorld } = await import('./cli-start-purchase-world.mjs');
 const { hostBuyer } = await import('./host-context-client.mjs');
 const { buyer: fixtureBuyer } = await import('./protocol-fixture.mjs');
 const { writeConfig } = await import('./listing-publish-world.mjs');
+const { main } = await import('../../src/cli/main.mjs');
 const { listingPin } = await import('../../src/dacs/purchase-protocol.mjs');
 const { PINNED_RAIL_SHA256, PINNED_STEWARD_PUBLIC_KEY } = await import('../../src/cli/seller-composition.mjs');
 const { PINNED_DEPLOYMENT_SHA256, PINNED_DEPLOYER_PUBLIC_KEY } = await import('../../src/devnet-demo/deployment-qualification.mjs');
@@ -63,13 +65,16 @@ function writeFixtureEvidence(kit, { endpoint, observedAt }) {
 
 /**
  * A copy of this package under test/, removed after the test, with fixture evidence for `endpoint` observed at `observedAt`
- * (the fixture chain's time by default). Returns `{ kit }`, the copy's root.
+ * (the fixture chain's time by default). Each of `changes`, `{ file, from, to }`, replaces the one occurrence of `from` in the
+ * copy's `file` (a path under the copy) with `to`, for a test that requires its own checks to fail on a changed copy. Returns
+ * `{ kit }`, the copy's root.
  */
-export function packageCopy(t, { endpoint, observedAt = T0 }) {
+export function packageCopy(t, { endpoint, observedAt = T0, changes = [] }) {
   const kit = mkdtempSync(join(PACKAGE_DIRECTORY, 'test', 'TEST-start-child-'));
   t.after(() => rmSync(kit, { recursive: true, force: true }));
   for (const part of PACKAGE_PARTS) cpSync(join(PACKAGE_DIRECTORY, part), join(kit, part), { recursive: true });
   writeFixtureEvidence(kit, { endpoint, observedAt });
+  for (const { file, from, to } of changes) replaceOnce(join(kit, file), from, to);
   return { kit };
 }
 
@@ -84,9 +89,11 @@ function loopbackCertificate(directory) {
 
 /**
  * Serves `node` (a replayNode) over HTTPS on loopback until the test ends. Resolves `{ endpoint, ca, requests, hold(match), answer }`:
- * the https root, the certificate file the child trusts, each request's `{ path, method, message }` (`method` the JSON-RPC method,
- * `message` the nodeCall message or execute stage), and `hold(match)`, which holds the next request `match(request)` accepts until
- * its `release()` and answers `{ reached, release }`. A test may set `answer(request)` to a Response that replaces the node's.
+ * the https root, the certificate file the child trusts, each request's `{ path, method, message, address }` (`method` the JSON-RPC
+ * method, `message` the nodeCall message or the execute stage, `address` an execute's logical address or null), and
+ * `hold(match, { answered })`, which holds the next request `match(request)`
+ * accepts until its `release()` and answers `{ reached, release }`; with `answered`, the node takes the request first and only its
+ * reply is held, as a reply lost after the node accepted. A test may set `answer(request)` to a Response that replaces the node's.
  */
 async function serveNodeOverHttps(t, node, directory) {
   const { key, cert } = loopbackCertificate(directory), requests = [], holds = [];
@@ -95,20 +102,27 @@ async function serveNodeOverHttps(t, node, directory) {
     for await (const chunk of request) chunks.push(chunk);
     const body = chunks.length === 0 ? undefined : Buffer.concat(chunks).toString('utf8'), parsed = body === undefined ? null : JSON.parse(body);
     const call = parsed?.params?.[0];
-    const seen = { path: new URL(request.url, ENDPOINT).pathname, method: parsed?.method ?? null, message: call?.message ?? call?.extra ?? null };
+    // An execute names its stage (confirmTx or broadcastTx) in `extra`; its `message` is empty. Its transaction's logical address
+    // is kept as `address`.
+    const execute = parsed?.method === 'execute', message = execute ? call?.extra : call?.message;
+    const transaction = call?.extra === 'broadcastTx' ? call?.data?.response?.data?.transaction : call?.data;
+    const address = execute ? transaction?.content?.data?.[1]?.metadata?.logicalAddress ?? null : null;
+    const seen = { path: new URL(request.url, ENDPOINT).pathname, method: parsed?.method ?? null, message: message ?? null, address };
     requests.push(seen);
     const held = holds.find((entry) => !entry.used && entry.match(seen));
-    if (held) { held.used = true; held.reach(); await held.released; }
+    if (held) held.used = true;
+    if (held && !held.answered) { held.reach(); await held.released; }
     try {
       const answer = served.answer?.(seen) ?? await node.fetch(new URL(request.url, ENDPOINT).href, { method: request.method, headers: { 'content-type': 'application/json' }, body });
+      if (held?.answered) { held.reach(); await held.released; }
       response.writeHead(answer.status, { 'content-type': answer.headers.get('content-type') ?? 'application/json' });
       response.end(Buffer.from(await answer.arrayBuffer()));
     } catch (error) { response.writeHead(500).end(String(error?.message)); }
   });
   await new Promise((resolve) => { server.listen(0, '127.0.0.1', resolve); });
   t.after(() => { for (const entry of holds) entry.release(); server.closeAllConnections(); server.close(); });
-  const hold = (match) => {
-    const entry = { match, used: false };
+  const hold = (match, { answered = false } = {}) => {
+    const entry = { match, answered, used: false };
     entry.reached = new Promise((resolve) => { entry.reach = resolve; });
     entry.released = new Promise((resolve) => { entry.release = resolve; });
     holds.push(entry);
@@ -152,21 +166,25 @@ function streamText(stream, ended) {
 
 /**
  * Runs `dacs-seller start --data-dir <dataDirectory>` as the copy's bin in a child, over `world` (startChildWorld's). Options:
- * `kit` (world.kit), `dataDirectory` (world.dataDirectory), `nowMs` (the child's clock, T0) and `failures` (cli-start-child-hook.mjs).
- * Returns `{ pid, stdout, stderr, signal(name), exited, records(), recordsOf(event), recorded(event, count), host(), buyer({ pin }) }`:
+ * `kit` (world.kit), `dataDirectory` (world.dataDirectory), `nowMs` (the child's clock, T0), and `failures`, `advanceAtFirstAskMs`,
+ * `haltAt` and `hold` (cli-start-child-hook.mjs).
+ * Returns `{ pid, stdout, stderr, signal(name), exited, records(), recordsOf(event), recorded(event, count), host(), buyer({ pin }),
+ * buyerJobs({ clock }) }`:
  * both streams as `{ text, written(pattern) }`; `exited` resolves `{ code, signal }`; `records()` lists the hook's records,
  * `recordsOf(event)` those of one event and `recorded(event, count)` resolves the count-th of that event (the first by default)
  * or undefined once the child ended without it; `host({ ready })` resolves the listening child's `{ url, publicOrigin }` once its
  * /ready answers 200 (at once when it listens, with `ready: false`), and rejects when it ended without listening; `buyer({ pin,
  * ready })` resolves a context buyer (host-context-client.mjs) of that listening child, whose requests name `pin` (the world's
- * Listing pin by default). A child still running after the test is killed.
+ * Listing pin by default); `buyerJobs({ clock })` resolves the purchase world's buyer driver (buyerDriver) of the ready child, on
+ * the binding the child's approvers were given. Its payment carries the commitment the child last read back as present, so a job
+ * is paid after a second commit request, which reads it back. A child still running after the test is killed.
  */
-export function runStartChild(world, { kit = world.kit, dataDirectory = world.dataDirectory, nowMs = T0, failures = [] } = {}) {
+export function runStartChild(world, { kit = world.kit, dataDirectory = world.dataDirectory, nowMs = T0, failures = [], advanceAtFirstAskMs = 0, haltAt = null, hold = null } = {}) {
   const { t } = world;
   const recordFile = join(mkdtempSync(join(world.dataDirectory, '..', 'records-')), 'records.jsonl');
   const child = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', `--import=${HOOK_URL}`, join(kit, 'bin', 'dacs-seller.mjs'), 'start', '--data-dir', dataDirectory], {
     cwd: kit, stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, NODE_EXTRA_CA_CERTS: world.https.ca, DACS_SELLER_TEST_NOW_MS: String(nowMs),
-      DACS_SELLER_TEST_START_CHILD: JSON.stringify({ kit: pathToFileURL(`${kit}/`).href, recordFile, failures }) } });
+      DACS_SELLER_TEST_START_CHILD: JSON.stringify({ kit: pathToFileURL(`${kit}/`).href, recordFile, failures, advanceAtFirstAskMs, haltAt, hold }) } });
   const exited = new Promise((resolve) => { child.once('exit', (code, signal) => resolve({ code, signal })); });
   let ended = false;
   exited.then(() => { ended = true; });
@@ -185,5 +203,42 @@ export function runStartChild(world, { kit = world.kit, dataDirectory = world.da
   };
   const buyer = async ({ pin = listingPin(world.listing), ready = true } = {}) => hostBuyer({ ...await host({ ready }), listingPin: pin }, world.listing,
     { buyer: fixtureBuyer, seller: world.signer, clock: () => T0 });
-  return { pid: child.pid, stdout, stderr, signal: (name) => child.kill(name), exited, records, recordsOf, recorded, host, buyer };
+  // The commitment a payment carries is read back as the child's own anchor last read it (the hook's `commitmentRead` records),
+  // and the buyer's receipt reader finds valid only a receipt the child read back.
+  const commitmentReads = () => recordsOf('commitmentRead');
+  const readRetained = async ({ logicalAddress }) => commitmentReads().findLast((entry) => entry.logicalAddress === logicalAddress)?.read ?? { status: 'absent' };
+  const buyerJobs = async (options) => {
+    const { binding } = await recorded('sourceBinding');
+    const readCommitmentReceipt = Object.assign(async ({ anchorReceipt }) => (commitmentReads().some(({ read }) => canonicalize(read.receipt) === canonicalize(anchorReceipt)) ? 'valid' : 'invalid'),
+      { chainIdentity: binding.chainIdentity });
+    return buyerDriver(world, { host: { ...await host(), listingPin: listingPin(world.listing) }, walletSession: { artifactAnchor: { readRetained }, readCommitmentReceipt }, binding }, options);
+  };
+  return { pid: child.pid, stdout, stderr, signal: (name) => child.kill(name), exited, records, recordsOf, recorded, host, buyer, buyerJobs };
+}
+
+// Runs `dacs-seller approvals <operands> --data-dir <dataDirectory>` through main in this process: `{ status, stdout, stderr }`.
+async function approvalsCommand(dataDirectory, operands) {
+  const sink = () => ({ text: '', write(chunk) { this.text += chunk; } }), stdout = sink(), stderr = sink();
+  const status = await main(['approvals', ...operands, '--data-dir', dataDirectory], { stdout, stderr });
+  return { status, stdout: stdout.text, stderr: stderr.text };
+}
+
+/**
+ * The operator's approval of `ask`, a `manualAsk` record of a runStartChild child over `world`: `approvals list` until the ask
+ * is listed as open, then `approvals approve <approvalHash>`, both through main in this process. The decision is dated on the
+ * host's clock when it asked (`ask.nowMs`), as an operator beside the host would date it, so it is fresh for the host whatever
+ * this process's clock reads. Resolves the printed decision; rejects when a command refused.
+ */
+export async function approveAsk(world, ask) {
+  const isListed = (listed) => listed.status === 0 && JSON.parse(listed.stdout).asks.entries?.some((entry) => entry.approvalHash === ask.approvalHash);
+  for (let listed = await approvalsCommand(world.dataDirectory, ['list']); !isListed(listed); listed = await approvalsCommand(world.dataDirectory, ['list'])) {
+    if (listed.status !== 0) throw new Error(`TEST approvals list refused: ${listed.stderr}`);
+    await new Promise((resolve) => { setTimeout(resolve, POLL_MS); });
+  }
+  const wallNow = Date.now;
+  Date.now = () => ask.nowMs;
+  let approved;
+  try { approved = await approvalsCommand(world.dataDirectory, ['approve', ask.approvalHash]); } finally { Date.now = wallNow; }
+  if (approved.status !== 0) throw new Error(`TEST approvals approve refused: ${approved.stderr}`);
+  return JSON.parse(approved.stdout);
 }
