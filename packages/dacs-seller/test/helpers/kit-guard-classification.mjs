@@ -28,6 +28,9 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
   'src/cli/seller-enrollment-source.mjs': { effect: { createSellerEnrollmentSource: ['createSellerEnrollmentSource'] }, pure: [] },
   // The session capabilities are built by guarded constructors; building them signs and sends nothing.
   'src/cli/testnet-capabilities.mjs': { effect: {}, pure: ['buildSessionCapabilities'] },
+  // `start` runs the host, which builds the guarded capabilities; the testnet admission reads and writes its admission record only.
+  'src/cli/start.mjs': { effect: { runStart: ['runStart', 'startSellerHost'] }, pure: [] },
+  'src/cli/testnet-admission.mjs': { effect: { createTestnetAdmission: ['createTestnetAdmission'] }, pure: [] },
   'src/dacs/abandoned-purchase.mjs': { effect: {}, pure: ['createAbandonedPurchaseState'] },
   'src/dacs/accounting-reconciliation.mjs': { effect: {  }, pure: ['createAccountingReconciler'] },
   // Its signer signs only inside a pass of the guarded effect boundary, with the key's guarded effect role.
@@ -360,6 +363,9 @@ export const RETURNED_CLASSIFICATION = Object.freeze({
   'src/cli/testnet-capabilities.mjs#buildSessionCapabilities': { role: [], effect: {},
     pure: ['agreementAnchor.readAgreement', 'agreementAnchor.recheckAgreement', ...CHAIN_READER_MEMBERS.filter((member) => member !== 'observePayment')] },
   'src/devnet-demo/node-chain-readers.mjs#createReadOnlyDemosSr2Journal': { role: [], effect: {}, pure: ['get', 'put', 'records', 'withWalletLock'] },
+  // The testnet admission's six methods only read; its one write is the admission record on the operator's stdout.
+  'src/cli/testnet-admission.mjs#createTestnetAdmission': { role: [], effect: {},
+    pure: ['admit', 'readRevocationMarker', 'readRevocationSurfaces', 'readVetAnchorReceipt', 'resolveVetRecord', 'verifyVetAnchorReceipt'] },
   'src/devnet-demo/connection-authority.mjs#createConnectionAuthorityReader': CONNECTION_PAIR,
   // The doctor's read-only owner, connection reader and observer: the owner's fence is a read-ordering lease, and nothing signs or sends.
   'src/devnet-demo/doctor-node.mjs#openDoctorNode': { role: [], effect: {},
