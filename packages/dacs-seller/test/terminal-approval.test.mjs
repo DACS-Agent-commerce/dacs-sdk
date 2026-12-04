@@ -95,6 +95,28 @@ async function stopped(child) {
   assert.deepEqual(await child.exited, { code: 0, signal: null });
 }
 
+// An in-process terminal over PassThrough streams: `{ input, output, shown(), prompts(), type(line) }`.
+function pipeTerminal() {
+  const input = new PassThrough(), output = new PassThrough();
+  let text = '';
+  output.setEncoding('utf8').on('data', (chunk) => { text += chunk; });
+  return { input, output, shown: () => text, prompts: () => promptedHashes(text), type: (line) => input.write(`${line}\n`) };
+}
+// A clock the test sets and a poll timer the test steps; `cancelled` counts the cancelled polls.
+const testClock = () => { const clock = { wallMs: T0, monoMs: 1_000, wall: () => clock.wallMs, monotonic: () => clock.monoMs }; return clock; };
+const testTimer = () => { const timer = { polls: [], cancelled: 0, every(ms, run) { timer.polls.push(run); return () => { timer.cancelled += 1; }; }, step() { for (const run of [...timer.polls]) run(); } }; return timer; };
+// Waits a bounded number of event-loop turns, with no timer, until `check()` answers truthy.
+async function turns(check, what) {
+  for (let turn = 0; turn < 10_000; turn += 1) {
+    if (check()) return;
+    await new Promise((resolve) => { setImmediate(resolve); });
+  }
+  throw new Error(`TEST ${what} was not reached`);
+}
+const OPEN_OPERATION = Object.freeze({ isOpen: () => true, askWindowMs: () => Infinity, endAsk() {} });
+// An operation view whose `isOpen()` answers `state.open`.
+const switchedOperation = (state) => Object.freeze({ isOpen: () => state.open, askWindowMs: () => Infinity, endAsk() {} });
+
 test('manual public start displays the exact request and one APPROVE hash authorizes only that write', { timeout: CHILD_TIMEOUT_MS }, async (t) => {
   const { world, child, buyer, prompts } = await terminalStart(t);
   await requestContext(buyer, HELD_JOB);
@@ -206,6 +228,22 @@ test('cancelling a held public terminal operation leaves its answer undecided an
   const lines = ledgerOf(world);
   assert.deepEqual([manualLines(lines).length, signLines(lines).length, sentWrites(world).length], [0, 0, 0], 'the late exact answer has no authority');
   await stopped(child);
+
+  // In process, the two checks a closed operation meets: an already closed one is never displayed, and one that closes between
+  // display and the next poll takes no answer.
+  const terminal = pipeTerminal(), state = { open: false };
+  const asked = () => askTerminalApproval({ approvalHash: hash, request: { TEST: 'held bytes' }, operation: switchedOperation(state), input: terminal.input, output: terminal.output,
+    clock: testClock(), timer: testTimer() });
+  await assert.rejects(asked(), (error) => error.code === 'operator_closing' && error.detail === 'operation_closed', 'a closed operation is refused');
+  await new Promise((resolve) => { setImmediate(resolve); });
+  assert.deepEqual(terminal.prompts(), [], 'before it is displayed');
+  state.open = true;
+  const shown = watched(asked());
+  await turns(() => terminal.prompts().length === 1, 'the open ask shown');
+  state.open = false;
+  terminal.type(`APPROVE ${hash}`);
+  await turns(() => shown.settled, 'the answer taken');
+  assert.deepEqual([shown.error?.code, shown.error?.detail], ['operator_closing', 'operation_closed'], 'the exact line meets the closed operation and decides nothing');
 });
 
 // Runs direct-terminal-approval-child.mjs on a pseudo-terminal for `scene`, over a new ledger. Returns `{ evidencePath, output(),
@@ -245,26 +283,6 @@ test('stopping a direct Listing prompt returns false without a ledger line', { t
   assert.deepEqual(direct.results(), [{ answer: false }], 'the stopped Listing ask answers false');
   assert.deepEqual(linesOf(direct.evidencePath), [], 'with no ledger line');
 });
-
-// An in-process terminal over PassThrough streams: `{ input, output, shown(), prompts(), type(line) }`.
-function pipeTerminal() {
-  const input = new PassThrough(), output = new PassThrough();
-  let text = '';
-  output.setEncoding('utf8').on('data', (chunk) => { text += chunk; });
-  return { input, output, shown: () => text, prompts: () => promptedHashes(text), type: (line) => input.write(`${line}\n`) };
-}
-// A clock the test sets and a poll timer the test steps; `cancelled` counts the cancelled polls.
-const testClock = () => { const clock = { wallMs: T0, monoMs: 1_000, wall: () => clock.wallMs, monotonic: () => clock.monoMs }; return clock; };
-const testTimer = () => { const timer = { polls: [], cancelled: 0, every(ms, run) { timer.polls.push(run); return () => { timer.cancelled += 1; }; }, step() { for (const run of [...timer.polls]) run(); } }; return timer; };
-// Waits a bounded number of event-loop turns, with no timer, until `check()` answers truthy.
-async function turns(check, what) {
-  for (let turn = 0; turn < 10_000; turn += 1) {
-    if (check()) return;
-    await new Promise((resolve) => { setImmediate(resolve); });
-  }
-  throw new Error(`TEST ${what} was not reached`);
-}
-const OPEN_OPERATION = Object.freeze({ isOpen: () => true, askWindowMs: () => Infinity, endAsk() {} });
 
 test('two terminal asks with one approval hash each need their own displayed answer', async () => {
   const terminal = pipeTerminal(), approvalHash = 'a'.repeat(64), clock = testClock(), timer = testTimer();
