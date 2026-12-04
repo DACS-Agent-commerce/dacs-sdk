@@ -402,11 +402,12 @@ test('a direct startSellerHost call in the old ready-capability form is refused 
     ['a data directory alone', { dataDirectory: empty }],
     ['a capability beside the factory', { dataDirectory: empty, buildCapabilities, listener: proxyListener() }],
     ['a factory that is not a function', { dataDirectory: empty, buildCapabilities: {} }],
+    ['a beforeListen that is not a function', { dataDirectory: empty, buildCapabilities, beforeListen: {} }],
   ];
   const locksBefore = records.locks.length;
   for (const [label, options] of cases) {
     await assert.rejects(startSellerHost(options), (error) => error instanceof TypeError && error.code === 'host_capability_factory_required'
-      && error.message.startsWith('host_capability_factory_required: startSellerHost takes { dataDirectory, buildCapabilities, signal?, abortDeadlineMs? }'), label);
+      && error.message.startsWith('host_capability_factory_required: startSellerHost takes { dataDirectory, buildCapabilities, signal?, abortDeadlineMs?, beforeListen? }'), label);
   }
   assert.deepEqual([readdirSync(empty), records.locks.length - locksBefore, f.counts.factory], [[], 0, 0], 'no file, no lock and no factory');
   const version = Object.getOwnPropertyDescriptor(process, 'version');
@@ -2106,8 +2107,8 @@ test('each inbound state a startup abort can meet on a late listener ends or is 
 
 test('startSellerHost admits signal with abortDeadlineMs, and refuses either one alone or malformed with a TypeError before the lock', async (t) => {
   const f = await spiedHostFixture(t), options = f.optionsFor(), signal = new AbortController().signal, locksBefore = records.locks.length;
-  assert.deepEqual(admitStartOptions({ ...options, signal, abortDeadlineMs: 1000 }), { ...options, signal, abortDeadlineMs: 1000 });
-  assert.deepEqual(admitStartOptions(options), { ...options, signal: undefined, abortDeadlineMs: undefined }, 'both are optional');
+  assert.deepEqual(admitStartOptions({ ...options, signal, abortDeadlineMs: 1000 }), { ...options, signal, abortDeadlineMs: 1000, beforeListen: undefined });
+  assert.deepEqual(admitStartOptions(options), { ...options, signal: undefined, abortDeadlineMs: undefined, beforeListen: undefined }, 'both are optional');
   const deadlineInvalid = { name: 'TypeError', message: 'abortDeadlineMs must be a positive integer number of milliseconds' };
   const refusals = [
     ['a signal alone', { signal }, deadlineInvalid],
@@ -2117,7 +2118,7 @@ test('startSellerHost admits signal with abortDeadlineMs, and refuses either one
   ];
   for (const [label, extra, refused] of refusals) await assert.rejects(startSellerHost({ ...options, ...extra }), refused, label);
   await assert.rejects(startSellerHost({ ...options, TEST_unknown: true }), (error) => error.code === 'host_capability_factory_required'
-    && error.message.startsWith('host_capability_factory_required: startSellerHost takes { dataDirectory, buildCapabilities, signal?, abortDeadlineMs? }'), 'an unknown key');
+    && error.message.startsWith('host_capability_factory_required: startSellerHost takes { dataDirectory, buildCapabilities, signal?, abortDeadlineMs?, beforeListen? }'), 'an unknown key');
   const reason = new Error('TEST aborted before the start');
   await assert.rejects(startSellerHost({ ...options, signal: AbortSignal.abort(reason), abortDeadlineMs: 1000 }), abortedBy(reason), 'an aborted signal');
   assert.deepEqual([records.locks.length - locksBefore, f.counts.factory, readdirSync(f.dataDirectory)], [0, 0, []], 'no lock, no factory and no file');

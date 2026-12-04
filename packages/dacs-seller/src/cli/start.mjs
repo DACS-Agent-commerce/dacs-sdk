@@ -7,6 +7,7 @@ import { assertSellerConfigComplete, readBoundSellerConfig } from './config.mjs'
 import { createSellerCapabilityFactory, readPackagedListingEvidence, sellerNodeConnection } from './seller-composition.mjs';
 import { createSellerEnrollmentSource } from './seller-enrollment-source.mjs';
 import { createTestnetAdmission } from './testnet-admission.mjs';
+import { serveApprovalAborts } from './approval-channel.mjs';
 import { createPassiveListingReader } from '../devnet-demo/passive-listing-reader.mjs';
 import { startSellerHost } from '../host.mjs';
 import { assertKitOperationAdmitted } from '../kit-operation-guard.mjs';
@@ -48,7 +49,10 @@ async function stopHost(host) {
 /**
  * Runs the seller in `dataDirectory` until SIGTERM or SIGINT. In order: the kit's operation guard, the Node runtime, seller.json
  * (read bounded, parsed, bound to `dataDirectory` and complete), the SIGTERM and SIGINT handlers, the package's rail and deployment
- * evidence, the capability factory, then startSellerHost, which locks the directory and runs the factory. Once listening it
+ * evidence, the capability factory, then startSellerHost, which locks the directory and runs the factory. Before the host listens
+ * it delivers the operator's queued abort requests (serveApprovalAborts), and serves new ones until the stop begins; a queue it
+ * cannot read whole, or an abort it cannot deliver, refuses the start with OperationError `report_limit_exceeded` or
+ * `operator_abort_pending` (the cause kept). Once listening it
  * writes `listening: <url>` and `public origin: <origin>` to `stdout`. A signal during startup aborts it; after startup it drains
  * the host, waits up to START_DRAIN_PERIOD_MS for committed work and closes it within the rest of START_DRAIN_DEADLINE_MS.
  * Resolves when the stop settled, with both handlers removed. Rejects OperationError drain_deadline_exceeded (the close outcome's
@@ -68,7 +72,9 @@ export async function runStart({ dataDirectory, identity, stdout }) {
   const onSignal = (name) => { startup.abort(new Error(`${name} during startup`)); requestStop(); };
   const removeHandlers = () => { for (const name of STOP_SIGNALS) process.off(name, onSignal); };
   for (const name of STOP_SIGNALS) process.on(name, onSignal);
-  let host;
+  const abortServing = new AbortController();
+  let host, aborts = null;
+  const stopAborts = () => { abortServing.abort(); return aborts?.closed; };
   try {
     const { railAuthority, readDeploymentEvidence } = await readPackagedListingEvidence({ signal: startup.signal });
     const factory = createSellerCapabilityFactory(config, { identity, now: Date.now, railAuthority, readDeploymentEvidence,
@@ -80,14 +86,24 @@ export async function runStart({ dataDirectory, identity, stdout }) {
         return { ...members, sessionAdmission: await testnetAdmissionFor(members.sessionAdmission, hook, config, stdout) };
       } };
     };
-    host = await startSellerHost({ dataDirectory, buildCapabilities, signal: startup.signal, abortDeadlineMs: START_DRAIN_DEADLINE_MS });
+    // The operator's queued abort requests are delivered before the host listens, then served while it runs. The lease calls
+    // the server's stop on a failed start, before the lock is released.
+    const beforeListen = async ({ requestAdmissionCompensation, register }) => {
+      aborts = serveApprovalAborts({ dataDirectory, requestCompensation: requestAdmissionCompensation, signal: abortServing.signal });
+      register(stopAborts, undefined, { stop: stopAborts });
+      await aborts.initial;
+    };
+    host = await startSellerHost({ dataDirectory, buildCapabilities, signal: startup.signal, abortDeadlineMs: START_DRAIN_DEADLINE_MS, beforeListen });
   } catch (error) {
     removeHandlers();
     if (error?.code === 'host_start_unsettled') endProcessSoon();
+    await stopAborts();
     throw error;
   }
   stdout.write(`listening: ${host.url}\npublic origin: ${host.publicOrigin}\n`);
   await stopRequested;
+  // No abort is served once the stop begins; the host's close waits for a running pass as a registered stop, within its deadline.
+  stopAborts();
   const outcome = await stopHost(host);
   if (outcome.settled) { removeHandlers(); return; }
   // The handlers stay: a further signal before the exit changes nothing.

@@ -6,6 +6,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs, { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
+import { open } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { compositeVerificationAddress, finalityCommitmentAddress } from '@kynesyslabs/dacs';
@@ -21,6 +22,9 @@ const { evidenceInput, sellerWalletWorld, spyTransactionSignatures } = await imp
 const { createPaymentEvidencePass } = await import('../src/dacs/payment-evidence-pass.mjs');
 const { OPERATOR_CLOSING } = await import('../src/devnet-demo/operator-approval.mjs');
 const { channelWorld, until, watched } = await import('./helpers/approval-channel-world.mjs');
+
+// The prototype every fs/promises file handle shares, taken from a handle on this file.
+const FileHandlePrototype = await open(new URL(import.meta.url)).then(async (handle) => { await handle.close(); return Object.getPrototypeOf(handle); });
 
 const ATTEMPT_FORMAT = 'dacs-node2-seller-policy-attempt/v1';
 const SIGN_FORMAT = 'dacs-node2-seller-policy-sign-authorization/v1';
@@ -87,18 +91,36 @@ function operatorOf(world) {
   };
 }
 
-// Makes the approval ledger's next append after `skip` more fail with EIO, once: each append opens the ledger 'a+'.
-function failLedgerAppend(t, skip) {
+// Calls `act()` once, synchronously, as the approval ledger's next append after `skip` more opens the file (each append opens
+// the ledger 'a+'); with `fail` that append then fails with EIO.
+function onceLedgerAppend(t, skip, act, { fail = false } = {}) {
   const { openSync } = fs;
   let left = skip;
-  const restore = () => { if (fs.openSync === failing) { fs.openSync = openSync; syncBuiltinESMExports(); } };
-  const failing = (path, flags, ...rest) => {
-    if (flags === 'a+' && left-- === 0) { restore(); throw Object.assign(new Error('TEST ledger append failed'), { code: 'EIO' }); }
+  const restore = () => { if (fs.openSync === hooked) { fs.openSync = openSync; syncBuiltinESMExports(); } };
+  const hooked = (path, flags, ...rest) => {
+    if (flags === 'a+' && left-- === 0) {
+      restore();
+      act();
+      if (fail) throw Object.assign(new Error('TEST ledger append failed'), { code: 'EIO' });
+    }
     return openSync(path, flags, ...rest);
   };
-  fs.openSync = failing;
+  fs.openSync = hooked;
   syncBuiltinESMExports();
   t.after(restore);
+}
+// Makes the approval ledger's next append after `skip` more fail with EIO, once.
+const failLedgerAppend = (t, skip) => onceLedgerAppend(t, skip, () => {}, { fail: true });
+
+// Calls `act()` once, synchronously, as soon as this process has read the bytes of a file that holds `text`.
+function onceRead(t, text, act) {
+  const original = FileHandlePrototype.read;
+  let armed = true;
+  t.mock.method(FileHandlePrototype, 'read', async function read(buffer, ...rest) {
+    const result = await original.call(this, buffer, ...rest);
+    if (armed && Buffer.isBuffer(buffer) && buffer.includes(text)) { armed = false; act(); }
+    return result;
+  });
 }
 
 // Moves the host's monotonic clock (performance.now) `byMs` ahead until the returned function restores it.
@@ -324,4 +346,68 @@ test('a payment-evidence ask made ahead of its pass through the kit pass and the
   await declined.answer.done;
   assert.equal(declined.answer.error?.code, 'user_rejected');
   assert.equal(signatures.length, 0, 'neither case signs');
+});
+
+// The policy's hold of a seller Vet record asked before the seller holds an Agreement, and how its attempt ended.
+const VET_HOLD = 'refused:seller-record-missing';
+const COMPENSATING = Object.freeze({ code: 'compensating' });
+
+// A started policy host whose first job's pre-payment Vet write is asked of the operator. Resolves `{ world, started, operator,
+// jobId, ask, admitted }`: `admitted` resolves null, or the error refusing the job's admission.
+async function askedVetWrite(t) {
+  const world = await purchaseWorld(t);
+  world.manual.watch = false;
+  const started = await world.start(), operator = operatorOf(world), jobId = started.buyer.newJobId();
+  const admitted = started.buyer.admit(jobId).then(() => null, (error) => error);
+  return { world, started, operator, jobId, ask: await operator.next(), admitted };
+}
+// Asserts that the job's admission was refused and that nothing was signed or sent for its seller Vet record.
+async function refusedUnsigned({ world, admitted, jobId }, label) {
+  assert.match((await admitted)?.message ?? '', /context request was refused: 503/, `${label}: the admission is refused`);
+  assert.deepEqual([world.signatures.length, broadcastsAt(world, compositeVerificationAddress(jobId, world.signer.claim)).length], [0, 0], `${label}: nothing is signed or sent`);
+}
+
+test('the operator abort of a job whose pre-payment Vet write is asked compensates its admission on the live host: the ask ends undecided, its pending file is removed, a later decision grants nothing and nothing is signed', async (t) => {
+  const asked = await askedVetWrite(t), { world, started, operator, jobId, ask } = asked;
+  assert.deepEqual(await started.abortJob(jobId), COMPENSATING, 'the admission is fenced at once and compensation keeps it until a proof');
+  await operator.gone(ask.approvalId);
+  await operator.answer(ask);
+  await refusedUnsigned(asked, 'after the abort');
+  assert.deepEqual(world.ledger().lines.map(ledgerStep), [VET_HOLD, 'released:manual-undecided'], 'the late decision recorded no answer');
+  assert.deepEqual(await started.abortJob(jobId), COMPENSATING, 'a repeated abort answers the same');
+});
+
+test('on the live host, the operator abort of a job after the host read the decision of its pre-payment Vet ask and before the synchronous acceptance closes the ask undecided, removes its pending file and signs nothing', async (t) => {
+  const asked = await askedVetWrite(t), { world, started, operator, jobId, ask } = asked;
+  let aborted = null;
+  onceRead(t, ask.approvalId, () => { aborted = started.abortJob(jobId); });
+  await operator.answer(ask);
+  await refusedUnsigned(asked, 'an abort between the read and the acceptance');
+  assert.deepEqual(await aborted, COMPENSATING);
+  assert.deepEqual(world.ledger().lines.map(ledgerStep), [VET_HOLD, 'released:manual-undecided'], 'the read decision was never accepted');
+  assert.deepEqual(operator.ids(), [], 'the pending file is removed');
+});
+
+test('on the live host, the operator abort of a job after the channel accepted the answer to its pre-payment Vet ask and before the write\'s pass refuses the write: the answer is recorded, the attempt is released and nothing is signed', async (t) => {
+  const asked = await askedVetWrite(t), { world, started, operator, jobId, ask } = asked;
+  let aborted = null;
+  // The manual approver's line for the accepted answer is the first append after the hold.
+  onceLedgerAppend(t, 0, () => { aborted = started.abortJob(jobId); });
+  await operator.answer(ask);
+  await refusedUnsigned(asked, 'an abort after the acceptance');
+  assert.deepEqual(await aborted, COMPENSATING);
+  assert.deepEqual(world.ledger().lines.map(ledgerStep), [VET_HOLD, 'manual:approved', 'sign', 'released:wallet-released'],
+    'the pass refused the compensated write before it signed, and released the attempt');
+});
+
+test('on the live host, the operator abort of a job during the pause after a failed sign authorization of its pre-payment Vet write ends the approval undecided: no second ask or hold, no pending file and nothing signed', async (t) => {
+  const asked = await askedVetWrite(t), { world, started, operator, jobId, ask } = asked;
+  let aborted = null;
+  // The sign authorization is the second append after the hold; it fails, and the abort lands before the retry's pause ends.
+  onceLedgerAppend(t, 1, () => { aborted = started.abortJob(jobId); }, { fail: true });
+  await operator.answer(ask);
+  await refusedUnsigned(asked, 'an abort during the pause');
+  assert.deepEqual(await aborted, COMPENSATING);
+  assert.deepEqual(world.ledger().lines.map(ledgerStep), [VET_HOLD, 'manual:approved', 'released:sign-authorization-failed'], 'the retry asked nothing and held nothing');
+  assert.deepEqual(operator.ids(), [], 'no pending file');
 });
