@@ -18,9 +18,10 @@ import { LISTING_ID, RPC_URL, SELLER_SEED, scriptedNode, signedListing, writeCon
 import { privateModule } from './helpers/private-module.mjs';
 import { buyer, seller } from './helpers/protocol-fixture.mjs';
 
-const { CERT_RENEWAL_MARGIN_DAYS, doctorExitCode, renderDoctorReport, runDoctor } = await import('../src/cli/doctor.mjs');
+const { CERT_RENEWAL_MARGIN_DAYS, doctorExitCode, keyFailure, renderDoctorReport, runDoctor } = await import('../src/cli/doctor.mjs');
 const { readAdmissionCleanupReport, readSellerCapacityReport } = await import('../src/cli/doctor-reports.mjs');
 const { createOperationSuspensions } = await import('../src/dacs/operation-suspension.mjs');
+const { SellerKeyError } = await import('../src/seller-key.mjs');
 const { runtimeSupported } = await import('../src/seller-runtime.mjs');
 const { contentHash } = await import('@kynesyslabs/dacs');
 const { publishListingStage } = await import('../src/cli/listing-publication-record.mjs');
@@ -109,7 +110,7 @@ test('doctor refuses the r2 fixture endpoint against reviewed signed evidence as
   assert.deepEqual(run.context.checks.map((check) => check.name), PREFLIGHT);
   const runtime = runtimeSupported(process.version) ? 'PASS' : 'FAIL runtime_unsupported';
   assert.deepEqual(run.context.checks.map(shown), ['PASS', 'PASS', 'PASS', 'PASS', 'PASS', runtime, 'PASS tp1_pin_ok', 'FAIL node_build_unverified', 'PASS',
-    'NOT-APPLICABLE-YET served_certificate_checked_when_running', 'NOT-APPLICABLE-YET listing_unpublished', 'NOT-APPLICABLE-YET store_not_initialized',
+    'NOT-APPLICABLE-YET served certificate checked by doctor --running', 'NOT-APPLICABLE-YET listing_unpublished', 'NOT-APPLICABLE-YET store_not_initialized',
     'NOT-APPLICABLE-YET running_check', 'NOT-APPLICABLE-YET running_check']);
   assert.equal(run.passed, false);
   assert.equal(doctorExitCode(run.passed), 1);
@@ -401,7 +402,7 @@ test('doctor reports KILL as present for a file, a directory, a broken symlink a
   assert.equal(shown(clean.check('kill')), 'PASS');
 });
 
-test('doctor reports reachable key loader, parser and derivation codes, signs nothing and prints no secret', async (t) => {
+test('doctor reports reachable key loader, parser and derivation codes, maps unknown details to a fixed code, signs nothing and prints no secret', async (t) => {
   const keyPath = (world) => join(world.dataDirectory, 'seller-key.json');
   const cases = {
     'a missing key file, whose loader reason is outside the shown set': [(world) => unlinkSync(keyPath(world)), IDENTITY, 'FAIL seller_key_unavailable'],
@@ -428,6 +429,15 @@ test('doctor reports reachable key loader, parser and derivation codes, signs no
       assert.doesNotMatch(run.output, SECRET_TEXT);
     });
   }
+  await t.test('an unknown detail or code maps to a fixed result and shows nothing from the error', () => {
+    const shownFailure = (error) => shown(keyFailure(error));
+    assert.equal(shownFailure(new SellerKeyError('seller_key_unavailable', 'TEST-unlisted-reason')), 'FAIL seller_key_unavailable');
+    assert.equal(shownFailure(new SellerKeyError('seller_key_unavailable', 'secret-file-symlink')), 'FAIL seller_key_unavailable{secret-file-symlink}');
+    assert.equal(shownFailure(new SellerKeyError('seller_key_format_invalid', 'TEST-unlisted-step')), 'FAIL seller_key_format_invalid');
+    assert.equal(shownFailure(new SellerKeyError('seller_key_derivation_failed', 'pkcs8')), 'FAIL seller_key_derivation_failed');
+    assert.equal(shownFailure(new SellerKeyError('seller_key_role_refused', 'TEST-detail')), 'FAIL seller_key_unavailable');
+    assert.equal(shownFailure(new Error('TEST mnemonic seed 17')), 'FAIL seller_key_unavailable');
+  });
   await t.test('the derived private key is zeroed', async (t) => {
     const world = await doctorWorld(t);
     let derived;
@@ -490,6 +500,8 @@ test('doctor shows a refused seller.json key only as visible text, so the key ca
   assert.match(run.output, /\nseller-key: FAIL seller_identity_unavailable\n/);
 });
 
+const withoutKeys = (config, keys) => Object.fromEntries(Object.entries(config).filter(([key]) => !keys.includes(key)));
+
 test('doctor refuses absent, symlinked, nonregular, oversized, unparsable, incomplete and directory-mismatched seller.json; mode-0755 data directory fails CLI check 2, and a direct runDoctor symlink case fails check 2 as data_directory_unsafe before store open', async (t) => {
   const configPath = (world) => join(world.dataDirectory, 'seller.json');
   const cases = {
@@ -500,6 +512,14 @@ test('doctor refuses absent, symlinked, nonregular, oversized, unparsable, incom
     'oversized': [(world) => writeFileSync(configPath(world), ' '.repeat(65_537)), 'FAIL seller_config_invalid{$}'],
     'unparsable': [(world) => writeFileSync(configPath(world), '{'), 'FAIL seller_config_invalid{$}'],
     'incomplete': [(world) => writeFileSync(configPath(world), JSON.stringify({ ...world.config, listing: null, service: null })), 'FAIL seller_config_incomplete{listing,service}'],
+    // Fields `start` needs that the parser leaves optional: a config without them must not pass doctor's config check.
+    'without the enrollment attestation key': [(world) => writeFileSync(configPath(world), JSON.stringify(withoutKeys(world.config, ['enrollmentAttestationKey']))),
+      'FAIL seller_config_incomplete{enrollmentAttestationKey}'],
+    'without the receipt fee ceilings': [(world) => writeFileSync(configPath(world), JSON.stringify(withoutKeys(world.config, ['receiptFeeCeilings']))),
+      'FAIL seller_config_incomplete{receiptFeeCeilings.payFeeCeilingOs,receiptFeeCeilings.anchorFeeCeilingOs}'],
+    'unset fields together with both start fields absent': [(world) => writeFileSync(configPath(world),
+      JSON.stringify({ ...withoutKeys(world.config, ['enrollmentAttestationKey', 'receiptFeeCeilings']), listing: null })),
+      'FAIL seller_config_incomplete{listing,enrollmentAttestationKey,receiptFeeCeilings.payFeeCeilingOs,receiptFeeCeilings.anchorFeeCeilingOs}'],
   };
   for (const [name, [change, expected]] of Object.entries(cases)) {
     await t.test(name, async (t) => {
@@ -545,17 +565,27 @@ test('doctor refuses absent, symlinked, nonregular, oversized, unparsable, incom
     'an http root with the approved chain pin': [{ rpcUrl: 'http://rpc.example.invalid/', rpcChainIdentity: CHAIN }, 'PASS'],
     'an http root without the pin': [{ rpcUrl: 'http://rpc.example.invalid/' }, 'FAIL seller_config_invalid{rpcUrl}'],
     'an http root with another pin': [{ rpcUrl: 'http://rpc.example.invalid/', rpcChainIdentity: 'd'.repeat(64) }, 'FAIL seller_config_invalid{rpcChainIdentity}'],
-    'an http path with the pin': [{ rpcUrl: 'http://rpc.example.invalid/rpc', rpcChainIdentity: CHAIN }, 'FAIL seller_config_invalid{rpcUrl}'],
-    'http credentials with the pin': [{ rpcUrl: 'http://user:pw@rpc.example.invalid/', rpcChainIdentity: CHAIN }, 'FAIL seller_config_invalid{rpcUrl}'],
+    'an https root without the closing slash': [{ rpcUrl: 'https://rpc.example.invalid' }, 'PASS', 'https://rpc.example.invalid/'],
+    'an https root with the closing slash': [{ rpcUrl: 'https://rpc.example.invalid/' }, 'PASS', 'https://rpc.example.invalid/'],
+    'an http root without the closing slash under the pin': [{ rpcUrl: 'http://rpc.example.invalid', rpcChainIdentity: CHAIN }, 'PASS', 'http://rpc.example.invalid/'],
+    'an https path': [{ rpcUrl: 'https://rpc.example.invalid/rpc' }, 'FAIL rpc_url_not_canonical_root{rpcUrl}'],
+    'an https query': [{ rpcUrl: 'https://rpc.example.invalid/?q=1' }, 'FAIL rpc_url_not_canonical_root{rpcUrl}'],
+    'an https fragment': [{ rpcUrl: 'https://rpc.example.invalid/#f' }, 'FAIL rpc_url_not_canonical_root{rpcUrl}'],
+    'https credentials': [{ rpcUrl: 'https://user:pw@rpc.example.invalid' }, 'FAIL rpc_url_not_canonical_root{rpcUrl}'],
+    'an http path with the pin': [{ rpcUrl: 'http://rpc.example.invalid/rpc', rpcChainIdentity: CHAIN }, 'FAIL rpc_url_not_canonical_root{rpcUrl}'],
+    'http credentials with the pin': [{ rpcUrl: 'http://user:pw@rpc.example.invalid/', rpcChainIdentity: CHAIN }, 'FAIL rpc_url_not_canonical_root{rpcUrl}'],
+    'another scheme': [{ rpcUrl: 'ftp://rpc.example.invalid/' }, 'FAIL seller_config_invalid{rpcUrl}'],
   };
-  for (const [name, [patch, expected]] of Object.entries(rpc)) {
+  for (const [name, [patch, expected, root]] of Object.entries(rpc)) {
     await t.test(name, async (t) => {
       const world = await doctorWorld(t, patch);
       const node = doctorNode();
       const run = await doctor(world, { node });
       assert.equal(shown(run.check('config')), expected);
-      if (expected === 'PASS') assert.equal(run.check('node-pin').status, 'PASS');
-      else assert.deepEqual(node.calls, [], 'refused before any node read');
+      if (expected === 'PASS') {
+        assert.equal(run.check('node-pin').status, 'PASS');
+        if (root !== undefined) assert.equal(run.context.config.rpcUrl, root);
+      } else assert.deepEqual(node.calls, [], 'refused before any node read');
     });
   }
 });
@@ -602,7 +632,7 @@ test('doctor shows bounded cleanup, capacity and suspension results after TLS an
   assert.equal(shown(run.check('node-qualification')), 'FAIL node_build_unverified');
   assert.equal(shown(run.check('readiness')), 'FAIL operation_suspended{TEST-operation-1}');
   assert.equal(doctorExitCode(run.passed), 1);
-  assert.match(run.output, /\ntls: NOT-APPLICABLE-YET served_certificate_checked_when_running\nlisting: NOT-APPLICABLE-YET listing_unpublished\nreadiness: FAIL operation_suspended\{TEST-operation-1\} used=0 allotted=68\n/);
+  assert.match(run.output, /\ntls: NOT-APPLICABLE-YET served certificate checked by doctor --running\nlisting: NOT-APPLICABLE-YET listing_unpublished\nreadiness: FAIL operation_suspended\{TEST-operation-1\} used=0 allotted=68\n/);
   assert.deepEqual(itemLines(run.output, 'cleanup'), [`  item: kind=cleanup jobId=${storeJob(2)} code=cleanup_compensating`]);
   assert.deepEqual(itemLines(run.output, 'allocation'), [`  item: kind=allocation jobId=${storeJob(1)} ageMs=${ADMISSION_AGE_MS}`]);
   assert.deepEqual(itemLines(run.output, 'suspension'), ['  item: kind=suspension operationId=TEST-operation-1 state=suspended acknowledged=true problem=none']);

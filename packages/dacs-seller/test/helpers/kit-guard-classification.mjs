@@ -8,7 +8,7 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
     'sellerEnrollmentTrustPin', 'sellerReceiptFeeCeilings'] },
   'src/cli/config-error.mjs': { effect: {}, pure: ['SellerConfigError'] },
   // The preflight reads the config, key, node and TLS files; it signs, sends and writes nothing.
-  'src/cli/doctor.mjs': { effect: {}, pure: ['doctorExitCode', 'renderDoctorReport', 'runDoctor'] },
+  'src/cli/doctor.mjs': { effect: {}, pure: ['doctorExitCode', 'keyFailure', 'renderDoctorReport', 'runDoctor'] },
   // The doctor's transport store reports open the store read-only and write, sign and send nothing.
   'src/cli/doctor-reports.mjs': { effect: {}, pure: ['readAdmissionCleanupReport', 'readSellerCapacityReport'] },
   // The Listing check reads stage records and the chain through the passive reader; the running checks read the public origin.
@@ -27,6 +27,8 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
   'src/cli/listing-publish-effects.mjs': { effect: { openListingPublication: ['createSellerWalletSession'] }, pure: ['publicationRunning'] },
   'src/cli/main.mjs': { effect: {}, pure: ['main', 'parseCliArguments'] },
   'src/cli/node-identity.mjs': { effect: {}, pure: ['deriveWalletIdentity', 'generateWalletMnemonic', 'validateMnemonic'] },
+  // One read-only TLS connection to a public origin; it signs and writes nothing.
+  'src/cli/public-tls.mjs': { effect: {}, pure: ['withAdmittedTlsConnection'] },
   // The retained Listing CREATE is sent only inside a pass of the guarded effect boundary, and the start's capability factory checks
   // the guard and builds the guarded port; the other pieces read or build values.
   'src/cli/seller-composition.mjs': { effect: { dispatchRetainedListingCreate: ['effectBoundary'], createSellerCapabilityFactory: ['createSellerCapabilityFactory', 'createSellerWalletSession'] },
