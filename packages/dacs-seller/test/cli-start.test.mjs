@@ -11,8 +11,10 @@ import { createHash } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { callbackSink, fixtureIdentity, hostStarts, routeStatus, runStart, runStartOver, sendStop, startEvidence, useWorldNode } from './helpers/cli-start-run.mjs';
+import { callbackSink, fixtureIdentity, hostStarts, routeAnswer, routeStatus, runStart, runStartOver, sendStop, startEvidence, useWorldNode } from './helpers/cli-start-run.mjs';
 
+const { finalityCommitmentAddress } = await import('@kynesyslabs/dacs');
+const { DACS_SELLER_HTTP_PATHS } = await import('@kynesyslabs/dacs/wire');
 const { purchaseWorld } = await import('./helpers/cli-start-purchase-world.mjs');
 const { DEPLOYMENT_MAX_AGE_MS, approveAsk, packageCopy, runStartChild, startChildWorld } = await import('./helpers/cli-start-child.mjs');
 const { T0 } = await import('./helpers/seller-node-wallet-world.mjs');
@@ -520,4 +522,94 @@ test('through the packaged evidence loader, start hands the wallet session a ver
   assert.equal(world.node.broadcasts.length, 0);
   child.signal('SIGTERM');
   assert.deepEqual(await child.exited, EXITED_CLEANLY);
+});
+
+// Where a stop finds a context request's first seller Vet write, which the child's hook then holds for good (`haltAt`), and what
+// the node has seen by then: the confirm and broadcast steps that reached it and the broadcasts it took.
+const WRITE_CUTS = [
+  // Approved and authorized, as the signing pass enters its wallet lane: nothing is signed.
+  { haltAt: 'signature', steps: [], broadcasts: 0 },
+  // The first signature is persisted in the transport journal.
+  { haltAt: 'signed', steps: [], broadcasts: 0 },
+  // The dispatch intent is persisted: from here the write may have been sent.
+  { haltAt: 'dispatch-started', steps: ['confirmTx'], broadcasts: 0 },
+  // The node took the broadcast and its reply was lost; the client recorded the send as unknown.
+  { haltAt: 'dispatch-unknown', steps: ['confirmTx', 'broadcastTx'], broadcasts: 1, lostReply: true },
+];
+// A stop that does not settle by START_DRAIN_DEADLINE_MS: start's exit and its last printed line.
+const DEADLINE_EXIT = { code: 1, signal: null, line: '{"code":"drain_deadline_exceeded"}' };
+// The wire lease during which a restarted host holds out a retry of an operation an ended process left open, in milliseconds.
+const WIRE_LEASE_MS = 300_000;
+
+const deadlineExit = async (child) => ({ ...await child.exited, line: child.stderr.text.split('\n').filter(Boolean).at(-1) });
+// Whether no process with `pid` exists any more.
+const processGone = (pid) => { try { process.kill(pid, 0); return false; } catch (error) { return error.code === 'ESRCH'; } };
+// The commitment CREATEs the node took for `jobId`.
+const commitmentWrites = (world, jobId) => world.node.broadcasts.filter((tx) => tx.content?.data?.[1]?.metadata?.logicalAddress === finalityCommitmentAddress(jobId)).length;
+
+// A stop while a context request's first seller Vet write is held at `haltAt`, then the next start on the same directory.
+async function stopAtWriteCut(t, { haltAt, steps, broadcasts, lostReply = false }) {
+  const world = await startChildWorld(t);
+  if (lostReply) world.https.hold(({ message }) => message === 'broadcastTx', { answered: true });
+  const child = runStartChild(world, { haltAt });
+  const { ask, answer } = await heldContext(child, CHILD_JOBS[0]), told = answer.then(() => 'answered', () => 'ended');
+  await approveAsk(world, ask);
+  assert.equal((await child.recorded('halted'))?.step, haltAt, `${haltAt}: the write reached its cut`);
+  child.signal('SIGTERM');
+  assert.deepEqual(await deadlineExit(child), DEADLINE_EXIT, `${haltAt}: the stop exits 1 at its deadline`);
+  assert.ok(existsSync(lockPath(world)), `${haltAt}: the lock is kept`);
+  assert.equal(await told, 'ended', `${haltAt}: the buyer was told no outcome of the write`);
+  assert.deepEqual(signingRequests(world).map(({ message }) => message), steps, `${haltAt}: what reached the node`);
+  assert.equal(world.node.broadcasts.length, broadcasts);
+  const ledgerAtStop = ledgerSteps(world);
+  assert.deepEqual(ledgerAtStop.filter((step) => step.startsWith('released:')), [], `${haltAt}: no attempt is recorded as released unsent`);
+  assert.ok(processGone(child.pid), `${haltAt}: the old process is gone, so it changes no store and sends nothing`);
+
+  const sentBefore = world.https.requests.length, next = runStartChild(world);
+  const readiness = await routeAnswer(await next.host({ ready: false }), '/ready');
+  assert.deepEqual({ status: readiness.status, ...JSON.parse(readiness.body) }, { status: 503, ready: false, causes: ['kit_admission_cleanup_pending'] },
+    `${haltAt}: the next start took the lock and, from the journals, keeps the job's admission open instead of releasing it`);
+  assert.deepEqual(world.https.requests.slice(sentBefore).filter(({ message }) => SIGNING_STEPS.includes(message)), [], `${haltAt}: the next start sends nothing`);
+  assert.equal(world.node.broadcasts.length, broadcasts);
+  assert.deepEqual(ledgerSteps(world), ledgerAtStop, `${haltAt}: and records no outcome for the write`);
+  next.signal('SIGTERM');
+  assert.deepEqual(await next.exited, EXITED_CLEANLY);
+}
+
+// A stop while a commit request's commitment readback is pending, then the same request signed anew on the next starts: at once,
+// and after the wire lease lapsed on the seller's clock.
+async function stopAtCommitmentReadback(t) {
+  const [jobId] = CHILD_JOBS;
+  let buyerNowMs = T0;
+  const world = await startChildWorld(t), child = runStartChild(world, { haltAt: 'commitment-readback' });
+  const jobs = await child.buyerJobs({ clock: () => buyerNowMs });
+  const agreed = jobs.agree(jobId);
+  for (const count of [1, 2]) await approveAsk(world, await child.recorded('manualAsk', count));
+  await agreed;
+  const committing = jobs.commit(jobId);
+  assert.equal((await child.recorded('halted'))?.step, 'commitment-readback');
+  child.signal('SIGTERM');
+  assert.deepEqual(await deadlineExit(child), DEADLINE_EXIT, 'the close that cannot settle exits 1 at the deadline');
+  const { status, body } = await committing;
+  assert.deepEqual([status, body.error], [503, 'operation_uncertain'], 'the request was answered uncertain');
+  assert.ok(existsSync(lockPath(world)), 'the lock is kept');
+  assert.equal(commitmentWrites(world, jobId), 0);
+  const retry = async (next) => (await next.buyer()).post(DACS_SELLER_HTTP_PATHS.commitments, await jobs.signCommit(jobId));
+
+  const early = runStartChild(world), held = await retry(early);
+  assert.deepEqual([held.status, held.body.error], [503, 'seller_effect_pending'], 'while the wire lease is open the retry is held out');
+  early.signal('SIGTERM');
+  assert.deepEqual(await early.exited, EXITED_CLEANLY);
+  buyerNowMs = T0 + WIRE_LEASE_MS + 1;
+  const late = runStartChild(world, { nowMs: buyerNowMs }), completing = retry(late);
+  await approveAsk(world, await late.recorded('manualAsk'));
+  const completed = await completing, again = await retry(late);
+  assert.deepEqual([completed.status, completed.body.status, again.status, again.body.status], [200, 'committed', 200, 'committed'], 'once the lease lapsed the retry completes');
+  assert.equal(commitmentWrites(world, jobId), 1, 'the commitment was written once');
+  late.signal('SIGTERM');
+  assert.deepEqual(await late.exited, EXITED_CLEANLY);
+}
+
+test('a stop at the deadline after each cut (before signing, after signature persistence, after dispatch intent, and after node acceptance with a lost response) exits 1, leaves the lock, never reports a sent effect as unsent, and the next start recovers from the journals while the old process can no longer change stores or transmit; for one more cut, a stop while a commitment readback is pending, the stop\'s exit follows the host\'s unsettled-close rule, and after restart the same authenticated request follows the host\'s restart rule for that route and completes once', { timeout: START_DRAIN_DEADLINE_MS * 5 }, async (t) => {
+  await Promise.all([...WRITE_CUTS.map((cut) => stopAtWriteCut(t, cut)), stopAtCommitmentReadback(t)]);
 });

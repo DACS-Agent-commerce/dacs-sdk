@@ -18,7 +18,7 @@ import { shippedBuildEvidence } from './shipped-build-evidence.mjs';
 import { signedDeploymentRecord, testDeployerKey } from './qualification-inputs.mjs';
 
 const { railSteward } = await import('./rail-authority-fixture.mjs');
-const { purchaseWorld } = await import('./cli-start-purchase-world.mjs');
+const { buyerDriver, purchaseWorld } = await import('./cli-start-purchase-world.mjs');
 const { hostBuyer } = await import('./host-context-client.mjs');
 const { buyer: fixtureBuyer } = await import('./protocol-fixture.mjs');
 const { writeConfig } = await import('./listing-publish-world.mjs');
@@ -87,8 +87,9 @@ function loopbackCertificate(directory) {
 /**
  * Serves `node` (a replayNode) over HTTPS on loopback until the test ends. Resolves `{ endpoint, ca, requests, hold(match), answer }`:
  * the https root, the certificate file the child trusts, each request's `{ path, method, message }` (`method` the JSON-RPC method,
- * `message` the nodeCall message or the execute stage), and `hold(match)`, which holds the next request `match(request)` accepts until
- * its `release()` and answers `{ reached, release }`. A test may set `answer(request)` to a Response that replaces the node's.
+ * `message` the nodeCall message or the execute stage), and `hold(match, { answered })`, which holds the next request `match(request)`
+ * accepts until its `release()` and answers `{ reached, release }`; with `answered`, the node takes the request first and only its
+ * reply is held, as a reply lost after the node accepted. A test may set `answer(request)` to a Response that replaces the node's.
  */
 async function serveNodeOverHttps(t, node, directory) {
   const { key, cert } = loopbackCertificate(directory), requests = [], holds = [];
@@ -102,17 +103,19 @@ async function serveNodeOverHttps(t, node, directory) {
     const seen = { path: new URL(request.url, ENDPOINT).pathname, method: parsed?.method ?? null, message: message ?? null };
     requests.push(seen);
     const held = holds.find((entry) => !entry.used && entry.match(seen));
-    if (held) { held.used = true; held.reach(); await held.released; }
+    if (held) held.used = true;
+    if (held && !held.answered) { held.reach(); await held.released; }
     try {
       const answer = served.answer?.(seen) ?? await node.fetch(new URL(request.url, ENDPOINT).href, { method: request.method, headers: { 'content-type': 'application/json' }, body });
+      if (held?.answered) { held.reach(); await held.released; }
       response.writeHead(answer.status, { 'content-type': answer.headers.get('content-type') ?? 'application/json' });
       response.end(Buffer.from(await answer.arrayBuffer()));
     } catch (error) { response.writeHead(500).end(String(error?.message)); }
   });
   await new Promise((resolve) => { server.listen(0, '127.0.0.1', resolve); });
   t.after(() => { for (const entry of holds) entry.release(); server.closeAllConnections(); server.close(); });
-  const hold = (match) => {
-    const entry = { match, used: false };
+  const hold = (match, { answered = false } = {}) => {
+    const entry = { match, answered, used: false };
     entry.reached = new Promise((resolve) => { entry.reach = resolve; });
     entry.released = new Promise((resolve) => { entry.release = resolve; });
     holds.push(entry);
@@ -156,22 +159,24 @@ function streamText(stream, ended) {
 
 /**
  * Runs `dacs-seller start --data-dir <dataDirectory>` as the copy's bin in a child, over `world` (startChildWorld's). Options:
- * `kit` (world.kit), `dataDirectory` (world.dataDirectory), `nowMs` (the child's clock, T0), and `failures` and `advanceAtFirstAskMs`
- * (cli-start-child-hook.mjs).
- * Returns `{ pid, stdout, stderr, signal(name), exited, records(), recordsOf(event), recorded(event, count), host(), buyer({ pin }) }`:
+ * `kit` (world.kit), `dataDirectory` (world.dataDirectory), `nowMs` (the child's clock, T0), and `failures`, `advanceAtFirstAskMs`
+ * and `haltAt` (cli-start-child-hook.mjs).
+ * Returns `{ pid, stdout, stderr, signal(name), exited, records(), recordsOf(event), recorded(event, count), host(), buyer({ pin }),
+ * buyerJobs({ clock }) }`:
  * both streams as `{ text, written(pattern) }`; `exited` resolves `{ code, signal }`; `records()` lists the hook's records,
  * `recordsOf(event)` those of one event and `recorded(event, count)` resolves the count-th of that event (the first by default)
  * or undefined once the child ended without it; `host({ ready })` resolves the listening child's `{ url, publicOrigin }` once its
  * /ready answers 200 (at once when it listens, with `ready: false`), and rejects when it ended without listening; `buyer({ pin,
  * ready })` resolves a context buyer (host-context-client.mjs) of that listening child, whose requests name `pin` (the world's
- * Listing pin by default). A child still running after the test is killed.
+ * Listing pin by default); `buyerJobs({ clock })` resolves the purchase world's buyer driver (buyerDriver) of the ready child, on
+ * the binding the child's approvers were given, for jobs up to their commit. A child still running after the test is killed.
  */
-export function runStartChild(world, { kit = world.kit, dataDirectory = world.dataDirectory, nowMs = T0, failures = [], advanceAtFirstAskMs = 0 } = {}) {
+export function runStartChild(world, { kit = world.kit, dataDirectory = world.dataDirectory, nowMs = T0, failures = [], advanceAtFirstAskMs = 0, haltAt = null } = {}) {
   const { t } = world;
   const recordFile = join(mkdtempSync(join(world.dataDirectory, '..', 'records-')), 'records.jsonl');
   const child = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', `--import=${HOOK_URL}`, join(kit, 'bin', 'dacs-seller.mjs'), 'start', '--data-dir', dataDirectory], {
     cwd: kit, stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, NODE_EXTRA_CA_CERTS: world.https.ca, DACS_SELLER_TEST_NOW_MS: String(nowMs),
-      DACS_SELLER_TEST_START_CHILD: JSON.stringify({ kit: pathToFileURL(`${kit}/`).href, recordFile, failures, advanceAtFirstAskMs }) } });
+      DACS_SELLER_TEST_START_CHILD: JSON.stringify({ kit: pathToFileURL(`${kit}/`).href, recordFile, failures, advanceAtFirstAskMs, haltAt }) } });
   const exited = new Promise((resolve) => { child.once('exit', (code, signal) => resolve({ code, signal })); });
   let ended = false;
   exited.then(() => { ended = true; });
@@ -190,7 +195,9 @@ export function runStartChild(world, { kit = world.kit, dataDirectory = world.da
   };
   const buyer = async ({ pin = listingPin(world.listing), ready = true } = {}) => hostBuyer({ ...await host({ ready }), listingPin: pin }, world.listing,
     { buyer: fixtureBuyer, seller: world.signer, clock: () => T0 });
-  return { pid: child.pid, stdout, stderr, signal: (name) => child.kill(name), exited, records, recordsOf, recorded, host, buyer };
+  const buyerJobs = async (options) => buyerDriver(world, { host: { ...await host(), listingPin: listingPin(world.listing) }, walletSession: {},
+    binding: (await recorded('sourceBinding')).binding }, options);
+  return { pid: child.pid, stdout, stderr, signal: (name) => child.kill(name), exited, records, recordsOf, recorded, host, buyer, buyerJobs };
 }
 
 // Runs `dacs-seller approvals <operands> --data-dir <dataDirectory>` through main in this process: `{ status, stdout, stderr }`.
