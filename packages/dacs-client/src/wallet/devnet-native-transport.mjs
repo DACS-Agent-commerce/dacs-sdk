@@ -1488,7 +1488,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
               }
               const started=monotonicNow();
               let answer,sending=false,withheld=false;
-              // Notes a refusal by the last check, which comes before the request, or by the wallet's gate before its transport ran:
+              // Notes a refusal by the last check, which comes before the request, or by the host's local admission in the wallet's gate before its transport ran:
               // then nothing was sent.
               const last=async(check,effect)=>{
                 try { return await final(check,() => { sending=true; return effect(); }); } catch(error) { withheld=!sending || wasNotSent(error); throw error; }
