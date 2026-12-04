@@ -577,7 +577,6 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
     const issue=async(ahead,{intent,transaction,nonce})=>{
       const stored=await journal.get(keyFor(logicalAddress));
       if(!stored||canonicalize(stored)!==canonicalize(intent)) fail('approval_request_changed','the publication changed while its approval was asked; nothing was signed');
-      if(!ahead.approval&&ahead.answer===undefined) fail('approval_not_recorded','the approval gave neither a hold nor an answer; nothing was signed');
       let answer=ahead.answer;
       if(answer?.error?.code==='sign-authorization-open') {
         await journal.put(keyFor(logicalAddress),{...intent,stage:'unsigned',error:'sign-authorization-open'});

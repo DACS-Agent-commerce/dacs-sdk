@@ -15,7 +15,9 @@ import { currentCreateOperation, runAheadApproval, runAheadOperation, runCreateO
 import { currentAuthorizationFor } from '../src/devnet-demo/create-pass.mjs';
 import { OPERATOR_CLOSING } from '../src/devnet-demo/operator-approval.mjs';
 import { channelWorld, jobOperation, paidPurchase, privateDirectory, until, watched } from './helpers/approval-channel-world.mjs';
-import { requestFor } from './helpers/d5-policy-fixtures.mjs';
+import { JOBS, requestFor } from './helpers/d5-policy-fixtures.mjs';
+import { anchorFixture } from './helpers/anchor-isolated-fixture.mjs';
+import { finalityCommitmentAddress } from '@kynesyslabs/dacs';
 
 const commitment = () => requestFor({ artifactKind: 'FinalityCommitmentRecord' });
 const closing = (detail) => ({ code: OPERATOR_CLOSING, detail });
@@ -360,6 +362,25 @@ test('the wallet ahead decision and the channel poll and transfer run the job au
   await other.tick();
   await later.answer.done;
   assert.equal(later.answer.error?.detail, 'operation_closed', 'the ended scope is not revived by capture');
+});
+
+test('after an ahead answer the anchor reacquires its locks and compares the stored intent before a fresh pass: an intent changed while the operator answered refuses `approval_request_changed` with no pass, and another job\'s write is asked meanwhile, with no approval lock held', async () => {
+  const w = await anchorFixture(), [first, second] = JOBS, passes = [];
+  w.controls.request = async (params) => { passes.push(params.jobId); return { success: false, error: { code: 'TEST-unsigned' } }; };
+  let answerFirst;
+  const firstAnswered = new Promise((resolve) => { answerFirst = resolve; });
+  w.controls.approval = async (params) => { if (params.jobId === first) await firstAnswered; };
+  const anchor = w.open();
+  const firstOutcome = watched(w.publish(anchor, first)), secondOutcome = watched(w.publish(anchor, second));
+  await until(() => w.captured.length === 2, 'the second write\'s own ask while the first is open');
+  await secondOutcome.done;
+  // The first intent's stored row changes while its operator answers.
+  const [key, row] = [...w.journal.rows].find(([, value]) => value?.input?.logicalAddress === finalityCommitmentAddress(first));
+  w.journal.rows.set(key, { ...row, inputHash: 'f'.repeat(64) });
+  answerFirst();
+  await firstOutcome.done;
+  assert.equal(firstOutcome.error?.code, 'approval_request_changed', firstOutcome.error?.message);
+  assert.equal(passes.includes(first), false, 'the changed write never reached a pass');
 });
 
 test('an ahead operation with no approvalRef remains open while its job authorization is current; a null, changed or consumed hold revision at the later pass refuses before signature', async () => {
