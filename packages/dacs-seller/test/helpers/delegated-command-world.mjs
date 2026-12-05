@@ -18,15 +18,17 @@ const fetch = fetchAsHost();
 
 /**
  * A delegated host whose command path is seen through spies: `spy.gate` (each `requireDelegatedCapability` lease), `spy.store`
- * (command transactions), `spy.signer` (each `signDelegatedRequest` lease), `spy.dispatches`, `spy.answerSigns` (each
- * `signCommandAnswer` call), `spy.sources` (the agent's Agreement reads), and `seen` the factory's options and return, the handler's
- * `delegatedCommands` option and `answer`, what `command` last resolved with. `faults.sign` makes the next signature throw, and
- * `faults.transaction(n)` runs before the nth command transaction since the last reset and may throw. With `barrier`, every command
+ * (command transactions), `spy.signer` (each `signDelegatedRequest` lease the endpoint proof's signer passes), `spy.reads` (the
+ * endpoint proof's discovery reads), `spy.dispatches`, `spy.answerSigns` (each `signCommandAnswer` call), `spy.sources` (the agent's
+ * Agreement reads), and `seen` the factory's options and return, the endpoint proof's options, the handler's `delegatedCommands`
+ * option and `answer`, what `command` last resolved with. `faults.sign` makes the next signature throw, `faults.reader(read)`, while
+ * set, answers each discovery read in place of the host's own `read()`, and `faults.transaction(n)` runs before the nth command
+ * transaction since the last reset and may throw. With `barrier`, every command
  * waits at `globalThis[Symbol.for('TEST-command-barrier')]` right after its read-only row lookup. `onAgent(agent)`, when given, sees
  * each started host's agent before its HTTP handler is built.
  */
 export async function commandWorld(t, { barrier = false, onAgent } = {}) {
-  const spy = { gate: [], store: 0, signer: [], dispatches: 0, answerSigns: 0, sources: 0 }, seen = {}, faults = { sign: null, transaction: null };
+  const spy = { gate: [], store: 0, signer: [], reads: 0, dispatches: 0, answerSigns: 0, sources: 0 }, seen = {}, faults = { sign: null, reader: null, transaction: null };
   const commandSource = barrier ? (source) => {
     const lookup = 'const stored = inStore((tx) => readCommand(tx, key));';
     if (!source.includes(lookup)) throw new Error('TEST the command module no longer has its row lookup');
@@ -34,12 +36,17 @@ export async function commandWorld(t, { barrier = false, onAgent } = {}) {
   } : undefined;
   const w = await beginWorld(t, {
     commandSource,
+    endpointProof: (create, options) => {
+      const { handle, readDiscovery } = options;
+      seen.proofOptions = options;
+      return create({ ...options, readDiscovery: () => { spy.reads++; return faults.reader === null ? readDiscovery() : faults.reader(readDiscovery); },
+        handle: { ...handle, signDelegatedRequest: (input) => { spy.signer.push(input.lease); const fault = faults.sign; faults.sign = null; fault?.(); return handle.signDelegatedRequest(input); } } });
+    },
     delegatedCommand: (create, options) => {
       const { handle, capabilities } = options;
       seen.options = options;
       const spied = { ...options, capabilities: { requireDelegatedCapability: (input) => { spy.gate.push(input.lease); return capabilities.requireDelegatedCapability(input); } },
-        handle: { ...handle, transaction: (fn) => { spy.store++; faults.transaction?.(spy.store); return handle.transaction(fn); },
-          signDelegatedRequest: (input) => { spy.signer.push(input.lease); const fault = faults.sign; faults.sign = null; fault?.(); return handle.signDelegatedRequest(input); } } };
+        handle: { ...handle, transaction: (fn) => { spy.store++; faults.transaction?.(spy.store); return handle.transaction(fn); } } };
       const made = create(spied);
       const command = async (ctx) => {
         seen.answer = await made.command({ ...ctx, dispatchSellerCommand: (input) => { spy.dispatches++; return ctx.dispatchSellerCommand(input); },
@@ -59,7 +66,7 @@ export async function commandWorld(t, { barrier = false, onAgent } = {}) {
     },
   });
   await w.start();
-  const reset = () => { w.clear(); Object.assign(spy, { gate: [], store: 0, signer: [], dispatches: 0, answerSigns: 0, sources: 0 }); seen.answer = undefined; };
+  const reset = () => { w.clear(); Object.assign(spy, { gate: [], store: 0, signer: [], reads: 0, dispatches: 0, answerSigns: 0, sources: 0 }); seen.answer = undefined; };
   return Object.assign(w, { spy, seen, faults, reset });
 }
 

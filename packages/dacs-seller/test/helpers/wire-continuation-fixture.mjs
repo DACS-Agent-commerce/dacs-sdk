@@ -20,9 +20,12 @@ export function receiptReader(read = () => 'valid') {
   return Object.assign(read, { chainIdentity: TP1_APPROVED_IDENTITY_RECORD.chainIdentity });
 }
 
-/** `early: true` commits on the buyer's signature, so the job holds an early commitment and no ordinary one. */
-export async function wireContinuationFixture(t, { early = false } = {}) {
-  const f = await commitmentFixture(t, { publicEndpoint: 'https://seller.example.invalid', early });
+/**
+ * `early: true` commits on the buyer's signature, so the job holds an early commitment and no ordinary one. `notAfter`, when
+ * given, ends the window of the Listing the agent commits against.
+ */
+export async function wireContinuationFixture(t, { early = false, notAfter } = {}) {
+  const f = await commitmentFixture(t, { publicEndpoint: 'https://seller.example.invalid', early, notAfter });
   const rows = new Map(), publications = [];
   const readRetained = async ({ logicalAddress }) => structuredClone(rows.get(logicalAddress) ?? { status: 'absent' });
   f.config.nativeArtifactAnchor = {
