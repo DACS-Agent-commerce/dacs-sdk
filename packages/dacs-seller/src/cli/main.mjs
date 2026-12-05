@@ -1,5 +1,6 @@
 import { lstat, realpath } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, normalize } from 'node:path';
+import { assertKitOperationAdmitted } from '../kit-operation-guard.mjs';
 import { sellerDiagnostic } from '../seller-diagnostics.mjs';
 import { runApprovals } from './approvals.mjs';
 import { SellerConfigError } from './config.mjs';
@@ -147,7 +148,7 @@ function refusalReport(error) {
  * Runs the closed command table (`commands` is for tests) and returns the exit
  * code: 0 success, 1 refusal or failed check (reported on stderr as bounded
  * JSON), 2 usage error. Unknown commands and options, an option the command does not take, and words after a command that takes
- * no operands, are refused before any file is opened.
+ * no operands, are refused before any file is opened, as is `listing publish` (kit_operation_guard_off) while the operation guard is off.
  * `identity` is the wallet identity seam (`generateWalletMnemonic`, `validateMnemonic`,
  * `deriveWalletIdentity`) that `init`, `listing publish` and `start` need; without it they refuse `seller_identity_unavailable`.
  */
@@ -157,6 +158,8 @@ export async function main(argv, { stdout = process.stdout, stderr = process.std
     if (parsed.help) { stdout.write(USAGE); return EXIT_OK; }
     const { command, operands } = resolveCommand(commands, parsed.words);
     assertCommandOptions(commands[command], parsed);
+    // While the operation guard is off, `listing publish` is refused before its data directory, node or stages are read.
+    if (command === 'listing publish') assertKitOperationAdmitted('runListingPublish');
     await commands[command].run({ dataDirectory: await canonicalDirectory(parsed.dataDirectory), stdout, identity, operands, output: parsed.output });
     return EXIT_OK;
   } catch (error) {
