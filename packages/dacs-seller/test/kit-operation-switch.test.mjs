@@ -4,7 +4,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { ADMITTED_GROUPS } from './helpers/kit-guard-admitted-worlds.mjs';
-import { GUARD_SITES, SEPARATELY_PROBED_GUARD_ENTRIES, runProbe } from './helpers/kit-guard-sites.mjs';
+import { GUARD_SITES, SEPARATELY_PROBED_GUARD_ENTRIES, probeCommand, runProbe } from './helpers/kit-guard-sites.mjs';
 
 const GUARD_CODE = 'kit_operation_guard_off';
 // The guarded entries the worlds cover, pinned apart from the worlds and from the inventory. `createSellerWireClientAuth` is no
@@ -54,7 +54,7 @@ const ADMITTED = {
   reconcilePaymentEvidence: { outcome: { status: 'applied' }, signs: 0, sends: 0 },
   ensureEvidence: { outcome: { status: 'applied' }, signs: 0, sends: 0 },
   guardedCreate: { outcome: { status: 'accepted' }, signs: 1, sends: 1 },
-  createNativePaymentEvidenceConsumer: { outcome: { disposition: 'indeterminate', nodeRead: true }, signs: 0, sends: 0 },
+  createNativePaymentEvidenceConsumer: { outcome: { disposition: 'indeterminate', nodeRead: true, pinnedEndpoint: true }, signs: 0, sends: 0 },
   submitNativeDemDelivery: { outcome: { status: 'accepted' }, signs: 0, sends: 1 },
   'createDevnetDemoDeliveryCapability.submit': { outcome: { status: 'accepted' }, signs: 0, sends: 1 },
   signAnchorWrite: { outcome: { receipt: 'finalized' }, signs: 1, sends: 0 },
@@ -121,4 +121,9 @@ test('with the guard on, each seller inventory path proceeds under the approved 
   const unadmitted = groupChild('wallet', 'admitted', false);
   assert.deepEqual(unadmitted.clientStates, ['held:false'], 'the client reads its held state');
   assert.equal(unadmitted.entries.createSellerNodeWallet.refusal?.code, 'profile_not_admitted', 'the client hold refuses the wallet request');
+});
+
+test('a shipped probe starts without the client preload however it is asked, so it reads the client\'s real state', () => {
+  const preloaded = (guard, clientAdmission) => probeCommand('admittedGroup', { guard, args: ['wallet'], clientAdmission }).args.some((argument) => argument.includes('kit-guard-client-admitted.mjs'));
+  assert.deepEqual([preloaded('shipped', true), preloaded('shipped', false), preloaded('admitted', true), preloaded('held', true), preloaded('admitted', false)], [false, false, true, true, false]);
 });
