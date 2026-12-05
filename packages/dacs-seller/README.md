@@ -1738,7 +1738,11 @@ It asks for manual approval of the Listing CREATE on the TTY, also when
 the Listing reads back. SIGINT or SIGTERM stops it before its next signature or
 send (`seller_stopped`, detail `listing-command-stopped`); run it again to resume
 from the stored steps. A stop that lands after the CREATE was sent is reported
-the same way. A rerun never signs or sends a second CREATE: when a send may have
+the same way. A stop that lands in the last check before the CREATE's
+confirmation or its send is recorded as an unknown outcome, because that check
+cannot show that nothing was sent: a rerun sends nothing and refuses, as
+described below, and the Listing needs a new `listingId`. A rerun never signs or
+sends a second CREATE: when a send may have
 reached the node it only reads the Listing back. When nothing may have reached
 the node, or the node confirmed the stored CREATE and it was never sent, a rerun
 asks for approval of it again and asks the node to confirm those same bytes once
