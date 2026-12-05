@@ -120,7 +120,7 @@ test('Policy mode: a buyer child reaches the installed seller and the receipt ce
   // The commit answer carried the seller's signed commitment CREATE, which the buyer authenticated: it passed agreement_pending.
   const commitAnswer = requests.map((entry) => JSON.parse(Buffer.from(entry.response.body, 'base64').toString('utf8'))).find((body) => body.publicSignedCreates);
   const commitment = run.afterAnswer.creates.find((create) => create.artifactKind === 'FinalityCommitmentRecord');
-  assert.equal(JSON.parse(JSON.stringify(commitAnswer.publicSignedCreates[finalityCommitmentAddress(ids.jobId)])).hash, commitment.hash);
+  assert.equal(commitAnswer.publicSignedCreates[finalityCommitmentAddress(ids.jobId)].hash, commitment.hash);
   assert.notEqual((await stateOf(buyer)).status, 'agreement_pending');
   assert.deepEqual([drive.paymentsRequests, drive.httpStatus], [1, 200], 'the committed payments request passed the proof check and reached the seller');
 

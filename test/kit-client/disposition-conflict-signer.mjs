@@ -94,7 +94,7 @@ export async function signConflictingPaymentEvidence({ dataDirectory, rpcUrl, ca
  * text, or `{ type: 'failed', error: { code, message } }` with the thrown error's code (or message). It then waits for `input` to
  * end, so the parent decides when it exits. Resolves the exit status: 0, or 2 after a refusal.
  */
-export async function runConflictSigner(input, output) {
+export async function runSignerChild(input, output) {
   const lines = createInterface({ input })[Symbol.asyncIterator]();
   const { value } = await lines.next();
   let status;

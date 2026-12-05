@@ -47,14 +47,16 @@ const MAX_REPLY_BYTES = 1024 * 1024;
 const KIT_LOADER_OPTION = `--import=${new URL('./test-loader.mjs', import.meta.url).href}`;
 const BUYER_ENTRY = `import { runDispositionChild } from ${JSON.stringify(new URL('./seller-disposition-child.mjs', import.meta.url).href)};
 process.exit(await runDispositionChild(process.stdin, process.stdout));`;
-const SIGNER_ENTRY = `import { runConflictSigner } from ${JSON.stringify(new URL('./disposition-conflict-signer.mjs', import.meta.url).href)};
-process.exitCode = await runConflictSigner(process.stdin, process.stdout);`;
+const SIGNER_ENTRY = `import { runSignerChild } from ${JSON.stringify(new URL('./disposition-conflict-signer.mjs', import.meta.url).href)};
+process.exitCode = await runSignerChild(process.stdin, process.stdout);`;
+// How long a buyer child asked to close may take before it is killed.
+const BUYER_CLOSE_TIMEOUT_MS = 10_000;
 const LISTENING_LINE = /^listening: (\S+)$/m;
 /** The environment variable that carries `startDispositionChild`'s `faultReportPath` to the seller child's fault preload. */
 const FAULT_REPORT_VARIABLE = 'TEST_FAULT_REPORT_PATH';
 
-/** The prepared seller consumer of DACS_SELLER_SMOKE_DIR, outside the repository and current for these sources. Throws an assertion otherwise. */
-export function preparedConsumer() {
+// The prepared seller consumer of DACS_SELLER_SMOKE_DIR, outside the repository and current for these sources; an assertion fails otherwise.
+function preparedConsumer() {
   assert.ok(process.env.DACS_SELLER_SMOKE_DIR, 'set DACS_SELLER_SMOKE_DIR to a directory made by npm run seller:prepare -- <dir>');
   const app = realpathSync(process.env.DACS_SELLER_SMOKE_DIR);
   assert.ok(relative(root, app).startsWith('..') && isAbsolute(app), 'prepared consumer is outside the repository');
@@ -221,9 +223,9 @@ export async function runConflictSigner({ work, loader, env = childEnvironment(w
 }
 
 /**
- * Seeds the conflicting evidence of one purchase on `node`: the signer child (runConflictSigner) signs it, the parent takes the
- * SettlementEvidence from the signed CREATE, checks its signature (checkSeedSignature), and only a `valid` one is held by
- * `node.holdSignedCreate`. With `alterSignatureByte` the evidence's signature value has bit 0 of its first byte flipped before the
+ * Seeds the conflicting evidence of one purchase on `node`: the signer child (runConflictSigner) signs it and, while that child
+ * still runs, the parent takes the SettlementEvidence from the signed CREATE, checks its signature (checkSeedSignature), and
+ * only a `valid` one is held by `node.holdSignedCreate`. With `alterSignatureByte` the evidence's signature value has bit 0 of its first byte flipped before the
  * check. Resolves `{ hash, logicalAddress, evidence, signedTransaction }`; throws `seed-signature-invalid` with the check's
  * `result` for every other outcome, before anything is held.
  */
@@ -255,11 +257,9 @@ async function creditBuyer(node, listing, address) {
   return { priceOs: BigInt(support.price.amountOs), networkFeeOs, minimumBuyerOs, creditDem, balanceOs };
 }
 
-/**
- * Starts a buyer child (seller-disposition-child.mjs) under `loader` and the kit-client loader, in `work`, and sends it `init`.
- * Returns the child's handle (`call(command)`, `send`, `waitFor(type, from)`, `messages`, `kill()`, `exited`, `pid`).
- */
-export function startDispositionBuyer({ work, loader, init }) {
+// Starts a buyer child (seller-disposition-child.mjs) under `loader` and the kit-client loader, in `work`, and sends it `init`.
+// Returns the child's handle (`call(command)`, `send`, `waitFor(type, from)`, `messages`, `kill()`, `exited`, `pid`).
+function startDispositionBuyer({ work, loader, init }) {
   const env = childEnvironment(work, loader);
   const buyer = startLineChild(BUYER_ENTRY, { ...env, NODE_OPTIONS: `${env.NODE_OPTIONS} ${KIT_LOADER_OPTION}` });
   buyer.send(init);
@@ -268,9 +268,10 @@ export function startDispositionBuyer({ work, loader, init }) {
 
 /**
  * Opens the installed rejection world in a new private directory. `close(name, closer)` receives each closer as soon as its
- * object exists, in opening order: node, install, seller, proxy, buyer. Resolves `{ app, directory, node, install, listing,
- * sellerClaim, route, startConfig, fixtureRecord, seller, ready, proxy, buyerIdentity, credit, sellerAuthority, paths, buyer,
- * buyerLoader, signerLoader, operator, open(access, options) }`; the buyer child is started and `open` opens its world.
+ * object exists, in opening order: directory, node, install, seller, proxy, buyer. Resolves `{ app, directory, node, install,
+ * listing, sellerClaim, route, startConfig, fixtureRecord, seller, ready, proxy, buyerIdentity, credit, sellerAuthority, paths,
+ * buyer, signerWork, signerLoader, operator, approving(during) }`: the buyer child is started (its `open` command opens its
+ * world), and `approving(during)` runs `during()` while the operator approves the seller's held writes (approvingAsks).
  */
 export async function openRejectionWorld({ close }) {
   const app = preparedConsumer(), directory = realpathSync(mkdtempSync(join(tmpdir(), 'TEST-disposition-')));
@@ -318,8 +319,12 @@ export async function openRejectionWorld({ close }) {
   const fixture = { listing, listingPin: listingPin(listing), sellerClaim, sellerPublicEndpoint: startConfig.config.publicOrigin, buyerClaim: buyerIdentity.claim };
   const buyer = startDispositionBuyer({ work: buyerWork, loader: buyerLoader, init: { ...paths, buyerRpcEndpoint: proxy.endpoint, sellerAuthority, route,
     fixture, mnemonic: Buffer.from(buyerIdentity.mnemonic, 'utf8').toString('base64') } });
-  close('buyer', async () => { buyer.send({ type: 'close' }); const exit = await Promise.race([buyer.exited, new Promise((resolve) => { setTimeout(resolve, 10_000, null); })]); if (exit === null) await buyer.kill(); });
+  close('buyer', async () => {
+    buyer.send({ type: 'close' });
+    const exit = await Promise.race([buyer.exited, new Promise((resolve) => { setTimeout(resolve, BUYER_CLOSE_TIMEOUT_MS, null); })]);
+    if (exit === null) await buyer.kill();
+  });
   const operator = { app, work: startWork, loader: startLoader, dataDirectory };
   return { app, directory, node, install, listing, sellerClaim, route, startConfig, fixtureRecord, seller, ready, proxy, buyerIdentity, credit, sellerAuthority, paths, buyer,
-    buyerLoader, signerWork, signerLoader, operator, approving: (during) => approvingAsks(operator, during) };
+    signerWork, signerLoader, operator, approving: (during) => approvingAsks(operator, during) };
 }
