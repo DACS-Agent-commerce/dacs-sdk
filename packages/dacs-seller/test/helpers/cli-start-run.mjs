@@ -52,10 +52,16 @@ export function callbackSink() {
   return sink;
 }
 
-/** Resolves the status of a GET of `path` on `host` (a started host) with its public origin's Host header. */
-export const routeStatus = (host, path) => new Promise((resolve, reject) => {
-  get(new URL(path, host.url), { headers: { host: new URL(host.publicOrigin).host } }, (response) => { response.resume(); resolve(response.statusCode); }).on('error', reject);
+/** Resolves `{ status, body }` of a GET of `path` on `host` (a started host) with its public origin's Host header, `body` as text. */
+export const routeAnswer = (host, path) => new Promise((resolve, reject) => {
+  get(new URL(path, host.url), { headers: { host: new URL(host.publicOrigin).host } }, (response) => {
+    let body = '';
+    response.setEncoding('utf8').on('data', (chunk) => { body += chunk; }).on('end', () => resolve({ status: response.statusCode, body }));
+  }).on('error', reject);
 });
+
+/** Resolves the status of a GET of `path` on `host` (a started host) with its public origin's Host header. */
+export const routeStatus = async (host, path) => (await routeAnswer(host, path)).status;
 
 /** Sends SIGTERM to this process's listeners, as the operator's service manager would to the process. */
 export const sendStop = () => process.emit('SIGTERM', 'SIGTERM');

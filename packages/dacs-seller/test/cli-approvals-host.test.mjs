@@ -404,6 +404,20 @@ test('on the live host, the operator abort of a job after the channel accepted t
     'the pass refused the compensated write before it signed, and released the attempt');
 });
 
+test('on the live host, the operator abort of a job after its sign authorization is recorded and before the write pass last checks that the job is current signs nothing and releases the attempt', async (t) => {
+  const asked = await askedVetWrite(t), { world, started, operator, jobId, ask } = asked;
+  let aborted = null;
+  // The sign authorization is the second append after the hold: the abort lands once the answer is accepted and recorded, with
+  // only the pass's own last synchronous check between it and the signature.
+  onceLedgerAppend(t, 1, () => { aborted = started.abortJob(jobId); });
+  await operator.answer(ask);
+  await refusedUnsigned(asked, 'an abort just before the last check');
+  assert.notEqual(aborted, null, 'the abort was requested at the sign authorization');
+  assert.deepEqual(await aborted, COMPENSATING);
+  assert.deepEqual(world.ledger().lines.map(ledgerStep), [VET_HOLD, 'manual:approved', 'sign', 'released:wallet-released'],
+    'the pass refused the compensated write at its last check, before it signed, and released the attempt');
+});
+
 test('on the live host, the operator abort of a job during the pause after a failed sign authorization of its pre-payment Vet write ends the approval undecided: no second ask or hold, no pending file and nothing signed', async (t) => {
   const asked = await askedVetWrite(t), { world, started, operator, jobId, ask } = asked;
   let aborted = null;

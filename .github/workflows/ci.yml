@@ -819,3 +819,61 @@ jobs:
           packages/dacs-client/test/sqlite-floor-iterators.test.mjs
           packages/dacs-client/test/sqlite-iterator-own-methods.test.mjs
           packages/dacs-client/test/sqlite-iterator-own-next-refusal.test.mjs
+
+  # The seller's Caddy and systemd templates, checked with the programs that run them. The Caddy release pinned in
+  # scripts/seller-template-caddy.json is this job's only download besides npm's, checked by SHA-256 before and after
+  # extraction. The template test entry runs packages/dacs-seller/test/templates/ with that binary; seller:test never
+  # lists those files. This is its own check, outside build-test-result.
+  seller-templates:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    name: seller-templates
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+
+      - name: Install dependencies
+        run: npm ci --no-audit
+
+      - name: Build
+        run: npm run build
+
+      - name: Build Node host kit
+        run: npm run host:build
+
+      - name: Prepare locked seller consumer
+        env:
+          DACS_SELLER_SMOKE_DIR: ${{ runner.temp }}/dacs-seller-consumer
+        run: npm run seller:prepare -- "$DACS_SELLER_SMOKE_DIR"
+
+      - name: Download the pinned Caddy
+        run: |
+          pin=scripts/seller-template-caddy.json
+          archive="$RUNNER_TEMP/caddy.tar.gz"
+          curl --fail --location --proto '=https' --proto-redir '=https' --output "$archive" "$(jq -r .url "$pin")"
+          echo "$(jq -r .archiveSha256 "$pin")  $archive" | sha256sum --check --strict
+          mkdir "$RUNNER_TEMP/caddy"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/caddy" caddy
+          echo "$(jq -r .binarySha256 "$pin")  $RUNNER_TEMP/caddy/caddy" | sha256sum --check --strict
+
+      - name: Validate the packed Caddyfile
+        env:
+          DACS_SELLER_SMOKE_DIR: ${{ runner.temp }}/dacs-seller-consumer
+        run: |
+          sed -e 's/<your-domain>/seller.example/g' -e 's/<listener-port>/8080/g' "$DACS_SELLER_SMOKE_DIR/node_modules/@kynesyslabs/dacs-seller/templates/Caddyfile" > "$RUNNER_TEMP/Caddyfile"
+          "$RUNNER_TEMP/caddy/caddy" validate --adapter caddyfile --config "$RUNNER_TEMP/Caddyfile"
+
+      - name: Verify the packed systemd unit
+        env:
+          DACS_SELLER_SMOKE_DIR: ${{ runner.temp }}/dacs-seller-consumer
+        run: |
+          sed -e "s|<node-path>|$(command -v node)|g" "$DACS_SELLER_SMOKE_DIR/node_modules/@kynesyslabs/dacs-seller/templates/dacs-seller.service" > "$RUNNER_TEMP/dacs-seller.service"
+          systemd-analyze verify "$RUNNER_TEMP/dacs-seller.service"
+
+      - name: Test the seller templates
+        env:
+          DACS_SELLER_SMOKE_DIR: ${{ runner.temp }}/dacs-seller-consumer
+        run: npm run seller:templates-test -- --caddy "$RUNNER_TEMP/caddy/caddy"
