@@ -332,9 +332,10 @@ function inventoryPattern(path, kind, listingId) {
 
 // The rows below run the bin in a child (helpers/cli-start-child.mjs).
 const CHILD_JOBS = ['01J8N4YV7YVYQ4DB7M8T000001', '01J8N4YV7YVYQ4DB7M8T000002'];
-// The policy's hold of a seller Vet record before the seller holds an Agreement, and the stop's release of that hold.
+// The policy's hold of a seller Vet record before the seller holds an Agreement, and the release of that hold when the stop
+// ends its operator ask undecided.
 const VET_HOLD = 'refused:seller-record-missing';
-const OPERATOR_RELEASE = 'released:operator-released';
+const UNDECIDED_RELEASE = 'released:manual-undecided';
 const ATTEMPT_FORMAT = 'dacs-node2-seller-policy-attempt/v1';
 const SIGN_FORMAT = 'dacs-node2-seller-policy-sign-authorization/v1';
 const EXITED_CLEANLY = { code: 0, signal: null };
@@ -421,12 +422,12 @@ test('SIGTERM ends a pending manual ask undecided before signing', CHILD_TEST, a
   child.signal('SIGTERM');
   assert.equal((await answer).status, 503);
   assert.deepEqual(await child.exited, EXITED_CLEANLY);
-  assert.deepEqual(ledgerSteps(world), [VET_HOLD, OPERATOR_RELEASE], 'the ask ended with no manual answer');
+  assert.deepEqual(ledgerSteps(world), [VET_HOLD, UNDECIDED_RELEASE], 'the ask ended with no manual answer');
   assert.equal(child.recordsOf('exit')[0].manualSignalAborted, true, 'the stop aborted the ask');
   assert.deepEqual(signingRequests(world), [], 'nothing was signed or sent');
 });
 
-test('a stop while a write is held ends it undecided and unsigned; through the bin before the approval channel exists a held write stays undecided until shutdown', CHILD_TEST, async (t) => {
+test('a stop while a write is held ends it undecided and unsigned; through the bin a held write no decision answers stays undecided until shutdown', CHILD_TEST, async (t) => {
   const world = await startChildWorld(t), child = runStartChild(world), host = await child.host();
   const { answer } = await heldContext(child, CHILD_JOBS[0]);
   let settled = false;
@@ -439,18 +440,18 @@ test('a stop while a write is held ends it undecided and unsigned; through the b
   child.signal('SIGTERM');
   assert.equal((await answer).status, 503);
   assert.deepEqual(await child.exited, EXITED_CLEANLY);
-  assert.deepEqual(ledgerSteps(world), [VET_HOLD, OPERATOR_RELEASE], 'the stop ended the hold with no decision and no signature');
+  assert.deepEqual(ledgerSteps(world), [VET_HOLD, UNDECIDED_RELEASE], 'the stop ended the hold with no decision and no signature');
   assert.deepEqual(signingRequests(world), []);
 });
 
-test('both approvers stop on every way down: a stop releases a held unsigned attempt as operator-released and exits 0, a failed start stops them before the lock is released, and a release that fails keeps the attempt held, the lock kept and the exit 1', { timeout: START_DRAIN_DEADLINE_MS * 2 }, async (t) => {
+test('both approvers stop on every way down: a stop releases a held unsigned attempt as manual-undecided and exits 0, a failed start stops them before the lock is released, and a release that fails keeps the attempt held, the lock kept and the exit 1', { timeout: START_DRAIN_DEADLINE_MS * 2 }, async (t) => {
   const released = await startChildWorld(t), releasing = runStartChild(released);
   await heldContext(releasing, CHILD_JOBS[0]);
   const stoppedAt = performance.now();
   releasing.signal('SIGTERM');
   assert.deepEqual(await releasing.exited, EXITED_CLEANLY);
   assert.ok(performance.now() - stoppedAt < START_DRAIN_PERIOD_MS, 'no pause timer kept the process alive');
-  assert.deepEqual(ledgerSteps(released), [VET_HOLD, OPERATOR_RELEASE]);
+  assert.deepEqual(ledgerSteps(released), [VET_HOLD, UNDECIDED_RELEASE]);
   assert.deepEqual(signingRequests(released), []);
 
   const failed = await startChildWorld(t), failing = runStartChild(failed, { failures: ['demDeliveryContext'] });

@@ -55,6 +55,7 @@ const { createPassiveListingReader } = await import('../src/devnet-demo/passive-
 const { SELLER_STATE_LOCK_FILE } = await import('../src/devnet-demo/seller-state-lock.mjs');
 const { assertConfigMatchesListing, capabilityStep, createSellerCapabilityFactory, listenerOptions } = await import('../src/cli/seller-composition.mjs');
 const { createSellerApprovers } = await import('../src/cli/seller-approvers.mjs');
+const { approvalPaths } = await import('../src/cli/approval-files.mjs');
 const { loadServiceProducer } = await import('../src/cli/service-producer.mjs');
 const { createSellerEnrollmentSource } = await import('../src/cli/seller-enrollment-source.mjs');
 const { buildSessionCapabilities } = await import('../src/cli/testnet-capabilities.mjs');
@@ -245,9 +246,9 @@ const journalsIn = (directory) => [...JOURNALS, RESERVED_JOURNAL].filter((name) 
 const revokedEntry = (claim) => ({ ...entryFor(claim, 'registry row 41 revoked at block 120310'), revoked: true });
 const named = (error) => ({ code: error.code, capability: error.capability });
 
-// The factory's options over `world`'s node: the identity that made its key, a manual ask that never answers, the wall clock,
-// a test-signed rail record, the reviewed build's deployment evidence and the production enrollment source; `changes` replace any.
-const factoryOptions = (world, changes = {}) => ({ identity: world.identity, authorizeManual: () => new Promise(() => {}), now: () => Date.now(),
+// The factory's options over `world`'s node: the identity that made its key, the wall clock, a test-signed rail record, the
+// reviewed build's deployment evidence and the production enrollment source; `changes` replace any.
+const factoryOptions = (world, changes = {}) => ({ identity: world.identity, now: () => Date.now(),
   railAuthority: railSteward().railAuthority(), readDeploymentEvidence: shippedEvidenceReader({ endpoint: ENDPOINT, clock: { now: () => Date.now() } }),
   enrollmentSourceFactory: createSellerEnrollmentSource, fetchImpl: world.node.fetch, ...changes });
 
@@ -335,14 +336,27 @@ test('start refuses without a published Listing confirmed by chain readback', as
   assert.equal(lockPresent(world.dataDirectory), false);
 });
 
-test('start refuses manual approval mode until the approval channel exists', async (t) => {
-  const world = await startWorld(t, { config: (config) => ({ ...config, sellerApproval: { mode: 'manual' } }) });
-  const refusal = await refusalOf(startHost(world));
-  assert.equal(refusal.code, 'seller_manual_approval_unavailable');
-  assert.deepEqual(sellerDiagnostic(refusal.code, refusal), { code: 'seller_manual_approval_unavailable' });
-  assert.deepEqual(journalsIn(world.dataDirectory), [], 'no journal was opened');
-  assert.equal(existsSync(join(world.dataDirectory, APPROVAL_LEDGER)), false, 'neither approver wrote the ledger');
+test('start accepts manual approval mode: the factory opens the private approval channel, a stop closes it with no approval or ledger line, and an approver that cannot be built opens no channel', async (t) => {
+  const world = await publishedWorld(t), manual = { ...world.config, sellerApproval: { mode: 'manual' } };
+  writeConfig(world.dataDirectory, manual);
+  const { root, pending, decisions } = approvalPaths(world.dataDirectory), ledgerPath = join(world.dataDirectory, APPROVAL_LEDGER);
+  // The Listing publication wrote the ledger's first lines.
+  const ledgerBefore = readFileSync(ledgerPath, 'utf8');
+  const host = await startHost(world, {}, parsed(manual));
+  try {
+    assert.equal(host.phase(), 'running', 'a manual seller.json starts');
+    for (const directory of [root, pending, decisions]) assert.equal(statSync(directory).mode & 0o777, 0o700, `${directory} is private`);
+  } finally { await host.close(); }
+  assert.deepEqual(readdirSync(pending), [], 'no ask was left behind');
+  assert.equal(readFileSync(ledgerPath, 'utf8'), ledgerBefore, 'neither approver wrote a ledger line');
   assert.equal(lockPresent(world.dataDirectory), false);
+
+  // A construction refusal comes before the channel opens, so nothing is left to close.
+  const dataDirectory = await initializedDirectory(t);
+  await assert.rejects(createSellerApprovers({ config: parsed({ ...completeConfig(dataDirectory), sellerApproval: { mode: 'manual' } }), dataDirectory, claim: 'TEST-not-a-claim',
+    listing: fixtureListing(fixtureSeller, { now: T0 }), buyerAccess: createOperatorBuyerAccess({ openBuyerAccess: true }), sellerSessions: { durableSessionOf: () => null },
+    observePayment: () => null, artifactAuthority, manualApprovalSignal: new AbortController().signal, now: () => T0 }), /claim/i, 'the approver refuses its claim');
+  assert.equal(existsSync(approvalPaths(dataDirectory).root), false, 'no approval channel was opened');
 });
 
 test('start refuses a relative or missing text module, or one whose export is not a function, before listening; loading checks the import and the exported function, and the producer checks each call\'s result', async (t) => {
@@ -522,9 +536,9 @@ test('before its binding the approval cell refuses every authorization member na
   const dataDirectory = await initializedDirectory(t);
   const config = parsed({ ...completeConfig(dataDirectory), enrollmentAttestationKey: TEST_ENROLLMENT_KEY.trustedNode.publicKey, receiptFeeCeilings: { ...FIXTURE_RECEIPT_FEE_CEILINGS } });
   const never = (name) => () => assert.fail(`TEST ${name} is not called before the binding`);
-  const { approve, bindSourceBinding, stop } = createSellerApprovers({ config, dataDirectory, claim: fixtureSeller.claim, listing: fixtureListing(fixtureSeller, { now: T0 }),
+  const { approve, bindSourceBinding, stop } = await createSellerApprovers({ config, dataDirectory, claim: fixtureSeller.claim, listing: fixtureListing(fixtureSeller, { now: T0 }),
     buyerAccess: createOperatorBuyerAccess({ openBuyerAccess: true }), sellerSessions: { durableSessionOf: never('sessionOf') }, observePayment: never('observePayment'),
-    artifactAuthority, authorizeManual: never('the operator'), manualApprovalSignal: new AbortController().signal, now: () => T0 });
+    artifactAuthority, manualApprovalSignal: new AbortController().signal, now: () => T0 });
   t.after(() => stop());
   const unavailable = { code: UNAVAILABLE, capability: 'approval' };
   const request = requestFor();
@@ -554,11 +568,11 @@ test('the approval cell carries every member of the composed approval, and befor
   assert.equal(await composed(request), true, 'a policy-approved write opens an approval that is not yet completed');
   await seedPolicy.stop();
   const never = (name) => () => assert.fail(`TEST ${name} is not called before the binding`);
-  const { approve, stop } = createSellerApprovers({ config, dataDirectory, claim: fixtureSeller.claim, listing: fixtureListing(fixtureSeller, { now: T0 }),
+  const { approve, stop } = await createSellerApprovers({ config, dataDirectory, claim: fixtureSeller.claim, listing: fixtureListing(fixtureSeller, { now: T0 }),
     buyerAccess: createOperatorBuyerAccess({ openBuyerAccess: true }), sellerSessions: { durableSessionOf: never('sessionOf') }, observePayment: never('observePayment'),
-    artifactAuthority, authorizeManual: never('the operator'), manualApprovalSignal: new AbortController().signal, now: () => T0 });
+    artifactAuthority, manualApprovalSignal: new AbortController().signal, now: () => T0 });
   t.after(() => stop());
-  assert.deepEqual(Object.keys(approve).sort(), Object.keys(composed).sort(), 'the cell has each member of the composed approval');
+  assert.deepEqual(Object.keys(approve).filter((name) => name !== 'endSignal').sort(), Object.keys(composed).sort(), 'the cell has each member of the composed approval and the channel\'s end signal');
   assert.deepEqual(Object.keys(approve.retained).sort(), Object.keys(composed.retained).sort(), 'and of its retained lifecycle');
   const openRows = () => parsePolicyLedger(readFileSync(evidencePath, 'utf8')).rows.filter((row) => row.signAuthorized);
   assert.equal(openRows()[0].outcome, null);
@@ -878,7 +892,8 @@ test('with the real factory and host, omission of `participantImplementations` o
   };
   for (const [label, buildCapabilities, refused] of [
     ['participantImplementations left out of the result', async (lease) => without(await build(lease), 'participantImplementations'), { name: 'TypeError', message: /participantImplementations/ }],
-    ['a lease without its seller session reader', (lease) => build(Object.create(lease, { sellerSessions: { value: undefined } })), { name: 'TypeError', message: /durableSessionOf/ }],
+    ['a lease without its seller session reader', (lease) => build(Object.create(lease, { sellerSessions: { value: undefined } })),
+      (error) => error.code === UNAVAILABLE && error.capability === 'approval' && error.cause?.name === 'TypeError' && /durableSessionOf/.test(error.cause.message)],
     ['an unbound enrollment wrapper', createSellerCapabilityFactory(config, factoryOptions(world, { enrollmentSourceFactory: unbound })), { code: UNAVAILABLE, capability: 'walletSession' }],
   ]) {
     await assert.rejects(startSellerHost({ dataDirectory: world.dataDirectory, buildCapabilities }), refused, label);
@@ -1000,6 +1015,6 @@ test('before binding only retained open and settle use exact ledger state, all a
   const signLine = world.ledger().lines.find((line) => line.format === SIGN_FORMAT && line.retained === true);
   const held = { ledgerId: signLine.reservationId, requestText: signLine.requestBytes };
   assert.deepEqual(await cell.retained.open(held.requestText), held, 'open finds the payment evidence authorization by its exact bytes');
-  const { result: approvers } = approverCalls().find((call) => call.result?.approve === cell);
+  const approvers = (await Promise.all(approverCalls().map((call) => call.result.catch(() => null)))).find((built) => built?.approve === cell);
   assert.throws(() => approvers.bindSourceBinding(started.binding), unavailable, 'a second bind');
 });

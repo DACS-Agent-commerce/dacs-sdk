@@ -12,6 +12,7 @@ import { isDevnetPurchasedReport } from './deliverable.mjs';
 import { buildStorageProgramCreatePayload } from '../dacs/wallet-transactions.mjs';
 import { DEVNET_DEMO_ARTIFACT_KIND, DEVNET_DEMO_ARTIFACT_POLICY } from '../dacs/devnet-source.mjs';
 import { sellerDiagnostic } from '../seller-diagnostics.mjs';
+import { currentCreateOperation } from './create-operation.mjs';
 
 const sha=(value)=>createHash('sha256').update(value).digest('hex');
 const OS=/^(0|[1-9][0-9]*)$/,POSITIVE_OS=/^[1-9][0-9]*$/,HASH=/^[0-9a-f]{64}$/;
@@ -75,7 +76,7 @@ export function sellerApprovalSettings(value){
 // released attempts; it still reads. 'unsent-at-restart' is also written by
 // releaseUnsent, for a write its caller proved was never sent.
 const ATTEMPT_ID=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
-const RELEASE_REASONS=new Set(['manual-declined','replaced','confirmation-mismatch','confirmation-refused','wallet-released','unconfirmed-at-restart','unsent-at-restart','sign-authorization-failed','operator-released']);
+const RELEASE_REASONS=new Set(['manual-declined','replaced','confirmation-mismatch','confirmation-refused','wallet-released','unconfirmed-at-restart','unsent-at-restart','sign-authorization-failed','operator-released','manual-undecided']);
 
 // Seller records: the ledger names the three issuance journals it is bound to
 // in one header line, written by operator.mjs before any approval and never
@@ -395,7 +396,9 @@ export function composeSellerApproval({mode,policy,manual}){
       let accepted;
       try{accepted=(await manual(held,undefined,{attemptId:decision.attemptId}))===true;answer=await policy.authorizeHeld(request,accepted);}
       catch(error){
-        await policy.releaseHeld(request,[OPERATOR_CLOSING,'seller_approval_stopped'].includes(error?.code)?'operator-released':accepted===false?'manual-declined':'sign-authorization-failed').catch(()=>{});
+        // An operator answer that ended undecided (expired, stopped, or its operation closed) is neither a release nor a decline.
+        const reason=error?.code===OPERATOR_CLOSING?'manual-undecided':error?.code==='seller_approval_stopped'?'operator-released':accepted===false?'manual-declined':'sign-authorization-failed';
+        await policy.releaseHeld(request,reason).catch(()=>{});
         throw error;
       }
     }
@@ -403,7 +406,10 @@ export function composeSellerApproval({mode,policy,manual}){
     // decided again after a pause (before payment a refusal would be final for its artifact).
     if(answer==='unsigned'){
       process.stderr.write(`seller-policy-sign-authorization failed: ${JSON.stringify(sellerDiagnostic('seller_policy_sign_authorization_failed',{jobId:held.content.jobId}))}\n`);
-      await policy.pause();return approve(request);
+      await policy.pause();
+      // A write whose operation closed during the pause (cancelled, compensated, or its revision moved) is not asked again.
+      if(currentCreateOperation()?.isOpen()===false)throw operatorClosingError('operation_closed');
+      return approve(request);
     }
     if(answer==='signed')prepared=request;
     return answer==='signed';
@@ -522,6 +528,8 @@ const stoppedError=(message)=>Object.assign(new Error(message),{code:'seller_app
 // throws this code, records no evidence line, and the wallet signs nothing.
 export const OPERATOR_CLOSING='operator_closing';
 const closingError=()=>Object.assign(new Error('the operator is closing: this seller approval was not decided, nothing was signed, and the next start asks again'),{code:OPERATOR_CLOSING});
+/** Returns the OPERATOR_CLOSING error of an approval that ends undecided, with `detail` (why it ended) and `cause` when given. */
+export const operatorClosingError=(detail,cause)=>Object.assign(closingError(),detail===undefined?{}:{detail},cause===undefined?{}:{cause});
 
 /** Create exact manual approval, or bounded seller policy approval with durable attempts and sign reservations.
  * Manual mode: approve(request, undefined, {attemptId}) asks authorize (or the TTY) and records the answer.
@@ -761,9 +769,11 @@ export function createExactOperatorApproval({maxTotalOs,evidencePath,authorize,s
     if(closeSignal.aborted)throw closingError();
     let accepted;
     if(authorize){
+      // The operation this ask belongs to, by reference: the channel ends the ask once it closes.
+      const operation=currentCreateOperation();
       const answer=await new Promise((done,fail)=>{
         const stop=()=>done(STOPPED);closeSignal.addEventListener('abort',stop,{once:true});
-        Promise.resolve(authorize(Object.freeze({approvalHash,request:copy,...(notice?{notice}:{})}))).then(done,fail).finally(()=>closeSignal.removeEventListener('abort',stop));
+        Promise.resolve(authorize(Object.freeze({approvalHash,request:copy,...(notice?{notice}:{}),...(operation?{operation}:{}),...(attemptId?{attemptId}:{})}))).then(done,fail).finally(()=>closeSignal.removeEventListener('abort',stop));
       });
       if(answer===STOPPED||closeSignal.aborted)throw closingError();
       accepted=answer===true;

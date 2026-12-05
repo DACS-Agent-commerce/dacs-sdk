@@ -435,8 +435,9 @@ async function keyRecordBytes(keyPath) {
  * 2. Opens the seller key for the Listing's seller with `identity` (the key's own seller_key_* refusals).
  * 3. Builds the listener, open buyer access over the lease's admission buyer reader and the deliverable producer, each in its
  *    capabilityStep.
- * 4. Builds the approvers (createSellerApprovers, with `authorizeManual`, the lease's manual approval signal and the port's payment
- *    observer), whose stop the lease calls once (seller_manual_approval_unavailable in manual mode).
+ * 4. Builds the approvers and opens their approval channel (createSellerApprovers, with the lease's manual approval signal and the
+ *    port's payment observer), whose stop the lease calls once. A channel refusal `report_limit_exceeded` refuses the start as it
+ *    is; any other failure refuses seller_capability_unavailable{approval} with it as the cause.
  * 5. Opens the enrollment source `enrollmentSourceFactory(...)` and the production wallet-session port, each in its step, with
  *    `readDeploymentEvidence` and the journal mode of sellerJournalMode.
  * Everything opened is registered with the lease, which closes it on a failed start. The result holds the port, its artifact
@@ -447,7 +448,7 @@ async function keyRecordBytes(keyPath) {
  * Throws KitOperationGuardError, TypeError, SellerConfigError seller_config_incomplete or seller_config_invalid, or
  * transport_mismatch, before anything opens.
  */
-export function createSellerCapabilityFactory(config, { identity, authorizeManual, now, railAuthority, readDeploymentEvidence, enrollmentSourceFactory,
+export function createSellerCapabilityFactory(config, { identity, now, railAuthority, readDeploymentEvidence, enrollmentSourceFactory,
   fetchImpl = globalThis.fetch }) {
   assertKitOperationAdmitted('createSellerCapabilityFactory');
   if (typeof now !== 'function' || typeof enrollmentSourceFactory !== 'function') throw new TypeError('now and enrollmentSourceFactory must be functions');
@@ -464,16 +465,20 @@ export function createSellerCapabilityFactory(config, { identity, authorizeManua
     const deliverableProducer = await capabilityStep('deliverableProducer', () => loadServiceProducer(config.service, key.claim));
     // The policy observes payments through the port built below; it decides nothing before the binding, after finalize.
     let port = null;
-    const approvers = createSellerApprovers({ config, dataDirectory, claim: key.claim, listing, buyerAccess, sellerSessions: lease.sellerSessions,
-      observePayment: (query, options) => port.observePayment(query, options), artifactAuthority: sellerPublicationAuthority(), authorizeManual,
-      manualApprovalSignal: lease.manualApprovalSignal, now });
+    // Not a capabilityStep: a channel whose pending asks are over the read bound refuses the start under its own code.
+    let approvers;
+    try {
+      approvers = await createSellerApprovers({ config, dataDirectory, claim: key.claim, listing, buyerAccess, sellerSessions: lease.sellerSessions,
+        observePayment: (query, options) => port.observePayment(query, options), artifactAuthority: sellerPublicationAuthority(),
+        manualApprovalSignal: lease.manualApprovalSignal, now });
+    } catch (cause) { throw cause?.code === 'report_limit_exceeded' ? cause : capabilityUnavailable('approval', cause); }
     lease.register(() => undefined, undefined, { stop: approvers.stop });
     const enrollmentSource = await capabilityStep('enrollmentSource', () => enrollmentSourceFactory({ endpoint: connection.endpoint, fetchImpl: connection.fetchImpl,
       transportAuthority: connection.transportAuthority, claim: key.claim, listingPin: listingPin(listing), trustedNode, clock: { now } }));
     lease.register(() => enrollmentSource.close());
     const journalMode = sellerJournalMode(dataDirectory);
     port = await capabilityStep('walletSession', () => createSellerWalletSession({ ...connection, signer: { claim: key.claim, sign: key.sign },
-      loadKeyRecord: () => keyRecordBytes(config.keyPath), approve: approvers.approve, approvalMode: 'policy', journalMode,
+      loadKeyRecord: () => keyRecordBytes(config.keyPath), approve: approvers.approve, approvalMode: config.sellerApproval.mode, journalMode,
       publications: sellerPublications(sellerPublicationAuthority()), clock: { now }, buyerAccess, participantImplementations: enrollmentSource,
       sessionOf: lease.sellerSessions.durableSessionOf, readDeploymentEvidence }));
     const afterFinalize = async ({ session, binding, observeIdentity, lease: hookLease }) => {

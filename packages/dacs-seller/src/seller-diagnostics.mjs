@@ -1,6 +1,8 @@
 import { types as nodeTypes } from 'node:util';
 import { isCanonicalJobId } from '@kynesyslabs/dacs';
 import { SUSPENSION_BOUNDARIES, SUSPENSION_CAUSES } from './dacs/operation-suspension.mjs';
+import { approvalIdOfName } from './cli/approval-files.mjs';
+import { REPORT_DIRECTORY_MAX_ENTRIES } from './cli/report-limits.mjs';
 
 const DIAGNOSTIC_CODES = new Set([
   'seller_diagnostic_unknown', 'runtime_unsupported', 'commitment_failed',
@@ -26,7 +28,10 @@ const DIAGNOSTIC_CODES = new Set([
   'deployment_unqualified',
   // A start's capability factory (cli/seller-composition.mjs): a capability it could not build, named in `capability`, and the
   // published Listing it could not confirm.
-  'seller_capability_unavailable', 'seller_manual_approval_unavailable', 'seller_listing_unpublished', 'seller_listing_signature_invalid',
+  'seller_capability_unavailable', 'seller_listing_unpublished', 'seller_listing_signature_invalid',
+  // The operator's approval files and abort requests (cli/approval-channel.mjs), and a write whose approval no longer holds.
+  'approval_not_open', 'approval_ambiguous', 'approval_already_decided', 'approval_host_not_running', 'approval_abort_already_requested',
+  'approval_ask_cleanup_failed', 'operator_abort_pending', 'report_limit_exceeded', 'approval_request_changed', 'approval_ask_expired',
   // A start stopped during startup, a startup or stop that did not settle in time (cli/start.mjs).
   'host_start_aborted', 'host_start_unsettled', 'drain_deadline_exceeded',
   // The revocation proof verifier's verdict on a node's storage proof of an authenticated marker (node-chain-readers.mjs).
@@ -70,5 +75,8 @@ export function sellerDiagnostic(code, context) {
   }
   const ledgerLine = valueOf('ledgerLine');
   if (Number.isSafeInteger(ledgerLine) && ledgerLine > 0) diagnostic.ledgerLine = ledgerLine;
+  // The approval ids an ambiguous approval names: at most one directory's worth, each a v4 uuid, or none at all.
+  const ids = valueOf('approvalIds');
+  if (Array.isArray(ids) && !nodeTypes.isProxy(ids) && ids.length <= REPORT_DIRECTORY_MAX_ENTRIES && ids.every((id) => approvalIdOfName(`${id}.json`) === id)) diagnostic.approvalIds = [...ids];
   return diagnostic;
 }
