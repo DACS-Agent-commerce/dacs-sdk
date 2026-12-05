@@ -185,6 +185,8 @@ function updateCommand(tx, row, sql, values) {
  * - `handlers`, keyed by Base path: the state and buyer-copy handlers, each running its Base route once.
  */
 export function createDelegatedCommand({ handle, hostLease, sessions, sessionStore, capabilities, listing, now, endpointProof }) {
+  if (typeof listing?.seller?.publicEndpoint !== 'string') throw new TypeError('the delegated command needs the host\'s Listing');
+  if (typeof endpointProof?.current !== 'function' || typeof endpointProof.signEnvelope !== 'function') throw new TypeError('the delegated command needs the endpoint proof');
   // Answers in progress, by capability digest and request ID: an identical request made meanwhile waits for the same answer.
   const inFlight = new Map();
   const inStore = (fn) => {

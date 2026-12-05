@@ -9,6 +9,7 @@ import { canonicalize, contentHash, sha256Hex } from '@kynesyslabs/dacs';
 import { DACS_SELLER_DISCOVERY_FORMAT, DACS_SELLER_HTTP_DOMAINS, DACS_SELLER_HTTP_PATHS, DACS_SELLER_HTTP_V1, TP1_CAPABILITIES, openWireEnvelope,
   signDiscoveryDocument } from '@kynesyslabs/dacs/wire';
 import { listingPin } from '../src/dacs/purchase-protocol.mjs';
+import { createDelegatedCommand } from '../src/dacs/seller-delegated-command.mjs';
 import { createSellerEndpointProof } from '../src/dacs/seller-endpoint-proof.mjs';
 import { createSellerTransportStore } from './helpers/bound-transport-store.mjs';
 import { commandOf, commandRows, commandWorld, holdThroughOrdinaryHost, mint, refused, restart, send } from './helpers/delegated-command-world.mjs';
@@ -177,6 +178,16 @@ test('a delegated request is signed only under the seller\'s own current endpoin
     for (const [leg, bad] of legs) assert.throws(() => createSellerEndpointProof(bad), TypeError, leg);
     assert.throws(() => createSellerEndpointProof(), TypeError, 'no options');
     assert.deepEqual([w.reads.count, w.calls.length], [0, 0]);
+  });
+
+  await t.test('installed: the command path refuses to be built without the Listing or the endpoint proof', async (t) => {
+    const w = await commandWorld(t);
+    const options = w.seen.options;
+    const { endpointProof, listing, ...rest } = options;
+    assert.equal(typeof createDelegatedCommand(options).command, 'function');
+    for (const [leg, bad] of [['no Listing', rest], ['no endpoint proof', { ...rest, listing }], ['an endpoint proof without a signer', { ...rest, listing, endpointProof: { current: endpointProof.current } }]]) {
+      assert.throws(() => createDelegatedCommand(bad), TypeError, leg);
+    }
   });
 
   await t.test('real wire: the delegation\'s scope is open for the signature alone, not for the discovery read', async (t) => {
