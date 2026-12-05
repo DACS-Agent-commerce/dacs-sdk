@@ -26,7 +26,8 @@ const fetch = fetchAsHost();
  * option and `answer`, what `command` last resolved with. `faults.sign` makes the next signature throw, `faults.dispatch` the next
  * dispatch throw before it reaches the Base route, `faults.reader(read)`, while
  * set, answers each discovery read in place of the host's own `read()`, and `faults.transaction(n)` runs before the nth command
- * transaction since the last reset and may throw. With `barrier`, every command
+ * transaction since the last reset and may throw; `storeFaults` are the session world's faults around the recorded session and
+ * capability store members (beginWorld's `faults`). With `barrier`, every command
  * waits at `globalThis[Symbol.for('TEST-command-barrier')]` right after its read-only row lookup. `onAgent(agent)`, when given, sees
  * each started host's agent before its HTTP handler is built, and `onContext(context)` may return the context route its HTTP handler
  * runs in place of the host's own.
@@ -78,12 +79,14 @@ export async function commandWorld(t, { barrier = false, onAgent, onContext } = 
     },
   });
   await w.start();
+  // The session world's faults around the recorded store members, which `faults` below replaces on the returned world.
+  const storeFaults = w.faults;
   const reset = () => {
     w.clear();
     Object.assign(spy, { gate: [], store: 0, signer: [], reads: 0, proofCalls: [], dispatches: 0, answerSigns: 0, sources: 0 });
     seen.answer = undefined;
   };
-  return Object.assign(w, { spy, seen, faults, reset });
+  return Object.assign(w, { spy, seen, faults, storeFaults, reset });
 }
 
 /**

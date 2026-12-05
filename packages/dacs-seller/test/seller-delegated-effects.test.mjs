@@ -105,6 +105,25 @@ test('a prepared command finishes once and a pending command is recovered', asyn
     assert.equal(JSON.parse(stepped.body).buyerIdentityBundle.sessionNonce, s.sessionNonce);
     assert.equal(canonicalize(JSON.parse(stepped.body).buyerIdentityBundle), canonicalize(s.bundle));
   });
+
+  await t.test('a context challenge whose saved nonce cannot be read after the Base answered stays pending, and a retry after a restart finishes it with no second signature', async (t) => {
+    const w = await contextWorld(t);
+    const s = await mint(w);
+    w.reset();
+    w.storeFaults.after.readIdentityPresentation = () => {
+      delete w.storeFaults.after.readIdentityPresentation;
+      throw new Error('TEST the presentation read fails');
+    };
+    refused(await send(w, contextCommand(s, CHALLENGE, 'TEST-challenge')), 503, 'operation_uncertain', 'the nonce check cannot read');
+    assert.deepEqual([rowOf(w, 'TEST-challenge').state, ...effects(w)], ['pending', 1, 1, 0]);
+    await restart(w);
+    w.reset();
+    const answer = await send(w, contextCommand(s, CHALLENGE, 'TEST-challenge'));
+    assert.equal(answer.status, 200, answer.text);
+    assert.equal(JSON.parse(answer.text).result.answer.sessionNonce, s.sessionNonce);
+    assert.deepEqual([rowOf(w, 'TEST-challenge').state, ...effects(w)], ['completed', 0, 1, 1]);
+    await peerVerifies(w, answer);
+  });
 });
 
 test('concurrent commands with one request ID sign once and dispatch once', async (t) => {
