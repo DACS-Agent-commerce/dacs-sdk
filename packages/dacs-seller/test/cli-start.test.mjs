@@ -11,8 +11,10 @@ import { createHash } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { callbackSink, fixtureIdentity, hostStarts, routeStatus, runStart, runStartOver, sendStop, startEvidence, useWorldNode } from './helpers/cli-start-run.mjs';
+import { callbackSink, fixtureIdentity, hostStarts, routeAnswer, routeStatus, runStart, runStartOver, sendStop, startEvidence, useWorldNode } from './helpers/cli-start-run.mjs';
 
+const { finalityCommitmentAddress } = await import('@kynesyslabs/dacs');
+const { DACS_SELLER_HTTP_PATHS } = await import('@kynesyslabs/dacs/wire');
 const { purchaseWorld } = await import('./helpers/cli-start-purchase-world.mjs');
 const { DEPLOYMENT_MAX_AGE_MS, approveAsk, packageCopy, runStartChild, startChildWorld } = await import('./helpers/cli-start-child.mjs');
 const { T0 } = await import('./helpers/seller-node-wallet-world.mjs');
@@ -38,8 +40,10 @@ const STOP_SIGNALS = ['SIGTERM', 'SIGINT'];
 const PROJECTION_KEYS = new Set(['code', 'field', 'capability', 'detail', 'reason']);
 // The settle time a startup stall is held past its signal: long enough for the host to see the abort first.
 const RELEASE_AFTER_MS = 50;
-// The key, the host lock and the lock machinery beside the stores, which the inventory leaves out.
-const NOT_SOURCE_STORES = /^(?:seller-key\.json|seller-state\.lock|(?:seller\/)?holders(?:\/.*)?|seller\/sdk-(?:agreements|fulfilment)\/locks(?:\/.*)?)$/;
+// The key, the host lock and the lock machinery beside the stores, which the inventory leaves out. The approval ledger's lock
+// directory stays after every ledger write (only the lock file inside it is removed on release), so the directory and its holder
+// records are expected; a lock file left inside it is not.
+const NOT_SOURCE_STORES = /^(?:seller-key\.json|seller-state\.lock|(?:seller\/)?holders(?:\/.*)?|seller\/sdk-(?:agreements|fulfilment)\/locks(?:\/.*)?|seller-approvals\.jsonl\.policy-lock(?:\/holders(?:\/.*)?)?)$/;
 
 const lockPath = (world) => join(world.dataDirectory, SELLER_STATE_LOCK_FILE);
 const listenerCounts = () => STOP_SIGNALS.map((name) => process.listenerCount(name));
@@ -315,6 +319,7 @@ test('after a real fixture start and stop, every created source store matches th
   for (const row of START_SOURCE_STORE_INVENTORY.filter(({ requirement }) => requirement !== 'optional')) {
     assert.ok(existsSync(join(world.dataDirectory, row.path)), `${row.path} exists`);
   }
+  assert.equal(existsSync(join(world.dataDirectory, 'seller-approvals.jsonl.policy-lock', SELLER_STATE_LOCK_FILE)), false, 'the ledger lock is released');
 });
 
 // The pattern an inventory path matches: each `<...>` placeholder by its validated form, `{a,b}` as one of the names, and a SQLite
@@ -521,3 +526,220 @@ test('through the packaged evidence loader, start hands the wallet session a ver
   child.signal('SIGTERM');
   assert.deepEqual(await child.exited, EXITED_CLEANLY);
 });
+
+// Where a stop finds a context request's first seller Vet write, which the child's hook then holds for good (`haltAt`), and what
+// the node has seen by then: the confirm and broadcast steps that reached it and the broadcasts it took.
+const WRITE_CUTS = [
+  // Approved and authorized, as the signing pass enters its wallet lane: nothing is signed.
+  { haltAt: 'signature', steps: [], broadcasts: 0 },
+  // The first signature is persisted in the transport journal.
+  { haltAt: 'signed', steps: [], broadcasts: 0 },
+  // The dispatch intent is persisted: from here the write may have been sent.
+  { haltAt: 'dispatch-started', steps: ['confirmTx'], broadcasts: 0 },
+  // The node took the broadcast and its reply was lost; the client recorded the send as unknown.
+  { haltAt: 'dispatch-unknown', steps: ['confirmTx', 'broadcastTx'], broadcasts: 1, lostReply: true },
+];
+// A stop that does not settle by START_DRAIN_DEADLINE_MS: start's exit and its last printed line.
+const DEADLINE_EXIT = { code: 1, signal: null, line: '{"code":"drain_deadline_exceeded"}' };
+// The wire lease during which a restarted host holds out a retry of an operation an ended process left open, in milliseconds.
+const WIRE_LEASE_MS = 300_000;
+
+const deadlineExit = async (child) => ({ ...await child.exited, line: child.stderr.text.split('\n').filter(Boolean).at(-1) });
+// Whether no process with `pid` exists any more.
+const processGone = (pid) => { try { process.kill(pid, 0); return false; } catch (error) { return error.code === 'ESRCH'; } };
+// The commitment CREATEs the node took for `jobId`.
+const commitmentWrites = (world, jobId) => world.node.broadcasts.filter((tx) => tx.content?.data?.[1]?.metadata?.logicalAddress === finalityCommitmentAddress(jobId)).length;
+
+// A stop while a context request's first seller Vet write is held at `haltAt`, then the next start on the same directory.
+async function stopAtWriteCut(t, { haltAt, steps, broadcasts, lostReply = false }) {
+  const world = await startChildWorld(t);
+  if (lostReply) world.https.hold(({ message }) => message === 'broadcastTx', { answered: true });
+  const child = runStartChild(world, { haltAt });
+  const { ask, answer } = await heldContext(child, CHILD_JOBS[0]), told = answer.then(() => 'answered', () => 'ended');
+  await approveAsk(world, ask);
+  assert.equal((await child.recorded('halted'))?.step, haltAt, `${haltAt}: the write reached its cut`);
+  child.signal('SIGTERM');
+  assert.deepEqual(await deadlineExit(child), DEADLINE_EXIT, `${haltAt}: the stop exits 1 at its deadline`);
+  assert.ok(existsSync(lockPath(world)), `${haltAt}: the lock is kept`);
+  assert.equal(await told, 'ended', `${haltAt}: the buyer was told no outcome of the write`);
+  assert.deepEqual(signingRequests(world).map(({ message }) => message), steps, `${haltAt}: what reached the node`);
+  assert.equal(world.node.broadcasts.length, broadcasts);
+  const ledgerAtStop = ledgerSteps(world);
+  assert.deepEqual(ledgerAtStop.filter((step) => step.startsWith('released:')), [], `${haltAt}: no attempt is recorded as released unsent`);
+  assert.ok(processGone(child.pid), `${haltAt}: the old process is gone, so it changes no store and sends nothing`);
+
+  const sentBefore = world.https.requests.length, next = runStartChild(world);
+  const readiness = await routeAnswer(await next.host({ ready: false }), '/ready');
+  assert.deepEqual({ status: readiness.status, ...JSON.parse(readiness.body) }, { status: 503, ready: false, causes: ['kit_admission_cleanup_pending'] },
+    `${haltAt}: the next start took the lock and, from the journals, keeps the job's admission open instead of releasing it`);
+  assert.deepEqual(world.https.requests.slice(sentBefore).filter(({ message }) => SIGNING_STEPS.includes(message)), [], `${haltAt}: the next start sends nothing`);
+  assert.equal(world.node.broadcasts.length, broadcasts);
+  assert.deepEqual(ledgerSteps(world), ledgerAtStop, `${haltAt}: and records no outcome for the write`);
+  next.signal('SIGTERM');
+  assert.deepEqual(await next.exited, EXITED_CLEANLY);
+}
+
+// A stop while a commit request's commitment readback is pending, then the same request signed anew on the next starts: at once,
+// and after the wire lease lapsed on the seller's clock.
+async function stopAtCommitmentReadback(t) {
+  const [jobId] = CHILD_JOBS;
+  let buyerNowMs = T0;
+  const world = await startChildWorld(t), child = runStartChild(world, { haltAt: 'commitment-readback' });
+  const jobs = await child.buyerJobs({ clock: () => buyerNowMs });
+  const agreed = jobs.agree(jobId);
+  for (const count of [1, 2]) await approveAsk(world, await child.recorded('manualAsk', count));
+  await agreed;
+  const committing = jobs.commit(jobId);
+  assert.equal((await child.recorded('halted'))?.step, 'commitment-readback');
+  child.signal('SIGTERM');
+  assert.deepEqual(await deadlineExit(child), DEADLINE_EXIT, 'the close that cannot settle exits 1 at the deadline');
+  const { status, body } = await committing;
+  assert.deepEqual([status, body.error], [503, 'operation_uncertain'], 'the request was answered uncertain');
+  assert.ok(existsSync(lockPath(world)), 'the lock is kept');
+  assert.equal(commitmentWrites(world, jobId), 0);
+  const retry = async (next) => (await next.buyer()).post(DACS_SELLER_HTTP_PATHS.commitments, await jobs.signCommit(jobId));
+
+  const early = runStartChild(world), held = await retry(early);
+  assert.deepEqual([held.status, held.body.error], [503, 'seller_effect_pending'], 'while the wire lease is open the retry is held out');
+  early.signal('SIGTERM');
+  assert.deepEqual(await early.exited, EXITED_CLEANLY);
+  buyerNowMs = T0 + WIRE_LEASE_MS + 1;
+  const late = runStartChild(world, { nowMs: buyerNowMs }), completing = retry(late);
+  await approveAsk(world, await late.recorded('manualAsk'));
+  const completed = await completing, again = await retry(late);
+  assert.deepEqual([completed.status, completed.body.status, again.status, again.body.status], [200, 'committed', 200, 'committed'], 'once the lease lapsed the retry completes');
+  assert.equal(commitmentWrites(world, jobId), 1, 'the commitment was written once');
+  late.signal('SIGTERM');
+  assert.deepEqual(await late.exited, EXITED_CLEANLY);
+}
+
+test('a stop at the deadline after each cut (before signing, after signature persistence, after dispatch intent, and after node acceptance with a lost response) exits 1, leaves the lock, never reports a sent effect as unsent, and the next start recovers from the journals while the old process can no longer change stores or transmit; for one more cut, a stop while a commitment readback is pending, the stop\'s exit follows the host\'s unsettled-close rule, and after restart the same authenticated request follows the host\'s restart rule for that route and completes once', { timeout: START_DRAIN_DEADLINE_MS * 5 }, async (t) => {
+  await Promise.all([...WRITE_CUTS.map((cut) => stopAtWriteCut(t, cut)), stopAtCommitmentReadback(t)]);
+});
+
+// The rows below pay through the child: its buyer agrees, commits, commits again so the child reads its commitment back, and pays.
+// The operator approves each write the child asks about, in order, while it runs.
+function approveEachAsk(world, child) {
+  const approveFrom = async (count) => {
+    const ask = await child.recorded('manualAsk', count);
+    if (ask === undefined) return;
+    await approveAsk(world, ask);
+    await approveFrom(count + 1);
+  };
+  approveFrom(1).catch(() => {});
+}
+
+// The buyer driver of a ready child, with each job of `jobIds` committed and its commitment read back by the child.
+async function committedJobs(world, child, jobIds) {
+  approveEachAsk(world, child);
+  const jobs = await child.buyerJobs(), states = [];
+  for (const jobId of jobIds) {
+    states.push(await jobs.agree(jobId));
+    await jobs.commit(jobId);
+    await jobs.commit(jobId);
+  }
+  return { jobs, states };
+}
+
+// The payment evidence and Deliverable CREATEs the node took for `jobId`.
+const paidWrites = (world, jobId) => {
+  const addresses = world.node.broadcasts.map((tx) => tx.content?.data?.[1]?.metadata?.logicalAddress);
+  return { evidence: addresses.filter((address) => address?.startsWith(`dacs4:payment:${jobId}:`)).length, deliverable: addresses.filter((address) => address === `dacs4:deliverable:${jobId}`).length };
+};
+// The records of `jobId`'s lane of seller effect signatures.
+const effectRecords = (world, jobId) => readdirSync(join(world.dataDirectory, 'effects', `job-${jobId}`)).length;
+const SETTLEMENT_COLLISION = { status: 200, body: { status: 'indeterminate', reason: 'settlement-collision' } };
+// How long a claim that found the settlement held is watched for an answer; one that binds without waiting is answered well inside it.
+const GATE_WAIT_MS = 2_000;
+// The settlement wait taken out of a package copy: a claim that finds the settlement held binds at once.
+const WITHOUT_SETTLEMENT_WAIT = { file: 'src/dacs/signing-gate-bind.mjs', from: 'while (gates.has(settlementId)) await gates.get(settlementId);', to: '' };
+
+// Job 1 pays and the answer of its Deliverable submission is held, so job 1 keeps the settlement's signing gate past its final
+// signing check; job 2, bound to the same Agreement terms, then pays with job 1's transfer. Then one restart.
+async function settlementCollision(t, { changes = [] } = {}) {
+  const world = await startChildWorld(t), { kit } = packageCopy(t, { endpoint: world.https.endpoint, changes });
+  const [first, second] = CHILD_JOBS, child = runStartChild(world, { kit, hold: 'delivery' });
+  const { jobs, states: [firstJob] } = await committedJobs(world, child, CHILD_JOBS);
+  const secondRecords = effectRecords(world, second);
+  const paying = jobs.pay(first);
+  paying.catch(() => {});
+  assert.equal((await child.recorded('deliveryHeld'))?.address, `dacs4:deliverable:${first}`, 'job 1 sent its Deliverable and still holds the signing gate');
+  let answered = null;
+  const contesting = jobs.pay(second, { txHash: firstJob.txHash }).then((answer) => { answered = answer; return answer; });
+  contesting.catch(() => {});
+  assert.ok(await child.recorded('settlementWait'), 'job 2\'s claim found the settlement held by job 1\'s signing gate');
+  await delay(GATE_WAIT_MS);
+  assert.equal(answered, null, 'job 2\'s claim waits while job 1 holds the signing gate');
+  assert.deepEqual(paidWrites(world, second), { evidence: 0, deliverable: 0 }, 'no evidence or delivery for job 2 while job 1 holds the gate');
+  child.signal('SIGUSR2');
+  await paying;
+  assert.deepEqual(await contesting, SETTLEMENT_COLLISION, 'once the gate opened, job 2\'s claim bound and found the collision');
+  child.signal('SIGTERM');
+  assert.deepEqual(await child.exited, EXITED_CLEANLY);
+
+  const next = runStartChild(world, { kit });
+  await next.host();
+  assert.deepEqual(await jobs.pay(second, { txHash: firstJob.txHash }), SETTLEMENT_COLLISION, 'after restart the collision is kept: job 2 has no credit');
+  const repeated = await jobs.pay(first, { txHash: firstJob.txHash });
+  assert.deepEqual([repeated.status, repeated.body.error], [503, 'seller_effect_pending'], 'job 1\'s retry is held out, not delivered again');
+  assert.deepEqual([paidWrites(world, first), paidWrites(world, second)], [{ evidence: 1, deliverable: 1 }, { evidence: 0, deliverable: 0 }],
+    'the settlement has one evidence record and one delivery, both job 1\'s');
+  assert.equal(effectRecords(world, second), secondRecords, 'job 2 signed no evidence');
+  next.signal('SIGTERM');
+  assert.deepEqual(await next.exited, EXITED_CLEANLY);
+}
+
+test('a second admissible job binding the same settlement while the first job\'s delivery signing gate is closing waits atomically, and after restart the collision is kept with no second credit, evidence or delivery', { timeout: START_DRAIN_DEADLINE_MS * 5 }, async (t) => {
+  await Promise.all([
+    settlementCollision(t),
+    // Without the settlement wait, job 2's claim binds while job 1 holds the gate, and this row fails.
+    assert.rejects(settlementCollision(t, { changes: [WITHOUT_SETTLEMENT_WAIT] }), { message: /^job 2's claim waits while job 1 holds the signing gate/ }),
+  ]);
+});
+
+// The records of `jobId`'s effect lane that belong to `operationId`, in order.
+const operationRecords = (world, jobId, operationId) => {
+  const lane = join(world.dataDirectory, 'effects', `job-${jobId}`);
+  return readdirSync(lane).sort().map((name) => JSON.parse(readFileSync(join(lane, name), 'utf8'))).filter((record) => record.operationId === operationId);
+};
+// The fixture node's confirm and broadcast requests from the `from`-th request on.
+const signingRequestsFrom = (world, from) => world.https.requests.slice(from).filter(({ message }) => SIGNING_STEPS.includes(message));
+// The hook's records of a signature hold, in the order each hold must show them: the gate closes while the signer's answer, or the
+// stop check after it, is still pending.
+const HOLD_EVENTS = ['signatureHeld', 'signatureReturned', 'stopCheckHeld', 'stopCheckAnswered', 'gateClosed'];
+const HELD_UNTIL_CLOSE = { 'evidence-signature': ['signatureHeld', 'gateClosed', 'signatureReturned'], 'final-stop-check': ['signatureHeld', 'stopCheckHeld', 'gateClosed', 'stopCheckAnswered'] };
+// The cause the boundary keeps for a signature the closed host gate refused.
+const GATE_CLOSED_CAUSE = { code: 'seller_stopped', message: 'seller_stopped: host-closed' };
+
+// A paid job's settlement evidence signature held by the child's hook (`hold`) across SIGTERM until the host's effect gate closed,
+// then the next start on the same directory.
+async function signatureAtClosedGate(t, hold) {
+  const world = await startChildWorld(t), [jobId] = CHILD_JOBS, child = runStartChild(world, { hold });
+  const { jobs } = await committedJobs(world, child, [jobId]);
+  const sentBefore = world.https.requests.length, paying = jobs.pay(jobId);
+  paying.catch(() => {});
+  const { operationId } = await child.recorded('signatureHeld');
+  child.signal('SIGTERM');
+  assert.deepEqual(await child.exited, EXITED_CLEANLY);
+  assert.deepEqual(child.records().map(({ event }) => event).filter((event) => HOLD_EVENTS.includes(event)), HELD_UNTIL_CLOSE[hold], `${hold}: the gate closed while the hold was pending`);
+  const records = operationRecords(world, jobId, operationId);
+  assert.deepEqual(records.map(({ state }) => state), ['signed', 'signed-held'], `${hold}: the signature is kept, then held`);
+  const [signed, held] = records, bytes = Buffer.from(signed.bytes, 'base64');
+  assert.ok(bytes.length > 0 && createHash('sha256').update(bytes).digest('hex') === signed.artifactHash, `${hold}: the signed record keeps the exact signed bytes`);
+  assert.deepEqual({ artifactHash: held.artifactHash, ...held.cause }, { artifactHash: signed.artifactHash, ...GATE_CLOSED_CAUSE }, `${hold}: the closed gate, not a timer, refused it`);
+  assert.deepEqual(signingRequestsFrom(world, sentBefore), [], `${hold}: no confirmTx or broadcastTx after the payment`);
+  assert.deepEqual(paidWrites(world, jobId), { evidence: 0, deliverable: 0 }, `${hold}: nothing was broadcast for it`);
+
+  const restartedFrom = world.https.requests.length, next = runStartChild(world);
+  await next.host();
+  next.signal('SIGTERM');
+  assert.deepEqual(await next.exited, EXITED_CLEANLY);
+  assert.deepEqual(operationRecords(world, jobId, operationId), records, `${hold}: after restart the signature is still kept and held`);
+  assert.deepEqual(signingRequestsFrom(world, restartedFrom), [], `${hold}: and the next start transmits nothing`);
+  assert.deepEqual(paidWrites(world, jobId), { evidence: 0, deliverable: 0 });
+}
+
+test('a signature that returns after the gate closed at shutdown, including a gate closure while the final stop check is pending, is retained and never transmitted', { timeout: START_DRAIN_DEADLINE_MS * 5 }, async (t) => {
+  await Promise.all(['evidence-signature', 'final-stop-check'].map((hold) => signatureAtClosedGate(t, hold)));
+});
+
