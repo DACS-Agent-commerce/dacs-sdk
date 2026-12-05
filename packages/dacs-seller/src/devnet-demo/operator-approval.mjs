@@ -3,8 +3,8 @@ import { dirname, resolve } from 'node:path';
 import { mkdir, readFile } from 'node:fs/promises';
 import { truncateSync } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
-import { createInterface } from 'node:readline/promises';
 import { stopRequested, stopSignal } from './stop-request.mjs';
+import { askTerminalApproval, terminalApprovalAvailable } from './terminal-approval-prompt.mjs';
 import { admitRawJson, canonicalDemosAgentPublicKey, canonicalize, compositeVerificationAddress, contentHash, finalityCommitmentAddress, isCanonicalJobId, isCompositeVerificationRecord, isFinalityCommitmentRecord, isSettlementEvidence, paymentEvidenceAddress, sameCanonicalClaimIdentity, validateSettlementEvidenceStructure } from '@kynesyslabs/dacs';
 import { acquireSellerStateLock } from './seller-state-lock.mjs';
 import { isPaymentTxRef } from './seller-purchase-source.mjs';
@@ -50,11 +50,12 @@ const MANUAL_REASONS=Object.freeze({before:HOLD_REASONS,after:new Set(['write-fe
 const HELD_REASONS=new Set([...MANUAL_REASONS.before,...MANUAL_REASONS.after]);
 const paymentPhase=(kind)=>BEFORE_PAYMENT.has(kind)?'before':'after';
 const manualReason=(kind,reason)=>MANUAL_REASONS[paymentPhase(kind)].has(reason);
-// Validates the optional operator config field. Manual stays exactly
-// {mode:'manual'}; policy may set its limits, each defaulting as above.
-// purchaseSource is validated on its own and is not part of the settings.
+// Validates the optional operator config field. Absent, it is seller policy
+// with the limits above. Manual stays exactly {mode:'manual'}; policy may set
+// its limits, each defaulting as above. purchaseSource is validated on its own
+// and is not part of the settings.
 export function sellerApprovalSettings(value){
-  if(value===undefined)return Object.freeze({mode:'manual'});
+  if(value===undefined)return Object.freeze({mode:'policy',...SELLER_POLICY_DEFAULTS});
   if(value&&typeof value==='object'&&!Array.isArray(value)&&Object.hasOwn(value,'purchaseSource')){const{purchaseSource,...rest}=value;sellerPurchaseSource(purchaseSource);value=rest;}
   if(!value||typeof value!=='object'||Array.isArray(value)||!['manual','policy'].includes(value.mode)||(value.mode==='manual'&&!exact(value,['mode'])))throw new TypeError('sellerApproval must name exact manual or policy mode');
   if(value.mode==='manual')return Object.freeze({mode:'manual'});
@@ -532,8 +533,14 @@ const closingError=()=>Object.assign(new Error('the operator is closing: this se
 export const operatorClosingError=(detail,cause)=>Object.assign(closingError(),detail===undefined?{}:{detail},cause===undefined?{}:{cause});
 
 /** Create exact manual approval, or bounded seller policy approval with durable attempts and sign reservations.
- * Manual mode: approve(request, undefined, {attemptId}) asks authorize (or the TTY) and records the answer.
- * Policy mode: decide(request) resolves {outcome:'approved'|'held'|'refused', reason, attemptId} (a hold also carries
+ * An absent sellerApproval is policy mode with SELLER_POLICY_DEFAULTS, so it needs the policy context too.
+ * Manual mode: approve(request, undefined, {attemptId}) asks authorize (or, without it, the interactive terminal through
+ * askTerminalApproval) and records the answer.
+ * Policy mode: an optional policy.testnetListingAdmission({jobId,listingPin,requestBytes,approvalHash,phase,signal}), read
+ * at each decision, lifts the two pre-payment holds of a Vet record or finality commitment only when it answers
+ * {disposition:'admitted'} for exactly that request, at phase 'sign-refusal' and 'sign-reread' before the sign line and
+ * 'confirmation' before the confirmation line; its error keeps the hold before signing and rejects the confirmation.
+ * decide(request) resolves {outcome:'approved'|'held'|'refused', reason, attemptId} (a hold also carries
  * requestBytes, the exact bytes its attempt and any sign line keep), and rejects with
  * code seller_approval_pending while the same request's held attempt waits for its manual answer, or while a sign
  * line it could not retain is not yet released; prepare(request) resolves its approval as a boolean and opens no
@@ -629,6 +636,20 @@ export function createExactOperatorApproval({maxTotalOs,evidencePath,authorize,s
     if(openHolder(snapshot.rows,c))return 'sign-authorization-open';
     return (waiver!=='write-fee-cap'&&total>BigInt(settings.maxWriteTotalOs)?'write-fee-cap':budgetRefusal({jobId:c.jobId,totalOs:total,at:clock(),limits:settings,writes:1,snapshot,converting:c,waived:waiver}))??reason;
   };
+  // The pinned testnet's exception to the two pre-payment holds: with policy.testnetListingAdmission set, a Vet record or
+  // finality commitment the policy holds only for 'seller-record-missing' or 'cancellation-unknown' is not held when the
+  // admission for exactly these bytes, this job and the policy's Listing pin answers 'admitted'. Any other answer keeps the
+  // reason. An admission error keeps it at the sign phases and rejects at 'confirmation', so nothing is broadcast.
+  const testnetWaiver=async(copy,bytes,reason,phase)=>{
+    const admission=policyMode?policy.testnetListingAdmission:undefined;
+    if(!HOLD_REASONS.has(reason)||typeof admission!=='function'||!BEFORE_PAYMENT.has(copy?.content?.artifactKind))return reason;
+    const jobId=copy.content.jobId,listingPin=policy.listingPin(),approvalHash=sha(bytes);
+    let answer;
+    try{answer=await admission({jobId,listingPin,requestBytes:bytes,approvalHash,phase,signal:halt.signal});}
+    catch(error){if(phase==='confirmation')throw error;return reason;}
+    live();
+    return answer?.disposition==='admitted'&&answer.jobId===jobId&&answer.approvalHash===approvalHash&&same(answer.listingPin,listingPin)?null:reason;
+  };
   // Ledger lines need a nonnegative integer time; a clock without one decides nothing.
   const clock=()=>{const at=now();if(!Number.isSafeInteger(at)||at<0)throw new RangeError('seller approval time must be a nonnegative safe integer');return at;};
   // The end of the sign gate: purchase authority reread after the last ledger await, and the request still the
@@ -679,7 +700,8 @@ export function createExactOperatorApproval({maxTotalOs,evidencePath,authorize,s
     if(previous&&!previous.reservation&&(previous.attemptId||previous.signIds))throw pendingError();
     const bytes=JSON.stringify(request),copy=JSON.parse(bytes),snapshot=await readableLedger(copy);
     const record={bytes,attemptId:null,reason:null,reservation:null};
-    const reason=await signRefusal(copy,snapshot)??await reread(request,record);
+    const reason=await testnetWaiver(copy,bytes,await signRefusal(copy,snapshot),'sign-refusal')
+      ??await testnetWaiver(copy,bytes,await reread(request,record),'sign-reread');
     if(reason===null){await appendSign(request,record);return{outcome:'approved'};}
     const attemptId=attempt&&manualReason(copy?.content?.artifactKind,reason)?randomUUID():null;
     appendRefusal(bytes,copy,reason,attemptId);
@@ -708,6 +730,7 @@ export function createExactOperatorApproval({maxTotalOs,evidencePath,authorize,s
     if(!ids)return false;
     const copy=JSON.parse(record.bytes),row=await openSignLine(record);
     const checks=await confirmationChecks(copy,validity,HOLD_REASONS.has(record.reason));
+    checks.reason=await testnetWaiver(copy,record.bytes,checks.reason,'confirmation');
     // A line already appended for this request: its file sync may have failed, so a repeat syncs it again and
     // appends nothing. A repeat the checks refuse, or one whose executed transaction is not the recorded one, is
     // false and leaves the line and the reservation as they are. A node answer without a hash is recorded and
@@ -778,15 +801,12 @@ export function createExactOperatorApproval({maxTotalOs,evidencePath,authorize,s
       if(answer===STOPPED||closeSignal.aborted)throw closingError();
       accepted=answer===true;
     }else{
-      if(!process.stdin.isTTY||!process.stderr.isTTY)throw new Error('exact seller approval requires an interactive TTY');
+      const terminal={input:process.stdin,output:process.stderr};
+      if(!terminalApprovalAvailable(terminal))throw new Error('exact seller approval requires an interactive TTY');
       const listing=copy.content?.artifactKind==='Listing';
       if(listing&&stopRequested())return false;
-      if(notice)process.stderr.write(`${notice}\n`);
-      process.stderr.write(`${JSON.stringify({approvalHash,request:copy})}\n`);
-      const ui=createInterface({input:process.stdin,output:process.stderr});
-      try{accepted=(await ui.question(`Type APPROVE ${approvalHash} to authorize this exact seller transaction: `,{signal:listing?AbortSignal.any([stopSignal,closeSignal]):closeSignal}))===`APPROVE ${approvalHash}`;}
+      try{accepted=await askTerminalApproval({approvalHash,request:copy,notice,signal:listing?AbortSignal.any([stopSignal,closeSignal]):closeSignal,...terminal});}
       catch(error){if(listing&&stopRequested())return false;if(!closeSignal.aborted)throw error;throw closingError();}
-      finally{ui.close();}
     }
     live();
     if(closeSignal.aborted)throw closingError();

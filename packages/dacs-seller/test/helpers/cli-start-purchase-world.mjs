@@ -32,7 +32,7 @@ const { answerEnrollmentProofs, FIXTURE_RECEIPT_FEE_CEILINGS, serveStorageProgra
 const { fixtureIdentity } = await import('./listing-publish-command-world.mjs');
 const { LISTING_ID, adoptedStageFields, completeConfig, sink, writeConfig } = await import('./listing-publish-world.mjs');
 const { parsePolicyLedger } = await import('../../src/devnet-demo/operator-approval.mjs');
-const { parseSellerConfig, SELLER_APPROVAL_LEDGER_FILE, SELLER_CONFIG_FILE } = await import('../../src/cli/config.mjs');
+const { parseSellerConfig, sellerApprovalFromConfig, SELLER_APPROVAL_LEDGER_FILE, SELLER_CONFIG_FILE } = await import('../../src/cli/config.mjs');
 const { approvalIdOfName, approvalPaths, decisionRecord, parseAskSummary } = await import('../../src/cli/approval-files.mjs');
 const { publishFileExclusive } = await import('../../src/devnet-demo/durable-file.mjs');
 const { runInit } = await import('../../src/cli/init.mjs');
@@ -114,14 +114,14 @@ function purchaseListing(config, signer, produce) {
   return attachListingSignature(draft, signer.signBytes(Buffer.from(listingSigningMessage(draft))).toString('base64url'));
 }
 
-// Puts `listing`'s CREATE, signed by `signer`, on `node` as a TP-1 node holds it once confirmed in block 1. Returns the live
-// count `{ reads }` of the node's answers to the Listing program's read.
-function publishListing(node, listing, signer) {
+// Puts `listing`'s CREATE, signed by `signer` and recording `binding`, on `node` as a TP-1 node holds it once confirmed in block 1.
+// Returns the live count `{ reads }` of the node's answers to the Listing program's read.
+function publishListing(node, listing, signer, binding) {
   const logicalAddress = listingAddress(signer.claim, listing.listingId, listing.listingVersion), programName = logicalToStorageProgramName(logicalAddress);
   const storageAddress = deriveStorageAddress(signer.address, programName, 1);
   const tx = buildStorageProgramCreatePayload({ from: signer.address, storageAddress, programName, logicalAddress, signedListing: listing, nonce: 1, timestamp: T0 });
   Object.assign(tx.content, { from_ed25519_address: signer.address, network: RECORD.network, chainIdentity: RECORD.chainIdentity });
-  tx.content.data[1].metadata = { logicalAddress, artifactKind: 'Listing', contentHash: contentHash(listing), envelopeHash: sha256Hex(canonicalize(listing)), networkBinding: { ...LISTING_BINDING } };
+  tx.content.data[1].metadata = { logicalAddress, artifactKind: 'Listing', contentHash: contentHash(listing), envelopeHash: sha256Hex(canonicalize(listing)), networkBinding: structuredClone(binding) };
   signHash(signer, tx);
   node.applied.set(tx.hash, { ...structuredClone(tx), status: 'confirmed', blockNumber: 1 });
   serveStorageProgram(node, { success: true, storageAddress, owner: signer.address, programName, data: structuredClone(listing),
@@ -296,9 +296,11 @@ function answerAsks(world) {
  * this one sent. With `dataDirectory`, the world opens that directory as an earlier world left it, as a restart does: no
  * `init`, no seller.json or stage 5 is written (seller.json and stage 5 are read back), and the node reads the chain an earlier
  * process kept in its `chainFile`. The Listing and its CREATE are the same, since both are signed deterministically.
+ * The Listing's CREATE records `listingBinding`: by default a binding that shares only the chain tuple with the started session,
+ * or, as a seller that published over the same node connection, that session's exact transport binding.
  * The test file registers installFactoryStandIns() before this module loads.
  */
-export async function purchaseWorld(t, { config: change = (config) => config, dataDirectory: reopened = null, keepChain = reopened !== null } = {}) {
+export async function purchaseWorld(t, { config: change = (config) => config, dataDirectory: reopened = null, keepChain = reopened !== null, listingBinding = LISTING_BINDING } = {}) {
   setPurchaseAdmission('testnet-tp1');
   t.after(() => setPurchaseAdmission('held'));
   const { dataDirectory, config } = reopened === null ? await newDataDirectory(t, change) : { dataDirectory: reopened, config: JSON.parse(readFileSync(join(reopened, SELLER_CONFIG_FILE), 'utf8')) };
@@ -306,7 +308,7 @@ export async function purchaseWorld(t, { config: change = (config) => config, da
   const { node } = startCliFixtureNode(t, keepChain ? { stateFile: chainFile } : {});
   const signer = await fixtureSigner();
   const listing = purchaseListing(config, signer, await loadServiceProducer(config.service, signer.claim));
-  const listingProgram = publishListing(node, listing, signer);
+  const listingProgram = publishListing(node, listing, signer, listingBinding);
   const stage5 = reopened === null ? await publishListingStage(dataDirectory, LISTING_ID, 5, await adoptedStageFields(node, listing))
     : (await readListingPublication(dataDirectory, LISTING_ID)).find((record) => record.stage === 5);
   answerEnrollmentProofs(node);
@@ -318,7 +320,9 @@ export async function purchaseWorld(t, { config: change = (config) => config, da
   };
   world.start = async ({ beforeBuild = null, afterFactory = () => {} } = {}) => {
     standInFor(t, dataDirectory, { beforeBuild });
-    const build = createSellerCapabilityFactory(parseSellerConfig(Buffer.from(JSON.stringify(config))), { identity: fixtureIdentity, now: () => T0,
+    // As runStart does, a null approval setting is resolved to the seller policy defaults before the factory.
+    const parsed = parseSellerConfig(Buffer.from(JSON.stringify(config)));
+    const build = createSellerCapabilityFactory({ ...parsed, sellerApproval: sellerApprovalFromConfig(parsed) }, { identity: fixtureIdentity, now: () => T0,
       railAuthority: railSteward().railAuthority(), readDeploymentEvidence: shippedEvidenceReader({ endpoint: ENDPOINT, clock: { now: () => T0 } }),
       enrollmentSourceFactory: createSellerEnrollmentSource, fetchImpl: node.fetch });
     let result = null, requestAdmissionCompensation = null;
