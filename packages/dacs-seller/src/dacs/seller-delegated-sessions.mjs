@@ -258,12 +258,17 @@ export function createDelegatedSessionRoutes({ listing, wire, store, internals, 
     }
   };
 
-  // Stages `error` as the signed 409 refusal of the reserved `row` when its code is one a refusal may store; rethrows anything else.
-  const refuseOrRethrow = (error, { path, body, rawBody, signal, frozen, row }) => {
-    if (!(error instanceof SellerTransportError) || !Object.hasOwn(store.REFUSAL_MESSAGES, error.code)) throw error;
+  // Stages `code` as the signed 409 refusal of the reserved `row` this request holds, naming the begin row's job, parties, Listing
+  // pin and context hash.
+  const stageRefusal = (code, { path, body, rawBody, signal, frozen, row }) => {
     assertOpen(signal);
     return stageAdmittedRefusal({ path, requestId: body.requestId, requestBytes: rawBody, row,
-      request: sessionRequest(path, body.requestId, sha256Hex(rawBody), beginIdentity(frozen)), status: 409, code: error.code });
+      request: sessionRequest(path, body.requestId, sha256Hex(rawBody), beginIdentity(frozen)), status: 409, code });
+  };
+  // Stages `error` when it is a refusal whose code a refusal row may store; rethrows anything else.
+  const refuseOrRethrow = (error, held) => {
+    if (!(error instanceof SellerTransportError) || !Object.hasOwn(store.REFUSAL_MESSAGES, error.code)) throw error;
+    return stageRefusal(error.code, held);
   };
 
   // The verified payload of the body's wallet delegation, read from its canonical bytes against the host's own binding, parties,
@@ -341,19 +346,20 @@ export function createDelegatedSessionRoutes({ listing, wire, store, internals, 
   // which must be the session buyer (a signed refusal), then the capability mint and the completion. The mint's refusal of a used,
   // expired or unknown nonce is staged and signed.
   const resumeIdentity = async (route, row, bound) => {
-    const { body, rawBody, signal, frozen } = route, bundle = body.buyerIdentityBundle;
+    const { body, rawBody, signal, frozen } = route, bundle = body.buyerIdentityBundle, held = { ...route, row };
     if (!bundleAuthentic(bundle)) refuseUnsigned('buyer_bundle_unauthenticated', 409);
+    if (!sameCanonicalClaimIdentity(bundle.presentedBy, frozen.scope.buyer)) return stageRefusal('peer_context_mismatch', held);
+    const presentation = canonicalize(bundle), identity = beginIdentity(frozen);
+    const request = sessionRequest(SESSION_IDENTITY_PATH, body.requestId, sha256Hex(rawBody), { ...identity, nonce: body.sessionNonce, expiresAt: bound.delegationExpiresAt });
+    assertOpen(signal);
     try {
-      if (!sameCanonicalClaimIdentity(bundle.presentedBy, frozen.scope.buyer)) refuseUnsigned('peer_context_mismatch', 409);
-      const presentation = canonicalize(bundle), identity = beginIdentity(frozen);
-      assertOpen(signal);
-      capabilityStore.mintCapability({ store, jobId: identity.jobId, nonce: body.sessionNonce, presentationHash: sha256Hex(presentation),
+      const minted = capabilityStore.mintCapability({ store, jobId: identity.jobId, nonce: body.sessionNonce, presentationHash: sha256Hex(presentation),
         presentationBytes: Buffer.from(presentation, 'utf8'), scope: { ...identity, allowedRoutes: DELEGATED_COMMAND_ROUTES, expiresAt: frozen.expiresAt },
-        verifiedEndpoint: publicEndpoint, requestId: body.requestId, expectedRevision: row.revision, lease: hostLease,
-        request: sessionRequest(SESSION_IDENTITY_PATH, body.requestId, sha256Hex(rawBody), { ...identity, nonce: body.sessionNonce, expiresAt: bound.delegationExpiresAt }) })
-        .bodyBytes.fill(0);
+        verifiedEndpoint: publicEndpoint, requestId: body.requestId, request, expectedRevision: row.revision, lease: hostLease });
+      // The staged answer carries the bearer; the completion reads it from the store, so this copy is cleared.
+      minted.bodyBytes.fill(0);
     } catch (error) {
-      return refuseOrRethrow(error, { ...route, row });
+      return refuseOrRethrow(error, held);
     }
     assertOpen(signal);
     return complete(SESSION_IDENTITY_PATH, body.requestId, rawBody);

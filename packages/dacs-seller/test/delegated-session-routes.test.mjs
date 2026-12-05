@@ -1094,9 +1094,8 @@ test("a second request with the same ID gets the winner's answer or a retry answ
     assertUnsigned(await w.post(body, { path }), 503, 'seller_session_unavailable');
     await restarted(w);
   } };
-  let n = 3;
-  for (const cut of ['closed', 'killed']) {
-    const left = await session(w, n++);
+  for (const [n, cut] of [[3, 'closed'], [4, 'killed']]) {
+    const left = await session(w, n);
     for (const [path, body] of [[BOOTSTRAP_PATH, bootstrapBody(left)], [IDENTITY_PATH, null]]) {
       const sent = body ?? identityBody(w, left);
       await cuts[cut](path, sent);
@@ -1116,7 +1115,7 @@ test("a second request with the same ID gets the winner's answer or a retry answ
   // The first same-ID request resumes a left-behind row and holds the ID; the second meanwhile gets a retry answer and calls nothing.
   // An hour later, so the buyer's hourly challenge count starts again.
   w.clock.time += HOUR_MS;
-  const held = await session(w, n++), heldBody = bootstrapBody(held);
+  const held = await session(w, 5), heldBody = bootstrapBody(held);
   await cuts.killed(BOOTSTRAP_PATH, heldBody);
   let second = null;
   w.faults.before.challengeOnWire = once(() => { second = postBootstrap(w, heldBody); return second; });
@@ -1124,7 +1123,7 @@ test("a second request with the same ID gets the winner's answer or a retry answ
   assertUnsigned(await second, 503, 'seller_session_request_in_flight');
   assert.deepEqual(counts(w, 'challengeOnWire', 'bootstrapAnswerOnIssue', 'signer'), [1, 1, 1]);
   // A resume whose challenge fails frees the ID, so the next same-ID request resumes it.
-  const retried = await session(w, n++), retriedBody = bootstrapBody(retried);
+  const retried = await session(w, 6), retriedBody = bootstrapBody(retried);
   await cuts.killed(BOOTSTRAP_PATH, retriedBody);
   w.faults.before.challengeOnWire = once(fail('challenge failed'));
   assertUnsigned(await postBootstrap(w, retriedBody), 503, 'seller_session_unavailable');

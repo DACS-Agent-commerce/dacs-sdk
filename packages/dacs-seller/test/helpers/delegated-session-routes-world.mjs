@@ -1,6 +1,7 @@
-// Test world for the delegated begin route: a real host with delegated custody (delegatedHostWorld) reached over real HTTP under
-// the Listing's Host, its real session store and custody seen through recorders, and a seller signer whose session-answer role
-// is counted and can be made to fail. Faults run before or after a recorded call; nothing is replaced but what a test names.
+// Test world for the delegated session routes: a real host with delegated custody (delegatedHostWorld) reached over real HTTP under
+// the Listing's Host, its real session and capability stores, custody, context challenge and delegation verifier seen through
+// recorders, and a seller signer whose session-answer role is counted and can be made to fail. Faults run before or after a
+// recorded call; nothing is replaced but what a test names.
 import { canonicalize, identityBundleHash, sha256Hex } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_DOMAINS } from '@kynesyslabs/dacs/wire';
 import { AGREEMENT_CONTEXT_SOURCE } from '../../src/dacs/agreement-context-consumer.mjs';
