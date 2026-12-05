@@ -17,7 +17,8 @@ async function fixture(options: { listingId?: string; readAuthority?: wire.Tp1Au
   const request: wire.WireRequestPayload = { version: "1", kind: "request", method: "POST", path: LANE, bodyHash: "b".repeat(64), jobId: JOB,
     buyer: BUYER, seller: SELLER, listingPin, agreementHash: "c".repeat(64), nonce: Buffer.alloc(16, 7).toString("base64url"), expiresAt: NOW + 30_000, profile: binding.profile };
   const payload: wire.ExplicitCreateResumePayload = { version: "1", kind: "explicit-create-resume", buyer: BUYER, seller: SELLER, listingPin, jobId: JOB, path: LANE,
-    agreementHash: request.agreementHash, requestHash: wire.wireRequestHash(request), nonce: Buffer.alloc(16, 9).toString("base64url"), expiresAt: NOW + 30_000, profile: binding.profile };
+    agreementHash: request.agreementHash, requestHash: wire.wireRequestHash(request), nonce: Buffer.alloc(16, 9).toString("base64url"), expiresAt: NOW + 30_000, profile: binding.profile,
+    operationId: "TEST-retained-operation", lane: "TEST-seller-wallet-lane", hash: "e".repeat(64) };
   const scope = (): wire.ExplicitResumeScope => ({ binding, local, request, delegation: null, time: NOW, ledger: wire.createExplicitResumeLedger() });
   const buyerSigner = { claim: BUYER, sign: (bytes: Uint8Array) => ed25519Sign(bytes, privateKeyFromSeed(BUYER_SEED)) };
   const sessionSigner = { claim: BUYER, sign: (bytes: Uint8Array) => ed25519Sign(bytes, privateKeyFromSeed(SESSION_SEED)) };
@@ -94,7 +95,39 @@ it("O-7 / DS-14 bounded explicit-resume helpers replay one fixture per DS-14 ele
 const signWith = (f: Awaited<ReturnType<typeof fixture>>, payload: wire.ExplicitCreateResumePayload, signer: wire.WireSigner = f.buyerSigner) =>
   wire.signExplicitCreateResume(payload, { signer, binding: f.binding, local: f.local, now: NOW });
 
-it("the longest legal proof still fits the header limit and verifies", async () => {
+it("the closed explicit resume proof signs and verifies operationId, lane and hash and rejects absent, malformed, extra or tampered members and an over-bound header", async () => {
+  const f = await fixture();
+  const signed = await signWith(f, f.payload);
+  const opened = await wire.verifyExplicitCreateResume(signed, f.scope());
+  expect([opened.operationId, opened.lane, opened.hash]).toEqual([f.payload.operationId, f.payload.lane, f.payload.hash]);
+  expect(JSON.parse(Buffer.from(signed, "base64url").toString()).payload).toMatchObject({ operationId: f.payload.operationId, lane: f.payload.lane, hash: f.payload.hash });
+
+  // Absent, malformed and extra scope members are refused by the signer and by the verifier.
+  const without = (member: string) => Object.fromEntries(Object.entries(f.payload).filter(([name]) => name !== member));
+  const malformed = [{ operationId: "" }, { operationId: 7 }, { lane: "" }, { lane: null }, { hash: "E".repeat(64) }, { hash: "e".repeat(63) }, { hash: `0x${"e".repeat(62)}` }]
+    .map((change) => ({ ...f.payload, ...change }));
+  for (const bad of [without("operationId"), without("lane"), without("hash"), ...malformed, { ...f.payload, scope: { lane: f.payload.lane } }]) {
+    await refused(() => signWith(f, bad as wire.ExplicitCreateResumePayload), "explicit_resume_invalid");
+    await refused(() => wire.verifyExplicitCreateResume(header(bad), f.scope()), "explicit_resume_invalid");
+  }
+
+  // A changed member under the old signature fails; a newly signed changed member passes the wire, which does not compare scope.
+  const { payload, signature } = JSON.parse(Buffer.from(signed, "base64url").toString());
+  for (const change of [{ operationId: "TEST-other-operation" }, { lane: "TEST-other-lane" }, { hash: "f".repeat(64) }]) {
+    const tampered = Buffer.from(canonicalize({ payload: { ...payload, ...change }, signature })).toString("base64url");
+    await refused(() => wire.verifyExplicitCreateResume(tampered, f.scope()), "explicit_resume_signature_invalid");
+    const resigned = { ...f.payload, ...change };
+    expect(await wire.verifyExplicitCreateResume(await signWith(f, resigned), f.scope())).toEqual(resigned);
+  }
+
+  // The signer returns no header longer than the receiver's bound, which the receiver keeps enforcing before it decodes.
+  const limit = wire.DACS_SELLER_HTTP_LIMITS.maxHeaderLength;
+  const oversized = { ...f.payload, operationId: "o".repeat(limit) };
+  await expect(signWith(f, oversized)).rejects.toMatchObject({ code: "explicit_resume_invalid", status: 500, detail: "HEADER-TOO-LONG" });
+  await expect(wire.verifyExplicitCreateResume(header(oversized), f.scope())).rejects.toMatchObject({ code: "explicit_resume_invalid", detail: "HEADER-TOO-LONG" });
+});
+
+it("a proof with the longest Listing id still fits the header limit and verifies", async () => {
   const f = await fixture({ listingId: "L".repeat(128) });
   const header = await signWith(f, f.payload);
   expect(header.length).toBeLessThanOrEqual(wire.DACS_SELLER_HTTP_LIMITS.maxHeaderLength);

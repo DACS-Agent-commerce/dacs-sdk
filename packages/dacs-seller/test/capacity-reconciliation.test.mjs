@@ -16,7 +16,7 @@ import { createPurchaseCapacity } from '../src/dacs/seller-purchase-capacity.mjs
 import { createReservationCoordinator, requestNonceKey } from '../src/dacs/seller-reservation-accounting.mjs';
 import { TERMINAL_CONTEXT_STATES, sellerStoreInternals } from '../src/dacs/seller-transport-auth.mjs';
 import { KIT_TP1_VET_MODE, startSellerHost } from '../src/host.mjs';
-import { commitmentFixture } from './helpers/commitment-fixture.mjs';
+import { commitmentFixture, paymentEvidenceFor, withoutPaymentEvidence } from './helpers/commitment-fixture.mjs';
 import { NOW, buyer, seller } from './helpers/protocol-fixture.mjs';
 import { BUYER, JOB, JOB2, OTHER, PIN, SELLER, T0, accountingFixture } from './helpers/reservation-accounting-fixture.mjs';
 import { hostAuthority } from './helpers/kit-wallet-session.mjs';
@@ -510,7 +510,8 @@ test('a host over an existing store stays not ready while a nonce key names no a
   const dataDirectory = await mkdtemp(join(tmpdir(), 'TEST-host-reconciliation-'));
   const { nativeArtifactAnchor, ...config } = f.config;
   for (const option of ['durableDirectory', 'commitOnSignature', 'vetMode', 'challengeLedger']) delete config[option];
-  const options = { ...config, artifactAnchor: nativeArtifactAnchor, dataDirectory, ...hostAuthority(), listener: proxyListener() }, hosts = [];
+  const options = { dataDirectory, buildCapabilities: async (lease) => ({ ...withoutPaymentEvidence(config), ...paymentEvidenceFor(lease), artifactAnchor: nativeArtifactAnchor,
+    ...hostAuthority(), listener: proxyListener() }) }, hosts = [];
   t.after(async () => { for (const host of hosts) await host.close().catch(() => {}); await rm(dataDirectory, { recursive: true, force: true }); });
   const written = [], write = process.stderr.write;
   t.after(() => { process.stderr.write = write; });

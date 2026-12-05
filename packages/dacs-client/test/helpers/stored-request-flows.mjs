@@ -16,7 +16,8 @@ const FLOW_PATHS = { agreement: PATHS.proposals, commit: PATHS.commitments, sign
 /**
  * Runs one of the five seller flows through the real protocol service: `sellerFor`, the request records, wire
  * verification, SQLite saves and the note reducers. The coordinator and the authenticated source readbacks are
- * supplied at their existing seams. `factoryOptions` adds to or replaces the protocol factory's options: `stopped`, and the
+ * supplied at their existing seams. `configOverrides` adds to or replaces the protocol config; it may be an async function of
+ * the stored world that returns them. `factoryOptions` adds to or replaces the protocol factory's options: `stopped`, and the
  * per-write fee ceiling (50 DEM) and fee-reading chain (a 1 OS fee) it is given by default. `termsPatch` adds members to the
  * purchase's saved terms, such as the `network` a prepared purchase saves.
  */
@@ -52,7 +53,8 @@ async function run(s, kind, beforeRun, configOverrides, factoryOptions) {
     async fetch(_url, init) { s.fetches.push(init); return s.reply(init); },
     exchange: async ({ seller }) => { await seller.propose(bodyFor(PATHS.proposals)); return { disposition: 'indeterminate', stage: 'proposal', reason: 'TEST-retained' }; },
   };
-  const config = { ...p.config, ...configOverrides, walletAgreement: { ...p.config.walletAgreement, ...configOverrides.walletAgreement } };
+  const overrides = typeof configOverrides === 'function' ? await configOverrides(s) : configOverrides;
+  const config = { ...p.config, ...overrides, walletAgreement: { ...p.config.walletAgreement, ...overrides.walletAgreement } };
   if (kind === 'commit') {
     state.exchange = async () => ({ disposition: 'anchored', result: { agreement: made.agreement, agreementHash: made.agreementHash,
       agreementRef: agreement.ref, anchorReceipt: agreement.anchorReceipt } });

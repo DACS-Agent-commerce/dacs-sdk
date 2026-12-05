@@ -541,11 +541,15 @@ followed by the canonical payload. The verifier also refuses a header that is
 not exactly its canonical encoding (padding, member order, hex signature).
 
 The payload has exactly these members:
-`{version: "1", kind: "explicit-create-resume", buyer, seller, listingPin, jobId, path, agreementHash, requestHash, nonce, expiresAt, profile}`.
-`path` is the lane: one of the signed effect routes. `requestHash` is
-`wireRequestHash` of the request that carries the header. The signer is the
-request's buyer, or the session key of the request's delegation when it has
-one; the other never verifies.
+`{version: "1", kind: "explicit-create-resume", buyer, seller, listingPin, jobId, path, agreementHash, requestHash, nonce, expiresAt, profile, operationId, lane, hash}`.
+`path` is the effect route: one of the signed effect routes. `requestHash` is
+`wireRequestHash` of the request that carries the header. `operationId`,
+`lane` and `hash` name the retained CREATE the buyer asks the seller to
+resume, as the seller reported it: a non-empty operation id, the non-empty
+seller wallet lane and the 64-character lower-case hex transaction hash. The
+verifier checks their form only; the seller compares them with the CREATE it
+retained. The signer is the request's buyer, or the session key of the
+request's delegation when it has one; the other never verifies.
 
 `verifyExplicitCreateResume(header, {binding, local, request, delegation, time, ledger})`
 takes the request and delegation payload `openWireEnvelope` returned (`null`
@@ -553,7 +557,7 @@ for a request without a delegation, never omitted), the verifier's clock and
 an `ExplicitResumeLedger`. It checks, in this order, the binding, the header
 size and encoding, CF-5 admission, the profile, the exact members, the
 signature, the buyer's and seller's authority for the job, that buyer, seller,
-Listing pin, job, lane, Agreement hash, profile and request hash are the
+Listing pin, job, effect route, Agreement hash, profile and request hash are the
 request's (and the delegation's, when there is one), that
 `time < expiresAt <= time + 60,000`, and then claims the proof in the ledger.
 A refused proof is never claimed, so a mismatched request does not use it up;
@@ -563,8 +567,9 @@ cannot record the claim for another reason refuses it (`explicit_resume_ledger_f
 `signExplicitCreateResume` signs one owned copy of a payload for the buyer's own
 signer, under the signer's TP-1 binding and authority (checked before and after
 the signature, as `signWireEnvelope` does), with `expiresAt` after its clock and
-at most 30,000 ms ahead of it. The longest payload the members allow is well
-under the 4,096-character header limit.
+at most 30,000 ms ahead of it. `operationId` and `lane` have no length bound
+of their own, so the signer refuses a header longer than 4,096 characters
+(`explicit_resume_invalid`) instead of returning it.
 
 `ExplicitResumeLedger.claim(key, expiresAt, time)` returns, or resolves to,
 whether the proof was unused; the verifier awaits it. `createExplicitResumeLedger()`
@@ -869,7 +874,10 @@ The endpoint must pass `canonicalNodeEndpoint(endpoint, { chainIdentity })`
 with the record's chain identity: a canonical root URL (path exactly `/`, no
 credentials, query or fragment) over `https:`, or over plain `http:` only when
 that chain identity is the approved record's, because public Demos testnet
-nodes serve their RPC over plain http. Any other endpoint refuses with
+nodes serve their RPC over plain http. A plain-http reply carries no
+authentication, so the sessions of the client and the seller kit that sign or
+send accept `https:` only and refuse `transport_mismatch`; a plain-http binding
+serves reads. Any other endpoint refuses with
 `tp1_local_binding_invalid`; no hostname, port or label changes the rule.
 The binding retains their digest and the reader in process-local state. A
 missing reader, wrong chain, changed connection or changed attestation refuses
@@ -1047,7 +1055,7 @@ buyer's own delegation in `signWireRequest` (its code kept, such as
 | `tp1_authority_required`, `tp1_connection_unverified`, `tp1_participant_profile_mismatch` | missing trusted reader, unauthenticated/changed active connection, or mismatched authenticated participant/session profile and module evidence |
 | `peer_request_unverified` | `checkWireRequest` given anything but an envelope `openWireEnvelope` verified under the same binding |
 | `wire_route_requires_preagreement` (500) | the challenge or the context route given to `checkWireRequest` |
-| `wire_input_invalid` | an options object, or a record or bytes inside one, that is not plain data (a Proxy, an accessor, an exotic prototype); a response opened without its `principal`; an `expiresAt` or `time` given to the explicit-resume ledger that is not an unsigned integer; a scope given to `verifyExplicitCreateResume` that is not plain data, omits `binding`, `request`, `delegation` (`null` is allowed) or `ledger`, has a `time` that is not an unsigned integer, has a `request` or `delegation` that is not plain data, or has a non-null `ledger` without a `claim()` function. A `null` `ledger` throws a plain `TypeError`, and a `null` `binding` is refused `tp1_binding_required`; both happen before the header is read. Every `wire_input_invalid` is 500 |
+| `wire_input_invalid` | an options object, or a record or bytes inside one, that is not plain data (a Proxy, an accessor, an exotic prototype); a response opened without its `principal`; an `expiresAt` or `time` given to the explicit-resume ledger that is not an unsigned integer; a scope given to `verifyExplicitCreateResume` that is not plain data, omits `binding`, `request`, `delegation` (`null` is allowed) or `ledger`, has a `time` that is not an unsigned integer, has a `request` or `delegation` that is not plain data, or has a non-null `ledger` without a `claim()` function. A `null` `ledger` throws a plain `TypeError`, and a `null` `binding` is refused `tp1_binding_required`; both happen before the header is read. The wire modules also refuse it for: in the request journal, a malformed seller, job id, key, binding or request hash or a non-effect path (`reserve()`, `inspectWireOperation`), an effect the journal did not issue (detail `EFFECT-NOT-ISSUED`) or an invalid outcome (detail `OUTCOME-INVALID`) given to `completeWireEffect`, and a `maxKeys` that is not an unsigned integer (`listWireNonceKeys`); in delegation, a scope given to `verifySellerSessionDelegation` without `seller`, `jobId` or `listingPin`, with a non-string `seller` or `jobId`, without `time` unless `allowExpired` is `true`, with an `allowExpired` that is not a boolean, with a member set to `undefined`, or with a `listingPin` that is not plain data; in discovery, a `retainedPurchaseContinuation` call whose `binding` is not an object, or whose scope is not plain data or has a missing, extra or malformed member, path or kind, and a `verifyEndpointProof` call whose `request` is not plain data or whose verified Listing is not JSON data or lacks a valid `seller`, `publicEndpoint` or `listingPin`; in the profile, `refusedChainIdentities` given to `bindTp1Profile` that is not a list of hashes. Every `wire_input_invalid` is 500 |
 | `discovery_*` | discovery document and endpoint proof |
 | `endpoint_proof_required`, `endpoint_proof_mismatch` | a request signed without an endpoint proof `verifyEndpointProof` made under the signer's binding, or with one for another seller, endpoint or Listing pin |
 | `seller_not_ready` (503) | the endpoint proof's document says `ready: false`, and no request is signed for a new purchase (any request but a continuing one with the job's finalized `commitment`); or `admitPreAgreementRequest` given `ready: false` for the challenge route, or for the context route without `retained.accepted: true`, or `checkWireRequest` given `ready: false` for a proposal, commitment or commitment-signature request that is neither `retained.allocated` nor bound to an existing operation; a supplied continuation capability lifts the proof's refusal |
@@ -1075,9 +1083,9 @@ buyer's own delegation in `signWireRequest` (its code kept, such as
 | `peer_delegation_agreement_required`, `peer_delegation_agreement_mismatch` (409) | a delegated request without host-owned Agreement context, or with context naming another job, Listing or party |
 | `peer_agreement_party_mismatch` (409) | a request whose signed buyer or seller is not the party the host retained, or a direct request whose host-owned Agreement context names another job, Listing or party |
 | `peer_envelope_too_large`, `peer_response_too_large`, `body_too_large` (500) | a signer given a header, response body or request body over the limits: its own input, never the peer's fault; nothing is signed |
-| `explicit_resume_invalid` (401; 500 when signing) | a resume header over the limit, not canonical, failing admission, with other than the proof's members, or with an `expiresAt` outside the lifetime bound; when signing, a signer that is not the buyer |
+| `explicit_resume_invalid` (401; 500 when signing) | a resume header over the limit, not canonical, failing admission, with other than the proof's members, or with an `expiresAt` outside the lifetime bound; when signing, a signer that is not the buyer or a header over the limit |
 | `explicit_resume_signature_invalid` (401; 500 when signing) | the resume proof's signature is malformed, under another domain, or not the request's buyer's or delegation's key; when signing, the signer returned a malformed signature |
-| `explicit_resume_mismatch` (409) | a resume proof whose buyer, seller, Listing pin, job, lane, Agreement hash, profile or request hash differs from the request carrying it |
+| `explicit_resume_mismatch` (409) | a resume proof whose buyer, seller, Listing pin, job, effect route, Agreement hash, profile or request hash differs from the request carrying it |
 | `explicit_resume_expired` (408) | a resume proof whose `expiresAt` is not after the verifier's clock, or not after the latest clock any caller has given the in-memory ledger |
 | `explicit_resume_used` (409) | the ledger already holds this proof |
 | `explicit_resume_ledger_full` (503) | the in-memory ledger holds 4,096 live claims; the verifier throws it unchanged |

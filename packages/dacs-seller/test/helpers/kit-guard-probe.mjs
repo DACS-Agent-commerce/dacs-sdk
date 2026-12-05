@@ -131,6 +131,8 @@ async function effectEntries() {
     inspectOperation: never('the inspection') });
 
   await attempt('startSellerHost', () => startSellerHost({}));
+  const { runListingPublish } = await import('../../src/cli/listing-publish.mjs');
+  await attempt('runListingPublish', () => runListingPublish({ dataDirectory: directory, stdout: { write: () => { effects.sends++; } } }));
   await attempt('createSellerAgent', () => createSellerAgent({}));
   await attempt('issue', () => ledger.issue());
   ledgerDb.close();
@@ -156,14 +158,18 @@ async function effectEntries() {
   await attempt('signAnchorWrite', () => signAnchorWrite(signBytes, 'logical', 'hash'));
   await attempt('submitNativeDemDelivery', () => submitNativeDemDelivery({}, {}));
   await attempt('signatureCommitmentAnchor', () => signatureCommitmentAnchor({ onCreateAuthorized: () => { effects.sends++; }, anchorAgreement: async () => { effects.sends++; } }, {}, true).anchorAgreement({}));
-  const probeBoundary = createEffectBoundary({ stopped: () => { effects.sends++; return false; }, binding: { profile: { pinVersion: 'probe' }, localDigest: 'probe' }, currentLocal: () => ({}),
-    history: { read: async () => { effects.sends++; return []; }, append: async () => { effects.sends++; } }, clock: { now: () => 0, after: () => () => {} } });
+  const probeBoundary = createEffectBoundary({ assertLocalEffectAdmission: () => {}, stopped: () => { effects.sends++; return false; }, binding: { profile: { pinVersion: 'probe' }, localDigest: 'probe' }, currentLocal: () => ({}),
+    history: { read: async () => { effects.sends++; return []; }, append: async () => { effects.sends++; } }, clock: { now: () => 0, after: () => () => {} },
+    suspensions: { latest: async () => { effects.sends++; return null; }, suspend: async () => { effects.sends++; }, resumeIfLatest: async () => { effects.sends++; return null; } } });
   // The publisher is built with an issued runCreate over the probe boundary, so its call, not its construction, reaches the guard.
   const { createSellerCreatePass } = await import('../../src/devnet-demo/create-pass.mjs');
   const probeSession = { acquireConnectionFence: async () => { effects.sends++; }, effectPass: () => { effects.sends++; }, runInEffectPass: async () => { effects.sends++; } };
   const { runCreate } = createSellerCreatePass({ effectBoundary: probeBoundary, session: probeSession, stopped: () => false, feeCeilingOs: null, clock: { now: () => 0 } });
   await attempt('createDevnetDemoListingPublisher', () => createDevnetDemoListingPublisher({ sign: signBytes, scanOwnListings: async () => [], loadRailResolution: async () => null, runCreate,
     anchor: { publish: async () => { effects.sends++; }, read: async () => { effects.sends++; }, verifyReceipt: async () => { effects.sends++; } } })({}));
+  const { resumeDevnetDemoListingPublication } = await import('../../src/devnet-demo/listing.mjs');
+  await attempt('resumeDevnetDemoListingPublication', () => resumeDevnetDemoListingPublication({ logicalAddress: 'dacs4:probe',
+    anchor: { resumeRetained: async () => { effects.sends++; }, read: async () => { effects.sends++; }, verifyReceipt: async () => { effects.sends++; } } }));
   await attempt('effectBoundary', () => probeBoundary.pass({}, () => { effects.signs++; }, () => { effects.sends++; }));
   await attempt('storageWriteRpcSigner', () => storageWriteRpcSigner({ claim: 'writer', sign: signBytes }, 'writer')('message'));
   const { createSellerNodeWallet } = await import('../../src/devnet-demo/seller-node-wallet.mjs');
@@ -234,6 +240,9 @@ async function effectEntries() {
 
   const anchors = await anchorFixture();
   await attempt('publish', () => anchors.publish(anchors.open(), ARTIFACT_JOB));
+  const { LISTING_RESUME_ACTION } = await import('../../src/devnet-demo/artifact-anchor.mjs');
+  await attempt('resumeRetained', () => anchors.open().resumeRetained({ logicalAddress: 'dacs4:probe', artifactKind: 'Listing', explicit: LISTING_RESUME_ACTION,
+    currentAuthorization: () => { effects.sends++; return true; } }));
   readable.anchorRead = (await anchors.open().read({ logicalAddress: 'dacs4:probe', artifactKind: 'FinalityCommitmentRecord', artifact: {} }).catch((error) => ({ error: error.code ?? error.name }))).error ?? 'answered';
   return { refused, refusedWithoutInput, signsBeforeStore, storeSignaturesAtOpen, storeSignaturesAfterWrite, readable, effects, keySignatures, walletRequests: anchors.captured.length, anchorJournalRows: anchors.journal.rows.size };
 }

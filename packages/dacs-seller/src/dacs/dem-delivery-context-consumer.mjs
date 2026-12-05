@@ -35,12 +35,14 @@ const refuseConfiguration = () => { throw new TypeError('DEM delivery context re
  * `authority` is a `TEST-` label or a TP-1 token admitted for `binding`, the composition's own binding; the capability keeps
  * the label. A token throws kit_operation_guard_off, profile_not_admitted (hold held) or authority_unbound (another binding), as a `TP1-` string does.
  * `recoverBuyer`, `resumableBuyer` and `bindRetainedScope` are the callbacks the seller host
- * needs (see `demDeliveryContextHost`); each must be a function when given. */
-export function createDemDeliveryContext({ authority, binding, vetMode, resolveBuyer, resolveSeller, release = null, usage = null, recoverBuyer = null, resumableBuyer = null, bindRetainedScope = null }) {
+ * needs (see `demDeliveryContextHost`); each must be a function when given. `withheldVet` and `resumeWithheldVet`
+ * (the provider's members of the same names) let the host keep and explicitly resume a withheld Vet CREATE; a
+ * capability built without them gets no Vet resume, and the host ends a failed start as before. */
+export function createDemDeliveryContext({ authority, binding, vetMode, resolveBuyer, resolveSeller, release = null, usage = null, recoverBuyer = null, resumableBuyer = null, bindRetainedScope = null, withheldVet = null, resumeWithheldVet = null }) {
   if (isTp1AuthorityToken(authority)) assertKitOperationAdmitted('createDemDeliveryContext');
-  const hostCallbacks = { recoverBuyer, resumableBuyer, bindRetainedScope };
+  const hostCallbacks = { recoverBuyer, resumableBuyer, bindRetainedScope, withheldVet, resumeWithheldVet };
   if (typeof resolveBuyer !== 'function' || typeof resolveSeller !== 'function' || (release !== null && typeof release !== 'function') || (usage !== null && typeof usage !== 'function')
-    || HOST_CALLBACKS.some(key => hostCallbacks[key] !== null && typeof hostCallbacks[key] !== 'function')) {
+    || Object.values(hostCallbacks).some(callback => callback !== null && typeof callback !== 'function')) {
     refuseConfiguration();
   }
   const label = admitKitCapabilityAuthority(authority, { binding, refuse: refuseConfiguration });
@@ -61,11 +63,19 @@ const hostCall = callback => async (input, options) => {
  * The calls the seller host makes on a registered capability: `resolveBuyer`, `recoverBuyer` and `resumableBuyer`
  * (each takes `(input, { writable, signal })`, hands both objects to the provider's callback unchanged and rejects
  * with a TypeError when the options are missing) and `bindRetainedScope(reader)`, which returns the provider's pinned
- * `{ sellerBundlePresentedBy }`. Throws a TypeError for a copied descriptor or a capability built without the recovery callbacks.
+ * `{ sellerBundlePresentedBy }`. A capability built with the Vet resume members also exposes `resumeWithheldVet`, a host call
+ * like the three above whose options (`admitResume` included) reach the provider unchanged, and `withheldVet({ jobId })`, which runs
+ * outside an attempt, rejects with a TypeError without a job id and resolves true only when the provider answers true.
+ * Throws a TypeError for a copied descriptor or a capability built without the recovery callbacks.
  */
 export function demDeliveryContextHost(capability) {
   const configured = capabilities.get(capability);
   if (!configured || HOST_CALLBACKS.some(key => typeof configured[key] !== 'function')) throw new TypeError('the seller host requires a constructed capability with the recovery and binding callbacks');
+  const vetResume = configured.resumeWithheldVet === null ? {} : { resumeWithheldVet: hostCall(configured.resumeWithheldVet) };
+  const vetWithheld = configured.withheldVet === null ? {} : { withheldVet: async (input) => {
+    if (!object(input) || typeof input.jobId !== 'string') throw new TypeError('a withheld Vet read needs a job id');
+    return (await configured.withheldVet({ jobId: input.jobId })) === true;
+  } };
   return Object.freeze({
     resolveBuyer: hostCall(configured.resolveBuyer),
     recoverBuyer: hostCall(configured.recoverBuyer),
@@ -75,6 +85,8 @@ export function demDeliveryContextHost(capability) {
       if (typeof bound?.sellerBundlePresentedBy !== 'string' || bound.sellerBundlePresentedBy === '') throw new TypeError('the provider named no seller presenter');
       return Object.freeze({ sellerBundlePresentedBy: bound.sellerBundlePresentedBy });
     },
+    ...vetResume,
+    ...vetWithheld,
   });
 }
 

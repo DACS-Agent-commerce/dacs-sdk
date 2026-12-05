@@ -25,8 +25,11 @@ import { readTransactionSignaturePrefix } from './transaction-signature-domain.m
 // Supported public core helper for signed-to-executed content comparison.
 import { demosTransactionContentMatches } from '@kynesyslabs/dacs';
 import { isDevnetAgreementTransport } from '../wallet/devnet-native-transport.mjs';
+import { RESPONSE_BYTE_LIMIT } from '../util/http.mjs';
 
 export const DEMOS_SR2_EVIDENCE_MODE = 'explicit-pinned-transport-single-node';
+// The reply limit of each source read made under a caller's `signal`, enforced before the reply is decoded.
+const SIGNALLED_REPLY_MAX_BYTES = 1048576;
 // Terminal stage for an explicitly denied, provably unsigned handoff only.
 export const DENIED_UNSIGNED = 'denied-unsigned';
 const NATIVE_ADDRESS = /^stor-[0-9a-f]{40}$/;
@@ -143,7 +146,14 @@ export function demosSr2TxRef(receipt) {
   return { kind: 'storage-program', address: receipt.nativeAddress, writeTxHash: receipt.transactionRef.value };
 }
 
-export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.fetch, timeoutMs = 10000, now = () => Date.now(), sourceCapability = null }) {
+/**
+ * The SR-2 adapter over a registered source capability. Two optional inputs bound its reads. With `signal`, each source read
+ * carries that signal joined with its own `timeoutMs` deadline and a 1 MiB reply limit, the binding observation carries
+ * `{signal, timeoutMs}`, a read after the signal aborts refuses `source-read-timeout`, and a name index past its eight pages
+ * refuses `source-read-over-limit`. With `readArtifactMaxBytes`, a native readback whose `data` has more canonical bytes refuses
+ * `source-read-over-limit` before it is authenticated. A reply over the source's byte limit refuses `source-read-over-limit`.
+ */
+export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.fetch, timeoutMs = 10000, now = () => Date.now(), sourceCapability = null, signal, readArtifactMaxBytes }) {
   if(!isDevnetAgreementTransport(sourceCapability)||typeof sourceCapability.observeBinding!=='function') reject('source-held','an opaque independently supplied Agreement transport is required');
   const endpoint = new URL(rpcUrl);
   if (rpcUrl !== sourceCapability.pins.endpoint) {
@@ -164,12 +174,17 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
     if (!readback || canonicalize(readback) !== canonicalize(record)) reject('journal-error', 'the exact adapter stage was not durably retained');
   }
 
+  const readOptions = () => (signal === undefined ? undefined
+    : { signal: AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]), maxBytes: SIGNALLED_REPLY_MAX_BYTES });
   async function call(path, body) {
+    const options = readOptions();
     try {
-      return await sourceCapability.readRpc(path,body);
-
+      options?.signal.throwIfAborted();
+      return await sourceCapability.readRpc(path, body, options);
     } catch (error) {
       if (error instanceof DemosSr2Error) throw error;
+      if (error?.code === RESPONSE_BYTE_LIMIT) reject('source-read-over-limit', 'SR-2 observation exceeds its byte limit');
+      if (options?.signal.aborted) reject('source-read-timeout', 'SR-2 observation passed its deadline');
       reject('indeterminate', `SR-2 observation unavailable: ${error.kind ?? 'transport'}`);
     }
   }
@@ -181,7 +196,7 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
   async function chainIdentity() {
     {
       let binding;
-      try{binding=await sourceCapability.observeBinding();}
+      try{binding=await sourceCapability.observeBinding(signal === undefined ? undefined : { signal, timeoutMs });}
       catch(error){reject('indeterminate',`source-bound chain identity observation unavailable: ${error?.code??'transport'}`);}
       const keys=['bindingId','bindingVersion','chainIdentity','connectionId','endpoint','expiresAt','network','observedAt','pinVersion','source','transportAuthority'];
       if(!object(binding)||JSON.stringify(Object.keys(binding).sort())!==JSON.stringify(keys)
@@ -198,6 +213,7 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
     const value = await call(`/storage-program/${address}`);
     if (!object(value) || value.success !== true || value.storageAddress !== address || !object(value.data)
       || typeof value.owner !== 'string' || typeof value.programName !== 'string' || !object(value.metadata)) reject('indeterminate', 'native readback lacks an exact address, owner, data or metadata');
+    if (readArtifactMaxBytes !== undefined && Buffer.byteLength(canonicalize(value.data)) > readArtifactMaxBytes) reject('source-read-over-limit', 'native readback artifact exceeds its byte limit');
     return value;
   }
 
@@ -218,7 +234,7 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
       }
       if (rows.length < 50) { complete = true; break; }
     }
-    if (!complete) reject('indeterminate', 'name index exceeds the bounded pagination limit');
+    if (!complete) reject(signal === undefined ? 'indeterminate' : 'source-read-over-limit', 'name index exceeds the bounded pagination limit');
     const saved = await retained(logicalAddress, expectedWriter);
     if (saved) candidates.set(saved.nativeAddress, { programName });
     const owned = [];
@@ -506,12 +522,14 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
 
   // Separate handoff for the frozen explicit wallet kind. The old skeleton
   // authorizer is unchanged; it never accepts SDK-added fields implicitly.
-  async function takeStorageAnchorHandoff({ planId, walletAddress, network }) {
+  // With `issue` false it is a read-only preview: the same checks and payload,
+  // nothing persisted, and the plan stays prepared.
+  async function storageAnchorHandoff({ planId, walletAddress, network }, issue) {
     if (typeof network !== 'string' || !/^[a-z0-9._-]{1,64}$/.test(network)) reject('invalid', 'an explicit fixture network label is required');
     const saved = await journal.get(planId);
     if (!saved || saved.scope !== scope) reject('invalid', 'unknown wallet plan');
     return journal.withWalletLock(walletKey(saved.writer), async () => {
-      const current = await journal.get(planId);
+      const current = clone(await journal.get(planId));
       if (walletAddress !== current.owner) reject('wrong-writer', 'handoff belongs to another wallet');
       if (current.stage !== 'prepared') reject('handoff-already-issued', 'this plan cannot issue another wallet handoff');
       await chainIdentity();
@@ -521,11 +539,15 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
       if(sourceCapability && network!==sourceCapability.pins.network) reject('invalid-chain','the CREATE network differs from the opaque source capability');
       current.payload.content.chainIdentity = expectedIdentity;
       current.authorizationProfile = 'embedded-storage-anchor-create';
-      current.stage = 'handoff-issued';
-      await persist(current);
+      if (issue) {
+        current.stage = 'handoff-issued';
+        await persist(current);
+      }
       return { ...descriptor(current), unsignedTransaction: clone(current.payload) };
     });
   }
+  const takeStorageAnchorHandoff = (request) => storageAnchorHandoff(request, true);
+  const previewStorageAnchorHandoff = (request) => storageAnchorHandoff(request, false);
 
   // The caller must supply the exact signed/approved envelope retained by the
   // injected wallet journal, not an RPC body or an untrusted hash pointer.
@@ -586,5 +608,5 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
     });
   }
 
-  return { rpcOrigin: base, evidenceMode: DEMOS_SR2_EVIDENCE_MODE, planWrite, takeWalletHandoff, authorizeWrite, takeStorageAnchorHandoff, adoptWalletAuthorization, retireDeniedHandoff, read, recheck, write, verifyReceipt };
+  return { rpcOrigin: base, evidenceMode: DEMOS_SR2_EVIDENCE_MODE, planWrite, takeWalletHandoff, authorizeWrite, previewStorageAnchorHandoff, takeStorageAnchorHandoff, adoptWalletAuthorization, retireDeniedHandoff, read, recheck, write, verifyReceipt };
 }

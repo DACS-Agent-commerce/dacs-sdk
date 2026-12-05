@@ -1,5 +1,6 @@
 import test, { beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
+import { DACS_SELLER_HTTP_HEADER, DACS_SELLER_RESUME_HEADER } from '@kynesyslabs/dacs/wire';
 import { storedWorld, PATHS, bodyFor, errorCode } from './helpers/stored-request-fixture.mjs';
 import { setPurchaseAdmission, T0, FIXTURE_RECEIPT_LIMITS } from './helpers/wire-client-fixture.mjs';
 beforeEach(t => t.mock.method(Date, 'now', () => T0));
@@ -39,10 +40,46 @@ test('a signed seller_stopped answering a dispatched payment leaves the outcome 
   assert.equal(s.record(PATHS.payments).lastClass, 'suspended');
   assert.equal(s.record(PATHS.payments).attempts, 1);
   assert.equal(s.record(PATHS.payments).clearAttempts, 0);
-  assert.equal(s.fetches.length, 1); assert.equal(s.delays.length, 0);
+  assert.equal(s.fetches.length, 1);
 });
 
-test('the suspension survives restart, readback works, and only a new explicit request resumes, with fresh admission (K8-G10)', async t => {
+test('only a verified seller_stopped answer whose own cause is explicit_resume_required records a withheld CREATE; another cause, the message text or an unsigned answer does not', async t => {
+  const answers = [
+    [{ error: 'seller_stopped', cause: 'explicit_resume_required' }, 'explicit_resume_required'],
+    [{ error: 'seller_stopped', cause: 'TEST-other-cause' }, 'seller_stopped'],
+    [{ error: 'seller_stopped', message: 'explicit_resume_required' }, 'seller_stopped'],
+  ];
+  for (const [answer, cause] of answers) {
+    const s = await storedWorld(t, { status: 'settled_verified', stage: 'payment-observed' });
+    await assert.rejects(s.client({ respond: init => s.reply(init, 503, answer) }).request(PATHS.payments, bodyFor(PATHS.payments)), isSuspended);
+    assert.equal(suspension(s).cause, cause, JSON.stringify(answer));
+  }
+  const s = await storedWorld(t, { status: 'settled_verified', stage: 'payment-observed' });
+  const unsigned = () => new Response(JSON.stringify({ error: 'seller_stopped', cause: 'explicit_resume_required' }), { status: 503, headers: { 'content-type': 'application/json' } });
+  await assert.rejects(s.client({ respond: unsigned }).request(PATHS.payments, bodyFor(PATHS.payments)), error => error.answerClass === 'unknown' && error.causeCode === 'response-auth');
+  assert.equal(suspension(s), undefined, 'an unsigned answer records no suspension');
+});
+
+test('a paid payment-stage purchase stopped by KILL with no withheld CREATE resumes by a named bare seller_stopped request without a hint or proof after KILL lifts', async t => {
+  const s = await storedWorld(t, { paid: true, status: 'settled_verified', stage: 'payment-observed' });
+  // The seller under KILL answers a signed bare seller_stopped: no withheld CREATE and no narrower cause.
+  await assert.rejects(stopped(s).request(PATHS.payments, bodyFor(PATHS.payments)), isSuspended);
+  const held = suspension(s);
+  assert.deepEqual([held.cause, held.path], ['seller_stopped', PATHS.payments]);
+  s.restart();
+  const { service, request } = reader(s);
+  await service.protocolRecheck(request);
+  assert.equal(suspension(s), undefined, 'the named resume clears the bare suspension');
+  // KILL has lifted: the seller answers, and the stored request is sent once as an ordinary attempt.
+  await s.client({ readbackReplay: true }).request(PATHS.payments, bodyFor(PATHS.payments));
+  const paths = s.fetches.map(init => JSON.parse(Buffer.from(init.headers[DACS_SELLER_HTTP_HEADER], 'base64url')).payload.path);
+  assert.deepEqual(paths, [PATHS.payments, PATHS.payments], 'no Agreement state (hint) read, and one ordinary attempt after the stop');
+  assert.equal(DACS_SELLER_RESUME_HEADER in s.fetches[1].headers, false, 'no resume proof header');
+  assert.equal(s.fetches[1].body, s.fetches[0].body, 'the stored request bytes');
+  assert.equal(s.p.get().state.protocol.stage, 'payment-observed', 'the paid purchase is unchanged by the stop');
+});
+
+test('the suspension survives restart, readback works, and only the explicit resume followed by a readback replay sends again, with fresh admission', async t => {
   const s = await storedWorld(t, { paid: true });
   await assert.rejects(stopped(s).propose(bodyFor(P)), isSuspended);
   const held = suspension(s), record = s.record(P); s.restart();
@@ -56,14 +93,16 @@ test('the suspension survives restart, readback works, and only a new explicit r
   s.w.state.failure = null;
   await service.protocolRecheck(request);
   assert.equal(suspension(s), undefined); assert.deepEqual(s.record(P), record);
-  await s.client().propose(bodyFor(P));
-  assert.equal(s.fetches[1].body, s.fetches[0].body);
+  await assert.rejects(s.client().propose(bodyFor(P)), errorCode('seller_request_readback_required'));
+  await s.client({ readbackReplay: true }).propose(bodyFor(P));
+  assert.equal(s.fetches.length, 2); assert.equal(s.fetches[1].body, s.fetches[0].body);
 });
 
-test('a re-hold observed with queued work suspends it, and re-admission alone resumes nothing (K8-G14 client half)', async t => {
-  const s = await storedWorld(t); const sleep = s.clock.sleep;
-  s.clock.sleep = async ms => { await sleep(ms); setPurchaseAdmission('held'); };
-  await assert.rejects(s.client({ respond: init => s.reply(init, 503, { error: 'seller_effect_pending' }) }).propose(bodyFor(P)), errorCode('profile_not_admitted'));
+test('a re-hold observed with queued work suspends it, and re-admission alone resumes nothing', async t => {
+  const s = await storedWorld(t);
+  await assert.rejects(s.client({ respond: init => s.reply(init, 503, { error: 'seller_effect_pending' }) }).propose(bodyFor(P)), e => e.answerClass === 'unknown');
+  setPurchaseAdmission('held');
+  await assert.rejects(s.client().propose(bodyFor(P)), errorCode('profile_not_admitted'));
   assert.equal(suspension(s).cause, 'profile_not_admitted');
   const held = suspension(s); setPurchaseAdmission('testnet-tp1'); s.restart();
   await assert.rejects(s.client().propose(bodyFor(P)), errorCode('invalid_state'));
@@ -129,7 +168,7 @@ test('no retry is sent until the suspension write is durable, and a failed write
     }));
     await assert.rejects(s.client({ requestRecords: records, respond: init => s.reply(init, 503, { error: 'seller_stopped' }) }).propose(bodyFor(P)), error => isSuspended(error) && (!fail || error.cause === failure));
     assert.equal(observed, true); assert.equal(Boolean(suspension(s)), !fail);
-    assert.equal(s.fetches.length, 1); assert.deepEqual(s.delays, []);
+    assert.equal(s.fetches.length, 1);
   }
 });
 
@@ -202,7 +241,7 @@ test("a suspension recorded after verifyDeal's entry check stops the continuatio
   assert.equal(s.w.state.signs.length, 0); assert.equal(s.fetches.length, 0);
 });
 
-test('a cut between clearing the suspension and the resumed send sends nothing until the next explicit call; a re-hold in the gap records a new suspension', async t => {
+test('a cut between clearing the suspension and the resumed send sends nothing until the next readback replay; a re-hold in the gap records a new suspension', async t => {
   const s = await storedWorld(t); await assert.rejects(stopped(s).propose(bodyFor(P)), isSuspended);
   const id = suspension(s).id; s.records().resume(id); s.restart();
   assert.equal(suspension(s), undefined); assert.equal(s.fetches.length, 1);
@@ -213,7 +252,7 @@ test('a cut between clearing the suspension and the resumed send sends nothing u
   await assert.rejects(s.client().propose(bodyFor(P)), errorCode('invalid_state'));
   assert.equal(s.fetches.length, 1); assert.deepEqual(suspension(s), held);
   await s.p.service.recheck(s.p.get(), null, { resumeSuspensionId: held.id });
-  await s.client().propose(bodyFor(P)); assert.equal(s.fetches.length, 2);
+  await s.client({ readbackReplay: true }).propose(bodyFor(P)); assert.equal(s.fetches.length, 2);
   assert.equal(s.fetches[1].body, s.fetches[0].body);
 });
 
@@ -268,9 +307,10 @@ async function stoppedReader(s, stopped, { publicService = false } = {}) {
 }
 
 test('a host stop observed with queued work suspends it with cause writes_stopped, and lifting the stop alone resumes nothing', async t => {
-  const s = await storedWorld(t); const sleep = s.clock.sleep; let stopped = false;
-  s.clock.sleep = async ms => { await sleep(ms); stopped = true; };
-  await assert.rejects(s.client({ stopped: () => stopped, respond: init => s.reply(init, 503, { error: 'seller_effect_pending' }) }).propose(bodyFor(P)), hostStopRefusal('writes_stopped'));
+  const s = await storedWorld(t); let stopped = false;
+  await assert.rejects(s.client({ stopped: () => stopped, respond: init => s.reply(init, 503, { error: 'seller_effect_pending' }) }).propose(bodyFor(P)), e => e.answerClass === 'unknown');
+  stopped = true;
+  await assert.rejects(s.client({ stopped: () => stopped }).propose(bodyFor(P)), hostStopRefusal('writes_stopped'));
   assert.equal(suspension(s).cause, 'writes_stopped');
   const held = suspension(s); stopped = false; s.restart();
   await assert.rejects(s.client({ stopped: () => stopped }).propose(bodyFor(P)), errorCode('invalid_state'));
@@ -297,9 +337,10 @@ test('restart under a host stop with the client admitted: verifyDeal returns its
 });
 
 test('after the stop is lifted only protocolRecheck naming the suspension continues, once; the same request while still stopped is refused writes_stopped and keeps the suspension', async t => {
-  const s = await storedWorld(t, { paid: true }); const sleep = s.clock.sleep, stop = { now: false };
-  s.clock.sleep = async ms => { await sleep(ms); stop.now = true; };
-  await assert.rejects(s.client({ stopped: () => stop.now, respond: init => s.reply(init, 503, { error: 'seller_effect_pending' }) }).propose(bodyFor(P)), hostStopRefusal('writes_stopped'));
+  const s = await storedWorld(t, { paid: true }); const stop = { now: false };
+  await assert.rejects(s.client({ stopped: () => stop.now, respond: init => s.reply(init, 503, { error: 'seller_effect_pending' }) }).propose(bodyFor(P)), e => e.answerClass === 'unknown');
+  stop.now = true;
+  await assert.rejects(s.client({ stopped: () => stop.now }).propose(bodyFor(P)), hostStopRefusal('writes_stopped'));
   const held = suspension(s), record = s.record(P); s.restart();
   const { service, request } = await stoppedReader(s, () => stop.now), named = { ...request, resumeSuspensionId: held.id };
   await assert.rejects(service.protocolRecheck(named), hostStopRefusal('writes_stopped'));
@@ -322,11 +363,13 @@ test('a stop check that throws or returns a non-boolean suspends queued work wit
 });
 
 test('a stop check that throws mid-request while its suspension write fails keeps the stop error as cause and the write failure as details.suspensionWriteError', async t => {
-  const s = await storedWorld(t); const sleep = s.clock.sleep, stopError = new Error('TEST-stop-check-failure'), failure = new Error('TEST-store-write-failed');
-  let stopping = false; s.clock.sleep = async ms => { await sleep(ms); stopping = true; };
+  const s = await storedWorld(t); const stopError = new Error('TEST-stop-check-failure'), failure = new Error('TEST-store-write-failed');
+  let stopping = false;
   const { transaction } = createSqlitePurchaseStore(), stopped = () => { if (stopping) throw stopError; return false; };
   const records = s.records(s.holder, (db, work) => transaction(db, () => { const result = work(); if (suspension(s)) throw failure; return result; }), createHostStop(stopped));
-  await assert.rejects(s.client({ requestRecords: records, stopped, respond: init => s.reply(init, 503, { error: 'seller_effect_pending' }) }).propose(bodyFor(P)),
+  await assert.rejects(s.client({ requestRecords: records, stopped, respond: init => s.reply(init, 503, { error: 'seller_effect_pending' }) }).propose(bodyFor(P)), e => e.answerClass === 'unknown');
+  stopping = true;
+  await assert.rejects(s.client({ requestRecords: records, stopped }).propose(bodyFor(P)),
     error => hostStopRefusal('stop_check_failed')(error) && error.cause === stopError && error.details?.suspensionWriteError === failure);
   assert.equal(suspension(s), undefined);
 });

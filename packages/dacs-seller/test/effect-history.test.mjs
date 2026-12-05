@@ -5,22 +5,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, relative } from 'node:path';
 import { DEFAULT_HISTORY_IO, MAX_RECORDS_PER_LANE, MAX_RECORD_BYTES, createEffectHistory, initHistory } from '../src/dacs/effect-history.mjs';
+import { DRIVERS, LANE, PATH_OWNERS, SIGNED, STARTED, applyPowerLoss, tracedIo, uncovered } from './helpers/effect-path-owners.mjs';
 
-const LANE = 'lane-1';
 const PIN = 'dacs-demos-testnet-identity/2026-10-21';
 const record = (state, extra = {}) => ({ state, operationId: 'op-1', pinVersion: PIN, artifactHash: createHash('sha256').update(Buffer.from('AQIDBA==', 'base64')).digest('hex'), ...extra });
-const SIGNED = record('signed', { bytes: 'AQIDBA==' });
-const STARTED = record('dispatch-started');
-// The one table of paths this adapter creates under dataDirectory, with the composition that owns each (P15b1r and P18b add theirs at their heads).
-const PATH_OWNERS = [
-  { path: 'effects', owner: 'effect-history: the history root' },
-  { path: `effects/${LANE}`, owner: 'effect-history: one lane' },
-];
-const TEMPORARY = /\.\d+\.[0-9a-f]+\.tmp$/;
 const powerLoss = Object.assign(new Error('TEST power loss'), { code: 'EPOWER' });
 const ioFailure = (message) => Object.assign(new Error(message), { code: 'EIO' });
 const recordFile = (seq) => `${String(seq).padStart(8, '0')}.json`;
@@ -31,57 +23,12 @@ function newDirectory(t) {
   return directory;
 }
 
-// Records each completed create and sync. `fail(event, events)` may return an error to throw instead of performing the step.
-function tracedIo(events, { fail = null, skipSyncOf = null } = {}) {
-  const step = async (type, path, run) => {
-    const error = fail?.({ type, path }, events);
-    if (error) throw error;
-    const result = await run();
-    events.push({ type, path });
-    return result;
-  };
-  return {
-    ...DEFAULT_HISTORY_IO,
-    mkdir: (path) => step('mkdir', path, () => DEFAULT_HISTORY_IO.mkdir(path)),
-    sync: {
-      file: async (handle, path) => {
-        events.push({ type: 'write', path });
-        return step('syncFile', path, () => DEFAULT_HISTORY_IO.sync.file(handle, path));
-      },
-      directory: async (path) => {
-        const temporary = events.findLast((entry) => entry.type === 'write');
-        const published = temporary?.path.replace(TEMPORARY, '');
-        if (published && existsSync(published) && !events.some((entry) => entry.type === 'link' && entry.path === published))
-          events.push({ type: 'link', path: published });
-        return path === skipSyncOf ? undefined : step('syncDirectory', path, () => DEFAULT_HISTORY_IO.sync.directory(path));
-      },
-    },
-  };
-}
-const createdPath = (event) => (event.type === 'link' || event.type === 'mkdir' ? event.path : null);
-// Created paths that no later completed sync of their parent covers, within `events`.
-function uncovered(events) {
-  return events.flatMap((event, index) => {
-    const path = createdPath(event);
-    return path !== null && !events.slice(index + 1).some((later) => later.type === 'syncDirectory' && later.path === dirname(path)) ? [path] : [];
-  });
-}
-// The model of power loss: keep only what a completed parent sync covers (files first, then directories, deepest first).
-function applyPowerLoss(events) {
-  const lost = uncovered(events).sort((a, b) => b.length - a.length);
-  for (const path of lost) rmSync(path, { recursive: true, force: true });
-}
 const relativeTo = (directory, paths) => paths.map((path) => relative(directory, path)).sort();
 
-async function twoAppends(history, acknowledged, events) {
-  for (const next of [SIGNED, STARTED]) {
-    const stored = await history.append(LANE, next);
-    acknowledged.push(stored.record);
-    events?.push({ type: 'ack', path: LANE });
-  }
-}
+// The distinct drivers of the owner table, each once.
+const drivers = () => [...new Set(PATH_OWNERS.map((row) => row.driver))];
 
-test('one table drives every directory created by this adapter under dataDirectory (effects/ and each effects/<lane>): all use initHistory’s exported helper; on a fresh start a create/sync trace has no created path without its parent sync, and directory and parent syncs complete before acknowledgement; for each create and sync, failure-then-retry and power-loss cuts lose no acknowledged record; deleting any parent sync fails. P15b1r and P18b extend the same path-owner table for consumption keys and suspensions at their heads; host seller/ and transport/ rows remain deferred by the P15b1 (both parts) ceiling', async (t) => {
+test('one table drives effect history and explicit resume proof directories under dataDirectory (effects/, each effects/<lane> and resume-proofs/): all use initHistory’s exported helper; on a fresh start a create/sync trace has no created path without its parent sync, and directory and parent syncs complete before acknowledgement; for each create and sync, failure-then-retry and power-loss cuts lose no acknowledged record; deleting any parent sync fails', async (t) => {
   const source = readFileSync(new URL('../src/dacs/effect-history.mjs', import.meta.url), 'utf8');
   assert.equal([...source.matchAll(/io\.mkdir\(/g)].length, 1, 'one mkdir call site');
   const helper = source.slice(source.indexOf('export async function initHistory'));
@@ -89,48 +36,63 @@ test('one table drives every directory created by this adapter under dataDirecto
 
   const baselineDirectory = newDirectory(t);
   const events = [];
-  await twoAppends(createEffectHistory({ dataDirectory: baselineDirectory, io: tracedIo(events) }), [], events);
+  for (const name of drivers()) await DRIVERS[name].run(baselineDirectory, tracedIo(events), [], events);
   const made = events.filter((event) => event.type === 'mkdir').map((event) => event.path);
   assert.deepEqual(relativeTo(baselineDirectory, made), PATH_OWNERS.map((row) => row.path).sort(), 'every created directory is in the owner table');
-  for (const path of made) assert.equal(statSync(path).mode & 0o777, 0o700, 'history directories are private');
+  for (const path of made) assert.equal(statSync(path).mode & 0o777, 0o700, 'every directory is private');
   assert.equal(statSync(join(baselineDirectory, 'effects', LANE, recordFile(1))).mode & 0o777, 0o600);
   assert.deepEqual(uncovered(events), [], 'no created path lacks its parent sync');
   const firstAck = events.findIndex((event) => event.type === 'ack');
   assert.deepEqual(uncovered(events.slice(0, firstAck)), [], 'syncs complete before the first acknowledgement');
+  for (const name of drivers()) {
+    const own = [], directory = newDirectory(t);
+    await DRIVERS[name].run(directory, tracedIo(own), [], own);
+    const ack = own.findIndex((event) => event.type === 'ack');
+    assert.deepEqual(uncovered(own.slice(0, ack)), [], `${name}: directory and parent syncs complete before its first acknowledgement`);
+  }
 
-  // Deleting any parent sync is caught by the same trace check.
+  // Deleting any parent sync is caught by the same trace check, through each row's own driver.
   for (const row of PATH_OWNERS) {
     const directory = newDirectory(t);
     const skipped = [];
     const target = join(directory, row.path);
-    await createEffectHistory({ dataDirectory: directory, io: tracedIo(skipped, { skipSyncOf: dirname(target) }) }).append(LANE, SIGNED);
+    await DRIVERS[row.driver].run(directory, tracedIo(skipped, { skipSyncOf: dirname(target) }), [], skipped);
     assert.ok(uncovered(skipped).includes(target), `without the sync of ${dirname(row.path)}, ${row.path} is uncovered`);
   }
 
-  // Failure-then-retry at each create and sync of one append. A caller retries as the boundary does: it reads the lane
-  // (which re-syncs what it lists) and appends only when nothing is there.
-  const singleAppend = [];
-  await createEffectHistory({ dataDirectory: newDirectory(t), io: tracedIo(singleAppend) }).append(LANE, SIGNED);
-  for (const cut of singleAppend.flatMap((entry, index) => ['mkdir', 'syncFile', 'syncDirectory'].includes(entry.type) ? [index] : [])) {
-    const directory = newDirectory(t);
-    let used = false;
-    const run = [];
-    const history = createEffectHistory({ dataDirectory: directory, io: tracedIo(run, { fail: (event, so) => (!used && so.length === cut ? (used = true, ioFailure('TEST EIO')) : undefined) }) });
-    await assert.rejects(history.append(LANE, SIGNED), { code: 'eb_persist_failed' }, `step ${cut} (${singleAppend[cut].type}) fails the append`);
-    let retained = await history.read(LANE);
-    if (retained.length === 0) retained = [(await history.append(LANE, SIGNED)).record];
-    assert.deepEqual(retained.map((entry) => [entry.seq, entry.state]), [[1, 'signed']], `step ${cut}: exactly one record`);
-    assert.deepEqual(uncovered(run), [], `step ${cut}: every created path is covered once the record is relied on`);
+  // Failure-then-retry at each create and sync of one driver's run, retried as its caller retries.
+  for (const name of drivers()) {
+    const single = [];
+    await DRIVERS[name].run(newDirectory(t), tracedIo(single), [], single);
+    const firstAckAt = single.findIndex((event) => event.type === 'ack');
+    for (const cut of single.slice(0, firstAckAt).flatMap((entry, index) => ['mkdir', 'syncFile', 'syncDirectory'].includes(entry.type) ? [index] : [])) {
+      const directory = newDirectory(t);
+      let used = false;
+      const run = [];
+      const io = tracedIo(run, { fail: (event, so) => (!used && so.length === cut ? (used = true, ioFailure('TEST EIO')) : undefined) });
+      const acknowledged = [];
+      await assert.rejects(DRIVERS[name].run(directory, io, acknowledged, run), /TEST EIO|could not be made durable|cannot be made durable/, `${name} step ${cut} (${single[cut].type}) fails`);
+      assert.deepEqual(acknowledged, [], `${name} step ${cut}: nothing was acknowledged`);
+      const retained = await DRIVERS[name].retry(directory, io);
+      assert.equal(retained.length, 1, `${name} step ${cut}: exactly one durable item after the retry`);
+      assert.deepEqual(uncovered(run), [], `${name} step ${cut}: every created path is covered once the item is relied on`);
+    }
   }
-  for (let cut = 0; cut <= events.length; cut += 1) {
-    const directory = newDirectory(t);
-    const run = [];
-    const acknowledged = [];
-    const dead = tracedIo(run, { fail: (event, so) => (so.filter((entry) => entry.type !== 'ack').length >= cut ? powerLoss : undefined) });
-    await twoAppends(createEffectHistory({ dataDirectory: directory, io: dead }), acknowledged, run).catch(() => {});
-    applyPowerLoss(run.filter((entry) => entry.type !== 'ack'));
-    const restarted = await createEffectHistory({ dataDirectory: directory }).read(LANE);
-    assert.deepEqual(restarted.slice(0, acknowledged.length).map((entry) => entry.seq), acknowledged.map((entry) => entry.seq), `power loss after step ${cut} keeps every acknowledged record`);
+
+  // Power loss after each step: every acknowledged item survives the restart.
+  for (const name of drivers()) {
+    const trace = [];
+    await DRIVERS[name].run(newDirectory(t), tracedIo(trace), [], trace);
+    for (let cut = 0; cut <= trace.length; cut += 1) {
+      const directory = newDirectory(t);
+      const run = [];
+      const acknowledged = [];
+      const dead = tracedIo(run, { fail: (event, so) => (so.filter((entry) => entry.type !== 'ack').length >= cut ? powerLoss : undefined) });
+      await DRIVERS[name].run(directory, dead, acknowledged, run).catch(() => {});
+      applyPowerLoss(run.filter((entry) => entry.type !== 'ack'));
+      const restarted = await DRIVERS[name].durable(directory);
+      assert.deepEqual(restarted.slice(0, acknowledged.length), acknowledged, `${name}: power loss after step ${cut} keeps every acknowledged item`);
+    }
   }
 
   // A failed sync is retried even though the directory already exists.
@@ -144,7 +106,7 @@ test('one table drives every directory created by this adapter under dataDirecto
 
 test('initHistory reports a failed sync with the directory in its message and the filesystem error as cause and code', async (t) => {
   const missing = join(newDirectory(t), 'effects');
-  const io = { ...DEFAULT_HISTORY_IO, mkdir: async () => {} };
+  const io = { ...DEFAULT_HISTORY_IO, mkdir: async () => {}, chmod: async () => {} };
   await assert.rejects(initHistory(missing, io), (error) => error.message.includes(missing) && error.cause?.code === 'ENOENT' && error.code === 'ENOENT' && error.syscall === undefined && error.path === undefined);
 });
 

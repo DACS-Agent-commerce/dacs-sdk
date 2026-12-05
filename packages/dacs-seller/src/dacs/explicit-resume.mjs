@@ -1,0 +1,81 @@
+// A buyer's explicit resume of a withheld seller CREATE. The HTTP prefix only carries the bounded `x-dacs-seller-resume` header;
+// the wire verifies and uses up the proof inside the request's owned execution, and only then is it an action the anchor accepts.
+import { DACS_SELLER_HTTP_LIMITS, DACS_SELLER_HTTP_PATHS as PATHS, DACS_SELLER_RESUME_HEADER, verifyExplicitCreateResume, WireError } from '@kynesyslabs/dacs/wire';
+import { refusedBeforeRegister } from '../devnet-demo/retained-resume.mjs';
+import { SellerTransportError } from './seller-transport-auth.mjs';
+
+const HEADER_TEXT = /^[A-Za-z0-9_-]+$/;
+const REFUSAL_DETAIL_MAX = 240;
+const RESUME_REQUIRED = 'explicit_resume_required';
+// The artifact kinds each effect route resumes. A buyer never reads the signature route's answer, so its hint names the ordinary route.
+// The payments route sends the Deliverable and the delivery SettlementEvidence; the context route sends the seller's and buyer's Vets.
+const ROUTE_KINDS = Object.freeze({ [PATHS.commitments]: Object.freeze(['FinalityCommitmentRecord']), [PATHS.commitmentSignature]: Object.freeze(['FinalityCommitmentRecord']),
+  [PATHS.payments]: Object.freeze(['Deliverable', 'SettlementEvidence']), [PATHS.context]: Object.freeze(['CompositeVerificationRecord']) });
+const KIND_ROUTE = Object.freeze({ FinalityCommitmentRecord: PATHS.commitments, Deliverable: PATHS.payments, SettlementEvidence: PATHS.payments,
+  CompositeVerificationRecord: PATHS.context });
+const actions = new WeakSet(), answers = new WeakSet();
+
+/** Node `headers`' resume header, or null; throws WireError explicit_resume_invalid (401) unless it is one bounded base64url string. */
+export function carryResumeHeader(headers) {
+  const value = headers[DACS_SELLER_RESUME_HEADER];
+  if (value === undefined) return null;
+  if (typeof value !== 'string' || value.length > DACS_SELLER_HTTP_LIMITS.maxHeaderLength || !HEADER_TEXT.test(value)) throw new WireError('explicit_resume_invalid', 401);
+  return value;
+}
+
+/** Returns `{ admitterFor({ header, request, delegation }) }` over the host's wire context and durable proof `ledger`. Its `admit` is
+ * one-use: the first call verifies and claims the proof for the opened request (verifyExplicitCreateResume; a refusal leaves it
+ * unused) and resolves the frozen action `{ jobId, path, buyer, agreementHash, requestHash, operationId, lane, hash }` of the
+ * verified proof; a later call rejects explicit_resume_used (409). */
+export function createExplicitResume({ wire, ledger }) {
+  return Object.freeze({
+    admitterFor({ header, request, delegation }) {
+      let called = false;
+      return async () => {
+        if (called) throw new WireError('explicit_resume_used', 409);
+        called = true;
+        const p = await verifyExplicitCreateResume(header, { binding: wire.binding, local: wire.local(), request, delegation, time: wire.now(), ledger });
+        const action = Object.freeze({ jobId: p.jobId, path: p.path, buyer: p.buyer, agreementHash: p.agreementHash, requestHash: p.requestHash, operationId: p.operationId, lane: p.lane, hash: p.hash });
+        actions.add(action);
+        return action;
+      };
+    },
+  });
+}
+
+/** True only for an action `admit` resolved, never for a copy. */
+export const isResumeAction = (value) => actions.has(value);
+/** The artifact kinds a resume on route `path` may send; empty for any other path. */
+export const resumeRouteKinds = (path) => ROUTE_KINDS[path] ?? [];
+/** The route a withheld CREATE of `artifactKind` is resumed on, or null. */
+export const resumeRouteOf = (artifactKind) => KIND_ROUTE[artifactKind] ?? null;
+
+const resumeAnswer = (cause, message) => {
+  const answer = new SellerTransportError('seller_stopped', 503, { cause });
+  answer.message = message;
+  answers.add(answer);
+  return answer;
+};
+/** The answer of a resume that registered nothing: seller_stopped (503) whose cause is the refusal's code (explicit_resume_refused
+ * without one) and whose message is `explicit_resume_refused: <code>: <message>`. */
+export function refuseResume(cause) {
+  const code = typeof cause?.code === 'string' ? cause.code : 'explicit_resume_refused';
+  return resumeAnswer(code, `explicit_resume_refused: ${code}: ${String(cause?.message ?? cause).slice(0, REFUSAL_DETAIL_MAX)}`);
+}
+/** The withheld answer: seller_stopped (503), cause explicit_resume_required. */
+export const resumeRequired = () => resumeAnswer(RESUME_REQUIRED, `${RESUME_REQUIRED}: this request's CREATE was withheld before any possible transmission; send`
+  + ' an explicit resume once this attempt\'s lease has ended (an earlier one is answered seller_effect_pending and its proof is not used)');
+/** True only for an answer refuseResume or resumeRequired made. */
+export const isResumeAnswer = (error) => answers.has(error);
+
+/** Asks `check()` (optional) and `currentAuthorization()` (must return true), then `admit()`, then resolves `resume(action)`. A failed
+ * check or `admit`, and a `resume` rejection refusedBeforeRegister reports, reject as refuseResume of it; others pass through. */
+export async function runExplicitResume({ check, currentAuthorization, admit, resume }) {
+  let action;
+  try {
+    await check?.();
+    if (currentAuthorization() !== true) throw Object.assign(new Error('the lane\'s current authorization did not answer true'), { code: 'not-authorized' });
+    action = await admit();
+  } catch (error) { throw refuseResume(error); }
+  try { return await resume(action); } catch (error) { throw refusedBeforeRegister(error) ? refuseResume(error) : error; }
+}

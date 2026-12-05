@@ -93,7 +93,7 @@ async function firstProposalWorld(t, { clientPackage = false, timeoutMs } = {}) 
     return { text, status, headers: { 'content-type': 'application/json', [DACS_SELLER_HTTP_HEADER]: signed } };
   };
   const run = () => exchangeAgreement({ ...planned, buyerClaim: buyer.claim, buyerBundle,
-    agreementSignature: buyer.signBytes(Buffer.from(planned.agreementMessage)).toString('hex'), seller: client,
+    agreementSignature: buyer.signBytes(Buffer.from(planned.agreementMessage)).toString('hex'), seller: client, retainTransportIdentity: () => {},
     anchorAdapter: { anchorAgreement: () => { effects.anchors++; throw new Error('TEST anchor must not run'); },
       reconcileAgreementAnchor: () => { throw new Error('TEST anchor read must not run'); }, verifyAnchorReceipt: () => 'indeterminate' } });
   return { run, effects, faults, signedError, client, responses, proposal: () => proposal };

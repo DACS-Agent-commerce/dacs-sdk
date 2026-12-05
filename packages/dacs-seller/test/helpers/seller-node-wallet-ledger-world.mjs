@@ -25,7 +25,7 @@ const SHARED_BINDING_MEMBERS = ['network', 'chainIdentity', 'pinVersion', 'bindi
 export { JOBS };
 
 /** A SettlementEvidence anchor input for `job`, written by `claim`: a pay-dem artifact the ledger's policy admits. */
-function evidenceInputFor(claim, job = JOBS[0]) {
+export function evidenceInputFor(claim, job = JOBS[0]) {
   const request = requestFor({ artifactKind: 'SettlementEvidence', phase: 'pay-dem', job, editArtifact: artifact => { artifact.signature.signer = claim; } });
   const artifact = JSON.parse(request.content.exactStorageBytes);
   return { logicalAddress: paymentEvidenceAddress(job, 'demos-native:DEM', PAYMENT_PHASE_INDEX), artifact, writer: claim, artifactKind: 'SettlementEvidence', jobId: job,
@@ -33,6 +33,17 @@ function evidenceInputFor(claim, job = JOBS[0]) {
 }
 
 const linesOf = text => text.split('\n').filter(Boolean).map(line => JSON.parse(line));
+
+/**
+ * The seller's policy approval over the real ledger at `evidencePath`: createExactOperatorApproval in policy mode with `limits`,
+ * `inputs` (the policy's purchase source; it may be changed later, as the policy reads it at each decision) and the clock `now`,
+ * composed with composeSellerApproval, whose operator fails the test when asked. Returns `{ approve, policy }`.
+ */
+export function policyApprovalFor({ t, evidencePath, inputs, now = () => T0, limits = {} }) {
+  const policy = createExactOperatorApproval({ maxTotalOs: OPERATOR_MAX_TOTAL_OS, evidencePath, now, sellerApproval: { mode: 'policy', ...limits }, policy: inputs });
+  t.after(() => policy.stop());
+  return { approve: composeSellerApproval({ mode: 'policy', policy, manual: () => assert.fail('the operator was asked') }), policy };
+}
 
 /**
  * Builds a seller Node wallet whose approval is the real policy ledger over `approvals.jsonl` in its data directory. `limits` are the
@@ -53,9 +64,7 @@ export async function ledgerWorld(t, { limits = {}, node = replayNode(), directo
     resolvePurchase: async jobId => { if (state.purchaseError) throw state.purchaseError; return state.purchase && { jobId, ...state.purchase }; } };
 
   const openApproval = () => {
-    const policy = createExactOperatorApproval({ maxTotalOs: OPERATOR_MAX_TOTAL_OS, evidencePath, now: () => state.now, sellerApproval: { mode: 'policy', ...limits }, policy: policyInputs });
-    t.after(() => policy.stop());
-    const approve = composeSellerApproval({ mode: 'policy', policy, manual: () => assert.fail('the operator was asked') });
+    const { approve } = policyApprovalFor({ t, evidencePath, inputs: policyInputs, now: () => state.now, limits });
     const { confirm } = approve, { retained } = approve;
     approve.confirm = (...args) => { state.confirmations.shared++; return confirm(...args); };
     // Each retained call is recorded, and runs through `faults[name](real, args)` when a test set one.

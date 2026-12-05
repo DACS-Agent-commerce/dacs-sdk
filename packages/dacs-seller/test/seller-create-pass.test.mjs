@@ -10,10 +10,12 @@ import { agreementRequest } from '../../dacs-client/test/helpers/tp1-node-fixtur
 import { T0, jsonResponse, ok, spyTransactionSignatures } from './helpers/seller-node-wallet-world.mjs';
 import { EXECUTE_STAGES, walletSessionWorld } from './helpers/seller-wallet-session-world.mjs';
 import { listingCreateRequest, pendingNode, rpc } from './helpers/listing-create-fixture.mjs';
+import { resumeSuspended } from './helpers/effect-boundary-fixture.mjs';
 
 const guard = await import('../src/kit-operation-guard.mjs');
 const { WRITE_FEE_CEILING_OS, createEffectBoundary, effectPassRemainingMs } = await import('../src/dacs/effect-boundary.mjs');
 const { createEffectHistory } = await import('../src/dacs/effect-history.mjs');
+const { createOperationSuspensions } = await import('../src/dacs/operation-suspension.mjs');
 const { createSellerCreatePass, currentAuthorizationFor } = await import('../src/devnet-demo/create-pass.mjs');
 
 const FEE_CEILING_OS = WRITE_FEE_CEILING_OS.toString();
@@ -24,6 +26,8 @@ const AUTHORITY_READS = ['getBlockByNumber', 'getNetworkInfo'];
 const OTHER_CHAIN = 'd'.repeat(64);
 const otherChain = (row) => (row.body?.params[0].message === 'getBlockByNumber'
   ? jsonResponse(ok({ number: row.body.params[0].data.blockNumber, status: 'confirmed', hash: OTHER_CHAIN, content: { previousHash: OTHER_CHAIN } })) : undefined);
+// An operation no refusal has suspended, for a control after refused passes.
+const CONTROL_OPERATION = 'demo/artifact/TEST-create-pass-control';
 const createOp = (changes = {}) => ({ operationId: 'demo/artifact/TEST-create-pass', lane: 'seller-wallet', operationClass: 'job-create', currentAuthorization: () => true, ...changes });
 const deferred = () => { let resolve; const promise = new Promise((done) => { resolve = done; }); return { promise, resolve }; };
 const settle = (promise) => promise.then((value) => ({ value }), (error) => ({ error }));
@@ -73,8 +77,9 @@ async function createWorld(t, { onSigned } = {}) {
   let switched = false;
   w.switchConnection = (on = true) => { switched = on; };
   const currentLocal = () => (switched ? { ...world.stages.local(), connectionId: 'TEST-other-connection' } : world.stages.local());
-  w.boundary = ({ clock = manualClock(), stopped = async () => false } = {}) => createEffectBoundary({ stopped, binding: world.stages.binding,
-    currentLocal, feeCeilingOs: FEE_CEILING_OS, history: createEffectHistory({ dataDirectory: world.directory }), clock });
+  w.boundary = ({ clock = manualClock(), stopped = async () => false } = {}) => createEffectBoundary({ assertLocalEffectAdmission: () => {}, stopped, binding: world.stages.binding,
+    currentLocal, feeCeilingOs: FEE_CEILING_OS, history: createEffectHistory({ dataDirectory: world.directory }), clock,
+    suspensions: createOperationSuspensions({ dataDirectory: world.directory, now: Date.now }) });
   w.runCreate = (effectBoundary, { stopped = async () => false } = {}) => createSellerCreatePass({ effectBoundary, session: w.session, stopped, feeCeilingOs: FEE_CEILING_OS,
     clock: world.options.clock }).runCreate;
   // The one resend of `signedTransaction`, as the anchor makes it, with its RPC-authentication signer counted in `w.rpcSignatures`.
@@ -179,8 +184,8 @@ async function assertCreateControl(w, runCreate, op = createOp()) {
 test('effectPassRemainingMs returns the kit pass\'s remaining milliseconds on the boundary\'s clock for the held capability of a live pass, 0 after the pass is released and for any other value, and never throws; createSellerCreatePass refuses a boundary createEffectBoundary did not make', async (t) => {
   const world = await walletSessionWorld(t);
   const clock = manualClock();
-  const boundary = createEffectBoundary({ stopped: async () => false, binding: world.stages.binding, currentLocal: world.stages.local, feeCeilingOs: FEE_CEILING_OS,
-    history: createEffectHistory({ dataDirectory: world.directory }), clock });
+  const boundary = createEffectBoundary({ assertLocalEffectAdmission: () => {}, stopped: async () => false, binding: world.stages.binding, currentLocal: world.stages.local, feeCeilingOs: FEE_CEILING_OS,
+    history: createEffectHistory({ dataDirectory: world.directory }), clock, suspensions: createOperationSuspensions({ dataDirectory: world.directory, now: Date.now }) });
   const op = { operationId: 'TEST-window', lane: 'seller-wallet', kind: 'seller-create', paidWrite: false, pinVersion: world.stages.binding.profile.pinVersion };
   let kept;
   await boundary.withFence(op, (held) => {
@@ -253,7 +258,8 @@ test('with the guard off, runCreate refuses kit_operation_guard_off for a CREATE
   }
   assert.equal(recoveries, 0, 'no RPC-authentication signature');
   guard.setKitOperationGuardForTest('testnet-tp1');
-  await assertCreateControl(w, runCreate);
+  // The guard-off refusals suspended their operation, so the control runs another.
+  await assertCreateControl(w, runCreate, createOp({ operationId: CONTROL_OPERATION }));
 });
 
 test('runCreate runs the kit boundary\'s pre-checks before any session pass: guard off, a stop, a stop check that throws, stalls or answers a non-boolean, a debit above the ceiling, a missing or changed approval hold, a stale binding and a malformed operation each refuse with the boundary\'s code and the work is never called', async (t) => {
@@ -287,7 +293,8 @@ test('runCreate runs the kit boundary\'s pre-checks before any session pass: gua
     assert.equal(w.passes.length, 0, `${label}: no session pass`);
     assertRefusedBeforeWork(w, work, reads, label);
   }
-  await assertCreateControl(w, w.runCreate(w.boundary()));
+  // The stop and guard refusals suspended their operation, so the control runs another.
+  await assertCreateControl(w, w.runCreate(w.boundary()), createOp({ operationId: CONTROL_OPERATION }));
 });
 
 test('runCreate keeps the kit fence across the wallet request: a connection changed without the fence while the seller lane\'s signer is awaited leaves the CREATE signed and held with zero transmissions, and a fenced replacement waits until runCreate releases', async (t) => {
@@ -529,8 +536,8 @@ const refusedRecords = (sellerClaim) => [
 ];
 // A copy of the stages' real binding that carries `record`'s digest: bindTp1Profile never made it.
 const forgedBinding = (binding, record) => ({ ...structuredClone(binding), recordDigest: sha256Hex(canonicalize(record)) });
-const boundaryOver = (world, binding) => createEffectBoundary({ stopped: async () => false, binding, currentLocal: world.stages.local, feeCeilingOs: FEE_CEILING_OS,
-  history: createEffectHistory({ dataDirectory: world.directory }), clock: manualClock() });
+const boundaryOver = (world, binding) => createEffectBoundary({ assertLocalEffectAdmission: () => {}, stopped: async () => false, binding, currentLocal: world.stages.local, feeCeilingOs: FEE_CEILING_OS,
+  history: createEffectHistory({ dataDirectory: world.directory }), clock: manualClock(), suspensions: createOperationSuspensions({ dataDirectory: world.directory, now: Date.now }) });
 
 test('bindTp1Profile refuses a mainnet-labelled record with tp1_identity_record_invalid, a self-approved record with tp1_identity_unapproved and an approved record whose chain identity is refused with tp1_identity_refused, each before its authority reader is called, so no binding exists', async (t) => {
   const world = await walletSessionWorld(t);
@@ -549,7 +556,7 @@ test('the production port\'s finalize refuses a binding forged from each of the 
     const world = await walletSessionWorld(t, { countAuthority: true });
     const binding = forgedBinding(world.stages.binding, record), calls = world.node.calls.length;
     world.authorityReads = 0;
-    await assert.rejects(world.port.finalize({ binding, effectBoundary: boundaryOver(world, binding), stopped: async () => false, feeCeilingOs: FEE_CEILING_OS,
+    await assert.rejects(world.port.finalize({ binding, effectBoundary: boundaryOver(world, binding), stopped: async () => false, assertLocalEffectAdmission: () => {}, feeCeilingOs: FEE_CEILING_OS,
       stateLock: world.lock, dataDirectory: world.directory }), { code: 'tp1_binding_required' }, label);
     assert.deepEqual({ reads: world.authorityReads, nodeCalls: world.node.calls.length - calls, keyLoads: world.keyLoads, journals: world.issuanceJournals(), signatures: signatures.length },
       { reads: 0, nodeCalls: 0, keyLoads: 0, journals: [], signatures: 0 }, label);
@@ -594,6 +601,8 @@ test('inside runCreate\'s recovery pass the RPC-authentication signature shares 
   w.zero();
   refusedBeforeSignature('a stop', await runCreate(recoveryOp, work), work);
   stop = false;
+  // The stop suspended the recovery operation; an explicit resume clears it for the cases below.
+  await resumeSuspended(createOperationSuspensions({ dataDirectory: w.world.directory, now: Date.now }), recoveryOp.operationId);
 
   const events = [];
   let other;

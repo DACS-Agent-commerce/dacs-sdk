@@ -23,6 +23,39 @@ async function fixture(t,resolvePurchase=()=>null,{limits={},ledgerRetryMs}={}){
  return {p:policyFor(),policyFor,evidencePath,settings,read:async()=>parsePolicyLedger(await readFile(evidencePath,'utf8'))};
 }
 
+for(const held of [false,true])test(`restart settles included policy approvals once and keeps unreadable inclusion held (${held})`,async t=>{
+ const f=await fixture(t,held?unpaid:purchase),r=requestFor({artifactKind:held?'FinalityCommitmentRecord':'Deliverable'});
+ const a=composeSellerApproval({mode:'policy',policy:f.p,manual:()=>true});
+ assert.equal(await a(r),true);
+ const restarted=f.policyFor(),again=composeSellerApproval({mode:'policy',policy:restarted,manual:()=>true});
+ for(const included of [async()=>false,async()=>{throw new Error('TEST inclusion unavailable');}]){
+  assert.equal((await restarted.reconcile(included)).held.length,1);
+  assert.equal((await f.read()).rows.find(row=>row.signAuthorized).outcome,null);
+ }
+ let reads=0;
+ const included=async request=>{reads++;assert.deepEqual(request,r);return true;};
+ await Promise.all([again.reconcile(included),again.reconcile(included)]);
+ assert.equal(reads,1,'only the first fresh ledger read needs inclusion');
+ const ledger=await f.read(),row=ledger.rows.find(entry=>entry.signAuthorized);
+ assert.equal(row.outcome,'spent');
+ assert.equal(heldPolicyBudget(ledger.rows,T0).writes,1);
+ assert.equal(heldPolicyBudget(ledger.rows,T0+3_600_001).writes,0);
+ const completions=(await readFile(f.evidencePath,'utf8')).trim().split('\n').map(JSON.parse).filter(line=>line.outcome==='spent');
+ assert.equal(completions.length,1);
+ if(held)assert.equal(completions[0].attemptId,row.attemptId);
+});
+
+test('resume reconciliation settles an included approval still owned by the current process and leaves uncertain ones held',async t=>{
+ const f=await fixture(t,purchase),r=requestFor();
+ assert.equal(await f.p.prepare(r),true);
+ await f.p.reconcile(async()=>false);
+ assert.equal((await f.read()).rows.find(row=>row.signAuthorized).outcome,null);
+ await f.p.reconcile(async()=>true);
+ assert.equal((await f.read()).rows.find(row=>row.signAuthorized).outcome,'spent');
+ await f.p.settle(r,'spent');
+ assert.equal((await readFile(f.evidencePath,'utf8')).split('\n').filter(line=>line.includes('"outcome":"spent"')).length,1);
+});
+
 test('C-1 real asynchronous seller resolver completes a manually approved unknown Vet',async t=>{
  const f=await fixture(t,sellerRecordsPurchaseResolver({sessionOf:()=>null}));let prompts=0;
  const a=composeSellerApproval({mode:'policy',policy:f.p,manual:()=>{prompts++;return true;}}),r=requestFor({artifactKind:'CompositeVerificationRecord'});
@@ -295,7 +328,8 @@ for(const [label,end] of [['stop ends the wait',async(f,a,pending)=>{await f.p.s
 test('D-5 a second composer on the same ledger is not asked to approve a copy with open sign authority',async t=>{
  const f=await fixture(t,purchase,OVER_CAP),r=payDem();let prompts=0;const manual=()=>{prompts++;return true;};
  assert.equal(await composeSellerApproval({mode:'policy',policy:f.p,manual})(r),true);assert.equal(prompts,1);
- assert.equal(await composeSellerApproval({mode:'policy',policy:f.policyFor(),manual})(structuredClone(r)),false);
+ // The open sign line is contention the caller may ask again, never a refusal of these bytes.
+ await assert.rejects(composeSellerApproval({mode:'policy',policy:f.policyFor(),manual})(structuredClone(r)),error=>error.code==='approval_refused'&&error.reason==='sign-authorization-open');
  assert.equal(prompts,1);assert.equal((await f.read()).rows.filter(row=>row.signAuthorized).length,1);
 });
 test('(a) two held copies of one write: only the first manual answer gets sign authority',async t=>{
@@ -320,10 +354,32 @@ test('(c) payment not observed is final: it is never offered for manual approval
 test('D-6 confirm after a Listing or manual-mode approval is false and writes nothing',async t=>{
  const f=await fixture(t),listing=requestFor();listing.content.artifactKind='Listing';
  for(const [mode,r] of [['policy',listing],['manual',requestFor()]]){
-  const a=composeSellerApproval({mode,policy:f.p,manual:()=>true});
+  const a=composeSellerApproval({mode,policy:f.p,manual:Object.assign(()=>true,{approvedCreateRequests:async()=>[]})});
   assert.equal(await a(r),true);assert.equal(await a.confirm(confirmationFor(r)),false);
  }
  await assert.rejects(readFile(f.evidencePath),{code:'ENOENT'});
+});
+const listingRequest=()=>{const r=requestFor({artifactKind:'CompositeVerificationRecord'});r.content.artifactKind='Listing';r.content.jobId='listing:TEST-listing';return r;};
+const composedWithRecordingManual=async t=>{
+ const f=await fixture(t),dir=await mkdtemp(join(tmpdir(),'TEST-approval-manual-'));t.after(()=>rm(dir,{recursive:true,force:true}));
+ const manual=createExactOperatorApproval({...f.settings,evidencePath:join(dir,'manual-ledger'),sellerApproval:{mode:'manual'},authorize:()=>true});
+ t.after(()=>manual.stop());
+ return {f,approve:composeSellerApproval({mode:'policy',policy:f.p,manual}),scope:{seller,address,sourceBinding}};
+};
+test('in policy mode the recorded approvals include the Listing the manual approval answered, which the policy never records',async t=>{
+ const{f,approve,scope}=await composedWithRecordingManual(t),r=listingRequest();
+ assert.equal(await approve(r),true);
+ assert.deepEqual((await approve.approvedCreateRequests(scope)).map(row=>row.request),[r]);
+ await assert.rejects(readFile(f.evidencePath),{code:'ENOENT'},'the policy ledger holds nothing for a Listing');
+});
+test('in policy mode a Listing whose manual approval keeps no record of its answers is refused before it is asked, and another write still asks it',async t=>{
+ const f=await fixture(t);let prompts=0;
+ const a=composeSellerApproval({mode:'policy',policy:f.p,manual:()=>{prompts++;return true;}});
+ await assert.rejects(a(listingRequest()),error=>error.code==='approval_refused'&&error.reason==='listing-answer-not-recorded');
+ assert.equal(prompts,0);
+ await assert.rejects(readFile(f.evidencePath),{code:'ENOENT'},'the refusal wrote nothing');
+ assert.equal(await a(requestFor({artifactKind:'CompositeVerificationRecord'})),true,'a write the policy holds needs no manual record');
+ assert.equal(prompts,1);
 });
 test('a shutdown that ends a held manual answer releases the attempt and keeps the closing error',async t=>{
  const f=await fixture(t),closing=Object.assign(new Error('TEST closing'),{code:'operator_closing'});

@@ -6,14 +6,21 @@
 import { createHash } from 'node:crypto';
 import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
 import { WireError, assertTp1Binding } from '@kynesyslabs/dacs/wire';
+import { HOST_CLOSED } from '../host-effect-gate.mjs';
 import { assertKitOperationAdmitted } from '../kit-operation-guard.mjs';
+import { sellerDiagnostic } from '../seller-diagnostics.mjs';
+import { MAX_SUSPENSION_RECORDS, SUSPENSION_CAUSES, isOperationId, resumeHashOf } from './operation-suspension.mjs';
 
 // Monotonic window in milliseconds: one for the reads of EB1 to EB4, one that starts when the fence is acquired and covers the reads of EB5r to EB8f, and one that starts when each call to a signer passed to signPass or pass, or to the transport, is made. The inner signer of signerFor is not cut off by it.
 const EFFECT_READ_DEADLINE_MS = 10000;
 // Longest wait for the actor fence, in milliseconds.
 const EFFECT_FENCE_TIMEOUT_MS = 10000;
 const MAX_SIGNED_BYTES = 262144;
-const MAX_OPERATION_ID_LENGTH = 256;
+// Stops seen without the fence that may wait to be recorded, the cause-chain depth searched for a stop, and the other ids a pass may consult.
+const MAX_PENDING_STOPS = 256, MAX_STOP_CAUSE_DEPTH = 4, MAX_SUSPENSION_OF = 2;
+const OPERATION_SUSPENDED = 'operation_suspended';
+// The consult's answer for an operation it refuses (suspended, full or unreadable).
+const REFUSED = Symbol('refused');
 const MAX_CAUSE_MESSAGE_LENGTH = 256;
 const UNDESCRIBABLE_CAUSE_MESSAGE = 'the thrown value has no string form';
 const STAGES = ['dispatch', 'confirm', 'broadcast'];
@@ -58,12 +65,22 @@ const passWindows = new WeakMap();
 /**
  * The private context of a seller job pass: its class ('job-create', 'payment-evidence' or 'job-resume')
  * and `currentAuthorization()`, a synchronous check of settlement credit, job ownership and the validated
- * revision that returns true or throws its cause. A job pass without a usable check refuses. Throws
- * TypeError for an unknown class. Composition code only: the boundary refuses any other object.
+ * revision that returns true or throws its cause. A job pass without a usable check refuses. A 'job-resume'
+ * context may also carry an explicit resume `{ operationId, requestHash | retainedHash, acknowledged }`: the
+ * suspended operation it names (the boundary's id rule), exactly one hash (resumeHashOf: a buyer's request hash or
+ * the retained CREATE's hash) and `acknowledged(answer)`, which must return true for what the pass's work resolved
+ * with before that operation's suspension is cleared. Throws TypeError for an unknown class or any other resume.
+ * Composition code only: the boundary refuses any other object.
  */
-export function jobPassContext(operationClass, currentAuthorization) {
+export function jobPassContext(operationClass, currentAuthorization, resume = null) {
   if (!JOB_OPERATION_CLASSES.includes(operationClass)) throw new TypeError(`operationClass must be one of ${JOB_OPERATION_CLASSES.join(', ')}`);
-  return brand({ operationClass, currentAuthorization });
+  if (resume === null) return brand({ operationClass, currentAuthorization });
+  if (operationClass !== 'job-resume') throw new TypeError('only a job-resume pass carries an explicit resume');
+  const hash = resumeHashOf(resume);
+  if (hash === null || !isOperationId(resume.operationId) || typeof resume.acknowledged !== 'function') {
+    throw new TypeError('a resume is { operationId, exactly one of requestHash and retainedHash in 64 lower-case hex, acknowledged: function }');
+  }
+  return brand({ operationClass, currentAuthorization, operationId: resume.operationId, ...hash, acknowledged: resume.acknowledged });
 }
 
 function assertCurrentAuthorization({ operationClass, currentAuthorization }) {
@@ -88,7 +105,7 @@ function within(clock, deadline, work) {
   });
 }
 
-// FIFO actor fence. A waiter that timed out leaves the queue, so a release can never grant it.
+// FIFO actor fence. A waiter that timed out leaves the queue, so a release can never grant it; one that waits Infinity never times out.
 function createFence(clock) {
   let holder = null;
   const waiting = [];
@@ -105,9 +122,9 @@ function createFence(clock) {
     }
   };
   return {
-    acquire: () => new Promise((resolve, reject) => {
-      const waiter = { token: Object.freeze({}), resolve, reject, deadline: clock.now() + EFFECT_FENCE_TIMEOUT_MS, cancel: () => {} };
-      waiter.cancel = clock.after(EFFECT_FENCE_TIMEOUT_MS, () => {
+    acquire: (waitMs = EFFECT_FENCE_TIMEOUT_MS) => new Promise((resolve, reject) => {
+      const waiter = { token: Object.freeze({}), resolve, reject, deadline: clock.now() + waitMs, cancel: () => {} };
+      if (waitMs !== Infinity) waiter.cancel = clock.after(waitMs, () => {
         waiting.splice(waiting.indexOf(waiter), 1);
         reject(refuse('tp1_fence_timeout', undefined, timeoutCause(EFFECT_FENCE_TIMEOUT_MS)));
       });
@@ -122,7 +139,9 @@ function createFence(clock) {
 function checkOperation(op) {
   const malformed = (field) => refuse('eb_operation_invalid', `${field} is missing or malformed`);
   if (op === null || typeof op !== 'object') throw malformed('op');
-  if (typeof op.operationId !== 'string' || op.operationId === '' || op.operationId.length > MAX_OPERATION_ID_LENGTH) throw malformed('operationId');
+  if (!isOperationId(op.operationId)) throw malformed('operationId');
+  if (op.suspensionOf !== undefined && !(Array.isArray(op.suspensionOf) && op.suspensionOf.length > 0 && op.suspensionOf.length <= MAX_SUSPENSION_OF
+    && op.suspensionOf.every(isOperationId))) throw malformed('suspensionOf');
   if (typeof op.lane !== 'string' || op.lane === '') throw malformed('lane');
   if (!Object.hasOwn(KINDS, op.kind)) throw malformed('kind');
   if (typeof op.paidWrite !== 'boolean') throw malformed('paidWrite');
@@ -139,15 +158,24 @@ function assertStage(stage) {
 }
 
 /**
- * Builds the kit's effect boundary over `{ stopped, binding, currentLocal, feeCeilingOs, history, clock }`:
+ * Builds the kit's effect boundary over `{ stopped, binding, currentLocal, assertLocalEffectAdmission, feeCeilingOs, history, clock, suspensions }`:
  * `stopped()` the required stop check (boolean or promise of one), `binding` from bindTp1Profile,
- * `currentLocal()` the actor's connection, `feeCeilingOs` the per-write ceiling in OS (decimal string or
+ * `currentLocal()` the actor's connection, `assertLocalEffectAdmission()` the host's required synchronous admission (it throws to refuse,
+ * unchanged; called around every stop check's await and with no await before every signer and transport call), `feeCeilingOs` the per-write ceiling in OS (decimal string or
  * bigint; null refuses paid writes with fee_ceiling_required), `history` a createEffectHistory(), `clock`
  * `{ now(), after(ms, callback) -> cancel }` on a monotonic source. The kit guard is read at every check.
  * Throws TypeError for a missing or malformed input. An `op` is `{ operationId, lane, kind, paidWrite,
- * debitOs, approvalRef, k1Rev, pinVersion }`: `kind` is 'native-transaction' (never sent twice in a
+ * debitOs, approvalRef, k1Rev, pinVersion, suspensionOf }`: `kind` is 'native-transaction' (never sent twice in a
  * stage), 'seller-create' or 'wire-request' (retained bytes may be sent again by a new pass);
  * `approvalRef` null or `{ revision() }` (null once the hold is gone); `k1Rev` null or `{ expected, current() }`.
+ * `suspensions` is a createOperationSuspensions(); `suspensionOf` is absent or one or two other operation ids.
+ * A stop refusal (SUSPENSION_CAUSES; a stop-check timeout only at EB2) that a pass observes is recorded under the fence as the
+ * operation's suspension before the refusal leaves, or logged once as `seller-suspension:` on stderr when it cannot be. Each
+ * `withFence` pass refuses `seller_stopped` (503, cause 'operation_suspended') while its operation or a `suspensionOf` id is
+ * suspended, at its lane's bound or unreadable. The one exception is a pass whose jobPassContext resume names its own suspended
+ * operation: it runs its full pass, and once its work resolves with an answer the context's `acknowledged` returns true for, the
+ * suspension it read under the fence is cleared by compare-and-set before the fence is released. A lost or failed clear keeps the
+ * suspension, is logged once as `seller-suspension:` (seller_suspension_resume_lost), and the pass's answer stands.
  * Every method rejects (`signerFor` throws) with a WireError naming K0's refusal code, keeping its cause; a
  * callback's own error (a signer, a transport, `currentAuthorization`) is passed through unchanged. A signer
  * given to `signPass` or `pass`, or a transport, that has not answered 10,000 ms after it was called refuses
@@ -168,12 +196,20 @@ function assertStage(stage) {
  *   when `op` already has an `observed` record of the transmission with the same result it returns that record
  *   (`created: false`) instead of adding another.
  * - `replaceConnection(replace, capability)` replaces the connection under the fence and bumps `connectionGeneration()`.
+ * - `recordFinalStop(held, error)` records a stop the pass's own final stop check refused with, then rethrows `error`.
+ * - `recordClientStop(held, error)` records a stop on the cause chain of a request the client wallet refused inside the pass,
+ *   and resolves without changing the wallet's answer.
+ * - `recordStoppedBeforePass({ operationId, cause })` queues the suspension of an operation whose pass a caller did not start
+ *   because it saw a stop (`cause`, one of SUSPENSION_CAUSES) first: it is written at EB1 under the fence once the fence is
+ *   free, or logged once when the pending stops are at their bound. A graceful close (the shutdown flag, no KILL) records nothing.
+ *   Returns nothing and starts no pass. Throws `eb_operation_invalid` for an operation id or cause the boundary refuses.
  */
-export function createEffectBoundary({ stopped, binding, currentLocal, feeCeilingOs = null, history, clock }) {
-  for (const [name, value] of Object.entries({ stopped, currentLocal })) if (typeof value !== 'function') throw new TypeError(`${name} must be a function`);
+export function createEffectBoundary({ stopped, binding, currentLocal, assertLocalEffectAdmission, feeCeilingOs = null, history, clock, suspensions }) {
+  for (const [name, value] of Object.entries({ stopped, currentLocal, assertLocalEffectAdmission })) if (typeof value !== 'function') throw new TypeError(`${name} must be a function`);
   if (binding?.profile?.pinVersion === undefined || typeof binding.localDigest !== 'string') throw new TypeError('binding must come from bindTp1Profile');
   if (typeof history?.read !== 'function' || typeof history?.append !== 'function') throw new TypeError('history must be a createEffectHistory()');
   if (typeof clock?.now !== 'function' || typeof clock?.after !== 'function') throw new TypeError('clock must have now() and after()');
+  if (!['latest', 'suspend', 'resumeIfLatest'].every((name) => typeof suspensions?.[name] === 'function')) throw new TypeError('suspensions must be a createOperationSuspensions()');
   const ceiling = feeCeilingOs === null ? null : parseOs(feeCeilingOs);
   if (feeCeilingOs !== null && ceiling === null) throw new TypeError('feeCeilingOs must be a non-negative integer in OS');
   const fence = createFence(clock);
@@ -189,9 +225,12 @@ export function createEffectBoundary({ stopped, binding, currentLocal, feeCeilin
     try { return currentLocal(); } catch (cause) { throw connectionUnreadable(cause); }
   };
 
+  // The local admission runs before the stop check and again once its answer or timeout arrives, outside stop_check_failed.
   async function checkNotStopped(deadline) {
+    assertLocalEffectAdmission();
     let outcome;
     try { outcome = await within(clock, deadline, stopped); } catch (cause) { throw refuse('stop_check_failed', undefined, cause, NOT_STOPPED_STATUS); }
+    assertLocalEffectAdmission();
     if (outcome.timedOut) throw refuse('stop_check_timeout', undefined, timeoutCause(EFFECT_READ_DEADLINE_MS), NOT_STOPPED_STATUS);
     if (typeof outcome.value !== 'boolean') throw refuse('stop_check_invalid', `the stop check answered ${typeof outcome.value}`, undefined, NOT_STOPPED_STATUS);
     if (outcome.value) throw refuse('seller_stopped', undefined, undefined, NOT_STOPPED_STATUS);
@@ -222,6 +261,111 @@ export function createEffectBoundary({ stopped, binding, currentLocal, feeCeilin
     const done = () => { sendInFlight = false; };
     answer.then(done, done);
   };
+
+  // Stop observations: each error object is handled once; a stop seen without the fence stays pending until it is written under it.
+  const handledStops = new WeakSet(), pendingStops = new Map();
+  const logUnrecorded = (boundary, stopCause) => process.stderr.write(`seller-suspension: ${JSON.stringify(sellerDiagnostic('seller_suspension_unrecorded', { boundary, stopCause }))}\n`);
+
+  // The stop code on `error`'s cause chain to record for `op` at `boundary`, or null: none, the consult's own refusal, a timeout
+  // of a check whose window other work had spent (all but EB2), an id the boundary refuses, or an error already handled.
+  // A refusal that carries the host's graceful-close reason records no suspension. Nor does a stop answered by the check that
+  // `stopped.shutdownOnly()` calls a graceful close (the shutdown flag, no KILL), whichever way it is observed; a failed, timed-out
+  // or invalid check, or a guard switched off, is recorded.
+  const gracefulClose = (code) => ['seller_stopped', 'writes_stopped'].includes(code) && stopped.shutdownOnly?.() === true;
+  function observedStop(op, boundary, error) {
+    const chain = [];
+    for (let link = error; link !== null && typeof link === 'object' && chain.length < MAX_STOP_CAUSE_DEPTH; link = link.cause) chain.push(link);
+    const stop = chain.find((link) => SUSPENSION_CAUSES.includes(link.code));
+    if (stop === undefined || chain.some((link) => Object.hasOwn(link, 'reason') && link.reason === HOST_CLOSED)
+      || chain.some((link) => handledStops.has(link)) || !isOperationId(op?.operationId)
+      || stop.cause === OPERATION_SUSPENDED || (stop.code === 'stop_check_timeout' && boundary !== 'EB2')) return null;
+    if (gracefulClose(stop.code)) return null;
+    for (const link of chain) handledStops.add(link);
+    return stop.code;
+  }
+
+  // Writes a pending stop under the fence the caller holds; a failed write keeps the entry, logs once and rejects.
+  async function writePending(operationId, entry) {
+    try { await suspensions.suspend({ operationId, cause: entry.cause, boundary: entry.boundary }); } catch (error) {
+      if (!entry.logged) { entry.logged = true; logUnrecorded(entry.boundary, entry.cause); }
+      throw error;
+    }
+    if (pendingStops.get(operationId) === entry) pendingStops.delete(operationId);
+  }
+
+  // Adds the operation's pending stop, or shares the one it has, and starts a drain unless one is running: it takes the fence
+  // with no wait bound, in turn with the passes, and writes the entry; it never rejects. Logs at once and returns null at the bound.
+  function queuePendingStop({ operationId, cause, boundary }) {
+    let entry = pendingStops.get(operationId);
+    if (entry === undefined) {
+      if (pendingStops.size >= MAX_PENDING_STOPS) { logUnrecorded(boundary, cause); return null; }
+      pendingStops.set(operationId, entry = { cause, boundary, logged: false, attempted: null });
+    }
+    entry.attempted ??= fence.acquire(Infinity).then(async (token) => {
+      try { if (pendingStops.get(operationId) === entry) await writePending(operationId, entry); } catch { /* still pending: the next consult retries it */ } finally { entry.attempted = null; fence.release(token); }
+    });
+    return entry;
+  }
+
+  // EB1 and EB2 of a top-level pass, before the fence: the stop is pending at once and the refusal waits for its first write, at most the fence's wait.
+  async function noteStopBeforeFence(op, boundary, error) {
+    const cause = op?.capability === undefined ? observedStop(op, boundary, error) : null;
+    const entry = cause === null ? null : queuePendingStop({ operationId: op.operationId, cause, boundary });
+    if (entry === null) return;
+    let cancel;
+    await Promise.race([entry.attempted, new Promise((resolve) => { cancel = clock.after(EFFECT_FENCE_TIMEOUT_MS, resolve); })]);
+    cancel();
+  }
+
+  // A stop seen in a pass is written in place under the fence it holds, which is released only after the write settles. A failed
+  // write (or a pass already released) leaves the stop pending for the drain and the next consult.
+  function noteStop(op, boundary, error) {
+    const cause = observedStop(op, boundary, error), pass = passes.get(op.capability), stop = { operationId: op.operationId, cause, boundary };
+    if (cause === null) return Promise.resolve();
+    if (pass === undefined || pass.released) return Promise.resolve(void queuePendingStop(stop));
+    const write = suspensions.suspend(stop).then(() => {}, () => {
+      const entry = queuePendingStop(stop);
+      if (entry?.logged === false) { entry.logged = true; logUnrecorded(boundary, cause); }
+    });
+    pass.observing.add(write);
+    return write;
+  }
+
+  // Runs `check`; a stop it refuses with is recorded in place at `boundary` before the refusal leaves.
+  const noting = async (op, boundary, check) => { try { return await check(); } catch (refusal) { await noteStop(op, boundary, refusal); throw refusal; } };
+
+  // Before a pass's work: the pending stops of its ids are written, then none of them may be suspended, full or unreadable. The one
+  // exception is a resume context naming the pass's own operation, whose lane is readable and under its bound: the seq of that
+  // lane's suspended latest record is returned, for the clear after the pass. Otherwise resolves null.
+  async function consultSuspensions(op, context) {
+    const ids = [op.operationId, ...(op.suspensionOf ?? [])];
+    const suspendedSeq = async () => {
+      for (const id of ids) if (pendingStops.has(id)) await writePending(id, pendingStops.get(id));
+      let resumable = null;
+      for (const [index, id] of ids.entries()) {
+        const latest = await suspensions.latest(id);
+        if (latest?.seq >= MAX_SUSPENSION_RECORDS) return REFUSED;
+        if (latest?.state !== 'suspended') continue;
+        if (index > 0 || context.operationId !== op.operationId) return REFUSED;
+        resumable = latest.seq;
+      }
+      return resumable;
+    };
+    const seq = await suspendedSeq().catch(() => REFUSED);
+    if (seq === REFUSED) throw refuse('seller_stopped', undefined, OPERATION_SUSPENDED, NOT_STOPPED_STATUS);
+    return seq;
+  }
+
+  // After a resume pass's work resolved: its context's `acknowledged` must return exactly true for what the work resolved with
+  // before the suspension the consult read is cleared by compare-and-set. A lost or failed compare-and-set leaves the operation
+  // suspended and is logged once; the pass's own answer stands either way.
+  async function clearAcknowledged(op, context, of, answer) {
+    let accepted = false;
+    try { accepted = context.acknowledged(answer) === true; } catch { /* not acknowledged: nothing is cleared */ }
+    if (!accepted) return;
+    const resumed = await suspensions.resumeIfLatest({ operationId: op.operationId, of, ...resumeHashOf(context) }).catch(() => null);
+    if (resumed === null) process.stderr.write(`seller-suspension: ${JSON.stringify(sellerDiagnostic('seller_suspension_resume_lost'))}\n`);
+  }
 
   // EB3: the policy cap and the approval hold. Returns the hold's revision (null without one); a hold that is gone or has changed refuses.
   function checkFeeAndApproval(op, expectedRevision) {
@@ -255,13 +399,15 @@ export function createEffectBoundary({ stopped, binding, currentLocal, feeCeilin
     if (digest !== binding.localDigest || digest !== pass.digest || generation !== pass.generation) throw refuse('tp1_local_binding_changed', 'the connection changed during the pass');
   }
 
-  // The synchronous tail of EB5r and EB8f (approval hold, connection, K1 revision, current authorization): nothing awaits between it and the signer or the transmission.
+  // The synchronous tail of EB5r and EB8f (approval hold, connection, K1 revision, current authorization, the host's local
+  // admission): nothing awaits between it and the signer or the transmission.
   function recheckNow(pass, op) {
     assertAdmitted();
     checkApproval(op, pass.approvalRevision);
     checkLocal(pass);
     if (op.k1Rev != null && op.k1Rev.current() !== op.k1Rev.expected) throw refuse('context_admission_closed', 'the K1 revision moved');
     assertCurrentAuthorization(pass.context);
+    assertLocalEffectAdmission();
   }
 
   function livePass(capability) {
@@ -277,26 +423,37 @@ export function createEffectBoundary({ stopped, binding, currentLocal, feeCeilin
   }
 
   // EB5: runs `work(held)` while this operation owns the fence, or reuses the owner's capability when `op` presents one. `bind` records the connection digest.
-  async function hold(op, context, work, { approvalRevision = null, bind = false } = {}) {
+  // A `consult` pass consults the suspensions first and records a stop its work rejects with. The fence is released once every stop write of the pass has settled.
+  async function hold(op, context, work, { approvalRevision = null, bind = false, consult = false } = {}) {
     if (op.capability !== undefined) { ownedPass(op); return work(op); }
     const token = await fence.acquire();
-    const pass = { operationId: op.operationId, lane: op.lane, generation, digest: null, approvalRevision, context, deadline: newWindow(), released: false, sealed: null };
+    const pass = { operationId: op.operationId, lane: op.lane, generation, digest: null, approvalRevision, context, deadline: newWindow(), released: false, sealed: null, observing: new Set() };
     passes.set(token, pass);
     passWindows.set(token, () => (pass.released ? 0 : pass.deadline - clock.now()));
     try {
+      const resumeOf = consult ? await consultSuspensions(op, context) : null;
       if (bind) pass.digest = localDigest();
-      return await work(Object.freeze({ ...op, capability: token }));
-    } finally { pass.released = true; fence.release(token); }
+      const held = Object.freeze({ ...op, capability: token });
+      const answer = await (consult ? noting(held, 'EB5r', () => work(held)) : work(held));
+      if (resumeOf !== null) await clearAcknowledged(op, context, resumeOf, answer);
+      return answer;
+    } finally {
+      while (pass.observing.size > 0) { const writes = [...pass.observing]; pass.observing.clear(); await Promise.allSettled(writes); }
+      pass.released = true; fence.release(token);
+    }
   }
 
   async function withFence(op, work, { context = PLAIN_CONTEXT } = {}) {
-    assertAdmitted();
+    try { assertAdmitted(); } catch (refusal) { await noteStopBeforeFence(op, 'EB1', refusal); throw refusal; }
     checkOperation(op);
     checkOperationPin(op, binding.profile.pinVersion);
     if (!contexts.has(context)) throw refuse('eb_context_invalid', 'the pass context did not come from jobPassContext');
     if (op.capability !== undefined) { ownedPass(op); return work(op); }
-    const approvalRevision = await preChecks(op, newWindow());
-    return hold(op, context, work, { approvalRevision, bind: true });
+    const approvalRevision = await preChecks(op, newWindow()).catch(async (refusal) => {
+      await noteStopBeforeFence(op, refusal?.code === 'kit_operation_guard_off' ? 'EB1' : 'EB2', refusal);
+      throw refusal;
+    });
+    return hold(op, context, work, { approvalRevision, bind: true, consult: true });
   }
 
   function assertLanePin(records) {
@@ -320,11 +477,11 @@ export function createEffectBoundary({ stopped, binding, currentLocal, feeCeilin
     const records = await history.read(op.lane);
     assertLanePin(records);
     const retained = retainedSigned(records, op);
-    await preChecks(op, deadline, pass.approvalRevision);
-    await checkNotStopped(deadline);
-    recheckNow(pass, op);
-    const produced = retained === null ? innerSign() : null;
-    const signed = retained?.bytes ?? await answerWithinWindow(newWindow(), produced, 'eb_sign_timeout');
+    await noting(op, 'EB5r', async () => { await preChecks(op, deadline, pass.approvalRevision); await checkNotStopped(deadline); });
+    let produced;
+    // The synchronous tail and the signer's call run with nothing awaited between them.
+    try { recheckNow(pass, op); produced = retained === null ? innerSign() : null; } catch (refusal) { await noteStop(op, 'EB5r', refusal); throw refusal; }
+    const signed = retained?.bytes ?? await noting(op, 'EB5r', () => answerWithinWindow(newWindow(), produced, 'eb_sign_timeout'));
     if (!(signed instanceof Uint8Array) || signed.length === 0 || signed.length > MAX_SIGNED_BYTES) throw refuse('eb_signed_bytes_invalid', `the signer must return 1 to ${MAX_SIGNED_BYTES} bytes`);
     // The pass keeps its own copy: the signer may still hold the array it returned, and the hash, the record and every transmission must use the same bytes.
     const bytes = Uint8Array.from(signed);
@@ -339,7 +496,11 @@ export function createEffectBoundary({ stopped, binding, currentLocal, feeCeilin
       await checkBinding(deadline);
       checkApproval(op, pass.approvalRevision);
       checkLocal(pass);
+      // The last check before the signature is returned, after the binding read's await.
+      assertLocalEffectAdmission();
     } catch (refusal) {
+      // Recorded before the signed-held append, whose own failure would hide the stop behind an I/O cause.
+      await noteStop(op, 'EB5r', refusal);
       await history.append(op.lane, { state: 'signed-held', ...base(op, artifactHash), cause: describeCause(refusal) })
         .catch((cause) => { throw refuse('eb_persist_failed', `the signed-held record for ${refusal.code} could not be written`, cause); });
       throw refusal;
@@ -369,14 +530,16 @@ export function createEffectBoundary({ stopped, binding, currentLocal, feeCeilin
       await checkNotStopped(pass.deadline);
       recheckNow(pass, op);
     } catch (refusal) {
+      // The suspension follows the withheld record, and is recorded even when that record cannot be written.
       await history.append(op.lane, { state: `${stage}-withheld`, ...base(op, artifactHash), of, cause: describeCause(refusal) })
-        .catch((cause) => { throw refuse('eb_persist_failed', `the ${stage}-withheld record for ${refusal.code} could not be written`, cause); });
+        .catch((cause) => { throw refuse('eb_persist_failed', `the ${stage}-withheld record for ${refusal.code} could not be written`, cause); }).finally(() => noteStop(op, 'EB8f', refusal));
       throw refusal;
     }
     // Whether this artifact's earlier transmission was already acknowledged, so that this send is a readback of it.
     const acknowledged = records.some((record) => record.artifactHash === artifactHash && record.state === `${stage}-acknowledged`);
     let answer;
     try { answer = await answerWithinWindow(newWindow(), innerSend(Uint8Array.from(bytes), { acknowledged }), 'eb_send_timeout', holdSendUntilSettled); } catch (error) {
+      await noteStop(op, 'EB8f', error);
       // A missing record leaves `-started`, which already means "possibly sent", so the send's own error is what the caller gets.
       await history.append(op.lane, { state: `${stage}-unknown`, ...base(op, artifactHash), of, cause: describeCause(error) }).catch(() => {});
       throw error;
@@ -398,16 +561,36 @@ export function createEffectBoundary({ stopped, binding, currentLocal, feeCeilin
         claim: inner.claim,
         async sign(bytes) {
           if (sendInFlight) throw refuse('eb_send_in_flight', 'an earlier send that timed out has not finished');
-          await checkNotStopped(pass.deadline);
-          ownedPass(op);
-          recheckNow(pass, op);
-          return inner.sign(bytes);
+          return noting(op, 'EB5r', async () => {
+            await checkNotStopped(pass.deadline);
+            ownedPass(op);
+            recheckNow(pass, op);
+            return inner.sign(bytes);
+          });
         },
       });
     },
     async refresh(op) {
       const pass = ownedPass(op);
-      await preChecks(op, pass.deadline, pass.approvalRevision);
+      // The pass keeps the fence until this settles, even when a caller with its own deadline stops waiting for it.
+      const refreshed = noting(op, 'EB5r', () => preChecks(op, pass.deadline, pass.approvalRevision));
+      pass.observing.add(refreshed.catch(() => {}));
+      await refreshed;
+    },
+    async recordFinalStop(op, error) {
+      ownedPass(op);
+      await noteStop(op, 'EB5r', error);
+      throw error;
+    },
+    async recordClientStop(op, error) {
+      ownedPass(op);
+      await noteStop(op, 'EB5r', error);
+    },
+    recordStoppedBeforePass({ operationId, cause } = {}) {
+      if (!isOperationId(operationId)) throw refuse('eb_operation_invalid', 'operationId is missing or malformed');
+      if (!SUSPENSION_CAUSES.includes(cause)) throw refuse('eb_operation_invalid', `cause must be one of ${SUSPENSION_CAUSES.join(', ')}`);
+      if (gracefulClose(cause)) return;
+      queuePendingStop({ operationId, cause, boundary: 'EB1' });
     },
     checkNow(op) {
       recheckNow(ownedPass(op), op);

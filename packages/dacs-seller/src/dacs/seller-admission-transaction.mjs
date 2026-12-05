@@ -122,7 +122,8 @@ function contextOutcomeClass(row, outcome) {
  * after visiting every row when it could not record one. A periodic sweep called while one runs answers that one; a startup sweep rejects with
  * TypeError while a begin is live or a sweep runs, and a periodic one leaves a live begin's intent alone. Direct admissions are fenced after
  * five minutes from acceptance; only fresh no-effect evidence permits abort and release. `cleanupPending()` is true while a row is
- * compensating, or holds a pending release, a pending policy call or a cleanup cause. `fitsNewPurchase()` is whether a new purchase's whole
+ * compensating, or holds a pending release, a pending policy call or a cleanup cause. `readinessCleanupPending()`, the host readiness's read,
+ * is the same except that a running row whose job lease is held does not count for its cause alone. `fitsNewPurchase()` is whether a new purchase's whole
  * allotment fits, after the slot retirement admission runs first. `admissionRecord(jobId)` is the frozen read-only projection, or null.
  * Throws TypeError for an unusable option; operations reject with a SellerTransportError (guard errors keep their own class) that keeps its cause.
  */
@@ -133,6 +134,8 @@ export function createContextAdmissionTransaction({ store, policy, capacity, eff
     throw new TypeError('admission needs the store, its purchase capacity, policy, evidence, completion, clock, readiness, stop and deadline ports');
   }
   const mutexes = new Map(), leases = new WeakMap(), acceptanceHooks = [];
+  // The jobs whose effect lease is acquired and not yet released.
+  const heldJobs = new Set();
   // The live-begin owners: the one `begin` per job between D2's commit and the end of its D3/D4 work, late policy settlement and failure
   // recording included. Closure-private: P09bb's sweep reads `ownedIntent` from inside this closure, and no age or lease stands in for it.
   const liveBegins = new Map();
@@ -174,10 +177,11 @@ export function createContextAdmissionTransaction({ store, policy, capacity, eff
       mutexes.set(jobId, tail);
       void tail.then(() => { if (mutexes.get(jobId) === tail) mutexes.delete(jobId); });
       await previous;
+      heldJobs.add(jobId);
       const held = { jobId, held: true, afterRelease: [] };
       const lease = Object.freeze({ release() {
         if (!held.held) return;
-        held.held = false; open();
+        held.held = false; heldJobs.delete(jobId); open();
         for (const work of held.afterRelease.splice(0)) work();
       } });
       leases.set(lease, held);
@@ -637,6 +641,13 @@ export function createContextAdmissionTransaction({ store, policy, capacity, eff
     return db.prepare(`SELECT jobId, state, rev FROM kit_context_admissions WHERE state = 'compensating' OR ${OPEN_CLEANUP}`).all()
       .some((row) => !ownedByLiveBegin(row));
   }
+  // The host's readiness reads this instead: a running step under its held job lease is not unfinished cleanup for its cause alone
+  // (the sweep's lease wait records one), while a pending release or policy call on it, or the cause once the lease ends, still is.
+  function readinessCleanupPending() {
+    return db.prepare(`SELECT jobId, state, rev, json_extract(record, '$.cleanup.releasePending') AS releasePending, json_extract(record, '$.cleanup.holdCall') AS holdCall
+      FROM kit_context_admissions WHERE state = 'compensating' OR ${OPEN_CLEANUP}`).all()
+      .some((row) => !ownedByLiveBegin(row) && !(row.state === 'running' && heldJobs.has(row.jobId) && row.releasePending !== 1 && row.holdCall !== 'pending'));
+  }
   // Whether a new purchase's whole allotment fits now. When it does not as the store stands, and no transaction is open, the slot
   // retirement admission runs first is run here too, so the answer agrees with what admission would decide.
   function fitsNewPurchase() {
@@ -651,7 +662,7 @@ export function createContextAdmissionTransaction({ store, policy, capacity, eff
       nonce: row.nonce, presentationHash: row.presentationHash, state: row.state, rev: row.rev, admittedAt: row.admittedAt, contextOutcome: row.contextOutcome });
   }
 
-  const api = Object.freeze({ begin, reserveContext, runningCheck, jobEffectMutex, compensate, sweep, cleanupPending, fitsNewPurchase, admissionRecord,
+  const api = Object.freeze({ begin, reserveContext, runningCheck, jobEffectMutex, compensate, sweep, cleanupPending, readinessCleanupPending, fitsNewPurchase, admissionRecord,
     addAcceptanceHook(hook) {
       if (hooksSealed || typeof hook !== 'function') throw new TypeError('an acceptance hook is a synchronous function registered before the first begin');
       acceptanceHooks.push(hook);

@@ -44,6 +44,7 @@ import { normalizeDemosAddress } from './signatures.mjs';
 import { projectDiagnostic, projectDiagnosticOperation, DIAGNOSTIC_LIMITS } from './diagnostic-projection.mjs';
 import { OFFLINE_AGREEMENT_MODE, isOfflineWalletAgreement, assertAgreementPaymentHeld, buildAnchorWrite, protocolApprovalFields, protocolStageHelp, protocolView, diagnosticProtocolView, planRunningOf, createSellerRequestRecords } from './dacs/protocol-purchases.mjs';
 import { usesNativeAgreementPayment } from './dacs/native-agreement-payment-consumer.mjs';
+import { attachSource, paymentReceipts } from './dacs/purchase-completion.mjs';
 import { assertRetainedProofUnchanged, purchaseCommitment, readRetainedNativeLaneProof, sellerCommitmentWitness } from './dacs/retained-native-lane-proof.mjs';
 import { PURCHASE_LIMITS } from './purchase-limits.mjs';
 import { buyerFundingError } from './buyer-funding.mjs';
@@ -68,7 +69,8 @@ function errorText(error) {
   let text = 'chain reader failed';
   try {
     const message = typeof error === 'string' ? error : Object.getOwnPropertyDescriptor(error, 'message')?.value;
-    if (typeof message === 'string') text = message;
+    // An empty or blank message explains nothing, so it keeps the fixed text too.
+    if (typeof message === 'string' && message.slice(0, MAX_OBSERVATION_REASON_LENGTH).trim()) text = message;
   } catch { /* An unreadable message retains the fixed fallback. */ }
   return text.slice(0, MAX_OBSERVATION_REASON_LENGTH);
 }
@@ -109,6 +111,10 @@ export const OBSERVATION_LIMITS = Object.freeze({
 export const BLOCKS_PURCHASE = ['payment_handoff', 'broadcast_reported', 'payment_uncertain', 'publication_handoff'];
 // An uncertain publication no longer blocks handoff, but still reserves its old nonce.
 const SUPERSESSION_STATES = [...BLOCKS_PURCHASE, 'publication_uncertain'];
+// The native payment states protocolRecheck recovers a payment from, and the source it records for a pointer it attaches.
+const RECOVERABLE = new Set(['payment_handoff', 'payment_uncertain', 'broadcast_reported']);
+const RECOVERED_SOURCE = 'retained-native-journal';
+const recoveryUncertain = (message) => new OperationError('payment_recovery_uncertain', `the wallet's payment cannot be recovered: ${message}; nothing was written or sent`);
 const UNPROVEN_MISMATCH_REASON = 'another transfer used the approved nonce slot, which on this network does not show that the approved payment can never land';
 const CANCELLABLE = new Set(['agreement_pending', 'awaiting_approval', 'approved', 'payment_handoff', 'payment_uncertain']);
 const TERMINAL = new Set(['settled_verified', 'payment_failed', 'payment_mismatch', 'expired', 'terms_changed', 'cancelled', 'superseded', 'agreement_rejected']);
@@ -545,10 +551,16 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
       coordinates: diagnostic() ? diagnosticCoordinates(coords) : coords,
       approvalUrl: !diagnostic() && linkable(operation) ? portalUrl(operation, ops.handoffTokenFor(operation.id)) : null,
       next: nextFor(operation, coords?.observation?.chainMode),
-      ...(operation.terms.protocol ? { protocol: protocolFor(operation) } : {}),
+      ...(operation.terms.protocol ? { protocol: protocolStatus(operation, coords, history) } : {}),
       history: diagnostic() ? history.slice(-DIAGNOSTIC_LIMITS.collectionItems) : history,
     };
     return diagnostic() ? projectDiagnostic(result) : result;
+  }
+
+  // The protocol view with the payment receipts of the stored rows (purchase-completion.mjs), outside diagnostic mode.
+  function protocolStatus(operation, coords, history) {
+    const view = protocolFor(operation);
+    return view === null || diagnostic() ? view : { ...view, ...paymentReceipts({ operation, coordinates: coords, history }) };
   }
 
   // ---- portal (browser) side; every call carries the handoff token ----
@@ -1705,7 +1717,46 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
       throw error;
     }
     const operation = protocolOperation(operationId, token);
-    return continueProtocol({ operation, verification: null }, resumeSuspensionId);
+    return continueProtocol(await recoverPayment(operation) ?? { operation, verification: null }, resumeSuspensionId);
+  }
+
+  // A native protocol purchase whose payment is handed off, uncertain or reported and not yet verified: the payment the
+  // buyer's own records prove is attached and verified, so a recheck completes a send whose answer was lost. It reads the
+  // wallet's journal and the chain only; it never signs, sends or approves. Returns null when there is nothing to recover.
+  // A host stop or admission refusal inside it suspends the purchase, as the continuation does, and is rethrown.
+  async function recoverPayment(operation) {
+    const coords = coordinates.get(operation.id);
+    if (!usesNativeAgreementPayment(operation) || !RECOVERABLE.has(operation.status) || !coords || coords.verifiedAt) return null;
+    try { return await recoverFromRecords(operation, coords); } catch (error) {
+      if ((error?.code === 'profile_not_admitted' && !purchaseActionsAdmitted()) || isHostStopRefusal(error)) suspendPurchase(ops.get(operation.accountId, operation.id), error);
+      throw error;
+    }
+  }
+
+  // A saved pointer with a stored source event is verified as it is. Otherwise the wallet's journal decides: with no saved
+  // pointer its issued transfer is attached only where no pointer is recorded (a pointer saved meanwhile wins and is the one
+  // verified); a hash the readback already rejected is never attached again.
+  async function recoverFromRecords(operation, coords) {
+    const history = ops.history(operation.id), saved = coords.reportedTxHash;
+    if (saved && attachSource(history, saved) !== null) return verifySettlement(operation);
+    const found = await protocol.readIssuedPaymentForHandoff(operation, coords);
+    if (saved) return completeSavedPointer(operation, saved, found);
+    if (found.status === 'none') return { operation, verification: { outcome: 'no_transaction_reported' } };
+    if (history.some((event) => event.type === 'pointer_rejected' && event.data?.txHash === found.hash)) throw recoveryUncertain('the readback already rejected the transfer the journal holds');
+    const attached = await attachHashAndVerify(operation, found.hash, RECOVERED_SOURCE, { attachOnly: true });
+    return attached ?? verifySettlement(ops.get(operation.accountId, operation.id));
+  }
+
+  // A pointer saved with no source event (the process stopped between saving it and the status move): only the journal's
+  // issued transfer of that same hash completes the move, once, under one transaction that re-reads the row and pointer.
+  async function completeSavedPointer(operation, saved, found) {
+    if (found.status !== 'issued' || found.hash !== saved) throw recoveryUncertain('the journal holds no issued transfer for the saved pointer');
+    const current = transaction(db, () => {
+      const stored = ops.get(operation.accountId, operation.id), pointer = coordinates.get(operation.id);
+      if (pointer?.reportedTxHash !== saved || pointer.verifiedAt || !['payment_handoff', 'payment_uncertain'].includes(stored.status)) return stored;
+      return move(stored, 'broadcast_reported', { txHash: saved, source: RECOVERED_SOURCE });
+    });
+    return verifySettlement(current);
   }
 
   // A native handoff whose transfer the operator's source refuses for a

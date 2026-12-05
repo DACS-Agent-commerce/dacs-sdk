@@ -74,12 +74,18 @@ test('the inline payload bound matches the storage CREATE cap the host enforces'
 });
 
 test('the host option example documents every option the host accepts', () => {
-  // host.mjs:33-35 is the authority for the accepted option names.
-  const hostSource = readFileSync(new URL('src/host.mjs', packageUrl), 'utf8');
-  const list = (name) => JSON.parse(hostSource.match(new RegExp(`const ${name} = Object\\.freeze\\((\\[[^\\]]*\\])\\)`))[1].replace(/'/g, '"'));
-  const start = readme.indexOf('const host = await startSellerHost({');
-  const block = readme.slice(start, readme.indexOf('```', start));
-  for (const name of [...list('REQUIRED'), ...list('OPTIONAL')]) {
+  // The REQUIRED and OPTIONAL lists in host-start-options.mjs are the authority for the capability names the factory returns.
+  const hostSource = readFileSync(new URL('src/dacs/host-start-options.mjs', packageUrl), 'utf8');
+  // A list holds quoted names and `...OTHER` spreads of another frozen list in the same file.
+  const list = (name) => {
+    const body = hostSource.match(new RegExp(`const ${name} = Object\\.freeze\\(\\[([^\\]]*)\\]\\)`))[1];
+    return [...body.matchAll(/'([^']+)'|\.\.\.(\w+)/g)].flatMap((entry) => (entry[1] === undefined ? list(entry[2]) : [entry[1]]));
+  };
+  assert.ok(list('OPTIONAL').includes('reconcilePaymentEvidence'), 'spread entries are resolved');
+  // The fenced block that holds the startSellerHost call, which also takes the two top-level options.
+  const call = readme.indexOf('await startSellerHost({'), start = readme.lastIndexOf('```js', call);
+  const block = readme.slice(start, readme.indexOf('```', call));
+  for (const name of ['dataDirectory', 'buildCapabilities', ...list('REQUIRED'), ...list('OPTIONAL')]) {
     assert.match(block, new RegExp(`\\b${name}\\b`), `the README option example documents ${name}`);
   }
 });

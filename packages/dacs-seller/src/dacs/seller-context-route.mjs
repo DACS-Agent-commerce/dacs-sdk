@@ -18,6 +18,7 @@ import { createContextAttempt } from './seller-context-attempt.mjs';
 import { createAcceptedContinuation, createContextOutcomeRevalidation, createContinuationCheck } from './seller-context-continuation.mjs';
 import { resumeContext } from './seller-context-recovery.mjs';
 import { createPlannedAgreementReader } from './seller-planned-agreement.mjs';
+import { isResumeAnswer, refuseResume, resumeRequired } from './explicit-resume.mjs';
 import { SELLER_CONTEXT_SCOPE_KEYS, SellerTransportError, sellerContextChallengeScope, sellerContextScopeHash, sellerStoreInternals } from './seller-transport-auth.mjs';
 
 // The deadline of each buyer-access and known-job callback (DC18).
@@ -62,8 +63,29 @@ const expiryRecheck = (now, request, delegationExpiresAt) => ({
  */
 function assertOpenForChallenges(stopped) {
   if (!kitOperationAdmitted()) throw new SellerTransportError('kit_operation_guard_off', 503);
+  assertNotStopped(stopped);
+}
+
+// The stop predicate alone (process stop flag or KILL, never an ordinary close): throws `seller_stopped` (503) while it holds.
+function assertNotStopped(stopped) {
   const stop = readStopPredicate(stopped);
   if (stop.stopped) throw new SellerTransportError('seller_stopped', 503, stop.cause === null ? undefined : { cause: stop.cause });
+}
+
+/**
+ * Awaits a pre-agreement admission, then reads the stop predicate again, so a stop that appeared during the await refuses
+ * `seller_stopped` before the next ledger step, also in place of the `seller_not_ready` the stop made readiness answer. Resolves
+ * with the admission; rejects with its refusal or `seller_stopped`.
+ */
+async function admittedUnlessStopped(admission, stopped) {
+  try {
+    const admitted = await admission;
+    assertNotStopped(stopped);
+    return admitted;
+  } catch (error) {
+    if (error?.code === 'seller_not_ready') assertNotStopped(stopped);
+    throw error;
+  }
 }
 
 function bundleAuthentic(bundle) {
@@ -156,13 +178,14 @@ export function createSellerContextRoute({ listing, assertBuyerAccess, knownJob 
         retained: { jobId: body.scope.jobId, agreementHash: scopeHash, buyer: body.scope.buyer, seller } });
       try {
         assertOpenForChallenges(wire.stopped);
-        const admitted = await admit();
+        const admitted = await admittedUnlessStopped(admit(), wire.stopped);
         const problem = challengeScopeProblem(admitted.body.scope);
         if (problem) refuse(problem);
         await checkPolicy(request);
+        assertNotStopped(wire.stopped);
         // The two callbacks above may each take their full deadline, and nothing after this admission awaits: authority, the
         // delegation or readiness that closed meanwhile refuses here, before the ledger's insert.
-        const current = await admit();
+        const current = await admittedUnlessStopped(admit(), wire.stopped);
         return wire.store.challenges.issue(request, scopeHash, expiryRecheck(wire.now, request, current.delegationExpiresAt));
       } catch (error) {
         throw error instanceof KitOperationGuardError ? new SellerTransportError(error.code, 503, { cause: error }) : error;
@@ -202,7 +225,11 @@ function providerOutcome(answer, scope) {
  * provider's work under the job's effect mutex, and the completion. A refusal before the attempt consumes nothing; a failure after it fails the
  * challenge it owns. A reservation refused after the acceptance, and a provider that fails by itself, end the accepted row (compensation
  * trigger a), which releases its hold and slot unless the effect evidence is undetermined; a provider stopped at the deadline or by `closeAttempts`
- * keeps the attempt open. Any other error after the reservation leaves the attempt open and answers `operation_uncertain`, or the 503
+ * keeps the attempt open, and so does a failed provider whose job holds a withheld Vet CREATE (`provider.withheldVet`): that request is
+ * answered the withheld answer (503 seller_stopped, cause explicit_resume_required). With `explicitResume` (createExplicitResume), the
+ * request's `resumeHeader` is used only by the recovery of an accepted admission: the provider's `resumeWithheldVet` may then send the
+ * withheld Vet once, under the admitted scope hash, and a resume refused before it registered answers 503 seller_stopped with its
+ * cause. A first contact, a stored or completed outcome ignore the header. Any other error after the reservation leaves the attempt open and answers `operation_uncertain`, or the 503
  * refusal it carries. The provider's work runs inside `trackContextWork`, which keeps the job's mutex until the work has settled, also
  * after a deadline has answered. A presentation that was already accepted continues: the presented bundle must be the kept one, the kept admission
  * must still bind it (`session_admission_unavailable` 503 otherwise), and buyer access and the known-job check run again; the challenge expiry, the
@@ -220,7 +247,7 @@ function providerOutcome(answer, scope) {
  * instance of each: the tuple is kept inside the acceptance, so the construction registers its hook before the first admission, and throws a
  * TypeError for a missing port, an unsupported Listing, a capacity of another store or a provider pinned to another seller presenter.
  */
-export function createWireSellerContextRoute({ listing, wire, store, ledger, admissionTransaction, coordinator, capacity, provider, assertBuyerAccess, knownJob, ready, stopped, now, monotonicNow, trackContextWork }) {
+export function createWireSellerContextRoute({ listing, wire, store, ledger, admissionTransaction, coordinator, capacity, provider, assertBuyerAccess, knownJob, ready, stopped, now, monotonicNow, trackContextWork, explicitResume = null }) {
   const support = purchaseSupport(listing);
   const ports = [assertBuyerAccess, ready, stopped, now, monotonicNow, trackContextWork, wire?.admitPresentation, wire?.bindPlannedAgreementReader, coordinator?.reserveCoordinated, admissionTransaction?.begin, ledger?.attempt,
     provider?.resolveBuyer, provider?.bindRetainedScope];
@@ -266,8 +293,9 @@ export function createWireSellerContextRoute({ listing, wire, store, ledger, adm
     if (row === null && !isCanonicalClaimReference(body.scope.buyer)) refuse('peer_agreement_party_mismatch');
     const retained = row === null ? { jobId: request.jobId, agreementHash: sellerContextScopeHash(body.scope), buyer: body.scope.buyer, seller, accepted: false }
       : { jobId: row.jobId, agreementHash: row.contextScopeHash, buyer: row.buyer, seller: row.seller, accepted: continuesAccepted(row) };
-    return admitPreAgreementRequest(opened, { route: 'context', binding: wire.binding, local: wire.local(), purchaseProfile: wire.tuple(request.jobId), seller, listingPin: pin,
-      method, path, rawBody, now: now(), requireDelegation: wire.requireDelegation, ready: ready(), requestJournal: wire.journal, retained });
+    const admitted = await admittedUnlessStopped(admitPreAgreementRequest(opened, { route: 'context', binding: wire.binding, local: wire.local(), purchaseProfile: wire.tuple(request.jobId),
+      seller, listingPin: pin, method, path, rawBody, now: now(), requireDelegation: wire.requireDelegation, ready: ready(), requestJournal: wire.journal, retained }), stopped);
+    return { ...admitted, delegation: opened.delegation?.payload ?? null };
   }
 
   // The nonce attempt: this caller owns the challenge until it accepts or fails it, or the presentation was already accepted
@@ -307,8 +335,9 @@ export function createWireSellerContextRoute({ listing, wire, store, ledger, adm
 
   // The provider's work under the job's effect mutex, kept until the work has settled even when its answer was given at the deadline.
   // Resolves with the outcome once it is durable; rejects with what ended the work, an error after the reservation always being uncertain.
-  // `recovering` runs the retained `body` as the recovery of an earlier attempt of an accepted admission (see `resumeContext`).
-  function perform(capability, jobId, body, recovering) {
+  // `recovering` runs the retained `body` as the recovery of an earlier attempt of an accepted admission (see `resumeContext`), with the
+  // request's explicit resume `admitResume` (or null) and the admitted scope hash it must name.
+  function perform(capability, jobId, body, recovering, admitResume, expectedAgreementHash) {
     let answer, fail;
     const outcome = new Promise((resolve, reject) => { answer = resolve; fail = reject; });
     const uncertain = (error) => (error instanceof SellerTransportError && error.status === 503 ? error : new SellerTransportError('operation_uncertain', 503, { cause: error }));
@@ -324,7 +353,7 @@ export function createWireSellerContextRoute({ listing, wire, store, ledger, adm
         if (recovering && !holdsAttempt(jobId, capability)) throw new SellerTransportError('context_admission_closed', 409);
         attempt = createContextAttempt({ jobId, effect: capability.effect, capability, admissionTransaction, now, monotonicNow });
         running.add(attempt);
-        const run = attempt.run(recovering ? resumeContext(provider, body) : (options) => provider.resolveBuyer(body, options));
+        const run = attempt.run(recovering ? (options) => resumeContext(provider, body)({ ...options, admitResume, expectedAgreementHash }) : (options) => provider.resolveBuyer(body, options));
         settled = run.settled;
         const result = await run.result.catch((error) => { failedOnItsOwn = !attempt.isClosed(); throw error; });
         const final = providerOutcome(result, body.scope);
@@ -345,6 +374,17 @@ export function createWireSellerContextRoute({ listing, wire, store, ledger, adm
   // A start that failed ends its accepted row (trigger a): the hold and the capacity slot are released unless the effect evidence is undetermined,
   // and then the row stays compensating for the sweep. A failure to end it never changes the refusal being answered.
   const endFailedStart = (jobId) => admissionTransaction.compensate(jobId, 'a').catch(() => {});
+  // Whether the job holds a withheld Vet CREATE that only an explicit resume can send; a missing member or a failed read is false.
+  const keepsWithheldVet = async (jobId) => { try { return (await provider.withheldVet?.({ jobId })) === true; } catch { return false; } };
+  // The recovery's resume of the request's `resumeHeader`, used once, with the admitted scope hash, which must be the retained scope's.
+  function recoveryResume(input, request, admitted, retained) {
+    if (explicitResume === null || typeof input.resumeHeader !== 'string') return { admitResume: null, used: () => false };
+    const row = admissionTransaction.admissionRecord(request.jobId);
+    if (row?.contextScopeHash !== sellerContextScopeHash(retained.scope)) throw refuseResume(new SellerTransportError('explicit_resume_mismatch', 409));
+    const admit = explicitResume.admitterFor({ header: input.resumeHeader, request, delegation: admitted.delegation });
+    let called = false;
+    return { admitResume: () => { called = true; return admit(); }, expectedAgreementHash: row.contextScopeHash, used: () => called };
+  }
 
   async function handleContext(input) {
     let request = null;
@@ -386,14 +426,18 @@ export function createWireSellerContextRoute({ listing, wire, store, ledger, adm
       const recovering = challenge.accepted !== undefined && capability.effect.state === 'recover';
       const retained = recovering ? records.retainedBody(request.jobId) : null;
       if (recovering && retained === null) throw new SellerTransportError('operation_uncertain', 503, { cause: 'retained_context_missing' });
+      const resume = recovering ? recoveryResume(input, request, admitted, retained) : { admitResume: null, used: () => false };
       let final;
-      try { final = await perform(capability, request.jobId, retained ?? body, recovering); } catch (error) {
-        // A recovery that failed on its own keeps its attempt open: the earlier attempt may have written, so it never ends the row.
-        if (failedProviders.has(error) && !recovering) await endFailedStart(request.jobId);
-        throw error;
+      try { final = await perform(capability, request.jobId, retained ?? body, recovering, resume.admitResume, resume.expectedAgreementHash); } catch (error) {
+        // A recovery that failed on its own keeps its attempt open: the earlier attempt may have written, so it never ends the row. A
+        // failed start whose job holds a withheld Vet keeps it too: only an explicit resume may still send that Vet, until the sweep.
+        const withheld = !isResumeAnswer(error) && !resume.used() && await keepsWithheldVet(request.jobId);
+        if (failedProviders.has(error) && !recovering && !withheld) await endFailedStart(request.jobId);
+        throw withheld ? resumeRequired() : error;
       }
       return { status: final.status, text: final.text, request };
     } catch (error) {
+      if (isResumeAnswer(error)) return { status: error.status, text: JSON.stringify({ error: error.code, message: error.message, cause: error.cause }), request };
       const { code, status, message, cause } = refusalOf(error);
       return { status, text: JSON.stringify({ error: code, message: refusalMessage(message, cause) }), request };
     }

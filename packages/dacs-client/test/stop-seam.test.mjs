@@ -272,7 +272,7 @@ test('a stop at a first request whose suspension write fails rejects with the st
   assert.equal(suspension(s).cause, 'writes_stopped'); assert.equal(s.record(P), undefined);
 });
 
-test('a signed seller_stopped answer whose suspension write fails keeps the dispatched payment unknown, never failed, and a repeat sends the stored bytes', async t => {
+test('a signed seller_stopped answer whose suspension write fails keeps the dispatched payment unknown, never failed; an ordinary repeat is refused and a readback replay sends the stored bytes', async t => {
   const s = await storedWorld(t, { status: 'settled_verified', stage: 'payment-observed' }), failure = new Error('TEST-store-write-failed');
   const { transaction } = createSqlitePurchaseStore();
   const records = s.records(s.holder, (db, work) => transaction(db, () => {
@@ -286,11 +286,13 @@ test('a signed seller_stopped answer whose suspension write fails keeps the disp
   assert.equal(s.record(PATHS.payments).lastClass, 'unknown');
   assert.equal(s.record(PATHS.payments).attempts, 1); assert.equal(s.record(PATHS.payments).clearAttempts, 0);
   s.restart();
-  await s.client().request(PATHS.payments, bodyFor(PATHS.payments));
+  await assert.rejects(s.client().request(PATHS.payments, bodyFor(PATHS.payments)), errorCode('seller_request_readback_required'));
+  assert.equal(s.fetches.length, 1);
+  await s.client({ readbackReplay: true }).request(PATHS.payments, bodyFor(PATHS.payments));
   assert.equal(s.fetches.length, 2); assert.equal(s.fetches[1].body, s.fetches[0].body);
 });
 
-test('two explicit resume requests for one suspension have one winner by compare-and-set, and the resumed send reuses the stored bytes after a restart', async t => {
+test('two explicit resume requests for one suspension have one winner by compare-and-set, and after a restart only a readback replay sends the stored bytes again', async t => {
   const s = await storedWorld(t, { paid: true });
   await assert.rejects(s.client({ respond: init => s.reply(init, 503, { error: 'seller_stopped' }) }).propose(bodyFor(P)), error => error.answerClass === 'suspended');
   const held = suspension(s), seen = s.p.get();
@@ -300,7 +302,8 @@ test('two explicit resume requests for one suspension have one winner by compare
   assert.throws(resumeFrom, error => error instanceof StaleProtocolCheck);
   assert.equal(suspension(s), undefined); assert.equal(events(s, 'seller_resumed').length, 1);
   s.restart();
-  await s.client().propose(bodyFor(P));
+  await assert.rejects(s.client().propose(bodyFor(P)), errorCode('seller_request_readback_required'));
+  await s.client({ readbackReplay: true }).propose(bodyFor(P));
   assert.equal(s.fetches.length, 2); assert.equal(s.fetches[1].body, s.fetches[0].body);
 });
 
@@ -313,7 +316,7 @@ test('stopped after approval and before signing: zero signatures', async t => {
   assert.equal(s.w.state.signs.length, 0); assert.equal(s.fetches.length, 0);
   const held = suspension(s);
   assert.equal(held.cause, 'writes_stopped'); assert.equal(held.path, P);
-  assert.equal(s.record(P).lastClass, 'unknown');
+  assert.deepEqual([s.record(P).lastClass, s.record(P).attempts, s.record(P).clearAttempts], ['not-sent', 1, 1]);
   control.onStop = null; control.stopped = false;
   const { service, request } = await staysSuspendedAfterRestart(s, held);
   await service.protocolRecheck({ ...request, resumeSuspensionId: held.id });
@@ -327,7 +330,7 @@ test('stopped after signing and before broadcast: signed-held, zero transmission
     error => error instanceof OperationError && error.code === 'writes_stopped' && !(error instanceof SellerUnavailableError));
   assert.equal(written.length, 0); assert.equal(s.w.state.signs.length, 1);
   assert.deepEqual(await effectStates(s), ['signed', 'signed-held']);
-  assert.equal(s.record(P).lastClass, 'unknown'); assert.equal(s.record(P).attempts, 1);
+  assert.deepEqual([s.record(P).lastClass, s.record(P).attempts, s.record(P).clearAttempts], ['not-sent', 1, 1]);
   assert.equal(suspension(s).cause, 'writes_stopped');
 });
 
@@ -441,7 +444,7 @@ test("a signed seller answer whose error is writes_stopped or profile_not_admitt
   }
 });
 
-test('a stop raised while signing whose suspension write fails rejects with the stop itself, carries the write failure as details.suspensionWriteError, records no suspension and leaves the attempt unknown', async t => {
+test('a stop raised while signing whose suspension write fails rejects with the stop itself, carries the write failure as details.suspensionWriteError, records no suspension and finishes the attempt not sent', async t => {
   const s = await storedWorld(t), failure = new Error('TEST-store-write-failed');
   const { transaction } = createSqlitePurchaseStore();
   const records = s.records(s.holder, (db, work) => transaction(db, () => {
@@ -453,7 +456,7 @@ test('a stop raised while signing whose suspension write fails rejects with the 
   await assert.rejects(s.client({ requestRecords: records }).propose(bodyFor(P)),
     error => error.code === 'writes_stopped' && error.answerClass === undefined && error.cause === undefined && error.details?.suspensionWriteError === failure);
   assert.equal(suspension(s), undefined);
-  assert.equal(s.record(P).lastClass, 'unknown'); assert.equal(s.record(P).attempts, 1);
+  assert.deepEqual([s.record(P).lastClass, s.record(P).attempts, s.record(P).clearAttempts], ['not-sent', 1, 1]);
   assert.equal(s.w.state.signs.length, 0); assert.equal(s.fetches.length, 0);
 });
 
@@ -628,7 +631,7 @@ const MEMBER_TABLE = {
     passive: ['assertBuyerAccess', 'assertSellerReceiptReservation', 'observeReportedPayment', 'readIssued', 'readIssuedPayment', 'readRetainedNativePaymentLane', 'supportsMode'],
     active: ['agreementDelegation', 'assertSellerAdmission', 'cancelNativePayment', 'checkDelivery', 'countersign', 'countersignRequest', 'holdChainReadback', 'identityRequest',
       'nativeIntentsSupersededBy', 'nativePaymentClaimed', 'nativePaymentFailed', 'nativePaymentRefused', 'nativePaymentSuperseded', 'nativePaymentTermsCancelled',
-      'planFlightsRunning', 'planRequest', 'planRunning', 'prepareTerms', 'readNativePaymentLane', 'recheck', 'recheckCommitment', 'runningPlan', 'sessionRenewal',
+      'planFlightsRunning', 'planRequest', 'planRunning', 'prepareTerms', 'readIssuedPaymentForHandoff', 'readNativePaymentLane', 'recheck', 'recheckCommitment', 'runningPlan', 'sessionRenewal',
       'sessionRenewalAccept', 'signRequest', 'submitAgreement', 'withNativePaymentLane'],
     value: ['actionsAdmitted', 'available', 'chainReadback', 'nativePaymentReadbackAvailable'],
   },

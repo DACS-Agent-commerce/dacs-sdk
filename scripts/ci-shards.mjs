@@ -1,14 +1,20 @@
-// CI shards for the two long build-test suites (seller and client), so each runs as parallel jobs instead of one.
+// CI shards for the long build-test suites, so each runs as parallel jobs instead of one:
+//   seller      packages/dacs-seller/test (scripts/run-seller-tests.mjs), both Node legs;
+//   client      the client package's own suite (scripts/run-client-tests.mjs), node 22 only;
+//   unit        the root Vitest suite that `npm test` runs (scripts/run-unit-tests.mjs), both Node legs;
+//   kit-client  the kit-client contract harness (npm run kit-client:test), node 22 only, one job and never split: it
+//               has its own job only so that it runs beside the other jobs instead of inside build-test-main.
 //
 //   node scripts/ci-shards.mjs plan --event <github.event_name>   matrix JSON for the build-test shard job
 //   node scripts/ci-shards.mjs check                              every test file (and every test of a split file)
-//                                                                 is in exactly one shard
+//                                                                 is in exactly one shard, every seller file has a
+//                                                                 weight, and no shard is expected above the budget
 //   node scripts/ci-shards.mjs verify --node <v> --event <e> --jobs <file>
 //                                                                 the run's jobs for one Node leg all passed
 //
 // Files are assigned by weight (seconds per file from a recent CI run), heaviest first, each to the shard with the
 // least weight so far; ties go to the lower shard, then to the earlier file name. A file with no recorded weight gets
-// DEFAULT_WEIGHT, so a new test file always lands in some shard. The weights only balance the shards: a stale weight
+// DEFAULT_WEIGHTS[suite] (DEFAULT_WEIGHT for a suite with none), so a new test file always lands in some shard. The weights only balance the shards: a stale weight
 // makes the split uneven, never incomplete.
 //
 // A file in SPLIT_FILES is not assigned whole: each of its top-level tests is assigned on its own, by the same rule,
@@ -19,21 +25,31 @@
 // Listing loads the file's imports, so a split seller file can only be listed after npm run build.
 import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { dirname, join, relative, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { listTests } from "./ci-test-names.mjs";
 
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
 
 export const NODE_LEGS = ["22", "24"];
-export const SHARDS = { seller: 4, client: 4 };
+export const SHARDS = { seller: 4, client: 4, unit: 2, "kit-client": 1 };
 export const DEFAULT_WEIGHT = 30;
+// unit: most root Vitest files take well under a second, so a file with no weight counts as the mean of those that do.
+export const DEFAULT_WEIGHTS = { unit: 0.2 };
 export const DEFAULT_TEST_WEIGHT = 60;
+
+// The longest a shard is expected to take on a normal hosted runner. A shard job is cancelled at 45 minutes
+// (timeout-minutes in ci.yml) and a slow runner takes about 1.8 times as long as a normal one (see SPLIT_FILES), so
+// 25 minutes on a normal runner is about the most that still finishes on a slow one.
+export const SHARD_BUDGET_MINUTES = 25;
+
+// Suites in which every file has a recorded weight, because the default would stand in for a file that takes minutes.
+const WEIGHTS_REQUIRED = ["seller"];
 
 // Files whose tests are spread over the shards one by one.
 // - seller: seller-host-native-delivery runs 236 tests (its own and the host-job capacity cases it imports) in about
 //   19 minutes on a normal hosted runner and about 35 on a slow one, more than a whole shard should take.
-export const SPLIT_FILES = { seller: ["seller-host-native-delivery.test.mjs"], client: [] };
+export const SPLIT_FILES = { seller: ["seller-host-native-delivery.test.mjs"], client: [], unit: [] };
 
 // Seconds per file on a normal hosted runner. The weights only balance the shards; a missing or stale entry never drops
 // a file (see check).
@@ -41,7 +57,13 @@ export const SPLIT_FILES = { seller: ["seller-host-native-delivery.test.mjs"], c
 // - seller: from node 22 seller jobs of the two-shard layout. Files of the old shard 1: the sum of their tests'
 //   duration_ms (mean of two jobs) plus half a second to start the file's process. Files of the old shard 2 (that log
 //   has no per-file split): each file timed alone on a test machine, scaled so they add up to that shard's measured
-//   test step (about 21.5 minutes). A split file has no whole-file weight; its tests are in TEST_WEIGHTS.
+//   test step (about 21.5 minutes). The other files (check refuses a seller file with no weight): each timed alone on
+//   a test machine with two test processes running at a time, divided by 5.5. That is the ratio of the same timings of seven
+//   weighted files (payment-recovery, commitment-recovery, route-recovery-table, wire-effect-restart,
+//   wire-effect-routes, vet-orchestrator-consumers, seller-lifecycle-gates) to their weights above; with it, the file list
+//   that was once seller-1 comes to 27 minutes, where a normal run took 28. seller-delivery-resume (about 10 minutes),
+//   seller-effect-paths (about 3) and seller-commitment-resume (about 2) are the longest of them.
+//   A split file has no whole-file weight; its tests are in TEST_WEIGHTS.
 export const WEIGHTS = {
   seller: {
     "abandoned-purchase.test.mjs": 1,
@@ -64,9 +86,11 @@ export const WEIGHTS = {
     "challenge-route-wire.test.mjs": 14.7,
     "cli-config.test.mjs": 1.2,
     "cli-init.test.mjs": 4.1,
+    "cli-listing-publish.test.mjs": 4.9,
     "cli-main.test.mjs": 1.6,
     "closed-job-capacity-rows.test.mjs": 2.9,
     "commit-after-deadline.test.mjs": 3.2,
+    "commitment-receipt-budget.test.mjs": 3.8,
     "commitment-recovery.test.mjs": 50.7,
     "compensation-proof.test.mjs": 2.8,
     "completed-at-capacity.test.mjs": 7.7,
@@ -95,8 +119,11 @@ export const WEIGHTS = {
     "delivery-context-reconstruction.test.mjs": 1.5,
     "demos-claims.test.mjs": 0.9,
     "demosdk-bare-hash-signature.test.mjs": 1,
+    "deployment-record-verifier.test.mjs": 0.5,
     "devnet-delivery-wallet-refusal.test.mjs": 0.9,
     "devnet-storage-write-recovery.test.mjs": 1.1,
+    "discovery-document.test.mjs": 13.9,
+    "doctor-node.test.mjs": 0.6,
     "durable-approval-ledger.test.mjs": 0.8,
     "durable-effects.test.mjs": 17.6,
     "durable-file.test.mjs": 0.9,
@@ -106,26 +133,54 @@ export const WEIGHTS = {
     "effect-boundary-barriers.test.mjs": 1.2,
     "effect-boundary.test.mjs": 3.2,
     "effect-history.test.mjs": 2.4,
+    "enrollment-host.test.mjs": 0.6,
+    "enrollment-proof.test.mjs": 0.5,
+    "enrollment-reader.test.mjs": 0.5,
     "finalized-commitment-reader.test.mjs": 0.9,
     "fixture-settlement-malformed-claims.test.mjs": 5.9,
     "fsync-spy.test.mjs": 0.9,
     "hold-release-store.test.mjs": 3.1,
     "hold-release.test.mjs": 7.8,
     "host-context-routes.test.mjs": 18.7,
+    "host-context-vet-evidence.test.mjs": 9.5,
+    "host-lifecycle-ownership.test.mjs": 75.8,
     "host-lifecycle.test.mjs": 11.2,
+    "host-readiness.test.mjs": 18.2,
+    "host-status-routes.test.mjs": 4.2,
     "host-wire-state.test.mjs": 25.5,
     "http-command-boundaries.test.mjs": 0.6,
     "installed-package.test.mjs": 5.1,
+    "journal-directory-state.test.mjs": 0.5,
+    "kill-switch.test.mjs": 0.5,
     "kit-operation-guard.test.mjs": 3.8,
     "kit-store-format.test.mjs": 4.7,
+    "late-vet-write-watch.test.mjs": 0.5,
+    "listing-create-pass-check.test.mjs": 0.5,
+    "listing-publish-session.test.mjs": 1.1,
+    "listing-publish-stop.test.mjs": 3.2,
     "listing-stop-after-approval.test.mjs": 0.9,
+    "listing-stop-in-recovery.test.mjs": 0.5,
     "native-delivery-read-bounds.test.mjs": 0.9,
     "native-payment-evidence-consumer.test.mjs": 1,
     "native-payment-stage.test.mjs": 2.4,
     "native-retry-seam.test.mjs": 0.9,
     "negotiate-phase-after-readback.test.mjs": 3.2,
     "no-network-trap.test.mjs": 0.9,
+    "node-authority-reader.test.mjs": 0.6,
+    "node-chain-readers.test.mjs": 0.8,
     "node-identity.test.mjs": 1.9,
+    "node-qualification-entry.test.mjs": 0.5,
+    "node-qualification-observer.test.mjs": 0.5,
+    "node-qualification-record.test.mjs": 0.5,
+    "node-qualification-release.test.mjs": 0.5,
+    "node-qualification.test.mjs": 4.1,
+    "node-revocation-absence.test.mjs": 1.8,
+    "node-wallet-approval.test.mjs": 3.3,
+    "node-wallet-balance.test.mjs": 0.5,
+    "node-wallet-composition.test.mjs": 3.2,
+    "node-wallet-payment-evidence.test.mjs": 3.3,
+    "node-wallet-signing-check.test.mjs": 2.4,
+    "node-wallet-sr2-bounds.test.mjs": 0.8,
     "old-domain-removal.test.mjs": 2.3,
     "one-seller-nonce.test.mjs": 9,
     "operator-custody-directory-sync.test.mjs": 1.2,
@@ -135,6 +190,8 @@ export const WEIGHTS = {
     "operator-custody-retained-sync.test.mjs": 1.9,
     "operator-inputs.test.mjs": 0.8,
     "party-vet-store.test.mjs": 1.3,
+    "passive-listing-reader.test.mjs": 0.6,
+    "payment-evidence-pass.test.mjs": 0.5,
     "payment-evidence-wallet-journal.test.mjs": 9.3,
     "payment-recovery.test.mjs": 267.7,
     "prepare-consumer.test.mjs": 5.8,
@@ -148,27 +205,69 @@ export const WEIGHTS = {
     "purchase-protocol.test.mjs": 0.7,
     "rail-session-admission.test.mjs": 0.9,
     "readback-deadline.test.mjs": 12.1,
+    "readiness.test.mjs": 0.5,
     "readme-contract.test.mjs": 0.5,
     "readme-imports.test.mjs": 0.9,
     "refused-create-retry.test.mjs": 1,
     "refused-deliverable-republish.test.mjs": 0.9,
     "request-validation.test.mjs": 1.3,
     "reservation-accounting.test.mjs": 29.3,
+    "resume-proof-ledger.test.mjs": 0.5,
+    "retained-resume.test.mjs": 0.5,
     "retained-vet-readers.test.mjs": 4.3,
+    "revocation-absence-proof.test.mjs": 0.5,
+    "revocation-proof-primitives.test.mjs": 0.5,
     "route-recovery-table.test.mjs": 68,
     "seller-agent-contracts.test.mjs": 0.9,
+    "seller-approval-before-pass.test.mjs": 5.7,
+    "seller-approval-job-caller.test.mjs": 8.3,
+    "seller-bootstrap-authority.test.mjs": 3.8,
     "seller-client-deadline.test.mjs": 0.5,
+    "seller-commitment-pointer.test.mjs": 13.1,
+    "seller-commitment-resume.test.mjs": 105,
+    "seller-composition.test.mjs": 2.2,
+    "seller-create-pass.test.mjs": 2.8,
+    "seller-deliverable-pointer.test.mjs": 15.2,
+    "seller-delivery-resume.test.mjs": 616.2,
+    "seller-durable-signatures.test.mjs": 2.5,
+    "seller-effect-paths.test.mjs": 172.6,
+    "seller-explicit-resume.test.mjs": 4.7,
+    "seller-fee-defaults.test.mjs": 0.5,
     "seller-issuance.test.mjs": 1.1,
     "seller-key-diagnostics.test.mjs": 1.6,
     "seller-key-revoked-binding.test.mjs": 0.9,
     "seller-key-roles.test.mjs": 0.6,
     "seller-key.test.mjs": 1.1,
+    "seller-kill-boundaries.test.mjs": 52,
     "seller-lifecycle-gates.test.mjs": 44.3,
+    "seller-listing-resume.test.mjs": 23,
+    "seller-payment-evidence-authority.test.mjs": 36.7,
+    "seller-payment-evidence-final-checks.test.mjs": 48.5,
+    "seller-payment-evidence-host.test.mjs": 76.9,
+    "seller-payment-evidence-live-selection.test.mjs": 3.5,
+    "seller-payment-observation-callback.test.mjs": 13.1,
     "seller-payment-retry.test.mjs": 13.6,
+    "seller-publish-caller-checks.test.mjs": 45.5,
+    "seller-publish-checks.test.mjs": 8.1,
+    "seller-publish-crash.test.mjs": 5.2,
+    "seller-publish-entry.test.mjs": 4.3,
+    "seller-publish-lanes.test.mjs": 65.9,
+    "seller-publish-paths.test.mjs": 7.6,
+    "seller-publish-trace.test.mjs": 0.8,
     "seller-raw-json.test.mjs": 9,
+    "seller-readonly-answers.test.mjs": 3.4,
+    "seller-resume-hint.test.mjs": 4.1,
+    "seller-resume-proof-durability.test.mjs": 44.2,
+    "seller-session-host-ownership.test.mjs": 8.1,
     "seller-settlement-profile.test.mjs": 42.6,
     "seller-state-stale-locks.test.mjs": 3.6,
+    "seller-stop-resume-payments.test.mjs": 96,
     "seller-substrate-profile.test.mjs": 0.6,
+    "seller-suspension-recovery.test.mjs": 0.6,
+    "seller-suspension-resume.test.mjs": 418,
+    "seller-vet-resume.test.mjs": 28.8,
+    "seller-vet-signatures.test.mjs": 1,
+    "seller-wallet-session.test.mjs": 3.4,
     "seller-wire-client-auth.test.mjs": 3.8,
     "session-challenge-restore.test.mjs": 9.1,
     "settlement-collisions.test.mjs": 12.9,
@@ -178,9 +277,14 @@ export const WEIGHTS = {
     "slot-retirement.test.mjs": 1.8,
     "sr2-fixture-evidence-marking.test.mjs": 0.6,
     "sr2-foreign-readback-budget.test.mjs": 0.9,
+    "sr2-live-binding.test.mjs": 1,
+    "sr2-live-identity.test.mjs": 0.9,
+    "sr2-program-name-entrypoints.test.mjs": 0.5,
+    "sr2-program-name.test.mjs": 0.5,
     "sr2-readback.test.mjs": 0.7,
     "sr2-receipt-verification.test.mjs": 1.1,
     "terminal-session-payment.test.mjs": 11.3,
+    "tp1-authority.test.mjs": 0.8,
     "transaction-signature.test.mjs": 0.9,
     "transport-readback.test.mjs": 8.7,
     "transport-reconciliation.test.mjs": 19.9,
@@ -312,6 +416,80 @@ export const WEIGHTS = {
     "test/storage-read-nonobservation.test.mjs": 1,
     "test/store-host-boundary.test.mjs": 1,
     "test/sweep-contracts.test.mjs": 1,
+  },
+  // Duration per file in the Vitest report of `npm test` in a node 22 build-test-main job (merge queue, 2026-12-02),
+  // for files of at least one second; every other file gets DEFAULT_WEIGHTS.unit.
+  unit: {
+    "test/agent/durableBuyerBundleFinalization.test.ts": 1.5,
+    "test/agent/durableTerminalBundleFinalization.test.ts": 1.1,
+    "test/agent/fencedSessionStoreFs.test.ts": 5.0,
+    "test/agent/partyVet.test.ts": 2.6,
+    "test/agent/runDurableFulfilment.test.ts": 14.7,
+    "test/agent/runFulfilment.test.ts": 2.4,
+    "test/agent/verifyBundle.test.ts": 3.9,
+    "test/cli/doctor-bin.test.ts": 13.7,
+    "test/client/nonce-slot-cancel.test.ts": 71.3,
+    "test/e2e/normativePublicTwoAgent.e2e.test.ts": 25.8,
+    "test/integration/funded-run-marker.test.ts": 1.0,
+    "test/negotiate/durableFixedPriceExchange.test.ts": 1.7,
+    "test/negotiate/durableRfqLifecycle.test.ts": 2.5,
+    "test/negotiate/durableRfqLifecycleStoreFs.test.ts": 1.1,
+    "test/rails/demos-rails-write-once.test.ts": 1.9,
+    "test/rails/evmErc20.test.ts": 1.0,
+    "test/rails/payDem-adapter.test.ts": 1.5,
+    "test/rails/walletSpendAuthority.test.ts": 1.4,
+    "test/rails/x402BuyerSettlement.test.ts": 4.6,
+    "test/rootExports.test.ts": 5.4,
+    "test/scripts/acceptance-admission-regressions.test.ts": 2.2,
+    "test/scripts/acceptance-audit-evidence.test.ts": 3.8,
+    "test/scripts/acceptance-bootstrap-regressions.test.ts": 2.5,
+    "test/scripts/acceptance-io-regressions.test.ts": 1.2,
+    "test/scripts/acceptance-seal.test.ts": 3.8,
+    "test/scripts/bounded-npm-transport.test.ts": 13.2,
+    "test/scripts/bounded-round3-regressions.test.ts": 1.9,
+    "test/scripts/installation-closure.test.ts": 9.8,
+    "test/scripts/policy-reference-cache.test.ts": 4.3,
+    "test/scripts/publish-exact-local-registry.test.ts": 12.0,
+    "test/scripts/publish-gated-workflow.test.ts": 69.3,
+    "test/scripts/reference-installation-cache.test.ts": 21.9,
+    "test/scripts/reference-installation-sources.test.ts": 15.3,
+    "test/scripts/reference-installation.test.ts": 141.2,
+    "test/scripts/registry-container-disposition.test.ts": 375.7,
+    "test/scripts/registry-container-policy-scope.test.ts": 1.9,
+    "test/scripts/registry-container-registry.test.ts": 4.7,
+    "test/scripts/registry-container-shell-evidence.test.ts": 30.0,
+    "test/scripts/transport-admission-cases.test.ts": 1.1,
+    "test/scripts/transport-rebuild.test.ts": 4.4,
+    "test/seller/agreementResponder.test.ts": 2.2,
+    "test/seller/bundleFinalization.test.ts": 3.7,
+    "test/seller/durableBundleFinalization.test.ts": 1.1,
+    "test/seller/paymentIntake.test.ts": 1.0,
+    "test/seller/receiptStoreFs.test.ts": 3.4,
+    "test/substrate/anchor-and-wait.test.ts": 2.3,
+    "test/substrate/demos-adapter-write-once.test.ts": 7.7,
+    "test/substrate/demos-write-journal-fs.test.ts": 4.8,
+    "test/substrate/demos-write-outcome.test.ts": 9.1,
+    "test/wire/admission.test.ts": 8.9,
+    "test/wire/artifact-admission.test.ts": 2.2,
+    "test/wire/authority.test.ts": 2.2,
+    "test/wire/builtPackage.test.ts": 15.2,
+    "test/wire/buyerRestart.test.ts": 2.2,
+    "test/wire/clockSkew.test.ts": 3.6,
+    "test/wire/continuation.test.ts": 35.2,
+    "test/wire/continuationEvidence.test.ts": 2.0,
+    "test/wire/deferredReservation.test.ts": 1.7,
+    "test/wire/journalConformance.test.ts": 5.2,
+    "test/wire/launchReview.test.ts": 10.8,
+    "test/wire/networkIdentity.test.ts": 3.9,
+    "test/wire/operationInspection.test.ts": 1.1,
+    "test/wire/packageFiles.test.ts": 2.6,
+    "test/wire/preAgreementAdmission.test.ts": 7.8,
+    "test/wire/registerEvidence.test.ts": 1.8,
+    "test/wire/requestJournal.test.ts": 21.4,
+    "test/wire/retainedStageAdmission.test.ts": 3.1,
+    "test/wire/tp1RoundTrip.test.ts": 1.8,
+    "test/wire/vectors.test.ts": 3.4,
+    "test/write-attempt-guard-package.test.ts": 4.8,
   },
 };
 
@@ -559,11 +737,11 @@ export const TEST_WEIGHTS = {
   },
 };
 
-// Which Node legs run each suite. client: node 22 only. seller: both legs on every event, pull requests included, so a
-// node 24 seller failure shows before the merge.
+// Which Node legs run each suite. client and kit-client: node 22 only. seller and unit: both legs on every event, pull
+// requests included, so a node 24 failure shows before the merge.
 export function suiteRuns(suite, node) {
-  if (suite === "client") return node === "22";
-  if (suite === "seller") return NODE_LEGS.includes(node);
+  if (suite === "client" || suite === "kit-client") return node === "22";
+  if (suite === "seller" || suite === "unit") return NODE_LEGS.includes(node);
   throw new Error(`unknown suite ${suite}`);
 }
 
@@ -600,6 +778,8 @@ export function splitTests(suite, files, baseDir) {
   return out;
 }
 
+const defaultWeight = (suite) => DEFAULT_WEIGHTS[suite] ?? DEFAULT_WEIGHT;
+
 /**
  * Splits the suite's work into SHARDS[suite] shards. Each shard is a list (sorted by file name) of entries
  * { file, tests }: tests is null for a whole file, or the names (in source order) of the split file's tests it runs.
@@ -615,7 +795,7 @@ export function assignUnits(suite, files, split = {}) {
       const tw = TEST_WEIGHTS[file] ?? {};
       for (const test of split[file]) units.push({ file, test, weight: Object.hasOwn(tw, test) ? tw[test] : DEFAULT_TEST_WEIGHT });
     } else {
-      units.push({ file, test: null, weight: Object.hasOwn(weights, file) ? weights[file] : DEFAULT_WEIGHT });
+      units.push({ file, test: null, weight: Object.hasOwn(weights, file) ? weights[file] : defaultWeight(suite) });
     }
   }
   const key = (unit) => `${unit.file}\u0000${unit.test ?? ""}`;
@@ -685,6 +865,19 @@ export function sellerFiles() {
 export const sellerDir = join(repoRoot, "packages/dacs-seller/test");
 export const clientDir = join(repoRoot, "packages/dacs-client");
 
+export const unitDir = repoRoot;
+
+/** The root Vitest suite's test files, relative to the repository, as Vitest itself finds them for `npm test`. */
+export function unitFiles() {
+  const child = spawnSync(process.execPath, [join(repoRoot, "node_modules/vitest/vitest.mjs"), "list", "--filesOnly", "--json"], {
+    cwd: repoRoot, encoding: "utf8", maxBuffer: 16 << 20, env: { ...process.env, DACS_UNIT_TEST_SHARD: "" },
+  });
+  if (child.status !== 0) throw new Error(`vitest list --filesOnly failed: ${child.stderr}`);
+  const files = JSON.parse(child.stdout).map((entry) => relative(repoRoot, entry.file).split(sep).join("/")).sort();
+  if (files.length === 0 || new Set(files).size !== files.length) throw new Error(`vitest listed ${files.length} files, or a file twice`);
+  return files;
+}
+
 export async function clientFiles() {
   const { discoverTests } = await import(pathToFileURL(join(repoRoot, "packages/dacs-client/scripts/test.mjs")).href);
   return discoverTests(join(repoRoot, "packages/dacs-client"));
@@ -713,6 +906,34 @@ export function checkPartition(suite, files, split = {}) {
   if (size !== want.length) failures.push(`${suite}: shard sizes do not add up`);
   for (const file of SPLIT_FILES[suite] ?? []) if (!files.includes(file)) failures.push(`${suite} ${file}: listed in SPLIT_FILES but not a test file`);
   return { shards, failures };
+}
+
+/** Expected seconds of one shard: the weight of each of its whole files and of each of its tests of a split file. */
+export function shardSeconds(suite, entries) {
+  return entries.reduce((sum, entry) => sum + (entry.tests === null
+    ? (WEIGHTS[suite][entry.file] ?? defaultWeight(suite))
+    : entry.tests.reduce((n, test) => n + (TEST_WEIGHTS[entry.file]?.[test] ?? DEFAULT_TEST_WEIGHT), 0)), 0);
+}
+
+/**
+ * Failures (empty when sound): a file of a suite in WEIGHTS_REQUIRED that has no recorded weight, and each shard
+ * (entries as assignUnits returns them) expected to take longer than SHARD_BUDGET_MINUTES.
+ */
+export function checkWeights(suite, files, shards) {
+  const failures = [];
+  if (WEIGHTS_REQUIRED.includes(suite)) {
+    const split = SPLIT_FILES[suite] ?? [];
+    for (const file of files) {
+      if (!Object.hasOwn(WEIGHTS[suite], file) && !split.includes(file)) failures.push(`${suite} ${file}: no recorded weight`);
+    }
+  }
+  shards.forEach((entries, index) => {
+    const seconds = Math.round(shardSeconds(suite, entries));
+    if (seconds > SHARD_BUDGET_MINUTES * 60) {
+      failures.push(`${suite} shard ${index + 1}/${shards.length}: expected ${seconds} s, above the ${SHARD_BUDGET_MINUTES} minute budget`);
+    }
+  });
+  return failures;
 }
 
 /** Failures (empty when complete): wherever a suite runs, the plan has each of its shards exactly once. */
@@ -748,7 +969,8 @@ async function main(args) {
     const planFailures = checkPlan();
     for (const failure of planFailures) console.error(`[ci-shards] FAIL ${failure}`);
     let failed = planFailures.length > 0;
-    for (const [suite, files, baseDir] of [["seller", sellerFiles(), sellerDir], ["client", await clientFiles(), clientDir]]) {
+    // kit-client is one job that runs every harness file, so it has no file split to check.
+    for (const [suite, files, baseDir] of [["seller", sellerFiles(), sellerDir], ["client", await clientFiles(), clientDir], ["unit", unitFiles(), unitDir]]) {
       let split;
       try {
         split = splitTests(suite, files, baseDir);
@@ -758,12 +980,10 @@ async function main(args) {
         continue;
       }
       const { shards, failures } = checkPartition(suite, files, split);
-      const weight = (list) => list.reduce((sum, entry) => sum + (entry.tests === null
-        ? (WEIGHTS[suite][entry.file] ?? DEFAULT_WEIGHT)
-        : entry.tests.reduce((n, test) => n + (TEST_WEIGHTS[entry.file]?.[test] ?? DEFAULT_TEST_WEIGHT), 0)), 0);
+      failures.push(...checkWeights(suite, files, shards));
       const tests = Object.values(split).reduce((sum, names) => sum + names.length, 0);
       console.log(`[ci-shards] ${suite}: ${files.length} files${tests ? ` (${Object.keys(split).length} split into ${tests} tests)` : ""} in ${shards.length} shards: ${shards
-        .map((list, index) => `${index + 1}/${shards.length} ${list.length} files ~${Math.round(weight(list) / 60)} min`).join(", ")}`);
+        .map((list, index) => `${index + 1}/${shards.length} ${list.length} files ~${Math.round(shardSeconds(suite, list) / 60)} min`).join(", ")}`);
       for (const failure of failures) console.error(`[ci-shards] FAIL ${failure}`);
       failed ||= failures.length > 0;
     }

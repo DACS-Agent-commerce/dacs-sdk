@@ -126,7 +126,9 @@ export function createPurchaseOperations({ db, store, handoffSecret, handoffTtlM
       if (result.changes !== 1) throw new OperationError('invalid_state', 'operation changed concurrently');
       appendEvent(id, event ?? toStatus, data ?? {});
       const operation = hydrate(byId.get(id));
-      if (toStatus !== fromStatus) notifyTransition(operation);
+      // A save that ends the seller session notifies even when the status stays (a paid purchase that delivers).
+      const sessionEnded = operation.state?.protocol?.sellerSessionFinalAt !== undefined && current.state?.protocol?.sellerSessionFinalAt === undefined;
+      if (toStatus !== fromStatus || sessionEnded) notifyTransition(operation);
       return operation;
     });
   }

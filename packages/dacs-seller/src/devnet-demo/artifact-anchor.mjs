@@ -1,5 +1,6 @@
 import { verifyComponent } from '../dacs/listing.mjs';
 import { isDevnetPurchasedReport } from './deliverable.mjs';
+import { signedListingValid } from './listing.mjs';
 import { boundedResolutionValue, resolveWithDeadline } from '../util/bounded-resolution.mjs';
 import { createImmutableReadbacks } from '../util/immutable-readbacks.mjs';
 import { reportNativeRefusal } from '../dacs/native-observation-evidence.mjs';
@@ -32,7 +33,6 @@ import {
   contentHash,
   isCompositeVerificationRecord,
   isFinalityCommitmentRecord,
-  isListing,
   isCanonicalJobId,
   logicalToStorageProgramName,
   sha256Hex,
@@ -42,8 +42,10 @@ import {
 import { createDemosSr2Adapter, createInMemoryDemosSr2Journal, demosSr2TxRef } from '../dacs/demos-sr2-adapter.mjs';
 import { buildStorageProgramCreatePayload, deriveStorageAddress, MAX_STORAGE_ARTIFACT_BYTES } from '../dacs/wallet-transactions.mjs';
 import { addressForClaim, verifyDemosSignature } from '../dacs/demos-claims.mjs';
-import { assertKitOperationAdmitted, kitOperationAdmitted } from '../kit-operation-guard.mjs';
-import { readStopPredicate } from '../kill-switch.mjs';
+import { assertKitOperationAdmitted } from '../kit-operation-guard.mjs';
+import { retainedApprovalIncluded, resumeRetainedCreate, withheldCreatesOf } from './retained-resume.mjs';
+export { LISTING_RESUME_ACTION, refusedBeforeRegister } from './retained-resume.mjs';
+import { UNSENT_RECOVERY_STAGE, createRetainedCreateRecovery, recoveryKeyOf } from './retained-create-recovery.mjs';
 import {
   DEVNET_AGREEMENT_PROFILE,
   DEVNET_DEMO_ARTIFACT_KIND,
@@ -80,12 +82,8 @@ const UNSIGNED_ABSENT='the wallet never signed this CREATE (no signed transactio
 const CLOSING_ABSENT='a shutdown ended this CREATE\'s approval before anything was signed; publishing it asks again';
 const RESEND_OPTION_REFUSED=Object.freeze({status:'rejected',reason:'the resend option must be a boolean'});
 const RESEND_UNAUTHORIZED=Object.freeze({status:'rejected',reason:'a resend needs the caller\'s authorization check (authorizeResend)'});
-// The recovery row of a resend the transport reported as never dispatched: its one resend is still unused.
-const UNSENT_RECOVERY_STAGE='unsent';
-// The codes a stop gives inside runCreate: the kit boundary and the pass (seller_stopped), the client boundary (writes_stopped).
-const STOP_REFUSALS=new Set(['seller_stopped','writes_stopped']);
-// The kit effect boundary's lane of every wallet CREATE and resend this anchor runs through runCreate.
-const SELLER_WALLET_LANE='seller-wallet';
+/** The kit effect boundary's lane of every wallet CREATE and resend this anchor runs through runCreate. */
+export const SELLER_WALLET_LANE='seller-wallet';
 // The refusal of a read's resend options, or null when they are usable.
 const resendOptionsRefusal=({resend,authorizeResend})=>typeof resend!=='boolean'?RESEND_OPTION_REFUSED:resend&&typeof authorizeResend!=='function'?RESEND_UNAUTHORIZED:null;
 // The nonce reply has a byte cap before decoding in the source, and a
@@ -116,7 +114,7 @@ function artifactValid(kind,value,writer,expectedSigner=writer,vetMode=SELLER_FU
   if(kind!=='Listing' && !isCanonicalJobId(value?.jobId)) return false;
   const signed=(separator,signer)=>sameCanonicalClaimIdentity(value?.signature?.signer,signer)
     && verifyComponent({signedBytes:signedBytes(separator,contentHash(value)),signature:value.signature});
-  if(kind==='Listing') return isListing(value) && sameCanonicalClaimIdentity(value.seller?.identity?.presentedBy,writer) && signed(ARTIFACT_SEPARATORS.Listing,writer);
+  if(kind==='Listing') return signedListingValid(value,writer);
   if(kind==='CompositeVerificationRecord') return isCompositeVerificationRecord(value)
     && (vetMode===SELLER_FULFILMENT_VET_MODES.tp1G3Orchestrator||!sameCanonicalClaimIdentity(value.evaluatedParty,writer)
       ? sameCanonicalClaimIdentity(expectedSigner,writer) : !sameCanonicalClaimIdentity(expectedSigner,writer))
@@ -184,18 +182,21 @@ export function createDevnetDemoArtifactAnchor(options) {
 // and its connection decision on the chain identity. The anchor's readback takes
 // its expected chain identity from them (see createDemosSr2Adapter).
 // options.runCreate: createSellerCreatePass's runCreate. Every wallet CREATE and the
-// one resend of a retained CREATE run inside it; a TypeError without it.
+// one resend of a retained CREATE run inside it; a TypeError without it. A read that
+// could resend and sees a stop, or the guard switched off, calls its
+// recordStoppedBeforePass for the recovery id; a runCreate without it makes that read reject.
 // options.stopped: the host's synchronous stop check (shutdown or KILL). While it
 // answers stopped, a read stays readback only and starts no resend; a TypeError without it.
-// options.qualify: the seller composition's node qualification step ({phase}). Publish and
-// the recovery resend await it as a preflight; the effect gate checks again inside each pass.
-function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,signer,buyerAccess=null,now=()=>Date.now(),vetMode:vetModeOption,binding,observeIdentity,runCreate,stopped,qualify},ports={}) {
+// options.qualify: node qualification ({phase}) before publish and recovery; the effect gate checks again inside each pass.
+// options.reconcileApprovals: the policy ledger reconciler, given a read-only inclusion check for each retained CREATE request.
+// options.withheldReopen: the wallet's {register, reopen, eligibility}, reached only by resumeRetained; a TypeError without them. options.approvedCreateRequests: () => the recorded approved CREATE requests, without which a job's resume refuses; a job's resume asks the wallet view's approveRecorded for a new approval of the matching one.
+function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,signer,buyerAccess=null,now=()=>Date.now(),vetMode:vetModeOption,binding,observeIdentity,runCreate,stopped,qualify,withheldReopen,approvedCreateRequests=null,reconcileApprovals=null},ports={}) {
   const vetMode=sellerFulfilmentVetModeOf(vetModeOption);
   if(vetMode===null) throw new TypeError('unsupported Vet mode');
   if(typeof runCreate!=='function') throw new TypeError('runCreate from createSellerCreatePass is required');
   if(typeof qualify!=='function') throw new TypeError('qualify from the seller composition is required');
   if(typeof stopped!=='function') throw new TypeError('stopped, the host\'s stop check, is required');
-  const isStopped=()=>readStopPredicate(stopped).stopped;
+  if(!['register','reopen','eligibility'].every((name)=>typeof withheldReopen?.[name]==='function')) throw new TypeError('withheldReopen from the seller wallet is required');
   // Only the seller's own Listing has no purchase. Every other write, new or
   // retained, belongs to a job whose current buyer must be admitted first.
   const access=operatorBuyerAccessConfig(buyerAccess);
@@ -245,6 +246,7 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
   const scopeConflict=(address,retained,input)=>{refusalProof('immutable-scope-conflict',address,retained.inputHash,exactHash(input));fail('conflict','immutable demo artifact intent differs');};
   const snapshot=async()=>publicationSnapshot(await sourceCapability.journal.entries(),await journal.entries());
   const signedNothing=async(address,row)=>(await snapshot()).classify(address,row)==='unsigned';
+  const retainedValidInVetMode=(retained)=>retained.input.artifactKind!=='CompositeVerificationRecord'||artifactValid(retained.input.artifactKind,retained.input.artifact,claim,retained.input.verifier??claim,vetMode);
 
   async function accountNonceSnapshot() {
     let response;
@@ -268,57 +270,21 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
   // refused: the CREATE was refused by the node, so an absent readback (not only a
   // pending one) leaves its original bytes eligible for the one resend.
   // A resend is off unless asked for, and then only after authorizeResend (the
-  // caller's own check, asked in recoverExactRetainedCreate, under the recovery
-  // lock, right before the resend is recorded) answers exactly true. Anything else sends nothing and
-  // records nothing; a throw from it reaches the caller with its cause. While the host's
-  // stop check answers stopped, the read answers its readback and resends nothing.
+  // caller's own check, asked under the recovery lock right before the resend is
+  // recorded) answers exactly true. Anything else sends nothing and records nothing;
+  // a throw from it reaches the caller with its cause. While the host's stop check
+  // answers stopped, or the kit's guard is off, the read answers its readback and
+  // resends nothing, and the resend's recovery id is queued as suspended
+  // (retained-create-recovery.mjs).
   async function observeSource(hash,projection,writeProof,{resend=false,refused=false,authorizeResend,currentAuthorization=authorizeResend}={}) {
     if(resend&&typeof authorizeResend!=='function')fail('invalid','a resend needs the caller\'s authorization check');
-    let observed=await sourceCapability.binding({phase:'readback',address:owner,hash,...(writeProof?{writeProof}:{})});
-    // While the kit's guard is off or the host is stopped, every read, resend-enabled lane reconcilers included, stays readback only.
-    if(resend && kitOperationAdmitted() && !isStopped() && (observed.disposition==='pending'||refused&&observed.disposition==='absent') && signRpc && projection?.content?.type==='storageProgram') {
-      await recoverExactRetainedCreate({hash,signedTransaction:projection,authorizeResend,currentAuthorization});
-      observed=await sourceCapability.binding({phase:'readback',address:owner,hash});
-    }
-    return observed;
+    const observed=await sourceCapability.binding({phase:'readback',address:owner,hash,...(writeProof?{writeProof}:{})});
+    if(!await recovery.resendIfEligible(hash,projection,observed,{resend,refused,authorizeResend,currentAuthorization})) return observed;
+    return sourceCapability.binding({phase:'readback',address:owner,hash});
   }
-
-  // The one place a retained accepted CREATE is sent again: its exact stored bytes, at most once. Only an active read reaches it;
-  // eligibility is decided by observeSource. The caller's check is asked once, under the recovery lock, after the awaited
-  // qualification preflight and right before the intent is recorded, so authority that closed during that check sends and records nothing.
-  // The resend runs in runCreate. Its current-authorization check (publish's own check, or for a read the caller's resend check)
-  // is asked synchronously before each RPC-authentication signature and transmission; one that answers asynchronously refuses.
-  // The intent is recorded inside that pass, so a refusal before it leaves the one resend unused.
-  // The host's stop is read again after the caller's check, with no await before runCreate, and a stop refusal from runCreate
-  // itself (seller_stopped or writes_stopped) ends the resend, and the read answers its readback. A stop seen before the
-  // intent is recorded leaves no record and the one resend unused; a stop that appears after it keeps the intent row, so
-  // the one resend counts as used. Any other runCreate error reaches the caller unchanged.
-  async function recoverExactRetainedCreate({hash,signedTransaction,authorizeResend,currentAuthorization}) {
-    const recoveryKey=`demo/recovery/${hash}`;
-    await journal.withWalletLock(recoveryKey,async()=>{
-      const prior=await journal.get(recoveryKey),projectionHash=exactHash(signedTransaction);
-      if(prior){
-        if(prior.projectionHash!==projectionHash)fail('invalid','retained recovery projection differs');
-        // An interrupted or uncertain resend never authorizes another; one the
-        // transport said it never dispatched left its slot unused.
-        if(prior.stage!==UNSENT_RECOVERY_STAGE)return;
-      }
-      await qualify({phase:'recovery'});
-      if(await authorizeResend()!==true)return;
-      if(isStopped())return;
-      let answer;
-      try {
-        answer=await runCreate({operationId:recoveryKey,lane:SELLER_WALLET_LANE,operationClass:'job-create',currentAuthorization},async({guardedSigner})=>{
-          await journal.put(recoveryKey,{stage:'intent',projectionHash});
-          return sourceCapability.recoverStorageWrite({signedTransaction,signRpc:guardedSigner(signRpc)});
-        });
-      } catch(error) {
-        if(STOP_REFUSALS.has(error?.code))return;
-        throw error;
-      }
-      await journal.put(recoveryKey,{stage:answer?.resent===false?UNSENT_RECOVERY_STAGE:'issued',projectionHash});
-    });
-  }
+  // The one place a retained accepted CREATE is sent again: its exact stored bytes, at most once, only from an active read.
+  const recovery=createRetainedCreateRecovery({journal,sourceCapability,runCreate,stopped,qualify,signRpc,claim,keyFor,lane:SELLER_WALLET_LANE,
+    projectionAuthentic:(projection,receipt)=>projectionAuthentic(projection,receipt)});
 
   // The lane reconcilers' own resend of another job's accepted-but-missing write
   // (named exception closed-access-19-resend, below): no caller check applies.
@@ -383,7 +349,7 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
   }
   // The refused bytes went out again: the one authorized resend ran or may have run (an unsent one did not).
   async function refusedCreateResent(hash) {
-    const recovery=await journal.get(`demo/recovery/${hash}`);
+    const recovery=await journal.get(recoveryKeyOf(hash));
     return Boolean(recovery) && recovery.stage!==UNSENT_RECOVERY_STAGE;
   }
   // The fate of a refused CREATE whose readback is absent, or null while its nonce is free or the readback is not absent. The nonce
@@ -460,9 +426,47 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
     if(cachedKinds.has(input.artifactKind))immutable.put(cacheScope(input,projection,record.receipt),result);
     return result;
   }
+  // The three publication locks in their one order. The source owns the atomic wallet nonce lane used by ALL its CREATE
+  // writers, including writers using other journals; an artifact-local lock cannot establish that guarantee. Then this
+  // anchor's nonce key, then the address's lock. Unintegrated hosts may still read retained data.
+  function underPublicationLocks(logicalAddress,work) {
+    if(typeof sourceCapability.withWalletNonceLock!=='function') fail('nonce_lane_unavailable','the source must provide a shared atomic wallet nonce lane');
+    return sourceCapability.withWalletNonceLock({owner,network,chainIdentity:sourceCapability.pins.chainIdentity},()=>journal.withWalletLock(`demo/nonce/${exactHash([network,sourceCapability.pins.chainIdentity,owner])}`,()=>journal.withWalletLock(keyFor(logicalAddress),work)));
+  }
+  // The next CREATE nonce of the seller wallet: the account nonce plus one. Retained signed or reserved bytes fence a nonce
+  // even after inclusion, so it fails indeterminate until the RPC catches up instead of preparing a duplicate CREATE. A
+  // refused signed CREATE keeps its nonce unless every signed CREATE it stands for reads back absent now; one with no
+  // signed bytes reserves nothing.
+  async function nextCreateNonce() {
+    const current=await accountNonce();
+    const prior=await snapshot();
+    const owned=prior.live([...prior.sourceRows,...prior.walletRows]).map(([,row])=>[row,[row?.transaction,row?.signedTransaction].filter(tx=>tx?.content?.from===owner).map(tx=>tx.content.nonce)]);
+    if(owned.some(([,nonces])=>nonces.some(n=>!Number.isSafeInteger(n)||n<0))) fail('indeterminate','retained seller nonce is invalid');
+    const ahead=owned.filter(([,nonces])=>nonces.some(n=>n>current)).map(([row])=>row);
+    if(current===Number.MAX_SAFE_INTEGER||ahead.some(row=>!prior.rejected(row))) fail('indeterminate','seller nonce RPC has not caught up with retained CREATEs');
+    const refused=new Set(ahead.flatMap(row=>[row.hash,...(prior.addressHashes.get((row.signedTransaction ?? row.transaction)?.content?.data?.[1]?.metadata?.logicalAddress) ?? [])]).filter(hash=>typeof hash==='string'&&hash));
+    for(const hash of refused) {
+      const {disposition}=await observeSource(hash,prior.projection(hash),undefined,{resend:false});
+      if(disposition==='included') fail('indeterminate','seller nonce RPC has not caught up with retained CREATEs');
+      if(disposition!=='absent') fail('indeterminate',`a refused seller CREATE requires readback (${disposition})`);
+    }
+    return current+1;
+  }
+  // True when the source journal retains a signed CREATE of this wallet at `nonce` or later: another writer took the lane.
+  async function nonceTakenBySource(nonce) {
+    return (await liveSourceRows()).some(([,row])=>row?.signedTransaction?.content?.from===owner && row.signedTransaction.content.nonce>=nonce);
+  }
+  // publish takes the operator's approval before the create pass (wallet.approveAhead, on the exact request the wallet
+  // presents), with no lane or fence held; the pass uses it once, only for the same bytes. Its rejections (guard off, a
+  // stop, a stop check that is not synchronous) reject publish with the intent askable; a policy refusal for another
+  // write's open sign line on the nonce (sign-authorization-open) keeps it askable as unsigned, never a denial. One
+  // wallet's publications go one at a time under this queue: another waits up to the journal's 2 s lock wait, then
+  // rejects journal-busy with nothing stored, asked or sent, and the caller publishes again later.
+  const approvalQueueKey=`demo/approval/${exactHash([network,sourceCapability.pins.chainIdentity,owner])}`;
   // authorize (optional): the caller's own check, called under this address's
   // lock and awaited immediately before storing the intent. Anything but true refuses:
   // no intent is stored and nothing is sent. Without it, publish is unchanged.
+  // It is asked again after the approval, as the last await before the pass.
   // authorizeSigning (optional): the caller's check that the wallet runs after
   // its approval answer, right before it signs. It needs a wallet that says it
   // runs it (guardsSigning); with any other wallet nothing is stored or sent.
@@ -487,6 +491,7 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
   async function publish({logicalAddress,artifact,artifactKind,writer=claim,verifier=writer,deliveryBinding,authorize,authorizeSigning,reaskDenied=false,awaitInclusion=false,operationClass,currentAuthorization}) {
     assertKitOperationAdmitted('publish');
     if(typeof operationClass!=='string'||typeof currentAuthorization!=='function') fail('invalid','publish needs the pass\'s operationClass and currentAuthorization check; nothing was read, stored or sent');
+    if(typeof wallet.approveAhead!=='function') fail('not-authorized','the wallet cannot take the operator approval before the create pass; nothing was read, stored or sent');
     if(authorize!==undefined&&typeof authorize!=='function') fail('invalid','publish authorization must be a function');
     if(awaitInclusion&&!authorize) fail('invalid','awaiting inclusion needs the caller\'s authorization check');
     if(authorizeSigning!==undefined&&(typeof authorizeSigning!=='function'||wallet.guardsSigning!==true)) fail('not-authorized','the wallet cannot check this write right before it signs; no intent was stored and nothing was sent');
@@ -496,11 +501,12 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
     if((artifactKind==='Deliverable')!==Boolean(deliveryBinding) || (deliveryBinding && !deliveryBindingValid(deliveryBinding,value,logicalAddress,receiptContentHash))) fail('invalid','demo Deliverable is not bound to the exact Agreement, Listing, fulfilment, amount and payload');
     const input={logicalAddress,artifact:value,artifactKind,writer,receiptContentHash,...(verifier!==writer?{verifier}:{}),...(deliveryBinding?{deliveryBinding:clone(deliveryBinding)}:{})};
     const resendOptions={resend:authorize!==undefined,authorizeResend:authorize,currentAuthorization};
-    // The source owns the atomic wallet lane used by ALL its CREATE writers,
-    // including writers using other journals. An artifact-local lock cannot
-    // establish that guarantee. Unintegrated hosts may still read retained data.
-    if(typeof sourceCapability.withWalletNonceLock!=='function') fail('nonce_lane_unavailable','the source must provide a shared atomic wallet nonce lane');
-    return sourceCapability.withWalletNonceLock({owner,network,chainIdentity:sourceCapability.pins.chainIdentity},()=>journal.withWalletLock(`demo/nonce/${exactHash([network,sourceCapability.pins.chainIdentity,owner])}`,()=>journal.withWalletLock(keyFor(logicalAddress),async()=>{
+    // The wallet's request for the prepared CREATE: a new copy for the approval and for the pass.
+    const createWalletRequest=(transaction)=>({method:'sendTransaction',params:[{kind:DEVNET_DEMO_ARTIFACT_KIND,profile:DEVNET_AGREEMENT_PROFILE,network,owner:writer,
+      artifactKind,jobId,logicalAddress,contentHash:receiptContentHash,envelopeHash:exactHash(value),transaction:structuredClone(transaction)}]});
+    // Phase 1, under the publication locks: the retained publication's answer ({ answer }), or the prepared CREATE
+    // ({ intent, transaction, nonce }) with its intent stored.
+    const prepare=async()=>{
       const retained=await journal.get(keyFor(logicalAddress));
       let supersedes=retained?.supersedes;
       if(retained) {
@@ -523,11 +529,11 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
           if(!sameInput&&!restampedOnly(retained.input,input)) scopeConflict(logicalAddress,retained,input);
           const deadHash=await deadRefusedCreateHash(input,retained);
           if(deadHash) supersedes={hash:deadHash,transaction:clone(retained.transaction)};
-          else if(sameInput) return observe(input,retained,undefined,awaitInclusion&&retained.stage==='issued'&&lateWriteWatchOpen(retained.issuedAt,now())?{watch:lateWriteWatch(retained.issuedAt,authorize)}:resendOptions);
+          else if(sameInput) return {answer:await observe(input,retained,undefined,awaitInclusion&&retained.stage==='issued'&&lateWriteWatchOpen(retained.issuedAt,now())?{watch:lateWriteWatch(retained.issuedAt,authorize)}:resendOptions)};
           else scopeConflict(logicalAddress,retained,input);
         }
       }
-      if(!retained&&(await snapshot()).addresses.has(logicalAddress)) return {status:'indeterminate',reason:'signed CREATE retained without an intent',noResend:true};
+      if(!retained&&(await snapshot()).addresses.has(logicalAddress)) return {answer:{status:'indeterminate',reason:'signed CREATE retained without an intent',noResend:true}};
       authorizeJob(artifactKind,jobId);
       await qualify({phase:'publish'});
       // Another application seam (for example native SettlementEvidence)
@@ -536,23 +542,7 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
       // only retained accepted storage bytes can qualify for recovery.
       await reconcilePriorSourceLane();
       await reconcilePriorWalletLane(supersedes?.hash);
-      const current=await accountNonce();
-      // Retained signed or reserved bytes fence this nonce even after inclusion.
-      // Wait for the RPC to catch up instead of preparing a duplicate CREATE.
-      // A refused signed CREATE keeps its nonce unless every signed CREATE it
-      // stands for reads back absent now; one with no signed bytes reserves nothing.
-      const prior=await snapshot();
-      const owned=prior.live([...prior.sourceRows,...prior.walletRows]).map(([,row])=>[row,[row?.transaction,row?.signedTransaction].filter(tx=>tx?.content?.from===owner).map(tx=>tx.content.nonce)]);
-      if(owned.some(([,nonces])=>nonces.some(n=>!Number.isSafeInteger(n)||n<0))) fail('indeterminate','retained seller nonce is invalid');
-      const ahead=owned.filter(([,nonces])=>nonces.some(n=>n>current)).map(([row])=>row);
-      if(current===Number.MAX_SAFE_INTEGER||ahead.some(row=>!prior.rejected(row))) fail('indeterminate','seller nonce RPC has not caught up with retained CREATEs');
-      const refused=new Set(ahead.flatMap(row=>[row.hash,...(prior.addressHashes.get((row.signedTransaction ?? row.transaction)?.content?.data?.[1]?.metadata?.logicalAddress) ?? [])]).filter(hash=>typeof hash==='string'&&hash));
-      for(const hash of refused) {
-        const {disposition}=await observeSource(hash,prior.projection(hash),undefined,{resend:false});
-        if(disposition==='included') fail('indeterminate','seller nonce RPC has not caught up with retained CREATEs');
-        if(disposition!=='absent') fail('indeterminate',`a refused seller CREATE requires readback (${disposition})`);
-      }
-      const nonce=current+1, programName=logicalToStorageProgramName(logicalAddress), storageAddress=deriveStorageAddress(owner,programName,nonce,'');
+      const nonce=await nextCreateNonce(), programName=logicalToStorageProgramName(logicalAddress), storageAddress=deriveStorageAddress(owner,programName,nonce,'');
       const transaction=buildStorageProgramCreatePayload({from:owner,storageAddress,programName,logicalAddress,signedListing:value,nonce,timestamp:now()});
       transaction.content.from_ed25519_address=owner;
       transaction.content.network=network;
@@ -574,14 +564,35 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
       await journal.put(keyFor(logicalAddress),intent);
       // Recheck after durable intent publication too: an older host writer
       // bypassing the shared-lane contract must not race a known reservation.
-      const sourceRows=await liveSourceRows();
-      if(sourceRows.some(([,row])=>row?.signedTransaction?.content?.from===owner && row.signedTransaction.content.nonce>=nonce)){
+      if(await nonceTakenBySource(nonce)){
         await journal.put(keyFor(logicalAddress),{...intent,stage:'unsigned',error:'nonce-lane-changed'});
         fail('indeterminate','source wallet nonce lane changed during CREATE reservation');
       }
-      const answer=await runCreate({operationId:keyFor(logicalAddress),lane:SELLER_WALLET_LANE,operationClass,currentAuthorization},()=>wallet.request({method:'sendTransaction',params:[{kind:DEVNET_DEMO_ARTIFACT_KIND,
-        profile:DEVNET_AGREEMENT_PROFILE,network,owner:writer,artifactKind,jobId,logicalAddress,contentHash:receiptContentHash,envelopeHash:exactHash(value),transaction}]},
-      ...(authorizeSigning?[{authorize:authorizeSigning}]:[])));
+      return {intent,transaction,nonce};
+    };
+    // Phase 2, under the publication locks again once the approval is decided: the stored intent and the nonce must not
+    // have moved, the caller's check is asked last, and only then does the create pass open, with the approval hold as
+    // its approvalRef. An approval that gave no hold is answered as the same refusal from the wallet would be.
+    const issue=async(ahead,{intent,transaction,nonce})=>{
+      const stored=await journal.get(keyFor(logicalAddress));
+      if(!stored||canonicalize(stored)!==canonicalize(intent)) fail('indeterminate','the publication changed while its approval was asked; nothing was signed');
+      let answer=ahead.answer;
+      if(answer?.error?.code==='sign-authorization-open') {
+        await journal.put(keyFor(logicalAddress),{...intent,stage:'unsigned',error:'sign-authorization-open'});
+        return {status:'indeterminate',reason:`sign-authorization-open: ${answer.error.message ?? 'another write holds this wallet nonce'}`.slice(0,240),noResend:true};
+      }
+      if(ahead.approval) {
+        if(await nonceTakenBySource(nonce)||await nextCreateNonce()!==nonce) {
+          await journal.put(keyFor(logicalAddress),{...intent,stage:'unsigned',error:'nonce-lane-changed'});
+          fail('indeterminate','source wallet nonce lane changed during CREATE reservation');
+        }
+        if(authorize){
+          const allowed=await authorize();
+          if(allowed!==true) fail('not-authorized',`the caller withdrew this write (${typeof allowed==='string'?allowed.slice(0,160):'no answer'}) after its approval; the intent stays askable and nothing was signed or sent`);
+        }
+        answer=await runCreate({operationId:keyFor(logicalAddress),lane:SELLER_WALLET_LANE,operationClass,currentAuthorization,approvalRef:ahead.approval},
+          ()=>wallet.request(createWalletRequest(transaction),{approval:ahead.approval}));
+      }
       if(answer?.error?.code===OPERATOR_CLOSING) {
         // Not a decision: the custody reports it only when the approval was
         // cut before signing. The intent stays askable (never denied).
@@ -610,7 +621,14 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
       const issued={...intent,stage:'issued',hash,issuedAt:now()};
       await journal.put(keyFor(logicalAddress),issued);
       return observe(input,issued,answer.data.writeProof,{...resendOptions,...(awaitInclusion?{watch:lateWriteWatch(issued.issuedAt,authorize)}:{})});
-    })));
+    };
+    return journal.withWalletLock(approvalQueueKey,async()=>{
+      const prepared=await underPublicationLocks(logicalAddress,prepare);
+      if(Object.hasOwn(prepared,'answer')) return prepared.answer;
+      const ahead=await wallet.approveAhead(createWalletRequest(prepared.transaction),authorizeSigning?{authorize:authorizeSigning}:undefined);
+      try { return await underPublicationLocks(logicalAddress,()=>issue(ahead,prepared)); }
+      finally { await ahead.approval?.release(); }
+    });
   }
   // observe's watch for a CREATE the wallet answered for at issuedAt: its late-write wait, judged by the exclusion rule
   // of that exact signed CREATE.
@@ -664,9 +682,8 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
       if(!retained) return proofOfNoIntent?noIntentAbsence(logicalAddress):{status:'absent',reason:'no seller-owned demo CREATE intent'};
       if(retained.input?.artifactKind!==artifactKind || retained.input?.writer!==writer || retained.input?.logicalAddress!==logicalAddress){refusalProof('immutable-scope-conflict',logicalAddress,retained.inputHash);return {status:'rejected',reason:'retained demo CREATE scope differs'};}
       authorizeRetained(retained);
-      // After the access check and before any proof, readback or recovery send, a retained Vet record is held to
-      // this anchor's own mode: an intent kept under the other mode is refused, never read, resent or proven unsigned.
-      if(artifactKind==='CompositeVerificationRecord'&&!artifactValid(artifactKind,retained.input.artifact,writer,retained.input.verifier??writer,vetMode)) return {status:'rejected',reason:'retained demo CREATE is not valid in this anchor\'s Vet mode'};
+      // After the access check, before any proof, readback or send: a Vet intent kept under the other mode is refused, never read, resent, resumed or proven unsigned.
+      if(!retainedValidInVetMode(retained)) return {status:'rejected',reason:'retained demo CREATE is not valid in this anchor\'s Vet mode'};
       // As read: only an exact 'closing' row reads as the proven absence (the
       // context route resumes a step a shutdown cut only from that proof).
       if(await signedNothing(logicalAddress,retained)) return provenUnsignedAbsence(retained.stage==='closing'?CLOSING_ABSENT:UNSIGNED_ABSENT);
@@ -739,5 +756,8 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
     if(cacheable&&verdict==='invalid') immutable.delete(cacheKey);
     return verdict;
   }
-  return Object.freeze({source:'dacs-devnet-demo-native-artifacts/v1',authority:sourceCapability.demoArtifactPublication.authority,writer:claim,vetMode,publish,read,readRetained,retainedSignedCreate,hasIntent,verifyReceipt});
+  const resumeParts={observeSource,journal,keyFor,claim,owner,pins:sourceCapability.pins,kinds,signRpc,underPublicationLocks,authorizeRetained,retainedValidInVetMode,signedNothing,retainedHash,publicProjection,projectionAuthentic,createBinding,qualify,withheldReopen,runCreate,lane:SELLER_WALLET_LANE,observe,lateWriteWatch,now,approvedCreateRequests,approveRecorded:wallet.approveRecorded,approvalQueue:(work)=>journal.withWalletLock(approvalQueueKey,work)};
+  resumeParts.reconcileApprovals=()=>reconcileApprovals?.(request=>retainedApprovalIncluded(resumeParts,request));
+  return Object.freeze({reconcileApprovals:()=>resumeParts.approvalQueue(resumeParts.reconcileApprovals),source:'dacs-devnet-demo-native-artifacts/v1',authority:sourceCapability.demoArtifactPublication.authority,writer:claim,vetMode,publish,read,readRetained,retainedSignedCreate,hasIntent,verifyReceipt,
+    resumeRetained:(request)=>resumeRetainedCreate(resumeParts,request),withheldCreates:(request)=>withheldCreatesOf(resumeParts,request)});
 }
