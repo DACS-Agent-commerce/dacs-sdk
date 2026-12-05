@@ -1736,17 +1736,28 @@ authenticated finalized readback of the signed Listing, the published record.
 It asks for manual approval of the Listing CREATE on the TTY, also when
 `sellerApproval.mode` is `policy`. It reports `listing` and `version` only once
 the Listing reads back. SIGINT or SIGTERM stops it before its next signature or
-send (`seller_stopped`, detail `listing-command-stopped`); run it again to resume
-from the stored steps. A stop that lands after the CREATE was sent is reported
-the same way. A stop that lands in the last check before the CREATE's
-confirmation or its send is recorded as an unknown outcome, because that check
-cannot show that nothing was sent: a rerun sends nothing and refuses, as
-described below, and the Listing needs a new `listingId`. A rerun never signs or
-sends a second CREATE: when a send may have
+send (`seller_stopped`, detail `listing-command-stopped`; while the wallet checks
+the stop it may be `stop_check_failed` with that refusal as its cause). Such a stop
+suspends no operation: run the command again in a new process to resume from the
+stored steps, except that a stop that lands in the wallet's last check before the
+CREATE's first confirmation or its send is recorded as an unknown outcome, because that
+check cannot show that nothing was sent: a rerun sends nothing and refuses, as
+described below, and the Listing needs a new `listingId`. A `KILL` entry is
+different: it is recorded as the operation's suspension, which stays after `KILL`
+is removed and follows the suspension rules above. A stop that lands after the
+CREATE was sent is reported the same way. A rerun never signs or sends a second
+CREATE: when a send may have
 reached the node it only reads the Listing back. When nothing may have reached
 the node, or the node confirmed the stored CREATE and it was never sent, a rerun
 asks for approval of it again and asks the node to confirm those same bytes once
-more before it sends them; an earlier confirmation is not reused.
+more before it sends them; an earlier confirmation is not reused. The same holds
+for a CREATE the wallet signed and held back right after signing it, when
+nothing else happened to it: the client checks its whole record again before
+each node call and sends those bytes at most once. A stop that lands in the wallet's
+last check of that resumed send's confirmation, before the request left, sends
+nothing and leaves the CREATE held: the next rerun resumes it. A presentation or Listing
+signature held back right after it was made is reused, with no new signature,
+only while no CREATE is stored for the Listing.
 
 It refuses, among others: `listing_terms_differ_from_attempt` (seller.json changed
 during an unfinished attempt), `listing_pin_capacity` (32 published Listings),
@@ -1758,7 +1769,11 @@ CREATE, or one held with `outcome_unknown`, may still have reached the node:
 investigate it, then publish with a new `listingId`. A `confirmation-unknown` or
 `confirmation-not-usable` CREATE was never broadcast, but its confirmation may
 have reached the node without a usable answer, so a rerun sends nothing for it;
-publish with a new `listingId`. Until a release carries the reviewed rail and deployment
+publish with a new `listingId`. Detail `retained-signature` is a presentation or
+Listing signature that was held back after it was made while a CREATE is already
+stored, one that no longer matches its stored step, or a signature record that
+cannot be read: the outcome is unknown, so do not publish again; read the Listing
+back first. Until a release carries the reviewed rail and deployment
 records, publishing a new Listing refuses `listing_evidence_unavailable`.
 
 ### Seller key custody

@@ -3,6 +3,7 @@
 // The real transport, effect boundary, dispatch history and durable journal run in this process against a scripted TEST
 // node; a restart reopens the same journal with a new transport and a new capability registry. No network, chain or funds.
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { test } from 'node:test';
 import { canonicalize } from '@kynesyslabs/dacs';
 import { bindFixture } from './fixtures/tp1-authority-reader.mjs';
@@ -10,8 +11,14 @@ import { code, cutAppend, flush, setPurchaseAdmission } from './helpers/effect-b
 import { finalizedWorld } from './helpers/finalized-node-world.mjs';
 import { LANE_PREFIX, nativeWorld as world } from './helpers/native-effect-world.mjs';
 import { inPass } from './helpers/pass-context-fixture.mjs';
+import { inPass as inEffectPass, sellerPublications } from './helpers/effect-gate-world.mjs';
+import { listingCreate, signedTransaction, signingWallet } from './helpers/seller-facade-confirm.mjs';
+import { api, world as nodeWorld } from './helpers/tp1-node-fixture.mjs';
 
 const { createReopenGrants } = await import('../src/wallet/withheld-reopen-grants.mjs');
+const { createEffectHistory } = await import('../src/wallet/effect-history.mjs');
+const { isSignedHeldSendHistory } = await import('../src/wallet/native-dispatch-history.mjs');
+const { markGateRefusalNotSent, markRefusedAtGate, notSentRefusal, wasNotSent } = await import('../src/wallet/not-sent-refusal.mjs');
 
 const gas = (network, rpc) => ({ fees: { network_fee: network, rpc_fee: rpc, additional_fee: '0' } });
 const GAS = gas('1000000000', '1000000000');
@@ -397,9 +404,11 @@ test('a reopen restores the retained confirmation byte for byte, gas included, a
     const w = await finalizedWorld(t);
     await w.build();
     const { withheldReopen, wallet, transport } = w.session;
-    assert.deepEqual(Object.keys(withheldReopen).sort(), ['eligibility', 'register', 'reopen']);
+    assert.deepEqual(Object.keys(withheldReopen).sort(), ['eligibility', 'register', 'registerListingSignedHeld', 'reopen']);
     assert.equal(Object.isFrozen(withheldReopen), true);
-    for (const surface of [wallet, transport]) for (const name of ['register', 'reopen', 'eligibility', 'reopenWithheldBroadcast', 'reopenEligibility', 'withheldReopen']) assert.equal(name in surface, false, name);
+    for (const surface of [wallet, transport]) {
+      for (const name of ['register', 'registerListingSignedHeld', 'reopen', 'eligibility', 'reopenWithheldBroadcast', 'reopenEligibility', 'withheldReopen']) assert.equal(name in surface, false, name);
+    }
     await assert.rejects(transport.binding({ phase: 'reopen', address: wallet.getPublicAccount().address, hash: 'a'.repeat(64) }));
     await assert.rejects(withheldReopen.reopen({ capability: {}, signRpc: async () => '' }), code('reopen_capability_invalid'));
     assert.deepEqual(w.effects(), []);
@@ -458,4 +467,216 @@ test('withheldReopen.eligibility reads never-transmitted, earlier-possible and u
     'the composition answers through the raw transport');
   assert.equal('reopenEligibility' in transport, false, 'the held facade drops the read');
   assert.deepEqual(finalized.effects(), []);
+});
+
+// The history of a first send of a CREATE held after its signature, in the order the boundary writes it: the first pass's signed
+// and signed-held records, then the send's confirmation pass p2 and dispatch pass p3, each opened by a copy of the signed record.
+const HELD_OPERATION = { operationId: 'TEST-listing-create', lane: 'TEST-lane', kind: 'create', paidWrite: true, debitOs: '0', pinVersion: 'TEST-pin', artifactHash: 'a'.repeat(64) };
+const heldRecord = (passId, state, extra = {}) => ({ ...HELD_OPERATION, passId, state, ...extra });
+const heldSigned = (passId, extra = {}) => heldRecord(passId, 'signed', { bytes: 'VEVTVC1ieXRlcw==', ...extra });
+const HELD_SEND = [heldSigned('p1'), heldRecord('p1', 'signed-held', { cause: { code: 'seller_stopped' } }), heldSigned('p2'), heldRecord('p2', 'confirm-started'),
+  heldRecord('p2', 'confirm-acknowledged', { confirmation: { result: 200 } }), heldSigned('p3'), heldRecord('p3', 'dispatch-started')];
+
+test('the first send of a signed-held CREATE accepts only the held pass followed by the exact ordered prefix of its own confirmation and dispatch records, each copied signed record identical to the first', () => {
+  for (let count = 0; count <= 5; count += 1) assert.equal(isSignedHeldSendHistory(HELD_SEND.slice(0, 2 + count), count), true, `the prefix of ${count}`);
+  const refused = {
+    'a missing suffix record': [HELD_SEND.slice(0, 4), 3],
+    'a later suffix record': [HELD_SEND.slice(0, 5), 2],
+    'no signed-held record': [[HELD_SEND[0]], 0],
+    'the first copied signed record omitted': [[...HELD_SEND.slice(0, 2), ...HELD_SEND.slice(3, 5), heldSigned('p3')], 4],
+    'the second copied signed record omitted': [[...HELD_SEND.slice(0, 5), heldRecord('p3', 'dispatch-started'), heldRecord('p3', 'dispatch-started')], 5],
+    'the first copied signed record with other bytes': [[...HELD_SEND.slice(0, 2), heldSigned('p2', { bytes: 'T1RIRVI=' }), ...HELD_SEND.slice(3)], 5],
+    'the second copied signed record with other bytes': [[...HELD_SEND.slice(0, 5), heldSigned('p3', { bytes: 'T1RIRVI=' }), HELD_SEND[6]], 5],
+    'a copied signed record of another operation': [[...HELD_SEND.slice(0, 2), heldSigned('p2', { operationId: 'TEST-other' }), HELD_SEND[3]], 2],
+    'a copied signed record under another pin': [[...HELD_SEND.slice(0, 2), heldSigned('p2', { pinVersion: 'TEST-other-pin' }), HELD_SEND[3]], 2],
+    'reordered suffix records': [[...HELD_SEND.slice(0, 2), HELD_SEND[3], HELD_SEND[2]], 2],
+    'an earlier pass\'s confirmation': [[...HELD_SEND.slice(0, 2), heldRecord('p1', 'confirm-acknowledged')], 1],
+    'a confirmation under the dispatch pass': [[...HELD_SEND.slice(0, 3), heldRecord('p3', 'confirm-started')], 2],
+    'a foreign record': [[...HELD_SEND.slice(0, 3), heldRecord('p2', 'confirm-started', { operationId: 'TEST-other' })], 2],
+    'a dispatch in the confirmation pass': [[...HELD_SEND.slice(0, 5), heldSigned('p3'), heldRecord('p2', 'dispatch-started')], 5],
+  };
+  for (const [label, [records, count]] of Object.entries(refused)) assert.equal(isSignedHeldSendHistory(records, count), false, label);
+});
+
+test('only a link the wallet gate refused is marked not sent for the first send of a held CREATE, whatever wraps it; a failure that may have left the transport stays unmarked', () => {
+  const refused = markRefusedAtGate(new Error('TEST-gate-refusal'));
+  const wrapped = new Error('request failed', { cause: refused });
+  assert.equal(wasNotSent(wrapped), false, 'a tag alone marks nothing');
+  assert.equal(markGateRefusalNotSent(wrapped), wrapped);
+  assert.equal(notSentRefusal(wrapped), refused, 'the refusal itself is the marked link');
+  const lost = new Error('request failed', { cause: new Error('TEST-connection-reset') });
+  assert.equal(wasNotSent(markGateRefusalNotSent(lost)), false, 'a failure with no gate refusal stays unknown');
+  assert.equal(wasNotSent(markGateRefusalNotSent(undefined)), false);
+});
+
+// A confirmation pass the client withheld before its request left, then the first send: the send's passes follow the withdrawn ones.
+test('the first send of a signed-held CREATE also accepts confirmation passes the client withheld before their request left, and numbers its own passes after them', () => {
+  const withdrawn = (pass) => [heldSigned(pass), heldRecord(pass, 'confirm-started'), heldRecord(pass, 'confirm-withheld', { cause: { code: 'seller_stopped' } })];
+  const send = [heldSigned('p3'), heldRecord('p3', 'confirm-started'), heldRecord('p3', 'confirm-acknowledged', { confirmation: { result: 200 } }), heldSigned('p4'),
+    heldRecord('p4', 'dispatch-started')];
+  const held = HELD_SEND.slice(0, 2);
+  assert.equal(isSignedHeldSendHistory([...held, ...withdrawn('p2')], 0), true, 'one withdrawn attempt, before the send');
+  assert.equal(isSignedHeldSendHistory([...held, ...withdrawn('p2'), ...withdrawn('p3')], 0), true, 'two withdrawn attempts');
+  for (let count = 1; count <= 5; count += 1) assert.equal(isSignedHeldSendHistory([...held, ...withdrawn('p2'), ...send.slice(0, count)], count), true, `the send's prefix of ${count}`);
+  const refused = {
+    'the send numbered as it is without a withdrawn attempt': [[...held, ...withdrawn('p2'), ...HELD_SEND.slice(2, 4)], 2],
+    'a withdrawn attempt numbered as another pass': [[...held, ...withdrawn('p3')], 0],
+    'a withdrawn attempt with no copied signed record': [[...held, ...withdrawn('p2').slice(1)], 0],
+    'a withdrawn attempt of another operation': [[...held, heldSigned('p2', { operationId: 'TEST-other' }), heldRecord('p2', 'confirm-started', { operationId: 'TEST-other' }),
+      heldRecord('p2', 'confirm-withheld', { operationId: 'TEST-other' })], 0],
+    'a withdrawn attempt with other bytes': [[...held, heldSigned('p2', { bytes: 'T1RIRVI=' }), ...withdrawn('p2').slice(1)], 0],
+    'a withdrawn dispatch': [[...held, heldSigned('p2'), heldRecord('p2', 'dispatch-started'), heldRecord('p2', 'dispatch-withheld')], 0],
+    'a lost confirmation': [[...held, heldSigned('p2'), heldRecord('p2', 'confirm-started'), heldRecord('p2', 'confirm-unknown')], 0],
+    'a withdrawn attempt after the send began': [[...held, ...withdrawn('p2'), ...send.slice(0, 3), ...withdrawn('p4')], 3],
+  };
+  for (const [label, [records, count]] of Object.entries(refused)) assert.equal(isSignedHeldSendHistory(records, count), false, label);
+});
+
+// A seller composition over the scripted TP-1 node with one own Listing CREATE that the client signed in pass p1 and then held:
+// its `signed` and `signed-held` records, and nothing else. `afterAppend(record)` runs after each durable history append.
+async function heldListingCreate(t, { transaction = listingCreate } = {}) {
+  const hooks = { afterAppend: null };
+  const journalWrap = journal => new Proxy(journal, { get(target, name) {
+    const member = Reflect.get(target, name);
+    if (typeof member !== 'function') return member;
+    if (name !== 'appendUnderLock') return member.bind(target);
+    return async (...args) => { const answer = await member.apply(target, args); await hooks.afterAppend?.(args[2], target); return answer; };
+  } });
+  const w = await nodeWorld(t, { createSession: api.createNodeSellerComposition, journalWrap, sessionOptions: { approveConfirmedWrite: null, publications: sellerPublications() } });
+  const wallet = await signingWallet(w), tx = transaction(w, wallet), { pins } = w.session.transport;
+  const lane = `devnet/native-wallet/${JSON.stringify([pins.network, pins.chainIdentity, wallet.address])}`;
+  const operation = { operationId: 'TEST-listing-create', lane, kind: 'create', paidWrite: true, debitOs: '0', pinVersion: pins.pinVersion };
+  await w.session.effectBoundary.signPass(operation, () => Buffer.from(JSON.stringify(tx)));
+  const history = createEffectHistory({ journal: w.journal() });
+  const [signed] = await history.readOperation(operation);
+  // Only a signed record carries the bytes.
+  const artifact = { ...signed };
+  delete artifact.bytes;
+  const plant = (passId, state, extra = {}, journal = w.journal()) => createEffectHistory({ journal }).append({ ...artifact, passId, state, ...extra });
+  await plant('p1', 'signed-held', { cause: { code: 'seller_stopped' } });
+  const scope = { operationId: operation.operationId, lane, hash: tx.hash, operationClass: 'job-create', currentAuthorization: () => true };
+  const signRpc = async digest => wallet.signBytes(Buffer.from(digest)).toString('hex');
+  const states = async () => (await history.readOperation(operation)).map(record => `${record.passId} ${record.state}`);
+  // As the seller's paid pass does, the reopen runs inside an effect pass of the composition.
+  const reopen = capability => inEffectPass(w, () => w.session.withheldReopen.reopen({ capability, signRpc }));
+  return { w, tx, scope, plant, states, hooks, reopen, sent: () => ({ confirms: w.node.confirms.length, broadcasts: w.node.broadcasts.length }) };
+}
+
+test('a Listing CREATE held after its signature, with nothing else in its history, is sent once through the typed one-use grant: one fresh node confirmation and one broadcast of the identical retained bytes, each guard seeing the held pass followed by its own ordered records', async t => {
+  const held = await heldListingCreate(t), seen = [];
+  held.w.node.intercept = async row => { if (row.body?.method === 'execute') seen.push([row.body.params[0].extra, await held.states()]); };
+  const answer = await held.reopen(held.w.session.withheldReopen.registerListingSignedHeld(held.scope));
+  assert.equal(answer.result, 200, JSON.stringify(answer));
+  const snapshot = ['p1 signed', 'p1 signed-held'];
+  assert.deepEqual(seen, [['confirmTx', [...snapshot, 'p2 signed', 'p2 confirm-started']],
+    ['broadcastTx', [...snapshot, 'p2 signed', 'p2 confirm-started', 'p2 confirm-acknowledged', 'p3 signed', 'p3 dispatch-started']]]);
+  assert.deepEqual(held.sent(), { confirms: 1, broadcasts: 1 });
+  assert.deepEqual(held.w.node.confirms[0], held.tx, 'the node confirmed the retained bytes');
+  assert.deepEqual(held.w.node.broadcasts[0], held.tx, 'the broadcast carried the retained bytes');
+  const records = await createEffectHistory({ journal: held.w.journal() }).readOperation(held.scope);
+  for (const copy of records.filter(record => record.state === 'signed')) assert.equal(copy.bytes, records[0].bytes, `${copy.passId}: the identical retained bytes`);
+  await assert.rejects(held.reopen(held.w.session.withheldReopen.registerListingSignedHeld(held.scope)), code('outcome_unknown'));
+  assert.deepEqual(held.sent(), { confirms: 1, broadcasts: 1 }, 'a later grant takes a new proof and refuses the sent bytes');
+});
+
+test('a record that appears after the held pass and is not the send\'s own next record refuses before the next node effect: before the confirmation, before the broadcast and at the final transmit check', async t => {
+  // Inside a stage the refusal is that pass's withheld record: nothing was sent. Before the broadcast no stage is open yet.
+  for (const [after, expected, last] of [['confirm-started', { confirms: 0, broadcasts: 0 }, 'p2 confirm-withheld'], ['confirm-acknowledged', { confirms: 1, broadcasts: 0 }, 'p9 confirm-started'],
+    ['dispatch-started', { confirms: 1, broadcasts: 0 }, 'p3 dispatch-withheld']]) {
+    const held = await heldListingCreate(t);
+    let planted = false;
+    held.hooks.afterAppend = async (record, journal) => {
+      if (planted || record.state !== after) return;
+      planted = true;
+      await held.plant('p9', 'confirm-started', {}, journal);
+    };
+    await assert.rejects(held.reopen(held.w.session.withheldReopen.registerListingSignedHeld(held.scope)), code('outcome_unknown'), after);
+    assert.equal(planted, true, after);
+    assert.deepEqual(held.sent(), expected, after);
+    assert.equal((await held.states()).at(-1), last, after);
+  }
+});
+
+test('a signed-held CREATE whose history is not exactly the held pass, a transaction that is not a Listing CREATE, the ordinary grant and a forged, reused or lost grant reach no node effect', async t => {
+  const copySigned = async held => {
+    const [signed] = await createEffectHistory({ journal: held.w.journal() }).readOperation(held.scope);
+    await createEffectHistory({ journal: held.w.journal() }).append({ ...signed, passId: 'p2' });
+  };
+  const histories = {
+    'an earlier pass\'s confirmation start': async held => { await copySigned(held); await held.plant('p2', 'confirm-started'); },
+    'an earlier acknowledged confirmation': async held => {
+      await copySigned(held);
+      await held.plant('p2', 'confirm-started');
+      await held.plant('p2', 'confirm-acknowledged', { confirmation: { result: 200 } });
+    },
+    'an unpaired dispatch start': async held => { await copySigned(held); await held.plant('p2', 'dispatch-started'); },
+    'a paired withheld dispatch': async held => {
+      await copySigned(held);
+      await held.plant('p2', 'dispatch-started');
+      await held.plant('p2', 'dispatch-withheld', { cause: { code: 'writes_stopped' } });
+    },
+    'an intent row naming the hash': async held => { await held.w.journal().put(`devnet/native-transfer/${held.tx.hash}`, { stage: 'broadcast-started', hash: held.tx.hash, nonce: 1, signedTransaction: held.tx }); },
+  };
+  for (const [label, change] of Object.entries(histories)) {
+    const held = await heldListingCreate(t);
+    await change(held);
+    await assert.rejects(held.reopen(held.w.session.withheldReopen.registerListingSignedHeld(held.scope)), code('outcome_unknown'), label);
+    assert.deepEqual(held.sent(), { confirms: 0, broadcasts: 0 }, label);
+  }
+  const native = await heldListingCreate(t, { transaction: (w, wallet) => signedTransaction(wallet, w.request.params[0]) });
+  await assert.rejects(native.reopen(native.w.session.withheldReopen.registerListingSignedHeld(native.scope)), code('reopen_scope_invalid'), 'a native transfer is not a Listing CREATE');
+  assert.deepEqual(native.sent(), { confirms: 0, broadcasts: 0 });
+
+  const held = await heldListingCreate(t);
+  const { withheldReopen } = held.w.session;
+  await assert.rejects(held.reopen(withheldReopen.register(held.scope)), code('outcome_unknown'), 'the ordinary grant reopens no signed-held operation, a Listing included');
+  await assert.rejects(held.reopen(Object.freeze({})), code('reopen_capability_invalid'), 'a forged grant');
+  assert.throws(() => withheldReopen.registerListingSignedHeld({ ...held.scope, hash: 'not a hash' }), code('reopen_scope_invalid'));
+  const lost = withheldReopen.registerListingSignedHeld(held.scope);
+  Object.assign(held.w, await held.w.restart());
+  await assert.rejects(held.reopen(lost), code('reopen_capability_invalid'), 'a grant lost with its process');
+  assert.deepEqual(held.sent(), { confirms: 0, broadcasts: 0 });
+  const capability = held.w.session.withheldReopen.registerListingSignedHeld(held.scope);
+  assert.equal((await held.reopen(capability)).result, 200, 'the new grant sends once');
+  await assert.rejects(held.reopen(capability), code('reopen_capability_invalid'), 'a reused grant');
+  assert.deepEqual(held.sent(), { confirms: 1, broadcasts: 1 });
+});
+
+// A signed-held record is a pass refused before its send whose bytes the wallet keeps; the history is not never-transmitted.
+async function heldHistory(t, { confirmed, listing }) {
+  const w = await start(t);
+  const tx = w.signedTransfer(1);
+  if (listing) {
+    tx.content.data = ['create', { metadata: { artifactKind: 'Listing' } }];
+    tx.hash = createHash('sha256').update(JSON.stringify(tx.content)).digest('hex');
+    tx.signature = { type: 'ed25519', data: await w.signRpc(tx.hash) };
+  }
+  if (confirmed) {
+    const lease = await w.lease();
+    await w.confirm(tx);
+    await w.release(lease.leaseId);
+  } else {
+    await w.boundary.signPass({ operationId: 'TEST-operation', lane: laneKey(w), kind: 'native', paidWrite: true, debitOs: SIGNED_FEES_OS, pinVersion: w.bound.binding.profile.pinVersion },
+      async () => Buffer.from(JSON.stringify(tx)));
+  }
+  await plant(w, tx, (await signedRecord(w, tx)).passId, 'signed-held', { cause: { code: 'writes_stopped' } });
+  return { w: await restart(w), tx };
+}
+
+test('a signed-held history reopens nothing, for a transfer, held right after signing and after an acknowledged confirmation, and for a Listing CREATE held right after signing, and for every pass class a reopen takes: the reopen refuses outcome_unknown, the eligibility read says earlier-possible, the node is asked and sent nothing, and the history stays as it was', async t => {
+  // The node confirms a Listing CREATE only through the seller's admission, which the seller tests run; here one is signed and held.
+  for (const [listing, confirmed] of [[false, false], [false, true], [true, false]]) {
+    await t.test(`${listing ? 'a Listing CREATE' : 'a transfer'} held ${confirmed ? 'after an acknowledged confirmation' : 'right after it was signed'}`, async t => {
+      const { w, tx } = await heldHistory(t, { confirmed, listing });
+      const kept = states(await w.records(tx)), confirms = w.node.confirms;
+      assert.deepEqual(kept.slice(-1), ['signed-held']);
+      const scope = { operationId: (await signedRecord(w, tx)).operationId, lane: laneKey(w), hash: tx.hash };
+      assert.equal((await w.transport().reopenEligibility(scope)).status, 'earlier-possible');
+      for (const operationClass of [undefined, 'job-create', 'payment-evidence', 'job-resume']) {
+        const { error } = await settle(reopen(w, tx, operationClass ? { operationClass, currentAuthorization: () => true } : {}));
+        assert.equal(error?.code, 'outcome_unknown', `${operationClass}: ${error?.message}`);
+      }
+      assert.deepEqual([w.node.confirms, w.node.broadcasts, states(await w.records(tx))], [confirms, [], kept]);
+    });
+  }
 });

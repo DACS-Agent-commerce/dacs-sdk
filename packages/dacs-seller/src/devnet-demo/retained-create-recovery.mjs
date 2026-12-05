@@ -1,6 +1,7 @@
 // The read-time resend of a retained CREATE: the one place an accepted CREATE is sent again, as its exact stored bytes, at
 // most once, in a kit pass under its own recovery id that also consults the operations the signed CREATE belongs to.
 import { canonicalize, isCanonicalJobId, paymentEvidenceAddress, sha256Hex } from '@kynesyslabs/dacs';
+import { isHostClosed } from '../host-effect-gate.mjs';
 import { kitOperationAdmitted } from '../kit-operation-guard.mjs';
 import { readStopPredicate } from '../kill-switch.mjs';
 
@@ -26,10 +27,16 @@ export const recoveryKeyOf = (hash) => `demo/recovery/${hash}`;
  */
 export function createRetainedCreateRecovery({ journal, sourceCapability, runCreate, stopped, qualify, signRpc, claim, keyFor, projectionAuthentic, lane }) {
   // The host's stop check, read before a recovery pass of `hash` would start: a stop queues that recovery's suspension, except a
-  // graceful close, which the boundary records nothing for. True when stopped.
+  // graceful close (a stop check that throws with the host-closed reason), which records nothing. True when stopped.
   function stoppedBeforeRecovery(hash) {
-    const stop = readStopPredicate(stopped);
-    if (stop.stopped) runCreate.recordStoppedBeforePass({ operationId: recoveryKeyOf(hash), cause: stop.cause ?? 'seller_stopped' });
+    let hostClosed = false;
+    const stop = readStopPredicate(() => {
+      try { return stopped(); } catch (error) {
+        hostClosed = isHostClosed(error);
+        throw error;
+      }
+    });
+    if (stop.stopped && !hostClosed) runCreate.recordStoppedBeforePass({ operationId: recoveryKeyOf(hash), cause: stop.cause ?? 'seller_stopped' });
     return stop.stopped;
   }
 
