@@ -12,6 +12,7 @@ import { createLiveAttemptGate, createReservationAccounting } from '../src/dacs/
 import { listingPin } from '../src/dacs/purchase-protocol.mjs';
 import { SESSION_CHALLENGE_LIFETIME_MS } from '../src/dacs/session-admission.mjs';
 import { fixtureListing } from './fixtures/listings.mjs';
+import { heldNodeOptions } from './helpers/kit-guard-fixture-register.mjs';
 import { accountingFixture, T0, JOB, JOB2, BUYER, SELLER, OTHER, PIN, PAYMENTS, PAYMENT_TX, CONTEXT, nonceKey } from './helpers/reservation-accounting-fixture.mjs';
 import { FIXTURE_PROFILE } from './helpers/wire-authority-fixture.mjs';
 
@@ -332,7 +333,7 @@ test('P11b1-T13 with the shipped guard off, accounting refuses before any row', 
     try { await store.reservationAccounting.reserveAccounted(input); process.exitCode=1; }
     catch(error) { if(error.code!=='kit_operation_guard_off') throw error; }
     finally { store.close(); }`;
-  const result = spawnSync(process.execPath, ['--input-type=module', '-e', source, f.path], { encoding: 'utf8', env: { ...process.env, NODE_OPTIONS: '' } });
+  const result = spawnSync(process.execPath, ['--input-type=module', '-e', source, f.path], { encoding: 'utf8', env: { ...process.env, NODE_OPTIONS: heldNodeOptions() } });
   assert.equal(result.status, 0, result.stderr); f.assertEmpty();
 });
 
