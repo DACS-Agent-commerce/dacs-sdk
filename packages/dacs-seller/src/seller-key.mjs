@@ -2,9 +2,10 @@
 // comes only from loadDacsSecretV1, from one absolute file in the kit's private
 // data directory, in the closed record `init` writes. Every mutable copy this
 // module owns is zeroed, and the key then signs only through three closed roles:
-// effect signing (guarded at every call), a read-only role for one answer, refusal
-// or discovery document (the TP-1 authority admits its job when it signs; a ready
-// one also needs the kit guard), and a local journal-integrity role.
+// effect signing (guarded at every call), a read-only role for one answer, refusal,
+// session route answer or discovery document (the TP-1 authority admits its job when
+// it signs; a ready document or a session success also needs the kit guard), and a
+// local journal-integrity role.
 import { createHash, createPrivateKey, createPublicKey, sign as signEd25519 } from 'node:crypto';
 import { dirname, isAbsolute } from 'node:path';
 import { canonicalize } from '@kynesyslabs/dacs';
@@ -25,7 +26,14 @@ const ED25519_PUBLIC_KEY_BYTES = 32;
 const PKCS8_ED25519_PREFIX = Buffer.from('302e020100300506032b657004220420', 'hex');
 const PKCS8_ED25519_BYTES = PKCS8_ED25519_PREFIX.length + ED25519_SEED_BYTES;
 const MAX_REFUSAL_BODY_BYTES = 4096;
-const READ_ONLY_PURPOSES = Object.freeze(['discovery', 'read-answer', 'refusal']);
+const SESSION_ANSWER = 'session-answer';
+const READ_ONLY_PURPOSES = Object.freeze(['discovery', 'read-answer', 'refusal', SESSION_ANSWER]);
+/** The domain of a session route answer's signing bytes: this text, then the canonical JSON of its ten signed members. */
+export const SESSION_ANSWER_DOMAIN = 'dacs-session-answer:v1:';
+// The three session routes whose answers the session-answer purpose signs, as the delegated session store records them.
+const SESSION_ANSWER_PATHS = Object.freeze(['/dacs/v1/sessions/begin', '/dacs/v1/sessions/bootstrap', '/dacs/v1/sessions/identity']);
+const SESSION_ANSWER_FIELDS = ['bodyHash', 'endpoint', 'expiresAt', 'issuedAt', 'path', 'requestHash', 'requestId', 'seller', 'status', 'version'];
+const SESSION_EVIDENCE_FIELDS = ['buyer', 'endpoint', 'expiresAt', 'issuedAt', 'jobId', 'path', 'requestBytes', 'requestId', 'status'];
 const JOURNAL_DOMAIN_BYTES = Buffer.from(SELLER_STATE_SIGNING_DOMAIN);
 const FIXED_CODE = /^[a-z][a-z0-9_-]{0,63}$/;
 
@@ -46,9 +54,13 @@ export class SellerKeyError extends OperationError {
 
 const fixedCode = (value) => (typeof value === 'string' && FIXED_CODE.test(value) ? value : undefined);
 const isPlainRecord = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
+const hasExactMembers = (value, sortedNames) => isPlainRecord(value) && Object.keys(value).sort().join() === sortedNames.join();
 const refusedRole = (details, cause) => new SellerKeyError('seller_key_role_refused', details, cause);
 const formatInvalid = (step) => new SellerKeyError('seller_key_format_invalid', step);
-const sha256Hex = (text) => createHash('sha256').update(text, 'utf8').digest('hex');
+// The SHA-256 hex of a string's UTF-8 bytes, or of bytes.
+const sha256Hex = (value) => createHash('sha256').update(value, 'utf8').digest('hex');
+// The text of strict UTF-8 `bytes`, a leading byte order mark kept, so text that is not exactly the bytes never passes.
+const strictText = (bytes) => refusing((cause) => refusedRole('not-text', cause), () => new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes));
 
 // Runs one step; its failure becomes `refusal(cause)`. A step that sees the key record or mnemonic passes a refusal that drops the cause, whose text can quote them.
 function refusing(refusal, run) {
@@ -187,13 +199,46 @@ function assertAnswerPurpose(purpose, payload, body) {
   assertClosedRefusalBody(body);
 }
 
-// Returns the payload of `bytes` only when they are exactly the wire's signing bytes for an answer, refusal or discovery document of this seller under this binding.
-function assertReadOnlyBytes({ purpose, binding, claim, body }, bytes) {
-  const discovery = purpose === 'discovery';
-  const domain = discovery ? DACS_SELLER_HTTP_DOMAINS.discovery : DACS_SELLER_HTTP_DOMAINS.response;
+// The `requestId` member of the admitted request bytes, which must be canonical JSON.
+function admittedRequestId(requestBytes) {
+  const text = strictText(requestBytes);
+  const request = refusing((cause) => refusedRole('request-invalid', cause), () => JSON.parse(text));
+  if (!isPlainRecord(request) || canonicalize(request) !== text) throw refusedRole('request-invalid');
+  return request.requestId;
+}
+
+// Returns the payload of `text` only when it is the canonical proof this seller owes for the caller's own admitted request,
+// stored answer, endpoint, path, status and proof window; a success needs the job and buyer, and a refusal a closed refusal body.
+function assertSessionAnswer({ claim, body, evidence }, text) {
+  const payload = refusing((cause) => refusedRole('payload-invalid', cause), () => {
+    const parsed = JSON.parse(text);
+    return hasExactMembers(parsed, SESSION_ANSWER_FIELDS) && canonicalize(parsed) === text ? parsed : null;
+  });
+  if (payload === null) throw refusedRole('payload-invalid');
+  const { version, seller, endpoint, path, requestId, requestHash, status, bodyHash, issuedAt, expiresAt } = payload;
+  if (version !== '1' || seller !== claim) throw refusedRole('wrong-binding-or-seller');
+  if (!SESSION_ANSWER_PATHS.includes(path) || path !== evidence.path || endpoint !== evidence.endpoint || requestId !== evidence.requestId) throw refusedRole('wrong-request');
+  if (requestHash !== sha256Hex(evidence.requestBytes) || admittedRequestId(evidence.requestBytes) !== requestId) throw refusedRole('request-mismatch');
+  if (bodyHash !== sha256Hex(body) || status !== evidence.status) throw refusedRole('body-mismatch');
+  if (issuedAt !== evidence.issuedAt || expiresAt !== evidence.expiresAt || !Number.isSafeInteger(issuedAt) || !Number.isSafeInteger(expiresAt)
+    || issuedAt >= expiresAt || expiresAt - issuedAt > DACS_SELLER_HTTP_LIMITS.maxSignedLifetimeMs) throw refusedRole('proof-window');
+  const success = status === 200;
+  if (!success && !(Number.isInteger(status) && status >= 400 && status <= 599)) throw refusedRole('status');
+  if ((evidence.jobId === null) !== (evidence.buyer === null) || (success && evidence.jobId === null)) throw refusedRole('job');
+  if (!success) assertClosedRefusalBody(body);
+  return payload;
+}
+
+// Returns the payload of `bytes` only when they are exactly the wire's signing bytes for an answer, refusal or discovery document of
+// this seller under this binding, or the session-answer signing bytes assertSessionAnswer admits.
+function assertReadOnlyBytes(scope, bytes) {
+  const { purpose, binding, claim, body } = scope;
+  const discovery = purpose === 'discovery', session = purpose === SESSION_ANSWER;
+  const domain = discovery ? DACS_SELLER_HTTP_DOMAINS.discovery : session ? SESSION_ANSWER_DOMAIN : DACS_SELLER_HTTP_DOMAINS.response;
   if (bytes.length > (discovery ? DACS_SELLER_HTTP_LIMITS.maxDiscoveryBytes : DACS_SELLER_HTTP_LIMITS.maxHeaderLength)) throw refusedRole('bytes-too-large');
-  const text = refusing((cause) => refusedRole('not-text', cause), () => new TextDecoder('utf-8', { fatal: true }).decode(bytes));
+  const text = strictText(bytes);
   if (!text.startsWith(domain)) throw refusedRole('wrong-domain');
+  if (session) return assertSessionAnswer(scope, text.slice(domain.length));
   const { payload, bytes: recomputed } = wireBytesFor(purpose, text.slice(domain.length));
   if (!Buffer.from(bytes.buffer, bytes.byteOffset, bytes.length).equals(recomputed)) throw refusedRole('not-the-wire-bytes');
   if (canonicalize(payload.profile) !== canonicalize(binding.profile) || payload.seller !== claim) throw refusedRole('wrong-binding-or-seller');
@@ -210,25 +255,43 @@ async function wireAuthority(check) {
   }
 }
 
+// A session answer's evidence, copied: the admitted request bytes (at most the request bound), the expected endpoint, path and
+// request ID, the job and buyer it answers for (both null for a refusal with no job), the stored status and the proof window.
+function ownedSessionEvidence(evidence) {
+  if (!hasExactMembers(evidence, SESSION_EVIDENCE_FIELDS) || !(evidence.requestBytes instanceof Uint8Array)
+    || evidence.requestBytes.byteLength > DACS_SELLER_HTTP_LIMITS.maxRequestBodyBytes) throw refusedRole('evidence');
+  return Object.freeze({ ...evidence, requestBytes: Uint8Array.from(evidence.requestBytes) });
+}
+
 // The request's inputs, read once and copied, after the wire's binding check passes for them.
 async function readOnlyScope(request) {
-  const { purpose, binding, local, body, live } = isPlainRecord(request) ? request : {};
+  const { purpose, binding, local, body, live, evidence } = isPlainRecord(request) ? request : {};
   if (!READ_ONLY_PURPOSES.includes(purpose)) throw refusedRole('purpose');
   if (purpose === 'discovery' ? body !== undefined : typeof body !== 'string' || Buffer.byteLength(body) > DACS_SELLER_HTTP_LIMITS.maxResponseBodyBytes) throw refusedRole('body');
-  const scope = Object.freeze({ purpose, binding, local: isPlainRecord(local) ? Object.freeze({ ...local }) : local, body, live });
+  const session = purpose === SESSION_ANSWER;
+  if (!session && evidence !== undefined) throw refusedRole('evidence');
+  const scope = Object.freeze({ purpose, binding, local: isPlainRecord(local) ? Object.freeze({ ...local }) : local, body, live,
+    evidence: session ? ownedSessionEvidence(evidence) : undefined });
   await wireAuthority(() => assertTp1Binding(scope.binding, scope.local));
   return scope;
 }
 
-// The wire's signing-time check, read fresh from the reader: this seller's discovery session, or the payload's job for its buyer and seller.
-function assertSigningAuthority({ purpose, binding, local }, payload) {
+// The wire's signing-time check, read fresh from the reader: this seller's discovery session, the payload's job for its buyer and
+// seller, or for a session answer the evidence's job and buyer, and the binding alone for a refusal that names no job.
+function assertSigningAuthority({ purpose, binding, local, evidence }, payload) {
+  if (purpose === SESSION_ANSWER) {
+    const { jobId, buyer } = evidence;
+    return wireAuthority(() => (jobId === null ? assertTp1Authority(binding, local, [], null) : assertTp1Authority(binding, local, [buyer, payload.seller], jobId)));
+  }
   const discovery = purpose === 'discovery';
   return wireAuthority(() => assertTp1Authority(binding, local, discovery ? [payload.seller] : [payload.buyer, payload.seller],
     discovery ? DACS_SELLER_DISCOVERY_FORMAT : payload.jobId));
 }
 
-// A discovery document that says ready lets buyers start purchases, so it signs only while the kit operation guard admits.
-const assertReadyAdmitted = ({ purpose }, { ready }) => { if (purpose === 'discovery' && ready !== false) assertKitOperationAdmitted('sellerKey.readOnlyAnswerSigner'); };
+// A discovery document that says ready lets buyers start purchases, and a session success lets a buyer start a session, so each
+// signs only while the kit operation guard admits.
+const needsAdmission = ({ purpose }, payload) => (purpose === 'discovery' && payload.ready !== false) || (purpose === SESSION_ANSWER && payload.status === 200);
+const assertReadyAdmitted = (scope, payload) => { if (needsAdmission(scope, payload)) assertKitOperationAdmitted('sellerKey.readOnlyAnswerSigner'); };
 
 // A caller's `live`, when given, answers whether its signature is still wanted: a throw or any answer but `true` refuses.
 function assertCallerLive({ live }) {
@@ -304,6 +367,8 @@ function reportFailure(log, failure, loader) {
  * cleanup }`), then `claim === listingSeller`. Returns `{ claim, sign(bytes), readOnlyAnswerSigner(request), integritySigner, close() }`;
  * `readOnlyAnswerSigner` returns a Promise of `{ claim, sign(bytes) }` whose `sign` returns a Promise of the signature: await both.
  * A request may carry `live`, which the role calls right before it signs; a throw or any answer but `true` refuses `not-live`.
+ * Purpose `session-answer` alone takes `evidence` `{ requestBytes, endpoint, path, requestId, jobId, buyer, status, issuedAt, expiresAt }`
+ * and signs only `SESSION_ANSWER_DOMAIN` plus the canonical ten-member proof of exactly that request, answer body and window.
  * Throws TypeError without the three functions, else SellerKeyError, whose fixed code and nonsecret details alone go to
  * `log`. The roles throw `seller_key_closed` after close() and `seller_key_role_refused` outside their purpose.
  */

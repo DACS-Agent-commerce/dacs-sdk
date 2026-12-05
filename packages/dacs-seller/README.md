@@ -1940,10 +1940,10 @@ data directory holding `{ format: "dacs-seller-key/v1", algorithm: "ed25519",
 mnemonic }`, and zeroes every copy it owns. It signs only through three roles:
 `sign(bytes)` for effects, which checks the kit operation guard on every call;
 `readOnlyAnswerSigner(...)`, which returns a Promise of a single-use signer for
-one read answer, refusal or discovery document, whose `sign` returns a Promise
+one read answer, refusal, session answer proof or discovery document, whose `sign` returns a Promise
 of the signature (always `await` both: a Promise is never accepted as signature
 bytes) and checks the TP-1 authority when it signs, the kit guard for a
-`ready: true` discovery document, and the caller's `live` check, when one is given, right
+`ready: true` discovery document or a session success, and the caller's `live` check, when one is given, right
 before it signs (a throw or any answer but `true` refuses `not-live`); and `integritySigner`,
 for seller-state journal bytes only.
 After `close()` every role refuses. The host, `createSellerAgent` and `createWireContext` each
@@ -1976,6 +1976,16 @@ The started host then has `sessions`:
 
 The keys are sealed with AES-256-GCM in the host's private transport store. Restart with the same encryption key to keep using
 them. Under `KILL` `state` and `reports` still answer while `begin`, `sweep` and signing refuse `seller_stopped`.
+
+`completeSessionAnswer` (`src/dacs/seller-session-answer.mjs`) signs the stored answer of a session request (begin, bootstrap
+or identity) and returns it with its `x-dacs-session-answer` proof. The proof is canonical JSON of `version`, `seller`,
+`endpoint`, `path`, `requestId`, `requestHash`, `status`, `bodyHash`, `issuedAt` and `expiresAt`, plus `signature`: the seller
+key's base64url Ed25519 signature over `dacs-session-answer:v1:` and the canonical JSON of those ten members. The two hashes are
+SHA-256 of the exact request and answer bytes, and the proof lasts 30 seconds. An answer is signed once and its proof stored in
+its row; a repeat of the request ID gets the same status, body and proof bytes without a new signature. The seller key signs a
+session success only while the kit operation guard admits, and may sign a refusal under a hold. The buyer's
+`verifySessionAnswer` (`src/dacs/session-answer-proof.mjs` in the client) checks the proof against the seller and endpoint of
+the verified Listing before the buyer keeps anything from the answer.
 
 To run a seller, use the `dacs-seller` command line as "Install a testnet seller"
 describes. To import the kit's modules from a checkout, build the core from the
