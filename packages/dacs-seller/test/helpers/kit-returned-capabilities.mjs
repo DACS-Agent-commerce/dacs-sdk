@@ -70,7 +70,7 @@ import { createPlannedAgreementReader } from '../../src/dacs/seller-planned-agre
 import { createPurchaseCapacity } from '../../src/dacs/seller-purchase-capacity.mjs';
 import { createLiveAttemptGate, createReservationAccounting } from '../../src/dacs/seller-reservation-accounting.mjs';
 import { createSellerTransportStore, sellerStoreInternals } from '../../src/dacs/seller-transport-auth.mjs';
-import { copyDelegatedKey, openDelegatedCustody, sellerDelegatedKeyProbe } from '../../src/dacs/seller-delegated-keys.mjs';
+import { copyDelegatedKey, openDelegatedCustody, sellerDelegatedKeyInternals, sellerDelegatedKeyProbe } from '../../src/dacs/seller-delegated-keys.mjs';
 import { openWireRequest, wireAuthenticator } from '../../src/dacs/seller-wire-requests.mjs';
 import { createOperatorBuyerAccess } from '../../src/devnet-demo/buyer-access.mjs';
 import { currentAuthorizationFor, lateSellerCreatePass } from '../../src/devnet-demo/create-pass.mjs';
@@ -214,6 +214,9 @@ export function capabilityBuilders(t) {
     ['src/dacs/seller-delegated-keys.mjs#openDelegatedCustody', () => openDelegatedCustody({
       store: onClose(createSellerTransportStore({ path: join(directory(), 'transport.sqlite'), delegatedKeys: true })), lockHeld: () => true, stopped: () => false,
       closing: () => false, now: () => 0, encryptionKey: new Uint8Array(32), seller: seller.claim, listingPin: { listingId: 'TEST-returned', version: 1, contentHash: '0'.repeat(64) } })],
+    ['src/dacs/seller-delegated-keys.mjs#sellerDelegatedKeyInternals', () => sellerDelegatedKeyInternals(openDelegatedCustody({
+      store: onClose(createSellerTransportStore({ path: join(directory(), 'transport.sqlite'), delegatedKeys: true })), lockHeld: () => true, stopped: () => false,
+      closing: () => false, now: () => 0, encryptionKey: new Uint8Array(32), seller: seller.claim, listingPin: { listingId: 'TEST-returned', version: 1, contentHash: '0'.repeat(64) } }).sessions)],
     ['src/dacs/seller-delegated-keys.mjs#copyDelegatedKey', () => copyDelegatedKey({ encryptionKey: new Uint8Array(32) })],
     ['src/dacs/seller-delegated-keys.mjs#sellerDelegatedKeyProbe', () => sellerDelegatedKeyProbe({})],
     ['src/dacs/seller-purchase-capacity.mjs#createPurchaseCapacity', () => {
