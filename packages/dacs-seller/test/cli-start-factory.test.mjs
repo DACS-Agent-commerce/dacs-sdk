@@ -4,25 +4,37 @@
 // buyer's Agreement share the chain tuple; the buyer's own endpoint and transport authority are the ones its verified Agreement
 // CREATE signed. Buyer bindings come from the shipped purchase resolver over a retained signed Agreement CREATE.
 // The ledger world's scripted node and wallet are the ones seller-node-wallet-world.mjs builds, so that file is imported first.
+//
+// The purchase tests drive a buyer through a host the real factory composed (cli-start-purchase-world.mjs). They use these
+// stand-ins, each because the real piece cannot run against the scripted node:
+// - the Listing-revocation answer: the port's own check answers `unavailable` for every Listing, because the scripted node
+//   cannot prove the revocation marker absent; the stand-in reads that one answer as an active Listing
+//   (cli-start-factory-stand-ins.mjs, the same reading as seller-session-host-world.mjs);
+// - a Listing signed with its deliverable size at the scripted node's clock and adopted as stage 5: `listing publish` signs no
+//   expectedSizeBytes, which the seller agent requires before it answers a proposal, and signs at the wall clock;
+// - the buyer's Agreement CREATE, signed by the test buyer and served by the fixture node, which holds no buyer writes;
+// - the buyer's transfer, answered by the purchase world's node reads, which the scripted node does not hold.
+// The approvers' purchase resolver and the session builder are the real ones, recorded through the same test-only redirect.
 import './helpers/seller-node-wallet-world.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { createServer } from 'node:net';
+import fs, { existsSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { canonicalize, contentHash } from '@kynesyslabs/dacs';
+import { canonicalize, contentHash, finalityCommitmentAddress, identityBundleHash } from '@kynesyslabs/dacs';
 import { address, agreementHash, artifactAuthority, buyer, deliveredHashFor, JOBS, PAYMENT_TX_REF, pin, requestFor, seller, sourceBinding, T0, transportBinding } from './helpers/d5-policy-fixtures.mjs';
-import { recordCalls } from './helpers/cli-start-hooks.mjs';
+import { installFactoryStandIns, resolutions, sessionBuilds, walletSessionCalls } from './helpers/cli-start-factory-stand-ins.mjs';
 
-// Registered before the composition module is first imported: the session capabilities the factory's hook builds, as built.
-const sessionBuilds = recordCalls({ target: '/src/cli/testnet-capabilities.mjs', from: '/src/cli/seller-composition.mjs', name: 'buildSessionCapabilities' });
+// Registered before the composition module is first imported: the session capabilities the factory's hook builds, the
+// purchases its approvers resolve and the wallet sessions it creates, each recorded.
+installFactoryStandIns();
 
 const { demosNetworkBindingId } = await import('@kynesyslabs/dacs-client/node-wallet');
 const { composeSellerApproval, createExactOperatorApproval, parsePolicyLedger, policyRefusal, SELLER_POLICY_DEFAULTS, stillAuthorizedToSign, stillOpenBeforePayment } = await import('../src/devnet-demo/operator-approval.mjs');
 const { sellerRecordsPurchaseResolver } = await import('../src/devnet-demo/seller-purchase-source.mjs');
 const { ledgerWorld } = await import('./helpers/seller-node-wallet-ledger-world.mjs');
-const { ENDPOINT } = await import('./helpers/seller-node-wallet-world.mjs');
+const { ENDPOINT, jsonResponse, ok } = await import('./helpers/seller-node-wallet-world.mjs');
 const { shippedEvidenceReader } = await import('./helpers/shipped-build-evidence.mjs');
 const { railSteward } = await import('./helpers/rail-authority-fixture.mjs');
 const { entryFor } = await import('./helpers/enrollment-signing.mjs');
@@ -30,7 +42,8 @@ const { answerEnrollmentProofs, FIXTURE_RECEIPT_FEE_CEILINGS, TEST_ENROLLMENT_KE
 const { commandWorld, fixtureIdentity } = await import('./helpers/listing-publish-command-world.mjs');
 const { LISTING_ID, completeConfig, directorySnapshot, sink, writeConfig } = await import('./helpers/listing-publish-world.mjs');
 const { sessionCapabilityInputs, startCliFixtureNode } = await import('./helpers/cli-fixture-node.mjs');
-const { buyer: fixtureBuyer, seller: fixtureSeller } = await import('./helpers/protocol-fixture.mjs');
+const { buyer: fixtureBuyer, seller: fixtureSeller, testWallet } = await import('./helpers/protocol-fixture.mjs');
+const { freePort, purchaseWorld } = await import('./helpers/cli-start-purchase-world.mjs');
 const { fixtureListing } = await import('./fixtures/listings.mjs');
 const { parseSellerConfig } = await import('../src/cli/config.mjs');
 const { runInit } = await import('../src/cli/init.mjs');
@@ -229,14 +242,6 @@ const lockPresent = (directory) => existsSync(join(directory, SELLER_STATE_LOCK_
 const journalsIn = (directory) => [...JOURNALS, RESERVED_JOURNAL].filter((name) => existsSync(join(directory, name)));
 const revokedEntry = (claim) => ({ ...entryFor(claim, 'registry row 41 revoked at block 120310'), revoked: true });
 const named = (error) => ({ code: error.code, capability: error.capability });
-
-// A loopback port that was free a moment ago: seller.json takes no port 0.
-const freePort = () => new Promise((resolve, reject) => {
-  const server = createServer().once('error', reject).listen(0, '127.0.0.1', () => {
-    const { port } = server.address();
-    server.close(() => resolve(port));
-  });
-});
 
 // The factory's options over `world`'s node: the identity that made its key, a manual ask that never answers, the wall clock,
 // a test-signed rail record, the reviewed build's deployment evidence and the production enrollment source; `changes` replace any.
@@ -573,4 +578,257 @@ test('the listener options carry seller.json\'s publicOrigin, and a tls listener
     { mode: 'tls', host: '192.0.2.1', port: 8443, publicOrigin, tls: { cert: 'TEST certificate', key: 'TEST private key' } });
   writeFileSync(privateKeyPath, 'x'.repeat(65_537));
   await assert.rejects(listenerOptions(tls), { name: 'TypeError', message: /over its 65536-byte limit/ });
+});
+
+// The approval ledger's sign-authorization and attempt-outcome line formats; every other line is an approval evidence line.
+const SIGN_FORMAT = 'dacs-node2-seller-policy-sign-authorization/v1';
+const ATTEMPT_FORMAT = 'dacs-node2-seller-policy-attempt/v1';
+const requestOf = (line) => (typeof line.requestBytes === 'string' ? JSON.parse(line.requestBytes) : null);
+const deliverableAddress = (jobId) => `dacs4:deliverable:${jobId}`;
+const addressOf = (tx) => tx.content?.data?.[1]?.metadata?.logicalAddress;
+const broadcastsAt = (world, logicalAddress) => world.node.broadcasts.filter((tx) => addressOf(tx) === logicalAddress);
+const accessAnswer = (check) => { try { check(); return 'accepted'; } catch (error) { return error.code; } };
+
+// What one ledger line records: a policy decision (`refused:<reason>` or `confirmed`), a manual answer, a sign authorization, or
+// an attempt's outcome (`<outcome>:<reason>`).
+function ledgerStep(line) {
+  if (line.format === SIGN_FORMAT) return 'sign';
+  if (line.format === ATTEMPT_FORMAT) return line.reason ? `${line.outcome}:${line.reason}` : line.outcome;
+  if (line.approvalMode !== 'policy') return `manual:${line.decision}`;
+  return line.decision === 'approved' ? 'confirmed' : `refused:${line.policyReason}`;
+}
+
+// The ledger lines of the write of `artifactKind` for `jobId`, in order, the outcome lines that name it by its hash included.
+function writeLines(world, artifactKind, jobId) {
+  const { lines } = world.ledger();
+  const hashes = new Set(lines.filter((line) => requestOf(line)?.content?.artifactKind === artifactKind && requestOf(line).content.jobId === jobId).map((line) => line.approvalHash));
+  return lines.filter((line) => hashes.has(line.approvalHash));
+}
+
+// Makes the ledger's append after `skip` more fail with EIO, once: each append opens the ledger 'a+'.
+function failLedgerAppend(t, skip) {
+  const { openSync } = fs;
+  let left = skip;
+  const restore = () => {
+    if (fs.openSync !== failing) return;
+    fs.openSync = openSync;
+    syncBuiltinESMExports();
+  };
+  const failing = (path, flags, ...rest) => {
+    if (flags === 'a+' && left-- === 0) {
+      restore();
+      throw Object.assign(new Error('TEST ledger append failed'), { code: 'EIO' });
+    }
+    return openSync(path, flags, ...rest);
+  };
+  fs.openSync = failing;
+  syncBuiltinESMExports();
+  t.after(restore);
+}
+
+// A job of `started` driven to its commitment and its payment, each answer checked.
+async function paidJob(started) {
+  const job = await started.buyer.agree(started.buyer.newJobId());
+  const committed = await started.buyer.commit(job.jobId);
+  assert.equal(committed.body.status, 'committed', JSON.stringify(committed.body));
+  const paid = await started.buyer.pay(job.jobId);
+  assert.equal(paid.body.status, 'payment-evidenced', JSON.stringify(paid.body));
+  return { job, paid };
+}
+
+test('a policy-approved write within the limits signs once, with its ledger reservation linked', async (t) => {
+  const world = await purchaseWorld(t), started = await world.start();
+  const { job, paid } = await paidJob(started);
+  const addresses = { SettlementEvidence: paid.body.evidenceAddress, Deliverable: deliverableAddress(job.jobId) };
+  for (const [kind, logicalAddress] of Object.entries(addresses)) {
+    const lines = writeLines(world, kind, job.jobId), [sign] = lines.filter((line) => line.format === SIGN_FORMAT);
+    assert.deepEqual(lines.map(ledgerStep).slice(0, 2), ['sign', 'confirmed'], `${kind}: the policy approved it with no hold`);
+    assert.equal(lines.filter((line) => line.format === SIGN_FORMAT).length, 1, `${kind}: one sign authority`);
+    assert.ok(lines.every((line) => line.attemptId === undefined), `${kind}: no held attempt`);
+    assert.ok(BigInt(sign.totalOs) <= BigInt(SELLER_POLICY_DEFAULTS.maxWriteTotalOs), `${kind}: within the per-write ceiling`);
+    const confirmed = lines.find((line) => ledgerStep(line) === 'confirmed');
+    assert.deepEqual([confirmed.reservationId, confirmed.policyReason, typeof confirmed.confirmation], [sign.reservationId, null, 'object'], `${kind}: the confirmation names its reservation`);
+    assert.equal(world.ledger().rows.filter((row) => row.signAuthorized && row.reservationId === sign.reservationId).length, 1, `${kind}: the parsed ledger links one sign authority`);
+    assert.equal(world.manual.asked.filter((shown) => shown.request.content.artifactKind === kind).length, 0, `${kind}: no manual ask`);
+    assert.equal(broadcastsAt(world, logicalAddress).length, 1, `${kind}: sent once`);
+  }
+  assert.equal(world.signatures.length, world.node.broadcasts.length, 'one signature for each write sent');
+  assert.equal(new Set(world.node.broadcasts.map(addressOf)).size, world.node.broadcasts.length, 'no write was sent twice');
+});
+
+test('a policy-held pre-payment write goes to the composed manual approver under the hold\'s attemptId: approve signs once with the linked attempt and reservation, and decline releases it with no signature', async (t) => {
+  const world = await purchaseWorld(t), started = await world.start();
+  const approved = await started.buyer.agree(started.buyer.newJobId());
+  assert.equal((await started.buyer.commit(approved.jobId)).body.status, 'committed');
+  const lines = writeLines(world, 'FinalityCommitmentRecord', approved.jobId), [hold] = lines;
+  assert.deepEqual(lines.map(ledgerStep), ['refused:cancellation-unknown', 'manual:approved', 'sign', 'confirmed', 'spent']);
+  assert.ok(lines.every((line) => line.attemptId === hold.attemptId), 'every line names the hold\'s attemptId');
+  const [, , sign, confirmed, spent] = lines;
+  assert.deepEqual([confirmed.reservationId, spent.reservationId], [sign.reservationId, sign.reservationId], 'the confirmation and completion name the sign authority');
+  assert.deepEqual(world.manual.asked.filter((shown) => shown.request.content.artifactKind === 'FinalityCommitmentRecord').map((shown) => shown.approvalHash), [hold.approvalHash],
+    'the manual approver was asked once, for the held bytes');
+  assert.equal(broadcastsAt(world, finalityCommitmentAddress(approved.jobId)).length, 1, 'signed and sent once');
+
+  world.manual.answer = (shown) => shown.request.content.artifactKind !== 'FinalityCommitmentRecord';
+  const declined = await started.buyer.agree(started.buyer.newJobId());
+  const signatures = world.signatures.length;
+  assert.equal((await started.buyer.commit(declined.jobId)).status, 503, 'a declined commitment is not committed');
+  const declinedLines = writeLines(world, 'FinalityCommitmentRecord', declined.jobId);
+  assert.deepEqual(declinedLines.map(ledgerStep), ['refused:cancellation-unknown', 'manual:rejected', 'released:manual-declined']);
+  assert.ok(declinedLines.every((line) => line.attemptId === declinedLines[0].attemptId), 'the release names the declined hold');
+  assert.equal(world.signatures.length, signatures, 'nothing was signed');
+  assert.equal(broadcastsAt(world, finalityCommitmentAddress(declined.jobId)).length, 0, 'nothing was sent');
+});
+
+test('a failed sign-authorization write signs nothing and decides the write again as a new hold', async (t) => {
+  const world = await purchaseWorld(t), started = await world.start();
+  const job = await started.buyer.agree(started.buyer.newJobId());
+  const signatures = world.signatures.length;
+  let failed = false;
+  world.manual.answer = (shown) => {
+    // The manual answer is appended first; the sign authorization's append after it fails, once.
+    if (!failed && shown.request.content.artifactKind === 'FinalityCommitmentRecord') { failed = true; failLedgerAppend(t, 1); }
+    return true;
+  };
+  assert.equal((await started.buyer.commit(job.jobId)).body.status, 'committed', 'the new hold is approved and committed');
+  const lines = writeLines(world, 'FinalityCommitmentRecord', job.jobId);
+  assert.deepEqual(lines.map(ledgerStep), ['refused:cancellation-unknown', 'manual:approved', 'released:sign-authorization-failed',
+    'refused:cancellation-unknown', 'manual:approved', 'sign', 'confirmed', 'spent']);
+  const [first, second] = [lines[0].attemptId, lines[3].attemptId];
+  assert.notEqual(first, second, 'the write is decided again under a new hold');
+  assert.ok(lines.slice(0, 3).every((line) => line.attemptId === first) && lines.slice(3).every((line) => line.attemptId === second));
+  assert.equal(world.manual.asked.filter((shown) => shown.request.content.artifactKind === 'FinalityCommitmentRecord').length, 2, 'the new hold is asked again');
+  assert.equal(world.signatures.length, signatures + 1, 'only the new hold\'s authority signed');
+  assert.equal(broadcastsAt(world, finalityCommitmentAddress(job.jobId)).length, 1);
+});
+
+test('a confirmation that differs from the approved request releases it and broadcasts nothing', async (t) => {
+  const world = await purchaseWorld(t), started = await world.start();
+  const job = await started.buyer.agree(started.buyer.newJobId()), logicalAddress = finalityCommitmentAddress(job.jobId);
+  // The node confirms the commitment CREATE with one more OS of network fee than the request the operator approved.
+  world.node.reply = (row) => {
+    const call = row.body?.params?.[0];
+    if (call?.extra !== 'confirmTx' || addressOf(call.data) !== logicalAddress) return undefined;
+    const transaction = structuredClone(call.data), fee = transaction.content.transaction_fee;
+    transaction.content.transaction_fee = { ...fee, network_fee: String(BigInt(fee.network_fee) + 1n) };
+    return jsonResponse(ok({ data: { valid: true, reference_block: 1, message: 'TEST-valid', gas_operation: null, transaction },
+      signature: { type: 'ed25519', data: `0x${'5'.repeat(128)}` }, rpc_public_key: { type: 'ed25519', data: `0x${'6'.repeat(64)}` } }));
+  };
+  assert.equal((await started.buyer.commit(job.jobId)).status, 503);
+  const lines = writeLines(world, 'FinalityCommitmentRecord', job.jobId), sign = lines.find((line) => line.format === SIGN_FORMAT);
+  assert.deepEqual(lines.map(ledgerStep), ['refused:cancellation-unknown', 'manual:approved', 'sign', 'released:wallet-released']);
+  assert.equal(lines.at(-1).reservationId, sign.reservationId, 'the release names the sign authority');
+  assert.equal(world.node.confirms.filter((tx) => addressOf(tx) === logicalAddress).length, 1, 'the node was asked to confirm once');
+  assert.equal(broadcastsAt(world, logicalAddress).length, 0, 'nothing was broadcast');
+});
+
+test('a write above the per-write ceiling is refused in policy and in manual composition with zero signatures', async (t) => {
+  // Each seller write here debits 3 DEM; seller.json sets both approvers' per-write ceiling one OS below that.
+  const world = await purchaseWorld(t, { config: (config) => ({ ...config, sellerApproval: { mode: 'policy', maxWriteTotalOs: '2999999999' } }) });
+  const started = await world.start();
+  await assert.rejects(started.buyer.admit(started.buyer.newJobId()), /context request was refused: 503/);
+  const [vet, ...more] = world.ledger().lines;
+  assert.deepEqual([ledgerStep(vet), requestOf(vet).content.artifactKind, vet.totalOs, more.length], ['refused:operator-fee-budget', 'CompositeVerificationRecord', '3000000000', 0],
+    'the first Vet write is refused in policy, with no hold');
+  assert.equal(await started.approve(requestOf(vet)), false, 'the composed approval refuses the same bytes');
+  assert.deepEqual(world.ledger().lines.slice(1).map(ledgerStep), ['refused:operator-fee-budget']);
+  assert.equal(world.manual.asked.length, 0, 'the manual approver was never asked');
+  assert.deepEqual([world.signatures.length, world.node.broadcasts.length], [0, 0], 'nothing was signed or sent');
+});
+
+// Each `jobId`'s seller Vet record, read from what the seller sent: the CompositeVerificationRecord that evaluates the seller.
+const sellerVetRecords = (world, jobIds) => jobIds.map((jobId) => world.node.broadcasts.map((tx) => tx.content.data[1])
+  .find((write) => write.metadata?.artifactKind === 'CompositeVerificationRecord' && write.data.jobId === jobId && write.data.evaluatedParty === world.signer.claim)?.data);
+
+// Asserts that each job's seller Vet record, the seller in its context answer and its Agreement use `listing`'s identity bundle.
+function assertListingBundle(world, jobs, listing) {
+  const bundleHash = identityBundleHash(listing.seller.identity), records = sellerVetRecords(world, jobs.map(({ jobId }) => jobId));
+  for (const [job, record] of jobs.map((job, at) => [job, records[at]])) {
+    assert.deepEqual([record.bundleHash, record.signature.signer], [bundleHash, world.signer.claim], `${job.jobId}: the seller Vet record`);
+    assert.equal(canonicalize(job.context.input.seller.identityBundle), canonicalize(listing.seller.identity), `${job.jobId}: the context answer`);
+    assert.equal(job.agreement.parties.find((party) => party.role === 'seller').bundleHash, bundleHash, `${job.jobId}: the Agreement`);
+  }
+}
+
+test('both seller Vet records use the published Listing\'s identity bundle', async (t) => {
+  const world = await purchaseWorld(t), started = await world.start();
+  const jobs = [await started.buyer.agree(started.buyer.newJobId()), await started.buyer.agree(started.buyer.newJobId())];
+  assertListingBundle(world, jobs, world.listing);
+});
+
+test('start with an adopted stage 5, and every local anchor, source and wallet journal empty, serves its retained Listing byte for byte after a fresh passive readback against its reference, and both seller Vet records use that Listing\'s identity bundle', async (t) => {
+  const world = await purchaseWorld(t);
+  assert.equal(world.stage5.origin, 'adopted');
+  assert.deepEqual([...journalsIn(world.dataDirectory), ...[APPROVAL_LEDGER, 'seller-party-vet.sqlite'].filter((name) => existsSync(join(world.dataDirectory, name)))], [],
+    'no anchor, source, wallet or approval journal exists');
+  const [retained] = (await readListingPublication(world.dataDirectory, LISTING_ID)).filter((record) => record.stage === 5);
+  const readsBefore = world.listingProgram.reads;
+  const started = await world.start();
+  assert.ok(world.listingProgram.reads > readsBefore, 'the start read the Listing back from chain');
+  assert.deepEqual(started.host.listingPin, listingPin(retained.listing), 'the host serves the retained Listing\'s pin');
+  const jobs = [await started.buyer.agree(started.buyer.newJobId()), await started.buyer.agree(started.buyer.newJobId())];
+  for (const job of jobs) assert.equal(canonicalize(job.context.input.verifiedListing.listing), canonicalize(retained.listing), `${job.jobId}: the Listing served is the retained one`);
+  assertListingBundle(world, jobs, retained.listing);
+});
+
+test('a post-payment write is approved by policy from the host agent\'s own session and a fresh payment observation, and a write asked before the agent exists resolves no purchase', async (t) => {
+  const world = await purchaseWorld(t), resolvedBefore = resolutions.length, started = await world.start();
+  const { job } = await paidJob(started);
+  const [sign] = writeLines(world, 'Deliverable', job.jobId);
+  assert.equal(world.manual.asked.some((shown) => shown.request.content.artifactKind === 'Deliverable'), false, 'the policy approved the Deliverable');
+  const { lease } = sessionBuilds.find((call) => call.args[0].walletSession === started.walletSession).args[0];
+  const paidReads = resolutions.slice(resolvedBefore).filter((resolution) => resolution.purchase?.paymentObserved === true);
+  assert.ok(paidReads.length > 0, 'the post-payment writes resolved a paid purchase');
+  for (const { sessionOf, purchase, observations } of paidReads) {
+    assert.equal(sessionOf, lease.sellerSessions.durableSessionOf, 'the resolver reads the host agent\'s sessions');
+    assert.equal(sessionOf(job.jobId).agreementHash, job.agreementHash, 'that session is the job\'s');
+    assert.equal(observations.length, 1, 'one payment observation for each decision');
+    const [{ query, reading }] = observations;
+    assert.deepEqual([query.fresh, query.jobId, reading.disposition, reading.paymentTxRef.txHash], [true, job.jobId, 'verified', job.txHash], 'a fresh observation verified the transfer');
+    assert.deepEqual(purchase.paymentTxRef, reading.paymentTxRef);
+  }
+
+  // The same seller's Deliverable request, asked of another host's approval cell once it is bound and before its agent exists.
+  const other = await purchaseWorld(t), asked = { answer: null, from: null };
+  const otherHost = await other.start({ beforeBuild: async (inputs) => {
+    const { args: [options] } = walletSessionCalls().find((call) => call.result === inputs.walletSession);
+    asked.from = resolutions.length;
+    asked.answer = await options.approve(requestOf(sign));
+  } });
+  assert.equal(asked.answer, false);
+  const otherSessions = sessionBuilds.find((call) => call.args[0].walletSession === otherHost.walletSession).args[0].lease.sellerSessions;
+  assert.deepEqual(resolutions.slice(asked.from).map(({ sessionOf, jobId, purchase, observations }) => [sessionOf === otherSessions.durableSessionOf, jobId, purchase, observations.length]),
+    [[true, job.jobId, null, 0]], 'the host\'s session reader answered no purchase and no payment was observed');
+  assert.deepEqual(other.ledger().lines.map(ledgerStep), ['refused:purchase']);
+  assert.deepEqual([other.manual.asked.length, other.signatures.length], [0, 0]);
+  assert.equal(otherHost.host.phase(), 'running');
+});
+
+test('through the extended frozen factory lease, the context admission row supplies the buyer before the seller Vet write: that write and the Deliverable write accept the admitted buyer, refuse another wallet, and refuse when the lookup is unready, before binding and after release', async (t) => {
+  const world = await purchaseWorld(t), jobId = '01J8N4YV7YVYQ4DB7M8T000001', another = testWallet(13).address;
+  let access = null;
+  const answers = {};
+  const answersNow = () => [accessAnswer(() => access.assertSellerWallet(fixtureBuyer.address, jobId)), accessAnswer(() => access.assertSellerWallet(another, jobId))];
+  const started = await world.start({ afterFactory: (result) => {
+    access = result.buyerAccess;
+    answers.beforeBinding = [accessAnswer(() => access.assertSellerJob(jobId)), ...answersNow()];
+  } });
+  world.manual.answer = (shown) => {
+    if (shown.request.content.artifactKind === 'CompositeVerificationRecord') answers.vet ??= answersNow();
+    return true;
+  };
+  world.node.reply = (row) => {
+    const call = row.body?.params?.[0];
+    if (call?.extra === 'confirmTx' && addressOf(call.data) === deliverableAddress(jobId)) answers.deliverable = answersNow();
+    return undefined;
+  };
+  const job = await started.buyer.agree(jobId);
+  assert.equal((await started.buyer.commit(job.jobId)).body.status, 'committed');
+  assert.equal((await started.buyer.pay(job.jobId)).body.status, 'payment-evidenced');
+  await started.close();
+  answers.afterRelease = answersNow();
+  assert.deepEqual(answers, { beforeBinding: ['buyer_access_closed', 'buyer_access_closed', 'buyer_access_closed'], vet: ['accepted', 'buyer_access_closed'],
+    deliverable: ['accepted', 'buyer_access_closed'], afterRelease: ['buyer_access_closed', 'buyer_access_closed'] });
+  assert.ok(sellerVetRecords(world, [jobId])[0], 'the seller Vet record was sent');
+  assert.equal(broadcastsAt(world, deliverableAddress(jobId)).length, 1, 'the Deliverable was sent');
 });
