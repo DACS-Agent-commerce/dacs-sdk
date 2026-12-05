@@ -249,7 +249,8 @@ export function createDelegatedCommand({ handle, hostLease, sessions, sessionSto
     const key = { capabilityDigest: sessionStore.delegatedDigest(Buffer.from(capability, 'utf8')), requestId };
     const stored = inStore((tx) => readCommand(tx, key));
     if (stored !== null && stored.bodyHash !== bodyHash) conflict();
-    // A replayed co-signature answer is written only while the capability and its session are still current.
+    // The live check of a replayed co-signature answer whose signature was not yet acknowledged: the capability and its session
+    // must still be current when it is written.
     if (stored?.state === 'completed') return replayCompleted(ctx.agent, stored, () => { const current = requireCapability(); liveSession(current.jobId, current.generation); });
     const rebuild = REBUILDS[body.route] ?? scopeRefused();
     const flight = `${key.capabilityDigest}:${requestId}`, joined = inFlight.get(flight);
