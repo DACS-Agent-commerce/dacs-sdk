@@ -9,6 +9,8 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
   'src/cli/init.mjs': { effect: {}, pure: ['readStoredIdentity', 'runInit'] },
   // The operator's command only reads approval files and the ledger, and publishes decision and abort files; it signs nothing.
   'src/cli/approvals.mjs': { effect: {}, pure: ['runApprovals'] },
+  // The backup's name classifier only judges relative paths; it reads and writes nothing.
+  'src/cli/backup-allowlist.mjs': { effect: {}, pure: ['classifyDataDirectoryEntry'] },
   'src/cli/usage-error.mjs': { effect: {}, pure: ['usageError'] },
   // The approval files are named and parsed without I/O; the channel publishes asks and reads decisions, and signs nothing.
   'src/cli/approval-files.mjs': { effect: {}, pure: ['abortRecord', 'approvalIdOfName', 'approvalPaths', 'askSummary', 'decisionRecord', 'jobIdOfAbortName', 'parseAbort', 'parseAskSummary', 'parseDecision'] },
