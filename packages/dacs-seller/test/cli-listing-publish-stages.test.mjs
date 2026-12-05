@@ -905,7 +905,9 @@ test('a repeat after success confirms through the production passive reader alon
   assert.deepEqual(journals(w), repeated, 'a repeat opens no journal');
   const recovered = await killedAt(t, 'stage5');
   const before = journals(recovered);
+  const ledger = approvalLines(recovered);
   await recovered.run();
   assert.deepEqual(journals(recovered).map(([name]) => name), before.map(([name]) => name));
+  assert.deepEqual(approvalLines(recovered), ledger, 'the recovery adds no approval record');
   assert.deepEqual(effectsOf(recovered), { presentation: 0, listing: 0, creates: 0, ...chainSends(recovered) });
 });
