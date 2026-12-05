@@ -60,8 +60,8 @@ const COMMITMENT_AUTHORITY = 'TEST-RUN-kitclient0';
 const CONTEXT_AUTHORITY = 'test:kit-client-operator';
 const HANDOFF_SECRET = 'TEST-'.repeat(8);
 const IDEMPOTENCY_KEY = 'TEST-idempotency';
-// The buyer's mandate cap: the native composition needs one, and this purchase stops before any payment gate.
-const MANDATE_CAP_OS = '100000000000';
+/** The buyer's mandate cap, in OS: the native composition needs one, and the stand-in world's purchase stops before any payment gate. */
+export const MANDATE_CAP_OS = '100000000000';
 
 /** The purchase world: the public service, the stores it writes and a count of everything it sends or does. */
 export async function purchaseWorld(t, { host, listing }) {
