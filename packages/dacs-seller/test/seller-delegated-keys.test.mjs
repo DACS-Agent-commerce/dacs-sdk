@@ -411,6 +411,22 @@ test('a held begin releases its job at its scope expiry and still replays its an
   unchanged(w, () => beginSession(w, job), { code: 'seller_session_expired' });
 });
 
+test('a completed bootstrap row replays its stored answer, header and revision after its job\'s begin is released', async (t) => {
+  const w = await storeWorld(t), job = jobFor(1);
+  begin(w, job);
+  const { input } = bootstrap(w, job);
+  const completed = complete(w, { requestId: input.requestId, proofHeader: 'TEST-proof-2' });
+  const [columns, answer] = [answerColumns(w, input.requestId), readRow(w, input.requestId)];
+  assert.deepEqual([answer.state, answer.proofHeader, answer.revision], ['completed', 'TEST-proof-2', 3]);
+  w.clock.time = job.expiresAt;
+  assert.equal(w.answers.reservePreCapability(reservation(w, job, 'TEST-begin-2')).state, 'reserved', 'the reservation released the begin\'s hold');
+  assert.equal(answerColumns(w, 'TEST-begin-1').job_hold, 0);
+  assert.deepEqual(w.answers.reservePreCapability(input), answer);
+  assert.deepEqual(readRow(w, input.requestId), answer);
+  assert.deepEqual(complete(w, { requestId: input.requestId, proofHeader: 'TEST-proof-3' }), completed);
+  assert.deepEqual(answerColumns(w, input.requestId), columns, 'the completed row never changed');
+});
+
 test('two consumes of one challenge use commit exactly one, and a later consume of it is refused', async (t) => {
   const w = await storeWorld(t), job = jobFor(1);
   begin(w, job);
@@ -510,16 +526,20 @@ test('each entry refuses a missing, malformed or noncanonical input before writi
     invalid(() => w.answers.reservePreCapability(input));
   }
   const stage = stageInput(w, jobFor(2), reserve, claim);
-  for (const input of [without(stage, 'claim'), { ...stage, expectedRevision: -1 }, { ...stage, request: [] }, { ...stage, claim: 'TEST-claim' }]) {
+  for (const input of [without(stage, 'claim'), { ...stage, expectedRevision: -1 }, { ...stage, request: [] }, { ...stage, claim: 'TEST-claim' },
+    { ...stage, request: { ...stage.request, expiresAt: Infinity } }, { ...stage, request: { ...stage.request, note: Infinity } }]) {
     invalid(() => w.answers.stageBeginAnswer(input));
   }
   const callbackFor = callbackInput(w, job, boot);
-  for (const input of [without(callbackFor, 'requestBase'), { ...callbackFor, requestBase: null }, { ...callbackFor, expectedRevision: 1.5 }, { ...callbackFor, extra: 1 }]) {
+  for (const input of [without(callbackFor, 'requestBase'), { ...callbackFor, requestBase: null }, { ...callbackFor, expectedRevision: 1.5 }, { ...callbackFor, extra: 1 },
+    { ...callbackFor, requestBase: { ...callbackFor.requestBase, note: Infinity } }, { ...callbackFor, delegationExpiresAt: Infinity }]) {
     invalid(() => w.answers.bootstrapAnswerOnIssue(input));
   }
   const callback = w.answers.bootstrapAnswerOnIssue(callbackFor);
   invalid(() => issue(w, job, (answer, db) => callback(without(answer, 'sessionNonce'), db)));
   invalid(() => issue(w, job, (answer, db) => callback({ ...answer, sessionNonce: 'TEST-nonce' }, db)));
+  invalid(() => issue(w, job, (answer, db) => callback({ ...answer, sessionNonce: answer.sessionNonce.toUpperCase() }, db)));
+  invalid(() => issue(w, job, (answer, db) => callback({ ...answer, expiresAt: Infinity }, db)));
   invalid(() => issue(w, job, (answer) => callback(answer, {})));
   let outside = null;
   w.custody.internals.transaction((tx) => { outside = tx; });
@@ -530,7 +550,8 @@ test('each entry refuses a missing, malformed or noncanonical input before writi
   }
   invalid(() => w.custody.internals.transaction(() => w.answers.completeAnswerRow(completion)));
   const use = consumeInput(job, hashOf('nonce'));
-  for (const input of [{ ...use, claim }, { ...use, now: NOW }, { ...use, nonce: 'TEST-nonce' }, without(use, 'consumedBy'), { ...use, buyer: 'TEST-buyer' }]) {
+  for (const input of [{ ...use, claim }, { ...use, now: NOW }, { ...use, nonce: 'TEST-nonce' }, without(use, 'consumedBy'), { ...use, buyer: 'TEST-buyer' },
+    { ...use, nonce: use.nonce.toUpperCase() }, { ...use, contextScopeHash: use.contextScopeHash.toUpperCase() }, { ...use, consumedBy: 'TEST identity' }]) {
     invalid(() => consume(w, input));
   }
   invalid(() => w.answers.consumeChallengeUse({ tx: outside, ...use }));
