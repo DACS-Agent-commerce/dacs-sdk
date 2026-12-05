@@ -214,9 +214,12 @@ export function capabilityBuilders(t) {
     ['src/dacs/seller-delegated-keys.mjs#openDelegatedCustody', () => openDelegatedCustody({
       store: onClose(createSellerTransportStore({ path: join(directory(), 'transport.sqlite'), delegatedKeys: true })), lockHeld: () => true, stopped: () => false,
       closing: () => false, now: () => 0, encryptionKey: new Uint8Array(32), seller: seller.claim, listingPin: { listingId: 'TEST-returned', version: 1, contentHash: '0'.repeat(64) } })],
-    ['src/dacs/seller-delegated-keys.mjs#sellerDelegatedKeyInternals', () => sellerDelegatedKeyInternals(openDelegatedCustody({
-      store: onClose(createSellerTransportStore({ path: join(directory(), 'transport.sqlite'), delegatedKeys: true })), lockHeld: () => true, stopped: () => false,
-      closing: () => false, now: () => 0, encryptionKey: new Uint8Array(32), seller: seller.claim, listingPin: { listingId: 'TEST-returned', version: 1, contentHash: '0'.repeat(64) } }).sessions)],
+    ['src/dacs/seller-delegated-keys.mjs#sellerDelegatedKeyInternals', () => {
+      const store = onClose(createSellerTransportStore({ path: join(directory(), 'transport.sqlite'), delegatedKeys: true }));
+      const { hostLease } = openDelegatedCustody({ store, lockHeld: () => true, stopped: () => false, closing: () => false, now: () => 0, encryptionKey: new Uint8Array(32),
+        seller: seller.claim, listingPin: { listingId: 'TEST-returned', version: 1, contentHash: '0'.repeat(64) } });
+      return sellerDelegatedKeyInternals(store, hostLease);
+    }],
     ['src/dacs/seller-delegated-keys.mjs#copyDelegatedKey', () => copyDelegatedKey({ encryptionKey: new Uint8Array(32) })],
     ['src/dacs/seller-delegated-keys.mjs#sellerDelegatedKeyProbe', () => sellerDelegatedKeyProbe({})],
     ['src/dacs/seller-purchase-capacity.mjs#createPurchaseCapacity', () => {
