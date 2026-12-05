@@ -275,14 +275,13 @@ test('the unit\'s start line relaunched after the seller was killed at its payme
   // A, the first holder, is killed once the node applied its first write after the payment request and before it answers. The
   // buyer gets no answer.
   let cutWrite = null;
-  const { agreed, commitment, unanswered } = await purchase(world, async ({ agreed: agreement, commitment: committed }) => {
+  const { agreed, commitment, unanswered } = await purchase(world, async (paying) => {
     node.cutOnBroadcast(async () => {
       cutWrite = node.writeRecords().at(-1);
       holder.signal('SIGKILL');
       await holder.exit;
     });
-    const answer = await buyerChild.call('pay', { jobId: PURCHASE_JOB_ID, commitment: committed }).then(() => null, (error) => error.code);
-    return { agreed: agreement, commitment: committed, unanswered: answer };
+    return { ...paying, unanswered: await buyerChild.call('pay', { jobId: PURCHASE_JOB_ID, commitment: paying.commitment }).then(() => null, (error) => error.code) };
   });
   assert.deepEqual(await holder.exit, { status: null, signal: 'SIGKILL' });
   assert.equal(unanswered, 'ECONNRESET');
@@ -298,8 +297,9 @@ test('the unit\'s start line relaunched after the seller was killed at its payme
   const kept = { signedTransaction: cutWrite.signedTransaction, txHash: cutWrite.txHash };
   assert.deepEqual(await readKept(evidenceAddress), kept);
 
-  // B starts from the same line on the same directory. Within A's lease the exact request again is refused as a replay, and a
-  // new request for the same payment as pending; B's clock has not moved, so its signed answer expires within a message lifetime
+  // B starts from the same line on the same directory. Within A's lease the exact request again is refused as a replay (the
+  // seller checks a request's expiry first, so this needs B listening within the request's signed lifetime), and a new request
+  // for the same payment as pending; B's clock has not moved, so its signed answer expires within a message lifetime
   // of the real time. Neither sends X again.
   const relaunched = await launch();
   const replayed = await buyerChild.call('replayPayment', { jobId: PURCHASE_JOB_ID });
