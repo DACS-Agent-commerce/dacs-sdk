@@ -1979,8 +1979,16 @@ them. Under `KILL` `state` and `reports` still answer while `begin`, `sweep` and
 
 A host started this way requires every signed request to carry a buyer delegation, and serves its purchase routes only to its
 own delegated commands. A direct request to any of them is refused 403 `seller_session_identity_required` before its body is
-read; discovery, `/health`, `/ready` and `/status` are served as usual. Commands go to `POST /dacs/v1/sessions/commands`,
-which refuses every command the same way until a command path is installed (`src/dacs/seller-delegated-commands.mjs`).
+read; discovery, `/health`, `/ready` and `/status` are served as usual. Commands go to `POST /dacs/v1/sessions/commands`
+(`src/dacs/seller-delegated-command.mjs`). A command is the canonical JSON `{ capability, requestId, bodyHash, scope, delegation,
+body: { route, jobId, payload } }`, where `bodyHash` is the SHA-256 of the canonical body without that member and `scope` is
+`{ buyer, seller, jobId, listingPin, contextScopeHash, agreementHash, route, expiresAt }`. Its capability is checked first, then
+each scope member against the capability (the expiry against the earlier of the session's and the delegation's). Today a command
+reaches only the state and buyer-copy routes; any other route is refused 403 `session_scope_refused`. The host keeps one row per
+capability and request ID, derives the internal request's nonce and expiry once, signs that request once with the job's session
+key and stores the signed answer before sending it. A retry with the same body reuses the row, while another body under that ID
+is refused 409 `seller_session_request_conflict`. A command for a job with no Agreement is refused 404 `peer_unknown_job`
+before anything is signed. The replay of a stored 200 is withheld with 503 `operation_uncertain`.
 
 `completeSessionAnswer` (`src/dacs/seller-session-answer.mjs`) signs the stored answer of a session request (begin, bootstrap
 or identity) and returns it with its `x-dacs-session-answer` proof. The proof is canonical JSON of `version`, `seller`,

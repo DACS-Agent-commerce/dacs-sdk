@@ -99,6 +99,7 @@ import { SELLER_HTTP_MAX_CONCURRENT, createOrdinaryCompletionPort, createSellerH
 import { createPurchaseCapacity } from './dacs/seller-purchase-capacity.mjs';
 import { createLiveAttemptGate, createReservationCoordinator } from './dacs/seller-reservation-accounting.mjs';
 import { sellerCapabilityStore } from './dacs/seller-delegated-capabilities.mjs';
+import { createDelegatedCommand } from './dacs/seller-delegated-command.mjs';
 import { copyDelegatedKey, openDelegatedCustody, sellerSessionStore } from './dacs/seller-delegated-keys.mjs';
 import { createDelegatedSessionRoutes } from './dacs/seller-delegated-sessions.mjs';
 import { SellerTransportError, createSellerTransportStore, pinValid, sellerStoreInternals } from './dacs/seller-transport-auth.mjs';
@@ -346,8 +347,8 @@ function admitListener(listener, listing) {
 // With `delegatedSessions` the host also serves `POST /dacs/v1/sessions/begin` (seller-delegated-sessions.mjs): a buyer that proves
 // control of its wallet gets one session claim in an answer signed with the seller key's read-only role. Without it that path is
 // not found. Such a host also refuses every direct request to a Base route other than the public ones with 403
-// seller_session_identity_required, and serves `POST /dacs/v1/sessions/commands` (seller-delegated-commands.mjs), which refuses
-// every command the same way until a command path is installed.
+// seller_session_identity_required, and serves `POST /dacs/v1/sessions/commands` (seller-delegated-commands.mjs) over its command
+// path (seller-delegated-command.mjs), which reaches the state and buyer-copy routes and refuses every other route.
 // `url` is the local listener's address (http in proxy mode, https in tls mode) and
 // `publicOrigin` the origin the Listing advertises.
 // It takes two options, `{ dataDirectory, buildCapabilities }`, and four optional ones: an AbortSignal `signal` with
@@ -658,11 +659,13 @@ export async function startSellerHost(options) {
       encryptionKey: delegatedKey?.bytes, seller: sellerClaim, listingPin: sellerListingPin };
     const custody = delegatedKey === null ? null : openDelegatedCustody(custodyOptions);
     if (custody !== null) sweepDelegatedKeysAtStartup(custody.sessions, isStopped);
-    // The session routes are mounted only with delegated custody, over the one session store and the one capability store made from
-    // the custody's handle; bootstrap runs its context challenge through the host's own challenge route.
-    const sessionRoutes = custody === null ? null : createDelegatedSessionRoutes({ listing, wire, store: deferredStore(() => sellerSessionStore(custody.internals)),
+    // The session routes and the command path are mounted only with delegated custody, over the one session store and the one
+    // capability store made from the custody's handle; bootstrap runs its context challenge through the host's own challenge route.
+    const sessionStore = custody === null ? null : deferredStore(() => sellerSessionStore(custody.internals));
+    const capabilityStore = custody === null ? null : deferredStore(() => sellerCapabilityStore(custody.internals));
+    const sessionRoutes = custody === null ? null : createDelegatedSessionRoutes({ listing, wire, store: sessionStore,
       internals: custody.internals, sessions: custody.sessions, hostLease: custody.hostLease, publicEndpoint: listing.seller.publicEndpoint, now, context,
-      capabilityStore: deferredStore(() => sellerCapabilityStore(custody.internals)) });
+      capabilityStore });
     // The caller's last step before anything is served, such as delivering the operator's queued abort requests.
     if (beforeListen !== undefined) {
       await startup.step('beforeListen', beforeListen({ requestAdmissionCompensation: createOperatorAbort(admission), register: lease.register }));
@@ -678,8 +681,10 @@ export async function startSellerHost(options) {
     await startup.step('directory-sync', DURABLE_SYNC.directory(dataDirectory));
     // The commit answer's signed CREATE comes only from the seller's own anchor journal, never from the caller.
     const publicSignedCreates = publishSignedCreates ? publicSignedCreatesFor(artifact.anchor) : null;
-    // A delegated host refuses direct Base requests and mounts the command route, whose command slot is empty: every command is refused.
-    const delegatedCommands = custody === null ? null : { command: null, handlers: {} };
+    // A delegated host refuses direct Base requests and mounts the command route over its command path, which dispatches to the
+    // state and buyer-copy routes.
+    const delegatedCommands = custody === null ? null : createDelegatedCommand({ handle: custody.internals, hostLease: custody.hostLease,
+      sessions: custody.sessions, sessionStore, capabilities: capabilityStore, now });
     const handler = createSellerHttpHandler(agent, { wire, context, listener: { mode: listenerPolicy.mode, expectedHost: listenerPolicy.expectedHost }, publicSignedCreates, now, explicitResume, sessionRoutes,
       delegatedCommands, publicRoutes: createPublicRoutes({ readiness, discovery, listingPin: agent.listingPin }) });
     // close()'s serving window, while it is open: called each time dispatched work settles or an owed response is handed off.
