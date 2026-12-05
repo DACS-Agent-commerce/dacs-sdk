@@ -6,6 +6,7 @@
 import { canonicalize } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_PATHS, TP1_CAPABILITIES, TP1_COMMIT_PHASE, retainedPurchaseContinuation, signWireEnvelope, verifyEndpointProof } from '@kynesyslabs/dacs/wire';
 import { boundedCall } from './bounded-call.mjs';
+import { purchaseSupport } from './listing.mjs';
 import { listingPin } from './purchase-protocol.mjs';
 import { SellerTransportError } from './seller-transport-auth.mjs';
 
@@ -20,7 +21,8 @@ const WITHOUT_EVIDENCE = new Set([state, context, contextChallenge]);
 // The routes whose retained work may continue under a not-ready proof, given a continuation capability.
 const CONTINUATION_ROUTES = new Set([context, proposals, commitments, commitmentSignature]);
 
-const unavailable = (cause) => new SellerTransportError('seller_endpoint_proof_unavailable', 503, { cause });
+const UNAVAILABLE_MESSAGE = 'The seller\'s endpoint proof is not available.';
+const unavailable = (cause) => Object.assign(new SellerTransportError('seller_endpoint_proof_unavailable', 503, { cause }), { message: UNAVAILABLE_MESSAGE });
 
 /**
  * The endpoint proof of a delegated host. `wire` is the host's wire context, `listing` its admitted Listing, `publicEndpoint` that
@@ -33,11 +35,17 @@ const unavailable = (cause) => new SellerTransportError('seller_endpoint_proof_u
  *   `current` gives for it, with the job's session key (`handle.signDelegatedRequest` under `hostLease`), and resolves with
  *   `{ header, envelope }`, `envelope` being the decoded `{ payload, signature, delegation }`. `retry` names a request whose
  *   command row was already prepared.
- * Both reject with SellerTransportError `seller_endpoint_proof_unavailable` (503) when the document cannot be read within 10
- * seconds or the wire refuses it (the cause is the timeout or the wire's error); `signEnvelope` also rejects with the wire's
- * own refusal of the request and the handle's own refusal (`seller_stopped`, `seller_session_stale` and others).
+ * Both reject with SellerTransportError `seller_endpoint_proof_unavailable` (503, message "The seller's endpoint proof is not
+ * available.") when the document cannot be read within 10 seconds or the wire refuses it (the cause is the timeout or the wire's
+ * error); `signEnvelope` also rejects with the wire's own refusal of the request and the handle's own refusal (`seller_stopped`,
+ * `seller_session_stale` and others). Construction throws TypeError for a missing input, a handle without `signDelegatedRequest`,
+ * a lease that is not an object, or a Listing the seller cannot sell.
  */
-export function createSellerEndpointProof({ wire, listing, publicEndpoint, readDiscovery, handle, hostLease }) {
+export function createSellerEndpointProof({ wire, listing, publicEndpoint, readDiscovery, handle, hostLease } = {}) {
+  if (wire == null || listing == null || typeof publicEndpoint !== 'string' || typeof readDiscovery !== 'function') throw new TypeError('the endpoint proof needs the wire, the Listing, its public endpoint and a discovery source');
+  if (typeof handle?.signDelegatedRequest !== 'function') throw new TypeError('the endpoint proof needs the delegated custody handle');
+  if (hostLease === null || typeof hostLease !== 'object') throw new TypeError('the endpoint proof needs the host lease');
+  if (!purchaseSupport(listing).supported) throw new TypeError('the endpoint proof needs a Listing the seller can sell');
   const own = Object.freeze({ seller: wire.signer.claim, publicEndpoint, listingPin: listingPin(listing) });
   const { notBefore } = listing.validity, notAfter = listing.validity.notAfter ?? Number.MAX_SAFE_INTEGER;
   // The seller's own Listing as the wire's eligibility decision. The agent refuses to open over a Listing it cannot sell.
@@ -78,11 +86,12 @@ export function createSellerEndpointProof({ wire, listing, publicEndpoint, readD
 
   const signEnvelope = async ({ request, delegation, session, retry }) => {
     const call = { path: request.path, jobId: request.jobId, agreementHash: request.agreementHash, buyer: request.buyer };
+    // The discovery read needs no authority for the job, so it runs outside any scope.
+    const endpointProof = await current(call);
     // The host's authority reader answers the job's buyer only inside a bootstrap scope: the buyer's own signed delegation opens
-    // one for this signature, as it does for the dispatch.
+    // one for this signature alone, as it does for the dispatch.
     const scope = wire.bootstrap?.enter(Buffer.from(canonicalize({ delegation }), 'utf8').toString('base64url'));
     try {
-      const endpointProof = await current(call);
       // The handle signs the request's own signing bytes; the wire then verifies that signature over the bytes it checked.
       const signer = { claim: session.claim,
         sign: () => handle.signDelegatedRequest({ jobId: session.scope.jobId, request, generation: session.generation, lease: hostLease }).signature };

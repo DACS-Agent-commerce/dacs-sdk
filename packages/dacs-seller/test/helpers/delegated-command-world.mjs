@@ -22,9 +22,9 @@ const fetch = fetchAsHost();
  * (command transactions), `spy.signer` (each `signDelegatedRequest` lease the endpoint proof's signer passes), `spy.reads` (the
  * endpoint proof's discovery reads), `spy.proofCalls` (each argument the command path passes the endpoint proof's `current`),
  * `spy.dispatches`, `spy.answerSigns` (each `signCommandAnswer` call), `spy.sources` (the agent's
- * Agreement reads), and `seen` the factory's options and return, the endpoint proof's options, the handler's `delegatedCommands`
- * option and `answer`, what `command` last resolved with. `faults.sign` makes the next signature throw, `faults.dispatch` the next
- * dispatch throw before it reaches the Base route, `faults.reader(read)`, while
+ * Agreement reads), and `seen` the factory's options and return, the endpoint proof's options and the proof maker it made, the handler's
+ * `delegatedCommands` option and `answer`, what `command` last resolved with. `faults.sign` makes the next signature throw,
+ * `faults.dispatch` the next dispatch throw before it reaches the Base route, `faults.reader(read)`, while
  * set, answers each discovery read in place of the host's own `read()`, and `faults.transaction(n)` runs before the nth command
  * transaction since the last reset and may throw; `storeFaults` are the session world's faults around the recorded session and
  * capability store members (beginWorld's `faults`). With `barrier`, every command
@@ -45,7 +45,7 @@ export async function commandWorld(t, { barrier = false, onAgent, onContext } = 
     endpointProof: (create, options) => {
       const { handle, readDiscovery } = options;
       seen.proofOptions = options;
-      const proof = create({ ...options, readDiscovery: () => { spy.reads++; return faults.reader === null ? readDiscovery() : faults.reader(readDiscovery); },
+      const proof = seen.proof = create({ ...options, readDiscovery: () => { spy.reads++; return faults.reader === null ? readDiscovery() : faults.reader(readDiscovery); },
         handle: { ...handle, signDelegatedRequest: (input) => { spy.signer.push(input.lease); const fault = faults.sign; faults.sign = null; fault?.(); return handle.signDelegatedRequest(input); } } });
       return Object.freeze({ ...proof, current: (...args) => { spy.proofCalls.push(args); return proof.current(...args); } });
     },

@@ -210,6 +210,8 @@ function updateCommand(tx, row, sql, values) {
  *   handlers of its other rows beside them.
  */
 export function createDelegatedCommand({ handle, hostLease, sessions, sessionStore, capabilities, listing, now, endpointProof, rows }) {
+  if (typeof listing?.seller?.publicEndpoint !== 'string') throw new TypeError('the delegated command needs the host\'s Listing');
+  if (typeof endpointProof?.current !== 'function' || typeof endpointProof.signEnvelope !== 'function') throw new TypeError('the delegated command needs the endpoint proof');
   if (!isPlainObject(rows) || OWN_LABELS.some((label) => Object.hasOwn(rows, label)) || Object.values(rows).some((row) => Object.hasOwn(REBUILDS, row.path))) {
     throw new TypeError('rows is a plain record of command rows by label, none of them a state or buyer-copy row');
   }
