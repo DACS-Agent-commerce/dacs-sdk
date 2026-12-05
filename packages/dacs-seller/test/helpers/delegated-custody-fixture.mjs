@@ -98,41 +98,51 @@ export async function custodyWorld(t, { key = KEY, dataDirectory = privateDirect
 }
 
 const SEAMS = Symbol.for('TEST-host-seams');
-// The host source with its custody passed through `testCapture` and its periodic admission sweep behind `testSweepBarrier`, both
-// read from a global the fixture sets, so one rewritten module serves every test.
+// The host source with its custody passed through `testCapture`, its session store through `testStore`, its session routes through
+// `testRoutes` and its periodic admission sweep behind `testSweepBarrier`, all read from a global the fixture sets, so one rewritten
+// module serves every test.
 const seamedHost = (source) => {
   const replaced = source.replace('openDelegatedCustody(custodyOptions)', 'testCapture(openDelegatedCustody(custodyOptions))')
+    .replace('store: sellerSessionStore(custody.internals)', 'store: testStore(sellerSessionStore(custody.internals))')
+    .replace('createDelegatedSessionRoutes({', 'testRoutes({')
     .replace('admission.sweep({ startup: false })', 'testSweepBarrier(() => admission.sweep({ startup: false }))');
-  if (!replaced.includes('testCapture(') || !replaced.includes('testSweepBarrier(')) throw new Error('TEST the host seams no longer match host.mjs');
+  if (!['testCapture(', 'testStore(', 'testRoutes(', 'testSweepBarrier('].every((seam) => replaced.includes(seam))) throw new Error('TEST the host seams no longer match host.mjs');
   return `const testCapture = (custody) => globalThis[Symbol.for('TEST-host-seams')].testCapture(custody);
+const testStore = (store) => globalThis[Symbol.for('TEST-host-seams')].testStore(store);
+const testRoutes = (options) => globalThis[Symbol.for('TEST-host-seams')].testRoutes(createDelegatedSessionRoutes(options));
 const testSweepBarrier = (run) => globalThis[Symbol.for('TEST-host-seams')].testSweepBarrier(run);\n${replaced}`;
 };
 
 /**
  * A real host over a private data directory, started through the commitment fixture's capabilities with a clock the test moves.
- * `start({ key, delegatedSessions, ...capabilityChanges })` starts it with `{ encryptionKey: <a fresh copy of key> }` unless
- * `delegatedSessions` is given. `captured` holds each started custody's `{ internals, hostLease }`; `holdSweep()` makes the next
- * periodic admission sweep wait until the returned release is called, and `heldSweeps()` counts the sweeps that waited.
+ * `start({ key, delegatedSessions, withoutCustody, ...capabilityChanges })` starts it with `{ encryptionKey: <a fresh copy of key> }`
+ * unless `delegatedSessions` is given, and with no `delegatedSessions` option at all when `withoutCustody` is true. `captured` holds each started custody's `{ internals, hostLease }` and `routes` each started host's
+ * session routes; `wrap.custody(custody)` and `wrap.store(store)` may return a replacement the host uses instead. `holdSweep()`
+ * makes the next periodic admission sweep wait until the returned release is called, and `heldSweeps()` counts the sweeps that waited.
  */
-export async function delegatedHostWorld(t) {
+export async function delegatedHostWorld(t, wrap = {}) {
   const f = await commitmentFixture(t, { vetMode: KIT_TP1_VET_MODE, publicEndpoint: FIXTURE_ENDPOINT });
   // The agent's own options, which the host fixes or builds itself, are not host capabilities.
   const agentOnly = ['durableDirectory', 'commitOnSignature', 'nativeArtifactAnchor', 'vetMode', 'challengeLedger'];
   const config = Object.fromEntries(Object.keys(f.config).filter((key) => !agentOnly.includes(key)).map((key) => [key, f.config[key]]));
-  const dataDirectory = privateDirectory(t), clock = { time: NOW }, captured = [];
+  const dataDirectory = privateDirectory(t), clock = { time: NOW }, captured = [], routes = [];
   let barrier = null, heldSweeps = 0;
-  globalThis[SEAMS] = { testCapture: (custody) => { captured.push({ internals: custody.internals, hostLease: custody.hostLease }); return custody; },
+  globalThis[SEAMS] = {
+    testCapture: (custody) => { captured.push({ internals: custody.internals, hostLease: custody.hostLease }); return wrap.custody?.(custody) ?? custody; },
+    testStore: (store) => wrap.store?.(store) ?? store,
+    testRoutes: (built) => { routes.push(built); return built; },
     testSweepBarrier: (run) => { if (barrier === null) return run(); heldSweeps++; return barrier.then(run); } };
   t.after(() => { delete globalThis[SEAMS]; });
   const api = await privateModule(new URL('../../src/host.mjs', import.meta.url), [], seamedHost);
   const options = { ...withoutPaymentEvidence(config), artifactAnchor: f.config.nativeArtifactAnchor, listener: proxyListener(), now: () => clock.time };
   const hosts = [];
   t.after(async () => { for (const host of hosts) await host.close().catch(() => {}); });
-  const start = async ({ key = KEY, delegatedSessions = { encryptionKey: Uint8Array.from(key) }, ...changes } = {}) => {
-    const host = await api.startSellerHost({ dataDirectory, delegatedSessions, buildCapabilities: async (lease) => ({ ...options, ...paymentEvidenceFor(lease), ...hostAuthority(), ...changes }) });
+  const start = async ({ key = KEY, delegatedSessions = { encryptionKey: Uint8Array.from(key) }, withoutCustody = false, ...changes } = {}) => {
+    const host = await api.startSellerHost({ dataDirectory, ...(withoutCustody ? {} : { delegatedSessions }), buildCapabilities: async (lease) => ({ ...options, ...paymentEvidenceFor(lease), ...hostAuthority(), ...changes }) });
     hosts.push(host);
     return host;
   };
   const holdSweep = () => { let release; barrier = new Promise((resolve) => { release = resolve; }); return () => { barrier = null; release(); }; };
-  return { start, startSellerHost: api.startSellerHost, dataDirectory, path: transportPath(dataDirectory), clock, captured, holdSweep, heldSweeps: () => heldSweeps, options };
+  return { start, startSellerHost: api.startSellerHost, dataDirectory, path: transportPath(dataDirectory), clock, captured, routes, holdSweep, heldSweeps: () => heldSweeps,
+    options };
 }

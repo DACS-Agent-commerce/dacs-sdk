@@ -4,6 +4,8 @@
 // The server runs behind the host's listener policy (`listener`, see host.mjs): the right `Host`, and in proxy mode a loopback socket. Without
 // a policy it answers loopback sockets only and checks no `Host`. The client stays loopback-only. The server's only authenticator is the wire context (`wire`, made by
 // createWireContext in seller-wire-requests.mjs): it opens each request and signs each answer through `./wire`.
+// The delegated session routes (`sessionRoutes`) are the exception: their buyer proves its wallet inside the body, and their answers
+// carry the session answer proof.
 // The wire journal owns the effects of the routes, the reservation coordinator accounts for them, the completion port ends each
 // attempt (by the rule of the route's row in seller-effect-routes.mjs, where it has one), and read routes reserve nowhere.
 // With `context`, the challenge (`context.challengeOnWire`) is on the wire too, before any Agreement and with no journal; so is the
@@ -40,6 +42,8 @@ const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]', '::1']);
 // A request that repeats one of these is refused before its body is read: Node joins or drops the later copies in `req.headers`.
 const SINGLE_VALUE_HEADERS = Object.freeze(['content-type', 'content-encoding', DACS_SELLER_HTTP_HEADER]);
 const DEFAULT_HTTPS_PORT = 443;
+// The header that carries a session route answer's seller-signed proof (seller-session-answer.mjs).
+const SESSION_ANSWER_HEADER = 'x-dacs-session-answer';
 export const loopbackSocket = (address) => address === '127.0.0.1' || address === '::1' || address === '::ffff:127.0.0.1';
 export { SELLER_PRE_EFFECT_REFUSALS } from './seller-agent.mjs';
 // Unfinished proposals (`waiting` or `indeterminate`) retain their retry
@@ -256,7 +260,11 @@ function readRequest(req, timeoutMs) {
 // context challenge or a signed read 409 explicit_resume_mismatch; a new or live recovered attempt of a route that can resume hands
 // the agent a one-use `admitResume`, the context step hands the header to its route (which uses it only to recover an accepted
 // admission), and every other request ignores it. Without it the header is neither read nor refused.
-export function createSellerHttpHandler(agent, { authentication, bodyTimeoutMs = 5000, maxRequestsPerWindow = 120, rateWindowMs = 60000, maxConcurrent = SELLER_HTTP_MAX_CONCURRENT, commitOnSignature = false, publicSignedCreates = null, context = null, wire, listener, now = () => performance.now(), explicitResume = null, publicRoutes = null } = {}) {
+// `sessionRoutes` (createDelegatedSessionRoutes) serves each exact path its `handlers` name after the checks above, the method, content
+// type and encoding, and the body limit and deadline, and before any wire envelope is read. A handler's answer is written with its status,
+// exact body and `x-dacs-session-answer` proof; its SellerTransportError is written unsigned, and any other error as 503
+// seller_session_unavailable. A connection that closes first aborts the handler's signal. Without it those paths answer 404.
+export function createSellerHttpHandler(agent, { authentication, bodyTimeoutMs = 5000, maxRequestsPerWindow = 120, rateWindowMs = 60000, maxConcurrent = SELLER_HTTP_MAX_CONCURRENT, commitOnSignature = false, publicSignedCreates = null, context = null, wire, listener, now = () => performance.now(), explicitResume = null, publicRoutes = null, sessionRoutes = null } = {}) {
   assertKitOperationAdmitted('createSellerHttpHandler');
   if (authentication !== undefined) throw new TypeError('createSellerHttpHandler no longer takes `authentication`: the `wire` context is its only authenticator');
   if (listener !== undefined && (!['proxy', 'tls'].includes(listener?.mode) || typeof listener.expectedHost !== 'string')) throw new TypeError('listener is { mode: "proxy" | "tls", expectedHost }');
@@ -272,6 +280,9 @@ export function createSellerHttpHandler(agent, { authentication, bodyTimeoutMs =
   if (context !== null && (context?.path !== DACS_SELLER_HTTP_PATHS.context || context?.challengePath !== DACS_SELLER_HTTP_PATHS.contextChallenge || typeof context.challengeOnWire !== 'function' || (context.handleContext !== undefined && typeof context.handleContext !== 'function'))) throw new TypeError('the seller context route needs its paths and its wire challenge (challengeOnWire), and its context step (handleContext) must be a function when given');
   if (typeof wire.stopped !== 'function') throw new TypeError('the wire routes need the host\'s stop predicate (wire.stopped)');
   if (publicSignedCreates !== null && typeof publicSignedCreates !== 'function') throw new Error('publicSignedCreates must be the seller\'s signed CREATE pointer function');
+  if (sessionRoutes !== null && (sessionRoutes?.handlers === null || typeof sessionRoutes?.handlers !== 'object' || !Object.values(sessionRoutes.handlers).every((handler) => typeof handler === 'function'))) {
+    throw new TypeError('sessionRoutes must be { handlers: { [path]: handler } }');
+  }
   // With `publicSignedCreates`, a successful commit or payment answer (the
   // only answers the buyer takes pointers from) is offered to the callback,
   // `(jobId, answer, path)`, which may add the seller's current verified
@@ -337,6 +348,23 @@ export function createSellerHttpHandler(agent, { authentication, bodyTimeoutMs =
     if ((req.headers['content-length'] ?? '0') !== '0' || req.headers['transfer-encoding'] !== undefined) return await send(res, 413, { error: 'body_too_large' }, null, { close: true });
     const { status, bytes } = await publicRoutes.answer(req.url);
     write(res, status, await signedHeaders(status, bytes, null), bytes);
+  };
+  // A session route's answer and proof within their bounds, or its refusal unsigned; the handler's signal aborts if the connection closes first.
+  const serveSession = async (handler, res, rawBody, body) => {
+    const controller = new AbortController();
+    const abortOnClose = () => { if (!res.writableFinished) controller.abort(); };
+    res.once('close', abortOnClose);
+    try {
+      const { status, bodyBytes, proofHeader } = await handler({ rawBody, body, signal: controller.signal });
+      const headers = await signedHeaders(status, bodyBytes, null);
+      if (Buffer.byteLength(proofHeader) > DACS_SELLER_HTTP_LIMITS.maxHeaderLength) throw new SellerTransportError('seller_response_too_large', 503);
+      write(res, status, { ...headers, [SESSION_ANSWER_HEADER]: proofHeader }, bodyBytes);
+    } catch (error) {
+      const refusal = error instanceof SellerTransportError ? error : new SellerTransportError('seller_session_unavailable', 503);
+      await send(res, refusal.status, { error: refusal.code, message: refusal.message }, null);
+    } finally {
+      res.off('close', abortOnClose);
+    }
   };
   return async (req, res) => {
     let request;
@@ -415,7 +443,8 @@ export function createSellerHttpHandler(agent, { authentication, bodyTimeoutMs =
       const contextChallenge = context !== null && req.url === DACS_SELLER_HTTP_PATHS.contextChallenge;
       const contextStep = typeof context?.handleContext === 'function' && req.url === DACS_SELLER_HTTP_PATHS.context;
       const route = routes[req.url];
-      if (!route && !contextChallenge && !contextStep) return await send(res, 404, { error: 'not_found' }, null, { close: true });
+      const sessionHandler = sessionRoutes !== null && Object.hasOwn(sessionRoutes.handlers, req.url) ? sessionRoutes.handlers[req.url] : null;
+      if (!route && !contextChallenge && !contextStep && sessionHandler === null) return await send(res, 404, { error: 'not_found' }, null, { close: true });
       if (req.method !== 'POST') return await send(res, 405, { error: 'method_not_allowed' }, null, { close: true });
       if (!/^application\/json(?:;\s*charset=utf-8)?$/i.test(req.headers['content-type'] ?? '')) return await send(res, 415, { error: 'json_required' }, null, { close: true });
       if (req.headers['content-encoding'] && req.headers['content-encoding'] !== 'identity') return await send(res, 415, { error: 'encoded_body_unsupported' }, null, { close: true });
@@ -423,6 +452,8 @@ export function createSellerHttpHandler(agent, { authentication, bodyTimeoutMs =
       const rawBody = await readRequest(req, bodyTimeoutMs);
       try { body = admitRawJson(rawBody); } catch { return await send(res, 400, { error: 'bad_json' }, null); }
       if (!body || typeof body !== 'object' || Array.isArray(body)) return await send(res, 400, { error: 'bad_request' }, null);
+      // A session route carries no wire envelope: its buyer proof is in the body, and its answer's proof is the session answer header.
+      if (sessionHandler !== null) return await serveSession(sessionHandler, res, rawBody, body);
       // Before the wire opens the request: the buyer's own signature (refused here before any authority read), then a scope for this request only.
       bootstrapScope = wire.bootstrap?.enter(req.headers[DACS_SELLER_HTTP_HEADER]);
       // The context step answers unsigned text; it is signed here under the opened request, and a request that never opened is sent unsigned.
