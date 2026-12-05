@@ -39,8 +39,9 @@ const BLOCK_ONE_HASH = sha256Hex('TEST https fixture block one');
 const ENROLLMENT_BLOCK = Object.freeze({ height: 1, blockHash: BLOCK_ONE_HASH });
 const ENROLLMENT_REQUEST_FIELDS = ['version', 'sellerClaim', 'participantClaim', 'listingPin', 'nonce'];
 const ENROLLMENT_ENTRY_FIELDS = ['claim', 'profile', 'modules', 'evidence', 'revoked'];
-// The reads a purchase node answers from its one ledger: each signer's nonce, transactions, their status and blocks after genesis.
-const PURCHASE_LEDGER_READS = new Set(['getAddressNonce', 'getTxByHash', 'getTransactionStatus', 'getBlockByNumber']);
+// The read a purchase node answers itself: each signer's nonce. Its transactions, their status and their blocks are answered here,
+// each transaction in its own block, so a reader of one transaction's block sees that transaction's time.
+const PURCHASE_LEDGER_READS = new Set(['getAddressNonce']);
 const ENROLLMENT_KEY = testOnlyNodeKey();
 const PUBLISHED_ENROLLMENT_KEY = JSON.parse(readFileSync(new URL('../vectors/enrollment/test-public-key.json', import.meta.url), 'utf8'));
 if (ENROLLMENT_KEY.publicKey !== PUBLISHED_ENROLLMENT_KEY.trustedNode.publicKey) throw new Error('TEST the derived enrollment key is not the published test key');
@@ -167,15 +168,15 @@ async function requestText(request) {
  * of a fresh response, signed by the published test-only key at block one, over the participant's seeded snapshot (a complete
  * empty set when none was seeded). A request of another shape, seller or pin answers HTTP 400; nothing is answered unsigned.
  * With `purchaseNode` (a `sharedPurchaseNode`), that node's one ledger replaces the scripted node: it answers each signer's nonce,
- * confirmTx, broadcastTx, transaction, status, storage-program and block reads after genesis, and every save writes its
- * `exportState()` to `stateFile` (atomically, fsynced) before the write is answered. The node then also resolves the TLS
- * `certFile` and `keyFile` paths it serves from.
+ * confirmTx, broadcastTx and storage-program reads, the transaction, status and block reads above answer from its applied
+ * transactions, and every save writes its `exportState()` to `stateFile` (atomically, fsynced) before the write is answered. The
+ * node then also resolves the TLS `certFile` and `keyFile` paths it serves from.
  */
 export async function startHttpsCliFixtureNode({ directory, stateFile, genesisHash = APPROVED_CHAIN, purchaseNode }) {
   const { key, cert, certFile, keyFile } = nodeCertificate(directory);
   const node = purchaseNode ?? replayNode(stateFile);
   if (purchaseNode) node.save = () => writeDurably(stateFile, purchaseNode.exportState());
-  const ledgerRead = (message, data) => purchaseNode !== undefined && PURCHASE_LEDGER_READS.has(message) && !(message === 'getBlockByNumber' && data?.blockNumber === 0);
+  const ledgerRead = (message) => purchaseNode !== undefined && PURCHASE_LEDGER_READS.has(message);
   const reads = [], writeRecords = [], balances = new Map(), enrollments = new Map();
   let cut = null, rpcUrl;
 
@@ -256,7 +257,7 @@ export async function startHttpsCliFixtureNode({ directory, stateFile, genesisHa
     const body = JSON.parse(text), call = body.params?.[0];
     if (body.method === 'nodeCall') {
       reads.push(call.message);
-      if (ledgerRead(call.message, call.data)) return scripted();
+      if (ledgerRead(call.message)) return scripted();
       return Object.hasOwn(scriptedReads, call.message) ? scriptedReads[call.message](call.data, scripted) : scripted();
     }
     if (call?.extra !== 'broadcastTx') return scripted();
@@ -315,8 +316,9 @@ export async function startHttpsCliFixtureNode({ directory, stateFile, genesisHa
 const broadcastBody = (transaction) => JSON.stringify({ method: 'execute', params: [{ message: '', data: { response: { data: { transaction } } }, extra: 'broadcastTx' }] });
 
 /**
- * Starts the HTTPS fixture node over one shared purchase ledger: a `sharedPurchaseNode` whose blocks carry the real clock's time,
- * loaded from `stateFile` when it exists and saved back to it before each accepted write is answered. Resolves what
+ * Starts the HTTPS fixture node over one shared purchase ledger: a `sharedPurchaseNode` on the real clock, each of whose
+ * transactions the node reads back in its own block, loaded from `stateFile` when it exists and saved back to it before each
+ * accepted write is answered. Resolves what
  * `startHttpsCliFixtureNode` resolves for a purchase node, plus:
  * - `snapshot()`: the ledger's applied hashes in order and its storage CREATEs (`sharedPurchaseNode`'s);
  * - `holdSignedCreate({ signedTransaction })`: applies a storage CREATE its own `from` signed, through the same next-nonce acceptance
