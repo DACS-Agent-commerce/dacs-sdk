@@ -20,7 +20,7 @@ const { APPROVAL_ASK_MAX_LIFETIME_MS, APPROVAL_DECISION_TTL_MS, approvalPaths, d
 const { REPORT_DIRECTORY_MAX_ENTRIES } = await import('../src/cli/report-limits.mjs');
 const { currentCreateOperation, runAheadApproval, runAheadOperation, runCreateOperation } = await import('../src/devnet-demo/create-operation.mjs');
 const { currentAuthorizationFor } = await import('../src/devnet-demo/create-pass.mjs');
-const { OPERATOR_CLOSING, heldPolicyBudget, parsePolicyLedger } = await import('../src/devnet-demo/operator-approval.mjs');
+const { OPERATOR_CLOSING, parsePolicyLedger } = await import('../src/devnet-demo/operator-approval.mjs');
 const { PAST_LEASE_MS, assertRefusedBeforeRegister, assertWithheld: assertJobWithheld, resumeHostWorld, resumeJob } = await import('./helpers/seller-resume-host-world.mjs');
 const { APPROVAL_LEDGER } = await import('./helpers/seller-wallet-session-world.mjs');
 const { channelWorld, jobOperation, privateDirectory, until, watched } = await import('./helpers/approval-channel-world.mjs');
