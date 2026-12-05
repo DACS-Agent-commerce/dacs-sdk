@@ -25,10 +25,10 @@ async function validAnswer(t) {
     jobId: JOB, buyer: buyer.claim, now: () => NOW });
   return { header, status: 200, bodyBytes: BODY, requestBytes, requestId: REQUEST_ID, path: PATHS.identity, endpoint: ENDPOINT, seller: seller.claim, now: () => NOW };
 }
-const signedOf = (header) => { const { signature, ...signed } = JSON.parse(header); return signed; };
+const without = (value, key) => Object.fromEntries(Object.entries(value).filter(([name]) => name !== key));
+const signedOf = (header) => without(JSON.parse(header), 'signature');
 const signatureOf = (signed, wallet = seller) => wallet.signBytes(Buffer.from(DOMAIN + canonicalize(signed), 'utf8')).toString('base64url');
 const resigned = (signed, wallet = seller) => canonicalize({ ...signed, signature: signatureOf(signed, wallet) });
-const without = (value, key) => Object.fromEntries(Object.entries(value).filter(([name]) => name !== key));
 
 /** Verifies `input` and, only when that passes, retains the returned body. Returns the refusal code (or null) and what was retained. */
 function retainAfterVerify(input) {
