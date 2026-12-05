@@ -14,7 +14,7 @@ import { fileURLToPath } from 'node:url';
 import { callbackSink, fixtureIdentity, hostStarts, routeStatus, runStart, runStartOver, sendStop, startEvidence, useWorldNode } from './helpers/cli-start-run.mjs';
 
 const { purchaseWorld } = await import('./helpers/cli-start-purchase-world.mjs');
-const { DEPLOYMENT_MAX_AGE_MS, packageCopy, runStartChild, startChildWorld } = await import('./helpers/cli-start-child.mjs');
+const { DEPLOYMENT_MAX_AGE_MS, approveAsk, packageCopy, runStartChild, startChildWorld } = await import('./helpers/cli-start-child.mjs');
 const { T0 } = await import('./helpers/seller-node-wallet-world.mjs');
 const { approverCalls, walletSessionCalls } = await import('./helpers/cli-start-factory-stand-ins.mjs');
 const { FIXTURE_RECEIPT_FEE_CEILINGS } = await import('./helpers/cli-start-world.mjs');
@@ -336,6 +336,9 @@ const CHILD_JOBS = ['01J8N4YV7YVYQ4DB7M8T000001', '01J8N4YV7YVYQ4DB7M8T000002'];
 // ends its operator ask undecided.
 const VET_HOLD = 'refused:seller-record-missing';
 const UNDECIDED_RELEASE = 'released:manual-undecided';
+// The operator's approval of a held write through `approvals approve`, and the sign authorization that follows it.
+const MANUAL_APPROVAL = 'manual:approved';
+const SIGN_AUTHORIZATION = 'sign';
 const ATTEMPT_FORMAT = 'dacs-node2-seller-policy-attempt/v1';
 const SIGN_FORMAT = 'dacs-node2-seller-policy-sign-authorization/v1';
 const EXITED_CLEANLY = { code: 0, signal: null };
@@ -502,4 +505,22 @@ test('through the packaged evidence loader, start hands the wallet session a ver
   assert.deepEqual(refused.recordsOf('startSellerHost'), [], 'refused before startSellerHost, the key and the wallet');
   assert.deepEqual(refused.recordsOf('walletSession'), []);
   assert.equal(existsSync(lockPath(world)), false);
+});
+
+test('through the packaged evidence loader, start hands the wallet session a verified deployment reader built from the exact packaged bytes with the 30-day bound; evidence that expires after load refuses at the native-write gate with zero signatures and transmissions, while evidence already expired at load refuses before start (native-write case)', CHILD_TEST, async (t) => {
+  // The evidence is observed at T0 and loaded at T0; the child's clock passes its bound as the first write is asked.
+  const aged = T0 + DEPLOYMENT_MAX_AGE_MS + 1;
+  const world = await startChildWorld(t), child = runStartChild(world, { advanceAtFirstAskMs: DEPLOYMENT_MAX_AGE_MS + 1 });
+  const { ask, answer } = await heldContext(child, CHILD_JOBS[0]);
+  assert.equal(ask.nowMs, aged, 'the write is asked after the bound');
+  assert.deepEqual(child.recordsOf('deploymentRefused'), [], 'the evidence passed at load');
+  await approveAsk(world, ask);
+  assert.equal((await answer).status, 503);
+  assert.deepEqual(child.recordsOf('deploymentRefused'), [{ event: 'deploymentRefused', code: 'deployment_unqualified', details: 'node_build_unverified', nowMs: aged }],
+    'the verified reader refused once, at the native-write gate');
+  assert.deepEqual(ledgerSteps(world), [VET_HOLD, MANUAL_APPROVAL, SIGN_AUTHORIZATION, 'released:wallet-released'], 'approved and authorized, then released unsent');
+  assert.deepEqual(signingRequests(world), [], 'no confirmTx or broadcastTx reached the node');
+  assert.equal(world.node.broadcasts.length, 0);
+  child.signal('SIGTERM');
+  assert.deepEqual(await child.exited, EXITED_CLEANLY);
 });
