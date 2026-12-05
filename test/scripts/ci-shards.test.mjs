@@ -8,8 +8,8 @@ import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import {
-  EVENTS, SHARDS, SPLIT_FILES, WEIGHTS, assign, assignUnits, checkPartition, checkPlan, clientDir, clientFiles, plan, sellerDir,
-  sellerFiles, splitTests, unitDir, unitFiles,
+  DEFAULT_TEST_WEIGHT, EVENTS, SHARDS, SHARD_BUDGET_MINUTES, SPLIT_FILES, WEIGHTS, assign, assignUnits, checkPartition, checkPlan,
+  checkWeights, clientDir, clientFiles, plan, sellerDir, sellerFiles, splitTests, unitDir, unitFiles,
 } from "../../scripts/ci-shards.mjs";
 import { exactPattern, listTests, runSome } from "../../scripts/ci-test-names.mjs";
 
@@ -147,6 +147,35 @@ test("this checkout: the plan has every seller shard on both legs and the split 
     assert.ok(!Object.hasOwn(WEIGHTS.seller, file), `${file} has a whole-file weight`);
     assert.ok(shards.filter((list) => list.some((entry) => entry.file === file)).length > 1, `${file} is spread over shards`);
   }
+});
+
+test("checkWeights refuses a seller file that has no recorded weight", () => {
+  const files = ["payment-recovery.test.mjs", "brand-new.test.mjs"];
+  assert.deepEqual(checkWeights("seller", files, assignUnits("seller", files)), ["seller brand-new.test.mjs: no recorded weight"]);
+  assert.deepEqual(checkWeights("seller", files.slice(0, 1), assignUnits("seller", files.slice(0, 1))), []);
+});
+
+test("checkWeights refuses a shard expected above the time budget, and accepts one at it", () => {
+  const file = "seller-host-native-delivery.test.mjs";
+  const tests = (count) => Array.from({ length: count }, (_, i) => `an unlisted test ${i}`);
+  const perTest = DEFAULT_TEST_WEIGHT;
+  const atBudget = (SHARD_BUDGET_MINUTES * 60) / perTest;
+  assert.deepEqual(checkWeights("seller", [file], [[{ file, tests: tests(atBudget) }]]), []);
+  assert.deepEqual(checkWeights("seller", [file], [[], [{ file, tests: tests(atBudget + 1) }]]),
+    [`seller shard 2/2: expected ${SHARD_BUDGET_MINUTES * 60 + perTest} s, above the ${SHARD_BUDGET_MINUTES} minute budget`]);
+});
+
+test("this checkout: every seller file has a recorded weight, and no seller shard is expected above the time budget", () => {
+  const files = sellerFiles();
+  const split = splitTests("seller", files, sellerDir);
+  assert.deepEqual(checkWeights("seller", files, assignUnits("seller", files, split)), []);
+});
+
+test("this checkout: no client or unit shard is expected above the time budget", async () => {
+  const client = await clientFiles();
+  assert.deepEqual(checkWeights("client", client, assignUnits("client", client)), []);
+  const unit = unitFiles();
+  assert.deepEqual(checkWeights("unit", unit, assignUnits("unit", unit)), []);
 });
 
 test("the seller runner refuses a shard count other than the planned one before it runs any test", () => {
