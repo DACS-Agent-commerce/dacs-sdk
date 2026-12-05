@@ -46,8 +46,8 @@ const isClaim = (claim) => { try { return claimForAddress(addressForClaim(claim)
 
 // The caller's `delegatedSessions` object, mapped to whether the host's copy of its key has been zero-filled.
 const copies = new WeakMap();
-// The `sessions` object of each open custody, mapped to that custody's internals handle.
-const handles = new WeakMap();
+// The host lease of each open custody, mapped to that custody's key store and internals handle.
+const custodies = new WeakMap();
 
 /**
  * Checks the host option `delegatedSessions`: it must be a plain object with exactly `encryptionKey`, a Uint8Array of 32 bytes.
@@ -127,13 +127,14 @@ function opens(key, row) {
 }
 
 /**
- * The internals handle of the custody whose `sessions` object is given, the same frozen object `openDelegatedCustody` returned as
- * `internals`. Throws a TypeError for any other value.
+ * The internals handle of the custody over `keyStore`, the transport store it was opened with, whose `hostLease` is given: the
+ * same frozen object `openDelegatedCustody` returned as `internals`. The public `sessions` object finds nothing. Throws a
+ * TypeError for any other pair.
  */
-export function sellerDelegatedKeyInternals(sessions) {
-  const internals = sessions !== null && typeof sessions === 'object' ? handles.get(sessions) : undefined;
-  if (internals === undefined) throw new TypeError('sellerDelegatedKeyInternals needs the sessions of an open delegated custody');
-  return internals;
+export function sellerDelegatedKeyInternals(keyStore, hostLease) {
+  const custody = hostLease !== null && typeof hostLease === 'object' ? custodies.get(hostLease) : undefined;
+  if (custody === undefined || custody.keyStore !== keyStore) throw new TypeError('sellerDelegatedKeyInternals needs the store and host lease of an open delegated custody');
+  return custody.internals;
 }
 
 const rowView = (row) => deepFreeze({ claim: row.claim, scope: { jobId: row.jobId, buyer: row.buyer, seller: row.seller, listingPin: JSON.parse(row.listingPin) },
@@ -278,7 +279,7 @@ export function openDelegatedCustody({ store, lockHeld, stopped, closing, now, e
 
   const sessions = Object.freeze({ begin, state: readSession, sweep, reports });
   const internals = Object.freeze({ db, transaction, registerSchema, assertLease, now: clock, readSession, signDelegatedRequest, reportRetirement, seal, open });
-  handles.set(sessions, internals);
+  custodies.set(hostLease, { keyStore: store, internals });
   return Object.freeze({ sessions, internals, hostLease });
 }
 

@@ -271,16 +271,19 @@ test('the host key copy is private and zeroed on close and on a failed start', a
   assert.deepEqual(recovered.sessions.begin({ jobId: jobOf(1), buyer: buyer.claim, listingPin: pin, expiresAt: NOW + LIFETIME_MS }), { claim });
 });
 
-test('the key option is checked apart from its copy, and a custody\'s internals are found from its sessions object', async (t) => {
+test('the key option is checked apart from its copy, and a custody\'s internals are found only from its store and host lease', async (t) => {
   const key = Uint8Array.from(KEY);
   assert.equal(validateDelegatedSessions({ encryptionKey: key }), key, 'the caller\'s own array comes back, uncopied');
   for (const bad of [{}, null, { encryptionKey: KEY.subarray(0, 31) }, { encryptionKey: [...KEY] }, { encryptionKey: key, extra: true }]) {
     assert.throws(() => validateDelegatedSessions(bad), (error) => error instanceof TypeError && error.code === 'seller_session_key_invalid', JSON.stringify(bad));
   }
-  const { custody } = await custodyWorld(t);
-  assert.equal(sellerDelegatedKeyInternals(custody.sessions), custody.internals);
-  for (const other of [{}, null, 'sessions', { ...custody.sessions }, custody.internals]) {
-    assert.throws(() => sellerDelegatedKeyInternals(other), (error) => error instanceof TypeError && error.code === undefined);
+  const { custody, store } = await custodyWorld(t);
+  assert.equal(sellerDelegatedKeyInternals(store, custody.hostLease), custody.internals);
+  const refused = (error) => error instanceof TypeError && error.code === undefined;
+  // The public sessions object, alone or with the store, finds no handle; nor does a lease without its store or a copied lease.
+  for (const [first, second] of [[custody.sessions], [store, custody.sessions], [store], [{}, custody.hostLease], [store, { ...custody.hostLease }],
+    [store, null], [null, custody.hostLease], [custody.internals, custody.hostLease]]) {
+    assert.throws(() => sellerDelegatedKeyInternals(first, second), refused);
   }
 });
 
