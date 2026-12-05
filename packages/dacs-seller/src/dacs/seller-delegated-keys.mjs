@@ -578,11 +578,12 @@ export function sellerSessionStore(internals) {
   };
   const isRefusalMessage = (message) => typeof message === 'string' && Buffer.byteLength(message, 'utf8') <= MAX_REFUSAL_MESSAGE_BYTES && !/\p{Cc}/u.test(message);
 
-  // The lease is asserted first; a staged row is returned before the identity and capacity checks, which run only for a write.
+  // The lease is asserted before anything else, and the handle's transaction checks the host again; a staged row is returned before
+  // the identity and capacity checks, which run only for a write.
   const stageRefusalAnswer = (input) => {
     assertLease(input?.lease);
     if (!exactKeys(input, REFUSAL_KEYS)) requestInvalid();
-    const { seller, requestId, route, bodyHash, jobId, buyer, request, status, code, message, expectedRevision, lease } = input;
+    const { seller, requestId, route, bodyHash, jobId, buyer, request, status, code, message, expectedRevision } = input;
     if (!isClaim(seller) || !isRequestId(requestId) || !Object.values(ROUTES).includes(route) || !isHash(bodyHash)
       || !((jobId === null && buyer === null) || (isCanonicalJobId(jobId) && isClaim(buyer))) || !Number.isInteger(status) || status < 400 || status > 599
       || typeof code !== 'string' || !REFUSAL_CODE.test(code) || !isRefusalMessage(message) || (expectedRevision !== null && !uint(expectedRevision))
@@ -590,8 +591,7 @@ export function sellerSessionStore(internals) {
     const requestText = canonicalText(request);
     if (!Object.hasOwn(REFUSAL_MESSAGES, code) || REFUSAL_MESSAGES[code] !== message) refuse('seller_session_refusal_message', 400);
     const bodyBytes = Buffer.from(canonicalize({ error: code, message }), 'utf8');
-    return transaction((tx) => {
-      tx.assertLease(lease);
+    return transaction(() => {
       const row = answerRow.get(seller, requestId), time = now();
       if (row !== undefined && (row.route !== route || row.bodyHash !== bodyHash || row.jobId !== jobId || row.buyer !== buyer)) conflict();
       if (row !== undefined && row.state !== 'reserved') return stagedAnswer(row);
