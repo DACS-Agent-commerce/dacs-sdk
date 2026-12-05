@@ -108,6 +108,8 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
   // The custody signs only through its returned handle's guarded signer.
   'src/dacs/seller-delegated-keys.mjs': { effect: {}, pure: ['copyDelegatedKey', 'openDelegatedCustody', 'sellerDelegatedKeyProbe', 'sellerSessionStore'] },
   'src/dacs/seller-delegated-capabilities.mjs': { effect: {}, pure: ['sellerCapabilityStore'] },
+  // A session answer is signed only by the read-only role of the wire its caller passes in.
+  'src/dacs/seller-session-answer.mjs': { effect: {}, pure: ['completeSessionAnswer', 'signSessionAnswer'] },
   'src/dacs/seller-context-attempt.mjs': { effect: {  }, pure: ['createContextAttempt'] },
   'src/dacs/seller-context-continuation.mjs': { effect: {  }, pure: ['createAcceptedContinuation', 'createContextOutcomeRevalidation', 'createContinuationCheck'] },
   'src/dacs/seller-context-recovery.mjs': { effect: {  }, pure: ['resumeContext'] },

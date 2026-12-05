@@ -135,7 +135,8 @@ function admitAnswerText(text) {
  * host's request-local bootstrap scopes (`createBootstrapScopes`), which the handler enters for each request before the wire opens it;
  * it is `null` when none is given, and then no scope is entered. `signer` is the seller key's roles (`claim`, `sign` and
  * `readOnlyAnswerSigner`) and `effectBoundary` the host's, built over `binding`: discovery, read answers and refusals are signed
- * by the read-only role (`readSigner(purpose, body, live)`, which passes the caller's `live` check to the role), and every other answer by the effect role inside a pass of the boundary (createAnswerSigners). Returns the
+ * by the read-only role (`readSigner(purpose, body, live, evidence)`, which passes the caller's `live` check, and a session answer's
+ * `evidence`, to the role), and every other answer by the effect role inside a pass of the boundary (createAnswerSigners). Returns the
  * frozen context, the only `wire` option `createSellerHttpHandler` takes. Binds `store` to the signer's seller and the agent's Listing pin. Throws a TypeError
  * for a member of the wrong kind (a signer without the read-only role, or a boundary not built over `binding`, included), and an
  * Error when `store` already belongs to another seller or Listing.
@@ -151,7 +152,7 @@ export function createWireContext({ binding, tp1Network, signer, effectBoundary,
   store.bind({ seller: signer.claim, listingPin: agent.listingPin });
   // Set once by the context route; a state read before any session asks it for the draft the job's completed context plans.
   let readPlannedAgreement = null;
-  const readSigner = (purpose, body, live) => signer.readOnlyAnswerSigner({ purpose, binding, local: tp1Network.connection(), body, live });
+  const readSigner = (purpose, body, live, evidence) => signer.readOnlyAnswerSigner({ purpose, binding, local: tp1Network.connection(), body, live, evidence });
   const answers = createAnswerSigners({ roles: signer, effectBoundary, binding, local: () => tp1Network.connection() });
   const context = Object.freeze({ binding, signer, journal, store, reservations, completion, requireDelegation, readCommitmentReceipt, readSigner, answers, bootstrap,
     local: () => tp1Network.connection(), tuple: (jobId) => store.purchaseProfile(jobId), now: () => now(), ready: () => ready(),
