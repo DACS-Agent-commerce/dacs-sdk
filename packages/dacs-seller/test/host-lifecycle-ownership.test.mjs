@@ -225,6 +225,31 @@ test('a failure at each startup stage closes everything opened before it in reve
 /** The process's active handles of the kinds a host leaves behind when it does not clean up: servers, sockets and timers. */
 const hostHandles = () => process.getActiveResourcesInfo().filter((kind) => ['TCPServerWrap', 'TCPSocketWrap', 'Timeout'].includes(kind)).sort();
 
+/** The handles of those kinds active now beyond the `before` snapshot, each kind counted: what a host left behind, not what else in the process closed meanwhile. */
+function handlesSince(before) {
+  const unmatched = [...before], extra = [];
+  for (const kind of hostHandles()) {
+    const at = unmatched.indexOf(kind);
+    if (at < 0) extra.push(kind); else unmatched.splice(at, 1);
+  }
+  return extra;
+}
+
+/** Waits for the connections and timers a closed host is still ending to go, then returns the handles left beyond the `before` snapshot. */
+async function handlesLeftSince(before) {
+  await holds(() => handlesSince(before).length === 0);
+  return handlesSince(before);
+}
+
+test('handles left behind are counted beyond the snapshot, and a handle that closed meanwhile is not one', async () => {
+  const closing = setTimeout(() => {}, 60_000), before = hostHandles();
+  clearTimeout(closing);
+  assert.deepEqual(await handlesLeftSince(before), [], 'a closed handle of the snapshot leaves nothing behind');
+  const snapshot = hostHandles(), left = setTimeout(() => {}, 60_000);
+  assert.deepEqual(handlesSince(snapshot), ['Timeout'], 'an added handle is reported');
+  clearTimeout(left);
+});
+
 test('a listen failure after the wallet and journals are built closes them and the server, then releases the lock', async (t) => {
   const f = await spiedHostFixture(t), taken = createServer(), port = ownedPort();
   taken.listen({ host: '127.0.0.1', port: 0 });
@@ -241,8 +266,7 @@ test('a listen failure after the wallet and journals are built closes them and t
   assert.equal(records.servers.length, 1, 'one server was constructed');
   assert.equal(records.servers[0].listening, false, 'and it is closed');
   assert.deepEqual([port.closes, lockPresent(f.dataDirectory)], [1, false], 'the port is closed and the lock is gone');
-  await flush();
-  assert.deepEqual(hostHandles(), handlesBefore, 'no server, socket or timer of the failed start is left');
+  assert.deepEqual(await handlesLeftSince(handlesBefore), [], 'no server, socket or timer of the failed start is left');
   assert.equal(signalListeners.added, signalListeners.removed, 'every abort listener the start added was removed');
   t.mock.restoreAll();
   const host = await f.start();
@@ -722,7 +746,14 @@ async function settlesWithin(promise, turns = 5000) {
   for (let turn = 0; turn < turns && !settled; turn++) await new Promise((resolve) => setImmediate(resolve));
   return settled;
 }
-const until = async (condition) => assert.ok(await settlesWithin((async () => { while (!condition()) await new Promise((resolve) => setImmediate(resolve)); })()), 'TEST condition not reached');
+const WAIT_LIMIT_MS = 30_000;
+/** Polls `condition` once per event-loop turn until it holds or WAIT_LIMIT_MS passes; a turn can take microseconds, so only the clock bounds a wait on file or socket work. Returns whether it holds. */
+async function holds(condition) {
+  const end = Date.now() + WAIT_LIMIT_MS;
+  while (!condition() && Date.now() < end) await new Promise((resolve) => setImmediate(resolve));
+  return condition();
+}
+const until = async (condition) => assert.ok(await holds(condition), 'TEST condition not reached');
 const getRequest = (path) => `GET ${path} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n`;
 
 /**
@@ -2008,7 +2039,7 @@ test('an abort during each awaited startup stage closes the gate at once, waits 
       assert.throws(() => lease.assertLocalEffectAdmission(), hostClosed, `${name}: the gate closed at once`);
       lease.register(() => {}, undefined, { stop: () => { counts.lateStops++; return lateStop.promise; } });
     }
-    await flush();
+    if (name === 'lock') await flush(); else await until(() => counts.stops > 0 && counts.lateStops > 0);
     assert.deepEqual([counts.stops, counts.lateStops, closes()], name === 'lock' ? [0, 0, []] : [1, 1, []], `${name}: each stop ran once before any closer`);
     go.resolve();
     await flush();
@@ -2020,8 +2051,7 @@ test('an abort during each awaited startup stage closes the gate at once, waits 
     if (name === 'afterFinalize') assert.ok(before('close:lease:4', 'close:wallet-session'), 'the hook\'s late registration closed before the wallet session');
     assert.deepEqual([lockPresent(f.dataDirectory), port.closes > 0, f.counts.factory], [false, name !== 'lock', name === 'lock' ? 0 : 1], `${name}: lock released, late port closed`);
     assert.deepEqual([listeners.added(), listeners.live()], [1, 0], `${name}: the caller's abort listener was removed`);
-    await flush();
-    assert.deepEqual(hostHandles(), handlesBefore, `${name}: no server, socket or timer is left`);
+    assert.deepEqual(await handlesLeftSince(handlesBefore), [], `${name}: no server, socket or timer is left`);
     t.mock.restoreAll();
   }
 

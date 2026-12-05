@@ -106,8 +106,9 @@ function checkRequest(attempt, when) {
   throw withCause(new OperationError('not-authorized', `the write was withdrawn ${when}; nothing was signed`), cause);
 }
 
-const refused = (code, message) => ({ success: false, data: null, error: { code, message } });
-const closingAnswer = () => refused(OPERATOR_CLOSING, 'the operator is closing: the approval was not decided and nothing was signed');
+const refused = (code, message, fields = {}) => ({ success: false, data: null, error: { code, message, ...fields } });
+// `detail`, when the approver gave one, says why the approval ended undecided (the ask expired, the seller stopped, the operation closed).
+const closingAnswer = (detail) => refused(OPERATOR_CLOSING, 'the operator is closing: the approval was not decided and nothing was signed', detail === undefined ? {} : { detail });
 const withdrawnAnswer = attempt => refused('not-authorized', `the write was withdrawn ${attempt.withdrawn}; nothing was signed or sent`);
 const CAPTURE = 'capture', HOLD = 'hold';
 
@@ -115,7 +116,7 @@ const CAPTURE = 'capture', HOLD = 'hold';
 // withdrew it, a policy refusal because another write holds an open sign line on the wallet nonce (contention the caller asks
 // again, never an operator denial), any other thrown error with its own code, or a refusal.
 function decisionAnswer(attempt, failure) {
-  if (attempt.closing) return closingAnswer();
+  if (attempt.closing) return closingAnswer(failure?.detail);
   if (attempt.withdrawn) return withdrawnAnswer(attempt);
   if (failure?.code === 'approval_refused' && failure.reason === 'sign-authorization-open') return refused('sign-authorization-open', failure.message);
   if (failure !== undefined) return refused(typeof failure?.code === 'string' ? failure.code : 'internal_error', String(failure?.message ?? failure));
@@ -201,8 +202,10 @@ function createApprovalAttempt(approve, diagnostics, stopped) {
       const answer = await scope.run(attempt, work);
       return attempt.capture ?? { answer };
     },
+    // Releases what a request's earlier decision left held and unsent.
+    async releaseUnsent(request) { await approve.releaseUnsent?.(request); },
     // Decides a request again after releasing what its earlier decision left held.
-    async redecide(request) { await approve.releaseUnsent?.(request); return this.decide(request, JSON.stringify(request)); },
+    async redecide(request) { await this.releaseUnsent(request); return this.decide(request, JSON.stringify(request)); },
     // Resolves { approval } (a hold) for an accepted decision, else { answer } with the attempt settled released.
     async decide(request, requestText, authorize) {
       const attempt = newAttempt(authorize);
@@ -270,8 +273,16 @@ function approvedWalletFactory(walletFactory, approvalAttempt, stopped) {
     if (selected !== undefined && typeof selected?.put !== 'function') throw new TypeError('the wallet factory needs an anchor journal');
     const wallet = walletFactory(selected === undefined ? options : { ...options, anchorJournal: issuingJournal(selected, approvalAttempt) });
     return Object.freeze({ ...wallet, guardsSigning: true, request: guardedRequest(wallet, approvalAttempt), approveAhead: aheadApproval(wallet, approvalAttempt, stopped),
-      // The approval, before a resume's pass, of a request the ledger recorded as approved earlier: a new decision on that exact request, resolved as approveAhead resolves it.
-      approveRecorded: async (request) => { assertKitOperationAdmitted('approveRecorded'); assertNotStoppedNow(stopped); return approvalAttempt.redecide(request); } });
+      // The approval, before a resume's pass, of a request the ledger recorded as approved earlier: a new decision on that exact
+      // request, resolved as approveAhead resolves it. With { preReleased: true } the caller already released what the earlier
+      // decision left held (releaseRecordedUnsent), so the decision is asked with nothing released here.
+      approveRecorded: async (request, { preReleased = false } = {}) => {
+        assertKitOperationAdmitted('approveRecorded');
+        assertNotStoppedNow(stopped);
+        return preReleased ? approvalAttempt.decide(request, JSON.stringify(request)) : approvalAttempt.redecide(request);
+      },
+      // Releases the open, unsent sign lines a recorded request's earlier decision left, for a resume that proved it unsent.
+      releaseRecordedUnsent: async (request) => { assertKitOperationAdmitted('releaseRecordedUnsent'); return approvalAttempt.releaseUnsent(request); } });
   };
 }
 
