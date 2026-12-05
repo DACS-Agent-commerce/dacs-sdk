@@ -536,8 +536,9 @@ const WRITE_CUTS = [
   { haltAt: 'signed', steps: [], broadcasts: 0 },
   // The dispatch intent is persisted: from here the write may have been sent.
   { haltAt: 'dispatch-started', steps: ['confirmTx'], broadcasts: 0 },
-  // The node took the broadcast and its reply was lost; the client recorded the send as unknown.
-  { haltAt: 'dispatch-unknown', steps: ['confirmTx', 'broadcastTx'], broadcasts: 1, lostReply: true },
+  // The node took the broadcast and its reply was lost; the client recorded the send as unknown. The next start finds the write
+  // included on chain and records it as spent, without sending it again.
+  { haltAt: 'dispatch-unknown', steps: ['confirmTx', 'broadcastTx'], broadcasts: 1, lostReply: true, recovered: ['spent:undefined'] },
 ];
 // A stop that does not settle by START_DRAIN_DEADLINE_MS: start's exit and its last printed line.
 const DEADLINE_EXIT = { code: 1, signal: null, line: '{"code":"drain_deadline_exceeded"}' };
@@ -551,7 +552,7 @@ const processGone = (pid) => { try { process.kill(pid, 0); return false; } catch
 const commitmentWrites = (world, jobId) => world.node.broadcasts.filter((tx) => tx.content?.data?.[1]?.metadata?.logicalAddress === finalityCommitmentAddress(jobId)).length;
 
 // A stop while a context request's first seller Vet write is held at `haltAt`, then the next start on the same directory.
-async function stopAtWriteCut(t, { haltAt, steps, broadcasts, lostReply = false }) {
+async function stopAtWriteCut(t, { haltAt, steps, broadcasts, lostReply = false, recovered = [] }) {
   const world = await startChildWorld(t);
   if (lostReply) world.https.hold(({ message }) => message === 'broadcastTx', { answered: true });
   const child = runStartChild(world, { haltAt });
@@ -574,7 +575,9 @@ async function stopAtWriteCut(t, { haltAt, steps, broadcasts, lostReply = false 
     `${haltAt}: the next start took the lock and, from the journals, keeps the job's admission open instead of releasing it`);
   assert.deepEqual(world.https.requests.slice(sentBefore).filter(({ message }) => SIGNING_STEPS.includes(message)), [], `${haltAt}: the next start sends nothing`);
   assert.equal(world.node.broadcasts.length, broadcasts);
-  assert.deepEqual(ledgerSteps(world), ledgerAtStop, `${haltAt}: and records no outcome for the write`);
+  const ledgerAfterStart = ledgerSteps(world);
+  assert.deepEqual(ledgerAfterStart, [...ledgerAtStop, ...recovered], `${haltAt}: and records only what the journals prove, never an unsent release`);
+  assert.deepEqual(ledgerAfterStart.filter((step) => step.startsWith('released:')), [], `${haltAt}: the next start releases no attempt as unsent`);
   next.signal('SIGTERM');
   assert.deepEqual(await next.exited, EXITED_CLEANLY);
 }
