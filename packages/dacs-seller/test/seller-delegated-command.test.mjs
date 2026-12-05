@@ -26,11 +26,12 @@ const fetch = fetchAsHost();
 /**
  * A delegated host whose command path is seen through spies: `spy.gate` (each `requireDelegatedCapability` lease), `spy.store`
  * (command transactions), `spy.signer` (each `signDelegatedRequest` lease), `spy.dispatches`, `spy.sources` (the agent's Agreement
- * reads), and `seen` the factory's options and return and the handler's `delegatedCommands` option. `signFault` makes the next
- * signature throw. With `barrier`, every command waits at `globalThis[BARRIER]` right after its read-only row lookup.
+ * reads), and `seen` the factory's options and return and the handler's `delegatedCommands` option. `faults.sign` makes the next
+ * signature throw, and `faults.transaction(n)` runs before the nth command transaction since the last reset and may throw. With
+ * `barrier`, every command waits at `globalThis[BARRIER]` right after its read-only row lookup.
  */
 async function commandWorld(t, { barrier = false } = {}) {
-  const spy = { gate: [], store: 0, signer: [], dispatches: 0, sources: 0 }, seen = {}, faults = { sign: null };
+  const spy = { gate: [], store: 0, signer: [], dispatches: 0, sources: 0 }, seen = {}, faults = { sign: null, transaction: null };
   const commandSource = barrier ? (source) => {
     const lookup = 'const stored = inStore((tx) => readCommand(tx, key));';
     if (!source.includes(lookup)) throw new Error('TEST the command module no longer has its row lookup');
@@ -42,7 +43,7 @@ async function commandWorld(t, { barrier = false } = {}) {
       const { handle, capabilities } = options;
       seen.options = options;
       const spied = { ...options, capabilities: { requireDelegatedCapability: (input) => { spy.gate.push(input.lease); return capabilities.requireDelegatedCapability(input); } },
-        handle: { ...handle, transaction: (fn) => { spy.store++; return handle.transaction(fn); },
+        handle: { ...handle, transaction: (fn) => { spy.store++; faults.transaction?.(spy.store); return handle.transaction(fn); },
           signDelegatedRequest: (input) => { spy.signer.push(input.lease); const fault = faults.sign; faults.sign = null; fault?.(); return handle.signDelegatedRequest(input); } } };
       const made = create(spied);
       const command = (ctx) => made.command({ ...ctx, dispatchSellerCommand: (input) => { spy.dispatches++; return ctx.dispatchSellerCommand(input); } });
@@ -314,6 +315,27 @@ test('seller prepared command keeps one nonce and expiry across restart', async 
     assert.equal(JSON.parse(Buffer.from(answer.derived, 'base64url').toString('utf8')).envelope.payload.nonce, prepared.nonce);
   });
 
+  // A fresh signed command runs four command transactions: the lookup, the prepared row, the pending row and the completion.
+  for (const [point, failing, state, signatures, dispatches] of [['the signed request is stored', 3, 'prepared', 2, 1], ['the answer is stored', 4, 'pending', 1, 2]]) {
+    await t.test(`a store failure before ${point} keeps the row ${state} and a retry after a restart finishes it with the same nonce and expiry`, async (t) => {
+      const w = await commandWorld(t);
+      const s = await mint(w);
+      const request = await holdThroughOrdinaryHost(w, s);
+      const body = commandOf(s, { payload: { transportIdentity: request.transportIdentity } });
+      w.reset();
+      w.faults.transaction = (n) => { if (n === failing) throw new Error('TEST the store fails'); };
+      refused(await send(w, body), 503, 'seller_command_store_unavailable', 'the store fails');
+      const [stopped] = commandRows(w);
+      assert.deepEqual([stopped.state, w.spy.dispatches], [state, state === 'pending' ? 1 : 0]);
+      w.faults.transaction = null;
+      await restart(w);
+      const answer = await send(w, body);
+      assert.equal(answer.status, 200, answer.text);
+      const [completed] = commandRows(w);
+      assert.deepEqual([completed.state, completed.nonce, completed.expiresAt, w.spy.signer.length, w.spy.dispatches], ['completed', stopped.nonce, stopped.expiresAt, signatures, dispatches]);
+    });
+  }
+
   await t.test('the replay of a stored 200 after a restart is withheld, unsigned, with the row unchanged', async (t) => {
     const w = await commandWorld(t);
     const s = await mint(w);
@@ -336,7 +358,7 @@ test('the mounted delegated route reaches this card\'s command path', async (t) 
     const s = await mint(w);
     unknownJob(await send(w, commandOf(s)));
     assert.equal(commandRows(w).length, 1);
-    const { option } = { option: w.seen.option };
+    const option = w.seen.option;
     assert.deepEqual(Object.keys(w.seen.returned).sort(), ['command', 'handlers']);
     assert.deepEqual(Object.keys(option).sort(), ['command', 'handlers']);
     assert.equal(typeof option, 'object');
