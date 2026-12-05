@@ -2,7 +2,7 @@
 // purchase's disposition is checked with. No seller host or buyer world runs here: two run-time signers write through the node.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createPublicKey, X509Certificate } from 'node:crypto';
+import { X509Certificate, createPublicKey } from 'node:crypto';
 import { readFileSync, statSync, writeFileSync } from 'node:fs';
 import { request as httpsRequest } from 'node:https';
 import { connect } from 'node:tls';
@@ -22,6 +22,7 @@ import { dispositionCounts, pairCreatesWithApprovals } from './disposition-count
 
 const APPROVED_CHAIN = TP1_APPROVED_IDENTITY_RECORD.chainIdentity;
 const SIGN_FORMAT = 'dacs-node2-seller-policy-sign-authorization/v1', EVIDENCE_FORMAT = 'dacs-node2-operator-approval-evidence/v1';
+const SELLER_CREATE_ACTION = 'immutable DACS storage anchor CREATE';
 const KINDS = Object.freeze({ buyer: 'TEST-buyer-record', sellerA: 'TEST-seller-evidence-a', sellerB: 'TEST-seller-evidence-b' });
 const MALFORMED_LEDGER = { message: 'seller approval evidence is malformed' };
 
@@ -105,12 +106,15 @@ async function assertReadBack(node, writes) {
   }
 }
 
-// The seller's sign-authorization line for `create` and its linked approved confirmation; `kind` replaces the request's artifact kind.
+// The seller's sign-authorization line for `create` and its linked approved confirmation, with the request in the shape the seller
+// writes: its own action text and its `JSON.stringify` bytes, whose key order is not the canonical one. `kind` replaces the
+// request's artifact kind.
 function approvalLines(create, index, { kind = create.artifactKind } = {}) {
   const reservationId = `00000000-0000-4000-8000-${String(index + 1).padStart(12, '0')}`;
   const storageAddress = deriveStorageAddress(create.from, logicalToStorageProgramName(create.logicalAddress), create.nonce);
-  const requestBytes = canonicalize({ content: { kind: 'TEST-seller-write', action: 'create', artifactKind: kind, jobId: 'TEST-job', wallet: create.from,
-    logicalAddress: create.logicalAddress, storageAddress, nonce: create.nonce, debit: { totalOs: '4' } } });
+  const requestBytes = JSON.stringify({ method: 'signTransaction', address: create.from, purpose: 'storage-create', content: { kind: 'TEST-seller-write',
+    action: SELLER_CREATE_ACTION, artifactKind: kind, jobId: 'TEST-job', wallet: create.from, logicalAddress: create.logicalAddress, storageAddress,
+    nonce: create.nonce, debit: { totalOs: '4' } } });
   const approvalHash = sha256Hex(requestBytes);
   return [{ format: SIGN_FORMAT, reservationId, approvalHash, requestBytes, totalOs: '4', recordedAt: 100 + index },
     { format: EVIDENCE_FORMAT, decision: 'approved', approvalMode: 'policy', reservationId, confirmation: true, approvalHash, requestBytes, totalOs: '4', recordedAt: 101 + index }];
@@ -205,6 +209,9 @@ test('deleting a sign line or its confirmation\'s reservation link fails the CRE
   assert.deepEqual(sellerCreates.map((create) => create.artifactKind), [KINDS.sellerA, KINDS.sellerB]);
   assert.equal(statSync(join(directory, 'TEST-seller-ledger')).mode & 0o777, 0o700);
   assert.equal(statSync(ledgerPath).mode & 0o777, 0o600);
+  const [{ requestBytes }] = lines;
+  assert.equal(JSON.parse(requestBytes).content.action, SELLER_CREATE_ACTION);
+  assert.notEqual(requestBytes, canonicalize(JSON.parse(requestBytes)), 'the sign line holds the seller\'s own request bytes, not canonical ones');
   const control = pairCreatesWithApprovals(sellerCreates, parsePolicyLedger(readFileSync(ledgerPath, 'utf8')).rows);
   assert.equal(control.pairs.length, 2, 'control: each seller CREATE pairs with its approval');
   assert.deepEqual([control.unpairedCreates, control.unpairedApprovals], [[], []]);
@@ -245,8 +252,12 @@ test('dispositionCounts counts each source and only completed grants', async (t)
   const control = { creates: 3, payments: 1, buyerSendTransactions: 1, nativePaymentApprovalAttempts: 1, nativePaymentApprovals: 1, sellerApprovals: 2, ledgerDecisions: 2 };
   assert.deepEqual(counted(), control);
 
-  const { hashes, creates } = node.snapshot(), lastCreate = creates.at(-1), payment = hashes[2];
-  const without = (hash) => ({ snapshot: () => ({ hashes: hashes.filter((value) => value !== hash), creates: creates.filter((create) => create.hash !== hash) }) });
+  const { hashes, creates, payments } = node.snapshot(), lastCreate = creates.at(-1), payment = hashes[2];
+  assert.deepEqual(payments, [payment], 'the ledger reports its one native transfer as the payment');
+  const without = (hash) => ({ snapshot: () => ({ hashes: hashes.filter((value) => value !== hash), creates: creates.filter((create) => create.hash !== hash),
+    payments: payments.filter((value) => value !== hash) }) });
+  assert.deepEqual(counted({ node: { snapshot: () => ({ hashes: [...hashes, 'f'.repeat(64)], creates, payments }) } }), control,
+    'an applied transaction that is neither a CREATE nor a native transfer is not a payment');
   assert.deepEqual(counted({ node: without(lastCreate.hash) }), { ...control, creates: 2 });
   assert.deepEqual(counted({ node: without(payment) }), { ...control, payments: 0 });
   const eventsWithout = (kinds, name) => { const path = join(directory, name); writeEvents(path, kinds); return { buyerEventsPath: path }; };

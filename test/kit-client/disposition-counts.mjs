@@ -3,16 +3,16 @@
 // sign-authorization line; the approved confirmation that carries the same reservation id is evidence of that decision, not a
 // second one. Hold, release, completion and context lines decide nothing here.
 import { readFileSync } from 'node:fs';
-import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
 import { parsePolicyLedger } from '../../packages/dacs-seller/src/devnet-demo/operator-approval.mjs';
 import { readBuyerEvents } from './client-purchase.mjs';
 
-// Whether the sign-authorization row `row` is the seller's approval of the storage CREATE `create`: its request bytes hash to its
-// approval hash and name the CREATE's wallet, nonce, artifact kind and logical address.
+// Whether the sign-authorization row `row` is the seller's approval of the storage CREATE `create`: its request names the CREATE's
+// wallet, nonce, artifact kind and logical address. The parser has already checked that the exact request bytes the seller wrote
+// hash to the row's approval hash, so they are not hashed again here.
 function approves(row, create) {
   const content = row.request?.content;
-  return sha256Hex(canonicalize(row.request)) === row.approvalHash && content?.action === 'create' && content.wallet === create.from
-    && content.nonce === create.nonce && content.artifactKind === create.artifactKind && content.logicalAddress === create.logicalAddress;
+  return content?.wallet === create.from && content.nonce === create.nonce && content.artifactKind === create.artifactKind
+    && content.logicalAddress === create.logicalAddress;
 }
 
 /**
@@ -38,18 +38,18 @@ export function pairCreatesWithApprovals(newCreates, ledgerRows) {
 }
 
 /**
- * Counts what a purchase left behind. `node` has `snapshot()` (`{ hashes, creates }` of the shared ledger), `sellerLedgerPath` is the
+ * Counts what a purchase left behind. `node` has `snapshot()` (`{ creates, payments }` of the shared ledger), `sellerLedgerPath` is the
  * seller's approval ledger and `buyerEventsPath` the buyer's event file. Returns `{ creates, payments, buyerSendTransactions,
- * nativePaymentApprovalAttempts, nativePaymentApprovals, sellerApprovals, ledgerDecisions }`: the applied storage CREATEs; the other
- * applied transactions (the native payments); the buyer's `send`, `approval-attempt` and `approval-grant` records (a grant is written
+ * nativePaymentApprovalAttempts, nativePaymentApprovals, sellerApprovals, ledgerDecisions }`: the applied storage CREATEs; the applied
+ * native payments (no other kind of transaction counts); the buyer's `send`, `approval-attempt` and `approval-grant` records (a grant is written
  * only after the wallet call returned); the sign-authorization rows whose linked confirmation approved them; and every
  * sign-authorization row, each one decision. Throws the parser's error for a malformed ledger, including a repeated reservation.
  */
 export function dispositionCounts({ node, sellerLedgerPath, buyerEventsPath }) {
-  const { hashes, creates } = node.snapshot();
+  const { creates, payments } = node.snapshot();
   const events = readBuyerEvents(buyerEventsPath), kindCount = (kind) => events.filter((event) => event.kind === kind).length;
   const signRows = parsePolicyLedger(readFileSync(sellerLedgerPath, 'utf8')).rows.filter((row) => row.signAuthorized === true);
-  return { creates: creates.length, payments: hashes.length - creates.length, buyerSendTransactions: kindCount('send'),
+  return { creates: creates.length, payments: payments.length, buyerSendTransactions: kindCount('send'),
     nativePaymentApprovalAttempts: kindCount('approval-attempt'), nativePaymentApprovals: kindCount('approval-grant'),
     sellerApprovals: signRows.filter((row) => row.confirmed === 'approved').length, ledgerDecisions: signRows.length };
 }
