@@ -1,16 +1,21 @@
 // `dacs-seller start` and the approval setting in seller.json, through the shipped bin in a child (cli-start-child.mjs) whose stdio
 // are pipes, so the start has no terminal: a null setting is resolved to seller policy before anything opens, and each write the
 // policy holds, or every write in manual mode, is asked through the approval channel and answered with `dacs-seller approvals`.
+// The paid path and the testnet Listing admission run in this process through the shipped capability factory and host
+// (cli-start-purchase-world.mjs), whose buyer drives a job through payment.
 // The world's scripted node and wallet are the ones seller-node-wallet-world.mjs builds, so that file is imported first.
-import './helpers/seller-node-wallet-world.mjs';
+import { ENDPOINT } from './helpers/seller-node-wallet-world.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, truncateSync, writeFileSync } from 'node:fs';
+import { open } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { installFactoryStandIns } from './helpers/cli-start-factory-stand-ins.mjs';
+import { canonicalize, encodeAddressSegment, logicalToStorageProgramName } from '@kynesyslabs/dacs';
+import { approverCalls, installFactoryStandIns, sessionBuilds, walletSessionCalls } from './helpers/cli-start-factory-stand-ins.mjs';
 
 // Registered before the composition module is first imported, as cli-start-factory.test.mjs does.
 installFactoryStandIns();
@@ -22,6 +27,13 @@ const { main } = await import('../src/cli/main.mjs');
 const { approvalPaths } = await import('../src/cli/approval-files.mjs');
 const { parseSellerConfig, sellerApprovalFromConfig, SELLER_APPROVAL_LEDGER_FILE, SELLER_CONFIG_FILE } = await import('../src/cli/config.mjs');
 const { SELLER_POLICY_DEFAULTS } = await import('../src/devnet-demo/operator-approval.mjs');
+const { purchaseWorld } = await import('./helpers/cli-start-purchase-world.mjs');
+const { listingPin } = await import('../src/dacs/purchase-protocol.mjs');
+const { buyer: fixtureBuyer } = await import('./helpers/protocol-fixture.mjs');
+const { DEMOS_SR2_FIXTURE_CHAIN_IDENTITY } = await import('../src/dacs/demos-sr2-adapter.mjs');
+const { START_SOURCE_STORE_INVENTORY } = await import('../src/cli/start-source-stores.mjs');
+const { TESTNET_ADMISSION_LOG_FILE, TESTNET_ADMISSION_LOG_MAX_BYTES, createTestnetListingAdmissionLog, readTestnetListingAdmission } =
+  await import('../src/devnet-demo/testnet-listing-admission.mjs');
 
 // A child row's bound: its starts, requests and stops take seconds each.
 const CHILD_TIMEOUT_MS = 180_000;
@@ -186,4 +198,359 @@ test('a switched-off public write has no line and a non-waivable policy refusal 
     'no ask, no manual decision and nothing signed');
   child.signal('SIGTERM');
   assert.deepEqual(await child.exited, { code: 0, signal: null });
+});
+
+// The seller's two pre-payment kinds the testnet Listing admission may approve, its three policy phases, and a paid job's
+// seller writes in order.
+const PRE_PAYMENT_KINDS = ['CompositeVerificationRecord', 'FinalityCommitmentRecord'];
+const ADMISSION_PHASES = ['sign-refusal', 'sign-reread', 'confirmation'];
+const PAID_JOB_WRITES = ['CompositeVerificationRecord', 'CompositeVerificationRecord', 'FinalityCommitmentRecord', 'SettlementEvidence', 'Deliverable'];
+// The block the fixture node holds the Listing CREATE in, and a paid job's bound: each world start and job takes seconds.
+const LISTING_BLOCK = 1;
+const PAID_TIMEOUT_MS = 300_000;
+const FENCE_LINE = 'seller-testnet-admission refused: {"reason":"testnet-admission-in-flight"}\n';
+const requestKind = (line) => JSON.parse(line.requestBytes).content.artifactKind;
+const sentKind = (tx) => tx.content?.data?.[1]?.metadata?.artifactKind;
+const sentAt = (world, line) => world.node.broadcasts.filter((tx) => tx.content?.data?.[1]?.metadata?.logicalAddress === JSON.parse(line.requestBytes).content.logicalAddress);
+const prePaymentSigns = (world) => signLines(world).filter((line) => PRE_PAYMENT_KINDS.includes(requestKind(line)));
+const admissionPath = (world) => join(world.dataDirectory, TESTNET_ADMISSION_LOG_FILE);
+const admissionRecords = (world) => (existsSync(admissionPath(world)) && statSync(admissionPath(world)).isFile()
+  ? readFileSync(admissionPath(world), 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line)) : []);
+const phasesOf = (world, line) => admissionRecords(world).filter((record) => record.approvalHash === line.approvalHash).map((record) => record.phase);
+const askedKinds = (world) => world.manual.asked.map((shown) => shown.request.content.artifactKind);
+// The finalized session, binding and identity observer the factory's afterFinalize hook was given for `started`.
+const hookInputs = (started) => sessionBuilds.findLast((call) => call.args[0].walletSession === started.walletSession).args[0];
+
+// The exact transport binding of a seller session over the fixture node: what the seller's own Listing CREATE records when
+// `listing publish` ran over the same node connection. Every start over the fixture node has the same one.
+let sessionBinding = null;
+async function sessionListingBinding(t) {
+  if (sessionBinding === null) {
+    const started = await (await purchaseWorld(t)).start();
+    sessionBinding = structuredClone(started.binding);
+    await started.close();
+  }
+  return sessionBinding;
+}
+// A purchase world with seller.json's approval null and its Listing published over the start session's node connection.
+const admittedWorld = async (t, options = {}) => purchaseWorld(t, { config: nullApproval, listingBinding: await sessionListingBinding(t), ...options });
+
+// Holds the next node request `matches(row)` accepts, once armed, until `release()`. Resolves `{ reached, release }`.
+function holdNext(world, matches) {
+  const answer = world.node.intercept;
+  let release, reached;
+  const held = { reached: new Promise((resolve) => { reached = resolve; }), released: new Promise((resolve) => { release = resolve; }) };
+  let armed = true;
+  world.node.intercept = async (row) => {
+    if (armed && matches(row)) {
+      armed = false;
+      reached();
+      await held.released;
+    }
+    return answer(row);
+  };
+  return { reached: held.reached, release };
+}
+const listingRead = (world) => (row) => row.body === null && new URL(row.url).pathname === `/storage-program/${world.stage5.reference.nativeAddress}`;
+
+// Runs one job through payment and waits until its Deliverable is sent. Resolves the job.
+async function paidJob(world, started) {
+  const deliverables = () => world.node.broadcasts.filter((tx) => sentKind(tx) === 'Deliverable').length, before = deliverables();
+  const job = await started.buyer.agree();
+  const committed = await started.buyer.commit(job.jobId);
+  assert.equal(committed.status, 200, JSON.stringify(committed.body));
+  const paid = await started.buyer.pay(job.jobId);
+  assert.deepEqual([paid.status, paid.body.status], [200, 'payment-evidenced'], JSON.stringify(paid.body));
+  await eventually(() => deliverables() === before + 1, 'the Deliverable sent');
+  return job;
+}
+
+test('default seller policy reaches delivery-ready with seven accepted transactions and no delivery evidence CREATE', { timeout: PAID_TIMEOUT_MS }, async (t) => {
+  const world = await admittedWorld(t), started = await world.start();
+  const job = await paidJob(world, started);
+  // Seven accepted transactions: the buyer's Agreement CREATE and transfer, and the seller's five writes, of which one is the
+  // payment evidence and none is delivery evidence.
+  assert.deepEqual(world.node.broadcasts.map(sentKind), PAID_JOB_WRITES);
+  assert.equal(new Set([job.signedProjection.hash, job.txHash, ...world.node.broadcasts.map((tx) => tx.hash)]).size, 7);
+  assert.deepEqual([world.manual.asked, manualLines(world)], [[], []], 'no manual ask or decision');
+  const signs = signLines(world);
+  assert.deepEqual(signs.map(requestKind), PAID_JOB_WRITES, 'one policy sign line for each write');
+  for (const line of signs) assert.equal(line.approvalHash, sha256(line.requestBytes), 'each keeps its exact bytes and their hash');
+  // Each pre-payment write was admitted at each policy phase on a fresh authenticated read of the published Listing.
+  const { binding } = hookInputs(started), listingCanonical = canonicalize(world.listing), records = admissionRecords(world);
+  const prePayment = prePaymentSigns(world);
+  assert.equal(records.length, prePayment.length * ADMISSION_PHASES.length, 'three records for each pre-payment write');
+  for (const line of prePayment) {
+    assert.deepEqual(phasesOf(world, line), ADMISSION_PHASES);
+    for (const record of records.filter(({ approvalHash }) => approvalHash === line.approvalHash)) {
+      const { jobId, listingPin: pin, endpoint, sourceConnection, observedBlockHeight, listingHash } = record;
+      assert.deepEqual({ jobId, pin, endpoint, sourceConnection, observedBlockHeight, listing: record.listingCanonical, listingHash },
+        { jobId: job.jobId, pin: listingPin(world.listing), endpoint: ENDPOINT, sourceConnection: binding.local.connectionId, observedBlockHeight: LISTING_BLOCK,
+          listing: listingCanonical, listingHash: sha256(listingCanonical) });
+    }
+  }
+  assert.equal(new Set(records.map(({ admissionId }) => admissionId)).size, records.length, 'each record is its own admission');
+});
+
+test('seller.json null approval starts in policy mode and records exact bytes and hash for every write', { timeout: PAID_TIMEOUT_MS }, async (t) => {
+  const world = await admittedWorld(t);
+  assert.equal(parseSellerConfig(readFileSync(join(world.dataDirectory, SELLER_CONFIG_FILE))).sellerApproval, null, 'seller.json keeps the null choice');
+  const started = await world.start();
+  assert.deepEqual(approverCalls().at(-1).args[0].config.sellerApproval, { mode: 'policy', ...SELLER_POLICY_DEFAULTS }, 'the approvers use the policy defaults');
+  assert.equal(walletSessionCalls().find((call) => call.result === started.walletSession).args[0].approvalMode, 'policy', 'and the wallet the same mode');
+  await paidJob(world, started);
+  assert.deepEqual(manualLines(world), [], 'no manual decision line');
+  const signs = signLines(world);
+  assert.deepEqual(signs.map(requestKind), PAID_JOB_WRITES, 'one synced policy sign line for each write');
+  for (const line of signs) {
+    assert.equal(line.approvalHash, sha256(line.requestBytes), 'the SHA-256 of its exact bytes');
+    assert.equal(sentAt(world, line).length, 1, 'and the write it names is sent once');
+  }
+});
+
+test('testnet Listing admission refuses every chain identity except the pinned testnet identity', { timeout: PAID_TIMEOUT_MS }, async (t) => {
+  const world = await admittedWorld(t), started = await world.start();
+  const { session, binding, observeIdentity } = hookInputs(started), appended = [];
+  const read = (variant) => readTestnetListingAdmission({ jobId: HELD_JOB, listingPin: listingPin(world.listing), approvalHash: sha256('TEST request'),
+    phase: 'sign-refusal', stage5: world.stage5, session: variant.session ?? session, binding: variant.binding ?? binding, observeIdentity,
+    signal: new AbortController().signal, admissionLog: { append: async (record) => { appended.push(record); } } });
+  assert.equal((await read({})).disposition, 'admitted', 'the finalized session on the pinned testnet is admitted');
+  // The genuine finalized session with one identity field changed at a time.
+  const { pins, transportBinding } = session.transport;
+  const transport = (change) => ({ session: { ...session, transport: { pins: { ...pins, ...change.pins }, transportBinding: { ...transportBinding, ...change.binding } } } });
+  const profile = (chainIdentity) => ({ binding: { ...binding, profile: { ...binding.profile, chainIdentity } } });
+  const otherChain = sha256('TEST another chain');
+  const cells = {
+    'mainnet session pin': transport({ pins: { network: 'demos-mainnet' } }),
+    'mainnet transport binding': transport({ binding: { network: 'demos-mainnet' } }),
+    'another session pin chain': transport({ pins: { chainIdentity: otherChain } }),
+    'another transport binding chain': transport({ binding: { chainIdentity: otherChain } }),
+    'another profile chain': profile(otherChain),
+    'the fixture chain': { ...transport({ pins: { chainIdentity: DEMOS_SR2_FIXTURE_CHAIN_IDENTITY }, binding: { chainIdentity: DEMOS_SR2_FIXTURE_CHAIN_IDENTITY } }),
+      ...profile(DEMOS_SR2_FIXTURE_CHAIN_IDENTITY) },
+  };
+  const reads = world.listingProgram.reads;
+  for (const [label, variant] of Object.entries(cells)) assert.deepEqual(await read(variant), { disposition: 'refused' }, label);
+  assert.equal(world.listingProgram.reads, reads, 'each is refused before any node read');
+  assert.equal(appended.length, 1, 'only the pinned identity wrote an admission record');
+});
+
+// A new private directory, removed after the test.
+function privateDirectory(t) {
+  const directory = realpathSync(mkdtempSync(join(tmpdir(), 'TEST-admission-log-')));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  return directory;
+}
+
+// The prototype of the file handles node:fs/promises opens, whose sync a test can make fail.
+async function fileHandlePrototype(path) {
+  const handle = await open(path, 'w');
+  try { return Object.getPrototypeOf(handle); } finally { await handle.close(); }
+}
+
+test('every testnet Listing admission logs its node endpoint height exact bytes and hash before broadcast', async (t) => {
+  const dataDirectory = privateDirectory(t), path = join(dataDirectory, TESTNET_ADMISSION_LOG_FILE);
+  const record = (name) => ({ admissionId: sha256(`TEST ${name}`), phase: 'confirmation', jobId: HELD_JOB, listingCanonical: '{"TEST":"listing"}' });
+  const linesOf = (name) => readFileSync(path, 'utf8').split('\n').filter((line) => line === JSON.stringify(record(name)));
+  const log = createTestnetListingAdmissionLog({ dataDirectory });
+  await log.append(record('first'));
+  // The line is written and its sync fails: the append rejects with the sync's error and closes its file; a retry only syncs.
+  const proto = await fileHandlePrototype(join(dataDirectory, 'TEST-probe')), sync = proto.sync, failedHandles = [];
+  t.mock.method(proto, 'sync', function syncOnce() {
+    if (failedHandles.length > 0) return sync.call(this);
+    failedHandles.push(this);
+    return Promise.reject(Object.assign(new Error('TEST sync failed'), { code: 'EIO' }));
+  });
+  await assert.rejects(log.append(record('second')), { code: 'EIO' });
+  assert.equal(failedHandles[0].fd, -1, 'the failed append left no open file');
+  assert.equal(linesOf('second').length, 1, 'the complete line is in the file');
+  await log.append(record('second'));
+  assert.equal(linesOf('second').length, 1, 'the retry appended nothing');
+  // After a restart the first append of a record already in the file only syncs.
+  const restarted = createTestnetListingAdmissionLog({ dataDirectory });
+  await restarted.append(record('second'));
+  assert.equal(linesOf('second').length, 1, 'the restart appended nothing');
+  // A torn trailing line stays as a skipped incomplete line; the next record follows it on its own line.
+  writeFileSync(path, '{"admissionId":"TEST-torn', { flag: 'a' });
+  await restarted.append(record('third'));
+  assert.deepEqual(readFileSync(path, 'utf8').split('\n').slice(-3), ['{"admissionId":"TEST-torn', JSON.stringify(record('third')), '']);
+  // The size bound: a file over it refuses at load, a line that would take a full file over it refuses, and a record already
+  // in the full file still resolves.
+  truncateSync(path, TESTNET_ADMISSION_LOG_MAX_BYTES + 1);
+  await assert.rejects(createTestnetListingAdmissionLog({ dataDirectory }).append(record('third')), { code: 'testnet_admission_log_too_large' });
+  truncateSync(path, TESTNET_ADMISSION_LOG_MAX_BYTES);
+  const full = createTestnetListingAdmissionLog({ dataDirectory });
+  await full.append(record('third'));
+  await assert.rejects(full.append(record('fourth')), { code: 'testnet_admission_log_too_large' });
+  assert.deepEqual(START_SOURCE_STORE_INVENTORY.find((row) => row.path === TESTNET_ADMISSION_LOG_FILE),
+    { path: TESTNET_ADMISSION_LOG_FILE, kind: 'plain', requirement: 'optional', creator: 'testnet Listing admission logger' }, 'the start inventory names the log');
+});
+
+test('two overlapping testnet Listing admissions for one job and pin produce one admission and one sign authority', { timeout: PAID_TIMEOUT_MS }, async (t) => {
+  const world = await admittedWorld(t), started = await world.start(), jobId = started.buyer.newJobId();
+  const stderr = [];
+  t.mock.method(process.stderr, 'write', (chunk) => { stderr.push(String(chunk)); return true; });
+  const fenceLines = () => stderr.filter((line) => line.startsWith('seller-testnet-admission'));
+  // The first Vet write's admission is held at its Listing read; a second request of the same job is refused at once.
+  const held = holdNext(world, listingRead(world)), agreed = started.buyer.agree(jobId);
+  await held.reached;
+  const ledgerAtOverlap = ledgerLines(world).length;
+  const loser = await started.approve({ method: 'TEST', content: { jobId, artifactKind: 'FinalityCommitmentRecord', nonce: 999 } });
+  assert.equal(loser, false, 'the overlapping request answers exactly false, without waiting for the first');
+  assert.deepEqual(fenceLines(), [FENCE_LINE], 'with one diagnostic line naming nothing of the request');
+  assert.equal(ledgerLines(world).length, ledgerAtOverlap, 'and no ledger line');
+  held.release();
+  await agreed;
+  // The winner: one sign line, its three admission records and one broadcast.
+  const [winner] = prePaymentSigns(world);
+  assert.deepEqual([requestKind(winner), phasesOf(world, winner), sentAt(world, winner).length], ['CompositeVerificationRecord', ADMISSION_PHASES, 1]);
+  // A later request of the same job, its commitment, is no overlap: it is admitted on its own reads with its own sign line.
+  assert.equal((await started.buyer.commit(jobId)).status, 200);
+  const signs = prePaymentSigns(world), commitment = signs.find((line) => requestKind(line) === 'FinalityCommitmentRecord');
+  assert.deepEqual([phasesOf(world, commitment), sentAt(world, commitment).length], [ADMISSION_PHASES, 1]);
+  assert.equal(new Set(signs.map(({ approvalHash }) => approvalHash)).size, signs.length, 'each sign line is its own request');
+  const signed = new Set(signs.map(({ approvalHash }) => approvalHash));
+  assert.ok(admissionRecords(world).every(({ approvalHash }) => signed.has(approvalHash)), 'no admission record of the refused request');
+  assert.ok(ledgerLines(world).every((line) => line.requestBytes === undefined || JSON.parse(line.requestBytes).content.nonce !== 999), 'nor any ledger line');
+  assert.deepEqual(fenceLines(), [FENCE_LINE], 'and only the overlap was refused');
+});
+
+// Answers the `count`-th node request `matches(row)` accepts with `response()`, and every other as the node does. With `after`,
+// only requests that follow one `after(row)` accepts are counted.
+function answerNth(world, matches, count, response, { after = () => true } = {}) {
+  const answer = world.node.intercept;
+  let seen = 0, armed = false;
+  world.node.intercept = async (row) => {
+    armed ||= after(row);
+    return armed && matches(row) && ++seen === count ? response() : answer(row);
+  };
+}
+const unavailable = () => new Response('TEST unavailable', { status: 503 });
+// The node call of the Listing's revocation marker name-index read.
+const markerSearch = (world) => {
+  const { presentedBy } = world.listing.seller.identity;
+  const name = logicalToStorageProgramName(`dacs1-revoked:${encodeAddressSegment(presentedBy)}:${world.listing.listingId}:v${world.listing.listingVersion}`);
+  return (row) => row.body?.params?.[0]?.message === 'searchStoragePrograms' && row.body.params[0].data?.query === name;
+};
+// Sign authorizations still open with no confirmation: a reservation whose write is neither confirmed nor settled. (The paid
+// job's retained payment-evidence authorization stays open once confirmed, by its own design.)
+const openReservations = (world) => world.ledger().rows.filter((row) => row.signAuthorized && row.outcome === null && row.confirmed === null);
+
+// Starts `world` with every manual ask declined, runs `afterStart(world)`, sends one context request and asserts the seller Vet
+// write was held for its exact manual ask with no admission record, sign line or broadcast.
+async function assertHeldWithoutAdmission(world, label, afterStart = () => {}) {
+  world.manual.answer = () => false;
+  const started = await world.start();
+  afterStart(world);
+  const refusal = await started.buyer.admit().then(() => null, (error) => error);
+  assert.ok(refusal instanceof Error, `${label}: the declined Vet write refuses the context request`);
+  assert.deepEqual(askedKinds(world), ['CompositeVerificationRecord'], `${label}: the exact manual ask`);
+  assert.deepEqual(policyLines(world).map((line) => line.policyReason), ['seller-record-missing'], `${label}: after the policy's hold line`);
+  assert.deepEqual([admissionRecords(world).length, signLines(world).length, world.node.broadcasts.length], [0, 0, 0], `${label}: nothing admitted or signed`);
+  await started.close();
+}
+
+test('testnet pre-payment approval requires an admitted Listing and exact named kinds', { timeout: 3 * PAID_TIMEOUT_MS }, async (t) => {
+  // A Listing CREATE that does not record this session's binding is not the seller's own Listing on this connection.
+  await assertHeldWithoutAdmission(await purchaseWorld(t, { config: nullApproval }), 'another connection');
+  // The admission's revocation marker read, after its Listing read, fails other than by missing the name index.
+  await assertHeldWithoutAdmission(await admittedWorld(t), 'an unreadable marker', (world) => answerNth(world, markerSearch(world), 1,
+    () => new Response(JSON.stringify({ result: 200, response: 'TEST not a page' })), { after: listingRead(world) }));
+  // An admission log that cannot be opened.
+  const unlogged = await admittedWorld(t);
+  mkdirSync(admissionPath(unlogged));
+  await assertHeldWithoutAdmission(unlogged, 'an unwritable log');
+
+  // The confirmation-phase Listing read of an executed but unsent Vet CREATE fails: nothing is broadcast, and the installed
+  // wallet releases its reservation.
+  await assertConfirmationUnsent(await admittedWorld(t), (world) => answerNth(world, listingRead(world), 1, unavailable,
+    { after: () => admissionRecords(world).some(({ phase }) => phase === 'sign-reread') }));
+  // The same for a confirmation record the admission log cannot write.
+  const proto = await fileHandlePrototype(join(privateDirectory(t), 'TEST-probe')), writeFile = proto.writeFile;
+  let failures = 0;
+  t.mock.method(proto, 'writeFile', function writeOnce(data, ...rest) {
+    if (failures > 0 || !String(data).includes('"phase":"confirmation"')) return writeFile.call(this, data, ...rest);
+    failures += 1;
+    return Promise.reject(Object.assign(new Error('TEST write failed'), { code: 'EIO' }));
+  });
+  await assertConfirmationUnsent(await admittedWorld(t), () => {});
+  assert.equal(failures, 1, 'the confirmation record was refused once');
+});
+
+// Starts `world`, runs `afterStart(world)`, which makes the next write's confirmation-phase admission fail, and asserts that the
+// job's first Vet write was admitted before signing, never broadcast, and released by the installed wallet with nothing left open.
+async function assertConfirmationUnsent(world, afterStart) {
+  const started = await world.start();
+  afterStart(world);
+  await assert.rejects(started.buyer.admit(), 'the Vet write was not approved');
+  const [line] = signLines(world);
+  assert.deepEqual([requestKind(line), phasesOf(world, line)], ['CompositeVerificationRecord', ADMISSION_PHASES.slice(0, 2)], 'admitted before signing');
+  assert.equal(world.ledger().rows.find((row) => row.signAuthorized && row.approvalHash === line.approvalHash).outcome, 'released', 'the unsent write is released');
+  assert.deepEqual([openReservations(world), world.node.broadcasts.length], [[], 0], 'with nothing broadcast and no open reservation or counted slot');
+  await started.close();
+}
+
+test('production still requires positive authenticated unrevoked Listing admission', { timeout: PAID_TIMEOUT_MS }, async (t) => {
+  // Without the policy, as in explicit manual mode, no testnet admission is installed: the Listing is not read for a write,
+  // and the Vet write takes its exact manual ask.
+  const world = await admittedWorld(t, { config: (config) => ({ ...config, sellerApproval: { mode: 'manual' } }) });
+  world.manual.answer = () => false;
+  const started = await world.start(), reads = world.listingProgram.reads;
+  await assert.rejects(started.buyer.admit());
+  assert.deepEqual(askedKinds(world), ['CompositeVerificationRecord']);
+  assert.deepEqual([world.listingProgram.reads, admissionRecords(world).length, signLines(world).length, world.node.broadcasts.length], [reads, 0, 0, 0]);
+});
+
+test('an in-flight buyer enrollment read stops for its caller and admits nothing late', { timeout: PAID_TIMEOUT_MS }, async (t) => {
+  const world = await admittedWorld(t);
+  let enrollment = null;
+  await world.start({ afterFactory: (result) => { enrollment = result.participantImplementations; } });
+  const held = holdNext(world, (row) => row.body?.params?.[0]?.message === 'getParticipantEnrollmentProof');
+  const caller = new AbortController(), reason = new Error('TEST the buyer left');
+  const read = enrollment.entriesFor(fixtureBuyer.claim, { sessionId: 'TEST-session', signal: caller.signal });
+  read.catch(() => {});
+  await held.reached;
+  caller.abort(reason);
+  // The caller is answered while the node's reply is still held.
+  await assert.rejects(read, (error) => error.code === 'enrollment_unavailable' && error.cause === reason);
+  held.release();
+  await delay(WAIT_STEP_MS);
+  assert.deepEqual([admissionRecords(world).length, ledgerLines(world).length, world.node.broadcasts.length], [0, 0, 0], 'the late reply admits nothing');
+});
+
+test('successive installed seller starts retain one write budget and refuse the next debit', { timeout: 2 * PAID_TIMEOUT_MS }, async (t) => {
+  const twoWrites = (config) => ({ ...config, sellerApproval: { mode: 'policy', maxWritesPerHour: 2 } });
+  const world = await admittedWorld(t, { config: twoWrites, keepChain: true });
+  const first = await world.start();
+  await first.buyer.agree();
+  await first.close();
+  // The job's two Vet writes take the hour's two writes.
+  const decided = policyLines(world).filter((line) => line.decision === 'approved');
+  assert.deepEqual(decided.map(requestKind), ['CompositeVerificationRecord', 'CompositeVerificationRecord'], 'two decision lines');
+  for (const line of decided) assert.equal(line.approvalHash, sha256(line.requestBytes), 'each for its exact bytes');
+  const sent = world.node.broadcasts.length;
+  const reopened = await purchaseWorld(t, { dataDirectory: world.dataDirectory, listingBinding: await sessionListingBinding(t) });
+  const second = await reopened.start(), signatures = reopened.signatures.length;
+  const decidedLines = policyLines(reopened).length;
+  await assert.rejects(second.buyer.admit(OTHER_JOB), 'the next debit is refused');
+  const refused = policyLines(reopened).at(-1);
+  assert.equal(policyLines(reopened).length, decidedLines + 1, 'one refusal line');
+  assert.deepEqual([refused.decision, refused.policyReason, refused.approvalHash, JSON.parse(refused.requestBytes).content.jobId],
+    ['rejected', 'hourly-write-limit', sha256(refused.requestBytes), OTHER_JOB], 'for the next job\'s exact Vet write');
+  assert.deepEqual([reopened.signatures.length, reopened.node.broadcasts.length, signLines(reopened).length], [signatures, sent, 2], 'with no further signature');
+});
+
+test('seller shutdown and startup retain the exact policy ledger and public listener', { timeout: 2 * PAID_TIMEOUT_MS }, async (t) => {
+  const world = await admittedWorld(t, { keepChain: true });
+  const first = await world.start();
+  await paidJob(world, first);
+  assert.deepEqual(openReservations(world), [], 'every paid write settled before the close');
+  const { publicOrigin } = first.host;
+  await first.close();
+  const ledger = readFileSync(ledgerPath(world));
+  const reopened = await purchaseWorld(t, { dataDirectory: world.dataDirectory, listingBinding: await sessionListingBinding(t) });
+  const second = await reopened.start();
+  assert.deepEqual(readFileSync(ledgerPath(reopened)), ledger, 'the restart keeps the ledger exactly');
+  assert.deepEqual(openReservations(reopened), [], 'with nothing reopened');
+  assert.equal(second.host.publicOrigin, publicOrigin, 'and serves the same public origin');
 });
