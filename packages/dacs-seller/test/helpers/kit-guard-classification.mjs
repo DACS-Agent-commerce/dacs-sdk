@@ -6,7 +6,10 @@
 export const EXPORT_CLASSIFICATION = Object.freeze({
   'src/cli/config.mjs': { effect: {}, pure: ['SellerConfigError', 'assertConfigBindsDirectory', 'assertSellerConfigComplete', 'listingTermsFromConfig', 'listingTermsFromListing', 'parseSellerConfig',
     'readBoundSellerConfig', 'sellerEnrollmentTrustPin', 'sellerReceiptFeeCeilings'] },
-  'src/cli/init.mjs': { effect: {}, pure: ['ensurePrivateDirectory', 'readStoredIdentity', 'runInit'] },
+  'src/cli/init.mjs': { effect: {}, pure: ['readStoredIdentity', 'runInit'] },
+  // The operator's command only reads approval files and the ledger, and publishes decision and abort files; it signs nothing.
+  'src/cli/approvals.mjs': { effect: {}, pure: ['runApprovals'] },
+  'src/cli/usage-error.mjs': { effect: {}, pure: ['usageError'] },
   // The approval files are named and parsed without I/O; the channel publishes asks and reads decisions, and signs nothing.
   'src/cli/approval-files.mjs': { effect: {}, pure: ['abortRecord', 'approvalIdOfName', 'approvalPaths', 'askSummary', 'decisionRecord', 'jobIdOfAbortName', 'parseAbort', 'parseAskSummary', 'parseDecision'] },
   // serveApprovalAborts reaches compensation only through the entry its caller passes in.
@@ -169,7 +172,7 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
   'src/kit-operation-guard.mjs': { effect: {}, pure: ['KitOperationGuardError', 'assertKitOperationAdmitted', 'kitOperationAdmitted'] },
   'src/mcp/seller-content.mjs': { effect: {  }, pure: ['escapeJson', 'sellerData'] },
   'src/operations.mjs': { effect: {  }, pure: ['OperationError'] },
-  'src/private-directory.mjs': { effect: {  }, pure: ['isPrivateDirectory'] },
+  'src/private-directory.mjs': { effect: {  }, pure: ['createPrivateDirectory', 'isPrivateDirectory'] },
   'src/public-routes.mjs': { effect: {}, pure: ['createPublicRoutes'] },
   'src/readiness.mjs': { effect: {}, pure: ['createHostReadiness'] },
   'src/seller-diagnostics.mjs': { effect: {  }, pure: ['sellerDiagnostic'] },
@@ -428,6 +431,8 @@ export const NO_CAPABILITY = Object.freeze({
   'src/devnet-demo/approval-hold.mjs': ['takeApprovalHold'],
   // Whether a late write is still watched.
   'src/devnet-demo/late-write-watch.mjs': ['lateWriteWatchOpen'],
+  // Nothing: it makes a private directory.
+  'src/private-directory.mjs': ['createPrivateDirectory'],
 });
 
 // Exports outside the constructor name rule that return a function or an object with function members, read from each
