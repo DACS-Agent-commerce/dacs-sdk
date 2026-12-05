@@ -4,34 +4,15 @@
 // entry (`issued`) is set up while the fixture setter admits, and the guard is set off before the target call; the other
 // entries are set up and called off. Every module is imported inside a run, so the module itself links no hook-installing
 // fixture. `signs` and `sends` count the world's own signer and its broadcast, publish or write doubles across the target call.
-import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+// The groups of kit-guard-admitted-worlds-capabilities.mjs follow these ten in ADMITTED_GROUPS.
+import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { CAPABILITY_AND_COMMAND_GROUPS } from './kit-guard-admitted-worlds-capabilities.mjs';
+import { privateDirectory, target } from './kit-guard-world-target.mjs';
 
 const ARTIFACT_JOB = '01ARZ3NDEKTSV4RRFFQ69G5FAW';
 // The commitment fixture's config members that are not host options (host-lifecycle.test.mjs drops the same ones).
 const NOT_HOST_OPTIONS = ['durableDirectory', 'commitOnSignature', 'nativeArtifactAnchor', 'vetMode', 'challengeLedger'];
-
-function privateDirectory(context) {
-  const directory = realpathSync(mkdtempSync(join(tmpdir(), 'TEST-kit-guard-world-')));
-  context.after(() => rmSync(directory, { recursive: true, force: true }));
-  return directory;
-}
-
-const refusalOf = (error) => ({ name: error.name, code: error.code, entry: error.entry });
-
-// Sets up and runs one target under the context's guard state and measures it: `{ refusal, outcome, signs, sends }`.
-async function target(context, counts, { issued = false, prepare = async () => undefined, call }) {
-  const flip = context.guard === 'held' && issued;
-  if (flip) context.setGuard('testnet-tp1');
-  const prepared = await prepare();
-  if (flip) context.setGuard('off');
-  context.noteClient();
-  const before = { ...counts };
-  let refusal = null, outcome = null;
-  try { outcome = await call(prepared); } catch (error) { refusal = refusalOf(error); }
-  return { refusal, outcome, signs: counts.signs - before.signs, sends: counts.sends - before.sends };
-}
 
 // The host and its parts: a factory-form host start over host-lifecycle.test.mjs's commitment fixture, a seller agent over the
 // isolated agent fixture, an HTTP handler over the challenge-route world answering one signed challenge request, and an
@@ -414,4 +395,5 @@ export const ADMITTED_GROUPS = Object.freeze({
   anchor: { entries: ['publish', 'storageWriteRpcSigner'], run: anchorGroup },
   wallet: { entries: ['createSellerNodeWallet', 'createSellerWalletSession', 'sellerWalletSession.finalize'], run: walletGroup },
   key: { entries: ['sellerKey.sign', 'sellerKey.readOnlyAnswerSigner'], run: keyGroup },
+  ...CAPABILITY_AND_COMMAND_GROUPS,
 });
