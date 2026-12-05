@@ -197,8 +197,8 @@ function updateCommand(tx, row, sql, values) {
  *   `send({ recheck, write })` runs the credit check and the agent's co-signature pass around the mount's write.
  *   It rejects with a SellerTransportError: bad_request (400) for a body that is not the closed canonical command or whose headers would
  *   pass their limits, a row's own `shape`, `rebuild` and `precheck` refusals, the capability gate's own refusals,
- *   session_scope_refused (403) for a supplied scope member that is not the
- *   capability's, a capability endpoint that is not the Listing's or a route with no row here, seller_endpoint_proof_unavailable
+ *   session_scope_refused (403) for a supplied scope member that is not the capability's, a capability endpoint that is not the
+ *   Listing's or a route with no row here, seller_endpoint_proof_unavailable
  *   (503) before any row when the seller's endpoint proof cannot be read or verified, and the wire's or the custody handle's own
  *   refusal of the signature, seller_session_request_conflict (409) for another body under a stored request ID,
  *   peer_unknown_job (404) while the job has no Agreement (the row stays prepared), seller_command_store_unavailable (503) when the
