@@ -19,6 +19,7 @@ const live = () => new AbortController().signal;
 const once = (run) => { let used = false; return (...args) => { if (used) return undefined; used = true; return run(...args); }; };
 const fail = (message) => () => { throw new Error(`TEST ${message}`); };
 const refused = (code, status) => (error) => error?.code === code && error.status === status;
+const without = (value, member) => Object.fromEntries(Object.entries(value).filter(([key]) => key !== member));
 // The Listing terms a challenge scope may get wrong, each as an edit of a valid scope.
 const TERM_EDITS = [
   ['source', (s) => ({ ...s, source: 'TEST-other-source' })],
@@ -131,7 +132,7 @@ test('a corrected begin for the same job under a new request ID succeeds right a
 test('begin refuses a challenge scope with a missing or extra key or a different job, buyer, seller or Listing pin without a reserved row', async (t) => {
   const w = await started(t);
   const cases = [
-    ({ generatedAt, ...rest }) => rest,
+    (s) => without(s, 'generatedAt'),
     (s) => ({ ...s, extra: 'TEST' }),
     (s) => ({ ...s, jobId: jobOf(9) }),
     (s) => ({ ...s, buyer: OTHER.claim }),
@@ -210,12 +211,12 @@ test('begin refuses malformed bodies, each without reserving a row', async (t) =
   const w = await started(t);
   const text = (body) => canonicalize(body);
   const bodyFaults = [
-    ['a missing top-level key', () => { const { buyerProof, ...rest } = w.body(); return text(rest); }],
+    ['a missing top-level key', () => text(without(w.body(), 'buyerProof'))],
     ['an extra top-level key', () => text({ ...w.body(), extra: 'TEST' })],
     ['non-canonical bytes', () => JSON.stringify(w.body(), null, 1)],
     ['a requestId of 129 characters', () => text(w.body({ requestId: 'a'.repeat(129) }))],
     ['a requestId with a space', () => text(w.body({ requestId: 'TEST begin' }))],
-    ['a scope with a missing key', () => text(w.body({ scope: ({ route, ...rest }) => rest }))],
+    ['a scope with a missing key', () => text(w.body({ scope: (s) => without(s, 'route') }))],
     ['a scope with an extra key', () => text(w.body({ scope: { extra: 'TEST' } }))],
     ['expiresAt not after now', () => text(w.body({ scope: { expiresAt: w.clock.time } }))],
     ['expiresAt beyond 24 hours', () => text(w.body({ scope: { expiresAt: w.clock.time + DAY_MS + 1 } }))],
