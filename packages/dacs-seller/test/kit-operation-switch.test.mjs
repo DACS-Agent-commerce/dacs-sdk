@@ -8,7 +8,7 @@ import { readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ADMITTED_GROUPS } from './helpers/kit-guard-admitted-worlds.mjs';
-import { GUARD_SITES, SEPARATELY_PROBED_GUARD_ENTRIES, runProbe } from './helpers/kit-guard-sites.mjs';
+import { GUARD_SITES, SEPARATELY_PROBED_GUARD_ENTRIES, probeCommand, runProbe } from './helpers/kit-guard-sites.mjs';
 
 const GUARD_CODE = 'kit_operation_guard_off';
 // The guarded entries the worlds cover, pinned apart from the worlds and from the inventory. `createSellerWireClientAuth` is no
@@ -54,8 +54,10 @@ const CLIENT_CROSSING_GROUPS = ['wallet', 'context-provider', 'agent-client', 'a
 // The members the start command's capability factory hands the host.
 const FACTORY_MEMBERS = ['afterFinalize', 'artifactAnchor', 'buyerAccess', 'deliverableProducer', 'deliverySchemaVerifier', 'listener', 'listing', 'maxJobs', 'maxRecords', 'now',
   'participantImplementations', 'receiptFeeCeilings', 'signer', 'walletSession'];
-// The held start child: the bin exits 1 with the closed projection of the guard's refusal, before it listens or reads the node.
-const HELD_START_CHILD = { exit: { code: 1, signal: null }, listened: false, stderr: '{"code":"kit_operation_guard_off"}\n' };
+// The held start child: the bin exits 1 with the closed projection of the guard's refusal, before it listens, reads the node,
+// reads the packaged evidence or seller.json, or signs.
+const HELD_START_CHILD = { exit: { code: 1, signal: null }, listened: false, stderr: '{"code":"kit_operation_guard_off"}\n',
+  effects: { packagedEvidenceReads: 0, configReads: 0, signatures: 0 } };
 // The payment answers: an approval taken ahead is a hold; a signature is one CREATE at the account's next nonce; a send is accepted
 // and applied on the node under the signed hash.
 const APPROVAL_HOLD = { answers: ['approval'], hold: true };
@@ -84,7 +86,7 @@ const ADMITTED = {
   reconcilePaymentEvidence: { outcome: { status: 'applied' }, signs: 0, sends: 0 },
   ensureEvidence: { outcome: { status: 'applied' }, signs: 0, sends: 0 },
   guardedCreate: { outcome: { status: 'accepted' }, signs: 1, sends: 1 },
-  createNativePaymentEvidenceConsumer: { outcome: { disposition: 'indeterminate', nodeRead: true }, signs: 0, sends: 0 },
+  createNativePaymentEvidenceConsumer: { outcome: { disposition: 'indeterminate', nodeRead: true, pinnedEndpoint: true }, signs: 0, sends: 0 },
   submitNativeDemDelivery: { outcome: { status: 'accepted' }, signs: 0, sends: 1 },
   'createDevnetDemoDeliveryCapability.submit': { outcome: { status: 'accepted' }, signs: 0, sends: 1 },
   signAnchorWrite: { outcome: { receipt: 'finalized' }, signs: 1, sends: 0 },
@@ -191,7 +193,10 @@ test('with the guard on, each seller inventory path proceeds under the approved 
     if (group === 'cli-factory') {
       const reads = (read) => Object.fromEntries(START_ENTRIES.map((entry) => [entry, read]));
       assert.deepEqual([admitted.controls.read, held.controls.read], [reads(true), reads(false)], 'cli-factory: each call reads the node, and the guard refuses before any read');
-      assert.deepEqual(held.controls.startChild, HELD_START_CHILD, 'cli-factory: the held start child refuses before it listens');
+      assert.deepEqual(held.controls.startChild, HELD_START_CHILD, 'cli-factory: the held start child refuses before it listens, reads or signs');
+      // The counters are wired: the admitted child, which runs the same code, reads the packaged evidence and seller.json.
+      const { effects } = admitted.controls.startChild;
+      assert.ok(effects.packagedEvidenceReads > 0 && effects.configReads > 0, `cli-factory: the admitted start child is counted reading: ${JSON.stringify(effects)}`);
     }
   }
 
@@ -207,4 +212,9 @@ test('omitting the wallet approveAhead guard from the inventory fails the full g
   const omitted = inventory.filter((entry) => entry !== 'approveAhead');
   assert.deepEqual(inventory.filter((entry) => !omitted.includes(entry)), ['approveAhead'], 'only the wallet\'s approveAhead is left out; both qualified approveAhead entries stay');
   assert.throws(() => assertFullInventory(omitted), assert.AssertionError);
+});
+
+test('a shipped probe starts without the client preload however it is asked, so it reads the client\'s real state', () => {
+  const preloaded = (guard, clientAdmission) => probeCommand('admittedGroup', { guard, args: ['wallet'], clientAdmission }).args.some((argument) => argument.includes('kit-guard-client-admitted.mjs'));
+  assert.deepEqual([preloaded('shipped', true), preloaded('shipped', false), preloaded('admitted', true), preloaded('held', true), preloaded('admitted', false)], [false, false, true, true, false]);
 });

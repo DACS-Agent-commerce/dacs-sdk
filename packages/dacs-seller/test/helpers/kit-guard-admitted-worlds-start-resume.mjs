@@ -3,7 +3,8 @@
 // measures each call. Every target gets a fresh world built while admitted, so its held call is set up, then made with the
 // guard off. The start entries run over the start command's purchase world (cli-start-purchase-world.mjs); `start` itself runs
 // the copied package's bin in a child (runGuardedStartChild). For them `signs` counts this process's transaction signatures
-// (not the child's) and `sends` the world node's broadcasts, the child's included, since it reaches that node over HTTPS.
+// (not the child's) and `sends` the world node's broadcasts, the child's included, since it reaches that node over HTTPS. The
+// child's own packaged-evidence reads, seller.json reads and signatures are counted in the child (runGuardedStartChild's `effects`).
 import { spawn } from 'node:child_process';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { get } from 'node:http';
@@ -26,18 +27,29 @@ const INHERITED_PRELOADS = ['kit-guard-fixture.mjs', 'kit-guard-fixture-held.mjs
 const helperUrl = (name) => new URL(`./${name}`, import.meta.url).href;
 const delay = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
 
-// The entry preload of a start child: the pinned clock, the copy's guard served at `initial`, and a stand-in for start that
-// writes the refusal it rejects with to `refusalFile`, so the test sees the error the bin prints only as its closed projection.
-function startChildPreload(kitUrl, initial, refusalFile) {
+// The calls start makes that the child counts: the packaged-evidence read and the read of the bound seller.json, each as the
+// effect line its stand-in appends before it calls the real export.
+const COUNTED_CALLS = [['/src/cli/seller-composition.mjs', 'readPackagedListingEvidence', 'packagedEvidenceRead'], ['/src/cli/config.mjs', 'readBoundSellerConfig', 'configRead']];
+const countingStandIn = (realUrl, name, effect, effectsFile) => `import { ${name} as real } from ${JSON.stringify(realUrl)};\nexport * from ${JSON.stringify(realUrl)};\n`
+  + `import { appendFileSync } from 'node:fs';\nexport function ${name}(...args) {\n  appendFileSync(${JSON.stringify(effectsFile)}, ${JSON.stringify(`${effect}\n`)});\n  return real(...args);\n}\n`;
+
+// The entry preload of a start child: the pinned clock, the copy's guard served at `initial`, a stand-in for start that
+// writes the refusal it rejects with to `refusalFile`, so the test sees the error the bin prints only as its closed projection,
+// and the counting of what start reads and signs: each line of `effectsFile` is one counted call.
+function startChildPreload(kitUrl, initial, refusalFile, effectsFile) {
   const startUrl = JSON.stringify(new URL('src/cli/start.mjs', kitUrl).href);
   const standIn = `import * as real from ${startUrl};\nexport * from ${startUrl};\nimport { writeFileSync } from 'node:fs';\n`
     + 'export const runStart = (options) => real.runStart(options).catch((error) => {\n'
     + `  writeFileSync(${JSON.stringify(refusalFile)}, JSON.stringify({ name: error.name, code: error.code, entry: error.entry }));\n  throw error;\n});\n`;
+  const redirect = (target, replacement, from) => `redirectImport({ target: ${JSON.stringify(target)}, from: ${JSON.stringify(from)}, replacement: ${JSON.stringify(`data:text/javascript,${encodeURIComponent(replacement)}`)} });`;
   return [`import ${JSON.stringify(helperUrl('pinned-deployment-clock.mjs'))};`,
     `import { registerKitGuardFixture } from ${JSON.stringify(helperUrl('kit-guard-fixture-register.mjs'))};`,
     `import { redirectImport } from ${JSON.stringify(helperUrl('cli-start-hooks.mjs'))};`,
+    "import { appendFileSync } from 'node:fs';\nimport crypto from 'node:crypto';\nimport { syncBuiltinESMExports } from 'node:module';",
     `registerKitGuardFixture([${JSON.stringify(new URL('src/kit-operation-guard.mjs', kitUrl).href)}], { initial: ${JSON.stringify(initial)} });`,
-    `redirectImport({ target: '/src/cli/start.mjs', from: '/src/cli/main.mjs', replacement: ${JSON.stringify(`data:text/javascript,${encodeURIComponent(standIn)}`)} });`,
+    redirect('/src/cli/start.mjs', standIn, '/src/cli/main.mjs'),
+    ...COUNTED_CALLS.map(([target, name, effect]) => redirect(target, countingStandIn(new URL(`.${target}`, kitUrl).href, name, effect, effectsFile), '/src/cli/start.mjs')),
+    `const realSign = crypto.sign;\ncrypto.sign = (...args) => { appendFileSync(${JSON.stringify(effectsFile)}, ${JSON.stringify('signature\n')}); return realSign(...args); };\nsyncBuiltinESMExports();`,
     ''].join('\n');
 }
 
@@ -47,14 +59,14 @@ function startChildPreload(kitUrl, initial, refusalFile) {
  * The child's NODE_OPTIONS are this process's without either kit guard fixture or the client admission preload, plus a
  * generated preload serving the copy's own guard module at that state, then kit-guard-client-admitted.mjs, in both states.
  * Resolves `{ pid, stdout, stderr, signal(name), exited, refusal() }`: both streams as `{ text }`, `exited` resolving
- * `{ code, signal }`, and `refusal()` the `{ name, code, entry }` start rejected with, or null. A child still running when the
- * world's context ends is killed.
+ * `{ code, signal }`, `refusal()` the `{ name, code, entry }` start rejected with, or null, and `effects()` what the child did of
+ * the counted kinds: `{ packagedEvidenceReads, configReads, signatures }`. A child still running when the world's context ends is killed.
  */
 export async function runGuardedStartChild(world, guard) {
   const { T0 } = await import('./seller-node-wallet-world.mjs');
   const directory = privateDirectory(world.t), kitUrl = pathToFileURL(`${world.kit}/`);
-  const preload = join(directory, 'start-preload.mjs'), refusalFile = join(directory, 'refusal.json');
-  writeFileSync(preload, startChildPreload(kitUrl, guard === 'admitted' ? 'testnet-tp1' : 'off', refusalFile));
+  const preload = join(directory, 'start-preload.mjs'), refusalFile = join(directory, 'refusal.json'), effectsFile = join(directory, 'effects.log');
+  writeFileSync(preload, startChildPreload(kitUrl, guard === 'admitted' ? 'testnet-tp1' : 'off', refusalFile, effectsFile));
   const kept = (process.env.NODE_OPTIONS ?? '').split(' ').filter((option) => option !== '' && !INHERITED_PRELOADS.some((file) => option.includes(file)));
   const NODE_OPTIONS = [...kept, `--import=${pathToFileURL(preload).href}`, `--import=${helperUrl('kit-guard-client-admitted.mjs')}`].join(' ');
   const args = ['--disable-warning=ExperimentalWarning', join(world.kit, 'bin', 'dacs-seller.mjs'), 'start', '--data-dir', world.dataDirectory];
@@ -66,7 +78,11 @@ export async function runGuardedStartChild(world, guard) {
   const exited = new Promise((resolve) => { child.once('exit', (code, signal) => resolve({ code, signal })); });
   world.t.after(() => { if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL'); return exited; });
   const refusal = () => (existsSync(refusalFile) ? JSON.parse(readFileSync(refusalFile, 'utf8')) : null);
-  return { pid: child.pid, stdout, stderr, signal: (name) => child.kill(name), exited, refusal };
+  const effects = () => {
+    const lines = existsSync(effectsFile) ? readFileSync(effectsFile, 'utf8').split('\n') : [], count = (effect) => lines.filter((line) => line === effect).length;
+    return { packagedEvidenceReads: count('packagedEvidenceRead'), configReads: count('configRead'), signatures: count('signature') };
+  };
+  return { pid: child.pid, stdout, stderr, signal: (name) => child.kill(name), exited, refusal, effects };
 }
 
 // The status of the listening child's /ready, asked with its public origin's Host header.
@@ -142,7 +158,7 @@ async function cliFactoryGroup(context) {
       const ready = await readyOf(child, world.config.publicOrigin);
       if (ready !== null) child.signal('SIGTERM');
       const exit = await child.exited, refusal = child.refusal();
-      context.controls.startChild = { exit, listened: ready !== null, stderr: child.stderr.text };
+      context.controls.startChild = { exit, listened: ready !== null, stderr: child.stderr.text, effects: child.effects() };
       if (refusal !== null) throw Object.assign(new Error(`the start child refused: ${refusal.code}`), refusal);
       return { ready, exit };
     }),
