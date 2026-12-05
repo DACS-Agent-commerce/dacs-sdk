@@ -1,6 +1,6 @@
 // What startSellerHost accepts. The caller passes the data directory and a capability factory, which the host calls once it
 // holds the directory's state lock, and may pass a startup abort `signal` with its `abortDeadlineMs` (checked by
-// host-startup-abort.mjs). The factory's result holds the capabilities named here. With its optional
+// host-startup-abort.mjs) and a `beforeListen` hook, which the host awaits just before it listens. The factory's result holds the capabilities named here. With its optional
 // `afterFinalize` hook, the session capabilities come from the hook's result instead, once the wallet session is finalized.
 import { isAbsolute } from 'node:path';
 import { WireError } from '@kynesyslabs/dacs/wire';
@@ -9,7 +9,7 @@ import { isPrivateDirectory } from '../private-directory.mjs';
 import { runtimeSupported } from '../seller-key.mjs';
 import { boundedCall, isBoundedCallTimeout } from './bounded-call.mjs';
 
-const START_OPTIONS = Object.freeze(['dataDirectory', 'buildCapabilities', 'signal', 'abortDeadlineMs']);
+const START_OPTIONS = Object.freeze(['dataDirectory', 'buildCapabilities', 'signal', 'abortDeadlineMs', 'beforeListen']);
 const REQUIRED = Object.freeze(['signer', 'listing', 'listener', 'buyerAccess', 'agreementAnchor', 'artifactAnchor', 'deliverableProducer',
   'demDeliveryContext', 'nativeDemDelivery', 'railAuthority', 'sessionAdmission', 'walletSession', 'participantImplementations', 'readCommitmentReceipt', 'receiptFeeCeilings']);
 // The production wallet session builds the payment-evidence pair itself; any other walletSession needs both in the factory's result.
@@ -23,19 +23,20 @@ const PRODUCTION_SESSION_CAPABILITIES = Object.freeze([...SESSION_CAPABILITIES, 
 // The longest an identity observation waits for its connection read.
 const IDENTITY_READ_TIMEOUT_MS = 10000;
 
-const factoryRequired = (detail) => Object.assign(new TypeError(`host_capability_factory_required: startSellerHost takes { dataDirectory, buildCapabilities, signal?, abortDeadlineMs? }; ${detail}`),
+const factoryRequired = (detail) => Object.assign(new TypeError(`host_capability_factory_required: startSellerHost takes { dataDirectory, buildCapabilities, signal?, abortDeadlineMs?, beforeListen? }; ${detail}`),
   { code: 'host_capability_factory_required' });
 const isPlainObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 const hookNames = (productionPort) => (productionPort ? PRODUCTION_SESSION_CAPABILITIES : SESSION_CAPABILITIES);
 
 /**
  * Admits startSellerHost's own options before any file is touched, and returns `{ dataDirectory, buildCapabilities, signal,
- * abortDeadlineMs }`, the last two undefined when absent and not checked here (watchStartupAbort checks them).
+ * abortDeadlineMs, beforeListen }`, `signal` and `abortDeadlineMs` undefined when absent and not checked here (watchStartupAbort
+ * checks them), and `beforeListen` undefined when absent.
  * Throws OperationError `runtime_unsupported` on a Node version the seller does not support; then a TypeError with code
  * `host_capability_factory_required` when `options` is not an object holding only `dataDirectory`, a `buildCapabilities`
- * function and the optional `signal` and `abortDeadlineMs` (a capability passed beside them, as the host once took them, is
- * refused this way); then a TypeError when `dataDirectory` is not the absolute real path of an existing private directory
- * owned by this user.
+ * function and the optional `signal`, `abortDeadlineMs` and `beforeListen` function (a capability passed beside them, as the
+ * host once took them, is refused this way); then a TypeError when `dataDirectory` is not the absolute real path of an existing
+ * private directory owned by this user.
  */
 export function admitStartOptions(options) {
   if (!runtimeSupported(process.version)) throw new OperationError('runtime_unsupported', `the seller host needs Node ^22.22.2 || ^24.15.0; this is ${process.version}`);
@@ -43,10 +44,11 @@ export function admitStartOptions(options) {
   const extra = Object.keys(options).filter((key) => !START_OPTIONS.includes(key));
   if (extra.length) throw factoryRequired(`the capabilities come from buildCapabilities, not beside it: ${extra.join(', ')}`);
   if (typeof options.buildCapabilities !== 'function') throw factoryRequired('buildCapabilities must be a function');
-  const { dataDirectory, buildCapabilities, signal, abortDeadlineMs } = options;
+  if (options.beforeListen !== undefined && typeof options.beforeListen !== 'function') throw factoryRequired('beforeListen must be a function');
+  const { dataDirectory, buildCapabilities, signal, abortDeadlineMs, beforeListen } = options;
   if (typeof dataDirectory !== 'string' || !isAbsolute(dataDirectory)) throw new TypeError('dataDirectory must be an absolute path');
   if (!isPrivateDirectory(dataDirectory)) throw new TypeError('dataDirectory must be an existing private (mode 0700) directory owned by this user, given as its absolute real path');
-  return { dataDirectory, buildCapabilities, signal, abortDeadlineMs };
+  return { dataDirectory, buildCapabilities, signal, abortDeadlineMs, beforeListen };
 }
 
 /**

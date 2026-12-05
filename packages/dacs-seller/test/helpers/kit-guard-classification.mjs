@@ -8,8 +8,9 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
     'readBoundSellerConfig', 'sellerEnrollmentTrustPin', 'sellerReceiptFeeCeilings'] },
   'src/cli/init.mjs': { effect: {}, pure: ['ensurePrivateDirectory', 'readStoredIdentity', 'runInit'] },
   // The approval files are named and parsed without I/O; the channel publishes asks and reads decisions, and signs nothing.
-  'src/cli/approval-files.mjs': { effect: {}, pure: ['approvalIdOfName', 'approvalPaths', 'askSummary', 'decisionRecord', 'parseAskSummary', 'parseDecision'] },
-  'src/cli/approval-channel.mjs': { effect: {}, pure: ['openApprovalChannel'] },
+  'src/cli/approval-files.mjs': { effect: {}, pure: ['abortRecord', 'approvalIdOfName', 'approvalPaths', 'askSummary', 'decisionRecord', 'jobIdOfAbortName', 'parseAbort', 'parseAskSummary', 'parseDecision'] },
+  // serveApprovalAborts reaches compensation only through the entry its caller passes in.
+  'src/cli/approval-channel.mjs': { effect: {}, pure: ['openApprovalChannel', 'serveApprovalAborts'] },
   'src/cli/listing-create-history.mjs': { effect: {}, pure: ['retainedCreateAction'] },
   'src/cli/listing-history-scan.mjs': { effect: {}, pure: ['createListingHistoryScanner', 'scanListingHistory'] },
   'src/cli/listing-publication-record.mjs': { effect: {}, pure: ['isListingBody', 'listingRefusal', 'publishListingStage', 'readListingPublication', 'syncListingStages', 'validateListingStageRecord'] },
@@ -92,6 +93,8 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
   'src/dacs/revocation-proof-encoding.mjs': { effect: {}, pure: ['nodeCanonicalJson', 'nodeJcs'] },
   'src/dacs/revocation-proof-storage.mjs': { effect: {}, pure: ['verifyRevocationStorage'] },
   'src/dacs/seller-agent.mjs': { effect: { createSellerAgent: ['createSellerAgent'] }, pure: ['SellerAgentError', 'buildReport', 'canonicalSignature', 'isFinalPaymentAnswer', 'isPendingPaymentAnswer', 'paymentTxHash', 'proposalTimeProblem', 'receiptFeeCeilingsConfig', 'transportOutcome'] },
+  // Its returned entry calls the admission transaction's guarded compensate; see RETURNED_CLASSIFICATION.
+  'src/dacs/operator-abort.mjs': { effect: {}, pure: ['createOperatorAbort'] },
   'src/dacs/seller-admission-transaction.mjs': { effect: { createContextAdmissionTransaction: ['begin', 'runningCheck', 'reserveContext', 'complete', 'compensate'] }, pure: ['admissionRecordReader', 'admissionTransactionInternals', 'assertAdmissionJobLease', 'evidenceProof', 'storedCause'] },
   'src/dacs/seller-challenge-ledger.mjs': { effect: { createSellerChallengeLedger: ['issue'] }, pure: ['deepFreeze'] },
   'src/dacs/seller-completion-records.mjs': { effect: {  }, pure: ['createCompletionRecords'] },
@@ -280,6 +283,7 @@ export const RETURNED_CLASSIFICATION = Object.freeze({
     pure: ['addAcceptanceHook', 'admissionRecord', 'cleanupPending', 'fitsNewPurchase', 'jobEffectMutex', 'readinessCleanupPending', 'sweep'] },
   'src/dacs/seller-admission-transaction.mjs#admissionTransactionInternals': { role: [], effect: {}, pure: ['ownedIntent'] },
   'src/dacs/seller-admission-transaction.mjs#admissionRecordReader': { role: [], effect: {}, pure: ['()'] },
+  'src/dacs/operator-abort.mjs#createOperatorAbort': { role: [], effect: { '()': ['compensate'] }, pure: [] },
   'src/dacs/seller-reservation-accounting.mjs#createReservationCoordinator': { role: [], effect: { reserveCoordinated: ['reserveCoordinated'] }, pure: ['addPreAccountingGate'] },
   'src/dacs/seller-reservation-accounting.mjs#createReservationAccounting': { role: [], effect: { reserveAccounted: ['reserveAccounted'] }, pure: ['reservedRequest'] },
   'src/dacs/seller-reservation-accounting.mjs#createLiveAttemptGate': { role: [], effect: {}, pure: ['()'] },

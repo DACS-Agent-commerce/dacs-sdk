@@ -16,14 +16,16 @@ import { T0 } from './helpers/seller-node-wallet-world.mjs';
 
 // Imported after the world helpers, which install the client's purchase-admission hook before any client module loads.
 const { openApprovalChannel } = await import('../src/cli/approval-channel.mjs');
-const { APPROVAL_ASK_MAX_LIFETIME_MS, APPROVAL_DECISION_TTL_MS, approvalPaths, decisionRecord } = await import('../src/cli/approval-files.mjs');
+const { APPROVAL_ASK_MAX_LIFETIME_MS, APPROVAL_DECISION_TTL_MS, abortRecord, approvalPaths, decisionRecord } = await import('../src/cli/approval-files.mjs');
+const { createOperatorAbort } = await import('../src/dacs/operator-abort.mjs');
+const { contextWireWorld, JOB } = await import('./helpers/context-wire-world.mjs');
 const { REPORT_DIRECTORY_MAX_ENTRIES } = await import('../src/cli/report-limits.mjs');
 const { currentCreateOperation, runAheadApproval, runAheadOperation, runCreateOperation } = await import('../src/devnet-demo/create-operation.mjs');
 const { currentAuthorizationFor } = await import('../src/devnet-demo/create-pass.mjs');
 const { OPERATOR_CLOSING, parsePolicyLedger } = await import('../src/devnet-demo/operator-approval.mjs');
 const { PAST_LEASE_MS, assertRefusedBeforeRegister, assertWithheld: assertJobWithheld, resumeHostWorld, resumeJob } = await import('./helpers/seller-resume-host-world.mjs');
 const { APPROVAL_LEDGER } = await import('./helpers/seller-wallet-session-world.mjs');
-const { channelWorld, jobOperation, privateDirectory, until, watched } = await import('./helpers/approval-channel-world.mjs');
+const { abortPath, abortServer, channelWorld, jobOperation, privateDirectory, requestAbort, until, watched } = await import('./helpers/approval-channel-world.mjs');
 const { JOBS, requestFor } = await import('./helpers/d5-policy-fixtures.mjs');
 const { anchorFixture } = await import('./helpers/anchor-isolated-fixture.mjs');
 const { fixtureListing } = await import('./fixtures/listings.mjs');
@@ -159,7 +161,7 @@ test('a decision arriving after stop, after cancellation or after compensation o
   }
 });
 
-test('a crash during decision publication leaves only an unpublished temporary never read as authority, and a crash after synchronous acceptance but before signature never replays that approval', async (t) => {
+test('a crash during decision or abort publication leaves only an unpublished temporary never read as authority; a crash after synchronous acceptance but before signature never replays that approval; an abort call repeated before removal remains idempotent', async (t) => {
   const world = await channelWorld(t);
   const ask = await heldAsk(world), record = decisionRecord({ approvalId: ask.approvalId, approvalHash: ask.summary.approvalHash, decision: 'approve', decidedAt: world.clock.wallMs });
   // What a publication killed before its link leaves: the synced temporary beside the final name.
@@ -177,6 +179,24 @@ test('a crash during decision publication leaves only an unpublished temporary n
   await world.tick();
   assert.equal(again.answer.settled, false, 'the accepted decision is not replayed for the new ask');
   assert.deepEqual([signLines(world).length, answersOf(world, 'approved').length], [0, 0]);
+
+  // An abort publication killed before its link leaves a temporary that no pass serves.
+  const context = await contextWireWorld(t), entry = createOperatorAbort(context.admission);
+  assert.equal((await context.post(await context.startContext())).status, 200);
+  await context.settleJob();
+  requestAbort(world.dataDirectory, JOB, { name: `${JOB}.json.4242.a1b2c3d4e5f6.tmp` });
+  const torn = abortServer(t, world.dataDirectory, entry);
+  await torn.served.initial;
+  assert.deepEqual([torn.calls.length, readdirSync(world.paths.aborts)], [0, [`${JOB}.json.4242.a1b2c3d4e5f6.tmp`]], 'the temporary is never served');
+  // A host that delivered the abort and died before removing its file: the next host's pass repeats the call harmlessly.
+  const row = context.rowOf(), releases = context.counts.releases.length;
+  assert.deepEqual(await entry(JOB, { trigger: 'operator-abort' }), { code: 'settled' }, 'the first delivery');
+  requestAbort(world.dataDirectory, JOB);
+  const next = abortServer(t, world.dataDirectory, entry);
+  await next.served.initial;
+  assert.deepEqual(next.calls.map(({ jobId }) => jobId), [JOB], 'the request is delivered again');
+  assert.equal(existsSync(abortPath(world.dataDirectory, `${JOB}.json`)), false, 'and removed once its code is final');
+  assert.deepEqual([context.rowOf(), context.counts.releases.length], [row, releases], 'the repeated call changed no row and released nothing again');
 });
 
 test('a crash after a decision is accepted and before its ledger line or signature is not replayed: the restarted host asks again under a fresh approvalId and the earlier decision grants nothing', async (t) => {
@@ -198,7 +218,7 @@ test('a crash after a decision is accepted and before its ledger line or signatu
   assert.equal((await approveAsk(world, again)).value, true, 'the control: the new ask\'s own decision approves it');
 });
 
-test('many closed decision files and many pending files are read only up to REPORT_DIRECTORY_MAX_ENTRIES, beyond which the section is incomplete', async (t) => {
+test('many closed decision files and many abort files are read only up to REPORT_DIRECTORY_MAX_ENTRIES, beyond which the section is incomplete', async (t) => {
   // Closed decisions an earlier run left: the startup cleanup reads up to the bound, removes nothing and starts.
   const directory = privateDirectory(t), { decisions, pending } = approvalPaths(directory);
   mkdirSync(decisions, { recursive: true, mode: 0o700 });
@@ -220,6 +240,44 @@ test('many closed decision files and many pending files are read only up to REPO
   await assert.rejects(openApprovalChannel({ dataDirectory: directory, signal: new AbortController().signal }),
     (error) => error.code === 'report_limit_exceeded' && error.cause === 'report_limit_exceeded');
   assert.equal(readdirSync(pending).length, before, 'no pending file was removed');
+
+  // Abort requests over the bound: queued before a start, the pass the host awaits before it listens refuses with the bound as
+  // cause and delivers none; on a running host a later pass delivers none and reports the bound once.
+  const queued = privateDirectory(t), later = privateDirectory(t);
+  const overBound = (dataDirectory) => { for (let index = 0; index <= REPORT_DIRECTORY_MAX_ENTRIES; index += 1) requestAbort(dataDirectory, JOBS[0], { name: `${index}.json` }); };
+  requestAbort(queued, JOBS[0]);
+  overBound(queued);
+  const starting = abortServer(t, queued);
+  await assert.rejects(starting.served.initial, (error) => error.code === 'report_limit_exceeded' && error.cause === 'report_limit_exceeded');
+  assert.equal(starting.calls.length, 0, 'no compensation was asked');
+  const running = abortServer(t, later);
+  await running.served.initial;
+  requestAbort(later, JOBS[0]);
+  overBound(later);
+  const reports = [];
+  t.mock.method(process.stderr, 'write', (text) => { reports.push(String(text)); return true; });
+  await running.tick();
+  await running.tick();
+  t.mock.restoreAll();
+  assert.equal(running.calls.length, 0, 'a later pass delivers nothing past the bound');
+  assert.equal(reports.filter((line) => line.includes('"report_limit_exceeded"')).length, 1, 'and reports the bound once');
+});
+
+test('the abort pass ignores an abort file whose name or record is not canonical, leaves it in place and calls no compensation', async (t) => {
+  const directory = privateDirectory(t);
+  const ignored = [
+    ['not-a-job.json', abortRecord('not-a-job', T0)],
+    [`${JOBS[1]}.json`, abortRecord(JOBS[2], T0)],
+    [`${JOBS[3]}.json`, { ...abortRecord(JOBS[3], T0), note: 'TEST' }],
+    [`${JOBS[4]}.json`, abortRecord(JOBS[4], -1)],
+  ];
+  for (const [name, record] of ignored) requestAbort(directory, JOBS[0], { name, record });
+  mkdirSync(abortPath(directory, `${JOBS[2]}.json`));
+  requestAbort(directory, JOBS[5]);
+  const { served, calls } = abortServer(t, directory);
+  await served.initial;
+  assert.deepEqual(calls, [{ jobId: JOBS[5], options: { trigger: 'operator-abort' } }], 'only the canonical request is delivered');
+  assert.deepEqual(readdirSync(approvalPaths(directory).aborts).sort(), [...ignored.map(([name]) => name), `${JOBS[2]}.json`].sort(), 'every other entry stays in place');
 });
 
 test('through the real approver and wallet composition the channel receives the operation context: for a policy hold its attemptId, operation identity and revision; in full manual mode the operation identity and revision with no attemptId; and a bare approver given the same call never reads it as a confirmation', async (t) => {

@@ -5,7 +5,9 @@
 // DACS_SELLER_TEST_START_CHILD:
 // `{ kit, recordFile, failures }`, `kit` being the copy's root URL and `failures` a list of:
 // - 'demDeliveryContext': building the DEM delivery context throws, after the approvers exist;
-// - 'ledgerReleaseAfterStop': after the first SIGTERM, every append to the approval ledger fails.
+// - 'ledgerReleaseAfterStop': after the first SIGTERM, every append to the approval ledger fails;
+// - 'operatorAbortThrows': the host's operator-abort entry throws instead of compensating;
+// - 'killAfterOperatorAbort': the process is killed (SIGKILL) once the operator-abort entry first answered.
 import './pinned-deployment-clock.mjs';
 import fs, { appendFileSync, existsSync } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
@@ -80,6 +82,27 @@ const recorders = {
     record({ event: 'walletSession', signerKeys: Object.keys(options.signer).sort(), deploymentReaderIsLoaded: options.readDeploymentEvidence === seen.deploymentReader });
     return real(options);
   },
+  // The host's operator-abort entry: each answer is recorded.
+  createOperatorAbort: (real) => (admission) => {
+    const requestAdmissionCompensation = real(admission);
+    return async (jobId, options) => {
+      if (failures.includes('operatorAbortThrows')) throw new Error('TEST the compensation entry failed');
+      const answer = await requestAdmissionCompensation(jobId, options);
+      record({ event: 'operatorAbort', jobId, code: answer.code });
+      if (failures.includes('killAfterOperatorAbort')) process.kill(process.pid, 'SIGKILL');
+      return answer;
+    };
+  },
+  // The abort server start runs: its stop, its first pass's outcome and its close, each with whether the lock was still held.
+  serveApprovalAborts: (real) => (options) => {
+    const lockHeld = () => existsSync(join(options.dataDirectory, LOCK_FILE));
+    options.signal.addEventListener('abort', () => record({ event: 'abortsStop', lockHeld: lockHeld() }), { once: true });
+    const served = real(options);
+    served.initial.then(() => record({ event: 'abortsInitial', code: null }),
+      (error) => record({ event: 'abortsInitial', code: error.code, cause: error.cause?.message ?? null }));
+    served.closed.then(() => record({ event: 'abortsClosed', lockHeld: lockHeld() }));
+    return served;
+  },
   createTestnetAdmission: (real) => (options) => {
     const port = options.sessionAdmission;
     const readRevocationSurfaces = async (...args) => {
@@ -99,6 +122,8 @@ const RECORDED = [
   ['/src/cli/start.mjs', '/src/host.mjs', 'startSellerHost'],
   ['/src/cli/start.mjs', '/src/cli/seller-composition.mjs', 'createSellerCapabilityFactory'],
   ['/src/cli/start.mjs', '/src/cli/testnet-admission.mjs', 'createTestnetAdmission'],
+  ['/src/cli/start.mjs', '/src/cli/approval-channel.mjs', 'serveApprovalAborts'],
+  ['/src/host.mjs', '/src/dacs/operator-abort.mjs', 'createOperatorAbort'],
   ['/src/cli/seller-approvers.mjs', '/src/devnet-demo/operator-approval.mjs', 'createExactOperatorApproval'],
   ['/src/cli/seller-composition.mjs', '/src/cli/seller-approvers.mjs', 'createSellerApprovers'],
   ['/src/cli/seller-composition.mjs', '/src/devnet-demo/deployment-qualification.mjs', 'createVerifiedDeploymentEvidenceReader'],
