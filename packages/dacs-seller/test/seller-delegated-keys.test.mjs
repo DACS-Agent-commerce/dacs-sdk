@@ -1,6 +1,6 @@
 // The delegated session store over a real custody, transport store, challenge ledger and state lock: answer rows and the begin
-// hold, the bootstrap callback inside the ledger's issue transaction, and the challenge-use rows. A restart closes the host side and
-// opens the same files again with a new lease.
+// hold, the bootstrap callback inside the ledger's issue transaction, the challenge-use rows, and the refusal rows with their bounds.
+// A restart closes the host side and opens the same files again with a new lease.
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
@@ -9,9 +9,9 @@ import { sellerContextScopeHash } from '../src/dacs/seller-transport-auth.mjs';
 import { CHALLENGE_PATH, JOB as ROUTE_JOB, challengeWorld } from './helpers/challenge-route-fixture.mjs';
 import { KEY, LIFETIME_MS, NOW, PIN, buyer, custodyWorld, jobOf, seller, withDatabase } from './helpers/delegated-custody-fixture.mjs';
 
-const BEGIN = '/dacs/v1/sessions/begin', BOOTSTRAP = '/dacs/v1/sessions/bootstrap';
-const MEMBERS = ['bootstrapAnswerOnIssue', 'completeAnswerRow', 'consumeChallengeUse', 'delegatedDigest', 'delegationDigest', 'readAnswerRow', 'readFrozenBegin',
-  'reservePreCapability', 'stageBeginAnswer'];
+const BEGIN = '/dacs/v1/sessions/begin', BOOTSTRAP = '/dacs/v1/sessions/bootstrap', IDENTITY = '/dacs/v1/sessions/identity';
+const MEMBERS = ['REFUSAL_MESSAGES', 'bootstrapAnswerOnIssue', 'completeAnswerRow', 'consumeChallengeUse', 'delegatedDigest', 'delegationDigest', 'readAnswerRow',
+  'readFrozenBegin', 'reservePreCapability', 'stageBeginAnswer', 'stageRefusalAnswer'];
 const ROW_KEYS = ['bodyBytes', 'bodyHash', 'outcome', 'proofHeader', 'request', 'requestId', 'revision', 'route', 'state', 'status'];
 const SIGNATURE = Buffer.alloc(64, 7);
 const DELEGATION = Object.freeze({ payload: { kind: 'TEST-delegation', jobId: jobOf(1), expiresAt: NOW + 900_000 }, signature: SIGNATURE.toString('base64url') });
@@ -85,7 +85,24 @@ function unchanged(w, work, expected) {
   assert.deepEqual(tables(w), before);
 }
 
-test('the session store has exactly nine members and hashes a delegation through its one digest helper', async (t) => {
+const REFUSED = 'context_scope_invalid', RETENTION_MS = 600_000;
+const ROW_INVALID = { code: 'seller_session_row_invalid' }, CAPACITY = { code: 'seller_session_refusal_capacity' }, MESSAGE = { code: 'seller_session_refusal_message' };
+const MESSAGES = { context_scope_invalid: 'The context scope is not acceptable.', context_generated_at: 'The context scope time is outside the allowed window.',
+  peer_context_mismatch: 'The identity was not presented by the session buyer.', seller_session_request_conflict: 'The request conflicts with an earlier request.' };
+const NO_IDENTITY = { jobId: null, buyer: null, seller: null, listingPin: null, contextScopeHash: null };
+/** A request on `route` that no reservation recorded. */
+const unreserved = (requestId, route = BOOTSTRAP) => ({ requestId, route, bodyHash: hashOf(requestId) });
+const heldIdentity = (job) => ({ jobId: job.jobId, buyer: job.buyer, seller: job.seller, listingPin: job.listingPin, contextScopeHash: job.challengeHash });
+const refusalRequest = (input, identity = NO_IDENTITY) => ({ requestId: input.requestId, method: 'POST', path: input.route, route: input.route, bodyHash: input.bodyHash,
+  wireBodyHash: null, ...identity, agreementHash: null, nonce: null, expiresAt: null, generation: null });
+/** The refusal of `input` (a reservation or an unreserved request) for `job`, with the fixed text of its code and no reserved revision. */
+const refusalInput = (w, job, input, change = {}) => ({ seller: seller.claim, requestId: input.requestId, route: input.route, bodyHash: input.bodyHash, jobId: job.jobId,
+  buyer: job.buyer, request: refusalRequest(input), status: 422, code: REFUSED, message: MESSAGES[REFUSED], expectedRevision: null, lease: w.lease, ...change });
+const refuse = (w, job, input, change) => w.answers.stageRefusalAnswer(refusalInput(w, job, input, change));
+const refusalBody = (code = REFUSED) => Buffer.from(canonicalize({ error: code, message: MESSAGES[code] }), 'utf8');
+const sixteen = [...Array(16).keys()];
+
+test('the session store has exactly eleven members and hashes a delegation through its one digest helper', async (t) => {
   const { answers } = await storeWorld(t);
   assert.ok(Object.isFrozen(answers));
   assert.deepEqual(Object.keys(answers).sort(), MEMBERS);
@@ -519,4 +536,239 @@ test('each entry refuses a missing, malformed or noncanonical input before writi
   invalid(() => w.answers.consumeChallengeUse({ tx: outside, ...use }));
   for (const input of [{ seller: seller.claim, requestId: 'TEST-begin-1' }, { seller: 'TEST-seller', requestId: 'TEST-begin-1', lease: w.lease },
     { seller: seller.claim, requestId: '', lease: w.lease }]) invalid(() => w.answers.readAnswerRow(input));
+});
+
+test('a refusal staged from a reserved begin stores its fixed body, writes nothing else, and replays the same bytes after completion and a restart', async (t) => {
+  let w = await storeWorld(t);
+  const job = jobFor(1), input = reservation(w, job, 'TEST-begin-1');
+  w.answers.reservePreCapability(input);
+  const others = without(tables(w), 'answers');
+  const staged = refuse(w, job, input, { expectedRevision: 1 });
+  assert.deepEqual(staged, { status: 422, bodyBytes: refusalBody(), revision: 2 });
+  assert.deepEqual(without(tables(w), 'answers'), others, 'no claim, nonce, challenge use or session was written');
+  const columns = answerColumns(w, 'TEST-begin-1');
+  assert.deepEqual([columns.state, columns.outcome, columns.job_hold, columns.claim, columns.refusal_expires_at], ['answer-pending', 'refusal', 0, null, NOW + RETENTION_MS]);
+  assert.deepEqual(readRow(w, 'TEST-begin-1').request, refusalRequest(input), 'a reserved begin stores no identity members');
+  const done = complete(w);
+  assert.deepEqual(done, { status: 422, bodyBytes: refusalBody(), proofHeader: 'TEST-proof-1' });
+  w = await w.restart();
+  const before = tables(w), row = readRow(w, 'TEST-begin-1');
+  assert.deepEqual([row.state, row.bodyBytes, row.proofHeader], ['completed', refusalBody(), 'TEST-proof-1']);
+  assert.deepEqual(refuse(w, job, input, { expectedRevision: 1 }), { ...staged, revision: 3 }, 'a repeated stage returns the stored answer');
+  assert.deepEqual(complete(w), done);
+  assert.deepEqual(tables(w), before);
+});
+
+test('a staged answer is never overwritten by a refusal, and a refusal whose route, body, job, buyer or revision differs is refused', async (t) => {
+  const w = await storeWorld(t), job = jobFor(1), { input, staged } = begin(w, job);
+  const before = tables(w);
+  assert.deepEqual(refuse(w, job, input, { expectedRevision: 1 }), staged, 'a success row is returned unchanged');
+  assert.deepEqual(tables(w), before);
+  const free = jobFor(3), other = unreserved('TEST-bootstrap-1'), first = refuse(w, free, other);
+  assert.deepEqual(first, { status: 422, bodyBytes: refusalBody(), revision: 1 }, 'a refusal with no row is inserted');
+  const once = tables(w), code = 'peer_context_mismatch';
+  assert.deepEqual(refuse(w, free, other, { status: 403, code, message: MESSAGES[code] }), first, 'a different refusal returns the first');
+  assert.deepEqual(refuse(w, free, other), first);
+  assert.deepEqual(tables(w), once);
+  const moved = { ...other, route: IDENTITY }, rehashed = { ...other, bodyHash: hashOf('other body') };
+  for (const change of [{ route: IDENTITY, request: refusalRequest(moved) }, { bodyHash: rehashed.bodyHash, request: refusalRequest(rehashed) }, { jobId: jobOf(2) },
+    { buyer: seller.claim }]) unchanged(w, () => refuse(w, free, other, change), CONFLICT);
+  const reserved = reservation(w, jobFor(2), 'TEST-begin-2');
+  w.answers.reservePreCapability(reserved);
+  for (const expectedRevision of [null, 2]) unchanged(w, () => refuse(w, jobFor(2), reserved, { expectedRevision }), CONFLICT);
+  unchanged(w, () => refuse(w, free, unreserved('TEST-bootstrap-2'), { expectedRevision: 1 }), CONFLICT);
+});
+
+test('a refusal with a bad status, code, message, job or argument form is refused before any write', async (t) => {
+  const w = await storeWorld(t), job = jobFor(1), input = unreserved('TEST-bootstrap-1');
+  for (const change of [{ status: 200 }, { status: 399 }, { status: 600 }, { status: 422.5 }, { status: '422' }, { code: 'Context_scope_invalid' }, { code: '' },
+    { code: `c${'x'.repeat(64)}` }, { message: 'x'.repeat(513) }, { message: `${MESSAGES[REFUSED]}\n` }, { message: null }, { jobId: null }, { buyer: null },
+    { jobId: 'TEST-job' }, { expectedRevision: -1 }, { request: null }]) unchanged(w, () => refuse(w, job, input, change), INVALID);
+  for (const shape of [without(refusalInput(w, job, input), 'message'), { ...refusalInput(w, job, input), extra: 1 }]) {
+    unchanged(w, () => w.answers.stageRefusalAnswer(shape), INVALID);
+  }
+  assert.equal(readRow(w, 'TEST-bootstrap-1'), null);
+});
+
+test('a refusal request with one changed, extra or missing member is refused by the writer, and stored so it is refused on read', async (t) => {
+  const w = await storeWorld(t), job = jobFor(1), input = unreserved('TEST-bootstrap-1'), request = refusalRequest(input);
+  const cases = [...Object.keys(request).map((key) => ({ ...request, [key]: changedValue(request[key]) })), { ...request, extra: null }, without(request, 'generation')];
+  assert.equal(cases.length, 17);
+  for (const changed of cases) unchanged(w, () => refuse(w, job, input, { request: changed }), INVALID);
+  refuse(w, job, input);
+  const store = (text) => writeSql(w, 'UPDATE seller_delegated_answers SET request = ? WHERE requestId = ?', text, input.requestId);
+  const stored = answerColumns(w, input.requestId).request;
+  for (const changed of cases) {
+    store(canonicalize(changed));
+    assert.throws(() => readRow(w, input.requestId), ROW_INVALID);
+  }
+  store(stored);
+  assert.deepEqual(readRow(w, input.requestId).request, request);
+});
+
+test('a refusal row whose stored identity no longer matches its own row is refused on read and on completion after a restart', async (t) => {
+  let w = await storeWorld(t);
+  const job = jobFor(1), input = unreserved('TEST-bootstrap-1');
+  begin(w, job);
+  refuse(w, job, input, { request: refusalRequest(input, heldIdentity(job)) });
+  w = await w.restart();
+  const store = (text) => writeSql(w, 'UPDATE seller_delegated_answers SET request = ? WHERE requestId = ?', text, input.requestId);
+  const stored = answerColumns(w, input.requestId).request, request = JSON.parse(stored);
+  const reordered = stored.replace(canonicalize(PIN), JSON.stringify({ version: PIN.version, listingId: PIN.listingId, contentHash: PIN.contentHash }));
+  const cases = [{ jobId: jobOf(2) }, { buyer: seller.claim }, { seller: buyer.claim }, { listingPin: null }, { listingPin: 'TEST-pin' }, { contextScopeHash: 'TEST-hash' },
+    { nonce: hashOf('nonce') }].map((change) => canonicalize({ ...request, ...change }));
+  assert.notEqual(reordered, stored);
+  for (const text of [...cases, reordered]) {
+    store(text);
+    unchanged(w, () => readRow(w, input.requestId), ROW_INVALID);
+    unchanged(w, () => complete(w, { requestId: input.requestId, expectedRevision: 1 }), ROW_INVALID);
+  }
+  store(stored);
+  assert.equal(complete(w, { requestId: input.requestId, expectedRevision: 1 }).status, 422);
+});
+
+test('the identity members of a refusal are those of the begin row that holds the job, or all null when none holds', async (t) => {
+  const w = await storeWorld(t), held = jobFor(1), free = jobFor(2);
+  begin(w, held);
+  const stored = (input) => readRow(w, input.requestId).request;
+  const beginInsert = unreserved('TEST-begin-9', BEGIN), heldBootstrap = unreserved('TEST-bootstrap-1'), freeBootstrap = unreserved('TEST-bootstrap-2');
+  refuse(w, held, beginInsert);
+  refuse(w, held, heldBootstrap, { request: refusalRequest(heldBootstrap, heldIdentity(held)) });
+  refuse(w, free, freeBootstrap);
+  assert.deepEqual([stored(beginInsert), stored(heldBootstrap), stored(freeBootstrap)],
+    [refusalRequest(beginInsert), refusalRequest(heldBootstrap, heldIdentity(held)), refusalRequest(freeBootstrap)]);
+  const columns = answerColumns(w, 'TEST-bootstrap-2');
+  assert.deepEqual([columns.jobId, columns.buyer, columns.job_hold], [free.jobId, free.buyer, 0], 'the job and buyer bind the row and are not copied into its request');
+  const noJob = { jobId: null, buyer: null }, otherBuyer = { jobId: held.jobId, buyer: seller.claim };
+  for (const [job, input, identity] of [[held, unreserved('TEST-begin-10', BEGIN), heldIdentity(held)],
+    [held, unreserved('TEST-bootstrap-3'), { ...heldIdentity(held), listingPin: { ...PIN, version: 2 } }], [held, unreserved('TEST-bootstrap-4'), NO_IDENTITY],
+    [noJob, unreserved('TEST-bootstrap-5'), heldIdentity(held)], [free, unreserved('TEST-bootstrap-6'), heldIdentity(free)],
+    [otherBuyer, unreserved('TEST-bootstrap-7'), heldIdentity(held)]]) {
+    unchanged(w, () => refuse(w, job, input, { request: refusalRequest(input, identity) }), CONFLICT);
+    assert.equal(readRow(w, input.requestId), null);
+  }
+});
+
+test('a refusal is not staged with a stale lease or by a stopped host', async (t) => {
+  const first = await storeWorld(t), staleLease = first.lease;
+  const w = await first.restart(), job = jobFor(1), input = unreserved('TEST-bootstrap-1');
+  for (const lease of [staleLease, null]) unchanged(w, () => refuse(w, job, input, { lease }), STOPPED);
+  w.stop(true);
+  unchanged(w, () => refuse(w, job, input), STOPPED);
+  w.stop(false);
+  assert.equal(readRow(w, input.requestId), null);
+});
+
+test('a saved bootstrap refusal replays after its begin hold is released and after another begin holds the job', async (t) => {
+  const w = await storeWorld(t), job = jobFor(1), { claim } = begin(w, job);
+  w.clock.time = NOW + RETENTION_MS / 2;
+  const input = unreserved('TEST-bootstrap-1'), change = { request: refusalRequest(input, heldIdentity(job)) }, answer = refuse(w, job, input, change);
+  const replays = () => assert.deepEqual([readRow(w, input.requestId).bodyBytes, refuse(w, job, input, change)], [answer.bodyBytes, answer]);
+  w.clock.time = job.expiresAt;
+  const next = reservation(w, job, 'TEST-begin-2');
+  w.answers.reservePreCapability(next);
+  assert.equal(answerColumns(w, 'TEST-begin-1').job_hold, 0);
+  replays();
+  w.answers.stageBeginAnswer(stageInput(w, job, next, claim));
+  assert.equal(answerColumns(w, 'TEST-begin-2').job_hold, 1);
+  replays();
+});
+
+test('a refused begin does not hold its job, and a corrected begin with a new request ID commits and holds it', async (t) => {
+  const w = await storeWorld(t), job = jobFor(1), refused = reservation(w, job, 'TEST-begin-1');
+  w.answers.reservePreCapability(refused);
+  const answer = refuse(w, job, refused, { expectedRevision: 1 });
+  assert.equal(begin(w, job, 'TEST-begin-2').staged.status, 200);
+  assert.deepEqual(tables(w).answers.map((row) => [row.requestId, row.outcome, row.job_hold]), [['TEST-begin-1', 'refusal', 0], ['TEST-begin-2', 'success', 1]]);
+  assert.deepEqual(refuse(w, job, refused, { expectedRevision: 1 }), answer, 'the refusal still replays by its own request ID');
+});
+
+test('a refusal stores the fixed text of each table code and refuses any other code or text', async (t) => {
+  const w = await storeWorld(t), job = jobFor(1);
+  assert.deepEqual(w.answers.REFUSAL_MESSAGES, MESSAGES);
+  assert.ok(Object.isFrozen(w.answers.REFUSAL_MESSAGES));
+  assert.throws(() => { w.answers.REFUSAL_MESSAGES.context_scope_invalid = 'TEST other text'; }, TypeError);
+  for (const code of Object.keys(MESSAGES)) {
+    const input = unreserved(`TEST-${code}`);
+    assert.deepEqual(refuse(w, job, input, { code, message: MESSAGES[code] }).bodyBytes, refusalBody(code));
+    assert.deepEqual(readRow(w, input.requestId).bodyBytes, refusalBody(code));
+  }
+  const input = unreserved('TEST-bootstrap-1');
+  for (const change of [{ message: 'TEST another text' }, { message: MESSAGES.peer_context_mismatch }, { code: 'seller_stopped', message: 'TEST stopped' },
+    { code: 'buyer_bundle_unauthenticated', message: 'TEST bundle' }]) unchanged(w, () => refuse(w, job, input, change), MESSAGE);
+  assert.equal(readRow(w, input.requestId), null);
+});
+
+test('a refusal re-staged by its own request ID at a full job cap replays its stored answer without a write', async (t) => {
+  const w = await storeWorld(t), job = jobFor(1), inputs = sixteen.map((n) => unreserved(`TEST-bootstrap-${n}`));
+  const answers = inputs.map((input) => refuse(w, job, input));
+  const before = tables(w);
+  assert.deepEqual(refuse(w, job, inputs[15]), answers[15]);
+  assert.deepEqual(tables(w), before);
+});
+
+test('the seventeenth unexpired refusal for a job, or for no job, is refused for capacity and changes nothing', async (t) => {
+  const w = await storeWorld(t), job = jobFor(1), noJob = { jobId: null, buyer: null };
+  for (const n of sixteen) {
+    refuse(w, job, unreserved(`TEST-job-${n}`));
+    refuse(w, noJob, unreserved(`TEST-none-${n}`));
+  }
+  unchanged(w, () => refuse(w, job, unreserved('TEST-job-16')), CAPACITY);
+  unchanged(w, () => refuse(w, noJob, unreserved('TEST-none-16')), CAPACITY);
+  assert.equal(refuse(w, jobFor(2), unreserved('TEST-other-job')).revision, 1, 'another job with room still stores its refusal');
+});
+
+test('a seller holds at most 4096 unexpired refusals across its jobs, those for no job included', async (t) => {
+  const w = await storeWorld(t), noJob = { jobId: null, buyer: null };
+  for (const n of sixteen) refuse(w, noJob, unreserved(`TEST-none-${n}`));
+  for (let n = 1; n <= 255; n++) {
+    const job = { jobId: jobOf(n), buyer: buyer.claim };
+    for (const k of sixteen) refuse(w, job, unreserved(`TEST-${n}-${k}`));
+  }
+  assert.equal(tables(w).answers.length, 4096);
+  unchanged(w, () => refuse(w, { jobId: jobOf(256), buyer: buyer.claim }, unreserved('TEST-256-0')), CAPACITY);
+});
+
+test('refusal rows past their retention no longer count against the job cap', async (t) => {
+  const w = await storeWorld(t), job = jobFor(1);
+  for (const n of sixteen) refuse(w, job, unreserved(`TEST-job-${n}`));
+  w.clock.time = NOW + RETENTION_MS;
+  assert.equal(refuse(w, job, unreserved('TEST-job-16')).revision, 1);
+  assert.equal(tables(w).answers.length, 17, 'the writer deletes nothing itself');
+});
+
+test('the release pass deletes the seller\'s expired refusals of every job and keeps unexpired refusals and held answers', async (t) => {
+  const w = await storeWorld(t), held = jobFor(1, { expiresAt: NOW + 3 * RETENTION_MS }), later = jobFor(4, { expiresAt: NOW + 3 * RETENTION_MS });
+  begin(w, held);
+  const heldRow = answerColumns(w, 'TEST-begin-1');
+  refuse(w, jobFor(2), unreserved('TEST-expired-2'));
+  refuse(w, jobFor(3), unreserved('TEST-expired-3'));
+  w.clock.time = NOW + 1;
+  refuse(w, jobFor(3), unreserved('TEST-live-3'));
+  w.clock.time = NOW + RETENTION_MS;
+  const input = reservation(w, later, 'TEST-begin-4');
+  w.answers.reservePreCapability(input);
+  assert.deepEqual(tables(w).answers.map((row) => row.requestId), ['TEST-begin-1', 'TEST-begin-4', 'TEST-live-3'], 'a begin reservation runs the pass');
+  assert.deepEqual(answerColumns(w, 'TEST-begin-1'), heldRow);
+  unchanged(w, () => complete(w, { requestId: 'TEST-expired-2', expectedRevision: 1 }), CONFLICT);
+  const claim = beginSession(w, later);
+  w.clock.time = NOW + RETENTION_MS + 1;
+  w.answers.stageBeginAnswer(stageInput(w, later, input, claim));
+  assert.deepEqual(tables(w).answers.map((row) => row.requestId), ['TEST-begin-1', 'TEST-begin-4'], 'a begin stage runs the pass');
+});
+
+test('the release pass deletes reserved rows of every route older than the retention and keeps staged rows of the same age', async (t) => {
+  const w = await storeWorld(t), job = jobFor(1, { expiresAt: NOW + 3 * RETENTION_MS });
+  begin(w, job);
+  begin(w, jobFor(2), 'TEST-begin-2');
+  complete(w, { requestId: 'TEST-begin-2' });
+  w.answers.reservePreCapability(reservation(w, jobFor(3), 'TEST-begin-3'));
+  const identity = reservation(w, job, 'TEST-identity-1', IDENTITY);
+  w.answers.reservePreCapability(identity);
+  w.clock.time = NOW + 1;
+  w.answers.reservePreCapability(reservation(w, job, 'TEST-bootstrap-1', BOOTSTRAP));
+  w.clock.time = NOW + RETENTION_MS;
+  assert.equal(w.answers.reservePreCapability(identity).state, 'reserved', 'the same request ID reserves again');
+  assert.deepEqual(tables(w).answers.map((row) => [row.requestId, row.state, row.reserved_at]), [['TEST-begin-1', 'answer-pending', NOW],
+    ['TEST-begin-2', 'completed', NOW], ['TEST-bootstrap-1', 'reserved', NOW + 1], ['TEST-identity-1', 'reserved', NOW + RETENTION_MS]]);
 });
