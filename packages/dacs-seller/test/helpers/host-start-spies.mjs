@@ -1,5 +1,5 @@
 // Spies for the seller host's start, served by host-start-spies-hook.mjs to a spied copy of src/host.mjs. The copy's ownership
-// controller, stages, state lock, durable syncs, discovery publisher, HTTP servers and connection tracker come from here: each records what the host did
+// controller, stages, state lock, durable syncs, discovery publisher, HTTP servers, connection tracker and startup abort watcher come from here: each records what the host did
 // with it, in order, and a test can make one step fail. Unshipped, like the guard hook.
 import { register } from 'node:module';
 import { createServer as createRealHttpServer } from 'node:http';
@@ -11,6 +11,7 @@ import { DURABLE_SYNC as REAL_SYNC } from '../../src/devnet-demo/durable-file.mj
 import { acquireSellerStateLock as acquireRealLock } from '../../src/devnet-demo/seller-state-lock.mjs';
 import { createDiscoveryPublisher as createRealPublisher } from '../../src/discovery-document.mjs';
 import { trackConnections as trackRealConnections } from '../../src/host-connections.mjs';
+import { watchStartupAbort as watchRealStartupAbort } from '../../src/host-startup-abort.mjs';
 export { hostStartUnsettled } from '../../src/dacs/host-ownership.mjs';
 export { receiptFeeCeilingsConfig } from '../../src/dacs/seller-agent.mjs';
 
@@ -25,19 +26,24 @@ export const events = [];
  * What the spied host made, in order: its state-lock handles, discovery publishers, HTTP servers and lease signals, the
  * `serve()` outcomes the publisher spy started, the real store closers a `storeClose` fault kept from running, the leases its
  * controllers gave out, 'open' and 'close' for each opening and close() of its stages, each input of its seller agent and
- * each agent made from it, its ownership controllers, each trackConnections call (see `trackConnections` below), and each lease the
- * host's phases extended (`hostLeases`: with its signals, stop check and local admission hook).
+ * each agent made from it, its ownership controllers, each trackConnections call (see `trackConnections` below), each lease the
+ * host's phases extended (`hostLeases`: with its signals, stop check and local admission hook), and the name of each awaited
+ * startup step as the host starts it (`steps`).
  */
 export const records = { locks: [], publishers: [], servers: [], signals: [], serves: [], unclosedStores: [], leases: [], stages: [], agentInputs: [], agents: [],
-  ownerships: [], connections: [], hostLeases: [] };
+  ownerships: [], connections: [], hostLeases: [], steps: [] };
 /**
  * Faults a test sets. `beforeSync(path)`, awaited before each directory sync, fails that sync by throwing. `storeClose` is the
  * error the adopted store's closer rejects with, its real close left unrun. `artifactDrain` is the error the host's artifact
  * drain rejects with. `discoverySigning()`, when set, is called as the publisher's read-only signer is asked for: the signer
  * then never answers, and the spy starts one `serve()` on each publisher as it is made. `beforeLockRelease()`, when set, is
- * called synchronously just before the controller releases the state lock.
+ * called synchronously just before the controller releases the state lock. `holdStep(name)`, when set, may return a promise that the
+ * startup step `name` also waits for: its own work runs at once, and the host sees its result only once both settled.
+ * `afterStep(name)`, when set, is called once step `name` resolved and before the host's code after it runs. `holdListen` is a
+ * promise each server's listen() waits for before it really listens.
  */
-export const faults = { beforeSync: null, storeClose: null, artifactDrain: null, discoverySigning: null, beforeLockRelease: null };
+export const faults = { beforeSync: null, storeClose: null, artifactDrain: null, discoverySigning: null, beforeLockRelease: null, holdStep: null, afterStep: null,
+  holdListen: null };
 
 // Kept across resetSpies(): what a failed cleanup left open, which releaseRetainedState() ends.
 const RETAINED = new Set(['locks', 'unclosedStores']);
@@ -127,9 +133,27 @@ export function createDiscoveryPublisher(options) {
 const recorded = (server) => {
   records.servers.push(server);
   const listen = server.listen;
-  server.listen = function recordedListen(...args) { events.push('listen'); return listen.apply(this, args); };
+  server.listen = function recordedListen(...args) {
+    events.push('listen');
+    const hold = faults.holdListen;
+    if (hold === null) return listen.apply(this, args);
+    hold.then(() => listen.apply(this, args));
+    return this;
+  };
   return server;
 };
+
+/** The real startup abort watcher, recorded; each step's name is pushed onto `records.steps` and passes `faults.holdStep` and `faults.afterStep`. */
+export function watchStartupAbort(options) {
+  const real = watchRealStartupAbort(options);
+  const step = (name, promise, own) => {
+    records.steps.push(name);
+    const hold = faults.holdStep?.(name);
+    const held = hold === undefined ? promise : Promise.all([promise, hold]).then(([value]) => value);
+    return real.step(name, held, own).then((value) => { faults.afterStep?.(name); return value; });
+  };
+  return Object.freeze({ ...real, step });
+}
 /** node:http's createServer, the server recorded and its listen() calls recorded. */
 export const createHttpServer = (...args) => recorded(createRealHttpServer(...args));
 /** node:https's createServer, the server recorded and its listen() calls recorded. */
