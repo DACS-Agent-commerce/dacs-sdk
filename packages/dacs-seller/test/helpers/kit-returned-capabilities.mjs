@@ -70,7 +70,7 @@ import { createPlannedAgreementReader } from '../../src/dacs/seller-planned-agre
 import { createPurchaseCapacity } from '../../src/dacs/seller-purchase-capacity.mjs';
 import { createLiveAttemptGate, createReservationAccounting } from '../../src/dacs/seller-reservation-accounting.mjs';
 import { createSellerTransportStore, sellerStoreInternals } from '../../src/dacs/seller-transport-auth.mjs';
-import { copyDelegatedKey, openDelegatedCustody, sellerDelegatedKeyInternals, sellerDelegatedKeyProbe } from '../../src/dacs/seller-delegated-keys.mjs';
+import { copyDelegatedKey, openDelegatedCustody, sellerDelegatedKeyInternals, sellerDelegatedKeyProbe, sellerSessionStore } from '../../src/dacs/seller-delegated-keys.mjs';
 import { openWireRequest, wireAuthenticator } from '../../src/dacs/seller-wire-requests.mjs';
 import { createOperatorBuyerAccess } from '../../src/devnet-demo/buyer-access.mjs';
 import { currentAuthorizationFor, lateSellerCreatePass } from '../../src/devnet-demo/create-pass.mjs';
@@ -132,6 +132,10 @@ export function capabilityBuilders(t) {
   const signer = { claim: seller.claim, sign: seller.signBytes };
   const directory = () => privateDirectory(t);
   const onClose = (value) => { t.after(() => value.close?.()); return value; };
+  const delegatedStore = () => onClose(createSellerTransportStore({ path: join(directory(), 'transport.sqlite'), delegatedKeys: true }));
+  const delegatedCustody = (store = delegatedStore()) => openDelegatedCustody({
+    store, lockHeld: () => true, stopped: () => false,
+    closing: () => false, now: () => 0, encryptionKey: new Uint8Array(32), seller: seller.claim, listingPin: { listingId: 'TEST-returned', version: 1, contentHash: '0'.repeat(64) } });
   return [
     ['src/devnet-demo/agreement-context.mjs#createDevnetDemoAgreementContextProvider', (w) => w.provider],
     ['src/devnet-demo/seller-wallet-session.mjs#createSellerWalletSession', (w) => w.session.port],
@@ -211,15 +215,12 @@ export function capabilityBuilders(t) {
     ['src/dacs/seller-reservation-accounting.mjs#createLiveAttemptGate', (w) => createLiveAttemptGate({ accounting: w.context.store.reservationAccounting, now: () => 0 })],
     ['src/dacs/seller-transport-auth.mjs#createSellerTransportStore', (w) => w.context.store],
     ['src/dacs/seller-transport-auth.mjs#sellerStoreInternals', (w) => sellerStoreInternals(w.context.store)],
-    ['src/dacs/seller-delegated-keys.mjs#openDelegatedCustody', () => openDelegatedCustody({
-      store: onClose(createSellerTransportStore({ path: join(directory(), 'transport.sqlite'), delegatedKeys: true })), lockHeld: () => true, stopped: () => false,
-      closing: () => false, now: () => 0, encryptionKey: new Uint8Array(32), seller: seller.claim, listingPin: { listingId: 'TEST-returned', version: 1, contentHash: '0'.repeat(64) } })],
+    ['src/dacs/seller-delegated-keys.mjs#openDelegatedCustody', () => delegatedCustody()],
     ['src/dacs/seller-delegated-keys.mjs#sellerDelegatedKeyInternals', () => {
-      const store = onClose(createSellerTransportStore({ path: join(directory(), 'transport.sqlite'), delegatedKeys: true }));
-      const { hostLease } = openDelegatedCustody({ store, lockHeld: () => true, stopped: () => false, closing: () => false, now: () => 0, encryptionKey: new Uint8Array(32),
-        seller: seller.claim, listingPin: { listingId: 'TEST-returned', version: 1, contentHash: '0'.repeat(64) } });
-      return sellerDelegatedKeyInternals(store, hostLease);
+      const store = delegatedStore();
+      return sellerDelegatedKeyInternals(store, delegatedCustody(store).hostLease);
     }],
+    ['src/dacs/seller-delegated-keys.mjs#sellerSessionStore', () => sellerSessionStore(delegatedCustody().internals)],
     ['src/dacs/seller-delegated-keys.mjs#copyDelegatedKey', () => copyDelegatedKey({ encryptionKey: new Uint8Array(32) })],
     ['src/dacs/seller-delegated-keys.mjs#sellerDelegatedKeyProbe', () => sellerDelegatedKeyProbe({})],
     ['src/dacs/seller-purchase-capacity.mjs#createPurchaseCapacity', () => {

@@ -510,9 +510,11 @@ export function createSellerTransportStore({ path, maxRecords = 10000, maxJobs =
     },
     limits: { maxChallenges, maxContextRecords, maxPerHour: maxStartsPerHour, maxPerBuyerPerHour: maxStartsPerBuyerPerHour, maxStartsPerHour, maxStartsPerBuyerPerHour } });
   // The routes hold a whole request; the ledger keeps its job and buyer. Without a delegation to check
-  // (this store's own callers), the final liveness check is a no-op: the context route passes its own.
+  // (this store's own callers), the final liveness check is a no-op: the context route passes its own. `onIssueWithin` goes to the
+  // ledger unchanged, to run inside its issue transaction.
   const challenges = Object.freeze({ ...ledger,
-    issue: (request, challengeScopeHash, authorization = NO_DELEGATION) => ledger.issue({ jobId: request?.jobId, buyer: request?.buyer }, challengeScopeHash, authorization) });
+    issue: (request, challengeScopeHash, authorization = NO_DELEGATION, onIssueWithin) => ledger.issue({ jobId: request?.jobId, buyer: request?.buyer },
+      challengeScopeHash, authorization, onIssueWithin) });
   // Profiles retain purchase identity without holding an execution slot.
   const retainedJobs = () => ledgerJobs('jobs');
   const reservationAccounting = createReservationAccounting({
