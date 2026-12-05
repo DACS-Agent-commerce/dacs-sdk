@@ -59,6 +59,10 @@ function signedBy(wallet, transaction) {
 
 let buyer = null;
 
+// The buyer's clock: the real time plus the offset advanceClock moved it by, so it can keep time with a seller whose clock a test
+// moved forward.
+const now = () => Date.now() + (buyer?.clockOffsetMs ?? 0);
+
 // One request to the seller's listener with the public Host: `{ status, bytes, header }`, the body at most MAX_REPLY_BYTES. Its
 // socket is opened by host and port alone, the destination form the loader's network trap admits.
 const toSeller = (method, path, { text, header } = {}) => new Promise((resolve, reject) => {
@@ -88,7 +92,7 @@ async function buyerSession({ findByJobId, readCommitmentReceipt }) {
     claim: () => buyer.wallet.claim, listings: { isRegistered: (claim) => claim === sellerClaim }, purchases: { findByJobId },
     participantImplementations: { entriesFor: (claim) => enrollment.entriesFor(claim) } });
   const binding = await wire.bindTp1Profile({ record: RECORD, local: owner.currentLocal(), readAuthority });
-  const endpointProof = await wire.verifyEndpointProof(discovery, { listing: verifiedListing, binding, local: owner.currentLocal(), now: Date.now(), readListingEligibility,
+  const endpointProof = await wire.verifyEndpointProof(discovery, { listing: verifiedListing, binding, local: owner.currentLocal(), now: now(), readListingEligibility,
     ...(readCommitmentReceipt === null ? {} : { readCommitmentReceipt }) });
   return { binding, endpointProof };
 }
@@ -110,17 +114,21 @@ const receiptReaderOn = (chainIdentity) => Object.defineProperty(async ({ record
 function signRequest(path, job, body, { session = buyer.session, evidence = {} } = {}) {
   return wire.signWireRequest({ signer: { claim: buyer.wallet.claim, sign: buyer.wallet.sign }, binding: session.binding, local: buyer.owner.currentLocal(),
     endpointProof: session.endpointProof, publicEndpoint: buyer.verifiedListing.publicEndpoint, path, jobId: job.jobId, text: JSON.stringify(body), seller: buyer.sellerClaim,
-    job: { listingPin: buyer.verifiedListing.listingPin, agreementHash: job.agreementHash, profile: session.binding.profile }, ...evidence, delegation: null, now: Date.now(),
+    job: { listingPin: buyer.verifiedListing.listingPin, agreementHash: job.agreementHash, profile: session.binding.profile }, ...evidence, delegation: null, now: now(),
     lifetimeMs: REQUEST_LIFETIME_MS });
 }
 
-// Signs and posts `body`, then verifies the seller's signed answer over its exact bytes: `{ status, body }`.
-async function post(path, job, body, options) {
-  const { payload, header } = await signRequest(path, job, body, options);
-  const reply = await toSeller('POST', path, { text: JSON.stringify(body), header });
-  await wire.verifyWireResponse(payload, { header: reply.header, status: reply.status, body: reply.bytes, now: Date.now(), binding: buyer.session.binding, local: buyer.owner.currentLocal() });
-  return { status: reply.status, body: JSON.parse(reply.bytes.toString('utf8')) };
+// Posts `text` under the signed request `{ payload, header }`, then verifies the seller's signed answer over its exact bytes at the
+// buyer's time: `{ status, body, expiresAt }`, with the expiry the seller signed into its answer.
+async function deliver(path, { payload, header }, text) {
+  const reply = await toSeller('POST', path, { text, header });
+  await wire.verifyWireResponse(payload, { header: reply.header, status: reply.status, body: reply.bytes, now: now(), binding: buyer.session.binding, local: buyer.owner.currentLocal() });
+  const answered = JSON.parse(Buffer.from(reply.header, 'base64url').toString('utf8')).payload;
+  return { status: reply.status, body: JSON.parse(reply.bytes.toString('utf8')), expiresAt: answered.expiresAt };
 }
+
+// Signs and posts `body` (deliver).
+const post = async (path, job, body, options) => deliver(path, await signRequest(path, job, body, options), JSON.stringify(body));
 
 const refused = (step, answer) => new BuyerRefusal(`TEST-buyer:${step}`, `${answer.status} ${JSON.stringify(answer.body)}`);
 
@@ -142,8 +150,8 @@ async function open({ rpcUrl, listenerUrl, publicOrigin, sellerClaim, listing, b
   const chain = createDemosSr2Adapter({ rpcUrl, journal: createInMemoryDemosSr2Journal(), fetchImpl: readOwner.fetchImpl, identityRecord: RECORD,
     observeIdentity: async ({ signal }) => (await observer.observe({ signal })).chainIdentity });
   const enrollment = openVerifiedEnrollmentReader({ endpoint: rpcUrl, transportAuthority: SELLER_TRANSPORT_AUTHORITY, fetchImpl: globalThis.fetch, claim: sellerClaim,
-    listingPin: pin, trustedNode: { chainIdentity: RECORD.chainIdentity, publicKey: attestationKey }, clock: { now: () => Date.now() } });
-  buyer = { wallet, owner, readOwner, chain, enrollment, sellerClaim, rpcUrl, listenerUrl, publicHost: new URL(publicOrigin).host, jobs: new Map() };
+    listingPin: pin, trustedNode: { chainIdentity: RECORD.chainIdentity, publicKey: attestationKey }, clock: { now } });
+  buyer = { wallet, owner, readOwner, chain, enrollment, sellerClaim, rpcUrl, listenerUrl, publicHost: new URL(publicOrigin).host, jobs: new Map(), clockOffsetMs: 0 };
   // The Listing's eligibility comes from the signed Listing the node holds, authenticated by its finality readback.
   const held = await chain.read(logicalListingAddress(listing), { expectedWriter: sellerClaim, expectedArtifactKind: 'Listing' });
   if (held.status !== 'present' || core.canonicalize(held.artifact) !== core.canonicalize(listing)) throw new BuyerRefusal('TEST-buyer:listing-readback', held.status);
@@ -151,16 +159,37 @@ async function open({ rpcUrl, listenerUrl, publicOrigin, sellerClaim, listing, b
   const readListingEligibility = () => ({ ...verifiedListing, pricingKind: signedListing.pricing.kind, negotiation: 'negotiate-fixed-price', commitPhase: wire.TP1_COMMIT_PHASE,
     rail: 'pay-dem', delivery: wire.TP1_CAPABILITIES.delivery, service: { kind: 'fixed-text' }, output: wire.TP1_CAPABILITIES.output, buyerRequestInput: false,
     notBefore: signedListing.validity.notBefore, expiresAt: signedListing.validity.notAfter });
-  const served = await toSeller('GET', wire.DACS_SELLER_DISCOVERY_PATH);
-  if (served.status !== 200) throw new BuyerRefusal('TEST-buyer:discovery', String(served.status));
+  const served = await servedDiscovery();
   Object.assign(buyer, { signedListing, verifiedListing, readListingEligibility, support: purchaseSupport(signedListing) });
-  const tampered = JSON.parse(served.bytes.toString('utf8'));
+  const tampered = JSON.parse(served.toString('utf8'));
   tampered.signature = `${tampered.signature.startsWith('A') ? 'B' : 'A'}${tampered.signature.slice(1)}`;
   buyer.discovery = Buffer.from(core.canonicalize(tampered));
-  const tamperedRefusal = await buyerSession({ findByJobId: ownPurchase, readCommitmentReceipt: receiptReaderOn(RECORD.chainIdentity) }).then(() => null, (error) => error.code ?? error.message);
-  buyer.discovery = served.bytes;
-  buyer.session = await buyerSession({ findByJobId: ownPurchase, readCommitmentReceipt: receiptReaderOn(RECORD.chainIdentity) });
+  const tamperedRefusal = await ownSession().then(() => null, (error) => error.code ?? error.message);
+  buyer.discovery = served;
+  buyer.session = await ownSession();
   return { claim: wallet.claim, address: wallet.address, discoveredSeller: buyer.session.endpointProof.payload.seller, tamperedRefusal };
+}
+
+// The discovery document the seller's listener serves now, as its exact bytes.
+async function servedDiscovery() {
+  const served = await toSeller('GET', wire.DACS_SELLER_DISCOVERY_PATH);
+  if (served.status !== 200) throw new BuyerRefusal('TEST-buyer:discovery', String(served.status));
+  return served.bytes;
+}
+
+// The buyer's own session (buyerSession with its purchase rows and its receipt reader on the approved chain).
+const ownSession = () => buyerSession({ findByJobId: ownPurchase, readCommitmentReceipt: receiptReaderOn(RECORD.chainIdentity) });
+
+/**
+ * Moves the buyer's clock forward by `ms` (a positive whole number), then verifies the discovery document the seller serves now
+ * at that time; the endpoint proof every later request is signed under is this one. Resolves `{ offsetMs, discoveredSeller }`.
+ */
+async function advanceClock({ ms }) {
+  if (!Number.isSafeInteger(ms) || ms <= 0) throw new BuyerRefusal('TEST-buyer:clock', String(ms));
+  buyer.clockOffsetMs += ms;
+  buyer.discovery = await servedDiscovery();
+  buyer.session = await ownSession();
+  return { offsetMs: buyer.clockOffsetMs, discoveredSeller: buyer.session.endpointProof.payload.seller };
 }
 
 // The buyer's presentation for the seller's challenge `nonce`, signed over its identity hash.
@@ -181,7 +210,7 @@ function agreementTransportBinding(endpoint) {
 function agreementCreate(agreement) {
   const { address } = buyer.wallet, logicalAddress = core.fixedPriceAgreementLogicalAddress(agreement.jobId), programName = core.logicalToStorageProgramName(logicalAddress);
   const transaction = buildStorageProgramCreatePayload({ from: address, storageAddress: deriveStorageAddress(address, programName, AGREEMENT_NONCE), programName, logicalAddress,
-    signedListing: agreement, nonce: AGREEMENT_NONCE, timestamp: Date.now() });
+    signedListing: agreement, nonce: AGREEMENT_NONCE, timestamp: now() });
   Object.assign(transaction.content, { from_ed25519_address: address, network: RECORD.network, chainIdentity: RECORD.chainIdentity });
   transaction.content.data[1].metadata = { logicalAddress, artifactKind: 'Agreement', contentHash: core.contentHash(agreement), envelopeHash: core.sha256Hex(core.canonicalize(agreement)),
     networkBinding: agreementTransportBinding(buyer.rpcUrl) };
@@ -198,11 +227,11 @@ async function agree({ jobId }) {
   buyer.jobs.set(jobId, job);
   const { support, wallet, sellerClaim, verifiedListing } = buyer;
   const scope = { source: AGREEMENT_CONTEXT_SOURCE, wallet: wallet.address, jobId, buyer: wallet.claim, seller: sellerClaim, listingPin: verifiedListing.listingPin, rail: { ...DEM_RAIL },
-    payee: support.payee, price: support.price, generatedAt: Date.now() };
+    payee: support.payee, price: support.price, generatedAt: now() };
   const contextPost = (path, body) => post(path, { jobId, agreementHash: core.sha256Hex(core.canonicalize(body.scope)) }, body);
   const issued = await contextPost(PATHS.contextChallenge, { scope });
   if (issued.status !== 200) throw refused('challenge', issued);
-  const bundle = presentation(issued.body.sessionNonce, Date.now());
+  const bundle = presentation(issued.body.sessionNonce, now());
   const context = await contextPost(PATHS.context, { scope: { ...scope, buyerBundleHash: core.identityBundleHash(bundle) }, buyerIdentityBundle: bundle });
   if (context.status !== 200) throw refused('context', context);
   const { input, scope: agreedScope } = context.body.value;
@@ -239,7 +268,7 @@ async function readCommitment({ jobId }) {
 function transfer({ jobId }) {
   const job = buyer.jobs.get(jobId), { address } = buyer.wallet, [{ payeeAddress }] = job.agreement.terms.payoutBindings;
   job.transfer = signedBy(buyer.wallet, { content: { type: 'native', from: address, from_ed25519_address: address, to: payeeAddress, amount: job.amountOs,
-    data: ['native', { nativeOperation: 'send', args: [payeeAddress, job.amountOs] }], nonce: TRANSFER_NONCE, timestamp: Date.now(),
+    data: ['native', { nativeOperation: 'send', args: [payeeAddress, job.amountOs] }], nonce: TRANSFER_NONCE, timestamp: now(),
     transaction_fee: { network_fee: 1, rpc_fee: 0, additional_fee: 0, rpc_address: null }, network: RECORD.network, chainIdentity: RECORD.chainIdentity },
   signature: null, hash: '', status: '', blockNumber: null });
   return job.transfer;
@@ -268,10 +297,20 @@ async function signingMutants({ jobId, commitment }) {
   return { signed, refusals };
 }
 
-/** Posts the payment request of `jobId` over `commitment`. Resolves the seller's `{ status, body }`. */
-function pay({ jobId, commitment }) {
+/**
+ * Signs the payment request of `jobId` over `commitment` with a new nonce, keeps it as the job's last for replayPayment, and posts
+ * it. Resolves the seller's `{ status, body, expiresAt }`.
+ */
+async function pay({ jobId, commitment }) {
   const job = buyer.jobs.get(jobId), { body, evidence } = paymentRequest(job, commitment);
-  return post(PATHS.payments, job, body, { evidence });
+  job.payment = { signed: await signRequest(PATHS.payments, job, body, { evidence }), text: JSON.stringify(body) };
+  return deliver(PATHS.payments, job.payment.signed, job.payment.text);
+}
+
+/** Posts the last payment request pay signed for `jobId` again: the same body under the same header. Resolves `{ status, body, expiresAt }`. */
+function replayPayment({ jobId }) {
+  const { payment } = buyer.jobs.get(jobId);
+  return deliver(PATHS.payments, payment.signed, payment.text);
 }
 
 /** Closes the buyer's connections; the child then leaves its IPC channel and exits. */
@@ -281,7 +320,7 @@ async function close() {
   return { closed: true };
 }
 
-const OPERATIONS = Object.freeze({ open, agree, commit, readCommitment, transfer, signingMutants, pay, close });
+const OPERATIONS = Object.freeze({ open, agree, commit, readCommitment, transfer, signingMutants, pay, replayPayment, advanceClock, close });
 
 process.on('message', async ({ id, operation, input }) => {
   try {
