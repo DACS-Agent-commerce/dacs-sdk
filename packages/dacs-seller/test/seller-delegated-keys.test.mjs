@@ -930,6 +930,14 @@ test('a mint whose request expiry is missing, null or not the stored delegation 
   assert.equal(readRow(w, 'TEST-identity-3').request.expiresAt, NOW + LIFETIME_MS);
 });
 
+test('a mint naming a stale or malformed identity row revision is refused before any write', async (t) => {
+  const w = await storeWorld(t), { input } = identityJob(w);
+  for (const expectedRevision of [0, 2]) unchanged(w, () => mint(w, { ...input, expectedRevision }), CONFLICT);
+  for (const expectedRevision of [-1, 1.5, '1', null]) unchanged(w, () => mint(w, { ...input, expectedRevision }), INVALID);
+  unchanged(w, () => mint(w, without(input, 'expectedRevision')), INVALID);
+  assert.equal(mint(w, input).generation, 1);
+});
+
 test('a mint scope with a member removed, null, malformed or changed, an extra member or an endpoint is refused before any write', async (t) => {
   const w = await storeWorld(t), { input } = identityJob(w), { scope } = input;
   const malformed = { buyer: 'TEST-not-a-claim', seller: 'TEST-not-a-claim', jobId: 'TEST-not-a-job', listingPin: 'TEST-pin', contextScopeHash: 'TEST-hash',
