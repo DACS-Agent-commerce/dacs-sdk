@@ -11,9 +11,11 @@ import { listingPin } from './purchase-protocol.mjs';
 import { scopeTermsProblem } from './seller-context-route.mjs';
 import { delegatedSessionRows } from './seller-delegated-keys.mjs';
 import { completeSessionAnswer } from './seller-session-answer.mjs';
-import { SELLER_CONTEXT_SCOPE_KEYS, sellerContextScopeHash } from './seller-transport-auth.mjs';
+import { SELLER_CONTEXT_SCOPE_KEYS, SellerTransportError, sellerContextScopeHash } from './seller-transport-auth.mjs';
 
 const { refuse: refuseUnsigned, exactKeys, isRequestId } = delegatedSessionRows;
+// The unsigned 503 for a store or session failure the buyer cannot act on; the failure stays on the error as its cause.
+const unavailable = (cause) => { throw new SellerTransportError('seller_session_unavailable', 503, cause === undefined ? undefined : { cause }); };
 const SESSION_BEGIN_PATH = '/dacs/v1/sessions/begin';
 // The begin proof's signing bytes: this text, then the canonical JSON of the proof payload.
 const BEGIN_PROOF_DOMAIN = 'dacs-session-begin:v1:';
@@ -81,8 +83,10 @@ function refusalBinding(path, requestBytes) {
   try {
     const { jobId, buyer } = REFUSAL_BINDINGS[path](admitRawJson(requestBytes));
     if (typeof jobId === 'string' && typeof buyer === 'string') return { jobId, buyer };
-  } catch { /* refused below */ }
-  return refuseUnsigned('seller_session_unavailable', 503);
+  } catch (cause) {
+    return unavailable(cause);
+  }
+  return unavailable();
 }
 
 /**
@@ -114,7 +118,7 @@ export function createDelegatedSessionRoutes({ listing, wire, store, internals, 
         message: store.REFUSAL_MESSAGES[code], expectedRevision: row.revision, lease: hostLease });
     } catch (error) {
       if (error?.code === 'seller_session_refusal_capacity') refuseUnsigned(error.code, 503);
-      refuseUnsigned('seller_session_unavailable', 503);
+      unavailable(error);
     }
     return complete(path, requestId, requestBytes);
   };
@@ -124,9 +128,9 @@ export function createDelegatedSessionRoutes({ listing, wire, store, internals, 
     try {
       store.reservePreCapability({ seller, jobId: scope.jobId, buyer: scope.buyer, requestId, route: SESSION_BEGIN_PATH, bodyHash: sha256Hex(rawBody),
         delegationHash: null, scope, scopeHash: buyerProof.payload.scopeHash, challengeScope, lease: hostLease });
-      return store.readAnswerRow({ seller, requestId, lease: hostLease }) ?? refuseUnsigned('seller_session_unavailable', 503);
+      return store.readAnswerRow({ seller, requestId, lease: hostLease }) ?? unavailable();
     } catch (error) {
-      return error?.code === 'seller_session_request_conflict' ? refuseUnsigned(error.code, 409) : refuseUnsigned('seller_session_unavailable', 503);
+      return error?.code === 'seller_session_request_conflict' ? refuseUnsigned(error.code, 409) : unavailable(error);
     }
   };
 
@@ -147,7 +151,7 @@ export function createDelegatedSessionRoutes({ listing, wire, store, internals, 
       ({ claim } = sessions.begin({ jobId: scope.jobId, buyer: scope.buyer, listingPin: scope.listingPin, expiresAt: scope.expiresAt }));
     } catch (error) {
       if (SESSION_SCOPE_REFUSALS.includes(error?.code)) return refuseAdmitted('seller_session_request_conflict');
-      refuseUnsigned('seller_session_unavailable', 503);
+      unavailable(error);
     }
     const request = sessionRequest(SESSION_BEGIN_PATH, requestId, bodyHash, { jobId: scope.jobId, buyer: scope.buyer, seller, listingPin: scope.listingPin,
       contextScopeHash: scope.contextScopeHash, expiresAt: scope.expiresAt });
@@ -156,7 +160,7 @@ export function createDelegatedSessionRoutes({ listing, wire, store, internals, 
       store.stageBeginAnswer({ seller, requestId, claim, request, expectedRevision: row.revision, lease: hostLease });
     } catch (error) {
       if (error?.code === 'seller_session_request_conflict') return refuseAdmitted(error.code);
-      refuseUnsigned('seller_session_unavailable', 503);
+      unavailable(error);
     }
     assertOpen(signal);
     return complete(SESSION_BEGIN_PATH, requestId, rawBody);

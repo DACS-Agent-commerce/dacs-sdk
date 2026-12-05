@@ -360,7 +360,7 @@ export function createSellerHttpHandler(agent, { authentication, bodyTimeoutMs =
       if (Buffer.byteLength(proofHeader) > DACS_SELLER_HTTP_LIMITS.maxHeaderLength) throw new SellerTransportError('seller_response_too_large', 503);
       write(res, status, { ...headers, [SESSION_ANSWER_HEADER]: proofHeader }, bodyBytes);
     } catch (error) {
-      const refusal = error instanceof SellerTransportError ? error : new SellerTransportError('seller_session_unavailable', 503);
+      const refusal = error instanceof SellerTransportError ? error : new SellerTransportError('seller_session_unavailable', 503, { cause: error });
       await send(res, refusal.status, { error: refusal.code, message: refusal.message }, null);
     } finally {
       res.off('close', abortOnClose);
