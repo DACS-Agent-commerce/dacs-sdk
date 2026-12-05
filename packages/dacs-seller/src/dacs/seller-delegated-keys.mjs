@@ -6,10 +6,11 @@
 // Nothing here retires or deletes a key: with no authenticated proof that a purchase is over, the sweep keeps every key and
 // records one report per job saying so.
 // Over that custody's handle, `sellerSessionStore` keeps the session routes' request-ID answer rows, the begin row that holds a
-// job, the single use of each bootstrap challenge nonce, and a bounded number of short-lived refusal rows.
+// job, the single use of each bootstrap challenge nonce, and a bounded number of short-lived refusal rows. `sellerCapabilityStore`
+// mints the identity route's capability, gates each delegated command with it, and binds its Agreement.
 import { createCipheriv, createDecipheriv, createPrivateKey, createPublicKey, randomBytes, sign } from 'node:crypto';
 import { canonicalize, isCanonicalJobId, sha256Hex } from '@kynesyslabs/dacs';
-import { DACS_SELLER_HTTP_LIMITS, isWirePayload, wireEnvelopeSigningBytes } from '@kynesyslabs/dacs/wire';
+import { DACS_SELLER_HTTP_LIMITS, DACS_SELLER_HTTP_PATHS, isWirePayload, wireEnvelopeSigningBytes } from '@kynesyslabs/dacs/wire';
 import { assertKitOperationAdmitted } from '../kit-operation-guard.mjs';
 import { addressForClaim, claimForAddress, decodeSignature } from './demos-claims.mjs';
 import { deepFreeze } from './seller-challenge-ledger.mjs';
@@ -294,9 +295,28 @@ const REFUSAL_MESSAGES = Object.freeze({
   peer_context_mismatch: 'The identity was not presented by the session buyer.',
   seller_session_request_conflict: 'The request conflicts with an earlier request.',
 });
-// The request-ID answer rows of the three session routes, the begin row that holds its job (the partial unique index), and the one
-// use of each bootstrap challenge nonce. `reserved_at` dates a row's creation; `delegation_expires_at` is the verified delegation's
-// expiry. A refusal row may have no job or buyer and has no scopes; it alone has `refusal_expires_at`.
+/**
+ * The nine Base paths a delegated capability may call: the seven command routes and the two context routes. The commitment
+ * signature route is not delegated. A capability's `allowedRoutes` come only from this frozen array.
+ */
+export const DELEGATED_COMMAND_ROUTES = Object.freeze(['proposals', 'state', 'commitments', 'payments', 'bundleRequest', 'bundleCountersignature',
+  'bundleBuyerCopy', 'contextChallenge', 'context'].map((name) => DACS_SELLER_HTTP_PATHS[name]));
+const CAPABILITY_LABEL = 'seller-session-capability';
+// A capability is a bearer of 32 random bytes as unpadded base64url.
+const BEARER_BYTES = 32;
+const BEARER = /^[A-Za-z0-9_-]{43}$/;
+// The largest identity presentation kept: half the 64 KiB request bound, so the context body that carries it still fits.
+const MAX_PRESENTATION_BYTES = 32 * 1024;
+const MAX_ENDPOINT_LENGTH = 2048;
+const MINT_KEYS = ['store', 'jobId', 'nonce', 'presentationHash', 'presentationBytes', 'scope', 'verifiedEndpoint', 'requestId', 'request', 'expectedRevision', 'lease'];
+const MINT_SCOPE_KEYS = ['buyer', 'seller', 'jobId', 'listingPin', 'contextScopeHash', 'allowedRoutes', 'expiresAt'];
+const GATE_KEYS = ['capability', 'delegation', 'requestId', 'route', 'bodyHash', 'now', 'lease'];
+const BIND_KEYS = ['jobId', 'capabilityDigest', 'agreementHash', 'expectedGeneration', 'lease'];
+const STRICT_UTF8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+// The request-ID answer rows of the three session routes, the begin row that holds its job (the partial unique index), the one
+// use of each bootstrap challenge nonce, and the one capability minted from it. `reserved_at` dates a row's creation;
+// `delegation_expires_at` is the verified delegation's expiry. A refusal row may have no job or buyer and has no scopes; it alone
+// has `refusal_expires_at`. An identity answer keeps no body: its capability row, named by job and nonce, holds it sealed.
 const SESSION_STORE_TABLES = `CREATE TABLE IF NOT EXISTS seller_delegated_answers (seller TEXT NOT NULL, requestId TEXT NOT NULL, jobId TEXT, buyer TEXT,
     route TEXT NOT NULL, bodyHash TEXT NOT NULL, delegationHash TEXT, delegation_expires_at INTEGER, scope TEXT, scopeHash TEXT, challengeScope TEXT,
     scope_expires_at INTEGER CHECK (scope_expires_at IS NULL OR (typeof(scope_expires_at) = 'integer' AND scope_expires_at > 0)), reserved_at INTEGER NOT NULL,
@@ -310,7 +330,17 @@ const SESSION_STORE_TABLES = `CREATE TABLE IF NOT EXISTS seller_delegated_answer
     WHERE route = '${ROUTES.begin}' AND job_hold = 1;
   CREATE TABLE IF NOT EXISTS seller_delegated_challenge_use (jobId TEXT NOT NULL, nonce TEXT NOT NULL, seller TEXT NOT NULL, buyer TEXT NOT NULL, claim TEXT NOT NULL,
     contextScopeHash TEXT NOT NULL, nonceExpiresAt INTEGER NOT NULL, bootstrapRequestId TEXT NOT NULL, state TEXT NOT NULL CHECK (state IN ('issued', 'consumed')),
-    consumedBy TEXT, revision INTEGER NOT NULL CHECK (revision >= 1), PRIMARY KEY (jobId, nonce));`;
+    consumedBy TEXT, revision INTEGER NOT NULL CHECK (revision >= 1), PRIMARY KEY (jobId, nonce));
+  CREATE TABLE IF NOT EXISTS seller_delegated_capabilities (capabilityDigest TEXT PRIMARY KEY, jobId TEXT NOT NULL, nonce TEXT NOT NULL,
+    generation INTEGER NOT NULL CHECK (generation >= 1), expiresAt INTEGER NOT NULL, endpoint TEXT NOT NULL, agreementHash TEXT, presentationBytes BLOB NOT NULL,
+    sealedCiphertext BLOB NOT NULL, sealedNonce BLOB NOT NULL, delegationHash TEXT NOT NULL, delegation_expires_at INTEGER NOT NULL, scope TEXT NOT NULL,
+    revision INTEGER NOT NULL CHECK (revision >= 1), UNIQUE (jobId, nonce));`;
+// An answer row; an identity row also carries its capability's generation, expiry and sealed answer.
+const ANSWER_ROW_SQL = `SELECT a.*, c.generation AS capability_generation, c.expiresAt AS capability_expires_at, c.sealedCiphertext, c.sealedNonce
+  FROM seller_delegated_answers a LEFT JOIN seller_delegated_capabilities c ON a.route = '${ROUTES.identity}' AND c.jobId = a.jobId AND c.nonce = a.nonce
+  WHERE a.seller = ? AND a.requestId = ?`;
+const HOLDING_BEGIN_SQL = `SELECT * FROM seller_delegated_answers WHERE seller = ? AND jobId = ? AND route = '${ROUTES.begin}' AND job_hold = 1`;
+const USE_ROW_SQL = 'SELECT * FROM seller_delegated_challenge_use WHERE jobId = ? AND nonce = ?';
 
 const conflict = () => refuse('seller_session_request_conflict', 409);
 const isHash = (value) => typeof value === 'string' && HASH.test(value);
@@ -324,14 +354,25 @@ const storedJson = (text) => {
   return rowInvalid();
 };
 
-// The fifteen-member request a writer stores for `row`, each member from what the row recorded when it was reserved and staged, or
-// null for a route whose answer this store does not write.
+const liveClaim = (session, claim) => session?.status === 'live' && session.claim === claim;
+const delegatedDigest = (bytes) => (bytes instanceof Uint8Array ? sha256Hex(bytes) : requestInvalid());
+// The digest of a wallet delegation `{ payload, signature }`, canonical, with its hex or base64url signature as unpadded base64url.
+function delegationDigest(delegation) {
+  if (!exactKeys(delegation, ['payload', 'signature']) || !isPlainObject(delegation.payload) || typeof delegation.signature !== 'string') requestInvalid();
+  let signature = null;
+  try { signature = decodeSignature(delegation.signature).toString('base64url'); } catch { requestInvalid(); }
+  return delegatedDigest(Buffer.from(canonicalText({ payload: delegation.payload, signature }), 'utf8'));
+}
+
+// The fifteen-member request a writer stores for `row`, each member from what the row recorded when it was reserved and staged; an
+// identity row's expiry and generation are its capability's.
 function derivedRequest(row) {
-  const tail = row.route === ROUTES.begin ? { nonce: null, expiresAt: row.scope_expires_at }
-    : row.route === ROUTES.bootstrap ? { nonce: row.nonce, expiresAt: Math.min(row.nonce_expires_at, row.delegation_expires_at) } : null;
-  return tail === null ? null : { requestId: row.requestId, method: 'POST', path: row.route, route: row.route, bodyHash: row.bodyHash, wireBodyHash: null,
+  const tail = row.route === ROUTES.begin ? { nonce: null, expiresAt: row.scope_expires_at, generation: null }
+    : row.route === ROUTES.bootstrap ? { nonce: row.nonce, expiresAt: Math.min(row.nonce_expires_at, row.delegation_expires_at), generation: null }
+      : { nonce: row.nonce, expiresAt: row.capability_expires_at, generation: row.capability_generation };
+  return { requestId: row.requestId, method: 'POST', path: row.route, route: row.route, bodyHash: row.bodyHash, wireBodyHash: null,
     jobId: row.jobId, buyer: row.buyer, seller: row.seller, listingPin: storedJson(row.challengeScope).listingPin, contextScopeHash: storedJson(row.scope).contextScopeHash,
-    agreementHash: null, ...tail, generation: null };
+    agreementHash: null, ...tail };
 }
 const noIdentity = (request) => IDENTITY_KEYS.every((key) => request[key] === null);
 // True unless `request` has the refusal form for `binding`'s request ID, route and body hash: the fifteen members, the unused ones
@@ -364,6 +405,20 @@ function answerView(row) {
     bodyBytes: staged ? Buffer.from(row.bodyBytes) : null, request: request === null ? null : deepFreeze(request), revision: row.revision, proofHeader: row.proofHeader });
 }
 
+const capabilityMeta = (jobId) => ({ label: CAPABILITY_LABEL, jobId, version: FORMAT_VERSION });
+// The opened answer of a staged identity row read with its capability, which the caller zero-fills, or null for any other row;
+// `seller_session_row_invalid` when the sealed answer is missing or does not open.
+function openedIdentityBody(open, row) {
+  if (row?.route !== ROUTES.identity || row.outcome !== 'success') return null;
+  if (!(row.sealedCiphertext instanceof Uint8Array) || !(row.sealedNonce instanceof Uint8Array)) rowInvalid();
+  return open({ ciphertext: row.sealedCiphertext, nonce: row.sealedNonce }, capabilityMeta(row.jobId));
+}
+// The answer view of a row read with ANSWER_ROW_SQL: an identity answer is opened, copied into the view, and its opened buffer zeroed.
+function sealedAnswerView(open, row) {
+  const opened = openedIdentityBody(open, row);
+  try { return answerView(opened === null ? row : { ...row, bodyBytes: opened }); } finally { opened?.fill(0); }
+}
+
 /**
  * The session routes' store over `internals`, the handle `openDelegatedCustody` returns; it registers its tables when made. Each
  * entry takes one closed argument object and refuses with a SellerTransportError of fixed code and no cause, before any write:
@@ -375,7 +430,9 @@ function answerView(row) {
  *   A different begin ID for a job whose begin row holds it is refused; a held begin is released once its `scope.expiresAt` passes.
  *   Like `stageBeginAnswer`, it first deletes the seller's expired refusal rows and its reserved rows older than 600 s.
  * - `readAnswerRow({ seller, requestId, lease })`: null or the frozen
- *   `{ requestId, route, bodyHash, state, outcome, status, bodyBytes, request, revision, proofHeader }`.
+ *   `{ requestId, route, bodyHash, state, outcome, status, bodyBytes, request, revision, proofHeader }`. An identity answer is held
+ *   sealed with its capability; this read and `completeAnswerRow` return an opened copy, and a sealed answer that does not open
+ *   throws `seller_session_row_invalid`.
  * - `completeAnswerRow({ tx, seller, requestId, expectedRevision, proofHeader, lease })`, inside the handle's transaction: completes an
  *   answer-pending row at that revision and returns `{ status, bodyBytes, proofHeader }`; a completed row returns its stored triple.
  * - `stageBeginAnswer({ seller, requestId, claim, request, expectedRevision, lease })`: stages the begin answer `{ claim, request }` for
@@ -401,10 +458,10 @@ function answerView(row) {
  * - `delegationDigest({ payload, signature })`: the digest of the canonical delegation with its signature as unpadded base64url.
  */
 export function sellerSessionStore(internals) {
-  const { db, transaction, registerSchema, assertLease, now, readSession } = internals;
+  const { db, transaction, registerSchema, assertLease, now, readSession, open } = internals;
   registerSchema('delegated-session-store', SESSION_STORE_TABLES);
-  const answerRow = db.prepare('SELECT * FROM seller_delegated_answers WHERE seller = ? AND requestId = ?');
-  const holdingBegin = db.prepare(`SELECT * FROM seller_delegated_answers WHERE seller = ? AND jobId = ? AND route = '${ROUTES.begin}' AND job_hold = 1`);
+  const answerRow = db.prepare(ANSWER_ROW_SQL);
+  const holdingBegin = db.prepare(HOLDING_BEGIN_SQL);
   const releaseHold = db.prepare(`UPDATE seller_delegated_answers SET job_hold = 0
     WHERE seller = ? AND jobId = ? AND route = '${ROUTES.begin}' AND job_hold = 1 AND scope_expires_at <= ?`);
   const insertReserved = db.prepare(`INSERT INTO seller_delegated_answers (seller, requestId, jobId, buyer, route, bodyHash, delegationHash, scope, scopeHash,
@@ -414,7 +471,7 @@ export function sellerSessionStore(internals) {
     WHERE seller = ? AND requestId = ? AND state = 'reserved' AND revision = ?`);
   const completeRow = db.prepare(`UPDATE seller_delegated_answers SET state = 'completed', proofHeader = ?, revision = revision + 1
     WHERE seller = ? AND requestId = ? AND state = 'answer-pending' AND revision = ?`);
-  const useRow = db.prepare('SELECT * FROM seller_delegated_challenge_use WHERE jobId = ? AND nonce = ?');
+  const useRow = db.prepare(USE_ROW_SQL);
   const insertUse = db.prepare('INSERT INTO seller_delegated_challenge_use VALUES (?, ?, ?, ?, ?, ?, ?, ?, \'issued\', NULL, 1)');
   const consumeUse = db.prepare(`UPDATE seller_delegated_challenge_use SET state = 'consumed', consumedBy = ?, revision = revision + 1
     WHERE jobId = ? AND nonce = ? AND state = 'issued' AND revision = ?`);
@@ -429,7 +486,7 @@ export function sellerSessionStore(internals) {
   const deleteExpiredRefusals = db.prepare('DELETE FROM seller_delegated_answers WHERE seller = ? AND outcome = \'refusal\' AND refusal_expires_at <= ?');
   const deleteStaleReserved = db.prepare('DELETE FROM seller_delegated_answers WHERE seller = ? AND state = \'reserved\' AND reserved_at <= ?');
   const isOpenTransaction = (tx) => exactKeys(tx, ['db', 'readSession', 'assertLease']) && tx.db === db && db.inTransaction;
-  const liveClaim = (session, claim) => session?.status === 'live' && session.claim === claim;
+  const view = (row) => sealedAnswerView(open, row);
 
   // Moves a reserved row at `expectedRevision` to answer-pending with its canonical success answer; anything but one changed row conflicts.
   const stage = (row, expectedRevision, answer, request, { claim, nonce = null, nonceExpiresAt = null, delegationExpiresAt = null, hold = 0 }) => {
@@ -438,7 +495,7 @@ export function sellerSessionStore(internals) {
     if (stageRow.run(bodyBytes, canonicalize(request), claim, nonce, nonceExpiresAt, delegationExpiresAt, hold, row.seller, row.requestId, expectedRevision).changes !== 1) conflict();
     return Object.freeze({ status: 200, bodyBytes: Buffer.from(bodyBytes), revision: expectedRevision + 1 });
   };
-  const stagedAnswer = (row) => { const view = answerView(row); return Object.freeze({ status: view.status, bodyBytes: view.bodyBytes, revision: view.revision }); };
+  const stagedAnswer = (row) => { const staged = view(row); return Object.freeze({ status: staged.status, bodyBytes: staged.bodyBytes, revision: staged.revision }); };
   // Run at the start of every reservation and begin stage: deletes the seller's expired refusal rows and its reserved rows of any route
   // that were never staged within the refusal retention, then releases the begin hold of `jobId`, if given, once its scope has expired.
   const releasePass = (seller, jobId, time) => {
@@ -465,17 +522,17 @@ export function sellerSessionStore(internals) {
       if (row !== undefined) {
         if (row.jobId !== jobId || row.buyer !== buyer || row.route !== route || row.bodyHash !== bodyHash || row.delegationHash !== delegationHash
           || row.scope !== scopeText || row.challengeScope !== challengeText) conflict();
-        return answerView(row);
+        return view(row);
       }
       if (begin && holdingBegin.get(seller, jobId) !== undefined) conflict();
       insertReserved.run(seller, requestId, jobId, buyer, route, bodyHash, delegationHash, scopeText, scopeHash, challengeText, scope.expiresAt, time);
-      return answerView(answerRow.get(seller, requestId));
+      return view(answerRow.get(seller, requestId));
     });
   };
 
   const readAnswerRow = (input) => {
     if (!exactKeys(input, ['seller', 'requestId', 'lease']) || !isClaim(input.seller) || !isRequestId(input.requestId) || !isLeaseToken(input.lease)) requestInvalid();
-    return transaction((tx) => { tx.assertLease(input.lease); return answerView(answerRow.get(input.seller, input.requestId)); });
+    return transaction((tx) => { tx.assertLease(input.lease); return view(answerRow.get(input.seller, input.requestId)); });
   };
 
   const completeAnswerRow = (input) => {
@@ -484,11 +541,11 @@ export function sellerSessionStore(internals) {
     if (!isOpenTransaction(tx) || !isClaim(seller) || !isRequestId(requestId) || !uint(expectedRevision) || typeof proofHeader !== 'string'
       || !PROOF_HEADER.test(proofHeader) || !isLeaseToken(lease)) requestInvalid();
     tx.assertLease(lease);
-    const view = answerView(answerRow.get(seller, requestId));
-    if (view === null || view.state === 'reserved') conflict();
-    if (view.state === 'completed') return Object.freeze({ status: view.status, bodyBytes: view.bodyBytes, proofHeader: view.proofHeader });
-    if (view.revision !== expectedRevision || completeRow.run(proofHeader, seller, requestId, expectedRevision).changes !== 1) conflict();
-    return Object.freeze({ status: view.status, bodyBytes: view.bodyBytes, proofHeader });
+    const row = view(answerRow.get(seller, requestId));
+    if (row === null || row.state === 'reserved') conflict();
+    if (row.state === 'completed') return Object.freeze({ status: row.status, bodyBytes: row.bodyBytes, proofHeader: row.proofHeader });
+    if (row.revision !== expectedRevision || completeRow.run(proofHeader, seller, requestId, expectedRevision).changes !== 1) conflict();
+    return Object.freeze({ status: row.status, bodyBytes: row.bodyBytes, proofHeader });
   };
 
   const stageBeginAnswer = (input) => {
@@ -618,14 +675,211 @@ export function sellerSessionStore(internals) {
     return Object.freeze({ nonceExpiresAt: use.nonceExpiresAt, bootstrapRequestId: use.bootstrapRequestId });
   };
 
-  const delegatedDigest = (bytes) => (bytes instanceof Uint8Array ? sha256Hex(bytes) : requestInvalid());
-  const delegationDigest = (delegation) => {
-    if (!exactKeys(delegation, ['payload', 'signature']) || !isPlainObject(delegation.payload) || typeof delegation.signature !== 'string') requestInvalid();
-    let signature = null;
-    try { signature = decodeSignature(delegation.signature).toString('base64url'); } catch { requestInvalid(); }
-    return delegatedDigest(Buffer.from(canonicalText({ payload: delegation.payload, signature }), 'utf8'));
-  };
-
   return Object.freeze({ reservePreCapability, readAnswerRow, completeAnswerRow, stageBeginAnswer, bootstrapAnswerOnIssue, readFrozenBegin, stageRefusalAnswer,
     consumeChallengeUse, REFUSAL_MESSAGES, delegatedDigest, delegationDigest });
+}
+
+const presentationInvalid = () => refuse('seller_session_presentation_invalid', 400);
+const capabilityExpired = () => refuse('seller_session_capability_expired', 408);
+const isEndpoint = (value) => typeof value === 'string' && value.length <= MAX_ENDPOINT_LENGTH && URL.canParse(value);
+// The `sessionNonce` of identity presentation bytes that are canonical UTF-8 JSON of at most 32 KiB; undefined for any other value.
+function presentationNonce(bytes) {
+  if (!(bytes instanceof Uint8Array) || bytes.byteLength > MAX_PRESENTATION_BYTES) return undefined;
+  try {
+    const text = STRICT_UTF8.decode(bytes), value = JSON.parse(text);
+    return isPlainObject(value) && canonicalize(value) === text ? value.sessionNonce : undefined;
+  } catch { return undefined; }
+}
+// True unless `scope` is a mint's closed scope: two claims, a job ID, a Listing pin record, a context hash, the delegated command
+// routes and a safe-integer expiry.
+const mintScopeProblem = (scope) => !exactKeys(scope, MINT_SCOPE_KEYS) || !isClaim(scope.buyer) || !isClaim(scope.seller) || !isCanonicalJobId(scope.jobId)
+  || !isPlainObject(scope.listingPin) || !isHash(scope.contextScopeHash) || !Number.isSafeInteger(scope.expiresAt)
+  || canonicalText(scope.allowedRoutes) !== canonicalize(DELEGATED_COMMAND_ROUTES);
+
+/**
+ * The capability side of the session routes over `internals`, the handle `openDelegatedCustody` returns, beside `sellerSessionStore`
+ * over the same handle; it registers the same tables. Each member takes one closed argument object and runs in one transaction of
+ * the handle that first asserts its `lease`. Refusals are SellerTransportErrors of fixed code and no cause, thrown before any write:
+ * `seller_session_request_invalid` for a missing or malformed member, `seller_session_request_conflict` for one that disagrees with a
+ * stored binding, `seller_session_row_invalid` for a stored row that fails its own checks, `seller_session_presentation_invalid` for
+ * an identity presentation that fails its checks, `seller_session_capability_expired` once the handle's clock reaches a capability's
+ * or its delegation's expiry, and `seller_stopped` for a `lease` that is not the host's current one. Returns a frozen store:
+ * - `mintCapability({ store, jobId, nonce, presentationHash, presentationBytes, scope, verifiedEndpoint, requestId, request,
+ *   expectedRevision, lease })` -> `{ capability, generation, expiresAt, status, bodyBytes }`. For the reserved identity row, in one
+ *   commit: consumes the nonce's challenge use through `store` (the session store), stores the capability with the exact presentation
+ *   bytes, `verifiedEndpoint` and the bootstrap's delegation, stages the answer `{ capability, scope, generation, expiresAt, request }`
+ *   sealed, and advances the job's generation by one. `scope` is `{ buyer, seller, jobId, listingPin, contextScopeHash, allowedRoutes,
+ *   expiresAt }` as the begin row holding the job has them, with `DELEGATED_COMMAND_ROUTES`; `request` is the fifteen-member request
+ *   with `generation` null and `expiresAt` the bootstrap's stored delegation expiry. The answer's expiry is the earliest of the
+ *   session, nonce, delegation and scope expiries. A staged row returns its answer without minting again.
+ * - `requireDelegatedCapability({ capability, delegation, requestId, route, bodyHash, now, lease })` -> `{ jobId, scope, generation }`:
+ *   the command gate. The capability must be unexpired and of the live session's generation, `route` one of its routes, and the
+ *   delegation the one stored at bootstrap, naming the session's key. `scope` is `{ buyer, seller, listingPin, contextScopeHash,
+ *   agreementHash, allowedRoutes, identityPresentationHash, endpoint }`. `now` is not read: the handle's clock decides.
+ * - `readIdentityPresentation({ jobId, capabilityDigest, lease })` -> `{ presentationBytes, presentationHash, nonce, expiresAt }`: a
+ *   copy of the presentation bytes an unexpired capability of the live generation stores.
+ * - `bindDelegatedAgreement({ jobId, capabilityDigest, agreementHash, expectedGeneration, lease })` -> `{ agreementHash, generation }`:
+ *   binds the Agreement once; the same hash again returns the stored pair, and another hash is a conflict.
+ * - `readBootstrapDelegation({ jobId, nonce, lease })` -> `{ delegationHash, delegationExpiresAt, consumed }`: the delegation that the
+ *   completed bootstrap answer of the nonce's challenge use stored, and whether that nonce is consumed.
+ * `capabilityDigest` is the session store's `delegatedDigest` of the capability's UTF-8 bytes.
+ */
+export function sellerCapabilityStore(internals) {
+  const { db, transaction, registerSchema, now, seal, open } = internals;
+  registerSchema('delegated-session-store', SESSION_STORE_TABLES);
+  const answerRow = db.prepare(ANSWER_ROW_SQL);
+  const holdingBegin = db.prepare(HOLDING_BEGIN_SQL);
+  const useRow = db.prepare(USE_ROW_SQL);
+  const capabilityOf = db.prepare('SELECT * FROM seller_delegated_capabilities WHERE capabilityDigest = ?');
+  const insertCapability = db.prepare('INSERT INTO seller_delegated_capabilities VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, 1)');
+  const stageIdentity = db.prepare(`UPDATE seller_delegated_answers SET state = 'answer-pending', outcome = 'success', status = 200, request = ?, claim = ?,
+    nonce = ?, nonce_expires_at = ?, delegation_expires_at = ?, revision = revision + 1 WHERE seller = ? AND requestId = ? AND state = 'reserved' AND revision = ?`);
+  const advanceGeneration = db.prepare(`UPDATE seller_delegated_keys SET generation = generation + 1, revision = revision + 1
+    WHERE jobId = ? AND status = 'live' AND revision = ? AND generation = ?`);
+  const bindRow = db.prepare('UPDATE seller_delegated_capabilities SET agreementHash = ?, revision = revision + 1 WHERE capabilityDigest = ? AND agreementHash IS NULL AND revision = ?');
+
+  // The completed bootstrap answer a challenge use names, with its delegation; a refusal or an altered row is no bootstrap answer.
+  const bootstrapOf = (use) => {
+    const row = answerRow.get(use.seller, use.bootstrapRequestId);
+    if (row?.route !== ROUTES.bootstrap) conflict();
+    if (row.outcome === 'refusal') rowInvalid();
+    if (row.state !== 'completed' || row.claim !== use.claim) conflict();
+    answerView(row);
+    if (!isHash(row.delegationHash) || !Number.isSafeInteger(row.delegation_expires_at) || row.nonce !== use.nonce) rowInvalid();
+    return row;
+  };
+  // The only generation writer: one conditional update of the live session at the revision and generation read in this transaction.
+  const advanceDelegatedGeneration = ({ tx, jobId, expectedRevision, expectedGeneration, lease }) => {
+    tx.assertLease(lease);
+    const session = tx.readSession(jobId);
+    if (session?.status !== 'live' || session.revision !== expectedRevision || session.generation !== expectedGeneration || session.expiresAt <= now()
+      || advanceGeneration.run(jobId, expectedRevision, expectedGeneration).changes !== 1) conflict();
+    return Object.freeze({ generation: expectedGeneration + 1, revision: expectedRevision + 1 });
+  };
+  // True when a mint scope disagrees with the begin row holding its job.
+  const scopeConflict = (scope, begin) => scope.buyer !== begin.buyer || scope.seller !== begin.seller || scope.expiresAt !== begin.scope_expires_at
+    || canonicalText(scope.listingPin) !== canonicalize(storedJson(begin.challengeScope).listingPin) || scope.contextScopeHash !== storedJson(begin.scope).contextScopeHash;
+  // A staged identity row's answer, for a mint retried with the same nonce, presentation and request.
+  const mintedAnswer = (row, { nonce, presentationHash, request }) => {
+    if (row.outcome !== 'success') conflict();
+    const opened = openedIdentityBody(open, row);
+    try {
+      const staged = answerView({ ...row, bodyBytes: opened }), body = JSON.parse(opened.toString('utf8'));
+      if (request.expiresAt !== row.delegation_expires_at) requestInvalid();
+      if (row.nonce !== nonce || body.scope.identityPresentationHash !== presentationHash || !exactKeys(request, REQUEST_KEYS) || request.generation !== null
+        || projectionProblem(row, ROUTES.identity, { ...request, expiresAt: staged.request.expiresAt, generation: staged.request.generation })) conflict();
+      return Object.freeze({ capability: body.capability, generation: body.generation, expiresAt: body.expiresAt, status: staged.status, bodyBytes: staged.bodyBytes });
+    } finally { opened.fill(0); }
+  };
+
+  const mintCapability = (input) => {
+    if (!exactKeys(input, MINT_KEYS)) requestInvalid();
+    const { store, jobId, nonce, presentationHash, presentationBytes, scope, verifiedEndpoint, requestId, request, expectedRevision, lease } = input;
+    if (typeof store?.consumeChallengeUse !== 'function' || !isCanonicalJobId(jobId) || !isHash(nonce) || !isHash(presentationHash) || mintScopeProblem(scope)
+      || !isEndpoint(verifiedEndpoint) || !isRequestId(requestId) || !isPlainObject(request) || !Number.isSafeInteger(request.expiresAt) || !uint(expectedRevision)
+      || !isLeaseToken(lease)) requestInvalid();
+    if (presentationNonce(presentationBytes) !== nonce || sha256Hex(presentationBytes) !== presentationHash) presentationInvalid();
+    if (scope.jobId !== jobId) conflict();
+    const random = randomBytes(BEARER_BYTES), capability = random.toString('base64url');
+    random.fill(0);
+    return transaction((tx) => {
+      tx.assertLease(lease);
+      const session = tx.readSession(jobId), seller = session?.scope.seller ?? null, row = answerRow.get(seller, requestId);
+      if (row?.route !== ROUTES.identity || row.jobId !== jobId) conflict();
+      if (row.state !== 'reserved') return mintedAnswer(row, input);
+      const begin = holdingBegin.get(seller, jobId);
+      if (row.revision !== expectedRevision || !liveClaim(session, begin?.claim) || scopeConflict(scope, begin)) conflict();
+      store.consumeChallengeUse({ tx, jobId, nonce, seller, buyer: begin.buyer, contextScopeHash: scope.contextScopeHash, consumedBy: requestId });
+      const use = useRow.get(jobId, nonce), bootstrap = bootstrapOf(use);
+      if (bootstrap.delegationHash !== row.delegationHash) conflict();
+      if (request.expiresAt !== bootstrap.delegation_expires_at) requestInvalid();
+      const expiresAt = Math.min(session.expiresAt, use.nonceExpiresAt, bootstrap.delegation_expires_at, begin.scope_expires_at), generation = session.generation + 1;
+      const stored = { ...request, expiresAt, generation };
+      if (!exactKeys(request, REQUEST_KEYS) || request.generation !== null
+        || projectionProblem({ ...row, nonce, capability_expires_at: expiresAt, capability_generation: generation }, ROUTES.identity, stored)) conflict();
+      const capabilityScope = { buyer: begin.buyer, seller, listingPin: scope.listingPin, contextScopeHash: scope.contextScopeHash, allowedRoutes: DELEGATED_COMMAND_ROUTES,
+        identityPresentationHash: presentationHash };
+      const bodyBytes = Buffer.from(canonicalize({ capability, scope: { ...capabilityScope, jobId, agreementHash: null, expiresAt, generation,
+        delegationHash: bootstrap.delegationHash }, generation, expiresAt, request: stored }), 'utf8');
+      try {
+        const sealed = seal(bodyBytes, capabilityMeta(jobId));
+        insertCapability.run(delegatedDigest(Buffer.from(capability, 'utf8')), jobId, nonce, generation, expiresAt, verifiedEndpoint, presentationBytes, sealed.ciphertext,
+          sealed.nonce, bootstrap.delegationHash, bootstrap.delegation_expires_at, canonicalize(capabilityScope));
+        if (stageIdentity.run(canonicalize(stored), session.claim, nonce, use.nonceExpiresAt, bootstrap.delegation_expires_at, seller, requestId, expectedRevision).changes !== 1
+          || advanceDelegatedGeneration({ tx, jobId, expectedRevision: session.revision, expectedGeneration: session.generation, lease }).generation !== generation) conflict();
+        return Object.freeze({ capability, generation, expiresAt, status: 200, bodyBytes: Buffer.from(bodyBytes) });
+      } finally { bodyBytes.fill(0); }
+    });
+  };
+
+  // The capability row a bearer digest names, with its stored scope; an unknown digest is a conflict.
+  const capabilityRow = (digest) => {
+    const row = capabilityOf.get(digest);
+    return row === undefined ? conflict() : { ...row, scope: storedJson(row.scope) };
+  };
+  const liveGeneration = (session, row) => session?.status === 'live' && session.generation === row.generation;
+  const assertUnexpired = (row) => { const time = now(); if (row.expiresAt <= time || row.delegation_expires_at <= time) capabilityExpired(); };
+  const presentationIntact = (row) => sha256Hex(row.presentationBytes) === row.scope.identityPresentationHash && presentationNonce(row.presentationBytes) === row.nonce;
+
+  const requireDelegatedCapability = (input) => {
+    if (!exactKeys(input, GATE_KEYS)) requestInvalid();
+    const { capability, delegation, requestId, route, bodyHash, lease } = input;
+    if (typeof capability !== 'string' || !BEARER.test(capability) || !isRequestId(requestId) || typeof route !== 'string' || !isHash(bodyHash)
+      || !isLeaseToken(lease)) requestInvalid();
+    const delegationHash = delegationDigest(delegation), { payload } = delegation;
+    return transaction((tx) => {
+      tx.assertLease(lease);
+      const row = capabilityRow(delegatedDigest(Buffer.from(capability, 'utf8'))), { scope } = row, session = tx.readSession(row.jobId);
+      if (!liveGeneration(session, row)) conflict();
+      assertUnexpired(row);
+      // The delegation hash already binds the parties, job, Listing pin and session key; each is still compared with the session's.
+      if (!scope.allowedRoutes.includes(route) || delegationHash !== row.delegationHash || payload.expiresAt !== row.delegation_expires_at || payload.buyer !== scope.buyer
+        || payload.seller !== scope.seller || payload.jobId !== row.jobId || canonicalize(payload.listingPin) !== canonicalize(scope.listingPin)
+        || `${CLAIM_PREFIX}${payload.sessionPublicKey}` !== session.claim) conflict();
+      if (!presentationIntact(row)) rowInvalid();
+      return deepFreeze({ jobId: row.jobId, generation: row.generation, scope: { buyer: scope.buyer, seller: scope.seller, listingPin: scope.listingPin,
+        contextScopeHash: scope.contextScopeHash, agreementHash: row.agreementHash, allowedRoutes: scope.allowedRoutes,
+        identityPresentationHash: scope.identityPresentationHash, endpoint: row.endpoint } });
+    });
+  };
+
+  const readIdentityPresentation = (input) => {
+    if (!exactKeys(input, ['jobId', 'capabilityDigest', 'lease']) || !isCanonicalJobId(input.jobId) || !isLeaseToken(input.lease)) requestInvalid();
+    if (!isHash(input.capabilityDigest)) presentationInvalid();
+    return transaction((tx) => {
+      tx.assertLease(input.lease);
+      const found = capabilityOf.get(input.capabilityDigest), row = found === undefined ? null : { ...found, scope: storedJson(found.scope) };
+      if (row?.jobId !== input.jobId || row.expiresAt <= now() || !liveGeneration(tx.readSession(input.jobId), row) || !presentationIntact(row)) presentationInvalid();
+      return Object.freeze({ presentationBytes: Buffer.from(row.presentationBytes), presentationHash: row.scope.identityPresentationHash, nonce: row.nonce,
+        expiresAt: row.expiresAt });
+    });
+  };
+
+  const bindDelegatedAgreement = (input) => {
+    if (!exactKeys(input, BIND_KEYS)) requestInvalid();
+    const { jobId, capabilityDigest, agreementHash, expectedGeneration, lease } = input;
+    if (!isCanonicalJobId(jobId) || !isHash(capabilityDigest) || !isHash(agreementHash) || !uint(expectedGeneration) || !isLeaseToken(lease)) requestInvalid();
+    return transaction((tx) => {
+      tx.assertLease(lease);
+      const row = capabilityRow(capabilityDigest);
+      if (row.jobId !== jobId) conflict();
+      assertUnexpired(row);
+      if (!liveGeneration(tx.readSession(jobId), row) || row.generation !== expectedGeneration || (row.agreementHash ?? agreementHash) !== agreementHash) conflict();
+      if (row.agreementHash === null && bindRow.run(agreementHash, capabilityDigest, row.revision).changes !== 1) conflict();
+      return Object.freeze({ agreementHash, generation: row.generation });
+    });
+  };
+
+  const readBootstrapDelegation = (input) => {
+    if (!exactKeys(input, ['jobId', 'nonce', 'lease']) || !isCanonicalJobId(input.jobId) || !isHash(input.nonce) || !isLeaseToken(input.lease)) requestInvalid();
+    return transaction((tx) => {
+      tx.assertLease(input.lease);
+      const use = useRow.get(input.jobId, input.nonce);
+      if (use === undefined || !liveClaim(tx.readSession(input.jobId), use.claim)) conflict();
+      const row = bootstrapOf(use);
+      return Object.freeze({ delegationHash: row.delegationHash, delegationExpiresAt: row.delegation_expires_at, consumed: use.state === 'consumed' });
+    });
+  };
+
+  return Object.freeze({ mintCapability, requireDelegatedCapability, readIdentityPresentation, bindDelegatedAgreement, readBootstrapDelegation });
 }
