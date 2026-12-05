@@ -1650,7 +1650,8 @@ test('work that ignores cancellation at the deadline leaves close unsettled with
   assert.equal(lockPresent(directory), false);
 });
 
-const paidPurchase = () => ({ jobId: d5.JOBS[0], seller: d5.seller, buyer: d5.buyer, listingPin: d5.pin, sourceBinding: d5.sourceBinding, agreementHash: 'e'.repeat(64), amountOs: '1000000000',
+const paidPurchase = () => ({ jobId: d5.JOBS[0], seller: d5.seller, buyer: d5.buyer, listingPin: d5.pin, sourceBinding: d5.sourceBinding, verifiedAgreementBinding: d5.sourceBinding,
+  agreementHash: 'e'.repeat(64), amountOs: '1000000000',
   paymentObserved: true, paymentTxRef: { ...d5.PAYMENT_TX_REF }, prePaymentOpen: false });
 const vetRequest = () => requestFor({ artifactKind: 'CompositeVerificationRecord' });
 const payDem = () => requestFor({ artifactKind: 'SettlementEvidence', phase: 'pay-dem' });
