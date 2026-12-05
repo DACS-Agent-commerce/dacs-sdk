@@ -181,23 +181,25 @@ function transferReads(node) {
   return { include };
 }
 
-// The buyer's jobs on `started` (a host the world started). `newJobId()` makes a canonical job id; `admit(jobId)` sends the
+// The buyer's jobs on `started` (a host the world started), signed on `clock` (the fixture time T0 by default). `newJobId()`
+// makes a canonical job id; `admit(jobId)` sends the
 // challenge and the context request; `agree(jobId)` admits, proposes, finalizes the Agreement and serves its buyer-signed CREATE
-// on the node; `commit(jobId)` sends the commit request with that CREATE; `pay(jobId)` includes one transfer for the job and
-// sends the payment request. `admit` and `agree` resolve the job's state `{ jobId, context, agreement, agreementHash, ... }`, the
-// others the host's answer `{ status, body }`; a refused challenge, context request or proposal rejects.
-export async function buyerDriver(world, started) {
-  const { host, walletSession } = started, clock = () => T0, jobs = new Map();
+// on the node; `commit(jobId)` sends the commit request with that CREATE, which `signCommit(jobId)` resolves signed anew
+// (`{ payload, header, text }`) for a host to be sent; `pay(jobId)` includes one transfer for the job and sends the payment request. `admit` and `agree` resolve the job's state `{ jobId, context, agreement, agreementHash,
+// ... }`, the others the host's answer `{ status, body }`; a refused challenge, context request or proposal rejects.
+export async function buyerDriver(world, started, { clock = () => T0 } = {}) {
+  const { host, walletSession } = started, jobs = new Map();
   let sequence = 0, agreements = 0;
   const http = await hostBuyer(host, world.listing, { buyer, seller: world.signer, clock });
   const evidence = new Map();
   const wire = await wireBuyer({ buyer: { claim: buyer.claim, sign: buyer.signBytes }, seller: { claim: world.signer.claim, sign: world.signer.signBytes }, listingPin: host.listingPin,
     clock, publicEndpoint: world.listing.seller.publicEndpoint, readCommitmentReceipt: walletSession.readCommitmentReceipt,
     evidenceFor: async (path, jobId) => (path === PATHS.payments ? evidence.get(jobId) : {}) });
-  const send = async (path, job, body) => {
-    const answer = await http.post(path, await wire.signRequest(path, body, { jobId: job.jobId, agreementHash: job.agreementHash }));
+  const post = async (path, signed) => {
+    const answer = await http.post(path, signed);
     return { status: answer.status, body: answer.body };
   };
+  const send = async (path, job, body) => post(path, await wire.signRequest(path, body, { jobId: job.jobId, agreementHash: job.agreementHash }));
   const refused = (step, answer) => new Error(`TEST the ${step} was refused: ${answer.status} ${answer.text ?? JSON.stringify(answer.body)}`);
   const jobOf = (jobId) => {
     if (!jobs.has(jobId)) jobs.set(jobId, { jobId });
@@ -227,7 +229,8 @@ export async function buyerDriver(world, started) {
     job.signedProjection = record.projection;
     return job;
   }
-  const commit = (jobId) => send(PATHS.commitments, jobOf(jobId), { jobId, signedProjection: jobOf(jobId).signedProjection });
+  const signCommit = (jobId) => wire.signRequest(PATHS.commitments, { jobId, signedProjection: jobOf(jobId).signedProjection }, { jobId, agreementHash: jobOf(jobId).agreementHash });
+  const commit = async (jobId) => post(PATHS.commitments, await signCommit(jobId));
   // The commitment a payment request carries: the record and receipt the port reads back, and the CREATE that wrote them.
   async function commitmentEvidence(job) {
     const logicalAddress = finalityCommitmentAddress(job.jobId);
@@ -245,7 +248,7 @@ export async function buyerDriver(world, started) {
     job.txHash = world.transfers.include({ payee: payout.payeeAddress, amountOs: job.amountOs, includedAt: Math.max(T0, Math.ceil(finalizedAt / 1000) * 1000) });
     return send(PATHS.payments, job, { jobId, txHash: job.txHash, payerPayingKey: buyer.claim, nativePaymentEvidence: NATIVE_PAYMENT_EVIDENCE });
   }
-  return { admit, agree, commit, pay, newJobId };
+  return { admit, agree, commit, signCommit, pay, newJobId };
 }
 
 // The operator at the approval files: each new pending ask's summary is shown once to `world.manual.answer`, projected to the
