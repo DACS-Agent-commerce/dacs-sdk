@@ -181,7 +181,7 @@ export async function runDispositionChild(input, output) {
         fetchAsHost: recordingFetchAsHost(recorded, control) };
       const installed = installedSellerAccess({ route: init.route, fixture });
       const sellerAccess = { installed, none: undefined, 'wrong-origin': { ...installed, sellerRoute: Object.freeze({ ...installed.sellerRoute, publicOrigin: 'https://other.example.invalid' }) },
-        'no-reader': { ...installed, sellerEndpointProof: ({ readCommitmentReceipt, ...proofInput }) => installed.sellerEndpointProof(proofInput) } }[access];
+        'no-reader': { ...installed, sellerEndpointProof: (proofInput) => installed.sellerEndpointProof({ ...proofInput, readCommitmentReceipt: undefined }) } }[access];
       const sent = recorded.length;
       world = await openCompletedBuyerWorld({ dbPath: init.dbPath, journalPath: init.journalPath, buyerEventsPath: init.buyerEventsPath, ...paths, fixture, now: () => Date.now(),
         buyerRpcEndpoint: init.buyerRpcEndpoint, sellerAuthority: init.sellerAuthority, sellerAccess, ...(sellerRequestTimeoutMs === undefined ? {} : { sellerRequestTimeoutMs }) });
