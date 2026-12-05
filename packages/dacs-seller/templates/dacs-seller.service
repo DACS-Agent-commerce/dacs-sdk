@@ -1,0 +1,28 @@
+# DACS seller (testnet) as a systemd service. Placeholder to replace before installing:
+#   <node-path>  absolute path of the Node.js binary that runs the seller
+#                (a version the README's runtime section names)
+# The seller runs as its own system user and keeps its state in the private
+# directory /var/lib/dacs-seller. A stop waits for the seller's drain; repeated
+# crashes stop the restarts and leave the unit failed.
+[Unit]
+Description=DACS seller (testnet)
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=600
+StartLimitBurst=5
+
+[Service]
+Type=exec
+User=dacs-seller
+Group=dacs-seller
+StateDirectory=dacs-seller
+StateDirectoryMode=0700
+UMask=0077
+ExecStart=<node-path> /opt/dacs-seller/node_modules/@kynesyslabs/dacs-seller/bin/dacs-seller.mjs start --data-dir /var/lib/dacs-seller
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=75
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target
