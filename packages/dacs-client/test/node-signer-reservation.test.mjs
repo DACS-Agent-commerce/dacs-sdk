@@ -577,6 +577,43 @@ test('recovery keeps the lock row of another live handle in this process and rel
   assert.deepEqual(await w.reservations.current(signer), reservation);
 });
 
+test('reserve stores the input digest and bindSigned refuses a different one', async t => {
+  const w = world(t), digest = signed().inputDigest, other = 'ab'.repeat(32);
+  const { reservation } = await w.reservations.reserve({ ...args(), inputDigest: digest });
+  assert.equal(reservation.active.inputDigest, digest);
+  const approvedReservation = await w.reservations.bindApproval(await w.reservations.bindApprovalIntent(reservation, REQUEST), LEDGER);
+  await rejectCode(w.reservations.bindSigned(approvedReservation, { ...signed(), inputDigest: other }), 'signer_reservation_invalid');
+  assert.equal((await w.reservations.current(signer)).active.signed, null, 'a mismatched digest writes nothing');
+  assert.deepEqual((await w.reservations.bindSigned(approvedReservation, signed())).active.signed, signed());
+});
+
+test('a repeated reserve after dispatch has started is signer_lane_busy, and the same claim is returned before that', async t => {
+  const w = world(t), { reservation } = await w.reservations.reserve(args());
+  const bound = await w.reservations.bindSigned(await w.reservations.bindApproval(await w.reservations.bindApprovalIntent(reservation, REQUEST), LEDGER), signed());
+  assert.deepEqual((await w.reservations.reserve({ ...args(), readChainNonce: noChainRead })).reservation, bound);
+  const started = await w.journal.withWalletLock(recordKey(), () => w.reservations.noteDispatch(bound, 'started'));
+  assert.equal(started.active.dispatch, 'started');
+  await rejectCode(w.reservations.reserve(args()), 'signer_lane_busy');
+  const answered = await w.journal.withWalletLock(recordKey(), () => w.reservations.noteDispatch(started, 'answered'));
+  assert.equal(answered.active.dispatch, 'answered');
+  await rejectCode(w.reservations.reserve(args()), 'signer_lane_busy');
+});
+
+test('the attempt remains readable by hash after consume, and retireUndispatched ends a never-sent reservation only while the chain nonce is unused', async t => {
+  const ledger = ledgerDouble(), w = world(t, { ledger }), bytes = signed();
+  const bound = await w.reservations.bindSigned(await approved(w.reservations), bytes);
+  await rejectCode(w.reservations.retireUndispatched(bound, bound.active.nonce), 'signer_lane_busy');
+  const retired = await w.reservations.retireUndispatched(bound, bound.active.nonce - 1);
+  assert.equal(retired.active, null);
+  assert.equal(retired.floor, 0, 'the unused nonce can be chosen again');
+  assert.deepEqual(await w.reservations.attemptByHash(signer, bytes.txHash), { format: 'dacs-signer-attempt/v1', ...bytes, nonce: bound.active.nonce, operation: 'payment-evidence', operationKey: 'TEST-evidence-a' });
+  assert.deepEqual(ledger.settled, [[LEDGER.ledgerId, 'released', 'never-dispatched']]);
+  const again = await w.reservations.bindSigned(await approved(w.reservations), bytes);
+  const consumed = await w.reservations.consume(again, { status: 'executed', authenticated: true, txHash: bytes.txHash, projectionText: bytes.projectionText });
+  assert.equal(consumed.active, null);
+  assert.deepEqual((await w.reservations.attemptByHash(signer, bytes.txHash)).projectionText, bytes.projectionText);
+});
+
 test('the package exports expose no reservation member; only the composition reaches it', async t => {
   const { exports: entries } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url)));
   assert.equal(Object.values(entries).some(target => /signer-reservation/.test(target)), false);
