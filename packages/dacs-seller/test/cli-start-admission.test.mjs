@@ -326,7 +326,9 @@ async function stopChild(child) {
 }
 
 test('a matching live Listing admits a testnet buyer when the port\'s own revocation read answers exactly `name-index-miss`, keeping the port\'s other five methods, with one readback and one admission record; an unverified-enrollment answer refuses the same buyer (through the bin)', CHILD_TEST, async (t) => {
-  const world = await startChildWorld(t), child = runStartChild(world);
+  // Manual approval: the seller's policy would read the Listing again before it holds its Vet write, and this row counts only the
+  // buyer admission's own read.
+  const world = await startChildWorld(t, { config: (config) => ({ ...config, sellerApproval: { mode: 'manual' } }) }), child = runStartChild(world);
   await child.host();
   const admitted = await contextOutcome(world, child, CHILD_JOBS[0]);
   assert.deepEqual({ status: admitted.status, surfaces: admitted.surfaces, readbacks: admitted.readbacks }, { status: 'admitted', surfaces: [missAnswer()], readbacks: 1 });

@@ -7,7 +7,7 @@ import { register } from 'node:module';
 export const CHECKOUT_GUARD_URL = new URL('../../src/kit-operation-guard.mjs', import.meta.url).href;
 const INITIAL_VALUES = ['off', 'testnet-tp1'];
 const HELD_PRELOAD_URL = new URL('./kit-guard-fixture-held.mjs', import.meta.url).href;
-const FIXTURE_PRELOADS = ['kit-guard-fixture.mjs', 'kit-guard-fixture-held.mjs'];
+const FIXTURE_PRELOADS = ['kit-guard-fixture.mjs', 'kit-guard-fixture-held.mjs', 'package-under-test-guard.mjs'];
 
 /**
  * Returns NODE_OPTIONS for a child that checks off-state behaviour: this process's NODE_OPTIONS without either guard fixture
