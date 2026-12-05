@@ -1,14 +1,15 @@
 // Unshipped test helpers for a seller installed from the prepared consumer: run its `dacs-seller` bin and the seller-user child
 // under the fixture loader, set up a data directory whose Listing the HTTPS fixture node already holds (before or after
 // `listing publish` adopts it), map the packed systemd unit's ExecStart line onto the prepared consumer, and ready such a seller
-// for that line's `start` and launch it.
+// for that line's `start` and launch it. For a paid purchase from that seller: seed both parties' enrollments, run the buyer in
+// its own child, approve the seller's held writes as its operator, and read the seller's routed commitment back.
 import assert from 'node:assert/strict';
-import { spawn, spawnSync } from 'node:child_process';
+import { fork, spawn, spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, watch } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { canonicalize, contentHash } from '@kynesyslabs/dacs';
+import { canonicalize, contentHash, finalityCommitmentAddress } from '@kynesyslabs/dacs';
 import { freePort } from './caddy-harness.mjs';
 import { cliFixtureLoader } from './cli-fixture-loader.mjs';
 import { startHttpsCliFixtureNode } from './cli-https-fixture-node.mjs';
@@ -17,8 +18,14 @@ import { SELLER_CHILD_OPERATIONS, hasExactFields } from './seller-user-child.mjs
 
 const { SELLER_CONFIG_FILE, SELLER_KEY_FILE, listingTermsFromConfig, listingTermsFromListing, parseSellerConfig, sellerReceiptFeeCeilings } = await import('../../src/cli/config.mjs');
 const { loadServiceProducer } = await import('../../src/cli/service-producer.mjs');
+const { approvalIdOfName, approvalPaths, parseAskSummary } = await import('../../src/cli/approval-files.mjs');
 
 const SELLER_CHILD_PATH = fileURLToPath(new URL('./seller-user-child.mjs', import.meta.url));
+const BUYER_CHILD_PATH = fileURLToPath(new URL('./installed-buyer-child.mjs', import.meta.url));
+// The longest one buyer operation may take: a commitment waits for the operator's approval and the seller's write.
+const BUYER_CALL_TIMEOUT_MS = 180_000;
+// The current entry of the published test-only enrollment vectors, whose profile, modules and evidence every seeded entry takes.
+const ENROLLMENT_VECTOR_ENTRY = JSON.parse(JSON.parse(readFileSync(new URL('../vectors/enrollment/answers.json', import.meta.url), 'utf8'))['current-entry'].answer).response.entries[0];
 const SELLER_ACCOUNT = 'dacs-seller';
 const CHILD_TIMEOUT_MS = 120_000;
 const GATE_TIMEOUT_MS = 10_000;
@@ -333,4 +340,94 @@ export async function launchUnitStart({ app, work, dataDirectory, loader }) {
   const url = await Promise.race([listening, exit.then(() => { exited = true; return null; }, () => { exited = true; return null; })]);
   return { url, pid, signal, exit, output: () => ({ stdout: running.stdout, stderr: running.stderr }),
     stop: () => { if (!exited && child.exitCode === null) child.kill('SIGTERM'); return exit; } };
+}
+
+/**
+ * The paid purchase's inputs a seller needs before it starts: `node` signs a current enrollment for `buyerClaim` (whom the seller
+ * admits) and for `sellerClaim` (whom the buyer's authority reader selects), each with the published test vector's profile,
+ * modules and evidence, through seedFixtureEnrollment. Nothing is committed or paid here: the buyer's Agreement CREATE and
+ * transfer are signed during the purchase and held by the test as each is made. Returns `{ buyer, seller }`, the stored entries.
+ */
+export function preparePaidPurchase({ node, sellerClaim, buyerClaim }) {
+  const entryFor = (claim) => ({ claim, profile: ENROLLMENT_VECTOR_ENTRY.profile, modules: ENROLLMENT_VECTOR_ENTRY.modules, evidence: ENROLLMENT_VECTOR_ENTRY.evidence, revoked: false });
+  const [buyer] = node.seedFixtureEnrollment({ participantClaim: buyerClaim, entries: [entryFor(buyerClaim)] });
+  const [seller] = node.seedFixtureEnrollment({ participantClaim: sellerClaim, entries: [entryFor(sellerClaim)] });
+  return { buyer, seller };
+}
+
+/**
+ * Starts the buyer child (installed-buyer-child.mjs) under `loader` in `work`, with only its IPC channel and its output, each
+ * stream capped as startFromUnit caps it. Returns `{ pid, call(operation, input), close() }`: `call` resolves the operation's
+ * result, and rejects an Error with the child's refusal `code`, `TEST-buyer-child:timeout:<operation>` after
+ * BUYER_CALL_TIMEOUT_MS, or `TEST-buyer-child:exit:<stderr>` when the child exits first; `close()` asks a connected child to close
+ * its connections and resolves its exit `{ code, signal }`.
+ */
+export function startInstalledBuyer({ work, loader }) {
+  const child = fork(BUYER_CHILD_PATH, [], { cwd: work, env: childEnvironment(work, loader), execArgv: [], stdio: ['ignore', 'pipe', 'pipe', 'ipc'] });
+  const { exited, output } = captureUnitChild(child), waiting = new Map();
+  let next = 0;
+  const settle = (id) => {
+    const call = waiting.get(id);
+    waiting.delete(id);
+    clearTimeout(call.timer);
+    return call;
+  };
+  child.on('message', ({ id, result, refusal }) => {
+    const call = settle(id);
+    if (refusal === undefined) call.resolve(result);
+    else call.reject(Object.assign(new Error(`TEST-buyer-child:${refusal.code}:${refusal.message}`), { code: refusal.code }));
+  });
+  const failWaiting = () => { for (const id of [...waiting.keys()]) settle(id).reject(new Error(`TEST-buyer-child:exit:${output.stderr}`)); };
+  exited.then(failWaiting, failWaiting);
+  const call = (operation, input = {}) => new Promise((resolve, reject) => {
+    const id = ++next, timer = setTimeout(() => settle(id).reject(new Error(`TEST-buyer-child:timeout:${operation}`)), BUYER_CALL_TIMEOUT_MS);
+    waiting.set(id, { resolve, reject, timer });
+    child.send({ id, operation, input });
+  });
+  return { pid: child.pid, call, close: async () => { if (child.connected) await call('close'); return exited; } };
+}
+
+/**
+ * Runs `during()` while answering the started seller's approval asks as its operator: each ask the seller publishes in the
+ * pending approvals of `dataDirectory` is approved once through the installed `approvals approve <approvalId>` (runInstalledBin
+ * with `app`, `work` and `loader`). Resolves `{ result, approved }`: `during`'s result and, for each ask, `{ artifactKind, jobId,
+ * status }` (its summary and the command's exit status), after every approval it started finished.
+ */
+export async function approvingAsks({ app, work, loader, dataDirectory }, during) {
+  const { pending } = approvalPaths(dataDirectory), seen = new Set(), approvals = [];
+  const approveNew = () => {
+    for (const name of readdirSync(pending)) {
+      const approvalId = approvalIdOfName(name);
+      if (approvalId === null || seen.has(approvalId)) continue;
+      // An ask whose file is already gone has ended; one that does not parse yet is read again on the next change.
+      let summary = null;
+      try { summary = parseAskSummary(readFileSync(join(pending, name))); } catch { /* gone: nothing to approve */ }
+      if (summary === null) continue;
+      seen.add(approvalId);
+      const { artifactKind, jobId } = summary;
+      approvals.push(runInstalledBin({ app, work, loader, args: ['approvals', 'approve', approvalId, '--data-dir', dataDirectory] })
+        .then(({ status }) => ({ artifactKind, jobId, status })));
+    }
+  };
+  const watcher = watch(pending, approveNew);
+  try {
+    approveNew();
+    const result = await during();
+    return { result, approved: await Promise.all(approvals) };
+  } finally { watcher.close(); }
+}
+
+/**
+ * The one FinalityCommitmentRecord the seller's commitments route wrote for `jobId`, as `buyer` (startInstalledBuyer) reads it back
+ * by name through the node's finality readback: resolves `{ record, nativeAddress, anchorTxRef, anchorReceipt }`, the commitment
+ * a payment request carries. Nothing is preseeded: the node must have received exactly one write at the job's commitment
+ * address, else this throws `TEST-routed-commitment:<count>`; a readback of another transaction throws
+ * `TEST-routed-commitment:transaction`.
+ */
+export async function readRoutedCommitment({ node, buyer, jobId }) {
+  const writes = node.writeRecords().filter((write) => write.logicalAddress === finalityCommitmentAddress(jobId));
+  if (writes.length !== 1) throw new Error(`TEST-routed-commitment:${writes.length}`);
+  const commitment = await buyer.call('readCommitment', { jobId });
+  if (commitment.anchorTxRef.txHash !== writes[0].txHash || commitment.anchorReceipt.transactionRef.value !== writes[0].txHash) throw new Error('TEST-routed-commitment:transaction');
+  return commitment;
 }
