@@ -26,21 +26,32 @@ async function runStartCommand(input) {
   return runStart(input);
 }
 
-// The closed command table, { name: { run({ dataDirectory, stdout, identity, operands }), effect, operands? } }; a name is one or
-// two words, and only a command with `operands: true` takes the words after its name, as `operands`.
+// `backup`, whose modules, which read the start's store inventory, load only when it runs.
+async function runBackupCommand(input) {
+  const { runBackup } = await import('./backup.mjs');
+  return runBackup(input);
+}
+
+// The closed command table, { name: { run({ dataDirectory, stdout, identity, operands, output }), effect, operands?, options? } };
+// a name is one or two words, and only a command with `operands: true` takes the words after its name, as `operands`. A command
+// whose `options` lists `--output` requires it; any other command refuses it.
 const COMMANDS = Object.freeze({ init: Object.freeze({ run: runInit, effect: false }),
   'listing publish': Object.freeze({ run: runPackagedListingPublish, effect: true }),
   start: Object.freeze({ run: runStartCommand, effect: true }),
   status: Object.freeze({ run: runStatus, effect: false }),
-  approvals: Object.freeze({ run: runApprovals, effect: false, operands: true }) });
+  approvals: Object.freeze({ run: runApprovals, effect: false, operands: true }),
+  backup: Object.freeze({ run: runBackupCommand, effect: false, options: Object.freeze(['--output']) }) });
 const MAX_COMMAND_WORDS = 2;
+// The error fields a refusal report forwards to the diagnostic, which keeps only their allowlisted values.
+const FORWARDED_FIELDS = ['step', 'cause', 'reason'];
 const USAGE = 'Usage: dacs-seller <command> --data-dir <absolute canonical path>\n'
   + '       dacs-seller --help\nCommands:\n'
   + '  init             create the private data directory, the seller key and seller.json\n'
   + '  listing publish  publish the Listing seller.json describes, or resume or confirm it, and report it\n'
   + '  start            run the seller from seller.json until SIGTERM or SIGINT\n'
   + '  status           print the seller\'s state, read-only\n'
-  + '  approvals        list | approve <approvalHash|approvalId> | decline <approvalHash|approvalId> | abort <jobId>\n';
+  + '  approvals        list | approve <approvalHash|approvalId> | decline <approvalHash|approvalId> | abort <jobId>\n'
+  + '  backup           copy the allowlisted stores to a new private directory (--output <absolute new dir>)\n';
 
 async function canonicalDirectory(value) {
   if (typeof value !== 'string' || !isAbsolute(value) || normalize(value) !== value || value.includes('\0')) {
@@ -67,21 +78,27 @@ async function canonicalDirectory(value) {
 
 function parseSyntax(argv) {
   if (argv.length === 1 && argv[0] === '--help') return { help: true };
-  const words = [];
-  let dataDirectory;
+  const words = [], values = {};
   for (let index = 0; index < argv.length; index += 1) {
     const argument = argv[index];
-    if (argument === '--data-dir') {
-      if (dataDirectory !== undefined || !argv[index + 1] || argv[index + 1].startsWith('--')) throw usageError('--data-dir requires one path');
-      dataDirectory = argv[++index];
+    if (argument === '--data-dir' || argument === '--output') {
+      if (Object.hasOwn(values, argument) || !argv[index + 1] || argv[index + 1].startsWith('--')) throw usageError(`${argument} requires one path`);
+      values[argument] = argv[++index];
     } else if (argument.startsWith('-')) {
       throw usageError('unknown option');
     } else {
       words.push(argument);
     }
   }
-  if (words.length === 0 || dataDirectory === undefined) throw usageError('a command and --data-dir are required');
-  return { words, dataDirectory };
+  if (words.length === 0 || values['--data-dir'] === undefined) throw usageError('a command and --data-dir are required');
+  return { words, dataDirectory: values['--data-dir'], ...(Object.hasOwn(values, '--output') ? { output: values['--output'] } : {}) };
+}
+
+// Refuses `--output` for a command whose options do not list it, and its absence for one that does.
+function assertCommandOptions(entry, parsed) {
+  const takesOutput = entry.options?.includes('--output') === true;
+  if (!takesOutput && Object.hasOwn(parsed, 'output')) throw usageError('unknown option');
+  if (takesOutput && !Object.hasOwn(parsed, 'output')) throw usageError('--output requires one path');
 }
 
 // The command `words` name in `commands`: its registered two-word name first, else its first word. The words after the name are
@@ -96,31 +113,41 @@ function resolveCommand(commands, words) {
 }
 
 /**
- * Returns `{ command, dataDirectory }`, with `operands` beside them when the command is given any (or `{ help: true }` for a lone
- * --help), from explicit arguments; the command is one of the closed table's, and the directory must be absolute and equal its
- * real path. Throws a `cli_usage` error for bad arguments and `seller_data_directory_unavailable`
- * (with the filesystem cause) when the directory cannot be inspected.
+ * Returns `{ command, dataDirectory }`, with `operands` beside them when the command is given any and `output` when `--output` is
+ * given (or `{ help: true }` for a lone --help), from explicit arguments; the command is one of the closed table's, and the
+ * directory must be absolute and equal its real path. Throws a `cli_usage` error for bad arguments, including `--output` given
+ * twice, without a value, or to a command that takes none, and `seller_data_directory_unavailable` (with the filesystem cause)
+ * when the directory cannot be inspected.
  */
 export async function parseCliArguments(argv) {
   const parsed = parseSyntax(argv);
   if (parsed.help) return parsed;
   const { command, operands } = resolveCommand(COMMANDS, parsed.words);
-  return { command, ...(operands.length > 0 ? { operands } : {}), dataDirectory: await canonicalDirectory(parsed.dataDirectory) };
+  assertCommandOptions(COMMANDS[command], parsed);
+  return { command, ...(operands.length > 0 ? { operands } : {}), dataDirectory: await canonicalDirectory(parsed.dataDirectory),
+    ...(Object.hasOwn(parsed, 'output') ? { output: parsed.output } : {}) };
 }
+
+// The error's own string data property `name`, else undefined; an Error's `cause` object is never forwarded.
+const ownString = (error, name) => {
+  const value = Object.getOwnPropertyDescriptor(error, name)?.value;
+  return typeof value === 'string' ? value : undefined;
+};
 
 function refusalReport(error) {
   if (error instanceof SellerConfigError) return { code: error.code, field: error.field.slice(0, MAX_REPORTED_FIELD_LENGTH) };
   if (FILESYSTEM_REFUSAL_CODES.includes(error.code)) {
     return { code: error.code, reason: filesystemCause(error.cause) };
   }
-  return sellerDiagnostic(error.code, { detail: error.detail ?? error.details, capability: error.capability, approvalIds: error.approvalIds });
+  const forwarded = Object.fromEntries(FORWARDED_FIELDS.map((name) => [name, ownString(error, name)]));
+  return sellerDiagnostic(error.code, { detail: error.detail ?? error.details, capability: error.capability, approvalIds: error.approvalIds, ...forwarded });
 }
 
 /**
  * Runs the closed command table (`commands` is for tests) and returns the exit
  * code: 0 success, 1 refusal or failed check (reported on stderr as bounded
- * JSON), 2 usage error. Unknown commands and options, and words after a command that takes no operands, are refused before any
- * file is opened.
+ * JSON), 2 usage error. Unknown commands and options, an option the command does not take, and words after a command that takes
+ * no operands, are refused before any file is opened.
  * `identity` is the wallet identity seam (`generateWalletMnemonic`, `validateMnemonic`,
  * `deriveWalletIdentity`) that `init`, `listing publish` and `start` need; without it they refuse `seller_identity_unavailable`.
  */
@@ -129,7 +156,8 @@ export async function main(argv, { stdout = process.stdout, stderr = process.std
     const parsed = parseSyntax(argv);
     if (parsed.help) { stdout.write(USAGE); return EXIT_OK; }
     const { command, operands } = resolveCommand(commands, parsed.words);
-    await commands[command].run({ dataDirectory: await canonicalDirectory(parsed.dataDirectory), stdout, identity, operands });
+    assertCommandOptions(commands[command], parsed);
+    await commands[command].run({ dataDirectory: await canonicalDirectory(parsed.dataDirectory), stdout, identity, operands, output: parsed.output });
     return EXIT_OK;
   } catch (error) {
     if (error?.code === 'cli_usage') { stderr.write(error.message + '\n' + USAGE); return EXIT_USAGE; }
