@@ -10,6 +10,8 @@ import { canonicalNodeEndpoint, TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslab
 import { DEVNET_DELIVERY_POLICY, DEVNET_DEMO_ARTIFACT_KIND, DEVNET_DEMO_ARTIFACT_POLICY, DEVNET_DEMO_ARTIFACT_TYPES, DEVNET_SETTLEMENT_POLICY,
   tp1AuthorityLabel } from '@kynesyslabs/dacs-client/node-wallet';
 import { createEffectHistoryReader } from '@kynesyslabs/dacs-client/wallet/effect-history';
+import { createEffectHistory } from '../dacs/effect-history.mjs';
+import { listingSigningMessage } from '../dacs/listing.mjs';
 import { listingPin } from '../dacs/purchase-protocol.mjs';
 import { railAuthorityConfig } from '../dacs/rail-authority.mjs';
 import { SELLER_WALLET_LANE } from '../devnet-demo/artifact-anchor.mjs';
@@ -44,6 +46,10 @@ const NATIVE_TRANSFER_PREFIX = 'devnet/native-transfer/';
 const isPlainRecord = (value) => value !== null && typeof value === 'object' && Object.getPrototypeOf(value) === Object.prototype;
 const hasExactKeys = (value, keys) => isPlainRecord(value) && canonicalize(Object.keys(value).sort()) === canonicalize([...keys].sort());
 const historyUnavailable = (cause) => listingRefusal('listing_publication_unresolved', { detail: 'history-unavailable', cause });
+const retainedSignature = (cause) => listingRefusal('listing_publication_held', { detail: 'retained-signature', cause });
+
+/** The kit effect-history lane of a Listing's identity presentation signature, under operation `listing-presentation-<bundleHash>`. */
+export const LISTING_PRESENTATION_LANE = 'seller-listing';
 const evidenceInvalid = (message, cause) => listingRefusal('listing_evidence_invalid', { cause: cause ?? new Error(message) });
 
 /**
@@ -273,6 +279,28 @@ export async function readListingCreateHistory({ transport, address, logicalAddr
   if (operations.size !== 1 || typeof records[0].operationId !== 'string') throw historyUnavailable(new TypeError('the Listing CREATE records name more than one operation'));
   const submission = submissionOf(new Map(rows), lane, tx);
   return Object.freeze({ signed: Object.freeze({ tx, lane, artifactHash, operationId: records[0].operationId }), records, submission });
+}
+
+// The records of the kit effect-history `lane`; an unreadable lane refuses retained-signature with its read error as the cause.
+async function kitLaneRecords(read, lane) {
+  try { return await read(lane); } catch (cause) { throw retainedSignature(cause); }
+}
+
+/**
+ * Checks, before a Listing rerun signs or sends anything, that the kit kept no signature it held back after making it: on lane
+ * `seller-listing` a `signed-held` record of operation `listing-presentation-<bundleHash>`, and, when `draft` is given, any
+ * `signed-held` record on the Listing signature's lane `listing-signature-<sha256 of the draft's signing bytes>`. Such a
+ * signature is never reused, as it may have been passed on. Resolves undefined; appends and opens nothing. Rejects
+ * listing_publication_held{retained-signature} for a held signature, and for a lane that cannot be read (its error as cause).
+ */
+export async function assertNoRetainedKitSignature({ dataDirectory, bundleHash, draft }) {
+  const { read } = createEffectHistory({ dataDirectory });
+  const presentation = `listing-presentation-${bundleHash}`;
+  const presentationRecords = await kitLaneRecords(read, LISTING_PRESENTATION_LANE);
+  if (presentationRecords.some((record) => record.operationId === presentation && record.state === 'signed-held')) throw retainedSignature();
+  if (draft === undefined) return;
+  const listingRecords = await kitLaneRecords(read, `listing-signature-${sha256Hex(listingSigningMessage(draft))}`);
+  if (listingRecords.some((record) => record.state === 'signed-held')) throw retainedSignature();
 }
 
 // An OS amount as signed: a canonical decimal OS string, or a whole-DEM safe integer; null for anything else.
