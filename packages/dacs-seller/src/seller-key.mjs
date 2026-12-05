@@ -59,7 +59,8 @@ const refusedRole = (details, cause) => new SellerKeyError('seller_key_role_refu
 const formatInvalid = (step) => new SellerKeyError('seller_key_format_invalid', step);
 // The SHA-256 hex of a string's UTF-8 bytes, or of bytes.
 const sha256Hex = (value) => createHash('sha256').update(value, 'utf8').digest('hex');
-const strictText = (bytes) => refusing((cause) => refusedRole('not-text', cause), () => new TextDecoder('utf-8', { fatal: true }).decode(bytes));
+// The text of strict UTF-8 `bytes`, a leading byte order mark kept, so text that is not exactly the bytes never passes.
+const strictText = (bytes) => refusing((cause) => refusedRole('not-text', cause), () => new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes));
 
 // Runs one step; its failure becomes `refusal(cause)`. A step that sees the key record or mnemonic passes a refusal that drops the cause, whose text can quote them.
 function refusing(refusal, run) {
