@@ -634,7 +634,7 @@ test('a receiver that accepts the CREATE and loses the answer leads to readback,
   assert.deepEqual(effectsOf(w), ONE_OF_EACH);
 });
 
-test('a stop while the final stop check is pending, and a stop after it answered, before the confirmation of the CREATE and before its broadcast, for a new publication and for a retained-byte dispatch, sends nothing for the stage it guarded and keeps the signed bytes; the client records that stage withheld, so the rerun after a stopped confirmation confirms and broadcasts the retained bytes once with no new signature, and a stopped broadcast after a successful confirmation is recorded as broadcast-stage, never as a withheld confirmation, and its rerun confirms afresh and broadcasts the retained bytes once', async (t) => {
+test('a stop while the final stop check is pending, and a stop after it answered, before the confirmation of the CREATE and before its broadcast, for a new publication and for a retained-byte dispatch, sends nothing for the stage it guarded and keeps the signed bytes; the client records that stage unknown, never withheld, so the rerun after a stopped confirmation refuses listing_publication_unresolved{confirmation-unknown} and sends nothing, and a stopped broadcast after a successful confirmation is recorded as broadcast-stage, never as a withheld confirmation, and its rerun stays readback-only and is never reported unsent', async (t) => {
   const numbers = { publication: await stopCheckNumbers(t), retained: await stopCheckNumbers(t, { retained: true }) };
   for (const retained of [false, true]) {
     for (const window of ['pending', 'after']) {
@@ -642,29 +642,25 @@ test('a stop while the final stop check is pending, and a stop after it answered
       const confirm = await stoppedAt(t, 'confirm', window, numbers[retained ? 'retained' : 'publication'].confirm, { retained });
       assert.deepEqual({ confirms: confirm.outcome.confirms, broadcasts: confirm.outcome.broadcasts }, { confirms: 0, broadcasts: 0 }, `${label}: ${JSON.stringify(confirm.outcome)}`);
       const stoppedConfirmation = await createHistory(confirm.w);
-      assert.equal(statesOf(stoppedConfirmation).at(-1), 'confirm-withheld', `${label}: ${statesOf(stoppedConfirmation)}`);
-      assert.equal(statesOf(stoppedConfirmation).some((state) => state.startsWith('dispatch-')), false, label);
+      assert.equal(statesOf(stoppedConfirmation).at(-1), 'confirm-unknown', `${label}: ${statesOf(stoppedConfirmation)}`);
+      assert.equal(statesOf(stoppedConfirmation).some((state) => state.endsWith('-withheld') || state.startsWith('dispatch-')), false, label);
       const afterConfirm = await commandWorld(t, { dataDirectory: confirm.w.dataDirectory });
-      const sentBefore = chainSends(afterConfirm);
-      const completed = await runCommand(afterConfirm);
-      assert.equal(completed.error, null, `${label}: ${completed.error?.code} ${completed.error?.detail}`);
-      assert.deepEqual(effectsOf(afterConfirm), { ...NOTHING, confirms: sentBefore.confirms + 1, broadcasts: sentBefore.broadcasts + 1 },
-        `${label}: the rerun after a stopped confirmation confirms and broadcasts the retained bytes once, with no new signature`);
-      assert.deepEqual(statesOf(await createHistory(afterConfirm)).slice(0, statesOf(stoppedConfirmation).length), statesOf(stoppedConfirmation), `${label}: every earlier record is kept`);
+      const unresolved = await runCommand(afterConfirm);
+      assert.deepEqual({ code: unresolved.error?.code, detail: unresolved.error?.detail }, { code: 'listing_publication_unresolved', detail: 'confirmation-unknown' }, label);
+      assert.deepEqual(effectsOf(afterConfirm), { ...NOTHING, ...chainSends(afterConfirm) }, `${label}: the rerun after a stopped confirmation sent nothing`);
+      assert.deepEqual(statesOf(await createHistory(afterConfirm)), statesOf(stoppedConfirmation), `${label}: the signed bytes and every record are kept`);
 
       const broadcast = await stoppedAt(t, 'broadcast', window, numbers[retained ? 'retained' : 'publication'].broadcast, { retained });
       assert.deepEqual({ confirms: broadcast.outcome.confirms, broadcasts: broadcast.outcome.broadcasts }, { confirms: 1, broadcasts: 0 }, `${label}: ${JSON.stringify(broadcast.outcome)}`);
       const stoppedBroadcast = statesOf(await createHistory(broadcast.w));
       assert.ok(stoppedBroadcast.includes('confirm-acknowledged'), `${label}: ${stoppedBroadcast}`);
-      assert.equal(stoppedBroadcast.at(-1), 'dispatch-withheld', `${label}: the stopped broadcast is broadcast-stage`);
-      assert.equal(stoppedBroadcast.includes('confirm-withheld'), false, `${label}: never a withheld confirmation`);
+      assert.equal(stoppedBroadcast.at(-1), 'dispatch-unknown', `${label}: the stopped broadcast is broadcast-stage`);
+      assert.equal(stoppedBroadcast.some((state) => state.endsWith('-withheld')), false, `${label}: never a withheld confirmation`);
       const afterBroadcast = await commandWorld(t, { dataDirectory: broadcast.w.dataDirectory });
-      const sentBroadcastBefore = chainSends(afterBroadcast);
-      const resumed = await runCommand(afterBroadcast);
-      assert.equal(resumed.error, null, `${label}: ${resumed.error?.code} ${resumed.error?.detail}`);
-      assert.deepEqual(effectsOf(afterBroadcast), { ...NOTHING, confirms: sentBroadcastBefore.confirms + 1, broadcasts: sentBroadcastBefore.broadcasts + 1 },
-        `${label}: the rerun after a stopped broadcast confirms the retained bytes afresh and broadcasts them once, with no new signature`);
-      assert.equal(existsSync(stagePath(afterBroadcast.dataDirectory, '5-published.json')), true, label);
+      const readOnly = await runCommand(afterBroadcast);
+      assert.equal(readOnly.error?.code, 'listing_publication_unresolved', `${label}: never reported unsent or published`);
+      assert.deepEqual(effectsOf(afterBroadcast), { ...NOTHING, ...chainSends(afterBroadcast) }, `${label}: the rerun after a stopped broadcast only read back`);
+      assert.equal(existsSync(stagePath(afterBroadcast.dataDirectory, '5-published.json')), false, label);
     }
   }
 });

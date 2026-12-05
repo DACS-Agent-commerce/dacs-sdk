@@ -1732,7 +1732,9 @@ the Listing reads back. SIGINT or SIGTERM stops it before its next signature or
 send (`seller_stopped`, detail `listing-command-stopped`; while the wallet checks
 the stop it may be `stop_check_failed` with that refusal as its cause). Such a stop
 suspends no operation: run the command again in a new process to resume from the
-stored steps. A `KILL` entry is different: it is recorded as the operation's
+stored steps, except that a stop read by the wallet's final check just before the
+CREATE confirmation leaves that confirmation unknown, and a rerun refuses it as
+`confirmation-unknown`. A `KILL` entry is different: it is recorded as the operation's
 suspension, which stays after `KILL` is removed and follows the suspension rules
 above. A stop that lands after the CREATE was sent is reported
 the same way. A rerun never signs or sends a second CREATE: when a send may have
