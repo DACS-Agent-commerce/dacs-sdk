@@ -71,7 +71,7 @@ import { createPurchaseCapacity } from '../../src/dacs/seller-purchase-capacity.
 import { createLiveAttemptGate, createReservationAccounting } from '../../src/dacs/seller-reservation-accounting.mjs';
 import { createSellerTransportStore, sellerStoreInternals } from '../../src/dacs/seller-transport-auth.mjs';
 import { sellerCapabilityStore } from '../../src/dacs/seller-delegated-capabilities.mjs';
-import { copyDelegatedKey, openDelegatedCustody, sellerDelegatedKeyProbe, sellerSessionStore } from '../../src/dacs/seller-delegated-keys.mjs';
+import { copyDelegatedKey, openDelegatedCustody, sellerDelegatedKeyInternals, sellerDelegatedKeyProbe, sellerSessionStore } from '../../src/dacs/seller-delegated-keys.mjs';
 import { createDelegatedSessionRoutes } from '../../src/dacs/seller-delegated-sessions.mjs';
 import { openWireRequest, wireAuthenticator } from '../../src/dacs/seller-wire-requests.mjs';
 import { createOperatorBuyerAccess } from '../../src/devnet-demo/buyer-access.mjs';
@@ -217,6 +217,7 @@ export function capabilityBuilders(t) {
     ['src/dacs/seller-transport-auth.mjs#createSellerTransportStore', (w) => w.context.store],
     ['src/dacs/seller-transport-auth.mjs#sellerStoreInternals', (w) => sellerStoreInternals(w.context.store)],
     ['src/dacs/seller-delegated-keys.mjs#openDelegatedCustody', delegatedCustody],
+    ['src/dacs/seller-delegated-keys.mjs#sellerDelegatedKeyInternals', () => sellerDelegatedKeyInternals(delegatedCustody().sessions)],
     ['src/dacs/seller-delegated-keys.mjs#sellerSessionStore', () => sellerSessionStore(delegatedCustody().internals)],
     ['src/dacs/seller-delegated-capabilities.mjs#sellerCapabilityStore', () => sellerCapabilityStore(delegatedCustody().internals)],
     ['src/dacs/seller-delegated-sessions.mjs#createDelegatedSessionRoutes', (w) => {
