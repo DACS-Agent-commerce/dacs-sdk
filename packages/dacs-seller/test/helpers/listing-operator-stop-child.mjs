@@ -92,12 +92,14 @@ const describe = (error) => ({ code: error?.code ?? null, detail: error?.detail 
   message: String(error?.message) });
 
 // The `confirmTx` and `broadcastTx` reads: the cut lands while the node's answer to that request is held, and the node then gives
-// its own answer (the broadcast applied), once the stop was delivered.
+// its own answer (the broadcast applied), once the stop was delivered, or with `options.loseAnswer` the request fails after the node got it.
 if (['confirmTx', 'broadcastTx'].includes(options.read)) {
   w.node.reply = async (row) => {
     if (cutDone || row.body?.params[0].extra !== options.read) return undefined;
     cutNow('pending');
     while (options.cut !== 'kill' && !stopRequested()) await new Promise((resolve) => { setImmediate(resolve); });
+    // With `options.loseAnswer` the node got the request and its answer never arrives.
+    if (options.loseAnswer === true) throw new TypeError('TEST-answer-lost');
     return undefined;
   };
 }

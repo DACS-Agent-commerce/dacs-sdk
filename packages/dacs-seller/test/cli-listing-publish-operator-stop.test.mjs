@@ -455,13 +455,41 @@ test('a declined approval of the resumed send, and an approval the operator\'s s
   assert.deepEqual({ cut: stopped.result.cut, asked: stopped.result.asked, confirms: stopped.result.confirms, broadcasts: stopped.result.broadcasts },
     { cut: true, asked: 1, confirms: 0, broadcasts: 0 }, JSON.stringify(stopped.result));
   assert.ok(markedStop(stopped.result), `the operator's stop refused the send: ${JSON.stringify(stopped.result)}`);
-  // The stop lands at the wallet's final check of the confirmation request. The wallet records only its host's local admission
-  // refusal as not sent, so this pass is recorded confirm-unknown and a rerun refuses it as unresolved and sends nothing.
-  assert.deepEqual((await createStates(t, withdrawn)).slice(2), ['signed', 'confirm-started', 'confirm-unknown']);
+  // The stop lands at the wallet's final check of the confirmation request, before it left: the pass is recorded withheld, the
+  // Listing CREATE stays held, and a clean rerun asks one approval again and sends the same bytes once.
+  assert.deepEqual((await createStates(t, withdrawn)).slice(2), ['signed', 'confirm-started', 'confirm-withheld']);
+  const { tx } = (await createHistory(t, withdrawn)).signed;
   const after = await rerun(t, withdrawn);
+  assert.equal(after.error, null, `${after.error?.code} ${after.error?.detail} ${after.error?.message}`);
+  assert.equal(after.w.asked.length, 1, 'withdrawn: the rerun asks one approval');
+  assert.deepEqual(effectsOf(after.w), { ...NOTHING, confirms: 1, broadcasts: 1 }, 'withdrawn: nothing signed, one confirmation and one broadcast');
+  const chain = JSON.parse(readFileSync(chainFile(after.w.dataDirectory), 'utf8'));
+  assert.deepEqual([chain.confirms.at(-1), chain.broadcasts.at(-1)], [tx, tx], 'the node was sent the identical retained bytes');
+  assert.equal((await storedStages(after.w)).length, 5, 'stage 5 after the authenticated readback');
+});
+
+test('a stop that lands while the node holds the resumed confirmation, whose answer is then lost, leaves confirm-unknown: a rerun is unresolved and asks, signs, confirms and broadcasts nothing', async (t) => {
+  const held = await clientHeld(t);
+  const stopped = await runStopChild(held, { flow: 'retained', signedHeld: true, read: 'confirmTx', cut: 'signal', loseAnswer: true });
+  assert.equal(stopped.code, 0, stopped.stderr);
+  assert.deepEqual({ cut: stopped.result.cut, confirms: stopped.result.confirms, broadcasts: stopped.result.broadcasts }, { cut: true, confirms: 1, broadcasts: 0 }, JSON.stringify(stopped.result));
+  assert.deepEqual((await createStates(t, held)).slice(2), ['signed', 'confirm-started', 'confirm-unknown']);
+  const before = effectsOf(held);
+  const after = await rerun(t, held);
   assert.deepEqual({ code: after.error?.code, detail: after.error?.detail }, { code: 'listing_publication_unresolved', detail: 'confirmation-unknown' });
-  assert.equal(after.w.asked.length, 0, 'withdrawn: no approval is asked again');
-  assert.deepEqual(effectsOf(after.w), NOTHING, 'withdrawn: nothing is signed, confirmed or broadcast');
+  assert.equal(after.w.asked.length, 0, 'no approval is asked again');
+  assert.deepEqual(effectsOf(after.w), { ...NOTHING, confirms: before.confirms, broadcasts: before.broadcasts }, 'nothing is signed, confirmed or broadcast again');
+});
+
+test('every stop of the resumed send before its confirmation left is held, and each one is resumed by the rerun: a second withdrawn confirmation is held too, then one confirmation and one broadcast', async (t) => {
+  const first = await clientHeld(t);
+  const cut = { flow: 'retained', signedHeld: true, read: 'wallet-final', nth: 1, window: 'pending', cut: 'signal' };
+  assert.equal((await runStopChild(first, cut)).code, 0);
+  assert.equal((await runStopChild(first, cut)).code, 0);
+  assert.deepEqual((await createStates(t, first)).slice(2), ['signed', 'confirm-started', 'confirm-withheld', 'signed', 'confirm-started', 'confirm-withheld']);
+  const after = await rerun(t, first);
+  assert.equal(after.error, null, `${after.error?.code} ${after.error?.detail} ${after.error?.message}`);
+  assert.deepEqual(effectsOf(after.w), { ...NOTHING, confirms: 1, broadcasts: 1 }, 'one confirmation and one broadcast, no new signature');
 });
 
 test('a crash while the node holds the resumed send\'s broadcast leaves its dispatch start unpaired: a rerun only reads back and, with nothing on chain, refuses listing_publication_unresolved with no approval, signature, confirmation or broadcast', async (t) => {
