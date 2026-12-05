@@ -525,6 +525,7 @@ describe("funded doctor Demos smoke resumed under the same run ID", () => {
       chainIdentity: "genesis-test",
       writeJournal: state.journal,
     });
+    await adapter.initialize();
     vi.spyOn(adapter, "getChainIdentityDetails").mockResolvedValue({
       chainId: null,
       genesisHash: "genesis-test",
