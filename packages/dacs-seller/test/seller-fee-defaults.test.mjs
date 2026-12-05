@@ -21,7 +21,7 @@ async function ledgerPath(t) {
 }
 const startOf = (admission, index) => admission.reserve({ jobId: jobNumber(index), effect: EFFECT, writes: 2, hold: `start-${index}` });
 const heldAfterRestart = async (evidencePath) => heldPolicyBudget(withContextHolds(parsePolicyLedger(await readFile(evidencePath, 'utf8')).rows), T0);
-const paidJob = () => ({ jobId: JOBS[0], seller, buyer, listingPin: pin, sourceBinding, agreementHash, amountOs: '1000000000', paymentObserved: true,
+const paidJob = () => ({ jobId: JOBS[0], seller, buyer, listingPin: pin, sourceBinding, verifiedAgreementBinding: sourceBinding, agreementHash, amountOs: '1000000000', paymentObserved: true,
   paymentTxRef: { ...PAYMENT_TX_REF }, prePaymentOpen: null });
 const policyInputs = (resolvePurchase) => ({ address, seller, sourceBinding, artifactAuthority, listingPin: () => pin, resolvePurchase, paymentPhaseIndex: () => 2,
   deliveryPhaseIndex: () => 3, deliveredPayloadHash: deliveredHashFor });

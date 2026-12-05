@@ -319,7 +319,9 @@ that job, this seller and this exact Listing pin that is admitted, running, or s
 Any other row answers `null`, as does no row: an intent, a compensating or aborted row, a row settled without
 success, or one whose buyer is not a well-formed claim. The buyer access then refuses that job
 `buyer_access_closed`. A compensating row still keeps its hold and its slot. `admissionBuyerLookupReady()` turns
-true once the host binds the reader, before it serves any request, whatever a row answers.
+true once the host binds the reader, whatever a row answers. The host binds it as soon as its transport store is
+open, before the agent restores the sessions an earlier run kept and before it serves any request, so a restart
+can read a kept job's buyer.
 
 Before the wire opens a signed request, the host checks the buyer's own
 signature on it (the buyer wallet's on a delegation, or the buyer's on a direct
@@ -1758,8 +1760,11 @@ CREATE, or one held with `outcome_unknown`, may still have reached the node:
 investigate it, then publish with a new `listingId`. A `confirmation-unknown` or
 `confirmation-not-usable` CREATE was never broadcast, but its confirmation may
 have reached the node without a usable answer, so a rerun sends nothing for it;
-publish with a new `listingId`. Until a release carries the reviewed rail and deployment
-records, publishing a new Listing refuses `listing_evidence_unavailable`.
+publish with a new `listingId`. A new Listing is published with the testnet records the
+package carries in `vectors/testnet-records/`: the DEM rail record signed by the testnet
+steward and the deployment record. Each must match its digest file and the release's pins.
+Once the deployment record is more than 30 days old, publishing a new Listing refuses
+`deployment_unqualified` until a release carries a newer record.
 
 ### Seller key custody
 

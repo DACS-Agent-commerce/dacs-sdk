@@ -25,8 +25,8 @@ export const QUALIFIED_NODE_BUILDS = deepFreeze([
 
 // The packaged record's SHA-256 and the deployer's raw Ed25519 key; both change only in a reviewed release. The key is a
 // testnet-only test key and proves nothing about mainnet: while it is the pin, every build and record must be the approved testnet's.
-const PINNED_DEPLOYMENT_SHA256 = 'c504b401230874fc1918d5257b7850b1cd8859b5dcb879a30eaaed2d9446c1c0';
-const PINNED_DEPLOYER_PUBLIC_KEY = '99937d163c9aa5e723e76860cc2e991c0ad17260ce96f0fa70ca9270a25ba1bc';
+export const PINNED_DEPLOYMENT_SHA256 = 'c504b401230874fc1918d5257b7850b1cd8859b5dcb879a30eaaed2d9446c1c0';
+export const PINNED_DEPLOYER_PUBLIC_KEY = '99937d163c9aa5e723e76860cc2e991c0ad17260ce96f0fa70ca9270a25ba1bc';
 const PINNED_DEPLOYER_KEY_TESTNET_ONLY = true;
 const APPROVED_TESTNET_CHAIN = TP1_APPROVED_IDENTITY_RECORD.chainIdentity;
 for (const build of QUALIFIED_NODE_BUILDS) {

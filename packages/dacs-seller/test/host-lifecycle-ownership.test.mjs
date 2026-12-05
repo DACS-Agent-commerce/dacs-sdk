@@ -210,6 +210,11 @@ test('a failure at each startup stage closes everything opened before it in reve
     assert.throws(() => port.owner.currentLocal(), { code: 'transport_closed' }, `${row.stage}: the port's owner handle is closed`);
     assert.equal(intervals.mock.calls.some((call) => call.arguments[1] === SWEEP_INTERVAL_MS), false, `${row.stage}: no sweep was scheduled`);
     assert.equal(records.signals.at(-1).aborted, true, `${row.stage}: the host's shutdown signal is aborted`);
+    if (row.opened.includes('agent')) {
+      // The admission buyer lookup is bound before the agent step; a start that fails after it leaves the lookup closed.
+      const lease = records.leases.at(-1);
+      assert.deepEqual([lease.admissionBuyerForJob(JOB), lease.admissionBuyerLookupReady()], [null, false], `${row.stage}: the buyer lookup answers nothing after release`);
+    }
     intervals.mock.restore();
     undo?.();
     const fresh = await f.start();
@@ -1650,7 +1655,8 @@ test('work that ignores cancellation at the deadline leaves close unsettled with
   assert.equal(lockPresent(directory), false);
 });
 
-const paidPurchase = () => ({ jobId: d5.JOBS[0], seller: d5.seller, buyer: d5.buyer, listingPin: d5.pin, sourceBinding: d5.sourceBinding, agreementHash: 'e'.repeat(64), amountOs: '1000000000',
+const paidPurchase = () => ({ jobId: d5.JOBS[0], seller: d5.seller, buyer: d5.buyer, listingPin: d5.pin, sourceBinding: d5.sourceBinding, verifiedAgreementBinding: d5.sourceBinding,
+  agreementHash: 'e'.repeat(64), amountOs: '1000000000',
   paymentObserved: true, paymentTxRef: { ...d5.PAYMENT_TX_REF }, prePaymentOpen: false });
 const vetRequest = () => requestFor({ artifactKind: 'CompositeVerificationRecord' });
 const payDem = () => requestFor({ artifactKind: 'SettlementEvidence', phase: 'pay-dem' });

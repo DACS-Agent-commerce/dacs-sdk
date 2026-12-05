@@ -282,7 +282,8 @@ function policyApprovalOver({ t, dataDirectory, claim, now, purchaseOf }) {
 function purchaseOf(state, jobId, sellerClaim, sourceBinding, prePaymentOpen) {
   if (!state?.agreement) return null;
   const { listingId, version, contentHash } = state.agreement.listingRef;
-  return { jobId, seller: sellerClaim, buyer: buyer.claim, listingPin: { listingId, version, contentHash }, sourceBinding: { ...sourceBinding }, agreementHash: state.agreementHash,
+  return { jobId, seller: sellerClaim, buyer: buyer.claim, listingPin: { listingId, version, contentHash }, sourceBinding: { ...sourceBinding },
+    verifiedAgreementBinding: { ...sourceBinding }, agreementHash: state.agreementHash,
     amountOs: state.amountOs, paymentObserved: false, paymentTxRef: null, prePaymentOpen };
 }
 

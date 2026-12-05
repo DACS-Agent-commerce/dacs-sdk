@@ -18,14 +18,22 @@ async function runPackagedListingPublish(input) {
   return runListingPublish({ ...input, readPackagedListingEvidence });
 }
 
+// `start`, whose modules, which build the seller host, load only when it runs.
+async function runStartCommand(input) {
+  const { runStart } = await import('./start.mjs');
+  return runStart(input);
+}
+
 // The closed command table, { name: { run({ dataDirectory, stdout, identity }), effect } }; a name is one or two words.
 const COMMANDS = Object.freeze({ init: Object.freeze({ run: runInit, effect: false }),
-  'listing publish': Object.freeze({ run: runPackagedListingPublish, effect: true }) });
+  'listing publish': Object.freeze({ run: runPackagedListingPublish, effect: true }),
+  start: Object.freeze({ run: runStartCommand, effect: true }) });
 const MAX_COMMAND_WORDS = 2;
 const USAGE = 'Usage: dacs-seller <command> --data-dir <absolute canonical path>\n'
   + '       dacs-seller --help\nCommands:\n'
   + '  init             create the private data directory, the seller key and seller.json\n'
-  + '  listing publish  publish the Listing seller.json describes, or resume or confirm it, and report it\n';
+  + '  listing publish  publish the Listing seller.json describes, or resume or confirm it, and report it\n'
+  + '  start            run the seller from seller.json until SIGTERM or SIGINT\n';
 const usageError = message => Object.assign(new TypeError(message), { code: 'cli_usage' });
 
 async function canonicalDirectory(value) {
@@ -89,7 +97,7 @@ function refusalReport(error) {
     const reason = REPORTED_FILESYSTEM_CODES.includes(error.cause?.code) ? error.cause.code : 'filesystem-error';
     return { code: error.code, reason };
   }
-  return sellerDiagnostic(error.code, { detail: error.detail ?? error.details });
+  return sellerDiagnostic(error.code, { detail: error.detail ?? error.details, capability: error.capability });
 }
 
 /**
@@ -97,7 +105,7 @@ function refusalReport(error) {
  * code: 0 success, 1 refusal or failed check (reported on stderr as bounded
  * JSON), 2 usage error. Unknown commands and options are refused before any file is opened.
  * `identity` is the wallet identity seam (`generateWalletMnemonic`, `validateMnemonic`,
- * `deriveWalletIdentity`) that `init` and `listing publish` need; without it they refuse `seller_identity_unavailable`.
+ * `deriveWalletIdentity`) that `init`, `listing publish` and `start` need; without it they refuse `seller_identity_unavailable`.
  */
 export async function main(argv, { stdout = process.stdout, stderr = process.stderr, commands = COMMANDS, identity } = {}) {
   try {
