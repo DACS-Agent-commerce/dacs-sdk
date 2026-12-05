@@ -1,26 +1,32 @@
 // The HTTPS fixture node and the installed-seller harness around it, checked against the prepared consumer
 // (npm run seller:prepare, DACS_SELLER_SMOKE_DIR): the installed bin's `listing publish` adopts a Listing the fixture holds only
-// over a trusted certificate and the approved chain, the production passive reader authenticates that Listing, and the helpers
+// over a trusted certificate and the approved chain, the production passive reader authenticates that Listing, the installed
+// `start` runs on a test-only signed deployment record only with that trust and chain while the shipped pins refuse the record's
+// bytes at the packaged paths, the start config writer replaces seller.json atomically, and the helpers
 // later installed-seller tests build on (the broadcast cut, the reviewed build's version, the unit's command-line mapping and
 // the seller-user child's protocol) do exactly what they say.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
+import { execFile, spawnSync } from 'node:child_process';
+import { chmodSync, closeSync, copyFileSync, cpSync, existsSync, fstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readSync, realpathSync, rmSync, statSync,
+  symlinkSync, writeFileSync } from 'node:fs';
+import { request as httpRequest } from 'node:http';
 import { request } from 'node:https';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join, relative } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { startHttpsCliFixtureNode } from './helpers/cli-https-fixture-node.mjs';
 import { cliFixtureLoader, installedGuardUrl } from './helpers/cli-fixture-loader.mjs';
-import { childEnvironment, installedBin, prepareInstalledSeller, preparePrepublicationSeller, runInstalledBin, runSellerUserChild, sellerChildMode, startFromUnit } from './helpers/installed-cli-world.mjs';
+import { makeFixtureDeploymentRecord } from './helpers/fixture-deployment-record.mjs';
+import { FIXTURE_ENROLLMENT_KEY, FIXTURE_START_CEILINGS, childEnvironment, closeInReverse, configureSellerStart, installedBin, launchUnitStart, prepareInstalledSeller,
+  preparePrepublicationSeller, prepareStartWorld, rewriteSellerStartConfig, runInstalledBin, runSellerUserChild, sellerChildMode, startFromUnit } from './helpers/installed-cli-world.mjs';
 import { staleSetupReason } from '../../../scripts/prepare-seller-consumer.mjs';
 
 const { canonicalize, sha256Hex } = await import('@kynesyslabs/dacs');
 const { TP1_APPROVED_IDENTITY_RECORD: RECORD } = await import('@kynesyslabs/dacs/wire');
 const { createNodeTransportOwner } = await import('@kynesyslabs/dacs-client/node-wallet');
-const { parseSellerConfig } = await import('../src/cli/config.mjs');
+const { parseSellerConfig, sellerReceiptFeeCeilings } = await import('../src/cli/config.mjs');
 const { logicalListingAddress } = await import('../src/dacs/listing.mjs');
 const { QUALIFIED_NODE_BUILDS } = await import('../src/devnet-demo/deployment-qualification.mjs');
 const { createPassiveListingReader } = await import('../src/devnet-demo/passive-listing-reader.mjs');
@@ -323,4 +329,303 @@ test('the seller child runs as this user unless every disposable-runner gate hol
   const init = await runInstalledBin({ app, work, loader, args: ['init', '--data-dir', dataDirectory] });
   assert.equal(init.status, 0, init.stderr);
   assert.equal(init.stdout, `claim: ${stagedKey.claim}\naddress: ${stagedKey.address}\n`, 'init keeps the staged key');
+});
+
+// What the installed `start` reads to confirm its adopted Listing before the host binds: the passive reader's genesis check,
+// exact-name search, storage program, CREATE transaction, node build and the block that includes the CREATE.
+const START_CONFIRMATION_READS = ['getBlockByNumber', 'searchStoragePrograms', 'GET /storage-program/', 'getTxByHash', 'getNetworkInfo', 'getBlockByNumber'];
+const LOCK_FILE = 'seller-state.lock';
+const INSTALLED_SELLER = ['node_modules', '@kynesyslabs', 'dacs-seller'];
+const QUALIFICATION_MODULE = [...INSTALLED_SELLER, 'src', 'devnet-demo', 'deployment-qualification.mjs'];
+const PURCHASE_HOLD_MODULE = ['node_modules', '@kynesyslabs', 'dacs-client', 'src', 'dacs', 'purchase-admission-state.mjs'];
+const PACKAGED_RECORDS = [...INSTALLED_SELLER, 'vectors', 'testnet-records'];
+const RECORD_FILE_NAMES = { record: 'deployment-record.json', digest: 'deployment.sha256', key: 'deployer-public-key.json' };
+const installedUrl = (app, segments) => pathToFileURL(realpathSync(join(app, ...segments))).href;
+
+// A loader for the `start` children of a world in `directory`, writing its transcript in its own new directory `label`.
+function startLoader(directory, label, { app, node, nodeCa, fixtureRecord }) {
+  const work = join(directory, label);
+  mkdirSync(work, { mode: 0o700 });
+  return { work, loader: cliFixtureLoader({ app, work, allowedPorts: [portOf(node)], nodeCa, fixtureRecord }) };
+}
+
+// GET `path` from the listener at `url` with the given Host (fetch cannot set Host): `{ status, body }`, the body parsed.
+const listenerGet = (url, path, host = new URL(PUBLIC_ORIGIN).host) => new Promise((resolve, reject) => {
+  const sent = httpRequest(new URL(path, url), { headers: { host } }, (reply) => {
+    const chunks = [];
+    reply.on('data', (chunk) => chunks.push(chunk));
+    reply.on('error', reject);
+    reply.on('end', () => resolve({ status: reply.statusCode, body: JSON.parse(Buffer.concat(chunks).toString('utf8')) }));
+  });
+  sent.on('error', reject);
+  sent.end();
+});
+
+// The child's one refusal line on stderr, parsed.
+const refusalLine = (started) => JSON.parse(started.output().stderr.split('\n').findLast((line) => line.startsWith('{')));
+
+// The three packaged record files of the install at `app`, by name.
+const packagedRecordBytes = (app) => Object.fromEntries(Object.values(RECORD_FILE_NAMES).map((name) => [name, readFileSync(join(app, ...PACKAGED_RECORDS, name))]));
+
+// A private install in `directory` whose seller package is a copy of `app`'s and whose every other package links to `app`'s,
+// with `files` (packaged record file name to bytes) written over the copy's records. The copy's modules stay as shipped.
+function installCopy(app, directory, files) {
+  const modules = join(directory, 'node_modules'), scope = join(modules, '@kynesyslabs');
+  mkdirSync(scope, { recursive: true, mode: 0o700 });
+  for (const name of readdirSync(join(app, 'node_modules')).filter((entry) => entry !== '@kynesyslabs')) symlinkSync(join(app, 'node_modules', name), join(modules, name));
+  for (const name of readdirSync(join(app, 'node_modules', '@kynesyslabs')).filter((entry) => entry !== 'dacs-seller')) symlinkSync(join(app, 'node_modules', '@kynesyslabs', name), join(scope, name));
+  cpSync(realpathSync(join(app, ...INSTALLED_SELLER)), join(scope, 'dacs-seller'), { recursive: true });
+  copyFileSync(join(app, 'package.json'), join(directory, 'package.json'));
+  for (const [name, bytes] of Object.entries(files)) writeFileSync(join(directory, ...PACKAGED_RECORDS, name), bytes);
+  assert.deepEqual(readFileSync(join(directory, ...QUALIFICATION_MODULE)), readFileSync(join(app, ...QUALIFICATION_MODULE)), 'the copy keeps the shipped pins');
+  return directory;
+}
+
+// Runs the copied install's `start` on `world` under the guard-only loader with the node's CA trusted, and checks that it refuses
+// deployment_unqualified before the lock, a node read, a write or a listener.
+async function assertCopiedStartRefused(defer, { copy, directory, label, prepared }) {
+  const { node, world } = prepared;
+  const { work, loader } = startLoader(directory, label, { app: copy, node, nodeCa: node.caFile });
+  const readsBefore = node.reads().length;
+  const started = await launchUnitStart({ app: copy, work, dataDirectory: world.dataDirectory, loader });
+  defer(() => started.stop());
+  assert.deepEqual([started.url, (await started.exit).status, refusalLine(started).code], [null, 1, 'deployment_unqualified'], label);
+  assert.deepEqual([existsSync(join(world.dataDirectory, LOCK_FILE)), node.reads().length, node.chainWrites()], [false, readsBefore, 0], label);
+}
+
+test('installed `start` loads the test-only signed record and reaches the HTTPS fixture with trusted CA and approved genesis; the shipped pins refuse fixture record bytes at the packaged paths before listener startup', { timeout: INSTALLED_TEST_TIMEOUT_MS }, async (t) => {
+  const app = preparedConsumer(), work = privateDirectory(t), defer = closeInReverse(t);
+  const shippedRecords = packagedRecordBytes(app);
+
+  // Trusted CA, approved chain and the fixture record: start confirms its adopted Listing over the node, then serves readiness.
+  const accepted = await prepareStartWorld({ app, directory: join(work, 'accepted'), defer, publicOrigin: PUBLIC_ORIGIN });
+  const { node, world, fixtureRecord } = accepted;
+  const trusted = startLoader(join(work, 'accepted'), 'start', { app, node, nodeCa: node.caFile, fixtureRecord });
+  const before = node.reads().length;
+  const started = await launchUnitStart({ app, work: trusted.work, dataDirectory: world.dataDirectory, loader: trusted.loader });
+  defer(() => started.stop());
+  assert.equal(started.url, `http://127.0.0.1:${accepted.listenerPort}`, started.output().stderr);
+  const reads = readNames(node.reads().slice(before));
+  assert.deepEqual(reads.slice(0, START_CONFIRMATION_READS.length), START_CONFIRMATION_READS);
+  assert.ok(reads.slice(START_CONFIRMATION_READS.length).every((read) => read === 'getBlockByNumber'), 'later reads only observe the chain identity');
+  assert.deepEqual(await listenerGet(started.url, '/ready'), { status: 200, body: { ready: true, causes: [] } });
+  assert.equal(node.chainWrites(), 0);
+  assert.deepEqual(await started.stop(), { status: 0, signal: null });
+  // The start child ran exactly the guard, the record-pinned qualification module and the admitted purchase hold substituted, and
+  // connected only to the node's port, looking up nothing but its own listener's IP literal (the trap writes these as it exits).
+  const { moduleSubstitutions, connections } = trusted.loader.transcript(), [{ pid: startPid }] = moduleSubstitutions;
+  assert.deepEqual(moduleSubstitutions.map((record) => record.url).sort(),
+    [installedGuardUrl(app), installedUrl(app, QUALIFICATION_MODULE), installedUrl(app, PURCHASE_HOLD_MODULE)].sort());
+  assert.ok(moduleSubstitutions.every((record) => record.pid === startPid) && connections.every((record) => record.pid === startPid), 'one start child');
+  assert.deepEqual(new Set(connectionsOf(trusted.loader, startPid).map(canonicalize)), new Set([canonicalize({ call: 'net.Socket.connect', admitted: true, host: '127.0.0.1', port: portOf(node) }),
+    canonicalize({ call: 'dns.lookup', admitted: true, hostname: '127.0.0.1' })]));
+
+  // No trusted CA, or another node's: start stops at TLS, before any node read, with no write and no listener.
+  const otherCertificate = await startHttpsCliFixtureNode({ directory: privateDirectory(t, join(work, 'other-certificate')), stateFile: join(work, 'other-certificate', 'chain.json') });
+  defer(() => otherCertificate.close());
+  for (const [label, nodeCa] of [['no-ca', undefined], ['another-ca', otherCertificate.caFile]]) {
+    const variant = await prepareStartWorld({ app, directory: join(work, label), defer, publicOrigin: PUBLIC_ORIGIN });
+    const untrusted = startLoader(join(work, label), 'start', { app, node: variant.node, nodeCa, fixtureRecord: variant.fixtureRecord });
+    const readsBefore = variant.node.reads().length;
+    const refused = await launchUnitStart({ app, work: untrusted.work, dataDirectory: variant.world.dataDirectory, loader: untrusted.loader });
+    defer(() => refused.stop());
+    assert.deepEqual([refused.url, (await refused.exit).status, refusalLine(refused)], [null, 1, { code: 'listing_publication_unconfirmed', detail: 'read-failed' }], label);
+    assert.deepEqual([variant.node.reads().length, variant.node.chainWrites()], [readsBefore, 0], label);
+    assert.ok(untrusted.loader.transcript().connections.some((record) => record.admitted && record.port === portOf(variant.node)), `${label}: the TLS connection was made`);
+  }
+
+  // The same chain state behind a node that answers another genesis: start refuses its Listing read before any Listing read.
+  const moved = await prepareStartWorld({ app, directory: join(work, 'other-genesis'), defer, publicOrigin: PUBLIC_ORIGIN });
+  await moved.node.close();
+  const restartedDirectory = privateDirectory(t, join(work, 'other-genesis', 'restarted'));
+  const restarted = await startHttpsCliFixtureNode({ directory: restartedDirectory, stateFile: join(work, 'other-genesis', 'chain.json'), genesisHash: OTHER_GENESIS });
+  defer(() => restarted.close());
+  const restartedRecord = makeFixtureDeploymentRecord({ rpcUrl: restarted.rpcUrl, now: Date.now(), directory: join(restartedDirectory, 'deployment-record') });
+  const otherChain = startLoader(restartedDirectory, 'start', { app, node: restarted, nodeCa: restarted.caFile, fixtureRecord: restartedRecord });
+  await configureSellerStart({ world: moved.world, loader: otherChain.loader, listenerPort: moved.listenerPort, rpcUrl: restarted.rpcUrl });
+  const wrongChain = await launchUnitStart({ app, work: otherChain.work, dataDirectory: moved.world.dataDirectory, loader: otherChain.loader });
+  defer(() => wrongChain.stop());
+  assert.deepEqual([wrongChain.url, (await wrongChain.exit).status, refusalLine(wrongChain)], [null, 1, { code: 'listing_publication_unconfirmed', detail: 'read-failed' }]);
+  assert.deepEqual([restarted.reads(), restarted.chainWrites()], [['getBlockByNumber'], 0], 'only the genesis was read');
+
+  // The fixture record's exact bytes, digest and key at the packaged paths of an install that keeps the shipped pins are refused.
+  const fixtureBytes = { [RECORD_FILE_NAMES.record]: fixtureRecord.recordBytes, [RECORD_FILE_NAMES.digest]: fixtureRecord.digest,
+    [RECORD_FILE_NAMES.key]: JSON.stringify(fixtureRecord.publicKeyHex) };
+  const copy = installCopy(app, privateDirectory(t, join(work, 'install-fixture-bytes')), fixtureBytes);
+  await assertCopiedStartRefused(defer, { copy, directory: join(work, 'accepted'), label: 'start-fixture-bytes', prepared: accepted });
+  const { readPackagedDeploymentRecord } = await import(pathToFileURL(join(copy, ...QUALIFICATION_MODULE)).href);
+  await assert.rejects(readPackagedDeploymentRecord(), { code: 'deployment_unqualified', details: 'node_build_unverified' });
+  assert.deepEqual(packagedRecordBytes(app), shippedRecords, 'the prepared install keeps its records');
+  for (const name of Object.values(RECORD_FILE_NAMES)) assert.deepEqual(shippedRecords[name], readFileSync(new URL(`../vectors/testnet-records/${name}`, import.meta.url)));
+  assert.deepEqual(readFileSync(join(app, ...INSTALLED_SELLER, 'templates', 'dacs-seller.service')), readFileSync(new URL('../templates/dacs-seller.service', import.meta.url)));
+});
+
+test('an install whose packaged deployment digest alone, or deployer key alone, is not the pinned one refuses `start` with deployment_unqualified before the lock, a node read or a listener', { timeout: INSTALLED_TEST_TIMEOUT_MS }, async (t) => {
+  const app = preparedConsumer(), work = privateDirectory(t), defer = closeInReverse(t);
+  const prepared = await prepareStartWorld({ app, directory: join(work, 'world'), defer, publicOrigin: PUBLIC_ORIGIN });
+  const changed = { 'digest-only': { [RECORD_FILE_NAMES.digest]: sha256Hex('TEST another deployment record') },
+    'key-only': { [RECORD_FILE_NAMES.key]: JSON.stringify(sha256Hex('TEST another deployer key')) } };
+  for (const [label, files] of Object.entries(changed)) {
+    const copy = installCopy(app, privateDirectory(t, join(work, `install-${label}`)), files);
+    await assertCopiedStartRefused(defer, { copy, directory: join(work, 'world'), label, prepared });
+  }
+});
+
+test('installed `start` refuses absent receipt fee ceilings as incomplete and a pay-only or anchor-only pair as invalid, as the parser does, before the lock, a node read or a listener', { timeout: INSTALLED_TEST_TIMEOUT_MS }, async (t) => {
+  const app = preparedConsumer(), work = privateDirectory(t), defer = closeInReverse(t);
+  const { node, world, listenerPort, fixtureRecord } = await prepareStartWorld({ app, directory: join(work, 'world'), defer, publicOrigin: PUBLIC_ORIGIN });
+  const { payFeeCeilingOs, anchorFeeCeilingOs } = FIXTURE_START_CEILINGS;
+  const startConfig = { ...world.config, listener: { ...world.config.listener, port: listenerPort }, enrollmentAttestationKey: FIXTURE_ENROLLMENT_KEY };
+  const variants = { absent: [startConfig, 'seller_config_incomplete'], 'pay-only': [{ ...startConfig, receiptFeeCeilings: { payFeeCeilingOs } }, 'seller_config_invalid'],
+    'anchor-only': [{ ...startConfig, receiptFeeCeilings: { anchorFeeCeilingOs } }, 'seller_config_invalid'] };
+  const writer = cliFixtureLoader({ app, work, allowedPorts: [] });
+  for (const [label, [config, code]] of Object.entries(variants)) {
+    await runSellerUserChild({ operation: 'writeSellerConfig', input: { dataDirectory: world.dataDirectory, config }, env: writer.env, mode: 'same-user' });
+    let expected;
+    try { sellerReceiptFeeCeilings(parseSellerConfig(readFileSync(join(world.dataDirectory, 'seller.json')))); } catch (error) { expected = { code: error.code, field: error.field }; }
+    assert.equal(expected?.code, code, label);
+    assert.equal(expected.field, label === 'absent' ? 'receiptFeeCeilings.payFeeCeilingOs,receiptFeeCeilings.anchorFeeCeilingOs' : 'receiptFeeCeilings', label);
+    const { work: startWork, loader } = startLoader(join(work, 'world'), `start-${label}`, { app, node, nodeCa: node.caFile, fixtureRecord });
+    const readsBefore = node.reads().length;
+    const refused = await launchUnitStart({ app, work: startWork, dataDirectory: world.dataDirectory, loader });
+    defer(() => refused.stop());
+    assert.deepEqual([refused.url, (await refused.exit).status, refusalLine(refused)], [null, 1, expected], label);
+    assert.deepEqual([existsSync(join(world.dataDirectory, LOCK_FILE)), node.reads().length, node.chainWrites()], [false, readsBefore, 0], label);
+  }
+});
+
+// A child under `loader` that imports the installed qualification module (which the loader pins to its fixture record) and runs
+// the qualification read a native write makes, over one read-only connection it opens to `rpcUrl` and closes once. It prints
+// `{ stage, connectionId, current, refusal, closes, closed, closeError }`.
+function runQualificationProbe({ app, work, loader, rpcUrl, sellerClaim }) {
+  const sellerRoot = `${pathToFileURL(realpathSync(join(app, ...INSTALLED_SELLER))).href}/`;
+  const source = `import { TP1_APPROVED_IDENTITY_RECORD, bindTp1Profile } from '@kynesyslabs/dacs/wire';
+import { createNodeTransportOwner, createQualificationObserverSource } from '@kynesyslabs/dacs-client/node-wallet';
+const seller = (path) => import(new URL(path, ${JSON.stringify(sellerRoot)}).href);
+const [{ SELLER_TRANSPORT_AUTHORITY }, { createNodeAuthorityReader }, qualification] = await Promise.all([seller('src/devnet-demo/connection-authority.mjs'),
+  seller('src/devnet-demo/seller-wallet-session.mjs'), seller('src/devnet-demo/deployment-qualification.mjs')]);
+const clock = { now: () => Date.now() }, signal = AbortSignal.timeout(60000), report = { closes: 0 };
+const owner = createNodeTransportOwner({ endpoint: ${JSON.stringify(rpcUrl)}, transportAuthority: SELLER_TRANSPORT_AUTHORITY, fetchImpl: globalThis.fetch });
+try {
+  const { connectionAuthority } = createNodeAuthorityReader({ owner, claim: () => ${JSON.stringify(sellerClaim)} });
+  const binding = await bindTp1Profile({ record: TP1_APPROVED_IDENTITY_RECORD, local: owner.currentLocal(), readAuthority: connectionAuthority });
+  const { observer, source, currentLocal } = await createQualificationObserverSource({ owner, binding, clock });
+  report.stage = 'qualification';
+  const recordBytes = await qualification.readPackagedDeploymentRecord({ signal });
+  const readDeploymentEvidence = qualification.createVerifiedDeploymentEvidenceReader({ recordBytes, evidenceMaxAgeMs: 2592000000, clock });
+  report.connectionId = await qualification.assertQualifiedDeployment({ phase: 'publish', binding, currentLocal, observer, readDeploymentEvidence, source, clock, signal });
+  report.current = owner.currentLocal().connectionId;
+} catch (error) { report.refusal = { code: error.code, details: error.details ?? null, message: error.message }; } finally {
+  report.closes += 1;
+  try { await owner.close(); } catch (error) { report.closeError = error.message; }
+  try { owner.currentLocal(); report.closed = false; } catch (error) { report.closed = error.code; }
+}
+process.stdout.write(JSON.stringify(report));`;
+  return new Promise((resolve, reject) => execFile(process.execPath, ['--input-type=module', '-e', source], { cwd: app, env: childEnvironment(work, loader), timeout: 120_000 },
+    (error, stdout, stderr) => (error ? reject(new Error(`${error.message}\n${stderr}`)) : resolve(JSON.parse(stdout)))));
+}
+
+test('the installed qualification module, pinned to a test-only record, qualifies the fixture endpoint after the genesis and node build reads, refuses a valid record for another endpoint at the endpoint comparison and a node of another chain before any qualification read, and closes its one connection once in each case', { timeout: INSTALLED_TEST_TIMEOUT_MS }, async (t) => {
+  const app = preparedConsumer(), work = privateDirectory(t), defer = closeInReverse(t);
+  const { node, world, fixtureRecord } = await prepareStartWorld({ app, directory: join(work, 'world'), defer, publicOrigin: PUBLIC_ORIGIN });
+  const sellerClaim = world.listing.seller.identity.presentedBy;
+  const probe = async (label, probeNode, record) => {
+    const { work: probeWork, loader } = startLoader(join(work, 'world'), label, { app, node: probeNode, nodeCa: probeNode.caFile, fixtureRecord: record });
+    const readsBefore = probeNode.reads().length;
+    const report = await runQualificationProbe({ app, work: probeWork, loader, rpcUrl: probeNode.rpcUrl, sellerClaim });
+    assert.deepEqual([report.closes, report.closed, report.closeError, probeNode.chainWrites()], [1, 'transport_closed', undefined, 0], `${label}: one close, no write`);
+    return { report, reads: probeNode.reads().slice(readsBefore) };
+  };
+
+  const qualified = await probe('probe-fixture-endpoint', node, fixtureRecord);
+  assert.equal(qualified.report.refusal, undefined, qualified.report.refusal?.message);
+  assert.equal(qualified.report.connectionId, qualified.report.current);
+  assert.ok(qualified.reads.includes('getBlockByNumber') && qualified.reads.at(-1) === 'getNetworkInfo', qualified.reads.join());
+
+  // A valid record signed for another canonical root, against a fresh node: refused at the endpoint comparison.
+  const freshDirectory = privateDirectory(t, join(work, 'fresh-node'));
+  const fresh = await startHttpsCliFixtureNode({ directory: freshDirectory, stateFile: join(freshDirectory, 'chain.json') });
+  defer(() => fresh.close());
+  const elsewhere = makeFixtureDeploymentRecord({ rpcUrl: 'https://node.example.invalid/', now: Date.now(), directory: join(freshDirectory, 'deployment-record') });
+  const unqualified = await probe('probe-another-endpoint', fresh, elsewhere);
+  assert.deepEqual([unqualified.report.stage, unqualified.report.refusal.code, unqualified.report.refusal.details], ['qualification', 'deployment_unqualified', 'node_build_unverified']);
+  assert.match(unqualified.report.refusal.message, /another endpoint/);
+
+  // A node answering another genesis: the binding is refused while it is built, before the qualification read.
+  const otherDirectory = privateDirectory(t, join(work, 'other-genesis'));
+  const other = await startHttpsCliFixtureNode({ directory: otherDirectory, stateFile: join(otherDirectory, 'chain.json'), genesisHash: OTHER_GENESIS });
+  defer(() => other.close());
+  const otherRecord = makeFixtureDeploymentRecord({ rpcUrl: other.rpcUrl, now: Date.now(), directory: join(otherDirectory, 'deployment-record') });
+  const unbound = await probe('probe-another-chain', other, otherRecord);
+  assert.equal(unbound.report.stage, undefined);
+  assert.equal(typeof unbound.report.refusal.code, 'string');
+  assert.ok(!unbound.reads.includes('getNetworkInfo'), unbound.reads.join());
+});
+
+// The bytes a reader that opened a file earlier reads through its descriptor now.
+function readOpened(handle) {
+  const bytes = Buffer.alloc(fstatSync(handle).size);
+  readSync(handle, bytes, 0, bytes.length, 0);
+  return bytes;
+}
+
+test('`rewriteSellerStartConfig` through the seller child sets the enrollment key and both fee ceilings, keeps every other member, replaces seller.json atomically with mode 0600 while a reader reads it, and refuses a missing directory, a non-private file, a malformed key, a malformed ceiling pair or a pair the parser refuses with no change to the file', { timeout: INSTALLED_TEST_TIMEOUT_MS }, async (t) => {
+  const app = preparedConsumer(), work = privateDirectory(t), defer = closeInReverse(t);
+  const node = await startHttpsCliFixtureNode({ directory: work, stateFile: join(work, 'chain.json') });
+  defer(() => node.close());
+  const loader = cliFixtureLoader({ app, work, allowedPorts: [portOf(node)], nodeCa: node.caFile });
+  const world = await preparePrepublicationSeller({ app, work, fixtureNode: node, loader, publicOrigin: PUBLIC_ORIGIN });
+  defer(() => world.close());
+  const configPath = join(world.dataDirectory, 'seller.json'), oldBytes = readFileSync(configPath), oldInode = statSync(configPath).ino;
+  const rewrite = (fields) => rewriteSellerStartConfig({ app, work, dataDirectory: world.dataDirectory, loader, enrollmentAttestationKey: FIXTURE_ENROLLMENT_KEY,
+    receiptFeeCeilings: FIXTURE_START_CEILINGS, ...fields });
+
+  // A reader that opened the file before, and one that reads it over and over during the rewrite, see only whole files.
+  const opened = openSync(configPath, 'r');
+  defer(() => closeSync(opened));
+  const seen = [];
+  let rewriting = true;
+  const polling = (async () => { while (rewriting) { seen.push(readFileSync(configPath)); await new Promise(setImmediate); } })();
+  const rewritten = await rewrite({}).finally(() => { rewriting = false; });
+  await polling;
+  const newBytes = readFileSync(configPath);
+  assert.deepEqual(rewritten, { configPath, mode: 0o600, config: { ...world.config, enrollmentAttestationKey: FIXTURE_ENROLLMENT_KEY, receiptFeeCeilings: { ...FIXTURE_START_CEILINGS } } });
+  assert.deepEqual([JSON.parse(newBytes), statSync(configPath).mode & 0o777], [rewritten.config, 0o600]);
+  assert.ok(seen.length > 0 && seen.every((bytes) => bytes.equals(oldBytes) || bytes.equals(newBytes)), 'a concurrent reader saw only the whole old or new file');
+  assert.deepEqual([readOpened(opened), statSync(configPath).ino !== oldInode], [oldBytes, true], 'the old file was replaced, not written in place');
+  assert.deepEqual(readdirSync(world.dataDirectory).filter((name) => name.startsWith('seller.json.')), [], 'no candidate is left');
+  // The same checks catch a write in place: the earlier reader sees the new bytes and the file keeps its inode.
+  const openedBefore = openSync(configPath, 'r'), inode = statSync(configPath).ino;
+  writeFileSync(configPath, `${newBytes.toString('utf8')} `);
+  assert.deepEqual([readOpened(openedBefore).equals(newBytes), statSync(configPath).ino === inode], [false, true]);
+  closeSync(openedBefore);
+
+  const refusals = [
+    [{ dataDirectory: join(work, 'absent') }, { code: 'fixture_start_config_unavailable' }],
+    [{ enrollmentAttestationKey: 'TEST-not-a-key' }, { code: 'fixture_start_config_invalid', field: 'enrollmentAttestationKey' }],
+    [{ receiptFeeCeilings: { payFeeCeilingOs: '1.5', anchorFeeCeilingOs: '1' } }, { code: 'fixture_start_config_invalid', field: 'receiptFeeCeilings' }],
+    [{ receiptFeeCeilings: { ...FIXTURE_START_CEILINGS, payFeeCeilingOs: '0' } }, { code: 'seller_config_invalid', field: 'receiptFeeCeilings' }],
+  ];
+  const unchanged = (label, bytes, mode) => assert.deepEqual([readFileSync(configPath), statSync(configPath).mode & 0o777,
+    readdirSync(world.dataDirectory).filter((name) => name.startsWith('seller.json.'))], [bytes, mode, []], label);
+  for (const [fields, refusal] of refusals) {
+    const before = readFileSync(configPath);
+    await assert.rejects(rewrite(fields), refusal);
+    unchanged(refusal.code, before, 0o600);
+  }
+  chmodSync(configPath, 0o644);
+  const shared = readFileSync(configPath);
+  await assert.rejects(rewrite({}), { code: 'fixture_start_config_unavailable', field: 'seller.json' });
+  unchanged('non-private', shared, 0o644);
+});
+
+test('closeInReverse runs every closer once after the test, last added first, and reports a failed close instead of losing it', async () => {
+  let afterTest;
+  const defer = closeInReverse({ after: (hook) => { afterTest = hook; } });
+  const closed = [];
+  defer(() => closed.push('node'));
+  defer(() => { closed.push('world'); throw new Error('TEST world close failed'); });
+  defer(async () => closed.push('start child'));
+  await assert.rejects(afterTest(), (error) => error instanceof AggregateError && error.errors.map(({ message }) => message).join() === 'TEST world close failed');
+  assert.deepEqual(closed, ['start child', 'world', 'node']);
 });
