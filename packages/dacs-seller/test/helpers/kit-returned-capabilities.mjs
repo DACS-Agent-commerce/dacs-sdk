@@ -133,8 +133,9 @@ export function capabilityBuilders(t) {
   const signer = { claim: seller.claim, sign: seller.signBytes };
   const directory = () => privateDirectory(t);
   const onClose = (value) => { t.after(() => value.close?.()); return value; };
-  const delegatedCustody = () => openDelegatedCustody({
-    store: onClose(createSellerTransportStore({ path: join(directory(), 'transport.sqlite'), delegatedKeys: true })), lockHeld: () => true, stopped: () => false,
+  const delegatedStore = () => onClose(createSellerTransportStore({ path: join(directory(), 'transport.sqlite'), delegatedKeys: true }));
+  const delegatedCustody = (store = delegatedStore()) => openDelegatedCustody({
+    store, lockHeld: () => true, stopped: () => false,
     closing: () => false, now: () => 0, encryptionKey: new Uint8Array(32), seller: seller.claim, listingPin: { listingId: 'TEST-returned', version: 1, contentHash: '0'.repeat(64) } });
   return [
     ['src/devnet-demo/agreement-context.mjs#createDevnetDemoAgreementContextProvider', (w) => w.provider],
@@ -215,8 +216,11 @@ export function capabilityBuilders(t) {
     ['src/dacs/seller-reservation-accounting.mjs#createLiveAttemptGate', (w) => createLiveAttemptGate({ accounting: w.context.store.reservationAccounting, now: () => 0 })],
     ['src/dacs/seller-transport-auth.mjs#createSellerTransportStore', (w) => w.context.store],
     ['src/dacs/seller-transport-auth.mjs#sellerStoreInternals', (w) => sellerStoreInternals(w.context.store)],
-    ['src/dacs/seller-delegated-keys.mjs#openDelegatedCustody', delegatedCustody],
-    ['src/dacs/seller-delegated-keys.mjs#sellerDelegatedKeyInternals', () => sellerDelegatedKeyInternals(delegatedCustody().sessions)],
+    ['src/dacs/seller-delegated-keys.mjs#openDelegatedCustody', () => delegatedCustody()],
+    ['src/dacs/seller-delegated-keys.mjs#sellerDelegatedKeyInternals', () => {
+      const store = delegatedStore();
+      return sellerDelegatedKeyInternals(store, delegatedCustody(store).hostLease);
+    }],
     ['src/dacs/seller-delegated-keys.mjs#sellerSessionStore', () => sellerSessionStore(delegatedCustody().internals)],
     ['src/dacs/seller-delegated-capabilities.mjs#sellerCapabilityStore', () => sellerCapabilityStore(delegatedCustody().internals)],
     ['src/dacs/seller-delegated-keys.mjs#copyDelegatedKey', () => copyDelegatedKey({ encryptionKey: new Uint8Array(32) })],
