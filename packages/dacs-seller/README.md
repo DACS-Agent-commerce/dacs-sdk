@@ -1719,6 +1719,41 @@ must send the public `Host`, or it is answered 421.
   journal-bound issuance (`seller-issuance.mjs`) and the wallet write batch
   (`seller-write-batch.mjs`).
 
+### Publishing the Listing
+
+`dacs-seller listing publish --data-dir <dir>` publishes the Listing that
+`seller.json` describes. It stores each step under `<dir>/listing/<listingId>/`
+before it uses it: the intent (version, terms and times), the identity
+presentation signature, the draft, the Listing signature and, only after an
+authenticated finalized readback of the signed Listing, the published record.
+It asks for manual approval of the Listing CREATE on the TTY, also when
+`sellerApproval.mode` is `policy`. It reports `listing` and `version` only once
+the Listing reads back. SIGINT or SIGTERM stops it before its next signature or
+send (`seller_stopped`, detail `listing-command-stopped`); run it again to resume
+from the stored steps. A stop that lands after the CREATE was sent is reported
+the same way. A stop that lands in the last check before the CREATE's
+confirmation or its send is recorded as an unknown outcome, because that check
+cannot show that nothing was sent: a rerun sends nothing and refuses, as
+described below, and the Listing needs a new `listingId`. A rerun never signs or
+sends a second CREATE: when a send may have
+reached the node it only reads the Listing back. When nothing may have reached
+the node, or the node confirmed the stored CREATE and it was never sent, a rerun
+asks for approval of it again and asks the node to confirm those same bytes once
+more before it sends them; an earlier confirmation is not reused.
+
+It refuses, among others: `listing_terms_differ_from_attempt` (seller.json changed
+during an unfinished attempt), `listing_pin_capacity` (32 published Listings),
+`listing_publication_held{cause}`, `listing_publication_unresolved` (with no
+detail, `broadcast-not-accepted`, `history-unavailable`, `confirmation-unknown`
+or `confirmation-not-usable`), `listing_evidence_unavailable`,
+`listing_evidence_invalid` and `deployment_unqualified`. A `broadcast-not-accepted`
+CREATE, or one held with `outcome_unknown`, may still have reached the node:
+investigate it, then publish with a new `listingId`. A `confirmation-unknown` or
+`confirmation-not-usable` CREATE was never broadcast, but its confirmation may
+have reached the node without a usable answer, so a rerun sends nothing for it;
+publish with a new `listingId`. Until a release carries the reviewed rail and deployment
+records, publishing a new Listing refuses `listing_evidence_unavailable`.
+
 ### Seller key custody
 
 `openSellerKey` (`src/seller-key.mjs`; Node ^22.22.2 or ^24.15.0) loads the

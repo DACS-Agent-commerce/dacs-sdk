@@ -156,6 +156,7 @@ export const WEIGHTS = {
     "kit-operation-guard.test.mjs": 3.8,
     "kit-store-format.test.mjs": 4.7,
     "late-vet-write-watch.test.mjs": 0.5,
+    "listing-create-history.test.mjs": 0.5,
     "listing-create-pass-check.test.mjs": 0.5,
     "listing-publish-session.test.mjs": 1.1,
     "listing-publish-stop.test.mjs": 3.2,
