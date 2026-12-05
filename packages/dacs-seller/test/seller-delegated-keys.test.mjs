@@ -281,6 +281,16 @@ test('a bootstrap request base with one changed member, or carrying a nonce or a
   assert.equal(readRow(w, input.requestId).state, 'reserved');
 });
 
+test('a bootstrap whose session no longer has the held begin claim is refused inside the ledger transaction', async (t) => {
+  const w = await storeWorld(t), job = jobFor(1);
+  begin(w, job);
+  const input = reservation(w, job, 'TEST-bootstrap-1', BOOTSTRAP);
+  w.answers.reservePreCapability(input);
+  writeSql(w, 'UPDATE seller_delegated_keys SET claim = ? WHERE jobId = ?', buyer.claim, job.jobId);
+  unchanged(w, () => issue(w, job, w.answers.bootstrapAnswerOnIssue(callbackInput(w, job, input))), CONFLICT);
+  assert.equal(readRow(w, input.requestId).state, 'reserved');
+});
+
 test('the challenge route forwards its bootstrap callback into the ledger issue transaction', async (t) => {
   const r = await challengeWorld(t, { store: { delegatedKeys: true } });
   const custody = openDelegatedCustody({ store: r.store, lockHeld: () => true, stopped: () => false, closing: () => false, now: () => r.state.time,
@@ -394,7 +404,11 @@ test('two consumes of one challenge use commit exactly one, and a later consume 
   assert.equal(results[1].reason.code, CONFLICT.code);
   const [use] = tables(w).uses;
   assert.deepEqual([use.state, use.consumedBy, use.revision], ['consumed', 'TEST-identity-1', 2]);
+  const time = w.clock.time;
+  let clockReads = 0;
+  Object.defineProperty(w.clock, 'time', { configurable: true, get() { clockReads++; return time; } });
   unchanged(w, () => consume(w, consumeInput(job, answer.sessionNonce, { consumedBy: 'TEST-identity-3' })), CONFLICT);
+  assert.equal(clockReads, 0, 'a consumed use is refused on its own row, before the session and the clock are read');
 });
 
 test('a challenge use left issued by a stop before its consume survives a restart and is consumed once after it', async (t) => {
