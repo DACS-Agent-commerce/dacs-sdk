@@ -455,11 +455,11 @@ test('a declined approval of the resumed send, and an approval the operator\'s s
   assert.deepEqual({ cut: stopped.result.cut, asked: stopped.result.asked, confirms: stopped.result.confirms, broadcasts: stopped.result.broadcasts },
     { cut: true, asked: 1, confirms: 0, broadcasts: 0 }, JSON.stringify(stopped.result));
   assert.ok(markedStop(stopped.result), `the operator's stop refused the send: ${JSON.stringify(stopped.result)}`);
-  // The stop lands at the wallet's final check of the confirmation request, which records that pass confirm-withheld, so a rerun
-  // holds the CREATE with its outcome unknown and sends nothing.
-  assert.deepEqual((await createStates(t, withdrawn)).slice(2), ['signed', 'confirm-started', 'confirm-withheld']);
+  // The stop lands at the wallet's final check of the confirmation request. The wallet records only its host's local admission
+  // refusal as not sent, so this pass is recorded confirm-unknown and a rerun refuses it as unresolved and sends nothing.
+  assert.deepEqual((await createStates(t, withdrawn)).slice(2), ['signed', 'confirm-started', 'confirm-unknown']);
   const after = await rerun(t, withdrawn);
-  assert.deepEqual({ code: after.error?.code, detail: after.error?.detail }, { code: 'listing_publication_held', detail: 'outcome_unknown' });
+  assert.deepEqual({ code: after.error?.code, detail: after.error?.detail }, { code: 'listing_publication_unresolved', detail: 'confirmation-unknown' });
   assert.equal(after.w.asked.length, 0, 'withdrawn: no approval is asked again');
   assert.deepEqual(effectsOf(after.w), NOTHING, 'withdrawn: nothing is signed, confirmed or broadcast');
 });
