@@ -19,7 +19,7 @@ import { NODE_WALLET_NETWORK, approvedSourcePolicy, checkConstruction, fail, rea
 import { createAuthorityReader } from './authority-reader.mjs';
 import { createDevnetAgreementTransport, createDevnetDemoTransport, createSourceObserver } from './devnet-native-transport.mjs';
 import { createHeldTransportFacade } from './held-transport-facade.mjs';
-import { markNotSent, markRefusedAtGate } from './not-sent-refusal.mjs';
+import { markNotSent } from './not-sent-refusal.mjs';
 import { finalizeEffectBoundary } from './shared-wallet-effect-boundary.mjs';
 import { createReopenGrants } from './withheld-reopen-grants.mjs';
 import { loadNodeDemos } from './node-demos-loading.mjs';
@@ -348,7 +348,7 @@ const executeStageOf = body => {
  * SDK preparation, awaits `qualify`, the pass's refreshAuthority and its finalStop on the pass's remaining deadline. Then, in the same synchronous run, it
  * checks the hold, the connection, the lease, the pass's synchronous checks and (when given) the final content against the fee ceiling, and invokes
  * `inner()`. Any refusal throws before `inner`; the host's local admission refusal alone is marked not sent (markNotSent), so the boundary and
- * the transport record that stage withheld, and every other refusal keeps the unknown record, though each is tagged as the gate's (markRefusedAtGate) so the transport can tell it from a failure after the request left. With no pass the awaits are skipped, and `passRequired` (the seller's composition and the keystore
+ * the transport record that stage withheld, and every other refusal keeps the unknown record. With no pass the awaits are skipped, and `passRequired` (the seller's composition and the keystore
  * entry's) refuses that case `effect_pass_required`.
  * A pass may carry a `context` made by `passContext`: `runInEffectPass` runs its work in that context, which is where the native transport reads the
  * job class and the pass's current-authorization check, and the gate's synchronous run asks the same check last. With `jobContextRequired` (the seller's
@@ -420,7 +420,7 @@ function createEffectGate({ owner, expectedLocal, clock, qualify, passRequired, 
       if (handle !== undefined && !(current && liveFence(current.fence))) throw refuseGate('effect_pass_invalid', 'the effect pass is not registered to this composition or its fence is no longer live');
       const generation = current ? await awaitSteps(current, request) : undefined;
       admitSynchronously(current, generation, request);
-    } catch (error) { throw markRefusedAtGate(gateRefusal(error)); }
+    } catch (error) { throw gateRefusal(error); }
     return inner();
   }
   return { effectPass, runInEffectPass, pass, currentPassRequestRefusal, admitLocal };

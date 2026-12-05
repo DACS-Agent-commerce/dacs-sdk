@@ -18,7 +18,6 @@ import { api, world as nodeWorld } from './helpers/tp1-node-fixture.mjs';
 const { createReopenGrants } = await import('../src/wallet/withheld-reopen-grants.mjs');
 const { createEffectHistory } = await import('../src/wallet/effect-history.mjs');
 const { isSignedHeldSendHistory } = await import('../src/wallet/native-dispatch-history.mjs');
-const { markGateRefusalNotSent, markRefusedAtGate, notSentRefusal, wasNotSent } = await import('../src/wallet/not-sent-refusal.mjs');
 
 const gas = (network, rpc) => ({ fees: { network_fee: network, rpc_fee: rpc, additional_fee: '0' } });
 const GAS = gas('1000000000', '1000000000');
@@ -494,40 +493,10 @@ test('the first send of a signed-held CREATE accepts only the held pass followed
     'a confirmation under the dispatch pass': [[...HELD_SEND.slice(0, 3), heldRecord('p3', 'confirm-started')], 2],
     'a foreign record': [[...HELD_SEND.slice(0, 3), heldRecord('p2', 'confirm-started', { operationId: 'TEST-other' })], 2],
     'a dispatch in the confirmation pass': [[...HELD_SEND.slice(0, 5), heldSigned('p3'), heldRecord('p2', 'dispatch-started')], 5],
-  };
-  for (const [label, [records, count]] of Object.entries(refused)) assert.equal(isSignedHeldSendHistory(records, count), false, label);
-});
-
-test('only a link the wallet gate refused is marked not sent for the first send of a held CREATE, whatever wraps it; a failure that may have left the transport stays unmarked', () => {
-  const refused = markRefusedAtGate(new Error('TEST-gate-refusal'));
-  const wrapped = new Error('request failed', { cause: refused });
-  assert.equal(wasNotSent(wrapped), false, 'a tag alone marks nothing');
-  assert.equal(markGateRefusalNotSent(wrapped), wrapped);
-  assert.equal(notSentRefusal(wrapped), refused, 'the refusal itself is the marked link');
-  const lost = new Error('request failed', { cause: new Error('TEST-connection-reset') });
-  assert.equal(wasNotSent(markGateRefusalNotSent(lost)), false, 'a failure with no gate refusal stays unknown');
-  assert.equal(wasNotSent(markGateRefusalNotSent(undefined)), false);
-});
-
-// A confirmation pass the client withheld before its request left, then the first send: the send's passes follow the withdrawn ones.
-test('the first send of a signed-held CREATE also accepts confirmation passes the client withheld before their request left, and numbers its own passes after them', () => {
-  const withdrawn = (pass) => [heldSigned(pass), heldRecord(pass, 'confirm-started'), heldRecord(pass, 'confirm-withheld', { cause: { code: 'seller_stopped' } })];
-  const send = [heldSigned('p3'), heldRecord('p3', 'confirm-started'), heldRecord('p3', 'confirm-acknowledged', { confirmation: { result: 200 } }), heldSigned('p4'),
-    heldRecord('p4', 'dispatch-started')];
-  const held = HELD_SEND.slice(0, 2);
-  assert.equal(isSignedHeldSendHistory([...held, ...withdrawn('p2')], 0), true, 'one withdrawn attempt, before the send');
-  assert.equal(isSignedHeldSendHistory([...held, ...withdrawn('p2'), ...withdrawn('p3')], 0), true, 'two withdrawn attempts');
-  for (let count = 1; count <= 5; count += 1) assert.equal(isSignedHeldSendHistory([...held, ...withdrawn('p2'), ...send.slice(0, count)], count), true, `the send's prefix of ${count}`);
-  const refused = {
-    'the send numbered as it is without a withdrawn attempt': [[...held, ...withdrawn('p2'), ...HELD_SEND.slice(2, 4)], 2],
-    'a withdrawn attempt numbered as another pass': [[...held, ...withdrawn('p3')], 0],
-    'a withdrawn attempt with no copied signed record': [[...held, ...withdrawn('p2').slice(1)], 0],
-    'a withdrawn attempt of another operation': [[...held, heldSigned('p2', { operationId: 'TEST-other' }), heldRecord('p2', 'confirm-started', { operationId: 'TEST-other' }),
-      heldRecord('p2', 'confirm-withheld', { operationId: 'TEST-other' })], 0],
-    'a withdrawn attempt with other bytes': [[...held, heldSigned('p2', { bytes: 'T1RIRVI=' }), ...withdrawn('p2').slice(1)], 0],
-    'a withdrawn dispatch': [[...held, heldSigned('p2'), heldRecord('p2', 'dispatch-started'), heldRecord('p2', 'dispatch-withheld')], 0],
-    'a lost confirmation': [[...held, heldSigned('p2'), heldRecord('p2', 'confirm-started'), heldRecord('p2', 'confirm-unknown')], 0],
-    'a withdrawn attempt after the send began': [[...held, ...withdrawn('p2'), ...send.slice(0, 3), ...withdrawn('p4')], 3],
+    'a confirmation pass withheld before the send': [[...HELD_SEND.slice(0, 2), heldSigned('p2'), heldRecord('p2', 'confirm-started'), heldRecord('p2', 'confirm-withheld')], 0],
+    'a withheld confirmation pass, then the send numbered after it': [[...HELD_SEND.slice(0, 2), heldSigned('p2'), heldRecord('p2', 'confirm-started'), heldRecord('p2', 'confirm-withheld'),
+      heldSigned('p3'), heldRecord('p3', 'confirm-started')], 4],
+    'a dispatch pass withheld before the send': [[...HELD_SEND.slice(0, 2), heldSigned('p2'), heldRecord('p2', 'dispatch-started'), heldRecord('p2', 'dispatch-withheld')], 0],
   };
   for (const [label, [records, count]] of Object.entries(refused)) assert.equal(isSignedHeldSendHistory(records, count), false, label);
 });

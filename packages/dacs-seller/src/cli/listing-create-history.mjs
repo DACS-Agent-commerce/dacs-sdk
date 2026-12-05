@@ -29,26 +29,16 @@ const usableConfirmation = (record, tx) => record.state === 'confirm-acknowledge
   && record.confirmation.response?.data?.valid === true && Object.hasOwn(record, 'gasOperation')
   && canonicalize(record.confirmation.response.data.transaction ?? null) === canonicalize(tx);
 
-// The pass the client held right after recording the signature, then the records of a confirmation pass it withheld before its
-// request left: each opens with a copy of the signed record, and passes are numbered after the signed records before them.
-const HELD_PASS = ['signed', 'signed-held'];
-const WITHDRAWN_CONFIRMATION = ['signed', 'confirm-started', 'confirm-withheld'];
-
-// Whether `records` are only that held pass, followed by any number of such withdrawn confirmation passes: nothing was ever sent.
-const heldPassOnly = (records) => records.length >= HELD_PASS.length && (records.length - HELD_PASS.length) % WITHDRAWN_CONFIRMATION.length === 0
-  && records.every((record, index) => {
-    if (index < HELD_PASS.length) return record.passId === 'p1' && record.state === HELD_PASS[index];
-    const at = index - HELD_PASS.length;
-    return record.state === WITHDRAWN_CONFIRMATION[at % WITHDRAWN_CONFIRMATION.length] && record.passId === `p${Math.floor(at / WITHDRAWN_CONFIRMATION.length) + 2}`;
-  });
+// Whether `records` are only the pass the client held right after recording the signature: `p1 signed`, then `p1 signed-held`.
+const heldPassOnly = (records) => records.length === 2 && records[0].state === 'signed' && records[1].state === 'signed-held'
+  && records.every((record) => record.passId === 'p1');
 
 /**
  * Returns what the retained Listing CREATE history `{ signed: { tx }, records }` allows, deciding by stage before anything else:
  * `{ action: 'readback' }` when a send may have reached the node or the CREATE was observed (only a passive readback may follow);
  * `{ action: 'dispatch' }` for one explicit send of the retained bytes, when the latest confirmation that may have reached the
  * node is usable or nothing may have reached it; `{ action: 'dispatch', signedHeld: true }` for the first send of a CREATE the
- * client held right after its signature, when the history holds that held pass and at most confirmation passes the client withheld
- * before they sent anything; otherwise a refusal
+ * client held right after its signature, when the history holds that held pass and nothing else; otherwise a refusal
  * `{ code, detail }` that sends nothing: `listing_publication_unresolved` with `confirmation-not-usable` or `confirmation-unknown`
  * for a confirmation that may have reached the node, and `listing_publication_held` with `outcome_unknown` for any other history
  * holding a held signature. A usable confirmation only selects the send: the send asks the node to confirm the bytes again. The

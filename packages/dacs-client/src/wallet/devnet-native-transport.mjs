@@ -15,7 +15,7 @@ import { verifyDemosSignature } from '../signatures.mjs';
 import { canonicalChainIdentity, createEffectHistory, nativeWalletLaneKey } from './effect-history.mjs';
 import { assertCurrentAuthorization, currentPassContext, insideEffectPass, runInPassContext } from './pass-context.mjs';
 import { classifyDispatchHistory, isSignedHeldSendHistory, nothingSent } from './native-dispatch-history.mjs';
-import { markGateRefusalNotSent, wasNotSent } from './not-sent-refusal.mjs';
+import { wasNotSent } from './not-sent-refusal.mjs';
 import { signerReservationKey } from './signer-reservation.mjs';
 import { LISTING_SIGNED_HELD } from './withheld-reopen-grants.mjs';
 import { authorityLabel } from '../dacs/tp1-authority-token.mjs';
@@ -1484,9 +1484,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
         let accepted=false;
         const confirmOnce=async(bytes,final)=>{
           await guardHeldSend(reopen,tx,HELD_SEND_RECORDS.confirm,final);
-          // In the first send of a signed-held Listing CREATE, a refusal by the wallet's gate before the request left (a stop at its
-          // final check) sent nothing, so the pass is recorded withheld and the held CREATE can be sent again.
-          const answer=await transmitWithoutWriteProof(body,headers,{ final,pass }).catch((error) => { throw reopen?.heldPass ? markGateRefusalNotSent(error) : error; });
+          const answer=await transmitWithoutWriteProof(body,headers,{ final,pass });
           step(tx,'validate','complete',started);
           accepted=acceptsConfirmation(answer,tx);
           return answer;

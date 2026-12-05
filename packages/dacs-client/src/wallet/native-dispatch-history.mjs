@@ -29,27 +29,20 @@ export function classifyDispatchHistory(records) {
 
 // The first pass of a signature the client held right after recording it: `signed`, then `signed-held`.
 const HELD_PASS = [['p1', 'signed'], ['p1', 'signed-held']];
-// A confirmation pass the client withheld before its request left, opened with a copy of the signed record: it sent nothing.
-const WITHDRAWN_ATTEMPT = ['signed', 'confirm-started', 'confirm-withheld'];
-// The records the first send of such held bytes writes after the held pass and any withdrawn attempts, in the effect boundary's order:
-// its confirmation pass and its dispatch pass, each opened with a copy of the signed record. A pass is numbered after the signed
-// records before it, so the send's confirmation pass follows the withdrawn attempts.
-const heldSend = (n) => [[`p${n}`, 'signed'], [`p${n}`, 'confirm-started'], [`p${n}`, 'confirm-acknowledged'], [`p${n + 1}`, 'signed'], [`p${n + 1}`, 'dispatch-started']];
+// The records the first send of such held bytes writes after the held pass, in the effect boundary's order: its confirmation
+// pass p2 and its dispatch pass p3, each opened with a copy of the signed record.
+const HELD_SEND = [['p2', 'signed'], ['p2', 'confirm-started'], ['p2', 'confirm-acknowledged'], ['p3', 'signed'], ['p3', 'dispatch-started']];
 // Whether `record` names the same artifact and operation as `first`.
 const sameOperation = (record, first) => record.artifactHash === first.artifactHash && isDeepStrictEqual(operationMetadata(record), operationMetadata(first));
 
 /**
- * Whether `records`, one operation's whole history in commit order, are exactly the held pass (`p1 signed`, `p1 signed-held`),
- * then any number of withdrawn confirmation attempts (`signed`, `confirm-started`, `confirm-withheld` of one pass each, numbered
- * from p2), then the first `count` records of the first send's own sequence: `signed`, `confirm-started`, `confirm-acknowledged`
- * of the next pass, then `signed`, `dispatch-started` of the one after it. Every record must repeat the operation of `p1 signed`,
- * and each copied `signed` record must hold its exact bytes. Any other record, order or length answers false.
+ * Whether `records`, one operation's whole history in commit order, are exactly the held pass (`p1 signed`, `p1 signed-held`)
+ * followed by the first `count` records of the first send's own sequence: `p2 signed`, `p2 confirm-started`,
+ * `p2 confirm-acknowledged`, `p3 signed`, `p3 dispatch-started`. Every record must repeat the operation of `p1 signed`, and each
+ * copied `signed` record must hold its exact bytes. Any other record, order or length answers false.
  */
 export function isSignedHeldSendHistory(records, count) {
-  let attempts = 0;
-  while (WITHDRAWN_ATTEMPT.every((state, offset) => records[HELD_PASS.length + attempts * WITHDRAWN_ATTEMPT.length + offset]?.state === state)) attempts += 1;
-  const withdrawn = Array.from({ length: attempts }, (_, attempt) => WITHDRAWN_ATTEMPT.map((state) => [`p${attempt + 2}`, state])).flat();
-  const expected = [...HELD_PASS, ...withdrawn, ...heldSend(attempts + 2).slice(0, count)];
+  const expected = [...HELD_PASS, ...HELD_SEND.slice(0, count)];
   if (records.length !== expected.length) return false;
   const [first] = records;
   return records.every((record, index) => record.passId === expected[index][0] && record.state === expected[index][1]
