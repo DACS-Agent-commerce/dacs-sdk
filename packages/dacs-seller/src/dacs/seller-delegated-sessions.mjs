@@ -1,22 +1,32 @@
-// The seller host's delegated session routes. The table holds the begin route, `POST /dacs/v1/sessions/begin`: a buyer that proves
-// control of its wallet gets one seller-held session claim (seller-delegated-keys.mjs) and a seller-signed answer.
+// The seller host's delegated session routes, in the order a buyer calls them:
+// - `POST /dacs/v1/sessions/begin`: a buyer that proves control of its wallet gets one seller-held session claim
+//   (seller-delegated-keys.mjs).
+// - `POST /dacs/v1/sessions/bootstrap`: the buyer's wallet delegation to that claim is verified once, and the seller signs one
+//   context challenge request with the session key and runs the context challenge for it; the answer carries the challenge nonce.
+// - `POST /dacs/v1/sessions/identity`: the same delegation and the buyer's identity bundle for that nonce mint the session's
+//   bearer capability (seller-delegated-capabilities.mjs).
 // Every answer a buyer may keep, a success or an admitted refusal, is staged in the session store, completed with the seller-signed
 // `x-dacs-session-answer` proof (seller-session-answer.mjs), and only then returned for the HTTP handler to write. Every other
 // refusal is an unsigned SellerTransportError that leaves the buyer nothing to keep. Nothing here writes HTTP or signs by itself.
-import { admitRawJson, canonicalize, isCanonicalClaimReference, isCanonicalJobId, sha256Hex } from '@kynesyslabs/dacs';
-import { DACS_SELLER_HTTP_LIMITS } from '@kynesyslabs/dacs/wire';
+import { randomBytes } from 'node:crypto';
+import { admitRawJson, canonicalize, isCanonicalClaimReference, isCanonicalJobId, sameCanonicalClaimIdentity, sha256Hex } from '@kynesyslabs/dacs';
+import { DACS_SELLER_HTTP_LIMITS, DACS_SELLER_HTTP_PATHS, WireError, verifySellerSessionDelegation } from '@kynesyslabs/dacs/wire';
 import { readStopPredicate } from '../kill-switch.mjs';
+import { addressForClaim } from './demos-claims.mjs';
 import { purchaseSupport, verifyComponent } from './listing.mjs';
 import { listingPin } from './purchase-protocol.mjs';
-import { scopeTermsProblem } from './seller-context-route.mjs';
+import { bundleAuthentic, scopeTermsProblem } from './seller-context-route.mjs';
+import { DELEGATED_COMMAND_ROUTES } from './seller-delegated-capabilities.mjs';
 import { delegatedSessionRows } from './seller-delegated-keys.mjs';
 import { completeSessionAnswer } from './seller-session-answer.mjs';
 import { SELLER_CONTEXT_SCOPE_KEYS, SellerTransportError, sellerContextScopeHash } from './seller-transport-auth.mjs';
 
-const { refuse: refuseUnsigned, exactKeys, isRequestId } = delegatedSessionRows;
+const { refuse: refuseUnsigned, exactKeys, isPlainObject, isRequestId } = delegatedSessionRows;
 // The unsigned 503 for a store or session failure the buyer cannot act on; the failure stays on the error as its cause.
 const unavailable = (cause) => { throw new SellerTransportError('seller_session_unavailable', 503, cause === undefined ? undefined : { cause }); };
 const SESSION_BEGIN_PATH = '/dacs/v1/sessions/begin';
+const SESSION_BOOTSTRAP_PATH = '/dacs/v1/sessions/bootstrap';
+const SESSION_IDENTITY_PATH = '/dacs/v1/sessions/identity';
 // The begin proof's signing bytes: this text, then the canonical JSON of the proof payload.
 const BEGIN_PROOF_DOMAIN = 'dacs-session-begin:v1:';
 const BEGIN_KEYS = ['requestId', 'scope', 'challengeScope', 'buyerProof'];
@@ -30,8 +40,25 @@ const PROOF_PAYLOAD_KEYS = ['requestId', 'jobId', 'buyer', 'seller', 'listingPin
 const SCOPE_ROUTE = /^[\x21-\x7e]{1,128}$/;
 // The session store's refusals of `sessions.begin` that the route answers with a signed conflict.
 const SESSION_SCOPE_REFUSALS = ['seller_session_request_conflict', 'seller_session_expired'];
+// The bootstrap and identity bodies' members: each of `strings` a string, each of `records` a record.
+const BOOTSTRAP_BODY = Object.freeze({ strings: ['requestId', 'claim'], records: ['scope', 'delegation'] });
+const IDENTITY_BODY = Object.freeze({ strings: ['requestId', 'claim', 'sessionNonce'], records: ['scope', 'delegation', 'buyerIdentityBundle'] });
+// The internal context challenge request's random nonce, in bytes.
+const INTERNAL_NONCE_BYTES = 24;
+// The wire refusals that bootstrap and identity answer with their own code and status. Any other WireError, or one of these with
+// another status, is left for the HTTP handler to answer as 503 seller_session_unavailable.
+const NAMED_WIRE_REFUSALS = Object.freeze({
+  peer_delegation_invalid: 401, peer_delegation_signature_invalid: 401, peer_signature_invalid: 401, peer_delegation_expired: 408, peer_expired: 408,
+  peer_delegation_mismatch: 409, tp1_profile_missing: 409, tp1_profile_revision_missing: 409, tp1_profile_revision_unknown: 409, tp1_profile_mismatch: 409,
+  tp1_participant_profile_mismatch: 500, tp1_authority_required: 500, tp1_connection_unverified: 500, tp1_binding_required: 500, tp1_local_binding_changed: 500,
+  wire_input_invalid: 500,
+});
 // How each route reads the job and buyer of its admitted body; they bind its refusal row and count against that job's refusals.
-const REFUSAL_BINDINGS = Object.freeze({ [SESSION_BEGIN_PATH]: (body) => ({ jobId: body.scope.jobId, buyer: body.scope.buyer }) });
+const REFUSAL_BINDINGS = Object.freeze({
+  [SESSION_BEGIN_PATH]: (body) => ({ jobId: body.scope.jobId, buyer: body.scope.buyer }),
+  [SESSION_BOOTSTRAP_PATH]: (body) => ({ jobId: body.scope.jobId, buyer: body.scope.buyer }),
+  [SESSION_IDENTITY_PATH]: (body) => ({ jobId: body.scope.jobId, buyer: body.scope.buyer }),
+});
 
 const sameCanonical = (left, right) => { try { return canonicalize(left) === canonicalize(right); } catch { return false; } };
 const isCanonicalBody = (rawBody, body) => { try { return Buffer.from(canonicalize(body), 'utf8').equals(rawBody); } catch { return false; } };
@@ -77,6 +104,21 @@ function proofAuthentic({ requestId, scope, buyerProof }) {
 const sessionRequest = (path, requestId, bodyHash, identity = {}) => ({ requestId, method: 'POST', path, route: path, bodyHash, wireBodyHash: null,
   jobId: null, buyer: null, seller: null, listingPin: null, contextScopeHash: null, agreementHash: null, nonce: null, expiresAt: null, generation: null, ...identity });
 
+// A bootstrap or identity body with exactly the members of `form`, sent as its own canonical bytes; otherwise 409 peer_body_invalid.
+// A request ID that is a string but not a valid ID is refused by the session store's reservation, as it is for begin.
+function admitRouteBody(rawBody, body, { strings, records }) {
+  if (!exactKeys(body, [...strings, ...records]) || !isCanonicalBody(rawBody, body)
+    || strings.some((key) => typeof body[key] !== 'string') || records.some((key) => !isPlainObject(body[key]))) refuseUnsigned('peer_body_invalid', 409);
+}
+
+// A named wire refusal with its own status, as the SellerTransportError of that code and status; any other error unchanged.
+const asTransportError = (error) => (error instanceof WireError && NAMED_WIRE_REFUSALS[error.code] === error.status
+  ? new SellerTransportError(error.code, error.status) : error);
+// `handler` with each named wire refusal it throws converted to a SellerTransportError, so the HTTP handler answers its code.
+const guarded = (handler) => async (input) => {
+  try { return await handler(input); } catch (error) { throw asTransportError(error); }
+};
+
 // The job and buyer of `path`'s admitted body, both null for a route whose refusals name no job; a body without them is unavailable.
 function refusalBinding(path, requestBytes) {
   if (!Object.hasOwn(REFUSAL_BINDINGS, path)) return { jobId: null, buyer: null };
@@ -91,12 +133,13 @@ function refusalBinding(path, requestBytes) {
 
 /**
  * The delegated session routes over the host's Listing, wire context, session store (`sellerSessionStore(internals)`), custody
- * handle, public `sessions`, host lease, Listing-pinned `publicEndpoint` and seller clock `now`. Returns the frozen
+ * handle, public `sessions`, host lease, Listing-pinned `publicEndpoint`, seller clock `now`, context challenge route `context`
+ * (its `challengeOnWire`) and capability store (`sellerCapabilityStore(internals)`). Returns the frozen
  * `{ handlers: { [path]: async ({ rawBody, body, signal }) => { status, bodyBytes, proofHeader } } }`: each handler takes the exact
  * admitted body bytes, their parsed value and the connection's abort signal, and resolves with the staged answer and its proof
  * header, or throws an unsigned SellerTransportError refusal. One request at a time holds each request ID.
  */
-export function createDelegatedSessionRoutes({ listing, wire, store, internals, sessions, hostLease, publicEndpoint, now }) {
+export function createDelegatedSessionRoutes({ listing, wire, store, internals, sessions, hostLease, publicEndpoint, now, context, capabilityStore }) {
   const seller = listing.seller.identity.presentedBy, pin = listingPin(listing), support = purchaseSupport(listing);
   const inFlight = new Set();
   const complete = (path, requestId, requestBytes) => completeSessionAnswer({ internals, store, lease: hostLease, wire, publicEndpoint, path, requestId, requestBytes, now });
@@ -186,5 +229,160 @@ export function createDelegatedSessionRoutes({ listing, wire, store, internals, 
     }
   };
 
-  return Object.freeze({ handlers: Object.freeze({ [SESSION_BEGIN_PATH]: handleBegin }) });
+  // The begin row holding the body's job under its session claim, with a body scope equal to the stored one; a claim or job no begin
+  // row holds is 409 peer_context_mismatch, and the store refuses a different scope as a conflict.
+  const readFrozen = (body) => store.readFrozenBegin({ seller, jobId: body.scope.jobId, claim: body.claim, scope: body.scope, lease: hostLease })
+    ?? refuseUnsigned('peer_context_mismatch', 409);
+
+  // The members a bootstrap or identity answer records from the begin row it builds on.
+  const beginIdentity = ({ scope }) => ({ jobId: scope.jobId, buyer: scope.buyer, seller, listingPin: pin, contextScopeHash: scope.contextScopeHash });
+
+  // Reserves the request ID or finds its row, then reads the row in the same synchronous turn: a staged row is completed or replayed,
+  // and a reserved row no unfinished request holds is run, from its own revision, by `resume(row)` under this request's claim.
+  const reserveRoute = async ({ path, body, rawBody, signal, frozen, delegationHash }, resume) => {
+    assertOpen(signal);
+    const { requestId } = body, bodyHash = sha256Hex(rawBody);
+    let claimed = false;
+    try {
+      store.reservePreCapability({ seller, jobId: frozen.scope.jobId, buyer: frozen.scope.buyer, requestId, route: path, bodyHash, delegationHash, scope: frozen.scope,
+        scopeHash: frozen.scopeHash, challengeScope: frozen.challengeScope, lease: hostLease });
+      const row = store.readAnswerRow({ seller, requestId, lease: hostLease });
+      if (row?.route !== path || row.bodyHash !== bodyHash) refuseUnsigned('seller_session_row_invalid', 503);
+      const stored = await serveStoredRow(row, { path, requestId, requestBytes: rawBody, inFlight });
+      if (stored !== null) return stored;
+      claimed = claimRequestId(inFlight, requestId);
+      if (!claimed) refuseUnsigned('seller_session_request_in_flight', 503);
+      return await resume(row);
+    } finally {
+      if (claimed) inFlight.delete(requestId);
+    }
+  };
+
+  // Stages `code` as the signed 409 refusal of the reserved `row` this request holds, naming the begin row's job, parties, Listing
+  // pin and context hash.
+  const stageRefusal = (code, { path, body, rawBody, signal, frozen, row }) => {
+    assertOpen(signal);
+    return stageAdmittedRefusal({ path, requestId: body.requestId, requestBytes: rawBody, row,
+      request: sessionRequest(path, body.requestId, sha256Hex(rawBody), beginIdentity(frozen)), status: 409, code });
+  };
+  // Stages `error` when it is a refusal whose code a refusal row may store; rethrows anything else.
+  const refuseOrRethrow = (error, held) => {
+    if (!(error instanceof SellerTransportError) || !Object.hasOwn(store.REFUSAL_MESSAGES, error.code)) throw error;
+    return stageRefusal(error.code, held);
+  };
+
+  // The verified payload of the body's wallet delegation, read from its canonical bytes against the host's own binding, parties,
+  // Listing pin, job and clock; it must delegate to the body's session claim, or 409 peer_delegation_mismatch.
+  const verifyDelegationOnce = async (body, frozen) => {
+    const verified = await verifySellerSessionDelegation(Buffer.from(canonicalize(body.delegation), 'utf8'), { binding: wire.binding, local: wire.local(),
+      buyer: frozen.scope.buyer, seller, listingPin: pin, jobId: frozen.scope.jobId, time: wire.now() });
+    if (verified.sessionPublicKey !== addressForClaim(body.claim).slice(2)) refuseUnsigned('peer_delegation_mismatch', 409);
+    return verified;
+  };
+
+  // The context challenge request for the begin row's stored challenge scope, signed with the session key under the buyer's
+  // delegation, as the encoded envelope header with the exact challenge body bytes. It expires within the signed lifetime and no
+  // later than the delegation; a header over the wire's limit is 500 peer_envelope_too_large.
+  const internalChallenge = (frozen, verified, delegation) => {
+    const rawBody = Buffer.from(canonicalize({ scope: frozen.challengeScope }), 'utf8');
+    const request = { version: '1', kind: 'request', method: 'POST', path: DACS_SELLER_HTTP_PATHS.contextChallenge, bodyHash: sha256Hex(rawBody),
+      jobId: frozen.scope.jobId, buyer: frozen.scope.buyer, seller, listingPin: pin, agreementHash: sellerContextScopeHash(frozen.challengeScope),
+      nonce: randomBytes(INTERNAL_NONCE_BYTES).toString('base64url'), expiresAt: Math.min(wire.now() + DACS_SELLER_HTTP_LIMITS.maxSignedLifetimeMs, verified.expiresAt),
+      profile: { ...wire.binding.profile } };
+    const { signature } = internals.signDelegatedRequest({ jobId: frozen.scope.jobId, request, generation: 0, lease: hostLease });
+    const header = Buffer.from(canonicalize({ payload: request, signature, delegation }), 'utf8').toString('base64url');
+    if (header.length > DACS_SELLER_HTTP_LIMITS.maxHeaderLength) refuseUnsigned('peer_envelope_too_large', 500);
+    return { header, rawBody, body: { scope: frozen.challengeScope } };
+  };
+
+  // A reserved bootstrap row this request holds: the context challenge, whose ledger issue stages the nonce answer in its own
+  // transaction, then the completion. A refusal the challenge raises with a storable code is staged and signed.
+  const resumeBootstrap = async (route, row, verified) => {
+    const { body, rawBody, signal, frozen } = route;
+    const request = sessionRequest(SESSION_BOOTSTRAP_PATH, body.requestId, sha256Hex(rawBody), beginIdentity(frozen));
+    const requestBase = Object.fromEntries(Object.entries(request).filter(([key]) => key !== 'nonce' && key !== 'expiresAt'));
+    try {
+      const challenge = internalChallenge(frozen, verified, body.delegation);
+      const stageAnswer = store.bootstrapAnswerOnIssue({ seller, requestId: body.requestId, requestBase, delegationExpiresAt: verified.expiresAt,
+        expectedRevision: row.revision, lease: hostLease });
+      assertOpen(signal);
+      await context.challengeOnWire(wire, { ...challenge, method: 'POST', path: DACS_SELLER_HTTP_PATHS.contextChallenge, onOpened: () => {},
+        onIssueWithin: (answer, db) => { assertOpen(signal); return stageAnswer(answer, db); } });
+    } catch (error) {
+      return refuseOrRethrow(error, { ...route, row });
+    }
+    assertOpen(signal);
+    return complete(SESSION_BOOTSTRAP_PATH, body.requestId, rawBody);
+  };
+
+  // Whether the delegation's payload names, in canonical spelling, another buyer, seller or Listing pin than the begin row's. Its
+  // signature was checked by the scope entry. The host's authority is asked only inside a scope that names this seller and
+  // Listing and the job's buyer, so the verifier would answer such a delegation with its own authority code before the mismatch.
+  const delegatesElsewhere = ({ payload }, frozen) => isPlainObject(payload)
+    && ([['buyer', frozen.scope.buyer], ['seller', seller]].some(([key, own]) => isCanonicalClaimReference(payload[key]) && !sameCanonicalClaimIdentity(payload[key], own))
+      || (isPlainObject(payload.listingPin) && canonicalize(payload.listingPin) !== canonicalize(pin)));
+
+  // Nothing is written before the reservation: a malformed body, a claim or scope no begin row holds and a delegation that does not
+  // verify are refused unsigned. The host's authority names a job's buyer only inside a bootstrap scope or once the job is admitted,
+  // so the request's scope is entered on the buyer wallet's signed delegation before it is verified, and ends with the request.
+  const handleBootstrap = async ({ rawBody, body, signal }) => {
+    admitRouteBody(rawBody, body, BOOTSTRAP_BODY);
+    const frozen = readFrozen(body);
+    const scope = wire.bootstrap.enter(Buffer.from(canonicalize({ delegation: body.delegation }), 'utf8').toString('base64url'));
+    try {
+      if (delegatesElsewhere(body.delegation, frozen)) refuseUnsigned('peer_delegation_mismatch', 409);
+      const verified = await verifyDelegationOnce(body, frozen);
+      const route = { path: SESSION_BOOTSTRAP_PATH, body, rawBody, signal, frozen, delegationHash: store.delegationDigest(body.delegation) };
+      return await reserveRoute(route, (row) => resumeBootstrap(route, row, verified));
+    } finally {
+      scope.end();
+    }
+  };
+
+  // The delegation stored by the bootstrap that issued the body's nonce. The body must present that same delegation, compared by
+  // digest and expiry without verifying it again, before the stored expiry: 409 peer_delegation_mismatch, 408 peer_delegation_expired.
+  const boundDelegation = (body, frozen) => {
+    const bound = capabilityStore.readBootstrapDelegation({ jobId: frozen.scope.jobId, nonce: body.sessionNonce, lease: hostLease });
+    if (store.delegationDigest(body.delegation) !== bound.delegationHash || body.delegation.payload.expiresAt !== bound.delegationExpiresAt) {
+      refuseUnsigned('peer_delegation_mismatch', 409);
+    }
+    if (bound.delegationExpiresAt <= now()) refuseUnsigned('peer_delegation_expired', 408);
+    return bound;
+  };
+
+  // A reserved identity row this request holds: the bundle's signature (409 buyer_bundle_unauthenticated, unsigned), its presenter,
+  // which must be the session buyer (a signed refusal), then the capability mint and the completion. The mint's refusal of a used,
+  // expired or unknown nonce is staged and signed.
+  const resumeIdentity = async (route, row, bound) => {
+    const { body, rawBody, signal, frozen } = route, bundle = body.buyerIdentityBundle, held = { ...route, row };
+    if (!bundleAuthentic(bundle)) refuseUnsigned('buyer_bundle_unauthenticated', 409);
+    if (!sameCanonicalClaimIdentity(bundle.presentedBy, frozen.scope.buyer)) return stageRefusal('peer_context_mismatch', held);
+    const presentation = canonicalize(bundle), identity = beginIdentity(frozen);
+    const request = sessionRequest(SESSION_IDENTITY_PATH, body.requestId, sha256Hex(rawBody), { ...identity, nonce: body.sessionNonce, expiresAt: bound.delegationExpiresAt });
+    assertOpen(signal);
+    try {
+      const minted = capabilityStore.mintCapability({ store, jobId: identity.jobId, nonce: body.sessionNonce, presentationHash: sha256Hex(presentation),
+        presentationBytes: Buffer.from(presentation, 'utf8'), scope: { ...identity, allowedRoutes: DELEGATED_COMMAND_ROUTES, expiresAt: frozen.expiresAt },
+        verifiedEndpoint: publicEndpoint, requestId: body.requestId, request, expectedRevision: row.revision, lease: hostLease });
+      // The staged answer carries the bearer; the completion reads it from the store, so this copy is cleared.
+      minted.bodyBytes.fill(0);
+    } catch (error) {
+      return refuseOrRethrow(error, held);
+    }
+    assertOpen(signal);
+    return complete(SESSION_IDENTITY_PATH, body.requestId, rawBody);
+  };
+
+  // Nothing is written before the reservation: a malformed body, a claim or scope no begin row holds, and a nonce or delegation
+  // that no completed bootstrap of the job stored are refused unsigned.
+  const handleIdentity = async ({ rawBody, body, signal }) => {
+    admitRouteBody(rawBody, body, IDENTITY_BODY);
+    const frozen = readFrozen(body);
+    const bound = boundDelegation(body, frozen);
+    const route = { path: SESSION_IDENTITY_PATH, body, rawBody, signal, frozen, delegationHash: bound.delegationHash };
+    return reserveRoute(route, (row) => resumeIdentity(route, row, bound));
+  };
+
+  return Object.freeze({ handlers: Object.freeze({ [SESSION_BEGIN_PATH]: handleBegin, [SESSION_BOOTSTRAP_PATH]: guarded(handleBootstrap),
+    [SESSION_IDENTITY_PATH]: guarded(handleIdentity) }) });
 }

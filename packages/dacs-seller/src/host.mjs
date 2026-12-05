@@ -98,6 +98,7 @@ import { completedContextOutcome, contextOperationView, createSellerContextRecor
 import { SELLER_HTTP_MAX_CONCURRENT, createOrdinaryCompletionPort, createSellerHttpHandler } from './dacs/seller-http.mjs';
 import { createPurchaseCapacity } from './dacs/seller-purchase-capacity.mjs';
 import { createLiveAttemptGate, createReservationCoordinator } from './dacs/seller-reservation-accounting.mjs';
+import { sellerCapabilityStore } from './dacs/seller-delegated-capabilities.mjs';
 import { copyDelegatedKey, openDelegatedCustody, sellerSessionStore } from './dacs/seller-delegated-keys.mjs';
 import { createDelegatedSessionRoutes } from './dacs/seller-delegated-sessions.mjs';
 import { SellerTransportError, createSellerTransportStore, pinValid, sellerStoreInternals } from './dacs/seller-transport-auth.mjs';
@@ -181,11 +182,12 @@ function admissionBuyerReader({ admissionRecord, sellerClaim, sellerListingPin }
   };
 }
 
-// The session store registers its tables under the host lease, which a host started under KILL or a stop request does not hold, so
-// the one store over the custody's handle is made by the first request that reaches it (a stopped host refuses before that).
-function deferredSessionStore(internals) {
+// The session and capability stores register their tables under the host lease, which a host started under KILL or a stop request
+// does not hold, so each store over the custody's handle is made by `make()` for the first request that reaches it (a stopped host
+// refuses before that).
+function deferredStore(make) {
   let store = null;
-  return new Proxy(Object.freeze({}), { get: (_, member) => (store ??= sellerSessionStore(internals))[member] });
+  return new Proxy(Object.freeze({}), { get: (_, member) => (store ??= make())[member] });
 }
 
 // The startup pass over the delegated session keys, before the host listens. Under KILL or a stop request it writes nothing and
@@ -653,9 +655,11 @@ export async function startSellerHost(options) {
       encryptionKey: delegatedKey?.bytes, seller: sellerClaim, listingPin: sellerListingPin };
     const custody = delegatedKey === null ? null : openDelegatedCustody(custodyOptions);
     if (custody !== null) sweepDelegatedKeysAtStartup(custody.sessions, isStopped);
-    // The begin route is mounted only with delegated custody, over the one session store made from the custody's handle.
-    const sessionRoutes = custody === null ? null : createDelegatedSessionRoutes({ listing, wire, store: deferredSessionStore(custody.internals), internals: custody.internals,
-      sessions: custody.sessions, hostLease: custody.hostLease, publicEndpoint: listing.seller.publicEndpoint, now });
+    // The session routes are mounted only with delegated custody, over the one session store and the one capability store made from
+    // the custody's handle; bootstrap runs its context challenge through the host's own challenge route.
+    const sessionRoutes = custody === null ? null : createDelegatedSessionRoutes({ listing, wire, store: deferredStore(() => sellerSessionStore(custody.internals)),
+      internals: custody.internals, sessions: custody.sessions, hostLease: custody.hostLease, publicEndpoint: listing.seller.publicEndpoint, now, context,
+      capabilityStore: deferredStore(() => sellerCapabilityStore(custody.internals)) });
     // The caller's last step before anything is served, such as delivering the operator's queued abort requests.
     if (beforeListen !== undefined) {
       await startup.step('beforeListen', beforeListen({ requestAdmissionCompensation: createOperatorAbort(admission), register: lease.register }));
