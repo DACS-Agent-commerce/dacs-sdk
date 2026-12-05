@@ -279,6 +279,32 @@ test('a file read that returns fewer bytes than asked is read to its end, and a 
   assert.deepEqual(await readBoundedFile(ask), { state: 'incomplete', cause: 'report_limit_exceeded' });
 });
 
+test('status lists the suspension root and reads its lane files within the report bounds, and shows a root or lane file over them as incomplete', async (t) => {
+  const { dataDirectory } = await seller(t);
+  await suspend(dataDirectory, 'TEST-operation');
+  const root = suspensionsRoot(dataDirectory);
+  const lane = join(root, createHash('sha256').update('TEST-operation').digest('hex'));
+  const spy = installStatusReadSpy();
+  t.after(spy.restore);
+
+  // A lane file over the report's file bound, well under the effect history's own.
+  const [record] = readdirSync(lane), saved = readFileSync(join(lane, record));
+  writeFileSync(join(lane, record), Buffer.concat([saved, Buffer.alloc(REPORT_FILE_MAX_BYTES, 0x20)]));
+  assert.deepEqual((await status(dataDirectory)).lines.slice(2, 4), ['suspensions: incomplete{report_limit_exceeded}', 'lock: absent']);
+  writeFileSync(join(lane, record), saved);
+
+  // A root with many more entries than the directory bound.
+  for (let index = 0; index < REPORT_DIRECTORY_MAX_ENTRIES + 50; index += 1) {
+    mkdirSync(join(root, createHash('sha256').update(`TEST-empty-lane-${index}`).digest('hex')), { mode: 0o700 });
+  }
+  assert.deepEqual((await status(dataDirectory)).lines.slice(2, 4), ['suspensions: incomplete{report_limit_exceeded}', 'lock: absent']);
+
+  spy.restore();
+  assert.deepEqual(spy.reads.filter((read) => read.read > REPORT_FILE_MAX_BYTES + 1), [], 'no read passed the file bound');
+  assert.deepEqual(spy.listings.filter((listing) => listing.entries > REPORT_DIRECTORY_MAX_ENTRIES + 1), [], 'no listing passed the directory bound');
+  assert.equal(spy.listings.filter((listing) => listing.path === root).at(-1)?.entries, REPORT_DIRECTORY_MAX_ENTRIES + 1, 'the suspension root was listed through the bounded reader');
+});
+
 test('status shows the suspensions section unreadable, with no rows, when a suspension lane is corrupt or a foreign entry sits in the suspension root', async (t) => {
   const { dataDirectory } = await seller(t);
   await suspend(dataDirectory, 'TEST-operation');
