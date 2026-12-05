@@ -16,10 +16,15 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
   'src/cli/listing-publish-effects.mjs': { effect: { openListingPublication: ['createSellerWalletSession'] }, pure: ['publicationRunning'] },
   'src/cli/main.mjs': { effect: {}, pure: ['main', 'parseCliArguments'] },
   'src/cli/node-identity.mjs': { effect: {}, pure: ['deriveWalletIdentity', 'generateWalletMnemonic', 'validateMnemonic'] },
-  // The retained Listing CREATE is sent only inside a pass of the guarded effect boundary; the other pieces read or build values.
-  'src/cli/seller-composition.mjs': { effect: { dispatchRetainedListingCreate: ['effectBoundary'] }, pure: ['readListingCreateHistory', 'readPackagedListingEvidence',
-    'readRetainedListingPins', 'sellerJournalMode', 'sellerListingRailResolution', 'sellerNodeConnection', 'sellerPublicationAuthority', 'sellerPublications',
-    'sellerStageInputs', 'verifyPackagedListingEvidence'] },
+  // The retained Listing CREATE is sent only inside a pass of the guarded effect boundary, and the start's capability factory checks
+  // the guard and builds the guarded port; the other pieces read or build values.
+  'src/cli/seller-composition.mjs': { effect: { dispatchRetainedListingCreate: ['effectBoundary'], createSellerCapabilityFactory: ['createSellerCapabilityFactory', 'createSellerWalletSession'] },
+    pure: ['assertConfigMatchesListing', 'capabilityStep', 'listenerOptions', 'readListingCreateHistory', 'readPackagedListingEvidence',
+      'readRetainedListingPins', 'sellerJournalMode', 'sellerListingRailResolution', 'sellerNodeConnection', 'sellerPublicationAuthority', 'sellerPublications',
+      'sellerStageInputs', 'verifyPackagedListingEvidence'] },
+  // The approvers only decide; a write they approve signs inside the guarded boundary.
+  'src/cli/seller-approvers.mjs': { effect: {}, pure: ['capabilityUnavailable', 'createSellerApprovers'] },
+  'src/cli/service-producer.mjs': { effect: {}, pure: ['loadServiceProducer'] },
   // The start's enrollment source: the verified enrollment reader, opened only while the guard admits.
   'src/cli/seller-enrollment-source.mjs': { effect: { createSellerEnrollmentSource: ['createSellerEnrollmentSource'] }, pure: [] },
   // The session capabilities are built by guarded constructors; building them signs and sends nothing.
@@ -330,6 +335,10 @@ export const RETURNED_CLASSIFICATION = Object.freeze({
   'src/devnet-demo/party-vet-store.mjs#openPartyVetStore': PARTY_VET_STORE,
   'src/devnet-demo/seller-enrollment-reader.mjs#openVerifiedEnrollmentReader': { role: [], effect: {}, pure: ['close', 'entriesFor'] },
   'src/cli/seller-enrollment-source.mjs#createSellerEnrollmentSource': { role: [], effect: {}, pure: ['close', 'entriesFor'] },
+  // The factory's build opens the guarded wallet-session port; nothing it builds signs or sends by itself.
+  'src/cli/seller-composition.mjs#createSellerCapabilityFactory': { role: [], effect: { '()': ['createSellerWalletSession'] }, pure: [] },
+  'src/cli/seller-approvers.mjs#createSellerApprovers': { role: [], effect: {}, pure: ['approve', 'bindSourceBinding', 'stop'] },
+  'src/cli/service-producer.mjs#loadServiceProducer': { role: [], effect: {}, pure: ['()'] },
   'src/devnet-demo/seller-purchase-source.mjs#sellerRecordsPurchaseResolver': { role: [], effect: {}, pure: ['()'] },
   'src/devnet-demo/seller-state-lock.mjs#acquireSellerStateLock': { role: [], effect: {}, pure: ['held', 'release'] },
   'src/devnet-demo/storage-write-recovery.mjs#storageWriteRpcSigner': { role: [], effect: { '()': ['storageWriteRpcSigner'] }, pure: [] },
@@ -404,4 +413,4 @@ export const NO_CAPABILITY = Object.freeze({
 export const ALSO_CONSTRUCTORS = Object.freeze(['resumeContext', 'demDeliveryContextHost', 'wireAuthenticator', 'commitmentReader', 'currentAuthorizationFor',
   'sellerRecordsPurchaseResolver', 'signatureCommitmentAnchor', 'storageWriteRpcSigner', 'startSellerHost', 'contextOperationView', 'completedContextOutcome',
   'sellerStoreInternals', 'admissionTransactionInternals', 'loadKeyFile', 'deliverableJournalFor', 'paymentEvidenceWalletJournalOf', 'acquireSellerStateLock', 'wireJournalState',
-  'buildSessionCapabilities']);
+  'buildSessionCapabilities', 'loadServiceProducer']);
