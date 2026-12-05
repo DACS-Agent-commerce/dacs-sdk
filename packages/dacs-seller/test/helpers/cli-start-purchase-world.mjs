@@ -13,7 +13,7 @@
 import { mkdtempSync, readFileSync, realpathSync, rmSync, chmodSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { canonicalize, contentHash, createFixedPriceAgreementSignatureContribution, createFixedPriceAgreementSigningPlan, deriveFixedPriceAgreement, ed25519Sign,
   finalityCommitmentAddress, finalizeFixedPriceAgreementContributions, listingAddress, logicalToStorageProgramName, privateKeyFromSeed, sha256Hex } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_PATHS as PATHS, TP1_APPROVED_IDENTITY_RECORD as RECORD } from '@kynesyslabs/dacs/wire';
@@ -32,10 +32,10 @@ const { answerEnrollmentProofs, FIXTURE_RECEIPT_FEE_CEILINGS, serveStorageProgra
 const { fixtureIdentity } = await import('./listing-publish-command-world.mjs');
 const { LISTING_ID, adoptedStageFields, completeConfig, sink, writeConfig } = await import('./listing-publish-world.mjs');
 const { parsePolicyLedger } = await import('../../src/devnet-demo/operator-approval.mjs');
-const { parseSellerConfig, SELLER_APPROVAL_LEDGER_FILE } = await import('../../src/cli/config.mjs');
+const { parseSellerConfig, SELLER_APPROVAL_LEDGER_FILE, SELLER_CONFIG_FILE } = await import('../../src/cli/config.mjs');
 const { runInit } = await import('../../src/cli/init.mjs');
 const { deriveWalletIdentity } = await import('../../src/cli/node-identity.mjs');
-const { publishListingStage } = await import('../../src/cli/listing-publication-record.mjs');
+const { publishListingStage, readListingPublication } = await import('../../src/cli/listing-publication-record.mjs');
 const { createSellerCapabilityFactory } = await import('../../src/cli/seller-composition.mjs');
 const { createSellerEnrollmentSource } = await import('../../src/cli/seller-enrollment-source.mjs');
 const { loadServiceProducer } = await import('../../src/cli/service-producer.mjs');
@@ -56,12 +56,28 @@ const JOB_STEM = '01J8N4YV7YVYQ4DB7M8T';
 const FIRST_AGREEMENT_BLOCK = 30;
 const FIRST_PAYMENT_BLOCK = 60;
 const TRANSFER_READS = new Set(['getTransactionStatus', 'getTxByHash']);
+const CHAIN_FILE = 'chain.json';
 // The seller's own connection as its Listing CREATE records it; a reader compares only the network, chain identity and pin version.
 const LISTING_BINDING = Object.freeze({ network: RECORD.network, chainIdentity: RECORD.chainIdentity, pinVersion: RECORD.pinVersion,
   endpoint: 'https://seller-node.example.invalid/', transportAuthority: 'dacs-seller-tp1-node' });
 // The binding members a buyer's own Agreement CREATE carries: the seller's chain tuple with the buyer's endpoint and authority.
 const BINDING_CORE_KEYS = ['source', 'bindingVersion', 'network', 'chainIdentity', 'pinVersion'];
 const BUYER_CONNECTION = Object.freeze({ endpoint: 'https://buyer-node.test.invalid/', transportAuthority: 'TEST-buyer' });
+
+// A new private data directory `init` made with the fixture mnemonic, and its seller.json (written), complete for start and
+// changed by `change(config)`.
+async function newDataDirectory(t, change) {
+  const parent = realpathSync(mkdtempSync(join(tmpdir(), 'TEST-start-purchase-')));
+  chmodSync(parent, 0o700);
+  t.after(() => rmSync(parent, { recursive: true, force: true }));
+  const dataDirectory = join(parent, 'seller');
+  await runInit({ dataDirectory, identity: fixtureIdentity, stdout: sink() });
+  const initial = completeConfig(dataDirectory);
+  const config = change({ ...initial, enrollmentAttestationKey: TEST_ENROLLMENT_KEY.trustedNode.publicKey, receiptFeeCeilings: { ...FIXTURE_RECEIPT_FEE_CEILINGS },
+    listener: { ...initial.listener, port: await freePort() } });
+  writeConfig(dataDirectory, config);
+  return { dataDirectory, config };
+}
 
 /** A loopback port that was free a moment ago: seller.json takes no port 0. */
 export const freePort = () => new Promise((resolve, reject) => {
@@ -245,27 +261,25 @@ async function buyerDriver(world, started) {
  *   before the host takes it. It resolves `{ host, walletSession, buyerAccess, approve, binding, buyer, close() }`: the host, the
  *   factory's port and buyer access, the approval cell the port was given, the finalized seller transport binding, and the
  *   buyer driver. The host is closed after the test when `close()` was not called.
+ * With `keepChain`, the node keeps its chain in `chainFile` (chain.json beside the data directory), so a later process sees what
+ * this one sent. With `dataDirectory`, the world opens that directory as an earlier world left it, as a restart does: no
+ * `init`, no seller.json or stage 5 is written (seller.json and stage 5 are read back), and the node reads the chain an earlier
+ * process kept in its `chainFile`. The Listing and its CREATE are the same, since both are signed deterministically.
  * The test file registers installFactoryStandIns() before this module loads.
  */
-export async function purchaseWorld(t, { config: change = (config) => config } = {}) {
+export async function purchaseWorld(t, { config: change = (config) => config, dataDirectory: reopened = null, keepChain = reopened !== null } = {}) {
   setPurchaseAdmission('testnet-tp1');
   t.after(() => setPurchaseAdmission('held'));
-  const parent = realpathSync(mkdtempSync(join(tmpdir(), 'TEST-start-purchase-')));
-  chmodSync(parent, 0o700);
-  t.after(() => rmSync(parent, { recursive: true, force: true }));
-  const dataDirectory = join(parent, 'seller');
-  await runInit({ dataDirectory, identity: fixtureIdentity, stdout: sink() });
-  const initial = completeConfig(dataDirectory);
-  const config = change({ ...initial, enrollmentAttestationKey: TEST_ENROLLMENT_KEY.trustedNode.publicKey, receiptFeeCeilings: { ...FIXTURE_RECEIPT_FEE_CEILINGS },
-    listener: { ...initial.listener, port: await freePort() } });
-  writeConfig(dataDirectory, config);
-  const { node } = startCliFixtureNode(t);
+  const { dataDirectory, config } = reopened === null ? await newDataDirectory(t, change) : { dataDirectory: reopened, config: JSON.parse(readFileSync(join(reopened, SELLER_CONFIG_FILE), 'utf8')) };
+  const chainFile = join(dirname(dataDirectory), CHAIN_FILE);
+  const { node } = startCliFixtureNode(t, keepChain ? { stateFile: chainFile } : {});
   const signer = await fixtureSigner();
   const listing = purchaseListing(config, signer, await loadServiceProducer(config.service, signer.claim));
   const listingProgram = publishListing(node, listing, signer);
-  const stage5 = await publishListingStage(dataDirectory, LISTING_ID, 5, await adoptedStageFields(node, listing));
+  const stage5 = reopened === null ? await publishListingStage(dataDirectory, LISTING_ID, 5, await adoptedStageFields(node, listing))
+    : (await readListingPublication(dataDirectory, LISTING_ID)).find((record) => record.stage === 5);
   answerEnrollmentProofs(node);
-  const world = { dataDirectory, config, node, signer, listing, stage5, listingProgram, transfers: transferReads(node), signatures: await spyTransactionSignatures(t.mock),
+  const world = { dataDirectory, config, chainFile, node, signer, listing, stage5, listingProgram, transfers: transferReads(node), signatures: await spyTransactionSignatures(t.mock),
     manual: { asked: [], answer: () => true } };
   const authorizeManual = (shown) => { world.manual.asked.push(shown); return world.manual.answer(shown); };
   world.ledger = () => {
