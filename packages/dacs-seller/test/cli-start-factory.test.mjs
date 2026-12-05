@@ -18,19 +18,21 @@
 import './helpers/seller-node-wallet-world.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import fs, { existsSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import fs, { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
+import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { canonicalize, contentHash, finalityCommitmentAddress, identityBundleHash } from '@kynesyslabs/dacs';
 import { address, agreementHash, artifactAuthority, buyer, deliveredHashFor, JOBS, PAYMENT_TX_REF, pin, requestFor, seller, sourceBinding, T0, transportBinding } from './helpers/d5-policy-fixtures.mjs';
-import { installFactoryStandIns, resolutions, sessionBuilds, walletSessionCalls } from './helpers/cli-start-factory-stand-ins.mjs';
+import { approverCalls, installFactoryStandIns, resolutions, resolverBuilds, sellerAgentCalls, sessionBuilds, walletSessionCalls } from './helpers/cli-start-factory-stand-ins.mjs';
 
 // Registered before the composition module is first imported: the session capabilities the factory's hook builds, the
 // purchases its approvers resolve and the wallet sessions it creates, each recorded.
 installFactoryStandIns();
 
 const { demosNetworkBindingId } = await import('@kynesyslabs/dacs-client/node-wallet');
+const { TP1_APPROVED_IDENTITY_RECORD } = await import('@kynesyslabs/dacs/wire');
 const { composeSellerApproval, createExactOperatorApproval, parsePolicyLedger, policyRefusal, SELLER_POLICY_DEFAULTS, stillAuthorizedToSign, stillOpenBeforePayment } = await import('../src/devnet-demo/operator-approval.mjs');
 const { sellerRecordsPurchaseResolver } = await import('../src/devnet-demo/seller-purchase-source.mjs');
 const { ledgerWorld } = await import('./helpers/seller-node-wallet-ledger-world.mjs');
@@ -45,7 +47,7 @@ const { sessionCapabilityInputs, startCliFixtureNode } = await import('./helpers
 const { buyer: fixtureBuyer, seller: fixtureSeller, testWallet } = await import('./helpers/protocol-fixture.mjs');
 const { freePort, purchaseWorld } = await import('./helpers/cli-start-purchase-world.mjs');
 const { fixtureListing } = await import('./fixtures/listings.mjs');
-const { parseSellerConfig } = await import('../src/cli/config.mjs');
+const { parseSellerConfig, sellerEnrollmentTrustPin } = await import('../src/cli/config.mjs');
 const { runInit } = await import('../src/cli/init.mjs');
 const { publishListingStage, readListingPublication } = await import('../src/cli/listing-publication-record.mjs');
 const { createOperatorBuyerAccess } = await import('../src/devnet-demo/buyer-access.mjs');
@@ -831,4 +833,173 @@ test('through the extended frozen factory lease, the context admission row suppl
     deliverable: ['accepted', 'buyer_access_closed'], afterRelease: ['buyer_access_closed', 'buyer_access_closed'] });
   assert.ok(sellerVetRecords(world, [jobId])[0], 'the seller Vet record was sent');
   assert.equal(broadcastsAt(world, deliverableAddress(jobId)).length, 1, 'the Deliverable was sent');
+});
+
+// A TLS file's first line; no refusal may carry it.
+const PEM_MARKER = '-----BEGIN TEST CERTIFICATE-----';
+// Whether nothing listens on the loopback `port`: a listen there succeeds.
+const portFree = (port) => new Promise((resolve) => {
+  const server = createServer().once('error', () => resolve(false)).listen(port, '127.0.0.1', () => server.close(() => resolve(true)));
+});
+
+test('for both TLS cert and key, a symlink, a file over 64 KiB and a directory each refuse `seller_capability_unavailable{listener}` before binding; the in-process refusal projection contains no PEM bytes', async (t) => {
+  const world = await startWorld(t), port = await freePort();
+  const path = (name) => join(world.parent, name);
+  const files = { certificatePath: path('TEST-cert.pem'), privateKeyPath: path('TEST-key.pem') };
+  for (const file of Object.values(files)) writeFileSync(file, `${PEM_MARKER}\nTEST\n`);
+  symlinkSync(files.certificatePath, path('TEST-link.pem'));
+  writeFileSync(path('TEST-oversized.pem'), `${PEM_MARKER}\n${'x'.repeat(65_536)}`);
+  mkdirSync(path('TEST-directory.pem'));
+  const config = parsed(world.config);
+  const tls = (paths) => ({ ...config, listener: { mode: 'tls', host: '127.0.0.1', port, ...paths } });
+  assert.ok((await listenerOptions(tls(files))).tls.cert.toString().startsWith(PEM_MARKER), 'the regular files read');
+  for (const field of Object.keys(files)) {
+    for (const [label, file] of [['a symlink', 'TEST-link.pem'], ['a file over 64 KiB', 'TEST-oversized.pem'], ['a directory', 'TEST-directory.pem']]) {
+      const refusal = await refusalOf(startHost(world, {}, tls({ ...files, [field]: path(file) })));
+      const projection = sellerDiagnostic(refusal.code, refusal);
+      assert.deepEqual(projection, { code: UNAVAILABLE, capability: 'listener' }, `${field}, ${label}: ${refusal.cause?.message}`);
+      assert.equal([JSON.stringify(projection), refusal.message].some((text) => text.includes('BEGIN')), false, `${field}, ${label}: no PEM bytes`);
+      assert.equal(await portFree(port), true, `${field}, ${label}: nothing was bound`);
+      assert.deepEqual(journalsIn(world.dataDirectory), [], `${field}, ${label}: nothing was opened`);
+      assert.equal(lockPresent(world.dataDirectory), false, `${field}, ${label}`);
+    }
+  }
+});
+
+test('with the real factory and host, omission of `participantImplementations` or `sessionOf`, or an unbound enrollment wrapper, refuses startup before serving, with zero signatures and wallet writes; the bound control reaches the three post-finalize readers', async (t) => {
+  const world = await publishedWorld(t), config = parsed(world.config), build = createSellerCapabilityFactory(config, factoryOptions(world));
+  const effects = () => ({ signatures: world.signatures.length, confirms: world.node.confirms.length, broadcasts: world.node.broadcasts.length,
+    ledger: existsSync(join(world.dataDirectory, APPROVAL_LEDGER)) });
+  const before = effects();
+  // An enrollment wrapper that opens the production source and gives the port no entriesFor of it.
+  const unbound = (options) => {
+    const source = createSellerEnrollmentSource(options);
+    return { close: () => source.close() };
+  };
+  for (const [label, buildCapabilities, refused] of [
+    ['participantImplementations left out of the result', async (lease) => without(await build(lease), 'participantImplementations'), { name: 'TypeError', message: /participantImplementations/ }],
+    ['a lease without its seller session reader', (lease) => build(Object.create(lease, { sellerSessions: { value: undefined } })), { name: 'TypeError', message: /durableSessionOf/ }],
+    ['an unbound enrollment wrapper', createSellerCapabilityFactory(config, factoryOptions(world, { enrollmentSourceFactory: unbound })), { code: UNAVAILABLE, capability: 'walletSession' }],
+  ]) {
+    await assert.rejects(startSellerHost({ dataDirectory: world.dataDirectory, buildCapabilities }), refused, label);
+    assert.deepEqual(effects(), before, `${label}: nothing was signed, confirmed, sent or approved`);
+    assert.equal(lockPresent(world.dataDirectory), false, label);
+  }
+  const { host, result, capabilities } = await startedThroughFactory(world, build);
+  try {
+    assert.equal(host.phase(), 'running', 'the bound control serves');
+    const query = { jobId: JOBS[0], buyer: fixtureBuyer.claim, buyerBundleHash: 'd'.repeat(64), sessionNonce: 'TEST-nonce', seller: world.claim, listingPin: host.listingPin,
+      profile: structuredClone(SELLER_PROFILE) };
+    assert.equal((await capabilities.sessionAdmission.admit(query, ADMISSION_LIMITS)).disposition, 'admitted', 'the admission reader reaches the enrollment source');
+    await assert.rejects(result.walletSession.observePayment({ jobId: JOBS[0], agreementHash, observedAt: Date.now() }, ADMISSION_LIMITS),
+      { code: 'payment_unverified', message: /retained session does not hold/ }, 'the payment observer reaches the host agent\'s sessions');
+    assert.equal(capabilities.readCommitmentReceipt, result.walletSession.readCommitmentReceipt, 'the host is given the port\'s commitment receipt reader');
+  } finally { await host.close(); }
+});
+
+// A host over `world`'s data directory with the factory `build`, its result and the session capabilities its hook built.
+async function startedThroughFactory(world, build) {
+  let result;
+  const host = await startSellerHost({ dataDirectory: world.dataDirectory, buildCapabilities: async (lease) => (result = await build(lease)) });
+  const { args: [inputs], result: building } = sessionBuilds.findLast((call) => call.args[0].walletSession === result.walletSession);
+  return { host, result, inputs, capabilities: await building };
+}
+
+test('the factory gives the wallet port its enrollment source, session reader and deployment evidence reader, and passes the port\'s own `sessionAdmission`, `readCommitmentReceipt` and `observePayment` through to the host and the policy', async (t) => {
+  const world = await publishedWorld(t), options = factoryOptions(world);
+  const { host, result, inputs, capabilities } = await startedThroughFactory(world, createSellerCapabilityFactory(parsed(world.config), options));
+  try {
+    const [portOptions] = walletSessionCalls().find((call) => call.result === result.walletSession).args;
+    assert.equal(portOptions.participantImplementations, result.participantImplementations, 'the enrollment source the host is given');
+    assert.equal(portOptions.sessionOf, inputs.lease.sellerSessions.durableSessionOf, 'the host agent\'s session reader');
+    assert.equal(portOptions.readDeploymentEvidence, options.readDeploymentEvidence);
+    assert.equal(capabilities.sessionAdmission, result.walletSession.sessionAdmission);
+    assert.equal(capabilities.readCommitmentReceipt, result.walletSession.readCommitmentReceipt);
+    const resolver = resolverBuilds.at(-1);
+    assert.equal(resolver.sessionOf, portOptions.sessionOf, 'the policy reads the same sessions');
+    const query = { jobId: JOBS[0], agreementHash, observedAt: Date.now() };
+    const [direct, policy] = [await refusalOf(result.walletSession.observePayment(query, ADMISSION_LIMITS)), await refusalOf(resolver.observePayment(query, ADMISSION_LIMITS))];
+    assert.deepEqual([policy.code, policy.message], [direct.code, direct.message], 'the policy\'s payment observer answers as the port\'s');
+    assert.equal(direct.code, 'payment_unverified');
+  } finally { await host.close(); }
+});
+
+test('the factory forwards the same callable `now` function to the wallet clock, approvers, policy resolver, enrollment source and host result; a timestamp value refuses before startup and the valid function returns integer milliseconds', async (t) => {
+  const world = await publishedWorld(t), config = parsed(world.config), now = () => Date.now(), sources = [];
+  const enrollmentSourceFactory = (options) => { sources.push(options); return createSellerEnrollmentSource(options); };
+  const approversBefore = approverCalls().length;
+  assert.throws(() => createSellerCapabilityFactory(config, factoryOptions(world, { now: now(), enrollmentSourceFactory })), { name: 'TypeError', message: /now/ });
+  assert.deepEqual([sources.length, approverCalls().length - approversBefore, lockPresent(world.dataDirectory)], [0, 0, false], 'a timestamp opens nothing');
+  const { host, result } = await startedThroughFactory(world, createSellerCapabilityFactory(config, factoryOptions(world, { now, enrollmentSourceFactory })));
+  try {
+    const [portOptions] = walletSessionCalls().find((call) => call.result === result.walletSession).args;
+    assert.equal(portOptions.clock.now, now, 'the wallet clock');
+    assert.equal(approverCalls().at(-1).args[0].now, now, 'the approvers');
+    assert.equal(resolverBuilds.at(-1).now, now, 'the policy\'s purchase resolver');
+    assert.equal(sources.at(-1).clock.now, now, 'the enrollment source');
+    assert.equal(result.now, now, 'the host result');
+    assert.ok(Number.isSafeInteger(result.now()), 'integer milliseconds');
+  } finally { await host.close(); }
+});
+
+test('a native host start receives both hand-reviewed receipt fee ceilings, and a missing, partial, malformed or nonpositive pair refuses before the port opens', async (t) => {
+  const world = await publishedWorld(t), config = parsed(world.config);
+  await withHost(world, async () => assert.deepEqual(sellerAgentCalls().at(-1).args[0].receiptFeeCeilings, FIXTURE_RECEIPT_FEE_CEILINGS, 'the seller agent the host made'));
+  const ports = walletSessionCalls().length;
+  for (const [label, ceilings, refused] of [
+    ['missing', undefined, { code: 'seller_config_incomplete', field: 'receiptFeeCeilings.payFeeCeilingOs,receiptFeeCeilings.anchorFeeCeilingOs' }],
+    ['partial', { anchorFeeCeilingOs: FIXTURE_RECEIPT_FEE_CEILINGS.anchorFeeCeilingOs }, { code: 'seller_config_incomplete', field: 'receiptFeeCeilings.payFeeCeilingOs' }],
+    ['malformed', { ...FIXTURE_RECEIPT_FEE_CEILINGS, anchorFeeCeilingOs: '3e9' }, { code: 'seller_config_invalid', field: 'receiptFeeCeilings' }],
+    ['nonpositive', { ...FIXTURE_RECEIPT_FEE_CEILINGS, payFeeCeilingOs: '0' }, { code: 'seller_config_invalid', field: 'receiptFeeCeilings' }],
+  ]) {
+    const changed = ceilings === undefined ? without(config, 'receiptFeeCeilings') : { ...config, receiptFeeCeilings: ceilings };
+    assert.throws(() => createSellerCapabilityFactory(changed, factoryOptions(world)), refused, label);
+  }
+  assert.equal(walletSessionCalls().length, ports, 'no port was opened');
+  assert.equal(lockPresent(world.dataDirectory), false);
+});
+
+test('the complete factory refuses a missing enrollment pin before opening resources and forwards the exact frozen config pin to the enrollment source', async (t) => {
+  const world = await publishedWorld(t), config = parsed(world.config), sources = [];
+  const enrollmentSourceFactory = (options) => { sources.push(options); return createSellerEnrollmentSource(options); };
+  const before = { ports: walletSessionCalls().length, approvers: approverCalls().length };
+  assert.throws(() => createSellerCapabilityFactory(without(config, 'enrollmentAttestationKey'), factoryOptions(world, { enrollmentSourceFactory })),
+    { code: 'seller_config_incomplete', field: 'enrollmentAttestationKey' });
+  assert.deepEqual([sources.length, walletSessionCalls().length - before.ports, approverCalls().length - before.approvers, lockPresent(world.dataDirectory)], [0, 0, 0, false],
+    'no source, approver or port was opened and no lock taken');
+  await withHost(world, async () => {
+    const [{ trustedNode }] = sources;
+    assert.deepEqual(trustedNode, sellerEnrollmentTrustPin(config));
+    assert.deepEqual(trustedNode, { chainIdentity: TP1_APPROVED_IDENTITY_RECORD.chainIdentity, publicKey: world.config.enrollmentAttestationKey }, 'seller.json\'s key under the approved chain');
+    assert.ok(Object.isFrozen(trustedNode));
+  }, { enrollmentSourceFactory });
+});
+
+test('before binding only retained open and settle use exact ledger state, all authorization members refuse without signatures or new approval lines, the bound policy start reaches finalize, and a second bind refuses', async (t) => {
+  const world = await purchaseWorld(t), unavailable = { code: UNAVAILABLE, capability: 'approval' };
+  const ledgerLines = () => (existsSync(join(world.dataDirectory, APPROVAL_LEDGER)) ? world.ledger().lines.length : 0);
+  const request = requestFor(), requestText = JSON.stringify(request), unknown = { ledgerId: 'TEST-unknown-id', requestText };
+  let cell = null;
+  const started = await world.start({ afterFactory: async (result) => {
+    cell = walletSessionCalls().find((call) => call.result === result.walletSession).args[0].approve;
+    const lines = ledgerLines(), signatures = world.signatures.length;
+    for (const [member, call] of [['approve', () => cell(request)], ['confirm', () => cell.confirm({})], ['settle', () => cell.settle(request, 'released')],
+      ['releaseUnsent', () => cell.releaseUnsent(request)], ['retained.prepare', () => cell.retained.prepare(request)], ['retained.reopen', () => cell.retained.reopen(unknown.ledgerId)],
+      ['retained.confirm', () => cell.retained.confirm(unknown, {})]]) await assert.rejects(call(), unavailable, `${member} before the binding`);
+    assert.equal(await cell.retained.open(requestText), null, 'open reads the ledger: no authorization holds these bytes');
+    const generation = cell.retained.revocationGeneration();
+    assert.ok(Number.isSafeInteger(generation));
+    const releasing = cell.retained.settle(unknown, 'released', 'TEST restart recovery');
+    assert.equal(cell.retained.revocationGeneration(), generation + 1, 'a release moves the generation as it starts');
+    await assert.rejects(releasing, { code: 'approval_reservation_unavailable' }, 'the ledger, not the gate, answers an unknown id');
+    assert.deepEqual([ledgerLines(), world.signatures.length], [lines, signatures], 'no approval line was appended and nothing was signed');
+  } });
+  assert.ok(sessionBuilds.some((call) => call.args[0].walletSession === started.walletSession), 'the start reached finalize and its hook');
+  const { job } = await paidJob(started);
+  assert.deepEqual(writeLines(world, 'Deliverable', job.jobId).map(ledgerStep).slice(0, 2), ['sign', 'confirmed'], 'the bound policy approves a write');
+  const signLine = world.ledger().lines.find((line) => line.format === SIGN_FORMAT && line.retained === true);
+  const held = { ledgerId: signLine.reservationId, requestText: signLine.requestBytes };
+  assert.deepEqual(await cell.retained.open(held.requestText), held, 'open finds the payment evidence authorization by its exact bytes');
+  const { result: approvers } = approverCalls().find((call) => call.result?.approve === cell);
+  assert.throws(() => approvers.bindSourceBinding(started.binding), unavailable, 'a second bind');
 });
