@@ -106,8 +106,8 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
   'src/dacs/seller-challenge-ledger.mjs': { effect: { createSellerChallengeLedger: ['issue'] }, pure: ['deepFreeze'] },
   'src/dacs/seller-completion-records.mjs': { effect: {  }, pure: ['createCompletionRecords'] },
   // The custody signs only through its returned handle's guarded signer.
-  'src/dacs/seller-delegated-keys.mjs': { effect: {}, pure: ['copyDelegatedKey', 'openDelegatedCustody', 'sellerCapabilityStore', 'sellerDelegatedKeyProbe',
-    'sellerSessionStore'] },
+  'src/dacs/seller-delegated-keys.mjs': { effect: {}, pure: ['copyDelegatedKey', 'openDelegatedCustody', 'sellerDelegatedKeyProbe', 'sellerSessionStore'] },
+  'src/dacs/seller-delegated-capabilities.mjs': { effect: {}, pure: ['sellerCapabilityStore'] },
   'src/dacs/seller-context-attempt.mjs': { effect: {  }, pure: ['createContextAttempt'] },
   'src/dacs/seller-context-continuation.mjs': { effect: {  }, pure: ['createAcceptedContinuation', 'createContextOutcomeRevalidation', 'createContinuationCheck'] },
   'src/dacs/seller-context-recovery.mjs': { effect: {  }, pure: ['resumeContext'] },
@@ -317,7 +317,7 @@ export const RETURNED_CLASSIFICATION = Object.freeze({
   'src/dacs/seller-delegated-keys.mjs#sellerSessionStore': { role: [], effect: {}, pure: ['bootstrapAnswerOnIssue', 'completeAnswerRow', 'consumeChallengeUse',
     'delegatedDigest', 'delegationDigest', 'readAnswerRow', 'readFrozenBegin', 'reservePreCapability', 'stageBeginAnswer', 'stageRefusalAnswer'] },
   // The capability store writes only its own rows and the session generation; it signs nothing.
-  'src/dacs/seller-delegated-keys.mjs#sellerCapabilityStore': { role: [], effect: {}, pure: ['bindDelegatedAgreement', 'mintCapability', 'readBootstrapDelegation',
+  'src/dacs/seller-delegated-capabilities.mjs#sellerCapabilityStore': { role: [], effect: {}, pure: ['bindDelegatedAgreement', 'mintCapability', 'readBootstrapDelegation',
     'readIdentityPresentation', 'requireDelegatedCapability'] },
   'src/dacs/closed-bootstrap-gate.mjs#createClosedBootstrapGate': { role: [], effect: {}, pure: ['()'] },
   'src/dacs/bootstrap-scope.mjs#createBootstrapScopes': { role: [], effect: {}, pure: ['current', 'enter'] },

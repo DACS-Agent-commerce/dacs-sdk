@@ -5,7 +5,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
-import { DELEGATED_COMMAND_ROUTES, openDelegatedCustody, sellerCapabilityStore, sellerSessionStore } from '../src/dacs/seller-delegated-keys.mjs';
+import { DELEGATED_COMMAND_ROUTES, sellerCapabilityStore } from '../src/dacs/seller-delegated-capabilities.mjs';
+import { openDelegatedCustody, sellerSessionStore } from '../src/dacs/seller-delegated-keys.mjs';
 import { sellerContextScopeHash } from '../src/dacs/seller-transport-auth.mjs';
 import { CHALLENGE_PATH, JOB as ROUTE_JOB, challengeWorld } from './helpers/challenge-route-fixture.mjs';
 import { KEY, LIFETIME_MS, NOW, PIN, buyer, custodyWorld, jobOf, seller, withDatabase } from './helpers/delegated-custody-fixture.mjs';
