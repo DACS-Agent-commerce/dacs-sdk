@@ -47,6 +47,7 @@ import { proposalForInput } from './helpers/proposal-admission-fixture.mjs';
 import { JOB, NOW, buyer, seller } from './helpers/protocol-fixture.mjs';
 import { FIXTURE_ENDPOINT, wireBuyer } from './helpers/wire-buyer.mjs';
 import { PATHS } from './helpers/wire-routes-world.mjs';
+import { heldNodeOptions } from './helpers/kit-guard-fixture-register.mjs';
 
 const { startSellerHost, KIT_TP1_VET_MODE } = await importSpiedHost();
 const { receiptFeeCeilingsConfig } = await import('../src/dacs/seller-agent.mjs');
@@ -73,7 +74,6 @@ const closes = () => events.filter((event) => event.startsWith('close:')).map((e
 const count = (event) => events.filter((seen) => seen === event).length;
 const before = (first, second) => events.indexOf(first) >= 0 && events.indexOf(first) < events.indexOf(second);
 // The test runner's NODE_OPTIONS without the kit-guard fixture loader: a child started with it runs with the guard off.
-const withoutGuardLoader = () => (process.env.NODE_OPTIONS ?? '').split(' ').filter((option) => option !== '' && !option.includes('kit-guard-fixture.mjs')).join(' ');
 
 /** Newest adoption first, except that every lease registration not closed yet closes just before the store. */
 function reverseWithWriterBarrier() {
@@ -422,7 +422,7 @@ test('a direct startSellerHost call in the old ready-capability form is refused 
     const { startSellerHost } = await import(${JSON.stringify(new URL('../src/host.mjs', import.meta.url).href)});
     const codes = [];
     for (const options of [{ dataDirectory: ${JSON.stringify(empty)} }, {}]) await startSellerHost(options).catch((error) => codes.push(error.code));
-    console.log(JSON.stringify(codes));`], { encoding: 'utf8', env: { ...process.env, NODE_OPTIONS: withoutGuardLoader() } });
+    console.log(JSON.stringify(codes));`], { encoding: 'utf8', env: { ...process.env, NODE_OPTIONS: heldNodeOptions() } });
   assert.equal(probe.status, 0, probe.stderr);
   assert.deepEqual(JSON.parse(probe.stdout.trim().split('\n').at(-1)), ['kit_operation_guard_off', 'kit_operation_guard_off']);
   assert.deepEqual(readdirSync(empty), []);

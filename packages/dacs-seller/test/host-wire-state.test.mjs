@@ -33,10 +33,10 @@ import { boundedCall, isBoundedCallTimeout } from '../src/dacs/bounded-call.mjs'
 import { createPurchaseCapacity } from '../src/dacs/seller-purchase-capacity.mjs';
 import { createSellerTransportStore as createUnboundTransportStore, sellerStoreInternals } from '../src/dacs/seller-transport-auth.mjs';
 import { createSellerTransportStore } from './helpers/bound-transport-store.mjs';
+import { heldNodeOptions } from './helpers/kit-guard-fixture-register.mjs';
 
 const HOST_URL = new URL('../src/host.mjs', import.meta.url);
 const PACKAGE_DIRECTORY = fileURLToPath(new URL('../', import.meta.url));
-const GUARD_FIXTURE = 'kit-guard-fixture.mjs';
 const MARKER_FILE = 'kit-format.json';
 const STATE_ENTRIES = ['seller', 'transport', 'wire-journal'];
 const JOURNAL_DIRECTORY = 'wire-journal';
@@ -760,8 +760,7 @@ test('P10-T14 with the shipped guard off, start refuses before the binding read,
     const walletSession = { authority: { authorityRpc: read, context: () => { reads++; return {}; }, connectionGeneration: read }, connectionAuthority: read, finalize: read };
     try { await startSellerHost({ dataDirectory: process.env.DATA_DIRECTORY, walletSession }); }
     catch (error) { process.stdout.write(JSON.stringify({ code: error.code, reads }) + '\\n'); }`;
-  const kept = (process.env.NODE_OPTIONS ?? '').split(' ').filter((option) => option !== '' && !option.includes(GUARD_FIXTURE)).join(' ');
-  const child = spawnSync(process.execPath, ['--input-type=module', '-e', script], { cwd: PACKAGE_DIRECTORY, encoding: 'utf8', env: { ...process.env, NODE_OPTIONS: kept, DATA_DIRECTORY: directory } });
+  const child = spawnSync(process.execPath, ['--input-type=module', '-e', script], { cwd: PACKAGE_DIRECTORY, encoding: 'utf8', env: { ...process.env, NODE_OPTIONS: heldNodeOptions(), DATA_DIRECTORY: directory } });
   assert.equal(child.status, 0, child.stderr);
   assert.deepEqual(JSON.parse(child.stdout.trim().split('\n').at(-1)), { code: 'kit_operation_guard_off', reads: 0 });
   assert.deepEqual(namesIn(directory), []);

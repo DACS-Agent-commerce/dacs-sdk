@@ -28,6 +28,7 @@ import { createSellerTransportStore } from './helpers/bound-transport-store.mjs'
 import { readOnlyRoleOf, testEffectBoundary } from './helpers/agent-signing.mjs';
 
 import { PATHS, CONTINUING, answeredStatus, continuingWorld, BUYER, session, SESSION, PIN, stubAgent, CLAIM_PREFIX, MAX_RESPONSE_BYTES, MAX_BODY_BYTES, MAX_HEADER_CHARS, MAX_REQUEST_LIFETIME_MS, MAX_SIGNED_LIFETIME_MS, SKEW_MS, DAY_MS, JOURNAL_LEASE_MS, derive, jobFor, MUTATING, identityBody, statementsDuring, world, proposeJob } from './helpers/wire-routes-world.mjs';
+import { heldNodeOptions } from './helpers/kit-guard-fixture-register.mjs';
 
 const OLD_PIN_VERSION = 'dacs-demos-testnet-identity/2026-10-15';
 // The buyer's key as a wire signer with all of its roles: another seller than the agent's.
@@ -519,8 +520,7 @@ test('P11a1-T21: with the shipped guard off, the host refuses and the handler\'s
     const { startSellerHost } = await import('./src/host.mjs');
     const refusal = async (work) => { try { await work(); return null; } catch (error) { return error.code; } };
     console.log(JSON.stringify([await refusal(() => createSellerHttpHandler({}, { wire: {} })), await refusal(() => startSellerHost({}))]));`;
-  const withoutFixture = (process.env.NODE_OPTIONS ?? '').split(' ').filter((option) => option !== '' && !option.includes('kit-guard-fixture.mjs')).join(' ');
-  const child = spawnSync(process.execPath, ['--input-type=module', '-e', script], { cwd: packageDirectory, encoding: 'utf8', env: { ...process.env, NODE_OPTIONS: withoutFixture } });
+  const child = spawnSync(process.execPath, ['--input-type=module', '-e', script], { cwd: packageDirectory, encoding: 'utf8', env: { ...process.env, NODE_OPTIONS: heldNodeOptions() } });
   assert.equal(child.status, 0, child.stderr);
   assert.deepEqual(JSON.parse(child.stdout.trim().split('\n').at(-1)), ['kit_operation_guard_off', 'kit_operation_guard_off']);
 });
@@ -533,8 +533,7 @@ test('with the shipped guard off, the host refuses before it creates its data di
     const { startSellerHost } = await import('./src/host.mjs');
     const refusal = async (work) => { try { await work(); return null; } catch (error) { return error.code; } };
     console.log(JSON.stringify([await refusal(() => createSellerHttpHandler({}, { wire: {}, context: {} })), await refusal(() => startSellerHost({ dataDirectory: process.env.TEST_DATA_DIRECTORY }))]));`;
-  const withoutFixture = (process.env.NODE_OPTIONS ?? '').split(' ').filter((option) => option !== '' && !option.includes('kit-guard-fixture.mjs')).join(' ');
-  const child = spawnSync(process.execPath, ['--input-type=module', '-e', script], { cwd: packageDirectory, encoding: 'utf8', env: { ...process.env, NODE_OPTIONS: withoutFixture, TEST_DATA_DIRECTORY: dataDirectory } });
+  const child = spawnSync(process.execPath, ['--input-type=module', '-e', script], { cwd: packageDirectory, encoding: 'utf8', env: { ...process.env, NODE_OPTIONS: heldNodeOptions(), TEST_DATA_DIRECTORY: dataDirectory } });
   assert.equal(child.status, 0, child.stderr);
   assert.deepEqual(JSON.parse(child.stdout.trim().split('\n').at(-1)), ['kit_operation_guard_off', 'kit_operation_guard_off']);
   assert.equal(existsSync(dataDirectory), false, 'the refused host created nothing');
