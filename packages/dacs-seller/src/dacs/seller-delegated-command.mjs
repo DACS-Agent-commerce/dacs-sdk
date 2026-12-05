@@ -57,6 +57,18 @@ async function rebuildRead({ wire, agent, jobId, payload }) {
 const runBaseRead = ({ run }) => run();
 // The rebuild of each Base path this module has a row for, keyed by that path, which is also the command's `body.route`.
 const REBUILDS = Object.freeze({ [DACS_SELLER_HTTP_PATHS.state]: rebuildRead, [DACS_SELLER_HTTP_PATHS.bundleBuyerCopy]: rebuildRead });
+// The labels of this module's own rows, which a hook row may not take.
+const OWN_LABELS = ['state', 'bundleBuyerCopy'];
+
+/**
+ * The refusals a hook row raises or answers, by code: each with its HTTP status and the fixed text sent as its message.
+ */
+export const DELEGATED_COMMAND_REFUSALS = Object.freeze({
+  session_context_required: Object.freeze({ status: 409, message: 'The Agreement context has not been accepted for this session.' }),
+  session_context_nonce_changed: Object.freeze({ status: 409, message: 'The context challenge was answered with a different nonce.' }),
+  session_agreement_unbound: Object.freeze({ status: 409, message: 'No Agreement is bound to this session.' }),
+  session_agreement_mismatch: Object.freeze({ status: 409, message: 'The Agreement differs from the one bound to this session.' }),
+});
 
 // Refuses bad_request unless `body` is the closed command, sent as its own canonical bytes, whose `bodyHash` is the hash of the
 // canonical body without that member.
@@ -165,6 +177,17 @@ function updateCommand(tx, row, sql, values) {
  * `registerSchema`), `hostLease` the lease token, `sessions` its `{ state(jobId) }`, `sessionStore` the host's session store (its
  * `delegatedDigest`), `capabilities` the host's capability store (its `requireDelegatedCapability`), `listing` the host's admitted
  * Listing, `now()` the host clock and `endpointProof` the host's createSellerEndpointProof, the only signer of an internal request.
+ * `rows` holds the host's other command rows by command label (seller-delegated-context.mjs), each with these optional members:
+ * - `path`, the exact Base path a command names as `body.route` to reach the row;
+ * - `shape(payload)`, which runs before the capability gate on the caller's payload alone and throws a SellerTransportError;
+ * - `rebuild(hookCtx)`, resolving with `{ wireBody, agreementHash }`, the Base body and the internal request's Agreement hash;
+ * - `precheck(hookCtx)`, a read that may throw a SellerTransportError before the endpoint proof, the row and the signature;
+ * - `afterEffect(hookCtx, { status, text })`, which runs on the Base outcome before the row completes, on the first dispatch and
+ *   on every recovery of a pending row, and resolves with the `{ status, text }` stored and answered (a throw leaves it pending).
+ * `hookCtx` is `{ jobId, scope, generation, capabilityDigest, session, lease, payload, agreementHash, request }`: the gate's job,
+ * scope and generation, the capability's digest, the live session, the host lease, the caller's payload, and, for `precheck` the
+ * rebuilt and for `afterEffect` the signed Agreement hash, with `request` the signed internal request in `afterEffect` (else null).
+ * A label of this module's own state or buyer-copy rows, or a row path of theirs, throws a TypeError.
  * Returns `{ command, handlers }` for createSellerHttpHandler's `delegatedCommands`:
  * - `command(ctx)`, with the mount's frozen `{ rawBody, body, wire, agent, dispatchSellerCommand, signCommandAnswer }`, resolves with
  *   `{ status, text, derivedHeader, peerHeader }`: `text` is the canonical `{ request, result: { answer } }`, `request` the command's
@@ -173,7 +196,8 @@ function updateCommand(tx, row, sql, values) {
  *   replay of a completed proposal answer that carries the Agreement co-signature resolves with `answerPass` too, whose
  *   `send({ recheck, write })` runs the credit check and the agent's co-signature pass around the mount's write.
  *   It rejects with a SellerTransportError: bad_request (400) for a body that is not the closed canonical command or whose headers would
- *   pass their limits, the capability gate's own refusals, session_scope_refused (403) for a supplied scope member that is not the
+ *   pass their limits, a row's own `shape`, `rebuild` and `precheck` refusals, the capability gate's own refusals,
+ *   session_scope_refused (403) for a supplied scope member that is not the
  *   capability's, a capability endpoint that is not the Listing's or a route with no row here, seller_endpoint_proof_unavailable
  *   (503) before any row when the seller's endpoint proof cannot be read or verified, and the wire's or the custody handle's own
  *   refusal of the signature, seller_session_request_conflict (409) for another body under a stored request ID,
@@ -182,9 +206,22 @@ function updateCommand(tx, row, sql, values) {
  *   sources again (seller_source_unavailable (503) or closed buyer access), cosignature_answer_unavailable (409) when the agent names
  *   no co-signature pass for it, and operation_uncertain (503) when the credit check or the pass lookup fails or the row is a
  *   payment's.
- * - `handlers`, keyed by Base path: the state and buyer-copy handlers, each running its Base route once.
+ * - `handlers`, keyed by Base path: the state and buyer-copy handlers, each running its Base route once. The host adds the
+ *   handlers of its other rows beside them.
  */
-export function createDelegatedCommand({ handle, hostLease, sessions, sessionStore, capabilities, listing, now, endpointProof }) {
+export function createDelegatedCommand({ handle, hostLease, sessions, sessionStore, capabilities, listing, now, endpointProof, rows }) {
+  if (!isPlainObject(rows) || OWN_LABELS.some((label) => Object.hasOwn(rows, label)) || Object.values(rows).some((row) => Object.hasOwn(REBUILDS, row.path))) {
+    throw new TypeError('rows is a plain record of command rows by label, none of them a state or buyer-copy row');
+  }
+  // The label of each row that names a Base path, by that exact path.
+  const labels = new Map(Object.entries(rows).filter(([, row]) => typeof row.path === 'string').map(([label, row]) => [row.path, label]));
+  const hookRowOf = (route) => (labels.has(route) ? rows[labels.get(route)] : undefined);
+  // The rebuild of `route`: this module's own, else its row's over `hookCtx`; undefined when it has neither.
+  const rebuildOf = (route, hookCtx) => {
+    if (Object.hasOwn(REBUILDS, route)) return REBUILDS[route];
+    const rebuild = hookRowOf(route)?.rebuild;
+    return rebuild === undefined ? undefined : () => rebuild(hookCtx);
+  };
   // Answers in progress, by capability digest and request ID: an identical request made meanwhile waits for the same answer.
   const inFlight = new Map();
   const inStore = (fn) => {
@@ -203,13 +240,17 @@ export function createDelegatedCommand({ handle, hostLease, sessions, sessionSto
     return session;
   };
 
-  // Dispatches `row`'s stored signed request, then signs and stores the answer before returning it.
-  const dispatchStored = async ({ wire, agent, dispatchSellerCommand, signCommandAnswer }, row, scope) => {
-    const envelope = JSON.parse(row.envelope), request = projectionOf(row, scope);
+  // Dispatches `row`'s stored signed request, runs its row's `afterEffect` on the outcome, then signs and stores the answer before
+  // returning it.
+  const dispatchStored = async ({ wire, agent, dispatchSellerCommand, signCommandAnswer }, row, hookCtx) => {
+    const envelope = JSON.parse(row.envelope), request = projectionOf(row, hookCtx.scope);
     const dispatched = await dispatchSellerCommand({ path: row.route, jobId: row.jobId, requestId: row.requestId, body: JSON.parse(row.wireBody), wire, agent,
       request: envelope });
     if (dispatched.openedRequest === null) throw unopenedRefusal(dispatched);
-    const answer = { status: dispatched.status, text: canonicalize({ request, result: { answer: JSON.parse(dispatched.text) } }),
+    const afterEffect = hookRowOf(row.route)?.afterEffect, signed = envelope.payload;
+    const outcome = afterEffect === undefined ? dispatched
+      : await afterEffect({ ...hookCtx, agreementHash: signed.agreementHash, request: signed }, { status: dispatched.status, text: dispatched.text });
+    const answer = { status: outcome.status, text: canonicalize({ request, result: { answer: JSON.parse(outcome.text) } }),
       derivedHeader: encoded({ envelope, request }) };
     answer.peerHeader = await signCommandAnswer({ openedRequest: dispatched.openedRequest, status: answer.status, text: answer.text });
     inStore((tx) => updateCommand(tx, row, COMPLETE_SQL, [answer.status, answer.text, answer.derivedHeader, answer.peerHeader]));
@@ -217,9 +258,11 @@ export function createDelegatedCommand({ handle, hostLease, sessions, sessionSto
   };
 
   // Prepares the row (or reuses `stored`), then, once the job has an Agreement, signs its internal request once and dispatches it.
-  const prepareAndSign = async (ctx, { key, stored, gate, session, rebuild }) => {
+  const prepareAndSign = async (ctx, { key, stored, gate, session, rebuild, hookCtx }) => {
     const { bodyHash, delegation, body: { route, jobId, payload } } = ctx.body;
     const { wireBody, agreementHash } = await rebuild({ wire: ctx.wire, agent: ctx.agent, jobId, payload });
+    // The row's read-only gates run before the endpoint proof, the row and the signature.
+    await hookRowOf(route)?.precheck?.({ ...hookCtx, agreementHash });
     // The seller's endpoint proof is read before any row is written.
     await endpointProof.current({ path: route, jobId, agreementHash, buyer: gate.scope.buyer });
     const wireText = canonicalize(wireBody);
@@ -240,12 +283,14 @@ export function createDelegatedCommand({ handle, hostLease, sessions, sessionSto
     const signed = await endpointProof.signEnvelope({ request, delegation, session: live, retry: stored !== null });
     const envelope = canonicalize(signed.envelope);
     const pending = inStore((tx) => { tx.assertLease(hostLease); return updateCommand(tx, row, PENDING_SQL, [envelope]); });
-    return dispatchStored(ctx, pending, gate.scope);
+    return dispatchStored(ctx, pending, hookCtx);
   };
 
   const command = async (ctx) => {
     admitCommandForm(ctx.rawBody, ctx.body);
     const { capability, requestId, bodyHash, scope, delegation, body } = ctx.body;
+    // The row's own check of the payload runs before the capability gate reads anything.
+    hookRowOf(body.route)?.shape?.(body.payload);
     const requireCapability = () => capabilities.requireDelegatedCapability({ capability, delegation, requestId, route: body.route, bodyHash, now: now(), lease: hostLease });
     const gate = requireCapability();
     assertSuppliedScope(ctx.body, gate);
@@ -259,10 +304,12 @@ export function createDelegatedCommand({ handle, hostLease, sessions, sessionSto
     // The live check of a replayed co-signature answer whose signature was not yet acknowledged: the capability and its session
     // must still be current when it is written.
     if (stored?.state === 'completed') return replayCompleted(ctx.agent, stored, () => { const current = requireCapability(); liveSession(current.jobId, current.generation); });
-    const rebuild = REBUILDS[body.route] ?? scopeRefused();
+    const hookCtx = Object.freeze({ jobId: gate.jobId, scope: gate.scope, generation: gate.generation, capabilityDigest: key.capabilityDigest, session,
+      lease: hostLease, payload: body.payload, agreementHash: null, request: null });
+    const rebuild = rebuildOf(body.route, hookCtx) ?? scopeRefused();
     const flight = `${key.capabilityDigest}:${requestId}`, joined = inFlight.get(flight);
     if (joined?.bodyHash === bodyHash) return joined.answer;
-    const answer = stored?.state === 'pending' ? dispatchStored(ctx, stored, gate.scope) : prepareAndSign(ctx, { key, stored, gate, session, rebuild });
+    const answer = stored?.state === 'pending' ? dispatchStored(ctx, stored, hookCtx) : prepareAndSign(ctx, { key, stored, gate, session, rebuild, hookCtx });
     inFlight.set(flight, { bodyHash, answer });
     try { return await answer; } finally { if (inFlight.get(flight)?.answer === answer) inFlight.delete(flight); }
   };
