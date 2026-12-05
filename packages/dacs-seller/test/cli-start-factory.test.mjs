@@ -11,9 +11,10 @@ import { join } from 'node:path';
 import { canonicalize } from '@kynesyslabs/dacs';
 import { address, agreementHash, artifactAuthority, buyer, deliveredHashFor, JOBS, PAYMENT_TX_REF, pin, requestFor, seller, sourceBinding, T0, transportBinding } from './helpers/d5-policy-fixtures.mjs';
 
+const { JOB } = await import('./helpers/protocol-fixture.mjs');
+const { agreementAgentWorld, retainedWorld, signedAgreementCreate } = await import('./helpers/signed-agreement-world.mjs');
 const { demosNetworkBindingId } = await import('@kynesyslabs/dacs-client/node-wallet');
 const { composeSellerApproval, createExactOperatorApproval, parsePolicyLedger, policyRefusal, SELLER_POLICY_DEFAULTS, stillAuthorizedToSign, stillOpenBeforePayment } = await import('../src/devnet-demo/operator-approval.mjs');
-const { sellerRecordsPurchaseResolver } = await import('../src/devnet-demo/seller-purchase-source.mjs');
 const { ledgerWorld } = await import('./helpers/seller-node-wallet-ledger-world.mjs');
 
 const TUPLE = ['network', 'chainIdentity', 'pinVersion', 'bindingVersion'];
@@ -25,13 +26,10 @@ const BUYER_BINDING = Object.freeze(transportBinding({ network: sourceBinding.ne
 const withId = (binding) => ({ ...binding, bindingId: demosNetworkBindingId(binding) });
 const without = (record, name) => Object.fromEntries(Object.entries(record).filter(([key]) => key !== name));
 
-// The binding members the shipped resolver projects for a job whose buyer's retained signed Agreement CREATE carries `binding`.
-async function resolvedBindings(binding) {
-  const agreement = { parties: [{ role: 'buyer', primaryClaim: buyer }, { role: 'seller', primaryClaim: seller }], listingRef: pin, terms: { price: { amount: '1', currency: 'DEM' } } };
-  const session = { jobId: JOBS[0], agreement, agreementHash, buyerBundle: { presentedBy: buyer },
-    agreementSignedProjection: { content: { network: binding.network, chainIdentity: binding.chainIdentity, data: ['storageProgram', { metadata: { networkBinding: binding } }] } } };
-  const projection = await sellerRecordsPurchaseResolver({ sessionOf: () => session, buyerAccess: () => ({ allowsWallet: () => true }), now: () => T0,
-    observePayment: (query) => ({ disposition: 'absent', jobId: query.jobId, agreementHash: query.agreementHash, observedAt: query.observedAt }) })(JOBS[0]);
+// The binding members the shipped resolver projects for a real agent that authenticated and retained the buyer's signed
+// Agreement CREATE carrying `binding`. Every changed binding is a new CREATE, signed again by the buyer.
+async function resolvedBindings(t, binding) {
+  const projection = await (await retainedWorld(t, binding)).resolve(JOB);
   assert.ok(projection.sourceBinding !== null, 'the resolver projects the signed binding');
   return { sourceBinding: projection.sourceBinding, verifiedAgreementBinding: projection.verifiedAgreementBinding };
 }
@@ -68,7 +66,7 @@ const REFUSED = { approved: false, prompts: 0, signAuthorized: 0 };
 const ALL_PURCHASE = ['purchase', 'purchase', 'purchase', 'purchase'];
 
 test('a buyer endpoint or transport authority differing from the verified Agreement refuses purchase before any payment effect', async (t) => {
-  const verified = await resolvedBindings(BUYER_BINDING);
+  const verified = await resolvedBindings(t, BUYER_BINDING);
   assert.deepEqual(await purchaseAnswers(verified), [null, null, null, null], 'the verified buyer binding passes');
   for (const [label, projected] of [
     ['another endpoint', withId({ ...BUYER_BINDING, endpoint: 'https://another-buyer-node.test.invalid/' })],
@@ -83,9 +81,26 @@ test('a buyer endpoint or transport authority differing from the verified Agreem
   }
 });
 
+test('an Agreement CREATE that is unsigned, or edited after signing, with a changed buyer endpoint is refused by the agent and never projected as the verified Agreement', async (t) => {
+  const changed = withId({ ...BUYER_BINDING, endpoint: 'https://another-buyer-node.test.invalid/' });
+  for (const [label, forge] of [
+    ['an unsigned CREATE', (agreement) => ({ content: signedAgreementCreate(agreement, changed).content })],
+    ['a CREATE edited after the buyer signed it', (agreement) => ({ ...signedAgreementCreate(agreement, BUYER_BINDING), content: signedAgreementCreate(agreement, changed).content })],
+  ]) {
+    const world = await agreementAgentWorld(t);
+    await assert.rejects(world.agent.commit({ jobId: JOB, signedProjection: forge(world.agreement) }), { code: 'agreement_anchor_invalid' }, label);
+    const projection = await world.resolve(JOB);
+    assert.deepEqual([projection.sourceBinding, projection.verifiedAgreementBinding, projection.paymentObserved], [null, null, null], label);
+    assert.equal(world.reads.count, 0, `${label}: no payment is observed for it`);
+    const bindings = { sourceBinding: projection.sourceBinding, verifiedAgreementBinding: projection.verifiedAgreementBinding };
+    assert.deepEqual(await purchaseAnswers(bindings), ALL_PURCHASE, label);
+    assert.deepEqual(await approverDecision(t, () => paidPurchase(bindings), requestFor()), REFUSED, label);
+  }
+});
+
 test('a buyer binding differing from the verified Agreement in any member, publication declarations and binding identity included, refuses purchase before any payment effect', async (t) => {
   const SETTLEMENT = { policy: 'dacs-native-settlement-publication/v1', artifactKind: 'SettlementEvidence', phase: 'pay-dem', railId: 'demos-native:DEM', phaseIndex: 2, authority: 'TEST-buyer-settlement' };
-  const verified = await resolvedBindings({ ...BUYER_BINDING, settlementPublication: SETTLEMENT });
+  const verified = await resolvedBindings(t, { ...BUYER_BINDING, settlementPublication: SETTLEMENT });
   assert.deepEqual(await purchaseAnswers(verified), [null, null, null, null], 'the verified binding with its publication passes');
   const projected = verified.sourceBinding;
   for (const [label, changed] of [
@@ -106,7 +121,7 @@ test('a buyer binding differing from the verified Agreement in any member, publi
 });
 
 test('a shared chain tuple mismatch on either the seller write or buyer Agreement refuses before payment', async (t) => {
-  const verified = await resolvedBindings(BUYER_BINDING);
+  const verified = await resolvedBindings(t, BUYER_BINDING);
   for (const key of TUPLE) {
     const sellerBinding = { ...sourceBinding, [key]: OTHER_TUPLE_VALUE[key] };
     const paid = policyOver(() => paidPurchase(verified));
@@ -117,16 +132,18 @@ test('a shared chain tuple mismatch on either the seller write or buyer Agreemen
     assert.equal(await stillAuthorizedToSign(approved, paid), 'purchase', `seller ${key} right before signing`);
     assert.deepEqual(await approverDecision(t, () => paidPurchase(verified), requestFor({ sourceBinding: sellerBinding })), REFUSED, `seller ${key}`);
 
-    const buyerBindings = await resolvedBindings(withId({ ...BUYER_BINDING, [key]: OTHER_TUPLE_VALUE[key] }));
+    const buyerBindings = await resolvedBindings(t, withId({ ...BUYER_BINDING, [key]: OTHER_TUPLE_VALUE[key] }));
     assert.equal(buyerBindings.verifiedAgreementBinding[key], OTHER_TUPLE_VALUE[key], 'the signed CREATE carries the change');
     assert.deepEqual(await purchaseAnswers(buyerBindings), ALL_PURCHASE, `buyer ${key}`);
     assert.deepEqual(await approverDecision(t, () => openPurchase(buyerBindings), requestFor({ artifactKind: 'FinalityCommitmentRecord' })), REFUSED, `buyer ${key}`);
   }
 });
 
-test('the purchase rule keeps its shared-tuple refusals: a buyer binding with one changed tuple member, each member in turn, and a missing buyer binding refuse `purchase` with zero signatures and sends, while a buyer binding that shares only the tuple with the seller passes', async (t) => {
-  const own = await resolvedBindings(BUYER_BINDING);
+test('the purchase rule compares a buyer binding with the seller\'s by the shared chain tuple only: one changed tuple member (each in turn), a missing member and a missing buyer binding refuse `purchase` with zero signatures and sends, and a buyer binding with its own endpoint and authority passes, so restoring whole-object comparison or dropping the tuple check fails this test', async (t) => {
+  const own = await resolvedBindings(t, BUYER_BINDING);
+  // Whole-object comparison with the seller's binding would refuse this buyer binding: it differs from the seller's in both members.
   assert.notEqual(own.sourceBinding.endpoint, sourceBinding.endpoint, 'the buyer binding is not the seller\'s');
+  assert.notEqual(own.sourceBinding.transportAuthority, sourceBinding.transportAuthority, 'the buyer binding has its own authority');
   assert.deepEqual(await purchaseAnswers(own), [null, null, null, null], 'a buyer binding that only shares the tuple passes');
   const cases = [
     ...TUPLE.map((key) => [`another ${key}`, withId({ ...BUYER_BINDING, [key]: OTHER_TUPLE_VALUE[key] })]),
@@ -148,7 +165,7 @@ test('the full seller binding and a buyer Agreement with its own endpoint and au
   assert.ok(Object.keys(sellerBinding).some((key) => key.endsWith('Publication')), 'the seller binding carries its publication declarations');
   assert.ok(TUPLE.every((key) => buyerBinding[key] === sellerBinding[key]));
   assert.ok(buyerBinding.endpoint !== sellerBinding.endpoint && buyerBinding.transportAuthority !== sellerBinding.transportAuthority);
-  assert.deepEqual(await resolvedBindings(buyerBinding), { sourceBinding: buyerBinding, verifiedAgreementBinding: buyerBinding }, 'the shipped resolver projects this buyer binding');
+  assert.deepEqual(await resolvedBindings(t, buyerBinding), { sourceBinding: buyerBinding, verifiedAgreementBinding: buyerBinding }, 'the shipped resolver projects this buyer binding');
 
   // The fixture Vet artifact is the policy fixture seller's, so its write is checked under that seller with the world's whole binding.
   const vet = requestFor({ artifactKind: 'CompositeVerificationRecord', sourceBinding: sellerBinding });

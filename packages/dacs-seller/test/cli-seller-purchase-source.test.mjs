@@ -3,12 +3,11 @@
 // the purchase without authority before any payment observation; a valid one projects the binding the buyer signed.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { contentHash, fixedPriceAgreementLogicalAddress, sha256Hex } from '@kynesyslabs/dacs';
+import { contentHash, sha256Hex } from '@kynesyslabs/dacs';
 import { demosNetworkBindingId, DEVNET_DELIVERY_POLICY, DEVNET_DEMO_ARTIFACT_POLICY, DEVNET_DEMO_ARTIFACT_TYPES } from '@kynesyslabs/dacs-client/node-wallet';
-import { commitmentFixture } from './helpers/commitment-fixture.mjs';
-import { buyer, JOB, NOW } from './helpers/protocol-fixture.mjs';
-import { fixtureRef, fixtureTxRef } from './helpers/local-anchor-fixture.mjs';
+import { JOB, NOW } from './helpers/protocol-fixture.mjs';
 import { sourceBinding } from './helpers/d5-policy-fixtures.mjs';
+import { retainedWorld } from './helpers/signed-agreement-world.mjs';
 
 const { sellerRecordsPurchaseResolver } = await import('../src/devnet-demo/seller-purchase-source.mjs');
 
@@ -20,38 +19,6 @@ const BUYER_BINDING = Object.freeze({ ...sourceBinding, endpoint: 'https://buyer
   settlementPublication: SETTLEMENT_PUBLICATION });
 const withId = (binding) => ({ ...binding, bindingId: demosNetworkBindingId(binding) });
 const without = (record, name) => Object.fromEntries(Object.entries(record).filter(([key]) => key !== name));
-
-// The buyer's signed Agreement CREATE for `agreement`, carrying `binding` on the network and chain identity it names.
-function signedAgreementCreate(agreement, binding) {
-  const logicalAddress = fixedPriceAgreementLogicalAddress(agreement.jobId);
-  const content = { type: 'storageProgram', from: buyer.address, network: binding.network, chainIdentity: binding.chainIdentity, nonce: 1, timestamp: NOW,
-    data: ['storageProgram', { operation: 'CREATE_STORAGE_PROGRAM', programName: logicalAddress, data: agreement,
-      metadata: { logicalAddress, artifactKind: 'Agreement', contentHash: contentHash(agreement), networkBinding: binding } }] };
-  const hash = sha256Hex(JSON.stringify(content));
-  return { content, hash, signature: { type: 'ed25519', data: `0x${buyer.signBytes(Buffer.from(hash)).toString('hex')}` } };
-}
-// Whether `projection` is exactly what the buyer signed (Ed25519 signatures are deterministic, so the buyer's key reproduces them).
-const buyerSigned = (projection) => projection?.hash === sha256Hex(JSON.stringify(projection.content))
-  && projection.signature?.data === `0x${buyer.signBytes(Buffer.from(projection.hash)).toString('hex')}`;
-
-// A real agent that committed after authenticating and retaining the buyer's signed Agreement CREATE for `binding`, and the
-// shipped resolver over its durable session. `reads` counts payment observations.
-async function retainedWorld(t, binding) {
-  const f = await commitmentFixture(t), { agent, agreement } = await f.prepare();
-  f.controls.read = (query) => {
-    if (!buyerSigned(query.signedProjection)) return { disposition: 'rejected' };
-    const row = f.controls.agreement;
-    return { disposition: 'present', artifact: structuredClone(row.artifact), ref: fixtureRef(query.logicalAddress, contentHash(row.artifact)),
-      native: { source: 'TEST-native-agreement', evidenceMode: 'TEST-writer-proof', nativeAddress: row.receipt.nativeAddress, txRef: fixtureTxRef(row.receipt) } };
-  };
-  const projection = signedAgreementCreate(agreement, binding);
-  assert.equal((await agent.commit({ jobId: JOB, signedProjection: projection })).status, 'committed');
-  assert.deepEqual(agent.durableSessionOf(JOB).agreementSignedProjection, projection, 'the agent retained the signed CREATE it authenticated');
-  const reads = { count: 0 };
-  const resolve = sellerRecordsPurchaseResolver({ sessionOf: (jobId) => agent.durableSessionOf(jobId), buyerAccess: () => ({ allowsWallet: () => true }), now: () => NOW,
-    observePayment: (query) => { reads.count += 1; return { disposition: 'absent', jobId: query.jobId, agreementHash: query.agreementHash, observedAt: query.observedAt }; } });
-  return { f, agent, agreement, resolve, reads };
-}
 
 test('the shipped seller purchase resolver validates each independently mutated signed Agreement binding member before payment observation, keeps both draft bindings null, and projects a valid matching Agreement', async (t) => {
   await t.test('a valid signed binding projects both bindings and reads payment once', async (t) => {
