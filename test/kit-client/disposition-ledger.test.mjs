@@ -18,7 +18,7 @@ import { buildStorageProgramCreatePayload, deriveStorageAddress } from '../../pa
 import { startSharedInstalledPurchaseNode } from '../../packages/dacs-seller/test/helpers/cli-https-fixture-node.mjs';
 import { privateDataDirectory, T0 } from '../../packages/dacs-seller/test/helpers/seller-node-wallet-world.mjs';
 import { mnemonicSigner } from '../../packages/dacs-seller/test/helpers/seller-wallet-session-world.mjs';
-import { dispositionCounts, pairCreatesWithApprovals } from './disposition-counts.mjs';
+import { dispositionCounts, pairCreatesWithApprovals, SELLER_CREATE_ACTION } from './disposition-counts.mjs';
 
 const APPROVED_CHAIN = TP1_APPROVED_IDENTITY_RECORD.chainIdentity;
 const SIGN_FORMAT = 'dacs-node2-seller-policy-sign-authorization/v1', EVIDENCE_FORMAT = 'dacs-node2-operator-approval-evidence/v1';
@@ -106,10 +106,11 @@ async function assertReadBack(node, writes) {
 }
 
 // The seller's sign-authorization line for `create` and its linked approved confirmation; `kind` replaces the request's artifact kind.
+// The request text is written as the seller writes it, JSON.stringify in member order, which is not the canonical order.
 function approvalLines(create, index, { kind = create.artifactKind } = {}) {
   const reservationId = `00000000-0000-4000-8000-${String(index + 1).padStart(12, '0')}`;
   const storageAddress = deriveStorageAddress(create.from, logicalToStorageProgramName(create.logicalAddress), create.nonce);
-  const requestBytes = canonicalize({ content: { kind: 'TEST-seller-write', action: 'create', artifactKind: kind, jobId: 'TEST-job', wallet: create.from,
+  const requestBytes = JSON.stringify({ content: { kind: 'TEST-seller-write', action: SELLER_CREATE_ACTION, artifactKind: kind, jobId: 'TEST-job', wallet: create.from,
     logicalAddress: create.logicalAddress, storageAddress, nonce: create.nonce, debit: { totalOs: '4' } } });
   const approvalHash = sha256Hex(requestBytes);
   return [{ format: SIGN_FORMAT, reservationId, approvalHash, requestBytes, totalOs: '4', recordedAt: 100 + index },

@@ -3,15 +3,19 @@
 // sign-authorization line; the approved confirmation that carries the same reservation id is evidence of that decision, not a
 // second one. Hold, release, completion and context lines decide nothing here.
 import { readFileSync } from 'node:fs';
-import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
+import { sha256Hex } from '@kynesyslabs/dacs';
 import { parsePolicyLedger } from '../../packages/dacs-seller/src/devnet-demo/operator-approval.mjs';
 import { readBuyerEvents } from './client-purchase.mjs';
 
-// Whether the sign-authorization row `row` is the seller's approval of the storage CREATE `create`: its request bytes hash to its
-// approval hash and name the CREATE's wallet, nonce, artifact kind and logical address.
+/** The action the seller's wallet request names for every storage CREATE it asks its policy to sign. */
+export const SELLER_CREATE_ACTION = 'immutable DACS storage anchor CREATE';
+
+// Whether the sign-authorization row `row` is the seller's approval of the storage CREATE `create`: its request, written out again
+// as the text the seller stored, hashes to its approval hash, asks for a seller CREATE and names the CREATE's wallet, nonce,
+// artifact kind and logical address.
 function approves(row, create) {
   const content = row.request?.content;
-  return sha256Hex(canonicalize(row.request)) === row.approvalHash && content?.action === 'create' && content.wallet === create.from
+  return sha256Hex(JSON.stringify(row.request)) === row.approvalHash && content?.action === SELLER_CREATE_ACTION && content.wallet === create.from
     && content.nonce === create.nonce && content.artifactKind === create.artifactKind && content.logicalAddress === create.logicalAddress;
 }
 
