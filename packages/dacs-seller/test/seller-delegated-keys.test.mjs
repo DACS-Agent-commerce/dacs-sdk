@@ -21,7 +21,7 @@ const CONFLICT = { code: 'seller_session_request_conflict' }, INVALID = { code: 
 
 const hashOf = (text) => sha256Hex(`TEST ${text}`);
 const changedValue = (value) => (value === null ? 'TEST-changed' : typeof value === 'number' ? value + 1 : typeof value === 'object' ? { ...value, version: 2 } : `${value}x`);
-const without = (input, key) => { const { [key]: _omitted, ...rest } = input; return rest; };
+const without = (input, key) => Object.fromEntries(Object.entries(input).filter(([name]) => name !== key));
 
 /** A custody world with the session store over its handle; `restart()` closes the host side and opens the same files anew. */
 async function storeWorld(t, dataDirectory) {
