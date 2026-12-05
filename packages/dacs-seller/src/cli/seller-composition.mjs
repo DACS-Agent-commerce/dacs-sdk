@@ -412,8 +412,9 @@ async function keyRecordBytes(keyPath) {
 }
 
 /**
- * Returns the capability factory `buildCapabilities(lease)` startSellerHost runs for the parsed, complete `config`. Before
- * returning it checks the kit guard, `now` and `enrollmentSourceFactory` (functions), the enrollment trust pin, the receipt fee
+ * Returns the capability factory `buildCapabilities(lease)` startSellerHost runs for the parsed, complete `config`, whose
+ * `sellerApproval` is resolved (sellerApprovalFromConfig). Before returning it checks the kit guard, `now` and
+ * `enrollmentSourceFactory` (functions), a resolved `sellerApproval`, the enrollment trust pin, the receipt fee
  * ceilings and the node connection (`fetchImpl`). The factory runs under the host's state lock and, in order:
  * 1. Confirms the Listing: stage 5 must be stored (seller_listing_unpublished), its signature valid for its seller
  *    (seller_listing_signature_invalid), seller.json must describe it (seller_config_listing_mismatch), and a passive reader must
@@ -438,6 +439,8 @@ export function createSellerCapabilityFactory(config, { identity, now, railAutho
   fetchImpl = globalThis.fetch }) {
   assertKitOperationAdmitted('createSellerCapabilityFactory');
   if (typeof now !== 'function' || typeof enrollmentSourceFactory !== 'function') throw new TypeError('now and enrollmentSourceFactory must be functions');
+  // The approvers and the wallet session both read this one mode.
+  if (config.sellerApproval === null) throw new TypeError('sellerApproval must be resolved with sellerApprovalFromConfig before the factory');
   const trustedNode = sellerEnrollmentTrustPin(config), receiptFeeCeilings = sellerReceiptFeeCeilings(config);
   const connection = sellerNodeConnection(config, { fetchImpl });
   return async (lease) => {

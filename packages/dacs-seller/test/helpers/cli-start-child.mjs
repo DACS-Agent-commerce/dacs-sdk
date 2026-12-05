@@ -16,6 +16,7 @@ import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
 import { ENDPOINT, T0 } from './seller-node-wallet-world.mjs';
 import { shippedBuildEvidence } from './shipped-build-evidence.mjs';
 import { signedDeploymentRecord, testDeployerKey } from './qualification-inputs.mjs';
+import { spawnOnTerminal } from './terminal-approval-child.mjs';
 
 const { railSteward } = await import('./rail-authority-fixture.mjs');
 const { buyerDriver, purchaseWorld } = await import('./cli-start-purchase-world.mjs');
@@ -156,20 +157,23 @@ const readyStatus = ({ url, publicOrigin }) => new Promise((resolve, reject) => 
   get(new URL('/ready', url), { headers: { host: new URL(publicOrigin).host } }, (response) => { response.resume(); resolve(response.statusCode); }).on('error', reject);
 });
 
-// A text sink over a child's stream: `{ text, written(pattern) }`, `written` resolving once the text matches or `ended()`.
+// A text sink over a child's stream: `{ text, written(pattern) }`, `written` resolving once the text matches or `ended()`. A
+// terminal's carriage returns are dropped, so its lines read as a pipe's.
 function streamText(stream, ended) {
   const sink = { text: '' };
-  stream.setEncoding('utf8').on('data', (chunk) => { sink.text += chunk; });
+  stream.setEncoding('utf8').on('data', (chunk) => { sink.text += chunk.replaceAll('\r', ''); });
   sink.written = (pattern) => until(() => ended() || pattern.test(sink.text));
   return sink;
 }
 
 /**
  * Runs `dacs-seller start --data-dir <dataDirectory>` as the copy's bin in a child, over `world` (startChildWorld's). Options:
- * `kit` (world.kit), `dataDirectory` (world.dataDirectory), `nowMs` (the child's clock, T0), and `failures`, `advanceAtFirstAskMs`,
- * `haltAt` and `hold` (cli-start-child-hook.mjs).
- * Returns `{ pid, stdout, stderr, signal(name), exited, records(), recordsOf(event), recorded(event, count), host(), buyer({ pin }),
- * buyerJobs({ clock }) }`:
+ * `kit` (world.kit), `dataDirectory` (world.dataDirectory), `nowMs` (the child's clock, T0), `failures`, `advanceAtFirstAskMs`,
+ * `haltAt` and `hold` (cli-start-child-hook.mjs) and `terminal`: with true the child runs on a pseudo-terminal
+ * (terminal-approval-child.mjs), `stdout` is the terminal's merged output, `stderr` stays empty, `type(text)` types on its keyboard
+ * and `signal(name)` reaches the start process itself.
+ * Returns `{ pid, stdout, stderr, signal(name), type(text), exited, records(), recordsOf(event), recorded(event, count), host(),
+ * buyer({ pin }), buyerJobs({ clock }) }`:
  * both streams as `{ text, written(pattern) }`; `exited` resolves `{ code, signal }`; `records()` lists the hook's records,
  * `recordsOf(event)` those of one event and `recorded(event, count)` resolves the count-th of that event (the first by default)
  * or undefined once the child ended without it; `host({ ready })` resolves the listening child's `{ url, publicOrigin }` once its
@@ -179,12 +183,13 @@ function streamText(stream, ended) {
  * the binding the child's approvers were given. Its payment carries the commitment the child last read back as present, so a job
  * is paid after a second commit request, which reads it back. A child still running after the test is killed.
  */
-export function runStartChild(world, { kit = world.kit, dataDirectory = world.dataDirectory, nowMs = T0, failures = [], advanceAtFirstAskMs = 0, haltAt = null, hold = null } = {}) {
+export function runStartChild(world, { kit = world.kit, dataDirectory = world.dataDirectory, nowMs = T0, failures = [], advanceAtFirstAskMs = 0, haltAt = null, hold = null, terminal = false } = {}) {
   const { t } = world;
   const recordFile = join(mkdtempSync(join(world.dataDirectory, '..', 'records-')), 'records.jsonl');
-  const child = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', `--import=${HOOK_URL}`, join(kit, 'bin', 'dacs-seller.mjs'), 'start', '--data-dir', dataDirectory], {
-    cwd: kit, stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, NODE_EXTRA_CA_CERTS: world.https.ca, DACS_SELLER_TEST_NOW_MS: String(nowMs),
-      DACS_SELLER_TEST_START_CHILD: JSON.stringify({ kit: pathToFileURL(`${kit}/`).href, recordFile, failures, advanceAtFirstAskMs, haltAt, hold }) } });
+  const args = ['--disable-warning=ExperimentalWarning', `--import=${HOOK_URL}`, join(kit, 'bin', 'dacs-seller.mjs'), 'start', '--data-dir', dataDirectory];
+  const env = { ...process.env, NODE_EXTRA_CA_CERTS: world.https.ca, DACS_SELLER_TEST_NOW_MS: String(nowMs),
+    DACS_SELLER_TEST_START_CHILD: JSON.stringify({ kit: pathToFileURL(`${kit}/`).href, recordFile, failures, advanceAtFirstAskMs, haltAt, hold }) };
+  const child = terminal ? spawnOnTerminal(process.execPath, args, { cwd: kit, env }) : spawn(process.execPath, args, { cwd: kit, stdio: ['ignore', 'pipe', 'pipe'], env });
   const exited = new Promise((resolve) => { child.once('exit', (code, signal) => resolve({ code, signal })); });
   let ended = false;
   exited.then(() => { ended = true; });
@@ -203,6 +208,8 @@ export function runStartChild(world, { kit = world.kit, dataDirectory = world.da
   };
   const buyer = async ({ pin = listingPin(world.listing), ready = true } = {}) => hostBuyer({ ...await host({ ready }), listingPin: pin }, world.listing,
     { buyer: fixtureBuyer, seller: world.signer, clock: () => T0 });
+  // On a terminal the start process is `script`'s child, named by its own record.
+  const signal = (name) => (terminal ? process.kill(recordsOf('terminal')[0].pid, name) : child.kill(name));
   // The commitment a payment carries is read back as the child's own anchor last read it (the hook's `commitmentRead` records),
   // and the buyer's receipt reader finds valid only a receipt the child read back.
   const commitmentReads = () => recordsOf('commitmentRead');
@@ -213,7 +220,7 @@ export function runStartChild(world, { kit = world.kit, dataDirectory = world.da
       { chainIdentity: binding.chainIdentity });
     return buyerDriver(world, { host: { ...await host(), listingPin: listingPin(world.listing) }, walletSession: { artifactAnchor: { readRetained }, readCommitmentReceipt }, binding }, options);
   };
-  return { pid: child.pid, stdout, stderr, signal: (name) => child.kill(name), exited, records, recordsOf, recorded, host, buyer, buyerJobs };
+  return { pid: child.pid, stdout, stderr, signal, type: (text) => child.stdin.write(text), exited, records, recordsOf, recorded, host, buyer, buyerJobs };
 }
 
 // Runs `dacs-seller approvals <operands> --data-dir <dataDirectory>` through main in this process: `{ status, stdout, stderr }`.
