@@ -2,7 +2,7 @@
 // reservation, the session claim, staged and signed answers and refusals, replay, restart, the in-flight request ID and the abort fences.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { writeFileSync } from 'node:fs';
+import { unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
 import { addressForClaim } from '../src/dacs/demos-claims.mjs';
@@ -240,6 +240,20 @@ test('begin refuses a stopped host without reserving a row', async (t) => {
   assertUnsigned(await w.post(body), 503, 'seller_stopped');
   assert.deepEqual(w.calls, []);
   assert.deepEqual(w.rows(), []);
+});
+
+test('a host started under KILL refuses begin, then serves it once the stop ends', async (t) => {
+  const w = await beginWorld(t);
+  kill(w);
+  await w.start();
+  const body = w.body();
+  assertUnsigned(await w.post(body), 503, 'seller_stopped');
+  assert.deepEqual(w.stores, [], 'no session store was made under KILL');
+  unlinkSync(join(w.dataDirectory, 'KILL'));
+  const answer = await w.post(body);
+  assert.equal(answer.status, 200);
+  assert.ok(w.signedFor(body, answer));
+  assert.equal(w.stores.length, 1);
 });
 
 test("a second buyer's begin for a held job is refused with no row and no session call", async (t) => {

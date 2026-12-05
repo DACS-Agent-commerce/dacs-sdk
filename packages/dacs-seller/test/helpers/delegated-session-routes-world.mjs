@@ -17,6 +17,10 @@ const ANSWER_DOMAIN = 'dacs-session-answer:v1:';
 const ANSWER_HEADER = 'x-dacs-session-answer';
 // `built` with `change` applied: a function maps it, an object replaces the members it names.
 const edited = (built, change) => (typeof change === 'function' ? change(built) : { ...built, ...change });
+const ROW_COLUMNS = 'requestId, route, bodyHash, state, outcome, status, bodyBytes, request, revision, proofHeader';
+// The answer rows `sql` selects; none before the host's session store has made its tables.
+const answerRows = (path, sql, ...values) => withDatabase(path, (db) => (db.prepare('SELECT 1 FROM sqlite_master WHERE name = \'seller_delegated_answers\'').get() === undefined
+  ? [] : db.prepare(sql).all(...values)));
 // The seller's context hash of a challenge scope, or the plain hash of one whose job ID the seller's hash refuses.
 const contextHashOf = (challenge) => { try { return sellerContextScopeHash(challenge); } catch { return sha256Hex(canonicalize(challenge)); } };
 
@@ -63,10 +67,11 @@ export async function beginWorld(t) {
     },
     /** Runs the started host's begin handler directly with `signal`, as the HTTP handler does. */
     handle: (body, signal) => host.routes.at(-1).handlers[BEGIN_PATH]({ rawBody: Buffer.from(canonicalize(body), 'utf8'), body, signal }),
-    /** The stored answer row of `requestId`, read through the started host's own store. */
-    row: (requestId) => stores.at(-1).readAnswerRow({ seller, requestId, lease: lease() }),
+    /** The stored answer row of `requestId`, read through a separate connection, with its request parsed; null when there is none. */
+    row: (requestId) => answerRows(host.path, `SELECT ${ROW_COLUMNS} FROM seller_delegated_answers WHERE requestId = ?`, requestId)
+      .map((row) => ({ ...row, request: row.request === null ? null : JSON.parse(row.request) }))[0] ?? null,
     /** Every answer row, read through a separate connection. */
-    rows: () => withDatabase(host.path, (db) => db.prepare('SELECT requestId, state, outcome, jobId, buyer, job_hold, revision FROM seller_delegated_answers ORDER BY requestId').all()),
+    rows: () => answerRows(host.path, 'SELECT requestId, state, outcome, jobId, buyer, job_hold, revision FROM seller_delegated_answers ORDER BY requestId'),
     /**
      * The begin body for job `jobId` under `requestId`, proven by `signWith` (`actor` by default). `challengeScope`, `scope` and `payload`
      * are members that replace the built ones, or a function from the built value to the one sent; the proof signs what is sent.

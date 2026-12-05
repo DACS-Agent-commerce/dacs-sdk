@@ -181,6 +181,13 @@ function admissionBuyerReader({ admissionRecord, sellerClaim, sellerListingPin }
   };
 }
 
+// The session store registers its tables under the host lease, which a host started under KILL or a stop request does not hold, so
+// the one store over the custody's handle is made by the first request that reaches it (a stopped host refuses before that).
+function deferredSessionStore(internals) {
+  let store = null;
+  return new Proxy(Object.freeze({}), { get: (_, member) => (store ??= sellerSessionStore(internals))[member] });
+}
+
 // The startup pass over the delegated session keys, before the host listens. Under KILL or a stop request it writes nothing and
 // the start goes on, as every other effect refuses then; any other failure fails the start.
 function sweepDelegatedKeysAtStartup(sessions, isStopped) {
@@ -645,7 +652,7 @@ export async function startSellerHost(options) {
     const custody = delegatedKey === null ? null : openDelegatedCustody(custodyOptions);
     if (custody !== null) sweepDelegatedKeysAtStartup(custody.sessions, isStopped);
     // The begin route is mounted only with delegated custody, over the one session store made from the custody's handle.
-    const sessionRoutes = custody === null ? null : createDelegatedSessionRoutes({ listing, wire, store: sellerSessionStore(custody.internals), internals: custody.internals,
+    const sessionRoutes = custody === null ? null : createDelegatedSessionRoutes({ listing, wire, store: deferredSessionStore(custody.internals), internals: custody.internals,
       sessions: custody.sessions, hostLease: custody.hostLease, publicEndpoint: listing.seller.publicEndpoint, now });
     // The caller's last step before anything is served, such as delivering the operator's queued abort requests.
     if (beforeListen !== undefined) {

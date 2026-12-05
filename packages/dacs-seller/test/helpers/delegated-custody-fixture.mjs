@@ -103,7 +103,7 @@ const SEAMS = Symbol.for('TEST-host-seams');
 // module serves every test.
 const seamedHost = (source) => {
   const replaced = source.replace('openDelegatedCustody(custodyOptions)', 'testCapture(openDelegatedCustody(custodyOptions))')
-    .replace('store: sellerSessionStore(custody.internals)', 'store: testStore(sellerSessionStore(custody.internals))')
+    .replace('(store ??= sellerSessionStore(internals))', '(store ??= testStore(sellerSessionStore(internals)))')
     .replace('createDelegatedSessionRoutes({', 'testRoutes({')
     .replace('admission.sweep({ startup: false })', 'testSweepBarrier(() => admission.sweep({ startup: false }))');
   if (!['testCapture(', 'testStore(', 'testRoutes(', 'testSweepBarrier('].every((seam) => replaced.includes(seam))) throw new Error('TEST the host seams no longer match host.mjs');
