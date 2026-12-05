@@ -454,6 +454,8 @@ export function sellerSessionStore(internals) {
     if (!exactKeys(input, STAGE_BEGIN_KEYS)) requestInvalid();
     const { seller, requestId, claim, request, expectedRevision, lease } = input;
     if (!isClaim(seller) || !isRequestId(requestId) || !isClaim(claim) || !isPlainObject(request) || !uint(expectedRevision) || !isLeaseToken(lease)) requestInvalid();
+    // A request with no canonical form is malformed, not one that disagrees with the row.
+    canonicalText(request);
     return transaction((tx) => {
       tx.assertLease(lease);
       const row = answerRow.get(seller, requestId);
