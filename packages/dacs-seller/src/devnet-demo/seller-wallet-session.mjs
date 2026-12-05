@@ -4,10 +4,10 @@
 // owner, binds the one artifact anchor handle the operator gave the host and builds the payment-evidence journal over its passes.
 import { join } from 'node:path';
 import { SELLER_FULFILMENT_VET_MODES } from '@kynesyslabs/dacs';
-import { WireError, assertTp1Binding } from '@kynesyslabs/dacs/wire';
+import { assertTp1Binding } from '@kynesyslabs/dacs/wire';
 import { admitTp1Authority, createNodeTransportOwner, tp1AuthorityLabel } from '@kynesyslabs/dacs-client/node-wallet';
-import { boundedCall, isBoundedCallTimeout } from '../dacs/bounded-call.mjs';
 import { effectBoundaryBinding } from '../dacs/effect-boundary.mjs';
+import { connectionIdentityObserver } from '../dacs/host-start-options.mjs';
 import { createNativePaymentEvidenceConsumer } from '../dacs/native-payment-evidence-consumer.mjs';
 import { createPaymentEvidencePass } from '../dacs/payment-evidence-pass.mjs';
 import { createPaymentEvidenceWalletJournal } from '../dacs/payment-evidence-wallet-journal.mjs';
@@ -28,8 +28,6 @@ const ANCHOR_METHODS = Object.freeze(['publish', 'read', 'readRetained', 'resume
 const ARTIFACT_SOURCE = 'dacs-devnet-demo-native-artifacts/v1';
 // The kit host's one Vet mode (KIT_TP1_VET_MODE in host.mjs).
 const VET_MODE = SELLER_FULFILMENT_VET_MODES.tp1G3Orchestrator;
-// The connection read the anchor's readback asks ends within this many milliseconds, as each of the host stages' authority reads does.
-const AUTHORITY_READ_TIMEOUT_MS = 10000;
 const PAYMENT_EVIDENCE_JOURNAL = 'seller-payment-evidence.sqlite';
 const APPROVALS_ENDED = 'the seller host is closing: no new payment-evidence approval or signature is made, and nothing was signed or kept for this call';
 const ports = new WeakSet();
@@ -143,8 +141,9 @@ function withPaymentEvidence(finalized, { journal, nativePaymentEvidence, endApp
  * - `runCreate(op, work)` is the one pass finalize builds over the host's effect boundary and the finalized session, the one
  *   the anchor uses too (createSellerCreatePass); it rejects wallet_session_not_finalized before finalize and wallet_session_closed
  *   after a close, each before any read. The Vet provider and the Listing publisher take it as their `runCreate`.
- * - `finalize({ binding, effectBoundary, stopped, feeCeilingOs, stateLock, dataDirectory })`, called once by the host's stages
- *   under the state lock (`stopped` answers true or false synchronously, as createSellerNodeWallet requires), checks that the boundary was built over `binding` and that `binding` is current on this port's connection,
+ * - `finalize({ binding, effectBoundary, stopped, assertLocalEffectAdmission, feeCeilingOs, stateLock, dataDirectory })`, called once by the host's stages
+ *   under the state lock (`stopped` answers true or false synchronously, as createSellerNodeWallet requires, and the required
+ *   `assertLocalEffectAdmission` goes to the wallet), checks that the boundary was built over `binding` and that `binding` is current on this port's connection,
  *   gives a publication naming `tp1AuthorityLabel(binding)` one token for `binding` in the wallet build's copy (the anchor keeps the label),
  *   then calls `loadKeyRecord` once, zero-fills what it returned on every outcome, builds the seller Node wallet and resolves the
  *   frozen session `{ effectPass, runInEffectPass, walletFactory, transport, acquireConnectionFence, address, observer, artifactJournal,
@@ -183,16 +182,9 @@ export function createSellerWalletSession(options) {
     if (anchor === null) throw notFinalized();
     return signer.claim;
   }, chain, participantImplementations, sessionOf, trustedFinality, diagnostics });
-  // The anchor readback's observeIdentity({ signal, timeoutMs }): the chain identity of the connection decision, which the readback
-  // compares with the binding, or undefined for a connection the reader cannot authenticate. An aborted signal refuses before the read;
-  // the wait ends at the readback's remaining time, at most AUTHORITY_READ_TIMEOUT_MS. Any other read error is the reader's own.
-  const observeConnectionIdentity = async ({ signal, timeoutMs } = {}) => {
-    signal?.throwIfAborted();
-    const bound = Number.isSafeInteger(timeoutMs) && timeoutMs > 0 ? Math.min(timeoutMs, AUTHORITY_READ_TIMEOUT_MS) : AUTHORITY_READ_TIMEOUT_MS;
-    const decision = await boundedCall(() => connectionAuthority({ local: owner.currentLocal(), sessionId: null, participants: [] }), { timeoutMs: bound })
-      .catch((error) => { throw isBoundedCallTimeout(error) ? new WireError('tp1_authority_timeout', 500, undefined, error) : error; });
-    return decision?.chainIdentity;
-  };
+  // The anchor readback's observeIdentity({ signal, timeoutMs }): the chain identity of this port's connection decision, which the
+  // readback compares with the binding; the host gives its afterFinalize hook the same observer.
+  const observeConnectionIdentity = connectionIdentityObserver({ connectionAuthority, local: owner.currentLocal });
   const boundAnchor = () => {
     if (closed) throw sessionClosed();
     if (anchor === null) throw notFinalized();
@@ -217,8 +209,8 @@ export function createSellerWalletSession(options) {
   }
 
   // Builds the seller Node wallet; a close while it is built closes what it built and refuses wallet_session_closed.
-  async function buildWallet({ binding, stopped, feeCeilingOs, stateLock, dataDirectory, keyRecord, publications }) {
-    const wallet = await createSellerNodeWallet({ admission: { binding, currentLocal: owner.currentLocal }, owner, dataDirectory, stateLock, stopped, feeCeilingOs, keyRecord,
+  async function buildWallet({ binding, stopped, assertLocalEffectAdmission, feeCeilingOs, stateLock, dataDirectory, keyRecord, publications }) {
+    const wallet = await createSellerNodeWallet({ admission: { binding, currentLocal: owner.currentLocal }, owner, dataDirectory, stateLock, stopped, assertLocalEffectAdmission, feeCeilingOs, keyRecord,
       signer, approve, approvalMode, journalMode, publications, clock, diagnostics, readDeploymentEvidence }).catch((error) => { throw closed ? sessionClosed(error) : error; });
     if (closed) {
       await wallet.close().catch(() => { /* the close is the refusal reported */ });
@@ -244,10 +236,11 @@ export function createSellerWalletSession(options) {
     });
   }
 
-  async function finalize({ binding, effectBoundary, stopped, feeCeilingOs, stateLock, dataDirectory }) {
+  async function finalize({ binding, effectBoundary, stopped, assertLocalEffectAdmission, feeCeilingOs, stateLock, dataDirectory }) {
     assertKitOperationAdmitted('sellerWalletSession.finalize');
     if (finalizeCalled) throw new OperationError('wallet_session_finalize_once', 'the wallet session finalizes once');
     if (closed) throw sessionClosed();
+    if (typeof assertLocalEffectAdmission !== 'function') throw new TypeError('assertLocalEffectAdmission must be a function');
     finalizeCalled = true;
     if (effectBoundaryBinding(effectBoundary) !== binding) throw new OperationError('wallet_session_boundary_mismatch', 'the effect boundary was not built over this binding');
     await assertTp1Binding(binding, owner.currentLocal());
@@ -256,7 +249,7 @@ export function createSellerWalletSession(options) {
     try {
       if (closed) throw sessionClosed();
       if (!(keyRecord instanceof Uint8Array)) throw new SellerKeyError('seller_key_format_invalid');
-      const wallet = await buildWallet({ binding, stopped, feeCeilingOs, stateLock, dataDirectory, keyRecord, publications: walletPublications });
+      const wallet = await buildWallet({ binding, stopped, assertLocalEffectAdmission, feeCeilingOs, stateLock, dataDirectory, keyRecord, publications: walletPublications });
       let evidence = null;
       try {
         const finalized = sessionOver(wallet);

@@ -5,6 +5,7 @@ import { nativeWalletLaneKey } from '@kynesyslabs/dacs-client/wallet/effect-hist
 import { isResumeAction, resumeRouteKinds } from '../dacs/explicit-resume.mjs';
 import { assertKitOperationAdmitted } from '../kit-operation-guard.mjs';
 import { signedContentDebitOs } from './operator-approval.mjs';
+import { classifyStorageWriteSubmission } from './storage-write-recovery.mjs';
 
 /**
  * The value only the Listing publication resume passes as `explicit` to the anchor's `resumeRetained`. It grants nothing
@@ -36,7 +37,9 @@ export const refusedBeforeRegister = (error) => beforeRegister.has(error);
  * An action must also name that CREATE's job, Agreement, operation id, lane and hash, be the job's only such CREATE of its route, and
  * match one recorded approval (assertApprovedCreate), which only names the request: the first attempt's hold ended with its pass, so the
  * resume asks for a new approval of it (a new APPROVE or policy decision in the ledger), and its pass carries that hold and the CREATE's
- * debit besides its `{ requestHash, operationId }` as `resume`. A hold the pass leaves with nothing sent is released; one whose
+ * debit. The pass's `resume` names the operation and carries the action's `requestHash` (the Listing command: the retained
+ * CREATE's hash as `retainedHash`), and the boundary clears that operation's suspension only when the reopen resolved with the
+ * node's accepted storage submission of that CREATE. A hold the pass leaves with nothing sent is released; one whose
  * pass the transport proved included is spent; one whose send is uncertain stays held.
  * A commitment's Agreement is its record's own field; a Deliverable's, delivery SettlementEvidence's or Vet's is the caller's required
  * `expectedAgreementHash`, and a Deliverable's retained delivery binding must also equal the caller's `expectedDeliveryBinding`.
@@ -80,8 +83,11 @@ async function resumeOnce(anchor, { logicalAddress, artifactKind, explicit, curr
     let reopened;
     try {
       if (currentAuthorization() !== true) refuse('not-authorized', 'the caller withdrew this resume; nothing was sent', { reason: 'authorization-withdrawn' });
-      const resume = action ? { resume: { requestHash: explicit.requestHash, operationId: explicit.operationId }, debitOs: approval.debitOs } : {};
-      reopened = await anchor.runCreate({ operationId: scope.operationId, lane: anchor.lane, operationClass: 'job-resume', currentAuthorization, approvalRef: approval.hold, ...resume }, ({ guardedSigner }) => {
+      // The pass names the operation it resumes and what asked for it; the boundary clears that operation's suspension only when
+      // the node accepted the reopened broadcast.
+      const resume = { operationId: scope.operationId, ...(action ? { requestHash: explicit.requestHash } : { retainedHash: scope.hash }), acknowledged: reopenAccepted(scope.hash) };
+      const paid = action ? { debitOs: approval.debitOs } : {};
+      reopened = await anchor.runCreate({ operationId: scope.operationId, lane: anchor.lane, operationClass: 'job-resume', currentAuthorization, approvalRef: approval.hold, resume, ...paid }, ({ guardedSigner }) => {
         registers();
         const capability = anchor.withheldReopen.register({ ...scope, operationClass: 'job-resume', currentAuthorization });
         return anchor.withheldReopen.reopen({ capability, signRpc: guardedSigner(anchor.signRpc) });
@@ -113,6 +119,19 @@ function includedProof(reopened, hash) {
 async function releaseIfUnsent(anchor, hold, scope) {
   try { if ((await anchor.withheldReopen.eligibility(scope)).status === 'never-transmitted') await hold.release(); } catch { /* the hold stays held */ }
 }
+
+// The node's own members of a reopened broadcast's transport result. The transport adds `referenceBlock` and sometimes
+// `writeProof`; neither is evidence that the node took the write.
+const NODE_ANSWER_MEMBERS = ['result', 'response', 'require_reply', 'extra'];
+
+// Whether `reopened`, what the wallet's reopen resolved with, shows the node accepted the storage CREATE `hash`: its four node
+// members, copied alone, are a 200 answer the transport's storage classifier takes as an accepted submission of that hash. A
+// refused broadcast, a 200 answer with a failed body or another hash, or a missing member is not accepted.
+const reopenAccepted = (hash) => (reopened) => {
+  if (reopened === null || typeof reopened !== 'object' || Array.isArray(reopened) || !NODE_ANSWER_MEMBERS.every((name) => Object.hasOwn(reopened, name))) return false;
+  const nodeAnswer = Object.fromEntries(NODE_ANSWER_MEMBERS.map((name) => [name, reopened[name]]));
+  return nodeAnswer.result === 200 && classifyStorageWriteSubmission(nodeAnswer, hash) === 'accepted';
+};
 
 // The action's signed job, Agreement, operation id, seller lane and hash must be those of the one selected retained CREATE. The
 // Agreement of a lane-scoped kind is the one its lane holds, and a Deliverable's retained binding must be its lane's current one.

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs, {chmodSync} from 'node:fs';
-import {createServer} from 'node:http';
+import {Server,createServer} from 'node:http';
 import {connect} from 'node:net';
 import {once} from 'node:events';
 import {mkdtemp,rm,chmod,access,writeFile,symlink,readdir} from 'node:fs/promises';
@@ -10,14 +10,15 @@ import {tmpdir} from 'node:os';
 import {randomUUID} from 'node:crypto';
 import Database from 'better-sqlite3';
 import * as core from '@kynesyslabs/dacs';
-import {commitmentFixture} from './helpers/commitment-fixture.mjs';
+import {commitmentFixture,paymentEvidenceFor,withoutPaymentEvidence} from './helpers/commitment-fixture.mjs';
 import {privateModule} from './helpers/private-module.mjs';
 import {hostAuthority,testWalletSession} from './helpers/kit-wallet-session.mjs';
 import {seller,buyer,NOW,fixtureRecord,RECEIPT_FEE_CEILINGS} from './helpers/protocol-fixture.mjs';
 import {contributionVerifier} from '../src/dacs/purchase-protocol.mjs';
 import {startSellerHost,KIT_TP1_VET_MODE} from '../src/host.mjs';
+import {provingNoIntent} from './helpers/host-context-client.mjs';
 import {signedBuyerClient} from './helpers/signed-buyer-driver.mjs';
-import {DACS_SELLER_DISCOVERY_PATH} from '@kynesyslabs/dacs/wire';
+import {DACS_SELLER_DISCOVERY_PATH,DACS_SELLER_HTTP_HEADER} from '@kynesyslabs/dacs/wire';
 import {FIXTURE_ENDPOINT,wireAuthentication,wireBuyer} from './helpers/wire-buyer.mjs';
 import {LISTING_AUTHORITY,fetchAsHost,proxyListener} from './helpers/listener-host.mjs';
 import {PROCESS_LEASE_ID,PROCESS_NAMESPACE} from '../src/dacs/process-lease.mjs';
@@ -27,12 +28,15 @@ async function fixture(t,{wrap=agent=>agent,publicEndpoint=FIXTURE_ENDPOINT}={})
  // `vetMode` is an agent option: the host fixes it and takes no such option.
  const {durableDirectory,commitOnSignature,nativeArtifactAnchor,...config}=f.config;delete config.vetMode;
  delete config.challengeLedger; // the host builds its own ledger
- const api=await privateModule(new URL('../src/host.mjs',import.meta.url),['setTestWrapper','setTestKeepAliveTimeout','setTestReadbackTimeout'],source=>source.replace('const REQUIRED =', 'let testWrapper=agent=>agent; function setTestWrapper(value){const wrapped=new WeakMap();testWrapper=agent=>{if(!wrapped.has(agent))wrapped.set(agent,value(agent));return wrapped.get(agent);};}\nconst REQUIRED =').replace('now, agent, requireDelegation: false','now, agent: testWrapper(agent), requireDelegation: false').replace('createSellerHttpHandler(agent,','createSellerHttpHandler(testWrapper(agent),').replace('const TIMEOUTS =','let testKeepAliveTimeout=5000; function setTestKeepAliveTimeout(value){testKeepAliveTimeout=Number(value);}\nlet testReadbackTimeout=15000; function setTestReadbackTimeout(value){testReadbackTimeout=Number(value);}\nconst TIMEOUTS =').replace('keepAliveTimeout: TIMEOUTS.keepAliveTimeout','keepAliveTimeout: testKeepAliveTimeout').replace('timeoutMs: TIMEOUTS.requestTimeout','timeoutMs: testReadbackTimeout'));
- api.setTestWrapper(wrap);const options={...config,artifactAnchor:nativeArtifactAnchor,dataDirectory,...hostAuthority(),listener:proxyListener()},hosts=[];
- const start=async(changes={})=>{const h=await api.startSellerHost({...options,...changes});hosts.push(h);return h;};
+ const api=await privateModule(new URL('../src/host.mjs',import.meta.url),['setTestWrapper','setTestKeepAliveTimeout','setTestReadbackTimeout','lastArtifactView'],source=>source.replace('const artifact = boundedArtifactReads(artifactAnchor,','const artifact = captureArtifactView(boundedArtifactReads, artifactAnchor,').replace('const KIT_JOURNAL_LEASE_MS =', 'let testView=null; function lastArtifactView(){return testView;} function captureArtifactView(read,anchor,limits){const artifact=read(anchor,limits);testView=artifact.anchor;return artifact;}\nlet testWrapper=agent=>agent; function setTestWrapper(value){const wrapped=new WeakMap();testWrapper=agent=>{if(!wrapped.has(agent))wrapped.set(agent,value(agent));return wrapped.get(agent);};}\nconst KIT_JOURNAL_LEASE_MS =').replace('now, agent, requireDelegation: false','now, agent: testWrapper(agent), requireDelegation: false').replace('createSellerHttpHandler(agent,','createSellerHttpHandler(testWrapper(agent),').replace('const TIMEOUTS =','let testKeepAliveTimeout=5000; function setTestKeepAliveTimeout(value){testKeepAliveTimeout=Number(value);}\nlet testReadbackTimeout=15000; function setTestReadbackTimeout(value){testReadbackTimeout=Number(value);}\nconst TIMEOUTS =').replace('keepAliveTimeout: TIMEOUTS.keepAliveTimeout','keepAliveTimeout: testKeepAliveTimeout').replace('timeoutMs: TIMEOUTS.requestTimeout','timeoutMs: testReadbackTimeout'));
+ // Every start is in the factory form: a `dataDirectory` in `changes` goes to the top level, every other member into the factory's result,
+ // which opens the wallet-session port and the payment-evidence journal under the lease.
+ api.setTestWrapper(wrap);const options={...withoutPaymentEvidence(config),artifactAnchor:nativeArtifactAnchor,listener:proxyListener()},hosts=[];
+ const optionsFor=({dataDirectory:directory=dataDirectory,...changes}={})=>({dataDirectory:directory,buildCapabilities:async lease=>({...options,...paymentEvidenceFor(lease),...hostAuthority(),...changes})});
+ const start=async(changes={})=>{const h=await api.startSellerHost(optionsFor(changes));hosts.push(h);return h;};
  t.after(async()=>{await chmod(dataDirectory,0o700);for(const h of hosts)await h.close().catch(()=>{});await rm(dataDirectory,{recursive:true,force:true});});
  const client=(host,request)=>signedBuyerClient({url:host.url,authentication:wireAuthentication({buyer:{claim:buyer.claim,sign:buyer.signBytes},seller:{claim:seller.claim,sign:seller.signBytes},listingPin:host.listingPin,clock:()=>NOW},()=>request.proposal.plan.agreementHash),timeoutMs:60000,fetchImpl:fetchAsHost()});
- return{...f,start,options,dataDirectory,client,setKeepAliveTimeout:api.setTestKeepAliveTimeout,setReadbackTimeout:api.setTestReadbackTimeout};
+ return{...f,start,options,dataDirectory,client,setKeepAliveTimeout:api.setTestKeepAliveTimeout,setReadbackTimeout:api.setTestReadbackTimeout,artifactView:api.lastArtifactView};
 }
 async function anchorAgreement(f,request,answer){
  const agreement=await core.finalizeFixedPriceAgreementContributions(request.proposal.plan,[request.proposal.buyerContribution,answer.contribution],contributionVerifier);
@@ -57,8 +61,16 @@ test('host close reports filesystem lock-release failure after attempting cleanu
 test('startup failure remains the original cause when cleanup also fails',async t=>{
  let directory;const original=new Error('TEST startup handler failure');
  const f=await fixture(t,{wrap:()=>{chmodSync(directory,0o500);throw original;}});directory=f.dataDirectory;
- try{await assert.rejects(f.start(),error=>error===original&&error.cleanupError?.errors.some(e=>e.code==='EACCES'));}
- finally{await chmod(directory,0o700);}
+ try{
+  await assert.rejects(f.start(),error=>{
+   assert.equal(error.code,'host_start_unsettled','the start is reported unsettled');
+   assert.equal(error.cause,original,'the original startup error stays the cause');
+   assert.ok(error.errors.some(e=>e.code==='EACCES'),'the lock release failure is reported');
+   assert.deepEqual(error.pending,['state-lock'],'the state lock is what stays held');
+   assert.equal(Object.hasOwn(original,'cleanupError'),false,'the startup error is not changed');
+   return true;
+  });
+ }finally{await chmod(directory,0o700);}
 });
 
 test('a frozen startup failure is kept as the aggregate cause when cleanup also fails',async t=>{
@@ -67,8 +79,10 @@ test('a frozen startup failure is kept as the aggregate cause when cleanup also 
  try{
   await assert.rejects(f.start(),error=>{
    assert.ok(error instanceof AggregateError,'the frozen cause is carried by an aggregate error');
+   assert.equal(error.code,'host_start_unsettled');
    assert.equal(error.cause,original,'the original startup error stays the cause');
-   assert.ok(error.errors.some(e=>e.errors?.some(n=>n.code==='EACCES')),'the cleanup failure is reported');
+   assert.ok(error.errors.some(e=>e.code==='EACCES'),'the cleanup failure is reported');
+   assert.deepEqual(error.pending,['state-lock']);
    return true;
   });
  }finally{await chmod(directory,0o700);}
@@ -211,6 +225,30 @@ test('host forwards capability metadata getters with the capability as receiver'
  await host.close();
 });
 
+test('a capability whose metadata getters and methods read class private fields starts through the factory form and is read through the host\'s wrapped view: startup does not throw, and each getter and method, those the host replaces and those it forwards, runs with the capability itself as receiver',async t=>{
+ const f=await fixture(t),native=f.native,receivers=[],sentinel={status:'TEST-private-field'};
+ class PrivateCapability{
+  #writer=native.writer;#source=native.source;#answer=sentinel;#label='TEST-label';
+  get writer(){receivers.push(['writer',this]);return this.#writer;}
+  get source(){receivers.push(['source',this]);return this.#source;}
+  get label(){receivers.push(['label',this]);return this.#label;}
+  async readRetained(){receivers.push(['readRetained',this]);return this.#answer;}
+  async verifyReceipt(){receivers.push(['verifyReceipt',this]);return this.#answer;}
+  async publish(){receivers.push(['publish',this]);return this.#answer;}
+  describe(){receivers.push(['describe',this]);return this.#label;}
+ }
+ const artifactAnchor=new PrivateCapability(),host=await f.start({artifactAnchor}),view=f.artifactView();
+ receivers.length=0;
+ assert.deepEqual([view.writer,view.source,view.label],[native.writer,native.source,'TEST-label'],'the getters read the capability\'s private fields');
+ assert.equal(view.describe(),'TEST-label','a method the host does not replace reads its private field');
+ assert.equal(await view.readRetained({}),sentinel,'the replaced readRetained reaches the capability');
+ assert.equal(await view.verifyReceipt({}),sentinel,'the replaced verifyReceipt reaches the capability');
+ assert.equal(await view.publish({}),sentinel,'the replaced publish reaches the capability');
+ assert.deepEqual(receivers.map(([name])=>name),['writer','source','label','describe','readRetained','verifyReceipt','publish']);
+ assert.ok(receivers.every(([,receiver])=>receiver===artifactAnchor),'every member ran with the capability as receiver');
+ await host.close();
+});
+
 test('host issues no session challenge once close has begun',async t=>{
  const entered=defer(),release=defer();
  const f=await fixture(t,{wrap:agent=>({...agent,receiveProposal:async request=>{entered.resolve();await release.promise;return agent.receiveProposal(request);}})}),host=await f.start();
@@ -219,9 +257,46 @@ test('host issues no session challenge once close has begun',async t=>{
  const closing=host.close();
  try{
   const {hostBuyer}=await import('./helpers/host-context-client.mjs');
-  await assert.rejects((await hostBuyer(host,f.config.listing,{jobId:request.transportIdentity.jobId})).challenge(),'a challenge request after close has begun is not served');
+  // The listener still serves while a dispatched request holds the serving window open, and answers a new challenge with a signed refusal.
+  const jobId=request.transportIdentity.jobId,challenges=()=>{
+   const db=new Database(join(f.dataDirectory,'transport','transport.sqlite'),{readonly:true});
+   try{return db.prepare('SELECT count(*) AS n FROM kit_challenges').get().n;}finally{db.close();}
+  };
+  const before=challenges(),answer=await (await hostBuyer(host,f.config.listing,{jobId})).challenge();
+  assert.deepEqual([answer.status,answer.signed,answer.body.error],[503,true,'seller_not_ready'],answer.text);
+  assert.equal(challenges(),before,'no challenge was issued after close began');
  }finally{release.resolve();}
  await pending;await closing;
+});
+
+test('while close waits for a dispatched request, a request whose body is still arriving is answered, and a connection with an incomplete header or no bytes is ended',async t=>{
+ const entered=defer(),release=defer();
+ const f=await fixture(t,{wrap:agent=>({...agent,receiveProposal:async request=>{entered.resolve();await release.promise;return agent.receiveProposal(request);}})}),host=await f.start();
+ const port=Number(new URL(host.url).port),body='{"transportIdentity":{}}';
+ const head=`POST /dacs/v1/agreements/state HTTP/1.1\r\nHost: ${LISTING_AUTHORITY}\r\nContent-Type: application/json\r\nContent-Length: ${Buffer.byteLength(body)}\r\n\r\n`;
+ const arriving=connect({host:'127.0.0.1',port}),halfHeader=connect({host:'127.0.0.1',port}),silent=connect({host:'127.0.0.1',port}),chunks=[];
+ // The server's own `request` event marks the moment it parsed the arriving request's complete header.
+ const headerParsed=defer(),emit=Server.prototype.emit;
+ t.mock.method(Server.prototype,'emit',function recorded(name,...args){if(name==='request')headerParsed.resolve();return emit.call(this,name,...args);});
+ arriving.on('data',chunk=>chunks.push(chunk));
+ for(const socket of [arriving,halfHeader,silent])socket.on('error',()=>{});
+ try{
+  await Promise.all([arriving,halfHeader,silent].map(socket=>once(socket,'connect')));
+  arriving.write(head+body.slice(0,5));
+  halfHeader.write(`POST /dacs/v1/agreements/state HTTP/1.1\r\nHost: ${LISTING_AUTHORITY}\r\n`);
+  await headerParsed.promise;
+  const request=await f.proposal(host),pending=f.client(host,request).propose(request).catch(error=>error);
+  await entered.promise;
+  const closing=host.close();
+  await Promise.all([once(halfHeader,'close'),once(silent,'close')]);
+  assert.equal(arriving.destroyed,false,'a request whose header was complete when close began keeps its connection');
+  arriving.write(body.slice(5));
+  const deadline=Date.now()+5000;
+  while(!Buffer.concat(chunks).toString().includes('\r\n\r\n')&&!arriving.destroyed&&Date.now()<deadline)await new Promise(resolve=>setImmediate(resolve));
+  assert.match(Buffer.concat(chunks).toString(),/^HTTP\/1\.1 \d{3} /,'a request whose last bytes arrive after close began is answered during the window');
+  release.resolve();
+  await pending;await closing;
+ }finally{release.resolve();for(const socket of [arriving,halfHeader,silent])socket.destroy();}
 });
 
 test('host close closes an idle keep-alive connection instead of waiting for its expiry',async t=>{
@@ -311,7 +386,9 @@ test('host releases the job lock of a holder that is gone before serving and log
  assert.deepEqual(refusals,[[liveJob,'seller_state_busy']]);
 });
 
-test('host refuses malformed options before opening any state',async t=>{
+// What a refused start may leave in its data directory: the state lock's own holders entry and the factory's journal, never state of the host's own.
+const hostOwnEntries=entries=>entries.filter(name=>!['holders','TEST-payment-evidence.sqlite'].includes(name));
+test('host refuses malformed top-level options before the lock, and malformed capabilities before any state of its own, releasing the lock',async t=>{
  const root=await mkdtemp(join(tmpdir(),'TEST-host-options-')),dataDirectory=await mkdtemp(join(root,'state-'));
  const loose=await mkdtemp(join(tmpdir(),'TEST-host-loose-'));await chmod(loose,0o755);
  const link=join(root,'link');await symlink(dataDirectory,link);
@@ -319,32 +396,45 @@ test('host refuses malformed options before opening any state',async t=>{
  // The data directory's mode must be exactly 0700: owner-only modes without full owner access refuse too.
  const notExactly0700=await Promise.all([0o500,0o600,0o710].map(async mode=>{const directory=await mkdtemp(join(root,'mode-'));await chmod(directory,mode);return [mode,directory];}));
  t.after(async()=>{await rm(root,{recursive:true,force:true});await rm(loose,{recursive:true,force:true});});
- const base=()=>({signer:{claim:seller.claim,sign:()=>{},integritySigner:{claim:seller.claim,sign:()=>{}},readOnlyAnswerSigner:async()=>{}},listing:{seller:{publicEndpoint:FIXTURE_ENDPOINT}},listener:proxyListener(),dataDirectory,buyerAccess:{},agreementAnchor:{},artifactAnchor:{},deliverableProducer(){},nativePaymentEvidence:{},reconcilePaymentEvidence(){},demDeliveryContext:{},nativeDemDelivery:{},railAuthority:{},sessionAdmission:{},readCommitmentReceipt:async()=>'valid',receiptFeeCeilings:RECEIPT_FEE_CEILINGS,...hostAuthority()});
- const cases=[
-  ['non-object',null,/must be an object/],
-  ['array options',[],/must be an object/],
+ const base=()=>({signer:{claim:seller.claim,sign:()=>{},integritySigner:{claim:seller.claim,sign:()=>{}},readOnlyAnswerSigner:async()=>{}},listing:{seller:{publicEndpoint:FIXTURE_ENDPOINT}},listener:proxyListener(),buyerAccess:{},agreementAnchor:{},artifactAnchor:{},deliverableProducer(){},nativePaymentEvidence:{},reconcilePaymentEvidence(){},demDeliveryContext:{},nativeDemDelivery:{},railAuthority:{},sessionAdmission:{},readCommitmentReceipt:async()=>'valid',receiptFeeCeilings:RECEIPT_FEE_CEILINGS,...hostAuthority()});
+ let factoryCalls=0;
+ const factory=(result=base())=>async()=>{factoryCalls++;return result;};
+ const topLevel=[
+  ['non-object',null,{code:'host_capability_factory_required'}],
+  ['array options',[],{code:'host_capability_factory_required'}],
+  ['a capability beside the factory',{dataDirectory,buildCapabilities:factory(),listener:proxyListener()},{code:'host_capability_factory_required'}],
+  ['relative dataDirectory',{dataDirectory:'relative/state',buildCapabilities:factory()},/absolute path/],
+  ['non-private dataDirectory',{dataDirectory:loose,buildCapabilities:factory()},/existing private \(mode 0700\) directory/],
+  ['symbolic link dataDirectory',{dataDirectory:link,buildCapabilities:factory()},/existing private \(mode 0700\) directory/],
+  ['regular file dataDirectory',{dataDirectory:file,buildCapabilities:factory()},/existing private \(mode 0700\) directory/],
+  ...notExactly0700.map(([mode,directory])=>[`dataDirectory with mode ${mode.toString(8)}`,{dataDirectory:directory,buildCapabilities:factory()},/existing private \(mode 0700\) directory/]),
+ ];
+ for(const [label,options,expected] of topLevel)await assert.rejects(startSellerHost(options),expected,label);
+ assert.deepEqual([factoryCalls,await readdir(dataDirectory)],[0,[]],'no factory ran and nothing was opened before the lock');
+ const capabilities=[
+  ['a result that is not an object',null,/must resolve the host capabilities object/],
+  ['a result carrying dataDirectory',{...base(),dataDirectory},/must not carry dataDirectory/],
   ['unknown option',{...base(),extra:true},/unknown seller host option: extra/],
   ['missing required',(()=>{const value=base();delete value.agreementAnchor;return value;})(),/requires agreementAnchor/],
-  ['relative dataDirectory',{...base(),dataDirectory:'relative/state'},/absolute path/],
-  ['non-private dataDirectory',{...base(),dataDirectory:loose},/existing private \(mode 0700\) directory/],
-  ['symbolic link dataDirectory',{...base(),dataDirectory:link},/existing private \(mode 0700\) directory/],
-  ['regular file dataDirectory',{...base(),dataDirectory:file},/existing private \(mode 0700\) directory/],
-  ...notExactly0700.map(([mode,directory])=>[`dataDirectory with mode ${mode.toString(8)}`,{...base(),dataDirectory:directory},/existing private \(mode 0700\) directory/]),
   ['observeDemosTransfer is not a function',{...base(),observeDemosTransfer:5},/must be functions/],
   ['now is not a function',{...base(),now:5},/must be functions/],
   ['mismatched payment evidence pair',{...base(),nativePaymentEvidence:{anchorEvidence:()=>{}}},/payment-evidence anchor and reconcilePaymentEvidence/],
  ];
- for(const [label,options,expected] of cases)await assert.rejects(startSellerHost(options),expected,label);
+ for(const [label,result,expected] of capabilities){
+  await assert.rejects(startSellerHost({dataDirectory,buildCapabilities:factory(result)}),expected,label);
+  assert.deepEqual(hostOwnEntries(await readdir(dataDirectory)),[],`${label}: the lock was released and no state of the host's own was opened`);
+ }
+ assert.equal(factoryCalls,capabilities.length,'each refused result came from one factory call under the lock');
 });
 test('a host started with a TP-1 G3 orchestrator DEM context takes a W proposal',async t=>{
  assert.equal(KIT_TP1_VET_MODE,'tp1-g3-orchestrator');
  const f=await fixture(t),host=await f.start(),request=await f.proposal(host);
  assert.equal((await f.client(host,request).propose(request)).disposition,'complete');
 });
-test('the host refuses a counterparty DEM context with its own vet_mode_mismatch before it opens any state',async t=>{
+test('the host refuses a counterparty DEM context with its own vet_mode_mismatch before it opens any state of its own, and releases the lock',async t=>{
  const f=await fixture(t);
  await assert.rejects(f.start({demDeliveryContext:f.capability(undefined)}),{name:'TypeError',code:'vet_mode_mismatch',message:/the seller host runs in the tp1-g3-orchestrator Vet mode/});
- assert.deepEqual(await readdir(f.dataDirectory),[]);
+ assert.deepEqual(hostOwnEntries(await readdir(f.dataDirectory)),[]);
 });
 test('mode-like environment variables and a request member leave the host in the kit Vet mode',async t=>{
  const names=['VET_MODE','DACS_VET_MODE','KIT_TP1_VET_MODE','DACS_SELLER_VET_MODE'],saved=names.map(name=>[name,process.env[name]]);
@@ -361,11 +451,11 @@ test('a Listing member naming another Vet mode leaves the host in the kit Vet mo
  // An agent in another mode than the host's kit DEM context cannot be created, so a started host is in the kit mode.
  await f.start({listing});
 });
-test('the host refuses a post-observation callback that is not a function with a TypeError before the lock',async t=>{
+test('the host refuses a post-observation callback that is not a function with a TypeError after the state lock and before any state of its own, and releases the lock',async t=>{
  const f=await fixture(t);
  for(const value of ['x',{},0]){
   await assert.rejects(f.start({afterPaymentObservation:value}),{name:'TypeError',message:'afterPaymentObservation must be a function'},`refuses ${JSON.stringify(value)}`);
-  assert.deepEqual(await readdir(f.dataDirectory),[]);
+  assert.deepEqual(hostOwnEntries(await readdir(f.dataDirectory)),[]);
  }
  for(const value of [null,undefined,async()=>{}])await (await f.start({afterPaymentObservation:value})).close();
 });
@@ -387,4 +477,37 @@ test('a host does not start for a Listing that names no HTTPS origin, so it neve
  const endpoint='https://seller.example/agent',f=await fixture(t,{publicEndpoint:endpoint});
  await assert.rejects(f.start({listener:proxyListener({publicOrigin:endpoint})}),{name:'TypeError',code:'listener_origin_mismatch'});
  await assert.rejects(access(join(f.dataDirectory,'seller-state.lock')),{code:'ENOENT'});
+});
+test('a request parked on a cooperative native readback is aborted by close({ deadlineMs }), answered uncertain and signed, and after one restart its authenticated retry is held out by the wire lease and then reconciled, with no second effect and the lock released at close',async t=>{
+ const parked=defer(),path='/dacs/v1/commitments';let park=true,aborted=0,publishes=0;
+ const f=await fixture(t),native=provingNoIntent(f.native);
+ const artifactAnchor=Object.freeze({...native,publish:async(...args)=>{publishes++;return native.publish(...args);},readRetained:async(input,options)=>{
+  if(park&&input.artifactKind==='FinalityCommitmentRecord'){
+   parked.resolve();
+   await new Promise(resolve=>{if(options.signal.aborted)resolve();else options.signal.addEventListener('abort',resolve,{once:true});});
+   aborted++;throw new Error('TEST the readback was stopped');
+  }
+  return native.readRetained(input,options);
+ }});
+ const host=await f.start({artifactAnchor}),request=await f.proposal(host),jobId=request.transportIdentity.jobId,body={jobId},text=JSON.stringify(body);
+ await anchorAgreement(f,request,await f.client(host,request).propose(request));
+ let skew=0;
+ const auth=wireAuthentication({buyer:{claim:buyer.claim,sign:buyer.signBytes},seller:{claim:seller.claim,sign:seller.signBytes},listingPin:host.listingPin,clock:()=>NOW+skew},()=>request.proposal.plan.agreementHash),fetchHost=fetchAsHost();
+ // Each call is a new signed request of the same operation: the buyer's retry.
+ const send=async h=>{
+  const signed=await auth.request(path,body,text),response=await fetchHost(`${new URL(h.url).origin}${path}`,{method:'POST',headers:{accept:'application/json','content-type':'application/json',[DACS_SELLER_HTTP_HEADER]:signed.header},body:text});
+  return{status:response.status,signed:response.headers.has(DACS_SELLER_HTTP_HEADER),error:JSON.parse(await response.text()).error};
+ };
+ const pending=send(host);
+ await parked.promise;
+ assert.deepEqual(await host.close({deadlineMs:60000}),{settled:true},'close aborts the parked readback and settles before its deadline');
+ assert.equal(aborted,1,'the readback was told to stop through the host signal');
+ assert.deepEqual(await pending,{status:503,signed:true,error:'operation_uncertain'},'the aborted request is answered uncertain, signed');
+ await assert.rejects(access(join(f.dataDirectory,'seller-state.lock')),{code:'ENOENT'});
+ park=false;
+ const restarted=await f.start();
+ assert.deepEqual(await send(restarted),{status:503,signed:true,error:'seller_effect_pending'},'while the wire lease is open the retry is held out');
+ f.advance(300000);skew+=300000;
+ assert.deepEqual(await send(restarted),{status:503,signed:true,error:'operation_uncertain'},'once it lapsed the retry is reconciled, and the aborted effect is still not established');
+ assert.equal(publishes,0,'no CREATE was published by the retries');
 });

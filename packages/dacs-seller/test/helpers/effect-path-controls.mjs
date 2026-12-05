@@ -20,6 +20,7 @@ const { JOB: protocolJob, seller: protocolSeller } = await import('./protocol-fi
 const { composedVetHost, composedVetHostProcess, vetRecordAnchor } = await import('./composed-vet-host.mjs');
 const { default: Database } = await import('better-sqlite3');
 const { authorityReader, TEST_CONNECTION } = await import('./wire-authority-fixture.mjs');
+const { provingNoIntent } = await import('./host-context-client.mjs');
 const { createDevnetDemoListingPublisher } = await import('../../src/devnet-demo/listing.mjs');
 const { fixtureListing } = await import('../fixtures/listings.mjs');
 
@@ -247,17 +248,19 @@ export async function finalPauseSubcases(t, stopSeam) {
     await killed.kill();
     assert.ok((await ended) instanceof Error, `${name}: the killed host sends no answer`);
     assert.deepEqual([killed.signatures(), anchor.records.size, contextRow(w.dataDirectory)], [0, 0, 'running'], `${name}: the killed host signed and published nothing`);
-    // A host restarted while KILL remains leaves the attempt as it was and signs nothing; the next restart without KILL fences it.
+    // A host restarted while KILL remains leaves the attempt as it was and signs nothing; the next restart without KILL fences it, and
+    // the artifact anchor's proof that no CREATE was made ends it, so its unfinished cleanup no longer holds the host's readiness.
+    const restart = () => w.start({ artifactAnchor: provingNoIntent(w.native) });
     if (withKill) writeFileSync(killPath(w), '');
-    let restarted = await w.start();
+    let restarted = await restart();
     if (withKill) {
       assert.deepEqual([contextRow(w.dataDirectory), w.signatures.length], ['running', 0], `${name}: with KILL present the restarted host leaves the attempt and signs nothing`);
       await restarted.host.close();
       rmSync(killPath(w));
-      restarted = await w.start();
+      restarted = await restart();
     }
     const { buyer } = restarted;
-    assert.deepEqual([contextRow(w.dataDirectory), w.signatures.length], ['compensating', 0], `${name}: the restarted host fences the attempt and signs nothing for it`);
+    assert.deepEqual([contextRow(w.dataDirectory), w.signatures.length], ['aborted', 0], `${name}: the restarted host fences the attempt, ends it on proof of no effect and signs nothing for it`);
     const next = await buyer.requestContext(NEXT_HOST_JOB);
     assert.deepEqual([next.status, w.signatures.length, new Set(w.signatures).size], [200, 2, 2], `${name}: the next purchase signs each Vet record once`);
   }

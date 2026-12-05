@@ -5,14 +5,22 @@ import { register } from 'node:module';
 
 /** Each runCreate input an anchor passed, in order. */
 export const runCreateInputs = [];
+/** Each pass whose work resolved, as `{ input, answer }`: its input and what its work resolved with, in the order they resolved. */
+export const runCreateAnswers = [];
+/** `input(value)`, when set, returns the input the next runCreate call passes on instead of `value` (recorded as given). */
+export const runCreateHooks = { input: null };
 
-/** The runCreate an anchor is assembled with: `runCreate` after recording each input. */
+/** The runCreate an anchor is assembled with: `runCreate` after recording each input, with its pre-pass stop hook forwarded. */
 export function observeRunCreate(runCreate) {
   if (typeof runCreate !== 'function') return runCreate;
-  return (input, work) => {
+  return Object.assign((input, work) => {
     runCreateInputs.push(input);
-    return runCreate(input, work);
-  };
+    return runCreate(runCreateHooks.input?.(input) ?? input, async (pass) => {
+      const answer = await work(pass);
+      runCreateAnswers.push({ input, answer });
+      return answer;
+    });
+  }, { recordStoppedBeforePass: (stop) => runCreate.recordStoppedBeforePass(stop) });
 }
 
 register('./anchor-run-create-spy-hook.mjs', import.meta.url, { data: { spyUrl: import.meta.url } });

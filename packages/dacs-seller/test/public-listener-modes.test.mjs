@@ -46,7 +46,7 @@ const bindable = (port) => new Promise((resolve) => {
   probe.listen({ host: '127.0.0.1', port }, () => probe.close(() => resolve(true)));
 });
 
-test('start refuses without listener and with an unknown mode or extra member before the state lock', async (t) => {
+test('start refuses without listener and with an unknown mode or extra member before any socket or state of the host\'s own, and releases the lock', async (t) => {
   const f = await contextHostFixture(t);
   const { listener: tlsOnly } = tlsListener(await temporaryDirectory(t));
   const withoutPort = without(proxyListener(), 'port');
@@ -64,7 +64,7 @@ test('start refuses without listener and with an unknown mode or extra member be
   ];
   for (const [label, listener, expected] of cases) {
     await assert.rejects(f.start({ listener }), expected, label);
-    assert.equal(await lockExists(f.dataDirectory), false, `${label}: the state lock was taken`);
+    assert.equal(await lockExists(f.dataDirectory), false, `${label}: the state lock was released`);
   }
 });
 
@@ -95,7 +95,7 @@ test('tls mode refuses to start without certificate and key', async (t) => {
   ];
   for (const [label, changed] of cases) {
     await assert.rejects(f.start({ listener: changed }), refused('listener_invalid'), label);
-    assert.equal(await lockExists(f.dataDirectory), false, `${label}: the state lock was taken`);
+    assert.equal(await lockExists(f.dataDirectory), false, `${label}: the state lock was released`);
   }
 });
 
@@ -185,7 +185,8 @@ test('every listener refusal leaves no lock file and no bound port', async (t) =
   for (const refusal of refusals) {
     await assert.rejects(f.start({ listener: refusal }), (error) => error instanceof TypeError && /^listener_/.test(error.code));
     assert.equal(await lockExists(f.dataDirectory), false);
-    assert.deepEqual(await readdir(f.dataDirectory), []);
+    // The lock's own holders entry and the factory's journal remain; no state of the host's own was opened.
+    assert.deepEqual((await readdir(f.dataDirectory)).sort(), ['TEST-payment-evidence.sqlite', 'holders']);
     assert.equal(await bindable(port), true);
   }
 });
@@ -247,8 +248,8 @@ async function heldSocket({ host, mode }) {
   return socket;
 }
 
-// Closing the host while two clients hold unfinished connections and one request is dispatched: the held sockets are destroyed, the dispatched
-// request is answered, close completes and the port starts again.
+// Closing the host while two clients hold unfinished connections and one request is dispatched: the dispatched request is answered, the held
+// sockets are destroyed when the serving window ends, close completes and the port starts again.
 async function closeWithHeldSockets(t, mode) {
   const created = captureServers(t);
   const f = await contextHostFixture(t);
@@ -272,12 +273,13 @@ async function closeWithHeldSockets(t, mode) {
   await dispatched;
   const heldClosed = held.map((socket) => once(socket, 'close'));
   const closing = host.close();
-  await Promise.all(heldClosed);
+  // The serving window keeps the listener's connections until the dispatched request ends, so the rest of its body is sent first.
   inflight.write(text.slice(cut));
   await once(inflight, 'close');
   const answer = Buffer.concat(chunks).toString('utf8');
   assert.match(answer, /^HTTP\/1\.1 (200|503) /, 'the request dispatched before close was answered');
   await closing;
+  await Promise.all(heldClosed);
   assert.equal(await lockExists(f.dataDirectory), false);
   const again = await f.start({ listener: { ...tls.listener, port } });
   assert.equal(portOf(again), port);

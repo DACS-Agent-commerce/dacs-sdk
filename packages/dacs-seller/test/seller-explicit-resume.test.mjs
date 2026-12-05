@@ -69,16 +69,22 @@ test('admitterFor\'s admit verifies and claims the proof over the real wire veri
   assert.equal(isResumeAction(genuine), true, 'the same proof, on its own request, still admits once');
 });
 
-test('jobPassContext brands a frozen job-resume context carrying { operationClass, currentAuthorization, requestHash, operationId } and refuses a resume for any other class, a requestHash that is not 64 lower-case hex or an empty operationId; runCreate rejects a resume whose operationId is not its own; the real kit boundary accepts a matching job pass, while the wrapped anchor runCreate observes the verified action\'s resume input on the commitment and none on Listing', { timeout: 300_000 }, async (t) => {
-  const check = () => true;
-  const context = jobPassContext('job-resume', check, { requestHash: REQUEST_HASH, operationId: SCOPE.operationId });
+test('jobPassContext brands a frozen job-resume context carrying { operationClass, currentAuthorization, operationId, requestHash or retainedHash, acknowledged } and refuses a resume for any other class, a hash that is not 64 lower-case hex, both or neither hash, an empty operationId or a missing acknowledged check; runCreate rejects a resume whose operationId is not its own; the real kit boundary accepts a matching job pass, while the wrapped anchor runCreate observes the verified action\'s request hash on the commitment and the retained CREATE\'s hash on Listing, each with its acknowledged check', { timeout: 300_000 }, async (t) => {
+  const check = () => true, acknowledged = () => true;
+  const context = jobPassContext('job-resume', check, { requestHash: REQUEST_HASH, operationId: SCOPE.operationId, acknowledged });
   assert.ok(Object.isFrozen(context));
-  assert.deepEqual(context, { operationClass: 'job-resume', currentAuthorization: check, requestHash: REQUEST_HASH, operationId: SCOPE.operationId });
+  assert.deepEqual(context, { operationClass: 'job-resume', currentAuthorization: check, requestHash: REQUEST_HASH, operationId: SCOPE.operationId, acknowledged });
+  assert.deepEqual(jobPassContext('job-resume', check, { retainedHash: SCOPE.hash, operationId: SCOPE.operationId, acknowledged }),
+    { operationClass: 'job-resume', currentAuthorization: check, retainedHash: SCOPE.hash, operationId: SCOPE.operationId, acknowledged }, 'the Listing variant');
   assert.deepEqual(jobPassContext('job-resume', check), { operationClass: 'job-resume', currentAuthorization: check }, 'without a resume the context is unchanged');
-  for (const [label, operationClass, resume] of [['another class', 'job-create', { requestHash: REQUEST_HASH, operationId: 'x' }],
-    ['a requestHash in upper case', 'job-resume', { requestHash: REQUEST_HASH.toUpperCase(), operationId: 'x' }],
-    ['a short requestHash', 'job-resume', { requestHash: 'a'.repeat(63), operationId: 'x' }],
-    ['an empty operationId', 'job-resume', { requestHash: REQUEST_HASH, operationId: '' }]]) {
+  for (const [label, operationClass, resume] of [['another class', 'job-create', { requestHash: REQUEST_HASH, operationId: 'x', acknowledged }],
+    ['a requestHash in upper case', 'job-resume', { requestHash: REQUEST_HASH.toUpperCase(), operationId: 'x', acknowledged }],
+    ['a short requestHash', 'job-resume', { requestHash: 'a'.repeat(63), operationId: 'x', acknowledged }],
+    ['both hashes', 'job-resume', { requestHash: REQUEST_HASH, retainedHash: SCOPE.hash, operationId: 'x', acknowledged }],
+    ['no hash', 'job-resume', { operationId: 'x', acknowledged }],
+    ['an empty operationId', 'job-resume', { requestHash: REQUEST_HASH, operationId: '', acknowledged }],
+    ['no acknowledged check', 'job-resume', { requestHash: REQUEST_HASH, operationId: 'x' }],
+    ['an acknowledged that is no function', 'job-resume', { requestHash: REQUEST_HASH, operationId: 'x', acknowledged: true }]]) {
     assert.throws(() => jobPassContext(operationClass, check, resume), TypeError, label);
   }
 
@@ -89,9 +95,9 @@ test('jobPassContext brands a frozen job-resume context carrying { operationClas
     runInEffectPass: async (handle, work) => { passes.push(handle.options.context); return work(); } });
   const { runCreate } = createSellerCreatePass({ effectBoundary, session, stopped: () => false, feeCeilingOs: WRITE_FEE_CEILING_OS.toString(), clock: world.options.clock });
   const op = { operationId: SCOPE.operationId, lane: 'seller-wallet', operationClass: 'job-resume', currentAuthorization: check };
-  await assert.rejects(runCreate({ ...op, resume: { requestHash: REQUEST_HASH, operationId: 'demo/artifact/TEST-other' } }, () => assert.fail('the work ran')), TypeError);
+  await assert.rejects(runCreate({ ...op, resume: { requestHash: REQUEST_HASH, operationId: 'demo/artifact/TEST-other', acknowledged } }, () => assert.fail('the work ran')), TypeError);
   assert.deepEqual(fences, [], 'a mismatched resume is refused before the kit fence and the session fence');
-  const answer = await runCreate({ ...op, resume: { requestHash: REQUEST_HASH, operationId: SCOPE.operationId } }, () => 'TEST-worked');
+  const answer = await runCreate({ ...op, resume: { requestHash: REQUEST_HASH, operationId: SCOPE.operationId, acknowledged } }, () => 'TEST-worked');
   assert.equal(answer, 'TEST-worked', 'the real kit boundary admits a matching job-resume pass and runs its work in the session pass');
   assert.deepEqual([fences.length, passes.length], [1, 1]);
   assert.equal(passes[0].operationId, SCOPE.operationId, 'the session pass is the operation\'s own');
@@ -106,16 +112,19 @@ test('jobPassContext brands a frozen job-resume context carrying { operationClas
   const sent = await r.commit(jobId, { resume: true });
   assert.equal(sent.status, 200, JSON.stringify(sent.body));
   const commitmentResumes = runCreateInputs.slice(fromCommitment).filter((input) => input.operationClass === 'job-resume');
-  assert.deepEqual(commitmentResumes.map((input) => input.resume), [{ requestHash: sent.requestHash, operationId: (await r.scope(jobId)).operationId }],
-    'the one commitment resume pass carries the verified action\'s resume input');
-  // The explicit Listing resume is no verified action: its pass carries no resume input.
+  // Each resume input's own members, with its acknowledged check checked to be a function and then set aside.
+  const shapeOf = ({ acknowledged: check, ...members }) => ({ ...members, acknowledged: typeof check });
+  assert.deepEqual(commitmentResumes.map((input) => shapeOf(input.resume)), [{ requestHash: sent.requestHash, operationId: (await r.scope(jobId)).operationId, acknowledged: 'function' }],
+    'the one commitment resume pass carries the verified action\'s request hash, its own operation id and an acknowledged check');
+  // The explicit Listing resume is no verified action: its pass names the retained CREATE's hash instead of a request hash.
   const listing = await listingResumeWorld(t);
   await listing.withhold();
   const fromListing = runCreateInputs.length;
   const resumed = await listing.resume();
   assert.equal(resumed.error, undefined, resumed.error?.message);
   const listingResumes = runCreateInputs.slice(fromListing).filter((input) => input.operationClass === 'job-resume');
-  assert.deepEqual(listingResumes.map((input) => Object.hasOwn(input, 'resume')), [false], 'the one Listing resume pass carries no resume input');
+  assert.deepEqual(listingResumes.map((input) => shapeOf(input.resume)), [{ retainedHash: (await listing.retained()).hash, operationId: await listing.operationId(), acknowledged: 'function' }],
+    'the one Listing resume pass carries the retained CREATE\'s hash, its own operation id and an acknowledged check');
 });
 
 test('resumeRetained refuses a real verified buyer proof whose signed jobId, agreementHash, route, operationId, lane or hash differs, one field at a time, from the selected retained withheld commitment CREATE; each mismatch is explicit_resume_mismatch before registration with the proof consumed and CREATE never-transmitted; an exact scoped proof registers once', { timeout: 300_000 }, async (t) => {

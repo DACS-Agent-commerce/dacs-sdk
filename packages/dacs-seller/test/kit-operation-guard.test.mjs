@@ -287,7 +287,7 @@ test('while off, an artifact read that would recover a pending CREATE stays read
 
 test('under the unshipped fixture loader the guard admits, and the loader lives outside files and src', () => {
   const answer = runProbe('fixtureAdmits', { withFixtureLoader: true });
-  assert.deepEqual({ guard: answer.guard, admitted: answer.admitted, startRefusal: answer.startRefusal }, { guard: 'testnet-tp1', admitted: true, startRefusal: null });
+  assert.deepEqual({ guard: answer.guard, admitted: answer.admitted, startRefusal: answer.startRefusal }, { guard: 'testnet-tp1', admitted: true, startRefusal: 'host_capability_factory_required' });
   assert.deepEqual(answer.exports, [...GUARD_EXPORTS, LOADER_SETTER].sort(), 'only the loader adds the test setter');
   assert.equal(runProbe('namedGuardInputs').admitted, false, 'without the loader the same checkout is off');
   const manifest = JSON.parse(sourceOf('package.json'));

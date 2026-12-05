@@ -308,7 +308,7 @@ function qualificationStep({ admission, readDeploymentEvidence, clock = { now: (
 }
 
 async function composeWallet(options, opened) {
-  const { admission, owner, dataDirectory, journalMode, stateLock, signer, keyRecord, approve, approvalMode, clock, publications, stopped, feeCeilingOs, diagnostics } = options;
+  const { admission, owner, dataDirectory, journalMode, stateLock, signer, keyRecord, approve, approvalMode, clock, publications, stopped, assertLocalEffectAdmission, feeCeilingOs, diagnostics } = options;
   const stateOwnership = { directory: dataDirectory, held: () => stateLock.held() };
   const approvalAttempt = createApprovalAttempt(approve, diagnostics, stopped);
   const compositionJournal = openJournal(dataDirectory, COMPOSITION_JOURNAL, journalMode, opened);
@@ -317,7 +317,7 @@ async function composeWallet(options, opened) {
   let composition;
   const qualify = qualificationStep(options, () => composition);
   composition = await createNodeSellerComposition({ admission, owner, journal: issuingJournal(compositionJournal, approvalAttempt), key: mnemonicCopy(keyRecord),
-    approve: approvalAttempt.approve, clock, stopped, feeCeilingOs, qualify,
+    approve: approvalAttempt.approve, clock, stopped, assertLocalEffectAdmission, feeCeilingOs, qualify,
     publications, approveConfirmedWrite: approvalMode === 'policy' ? approve.confirm : null, stateOwnership, paymentEvidenceApproval: approve.retained });
   opened.push(() => composition.close());
   const address = composition.wallet.getPublicAccount().address;
@@ -363,6 +363,8 @@ async function composeWallet(options, opened) {
  * user_rejected, not-authorized, operator_closing, sign-authorization-open, or a thrown approval error's code). It rejects
  * KitOperationGuardError, OperationError seller_stopped, or stop_check_invalid when `stopped` does not answer a boolean
  * synchronously (so such a check refuses every CREATE before anything is asked), and TypeError for options but `{ authorize }`.
+ * The optional `assertLocalEffectAdmission`, the host's synchronous local admission, goes to the composition, whose effect checks
+ * call it last before each signer and transport call (see createNodeSellerComposition).
  * `readDeploymentEvidence({signal})` (required; a TypeError before anything opens) feeds `qualify({phase, signal})`, assertQualifiedDeployment
  * over the composition's observer and transport, which the effect gate awaits first before each signature and confirmTx and broadcastTx.
  * Resolves `{address, walletFactory, sourceCapability, observer, effectPass, runInEffectPass, artifactJournal, paymentEvidenceAdapter,

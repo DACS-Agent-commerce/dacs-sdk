@@ -5,7 +5,7 @@ import test, { after } from 'node:test';
 import {sellerPackFiles,staleSetupReason}from'../../../scripts/prepare-seller-consumer.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { isBuiltin } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, relative } from 'node:path';
@@ -14,6 +14,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 const root = fileURLToPath(new URL('../../../', import.meta.url));
 // The unshipped guard loader (K11 fixture bypass); the packed archive never carries it.
 const KIT_GUARD_FIXTURE_URL = new URL('./helpers/kit-guard-fixture.mjs', import.meta.url).href;
+const HOST_CAPTURE_HOOK_URL = new URL('./helpers/host-factory-capture-hook.mjs', import.meta.url).href;
 const packageDirectory = join(root, 'packages', 'dacs-seller');
 // Entry modules that could not be imported without test hooks before the run-time port.
 const ENTRY_MODULES = ['src/dacs/seller-transport-auth.mjs', 'src/dacs/seller-context-route.mjs', 'src/dacs/seller-http.mjs', 'src/dacs/seller-agent.mjs',
@@ -70,6 +71,15 @@ function kitGuardLoaderOptions(app, work) {
   const registerLoader = join(work, 'register-kit-guard-fixture.mjs');
   writeFileSync(registerLoader, `import { registerKitGuardFixture } from ${JSON.stringify(KIT_GUARD_FIXTURE_URL)};\nregisterKitGuardFixture([${JSON.stringify(installedGuard)}]);\n`);
   return `--import=${pathToFileURL(registerLoader).href}`;
+}
+
+// The guard loader's NODE_OPTIONS and a second loader that records what the installed host's capability factory returns, so the
+// README example runs unchanged and the run can read the capabilities the host was given.
+function readmeLoaderOptions(app, work, loaderOptions) {
+  const hostUrl = pathToFileURL(realpathSync(join(app, 'node_modules', '@kynesyslabs', 'dacs-seller', 'src', 'host.mjs'))).href;
+  const registerCapture = join(work, 'register-host-factory-capture.mjs');
+  writeFileSync(registerCapture, `import { register } from 'node:module';\nregister(${JSON.stringify(HOST_CAPTURE_HOOK_URL)}, import.meta.url, { data: { hostUrl: ${JSON.stringify(hostUrl)} } });\n`);
+  return `${loaderOptions} --import=${pathToFileURL(registerCapture).href}`;
 }
 
 test('every executable seller test has one complete CLI and CI entry',()=>{
@@ -155,6 +165,71 @@ test('the seller-effect-routes module ships: the manifest lists every local runt
   const result = spawnSync(process.execPath, ['--input-type=module', '-e', probe], { cwd: realpathSync(preparedPath), env: { PATH: process.env.PATH }, encoding: 'utf8', timeout: INSTALLED_RUN_TIMEOUT_MS });
   assert.equal(result.status, 0, result.stderr);
   assert.deepEqual(JSON.parse(result.stdout.trim().split('\n').at(-1)), { handler: 'function', rows: 6 });
+});
+
+test('a packed kit installed outside the checkout imports its new modules', (t) => {
+  const modules = ['src/readiness.mjs', 'src/journal-directory-state.mjs', 'src/discovery-document.mjs', 'src/public-routes.mjs'], packed = sellerPackFiles();
+  for (const file of modules) assert.ok(packed.includes(file), `${file} ships`);
+  const preparedPath = process.env.DACS_SELLER_SMOKE_DIR;
+  assert.ok(preparedPath, 'set DACS_SELLER_SMOKE_DIR to a directory made by npm run seller:prepare -- <dir>');
+  const app = realpathSync(preparedPath), installed = join(app, 'node_modules', '@kynesyslabs', 'dacs-seller');
+  const [readinessUrl, journalStateUrl, discoveryUrl, routesUrl] = modules.map((file) => JSON.stringify(pathToFileURL(join(installed, file)).href));
+  const parent = realpathSync(mkdtempSync(join(tmpdir(), 'TEST-installed-journal-'))), directory = join(parent, 'wire-journal');
+  t.after(() => rmSync(parent, { recursive: true, force: true }));
+  mkdirSync(directory, { mode: 0o700 });
+  // Seven providers that each answer false, and the journal state over a fresh private directory and the wire's own journal. The
+  // publisher signs over a TP-1 binding whose test-only reader admits every scope, with a key made here; the routes serve it twice.
+  const probe = `const { createHostReadiness } = await import(${readinessUrl});
+    const { wireJournalState } = await import(${journalStateUrl});
+    const { createDiscoveryPublisher } = await import(${discoveryUrl});
+    const { createPublicRoutes } = await import(${routesUrl});
+    const wire = await import('@kynesyslabs/dacs/wire');
+    const crypto = await import('node:crypto');
+    const causes = ['draining', 'kill_present', 'journal_unavailable', 'kit_admission_cleanup_pending', 'kit_journal_accounting_mismatch', 'kit_capacity_drain', 'kit_operation_guard_off'];
+    const readiness = createHostReadiness(Object.fromEntries(causes.map((cause) => [cause, () => false])));
+    const directory = ${JSON.stringify(directory)};
+    const state = wireJournalState(directory, () => wire.openWireRequestJournal(directory, { leaseMs: 300000, clock: () => 0 }));
+    const record = wire.TP1_APPROVED_IDENTITY_RECORD, local = { endpoint: 'https://rpc.example.invalid/', transportAuthority: 'TEST-authority', connectionId: 'TEST-connection' };
+    const profile = { id: wire.TP1_PROFILE_ID, revision: wire.TP1_PROFILE_REVISION, base: wire.TP1_BASE_REVISION, chainIdentity: record.chainIdentity, pinVersion: record.pinVersion };
+    const readAuthority = async (scope) => ({ local: { ...scope.local }, chainIdentity: profile.chainIdentity, provenance: 'test-only-independent-authority/v1', sessionId: scope.sessionId,
+      participants: scope.participants.map((claim) => ({ claim, profile, modules: wire.TESTNET_PROFILE_TP1.tuple })) });
+    const binding = await wire.bindTp1Profile({ record, local, readAuthority });
+    const { publicKey, privateKey } = crypto.generateKeyPairSync('ed25519');
+    const seller = 'did:demos:agent:' + publicKey.export({ format: 'der', type: 'spki' }).subarray(-32).toString('hex');
+    let signs = 0;
+    const readSigner = async () => ({ claim: seller, sign: async (bytes) => { signs++; return crypto.sign(null, bytes, privateKey); } });
+    const listingPin = { listingId: 'TEST-installed-listing', version: 1, contentHash: '0'.repeat(64) };
+    const discovery = createDiscoveryPublisher({ seller, readSigner, binding, local: () => ({ ...local }), publicOrigin: 'https://seller.example.invalid', listingPin, readiness, now: () => 1793102400000, monotonicNow: () => 0 });
+    const routes = createPublicRoutes({ readiness, discovery, listingPin });
+    const first = await routes.answer(wire.DACS_SELLER_DISCOVERY_PATH), again = await routes.answer(wire.DACS_SELLER_DISCOVERY_PATH), ready = await routes.answer('/ready');
+    discovery.close();
+    console.log(JSON.stringify({ readiness: readiness.current(), journal: state.current(), discovery: { status: first.status, cached: first.bytes.equals(again.bytes), signs, ready: JSON.parse(first.bytes).payload.ready },
+      ready: { status: ready.status, body: JSON.parse(ready.bytes) } }));`;
+  const result = spawnSync(process.execPath, ['--input-type=module', '-e', probe], { cwd: app, env: { PATH: process.env.PATH }, encoding: 'utf8', timeout: INSTALLED_RUN_TIMEOUT_MS });
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(JSON.parse(result.stdout.trim().split('\n').at(-1)), { readiness: { ready: true, causes: [] }, journal: { usable: true, cause: null },
+    discovery: { status: 200, cached: true, signs: 1, ready: true }, ready: { status: 200, body: { ready: true, causes: [] } } });
+});
+
+test('a packed kit installed outside the checkout imports the package root and exposes startSellerHost, and with the guard off start still refuses kit_operation_guard_off', (t) => {
+  const app = preparedConsumer(), installed = join(app, 'node_modules', '@kynesyslabs', 'dacs-seller');
+  const probe = `const kit = await import('@kynesyslabs/dacs-seller');
+    const start = await kit.startSellerHost({}).then(() => 'started', (error) => ({ name: error.name, code: error.code }));
+    console.log(JSON.stringify({ startSellerHost: typeof kit.startSellerHost, start }));`;
+  const result = spawnSync(process.execPath, ['--input-type=module', '-e', probe], { cwd: app, env: { PATH: process.env.PATH }, encoding: 'utf8', timeout: INSTALLED_RUN_TIMEOUT_MS });
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(JSON.parse(result.stdout.trim().split('\n').at(-1)), { startSellerHost: 'function', start: { name: 'KitOperationGuardError', code: 'kit_operation_guard_off' } });
+  // A copy of the installed package, resolving its dependencies from the consumer, with one of the host's readiness modules removed.
+  for (const missing of ['src/readiness.mjs', 'src/discovery-document.mjs']) {
+    const parent = realpathSync(mkdtempSync(join(tmpdir(), 'TEST-installed-missing-')));
+    t.after(() => rmSync(parent, { recursive: true, force: true }));
+    cpSync(installed, join(parent, 'kit'), { recursive: true });
+    symlinkSync(join(app, 'node_modules'), join(parent, 'node_modules'));
+    rmSync(join(parent, 'kit', missing));
+    const rootImport = `await import(${JSON.stringify(pathToFileURL(join(parent, 'kit', 'src', 'index.mjs')).href)}).then(() => console.log('imported'), (error) => console.log(error.code));`;
+    const copy = spawnSync(process.execPath, ['--input-type=module', '-e', rootImport], { cwd: parent, env: { PATH: process.env.PATH }, encoding: 'utf8', timeout: INSTALLED_RUN_TIMEOUT_MS });
+    assert.equal(copy.stdout.trim().split('\n').at(-1), 'ERR_MODULE_NOT_FOUND', `without ${missing}: ${copy.stderr}`);
+  }
 });
 
 test('the packed seller ships the dacs-seller bin, the CLI modules and durable-file.mjs, and the installed bin prints usage', () => {
@@ -244,6 +319,28 @@ test('the packed host test passes with the wire buyer helper; the packed seller 
   assertInstalledRun(out, loaderOptions);
 });
 
+test('the README run\'s host capture finds each of its edits once in the shipped host source and records the lease and the factory result', async () => {
+  const hostPath = join(packageDirectory, 'src', 'host.mjs');
+  const hostUrl = pathToFileURL(hostPath).href;
+  const hook = await import(HOST_CAPTURE_HOOK_URL);
+  await hook.initialize({ hostUrl });
+  const served = await hook.load(hostUrl, {}, async () => ({ source: readFileSync(hostPath, 'utf8') }));
+  assert.match(served.source, /hostStartCalls \?\?= \[\]\)\.push\(true\)/);
+  assert.match(served.source, /hostFactoryLeases \?\?= \[\]\)\.push\(lease\);\s+const result = await buildCapabilities\(lease\);\s+\(globalThis\.hostFactoryResults \?\?= \[\]\)\.push\(result\)/);
+});
+
+// Beyond the title's claims, the run also asks the lease's admission readers, which the example's buyerAccess is built from, and that buyerAccess, about a job with no admission.
+test('the README host API example block, extracted and run unchanged from the packed consumer in factory form against doubles, imports and starts; a valid old ready-capability form is refused host_capability_factory_required; an import that fails with ERR_MODULE_NOT_FOUND fails the test', { timeout: INSTALLED_TEST_TIMEOUT_MS }, () => {
+  const { app, loaderOptions, env } = packedHostRun();
+  const result = spawnSync(process.execPath, ['run.mjs', '--readme'], { cwd: app, env: { ...env, NODE_OPTIONS: readmeLoaderOptions(app, env.TMPDIR, loaderOptions) }, encoding: 'utf8', timeout: INSTALLED_RUN_TIMEOUT_MS, maxBuffer: 8 * 1024 * 1024 });
+  assert.equal(result.status, 0, `the README example run failed\n${result.stdout}\n${result.stderr}`);
+  assert.doesNotMatch(result.stderr, /ERR_MODULE_NOT_FOUND/, 'every import in the README example names a module the package ships');
+  const readme = JSON.parse(result.stdout.trim().split('\n').at(-1));
+  assert.deepEqual(readme, { factoryResults: 1, url: true, publicOrigin: readme.publicOrigin, buyerAccess: { fromLease: true, readyWhileRunning: true, buyerOfUnknownJob: null, readyAfterClose: false, unknownRefusal: 'buyer_access_closed' }, locked: true, closed: true,
+    oldForm: { startReached: true, refusal: 'host_capability_factory_required', factoryRuns: 0, touchedLock: false } });
+  assert.equal(typeof readme.publicOrigin, 'string');
+});
+
 // The packed host test, run once in the prepared consumer outside the repository and shared by the tests that read it: first
 // in a clean child with the kit guard off, then the same install under the unshipped fixture loader. Returns
 // `{ app, sellerPack, refused, out, loaderOptions }`, `refused` and `out` being the two runs' reports.
@@ -272,7 +369,7 @@ function packedHostRun() {
   // The same install under the unshipped loader, told where the installed guard module is.
   const loaderOptions = kitGuardLoaderOptions(app, work);
   const out = runInstalled({ ...env, NODE_OPTIONS: loaderOptions });
-  packedHostResult = { app, sellerPack, refused, out, loaderOptions };
+  packedHostResult = { app, sellerPack, refused, out, loaderOptions, env };
   return packedHostResult;
 }
 

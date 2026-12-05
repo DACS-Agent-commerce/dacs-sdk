@@ -317,6 +317,38 @@ test('the guard re-holding while a ready:true discovery role awaits its authorit
   }
 });
 
+test('a read-only role whose caller\'s live check fails when it is about to sign refuses not-live with zero cryptographic signer calls, and with no check or a true answer it signs once', async (t) => {
+  const key = await openAdmittedKey(t);
+  const { binding: scoped, control } = await controlledBinding();
+  const bytes = readyBytes(scoped, false);
+  // Mints a discovery role with `live` (when given), holds its signing-time authority read, flips the caller's state, then releases it.
+  const signWithLive = async (live) => {
+    const state = { live: true };
+    const role = await key.readOnlyAnswerSigner({ purpose: 'discovery', binding: scoped, local: LOCAL, ...(live === undefined ? {} : { live: () => live(state) }) });
+    const held = heldAnswer();
+    control.answer = (scope) => (scope.sessionId === wire.DACS_SELLER_DISCOVERY_FORMAT ? held.answer() : undefined);
+    const signing = refusalOf(() => role.sign(bytes));
+    await held.waiting;
+    state.live = false;
+    held.release();
+    return signing;
+  };
+  const before = cryptoCalls.signs;
+  const stale = await signWithLive((state) => state.live);
+  assert.deepEqual([stale?.code, stale?.details], ['seller_key_role_refused', 'not-live'], 'a live check that turned false');
+  const throwing = await signWithLive(() => { throw new Error('TEST live check failed'); });
+  assert.deepEqual([throwing?.code, throwing?.details], ['seller_key_role_refused', 'not-live'], 'a live check that throws');
+  const truthy = await signWithLive(() => 1);
+  assert.deepEqual([truthy?.code, truthy?.details], ['seller_key_role_refused', 'not-live'], 'an answer that is not exactly true');
+  assert.equal(cryptoCalls.signs - before, 0, 'no refused role reached the key');
+  for (const live of [undefined, () => true]) {
+    const role = await key.readOnlyAnswerSigner({ purpose: 'discovery', binding: scoped, local: LOCAL, ...(live === undefined ? {} : { live }) });
+    control.answer = () => undefined;
+    assert.ok(verifiesUnder(SELLER, bytes, await role.sign(bytes)), live === undefined ? 'no live check signs' : 'a true answer signs');
+  }
+  assert.equal(cryptoCalls.signs - before, 2);
+});
+
 test('a key that was never admitted (the shipped off guard) refuses a ready:true discovery document and still signs ready:false and a read answer', async (t) => {
   loaderSpy.reset();
   guard.setKitOperationGuardForTest('off');

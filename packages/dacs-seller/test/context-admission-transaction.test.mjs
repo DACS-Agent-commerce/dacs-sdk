@@ -477,7 +477,7 @@ test('admission-hook-thenable-and-store-fault', async t => {
 
 test('admission-capability-identity', async t => {
   const w = world(t), p = w.prepare(); const a = await running(w, p);
-  assert.deepEqual(Object.keys(w.admission).sort(), ['addAcceptanceHook', 'admissionRecord', 'begin', 'cleanupPending', 'compensate', 'fitsNewPurchase', 'jobEffectMutex', 'reserveContext', 'runningCheck', 'sweep']);
+  assert.deepEqual(Object.keys(w.admission).sort(), ['addAcceptanceHook', 'admissionRecord', 'begin', 'cleanupPending', 'compensate', 'fitsNewPurchase', 'jobEffectMutex', 'readinessCleanupPending', 'reserveContext', 'runningCheck', 'sweep']);
   assert.ok(Object.isFrozen(a)); assert.ok(Object.isFrozen(w.admission));
   const b = await w.admission.reserveContext(p.input.jobId, w.reserveWire), copied = a.complete;
   await reject(copied(outcome), 'context_admission_closed', 409);
@@ -2065,4 +2065,26 @@ test('failed and settled starts release both slots before a third start after re
   assert.equal(w.internals.admissionCounts().contextRecords, 0);
   await w.admission.begin(w.prepare(0x44).input);
   assert.equal(w.internals.admissionCounts().contextRecords, 1);
+});
+
+test('the readiness cleanup read leaves out a running step under its held job lease and keeps every other unfinished cleanup', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const w = world(t), p = w.prepare(); await running(w, p);
+  const lease = await w.admission.jobEffectMutex(p.input.jobId).acquire();
+  await driveUntil(t, w.admission.sweep({ startup: false }));
+  assert.equal(w.row(p.input.jobId).state, 'running'); assert.notEqual(w.row(p.input.jobId).cleanup.cause, null, 'the sweep recorded its lease wait on the running row');
+  assert.equal(w.admission.cleanupPending(), true, 'the base read still counts the cause');
+  assert.equal(w.admission.readinessCleanupPending(), false, 'a running step whose lease is held does not hold readiness');
+  lease.release();
+  assert.equal(w.admission.readinessCleanupPending(), true, 'once its lease ends, the recorded cause holds readiness');
+
+  const c = world(t), q = c.prepare(); await c.admission.begin(q.input); c.compensating(q.input.jobId);
+  const held = await c.admission.jobEffectMutex(q.input.jobId).acquire();
+  assert.equal(c.admission.readinessCleanupPending(), true, 'a compensating row holds readiness, its lease held or not');
+  held.release();
+  assert.equal(c.admission.readinessCleanupPending(), true);
+
+  const r = world(t), s = r.prepare(); await r.admission.begin(s.input); r.control.unavailable = new Error('TEST policy ledger unavailable');
+  await r.admission.compensate(s.input.jobId, 'd');
+  assert.equal(r.row(s.input.jobId).cleanup.releasePending, true); assert.equal(r.admission.readinessCleanupPending(), true, 'a pending release holds readiness');
 });

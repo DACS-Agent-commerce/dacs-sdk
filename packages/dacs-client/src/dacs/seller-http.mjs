@@ -111,8 +111,11 @@ const { RESULT, PROGRESS, DEFINITE, FAILED_BOOTSTRAP, SUSPENDED } = SELLER_ANSWE
 const statusCause = (status) => (status >= 500 && status <= 599 ? 'status-5xx' : status >= 400 && status < 500 ? 'status-4xx' : 'other');
 /** The suspension cause of a seller CREATE the seller withheld: only an explicit resume with a scoped proof continues it. */
 export const EXPLICIT_RESUME_REQUIRED = 'explicit_resume_required';
-// The withheld cause comes only from a verified `seller_stopped` answer whose own `cause` member says so.
-const resumeRequired = new WeakSet();
+/** The suspension cause of an operation the seller holds suspended after it observed a stop: like a withheld CREATE, only an explicit resume with a scoped proof continues it. */
+export const OPERATION_SUSPENDED = 'operation_suspended';
+// The causes a purchase keeps from a verified `seller_stopped` answer whose own `cause` member names one; any other keeps the code.
+const KEPT_STOP_CAUSES = new Set([EXPLICIT_RESUME_REQUIRED, OPERATION_SUSPENDED]);
+const stopCauses = new WeakMap();
 
 // Result and progress answers are returned; a definite answer is a refusal; every other class leaves the outcome unknown.
 function answerOrError(verdict, answer, status) {
@@ -125,7 +128,7 @@ function answerOrError(verdict, answer, status) {
     throw refusal;
   }
   const unavailable = new SellerUnavailableError(code === SELLER_EFFECT_UNRESOLVED ? SELLER_OPERATOR_MESSAGE : UNAVAILABLE_ANSWER_MESSAGE, statusCause(status), verdict);
-  if (answerClass === SUSPENDED && code === 'seller_stopped' && answer.cause === EXPLICIT_RESUME_REQUIRED) resumeRequired.add(unavailable);
+  if (answerClass === SUSPENDED && code === 'seller_stopped' && KEPT_STOP_CAUSES.has(answer.cause)) stopCauses.set(unavailable, answer.cause);
   throw unavailable;
 }
 
@@ -160,8 +163,9 @@ export const sellerEndpointOrigin = (publicEndpoint) => parsePublicEndpoint(publ
  * fresh proof of the resume, signed over that scope (see `authentication.resumeProof`), in the `x-dacs-seller-resume` header.
  * No other call sends one; the proof is never kept. When the authentication has `assertResumeAllowed()`, it runs
  * first, before the attempt is started, and its refusal rejects the call as it is.
- * A verified `503 seller_stopped` answer whose `cause` is `explicit_resume_required` finishes its attempt with that cause, so the
- * purchase records a withheld CREATE; any other suspended answer finishes with its error code.
+ * A verified `503 seller_stopped` answer whose `cause` is `explicit_resume_required` or `operation_suspended` finishes its attempt
+ * with that cause, so the purchase records a withheld CREATE or a seller-held suspension; any other suspended answer, a bare
+ * `seller_stopped` included, finishes with its error code.
  * The authentication returns each signed request with its `transmitGuards`, the signature's own last checks. The connector runs
  * them right before the first byte, and a request they refuse is not written. `request(path, body, {prepareTransmit, beforeTransmit})`
  * adds the effect boundary's two callbacks after them; neither the construction options nor the named methods accept them.
@@ -215,7 +219,7 @@ export function createSellerHttpsClient(options) {
         throw error;
       }
       // A suspended answer keeps its own error even when its suspension write fails; the write failure is kept as its cause.
-      try { attempt?.finish(error.answerClass, resumeRequired.has(error) ? EXPLICIT_RESUME_REQUIRED : error.answerCode); } catch (writeFailure) {
+      try { attempt?.finish(error.answerClass, stopCauses.get(error) ?? error.answerCode); } catch (writeFailure) {
         if (error.answerClass !== SELLER_ANSWER_CLASS.SUSPENDED) throw writeFailure;
         error.cause = writeFailure;
       }

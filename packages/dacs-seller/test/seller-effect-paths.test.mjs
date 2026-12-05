@@ -252,7 +252,7 @@ test('an agent composed without the host\'s effect boundary refuses at construct
   const integritySigner = integrityRoleOf(effectSigner);
   const history = mkdtempSync(join(tmpdir(), 'TEST-agent-identity-'));
   t.after(() => rmSync(history, { recursive: true, force: true }));
-  const boundaryOver = (connection) => createEffectBoundary({ stopped: () => false, binding: TEST_BINDING, currentLocal: () => ({ ...connection }), feeCeilingOs: String(WRITE_FEE_CEILING_OS),
+  const boundaryOver = (connection) => createEffectBoundary({ assertLocalEffectAdmission: () => {}, stopped: () => false, binding: TEST_BINDING, currentLocal: () => ({ ...connection }), feeCeilingOs: String(WRITE_FEE_CEILING_OS),
     history: createEffectHistory({ dataDirectory: history }), clock: MONOTONIC_CLOCK, suspensions: createOperationSuspensions({ dataDirectory: history, now: Date.now }) });
   for (const [label, signing] of [
     ['no boundary', { effectSigner, integritySigner }],
@@ -659,7 +659,7 @@ test('the Vet provider, the Listing publisher and the signature helpers refuse a
   await assert.rejects(lateSellerCreatePass(() => async () => {})(op(issued), () => {}), TypeError, 'a late-bound pass that resolves an unissued runCreate refuses at call');
 });
 
-test('createSellerAgent without readOnlyAnswerSigner, createWireContext with a signer that has no read-only role, and the host with a signer that lacks one of the three roles each throw a TypeError before anything is opened', async (t) => {
+test('createSellerAgent without readOnlyAnswerSigner, createWireContext with a signer that has no read-only role, and the host with a signer that lacks one of the three roles each throw a TypeError before any state of the host itself is opened', async (t) => {
   const agent = await agentFixture({ memory: true });
   t.after(() => agent.close());
   const durableDirectory = join(mkdtempSync(join(tmpdir(), 'TEST-three-roles-')), 'seller');
@@ -682,7 +682,9 @@ test('createSellerAgent without readOnlyAnswerSigner, createWireContext with a s
     const partial = { ...signer };
     delete partial[missing];
     await assert.rejects(host.start({ signer: partial }), { name: 'TypeError', message: /signing roles \(sign, integritySigner and readOnlyAnswerSigner\)/ }, missing);
-    assert.deepEqual(readdirSync(host.dataDirectory), [], `${missing}: the host opened nothing, the state lock included`);
+    // The factory ran under the lock and opened the payment-evidence journal; the refusal closes it and releases the lock, and the host opened nothing of its own.
+    assert.deepEqual(readdirSync(host.dataDirectory).sort(), ['TEST-payment-evidence.sqlite', 'holders'], `${missing}: only the factory's journal and the lock's holders entry remain`);
+    assert.equal(existsSync(join(host.dataDirectory, 'seller-state.lock')), false, `${missing}: the lock was released`);
   }
 });
 
@@ -1193,13 +1195,18 @@ async function stoppedBeforeBroadcast(t, { fresh, cut, pairs, kind }) {
   const readBefore = readbacks();
   const again = await create.retry();
   assert.ok(readbacks() > readBefore, 'the repeat reaches the anchor and reads the retained CREATE\'s hash back from the node');
-  const repeated = await reads();
+  let repeated = await reads();
   if (kind.repeatAdopts) {
-    // The claim's repeat adopts the one retained hash and its bytes, reads it back pending and uses its one
-    // resend slot: the transport resends only a CREATE the node had accepted, so nothing is sent.
+    // The claim's repeat adopts the one retained hash and its bytes and reads it back pending. The stop suspended the publication,
+    // so the repeat takes no resend slot until an explicit resume; then it uses its one slot: the transport resends only a CREATE
+    // the node had accepted, so nothing is sent.
     assert.deepEqual([repeated.row.stage, repeated.row.error, repeated.row.hash], ['issued', 'outcome_unknown', wallet.hash]);
     assert.deepEqual(repeated.row.signedTransaction, wallet.signedTransaction);
-    assert.equal(repeated.recovery[`demo/recovery/${wallet.hash}`]?.stage, 'issued', 'the one resend slot is used, with nothing sent');
+    assert.deepEqual(repeated.recovery, {}, 'the suspended publication takes no resend slot');
+    assert.equal((await resumeAllSuspended(world.dataDirectory)).length, 1, 'one operation was suspended');
+    await create.retry();
+    repeated = await reads();
+    assert.equal(repeated.recovery[`demo/recovery/${wallet.hash}`]?.stage, 'issued', 'after an explicit resume the one resend slot is used, with nothing sent');
   } else {
     // The commit's repeat is the reconcile of the retained operation: it reads the one retained hash back and, while the node does
     // not report it, is answered uncertain. It resends nothing and takes no resend slot, and the anchor's row is untouched.

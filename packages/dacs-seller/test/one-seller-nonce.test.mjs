@@ -20,7 +20,7 @@ import { createSellerAgent } from '../src/dacs/seller-agent.mjs';
 import { listingPin } from '../src/dacs/purchase-protocol.mjs';
 import { purchaseSupport } from '../src/dacs/listing.mjs';
 import { AGREEMENT_CONTEXT_SOURCE } from '../src/dacs/agreement-context-consumer.mjs';
-import { commitmentFixture } from './helpers/commitment-fixture.mjs';
+import { commitmentFixture, paymentEvidenceFor, withoutPaymentEvidence } from './helpers/commitment-fixture.mjs';
 import { privateModule } from './helpers/private-module.mjs';
 import { hostAuthority } from './helpers/kit-wallet-session.mjs';
 import { proxyListener } from './helpers/listener-host.mjs';
@@ -94,17 +94,27 @@ async function fixture(t, options = {}) {
 }
 
 
+// The host's journal open, and the stand-in these tests put in its place: an unused handle whose directory read answers usable.
+const JOURNAL_OPEN = 'const journalState = wireJournalState(journalDirectory, () => openWireRequestJournal(journalDirectory, { leaseMs: KIT_JOURNAL_LEASE_MS, clock: now }));';
+const FAKE_JOURNAL_STATE = 'const journalState = Object.freeze({ journal: Object.freeze({}), current: () => Object.freeze({ usable: true, cause: null }) });';
+/** `source`, after checking that it holds `text` exactly once. */
+function foundOnce(source, text) {
+  assert.equal(source.split(text).length, 2, `the host source holds ${text} once`);
+  return source;
+}
+
 async function hostFixture(t, edit = source => source) {
   const f = await commitmentFixture(t, { vetMode: KIT_TP1_VET_MODE, publicEndpoint: FIXTURE_ENDPOINT }), dataDirectory = await mkdtemp(join(tmpdir(), 'TEST-one-nonce-host-'));
   const { nativeArtifactAnchor, ...config } = f.config;
   // The host builds its own durable directory, ledger and signing mode, and fixes the Vet mode (`vetMode` is an agent option, not a host option).
   for (const name of ['durableDirectory', 'commitOnSignature', 'challengeLedger', 'vetMode']) delete config[name];
   let current;
-  // These nonce tests leave the wire journal unused, but its handle must still satisfy the context's construction check.
+  // These nonce tests leave the wire journal unused, but its handle must still satisfy the context's construction check, and its
+  // directory read must keep the host ready.
   const api = await privateModule(new URL('../src/host.mjs', import.meta.url), ['testStore', 'setStartupFailure'], source => edit(
-    source.replace("const generation = randomBytes(16).toString('hex');", "if (failStartup) throw new Error('TEST generation source failed'); const generation = randomBytes(16).toString('hex');").replace('const journal = openWireRequestJournal(journalDirectory, { leaseMs: KIT_JOURNAL_LEASE_MS, clock: now });', 'const journal = Object.freeze({});').replace('const REQUIRED =', 'let testStore; let failStartup = false; function setStartupFailure(value) { failStartup = value; }\nconst REQUIRED =').replace('opened.push(() => store.close());', 'testStore = store; opened.push(() => store.close());')));
-  const start = async changes => current = await api.startSellerHost({ ...config, artifactAnchor: nativeArtifactAnchor,
-    dataDirectory, ...hostAuthority(), listener: proxyListener(), now: () => NOW, ...changes });
+    foundOnce(source, JOURNAL_OPEN).replace("const generation = randomBytes(16).toString('hex');", "if (failStartup) throw new Error('TEST generation source failed'); const generation = randomBytes(16).toString('hex');").replace(JOURNAL_OPEN, FAKE_JOURNAL_STATE).replace('const KIT_JOURNAL_LEASE_MS =', 'let testStore; let failStartup = false; function setStartupFailure(value) { failStartup = value; }\nconst KIT_JOURNAL_LEASE_MS =').replace("ownership.adopt('store', () => store.close());", "testStore = store; ownership.adopt('store', () => store.close());")));
+  const start = async changes => current = await api.startSellerHost({ dataDirectory, buildCapabilities: async (lease) => ({ ...withoutPaymentEvidence(config),
+    ...paymentEvidenceFor(lease), artifactAnchor: nativeArtifactAnchor, ...hostAuthority(), listener: proxyListener(), now: () => NOW, ...changes }) });
   t.after(async () => { await current?.close(); await rm(dataDirectory, { recursive: true, force: true }); });
   return { start, api, close: () => current.close(), path: join(dataDirectory, 'transport', 'transport.sqlite') };
 }
