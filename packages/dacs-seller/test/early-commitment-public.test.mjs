@@ -53,9 +53,11 @@ async function earlySeller(t, { commitOnSignature }) {
   const f = await commitmentFixture(t, { early: commitOnSignature === true, publicEndpoint: FIXTURE_ENDPOINT });
   const setting = commitOnSignature === undefined ? {} : { commitOnSignature };
   if (commitOnSignature === undefined) delete f.config.commitOnSignature;
-  const counts = { publishes: 0, agreementReads: 0, answerSignatures: 0 };
-  const publish = f.native.publish;
+  const counts = { publishes: 0, anchorWrites: 0, agreementReads: 0 };
+  const publish = f.native.publish, write = f.local.write;
   f.native.publish = async (input) => { counts.publishes++; return publish(input); };
+  // Every write handed to the local anchor, the lowest publication sink here, including one it refuses as already written.
+  f.local.write = async (input) => { counts.anchorWrites++; return write(input); };
   const { readAgreement } = f.config.agreementAnchor;
   f.config.agreementAnchor.readAgreement = async (query) => { counts.agreementReads++; return readAgreement(query); };
   const pin = listingPin(f.listing), endpoint = f.listing.seller.publicEndpoint, authority = new URL(endpoint).host;
@@ -67,8 +69,8 @@ async function earlySeller(t, { commitOnSignature }) {
   const storePath = join(directory, 'transport', 'transport.sqlite');
   const buyerWire = await wireBuyer({ buyer: BUYER, seller: SELLER, listingPin: pin, clock, readCommitmentReceipt: receiptReader(), publicEndpoint: endpoint });
   const { effectBoundary } = testEffectBoundary({ binding: buyerWire.binding, currentLocal: buyerWire.connection });
-  const answerSigner = { claim: seller.claim, sign: (bytes) => { counts.answerSignatures++; return seller.signBytes(bytes); } };
-  const roles = { ...answerSigner, readOnlyAnswerSigner: readOnlyRoleOf(answerSigner) };
+  // The wire signs its answers with its own role of the seller key, so answer signatures never count as the agent's protocol signatures.
+  const roles = { ...SELLER, readOnlyAnswerSigner: readOnlyRoleOf(SELLER) };
   const signedListing = admitWireArtifact(Buffer.from(JSON.stringify(f.listing)));
   const s = { f, counts, buyerWire, storePath, clock, agent: null, store: null, server: null, url: null };
   // The wire side over `agent`, as the host composes it; the handler takes `options` beside the wire.
@@ -108,8 +110,8 @@ async function earlySeller(t, { commitOnSignature }) {
     if (header !== null) await buyerWire.authentication(() => null).verifyResponse(request.payload, { header, status: response.status, responseBytes: bytes });
     return { status: response.status, body: JSON.parse(bytes.toString('utf8')), signed: header !== null };
   };
-  /** The agent's protocol signatures, its publisher invocations and the writes into the local anchor. */
-  s.effects = () => ({ signatures: protocolSignatures(f), publishes: counts.publishes, writes: f.local.writes.length });
+  /** The agent's protocol signatures, its publisher invocations and the writes handed to the local anchor. */
+  s.effects = () => ({ signatures: protocolSignatures(f), publishes: counts.publishes, writes: counts.anchorWrites });
   return s;
 }
 
