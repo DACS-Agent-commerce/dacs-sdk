@@ -1,7 +1,8 @@
 // Unshipped test seam: runs seller tests against a copy of this package instead of the checkout. When DACS_SELLER_UNDER_TEST
 // names the copy's root, a process that preloads this file with --import resolves every import of the checkout's src/ or bin/ to
-// the same file in the copy, refuses to load any checkout src/ or bin/ module, and admits the copy's operation guard as
-// kit-guard-fixture.mjs admits the checkout's. It also appends evidence lines to UNDER_TEST_EVIDENCE in the copy's root:
+// the same file in the copy and refuses to load any checkout src/ or bin/ module. The copy's operation guard is admitted by
+// package-under-test-guard.mjs, a separate preload, so a child that checks off-state behaviour can leave it out. It also
+// appends evidence lines to UNDER_TEST_EVIDENCE in the copy's root:
 // `{ entry }`, the main script of each process that preloads it, and `{ src }`, each module it loaded from the copy. Child
 // processes inherit the preload, so a `dacs-seller start` child records its bin too. Without the variable it changes nothing.
 import { appendFileSync } from 'node:fs';
@@ -51,6 +52,4 @@ if (isMainThread && root !== undefined) {
   const data = { copy: pathToFileURL(join(root, '/')).href, evidence: join(root, UNDER_TEST_EVIDENCE) };
   register(import.meta.url, { data });
   record(data.evidence, { entry: process.argv[1] ?? null });
-  const { registerKitGuardFixture } = await import('./kit-guard-fixture.mjs');
-  registerKitGuardFixture([new URL('src/kit-operation-guard.mjs', data.copy).href]);
 }
