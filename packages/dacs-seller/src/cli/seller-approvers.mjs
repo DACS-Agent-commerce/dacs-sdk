@@ -2,8 +2,9 @@
 // exact manual approver share one approval ledger and one per-write ceiling, and composeSellerApproval combines them. The policy
 // checks every write against the finalized session's network binding, which exists only once the host has finalized the wallet
 // session this cell was given. So every member that authorizes a write refuses until bindSourceBinding installs that binding.
-// The members a restart's recovery calls while the wallet is built (retained open and settle, revocationGeneration) and the
-// read-only approvedCreateRequests read the ledger by exact bytes or id and never read the binding: they are forwarded from the start.
+// The members a restart's recovery calls while the wallet is built (retained open and settle, revocationGeneration), the
+// read-only approvedCreateRequests and reconcile (which only completes approvals the chain shows included) read the ledger by exact
+// bytes or id and never read the binding: they are forwarded from the start.
 import { join } from 'node:path';
 import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
 import { addressForClaim } from '../dacs/demos-claims.mjs';
@@ -50,7 +51,8 @@ const stage5Matches = (stage5, listing) => canonicalize(stage5?.listing ?? null)
  *   and the channel otherwise; its asks end when `manualApprovalSignal` aborts or `stop()` begins.
  * - `approve` is composeSellerApproval's approval in `config.sellerApproval.mode`, with the same members and `endSignal`, the
  *   channel's end signal. `approve.retained.open`,
- *   `approve.retained.settle`, `approve.retained.revocationGeneration` and `approve.approvedCreateRequests` are forwarded at once.
+ *   `approve.retained.settle`, `approve.retained.revocationGeneration`, `approve.approvedCreateRequests` and `approve.reconcile`
+ *   are forwarded at once.
  *   `approve` itself, `confirm`, `settle`, `releaseUnsent` and the retained `prepare`, `reopen` and `confirm` reject
  *   seller_capability_unavailable{approval} until the binding is installed, then forward.
  * - `bindSourceBinding(binding)` installs the finalized session's exact transport binding, by reference, once. Throws
@@ -114,7 +116,7 @@ export async function createSellerApprovers({ config, dataDirectory, claim, list
   const { retained } = composed;
   const approve = gated(fenced);
   Object.assign(approve, { confirm: gated(composed.confirm), settle: gated(composed.settle), releaseUnsent: gated(composed.releaseUnsent),
-    approvedCreateRequests: composed.approvedCreateRequests,
+    approvedCreateRequests: composed.approvedCreateRequests, reconcile: composed.reconcile,
     retained: Object.freeze({ prepare: gated(retained.prepare), open: retained.open, reopen: gated(retained.reopen), confirm: gated(retained.confirm),
       settle: retained.settle, revocationGeneration: retained.revocationGeneration }) });
   const bindSourceBinding = (binding) => {
