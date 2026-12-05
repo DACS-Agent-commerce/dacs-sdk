@@ -737,7 +737,7 @@ test('refusal rows past their retention no longer count against the job cap', as
   assert.equal(tables(w).answers.length, 17, 'the writer deletes nothing itself');
 });
 
-test('the release pass deletes the seller\'s expired refusals of every job and keeps unexpired refusals and held answers', async (t) => {
+test('the release pass deletes expired refusals of every job of the seller and keeps unexpired refusals and held answers', async (t) => {
   const w = await storeWorld(t), held = jobFor(1, { expiresAt: NOW + 3 * RETENTION_MS }), later = jobFor(4, { expiresAt: NOW + 3 * RETENTION_MS });
   begin(w, held);
   const heldRow = answerColumns(w, 'TEST-begin-1');
