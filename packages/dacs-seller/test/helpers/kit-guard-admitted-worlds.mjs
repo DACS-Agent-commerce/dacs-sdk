@@ -154,8 +154,8 @@ async function journalGroup(context) {
   };
 }
 
-// The payment-evidence consumer over native-payment-evidence-consumer.test.mjs's owned loopback readback, built with a counted
-// anchorEvidence; native delivery over delivery-capabilities.test.mjs's report and anchor doubles; the signature-commitment
+// The payment-evidence consumer built over the Node wallet's own source capability and pinned endpoint (node-wallet-composition.test.mjs
+// builds it so), its reads answered by native-payment-evidence-consumer.test.mjs's readback, with a counted anchorEvidence; native delivery over delivery-capabilities.test.mjs's report and anchor doubles; the signature-commitment
 // wrapper over an anchor double; and one writer signature that the local anchor fixture accepts.
 async function evidenceGroup(context) {
   const { ARTIFACT_SEPARATORS, contentHash, paymentEvidenceAddress, signComponentArtifact } = await import('@kynesyslabs/dacs');
@@ -164,6 +164,10 @@ async function evidenceGroup(context) {
   const { FIXTURE_SIGNED_NONCE } = await import('./confirmed-native-transfer-fixture.mjs');
   const { localAnchor, signAnchorWrite } = await import('./local-anchor-fixture.mjs');
   const { createNativePaymentEvidenceConsumer } = await import('../../src/dacs/native-payment-evidence-consumer.mjs');
+  const { nodeConnection, privateDataDirectory, walletOptions } = await import('./seller-node-wallet-world.mjs');
+  const { productionObserveIdentity, registeredSource } = await import('./sr2-live-fixture.mjs');
+  const { acquireSellerStateLock } = await import('../../src/devnet-demo/seller-state-lock.mjs');
+  const { createSellerNodeWallet } = await import('../../src/devnet-demo/seller-node-wallet.mjs');
   const { nativeDemDeliverySubmitsOf, submitNativeDemDelivery } = await import('../../src/dacs/native-dem-delivery-consumer.mjs');
   const { signatureCommitmentAnchor } = await import('../../src/dacs/commit-on-signature.mjs');
   const { createDevnetPurchasedReportProducer } = await import('../../src/devnet-demo/deliverable.mjs');
@@ -187,10 +191,20 @@ async function evidenceGroup(context) {
       return undefined;
     } });
   const entries = {};
-  entries.createNativePaymentEvidenceConsumer = await target(context, counts, { call: async () => {
-    const consumer = createNativePaymentEvidenceConsumer({ rpcUrl: 'http://127.0.0.1:9922/', fetchImpl: readback.fetchImpl, now: () => NOW, anchorEvidence: async () => { counts.sends++; } });
+  // The wallet is built through the guarded composition, so a held child builds it while admitted and turns the guard off before the target.
+  entries.createNativePaymentEvidenceConsumer = await target(context, counts, { issued: true, prepare: async () => {
+    const directory = privateDataDirectory(context), connection = await nodeConnection(), stateLock = await acquireSellerStateLock(directory);
+    context.after(async () => { await connection.owner.close(); stateLock.release(); });
+    const wallet = await createSellerNodeWallet(await walletOptions({ connection, directory, stateLock }));
+    context.after(() => wallet.close());
+    return { ...connection, wallet };
+  }, call: async (world) => {
+    const sourceCapability = registeredSource(world, { fixture: readback });
+    const consumer = createNativePaymentEvidenceConsumer({ rpcUrl: sourceCapability.pins.endpoint, sourceCapability, binding: world.admission.binding,
+      observeIdentity: productionObserveIdentity(world), now: () => NOW, anchorEvidence: async () => { counts.sends++; } });
     const read = await consumer.readEvidence({ agreement: f.agreement, writer: seller.claim, ...observed, committedAt: NOW - 1000, signedProjection: readback.signed, answerProjectionOnly: true });
-    return { disposition: read.disposition, nodeRead: readback.calls.length > 0 };
+    // Only the source branch accepts the wallet's pinned, non-loopback endpoint.
+    return { disposition: read.disposition, nodeRead: readback.calls.length > 0, pinnedEndpoint: consumer.rpcOrigin === new URL(sourceCapability.pins.endpoint).origin };
   } });
   const report = createDevnetPurchasedReportProducer({ producer: seller.claim, produce: () => 'TEST purchased report' })({ agreement: f.agreement, listing: f.listing, settlementId: 'TEST-settlement' });
   const deliveryBinding = { jobId: JOB, payloadHash: contentHash(report), agreementHash: report.agreementHash, listing: report.listing, fulfilmentId: 'TEST-fulfilment' };
