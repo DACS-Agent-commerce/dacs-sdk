@@ -1760,8 +1760,11 @@ CREATE, or one held with `outcome_unknown`, may still have reached the node:
 investigate it, then publish with a new `listingId`. A `confirmation-unknown` or
 `confirmation-not-usable` CREATE was never broadcast, but its confirmation may
 have reached the node without a usable answer, so a rerun sends nothing for it;
-publish with a new `listingId`. Until a release carries the reviewed rail and deployment
-records, publishing a new Listing refuses `listing_evidence_unavailable`.
+publish with a new `listingId`. A new Listing is published with the testnet records the
+package carries in `vectors/testnet-records/`: the DEM rail record signed by the testnet
+steward and the deployment record. Each must match its digest file and the release's pins.
+Once the deployment record is more than 30 days old, publishing a new Listing refuses
+`deployment_unqualified` until a release carries a newer record.
 
 ### Seller key custody
 
