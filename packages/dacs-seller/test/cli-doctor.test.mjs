@@ -10,14 +10,26 @@ import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/wire';
+import Database from 'better-sqlite3';
+import { DACS_SELLER_HTTP_PATHS as PATHS, TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/wire';
 import { identityDouble, mnemonicFor } from './helpers/init-identity-fixture.mjs';
 import { CEILING_OS, RECORD_ENDPOINT, RECORD_NOW_MS, doctorNode, doctorWorld, makeCertificate, makePrivateKey, nodeAnswer, runDoctorWith } from './helpers/doctor-world.mjs';
+import { openLiveStore, storeJob } from './helpers/doctor-store-world.mjs';
 import { SELLER_SEED } from './helpers/listing-publish-world.mjs';
+import { privateModule } from './helpers/private-module.mjs';
 
 const { CERT_RENEWAL_MARGIN_DAYS, doctorExitCode, keyFailure, renderDoctorReport, runDoctor } = await import('../src/cli/doctor.mjs');
+const { readAdmissionCleanupReport, readSellerCapacityReport } = await import('../src/cli/doctor-reports.mjs');
+const { createOperationSuspensions } = await import('../src/dacs/operation-suspension.mjs');
 const { SellerKeyError } = await import('../src/seller-key.mjs');
 const { runtimeSupported } = await import('../src/seller-runtime.mjs');
+const DOCTOR_SOURCE = new URL('../src/cli/doctor.mjs', import.meta.url);
+const SUSPENSION_IMPORT = "import { suspensionState } from '../dacs/operation-suspension.mjs';";
+// runDoctor from a copy of doctor.mjs whose suspension read answers globalThis.TEST_SUSPENSION_ITEMS, the producer's items as given.
+const { runDoctor: runDoctorOverItems } = await privateModule(DOCTOR_SOURCE, [], (source) => {
+  assert.ok(source.includes(SUSPENSION_IMPORT), 'doctor reads suspensions through the one producer');
+  return source.replace(SUSPENSION_IMPORT, 'const suspensionState = async () => globalThis.TEST_SUSPENSION_ITEMS;');
+});
 
 const PACKAGE_DIRECTORY = fileURLToPath(new URL('../', import.meta.url));
 const BIN = join(PACKAGE_DIRECTORY, 'bin', 'dacs-seller.mjs');
@@ -30,7 +42,7 @@ const AUTHORITY_REPLY_MAX_BYTES = 4 * 1024 * 1024;
 const BALANCE_REPLY_MAX_BYTES = 65_536;
 const TLS_FILE_MAX_BYTES = 65_536;
 const PREFLIGHT = ['config', 'data-directory', 'seller-key', 'operation-guard', 'kill', 'runtime', 'node-pin', 'node-qualification', 'balance', 'tls',
-  'served-certificate', 'signed-discovery'];
+  'readiness', 'served-certificate', 'signed-discovery'];
 const NODE_CHECKS = ['node-pin', 'node-qualification', 'balance'];
 const IDENTITY = identityDouble(SELLER_SEED);
 const SECRET_TEXT = /PRIVATE KEY|BEGIN CERTIFICATE|mnemonic|TEST mnemonic seed/;
@@ -105,7 +117,7 @@ test('doctor refuses the r2 fixture endpoint against reviewed signed evidence as
   assert.deepEqual(run.context.checks.map((check) => check.name), PREFLIGHT);
   const runtime = runtimeSupported(process.version) ? 'PASS' : 'FAIL runtime_unsupported';
   assert.deepEqual(run.context.checks.map(shown), ['PASS', 'PASS', 'PASS', 'PASS', 'PASS', runtime, 'PASS tp1_pin_ok', 'FAIL node_build_unverified', 'PASS',
-    'NOT-APPLICABLE-YET served certificate checked by doctor --running', 'NOT-APPLICABLE-YET running_check', 'NOT-APPLICABLE-YET running_check']);
+    'NOT-APPLICABLE-YET served certificate checked by doctor --running', 'NOT-APPLICABLE-YET store_not_initialized', 'NOT-APPLICABLE-YET running_check', 'NOT-APPLICABLE-YET running_check']);
   assert.equal(run.passed, false);
   assert.equal(doctorExitCode(run.passed), 1);
   assert.equal(run.context.sellerClaim, (await IDENTITY.deriveWalletIdentity(mnemonicFor(SELLER_SEED))).claim);
@@ -123,7 +135,7 @@ test('doctor passes every preflight check against the reviewed endpoint and buil
   assert.equal(run.check('balance').status, 'PASS');
   assert.equal(run.passed, runtimeSupported(process.version));
   if (run.passed) assert.equal(doctorExitCode(run.passed), 0);
-  assert.ok(run.context.checks.filter((check) => check.status === 'NOT-APPLICABLE-YET').every((check) => ['tls', 'served-certificate', 'signed-discovery'].includes(check.name)));
+  assert.ok(run.context.checks.filter((check) => check.status === 'NOT-APPLICABLE-YET').every((check) => ['tls', 'readiness', 'served-certificate', 'signed-discovery'].includes(check.name)));
 });
 
 test('doctor reports the operation guard off as a failed check and exits 1', async (t) => {
@@ -523,7 +535,7 @@ test('doctor refuses absent, symlinked, nonregular, oversized, unparsable, incom
       const run = await doctor(world, { node });
       assert.equal(shown(run.check('config')), expected);
       assert.equal(shown(run.check('seller-key')), 'PASS', 'the key check reads its fixed path');
-      assert.deepEqual([...NODE_CHECKS, 'tls'].map((check) => shown(run.check(check))), [...NODE_CHECKS, 'tls'].map(() => 'NOT-RUN config_unavailable'));
+      assert.deepEqual([...NODE_CHECKS, 'tls', 'readiness'].map((check) => shown(run.check(check))), [...NODE_CHECKS, 'tls', 'readiness'].map(() => 'NOT-RUN config_unavailable'));
       assert.deepEqual(node.calls, []);
     });
   }
@@ -551,6 +563,7 @@ test('doctor refuses absent, symlinked, nonregular, oversized, unparsable, incom
     writeFileSync(configPath(world), JSON.stringify({ ...world.config, dataDirectory: link, keyPath: join(link, 'seller-key.json') }));
     const run = await runDoctorWith({ dataDirectory: link, identity: IDENTITY, runDoctor });
     assert.equal(shown(run.check('data-directory')), 'FAIL data_directory_unsafe');
+    assert.equal(shown(run.check('readiness')), 'NOT-RUN data_directory_unsafe');
     assert.deepEqual(readdirSync(world.dataDirectory).sort(), ['seller-key.json', 'seller.json'], 'no store was opened or created');
   });
   const rpc = {
@@ -583,4 +596,379 @@ test('doctor refuses absent, symlinked, nonregular, oversized, unparsable, incom
       } else assert.deepEqual(node.calls, [], 'refused before any node read');
     });
   }
+});
+
+// The store tests run at RECORD_NOW_MS; rows are admitted ADMISSION_AGE_MS before it.
+const ADMISSION_AGE_MS = 5_000;
+const DEFAULT_MAX_RECORDS = 10_000;
+const MAX_REPORT_BYTES = 65_536;
+const REAL_NOW = Date.now;
+const storeClock = () => ({ now: RECORD_NOW_MS - ADMISSION_AGE_MS });
+const STORED_TEXT = /TEST stored|seller_stopped/;
+
+// A doctor world whose transport store a first start made; `build(live)` writes its rows before the store closes.
+async function storeWorld(t, build = () => {}, { patch = {}, reconciled = true } = {}) {
+  const world = await doctorWorld(t, patch);
+  const live = openLiveStore(world.dataDirectory, { clock: storeClock(), maxRecords: patch.maxRecords ?? DEFAULT_MAX_RECORDS, reconciled });
+  try { build(live); } finally { live.close(); }
+  return { ...world, store: join(world.dataDirectory, 'transport', 'transport.sqlite') };
+}
+
+// A live allocation of job `index`, admitted ADMISSION_AGE_MS before the doctor's clock; returns its snapshot.
+const admittedAllocation = (live, index) => { live.admit(storeJob(index)); return live.allocate(storeJob(index)); };
+const readinessAt = (world, options = {}) => doctor(world, { nowMs: RECORD_NOW_MS, ...options });
+const itemLines = (output, kind) => output.split('\n').filter((line) => line.startsWith(`  item: kind=${kind}`));
+// A suspension item as the producer gives it; `patch` replaces members.
+const suspensionItem = (patch = {}) => ({ operationId: 'TEST-operation', state: 'suspended', cause: 'seller_stopped', boundary: 'EB1', observedAt: 1, acknowledged: true, problem: null, ...patch });
+
+// Runs the copied doctor with the suspension producer answering `items`.
+async function doctorOverItems(world, items) {
+  globalThis.TEST_SUSPENSION_ITEMS = items;
+  try { return await runDoctorWith({ dataDirectory: world.dataDirectory, identity: IDENTITY, runDoctor: runDoctorOverItems, nowMs: RECORD_NOW_MS }); } finally {
+    delete globalThis.TEST_SUSPENSION_ITEMS;
+  }
+}
+
+test('doctor shows bounded cleanup, capacity and suspension results after TLS and refuses fixture qualification', async (t) => {
+  const world = await storeWorld(t, (live) => {
+    admittedAllocation(live, 1);
+    live.admit(storeJob(2), { state: 'compensating' });
+  });
+  await createOperationSuspensions({ dataDirectory: world.dataDirectory, now: () => RECORD_NOW_MS }).suspend({ operationId: 'TEST-operation-1', cause: 'seller_stopped', boundary: 'EB1' });
+  const run = await readinessAt(world);
+  assert.deepEqual(run.context.checks.map((check) => check.name), PREFLIGHT);
+  assert.equal(shown(run.check('node-qualification')), 'FAIL node_build_unverified');
+  assert.equal(shown(run.check('readiness')), 'FAIL operation_suspended{TEST-operation-1}');
+  assert.equal(doctorExitCode(run.passed), 1);
+  assert.match(run.output, /\ntls: NOT-APPLICABLE-YET served certificate checked by doctor --running\nreadiness: FAIL operation_suspended\{TEST-operation-1\} used=0 allotted=68\n/);
+  assert.deepEqual(itemLines(run.output, 'cleanup'), [`  item: kind=cleanup jobId=${storeJob(2)} code=cleanup_compensating`]);
+  assert.deepEqual(itemLines(run.output, 'allocation'), [`  item: kind=allocation jobId=${storeJob(1)} ageMs=${ADMISSION_AGE_MS}`]);
+  assert.deepEqual(itemLines(run.output, 'suspension'), ['  item: kind=suspension operationId=TEST-operation-1 state=suspended acknowledged=true problem=none']);
+  assert.deepEqual(run.context.localReadinessCauses.map((item) => item.kind), ['cleanup', 'allocation', 'suspension']);
+  assert.ok(Object.isFrozen(run.context.localReadinessCauses) && run.context.localReadinessCauses.every(Object.isFrozen));
+  assert.doesNotMatch(run.output, STORED_TEXT);
+  assert.match(run.output, /\nreadiness: [^\n]*\n(?: {2}item: [^\n]*\n){3}served-certificate: /, 'the rows sit under the readiness line, before the running checks');
+});
+
+test('doctor reads transport reports before and after init with zero signatures, writes and locks', async (t) => {
+  const fresh = await doctorWorld(t);
+  const before = treeState(fresh.parent);
+  const { result: early, signatures: earlySignatures } = await countingSignatures(() => readinessAt(fresh));
+  assert.equal(shown(early.check('readiness')), 'NOT-APPLICABLE-YET store_not_initialized');
+  assert.deepEqual(treeState(fresh.parent), before);
+  assert.equal(earlySignatures(), 0);
+
+  const started = await storeWorld(t, (live) => { admittedAllocation(live, 1); live.admit(storeJob(2), { state: 'intent', cleanup: { holdCall: 'none' } }); });
+  const initialized = treeState(started.parent);
+  const { result: run, signatures } = await countingSignatures(() => readinessAt(started));
+  assert.equal(shown(run.check('readiness')), 'PASS');
+  assert.deepEqual(run.check('readiness').evidence.used, 0);
+  assert.deepEqual(treeState(started.parent), initialized, 'no file, journal, lock or sidecar was made or changed');
+  assert.equal(signatures(), 0);
+});
+
+test('doctor fails each persisted cleanup, reconciliation, accounting and exhaustion hold with its fixed code and exit 1, renders the full bounded exhausted tuple and valid admission age, and fails suspended or unavailable operations', async (t) => {
+  const mismatch = (cause) => (live) => live.db.prepare("UPDATE kit_accounting_reconciliation SET state = 'mismatch', cause = ?").run(typeof cause === 'string' ? cause : JSON.stringify(cause));
+  const cases = {
+    'a compensating row': [(live) => live.admit(storeJob(1), { state: 'compensating' }), 'FAIL kit_admission_cleanup_pending{cleanup_compensating}'],
+    'a pending release': [(live) => live.admit(storeJob(1), { state: 'settled', cleanup: { releasePending: true } }), 'FAIL kit_admission_cleanup_pending{cleanup_release_pending}'],
+    'a pending policy call': [(live) => live.admit(storeJob(1), { state: 'intent', cleanup: { holdCall: 'pending' } }), 'FAIL kit_admission_cleanup_pending{cleanup_hold_pending}'],
+    'a recorded cleanup cause': [(live) => live.admit(storeJob(1), { cleanup: { cause: { code: 'TEST-code', message: 'TEST stored cleanup message' } } }), 'FAIL kit_admission_cleanup_pending{cleanup_cause_present}'],
+    'a plain intent without open cleanup': [(live) => live.admit(storeJob(1), { state: 'intent', cleanup: { holdCall: 'none' } }), 'PASS'],
+    'a reconciliation mismatch': [mismatch({ code: 'kit_journal_accounting_mismatch', status: 503, message: 'TEST stored reconciliation message' }),
+      'FAIL kit_journal_accounting_mismatch{kit_journal_accounting_mismatch}', '  item: kind=reconciliation code=kit_journal_accounting_mismatch status=503'],
+    'another reconciliation cause and status': [mismatch({ code: 'TEST-other', status: 200, message: 'TEST stored reconciliation message' }),
+      'FAIL kit_journal_accounting_mismatch{reconciliation_cause_other}', '  item: kind=reconciliation code=reconciliation_cause_other status=none'],
+    'an absent reconciliation row': [(live) => live.db.prepare('DELETE FROM kit_accounting_reconciliation').run(), 'FAIL readiness_report_dirty{reconciliation_invalid}'],
+    'a malformed reconciliation cause': [mismatch('TEST stored reconciliation message'), 'FAIL readiness_report_dirty{reconciliation_invalid}'],
+    'a capacity count past maxRecords': [(live) => { admittedAllocation(live, 1); live.charge(storeJob(2), PATHS.proposals, 1); }, 'FAIL capacity_accounting_mismatch', 'readiness: FAIL capacity_accounting_mismatch used=1 allotted=68', { maxRecords: 68 }],
+    'an open slot spent past its units': [(live) => { const held = admittedAllocation(live, 1); live.charge(storeJob(1), PATHS.proposals, 18, { allocationId: held.allocationId }); }, 'FAIL capacity_accounting_mismatch'],
+    'a valid admission age': [(live) => admittedAllocation(live, 1), 'PASS', `  item: kind=allocation jobId=${storeJob(1)} ageMs=${ADMISSION_AGE_MS}`],
+    'no admission row for a live allocation': [(live) => live.allocate(storeJob(1)), 'FAIL readiness_report_dirty{allocation_age_unavailable}'],
+    'a null admission time': [(live) => { live.admit(storeJob(1), { admittedAt: null }); live.allocate(storeJob(1)); }, 'FAIL readiness_report_dirty{allocation_age_unavailable}'],
+    'an invalid admission time': [(live) => { live.admit(storeJob(1), { admittedAt: 'TEST-soon' }); live.allocate(storeJob(1)); }, 'FAIL readiness_report_dirty{allocation_age_unavailable}'],
+    'a negative admission time': [(live) => { live.admit(storeJob(1), { admittedAt: -1 }); live.allocate(storeJob(1)); }, 'FAIL readiness_report_dirty{allocation_age_unavailable}'],
+    'a future admission time': [(live) => { live.admit(storeJob(1), { admittedAt: RECORD_NOW_MS + 1 }); live.allocate(storeJob(1)); }, 'FAIL readiness_report_dirty{allocation_age_unavailable}'],
+  };
+  for (const [name, [build, expected, line, patch]] of Object.entries(cases)) {
+    await t.test(name, async (t) => {
+      const run = await readinessAt(await storeWorld(t, build, { patch }));
+      assert.equal(shown(run.check('readiness')), expected);
+      assert.equal(doctorExitCode(run.passed), 1);
+      if (line !== undefined) assert.ok(run.output.split('\n').includes(line), run.output);
+      if (expected.startsWith('FAIL readiness_report_dirty')) assert.doesNotMatch(run.output, /ageMs=/, 'no age is made up');
+      assert.doesNotMatch(run.output, STORED_TEXT);
+    });
+  }
+  await t.test('a live allocation with an exhausted route', async (t) => {
+    let operationId;
+    const world = await storeWorld(t, (live) => { operationId = live.exhaust(admittedAllocation(live, 1), PATHS.proposals); });
+    const run = await readinessAt(world);
+    assert.equal(shown(run.check('readiness')), 'FAIL peer_store_capacity');
+    assert.equal(doctorExitCode(run.passed), 1);
+    assert.deepEqual(itemLines(run.output, 'exhausted'), [`  item: kind=exhausted operationId=${operationId} jobId=${storeJob(1)} route=${PATHS.proposals} cause=peer_store_capacity`]);
+    assert.deepEqual(run.context.localReadinessCauses.find((item) => item.kind === 'exhausted'), { kind: 'exhausted', operationId, jobId: storeJob(1), route: PATHS.proposals, cause: 'peer_store_capacity' });
+  });
+  await t.test('a store a first start left before reconciliation', async (t) => {
+    const run = await readinessAt(await storeWorld(t, () => {}, { reconciled: false }));
+    assert.equal(shown(run.check('readiness')), 'FAIL readiness_report_dirty{store_start_incomplete}');
+    assert.match(run.output, /\nreadiness: FAIL readiness_report_dirty\{store_start_incomplete\} hint=run-start\n/);
+  });
+  const suspensions = {
+    'the producer entry limit': [[suspensionItem(), suspensionItem({ operationId: null, state: 'unavailable', acknowledged: false, problem: 'entry-limit' })], 'FAIL report_limit_exceeded'],
+    'an acknowledged suspension': [[suspensionItem()], 'FAIL operation_suspended{TEST-operation}'],
+    'an unacknowledged suspension': [[suspensionItem({ acknowledged: false })], 'FAIL operation_suspended{TEST-operation}'],
+    'an acknowledged resume': [[suspensionItem({ state: 'resumed' })], 'PASS'],
+    'an unacknowledged resume': [[suspensionItem({ state: 'resumed', acknowledged: false, problem: 'sync-failed' })], 'FAIL suspension_unavailable'],
+    'an unacknowledged resume with no problem': [[suspensionItem({ state: 'resumed', acknowledged: false })], 'FAIL suspension_unavailable'],
+    'a full lane': [[suspensionItem({ problem: 'lane-full' })], 'FAIL suspension_unavailable'],
+    'an unknown problem': [[suspensionItem({ problem: 'TEST-unknown' })], 'FAIL suspension_unavailable'],
+    'an unavailable lane': [[suspensionItem({ operationId: null, state: 'unavailable', acknowledged: false, problem: 'lane-unreadable' })], 'FAIL suspension_unavailable'],
+    'an unknown state': [[suspensionItem({ state: 'TEST-state' })], 'FAIL suspension_unavailable'],
+  };
+  for (const [name, [items, expected]] of Object.entries(suspensions)) {
+    await t.test(name, async (t) => {
+      const run = await doctorOverItems(await storeWorld(t), items);
+      assert.equal(shown(run.check('readiness')), expected);
+      if (expected !== 'PASS') assert.equal(doctorExitCode(run.passed), 1);
+      if (expected === 'FAIL report_limit_exceeded') assert.deepEqual(itemLines(run.output, 'suspension'), [], 'no partial rows');
+      assert.doesNotMatch(run.output, STORED_TEXT);
+    });
+  }
+  await t.test('real suspension records, suspended then resumed', async (t) => {
+    const world = await storeWorld(t);
+    const records = createOperationSuspensions({ dataDirectory: world.dataDirectory, now: () => RECORD_NOW_MS });
+    const { record } = await records.suspend({ operationId: 'TEST-operation-2', cause: 'writes_stopped', boundary: 'EB2' });
+    assert.equal(shown((await readinessAt(world)).check('readiness')), 'FAIL operation_suspended{TEST-operation-2}');
+    await records.resumeIfLatest({ operationId: 'TEST-operation-2', of: record.seq, retainedHash: 'a'.repeat(64) });
+    assert.equal(shown((await readinessAt(world)).check('readiness')), 'PASS');
+  });
+});
+
+test('each readiness helper and the suspension projection refuse a thirty-third rendered row and 65,537 projected bytes with report_limit_exceeded and no partial rows', async (t) => {
+  const limited = async (world, kind) => {
+    const run = await readinessAt(world);
+    assert.equal(shown(run.check('readiness')), 'FAIL report_limit_exceeded');
+    assert.equal(doctorExitCode(run.passed), 1);
+    assert.deepEqual(itemLines(run.output, kind), [], 'no partial rows');
+    assert.deepEqual(run.context.localReadinessCauses.filter((item) => item.kind === kind), []);
+  };
+  const compensating = (count) => (live) => { for (let index = 1; index <= count; index += 1) live.admit(storeJob(index), { state: 'compensating' }); };
+  await t.test('cleanup rows', async (t) => {
+    const full = await storeWorld(t, compensating(32));
+    assert.equal(readAdmissionCleanupReport(full.dataDirectory).causes.length, 32);
+    assert.equal(itemLines((await readinessAt(full)).output, 'cleanup').length, 32);
+    const over = await storeWorld(t, compensating(33));
+    assert.deepEqual(readAdmissionCleanupReport(over.dataDirectory), { status: 'report-limit', reason: null });
+    await limited(over, 'cleanup');
+  });
+  await t.test('cleanup bytes', async (t) => {
+    const fixed = JSON.stringify({ status: 'ok', cleanupPending: true, causes: [{ jobId: '', code: 'cleanup_compensating' }] }).length;
+    const report = async (length) => storeWorld(t, (live) => live.admit('x'.repeat(length), { state: 'compensating' }));
+    assert.equal(readAdmissionCleanupReport((await report(MAX_REPORT_BYTES - fixed)).dataDirectory).status, 'ok');
+    const over = await report(MAX_REPORT_BYTES - fixed + 1);
+    assert.equal(readAdmissionCleanupReport(over.dataDirectory).status, 'report-limit');
+    await limited(over, 'cleanup');
+  });
+  const allocations = (count) => (live) => { for (let index = 1; index <= count; index += 1) admittedAllocation(live, index); };
+  await t.test('capacity rows', async (t) => {
+    const full = await storeWorld(t, allocations(32));
+    assert.equal(readSellerCapacityReport(full.dataDirectory, { maxRecords: DEFAULT_MAX_RECORDS }).allocations.length, 32);
+    assert.equal(shown((await readinessAt(full)).check('readiness')), 'PASS');
+    const over = await storeWorld(t, allocations(33));
+    assert.deepEqual(readSellerCapacityReport(over.dataDirectory, { maxRecords: DEFAULT_MAX_RECORDS }), { status: 'report-limit', reason: null });
+    await limited(over, 'allocation');
+  });
+  await t.test('capacity bytes', async (t) => {
+    const fixed = JSON.stringify({ status: 'ok', used: 0, allotted: 0, accountingMismatch: false, reconciliation: { state: 'consistent', cause: null }, exhausted: [],
+      allocations: [{ jobId: '', ageMs: ADMISSION_AGE_MS }] }).length;
+    const report = async (length) => storeWorld(t, (live) => {
+      const jobId = 'x'.repeat(length);
+      live.admit(jobId);
+      live.db.prepare("INSERT INTO kit_allocations (jobId, allocationId, state, rev, record) VALUES (?, 'TEST-allocation', 'live', 1, ?)").run(jobId, JSON.stringify({ slots: {} }));
+    });
+    const read = (world) => { Date.now = () => RECORD_NOW_MS; try { return readSellerCapacityReport(world.dataDirectory, { maxRecords: DEFAULT_MAX_RECORDS }); } finally { Date.now = REAL_NOW; } };
+    assert.equal(read(await report(MAX_REPORT_BYTES - fixed)).status, 'ok');
+    const over = await report(MAX_REPORT_BYTES - fixed + 1);
+    assert.equal(read(over).status, 'report-limit');
+    await limited(over, 'allocation');
+  });
+  await t.test('suspension items', async (t) => {
+    const world = await storeWorld(t);
+    const items = (count) => Array.from({ length: count }, (_, index) => suspensionItem({ operationId: `TEST-operation-${index}` }));
+    const full = await doctorOverItems(world, items(32));
+    assert.equal(shown(full.check('readiness')), 'FAIL operation_suspended{TEST-operation-0}');
+    assert.equal(itemLines(full.output, 'suspension').length, 32);
+    const over = await doctorOverItems(world, items(33));
+    assert.equal(shown(over.check('readiness')), 'FAIL report_limit_exceeded');
+    assert.deepEqual(itemLines(over.output, 'suspension'), [], 'no partial rows');
+  });
+  await t.test('suspension bytes', async (t) => {
+    const world = await storeWorld(t);
+    const fixed = JSON.stringify([suspensionItem({ operationId: '' })]).length;
+    const at = await doctorOverItems(world, [suspensionItem({ operationId: 'x'.repeat(MAX_REPORT_BYTES - fixed) })]);
+    assert.equal(at.check('readiness').code, 'operation_suspended');
+    const over = await doctorOverItems(world, [suspensionItem({ operationId: 'x'.repeat(MAX_REPORT_BYTES - fixed + 1) })]);
+    assert.equal(shown(over.check('readiness')), 'FAIL report_limit_exceeded');
+    assert.deepEqual(itemLines(over.output, 'suspension'), [], 'no partial rows');
+  });
+});
+
+test('a missing store before start is not applicable; a missing store with a wire-journal accounting file is dirty; a present unreadable hot-journal, busy store or missing native binding fails without creating files or being called missing', async (t) => {
+  const unchanged = async (world, expected, run = () => readinessAt(world)) => {
+    const before = treeState(world.parent);
+    const result = await run();
+    assert.equal(shown(result.check('readiness')), expected);
+    assert.deepEqual(treeState(world.parent), before, 'nothing was created or changed');
+    return result;
+  };
+  const journal = (world, mode = 0o700) => { const path = join(world.dataDirectory, 'wire-journal'); mkdirSync(path); chmodSync(path, mode); return path; };
+  await t.test('a missing store', async (t) => {
+    assert.equal(doctorExitCode((await unchanged(await doctorWorld(t), 'NOT-APPLICABLE-YET store_not_initialized')).passed), 1, 'the other checks still decide the exit');
+  });
+  for (const name of ['k-TEST-nonce', 'o-TEST-operation']) {
+    await t.test(`a missing store with ${name} in the wire journal`, async (t) => {
+      const world = await doctorWorld(t);
+      writeFileSync(join(journal(world), name), '');
+      const run = await unchanged(world, 'FAIL readiness_report_dirty{journal_accounting_present}');
+      assert.equal(doctorExitCode(run.passed), 1);
+      assert.doesNotMatch(run.output, /TEST-nonce|TEST-operation/, 'no entry name is shown');
+    });
+  }
+  for (const [count, expected] of [[4096, 'NOT-APPLICABLE-YET store_not_initialized'], [4097, 'FAIL report_limit_exceeded']]) {
+    await t.test(`a missing store with ${count} other journal names`, async (t) => {
+      const world = await doctorWorld(t);
+      const path = journal(world);
+      for (let index = 0; index < count; index += 1) writeFileSync(join(path, `TEST-${index}`), '');
+      await unchanged(world, expected);
+    });
+  }
+  await t.test('a missing store with a symlinked wire journal', async (t) => {
+    const world = await doctorWorld(t);
+    mkdirSync(join(world.parent, 'journal'), { mode: 0o700 });
+    symlinkSync(join(world.parent, 'journal'), join(world.dataDirectory, 'wire-journal'));
+    await unchanged(world, 'FAIL readiness_report_unavailable');
+  });
+  await t.test('a missing store with a wire journal that is not private', async (t) => {
+    const world = await doctorWorld(t);
+    journal(world, 0o755);
+    await unchanged(world, 'FAIL readiness_report_unavailable');
+  });
+  await t.test('a store with a hot journal', async (t) => {
+    const world = await storeWorld(t, (live) => admittedAllocation(live, 1));
+    writeFileSync(`${world.store}-journal`, Buffer.alloc(4096, 0xd9), { mode: 0o600 });
+    const run = await unchanged(world, 'FAIL readiness_report_unavailable');
+    assert.equal(doctorExitCode(run.passed), 1);
+  });
+  await t.test('a store a running writer holds', async (t) => {
+    const world = await storeWorld(t, (live) => admittedAllocation(live, 1));
+    const writer = new Database(world.store);
+    t.after(() => writer.close());
+    writer.exec('BEGIN EXCLUSIVE');
+    try { await unchanged(world, 'FAIL readiness_report_unavailable'); } finally { writer.exec('ROLLBACK'); }
+  });
+  await t.test('a store that is not a regular file', async (t) => {
+    const world = await doctorWorld(t);
+    mkdirSync(join(world.dataDirectory, 'transport', 'transport.sqlite'), { recursive: true, mode: 0o700 });
+    chmodSync(join(world.dataDirectory, 'transport'), 0o700);
+    await unchanged(world, 'FAIL readiness_report_unavailable');
+  });
+  await t.test('a store without the native SQLite binding, through the CLI', async (t) => {
+    const world = await storeWorld(t, (live) => admittedAllocation(live, 1));
+    const imports = [`--require=${fileURLToPath(new URL('./helpers/doctor-no-sqlite-binding.cjs', import.meta.url))}`, `--import=${NODE_PRELOAD}`].join(' ');
+    const before = treeState(world.parent);
+    const child = spawnSync(process.execPath, [BIN, 'doctor', '--data-dir', world.dataDirectory], { encoding: 'utf8', env: { PATH: process.env.PATH, NODE_OPTIONS: imports } });
+    assert.equal(child.status, 1, child.stderr);
+    assert.match(child.stdout, /\nreadiness: FAIL readiness_report_unavailable\n/);
+    assert.deepEqual(treeState(world.parent), before);
+  });
+});
+
+test('doctor with a canonical http RPC root and the approved demos-testnet rpcChainIdentity passes the parser and hands the exact canonical endpoint to the doctor node owner', async (t) => {
+  const world = await doctorWorld(t, { rpcUrl: 'http://rpc.example.invalid/', rpcChainIdentity: CHAIN });
+  const node = doctorNode(), urls = [], answer = node.fetch;
+  node.fetch = (url, init) => { urls.push(String(url)); return answer(url, init); };
+  const run = await doctor(world, { node });
+  assert.equal(shown(run.check('config')), 'PASS');
+  assert.equal(shown(run.check('node-pin')), 'PASS tp1_pin_ok');
+  assert.deepEqual([...new Set(urls)], ['http://rpc.example.invalid/']);
+});
+
+test('doctor with a canonical http RPC root and a missing or other rpcChainIdentity refuses seller_config_invalid{rpcUrl} before any owner or network access', async (t) => {
+  for (const patch of [{}, { rpcChainIdentity: 'd'.repeat(64) }]) {
+    const expected = 'FAIL seller_config_invalid{rpcUrl}';
+    const world = await doctorWorld(t, { rpcUrl: 'http://rpc.example.invalid/', ...patch });
+    const node = doctorNode();
+    const run = await doctor(world, { node });
+    assert.equal(shown(run.check('config')), expected);
+    assert.deepEqual(NODE_CHECKS.map((name) => shown(run.check(name))), NODE_CHECKS.map(() => 'NOT-RUN config_unavailable'));
+    assert.deepEqual(node.calls, [], 'no node owner read');
+    assert.deepEqual(run.trapped, [], 'no connection');
+  }
+});
+
+test('doctor and live capacityReport agree on used and allotted at one clock across retention and open-slot changes, and source assertions pin shared retention, cleanup and slot wiring', async (t) => {
+  const world = await doctorWorld(t);
+  const clock = { now: RECORD_NOW_MS };
+  const live = openLiveStore(world.dataDirectory, { clock, maxRecords: DEFAULT_MAX_RECORDS });
+  t.after(() => live.close());
+  live.admit(storeJob(1));
+  const held = live.allocate(storeJob(1));
+  live.charge(storeJob(1), PATHS.proposals, 3, { allocationId: held.allocationId });
+  live.charge(storeJob(2), PATHS.proposals, 2, { state: 'refused' });
+  const agreed = () => {
+    const { used, allotted } = live.capacity.capacityReport();
+    Date.now = () => clock.now;
+    let report;
+    try { report = readSellerCapacityReport(world.dataDirectory, { maxRecords: DEFAULT_MAX_RECORDS }); } finally { Date.now = REAL_NOW; }
+    assert.deepEqual({ used: report.used, allotted: report.allotted }, { used, allotted });
+    return { used, allotted };
+  };
+  const first = agreed();
+  assert.deepEqual(first, { used: 5, allotted: 68 - 3 });
+  clock.now += 60_001;
+  const expired = agreed();
+  assert.ok(expired.used < first.used, 'the expired refused and repeat rows stopped counting');
+  live.admit(storeJob(3));
+  live.allocate(storeJob(3));
+  const opened = agreed();
+  assert.equal(opened.allotted, expired.allotted + 68, 'the new allocation opened its slots');
+
+  for (const [maxRecords, expected] of [[opened.used + opened.allotted, 'PASS'], [opened.used + opened.allotted - 1, 'FAIL capacity_accounting_mismatch']]) {
+    writeFileSync(join(world.dataDirectory, 'seller.json'), JSON.stringify({ ...world.config, maxRecords }));
+    const run = await doctor(world, { nowMs: clock.now });
+    assert.equal(shown(run.check('readiness')), expected, `parsed maxRecords ${maxRecords}`);
+    assert.deepEqual({ used: run.check('readiness').evidence.used, allotted: run.check('readiness').evidence.allotted }, opened);
+  }
+
+  const cleanupCases = { 'plain intent': [{ state: 'intent', cleanup: { holdCall: 'none' } }, false], compensating: [{ state: 'compensating' }, true],
+    'pending release': [{ state: 'settled', cleanup: { releasePending: true } }, true], 'pending policy call': [{ state: 'intent', cleanup: { holdCall: 'pending' } }, true],
+    'recorded cause': [{ cleanup: { cause: { code: 'TEST-code' } } }, true] };
+  for (const [name, [row, pending]] of Object.entries(cleanupCases)) {
+    live.admit(storeJob(9), row);
+    assert.equal(live.admission.cleanupPending(), pending, name);
+    assert.equal(readAdmissionCleanupReport(world.dataDirectory).cleanupPending, pending, name);
+    live.db.prepare('DELETE FROM kit_context_admissions WHERE jobId = ?').run(storeJob(9));
+  }
+
+  const source = (file) => readFileSync(join(PACKAGE_DIRECTORY, 'src', file), 'utf8');
+  const auth = source('dacs/seller-transport-auth.mjs');
+  assert.match(auth, /\nexport function retainedReservationRead\(\{ nonceWindowMs, nowMs \}\)/);
+  assert.match(auth, /const retainedReservationCount = \(time\) => \{\n\s+const \{ where, cutoff \} = retainedReservationRead\(\{ nonceWindowMs, nowMs: time \}\);/);
+  assert.equal(auth.split("state <> 'reserving'").length, 2, 'one copy of the retention rule');
+  const admission = source('dacs/seller-admission-transaction.mjs');
+  assert.match(admission, /\nexport const admissionCleanupRead = \(\) => /);
+  assert.match(admission, /function cleanupPending\(\) \{\n\s+return db\.prepare\(`[^`]*WHERE \$\{admissionCleanupRead\(\)\}`\)/);
+  assert.equal(admission.split("state = 'compensating' OR").length, 2, 'one copy of the cleanup rule');
+  const capacity = source('dacs/seller-purchase-capacity.mjs');
+  assert.match(capacity, /\nexport const SLOT_UNITS = 17;/);
+  assert.match(capacity, /\nexport const unspent = \(slot\) => /);
+  assert.match(capacity, /function totals\(\) \{\n[^\n]*\n[^\n]*unspent\(slot\)/);
+  assert.equal(capacity.split('SLOT_UNITS = ').length, 2, 'one slot size');
+  const host = source('host.mjs');
+  assert.match(host, /\nimport \{ JOURNAL_ACCOUNTING_FILE \} from '\.\/dacs\/journal-accounting-file\.mjs';/);
+  assert.match(host, /JOURNAL_ACCOUNTING_FILE\.test\(entry\.name\)/);
+  assert.equal(host.includes('/^[ko]-/'), false, 'no second copy of the journal name rule');
+  const reports = source('cli/doctor-reports.mjs');
+  for (const name of ['retainedReservationRead', 'admissionCleanupRead', 'SLOT_UNITS', 'unspent', 'JOURNAL_ACCOUNTING_FILE']) assert.match(reports, new RegExp(`\\b${name}\\b[^\\n]*\\n[\\s\\S]*\\b${name}\\(?`), `doctor reports use ${name}`);
 });

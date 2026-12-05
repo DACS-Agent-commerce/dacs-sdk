@@ -1,6 +1,7 @@
 // `dacs-seller doctor`: the read-only preflight. It runs its checks in a fixed order, prints one bounded line for each and says
-// whether every applicable check passed. It signs nothing, takes no state lock, opens no store and creates no file: the seller key
-// is loaded only to derive its claim and then cleared, the node is only read, and the TLS files are only parsed.
+// whether every applicable check passed. It signs nothing, takes no state lock, opens no store for writing and creates no file: the
+// seller key is loaded only to derive its claim and then cleared, the node is only read, the TLS files are only parsed, and the
+// transport store and suspension records are only read.
 import { X509Certificate, createPrivateKey } from 'node:crypto';
 import { constants } from 'node:fs';
 import { open } from 'node:fs/promises';
@@ -8,6 +9,7 @@ import { join } from 'node:path';
 import { TP1_APPROVED_IDENTITY_RECORD, bindTp1Profile } from '@kynesyslabs/dacs/wire';
 import { createQualificationObserverSource } from '@kynesyslabs/dacs-client/node-wallet';
 import { addressForClaim, claimForAddress } from '../dacs/demos-claims.mjs';
+import { suspensionState } from '../dacs/operation-suspension.mjs';
 import { createVerifiedDeploymentEvidenceReader, readPackagedDeploymentRecord, readQualificationObservation } from '../devnet-demo/deployment-qualification.mjs';
 import { openDoctorNode, readSellerBalance } from '../devnet-demo/doctor-node.mjs';
 import { SELLER_POLICY_DEFAULTS } from '../devnet-demo/operator-approval.mjs';
@@ -19,6 +21,7 @@ import { SellerKeyError, loadKeyFile, parseSellerKeyRecord } from '../seller-key
 import { runtimeSupported } from '../seller-runtime.mjs';
 import { SELLER_CONFIG_FILE, SELLER_KEY_FILE, SellerConfigError, assertConfigBindsDirectory, assertSellerConfigComplete, parseSellerConfig,
   sellerEnrollmentTrustPin, sellerReceiptFeeCeilings } from './config.mjs';
+import { MAX_REPORT_BYTES, MAX_REPORT_ROWS, readAdmissionCleanupReport, readSellerCapacityReport } from './doctor-reports.mjs';
 import { readConfigBytes } from './init.mjs';
 
 /** Days before a certificate's end at which doctor fails it as near expiry: 30 days left fails, 31 passes. */
@@ -37,7 +40,8 @@ const ENCRYPTED_KEY_MARKERS = ['ENCRYPTED PRIVATE KEY', 'Proc-Type: 4,ENCRYPTED'
 const CANONICAL_DECIMAL = /^(?:0|[1-9][0-9]*)$/;
 const NODE_CHECKS = ['node-pin', 'node-qualification', 'balance'];
 const RUNNING_CHECKS = ['served-certificate', 'signed-discovery'];
-const CHECK_ORDER = ['config', 'data-directory', 'seller-key', 'operation-guard', 'kill', 'runtime', ...NODE_CHECKS, 'tls', ...RUNNING_CHECKS];
+const READINESS = 'readiness';
+const CHECK_ORDER = ['config', 'data-directory', 'seller-key', 'operation-guard', 'kill', 'runtime', ...NODE_CHECKS, 'tls', READINESS, ...RUNNING_CHECKS];
 // The closed details a seller key refusal may show, by code; any other refusal is seller_key_unavailable with no detail.
 const KEY_DETAILS = Object.freeze({
   seller_key_unavailable: ['secret-file-path-invalid', 'secret-file-unavailable', 'secret-file-symlink', 'secret-file-not-regular', 'secret-empty', 'secret-too-large',
@@ -78,6 +82,9 @@ async function checkConfig(dataDirectory) {
   return { result: passed('config'), config, mismatch: false };
 }
 
+// The first MAX_DETAIL_LENGTH characters of `value`, each one outside visible ASCII shown as `?`, so it cannot add a line to the report.
+const visibleText = (value) => value.slice(0, MAX_DETAIL_LENGTH).replace(/[^\x21-\x7e]/g, '?');
+
 // The fields `start` and `listing publish` need set: every operator field, the enrollment attestation key and both receipt fee
 // ceilings. Every unset field is named in one seller_config_incomplete refusal.
 function assertStartFieldsSet(config) {
@@ -91,9 +98,9 @@ function assertStartFieldsSet(config) {
   if (unset.length > 0) throw new SellerConfigError('seller_config_incomplete', unset.join(','));
 }
 
-// A refusal's field can name a key seller.json supplied, so only its first MAX_DETAIL_LENGTH visible ASCII characters are shown.
+// A refusal's field can name a key seller.json supplied, so it is shown only as visible text.
 function configFailure(error) {
-  if (error instanceof SellerConfigError) return failed('config', error.code, error.field.slice(0, MAX_DETAIL_LENGTH).replace(/[^\x21-\x7e]/g, '?'));
+  if (error instanceof SellerConfigError) return failed('config', error.code, visibleText(error.field));
   return failed('config', 'seller_config_unavailable', FILESYSTEM_CODES.includes(error?.cause?.code) ? error.cause.code : 'filesystem-error');
 }
 
@@ -280,15 +287,74 @@ async function nodeAndTlsChecks(config, sellerClaim) {
   }
 }
 
+// One suspension item as check 12 shows it: no stored cause, and each string only as visible text.
+const suspensionItem = ({ operationId, state, acknowledged, problem }) => Object.freeze({ kind: 'suspension',
+  operationId: typeof operationId === 'string' ? visibleText(operationId) : 'none', state: visibleText(String(state)), acknowledged: acknowledged === true,
+  problem: problem === null ? 'none' : visibleText(String(problem)) });
+
+// The suspension items check 12 reads: a resume read back whole is clean and not shown. Past MAX_REPORT_ROWS shown items, MAX_REPORT_BYTES
+// or the producer's entry limit is `limit`; a problem, an unacknowledged resume or an unknown state is `unavailable`.
+function projectSuspensions(items) {
+  if (!Array.isArray(items)) return { limit: false, unavailable: true, suspended: [], shown: [] };
+  const shown = items.filter((item) => !(item.state === 'resumed' && item.acknowledged === true && item.problem === null));
+  const limit = shown.length > MAX_REPORT_ROWS || shown.some((item) => item.problem === 'entry-limit') || Buffer.byteLength(JSON.stringify(shown)) > MAX_REPORT_BYTES;
+  const suspended = shown.filter((item) => item.state === 'suspended' && item.problem === null);
+  return { limit, unavailable: suspended.length < shown.length, suspended: suspended.map(suspensionItem), shown: limit ? [] : shown.map(suspensionItem) };
+}
+
+// The rows a report in status `ok` shows beside the verdict; a report in any other status shows none.
+function reportItems(cleanup, capacity) {
+  const items = cleanup.status === 'ok' ? cleanup.causes.map((row) => ({ kind: 'cleanup', ...row })) : [];
+  if (capacity.status !== 'ok') return items;
+  const { reconciliation } = capacity;
+  if (reconciliation.state === 'mismatch') items.push({ kind: 'reconciliation', code: reconciliation.cause.code, status: reconciliation.cause.status ?? 'none' });
+  return [...items, ...capacity.exhausted.map((row) => ({ kind: 'exhausted', ...row })), ...capacity.allocations.map((row) => ({ kind: 'allocation', ...row }))];
+}
+
+// Check 12's verdict as [status, code, detail]: the first matching hold wins, so a report that could not be read whole is never a pass.
+function readinessVerdict(cleanup, capacity, suspensions) {
+  const reports = [cleanup, capacity], statuses = new Set(reports.map(({ status }) => status));
+  if (statuses.has('report-limit') || suspensions.limit) return ['FAIL', 'report_limit_exceeded'];
+  const dirty = reports.find(({ status }) => status === 'dirty');
+  if (dirty !== undefined) return ['FAIL', 'readiness_report_dirty', dirty.reason];
+  if ([...statuses].some((status) => status !== 'ok' && status !== 'missing')) return ['FAIL', 'readiness_report_unavailable'];
+  if (statuses.size > 1) return ['FAIL', 'readiness_report_dirty', 'store_changed_during_read'];
+  if (suspensions.unavailable) return ['FAIL', 'suspension_unavailable'];
+  if (suspensions.suspended.length > 0) return ['FAIL', 'operation_suspended', suspensions.suspended[0].operationId];
+  if (cleanup.status === 'missing') return ['NOT-APPLICABLE-YET', 'store_not_initialized'];
+  if (cleanup.cleanupPending) return ['FAIL', 'kit_admission_cleanup_pending', cleanup.causes[0].code];
+  if (capacity.reconciliation.state === 'mismatch') return ['FAIL', 'kit_journal_accounting_mismatch', capacity.reconciliation.cause.code];
+  if (capacity.accountingMismatch) return ['FAIL', 'capacity_accounting_mismatch'];
+  return capacity.exhausted.length > 0 ? ['FAIL', 'peer_store_capacity'] : ['PASS'];
+}
+
+// Check 12: the transport store's cleanup and capacity reports and the suspension records, all read only. Returns { result, causes }:
+// `causes` the frozen rows shown under the result, which are also its `item` evidence.
+async function checkReadiness(dataDirectory, config) {
+  const cleanup = readAdmissionCleanupReport(dataDirectory);
+  const capacity = readSellerCapacityReport(dataDirectory, { maxRecords: config.maxRecords });
+  const suspensions = projectSuspensions(await suspensionState(dataDirectory).catch(() => null));
+  const causes = Object.freeze([...reportItems(cleanup, capacity).map((item) => Object.freeze(item)), ...suspensions.shown]);
+  const [status, code, detail] = readinessVerdict(cleanup, capacity, suspensions);
+  const evidence = { ...(capacity.status === 'ok' ? { used: capacity.used, allotted: capacity.allotted } : {}),
+    ...(capacity.reason === 'store_start_incomplete' ? { hint: 'run-start' } : {}), ...(causes.length > 0 ? { item: causes } : {}) };
+  return { result: result(READINESS, status, code, detail, Object.keys(evidence).length > 0 ? evidence : undefined), causes };
+}
+
 /**
- * Writes one line per check to `stdout`, `<name>: <STATUS>[ <code>][{<detail>}][ <key>=<value>…]`, then `doctor: passed` or
- * `doctor: failed`, in one write. Returns true when every check is PASS or NOT-APPLICABLE-YET; FAIL, NOT-RUN and any other status
- * make it false. Only the checks' fixed codes and bounded values are written.
+ * Writes one line per check to `stdout`, `<name>: <STATUS>[ <code>][{<detail>}][ <key>=<value>…]`, each entry of an array in its
+ * evidence on a line of its own below it, `  <key>:[ <field>=<value>…]`, then `doctor: passed` or `doctor: failed`, in one write.
+ * Returns true when every check is PASS or NOT-APPLICABLE-YET; FAIL, NOT-RUN and any other status make it false. Only the checks'
+ * fixed codes and bounded values are written.
  */
 export function renderDoctorReport(checks, stdout) {
   const allPassed = checks.every(({ status }) => status === 'PASS' || status === 'NOT-APPLICABLE-YET');
-  const line = ({ name, status, code, detail, evidence }) => `${name}: ${[status, code].filter(Boolean).join(' ')}${detail === undefined ? '' : `{${detail}}`}`
-    + `${Object.entries(evidence ?? {}).map(([key, value]) => ` ${key}=${value}`).join('')}\n`;
+  const pairs = (entries) => entries.map(([key, value]) => ` ${key}=${value}`).join('');
+  const line = ({ name, status, code, detail, evidence }) => {
+    const entries = Object.entries(evidence ?? {}), lists = entries.filter(([, value]) => Array.isArray(value));
+    return `${name}: ${[status, code].filter(Boolean).join(' ')}${detail === undefined ? '' : `{${detail}}`}${pairs(entries.filter(([, value]) => !Array.isArray(value)))}\n`
+      + lists.flatMap(([key, items]) => items.map((item) => `  ${key}:${pairs(Object.entries(item))}\n`)).join('');
+  };
   stdout.write(`${checks.map(line).join('')}doctor: ${allPassed ? 'passed' : 'failed'}\n`);
   return allPassed;
 }
@@ -300,29 +366,36 @@ export function doctorExitCode(passed) {
 
 /**
  * Runs the preflight checks for `dataDirectory` in order (config, data directory, seller key, operation guard, KILL, runtime,
- * node pin, node qualification, balance, local TLS, then the checks only a running seller answers), renders them once to
- * `stdout` and resolves `{ passed, context }`. `context` is `{ config, sellerClaim, binding, local, checks }`: the parsed config,
- * the derived seller claim, the TP-1 binding and the connection it was made on (null unless the pin passed; the connection is
- * closed by then) and the frozen results. `identity` is the wallet identity seam. A failed check never throws.
+ * node pin, node qualification, balance, local TLS, readiness, then the checks only a running seller answers), renders them once to
+ * `stdout` and resolves `{ passed, context }`. `context` is `{ config, sellerClaim, binding, local, checks, localReadinessCauses }`:
+ * the parsed config, the derived seller claim, the TP-1 binding and the connection it was made on (null unless the pin passed; the
+ * connection is closed by then), the frozen results and the frozen rows the readiness check shows. `identity` is the wallet identity
+ * seam. A failed check never throws.
  */
 export async function runDoctor({ dataDirectory, stdout, identity }) {
   const configured = await checkConfig(dataDirectory);
-  const context = { config: configured.config, sellerClaim: null, binding: null, local: null, checks: [configured.result] };
+  const context = { config: configured.config, sellerClaim: null, binding: null, local: null, checks: [configured.result], localReadinessCauses: Object.freeze([]) };
   if (configured.mismatch) {
     context.checks.push(...CHECK_ORDER.slice(1).map((name) => notRun(name, 'config_directory_mismatch')));
   } else {
     const key = await checkSellerKey(dataDirectory, identity);
+    const privateDirectory = isPrivateDirectory(dataDirectory);
     context.sellerClaim = key.sellerClaim;
-    context.checks.push(isPrivateDirectory(dataDirectory) ? passed('data-directory') : failed('data-directory', 'data_directory_unsafe'), key.result,
+    context.checks.push(privateDirectory ? passed('data-directory') : failed('data-directory', 'data_directory_unsafe'), key.result,
       kitOperationAdmitted() ? passed('operation-guard') : failed('operation-guard', 'kit_operation_guard_off'), checkKill(dataDirectory), checkRuntime());
     if (context.config === null) {
-      context.checks.push(...[...NODE_CHECKS, 'tls'].map((name) => notRun(name, 'config_unavailable')));
-    } else if (key.sellerClaim === null) {
-      context.checks.push(...NODE_CHECKS.map((name) => notRun(name, 'seller_key_unavailable')), await checkLocalTls(context.config, Date.now()));
+      context.checks.push(...[...NODE_CHECKS, 'tls', READINESS].map((name) => notRun(name, 'config_unavailable')));
     } else {
-      const reached = await nodeAndTlsChecks(context.config, key.sellerClaim);
-      Object.assign(context, { binding: reached.binding, local: reached.local });
-      context.checks.push(...reached.checks);
+      if (key.sellerClaim === null) {
+        context.checks.push(...NODE_CHECKS.map((name) => notRun(name, 'seller_key_unavailable')), await checkLocalTls(context.config, Date.now()));
+      } else {
+        const reached = await nodeAndTlsChecks(context.config, key.sellerClaim);
+        Object.assign(context, { binding: reached.binding, local: reached.local });
+        context.checks.push(...reached.checks);
+      }
+      const readiness = privateDirectory ? await checkReadiness(dataDirectory, context.config) : { result: notRun(READINESS, 'data_directory_unsafe'), causes: context.localReadinessCauses };
+      context.localReadinessCauses = readiness.causes;
+      context.checks.push(readiness.result);
     }
     context.checks.push(...RUNNING_CHECKS.map((name) => notYet(name, 'running_check')));
   }
