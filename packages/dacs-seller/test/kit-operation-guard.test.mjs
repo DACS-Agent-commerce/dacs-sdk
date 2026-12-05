@@ -46,6 +46,7 @@ const SEPARATELY_PROBED_GUARD_ENTRIES = ['complete', 'terminalSession', 'sellerW
 const GUARD_SITES = {
   'src/host.mjs': ['startSellerHost'],
   'src/cli/listing-publish.mjs': ['runListingPublish'],
+  'src/cli/directory-hint.mjs': ['postDirectoryHint'],
   'src/cli/seller-enrollment-source.mjs': ['createSellerEnrollmentSource'],
   'src/cli/seller-composition.mjs': ['createSellerCapabilityFactory'],
   'src/cli/start.mjs': ['runStart'],
@@ -154,6 +155,7 @@ test('while the guard is off, every directly reachable effect entry under ./src/
   assert.deepEqual(Object.keys(answer.refused).sort(), [...new Set(Object.values(GUARD_SITES).flat())].filter((entry) => !SEPARATELY_PROBED_GUARD_ENTRIES.includes(entry)).sort(), 'every guarded entry was reached');
   for (const [entry, refusal] of Object.entries(answer.refused)) assert.deepEqual({ name: refusal?.name, code: refusal?.code, entry: refusal?.entry }, { name: 'KitOperationGuardError', code: GUARD_CODE, entry }, entry);
   assert.deepEqual(answer.effects, { signs: 0, sends: 0 });
+  assert.deepEqual(answer.directoryHintNetwork, { lookups: 0, connects: 0, requests: 0 }, 'the refused Directory hint looked up, connected and requested nothing');
   assert.equal(answer.readable.anchorIntentKept, false, 'the refused durable-state anchor kept no intent');
   assert.equal(answer.refusedWithoutInput.anchor?.code, GUARD_CODE, 'the durable-state anchor refuses with no request too');
   assert.equal(answer.signsBeforeStore, 0, 'the entries refused before the store opened signed nothing');
