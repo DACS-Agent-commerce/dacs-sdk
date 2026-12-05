@@ -70,6 +70,7 @@ import { createPlannedAgreementReader } from '../../src/dacs/seller-planned-agre
 import { createPurchaseCapacity } from '../../src/dacs/seller-purchase-capacity.mjs';
 import { createLiveAttemptGate, createReservationAccounting } from '../../src/dacs/seller-reservation-accounting.mjs';
 import { createSellerTransportStore, sellerStoreInternals } from '../../src/dacs/seller-transport-auth.mjs';
+import { sellerCapabilityStore } from '../../src/dacs/seller-delegated-capabilities.mjs';
 import { copyDelegatedKey, openDelegatedCustody, sellerDelegatedKeyInternals, sellerDelegatedKeyProbe, sellerSessionStore } from '../../src/dacs/seller-delegated-keys.mjs';
 import { openWireRequest, wireAuthenticator } from '../../src/dacs/seller-wire-requests.mjs';
 import { createOperatorBuyerAccess } from '../../src/devnet-demo/buyer-access.mjs';
@@ -221,6 +222,7 @@ export function capabilityBuilders(t) {
       return sellerDelegatedKeyInternals(store, delegatedCustody(store).hostLease);
     }],
     ['src/dacs/seller-delegated-keys.mjs#sellerSessionStore', () => sellerSessionStore(delegatedCustody().internals)],
+    ['src/dacs/seller-delegated-capabilities.mjs#sellerCapabilityStore', () => sellerCapabilityStore(delegatedCustody().internals)],
     ['src/dacs/seller-delegated-keys.mjs#copyDelegatedKey', () => copyDelegatedKey({ encryptionKey: new Uint8Array(32) })],
     ['src/dacs/seller-delegated-keys.mjs#sellerDelegatedKeyProbe', () => sellerDelegatedKeyProbe({})],
     ['src/dacs/seller-purchase-capacity.mjs#createPurchaseCapacity', () => {
