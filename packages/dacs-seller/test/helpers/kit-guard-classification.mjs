@@ -323,8 +323,10 @@ export const RETURNED_CLASSIFICATION = Object.freeze({
   // The session store writes only its own rows; the challenge ledger's guarded issue runs its bootstrap callback.
   'src/dacs/seller-delegated-keys.mjs#sellerSessionStore': { role: [], effect: {}, pure: ['bootstrapAnswerOnIssue', 'completeAnswerRow', 'consumeChallengeUse',
     'delegatedDigest', 'delegationDigest', 'readAnswerRow', 'readFrozenBegin', 'reservePreCapability', 'stageBeginAnswer', 'stageRefusalAnswer'] },
-  // The begin route signs its staged answer only through the read-only role (completeSessionAnswer).
-  'src/dacs/seller-delegated-sessions.mjs#createDelegatedSessionRoutes': { role: ['handlers./dacs/v1/sessions/begin'], effect: {}, pure: [] },
+  // Each session route signs its staged answer only through the read-only role (completeSessionAnswer); bootstrap also signs its
+  // internal challenge through the custody's guarded signer.
+  'src/dacs/seller-delegated-sessions.mjs#createDelegatedSessionRoutes': { role: ['handlers./dacs/v1/sessions/begin', 'handlers./dacs/v1/sessions/bootstrap',
+    'handlers./dacs/v1/sessions/identity'], effect: {}, pure: [] },
   // The capability store writes only its own rows and the session generation; it signs nothing.
   'src/dacs/seller-delegated-capabilities.mjs#sellerCapabilityStore': { role: [], effect: {}, pure: ['bindDelegatedAgreement', 'mintCapability', 'readBootstrapDelegation',
     'readIdentityPresentation', 'requireDelegatedCapability'] },

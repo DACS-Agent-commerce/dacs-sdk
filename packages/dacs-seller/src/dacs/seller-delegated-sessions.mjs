@@ -104,10 +104,10 @@ function proofAuthentic({ requestId, scope, buyerProof }) {
 const sessionRequest = (path, requestId, bodyHash, identity = {}) => ({ requestId, method: 'POST', path, route: path, bodyHash, wireBodyHash: null,
   jobId: null, buyer: null, seller: null, listingPin: null, contextScopeHash: null, agreementHash: null, nonce: null, expiresAt: null, generation: null, ...identity });
 
-// A bootstrap or identity body with exactly the members of `form`, a valid request ID, sent as its own canonical bytes; otherwise
-// 409 peer_body_invalid.
+// A bootstrap or identity body with exactly the members of `form`, sent as its own canonical bytes; otherwise 409 peer_body_invalid.
+// A request ID that is a string but not a valid ID is refused by the session store's reservation, as it is for begin.
 function admitRouteBody(rawBody, body, { strings, records }) {
-  if (!exactKeys(body, [...strings, ...records]) || !isCanonicalBody(rawBody, body) || !isRequestId(body.requestId)
+  if (!exactKeys(body, [...strings, ...records]) || !isCanonicalBody(rawBody, body)
     || strings.some((key) => typeof body[key] !== 'string') || records.some((key) => !isPlainObject(body[key]))) refuseUnsigned('peer_body_invalid', 409);
 }
 

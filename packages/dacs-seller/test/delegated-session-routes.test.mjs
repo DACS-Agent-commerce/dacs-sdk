@@ -880,6 +880,27 @@ test('admitted bootstrap and identity refusals are stored before they are signed
   await unstaged('stopped host', BOOTSTRAP_PATH, bootstrapBody(closed, { requestId: 'TEST-stopped' }), 503, 'seller_stopped');
 });
 
+test('a bootstrap refusal whose begin hold was released after the frozen begin was read stages nothing and signs nothing', async (t) => {
+  const w = await started(t);
+  const s = await session(w, 1, { scope: { expiresAt: w.clock.time + 5000 }, lifetimeMs: HOUR_MS });
+  // While the bootstrap waits in its challenge, the clock passes the begin scope's expiry and a second begin for the job, under a new
+  // ID, releases the hold.
+  w.faults.before.challengeOnWire = once(async () => {
+    w.clock.time = s.begin.scope.expiresAt;
+    const second = w.body({ requestId: 'TEST-begin-1b', jobId: s.jobId });
+    assert.equal((await w.post(second)).status, 409);
+    assert.equal(w.rows().find((row) => row.requestId === 'TEST-begin-1').job_hold, 0, 'the second begin released the hold');
+    throw new SellerTransportError('peer_context_mismatch', 409);
+  });
+  const body = bootstrapBody(s);
+  w.clear();
+  // The refusal is not staged: the held begin it names is gone, so the buyer gets an unsigned answer and the row stays reserved.
+  assertUnsigned(await postBootstrap(w, body), 408, 'seller_session_expired');
+  assert.equal(w.row(body.requestId).state, 'reserved', 'the bootstrap row was left reserved');
+  assert.deepEqual(counts(w, 'completeAnswerRow', 'signer'), [0, 0], 'nothing was completed or signed');
+  assert.deepEqual(nonces(w), [], 'no nonce was issued');
+});
+
 test('the wallet delegation is verified once at bootstrap, with the exact bytes and the host\'s own scope', async (t) => {
   const w = await started(t);
   const s = await bootstrapped(w);
@@ -1032,7 +1053,6 @@ test('bootstrap and identity refuse malformed bodies before any row is reserved'
     [`a ${record} that is not a record`, { ...body, [record]: 'TEST' }],
     ['an extra scope key', { ...body, scope: { ...body.scope, extra: 'TEST' } }],
     ['an extra delegation key', { ...body, delegation: { ...body.delegation, extra: 'TEST' } }],
-    ['a request ID with a space', { ...body, requestId: 'TEST id' }],
   ];
   const corrected = [[BOOTSTRAP_PATH, bootstrapBody(s, { requestId: 'TEST-malformed-bootstrap' }), 'delegation'],
     [IDENTITY_PATH, identityBody(w, s, { requestId: 'TEST-malformed-identity' }), 'buyerIdentityBundle']];
@@ -1044,6 +1064,11 @@ test('bootstrap and identity refuse malformed bodies before any row is reserved'
       assert.equal(w.row(body.requestId), null, leg);
       assert.deepEqual(counts(w, 'challengeOnWire', 'mintCapability', 'completeAnswerRow', 'signer'), [0, 0, 0, 0], leg);
     }
+    // A request ID that is not a valid ID is the session store's refusal of the reservation, as it is for begin.
+    w.clear();
+    assertUnsigned(await w.post({ ...body, requestId: 'TEST id' }, { path }), 400, 'seller_session_request_invalid');
+    assert.equal(w.row('TEST id'), null);
+    assert.deepEqual(counts(w, 'challengeOnWire', 'mintCapability', 'completeAnswerRow', 'signer'), [0, 0, 0, 0], 'a request ID with a space');
     assert.equal((await w.post(body, { path })).status, 200, `the corrected ${path} body succeeds under the same ID`);
   }
 });
