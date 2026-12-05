@@ -86,6 +86,7 @@ import { createInMemoryPartyVetStore, openPartyVetStore } from '../../src/devnet
 import { createPassiveListingReader } from '../../src/devnet-demo/passive-listing-reader.mjs';
 import { createListingHistoryScanner } from '../../src/cli/listing-history-scan.mjs';
 import { buildSessionCapabilities } from '../../src/cli/testnet-capabilities.mjs';
+import { createTestnetAdmission } from '../../src/cli/testnet-admission.mjs';
 import { openVerifiedEnrollmentReader } from '../../src/devnet-demo/seller-enrollment-reader.mjs';
 import { createSellerEnrollmentSource } from '../../src/cli/seller-enrollment-source.mjs';
 import { parseSellerConfig } from '../../src/cli/config.mjs';
@@ -138,6 +139,10 @@ export function capabilityBuilders(t) {
     ['src/devnet-demo/passive-listing-reader.mjs#createPassiveListingReader', () => onClose(createPassiveListingReader({ endpoint: 'https://rpc.example.invalid/', fetchImpl: never('a fetch') }))],
     ['src/cli/listing-history-scan.mjs#createListingHistoryScanner', () => createListingHistoryScanner({ endpoint: 'https://rpc.example.invalid/' })],
     ['src/cli/testnet-capabilities.mjs#buildSessionCapabilities', async () => buildSessionCapabilities((await sessionCapabilityInputs(t, startCliFixtureNode(t))).inputs)],
+    ['src/cli/testnet-admission.mjs#createTestnetAdmission', () => createTestnetAdmission({ sessionAdmission: Object.fromEntries(['admit', 'resolveVetRecord',
+      'readVetAnchorReceipt', 'verifyVetAnchorReceipt', 'readRevocationSurfaces', 'readRevocationMarker'].map((name) => [name, never(name)])),
+    chainIdentity: TP1_APPROVED_IDENTITY_RECORD.chainIdentity, observeIdentity: never('observeIdentity'), reader: null, logicalAddress: null,
+    listing: fixtureListing(seller, { now: 0 }), reference: null, signedProjection: null, endpoint: 'https://rpc.example.invalid/', stdout: null, now: never('now') })],
     ['src/devnet-demo/listing.mjs#createDevnetDemoListingPublisher', () => createDevnetDemoListingPublisher({ anchor: { publish: async () => {}, read: async () => {}, verifyReceipt: async () => {} },
       sign: signer.sign, scanOwnListings: async () => ({ status: 'ok', anchors: [] }), loadRailResolution: async () => null, runCreate: testRunCreate().runCreate })],
     ['src/devnet-demo/create-pass.mjs#createSellerCreatePass', () => testRunCreate()],
