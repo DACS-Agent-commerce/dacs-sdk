@@ -180,8 +180,9 @@ export function parseSellerConfig(bytes) {
   absolutePath(config.keyPath, 'keyPath');
   requireValue(config.keyPath === join(config.dataDirectory, SELLER_KEY_FILE), 'keyPath');
   // An https root; an http root only when seller.json pins the approved testnet chain identity, whose public nodes serve plain http.
-  if (Object.hasOwn(config, 'rpcChainIdentity')) requireValue(config.rpcChainIdentity === TP1_APPROVED_IDENTITY_RECORD.chainIdentity, 'rpcChainIdentity');
+  // The root is judged first, so an http root under another pin is refused as the rpcUrl.
   if (config.rpcUrl !== null) config.rpcUrl = nodeRoot(config.rpcUrl, config.rpcChainIdentity);
+  if (Object.hasOwn(config, 'rpcChainIdentity')) requireValue(config.rpcChainIdentity === TP1_APPROVED_IDENTITY_RECORD.chainIdentity, 'rpcChainIdentity');
   for (const key of ['publicOrigin', 'directoryOrigin']) if (config[key] !== null) origin(config[key], key);
   if (config.listener !== null) listenerConfig(config.listener);
   if (config.listing !== null) listingConfig(config.listing);
