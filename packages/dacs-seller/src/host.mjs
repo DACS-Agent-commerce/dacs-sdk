@@ -554,6 +554,8 @@ export async function startSellerHost(options) {
     // The host's own work beside its requests: the provider work, the running sweep and the readbacks, stopped once by stopHostWork.
     const contextWork = createContextWorkRegistry();
     let sweeping = null;
+    // Set as close() begins, before its first wait; the sweep stops then too.
+    let closeCalled = false;
     let hostWorkStopped = null;
     // The agent asks which context requests were admitted through these records; the admission transaction and the journal they read are
     // opened below, before any request is served.
@@ -648,8 +650,8 @@ export async function startSellerHost(options) {
     capacity.releaseTerminalAllocations(keepPaidJobOpen);
     // Rows an earlier process left unfinished are settled or fenced before any route is mounted.
     await startup.step('sweep', admission.sweep({ startup: true }));
-    // The delegated session keys' lease ends once the host is closed, the lock is lost, or KILL or a stop request is seen.
-    const custodyOptions = { store, lockHeld: lock.held, stopped: isStopped, closing: () => phases.phase() === 'closed', now,
+    // The delegated session keys' lease ends when close() is called, the lock is lost, or KILL or a stop request is seen.
+    const custodyOptions = { store, lockHeld: lock.held, stopped: isStopped, closing: () => closeCalled || phases.phase() === 'closed', now,
       encryptionKey: delegatedKey?.bytes, seller: sellerClaim, listingPin: sellerListingPin };
     const custody = delegatedKey === null ? null : openDelegatedCustody(custodyOptions);
     if (custody !== null) sweepDelegatedKeysAtStartup(custody.sessions, isStopped);
@@ -728,7 +730,7 @@ export async function startSellerHost(options) {
     // rejects with an AggregateError whose `pending` names what is still held.
     const { drain, close, idle } = phases.serve({ markDraining: () => discovery.serve(), endApprovalWaits: () => { if (productionPort) session.endApprovalWaits(); },
       endUnstarted: () => connections.endUnstarted(), endIdle: () => connections.endIdle(), servingWindow, setClosingGate,
-      stopSweep: () => clearInterval(sweepTimer), stopAccepting: () => connections.closeServer(), backgroundWork: stopHostWork });
+      stopSweep: () => { closeCalled = true; clearInterval(sweepTimer); }, stopAccepting: () => connections.closeServer(), backgroundWork: stopHostWork });
     return Object.freeze({
       url: `${listenerPolicy.mode === 'tls' ? 'https' : 'http'}://${listenerPolicy.host.includes(':') ? `[${listenerPolicy.host}]` : listenerPolicy.host}:${server.address().port}`,
       publicOrigin: listenerPolicy.publicOrigin,

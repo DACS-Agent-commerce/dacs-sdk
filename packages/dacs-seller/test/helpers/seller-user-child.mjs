@@ -1,12 +1,13 @@
 // Unshipped test child that does, as the seller's own user, what an operator's install does by hand around the installed
 // `dacs-seller` bin: stage a fresh seller key, write seller.json or set its start fields, sign a Listing and its storage CREATE
-// with the installed key custody, and report the publication stages and file modes. Run as `node seller-user-child.mjs <operation>` with one JSON
+// with the installed key custody, report the publication stages and file modes, and read a kept payment-evidence CREATE back from
+// the seller's journal. Run as `node seller-user-child.mjs <operation>` with one JSON
 // object of at most 64 KiB on stdin; it writes one JSON object to stdout. It imports the installed packages by absolute URL
 // only (under DACS_SELLER_APP, else /opt/dacs-seller) and returns no mnemonic, private key or key-record byte.
 // A refused request is the stdout line {"refusal":"<code>"} (protocol) or {"refusal":"<code>","field":<string|null>}
 // (operation), with exit status 2.
-import { closeSync, constants, fstatSync, fsyncSync, lstatSync, openSync, readSync, renameSync, statSync, unlinkSync, writeSync } from 'node:fs';
-import { join } from 'node:path';
+import { closeSync, constants, existsSync, fstatSync, fsyncSync, lstatSync, openSync, readSync, renameSync, statSync, unlinkSync, writeSync } from 'node:fs';
+import { isAbsolute, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 const MAX_INPUT_BYTES = 64 * 1024;
@@ -18,6 +19,8 @@ const ATTESTATION_KEY = /^[A-Za-z0-9_-]{43}$/;
 const OS_TEXT = /^(?:0|[1-9][0-9]*)$/;
 const CEILING_FIELDS = ['payFeeCeilingOs', 'anchorFeeCeilingOs'];
 const CONFIG_MAX_BYTES = 64 * 1024;
+// The payment-evidence journal the seller's wallet session keeps in its data directory.
+const PAYMENT_EVIDENCE_JOURNAL = 'seller-payment-evidence.sqlite';
 const app = process.env.DACS_SELLER_APP ?? '/opt/dacs-seller';
 
 class ChildRefusal extends Error {
@@ -184,6 +187,25 @@ async function inspectSellerState({ dataDirectory, listingId }) {
   return { publication, keyStat: statOf(join(dataDirectory, SELLER_KEY_FILE)), configStat: statOf(join(dataDirectory, SELLER_CONFIG_FILE)), directoryStat: statOf(dataDirectory) };
 }
 
+// The kept payment-evidence CREATE at `logicalAddress` in the existing journal of `dataDirectory`, as `{ signedTransaction, txHash }`:
+// the projection's JSON text and its hash. The installed journal is opened with callbacks that throw if called, asked only
+// readSignedProjection and closed, so nothing is signed, sent or reconciled. Refuses a missing journal before opening one (an
+// open creates the file) and an address with no live kept CREATE.
+async function readPaymentEvidenceProjection({ dataDirectory, logicalAddress }) {
+  if (typeof dataDirectory !== 'string' || !isAbsolute(dataDirectory)) throw new ChildRefusal('input_invalid', 'dataDirectory');
+  if (typeof logicalAddress !== 'string' || logicalAddress === '') throw new ChildRefusal('input_invalid', 'logicalAddress');
+  const path = join(dataDirectory, PAYMENT_EVIDENCE_JOURNAL);
+  if (!existsSync(path)) throw new ChildRefusal('journal_missing', 'dataDirectory');
+  const { createPaymentEvidenceWalletJournal } = await installed('dacs-seller/src/dacs/payment-evidence-wallet-journal.mjs');
+  const refuse = () => { throw new Error('TEST-seller-child:journal-callback'); };
+  const journal = createPaymentEvidenceWalletJournal({ path, signCreate: refuse, broadcast: refuse, readAccountNonce: refuse, readTransactionState: refuse });
+  try {
+    const projection = await journal.readSignedProjection({ logicalAddress });
+    if (projection === null) throw new ChildRefusal('projection_missing', 'logicalAddress');
+    return { signedTransaction: JSON.stringify(projection), txHash: projection.hash };
+  } finally { journal.close(); }
+}
+
 /**
  * The child's operations, `{ <selector>: { inputFields, resultFields, run(input) } }`. A later operation is one more entry here,
  * with its exact field lists; the argv, stdin, stdout, size and refusal rules apply to every entry.
@@ -196,6 +218,8 @@ export const SELLER_CHILD_OPERATIONS = Object.freeze({
   signHeldListing: Object.freeze({ inputFields: ['dataDirectory', 'presentedAt', 'sessionNonce', 'listingVersion', 'notBefore', 'notAfter', 'expectedSizeBytes',
     'createNonce', 'timestamp'], resultFields: ['listing', 'signedTransaction', 'claim'], run: signHeldListing }),
   inspectSellerState: Object.freeze({ inputFields: ['dataDirectory', 'listingId'], resultFields: ['publication', 'keyStat', 'configStat', 'directoryStat'], run: inspectSellerState }),
+  readPaymentEvidenceProjection: Object.freeze({ inputFields: ['dataDirectory', 'logicalAddress'], resultFields: ['signedTransaction', 'txHash'],
+    run: readPaymentEvidenceProjection }),
 });
 
 /** True when `value` is a plain JSON object whose own keys are exactly `fields`. */

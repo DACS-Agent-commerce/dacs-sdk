@@ -9,7 +9,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { sha256Hex } from '@kynesyslabs/dacs';
 import { wireEnvelopeSigningBytes } from '@kynesyslabs/dacs/wire';
-import { sellerDelegatedKeyProbe } from '../src/dacs/seller-delegated-keys.mjs';
+import { sellerDelegatedKeyInternals, sellerDelegatedKeyProbe, validateDelegatedSessions } from '../src/dacs/seller-delegated-keys.mjs';
 import { listingPin } from '../src/dacs/purchase-protocol.mjs';
 import { sellerStoreInternals } from '../src/dacs/seller-transport-auth.mjs';
 import { createOperatorBuyerAccess } from '../src/devnet-demo/buyer-access.mjs';
@@ -31,7 +31,6 @@ const withoutLockFile = (dataDirectory, work) => {
   unlinkSync(path);
   try { return work(); } finally { writeFileSync(path, text, { mode: 0o600 }); }
 };
-const yieldUntil = async (done) => { while (!done()) await new Promise((resolve) => setImmediate(resolve)); };
 
 test('seller key creation replays one claim after a restart', async (t) => {
   const world = await delegatedHostWorld(t), draws = builtinCalls(t, 'randomBytes');
@@ -221,13 +220,17 @@ test('seller shutdown cancels the retirement sweep before releasing its lock', a
   assert.equal(world.heldSweeps(), 1, 'the periodic sweep started and waits at the barrier');
   let closed = false;
   const closing = host.close().then(() => { closed = true; });
-  await yieldUntil(() => host.phase() === 'closed');
-  // The periodic sweep is held: the lock and the key copy stay, and the custody already refuses as the host is closed.
+  // The lease ended as close() was called, while the host still serves in its draining phase: every member refuses at once.
+  assert.equal(host.phase(), 'draining');
+  assert.throws(() => host.sessions.begin({ ...scope, jobId: jobOf(2) }), stoppedRefusal);
+  assert.throws(() => host.sessions.sweep(), stoppedRefusal);
+  assert.throws(() => host.sessions.state(scope.jobId), stoppedRefusal);
+  assert.throws(() => host.sessions.reports(), stoppedRefusal);
+  assert.equal(keyRows(world.path).length, 1, 'the refused begin made no key');
+  // The periodic sweep is held: the lock and the key copy stay until it ends.
   assert.equal(closed, false);
   assert.ok(existsSync(lockPathOf(world.dataDirectory)));
   assert.equal(sellerDelegatedKeyProbe(delegatedSessions).keyCopyZeroed(), false);
-  assert.throws(() => host.sessions.sweep(), stoppedRefusal);
-  assert.throws(() => host.sessions.state(scope.jobId), stoppedRefusal);
   release();
   await closing;
   assert.deepEqual(reportRows(world.path).filter((row) => row.jobId === scope.jobId), [], 'the held sweep wrote no report after the lease ended');
@@ -266,6 +269,19 @@ test('the host key copy is private and zeroed on close and on a failed start', a
   withDatabase(world.path, (db) => db.exec('DROP TRIGGER test_refuse_report_insert; DROP TRIGGER test_refuse_report_update'));
   const recovered = await world.start();
   assert.deepEqual(recovered.sessions.begin({ jobId: jobOf(1), buyer: buyer.claim, listingPin: pin, expiresAt: NOW + LIFETIME_MS }), { claim });
+});
+
+test('the key option is checked apart from its copy, and a custody\'s internals are found from its sessions object', async (t) => {
+  const key = Uint8Array.from(KEY);
+  assert.equal(validateDelegatedSessions({ encryptionKey: key }), key, 'the caller\'s own array comes back, uncopied');
+  for (const bad of [{}, null, { encryptionKey: KEY.subarray(0, 31) }, { encryptionKey: [...KEY] }, { encryptionKey: key, extra: true }]) {
+    assert.throws(() => validateDelegatedSessions(bad), (error) => error instanceof TypeError && error.code === 'seller_session_key_invalid', JSON.stringify(bad));
+  }
+  const { custody } = await custodyWorld(t);
+  assert.equal(sellerDelegatedKeyInternals(custody.sessions), custody.internals);
+  for (const other of [{}, null, 'sessions', { ...custody.sessions }, custody.internals]) {
+    assert.throws(() => sellerDelegatedKeyInternals(other), (error) => error instanceof TypeError && error.code === undefined);
+  }
 });
 
 test('the private key handle signs and seals only for a live row under the current lease', async (t) => {

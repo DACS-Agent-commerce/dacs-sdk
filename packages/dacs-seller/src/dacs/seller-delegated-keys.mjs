@@ -1,8 +1,8 @@
 // The self-hosted seller's custody of the Ed25519 session keys a buyer's wallet delegates to. Each job has at most one key: a
 // random 32-byte seed sealed with AES-256-GCM under the seller-supplied 32-byte encryption key, in a row of the host's private
 // transport store, under its state lock. Only the key's claim leaves this module; no seed, key or signer does.
-// Every write and every signature runs under the host's lease: the host holds its state lock, is not closed and sees no KILL or
-// stop request. Reads stay available under KILL and refuse only once the host is closed or the lock is lost.
+// Every write and every signature runs under the host's lease: the host holds its state lock, has not begun to close and sees no
+// KILL or stop request. Reads stay available under KILL and refuse only once the host begins to close or the lock is lost.
 // Nothing here retires or deletes a key: with no authenticated proof that a purchase is over, the sweep keeps every key and
 // records one report per job saying so.
 // Over that custody's handle, `sellerSessionStore` keeps the session routes' request-ID answer rows, the begin row that holds a
@@ -47,17 +47,28 @@ const isClaim = (claim) => { try { return claimForAddress(addressForClaim(claim)
 
 // The caller's `delegatedSessions` object, mapped to whether the host's copy of its key has been zero-filled.
 const copies = new WeakMap();
+// The `sessions` object of each open custody, mapped to that custody's internals handle.
+const handles = new WeakMap();
 
 /**
- * Checks the host option `delegatedSessions` and copies its key: it must be a plain object with exactly `encryptionKey`, a
- * Uint8Array of 32 bytes. Returns a frozen `{ bytes, zero() }`: `bytes` is the host's own copy and `zero()` fills it with zeros.
- * Throws a TypeError of code `seller_session_key_invalid`, naming no bytes and copying nothing, for any other value.
+ * Checks the host option `delegatedSessions`: it must be a plain object with exactly `encryptionKey`, a Uint8Array of 32 bytes.
+ * Returns that array, unchanged and uncopied. Throws a TypeError of code `seller_session_key_invalid`, naming no bytes, for any
+ * other value.
  */
-export function copyDelegatedKey(delegatedSessions) {
+export function validateDelegatedSessions(delegatedSessions) {
   const key = exactKeys(delegatedSessions, ['encryptionKey']) ? delegatedSessions.encryptionKey : undefined;
   if (!(key instanceof Uint8Array) || key.byteLength !== ENCRYPTION_KEY_BYTES) {
     throw Object.assign(new TypeError('delegatedSessions must be { encryptionKey } with a Uint8Array of exactly 32 bytes'), { code: 'seller_session_key_invalid' });
   }
+  return key;
+}
+
+/**
+ * Checks the host option `delegatedSessions` and copies its key. Returns a frozen `{ bytes, zero() }`: `bytes` is the host's own
+ * copy and `zero()` fills it with zeros. Throws what `validateDelegatedSessions` throws, copying nothing.
+ */
+export function copyDelegatedKey(delegatedSessions) {
+  const key = validateDelegatedSessions(delegatedSessions);
   const bytes = Uint8Array.from(key), copy = { zeroed: false };
   copies.set(delegatedSessions, copy);
   return Object.freeze({ bytes, zero: () => { bytes.fill(0); copy.zeroed = true; } });
@@ -116,13 +127,23 @@ function opens(key, row) {
   }
 }
 
+/**
+ * The internals handle of the custody whose `sessions` object is given, the same frozen object `openDelegatedCustody` returned as
+ * `internals`. Throws a TypeError for any other value.
+ */
+export function sellerDelegatedKeyInternals(sessions) {
+  const internals = sessions !== null && typeof sessions === 'object' ? handles.get(sessions) : undefined;
+  if (internals === undefined) throw new TypeError('sellerDelegatedKeyInternals needs the sessions of an open delegated custody');
+  return internals;
+}
+
 const rowView = (row) => deepFreeze({ claim: row.claim, scope: { jobId: row.jobId, buyer: row.buyer, seller: row.seller, listingPin: JSON.parse(row.listingPin) },
   generation: row.generation, expiresAt: row.expiresAt, status: row.status, revision: row.revision });
 
 /**
  * The host's custody of delegated session keys over `store`, a transport store made with `delegatedKeys: true`. `encryptionKey`
  * is the host's copy of the seller's key, `seller` the Listing's seller claim and `listingPin` its pin. `lockHeld()` is the state
- * lock's ownership proof, `stopped()` the host's stop check (KILL or a stop request) and `closing()` whether the host is closed;
+ * lock's ownership proof, `stopped()` the host's stop check (KILL or a stop request) and `closing()` whether close() was called;
  * `now()` is the host clock. Returns a frozen `{ sessions, internals, hostLease }`:
  * - `sessions`, the host's public member: `begin({ jobId, buyer, listingPin, expiresAt }) -> { claim }` makes or replays a job's
  *   key, `state(jobId)` reads its row without decrypting it, `sweep() -> { scanned, reported }` writes each live key's report and
@@ -258,6 +279,7 @@ export function openDelegatedCustody({ store, lockHeld, stopped, closing, now, e
 
   const sessions = Object.freeze({ begin, state: readSession, sweep, reports });
   const internals = Object.freeze({ db, transaction, registerSchema, assertLease, now: clock, readSession, signDelegatedRequest, reportRetirement, seal, open });
+  handles.set(sessions, internals);
   return Object.freeze({ sessions, internals, hostLease });
 }
 
@@ -536,6 +558,8 @@ export function sellerSessionStore(internals) {
     if (!exactKeys(input, STAGE_BEGIN_KEYS)) requestInvalid();
     const { seller, requestId, claim, request, expectedRevision, lease } = input;
     if (!isClaim(seller) || !isRequestId(requestId) || !isClaim(claim) || !isPlainObject(request) || !uint(expectedRevision) || !isLeaseToken(lease)) requestInvalid();
+    // A request with no canonical form is malformed, not one that disagrees with the row.
+    canonicalText(request);
     return transaction((tx) => {
       tx.assertLease(lease);
       const row = answerRow.get(seller, requestId);
