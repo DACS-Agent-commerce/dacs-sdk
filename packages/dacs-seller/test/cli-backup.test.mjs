@@ -263,19 +263,25 @@ test('backup never copies the key file, its temporary copies or any file outside
   // A start's approval channel directories are inventory rows, and are still never entered.
   mkdirSync(at('approvals', 'pending'), { recursive: true });
   writeFileSync(at('approvals', 'pending', 'TEST-ask.json'), '{}');
-  const neverEntered = [...excludedDirectories, 'approvals', 'holders', 'seller/holders', 'seller/sdk-agreements/locks', 'TEST-stray'].map((directory) => at(directory));
+  // The SDK stores' lock directories, and the directory an interrupted party Vet store creation leaves, hold files a backup never reads.
+  const lockDirectories = ['seller/sdk-agreements/locks', 'seller/sdk-fulfilment/locks'], interruptedStore = 'seller-party-vet.sqlite.init-TEST01';
+  for (const directory of [...lockDirectories, interruptedStore]) {
+    mkdirSync(at(directory), { recursive: true });
+    writeFileSync(at(directory, 'TEST-record.json'), '{}');
+  }
+  const neverEntered = [...excludedDirectories, 'approvals', 'holders', 'seller/holders', ...lockDirectories, interruptedStore, 'TEST-stray'].map((directory) => at(directory));
   assert.ok(existsSync(at('holders')), 'the lock left its process leases');
 
   const run = await runBackupChild({ parent, dataDirectory, output: world.output });
   assert.deepEqual({ code: run.code, stderr: run.stderr }, { code: 0, stderr: '' });
-  assert.equal(successLine(run.stdout).unclassified, 3, 'KILL, the unknown file and the unknown directory are counted once each');
+  assert.equal(successLine(run.stdout).unclassified, 4, 'KILL, the unknown file, the unknown directory and the interrupted store directory are counted once each');
   const manifest = readSnapshot(world.output, dataDirectory);
   assertOnlyListed(world.output, manifest);
   const entered = run.trace.filter(({ op }) => op === 'opendir').map(({ path }) => path);
   for (const directory of neverEntered) assert.ok(!entered.some((path) => path === directory || path.startsWith(`${directory}/`)), `${directory} is never entered`);
   assert.ok(entered.includes(at('wire-journal')) && entered.includes(at('seller', 'sdk-agreements', 'sessions')), 'the nested stores are entered');
   assert.deepEqual(treeOf(world.output).filter((name) => name.startsWith(SELLER_KEY_FILE)), [], 'no key file or copy of it');
-  for (const name of ['KILL', 'TEST-notes.txt', 'TEST-stray', 'approvals', 'holders', 'seller/holders', 'seller/sdk-agreements/locks', ...excludedDirectories]) {
+  for (const name of ['KILL', 'TEST-notes.txt', 'TEST-stray', 'approvals', 'holders', 'seller/holders', ...lockDirectories, interruptedStore, ...excludedDirectories]) {
     assert.equal(existsSync(join(world.output, name)), false, `${name} is not copied`);
   }
   const keyText = readFileSync(at(SELLER_KEY_FILE), 'utf8');
