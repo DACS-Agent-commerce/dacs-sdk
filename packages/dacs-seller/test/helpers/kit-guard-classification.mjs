@@ -19,6 +19,8 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
   'src/cli/seller-composition.mjs': { effect: { dispatchRetainedListingCreate: ['effectBoundary'] }, pure: ['readListingCreateHistory', 'readPackagedListingEvidence',
     'readRetainedListingPins', 'sellerJournalMode', 'sellerListingRailResolution', 'sellerNodeConnection', 'sellerPublicationAuthority', 'sellerPublications',
     'sellerStageInputs', 'verifyPackagedListingEvidence'] },
+  // The session capabilities are built by guarded constructors; building them signs and sends nothing.
+  'src/cli/testnet-capabilities.mjs': { effect: {}, pure: ['buildSessionCapabilities'] },
   'src/dacs/abandoned-purchase.mjs': { effect: {}, pure: ['createAbandonedPurchaseState'] },
   'src/dacs/accounting-reconciliation.mjs': { effect: {  }, pure: ['createAccountingReconciler'] },
   // Its signer signs only inside a pass of the guarded effect boundary, with the key's guarded effect role.
@@ -340,6 +342,9 @@ export const RETURNED_CLASSIFICATION = Object.freeze({
       'artifactAnchor.hasIntent', 'artifactAnchor.verifyReceipt', 'artifactAnchor.withheldCreates', ...CHAIN_READER_MEMBERS] },
   'src/devnet-demo/seller-wallet-session.mjs#createNodeAuthorityReader': { ...CONNECTION_PAIR, pure: [...CONNECTION_PAIR.pure, ...CHAIN_READER_MEMBERS] },
   'src/devnet-demo/node-chain-readers.mjs#createNodeChainReaders': { role: [], effect: {}, pure: CHAIN_READER_MEMBERS },
+  // The Agreement anchor only reads; native delivery and the DEM context are registered descriptors and the rail record is data.
+  'src/cli/testnet-capabilities.mjs#buildSessionCapabilities': { role: [], effect: {},
+    pure: ['agreementAnchor.readAgreement', 'agreementAnchor.recheckAgreement', ...CHAIN_READER_MEMBERS.filter((member) => member !== 'observePayment')] },
   'src/devnet-demo/node-chain-readers.mjs#createReadOnlyDemosSr2Journal': { role: [], effect: {}, pure: ['get', 'put', 'records', 'withWalletLock'] },
   'src/devnet-demo/connection-authority.mjs#createConnectionAuthorityReader': CONNECTION_PAIR,
   // The doctor's read-only owner, connection reader and observer: the owner's fence is a read-ordering lease, and nothing signs or sends.
@@ -393,4 +398,5 @@ export const NO_CAPABILITY = Object.freeze({
 // `export function`'s return in src/. Each has a row.
 export const ALSO_CONSTRUCTORS = Object.freeze(['resumeContext', 'demDeliveryContextHost', 'wireAuthenticator', 'commitmentReader', 'currentAuthorizationFor',
   'sellerRecordsPurchaseResolver', 'signatureCommitmentAnchor', 'storageWriteRpcSigner', 'startSellerHost', 'contextOperationView', 'completedContextOutcome',
-  'sellerStoreInternals', 'admissionTransactionInternals', 'loadKeyFile', 'deliverableJournalFor', 'paymentEvidenceWalletJournalOf', 'acquireSellerStateLock', 'wireJournalState']);
+  'sellerStoreInternals', 'admissionTransactionInternals', 'loadKeyFile', 'deliverableJournalFor', 'paymentEvidenceWalletJournalOf', 'acquireSellerStateLock', 'wireJournalState',
+  'buildSessionCapabilities']);
