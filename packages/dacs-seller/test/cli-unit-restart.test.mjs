@@ -264,7 +264,7 @@ const SELLER_CLOCK_FILE = 'seller-clock';
 // A payment answer the seller could only read back, with its evidence held: not a recovered payment.
 const HELD_READBACK_ONLY = 'held-readback-only';
 
-test('the unit\'s start line relaunched after the seller was killed at its payment evidence broadcast refuses the replayed and a new payment request during the dead holder\'s lease, then answers the payment from the kept signed CREATE with no second broadcast', { timeout: INSTALLED_TEST_TIMEOUT_MS }, async (t) => {
+test("the unit's start line relaunched after the seller was killed at its payment evidence broadcast refuses the replayed and a new payment request during the dead holder's lease, then answers the payment from the kept signed CREATE with no second broadcast", { timeout: INSTALLED_TEST_TIMEOUT_MS }, async (t) => {
   const world = await startPurchaseWorld(t, { sellerClockFile: SELLER_CLOCK_FILE });
   const { node, dataDirectory, sellerClaim, loader, launch, seller: holder, buyerChild, operator, modesBefore } = world;
   const clockOffset = () => readFileSync(join(operator.work, SELLER_CLOCK_FILE), 'utf8');
