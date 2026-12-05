@@ -42,6 +42,24 @@ const REPORT_TEXT = 'A report bought through the completed buyer world.';
 const SAMPLE_JOB = '0'.repeat(26), SAMPLE_SETTLEMENT = `demos:${'0'.repeat(64)}`;
 const reply = (value, status = 200) => new Response(JSON.stringify(value), { status, headers: { 'content-type': 'application/json' } });
 const addressOf = (value) => String(value).replace(/^did:demos:agent:/, '0x').toLowerCase();
+const STATE_MEMBERS = 'applied,hashes,nonces';
+
+// Each signer's last applied nonce, as `[address, nonce]` entries sorted by the canonical (lower-case) address.
+function laneEntries(applied) {
+  const lanes = new Map();
+  for (const tx of applied) lanes.set(addressOf(tx.content.from), Math.max(lanes.get(addressOf(tx.content.from)) ?? 0, tx.content.nonce));
+  return [...lanes].sort(([a], [b]) => (a < b ? -1 : 1));
+}
+
+// The applied transactions of a state `exportState()` wrote, after checking its ordered hashes and nonce lanes are those transactions'.
+function appliedOf(state) {
+  const applied = state?.applied;
+  const valid = state !== null && typeof state === 'object' && Object.keys(state).sort().join() === STATE_MEMBERS && Array.isArray(applied)
+    && applied.every((tx) => typeof tx?.hash === 'string' && Number.isSafeInteger(tx.content?.nonce) && typeof tx.content.from === 'string')
+    && canonicalize(state.hashes) === canonicalize(applied.map((tx) => tx.hash)) && canonicalize(state.nonces) === canonicalize(laneEntries(applied));
+  if (!valid) throw new TypeError('initialState is not a state exportState wrote');
+  return applied;
+}
 
 /** The seller's Agreement reader over the buyer CREATEs applied on `node`: present only for the writer's own verified CREATE. */
 export function agreementAnchorOver(node) {
@@ -85,15 +103,19 @@ function publicationsOf(authority) {
  * `buyerJobs` (job id to buyer address, which the seller's job access reads); `buyerEnrollment` (the host's enrollment source);
  * the read-only slots `sellerPort`, `sellerProducer`, `sellerEndpointProof` and `sellerRoute` of the latest start;
  * `startSellerHost(t, changes?)`; `serve({ key, cert })`; `snapshot()`; `holdInclusion(hash)` and `releaseInclusion(hash)`, which
- * make the status and by-hash reads of `hash` answer as for a transaction never applied and lift that; `close()`, which revokes
- * everything the node gave out.
- * Throws a TypeError for any other `sellerAuthority`.
+ * make the status and by-hash reads of `hash` answer as for a transaction never applied and lift that; `exportState()`, the ledger
+ * as `{ nonces, applied, hashes }` (each signer's last nonce by canonical address, the applied signed transactions and their hashes
+ * in order); `close()`, which revokes everything the node gave out. `initialState`, a state `exportState()` returned, is applied
+ * first.
+ * Throws a TypeError for any other `sellerAuthority`, or an `initialState` whose hashes or nonces are not its transactions'.
  */
-export function sharedPurchaseNode({ clock = { now: () => NOW }, sellerAuthority = DEFAULT_SELLER_AUTHORITY } = {}) {
+export function sharedPurchaseNode({ clock = { now: () => NOW }, sellerAuthority = DEFAULT_SELLER_AUTHORITY, initialState } = {}) {
   if (!(typeof sellerAuthority === 'string' && TEST_RUN_LABEL.test(sellerAuthority)) && sellerAuthority !== APPROVED_TP1_SELLER_LABEL) {
     throw new TypeError('sellerAuthority must be a TEST-RUN- label or the approved TP-1 label');
   }
+  const loaded = initialState === undefined ? [] : appliedOf(initialState);
   const node = replayNode();
+  for (const tx of loaded) node.applied.set(tx.hash, structuredClone(tx));
   const buyerJobs = new Map(), buyerEnrollment = enrollment([]), ports = [], heldInclusions = new Set();
   let testReply = null, closed = false, closing = null, port = null, producer = null, endpointProof = null, route = null;
   const nonceOf = (address) => Math.max(0, ...[...node.applied.values()].filter((tx) => addressOf(tx.content.from) === addressOf(address)).map((tx) => tx.content.nonce));
@@ -225,6 +247,11 @@ export function sharedPurchaseNode({ clock = { now: () => NOW }, sellerAuthority
     return { hashes: applied.map((tx) => tx.hash), creates };
   }
 
+  function exportState() {
+    const applied = [...node.applied.values()];
+    return { nonces: laneEntries(applied), applied: structuredClone(applied), hashes: applied.map((tx) => tx.hash) };
+  }
+
   const close = () => closing ??= (async () => {
     closed = true;
     producer?.close();
@@ -241,5 +268,6 @@ export function sharedPurchaseNode({ clock = { now: () => NOW }, sellerAuthority
   // A held hash reads as not yet included, whether it is applied before or after the hold; a release lifts it.
   const holdInclusion = (hash) => { heldInclusions.add(hash); };
   const releaseInclusion = (hash) => { heldInclusions.delete(hash); };
-  return Object.assign(node, { endpoint: ENDPOINT, sellerAuthority, buyerJobs, buyerEnrollment, startSellerHost, serve, snapshot, holdInclusion, releaseInclusion, close });
+  return Object.assign(node, { endpoint: ENDPOINT, sellerAuthority, buyerJobs, buyerEnrollment, startSellerHost, serve, snapshot, exportState, holdInclusion, releaseInclusion,
+    close });
 }
