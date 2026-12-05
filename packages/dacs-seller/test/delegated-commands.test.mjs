@@ -12,6 +12,7 @@ import { SELLER_DERIVED_REQUEST_HEADER_MAX_LENGTH } from '../src/dacs/seller-htt
 import { sellerContextScopeHash, SellerTransportError } from '../src/dacs/seller-transport-auth.mjs';
 import { BOOTSTRAP_PATH, IDENTITY_PATH, beginWorld, buyer, jobOf } from './helpers/delegated-session-routes-world.mjs';
 import { fetchAsHost } from './helpers/listener-host.mjs';
+import { wireBuyer } from './helpers/wire-buyer.mjs';
 import { FIXTURE_PROFILE } from './helpers/wire-authority-fixture.mjs';
 
 const COMMANDS_PATH = '/dacs/v1/sessions/commands';
@@ -29,11 +30,12 @@ const otherPath = (path) => PATHS.find((other) => other !== path);
  * A delegated host whose handler is built with `slot` as its `delegatedCommands` (a recording slot by default: the command is
  * `hooks.command`, and each path in `fill` has a handler that runs `hooks.handler[path]` or else `ctx.run()`; `slot: null` keeps
  * the host's own). `counts` holds the bootstrap scope entries, the context challenge and context step calls, the credit checks,
- * the handler calls with their context keys, and `hooks.creditFails` makes the agent's credit check throw.
+ * the handler calls with their context keys, `hooks.creditFails` makes the agent's credit check throw, and `hooks.contextAnswer`, when
+ * set, answers the context step in place of the host's (the fixture's context admission is never completed).
  */
 async function commandWorld(t, { slot, fill = PATHS, withoutCustody = false } = {}) {
   const counts = { enter: 0, challengeOnWire: 0, handleContext: 0, credit: 0, handlers: [] };
-  const hooks = { command: null, handler: {}, challenge: null, creditFails: false };
+  const hooks = { command: null, handler: {}, challenge: null, creditFails: false, contextAnswer: null };
   const scopes = [];
   const recording = { command: (ctx) => hooks.command(ctx),
     handlers: Object.fromEntries(fill.map((path) => [path, (ctx) => { counts.handlers.push({ path, keys: Object.keys(ctx) }); return (hooks.handler[path] ?? ((c) => c.run()))(ctx); }])) };
@@ -45,7 +47,7 @@ async function commandWorld(t, { slot, fill = PATHS, withoutCustody = false } = 
       agent.assertSettlementCredit = (jobId) => { counts.credit++; if (hooks.creditFails) throw new Error('TEST credit refused'); return credit(jobId); };
       const { challengeOnWire, handleContext } = options.context;
       const context = { ...options.context, challengeOnWire: async (...args) => { counts.challengeOnWire++; await hooks.challenge?.(...args); return challengeOnWire(...args); },
-        handleContext: async (input) => { counts.handleContext++; return handleContext(input); } };
+        handleContext: async (input) => { counts.handleContext++; return hooks.contextAnswer?.(input) ?? handleContext(input); } };
       return { ...options, context, ...(installed === null || options.delegatedCommands === null ? {} : { delegatedCommands: installed }) };
     },
   });
@@ -64,7 +66,8 @@ async function post(w, body, { path = COMMANDS_PATH, text = canonicalize(body), 
     const bytes = Buffer.from(await response.arrayBuffer()).toString('utf8');
     let json = null;
     try { json = JSON.parse(bytes); } catch { /* an empty or non-JSON body */ }
-    return { status: response.status, text: bytes, json, peer: response.headers.get(DACS_SELLER_HTTP_HEADER), derived: response.headers.get(DERIVED_HEADER) };
+    return { status: response.status, text: bytes, json, peer: response.headers.get(DACS_SELLER_HTTP_HEADER), derived: response.headers.get(DERIVED_HEADER),
+      connection: response.headers.get('connection') };
   } catch {
     return { withheld: true };
   }
@@ -130,7 +133,10 @@ test('a delegated host refuses every direct Base path before and after identity,
       // A request signed by the session key under the buyer's own valid delegation is refused like an unsigned one.
       for (const headers of [{}, { [DACS_SELLER_HTTP_HEADER]: headerOf(envelope(w, s, path).request) }]) {
         w.reset();
-        refusedIdentity(await post(w, envelope(w, s, path).body, { path, headers }), `${stage} ${path}`);
+        const refused = await post(w, envelope(w, s, path).body, { path, headers });
+        refusedIdentity(refused, `${stage} ${path}`);
+        // The refusal comes before the body is read, so the connection closes rather than carry the unread body.
+        assert.equal(refused.connection, 'close', `${stage} ${path}`);
         assert.deepEqual([...w.baseCalls(), w.counts.credit, w.counts.handlers.length, w.count('signDelegatedRequest')], [0, 0, 0, 0, 0, 0, 0], `${stage} ${path}`);
       }
     }
@@ -515,6 +521,77 @@ test('a context challenge answer is signed as 200 only when its credit check pas
       assert.deepEqual([dispatched.status, answer.status, typeof answer.peer, w.signatures()], [200, 200, 'string', 1]);
     }
   }
+});
+
+test('a context step answer is signed as 200 only when its credit check passed', async (t) => {
+  const w = await commandWorld(t);
+  const s = await session(w);
+  // The host's own step answers 409 here, so the 200 is the answer a completed admission gives: the opened request is the signed one's payload.
+  w.hooks.contextAnswer = ({ header }) => ({ status: 200, text: canonicalize({ ok: true }), request: JSON.parse(Buffer.from(header, 'base64url').toString('utf8')).payload });
+  for (const creditFails of [false, true]) {
+    w.reset();
+    w.hooks.creditFails = creditFails;
+    let refusal = null, dispatched = null;
+    w.hooks.command = async (ctx) => {
+      const env = envelope(w, s, CONTEXT_PATH);
+      dispatched = await ctx.dispatchSellerCommand({ path: CONTEXT_PATH, jobId: s.jobId, requestId: ctx.body.requestId, body: env.body, wire: ctx.wire, agent: ctx.agent, request: env.request });
+      try {
+        const answer = commandAnswer(200, JSON.parse(dispatched.text), env, 'pending');
+        answer.peerHeader = await ctx.signCommandAnswer({ openedRequest: dispatched.openedRequest, status: 200, text: answer.text });
+        return answer;
+      } catch (error) { refusal = error; throw error; }
+    };
+    const answer = await post(w, commandBody());
+    assert.deepEqual([w.counts.handleContext, w.counts.credit], [1, 1], String(creditFails));
+    if (creditFails) {
+      assert.equal(dispatched.status, 503);
+      refusedIdentity(answer, 'credit refused');
+      assert.deepEqual([refusal?.code, w.signatures()], [IDENTITY_REQUIRED, 0]);
+    } else {
+      assert.deepEqual([dispatched.status, answer.status, typeof answer.peer, w.signatures()], [200, 200, 'string', 1]);
+    }
+  }
+});
+
+test('signCommandAnswer refuses another command\'s unsigned opened request, also when a handler returns it', async (t) => {
+  const w = await commandWorld(t);
+  const s = await session(w);
+  const dispatchState = (ctx) => {
+    const env = envelope(w, s, STATE_PATH);
+    return ctx.dispatchSellerCommand({ path: STATE_PATH, jobId: s.jobId, requestId: ctx.body.requestId, body: env.body, wire: ctx.wire, agent: ctx.agent, request: env.request });
+  };
+  // The first command dispatches, leaves its opened request unsigned and ends.
+  let kept = null;
+  w.hooks.command = async (ctx) => { kept = (await dispatchState(ctx)).openedRequest; throw new Error('TEST the command ends without signing'); };
+  await post(w, commandBody(1));
+  assert.ok(kept, 'the first command opened a request');
+
+  for (const returned of [false, true]) {
+    w.reset();
+    if (returned) w.hooks.handler[STATE_PATH] = async (ctx) => ({ ...(await ctx.run()), openedRequest: kept });
+    let refusal = null, dispatched = null;
+    w.hooks.command = async (ctx) => {
+      dispatched = await dispatchState(ctx);
+      try { await ctx.signCommandAnswer({ openedRequest: kept, status: dispatched.status, text: dispatched.text }); } catch (error) { refusal = error; }
+      assert.equal(w.signatures(), 0, `returned ${returned}`);
+      throw refusal;
+    };
+    refusedIdentity(await post(w, commandBody(returned ? 3 : 2)), `returned ${returned}`);
+    assert.equal(refusal?.code, IDENTITY_REQUIRED, `returned ${returned}`);
+    assert.notEqual(dispatched.openedRequest, kept, `the request this command opened is its own, whatever its handler returns (${returned})`);
+    delete w.hooks.handler[STATE_PATH];
+  }
+});
+
+test('an ordinary host answers a validly signed state read from its Base route', async (t) => {
+  const w = await commandWorld(t, { withoutCustody: true });
+  const sign = (signer) => ({ claim: signer.claim, sign: signer.sign ?? signer.signBytes });
+  const wire = await wireBuyer({ buyer: sign(buyer), seller: sign(w.options.signer), listingPin: listingPin(w.listing), clock: () => w.clock.time });
+  const body = { jobId: jobOf(1) };
+  const signed = await wire.signRequest(STATE_PATH, body, { jobId: jobOf(1), agreementHash: sha256Hex('TEST agreement') });
+  const answer = await post(w, body, { path: STATE_PATH, text: signed.text, headers: { [DACS_SELLER_HTTP_HEADER]: signed.header } });
+  // The wire accepted the buyer's signature and the Base route answered: an unknown job, signed.
+  assert.deepEqual([answer.status, answer.json?.error, typeof answer.peer, w.counts.enter], [404, 'peer_unknown_job', 'string', 1]);
 });
 
 test('eight concurrent granted context challenges each run inside their own bootstrap scope and leave none live', async (t) => {

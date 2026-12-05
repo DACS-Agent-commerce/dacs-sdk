@@ -315,6 +315,13 @@ export function createDelegatedSessionRoutes({ listing, wire, store, internals, 
     return complete(SESSION_BOOTSTRAP_PATH, body.requestId, rawBody);
   };
 
+  // Whether the delegation's payload names, in canonical spelling, another buyer, seller or Listing pin than the begin row's. Its
+  // signature was checked by the scope entry. The host's authority is asked only inside a scope that names this seller and
+  // Listing and the job's buyer, so the verifier would answer such a delegation with its own authority code before the mismatch.
+  const delegatesElsewhere = ({ payload }, frozen) => isPlainObject(payload)
+    && ([['buyer', frozen.scope.buyer], ['seller', seller]].some(([key, own]) => isCanonicalClaimReference(payload[key]) && !sameCanonicalClaimIdentity(payload[key], own))
+      || (isPlainObject(payload.listingPin) && canonicalize(payload.listingPin) !== canonicalize(pin)));
+
   // Nothing is written before the reservation: a malformed body, a claim or scope no begin row holds and a delegation that does not
   // verify are refused unsigned. The host's authority names a job's buyer only inside a bootstrap scope or once the job is admitted,
   // so the request's scope is entered on the buyer wallet's signed delegation before it is verified, and ends with the request.
@@ -323,6 +330,7 @@ export function createDelegatedSessionRoutes({ listing, wire, store, internals, 
     const frozen = readFrozen(body);
     const scope = wire.bootstrap.enter(Buffer.from(canonicalize({ delegation: body.delegation }), 'utf8').toString('base64url'));
     try {
+      if (delegatesElsewhere(body.delegation, frozen)) refuseUnsigned('peer_delegation_mismatch', 409);
       const verified = await verifyDelegationOnce(body, frozen);
       const route = { path: SESSION_BOOTSTRAP_PATH, body, rawBody, signal, frozen, delegationHash: store.delegationDigest(body.delegation) };
       return await reserveRoute(route, (row) => resumeBootstrap(route, row, verified));

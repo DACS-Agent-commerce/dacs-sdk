@@ -583,7 +583,7 @@ export function createSellerHttpHandler(agent, { authentication, bodyTimeoutMs =
   const delegated = delegatedCommands === null ? null
     : createDelegatedCommands({ delegatedCommands, wire, agent, auth, runBaseRoute, assertAnswerable, write, refuseUnsigned });
   return async (req, res) => {
-    let counted = false;
+    let counted = false, bodyRead = false;
     try {
       if (listener?.mode !== 'tls' && (!loopbackSocket(req.socket.remoteAddress) || !loopbackSocket(req.socket.localAddress))) return await send(res, 403, { error: 'loopback_only' }, null, { close: true });
       if (now() - windowStart >= rateWindowMs) { windowStart = now(); requests = 0; }
@@ -606,6 +606,7 @@ export function createSellerHttpHandler(agent, { authentication, bodyTimeoutMs =
       if (req.headers['content-encoding'] && req.headers['content-encoding'] !== 'identity') return await send(res, 415, { error: 'encoded_body_unsupported' }, null, { close: true });
       if (req.headers['content-length'] && Number(req.headers['content-length']) > MAX_BODY) return await send(res, 413, { error: 'body_too_large' }, null, { close: true });
       const rawBody = await readRequest(req, bodyTimeoutMs);
+      bodyRead = true;
       let body;
       try { body = admitRawJson(rawBody); } catch { return await send(res, 400, { error: 'bad_json' }, null); }
       if (!body || typeof body !== 'object' || Array.isArray(body)) return await send(res, 400, { error: 'bad_request' }, null);
@@ -614,8 +615,9 @@ export function createSellerHttpHandler(agent, { authentication, bodyTimeoutMs =
       if (commandRoute) return await delegated.serve(res, rawBody, body);
       return await runRoute(res, { path: req.url, method: req.method, header: req.headers[DACS_SELLER_HTTP_HEADER], rawBody, body, resumeHeader, onOpened: () => {} });
     } catch (error) {
-      // A request refused before its route ran was never opened: its refusal goes out unsigned.
-      try { await refuseUnsigned(res, error, { close: error?.status === 408 || error?.status === 413 }); } catch { writeUncertain(res); }
+      // A request refused before its route ran was never opened: its refusal goes out unsigned, and closes the connection while the
+      // request's body is unread.
+      try { await refuseUnsigned(res, error, { close: !bodyRead || error?.status === 408 || error?.status === 413 }); } catch { writeUncertain(res); }
     } finally {
       if (counted) active--;
     }
