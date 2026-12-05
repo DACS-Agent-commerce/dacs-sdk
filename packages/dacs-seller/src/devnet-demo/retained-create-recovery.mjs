@@ -54,8 +54,10 @@ export function createRetainedCreateRecovery({ journal, sourceCapability, runCre
   // qualification preflight and right before the intent is recorded, so authority that closed during that check sends and records
   // nothing. The host's stop is read again after it, with no await before runCreate. The pass's current-authorization check
   // (publish's own, or for a read the caller's resend check) is asked synchronously before each RPC-authentication signature and
-  // transmission. The intent is recorded inside the pass, so a refusal before it leaves the one resend unused, and a stop refusal
-  // from runCreate (seller_stopped or writes_stopped) ends the resend without a record: the read answers its readback.
+  // transmission. The intent is recorded inside the pass, so a refusal before it leaves the one resend unused. A stop refusal from
+  // runCreate (seller_stopped or writes_stopped) ends the resend, and the read answers its readback. A stop seen before the intent
+  // is recorded leaves no record and the one resend unused; a stop that appears after it keeps the intent row, so the one resend
+  // counts as used.
   async function recoverExactRetainedCreate({ hash, signedTransaction, authorizeResend, currentAuthorization }) {
     const recoveryKey = recoveryKeyOf(hash);
     await journal.withWalletLock(recoveryKey, async () => {
