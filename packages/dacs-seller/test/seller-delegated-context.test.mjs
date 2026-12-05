@@ -11,7 +11,7 @@ import { DACS_SELLER_DISCOVERY_FORMAT, DACS_SELLER_HTTP_DOMAINS, DACS_SELLER_HTT
 import { listingPin } from '../src/dacs/purchase-protocol.mjs';
 import { createSellerEndpointProof } from '../src/dacs/seller-endpoint-proof.mjs';
 import { createSellerTransportStore } from './helpers/bound-transport-store.mjs';
-import { commandOf, commandRows, commandWorld, holdThroughOrdinaryHost, mint, refused, send } from './helpers/delegated-command-world.mjs';
+import { commandOf, commandRows, commandWorld, holdThroughOrdinaryHost, mint, refused, restart, send } from './helpers/delegated-command-world.mjs';
 import { custodyWorld, jobOf, privateDirectory, requestFor, withDatabase } from './helpers/delegated-custody-fixture.mjs';
 import { EXPORT_CLASSIFICATION, RETURNED_CLASSIFICATION } from './helpers/kit-guard-classification.mjs';
 import { NOW, buyer, seller } from './helpers/protocol-fixture.mjs';
@@ -20,6 +20,7 @@ import { wireContinuationFixture, wireRouteFixture } from './helpers/wire-contin
 const { state: STATE, proposals: PROPOSALS, commitments: COMMITMENTS, payments: PAYMENTS, bundleRequest: BUNDLE_REQUEST,
   bundleCountersignature: COUNTERSIGNATURE } = DACS_SELLER_HTTP_PATHS;
 const UNAVAILABLE = 'seller_endpoint_proof_unavailable';
+const UNAVAILABLE_MESSAGE = 'The seller\'s endpoint proof is not available.';
 const DOCUMENT_LIFETIME_MS = 300_000;
 const REUSE_MARGIN_MS = 30_000;
 const READ_TIMEOUT_MS = 10_000;
@@ -79,7 +80,8 @@ async function wireWorld(t, { notAfter } = {}) {
   const agreementHash = contentHash(retained.agent().transportAgreementOf(jobId));
   return Object.assign(w, {
     delegation, agreementHash, hostLease: custody.custody.hostLease, session: () => custody.custody.sessions.state(jobId),
-    proof: () => createSellerEndpointProof({ wire: w.wire, listing, publicEndpoint: own.publicEndpoint, readDiscovery, handle, hostLease: custody.custody.hostLease }),
+    proofOptions: () => ({ wire: w.wire, listing, publicEndpoint: own.publicEndpoint, readDiscovery, handle, hostLease: custody.custody.hostLease }),
+    proof: () => createSellerEndpointProof(w.proofOptions()),
     restart: async () => { await retained.reopen(); Object.assign(w, await makeWire()); },
     call: (path, other = {}) => ({ path, jobId, agreementHash, buyer: buyer.claim, ...other }),
     request: (path, other = {}) => requestFor({ jobId, listingPin: own.listingPin }, now() + 20_000, { path, agreementHash, profile: w.wire.binding.profile, ...other }),
@@ -113,7 +115,9 @@ test('a delegated request is signed only under the seller\'s own current endpoin
     for (const [n, [leg, reader]] of legs.entries()) {
       w.reset();
       w.faults.reader = reader;
-      refused(await send(w, commandOf(s, { requestId: `TEST-proof-${n}` })), 503, UNAVAILABLE, leg);
+      const answer = await send(w, commandOf(s, { requestId: `TEST-proof-${n}` }));
+      refused(answer, 503, UNAVAILABLE, leg);
+      assert.equal(answer.json.message, UNAVAILABLE_MESSAGE, leg);
       assert.deepEqual([w.spy.reads, commandRows(w).length, w.spy.signer.length, w.spy.dispatches, w.spy.answerSigns], [1, 0, 0, 0, 0], leg);
     }
     w.reset();
@@ -160,6 +164,59 @@ test('a delegated request is signed only under the seller\'s own current endpoin
     await assert.rejects(timedOut, (error) => error.code === UNAVAILABLE && error.cause?.name === 'TimeoutError');
     assert.deepEqual([w.reads.count, w.calls.length], [1, 0]);
   });
+
+  await t.test('construction refuses a missing input, a bad handle or lease and an unsupported Listing, before any read or signature', async (t) => {
+    const w = await wireWorld(t);
+    const options = w.proofOptions();
+    const without = (member) => Object.fromEntries(Object.entries(options).filter(([name]) => name !== member));
+    const unsupported = { ...w.listing, pricing: { ...w.listing.pricing, kind: 'negotiable' } };
+    const legs = [['no wire', without('wire')], ['no Listing', without('listing')], ['no public endpoint', without('publicEndpoint')],
+      ['no discovery source', without('readDiscovery')], ['no handle', without('handle')], ['a handle without a signer', { ...options, handle: {} }],
+      ['no host lease', without('hostLease')], ['a host lease that is not an object', { ...options, hostLease: 'lease' }],
+      ['a Listing the seller cannot sell', { ...options, listing: unsupported }]];
+    for (const [leg, bad] of legs) assert.throws(() => createSellerEndpointProof(bad), TypeError, leg);
+    assert.throws(() => createSellerEndpointProof(), TypeError, 'no options');
+    assert.deepEqual([w.reads.count, w.calls.length], [0, 0]);
+  });
+
+  await t.test('real wire: the delegation\'s scope is open for the signature alone, not for the discovery read', async (t) => {
+    const w = await wireWorld(t);
+    const events = [];
+    const bootstrap = { enter: (header) => { events.push(['enter', canonicalize(JSON.parse(Buffer.from(header, 'base64url').toString('utf8')).delegation) === canonicalize(w.delegation)]); return { end: () => events.push('end') }; } };
+    const { handle } = w.proofOptions();
+    const signing = { signDelegatedRequest: (input) => { events.push('sign'); return handle.signDelegatedRequest(input); } };
+    w.reads.fault = async () => { events.push('read'); return documentFor(w.wire, w.own); };
+    const maker = createSellerEndpointProof({ ...w.proofOptions(), wire: { ...w.wire, bootstrap }, handle: signing });
+    await opened(w, (await createdSign(w, STATE, { maker })).header);
+    assert.deepEqual(events, ['read', ['enter', true], 'sign', 'end']);
+  });
+
+  await t.test('installed: the document the host serves verifies as its own endpoint proof, before and after a restart', async (t) => {
+    const w = await commandWorld(t);
+    const s = await mint(w);
+    const call = { path: STATE, jobId: s.jobId, agreementHash: null, buyer: buyer.claim };
+    for (const leg of ['before the restart', 'after the restart']) {
+      w.reset();
+      const proof = await w.seen.proof.current(call);
+      assert.deepEqual([proof.payload.publicEndpoint, proof.payload.listings, w.spy.reads], [w.listing.seller.publicEndpoint, [listingPin(w.listing)], 1], leg);
+      await restart(w);
+    }
+  });
+
+  await t.test('installed: a read that never settles refuses after its deadline with no row and no signature, and a late result signs nothing', async (t) => {
+    const w = await commandWorld(t);
+    const s = await mint(w);
+    let release;
+    w.reset();
+    w.faults.reader = () => new Promise((resolve) => { release = resolve; });
+    const answer = await send(w, commandOf(s, { requestId: 'TEST-proof-hang' }));
+    refused(answer, 503, UNAVAILABLE, 'a read that never settles');
+    assert.equal(answer.json.message, UNAVAILABLE_MESSAGE);
+    assert.deepEqual([w.spy.reads, commandRows(w).length, w.spy.signer.length, w.spy.dispatches, w.spy.answerSigns], [1, 0, 0, 0, 0]);
+    release(await documentFor(w.seen.proofOptions.wire, ownOf(w.listing)));
+    for (let turn = 0; turn < 20; turn++) await new Promise(setImmediate);
+    assert.deepEqual([commandRows(w).length, w.spy.signer.length, w.spy.dispatches], [0, 0, 0]);
+  });
 });
 
 test('the endpoint proof is refreshed once near expiry and shared by concurrent commands', async (t) => {
@@ -174,6 +231,12 @@ test('the endpoint proof is refreshed once near expiry and shared by concurrent 
       assert.deepEqual([w.spy.reads, w.spy.signer.length], [reads, 1], `command ${n}`);
       assert.equal(w.spy.signer[0], w.lease(), 'the proof signs under the host\'s own lease');
     }
+    // Inside the last 30 seconds of the kept proof, two concurrent commands share one refresh.
+    const kept = await w.seen.proof.current({ path: STATE, jobId: s.jobId, agreementHash: null, buyer: buyer.claim });
+    w.clock.time = kept.payload.expiresAt - REUSE_MARGIN_MS + 1;
+    w.reset();
+    const answers = await Promise.all([1, 2].map((n) => send(w, commandOf(s, { requestId: `TEST-refresh-shared-${n}`, payload: { transportIdentity: request.transportIdentity } }))));
+    assert.deepEqual([answers.map((answer) => answer.status), w.spy.reads, w.spy.signer.length], [[200, 200], 1, 2], answers.map((answer) => answer.text).join());
   });
 
   await t.test('real wire: one read, reuse inside the margin, one refresh in the last 30 seconds and one for two concurrent calls', async (t) => {
