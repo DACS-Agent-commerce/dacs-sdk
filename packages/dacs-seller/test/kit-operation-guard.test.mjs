@@ -255,8 +255,10 @@ test('under the unshipped fixture loader the guard admits, and the loader lives 
 test('the guard fixture loader serves its setter over either shipped declaration, starts at the value it was registered with, and fails on any other declaration', async (t) => {
   const hook = await import('./helpers/kit-guard-fixture-hook.mjs');
   const { registerKitGuardFixture } = await import('./helpers/kit-guard-fixture-register.mjs');
-  const offSource = sourceOf('src/kit-operation-guard.mjs');
   const offDeclaration = "export const KIT_OPERATION_GUARD = 'off';";
+  // Whichever value the checkout ships, the fixtures below start from the 'off' declaration.
+  const offSource = sourceOf('src/kit-operation-guard.mjs').replace(/^export const KIT_OPERATION_GUARD = '(?:off|testnet-tp1)';$/m, offDeclaration);
+  assert.equal(offSource.split(offDeclaration).length, 2, 'the checkout declares the switch exactly once');
   const admittedSource = offSource.replace(offDeclaration, "export const KIT_OPERATION_GUARD = 'testnet-tp1';");
   const serve = async (url, source) => (await hook.load(url, {}, async () => ({ format: 'module', source, shortCircuit: true }))).source;
   // The trailing comment names the guard URL, so two equal served sources still link as separate modules.

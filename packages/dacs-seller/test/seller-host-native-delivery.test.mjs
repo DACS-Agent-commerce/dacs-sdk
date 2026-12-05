@@ -2976,6 +2976,61 @@ test('a delivery evidence CREATE whose answer was lost is only read back: held w
     'a lost answer never asked the artifact capability for the evidence twice');
 });
 
+// The evidence CREATE's answer is lost after the node applied it. Every later step only reads that CREATE back.
+const evidenceAnswerLost = async (w, p, tx) => {
+  w.faults.artifactPublish.push('SettlementEvidence:land-throw');
+  const lost = await p.claim(tx);
+  assert.equal(lost.delivery?.evidencePublication, 'held-readback-only', shown(lost));
+  assert.equal(w.createsAt(evidenceAddress(p)), 1, 'the CREATE landed before its answer was lost');
+};
+const evidenceSends = (w, p) => ({ publishes: evidencePublishes(w, p), creates: w.createsAt(evidenceAddress(p)), resends: w.effects.retainedResends.length });
+
+test('lost delivery evidence CREATE response uses fresh authenticated readback without resend', async (t) => {
+  const w = await world(t, { deliveryEvidenceEnabled: true });
+  const p = await w.purchase(), tx = p.pay(), address = evidenceAddress(p);
+  await evidenceAnswerLost(w, p, tx);
+  const signed = w.signedCreate(address), evidence = w.writtenAt(address);
+  await w.restart();
+  // The restarted host's receipt checks, recorded and then answered by the node's own verification.
+  const verified = [];
+  w.faults.verifyReceipt = async (input) => { if (input.artifactKind === 'SettlementEvidence') verified.push(clone(input)); };
+  const readsBefore = w.effects.retainedReads.length;
+  const done = await p.claim(tx);
+  assert.equal(done.delivery?.status, 'delivered', shown(done));
+  const reads = w.effects.retainedReads.slice(readsBefore).filter((read) => read.logicalAddress === address);
+  assert.ok(reads.length > 0 && reads.every((read) => read.artifactKind === 'SettlementEvidence'), 'the restarted seller reads the retained evidence CREATE back');
+  const checked = new Set(verified.map(({ artifact, signedProjection, receipt }) => JSON.stringify([core.canonicalize(artifact), signedProjection.hash, receipt.transactionRef.value])));
+  assert.deepEqual([...checked], [JSON.stringify([core.canonicalize(evidence), signed.hash, signed.hash])], 'every check authenticates that exact artifact and the receipt of its one CREATE');
+  assert.deepEqual(done.delivery.evidenceReceipt, verified.at(-1).receipt, 'the answer carries the receipt it authenticated');
+  assert.deepEqual(evidenceSends(w, p), { publishes: 1, creates: 1, resends: 0 }, 'one CREATE, asked and broadcast once');
+});
+
+test('repeating delivery evidence readback settles one authorization and sends no second CREATE', async (t) => {
+  const w = await world(t, { deliveryEvidenceEnabled: true });
+  const p = await w.purchase(), tx = p.pay();
+  await evidenceAnswerLost(w, p, tx);
+  // The next readback is authenticated by the node, and the seller is cut before it saves the delivered answer.
+  let cut = true;
+  w.faults.verifyReceipt = async ({ logicalAddress, artifact, artifactKind, receipt, signedProjection }) => {
+    if (artifactKind !== 'SettlementEvidence' || !cut) return undefined;
+    cut = false;
+    assert.equal(await w.node.reader.verifyReceipt({ receipt, logicalAddress, artifact, expectedWriter: w.sellerKey.claim, artifactKind, signedProjection }), 'valid');
+    throw new Error('TEST seller lost after the authenticated readback');
+  };
+  const cutAnswer = await p.claim(tx);
+  assert.equal(cutAnswer.delivery?.evidencePublication, 'held-readback-only', shown(cutAnswer));
+  assert.equal(cut, false, 'the cut came after the readback');
+  await w.restart();
+  const answers = [await p.claim(tx), await p.claim(tx)];
+  assert.deepEqual(answers.map((answer) => answer.delivery?.status), ['delivered', 'delivered'], shown(answers));
+  const [{ evidenceReceipt }] = answers.map((answer) => answer.delivery);
+  assert.deepEqual(answers[1].delivery.evidenceReceipt, evidenceReceipt, 'the repeated readback answers the same receipt');
+  assert.deepEqual(evidenceSends(w, p), { publishes: 1, creates: 1, resends: 0 }, 'no second CREATE');
+  assert.equal(w.effects.deliverySubmit.length, 1, 'the Deliverable is sent once');
+  const saved = await w.retainedSession(p.jobId);
+  assert.deepEqual([saved.stage, saved.deliveryEvidenceWork.receipt], ['delivered', evidenceReceipt], 'the job settles delivered once, with that one receipt');
+});
+
 test('a delivery evidence publication that never reached the wallet is published again, once', async (t) => {
   const w = await world(t, { deliveryEvidenceEnabled: true });
   const p = await w.purchase(), tx = p.pay(), address = evidenceAddress(p);
