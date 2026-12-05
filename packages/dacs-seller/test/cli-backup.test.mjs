@@ -274,7 +274,7 @@ test('backup never copies the key file, its temporary copies or any file outside
 
   const run = await runBackupChild({ parent, dataDirectory, output: world.output });
   assert.deepEqual({ code: run.code, stderr: run.stderr }, { code: 0, stderr: '' });
-  assert.equal(successLine(run.stdout).unclassified, 4, 'KILL, the unknown file, the unknown directory and the interrupted store directory are counted once each');
+  assert.equal(successLine(run.stdout).unclassified, 3, 'KILL, the unknown file and the unknown directory are counted once each; the interrupted store directory is not');
   const manifest = readSnapshot(world.output, dataDirectory);
   assertOnlyListed(world.output, manifest);
   const entered = run.trace.filter(({ op }) => op === 'opendir').map(({ path }) => path);
