@@ -864,9 +864,10 @@ test('a mint consumes the nonce, stores the capability, stages the sealed answer
   const row = readRow(w, 'TEST-identity-1');
   assert.deepEqual([row.state, row.status, row.bodyBytes, row.request], ['answer-pending', 200, minted.bodyBytes, request]);
   assert.deepEqual(completeIdentity(w, row.revision), { status: 200, bodyBytes: minted.bodyBytes, proofHeader: 'TEST-proof-2' });
-  const before = tables(w);
-  assert.deepEqual(mint(w, { ...input, store: w.answers, lease: w.lease }), minted, 'a retry returns the committed answer without minting again');
+  const before = tables(w), retry = { ...input, store: w.answers, lease: w.lease };
+  assert.deepEqual(mint(w, retry), minted, 'a retry returns the committed answer without minting again');
   assert.deepEqual(tables(w), before);
+  for (const changed of [{ generation: 1 }, { bodyHash: hashOf('other body') }]) unchanged(w, () => mint(w, { ...retry, request: { ...input.request, ...changed } }), CONFLICT);
 });
 
 test('no table holds the bearer or the identity answer in plaintext, and an answer altered at rest is refused by both readers', async (t) => {
