@@ -26,6 +26,7 @@ const WITHHELD_REOPEN_ENTRIES = ['withheldReopen.register', 'withheldReopen.reop
 export const GUARD_SITES = {
   'src/host.mjs': ['startSellerHost'],
   'src/cli/listing-publish.mjs': ['runListingPublish'],
+  'src/cli/main.mjs': ['runListingPublish'],
   'src/cli/seller-enrollment-source.mjs': ['createSellerEnrollmentSource'],
   'src/cli/seller-composition.mjs': ['createSellerCapabilityFactory'],
   'src/cli/start.mjs': ['runStart'],
