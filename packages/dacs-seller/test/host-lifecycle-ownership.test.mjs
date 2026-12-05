@@ -112,7 +112,7 @@ async function spiedHostFixture(t) {
   const f = await commitmentFixture(t, { vetMode: KIT_TP1_VET_MODE, publicEndpoint: FIXTURE_ENDPOINT, deferPaymentEvidence: true });
   const dataDirectory = await mkdtemp(join(tmpdir(), 'TEST-host-ownership-'));
   const { nativeArtifactAnchor, ...config } = f.config;
-  // The host owns its durable directory, Vet mode and challenge ledger and has no early commit.
+  // The host owns its durable directory, Vet mode and challenge ledger; without the early commitment setting that route is unmounted.
   for (const key of ['durableDirectory', 'commitOnSignature', 'vetMode', 'challengeLedger']) delete config[key];
   const hosts = [], counts = { factory: 0 };
   const optionsFor = (changes = {}) => {

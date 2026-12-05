@@ -74,6 +74,7 @@ import { SELLER_FULFILMENT_VET_MODES, canonicalize, sameCanonicalClaimIdentity }
 import { DACS_SELLER_HTTP_PATHS, admitWireArtifact, isPublicEndpoint, completeWireEffect, inspectWireOperation, openWireRequestJournal } from '@kynesyslabs/dacs/wire';
 import { createAbandonedPurchaseState } from './dacs/abandoned-purchase.mjs';
 import { createAccountingReconciler } from './dacs/accounting-reconciliation.mjs';
+import { commitOnSignatureConfig } from './dacs/commit-on-signature.mjs';
 import { createDiscoveryPublisher } from './discovery-document.mjs';
 import { createContextWorkRegistry } from './dacs/context-work-registry.mjs';
 import { deliverableJournalFor } from './dacs/deliverable-wallet-journal.mjs';
@@ -316,6 +317,12 @@ function admitListener(listener, listing) {
   return { ...admitted, tls: { cert: listener.tls.cert, key: listener.tls.key } };
 }
 
+// The early commitment setting: false when absent, otherwise exactly true or false. commitOnSignatureConfig is the one rule; its
+// TypeError is raised again with the code `commit_on_signature_invalid` and the same message.
+function admitCommitOnSignature(value) {
+  try { return commitOnSignatureConfig(value); } catch (cause) { throw Object.assign(new TypeError(cause.message, { cause }), { code: 'commit_on_signature_invalid' }); }
+}
+
 // Resolves once the host listens: { url, publicOrigin, listingPin, seller, timeouts, drain(), close(options), idle({ deadlineMs }), phase() }
 // (host-phases.mjs). Once the host is closed every effect refuses `seller_stopped` with `reason` 'host-closed'.
 // `url` is the local listener's address (http in proxy mode, https in tls mode) and
@@ -362,6 +369,9 @@ function admitListener(listener, listing) {
 // commitment in the commit answer, and the job's Deliverable in a payments answer
 // that reports its delivery ready. A value that is not a boolean, and `true` over an anchor without
 // `retainedSignedCreate`, are refused with a TypeError before any state of the host's own.
+// `commitOnSignature: true` (default false) mounts the early commitment route, `commitments/signature`, and allots each purchase
+// a slot for it. A value that is not a boolean is refused with a TypeError of code `commit_on_signature_invalid`, after the lock and
+// the factory and before any state of the host's own. The setting is not stored: start one data directory with the same value.
 // The startup errors include the binding's own (`tp1_*`, with the reader's
 // error kept as the cause; `tp1_authority_timeout` after 10,000 ms), which come
 // after the lock and the factory and before any state of the host's own; the effect history's or the wallet
@@ -434,6 +444,8 @@ export async function startSellerHost(options) {
     }
     // The ceilings every committed answer's seller receipt adds to the Agreement price; there is no default.
     const receiptFeeCeilings = receiptFeeCeilingsConfig(capabilities.receiptFeeCeilings);
+    // One early commitment setting for the capacity, the agent and the handler, checked here, before any state of the host's own.
+    const commitOnSignature = admitCommitOnSignature(capabilities.commitOnSignature);
     if (contextSessionState !== null && typeof contextSessionState !== 'function') throw new TypeError('contextSessionState must be a function');
     if (typeof publishSignedCreates !== 'boolean') throw new TypeError('publishSignedCreates must be boolean');
     if (publishSignedCreates && typeof artifactAnchor.retainedSignedCreate !== 'function') throw new TypeError('publishSignedCreates needs an artifactAnchor with retainedSignedCreate');
@@ -515,7 +527,7 @@ export async function startSellerHost(options) {
     // retained sessions: restoring a session past Vet reads its buyer's Vet record through buyer access over this reader.
     ownership.bindAdmissionBuyerLookup(admissionBuyerReader({ admissionRecord: admissionRecordReader(store), sellerClaim, sellerListingPin }));
     // The store reads the raw port only through its one observation adapter, which the capacity binds its cleanup to and then shares.
-    const capacity = createPurchaseCapacity({ store, now, maxRecords: maxReservationUnits, sessionState: sellerStoreInternals(store).sessionState });
+    const capacity = createPurchaseCapacity({ store, now, maxRecords: maxReservationUnits, commitOnSignature, sessionState: sellerStoreInternals(store).sessionState });
     // This host holds the state lock, so a validator left by an earlier process has no run left: it closes as lost.
     // The admission transaction's startup sweep, below, ends the context steps an earlier process left running.
     store.challenges.closeLostValidations();
@@ -535,7 +547,7 @@ export async function startSellerHost(options) {
     const agent = await startup.step('agent', createSellerAgent({ effectSigner: signer, integritySigner: signer.integritySigner, readOnlyAnswerSigner: signer.readOnlyAnswerSigner, effectBoundary, listing, observeDemosTransfer,
       afterPaymentObservation, now, durableDirectory: join(dataDirectory, 'seller'), jobSlotReleased: store.jobSlotReleased, closedBootstrapGate, agreementAnchor, nativeArtifactAnchor: artifact.anchor, deliverableProducer, buyerAccess,
       ...evidencePair, demDeliveryContext, nativeDemDelivery, railAuthority, sessionAdmission, challengeLedger: store.challenges, resumeDeliverableCreate, deliveryEvidenceEnabled, deliverySchemaVerifier, maxJobs, vetMode: KIT_TP1_VET_MODE,
-      contextRequest: records.exactRequest, receiptFeeCeilings }), (made) => {
+      contextRequest: records.exactRequest, receiptFeeCeilings, commitOnSignature }), (made) => {
       ownership.adopt('agent', () => made.close());
       // The lease's seller sessions read the agent's own read-only copies from here until release begins.
       ownership.bindSellerSessions(made.durableSessionOf);
@@ -632,7 +644,7 @@ export async function startSellerHost(options) {
     await startup.step('directory-sync', DURABLE_SYNC.directory(dataDirectory));
     // The commit answer's signed CREATE comes only from the seller's own anchor journal, never from the caller.
     const publicSignedCreates = publishSignedCreates ? publicSignedCreatesFor(artifact.anchor) : null;
-    const handler = createSellerHttpHandler(agent, { wire, context, listener: { mode: listenerPolicy.mode, expectedHost: listenerPolicy.expectedHost }, publicSignedCreates, now, explicitResume,
+    const handler = createSellerHttpHandler(agent, { wire, context, listener: { mode: listenerPolicy.mode, expectedHost: listenerPolicy.expectedHost }, commitOnSignature, publicSignedCreates, now, explicitResume,
       publicRoutes: createPublicRoutes({ readiness, discovery, listingPin: agent.listingPin }) });
     // close()'s serving window, while it is open: called each time dispatched work settles or an owed response is handed off.
     let windowIdle = null;
