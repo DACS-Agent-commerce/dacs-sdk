@@ -249,7 +249,7 @@ test('a completed command is replayed after a clean restart only through the cur
   });
 });
 
-test('a completed commitment is replayed after a clean restart only through the route\'s revalidate', async (t) => {
+test("a completed commitment is replayed after a clean restart only through the route's revalidate", async (t) => {
   const w = await replayWorld(t);
   const s = await mint(w);
   let committed = null;
