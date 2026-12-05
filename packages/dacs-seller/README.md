@@ -1625,7 +1625,7 @@ must send the public `Host`, or it is answered 421.
   payment transfer observed again on this call, `absent` only when the session records no payment
   and the connection reads as the bound chain, and otherwise refuses `payment_unverified`.
   A buyer with more than one enrollment entry for this seller and Listing, for example a revoked
-  entry and a later re-enrollment, is refused; re-enrollment is planned for a later release.
+  entry and a later re-enrollment, is refused.
   At finalize a publication naming the binding's own `TP1-` label gets a token for that binding; the anchor keeps the label. Its
   `artifactAnchor` is the one handle the operator gives the host, the Vet
   provider and the delivery capability. Until the host finalizes the port

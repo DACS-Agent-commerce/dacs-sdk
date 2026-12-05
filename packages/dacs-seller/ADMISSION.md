@@ -254,7 +254,7 @@ decides the connection scope alone; the staged seller reader's `readParticipantE
 
 The wallet-session port's `sessionAdmission.admit` reads the same host source on every call and admits a buyer only with exactly one current,
 unrevoked enrollment with evidence, on the bound profile and the TP-1 module tuple. A buyer with more than one enrollment entry for this seller
-and Listing, for example a revoked entry and a later re-enrollment, is refused; re-enrollment is planned for a later release.
+and Listing, for example a revoked entry and a later re-enrollment, is refused.
 
 The port's chain readers refuse `wallet_session_not_finalized` before finalization, `wallet_session_closed` after a close and `reader_input_missing`
 without the option they read (`participantImplementations` for `admit`, `sessionOf` for `observePayment`). A failed admission read refuses
