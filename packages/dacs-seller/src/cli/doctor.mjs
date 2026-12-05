@@ -1,0 +1,331 @@
+// `dacs-seller doctor`: the read-only preflight. It runs its checks in a fixed order, prints one bounded line for each and says
+// whether every applicable check passed. It signs nothing, takes no state lock, opens no store and creates no file: the seller key
+// is loaded only to derive its claim and then cleared, the node is only read, and the TLS files are only parsed.
+import { X509Certificate, createPrivateKey } from 'node:crypto';
+import { constants } from 'node:fs';
+import { open } from 'node:fs/promises';
+import { join } from 'node:path';
+import { TP1_APPROVED_IDENTITY_RECORD, bindTp1Profile } from '@kynesyslabs/dacs/wire';
+import { createQualificationObserverSource } from '@kynesyslabs/dacs-client/node-wallet';
+import { addressForClaim, claimForAddress } from '../dacs/demos-claims.mjs';
+import { createVerifiedDeploymentEvidenceReader, readPackagedDeploymentRecord, readQualificationObservation } from '../devnet-demo/deployment-qualification.mjs';
+import { openDoctorNode, readSellerBalance } from '../devnet-demo/doctor-node.mjs';
+import { SELLER_POLICY_DEFAULTS } from '../devnet-demo/operator-approval.mjs';
+import { killState } from '../kill-switch.mjs';
+import { kitOperationAdmitted } from '../kit-operation-guard.mjs';
+import { OperationError } from '../operations.mjs';
+import { isPrivateDirectory } from '../private-directory.mjs';
+import { SellerKeyError, loadKeyFile, parseSellerKeyRecord } from '../seller-key.mjs';
+import { runtimeSupported } from '../seller-runtime.mjs';
+import { SELLER_CONFIG_FILE, SELLER_KEY_FILE, SellerConfigError, assertConfigBindsDirectory, assertSellerConfigComplete, parseSellerConfig,
+  sellerEnrollmentTrustPin, sellerReceiptFeeCeilings } from './config.mjs';
+import { readConfigBytes } from './init.mjs';
+
+/** Days before a certificate's end at which doctor fails it as near expiry: 30 days left fails, 31 passes. */
+export const CERT_RENEWAL_MARGIN_DAYS = 30;
+const TLS_FILE_MAX_BYTES = 65_536;
+const DAY_MS = 86_400_000;
+const DEPLOYMENT_EVIDENCE_MAX_AGE_MS = 2_592_000_000;
+const MAX_DETAIL_LENGTH = 128;
+// How many `cause` links below a failure the pin result is looked for in.
+const PIN_CAUSE_LINKS = 3;
+const SYSTEM_CLOCK = Object.freeze({ now: () => Date.now() });
+const NO_FOLLOW_READ = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
+const FILESYSTEM_CODES = ['ENOENT', 'ENOTDIR', 'EACCES', 'EPERM', 'ELOOP', 'ENAMETOOLONG', 'EIO'];
+// PEM headers of an encrypted private key, PKCS#8 and the legacy form; Node reports both only as a cancelled passphrase prompt.
+const ENCRYPTED_KEY_MARKERS = ['ENCRYPTED PRIVATE KEY', 'Proc-Type: 4,ENCRYPTED'];
+const CANONICAL_DECIMAL = /^(?:0|[1-9][0-9]*)$/;
+const NODE_CHECKS = ['node-pin', 'node-qualification', 'balance'];
+const RUNNING_CHECKS = ['served-certificate', 'signed-discovery'];
+const CHECK_ORDER = ['config', 'data-directory', 'seller-key', 'operation-guard', 'kill', 'runtime', ...NODE_CHECKS, 'tls', ...RUNNING_CHECKS];
+// The closed details a seller key refusal may show, by code; any other refusal is seller_key_unavailable with no detail.
+const KEY_DETAILS = Object.freeze({
+  seller_key_unavailable: ['secret-file-path-invalid', 'secret-file-unavailable', 'secret-file-symlink', 'secret-file-not-regular', 'secret-empty', 'secret-too-large',
+    'secret-file-permissions-unsafe', 'secret-file-owner-mismatch', 'secret-file-changed-during-open', 'secret-source-not-file'],
+  seller_key_format_invalid: ['utf8', 'json', 'validate'],
+  seller_key_derivation_failed: ['derive'],
+});
+const UNREACHABLE = 'tp1_node_unreachable', MALFORMED = 'tp1_node_malformed', OVERSIZED = 'tp1_node_oversized';
+// A typed `code` or `kind` met in a pin failure or its causes, and the pin result it shows. An unlisted one is malformed.
+const PIN_CODES = Object.freeze({
+  identity_mismatch: 'tp1_wrong_chain', tp1_identity_refused: 'tp1_refused_chain',
+  unavailable: UNREACHABLE, upstream_unavailable: UNREACHABLE, 'not-found': UNREACHABLE,
+  invalid: MALFORMED, malformed_observation: MALFORMED, tp1_connection_unverified: MALFORMED,
+  timeout: 'tp1_node_timeout', tp1_authority_timeout: 'tp1_node_timeout',
+  response_byte_limit: OVERSIZED, authority_reply_too_large: OVERSIZED, authority_list_too_large: OVERSIZED,
+  connection_changed: 'tp1_connection_changed', tp1_local_binding_changed: 'tp1_connection_changed',
+});
+const QUALIFICATION_CODES = ['node_build_unverified', 'node_build_drift', 'node_build_unavailable', 'node_build_timeout', 'node_build_fixture'];
+const BALANCE_CODES = Object.freeze({ seller_balance_malformed: 'seller_balance_invalid', seller_balance_timeout: 'seller_balance_timeout' });
+
+const result = (name, status, code, detail, evidence) => Object.freeze({ name, status, ...(code === undefined ? {} : { code }),
+  ...(detail === undefined ? {} : { detail }), ...(evidence === undefined ? {} : { evidence: Object.freeze(evidence) }) });
+const passed = (name, code, evidence) => result(name, 'PASS', code, undefined, evidence);
+const failed = (name, code, detail, evidence) => result(name, 'FAIL', code, detail, evidence);
+const notRun = (name, because) => result(name, 'NOT-RUN', because);
+const notYet = (name, reason) => result(name, 'NOT-APPLICABLE-YET', reason);
+
+// Check 1: seller.json, read with its byte bound, parsed, bound to this directory and complete. Returns { result, config, mismatch }.
+async function checkConfig(dataDirectory) {
+  let config;
+  try {
+    config = parseSellerConfig(await readConfigBytes(join(dataDirectory, SELLER_CONFIG_FILE)));
+    assertConfigBindsDirectory(config, dataDirectory);
+    assertStartFieldsSet(config);
+  } catch (error) {
+    return { result: configFailure(error), config: null, mismatch: error?.code === 'seller_config_directory_mismatch' };
+  }
+  return { result: passed('config'), config, mismatch: false };
+}
+
+// The fields `start` and `listing publish` need set: every operator field, the enrollment attestation key and both receipt fee
+// ceilings. Every unset field is named in one seller_config_incomplete refusal.
+function assertStartFieldsSet(config) {
+  const unset = [];
+  for (const check of [assertSellerConfigComplete, sellerEnrollmentTrustPin, sellerReceiptFeeCeilings]) {
+    try { check(config); } catch (error) {
+      if (!(error instanceof SellerConfigError) || error.code !== 'seller_config_incomplete') throw error;
+      unset.push(error.field);
+    }
+  }
+  if (unset.length > 0) throw new SellerConfigError('seller_config_incomplete', unset.join(','));
+}
+
+// A refusal's field can name a key seller.json supplied, so only its first MAX_DETAIL_LENGTH visible ASCII characters are shown.
+function configFailure(error) {
+  if (error instanceof SellerConfigError) return failed('config', error.code, error.field.slice(0, MAX_DETAIL_LENGTH).replace(/[^\x21-\x7e]/g, '?'));
+  return failed('config', 'seller_config_unavailable', FILESYSTEM_CODES.includes(error?.cause?.code) ? error.cause.code : 'filesystem-error');
+}
+
+// Check 3: the key file through the custody loader and the record parser, then the claim it derives. Every owned copy of the
+// secret is cleared whatever happens; only the claim is kept. Returns { result, sellerClaim } (sellerClaim null on failure).
+async function checkSellerKey(dataDirectory, identity) {
+  if (typeof identity?.validateMnemonic !== 'function' || typeof identity?.deriveWalletIdentity !== 'function') {
+    return { result: failed('seller-key', 'seller_identity_unavailable'), sellerClaim: null };
+  }
+  let loader, recordBytes, derived;
+  try {
+    loader = await loadKeyFile(join(dataDirectory, SELLER_KEY_FILE));
+    recordBytes = loader.bytes();
+    const { mnemonic } = parseSellerKeyRecord(recordBytes, identity.validateMnemonic);
+    try { derived = await identity.deriveWalletIdentity(mnemonic); } catch { derived = null; }
+    const sellerClaim = derivedClaim(derived);
+    if (sellerClaim === null) throw new SellerKeyError('seller_key_derivation_failed', 'derive');
+    return { result: passed('seller-key'), sellerClaim };
+  } catch (error) {
+    return { result: keyFailure(error), sellerClaim: null };
+  } finally {
+    recordBytes?.fill(0);
+    loader?.destroy();
+    if (derived?.privateKey instanceof Uint8Array) derived.privateKey.fill(0);
+  }
+}
+
+// The derived claim when it is canonical and names the derived address; otherwise null.
+function derivedClaim(derived) {
+  try {
+    return claimForAddress(addressForClaim(derived.claim)) === derived.claim && claimForAddress(derived.address) === derived.claim ? derived.claim : null;
+  } catch { return null; }
+}
+
+/** The seller-key check result for a failure: its own code and closed detail, else `seller_key_unavailable` or no detail. */
+export function keyFailure(error) {
+  const details = error instanceof SellerKeyError && Object.hasOwn(KEY_DETAILS, error.code) ? KEY_DETAILS[error.code] : null;
+  if (details === null) return failed('seller-key', 'seller_key_unavailable');
+  return failed('seller-key', error.code, details.includes(error.details) ? error.details : undefined);
+}
+
+// Check 5: KILL as the kit's stop check reads it; any present state, an unreadable one included, fails.
+function checkKill(dataDirectory) {
+  const state = killState(dataDirectory);
+  return state.present ? failed('kill', 'kill_present', state.cause) : passed('kill');
+}
+
+// Check 6: whether `start` and `listing publish` can run on this Node, from the one runtime predicate.
+function checkRuntime() {
+  const supported = runtimeSupported(process.version);
+  const evidence = { start: supported, listingPublish: supported };
+  return supported ? passed('runtime', undefined, evidence) : failed('runtime', 'runtime_unsupported', undefined, evidence);
+}
+
+// Check 7: the node is observed on its own connection, then bound to the approved TP-1 record with the production authority
+// reader. Returns { result, binding } (binding null on failure).
+async function checkPin(node) {
+  try {
+    await node.observer.observe();
+    const binding = await bindTp1Profile({ record: TP1_APPROVED_IDENTITY_RECORD, local: node.owner.currentLocal(), readAuthority: node.readAuthority });
+    return { result: passed('node-pin', 'tp1_pin_ok'), binding };
+  } catch (error) {
+    return { result: failed('node-pin', pinFailureCode(error)), binding: null };
+  }
+}
+
+// The pin result of a failure: the first specific result found in it or its first PIN_CAUSE_LINKS causes, else unreachable when an
+// `unavailable` was found, else malformed. Only typed `code` and `kind` values are read, never a message.
+function pinFailureCode(error) {
+  const found = [];
+  const seen = new Set();
+  for (let link = error, depth = 0; link instanceof Error && !seen.has(link) && depth <= PIN_CAUSE_LINKS; link = link.cause, depth += 1) {
+    seen.add(link);
+    const code = [link.code, link.kind].find((value) => typeof value === 'string' && Object.hasOwn(PIN_CODES, value));
+    if (code !== undefined) found.push(PIN_CODES[code]);
+  }
+  return found.find((code) => code !== UNREACHABLE) ?? found[0] ?? MALFORMED;
+}
+
+// Check 8: the packaged signed deployment record, verified, against the build the node serves on the pinned connection.
+async function checkQualification(node, binding) {
+  let recordBytes;
+  try {
+    recordBytes = await readPackagedDeploymentRecord();
+    const readDeploymentEvidence = createVerifiedDeploymentEvidenceReader({ recordBytes, evidenceMaxAgeMs: DEPLOYMENT_EVIDENCE_MAX_AGE_MS, clock: SYSTEM_CLOCK });
+    const { observer, source, currentLocal } = await createQualificationObserverSource({ owner: node.owner, binding, clock: SYSTEM_CLOCK });
+    const observation = await readQualificationObservation({ binding, currentLocal, observer, readDeploymentEvidence, source, clock: SYSTEM_CLOCK });
+    return observation.authorityClass === 'live' ? passed('node-qualification') : failed('node-qualification', 'node_build_fixture');
+  } catch (error) {
+    const reason = error instanceof OperationError && error.code === 'deployment_unqualified' && QUALIFICATION_CODES.includes(error.details) ? error.details : 'node_build_unavailable';
+    return failed('node-qualification', reason);
+  } finally {
+    recordBytes?.fill(0);
+  }
+}
+
+// Check 9: the seller address's exact balance on the pinned connection, against the per-write ceiling in force.
+async function checkBalance(node, config, sellerClaim) {
+  const address = addressForClaim(sellerClaim);
+  let answer;
+  try { answer = await readSellerBalance({ owner: node.owner, address }); } catch (error) {
+    return failed('balance', BALANCE_CODES[error?.code] ?? 'seller_balance_unavailable');
+  }
+  if (answer?.address !== address || typeof answer.balanceOs !== 'string' || !CANONICAL_DECIMAL.test(answer.balanceOs)) return failed('balance', 'seller_balance_invalid');
+  return BigInt(answer.balanceOs) >= perWriteCeilingOs(config.sellerApproval) ? passed('balance') : failed('balance', 'seller_balance_insufficient');
+}
+
+// The largest single write the seller may approve: the policy's own ceiling when lower than the default, else the default.
+function perWriteCeilingOs(sellerApproval) {
+  const ceiling = BigInt(SELLER_POLICY_DEFAULTS.maxWriteTotalOs);
+  if (sellerApproval.mode !== 'policy') return ceiling;
+  const policy = BigInt(sellerApproval.maxWriteTotalOs);
+  return policy < ceiling ? policy : ceiling;
+}
+
+// One TLS file, opened without following a link: a regular file of at most TLS_FILE_MAX_BYTES. Resolves { bytes } (the caller
+// zeroes them) or { problem } as `missing`, `unreadable` or `too_large`.
+async function readTlsFile(path) {
+  let handle;
+  try {
+    handle = await open(path, NO_FOLLOW_READ);
+    if (!(await handle.stat()).isFile()) return { problem: 'unreadable' };
+    const buffer = Buffer.alloc(TLS_FILE_MAX_BYTES + 1);
+    const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
+    if (bytesRead <= TLS_FILE_MAX_BYTES) return { bytes: buffer.subarray(0, bytesRead) };
+    buffer.fill(0);
+    return { problem: 'too_large' };
+  } catch (error) {
+    return { problem: error?.code === 'ENOENT' ? 'missing' : 'unreadable' };
+  } finally {
+    await handle?.close();
+  }
+}
+
+// Check 10: in tls mode, the configured certificate and private key are read, parsed and matched without signing, and the
+// certificate must cover the public origin's host and be valid now with more than CERT_RENEWAL_MARGIN_DAYS left.
+async function checkLocalTls(config, nowMs) {
+  if (config.listener.mode !== 'tls') return notYet('tls', 'served certificate checked by doctor --running');
+  const [certificate, key] = await Promise.all([readTlsFile(config.listener.certificatePath), readTlsFile(config.listener.privateKeyPath)]);
+  try {
+    if (certificate.problem) return failed('tls', `tls_certificate_${certificate.problem}`);
+    if (key.problem) return failed('tls', `tls_key_${key.problem}`);
+    return verifyTlsPair(certificate.bytes, key.bytes, new URL(config.publicOrigin).hostname, nowMs);
+  } finally {
+    certificate.bytes?.fill(0);
+    key.bytes?.fill(0);
+  }
+}
+
+function verifyTlsPair(certificateBytes, keyBytes, host, nowMs) {
+  let certificate, key;
+  try { certificate = new X509Certificate(certificateBytes); } catch { return failed('tls', 'tls_certificate_malformed'); }
+  if (ENCRYPTED_KEY_MARKERS.some((marker) => keyBytes.includes(marker))) return failed('tls', 'tls_key_encrypted');
+  try { key = createPrivateKey(keyBytes); } catch { return failed('tls', 'tls_key_malformed'); }
+  let matches;
+  try { matches = certificate.checkPrivateKey(key); } catch { matches = false; }
+  if (!matches) return failed('tls', 'tls_key_mismatch');
+  const validTo = Date.parse(certificate.validTo);
+  if (nowMs < Date.parse(certificate.validFrom)) return failed('tls', 'tls_certificate_not_yet_valid');
+  if (!(nowMs <= validTo)) return failed('tls', 'tls_certificate_expired');
+  if (certificate.checkHost(host) === undefined) return failed('tls', 'tls_certificate_wrong_host');
+  const evidence = { daysLeft: Math.floor((validTo - nowMs) / DAY_MS) };
+  return evidence.daysLeft <= CERT_RENEWAL_MARGIN_DAYS ? failed('tls', 'tls_certificate_near_expiry', undefined, evidence) : passed('tls', undefined, evidence);
+}
+
+// Checks 7–10 for a complete config and a derived claim, on one node connection that is closed before this resolves. A failed pin
+// stops every later node read. Returns { checks, binding, local }.
+async function nodeAndTlsChecks(config, sellerClaim) {
+  const pinFailed = async (pin) => ({ checks: [pin, ...NODE_CHECKS.slice(1).map((name) => notRun(name, 'pin_failed')), await checkLocalTls(config, Date.now())],
+    binding: null, local: null });
+  let node;
+  try { node = openDoctorNode({ rpcUrl: config.rpcUrl, sellerClaim, fetchImpl: globalThis.fetch }); } catch {
+    return pinFailed(failed('node-pin', 'rpc_url_not_canonical_root'));
+  }
+  try {
+    const pin = await checkPin(node);
+    if (pin.binding === null) return await pinFailed(pin.result);
+    const local = node.owner.currentLocal();
+    const qualification = await checkQualification(node, pin.binding);
+    const balance = await checkBalance(node, config, sellerClaim);
+    return { checks: [pin.result, qualification, balance, await checkLocalTls(config, Date.now())], binding: pin.binding, local };
+  } finally {
+    node.close();
+  }
+}
+
+/**
+ * Writes one line per check to `stdout`, `<name>: <STATUS>[ <code>][{<detail>}][ <key>=<value>…]`, then `doctor: passed` or
+ * `doctor: failed`, in one write. Returns true when every check is PASS or NOT-APPLICABLE-YET; FAIL, NOT-RUN and any other status
+ * make it false. Only the checks' fixed codes and bounded values are written.
+ */
+export function renderDoctorReport(checks, stdout) {
+  const allPassed = checks.every(({ status }) => status === 'PASS' || status === 'NOT-APPLICABLE-YET');
+  const line = ({ name, status, code, detail, evidence }) => `${name}: ${[status, code].filter(Boolean).join(' ')}${detail === undefined ? '' : `{${detail}}`}`
+    + `${Object.entries(evidence ?? {}).map(([key, value]) => ` ${key}=${value}`).join('')}\n`;
+  stdout.write(`${checks.map(line).join('')}doctor: ${allPassed ? 'passed' : 'failed'}\n`);
+  return allPassed;
+}
+
+/** The command's exit code for renderDoctorReport's answer: 0 exactly when `passed` is true, otherwise 1. */
+export function doctorExitCode(passed) {
+  return passed === true ? 0 : 1;
+}
+
+/**
+ * Runs the preflight checks for `dataDirectory` in order (config, data directory, seller key, operation guard, KILL, runtime,
+ * node pin, node qualification, balance, local TLS, then the checks only a running seller answers), renders them once to
+ * `stdout` and resolves `{ passed, context }`. `context` is `{ config, sellerClaim, binding, local, checks }`: the parsed config,
+ * the derived seller claim, the TP-1 binding and the connection it was made on (null unless the pin passed; the connection is
+ * closed by then) and the frozen results. `identity` is the wallet identity seam. A failed check never throws.
+ */
+export async function runDoctor({ dataDirectory, stdout, identity }) {
+  const configured = await checkConfig(dataDirectory);
+  const context = { config: configured.config, sellerClaim: null, binding: null, local: null, checks: [configured.result] };
+  if (configured.mismatch) {
+    context.checks.push(...CHECK_ORDER.slice(1).map((name) => notRun(name, 'config_directory_mismatch')));
+  } else {
+    const key = await checkSellerKey(dataDirectory, identity);
+    context.sellerClaim = key.sellerClaim;
+    context.checks.push(isPrivateDirectory(dataDirectory) ? passed('data-directory') : failed('data-directory', 'data_directory_unsafe'), key.result,
+      kitOperationAdmitted() ? passed('operation-guard') : failed('operation-guard', 'kit_operation_guard_off'), checkKill(dataDirectory), checkRuntime());
+    if (context.config === null) {
+      context.checks.push(...[...NODE_CHECKS, 'tls'].map((name) => notRun(name, 'config_unavailable')));
+    } else if (key.sellerClaim === null) {
+      context.checks.push(...NODE_CHECKS.map((name) => notRun(name, 'seller_key_unavailable')), await checkLocalTls(context.config, Date.now()));
+    } else {
+      const reached = await nodeAndTlsChecks(context.config, key.sellerClaim);
+      Object.assign(context, { binding: reached.binding, local: reached.local });
+      context.checks.push(...reached.checks);
+    }
+    context.checks.push(...RUNNING_CHECKS.map((name) => notYet(name, 'running_check')));
+  }
+  Object.freeze(context.checks);
+  return { passed: renderDoctorReport(context.checks, stdout), context: Object.freeze(context) };
+}
