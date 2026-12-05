@@ -32,13 +32,14 @@ const contextHashOf = (challenge) => { try { return sellerContextScopeHash(chall
 /**
  * A session routes world. `start()` starts the host (again, over the same files, after a close). `calls` lists every recorded
  * `{ name, input }`: the session and capability stores' members, `sessions.begin`, `signer` (a session-answer signature),
- * `signDelegatedRequest`, `enter` (a bootstrap scope), and with all their arguments as `input`, `challengeOnWire` and `verify`
- * (the routes' delegation verifier). `faults.before[name]` and `faults.after[name]` run around a recorded call and may throw; a
- * value `faults.after[name]` returns replaces the result, and for the last two, `faults.before[name]` may return a promise the
- * call waits for. `stores` holds each start's unwrapped session
- * store, and `running()` the started host.
+ * `signDelegatedRequest`, `enter` (a bootstrap scope), `answerSigner` (a read-only role signature), `effectSigner` (a signature of
+ * the seller key's effect role), and with all their
+ * arguments as `input`, `challengeOnWire` and `verify` (the routes' delegation verifier). `faults.before[name]` and
+ * `faults.after[name]` run around a recorded call and may throw; a value `faults.after[name]` returns replaces the result, and for
+ * the last two, `faults.before[name]` may return a promise the call waits for. `stores` holds each start's unwrapped session
+ * store, and `running()` the started host. `hostWrap` adds wraps of delegatedHostWorld's own (`bootstrap`, `handlerOptions`).
  */
-export async function beginWorld(t) {
+export async function beginWorld(t, hostWrap = {}) {
   const calls = [], faults = { before: {}, after: {} }, stores = [];
   const recorded = (name, run) => (input) => {
     calls.push({ name, input });
@@ -64,11 +65,14 @@ export async function beginWorld(t) {
       context: { ...options.context, challengeOnWire: recordedAsync('challengeOnWire', options.context.challengeOnWire) },
       wire: Object.freeze({ ...options.wire, bootstrap: Object.freeze({ ...options.wire.bootstrap, enter: recorded('enter', options.wire.bootstrap.enter) }) }) }),
     verify: (verify, ...args) => recordedAsync('verify', verify)(...args),
+    ...hostWrap,
   };
   const host = await delegatedHostWorld(t, wrap);
   const base = host.options.signer;
   const sessionRole = recorded('signer', () => Object.freeze({ claim: base.claim, sign: (bytes) => base.sign(bytes) }));
-  const signer = { ...base, readOnlyAnswerSigner: async (request) => (request.purpose === 'session-answer' ? sessionRole(request.evidence) : base.readOnlyAnswerSigner(request)) };
+  const answerRole = recorded('answerSigner', (request) => base.readOnlyAnswerSigner(request));
+  const signer = { ...base, readOnlyAnswerSigner: async (request) => (request.purpose === 'session-answer' ? sessionRole(request.evidence) : answerRole(request)),
+    sign: (...args) => { calls.push({ name: 'effectSigner', input: args }); return base.sign(...args); } };
   const listing = host.options.listing, seller = listing.seller.identity.presentedBy;
   const fetch = fetchAsHost();
   let running = null;
