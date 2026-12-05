@@ -1,7 +1,8 @@
 // Builds, with the guard on, the capability each constructor in RETURNED_CLASSIFICATION returns, over fixtures that already build
 // it, so kit-operation-guard.test.mjs can enumerate what each one hands out. Keys are '<file>#<constructor>', and
 // '<file>#<constructor>.<method>()' for the capability a returned method resolves.
-// The wallet-session world comes first: it installs the client's purchase-admission hook before any module reaches the client.
+// The importing test installs the client's purchase-admission hook before it loads this module: this module's static imports
+// link before any of them runs, so a hook installed by one of them comes too late for the others.
 import { walletSessionWorld } from './seller-wallet-session-world.mjs';
 import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -127,6 +128,14 @@ export function capabilityBuilders(t) {
     ['src/devnet-demo/listing.mjs#createDevnetDemoListingPublisher', () => createDevnetDemoListingPublisher({ anchor: { publish: async () => {}, read: async () => {}, verifyReceipt: async () => {} },
       sign: signer.sign, scanOwnListings: async () => ({ status: 'ok', anchors: [] }), loadRailResolution: async () => null, runCreate: testRunCreate().runCreate })],
     ['src/devnet-demo/create-pass.mjs#createSellerCreatePass', () => testRunCreate()],
+    ['src/cli/listing-publish-effects.mjs#openListingPublication', async () => {
+      const { commandWorld, openedPublication, storeIntent } = await import('./listing-publish-command-world.mjs');
+      const world = await commandWorld(t);
+      await storeIntent(world);
+      const opened = await openedPublication(world);
+      t.after(() => opened.close());
+      return opened.effects;
+    }],
     ['src/devnet-demo/create-pass.mjs#lateSellerCreatePass', () => lateSellerCreatePass(() => testRunCreate().runCreate)],
     ['src/devnet-demo/create-pass.mjs#currentAuthorizationFor', () => currentAuthorizationFor({ held: () => true, revision: null })],
     ['src/seller-key.mjs#openSellerKey', (w) => w.key.key],

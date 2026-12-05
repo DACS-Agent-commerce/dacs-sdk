@@ -14,7 +14,7 @@ import { join } from 'node:path';
 /** The global symbol of the child's refusal record, an array the child entry creates before it registers this hook. */
 export const REFUSAL_RECORD = 'seller-refusal-record';
 // The modes: `record`, or a revert that removes the named caller's check, its revision binding, or the K1 fence.
-const REFUSAL_MODES = Object.freeze(['record', 'revert-check', 'revert-revision', 'revert-k1']);
+export const REFUSAL_MODES = Object.freeze(['record', 'revert-check', 'revert-revision', 'revert-k1']);
 // A child that has not exited this long after it was forked fails its row.
 const CHILD_EXIT_MS = 30_000;
 const source = (path) => new URL(`../../src/${path}`, import.meta.url).href;
@@ -33,8 +33,8 @@ const K1_CHECK = 'return closed ? false : admissionTransaction.runningCheck(jobI
 
 // Per served file: each exact text, and what it becomes in record mode and in each revert mode of its caller (absent: as recorded).
 const SERVED = Object.freeze([
-  { url: source('devnet-demo/listing.mjs'), texts: [{ caller: 'listing', text: 'const currentAuthorization=runningAuthorization();',
-    record: "const currentAuthorization=refusalRecorded('listing',runningAuthorization());", 'revert-check': 'const currentAuthorization=()=>true;' }] },
+  { url: source('devnet-demo/listing.mjs'), texts: [{ caller: 'listing', text: 'const currentAuthorization=running ?? runningAuthorization();',
+    record: "const currentAuthorization=refusalRecorded('listing',running ?? runningAuthorization());", 'revert-check': 'const currentAuthorization=()=>true;' }] },
   { url: source('devnet-demo/create-pass.mjs'), texts: [{ caller: 'process-stop', text: FINAL_STOP,
     record: FINAL_STOP.replace('async () => {', "refusalRecordedAsync('process-stop', async () => {").replace(/\};$/, '});'),
     'revert-check': FINAL_STOP.split('\n').map((line) => (line.includes('throw new OperationError') ? '' : line)).join('\n') }] },
@@ -50,6 +50,9 @@ const SERVED = Object.freeze([
     'revert-check:vet-seller': vetReverted('seller'), 'revert-check:vet-buyer': vetReverted('buyer') }] },
   { url: source('dacs/seller-context-attempt.mjs'), onlyIn: 'revert-k1', texts: [{ caller: 'k1', text: K1_CHECK, 'revert-k1': 'return !closed;' }] },
 ]);
+
+/** The URL of each source file the hook serves changed. */
+export const SERVED_URLS = Object.freeze(SERVED.map((file) => file.url));
 
 // Prepended to every served copy, on its first line so the file's line numbers stay as read. A check that throws or answers
 // anything but true is recorded, then the same error is thrown or the same answer returned; an async check is recorded only when
