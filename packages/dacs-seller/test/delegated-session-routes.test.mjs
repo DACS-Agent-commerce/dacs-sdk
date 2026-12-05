@@ -916,9 +916,9 @@ test('the wallet delegation is verified once at bootstrap, with the exact bytes 
   assert.ok(largest.length < 4096, `the largest internal header is ${largest.length} characters`);
   const time = w.clock.time, { claim, jobId } = s;
   const faults = [
-    ['another buyer', w.delegation({ claim, jobId, actor: OTHER }), 500, 'tp1_participant_profile_mismatch'],
-    ['another seller', w.delegation({ claim, jobId, payload: { seller: OTHER.claim } }), 500, 'tp1_participant_profile_mismatch'],
-    ['another Listing pin', w.delegation({ claim, jobId, payload: { listingPin: largestPin } }), 500, 'tp1_participant_profile_mismatch'],
+    ['another buyer', w.delegation({ claim, jobId, actor: OTHER }), 409, 'peer_delegation_mismatch'],
+    ['another seller', w.delegation({ claim, jobId, payload: { seller: OTHER.claim } }), 409, 'peer_delegation_mismatch'],
+    ['another Listing pin', w.delegation({ claim, jobId, payload: { listingPin: largestPin } }), 409, 'peer_delegation_mismatch'],
     ['another job', w.delegation({ claim, jobId: jobOf(9) }), 409, 'peer_delegation_mismatch'],
     ['an expired delegation', w.delegation({ claim, jobId, payload: { notBefore: time - 2000, expiresAt: time } }), 408, 'peer_delegation_expired'],
     ['a delegation not yet valid', w.delegation({ claim, jobId, payload: { notBefore: time + 1, expiresAt: time + 60_000 } }), 408, 'peer_delegation_expired'],
@@ -977,6 +977,9 @@ test('bootstrap answers each wire refusal with its own status and code instead o
     ['a delegation with an extra key', { ...s.delegation, extra: 'TEST' }, 401, 'peer_delegation_invalid'],
     ['an expired delegation', w.delegation({ claim, jobId, payload: { notBefore: time - 2000, expiresAt: time } }), 408, 'peer_delegation_expired'],
     ['a delegation for another job', w.delegation({ claim, jobId: jobOf(9) }), 409, 'peer_delegation_mismatch'],
+    ['a delegation for another seller', w.delegation({ claim, jobId, payload: { seller: OTHER.claim } }), 409, 'peer_delegation_mismatch'],
+    ['a delegation for another Listing pin', w.delegation({ claim, jobId, payload: { listingPin: { ...listingPin(w.listing), version: 2 } } }), 409, 'peer_delegation_mismatch'],
+    ['a delegation by another buyer', w.delegation({ claim, jobId, actor: OTHER }), 409, 'peer_delegation_mismatch'],
     ['an unknown profile revision', w.delegation({ claim, jobId, payload: { profile: { ...FIXTURE_PROFILE, revision: 'TEST-unknown' } } }), 409, 'tp1_profile_revision_unknown'],
     ['another chain identity', w.delegation({ claim, jobId, payload: { profile: { ...FIXTURE_PROFILE, chainIdentity: 'f'.repeat(64) } } }), 409, 'tp1_profile_mismatch'],
     ['no profile', w.delegation({ claim, jobId, payload: (payload) => without(payload, 'profile') }), 409, 'tp1_profile_missing'],
