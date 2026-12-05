@@ -47,7 +47,8 @@ export function createSellerEndpointProof({ wire, listing, publicEndpoint, readD
 
   const inWindow = (at) => notBefore <= at && at <= notAfter;
   const evidenceFor = (call) => (WITHOUT_EVIDENCE.has(call.path) ? {} : wire.continuationFor({ request: call }));
-  // One bounded read of the served bytes, verified by the wire; `onVerified` sees the proof before the deadline is asked.
+  // One bounded read of the served bytes, verified by the wire. `onVerified` runs when verification finishes, also after the
+  // caller stopped waiting at the deadline.
   const readProof = (options, onVerified = () => {}) => boundedCall(async () => {
     const proof = await verifyEndpointProof(await readDiscovery(), { listing: own, binding: wire.binding, local: wire.local(), now: wire.now(),
       readListingEligibility: () => decision, readCommitmentReceipt: wire.readCommitmentReceipt, ...options });
