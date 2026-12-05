@@ -8,7 +8,7 @@ import assert from 'node:assert/strict';
 import { join } from 'node:path';
 import { canonicalize, contentHash, identityBundleHash, sha256Hex } from '@kynesyslabs/dacs';
 import { DACS_SELLER_DISCOVERY_FORMAT, DACS_SELLER_HTTP_DOMAINS, DACS_SELLER_HTTP_PATHS, DACS_SELLER_HTTP_V1, TP1_CAPABILITIES, openWireEnvelope,
-  signDiscoveryDocument, verifyWireResponse } from '@kynesyslabs/dacs/wire';
+  signDiscoveryDocument } from '@kynesyslabs/dacs/wire';
 import { listingPin } from '../src/dacs/purchase-protocol.mjs';
 import { createSellerEndpointProof } from '../src/dacs/seller-endpoint-proof.mjs';
 import { sellerContextScopeHash } from '../src/dacs/seller-transport-auth.mjs';
