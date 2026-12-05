@@ -81,14 +81,23 @@ export function probeNodeOptions(guard) {
 }
 
 /**
- * Runs the probe case `name` in a child under `guard` and returns the last line it printed, parsed. `environment` adds
- * variables, `args` follow the case name, and `clientAdmission` starts the child with kit-guard-client-admitted.mjs, which
- * admits the client's purchase gate before any module links. Fails the calling test when the child does not exit 0.
+ * The node arguments and environment `runProbe` starts the child with. `clientAdmission` adds kit-guard-client-admitted.mjs,
+ * which admits the client's purchase gate before any module links, unless `guard` is 'shipped': a shipped child links the
+ * client's real state, whatever the caller asks for.
  */
-export function runProbe(name, { guard, environment = {}, args = [], clientAdmission = false }) {
-  const entry = [...(clientAdmission ? [`--import=${CLIENT_ADMISSION_PRELOAD}`] : []), probePath];
-  const child = spawnSync(process.execPath, ['--experimental-vm-modules', ...entry, name, ...args], { cwd: packageDirectory, encoding: 'utf8', timeout: PROBE_TIMEOUT_MS,
-    env: { ...process.env, ...environment, NODE_OPTIONS: probeNodeOptions(guard) } });
+export function probeCommand(name, { guard, environment = {}, args = [], clientAdmission = false }) {
+  const entry = [...(clientAdmission && guard !== 'shipped' ? [`--import=${CLIENT_ADMISSION_PRELOAD}`] : []), probePath];
+  return { args: ['--experimental-vm-modules', ...entry, name, ...args], env: { ...process.env, ...environment, NODE_OPTIONS: probeNodeOptions(guard) } };
+}
+
+/**
+ * Runs the probe case `name` in a child under `guard` and returns the last line it printed, parsed. `environment` adds
+ * variables, `args` follow the case name, and `clientAdmission` starts a held or admitted child with the client admitted
+ * (see probeCommand). Fails the calling test when the child does not exit 0.
+ */
+export function runProbe(name, options) {
+  const { args, env } = probeCommand(name, options);
+  const child = spawnSync(process.execPath, args, { cwd: packageDirectory, encoding: 'utf8', timeout: PROBE_TIMEOUT_MS, env });
   assert.equal(child.status, 0, `probe ${name} failed\n${child.stdout}\n${child.stderr}`);
   return JSON.parse(child.stdout.trim().split('\n').at(-1));
 }
