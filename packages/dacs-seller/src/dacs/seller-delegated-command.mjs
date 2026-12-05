@@ -4,8 +4,11 @@
 // durable row per capability and request ID, derives the internal request's nonce and expiry once, signs that request once with the
 // job's session key, stores the signed request, dispatches it to the Base route, and stores the signed answer before it is sent.
 // A retry with the same body reuses the stored row and never signs a second time; another body under the same request ID is refused.
+// A completed answer is sent again only after its route's replay checks pass on the current agent.
 import { canonicalize, contentHash, sha256Hex } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_LIMITS, DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
+import { boundedCall } from './bounded-call.mjs';
+import { COSIGNATURE_ANSWER } from './cosignature-answer.mjs';
 import { SELLER_DERIVED_REQUEST_HEADER_MAX_LENGTH } from './seller-delegated-commands.mjs';
 import { delegatedSessionRows } from './seller-delegated-keys.mjs';
 import { SellerTransportError } from './seller-transport-auth.mjs';
@@ -20,6 +23,10 @@ const NONCE_DOMAIN = 'dacs-delegated-command-nonce:v1:';
 // for an Agreement hash not yet known.
 const STAND_IN_SIGNATURE = 'A'.repeat(86);
 const STAND_IN_HASH = '0'.repeat(64);
+// How long a replayed 200 waits for the agent's credit check, as a Base route waits before it sends a 200.
+const SETTLEMENT_CREDIT_TIMEOUT_MS = 10000;
+// The effect routes whose completed answer the agent reads again from its retained sources before it is replayed.
+const REVALIDATED_ROUTES = new Set([DACS_SELLER_HTTP_PATHS.proposals, DACS_SELLER_HTTP_PATHS.commitments]);
 const SCHEMA_ID = 'delegated-command-requests';
 // One row per capability digest and request ID. `envelope` is the signed internal request, stored before it is dispatched; a
 // completed row keeps the exact answer `status` and `text` with its two headers.
@@ -33,6 +40,7 @@ const SCHEMA = `CREATE TABLE IF NOT EXISTS delegated_command_requests (capabilit
 const badRequest = () => refuse('bad_request', 400);
 const scopeRefused = () => refuse('session_scope_refused', 403);
 const conflict = () => refuse('seller_session_request_conflict', 409);
+const uncertain = () => refuse('operation_uncertain', 503);
 const encoded = (value) => Buffer.from(canonicalize(value), 'utf8').toString('base64url');
 
 // The read routes' wire body is the payload as sent. Its Agreement hash is the retained Agreement's, else the planned Agreement's,
@@ -89,6 +97,45 @@ function unopenedRefusal({ status, text }) {
   return typeof code === 'string' ? new SellerTransportError(code, status) : new SellerTransportError('operation_uncertain', 503);
 }
 
+// Resolves once the agent's current credit check for `jobId` passes within its deadline; a failure, a rejection or a missed deadline
+// refuses operation_uncertain, and a result that comes later releases nothing.
+const creditHeld = (agent, jobId) => boundedCall(() => agent.assertSettlementCredit(jobId), { timeoutMs: SETTLEMENT_CREDIT_TIMEOUT_MS }).catch(uncertain);
+// The co-signature pass the agent names now for a completed proposal answer (`stored`) that carries the Agreement co-signature, or
+// undefined for any other answer. Refuses cosignature_answer_unavailable (409) when the agent names none, and operation_uncertain
+// (503) when the lookup throws.
+function currentPass(agent, row, stored) {
+  if (row.route !== DACS_SELLER_HTTP_PATHS.proposals || typeof stored?.contribution?.signature?.value !== 'string') return undefined;
+  let state;
+  try { state = agent.agreementState(JSON.parse(row.wireBody).transportIdentity); } catch { uncertain(); }
+  return state?.[COSIGNATURE_ANSWER] ?? refuse('cosignature_answer_unavailable', 409);
+}
+// The answer pass of a replayed co-signature answer, which the mount calls once around its write: the current credit check, then
+// the agent's own pass, whose recheck runs `live()` (unless the signature's earlier transmission was acknowledged) and then the
+// mount's own check, with no wait before the write.
+const answerPassFor = (agent, row, pass, live) => Object.freeze({
+  send: async ({ recheck, write }) => {
+    await creditHeld(agent, row.jobId);
+    await pass.send({ recheck: ({ readback }) => { if (!readback) live(); recheck({ readback }); }, write });
+  },
+});
+// The stored answer of a completed row, replayed only after its route's checks run on the current agent. None of the checks
+// writes, signs or dispatches anything. A stored 200 of a proposal or commitment is read again from the agent's retained sources
+// (their typed refusals pass through); a proposal answer that carries the co-signature then goes out through `answerPass`, and
+// every other 200 only after the current credit check. A stored payment 200 is withheld with operation_uncertain.
+async function replayCompleted(agent, row, live) {
+  const answer = { status: row.status, text: row.text, derivedHeader: row.derivedHeader, peerHeader: row.peerHeader };
+  if (row.status !== 200) return answer;
+  if (row.route === DACS_SELLER_HTTP_PATHS.payments) uncertain();
+  const stored = JSON.parse(row.text).result.answer;
+  if (REVALIDATED_ROUTES.has(row.route)) {
+    await agent.revalidateCompletedAnswer({ path: row.route, jobId: row.jobId, outcome: { status: row.status, text: canonicalize(stored) } });
+  }
+  const pass = currentPass(agent, row, stored);
+  if (pass !== undefined) return { ...answer, answerPass: answerPassFor(agent, row, pass, live) };
+  await creditHeld(agent, row.jobId);
+  return answer;
+}
+
 const ROW_SQL = 'SELECT * FROM delegated_command_requests WHERE capabilityDigest = ? AND requestId = ?';
 const INSERT_SQL = `INSERT INTO delegated_command_requests (capabilityDigest, requestId, jobId, route, bodyHash, wireBody, wireBodyHash, generation, nonce,
   expiresAt, state, revision) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'prepared', 1)`;
@@ -108,7 +155,7 @@ function insertCommand(tx, row) {
 }
 // Moves `row` on with one compare-and-swap of its state and revision, and returns the row as stored.
 function updateCommand(tx, row, sql, values) {
-  if (tx.db.prepare(sql).run(...values, row.capabilityDigest, row.requestId, row.revision).changes !== 1) refuse('operation_uncertain', 503);
+  if (tx.db.prepare(sql).run(...values, row.capabilityDigest, row.requestId, row.revision).changes !== 1) uncertain();
   return readCommand(tx, row);
 }
 
@@ -120,12 +167,17 @@ function updateCommand(tx, row, sql, values) {
  * - `command(ctx)`, with the mount's frozen `{ rawBody, body, wire, agent, dispatchSellerCommand, signCommandAnswer }`, resolves with
  *   `{ status, text, derivedHeader, peerHeader }`: `text` is the canonical `{ request, result: { answer } }`, `request` the command's
  *   fifteen-member request and `answer` the Base route's answer; `derivedHeader` is the unpadded base64url of the canonical
- *   `{ envelope: { payload, signature, delegation }, request }`; `peerHeader` is the seller's signature of the Base answer.
+ *   `{ envelope: { payload, signature, delegation }, request }`; `peerHeader` is the seller's signature of the Base answer. The
+ *   replay of a completed proposal answer that carries the Agreement co-signature resolves with `answerPass` too, whose
+ *   `send({ recheck, write })` runs the credit check and the agent's co-signature pass around the mount's write.
  *   It rejects with a SellerTransportError: bad_request (400) for a body that is not the closed canonical command or whose headers would
  *   pass their limits, the capability gate's own refusals, session_scope_refused (403) for a supplied scope member that is not the
  *   capability's or a route with no row here, seller_session_request_conflict (409) for another body under a stored request ID,
  *   peer_unknown_job (404) while the job has no Agreement (the row stays prepared), seller_command_store_unavailable (503) when the
- *   command row cannot be read or written, and operation_uncertain (503) for the replay of a stored 200, which is withheld.
+ *   command row cannot be read or written, and, on the replay of a stored 200, the agent's own refusal when it reads the answer's
+ *   sources again (seller_source_unavailable (503) or closed buyer access), cosignature_answer_unavailable (409) when the agent names
+ *   no co-signature pass for it, and operation_uncertain (503) when the credit check or the pass lookup fails or the row is a
+ *   payment's.
  * - `handlers`, keyed by Base path: the state and buyer-copy handlers, each running its Base route once.
  */
 export function createDelegatedCommand({ handle, hostLease, sessions, sessionStore, capabilities, now }) {
@@ -188,7 +240,8 @@ export function createDelegatedCommand({ handle, hostLease, sessions, sessionSto
   const command = async (ctx) => {
     admitCommandForm(ctx.rawBody, ctx.body);
     const { capability, requestId, bodyHash, scope, delegation, body } = ctx.body;
-    const gate = capabilities.requireDelegatedCapability({ capability, delegation, requestId, route: body.route, bodyHash, now: now(), lease: hostLease });
+    const requireCapability = () => capabilities.requireDelegatedCapability({ capability, delegation, requestId, route: body.route, bodyHash, now: now(), lease: hostLease });
+    const gate = requireCapability();
     assertSuppliedScope(ctx.body, gate);
     const session = liveSession(gate.jobId, gate.generation);
     if (scope.expiresAt !== Math.min(session.expiresAt, delegation.payload.expiresAt)) scopeRefused();
@@ -196,11 +249,9 @@ export function createDelegatedCommand({ handle, hostLease, sessions, sessionSto
     const key = { capabilityDigest: sessionStore.delegatedDigest(Buffer.from(capability, 'utf8')), requestId };
     const stored = inStore((tx) => readCommand(tx, key));
     if (stored !== null && stored.bodyHash !== bodyHash) conflict();
-    if (stored?.state === 'completed') {
-      // A stored 200 is withheld on replay until the replay checks of its route run on the current agent.
-      if (stored.status === 200) refuse('operation_uncertain', 503);
-      return { status: stored.status, text: stored.text, derivedHeader: stored.derivedHeader, peerHeader: stored.peerHeader };
-    }
+    // The live check of a replayed co-signature answer whose signature was not yet acknowledged: the capability and its session
+    // must still be current when it is written.
+    if (stored?.state === 'completed') return replayCompleted(ctx.agent, stored, () => { const current = requireCapability(); liveSession(current.jobId, current.generation); });
     const rebuild = REBUILDS[body.route] ?? scopeRefused();
     const flight = `${key.capabilityDigest}:${requestId}`, joined = inFlight.get(flight);
     if (joined?.bodyHash === bodyHash) return joined.answer;
