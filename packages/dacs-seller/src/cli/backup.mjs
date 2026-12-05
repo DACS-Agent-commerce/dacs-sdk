@@ -14,6 +14,7 @@ import { classifyDataDirectoryEntry } from './backup-allowlist.mjs';
 import { readBoundSellerConfig } from './config.mjs';
 import { filesystemCause } from './report-limits.mjs';
 import { START_SOURCE_STORE_INVENTORY } from './start-source-stores.mjs';
+import { PARTY_VET_STORE_FILE } from './testnet-capabilities.mjs';
 
 const BACKUP_MANIFEST_FILE = 'MANIFEST.json';
 const BACKUP_MANIFEST_FORMAT = 'dacs-seller-backup/v1';
@@ -45,9 +46,16 @@ function expandChoices(path) {
   return choice[1].split(',').flatMap((name) => expandChoices(before + name + after));
 }
 
+// The approval channel's directory. Its asks and decisions belong to one host run, so a backup never enters, requires or lists it,
+// whatever the inventory's directory rows for it say.
+const SKIPPED_ROOT = 'approvals';
+const isSkipped = (path) => path === SKIPPED_ROOT || path.startsWith(`${SKIPPED_ROOT}/`);
+// The directory an interrupted party Vet store creation leaves beside the store: an unpublished candidate, never a store.
+const isInterruptedPartyVetStore = (path) => path.startsWith(`${PARTY_VET_STORE_FILE}.init-`) && !path.includes('/');
+
 const INVENTORY_PATHS = START_SOURCE_STORE_INVENTORY.flatMap(({ path, requirement }) => expandChoices(path).map((expanded) => ({ path: expanded, requirement })));
 // The inventory's exact paths: the ones a backup can find missing, and with the marker present, require.
-const EXACT_PATHS = INVENTORY_PATHS.filter(({ path }) => !path.includes('<'));
+const EXACT_PATHS = INVENTORY_PATHS.filter(({ path }) => !path.includes('<') && !isSkipped(path));
 
 // One segment of a directory the walk may enter: a literal name, or a placeholder this module knows. Throws at load for any
 // other placeholder, so an inventory change cannot open the walk to unchecked names.
@@ -71,9 +79,11 @@ const isTraversable = (segments) => TRAVERSABLE_PREFIXES.some((matchers) => matc
 const isEffectLane = (segments) => segments.length === 2 && segments[0] === SUSPENSIONS_ROOT[0] && segments[1] !== SUSPENSIONS_ROOT[1];
 
 // What the walk does with one entry: 'excluded' or 'unclassified' (left alone), 'directory' (entered), 'plain' or 'sqlite'
-// (copied). An inventory directory row is entered; otherwise a named exclusion wins, so an excluded directory is never entered.
+// (copied). The approval channel and an interrupted party Vet store's directory are excluded first; then an inventory directory row is entered; otherwise a named exclusion
+// wins, so an excluded directory is never entered.
 function entryDisposition(segments) {
   const path = segments.join('/');
+  if (isSkipped(path) || isInterruptedPartyVetStore(path)) return 'excluded';
   if (classifyDataDirectoryEntry(`${path}/`).kind === 'directory') return 'directory';
   const asRecord = classifyDataDirectoryEntry(path);
   if (asRecord.disposition === 'excluded') return 'excluded';
