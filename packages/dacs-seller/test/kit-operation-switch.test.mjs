@@ -30,8 +30,8 @@ const SEPARATELY_PROBED = ['complete', 'terminalSession', 'sellerWalletSession.f
   'agreementContextProvider.resumeWithheldVet', 'withheldReopen.register', 'withheldReopen.reopen', 'approveAhead'];
 const GROUPS = ['host', 'admission', 'state', 'journal', 'evidence', 'agreement', 'boundary', 'anchor', 'wallet', 'key', 'context-provider', 'agent-client', 'authority',
   'listing-publish'];
-// The worlds whose valid call crosses the client's purchase gate; their children start with the client admitted.
-const CLIENT_CROSSING_GROUPS = ['wallet', 'context-provider', 'agent-client', 'authority', 'listing-publish'];
+// Every group's children start with the client admitted, so a world that crosses the client's purchase gate (the evidence and
+// wallet worlds compose the node wallet) is never measured under the client's hold, and a new world cannot be left out.
 const ADMITTED_CLIENT = 'testnet-tp1:true';
 // What each entry's valid call answers with the guard on, and the signatures and sends it made.
 const ADMITTED = {
@@ -83,7 +83,7 @@ const ADMITTED = {
 const COPIED_BINDING = { boundary: { name: 'WireError', code: 'tp1_binding_required' }, key: { name: 'SellerKeyError', code: 'seller_key_role_refused' },
   authority: { name: 'OperationError', code: 'authority_unbound' } };
 
-const groupChild = (group, guard, clientAdmission = CLIENT_CROSSING_GROUPS.includes(group)) => runProbe('admittedGroup', { guard, args: [group], clientAdmission });
+const groupChild = (group, guard, clientAdmission = true) => runProbe('admittedGroup', { guard, args: [group], clientAdmission });
 
 test('with the guard on, each seller inventory path proceeds under the approved binding', () => {
   const inventory = Object.values(GUARD_SITES).flat();
@@ -103,10 +103,8 @@ test('with the guard on, each seller inventory path proceeds under the approved 
     const admitted = groupChild(group, 'admitted'), held = groupChild(group, 'held');
     assert.deepEqual([admitted.guard, held.guard], ['admitted', 'held'], group);
     assert.deepEqual([Object.keys(admitted.entries), Object.keys(held.entries)], [entries, entries], `${group} measured every entry it owns`);
-    if (CLIENT_CROSSING_GROUPS.includes(group)) {
-      // The client stays admitted in the held child too, so the refusal there is the kit guard's and not the client's hold.
-      assert.deepEqual([admitted.clientStates, held.clientStates], [[ADMITTED_CLIENT], [ADMITTED_CLIENT]], `${group}: the client is admitted before each target`);
-    }
+    // The client stays admitted in the held child too, so the refusal there is the kit guard's and not the client's hold.
+    assert.deepEqual([admitted.clientStates, held.clientStates], [[ADMITTED_CLIENT], [ADMITTED_CLIENT]], `${group}: the client is admitted before each target`);
     for (const entry of entries) {
       assert.deepEqual(admitted.entries[entry], { refusal: null, ...ADMITTED[entry] }, `${group} › ${entry} proceeds with the guard on`);
       assert.deepEqual(held.entries[entry], { refusal: { name: 'KitOperationGuardError', code: GUARD_CODE, entry }, outcome: null, signs: 0, sends: 0 },
