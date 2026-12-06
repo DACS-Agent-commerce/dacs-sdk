@@ -127,7 +127,8 @@ async function closeInOrder(steps) {
  * kit boundary's answers false for a command stop, so its local hook right after refuses with the mark. `now` is the one wall
  * clock of the wallet, the approval and the stages; `openKey`, `isStopped` and
  * `policyApproval` replace the key opener, the KILL check and the policy approval slot. Resolves `{ publisher,
- * signPresentation(intent), readCreateHistory(logicalAddress), dispatchRetained(history), close() }`; `close()` stops
+ * signPresentation(intent), readCreateHistory(logicalAddress), dispatchRetained(history, { signedHeldListingCreate }), close() }`
+ * (`signedHeldListingCreate` selects the client's grant for a Listing CREATE held right after its signature); `close()` stops
  * the approval, closes the stages and the port, then the key, each once. Rejects listing_input_invalid for a `now` that is not a
  * function and listing_evidence_invalid for a rail record that does not verify, both before anything opens; otherwise the
  * first opening step's error, after closing what was opened.
@@ -170,7 +171,8 @@ export async function openListingPublication({ dataDirectory, config, expectedCl
       publisher,
       signPresentation: (intent) => signStoredPresentation({ runCreate: port.runCreate, dataDirectory, listingId, key, intent, currentAuthorization: publicationRunning }),
       readCreateHistory: (logicalAddress) => readListingCreateHistory({ transport: session.transport, address: session.address, logicalAddress }),
-      dispatchRetained: (history) => dispatchRetainedListingCreate({ session, runCreate: port.runCreate, history, approve, signer: key, currentAuthorization: publicationRunning }),
+      dispatchRetained: (history, { signedHeldListingCreate = false } = {}) => dispatchRetainedListingCreate({ session, runCreate: port.runCreate, history, approve, signer: key,
+        currentAuthorization: publicationRunning, signedHeldListingCreate }),
       close: () => closeInOrder([() => opened.exact.stop(), () => opened.stages.close(), () => opened.key.close()]),
     });
   } catch (error) {

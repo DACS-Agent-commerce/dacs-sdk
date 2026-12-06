@@ -17,7 +17,9 @@ const { sink } = await import('./helpers/listing-publish-world.mjs');
 const { readListingPublication } = await import('../src/cli/listing-publication-record.mjs');
 const { runListingPublish } = await import('../src/cli/listing-publish.mjs');
 const { main } = await import('../src/cli/main.mjs');
-const { assertNoRetainedKitSignature } = await import('../src/cli/seller-composition.mjs');
+const { assertRetainedKitSignaturesReusable } = await import('../src/cli/seller-composition.mjs');
+const { openDurableWalletJournal } = await import('@kynesyslabs/dacs-client/wallet/durable-journal');
+const { COMPOSITION_JOURNAL } = await import('./helpers/seller-node-wallet-world.mjs');
 const { createEffectHistory } = await import('../src/dacs/effect-history.mjs');
 const { attachListingSignature, listingSigningMessage, logicalListingAddress } = await import('../src/dacs/listing.mjs');
 const { createOperationSuspensions, suspensionState } = await import('../src/dacs/operation-suspension.mjs');
@@ -162,12 +164,14 @@ const presentationOf = async (w) => presentationOperation((await storedStages(w)
 const listingOf = async (w) => listingOperation((await storedStages(w))[2].draft);
 const createOf = async (w) => createOperation(w, await storedLogicalAddress(w));
 
-/** The states of the Listing CREATE history of `w`'s stored stage 4, read through freshly opened effects. */
-async function createStates(t, w) {
+/** The Listing CREATE history of `w`'s stored stage 4, read through freshly opened effects. */
+async function createHistory(t, w) {
   const reader = await commandWorld(t, { dataDirectory: w.dataDirectory });
   const opened = await openedPublication(reader);
-  try { return (await opened.effects.readCreateHistory(await storedLogicalAddress(w))).records.map((record) => record.state); } finally { await opened.close(); }
+  try { return await opened.effects.readCreateHistory(await storedLogicalAddress(w)); } finally { await opened.close(); }
 }
+/** The states of the Listing CREATE history of `w`'s stored stage 4. */
+const createStates = async (t, w) => (await createHistory(t, w)).records.map((record) => record.state);
 
 /** The number of kit stop reads made before `w`'s presentation signature, from a publication of it that never stops. */
 async function kitReadsBeforePresentation(t) {
@@ -402,43 +406,167 @@ test('after CREATE transmission before Listing readback, SIGTERM refuses without
   }
 });
 
-test('a clean Listing rerun after client signed-held prints signed-held-nothing-sent; a retained or unreadable kit signature prints retained-signature, and neither case sends CREATE', async (t) => {
-  const report = (detail) => `${JSON.stringify({ code: 'listing_publication_held', detail })}\n`;
-  // The client held the CREATE it had just recorded signed: nothing was sent, so its bytes are never sent and the CLI says so.
-  const held = await cutAt(t, { flow: 'publish', read: 'client-held', after: 'transaction', nth: 1, window: 'pending', cut: 'signal', signal: 'SIGTERM' });
+// SIGTERM while the client decides whether to hold the Listing CREATE it has just recorded signed: `signed` then `signed-held`.
+const CLIENT_HELD = Object.freeze({ flow: 'publish', read: 'client-held', after: 'transaction', nth: 1, window: 'pending', cut: 'signal', signal: 'SIGTERM' });
+// The Listing CREATE's signed debit: the 1 DEM network fee the wallet fills in, in OS.
+const LISTING_CREATE_DEBIT_OS = '1000000000';
+const EMPTY_CREATE_HISTORY = Object.freeze({ signed: null, records: [], submission: null });
+const isRetainedSignature = (error) => error.code === 'listing_publication_held' && error.detail === 'retained-signature';
+
+/** A world whose first run the client held right after it recorded the Listing CREATE signed, with that run's checks made. */
+async function clientHeld(t) {
+  const held = await cutAt(t, CLIENT_HELD);
+  assert.deepEqual({ transactions: held.outcome.transactions, confirms: held.outcome.confirms, broadcasts: held.outcome.broadcasts }, { transactions: 1, confirms: 0, broadcasts: 0 });
   assert.deepEqual(await createStates(t, held.w), ['signed', 'signed-held']);
   await assertNoSuspension(held.w, [await createOf(held.w)], 'signed-held');
-  const before = effectsOf(held.w);
-  const signedHeld = await mainRerun(t, held.w);
-  assert.deepEqual({ status: signedHeld.status, stderr: signedHeld.stderr }, { status: 1, stderr: report('signed-held-nothing-sent') });
-  assert.deepEqual(effectsOf(signedHeld.w), { ...NOTHING, confirms: before.confirms, broadcasts: before.broadcasts }, 'nothing is signed, confirmed or broadcast');
-  // The kit held back the Listing signature, or the presentation signature, it had just recorded: the rerun reads that lane and holds.
+  return held.w;
+}
+
+test('a clean rerun after the client held the Listing CREATE it had just signed asks one approval for the identical retained bytes and debit, confirms and broadcasts those bytes once with no new signature and publishes stage 5, and a third run does nothing', async (t) => {
+  const first = await clientHeld(t);
+  const { tx } = (await createHistory(t, first)).signed, before = effectsOf(first);
+  const { w, error } = await rerun(t, first);
+  assert.equal(error, null, `${error?.code} ${error?.detail} ${error?.message}`);
+  assert.equal((await storedStages(w)).length, 5, 'stage 5 after the authenticated readback');
+  const sentOnce = { ...NOTHING, confirms: before.confirms + 1, broadcasts: before.broadcasts + 1 };
+  assert.deepEqual(effectsOf(w), sentOnce, 'one node confirmation and one broadcast, and no new signature');
+  const chain = JSON.parse(readFileSync(chainFile(w.dataDirectory), 'utf8'));
+  assert.deepEqual([chain.confirms.at(-1), chain.broadcasts.at(-1)], [tx, tx], 'the node was sent the identical retained bytes');
+  assert.equal(w.asked.length, 1, 'one approval prompt, not the first run\'s recorded one');
+  const { content } = w.asked[0].request;
+  assert.deepEqual({ hash: content.hash, nonce: content.nonce, debit: content.debit }, { hash: tx.hash, nonce: tx.content.nonce, debit: { totalOs: LISTING_CREATE_DEBIT_OS } });
+  await w.run();
+  assert.deepEqual(effectsOf(w), sentOnce, 'a third run signs and sends nothing');
+  assert.equal(w.asked.length, 1, 'and asks nothing');
+});
+
+test('a declined approval of the resumed send, and an approval the operator\'s stop withdraws before the send, confirm and broadcast nothing and leave the Listing CREATE unsent', async (t) => {
+  const declined = await clientHeld(t), before = effectsOf(declined);
+  const again = await commandWorld(t, { dataDirectory: declined.dataDirectory });
+  again.answer = false;
+  await assert.rejects(again.run(), (error) => error.code === 'listing_publication_held' && error.detail === 'not-authorized');
+  assert.equal(again.asked.length, 1, 'one approval prompt');
+  assert.deepEqual(effectsOf(again), { ...NOTHING, confirms: before.confirms, broadcasts: before.broadcasts }, 'declined: nothing confirmed or broadcast');
+  assert.deepEqual(await createStates(t, again), ['signed', 'signed-held'], 'declined: the held pass is kept as it was');
+
+  const withdrawn = await clientHeld(t);
+  const stopped = await runStopChild(withdrawn, { flow: 'retained', signedHeld: true, read: 'wallet-final', nth: 1, window: 'pending', cut: 'signal' });
+  assert.equal(stopped.code, 0, stopped.stderr);
+  assert.deepEqual({ cut: stopped.result.cut, asked: stopped.result.asked, confirms: stopped.result.confirms, broadcasts: stopped.result.broadcasts },
+    { cut: true, asked: 1, confirms: 0, broadcasts: 0 }, JSON.stringify(stopped.result));
+  assert.ok(markedStop(stopped.result), `the operator's stop refused the send: ${JSON.stringify(stopped.result)}`);
+  // The stop lands at the wallet's final check of the confirmation request. The wallet records only its host's local admission
+  // refusal as not sent, so this pass is recorded confirm-unknown and a rerun refuses it as unresolved and sends nothing.
+  assert.deepEqual((await createStates(t, withdrawn)).slice(2), ['signed', 'confirm-started', 'confirm-unknown']);
+  const after = await rerun(t, withdrawn);
+  assert.deepEqual({ code: after.error?.code, detail: after.error?.detail }, { code: 'listing_publication_unresolved', detail: 'confirmation-unknown' });
+  assert.equal(after.w.asked.length, 0, 'withdrawn: no approval is asked again');
+  assert.deepEqual(effectsOf(after.w), NOTHING, 'withdrawn: nothing is signed, confirmed or broadcast');
+});
+
+test('a crash while the node holds the resumed send\'s broadcast leaves its dispatch start unpaired: a rerun only reads back and, with nothing on chain, refuses listing_publication_unresolved with no approval, signature, confirmation or broadcast', async (t) => {
+  const held = await clientHeld(t);
+  const crashed = await runStopChild(held, { flow: 'retained', signedHeld: true, exit: 'broadcastTx' });
+  assert.deepEqual({ code: crashed.code, exited: crashed.result?.exited, asked: crashed.result?.asked }, { code: 0, exited: true, asked: 1 }, crashed.stderr);
+  assert.equal((await createStates(t, held)).at(-1), 'dispatch-started', 'the dispatch start is unpaired');
+  const before = effectsOf(held);
+  const { w, error } = await rerun(t, held);
+  assert.equal(error?.code, 'listing_publication_unresolved', `${error?.code} ${error?.detail} ${error?.message}`);
+  assert.equal(w.asked.length, 0, 'no approval is asked');
+  assert.deepEqual(effectsOf(w), { ...NOTHING, confirms: before.confirms, broadcasts: before.broadcasts }, 'nothing is signed, confirmed or broadcast again');
+});
+
+test('a rerun over an unreadable client history after the client held the Listing CREATE refuses listing_publication_unresolved with history-unavailable and asks, signs, confirms and broadcasts nothing', async (t) => {
+  const held = await clientHeld(t);
+  const { signed } = await createHistory(t, held), before = effectsOf(held);
+  // A record whose body does not match its key makes the client's history reader refuse the whole lane.
+  const journal = openDurableWalletJournal({ path: join(held.dataDirectory, COMPOSITION_JOURNAL), mode: 'open' });
+  try { await journal.put(`eb/${encodeURIComponent(signed.lane)}/${signed.artifactHash}/p9/confirm-started`, { TEST: 'not a history record' }); } finally { journal.close(); }
+  const { w, error } = await rerun(t, held);
+  assert.deepEqual({ code: error?.code, detail: error?.detail }, { code: 'listing_publication_unresolved', detail: 'history-unavailable' });
+  assert.equal(w.asked.length, 0, 'no approval is asked');
+  assert.deepEqual(effectsOf(w), { ...NOTHING, confirms: before.confirms, broadcasts: before.broadcasts });
+});
+
+test('a presentation or Listing signature the kit held back right after making it is reused with no new key signature while no Listing CREATE is stored, then the CREATE takes its approval and one send', async (t) => {
   const retained = {
-    listing: [{ flow: 'publish', read: 'kit', after: 'listing', nth: 1, window: 'pending', cut: 'signal' }, async (w) => listingOperation((await storedStages(w))[2].draft), listingOf],
-    presentation: [{ flow: 'presentation', read: 'kit', after: 'presentation', nth: 1, window: 'pending', cut: 'signal' }, async () => 'seller-listing', presentationOf],
+    listing: [{ flow: 'publish', read: 'kit', after: 'listing', nth: 1, window: 'pending', cut: 'signal' }, async (w) => listingOperation((await storedStages(w))[2].draft), listingOf,
+      { creates: 1, confirms: 1, broadcasts: 1 }],
+    presentation: [{ flow: 'presentation', read: 'kit', after: 'presentation', nth: 1, window: 'pending', cut: 'signal' }, async () => 'seller-listing', presentationOf,
+      { listing: 1, creates: 1, confirms: 1, broadcasts: 1 }],
   };
-  for (const [label, [cut, laneOf, operationOf]] of Object.entries(retained)) {
-    const { w } = await cutAt(t, cut);
+  for (const [label, [cut, laneOf, operationOf, added]] of Object.entries(retained)) {
+    const { w, outcome } = await cutAt(t, cut);
+    assert.deepEqual({ transactions: outcome.transactions, confirms: outcome.confirms, broadcasts: outcome.broadcasts }, { transactions: 0, confirms: 0, broadcasts: 0 }, label);
     const operationId = await operationOf(w);
     const records = await createEffectHistory({ dataDirectory: w.dataDirectory }).read(await laneOf(w));
     assert.deepEqual(records.filter((record) => record.operationId === operationId).map((record) => record.state), ['signed', 'signed-held'], label);
     await assertNoSuspension(w, [operationId], label);
-    const refused = await mainRerun(t, w);
-    assert.deepEqual({ status: refused.status, stderr: refused.stderr }, { status: 1, stderr: report('retained-signature') }, label);
-    assert.deepEqual(effectsOf(refused.w), NOTHING, `${label}: nothing is signed or sent`);
-    assert.equal(refused.w.asked.length, 0, `${label}: no CREATE approval is asked`);
+    if (label === 'listing') {
+      // The CREATE history is read at the address the stored Listing has, derived from stage 1.
+      const addresses = [];
+      await assertRetainedKitSignaturesReusable({ dataDirectory: w.dataDirectory, stages: await storedStages(w), readCreateHistory: async (address) => { addresses.push(address); return EMPTY_CREATE_HISTORY; } });
+      assert.deepEqual(addresses, [await storedLogicalAddress(w)]);
+    }
+    await assertRerunCompletes(t, w, added, label);
   }
-  // A kit signature lane that cannot be read holds the same way, with the read error kept as the cause.
-  const w = await commandWorld(t);
-  const intent = await storeIntent(w);
-  const opened = await openedPublication(w);
+});
+
+test('a held kit signature is not reused when a Listing CREATE is stored or may have been sent, when the CREATE history cannot be read, when it differs from its stored step, or when its lane cannot be read', async (t) => {
+  const { w } = await cutAt(t, { flow: 'presentation', read: 'kit', after: 'presentation', nth: 1, window: 'pending', cut: 'signal' });
+  const stages = await storedStages(w);
+  const reusable = (changes) => assertRetainedKitSignaturesReusable({ dataDirectory: w.dataDirectory, stages, readCreateHistory: async () => EMPTY_CREATE_HISTORY, ...changes });
+  await reusable({});
+  const histories = {
+    'a stored CREATE': { ...EMPTY_CREATE_HISTORY, signed: { tx: { hash: 'a'.repeat(64) } }, records: [{ state: 'signed' }, { state: 'signed-held' }] },
+    'a possible broadcast': { ...EMPTY_CREATE_HISTORY, signed: { tx: { hash: 'a'.repeat(64) } }, records: [{ state: 'signed' }, { state: 'dispatch-started' }] },
+    'a broadcast answer': { ...EMPTY_CREATE_HISTORY, submission: 'accepted' },
+  };
+  for (const [label, history] of Object.entries(histories)) await assert.rejects(reusable({ readCreateHistory: async () => history }), isRetainedSignature, label);
+  const unavailable = Object.assign(new Error('TEST history'), { code: 'listing_publication_unresolved', detail: 'history-unavailable' });
+  await assert.rejects(reusable({ readCreateHistory: async () => { throw unavailable; } }), (error) => error === unavailable, 'an unreadable CREATE history');
+  const changed = stages.map((record) => (record.stage === 2 ? { ...record, presentationSignature: 'A'.repeat(record.presentationSignature.length) } : record));
+  await assert.rejects(reusable({ stages: changed }), isRetainedSignature, 'a stored presentation that differs');
+  assert.deepEqual(effectsOf(w), NOTHING);
+
+  // A kit signature lane that cannot be read holds, with the read error kept as the cause, also through the real dispatcher.
+  const report = `${JSON.stringify({ code: 'listing_publication_held', detail: 'retained-signature' })}\n`;
+  const unreadable = await commandWorld(t);
+  await storeIntent(unreadable);
+  const opened = await openedPublication(unreadable);
   try { await opened.effects.signPresentation(opened.intent); } finally { await opened.close(); }
-  writeFileSync(join(w.dataDirectory, 'effects', 'seller-listing', '00000001.json'), 'TEST not a record');
-  await assert.rejects(assertNoRetainedKitSignature({ dataDirectory: w.dataDirectory, bundleHash: intent.bundleHash, draft: undefined }),
-    (error) => error.code === 'listing_publication_held' && error.detail === 'retained-signature' && error.cause?.code === 'eb_history_unavailable');
-  const unreadable = await mainRerun(t, w);
-  assert.deepEqual({ status: unreadable.status, stderr: unreadable.stderr }, { status: 1, stderr: report('retained-signature') });
-  assert.deepEqual(effectsOf(unreadable.w), NOTHING);
+  writeFileSync(join(unreadable.dataDirectory, 'effects', 'seller-listing', '00000001.json'), 'TEST not a record');
+  await assert.rejects(assertRetainedKitSignaturesReusable({ dataDirectory: unreadable.dataDirectory, stages: await storedStages(unreadable), readCreateHistory: async () => EMPTY_CREATE_HISTORY }),
+    (error) => isRetainedSignature(error) && error.cause?.code === 'eb_history_unavailable');
+  const refused = await mainRerun(t, unreadable);
+  assert.deepEqual({ status: refused.status, stderr: refused.stderr }, { status: 1, stderr: report });
+  assert.deepEqual(effectsOf(refused.w), NOTHING);
+});
+
+test('a held Listing signature is not reused when a Listing CREATE is stored or may have been sent, when the CREATE history cannot be read, when its stored step differs or is missing, or when its lane cannot be read', async (t) => {
+  const { w } = await cutAt(t, { flow: 'publish', read: 'kit', after: 'listing', nth: 1, window: 'pending', cut: 'signal' });
+  const stages = await storedStages(w);
+  const reusable = (changes) => assertRetainedKitSignaturesReusable({ dataDirectory: w.dataDirectory, stages, readCreateHistory: async () => EMPTY_CREATE_HISTORY, ...changes });
+  await reusable({});
+  const histories = {
+    'a stored CREATE': { ...EMPTY_CREATE_HISTORY, signed: { tx: { hash: 'a'.repeat(64) } }, records: [{ state: 'signed' }, { state: 'signed-held' }] },
+    'a possible broadcast': { ...EMPTY_CREATE_HISTORY, signed: { tx: { hash: 'a'.repeat(64) } }, records: [{ state: 'signed' }, { state: 'dispatch-started' }] },
+    'a broadcast answer': { ...EMPTY_CREATE_HISTORY, submission: 'accepted' },
+  };
+  for (const [label, history] of Object.entries(histories)) await assert.rejects(reusable({ readCreateHistory: async () => history }), isRetainedSignature, label);
+  const unavailable = Object.assign(new Error('TEST history'), { code: 'listing_publication_unresolved', detail: 'history-unavailable' });
+  await assert.rejects(reusable({ readCreateHistory: async () => { throw unavailable; } }), (error) => error === unavailable, 'an unreadable CREATE history');
+  const changed = stages.map((record) => (record.stage === 4 ? { ...record, signature: { ...record.signature, value: 'A'.repeat(record.signature.value.length) } } : record));
+  await assert.rejects(reusable({ stages: changed }), isRetainedSignature, 'a stored Listing signature that differs');
+  await assert.rejects(reusable({ stages: stages.filter((record) => record.stage !== 4) }), isRetainedSignature, 'a Listing signature with no stored step');
+  assert.deepEqual(effectsOf(w), NOTHING);
+
+  // A Listing signature lane that cannot be read holds, with the read error kept as the cause, also through the real dispatcher.
+  writeFileSync(join(w.dataDirectory, 'effects', await listingOf(w), '00000001.json'), 'TEST not a record');
+  await assert.rejects(reusable({}), (error) => isRetainedSignature(error) && error.cause?.code === 'eb_history_unavailable');
+  const refused = await mainRerun(t, w);
+  assert.deepEqual({ status: refused.status, stderr: refused.stderr }, { status: 1, stderr: `${JSON.stringify({ code: 'listing_publication_held', detail: 'retained-signature' })}\n` });
+  assert.deepEqual(effectsOf(refused.w), NOTHING);
 });
 
 test('KILL at a publisher early check reaches the next boundary pass and records a suspension', async (t) => {
