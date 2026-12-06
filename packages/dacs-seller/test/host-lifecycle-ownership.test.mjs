@@ -217,8 +217,66 @@ test('a failure at each startup stage closes everything opened before it in reve
   }
 });
 
-/** The process's active handles of the kinds a host leaves behind when it does not clean up: servers, sockets and timers. */
-const hostHandles = () => process.getActiveResourcesInfo().filter((kind) => ['TCPServerWrap', 'TCPSocketWrap', 'Timeout'].includes(kind)).sort();
+/** The kinds of active handle a host leaves behind when it does not clean up: servers, sockets and timers. */
+const HOST_HANDLE_KINDS = ['TCPServerWrap', 'TCPSocketWrap', 'Timeout'];
+/** Counts the process's active handles of each of those kinds. */
+const hostHandles = () => {
+  const counts = Object.fromEntries(HOST_HANDLE_KINDS.map((kind) => [kind, 0]));
+  for (const kind of process.getActiveResourcesInfo()) if (kind in counts) counts[kind]++;
+  return counts;
+};
+
+/** Asserts that `after` holds no more handles of any kind than `before`. A handle that ended in between, such as a timer of an earlier test, is not a leak. */
+function assertNoHandleLeft(before, after, message) {
+  const leaked = Object.fromEntries(HOST_HANDLE_KINDS.map((kind) => [kind, after[kind] - before[kind]]).filter(([, extra]) => extra > 0));
+  assert.deepEqual(leaked, {}, `${message} (handles above the count before, by kind: ${JSON.stringify(leaked)})`);
+}
+
+const UNRELATED_TIMER_MS = 60_000;
+/** Starts a timer no host owns and returns a function that ends it, as a timer of an earlier test ends while a later one runs. */
+function startUnrelatedTimer(t) {
+  const timer = setTimeout(() => {}, UNRELATED_TIMER_MS);
+  t.after(() => clearTimeout(timer));
+  return () => clearTimeout(timer);
+}
+
+const leakedHandleOpeners = {
+  TCPServerWrap: async (t) => {
+    const server = createServer();
+    t.after(() => server.close());
+    server.listen({ host: '127.0.0.1', port: 0 });
+    await once(server, 'listening');
+  },
+  TCPSocketWrap: async (t) => {
+    const server = createServer();
+    server.listen({ host: '127.0.0.1', port: 0 });
+    await once(server, 'listening');
+    const socket = connect({ host: '127.0.0.1', port: server.address().port });
+    t.after(() => { socket.destroy(); server.close(); });
+    await once(socket, 'connect');
+  },
+  Timeout: async (t) => { startUnrelatedTimer(t); },
+};
+for (const [kind, open] of Object.entries(leakedHandleOpeners)) {
+  test(`a ${kind} left open fails the host handle check`, async (t) => {
+    const before = hostHandles();
+    await open(t);
+    assert.throws(() => assertNoHandleLeft(before, hostHandles(), 'a stage left a handle'), (error) => error.message.includes(kind));
+  });
+}
+
+test('a leaked server is not hidden by a timer that ended', async (t) => {
+  const endTimer = startUnrelatedTimer(t), before = hostHandles();
+  await leakedHandleOpeners.TCPServerWrap(t);
+  endTimer();
+  assert.throws(() => assertNoHandleLeft(before, hostHandles(), 'a stage left a handle'), (error) => error.message.includes('TCPServerWrap'));
+});
+
+test('a timer that ended is not a left-over handle', (t) => {
+  const endTimer = startUnrelatedTimer(t), before = hostHandles();
+  endTimer();
+  assertNoHandleLeft(before, hostHandles(), 'nothing was left');
+});
 
 test('a listen failure after the wallet and journals are built closes them and the server, then releases the lock', async (t) => {
   const f = await spiedHostFixture(t), taken = createServer(), port = ownedPort();
@@ -237,7 +295,7 @@ test('a listen failure after the wallet and journals are built closes them and t
   assert.equal(records.servers[0].listening, false, 'and it is closed');
   assert.deepEqual([port.closes, lockPresent(f.dataDirectory)], [1, false], 'the port is closed and the lock is gone');
   await flush();
-  assert.deepEqual(hostHandles(), handlesBefore, 'no server, socket or timer of the failed start is left');
+  assertNoHandleLeft(handlesBefore, hostHandles(), 'no server, socket or timer of the failed start is left');
   assert.equal(signalListeners.added, signalListeners.removed, 'every abort listener the start added was removed');
   t.mock.restoreAll();
   const host = await f.start();
@@ -2015,7 +2073,7 @@ test('an abort during each awaited startup stage closes the gate at once, waits 
     assert.deepEqual([lockPresent(f.dataDirectory), port.closes > 0, f.counts.factory], [false, name !== 'lock', name === 'lock' ? 0 : 1], `${name}: lock released, late port closed`);
     assert.deepEqual([listeners.added(), listeners.live()], [1, 0], `${name}: the caller's abort listener was removed`);
     await flush();
-    assert.deepEqual(hostHandles(), handlesBefore, `${name}: no server, socket or timer is left`);
+    assertNoHandleLeft(handlesBefore, hostHandles(), `${name}: no server, socket or timer is left`);
     t.mock.restoreAll();
   }
 
