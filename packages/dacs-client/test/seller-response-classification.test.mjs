@@ -390,6 +390,31 @@ test('a signed 503 seller_not_ready with no capability on each client route (cha
   await assert.rejects(malformed.client({ respond: sealed(malformed, 503, 'seller_not_ready') }).request(PATHS.context, bodyFor(PATHS.context)), e => e.answerClass === 'unknown');
 });
 
+test('an earlier unknown challenge attempt keeps a later context 503 seller_not_ready unknown, with and without a restart', async (t) => {
+  for (const restart of [false, true]) {
+    const s = await storedWorld(t, { accepted: false });
+    await assert.rejects(s.client({ respond: sealed(s, 500, 'seller_internal') }).request(PATHS.contextChallenge, bodyFor(PATHS.contextChallenge)), e => e.answerClass === 'unknown');
+    assert.equal(s.record(PATHS.contextChallenge).lastClass, 'unknown');
+    assert.equal(s.record(PATHS.contextChallenge).clearAttempts, 0);
+    if (restart) s.restart();
+    await assert.rejects(s.client({ respond: sealed(s, 503, 'seller_not_ready') }).request(PATHS.context, bodyFor(PATHS.context)), e => e.answerClass === 'unknown');
+    const context = s.record(PATHS.context);
+    assert.equal(context.lastClass, 'unknown');
+    assert.equal(context.clearAttempts, 0);
+    assert.equal(s.record(PATHS.contextChallenge).lastClass, 'unknown');
+  }
+});
+
+test('a challenge answered not-started still lets the first context 503 seller_not_ready be not-started', async (t) => {
+  const s = await storedWorld(t, { accepted: false });
+  await assert.rejects(s.client({ respond: sealed(s, 503, 'seller_not_ready') }).request(PATHS.contextChallenge, bodyFor(PATHS.contextChallenge)), e => e.answerClass === 'not-started');
+  assert.equal(s.record(PATHS.contextChallenge).clearAttempts, 1);
+  s.restart();
+  await assert.rejects(s.client({ respond: sealed(s, 503, 'seller_not_ready') }).request(PATHS.context, bodyFor(PATHS.context)), e => e.answerClass === 'not-started');
+  assert.equal(s.record(PATHS.context).lastClass, 'not-started');
+  assert.equal(s.record(PATHS.context).clearAttempts, 1);
+});
+
 const reorderKeys = value => Array.isArray(value) ? value.map(reorderKeys) : value && typeof value === 'object' ? Object.fromEntries(Object.entries(value).reverse().map(([key, member]) => [key, reorderKeys(member)])) : value;
 const changeMember = (scope, member) => ({ ...scope, [member]: typeof scope[member] === 'number' ? scope[member] + 1 : typeof scope[member] === 'object' ? { ...scope[member], changed: true } : 'TEST-changed' });
 
