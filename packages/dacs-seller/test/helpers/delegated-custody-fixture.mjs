@@ -106,24 +106,28 @@ const seamedSessions = (source) => {
   return `const testVerify = (verify, ...args) => globalThis[Symbol.for('TEST-host-seams')].testVerify(verify, ...args);\n${replaced}`;
 };
 // The host source with its custody passed through `testCapture`, each session store through `testStore`, its session route
-// options through `testRouteOptions` and the routes through `testRoutes`, the session routes module replaced by `sessionsUrl`, and
-// its periodic admission sweep behind `testSweepBarrier`, all read from a global the fixture sets, so one rewritten module serves
-// every test.
+// options through `testRouteOptions` and the routes through `testRoutes`, the session routes module replaced by `sessionsUrl`, its
+// periodic admission sweep behind `testSweepBarrier`, its wire's bootstrap scopes through `testBootstrap` and its HTTP handler's
+// agent and options through `testHandlerOptions`, all read from a global the fixture sets, so one rewritten module serves every test.
 const seamedHost = (sessionsUrl) => (source) => {
   const replaced = source.replace('openDelegatedCustody(custodyOptions)', 'testCapture(openDelegatedCustody(custodyOptions))')
     .replace('sellerSessionStore(custody.internals)', 'testStore(sellerSessionStore(custody.internals))')
     .replace('sellerCapabilityStore(custody.internals)', 'testCapabilities(sellerCapabilityStore(custody.internals))')
     .replace('createDelegatedSessionRoutes({', 'testRoutes({')
     .replace(`'${SESSIONS_MODULE}'`, `'${sessionsUrl}'`)
-    .replace('admission.sweep({ startup: false })', 'testSweepBarrier(() => admission.sweep({ startup: false }))');
-  if (!['testCapture(', 'testStore(', 'testCapabilities(', 'testRoutes(', sessionsUrl, 'testSweepBarrier('].every((seam) => replaced.includes(seam))) {
+    .replace('admission.sweep({ startup: false })', 'testSweepBarrier(() => admission.sweep({ startup: false }))')
+    .replace('bootstrap: stages.bootstrap, signer', 'bootstrap: testBootstrap(stages.bootstrap), signer')
+    .replace('createSellerHttpHandler(agent, {', 'testHandler(agent, {');
+  if (!['testCapture(', 'testStore(', 'testCapabilities(', 'testRoutes(', sessionsUrl, 'testSweepBarrier(', 'testBootstrap(', 'testHandler('].every((seam) => replaced.includes(seam))) {
     throw new Error('TEST the host seams no longer match host.mjs');
   }
   return `const testCapture = (custody) => globalThis[Symbol.for('TEST-host-seams')].testCapture(custody);
 const testStore = (store) => globalThis[Symbol.for('TEST-host-seams')].testStore(store);
 const testCapabilities = (store) => globalThis[Symbol.for('TEST-host-seams')].testCapabilities(store);
 const testRoutes = (options) => globalThis[Symbol.for('TEST-host-seams')].testRoutes(createDelegatedSessionRoutes(globalThis[Symbol.for('TEST-host-seams')].testRouteOptions(options)));
-const testSweepBarrier = (run) => globalThis[Symbol.for('TEST-host-seams')].testSweepBarrier(run);\n${replaced}`;
+const testSweepBarrier = (run) => globalThis[Symbol.for('TEST-host-seams')].testSweepBarrier(run);
+const testBootstrap = (bootstrap) => globalThis[Symbol.for('TEST-host-seams')].testBootstrap(bootstrap);
+const testHandler = (agent, options) => createSellerHttpHandler(agent, globalThis[Symbol.for('TEST-host-seams')].testHandlerOptions(agent, options));\n${replaced}`;
 };
 
 /**
@@ -132,7 +136,8 @@ const testSweepBarrier = (run) => globalThis[Symbol.for('TEST-host-seams')].test
  * unless `delegatedSessions` is given, and with no `delegatedSessions` option at all when `withoutCustody` is true. `captured` holds each started custody's `{ internals, hostLease }` and `routes` each started host's
  * session routes; `wrap.custody(custody)`, `wrap.store(store)`, `wrap.capabilities(store)` and `wrap.routeOptions(options)` may
  * return a replacement the host uses instead, and `wrap.verify(verify, ...args)` runs in place of the routes' delegation verifier
- * call. `holdSweep()`
+ * call. `wrap.bootstrap(scopes)` may return the bootstrap scopes the host's wire uses instead, and `wrap.handlerOptions(agent,
+ * options)` the options its HTTP handler is built with. `holdSweep()`
  * makes the next periodic admission sweep wait until the returned release is called, and `heldSweeps()` counts the sweeps that waited.
  */
 export async function delegatedHostWorld(t, wrap = {}) {
@@ -149,6 +154,8 @@ export async function delegatedHostWorld(t, wrap = {}) {
     testRouteOptions: (options) => wrap.routeOptions?.(options) ?? options,
     testVerify: (verify, ...args) => (wrap.verify === undefined ? verify(...args) : wrap.verify(verify, ...args)),
     testRoutes: (built) => { routes.push(built); return built; },
+    testBootstrap: (scopes) => wrap.bootstrap?.(scopes) ?? scopes,
+    testHandlerOptions: (agent, handlerOptions) => wrap.handlerOptions?.(agent, handlerOptions) ?? handlerOptions,
     testSweepBarrier: (run) => { if (barrier === null) return run(); heldSweeps++; return barrier.then(run); } };
   t.after(() => { delete globalThis[SEAMS]; });
   const hostUrl = new URL('../../src/host.mjs', import.meta.url);
