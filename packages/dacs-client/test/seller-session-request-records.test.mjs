@@ -43,7 +43,7 @@ function derivedOf(n = null, ...values) {
     if (text.length >= n) { assert.equal(text.length, n, 'derived header length is reachable'); return text; }
   }
 }
-// The headers T07 finishes each route with, and the extra ones a snapshot must not keep.
+// The headers each route's answer is finished with directly on the recorder, and the extra ones a snapshot must not keep.
 const ANSWER_HEADERS = Object.fromEntries(SESSION_PATHS.map((path) => [path, path === COMMANDS ? { [PEER]: 'TEST-peer', [DERIVED]: derivedOf() } : { [PROOF]: 'TEST-proof' }]));
 const EXTRA_HEADERS = { 'content-type': 'application/json', 'x-extra': 'a' };
 const answerBody = (text) => new TextEncoder().encode(text);
