@@ -4,6 +4,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
 import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_HEADER, DACS_SELLER_HTTP_LIMITS, DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
 import { listingPin } from '../src/dacs/purchase-protocol.mjs';
@@ -326,10 +329,17 @@ test('a replayed answer after a restart is written only inside its answer pass, 
   const result = {};
   w.hooks.command = dispatching(w, s, PROPOSALS_PATH, { result });
   const first = await post(w, commandBody());
-  const stored = result.answer;
-  assert.equal(first.peer, stored.peerHeader);
+  // The command's completed row is kept in a file and read back by the restarted command.
+  const rowFile = join(mkdtempSync(join(tmpdir(), 'TEST-command-row-')), 'row.json');
+  t.after(() => rmSync(dirname(rowFile), { recursive: true, force: true }));
+  const { status: rowStatus, text: rowText, peerHeader: rowPeer, derivedHeader: rowDerived } = result.answer;
+  assert.equal(first.peer, rowPeer);
+  writeFileSync(rowFile, JSON.stringify({ status: rowStatus, text: rowText, peerHeader: rowPeer, derivedHeader: rowDerived }));
+  const rowBytes = readFileSync(rowFile, 'utf8');
   await w.running().close();
   await w.start();
+  const stored = JSON.parse(readFileSync(rowFile, 'utf8'));
+  assert.deepEqual(stored, { status: rowStatus, text: rowText, peerHeader: rowPeer, derivedHeader: rowDerived });
   const replay = (send) => { const calls = []; w.hooks.command = async () => ({ ...stored, answerPass: { send: (input) => { calls.push(input); return send(input); } } }); return calls; };
   const replayed = (answer) => assert.deepEqual([answer.status, answer.text, answer.peer, answer.derived], [stored.status, stored.text, stored.peerHeader, stored.derivedHeader]);
   const storedBytesAbsent = (answer, leg) => { assert.ok(!answer.text.includes(stored.text), leg); assert.deepEqual([answer.peer, answer.derived], [null, null], leg); };
@@ -375,6 +385,7 @@ test('a replayed answer after a restart is written only inside its answer pass, 
   w.hooks.command = async () => ({ ...stored, answerPass: { send: 'TEST' } });
   assert.deepEqual(await post(w, commandBody()), { withheld: true });
   assert.deepEqual([...w.baseCalls(), w.counts.handlers.length], [0, 0, 0, 0, 0]);
+  assert.equal(readFileSync(rowFile, 'utf8'), rowBytes, 'no refusal changed the stored row');
 });
 
 test('a dispatched route reads the granted path, not the command route path', async (t) => {
@@ -553,33 +564,34 @@ test('a context step answer is signed as 200 only when its credit check passed',
   }
 });
 
-test('signCommandAnswer refuses another command\'s unsigned opened request, also when a handler returns it', async (t) => {
+test('signCommandAnswer refuses another command\'s unsigned opened request, also when a handler returns it or the command dispatched another path', async (t) => {
   const w = await commandWorld(t);
   const s = await session(w);
-  const dispatchState = (ctx) => {
-    const env = envelope(w, s, STATE_PATH);
-    return ctx.dispatchSellerCommand({ path: STATE_PATH, jobId: s.jobId, requestId: ctx.body.requestId, body: env.body, wire: ctx.wire, agent: ctx.agent, request: env.request });
+  const dispatchOn = (ctx, path) => {
+    const env = envelope(w, s, path);
+    return ctx.dispatchSellerCommand({ path, jobId: s.jobId, requestId: ctx.body.requestId, body: env.body, wire: ctx.wire, agent: ctx.agent, request: env.request });
   };
   // The first command dispatches, leaves its opened request unsigned and ends.
   let kept = null;
-  w.hooks.command = async (ctx) => { kept = (await dispatchState(ctx)).openedRequest; throw new Error('TEST the command ends without signing'); };
+  w.hooks.command = async (ctx) => { kept = (await dispatchOn(ctx, STATE_PATH)).openedRequest; throw new Error('TEST the command ends without signing'); };
   await post(w, commandBody(1));
   assert.ok(kept, 'the first command opened a request');
 
-  for (const returned of [false, true]) {
+  const legs = [['own handler', STATE_PATH, false], ['handler returns it', STATE_PATH, true], ['issued for another path', otherPath(STATE_PATH), false]];
+  for (const [n, [leg, path, returned]] of legs.entries()) {
     w.reset();
-    if (returned) w.hooks.handler[STATE_PATH] = async (ctx) => ({ ...(await ctx.run()), openedRequest: kept });
+    if (returned) w.hooks.handler[path] = async (ctx) => ({ ...(await ctx.run()), openedRequest: kept });
     let refusal = null, dispatched = null;
     w.hooks.command = async (ctx) => {
-      dispatched = await dispatchState(ctx);
+      dispatched = await dispatchOn(ctx, path);
       try { await ctx.signCommandAnswer({ openedRequest: kept, status: dispatched.status, text: dispatched.text }); } catch (error) { refusal = error; }
-      assert.equal(w.signatures(), 0, `returned ${returned}`);
+      assert.equal(w.signatures(), 0, leg);
       throw refusal;
     };
-    refusedIdentity(await post(w, commandBody(returned ? 3 : 2)), `returned ${returned}`);
-    assert.equal(refusal?.code, IDENTITY_REQUIRED, `returned ${returned}`);
-    assert.notEqual(dispatched.openedRequest, kept, `the request this command opened is its own, whatever its handler returns (${returned})`);
-    delete w.hooks.handler[STATE_PATH];
+    refusedIdentity(await post(w, commandBody(n + 2)), leg);
+    assert.equal(refusal?.code, IDENTITY_REQUIRED, leg);
+    assert.notEqual(dispatched.openedRequest, kept, `the request this command opened is its own, whatever its handler returns (${leg})`);
+    delete w.hooks.handler[path];
   }
 });
 
