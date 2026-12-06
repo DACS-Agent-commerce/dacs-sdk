@@ -1,13 +1,16 @@
 # `@kynesyslabs/dacs-seller`
 
-A self-hosted DACS seller: one seller agent for one signed fixed-price DEM
-Listing, behind the authenticated seller transport and its durable journal, on
-a public listener (a TLS-terminating reverse proxy in front of loopback, or its
-own TLS; see "Listener modes"). The agent runs negotiation (DACS-3), the finalized commitment,
-`pay-dem` payment intake and delivery through the core SDK
-(`@kynesyslabs/dacs`), with the operator's Vet context, native payment
-evidence and native DEM delivery capabilities, which the host requires. This
-is the devnet-demo seller kit, ported from the plugin seller kit (see
+A self-hosted DACS seller for the Demos testnet: one seller agent for one signed
+fixed-price DEM Listing, behind the authenticated seller transport and its
+durable journal, on a public listener (a TLS-terminating reverse proxy in front
+of loopback, or its own TLS; see "Listener modes"). Its modules implement
+negotiation (DACS-3), the finalized commitment, `pay-dem` payment intake and
+delivery through the core SDK (`@kynesyslabs/dacs`), with the operator's Vet
+context, native payment evidence and native DEM delivery capabilities, which the
+host requires. The `dacs-seller` command line has six commands: `init`,
+`listing publish`, `start`, `status`, `approvals` and `backup`. The package also
+ships a Caddyfile and a systemd unit in `templates/`; "Install a testnet seller"
+below uses both. The kit is ported from the plugin seller kit (see
 [SOURCES.md](SOURCES.md)). It builds its Node wallet through the client's held
 Node composition, which the kit guard and the client hold keep off. The
 native DEM delivery capability and the DEM delivery context accept a fixture
@@ -31,8 +34,8 @@ The repository's `engines` require Node.js `^22.22.2 || ^24.15.0`; the
 durable stores use the native `better-sqlite3` module. Use the same version of
 `@kynesyslabs/dacs` as this kit.
 The private package uses a core tarball built from the same checkout.
-This build refuses to start (`kit_operation_guard_off`) until the testnet
-switch, and every other entry that signs for a send or sends refuses too. A
+This build's `start` and `listing publish` refuse `kit_operation_guard_off` until
+the testnet switch, and every other entry that signs for a send or sends refuses too. A
 durable store still signs its own local records, with the key's integrity role
 only: when it creates a new store and when it creates or updates an
 authenticated record (reopening a store or taking a lock signs nothing). The
@@ -43,6 +46,167 @@ boundary, with the key's effect role. Every answer that carries the Agreement
 co-signature (the first one, a repeat served from the cache and a state read)
 is written to the response inside a dispatch pass of that boundary, after the
 pass's checks and before its acknowledgement is recorded.
+
+## Install a testnet seller
+
+These steps install one seller for the Demos testnet on a Linux host with systemd
+and Caddy. The seller adopts a Listing that its key already holds on testnet.
+Run them from an account that can use `sudo`, and replace each placeholder in
+angle brackets before the line runs. While the operation guard is off (see above), steps 8 and
+10 refuse `kit_operation_guard_off`.
+
+1. The package is published under the `next` tag at release. Until then,
+install it from a checkout of this repository, as step 3 does.
+
+2. Install Node.js `^22.22.2 || ^24.15.0` (the repository's `engines`) so that
+`node` is on the PATH of root and of the `dacs-seller` user. The same absolute
+Node binary must prepare the package, run `init` and `listing publish`, and be
+`<node-path>` in the unit (step 9): a binary of another version can fail to load
+the prepared SQLite binding.
+
+```sh
+node --version
+sudo node --version
+```
+
+3. In a checkout owned by your own (non-root) account, install and build, then
+prepare the installed package as root in `/opt/dacs-seller`, which must not exist
+yet. The preparation packs this checkout and installs the packed files there with
+`npm ci`.
+
+```sh
+npm ci --no-audit
+npm run build
+npm run host:build
+sudo node scripts/prepare-seller-consumer.mjs /opt/dacs-seller
+```
+
+The command is then `/opt/dacs-seller/node_modules/.bin/dacs-seller`, and the
+templates are in `/opt/dacs-seller/node_modules/@kynesyslabs/dacs-seller/templates/`.
+Once the package is published, this line replaces the checkout steps; it is not
+available yet, because the package is still private:
+
+```sh
+sudo npm install --prefix /opt/dacs-seller @kynesyslabs/dacs-seller@next
+```
+
+4. Create the `dacs-seller` system user and its private data directory.
+
+```sh
+sudo useradd --system --user-group --home-dir /var/lib/dacs-seller --shell /usr/sbin/nologin dacs-seller
+sudo install -d -m 0700 -o dacs-seller -g dacs-seller /var/lib/dacs-seller
+```
+
+5. Place the existing seller key whose signed Listing is held on testnet, then
+run `init`. `<seller-key-file>` is that key's `seller-key.json`. First stop any
+other seller that uses the key; keep no second active copy of it, and never
+replace the key once its address is funded. `init` keeps the key, writes
+`seller.json` and prints the key's `claim` and `address`. In an empty data
+directory `init` generates a new key instead; that key holds no Listing, and
+step 8 then publishes one after your manual approval.
+
+```sh
+sudo install -m 0600 -o dacs-seller -g dacs-seller <seller-key-file> /var/lib/dacs-seller/seller-key.json
+sudo -u dacs-seller /opt/dacs-seller/node_modules/.bin/dacs-seller init --data-dir /var/lib/dacs-seller
+```
+
+6. Fund the printed `address` with testnet DEM. Each write the seller makes
+debits at most 50 DEM, network fee included, and no setting raises that ceiling.
+With `sellerApproval` in `policy` mode the seller approves by default at most
+24 writes and 1,200 DEM in a rolling hour; `seller.json` may set other validated
+hourly amounts. These amounts are not the receipt fee ceilings of step 7.
+
+7. As `dacs-seller`, merge these settings into the `seller.json` that `init`
+wrote, keeping its `format`, `dataDirectory` and `keyPath`. Replace each quoted
+`"<listener-port>"` and `"<deadline-seconds>"`, quotes included, with a JSON number.
+
+```json
+{
+  "rpcUrl": "<testnet-rpc-url>",
+  "publicOrigin": "https://<your-domain>",
+  "listener": {"mode": "proxy", "host": "127.0.0.1", "port": "<listener-port>"},
+  "directoryOrigin": null,
+  "listing": {"listingId": "<listing-id>", "displayName": "<listing-display-name>", "title": "<listing-title>", "description": "<listing-description>", "category": "<listing-category>", "tags": [], "priceDem": "<price-dem>", "deadlineSecAfterCommit": "<deadline-seconds>"},
+  "service": {"kind": "fixed-text", "text": "<service-text>"},
+  "sellerApproval": {"mode": "policy"},
+  "enrollmentAttestationKey": "<enrollment-attestation-key>",
+  "receiptFeeCeilings": {"payFeeCeilingOs": "<pay-fee-ceiling-os>", "anchorFeeCeilingOs": "<anchor-fee-ceiling-os>"}
+}
+```
+
+The placeholders:
+- `<testnet-rpc-url>`: the HTTPS root URL, ending in `/`, of the testnet node the seller uses.
+- `<your-domain>`: the public host name Caddy serves for the seller.
+- `<listener-port>`: the loopback port the seller listens on behind Caddy.
+- `<listing-id>`, `<listing-display-name>`, `<listing-title>`, `<listing-description>`,
+`<listing-category>` and `<price-dem>`, with `tags`: the held Listing's terms as published.
+- `<deadline-seconds>`: the Listing's delivery deadline after commitment, in seconds.
+- `<service-text>`: the text the seller delivers.
+- `<enrollment-attestation-key>`: the 32-byte Ed25519 public key that the testnet node
+operator has published for enrollment attestations, as 43 characters of canonical
+base64url. Use only a published key that you have reviewed; the package names none.
+- `<pay-fee-ceiling-os>` and `<anchor-fee-ceiling-os>`: positive canonical decimal
+amounts in OS that you choose and review. They bound what a buyer may reserve above
+the price for the payment receipt and for the anchor receipt. There is no default:
+`start` refuses a missing one (`seller_config_incomplete`) before it takes the data
+directory's lock, opens the key or listens.
+
+8. Publish the Listing. For the key of step 5, `listing publish` finds its
+Listing on testnet, checks that its terms are those of `seller.json`, reads it
+back authenticated and records it as adopted; it signs and sends nothing and asks
+for no approval. A held Listing with other terms refuses `listing_already_published`.
+For a key that holds no Listing, it signs and publishes a new Listing CREATE once
+you approve it on the terminal (see "Publishing the Listing").
+
+```sh
+sudo -u dacs-seller /opt/dacs-seller/node_modules/.bin/dacs-seller listing publish --data-dir /var/lib/dacs-seller
+```
+
+9. As root, copy the packed unit and Caddyfile into place.
+
+```sh
+sudo install -m 0644 /opt/dacs-seller/node_modules/@kynesyslabs/dacs-seller/templates/dacs-seller.service /etc/systemd/system/dacs-seller.service
+sudo install -m 0644 /opt/dacs-seller/node_modules/@kynesyslabs/dacs-seller/templates/Caddyfile /etc/caddy/Caddyfile
+```
+
+Replace their placeholders: `<node-path>` in the unit is the absolute path of the
+Node binary of step 2, and `<your-domain>` and `<listener-port>` in the Caddyfile
+are the values of step 7. The copy replaces the whole Caddyfile, which suits a host
+that serves no other site; on a host with other sites, add the template's site
+block to your Caddyfile instead. Caddy comes from your distribution. It obtains the
+certificate for `<your-domain>` and passes the `Host` header through; the template
+adds no per-client limiter (see "Listener modes"). Then reload both:
+
+```sh
+sudo systemctl daemon-reload
+sudo systemctl reload caddy
+```
+
+10. Enable and start the seller. The unit runs `start` as `dacs-seller` with umask
+0077 on the data directory `/var/lib/dacs-seller`.
+
+```sh
+sudo systemctl enable dacs-seller
+sudo systemctl start dacs-seller
+```
+
+11. Check that the seller is ready through Caddy. `/ready` answers 200 when the
+seller is ready and 503 otherwise, with the body `{ ready, causes }` (see "Discovery
+and health routes"); `--fail` makes `curl` exit with an error on the 503.
+
+```sh
+curl --fail --silent --show-error https://<your-domain>/ready
+```
+
+12. A stop (`systemctl stop dacs-seller`) waits for the seller's drain: new
+purchases are refused, committed work gets up to 30 seconds and the seller closes
+within 60 seconds, inside the unit's stop timeout of 75 seconds.
+`/var/lib/dacs-seller` stays across stops, restarts and crashes, and the next start
+uses it again. When the seller keeps failing (5 starts within 600 seconds),
+systemd stops restarting it and marks the unit failed; once the cause is fixed, run
+`sudo systemctl reset-failed dacs-seller` before you start it again.
+
+## The seller host
 
 The optional `contextSessionState({ jobId })` host capability is synchronous and
 returns a DACS-5 state name or `null` (unknown). Only a terminal DACS-5 name lets
@@ -1776,6 +1940,9 @@ Once the deployment record is more than 30 days old, publishing a new Listing re
 
 ### Seller key custody
 
+`dacs-seller init` writes the key to `seller-key.json` in the private data
+directory with mode 0600, or keeps the one already there, and `start` and
+`listing publish` open it with `openSellerKey`.
 `openSellerKey` (`src/seller-key.mjs`; Node ^22.22.2 or ^24.15.0) loads the
 seller key only through `loadDacsSecretV1`, from one file in the exactly-0700
 data directory holding `{ format: "dacs-seller-key/v1", algorithm: "ed25519",
@@ -1798,8 +1965,9 @@ document it serves at `/.well-known/dacs-seller.json`, each read answer and each
 answer is signed with `sign` inside a short pass of the host's effect boundary, so it waits behind
 any pass that holds the boundary's fence, for up to 10 seconds (`tp1_fence_timeout`).
 
-This checkout provides source modules. Build the core from the same checkout
-before importing the seller source kit.
+To run a seller, use the `dacs-seller` command line as "Install a testnet seller"
+describes. To import the kit's modules from a checkout, build the core from the
+same checkout first.
 
 The rail availability checks implement DACS-4 RAV-R1 through RAV-R3 and
 RAV-R5. The seller does not emit the RAV-R4 `errorClass: substrate` field.
@@ -1830,3 +1998,16 @@ temporary one and prints its path. Tests run every executable seller file once
 and use the prepared consumer offline; they fail with "prepare a fresh
 directory" when `prepared.json` does not match this checkout's packed files,
 lock or Node runtime. Root `npm test` runs the separate TypeScript suite.
+
+The template tests in `test/templates/` run Caddy in front of the installed seller,
+so they have their own entry, which `npm run seller:test` does not run:
+
+```sh
+npm run seller:templates-test -- --caddy /absolute/path/to/caddy
+```
+
+It needs the Caddy binary whose SHA-256 `scripts/seller-template-caddy.json` pins,
+`systemd-analyze` and `curl` on the PATH, and the prepared consumer named by
+`DACS_SELLER_SMOKE_DIR`. It checks each of them first and exits 1, running no test,
+when one is missing or differs; it downloads nothing. The default seller suite
+reports those cases as skipped (`delegated to seller-templates`), never as passed.
