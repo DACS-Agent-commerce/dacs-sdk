@@ -3,6 +3,7 @@
 // The real transport, effect boundary, dispatch history and durable journal run in this process against a scripted TEST
 // node; a restart reopens the same journal with a new transport and a new capability registry. No network, chain or funds.
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { test } from 'node:test';
 import { canonicalize } from '@kynesyslabs/dacs';
 import { bindFixture } from './fixtures/tp1-authority-reader.mjs';
@@ -458,4 +459,43 @@ test('withheldReopen.eligibility reads never-transmitted, earlier-possible and u
     'the composition answers through the raw transport');
   assert.equal('reopenEligibility' in transport, false, 'the held facade drops the read');
   assert.deepEqual(finalized.effects(), []);
+});
+
+// A signed-held record is a pass refused before its send whose bytes the wallet keeps; the history is not never-transmitted.
+async function heldHistory(t, { confirmed, listing }) {
+  const w = await start(t);
+  const tx = w.signedTransfer(1);
+  if (listing) {
+    tx.content.data = ['create', { metadata: { artifactKind: 'Listing' } }];
+    tx.hash = createHash('sha256').update(JSON.stringify(tx.content)).digest('hex');
+    tx.signature = { type: 'ed25519', data: await w.signRpc(tx.hash) };
+  }
+  if (confirmed) {
+    const lease = await w.lease();
+    await w.confirm(tx);
+    await w.release(lease.leaseId);
+  } else {
+    await w.boundary.signPass({ operationId: 'TEST-operation', lane: laneKey(w), kind: 'native', paidWrite: true, debitOs: SIGNED_FEES_OS, pinVersion: w.bound.binding.profile.pinVersion },
+      async () => Buffer.from(JSON.stringify(tx)));
+  }
+  await plant(w, tx, (await signedRecord(w, tx)).passId, 'signed-held', { cause: { code: 'writes_stopped' } });
+  return { w: await restart(w), tx };
+}
+
+test('a signed-held history reopens nothing, for a transfer, held right after signing and after an acknowledged confirmation, and for a Listing CREATE held right after signing, and for every pass class a reopen takes: the reopen refuses outcome_unknown, the eligibility read says earlier-possible, the node is asked and sent nothing, and the history stays as it was', async t => {
+  // The node confirms a Listing CREATE only through the seller's admission, which the seller tests run; here one is signed and held.
+  for (const [listing, confirmed] of [[false, false], [false, true], [true, false]]) {
+    await t.test(`${listing ? 'a Listing CREATE' : 'a transfer'} held ${confirmed ? 'after an acknowledged confirmation' : 'right after it was signed'}`, async t => {
+      const { w, tx } = await heldHistory(t, { confirmed, listing });
+      const kept = states(await w.records(tx)), confirms = w.node.confirms;
+      assert.deepEqual(kept.slice(-1), ['signed-held']);
+      const scope = { operationId: (await signedRecord(w, tx)).operationId, lane: laneKey(w), hash: tx.hash };
+      assert.equal((await w.transport().reopenEligibility(scope)).status, 'earlier-possible');
+      for (const operationClass of [undefined, 'job-create', 'payment-evidence', 'job-resume']) {
+        const { error } = await settle(reopen(w, tx, operationClass ? { operationClass, currentAuthorization: () => true } : {}));
+        assert.equal(error?.code, 'outcome_unknown', `${operationClass}: ${error?.message}`);
+      }
+      assert.deepEqual([w.node.confirms, w.node.broadcasts, states(await w.records(tx))], [confirms, [], kept]);
+    });
+  }
 });
