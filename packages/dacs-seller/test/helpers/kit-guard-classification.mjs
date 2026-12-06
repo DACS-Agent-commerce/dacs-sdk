@@ -19,7 +19,7 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
   // The retained Listing CREATE is sent only inside a pass of the guarded effect boundary, and the start's capability factory checks
   // the guard and builds the guarded port; the other pieces read or build values.
   'src/cli/seller-composition.mjs': { effect: { dispatchRetainedListingCreate: ['effectBoundary'], createSellerCapabilityFactory: ['createSellerCapabilityFactory', 'createSellerWalletSession'] },
-    pure: ['assertConfigMatchesListing', 'assertNoRetainedKitSignature', 'capabilityStep', 'listenerOptions', 'readListingCreateHistory', 'readPackagedListingEvidence',
+    pure: ['assertConfigMatchesListing', 'assertRetainedKitSignaturesReusable', 'capabilityStep', 'listenerOptions', 'readListingCreateHistory', 'readPackagedListingEvidence',
       'readRetainedListingPins', 'sellerJournalMode', 'sellerListingRailResolution', 'sellerNodeConnection', 'sellerPublicationAuthority', 'sellerPublications',
       'sellerStageInputs', 'verifyPackagedListingEvidence'] },
   // The approvers only decide; a write they approve signs inside the guarded boundary.
@@ -209,11 +209,13 @@ const nodeWalletRow = (transport, extraPure = []) => ({ role: [],
 // The wallet hands out the client's payment-evidence adapter, guarded at each effect call; the finalized session hands out instead
 // its own journal over the session's passes, the consumer anchoring through it, and endApprovalWaits, which only aborts a signal.
 // The wallet's qualify is the node qualification read the effect gate and the anchor's preflights run. Its withheldReopen, for the
-// anchor only, guards register and reopen at each call; its eligibility is a read.
+// anchor and the Listing command's retained send, guards register, registerListingSignedHeld and reopen at each call; its eligibility
+// is a read.
 const walletRow = () => {
   const row = nodeWalletRow('sourceCapability', ['qualify', 'withheldReopen.eligibility']);
   return { ...row, effect: { ...row.effect, ...evidenceEffects('paymentEvidenceAdapter', 'paymentEvidenceAdapter.'),
-    'withheldReopen.register': ['withheldReopen.register'], 'withheldReopen.reopen': ['withheldReopen.reopen'] }, pure: [...row.pure, ...prefixed('paymentEvidenceAdapter', EVIDENCE_READS)] };
+    'withheldReopen.register': ['withheldReopen.register'], 'withheldReopen.registerListingSignedHeld': ['withheldReopen.registerListingSignedHeld'],
+    'withheldReopen.reopen': ['withheldReopen.reopen'] }, pure: [...row.pure, ...prefixed('paymentEvidenceAdapter', EVIDENCE_READS)] };
 };
 const sessionRow = () => ({ ...nodeWalletRow('transport', ['acquireConnectionFence', 'endApprovalWaits']), as: { paymentEvidence: EVIDENCE_JOURNAL_KEY, nativePaymentEvidence: EVIDENCE_CONSUMER_KEY } });
 const EVIDENCE_JOURNAL = { role: [], effect: { anchorEvidence: ['anchorEvidence'], ensureEvidence: ['ensureEvidence'], reconcilePaymentEvidence: ['reconcilePaymentEvidence'] },

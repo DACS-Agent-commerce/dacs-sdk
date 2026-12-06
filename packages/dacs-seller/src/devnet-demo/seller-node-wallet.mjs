@@ -290,10 +290,12 @@ function kitGuardedAdapter(adapter) {
     broadcast: async (...args) => { assertKitOperationAdmitted('paymentEvidenceAdapter.broadcast'); return adapter.broadcast(...args); } });
 }
 
-// The composition's withheld-broadcast reopen with the kit operation guard checked at `register` and `reopen`; `eligibility` is a read.
+// The composition's withheld-broadcast reopen with the kit operation guard checked at `register`, `registerListingSignedHeld` and
+// `reopen`; `eligibility` is a read.
 function kitGuardedReopen(withheldReopen) {
   return Object.freeze({ eligibility: withheldReopen.eligibility,
     register: (scope) => { assertKitOperationAdmitted('withheldReopen.register'); return withheldReopen.register(scope); },
+    registerListingSignedHeld: (scope) => { assertKitOperationAdmitted('withheldReopen.registerListingSignedHeld'); return withheldReopen.registerListingSignedHeld(scope); },
     reopen: async (request) => { assertKitOperationAdmitted('withheldReopen.reopen'); return withheldReopen.reopen(request); } });
 }
 
@@ -370,8 +372,9 @@ async function composeWallet(options, opened) {
  * Resolves `{address, walletFactory, sourceCapability, observer, effectPass, runInEffectPass, artifactJournal, paymentEvidenceAdapter,
  * withheldReopen, qualify, readBalance(), close()}`; `effectPass` adds the current request's signing check last to every pass's `synchronousChecks`.
  * `paymentEvidenceAdapter` is the composition's payment-evidence adapter, whose four effect members check the kit operation guard
- * (kit_operation_guard_off) at each call. `withheldReopen` is the composition's `{register, reopen, eligibility}` for the artifact
- * anchor only: `register` and `reopen` check the kit operation guard at each call, and `eligibility` is a read. The wallet-session
+ * (kit_operation_guard_off) at each call. `withheldReopen` is the composition's `{register, registerListingSignedHeld, reopen, eligibility}`
+ * for the artifact anchor and the Listing command's retained send only: `register`, `registerListingSignedHeld` and `reopen` check the
+ * kit operation guard at each call, and `eligibility` is a read. The wallet-session
  * port keeps it off the session.
  * `readBalance` resolves `{address, balanceOs}`. `close()` closes what this opened; the host keeps `owner`.
  * Throws KitOperationGuardError (kit_operation_guard_off), OperationError (runtime_unsupported, state_ownership_required with its
