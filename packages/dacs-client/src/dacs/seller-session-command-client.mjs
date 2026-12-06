@@ -1,0 +1,177 @@
+// The buyer's private client for a delegated seller's four session routes: begin, bootstrap, identity and commands.
+// Each call reserves the request's exact bytes in the purchase's request records, sends them once over the pinned
+// connector and authenticates the answer before any of it is returned. The caller saves what it needs and only then
+// calls `finish()`, which stores the answer snapshot; a later call with the same request ID gets that snapshot back,
+// verified again, with nothing sent. The client signs nothing and holds no key or capability of its own.
+import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
+import { DACS_SELLER_HTTP_HEADER, DACS_SELLER_HTTP_LIMITS, DACS_SELLER_HTTP_PATHS, DACS_SELLER_SESSION_PATHS, openWireEnvelope, verifyWireResponse } from '@kynesyslabs/dacs/wire';
+import { OperationError } from '../client-errors.mjs';
+import { isRecord } from './chain.mjs';
+import { SELLER_REQUEST_POLICY } from './seller-http.mjs';
+import { SELLER_ANSWER_CLASS } from './seller-response-class.mjs';
+import { verifySessionAnswer } from './session-answer-proof.mjs';
+
+/** The longest `x-dacs-derived-request` value accepted, in bytes: the seller's own bound for that header. */
+const DERIVED_REQUEST_HEADER_MAX_BYTES = 8192;
+const DERIVED_REQUEST_HEADER = 'x-dacs-derived-request';
+const SESSION_ANSWER_HEADER = 'x-dacs-session-answer';
+/** The most response header bytes read from the seller, as for the signed routes. */
+const RESPONSE_HEADER_MAX_BYTES = 16384;
+/** The range of a per-call command deadline, in milliseconds: the buyer's seller timeout range. */
+const MIN_TIMEOUT_MS = 1000;
+const MAX_TIMEOUT_MS = 300000;
+const BASE64URL = /^[A-Za-z0-9_-]+$/;
+const HASH = /^[0-9a-f]{64}$/;
+const STRICT_UTF8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+const SENT_HEADERS = Object.freeze({ accept: 'application/json', 'content-type': 'application/json' });
+const REQUEST_MEMBERS = ['requestId', 'method', 'path', 'route', 'bodyHash', 'wireBodyHash', 'jobId', 'buyer', 'seller', 'listingPin', 'contextScopeHash',
+  'agreementHash', 'nonce', 'expiresAt', 'generation'];
+// The members the seller derives: before the first authenticated answer the caller expects null, and the answer must carry a valid value.
+const SELLER_DERIVED = Object.freeze({ wireBodyHash: (value) => typeof value === 'string' && HASH.test(value), nonce: (value) => typeof value === 'string' && value.length > 0,
+  expiresAt: Number.isSafeInteger });
+// The members of the verified internal request that must equal the projection's.
+const PAYLOAD_MEMBERS = ['method', 'path', 'jobId', 'buyer', 'seller', 'nonce', 'expiresAt'];
+
+const commandRefused = () => new OperationError('seller_command_answer_invalid', 'the seller command answer does not match the saved command');
+const sameNames = (value, names) => isRecord(value) && Object.keys(value).sort().join() === [...names].sort().join();
+const same = (a, b) => canonicalize(a) === canonicalize(b);
+// The hash a command's `bodyHash` names: the canonical JSON of the whole command without its top-level `bodyHash`.
+const outerHash = (body) => sha256Hex(canonicalize(Object.fromEntries(Object.entries(body).filter(([name]) => name !== 'bodyHash'))));
+
+// The `{envelope, request}` of a derived request header. Throws seller_command_answer_invalid when the header is over its
+// bound, not canonical unpadded base64url of canonical JSON, or holds other members than the envelope's three and the request's fifteen.
+function decodeDerived(header) {
+  if (typeof header !== 'string' || Buffer.byteLength(header) > DERIVED_REQUEST_HEADER_MAX_BYTES || !BASE64URL.test(header)) throw commandRefused();
+  const bytes = Buffer.from(header, 'base64url');
+  let value = null;
+  try {
+    const text = STRICT_UTF8.decode(bytes), parsed = JSON.parse(text);
+    if (canonicalize(parsed) === text) value = parsed;
+  } catch { /* refused below */ }
+  if (bytes.toString('base64url') !== header || !sameNames(value, ['envelope', 'request']) || !sameNames(value.envelope, ['payload', 'signature', 'delegation'])
+    || !sameNames(value.request, REQUEST_MEMBERS)) throw commandRefused();
+  return value;
+}
+
+// True when the projection `request` holds what the caller expects: each member equal, except that a seller-derived member
+// expected as null must be present in valid form, and only a proposal may expect its Agreement hash as `[null, hash]`.
+function expectedHolds(request, expected, route) {
+  return isRecord(expected) && REQUEST_MEMBERS.every((name) => {
+    const want = expected[name], got = request[name];
+    if (want === null && Object.hasOwn(SELLER_DERIVED, name)) return SELLER_DERIVED[name](got);
+    if (name === 'agreementHash' && Array.isArray(want)) {
+      return route === DACS_SELLER_HTTP_PATHS.proposals && want.length === 2 && want[0] === null && typeof want[1] === 'string' && want.includes(got);
+    }
+    return want !== undefined && same(want, got);
+  });
+}
+
+// True when `signed` is the Agreement hash the verified internal request may carry: the bound one, or before binding the
+// accepted context scope hash. The context step signs the hash of that scope with the buyer's identity bundle hash added,
+// which this client does not hold, so there it must only be a hash.
+const agreementHashMatches = (signed, request) => (request.agreementHash === null && request.route === DACS_SELLER_HTTP_PATHS.context
+  ? typeof signed === 'string' && HASH.test(signed) : signed === (request.agreementHash ?? request.contextScopeHash));
+
+// True when the verified internal request `payload` is the one the projection `request` names.
+const payloadMatches = (payload, request) => PAYLOAD_MEMBERS.every((name) => payload[name] === request[name]) && same(payload.listingPin, request.listingPin)
+  && payload.bodyHash === request.wireBodyHash && agreementHashMatches(payload.agreementHash, request);
+
+// True when the authenticated outer body is a JSON object carrying the derived request and a result answer.
+function outerCarries(bytes, request) {
+  let outer = null;
+  try { outer = JSON.parse(STRICT_UTF8.decode(bytes)); } catch { return false; }
+  return isRecord(outer) && isRecord(outer.request) && same(outer.request, request) && isRecord(outer.result) && Object.hasOwn(outer.result, 'answer');
+}
+
+/**
+ * Creates the buyer's client for a delegated seller's session routes. `endpoint` is the pinned seller origin, `endpointProof`
+ * the verified endpoint proof whose `payload.seller` is the pinned seller claim, `connector` the pinned HTTPS connector,
+ * `requestRecords` the purchase's request records, `admission` the purchase's `{binding, currentLocal}`, `assertNotStopped`
+ * the records' stop check and `now` the buyer clock.
+ *
+ * Returns frozen `{begin, bootstrap, identity, command}`. `begin({body})`, `bootstrap({body})` and `identity({body})` resolve
+ * `{status, bodyBytes, replayed, finish}` once the seller's session-answer proof verifies; `command({body, expected, timeoutMs})`
+ * resolves `{status, bodyBytes, request, replayed, finish}` once the derived request's envelope, the outer response and every
+ * member of `expected.request` and `expected.delegation` check. `timeoutMs`, when given, replaces the route's deadline for that
+ * one call. `finish()` stores the answer for replay; the caller calls it once, after its own save. Nothing is returned, kept or
+ * finished from an answer that fails a check.
+ *
+ * Throws TypeError for a missing argument and, from `command`, for a `timeoutMs` that is not an integer from 1000 through
+ * 300000 (before anything is reserved). Calls reject with seller_session_answer_invalid, seller_command_answer_invalid, the
+ * wire's envelope and response codes, tp1_local_binding_changed, the stop's refusal, the request records' codes, or the
+ * connector's SellerHttpsConnectorError.
+ */
+export function createSellerSessionCommandClient({ endpoint, endpointProof, connector, requestRecords, admission, assertNotStopped, now }) {
+  const seller = endpointProof?.payload?.seller;
+  if (typeof endpoint !== 'string' || !endpoint || typeof seller !== 'string' || typeof connector?.send !== 'function' || typeof requestRecords?.start !== 'function'
+    || !admission?.binding || typeof admission.currentLocal !== 'function' || typeof assertNotStopped !== 'function' || typeof now !== 'function') {
+    throw new TypeError('the session client needs an endpoint, an endpoint proof, a connector, request records, an admission, a stop check and a clock');
+  }
+  const localDigest = canonicalize(admission.currentLocal());
+  const assertLocalUnchanged = () => {
+    if (canonicalize(admission.currentLocal()) !== localDigest) throw new OperationError('tp1_local_binding_changed', 'the buyer connection changed since the session client was made');
+  };
+
+  // Reserves `body` under its request ID and sends the stored bytes once, or takes the stored answer of a finished ID.
+  // A refusal before the first byte leaves the ID reusable; any later failure leaves it unanswered for a same-bytes retry.
+  async function exchange(path, body, timeoutMs) {
+    const attempt = requestRecords.start(path, body);
+    if (attempt.replay) return { answer: attempt.replay, attempt, replayed: true };
+    const policy = SELLER_REQUEST_POLICY[path];
+    if (Buffer.byteLength(attempt.text) > policy.maxRequestBodyBytes) {
+      attempt.finish(SELLER_ANSWER_CLASS.NOT_SENT);
+      throw new OperationError('seller_request_invalid', 'the stored seller session request exceeds the route request byte limit');
+    }
+    let guardRefusal = null;
+    const beforeTransmit = () => {
+      try { assertNotStopped(path); attempt.check(); assertLocalUnchanged(); } catch (error) { guardRefusal = error; throw error; }
+    };
+    try {
+      const answer = await connector.send({ origin: endpoint, path, method: policy.method, headers: SENT_HEADERS, body: Buffer.from(attempt.text),
+        deadlineMs: timeoutMs ?? policy.timeoutMs, maxResponseBytes: DACS_SELLER_HTTP_LIMITS.maxResponseBodyBytes, maxResponseHeaderBytes: RESPONSE_HEADER_MAX_BYTES, beforeTransmit });
+      return { answer, attempt, replayed: false };
+    } catch (error) {
+      if (error?.dispatched === false) attempt.finish(SELLER_ANSWER_CLASS.NOT_SENT);
+      throw guardRefusal ?? error;
+    }
+  }
+
+  // The checked result: the stop and the local binding are read again after the last await, and `finish` stores this exact answer.
+  function verified(path, { answer, attempt, replayed }, members) {
+    assertNotStopped(path);
+    assertLocalUnchanged();
+    const finish = () => { if (!replayed) attempt.finish(SELLER_ANSWER_CLASS.RESULT, { status: answer.status, headers: answer.headers, body: answer.body }); };
+    return Object.freeze({ status: answer.status, ...members, replayed, finish });
+  }
+
+  const admissionStep = (path) => async ({ body }) => {
+    const sent = await exchange(path, body);
+    const { answer, attempt } = sent;
+    const { bodyBytes } = verifySessionAnswer({ header: answer.headers[SESSION_ANSWER_HEADER], status: answer.status, bodyBytes: answer.body,
+      requestBytes: Buffer.from(attempt.text), requestId: body.requestId, path, endpoint, seller, now });
+    return verified(path, sent, { bodyBytes });
+  };
+
+  async function command({ body, expected, timeoutMs }) {
+    if (timeoutMs !== undefined && (!Number.isSafeInteger(timeoutMs) || timeoutMs < MIN_TIMEOUT_MS || timeoutMs > MAX_TIMEOUT_MS)) {
+      throw new TypeError('timeoutMs must be an integer from 1000 through 300000');
+    }
+    const path = DACS_SELLER_SESSION_PATHS.commands;
+    const sent = await exchange(path, body, timeoutMs);
+    const { answer } = sent, peerHeader = answer.headers[DACS_SELLER_HTTP_HEADER];
+    if (typeof peerHeader !== 'string') throw commandRefused();
+    const { envelope, request } = decodeDerived(answer.headers[DERIVED_REQUEST_HEADER]);
+    const { binding } = admission;
+    const opened = await openWireEnvelope(Buffer.from(canonicalize(envelope)).toString('base64url'), 'request',
+      { binding, local: admission.currentLocal(), purchaseProfile: binding.profile, principal: expected?.request?.buyer, requireDelegation: true });
+    await verifyWireResponse(opened.payload, { binding, local: admission.currentLocal(), header: peerHeader, status: answer.status, body: answer.body, now: now() });
+    const route = body.body.route;
+    if (request.bodyHash !== outerHash(body) || request.bodyHash !== body.bodyHash || request.requestId !== body.requestId || request.path !== route || request.route !== route
+      || request.seller !== seller || !expectedHolds(request, expected?.request, route) || !payloadMatches(opened.payload, request)
+      || !isRecord(expected.delegation) || !same(opened.delegation, expected.delegation) || !outerCarries(answer.body, request)) throw commandRefused();
+    return verified(path, sent, { bodyBytes: Uint8Array.from(answer.body), request: Object.freeze({ ...request, listingPin: Object.freeze({ ...request.listingPin }) }) });
+  }
+
+  const { begin, bootstrap, identity } = DACS_SELLER_SESSION_PATHS;
+  return Object.freeze({ begin: admissionStep(begin), bootstrap: admissionStep(bootstrap), identity: admissionStep(identity), command });
+}
