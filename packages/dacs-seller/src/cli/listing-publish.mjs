@@ -5,7 +5,8 @@
 // Listing CREATE's dispatch history (listing-create-history.mjs): it reads back only when a send may have reached the node, sends
 // the retained CREATE once when nothing may have reached it or after a usable confirmation, and refuses otherwise. It never signs
 // or sends a second CREATE. With a stored stage 5 it reads the Listing back and reports it; with no stage and the Listing
-// already on chain it adopts it.
+// already on chain it adopts it. After the report it posts the unsigned Directory hint (directory-hint.mjs) when seller.json
+// names a Directory, and reports the hint's outcome without changing the command's.
 import { join } from 'node:path';
 import { canonicalize, contentHash, listingAddress, sha256Hex } from '@kynesyslabs/dacs';
 import { TP1_APPROVED_IDENTITY_RECORD, WireError, isPublicEndpoint } from '@kynesyslabs/dacs/wire';
@@ -18,10 +19,11 @@ import { authenticatedListingReadback } from '../devnet-demo/listing.mjs';
 import { createPassiveListingReader } from '../devnet-demo/passive-listing-reader.mjs';
 import { acquireSellerStateLock } from '../devnet-demo/seller-state-lock.mjs';
 import { requestStop, stopRequested, stopSignal } from '../devnet-demo/stop-request.mjs';
-import { assertKitOperationAdmitted } from '../kit-operation-guard.mjs';
+import { KitOperationGuardError, assertKitOperationAdmitted } from '../kit-operation-guard.mjs';
 import { runtimeSupported } from '../seller-key.mjs';
 import { SELLER_CONFIG_FILE, SellerConfigError, assertConfigBindsDirectory, assertSellerConfigComplete, listingTermsFromConfig, listingTermsFromListing,
   parseSellerConfig } from './config.mjs';
+import { postDirectoryHint } from './directory-hint.mjs';
 import { readConfigBytes, readStoredIdentity } from './init.mjs';
 import { retainedCreateAction } from './listing-create-history.mjs';
 import { createListingHistoryScanner, scanListingHistory } from './listing-history-scan.mjs';
@@ -235,11 +237,31 @@ async function settlePublication(run) {
   return published;
 }
 
+// The report line of a failed hint: its code and closed cause, with the answer's status and the certificate code where present.
+const hintFailureLine = ({ code, cause, status, tlsCode }) => ({ code, cause, ...(status === undefined ? {} : { status }), ...(tlsCode === undefined ? {} : { tlsCode }) });
+
+// Posts the Directory hint for `published`, the stage 5 this run reported, and writes its outcome to `stdout` as one JSON line:
+// `{"directoryHint":<outcome>}`, the failure, or a guard refusal on its own. Publication completed before it, so none of them throws.
+async function reportDirectoryHint(stdout, { directoryOrigin, listing }, claim, published) {
+  let line;
+  try {
+    const { outcome } = await postDirectoryHint({ directoryOrigin, hint: { primaryClaim: claim, displayName: listing.displayName,
+      listingAnchors: [published.reference.nativeAddress] } });
+    line = { directoryHint: outcome };
+  } catch (error) {
+    line = error instanceof KitOperationGuardError ? { code: error.code, entry: error.entry } : hintFailureLine(error);
+  }
+  stdout.write(`${JSON.stringify(line)}\n`);
+}
+
 /**
  * Publishes the Listing seller.json in `dataDirectory` describes, or confirms or adopts the one already published, and writes
- * `listing: <logical address>` and `version: <listing version>` to `stdout`. It reads and checks seller.json before it takes the
- * seller state lock, and holds the lock until the passive reader has closed; a reader that fails to close keeps the lock until
- * this process exits. SIGINT and SIGTERM ask it to stop while it runs: no stage file or dispatch record is removed, and what was
+ * `listing: <logical address>` and `version: <listing version>` to `stdout`. When seller.json names a `directoryOrigin`, it then
+ * posts the unsigned Directory hint, after the lock is released, and writes one JSON line: `{"directoryHint":"registered"}` or
+ * `{"directoryHint":"already-registered"}`, `{"code":"directory_hint_failed","cause":...}` or, if the guard was turned off
+ * meanwhile, `{"code":"kit_operation_guard_off","entry":"postDirectoryHint"}`; none of them changes the command's result.
+ * It reads and checks seller.json before it takes the seller state lock, and holds the lock until the passive reader has closed;
+ * a reader that fails to close keeps the lock until this process exits. SIGINT and SIGTERM ask it to stop while it runs: no stage file or dispatch record is removed, and what was
  * not yet signed or sent is not. `identity` supplies `validateMnemonic` and `deriveWalletIdentity`; `authorize({ approvalHash,
  * request })` answers the CREATE approval (without it the operator is asked on the TTY). Only a branch that signs or sends loads
  * the rail and deployment evidence: from `readPackagedListingEvidence({ signal })`, or the explicit `railAuthority` and
@@ -261,11 +283,11 @@ export async function runListingPublish({ dataDirectory, stdout, identity, autho
   assertSellerConfigComplete(config);
   const connection = sellerNodeConnection(config, { fetchImpl });
   for (const signal of STOP_SIGNALS) process.on(signal, requestStop);
-  let lock = null, reader = null, published;
+  let lock = null, reader = null, published, claim;
   try {
     lock = await acquireSellerStateLock(dataDirectory);
     if (identity === undefined) throw listingRefusal('seller_identity_unavailable');
-    const { claim } = await readStoredIdentity(config.keyPath, identity);
+    ({ claim } = await readStoredIdentity(config.keyPath, identity));
     reader = createPassiveListingReader({ endpoint: connection.endpoint, fetchImpl: connection.fetchImpl });
     const scanOwnedListings = historyScanner ?? createListingHistoryScanner({ endpoint: connection.endpoint });
     published = await settlePublication({ dataDirectory, config, claim, identity, lock, authorize, railAuthority, readDeploymentEvidence, readPackagedListingEvidence,
@@ -275,4 +297,5 @@ export async function runListingPublish({ dataDirectory, stdout, identity, autho
     try { await reader?.close(); lock?.release(); } finally { for (const signal of STOP_SIGNALS) process.off(signal, requestStop); }
   }
   stdout.write(`listing: ${published.logicalAddress}\nversion: ${published.listingVersion}\n`);
+  if (config.directoryOrigin !== null) await reportDirectoryHint(stdout, config, claim, published);
 }
