@@ -426,11 +426,12 @@ test('a direct startSellerHost call in the old ready-capability form is refused 
     ['a data directory alone', { dataDirectory: empty }],
     ['a capability beside the factory', { dataDirectory: empty, buildCapabilities, listener: proxyListener() }],
     ['a factory that is not a function', { dataDirectory: empty, buildCapabilities: {} }],
+    ['a beforeListen that is not a function', { dataDirectory: empty, buildCapabilities, beforeListen: {} }],
   ];
   const locksBefore = records.locks.length;
   for (const [label, options] of cases) {
     await assert.rejects(startSellerHost(options), (error) => error instanceof TypeError && error.code === 'host_capability_factory_required'
-      && error.message.startsWith('host_capability_factory_required: startSellerHost takes { dataDirectory, buildCapabilities, signal?, abortDeadlineMs? }'), label);
+      && error.message.startsWith('host_capability_factory_required: startSellerHost takes { dataDirectory, buildCapabilities, signal?, abortDeadlineMs?, beforeListen? }'), label);
   }
   assert.deepEqual([readdirSync(empty), records.locks.length - locksBefore, f.counts.factory], [[], 0, 0], 'no file, no lock and no factory');
   const version = Object.getOwnPropertyDescriptor(process, 'version');
@@ -1950,7 +1951,7 @@ test('a reservation settled after the approvers stopped is still recorded, and a
 
 // Startup abort: the caller's `signal` cancels a start in progress, within `abortDeadlineMs`.
 const ABORT_DEADLINE_MS = 60_000;
-const STARTUP_STEPS = ['lock', 'factory', 'stages', 'format', 'finalize', 'afterFinalize', 'resume-proofs', 'agent', 'reconciliation', 'sweep', 'directory-sync', 'listen'];
+const STARTUP_STEPS = ['lock', 'factory', 'stages', 'format', 'finalize', 'afterFinalize', 'resume-proofs', 'agent', 'reconciliation', 'sweep', 'beforeListen', 'directory-sync', 'listen'];
 const abortedBy = (reason) => (error) => error?.code === 'host_start_aborted' && error.cause === reason;
 
 /** Records the listeners added to and removed from `signal` alone: `added()` counts the additions, `live()` those still on it. */
@@ -1970,11 +1971,11 @@ function callerListeners(t, signal) {
 
 /**
  * Holds the first startup step named `name`: `reached` resolves once it started, and the host sees its result only after `go.resolve()`.
- * At afterFinalize nothing is held here: the test's hook resolves `reached` and waits for `go` itself.
+ * At afterFinalize and beforeListen nothing is held here: the test's hook resolves `reached` and waits for `go` itself.
  */
 function holdFirstStep(name) {
   const reached = deferred(), go = deferred();
-  let holding = name !== 'afterFinalize';
+  let holding = name !== 'afterFinalize' && name !== 'beforeListen';
   faults.holdStep = (step) => {
     if (step !== name || !holding) return undefined;
     holding = false;
@@ -2020,17 +2021,19 @@ const BARE_503 = /^HTTP\/1\.1 503 /;
 test('an abort during each awaited startup stage closes the gate at once, waits for the factory, afterFinalize and listen to settle, closes what is open in reverse order, releases the lock last, rejects host_start_aborted and leaves no listener, timer or signal listener', async (t) => {
   for (const name of STARTUP_STEPS) {
     const f = await spiedHostFixture(t), port = ownedPort(), controller = new AbortController(), reason = new Error(`TEST abort at ${name}`);
-    const counts = { stops: 0, lateStops: 0 }, lateStop = deferred();
+    const counts = { stops: 0, lateStops: 0, hookClosers: 0 }, lateStop = deferred();
     const { reached, go } = holdFirstStep(name);
     // At afterFinalize the hook itself is still running at the abort, and registers a resource once it goes on.
     const hook = async (input, session) => { reached.resolve(); await go.promise; input.lease.register(() => {}); return session; };
+    // At beforeListen the host awaits the start's own hook, which registers a closer once it goes on.
+    const beforeListen = async ({ register }) => { reached.resolve(); await go.promise; register(() => { counts.hookClosers++; }); };
     const build = (lease, members) => {
       lease.register(() => {}, undefined, { stop: () => { counts.stops++; } });
       const result = { ...members, walletSession: port.walletSession };
       return name === 'afterFinalize' ? withHook({ hook })(lease, result) : result;
     };
     const listeners = callerListeners(t, controller.signal), handlesBefore = hostHandles();
-    const starting = failureOf(f.start(build, { signal: controller.signal, abortDeadlineMs: ABORT_DEADLINE_MS }));
+    const starting = failureOf(f.start(build, { signal: controller.signal, abortDeadlineMs: ABORT_DEADLINE_MS, ...(name === 'beforeListen' ? { beforeListen } : {}) }));
     await reached.promise;
     controller.abort(reason);
     const lease = records.hostLeases.at(-1);
@@ -2049,6 +2052,7 @@ test('an abort during each awaited startup stage closes the gate at once, waits 
     assert.equal(records.steps.at(-1), name, `${name}: no later stage started`);
     assertReleasedInReverse(name);
     if (name === 'afterFinalize') assert.ok(before('close:lease:4', 'close:wallet-session'), 'the hook\'s late registration closed before the wallet session');
+    if (name === 'beforeListen') assert.equal(counts.hookClosers, 1, 'the start\'s hook registered a closer after the abort, and it was closed');
     assert.deepEqual([lockPresent(f.dataDirectory), port.closes > 0, f.counts.factory], [false, name !== 'lock', name === 'lock' ? 0 : 1], `${name}: lock released, late port closed`);
     assert.deepEqual([listeners.added(), listeners.live()], [1, 0], `${name}: the caller's abort listener was removed`);
     assert.deepEqual(await handlesLeftSince(handlesBefore), [], `${name}: no server, socket or timer is left`);
@@ -2176,8 +2180,8 @@ test('each inbound state a startup abort can meet on a late listener ends or is 
 
 test('startSellerHost admits signal with abortDeadlineMs, and refuses either one alone or malformed with a TypeError before the lock', async (t) => {
   const f = await spiedHostFixture(t), options = f.optionsFor(), signal = new AbortController().signal, locksBefore = records.locks.length;
-  assert.deepEqual(admitStartOptions({ ...options, signal, abortDeadlineMs: 1000 }), { ...options, signal, abortDeadlineMs: 1000 });
-  assert.deepEqual(admitStartOptions(options), { ...options, signal: undefined, abortDeadlineMs: undefined }, 'both are optional');
+  assert.deepEqual(admitStartOptions({ ...options, signal, abortDeadlineMs: 1000 }), { ...options, signal, abortDeadlineMs: 1000, beforeListen: undefined });
+  assert.deepEqual(admitStartOptions(options), { ...options, signal: undefined, abortDeadlineMs: undefined, beforeListen: undefined }, 'both are optional');
   const deadlineInvalid = { name: 'TypeError', message: 'abortDeadlineMs must be a positive integer number of milliseconds' };
   const refusals = [
     ['a signal alone', { signal }, deadlineInvalid],
@@ -2187,7 +2191,7 @@ test('startSellerHost admits signal with abortDeadlineMs, and refuses either one
   ];
   for (const [label, extra, refused] of refusals) await assert.rejects(startSellerHost({ ...options, ...extra }), refused, label);
   await assert.rejects(startSellerHost({ ...options, TEST_unknown: true }), (error) => error.code === 'host_capability_factory_required'
-    && error.message.startsWith('host_capability_factory_required: startSellerHost takes { dataDirectory, buildCapabilities, signal?, abortDeadlineMs? }'), 'an unknown key');
+    && error.message.startsWith('host_capability_factory_required: startSellerHost takes { dataDirectory, buildCapabilities, signal?, abortDeadlineMs?, beforeListen? }'), 'an unknown key');
   const reason = new Error('TEST aborted before the start');
   await assert.rejects(startSellerHost({ ...options, signal: AbortSignal.abort(reason), abortDeadlineMs: 1000 }), abortedBy(reason), 'an aborted signal');
   assert.deepEqual([records.locks.length - locksBefore, f.counts.factory, readdirSync(f.dataDirectory)], [0, 0, []], 'no lock, no factory and no file');

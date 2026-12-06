@@ -284,9 +284,10 @@ function answerAsks(world) {
  * - `ledger()` resolves `{ rows, lines }`: the approval ledger's policy rows (parsePolicyLedger) and its raw lines, parsed;
  * - `start({ beforeBuild, afterFactory })` starts a host over the data directory with the real factory at T0, the revocation
  *   stand-in applied (`beforeBuild` as standInFor takes it) and `afterFactory(result)` called and awaited on the factory's result
- *   before the host takes it. It resolves `{ host, walletSession, buyerAccess, approve, binding, buyer, close() }`: the host, the
- *   factory's port and buyer access, the approval cell the port was given, the finalized seller transport binding, and the
- *   buyer driver. The host is closed after the test when `close()` was not called.
+ *   before the host takes it. It resolves `{ host, walletSession, buyerAccess, approve, binding, buyer, close(), abortJob(jobId) }`:
+ *   the host, the factory's port and buyer access, the approval cell the port was given, the finalized seller transport binding,
+ *   the buyer driver, and the operator's abort of one job through the compensation entry the host gave its `beforeListen` hook.
+ *   The host is closed after the test when `close()` was not called.
  * With `keepChain`, the node keeps its chain in `chainFile` (chain.json beside the data directory), so a later process sees what
  * this one sent. With `dataDirectory`, the world opens that directory as an earlier world left it, as a restart does: no
  * `init`, no seller.json or stage 5 is written (seller.json and stage 5 are read back), and the node reads the chain an earlier
@@ -316,19 +317,20 @@ export async function purchaseWorld(t, { config: change = (config) => config, da
     const build = createSellerCapabilityFactory(parseSellerConfig(Buffer.from(JSON.stringify(config))), { identity: fixtureIdentity, now: () => T0,
       railAuthority: railSteward().railAuthority(), readDeploymentEvidence: shippedEvidenceReader({ endpoint: ENDPOINT, clock: { now: () => T0 } }),
       enrollmentSourceFactory: createSellerEnrollmentSource, fetchImpl: node.fetch });
-    let result = null;
+    let result = null, requestAdmissionCompensation = null;
     const host = await startSellerHost({ dataDirectory, buildCapabilities: async (lease) => {
       result = await build(lease);
       await afterFactory(result);
       return result;
-    } });
+    }, beforeListen: async (entries) => { ({ requestAdmissionCompensation } = entries); } });
     const stopAnswering = world.manual.watch === false ? () => {} : answerAsks(world);
     let closing = null;
     const close = () => (closing ??= (stopAnswering(), host.close()));
     t.after(close);
     const { args: [inputs] } = sessionBuilds.findLast((call) => call.args[0].walletSession === result.walletSession);
     const { args: [walletOptions] } = walletSessionCalls().find((call) => call.result === result.walletSession);
-    const started = { host, walletSession: result.walletSession, buyerAccess: result.buyerAccess, approve: walletOptions.approve, binding: inputs.session.transport.transportBinding, close };
+    const started = { host, walletSession: result.walletSession, buyerAccess: result.buyerAccess, approve: walletOptions.approve, binding: inputs.session.transport.transportBinding, close,
+      abortJob: (jobId) => requestAdmissionCompensation(jobId, { trigger: 'operator-abort' }) };
     started.buyer = await buyerDriver(world, started);
     return started;
   };

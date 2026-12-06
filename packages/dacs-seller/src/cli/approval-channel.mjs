@@ -1,6 +1,7 @@
 // The running host's side of the operator's approval files. Each live ask is published under `approvals/pending/` and granted
 // only by the operator's decision for that ask's own random approvalId, read while the ask is live and its operation still open.
-// A restart forgets every ask, so no file from an earlier run can grant anything.
+// A restart forgets every ask, so no file from an earlier run can grant anything. The operator's abort requests under
+// `approvals/aborts/` are served through the host's compensation entry, and each stays until its job's admission is final.
 import { randomUUID } from 'node:crypto';
 import { unlink } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -8,7 +9,7 @@ import { publishFileExclusive, syncDirectory } from '../devnet-demo/durable-file
 import { operatorClosingError } from '../devnet-demo/operator-approval.mjs';
 import { OperationError } from '../operations.mjs';
 import { sellerDiagnostic } from '../seller-diagnostics.mjs';
-import { APPROVAL_ASK_MAX_LIFETIME_MS, APPROVAL_POLL_INTERVAL_MS, approvalIdOfName, approvalPaths, askSummary, parseDecision } from './approval-files.mjs';
+import { APPROVAL_ASK_MAX_LIFETIME_MS, APPROVAL_POLL_INTERVAL_MS, approvalIdOfName, approvalPaths, askSummary, jobIdOfAbortName, parseAbort, parseDecision } from './approval-files.mjs';
 import { ensurePrivateDirectory } from './init.mjs';
 import { APPROVAL_SUMMARY_MAX_BYTES, readBoundedDirectory, readBoundedFile } from './report-limits.mjs';
 
@@ -116,4 +117,68 @@ export async function openApprovalChannel({ dataDirectory, signal, clock = SYSTE
   };
   if (endSignal.aborted) close(); else endSignal.addEventListener('abort', close, { once: true });
   return Object.freeze({ authorize, close, closed, endSignal });
+}
+
+// The compensation codes after which an abort request is done: the job is unknown or its admission is final.
+const FINAL_ABORT_CODES = Object.freeze(['aborted', 'settled', 'unknown_job']);
+const abortRefusal = (code, message, cause) => Object.assign(new OperationError(code, message), { cause });
+
+// The `<jobId>.json` files of `aborts` that hold that job's abort record, as `{ jobId, path }`. Throws OperationError
+// `report_limit_exceeded` past REPORT_DIRECTORY_MAX_ENTRIES and `operator_abort_pending` for a directory it cannot read.
+async function abortRequests(aborts) {
+  const listing = await readBoundedDirectory(aborts);
+  if (listing.state === 'incomplete') throw abortRefusal('report_limit_exceeded', 'more abort requests than the host reads', listing.cause);
+  if (listing.state === 'unreadable') throw abortRefusal('operator_abort_pending', `the abort requests cannot be read: ${listing.cause}`, listing.cause);
+  const requests = [];
+  for (const { kind, name } of listing.entries ?? []) {
+    const jobId = kind === 'file' ? jobIdOfAbortName(name) : null;
+    if (jobId === null) continue;
+    const path = join(aborts, name), read = await readBoundedFile(path);
+    if (read.state === 'ok' && read.bytes.length <= APPROVAL_SUMMARY_MAX_BYTES && parseAbort(read.bytes, jobId) !== null) requests.push({ jobId, path });
+  }
+  return requests;
+}
+
+/**
+ * Serves the operator's abort requests in `<dataDirectory>/approvals/aborts/`, under the host's lock. For each `<jobId>.json`
+ * that holds that job's abort record it awaits `requestCompensation(jobId, { trigger: 'operator-abort' })`, and removes the file
+ * once the answer's code is final (`aborted`, `settled` or `unknown_job`). A `compensating` code or a thrown error keeps the file,
+ * so a later pass, or the next host, asks again. Any other file is left in place and never served. One pass runs at once; then
+ * one runs every APPROVAL_POLL_INTERVAL_MS through `timer.every(ms, run)` (an unref'd interval by default) until `signal` aborts.
+ * Returns `{ initial, closed }`: `initial` resolves after the first pass and rejects, keeping the cause, with OperationError
+ * `report_limit_exceeded` for more files than REPORT_DIRECTORY_MAX_ENTRIES and `operator_abort_pending` for a directory it cannot
+ * read or a compensation that threw; a later pass reports those once each on stderr instead. `closed` resolves once `signal`
+ * aborted and a running pass settled.
+ */
+export function serveApprovalAborts({ dataDirectory, requestCompensation, signal, timer = UNREF_TIMER }) {
+  const { aborts } = approvalPaths(dataDirectory), reported = new Set();
+  const serve = async () => {
+    for (const { jobId, path } of await abortRequests(aborts)) {
+      if (signal.aborted) return;
+      let answer;
+      try { answer = await requestCompensation(jobId, { trigger: 'operator-abort' }); } catch (cause) {
+        throw abortRefusal('operator_abort_pending', `the abort of job ${jobId} was not delivered: ${cause?.message ?? cause}`, cause);
+      }
+      if (FINAL_ABORT_CODES.includes(answer.code)) {
+        await unlink(path);
+        await syncDirectory(aborts);
+      }
+    }
+  };
+  const later = () => serve().catch((error) => {
+    const code = error?.code === 'report_limit_exceeded' ? error.code : 'operator_abort_pending';
+    if (!reported.has(code)) { reported.add(code); report(code); }
+  });
+  let running = serve(), cancel = () => {};
+  const initial = running;
+  initial.then(() => {
+    if (signal.aborted) return;
+    // One pass at a time; the tick answers the pass it started or joined.
+    cancel = timer.every(APPROVAL_POLL_INTERVAL_MS, () => (running ??= later().finally(() => { running = null; })));
+  }, () => {}).finally(() => { if (running === initial) running = null; });
+  const closed = new Promise((resolve) => {
+    const stop = () => { cancel(); Promise.allSettled([running]).then(() => resolve()); };
+    if (signal.aborted) stop(); else signal.addEventListener('abort', stop, { once: true });
+  });
+  return { initial, closed };
 }
