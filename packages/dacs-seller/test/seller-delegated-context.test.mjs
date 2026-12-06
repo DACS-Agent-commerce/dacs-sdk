@@ -334,8 +334,17 @@ test('a command whose scope or delegation names an endpoint is refused', async (
   refused(scoped, 400, 'bad_request', 'a scope with an endpoint');
   const delegation = { ...s.delegation, payload: { ...s.delegation.payload, endpoint: w.listing.seller.publicEndpoint } };
   const delegated = await send(w, commandOf({ ...s, delegation }, { requestId: 'TEST-endpoint-delegation' }));
-  // The capability gate compares the delegation with the one stored at bootstrap, so an added member is not that delegation.
-  refused(delegated, 409, 'seller_session_request_conflict', 'a delegation with an endpoint');
+  refused(delegated, 400, 'bad_request', 'a delegation with an endpoint');
+  assert.deepEqual([w.spy.reads, commandRows(w).length, w.spy.signer.length], [0, 0, 0]);
+  const withoutKey = Object.fromEntries(Object.entries(s.delegation.payload).filter(([name]) => name !== 'sessionPublicKey'));
+  const shapes = {
+    'a delegation member beyond payload and signature': { ...s.delegation, endpoint: w.listing.seller.publicEndpoint },
+    'a delegation with no signature': { payload: s.delegation.payload },
+    'a delegation whose signature is not a string': { ...s.delegation, signature: 7 },
+    'a delegation payload with a member missing': { ...s.delegation, payload: withoutKey },
+    'a delegation that is not a record': 'TEST delegation',
+  };
+  for (const [leg, shaped] of Object.entries(shapes)) refused(await send(w, commandOf({ ...s, delegation: shaped }, { requestId: 'TEST-shape' })), 400, 'bad_request', leg);
   assert.deepEqual([w.spy.reads, commandRows(w).length, w.spy.signer.length], [0, 0, 0]);
   withDatabase(w.path, (db) => db.prepare('UPDATE seller_delegated_capabilities SET endpoint = ?').run(OTHER_ENDPOINT));
   refused(await send(w, commandOf(s, { requestId: 'TEST-endpoint-capability' })), 403, 'session_scope_refused', 'a capability for another endpoint');

@@ -19,6 +19,9 @@ const { refuse, isPlainObject, exactKeys } = delegatedSessionRows;
 const COMMAND_KEYS = ['capability', 'requestId', 'bodyHash', 'scope', 'delegation', 'body'];
 const SCOPE_KEYS = ['buyer', 'seller', 'jobId', 'listingPin', 'contextScopeHash', 'agreementHash', 'route', 'expiresAt'];
 const BODY_KEYS = ['route', 'jobId', 'payload'];
+// The members of a buyer's session delegation and of its payload, as the wire's delegation has them.
+const DELEGATION_KEYS = ['payload', 'signature'];
+const DELEGATION_PAYLOAD_KEYS = ['version', 'kind', 'buyer', 'sessionPublicKey', 'seller', 'listingPin', 'jobId', 'notBefore', 'expiresAt', 'profile'];
 const NONCE_DOMAIN = 'dacs-delegated-command-nonce:v1:';
 // The header bounds are checked before signing with a stand-in for the signature, which is always 86 base64url characters, and
 // for an Agreement hash not yet known.
@@ -58,16 +61,17 @@ const runBaseRead = ({ run }) => run();
 // The rebuild of each Base path this module has a row for, keyed by that path, which is also the command's `body.route`.
 const REBUILDS = Object.freeze({ [DACS_SELLER_HTTP_PATHS.state]: rebuildRead, [DACS_SELLER_HTTP_PATHS.bundleBuyerCopy]: rebuildRead });
 
-// Refuses bad_request unless `body` is the closed command, sent as its own canonical bytes, whose `bodyHash` is the hash of the
-// canonical body without that member.
+// Refuses bad_request unless `body` is the closed command, with a closed delegation, sent as its own canonical bytes, whose
+// `bodyHash` is the hash of the canonical body without that member.
 function admitCommandForm(rawBody, body) {
   if (!exactKeys(body, COMMAND_KEYS)) badRequest();
   let canonical = null;
   try { canonical = canonicalize(body); } catch { badRequest(); }
   if (Buffer.compare(Buffer.from(rawBody), Buffer.from(canonical, 'utf8')) !== 0) badRequest();
-  const { scope, body: inner } = body;
+  const { scope, delegation, body: inner } = body;
   if (!exactKeys(scope, SCOPE_KEYS) || !exactKeys(inner, BODY_KEYS) || typeof inner.route !== 'string' || typeof inner.jobId !== 'string'
     || !isPlainObject(inner.payload)) badRequest();
+  if (!exactKeys(delegation, DELEGATION_KEYS) || typeof delegation.signature !== 'string' || !exactKeys(delegation.payload, DELEGATION_PAYLOAD_KEYS)) badRequest();
   const unhashed = { ...body };
   delete unhashed.bodyHash;
   if (body.bodyHash !== sha256Hex(canonicalize(unhashed))) badRequest();
@@ -172,7 +176,7 @@ function updateCommand(tx, row, sql, values) {
  *   `{ envelope: { payload, signature, delegation }, request }`; `peerHeader` is the seller's signature of the Base answer. The
  *   replay of a completed proposal answer that carries the Agreement co-signature resolves with `answerPass` too, whose
  *   `send({ recheck, write })` runs the credit check and the agent's co-signature pass around the mount's write.
- *   It rejects with a SellerTransportError: bad_request (400) for a body that is not the closed canonical command or whose headers would
+ *   It rejects with a SellerTransportError: bad_request (400) for a body that is not the closed canonical command (its delegation closed too) or whose headers would
  *   pass their limits, the capability gate's own refusals, session_scope_refused (403) for a supplied scope member that is not the
  *   capability's, a capability endpoint that is not the Listing's or a route with no row here, seller_endpoint_proof_unavailable
  *   (503) before any row when the seller's endpoint proof cannot be read or verified, and the wire's or the custody handle's own
