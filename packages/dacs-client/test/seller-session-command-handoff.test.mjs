@@ -634,11 +634,11 @@ test('the buyer opens a delegated seller session in three wallet steps', async (
       await refusal(b.service[step](wrong), 'writes_stopped', `${step}: a stopped host and a wrong token`);
       assert.equal(rowBytes(b, p), row, `${step}: a wrong token, a held admission or a stopped unauthenticated call changes nothing`);
       // The revision counters move with any write; everything else must stay.
-      const { revision: _seen, progressGeneration: _progress, ...before } = protocolOf(b, p);
+      const settled = (protocol) => Object.fromEntries(Object.entries(protocol).filter(([key]) => !['revision', 'progressGeneration', 'sellerSuspension'].includes(key)));
+      const before = settled(protocolOf(b, p));
       await refusal(p.call(step, args), 'writes_stopped', `${step}: a stopped host`).finally(() => b.setStopped(false));
-      const { sellerSuspension, revision: _revision, progressGeneration: _generation, ...after } = protocolOf(b, p);
-      assert.ok(sellerSuspension, `${step}: the stopped call records the purchase's seller suspension`);
-      assert.equal(canonicalize(after), canonicalize(before), `${step}: the suspension is the only change`);
+      assert.ok(protocolOf(b, p).sellerSuspension, `${step}: the stopped call records the purchase's seller suspension`);
+      assert.equal(canonicalize(settled(protocolOf(b, p))), canonicalize(before), `${step}: the suspension is the only change`);
       assert.deepEqual([frontCounts(b), b.records(p.id).length], [sent, records], `${step}: nothing is recorded or sent`);
     }
   });
