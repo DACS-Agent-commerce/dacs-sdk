@@ -27,6 +27,8 @@ const SIGN_FORMAT = 'dacs-node2-seller-policy-sign-authorization/v1';
 const MANUAL = (config) => ({ ...config, sellerApproval: { mode: 'manual' } });
 // How far a test moves the host's monotonic clock to pass an ask's ten-minute deadline.
 const PAST_ASK_LIFETIME_MS = 600_001;
+// How long a test lets the host's poll (once a second) run before it checks that a late decision changed nothing.
+const POLL_SETTLE_MS = 1_100;
 
 // What one ledger line records: a policy decision, a manual answer, a sign authorization or an attempt's outcome.
 function ledgerStep(line) {
@@ -243,6 +245,12 @@ test('an unanswered non-Listing ask that expires ends undecided through OPERATOR
   assert.match(retained.reason, /publishing it asks again/, 'the intent ended undecided, never denied');
   assert.equal(world.signatures.length - signatures, 0, 'nothing was signed');
   assert.equal(broadcastsAt(world, finalityCommitmentAddress(job.jobId)).length, 0);
+  // The expired ask's own decision, published late, grants nothing: no pending ask returns and nothing is signed or sent.
+  await operator.answer(first);
+  await delay(2 * POLL_SETTLE_MS);
+  assert.deepEqual(operator.ids(), [], 'a late decision opens no ask');
+  assert.equal(world.signatures.length - signatures, 0, 'a late decision signs nothing');
+  assert.equal(broadcastsAt(world, finalityCommitmentAddress(job.jobId)).length, 0);
 });
 
 test('an ahead job ask may wait up to the channel\'s ten-minute monotonic deadline without taking `approvalQueueKey`, a job fence or a connection fence; expiry ends `approval_ask_expired` with no approval or signature; a second job write reaches its own preparation/policy check without waiting behind the first ask (a nonce conflict may refuse promptly); an accepted answer opens a fresh at-most-ten-second pass', async (t) => {
@@ -309,6 +317,7 @@ test('a payment-evidence ask made ahead of its pass through the kit pass and the
   assert.equal(ended.answer.error?.code, 'operator_closing', `the public code of a settled undecided ending: ${ended.answer.error?.message}`);
   assert.equal(ended.answer.error.cause?.code, OPERATOR_CLOSING, 'with the closing error as its cause');
   await until(() => operator.pendingIds().length === 0, 'the ended ask\'s pending summary removed');
+  assert.deepEqual(operator.ledgerLines().filter((line) => line.approvalMode === 'manual' && line.decision !== 'approved'), [], 'the undecided ending left no refusal line');
 
   // The unsigned reservation was retired: the same bytes, asked again, get a fresh approvalId and can proceed.
   const retried = await askAhead({ signal: new AbortController().signal, authorize: () => true });
