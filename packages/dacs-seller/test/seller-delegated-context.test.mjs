@@ -9,6 +9,7 @@ import { join } from 'node:path';
 import { canonicalize, contentHash, identityBundleHash, sha256Hex } from '@kynesyslabs/dacs';
 import { DACS_SELLER_DISCOVERY_FORMAT, DACS_SELLER_HTTP_DOMAINS, DACS_SELLER_HTTP_PATHS, DACS_SELLER_HTTP_V1, TP1_CAPABILITIES, openWireEnvelope,
   signDiscoveryDocument } from '@kynesyslabs/dacs/wire';
+import { createBootstrapScopes } from '../src/dacs/bootstrap-scope.mjs';
 import { listingPin } from '../src/dacs/purchase-protocol.mjs';
 import { createDelegatedCommand } from '../src/dacs/seller-delegated-command.mjs';
 import { createSellerEndpointProof } from '../src/dacs/seller-endpoint-proof.mjs';
@@ -203,6 +204,38 @@ test('a delegated request is signed only under the seller\'s own current endpoin
     const maker = createSellerEndpointProof({ ...w.proofOptions(), wire: { ...w.wire, bootstrap }, handle: signing });
     await opened(w, (await createdSign(w, STATE, { maker })).header);
     assert.deepEqual(events, ['read', ['enter', true], 'sign', 'end']);
+  });
+
+  await t.test('real wire: the scope is the buyer\'s own signed delegation for this seller and Listing on a job that is not revoked, and ends with the signature', async (t) => {
+    const w = await wireWorld(t);
+    const { handle } = w.proofOptions();
+    let state = 'held';
+    const scopes = createBootstrapScopes({ sellerClaim: seller.claim, listingPin: w.own.listingPin, retainedJob: () => ({ state }), maxConcurrent: 4 });
+    const inside = [];
+    const signing = { signDelegatedRequest: (input) => { inside.push(scopes.current(w.jobId)); return handle.signDelegatedRequest(input); } };
+    const maker = createSellerEndpointProof({ ...w.proofOptions(), wire: { ...w.wire, bootstrap: scopes }, handle: signing });
+    const delegate = (payload, signer = buyer) => ({ payload, signature: signer.signBytes(Buffer.from(DACS_SELLER_HTTP_DOMAINS.delegation + canonicalize(payload), 'utf8')).toString('base64url') });
+    const signWith = (delegation) => maker.signEnvelope({ request: w.request(STATE), delegation, session: w.session(), retry: false });
+    const scopeFor = { jobId: w.jobId, buyer: buyer.claim, seller: seller.claim, listingPin: w.own.listingPin };
+
+    await signWith(w.delegation);
+    assert.deepEqual(inside, [scopeFor], 'the buyer\'s signed delegation opens the scope for the signature');
+    assert.equal(scopes.current(w.jobId), null, 'and it has ended afterwards');
+
+    inside.length = 0;
+    state = 'aborted';
+    await signWith(w.delegation);
+    assert.deepEqual(inside, [null], 'a job that is aborted opens none');
+    state = 'held';
+
+    inside.length = 0;
+    const calls = w.calls.length;
+    await assert.rejects(signWith(delegate(w.delegation.payload, seller)), { code: 'peer_delegation_signature_invalid', status: 401 });
+    assert.deepEqual([inside, w.calls.length], [[], calls], 'a delegation the buyer did not sign signs nothing');
+    const otherListing = delegate({ ...w.delegation.payload, listingPin: otherListingOf(w.own).listings[0] });
+    await signWith(otherListing).catch(() => {});
+    assert.deepEqual(inside.filter((scope) => scope !== null), [], 'a delegation for another Listing opens none');
+    assert.equal(scopes.current(w.jobId), null);
   });
 
   await t.test('installed: the document the host serves verifies as its own endpoint proof, before and after a restart', async (t) => {
