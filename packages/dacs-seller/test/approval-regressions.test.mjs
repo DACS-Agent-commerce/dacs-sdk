@@ -384,7 +384,7 @@ test('in policy mode a Listing whose manual approval keeps no record of its answ
 test('a shutdown that ends a held manual answer releases the attempt and keeps the closing error',async t=>{
  const f=await fixture(t),closing=Object.assign(new Error('TEST closing'),{code:'operator_closing'});
  await assert.rejects(composeSellerApproval({mode:'policy',policy:f.p,manual:()=>{throw closing;}})(requestFor({artifactKind:'CompositeVerificationRecord'})),closing);
- assert.equal([...(await f.read()).attempts.values()][0].reason,'operator-released');
+ assert.equal([...(await f.read()).attempts.values()][0].reason,'manual-undecided','an answer that ended undecided is neither a release nor a decline');
 });
 for(const [label,change] of [['message',v=>{v.response.data.message='x'.repeat(2_000_000);}],['oversized hash',v=>{v.response.data.transaction.hash='x'.repeat(2_000_000);}],
  ['object hash',v=>{v.response.data.transaction.hash={a:'y'.repeat(1_000_000)};}]])test(`a confirmation retains the executed transaction it checked, not the node's ${label} (rvc C-2, cold F1, rvd D-2)`,async t=>{

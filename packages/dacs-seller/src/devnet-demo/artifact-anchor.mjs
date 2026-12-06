@@ -28,6 +28,7 @@ import { deadRefusedCreate, provenUnsignedAbsence } from '../dacs/native-dem-del
 import { rpcEnvelope, storageWriteAccountNonce, storageWriteRpcSigner } from './storage-write-recovery.mjs';
 import { operatorBuyerAccessConfig } from './buyer-access.mjs';
 import { OPERATOR_CLOSING } from './operator-approval.mjs';
+import { runAheadOperation } from './create-operation.mjs';
 import {
   ARTIFACT_SEPARATORS, FINALITY_COMMITMENT_SEPARATOR, signedBytes, canonicalize, sameCanonicalClaimIdentity,
   contentHash,
@@ -460,8 +461,8 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
   // presents), with no lane or fence held; the pass uses it once, only for the same bytes. Its rejections (guard off, a
   // stop, a stop check that is not synchronous) reject publish with the intent askable; a policy refusal for another
   // write's open sign line on the nonce (sign-authorization-open) keeps it askable as unsigned, never a denial. One
-  // wallet's publications go one at a time under this queue: another waits up to the journal's 2 s lock wait, then
-  // rejects journal-busy with nothing stored, asked or sent, and the caller publishes again later.
+  // wallet's publications are prepared and issued one at a time under this queue, but it is not held while the operator
+  // decides: another publication is prepared and asked meanwhile, and only one of them is signed at a nonce.
   const approvalQueueKey=`demo/approval/${exactHash([network,sourceCapability.pins.chainIdentity,owner])}`;
   // authorize (optional): the caller's own check, called under this address's
   // lock and awaited immediately before storing the intent. Anything but true refuses:
@@ -575,13 +576,17 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
     // its approvalRef. An approval that gave no hold is answered as the same refusal from the wallet would be.
     const issue=async(ahead,{intent,transaction,nonce})=>{
       const stored=await journal.get(keyFor(logicalAddress));
-      if(!stored||canonicalize(stored)!==canonicalize(intent)) fail('indeterminate','the publication changed while its approval was asked; nothing was signed');
+      if(!stored||canonicalize(stored)!==canonicalize(intent)) fail('approval_request_changed','the publication changed while its approval was asked; nothing was signed');
       let answer=ahead.answer;
       if(answer?.error?.code==='sign-authorization-open') {
         await journal.put(keyFor(logicalAddress),{...intent,stage:'unsigned',error:'sign-authorization-open'});
         return {status:'indeterminate',reason:`sign-authorization-open: ${answer.error.message ?? 'another write holds this wallet nonce'}`.slice(0,240),noResend:true};
       }
       if(ahead.approval) {
+        // The pass opens only while the approval hold is current. A hold that a stop ended is left to the pass, whose own stop
+        // check refuses it as seller_stopped and records the suspension. The wallet answers its signing hook only for the exact
+        // approved bytes, the stored intent was compared above, and the pass checks the operation's authorization last before it signs.
+        if(ahead.approval.revision()===null&&stopped()!==true) fail('approval_ask_expired','the approval is no longer current; nothing was signed');
         if(await nonceTakenBySource(nonce)||await nextCreateNonce()!==nonce) {
           await journal.put(keyFor(logicalAddress),{...intent,stage:'unsigned',error:'nonce-lane-changed'});
           fail('indeterminate','source wallet nonce lane changed during CREATE reservation');
@@ -622,13 +627,14 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
       await journal.put(keyFor(logicalAddress),issued);
       return observe(input,issued,answer.data.writeProof,{...resendOptions,...(awaitInclusion?{watch:lateWriteWatch(issued.issuedAt,authorize)}:{})});
     };
-    return journal.withWalletLock(approvalQueueKey,async()=>{
-      const prepared=await underPublicationLocks(logicalAddress,prepare);
-      if(Object.hasOwn(prepared,'answer')) return prepared.answer;
-      const ahead=await wallet.approveAhead(createWalletRequest(prepared.transaction),authorizeSigning?{authorize:authorizeSigning}:undefined);
-      try { return await underPublicationLocks(logicalAddress,()=>issue(ahead,prepared)); }
-      finally { await ahead.approval?.release(); }
-    });
+    // The operator may take minutes to answer, so no lock is held while the approval is asked: the intent is prepared and
+    // stored under the locks, which are taken again for the issue, whose checks find any change made meanwhile.
+    const prepared=await journal.withWalletLock(approvalQueueKey,()=>underPublicationLocks(logicalAddress,prepare));
+    if(Object.hasOwn(prepared,'answer')) return prepared.answer;
+    const ahead=await runAheadOperation({operationId:keyFor(logicalAddress),operationClass,currentAuthorization},
+      ()=>wallet.approveAhead(createWalletRequest(prepared.transaction),authorizeSigning?{authorize:authorizeSigning}:undefined));
+    try { return await journal.withWalletLock(approvalQueueKey,()=>underPublicationLocks(logicalAddress,()=>issue(ahead,prepared))); }
+    finally { await ahead.approval?.release(); }
   }
   // observe's watch for a CREATE the wallet answered for at issuedAt: its late-write wait, judged by the exclusion rule
   // of that exact signed CREATE.

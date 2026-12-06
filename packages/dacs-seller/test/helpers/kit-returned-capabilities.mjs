@@ -91,6 +91,8 @@ import { openVerifiedEnrollmentReader } from '../../src/devnet-demo/seller-enrol
 import { createSellerEnrollmentSource } from '../../src/cli/seller-enrollment-source.mjs';
 import { parseSellerConfig } from '../../src/cli/config.mjs';
 import { createSellerApprovers } from '../../src/cli/seller-approvers.mjs';
+import { openApprovalChannel } from '../../src/cli/approval-channel.mjs';
+import { currentCreateOperation, runCreateOperation } from '../../src/devnet-demo/create-operation.mjs';
 import { createSellerCapabilityFactory } from '../../src/cli/seller-composition.mjs';
 import { loadServiceProducer } from '../../src/cli/service-producer.mjs';
 import { completeConfig } from './listing-publish-world.mjs';
@@ -289,16 +291,23 @@ export function capabilityBuilders(t) {
     ['src/devnet-demo/seller-node-wallet.mjs#createSellerNodeWallet', (w) => w.nodeWallet.wallet],
     ['src/cli/seller-enrollment-source.mjs#createSellerEnrollmentSource', (w) => onClose(createSellerEnrollmentSource({ endpoint: 'https://rpc.example.invalid/',
       transportAuthority: 'TEST-inventory', fetchImpl: never('a fetch'), claim: seller.claim, listingPin: w.context.pin, trustedNode: trustedNodeFor(testOnlyNodeKey()) }))],
-    ['src/cli/seller-composition.mjs#createSellerCapabilityFactory', () => createSellerCapabilityFactory(startConfig(directory()), { identity: {}, authorizeManual: never('the operator'),
+    ['src/cli/seller-composition.mjs#createSellerCapabilityFactory', () => createSellerCapabilityFactory(startConfig(directory()), { identity: {},
       now: never('now'), railAuthority: null, readDeploymentEvidence: never('readDeploymentEvidence'), enrollmentSourceFactory: never('enrollmentSourceFactory'), fetchImpl: never('a fetch') })],
-    ['src/cli/seller-approvers.mjs#createSellerApprovers', () => {
+    ['src/cli/seller-approvers.mjs#createSellerApprovers', async () => {
       const dataDirectory = directory();
-      const approvers = createSellerApprovers({ config: startConfig(dataDirectory), dataDirectory, claim: seller.claim, listing: fixtureListing(seller, { now: 0 }),
+      const approvers = await createSellerApprovers({ config: startConfig(dataDirectory), dataDirectory, claim: seller.claim, listing: fixtureListing(seller, { now: 0 }),
         buyerAccess: createOperatorBuyerAccess({ openBuyerAccess: true }), sellerSessions: { durableSessionOf: never('durableSessionOf') }, observePayment: never('observePayment'),
-        artifactAuthority: 'TEST-inventory', authorizeManual: never('the operator'), manualApprovalSignal: new AbortController().signal, now: () => 0 });
+        artifactAuthority: 'TEST-inventory', manualApprovalSignal: new AbortController().signal, now: () => 0 });
       t.after(() => approvers.stop());
       return approvers;
     }],
+    ['src/cli/approval-channel.mjs#openApprovalChannel', async () => {
+      const channel = await openApprovalChannel({ dataDirectory: directory(), signal: new AbortController().signal });
+      t.after(() => channel.close());
+      return channel;
+    }],
+    ['src/devnet-demo/create-operation.mjs#currentCreateOperation', () => runCreateOperation({ operationId: 'TEST-inventory-operation', operationClass: 'job-create',
+      currentAuthorization: () => true, approvalRef: null, askWindowMs: () => 0 }, () => currentCreateOperation())],
     ['src/cli/service-producer.mjs#loadServiceProducer', () => loadServiceProducer({ kind: 'fixed-text', text: 'TEST inventory text' }, seller.claim)],
     ['src/devnet-demo/seller-enrollment-reader.mjs#openVerifiedEnrollmentReader', (w) => onClose(openVerifiedEnrollmentReader({ endpoint: 'https://rpc.example.invalid/',
       transportAuthority: 'TEST-inventory', fetchImpl: never('a fetch'), claim: seller.claim, listingPin: w.context.pin, trustedNode: trustedNodeFor(testOnlyNodeKey()) }))],

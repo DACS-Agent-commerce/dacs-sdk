@@ -21,10 +21,6 @@ const STOP_SIGNALS = ['SIGTERM', 'SIGINT'];
 const EXIT_REFUSED = 1;
 const PUBLISHED_STAGE = 5;
 
-// The manual approval answer until the operator's approval channel exists: never given. The manual approver races it against
-// the host's close signal, so a held write ends undecided and unsigned when the host stops.
-const authorizeManual = () => new Promise(() => {});
-
 // Ends the process at the next turn with exit status 1: for a stop or an aborted start that did not settle, whose late work must
 // not go on changing stores while the lock is kept.
 const endProcessSoon = () => { setImmediate(() => process.exit(EXIT_REFUSED)); };
@@ -75,7 +71,7 @@ export async function runStart({ dataDirectory, identity, stdout }) {
   let host;
   try {
     const { railAuthority, readDeploymentEvidence } = await readPackagedListingEvidence({ signal: startup.signal });
-    const factory = createSellerCapabilityFactory(config, { identity, authorizeManual, now: Date.now, railAuthority, readDeploymentEvidence,
+    const factory = createSellerCapabilityFactory(config, { identity, now: Date.now, railAuthority, readDeploymentEvidence,
       enrollmentSourceFactory: createSellerEnrollmentSource });
     const buildCapabilities = async (lease) => {
       const capabilities = await factory(lease);

@@ -1,0 +1,66 @@
+// The operator approval files under `<dataDirectory>/approvals/`: the asks the running host publishes in `pending/` and the
+// decisions the operator publishes in `decisions/`, each one small JSON record named by its approvalId. No I/O here.
+import { join } from 'node:path';
+import { admitRawJson } from '@kynesyslabs/dacs';
+import { APPROVAL_SUMMARY_MAX_BYTES } from './report-limits.mjs';
+
+/** The approvals directory, relative to the data directory. */
+export const APPROVALS_DIRECTORY = 'approvals';
+/** How long a decision may be used after it was made, in milliseconds. */
+export const APPROVAL_DECISION_TTL_MS = 600_000;
+/** The longest an ask stays open, by the host's monotonic clock, in milliseconds. */
+export const APPROVAL_ASK_MAX_LIFETIME_MS = 600_000;
+/** How often the host reads the decision of each open ask, in milliseconds. */
+export const APPROVAL_POLL_INTERVAL_MS = 1_000;
+/** The formats of a pending ask summary and of an operator's decision. */
+export const APPROVAL_ASK_FORMAT = 'dacs-seller-approval-ask/v1';
+export const APPROVAL_DECISION_FORMAT = 'dacs-seller-approval-decision/v1';
+
+const UUID_V4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+const HASH = /^[0-9a-f]{64}$/;
+const DECISION_KEYS = ['format', 'approvalId', 'approvalHash', 'decision', 'decidedAt', 'expiresAt'];
+const ASK_KEYS = ['format', 'approvalId', 'approvalHash', 'attemptId', 'artifactKind', 'jobId', 'totalOs', 'notice', 'expiresAt'];
+
+/** Returns frozen `{ root, pending, decisions, aborts }`, the approval directories of `dataDirectory`. */
+export function approvalPaths(dataDirectory) {
+  const root = join(dataDirectory, APPROVALS_DIRECTORY);
+  return Object.freeze({ root, pending: join(root, 'pending'), decisions: join(root, 'decisions'), aborts: join(root, 'aborts') });
+}
+
+/** Returns the approvalId a `<lowercase v4 uuid>.json` file name carries, else null (a publication's temporary included). */
+export function approvalIdOfName(name) {
+  const id = typeof name === 'string' && name.endsWith('.json') ? name.slice(0, -'.json'.length) : '';
+  return UUID_V4.test(id) ? id : null;
+}
+
+// The strict JSON object in `bytes` (at most APPROVAL_SUMMARY_MAX_BYTES) with exactly `keys`, the first being its `format`, else null.
+function recordOf(bytes, format, keys) {
+  let value;
+  try { value = admitRawJson(bytes, { maxBytes: APPROVAL_SUMMARY_MAX_BYTES }); } catch { return null; }
+  if (value === null || typeof value !== 'object' || Array.isArray(value) || value.format !== format) return null;
+  const exact = Object.keys(value).length === keys.length && keys.every((key) => Object.hasOwn(value, key));
+  return exact && UUID_V4.test(value.approvalId) && HASH.test(value.approvalHash) ? value : null;
+}
+
+/** Returns the decision record `{ format, approvalId, approvalHash, decision, decidedAt, expiresAt }`, which expires APPROVAL_DECISION_TTL_MS after `decidedAt`. */
+export const decisionRecord = ({ approvalId, approvalHash, decision, decidedAt }) =>
+  ({ format: APPROVAL_DECISION_FORMAT, approvalId, approvalHash, decision, decidedAt, expiresAt: decidedAt + APPROVAL_DECISION_TTL_MS });
+
+/** Returns the decision record in `bytes`, or null: other keys, a bad id, hash or decision, or an unsafe, empty or over-long lifetime. */
+export function parseDecision(bytes) {
+  const value = recordOf(bytes, APPROVAL_DECISION_FORMAT, DECISION_KEYS);
+  if (value === null || (value.decision !== 'approve' && value.decision !== 'decline')) return null;
+  const safe = Number.isSafeInteger(value.decidedAt) && Number.isSafeInteger(value.expiresAt), lifetime = value.expiresAt - value.decidedAt;
+  return safe && lifetime > 0 && lifetime <= APPROVAL_DECISION_TTL_MS ? value : null;
+}
+
+/** Returns the public summary of one live ask; `expiresAt` is a wall-clock estimate for display, as the host's deadline is monotonic. */
+export const askSummary = ({ approvalId, approvalHash, attemptId, artifactKind, jobId, totalOs, notice, expiresAt }) =>
+  ({ format: APPROVAL_ASK_FORMAT, approvalId, approvalHash, attemptId, artifactKind, jobId, totalOs, notice, expiresAt });
+
+/** Returns the ask summary in `bytes` (its texts strings or null, `expiresAt` a safe integer), or null when it is not one. */
+export function parseAskSummary(bytes) {
+  const value = recordOf(bytes, APPROVAL_ASK_FORMAT, ASK_KEYS);
+  const texts = value && [value.attemptId, value.artifactKind, value.jobId, value.totalOs, value.notice].every((text) => text === null || typeof text === 'string');
+  return texts && Number.isSafeInteger(value.expiresAt) ? value : null;
+}

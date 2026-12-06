@@ -2,6 +2,7 @@
 // signature and the send then run in one 'payment-evidence' pass each, with the approval hold as the kit boundary's approval
 // and the caller's check as the pass's current authorization.
 import { sha256Hex } from '@kynesyslabs/dacs';
+import { runAheadApproval, runAheadOperation } from '../devnet-demo/create-operation.mjs';
 import { assertKitOperationAdmitted } from '../kit-operation-guard.mjs';
 import { OperationError } from '../operations.mjs';
 
@@ -37,11 +38,14 @@ function assertApprovalHold(approval) {
  */
 export function createPaymentEvidencePass({ runCreate, adapter }) {
   const passFor = (operationId, lane, authorize, approval) => ({ operationId, lane, operationClass: OPERATION_CLASS, currentAuthorization: authorize, approvalRef: approval });
+  // An operator ask made ahead of the pass belongs to the caller's call: it ends once `signal` aborts or `authorize` stops answering true.
+  const askedAhead = (signal, authorize, ask) => runAheadOperation({ operationId: null, operationClass: OPERATION_CLASS, currentAuthorization: authorize },
+    () => runAheadApproval({ signal }, ask));
   return Object.freeze({
     async approveAhead(input, { signal, authorize } = {}) {
       assertKitOperationAdmitted('paymentEvidence.approveAhead');
       assertAuthorization(authorize);
-      return adapter.approveAhead(input, { signal });
+      return askedAhead(signal, authorize, () => adapter.approveAhead(input, { signal }));
     },
     async signCreate(input, { signal, approval, authorize } = {}) {
       assertKitOperationAdmitted('paymentEvidence.signCreate');
@@ -53,7 +57,7 @@ export function createPaymentEvidencePass({ runCreate, adapter }) {
     async approveSendAhead(retained, { signal, authorize } = {}) {
       assertKitOperationAdmitted('paymentEvidence.approveSendAhead');
       assertAuthorization(authorize);
-      return adapter.approveSendAhead(retained, { signal });
+      return askedAhead(signal, authorize, () => adapter.approveSendAhead(retained, { signal }));
     },
     async broadcast(retained, { signal, approval, authorize, jobId } = {}) {
       assertKitOperationAdmitted('paymentEvidence.broadcast');
