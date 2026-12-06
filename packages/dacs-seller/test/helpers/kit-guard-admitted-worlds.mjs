@@ -5,12 +5,14 @@
 // entries are set up and called off. Every module is imported inside a run, so the module itself links no hook-installing
 // fixture. `signs` and `sends` count the world's own signer and its broadcast, publish or write doubles across the target call.
 // The groups of kit-guard-admitted-worlds-capabilities.mjs, then those of kit-guard-admitted-worlds-payments.mjs, then those of
-// kit-guard-admitted-worlds-start-resume.mjs, follow these ten in ADMITTED_GROUPS.
+// kit-guard-admitted-worlds-start-resume.mjs, then those of kit-guard-admitted-worlds-withheld-recorded.mjs, follow these ten in
+// ADMITTED_GROUPS.
 import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { CAPABILITY_AND_COMMAND_GROUPS } from './kit-guard-admitted-worlds-capabilities.mjs';
 import { PAYMENT_EVIDENCE_GROUPS } from './kit-guard-admitted-worlds-payments.mjs';
 import { START_AND_RESUME_GROUPS } from './kit-guard-admitted-worlds-start-resume.mjs';
+import { WITHHELD_AND_RECORDED_GROUPS } from './kit-guard-admitted-worlds-withheld-recorded.mjs';
 import { privateDirectory, target } from './kit-guard-world-target.mjs';
 
 const ARTIFACT_JOB = '01ARZ3NDEKTSV4RRFFQ69G5FAW';
@@ -415,4 +417,5 @@ export const ADMITTED_GROUPS = Object.freeze({
   ...CAPABILITY_AND_COMMAND_GROUPS,
   ...PAYMENT_EVIDENCE_GROUPS,
   ...START_AND_RESUME_GROUPS,
+  ...WITHHELD_AND_RECORDED_GROUPS,
 });
