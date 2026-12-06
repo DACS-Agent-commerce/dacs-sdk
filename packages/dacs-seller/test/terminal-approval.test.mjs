@@ -172,6 +172,24 @@ test('two concurrent terminal asks consume separate answers in request order', {
   await eventually(() => manualLines(ledgerOf(world)).length === 2, 'both decisions');
   assert.deepEqual(Object.fromEntries(manualLines(ledgerOf(world)).map((line) => [line.approvalHash, line.decision])), { [first]: 'rejected', [second]: 'approved' });
   await stopped(child);
+
+  // Two whole lines delivered together, while the first ask is displayed: the first line answers the first ask and the second
+  // arrives before the next ask is displayed, so it decides nothing, also when both asks have one hash.
+  for (const sameHash of [false, true]) {
+    const terminal = pipeTerminal(), clock = testClock(), timer = testTimer(), a = 'a'.repeat(64), b = sameHash ? a : 'b'.repeat(64);
+    const ask = (approvalHash) => watched(askTerminalApproval({ approvalHash, request: { TEST: approvalHash }, operation: OPEN_OPERATION, input: terminal.input, output: terminal.output, clock, timer }));
+    const bundledFirst = ask(a), bundledSecond = ask(b);
+    const shownCount = () => terminal.shown().split('Type APPROVE').length - 1;
+    await turns(() => shownCount() === 1, 'the first ask shown');
+    terminal.input.write(`APPROVE ${a}\nAPPROVE ${b}\n`);
+    await turns(() => bundledFirst.settled, 'the first answered');
+    assert.equal(bundledFirst.value, true, `same hash: ${sameHash}`);
+    await turns(() => shownCount() === 2, 'the second ask shown');
+    assert.equal(bundledSecond.settled, false, `the bundled second line decided nothing, same hash: ${sameHash}`);
+    terminal.type(`APPROVE ${b}`);
+    await turns(() => bundledSecond.settled, 'the second answered');
+    assert.equal(bundledSecond.value, true, 'a line read after the second ask was shown decides it');
+  }
 });
 
 test('a stop before a queued terminal ask leaves no prompt, decision, or signature', { timeout: CHILD_TIMEOUT_MS }, async (t) => {
