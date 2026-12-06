@@ -160,10 +160,11 @@ export function createSellerContextRoute({ listing, assertBuyerAccess, knownJob 
      * The challenge route on the wire (K1 issue steps 1-17, K2 for `contextChallenge`). `wire` is a `createWireContext` context
      * with its stop check; `input` is the raw request: `header`, `method`, `path`, the exact `rawBody` and its parsed `body`, and
      * `onOpened(request)`, called once the envelope is verified so that later refusals can be signed. No Agreement is needed and
-     * the wire journal is never written: the ledger's insert is the only write. Returns `{ sessionNonce, expiresAt }`. Throws the
+     * the wire journal is never written: the ledger's insert is the only write. An optional `onIssueWithin(answer, db)` runs inside
+     * the ledger's issue transaction, as the ledger's `issue` describes. Returns `{ sessionNonce, expiresAt }`. Throws the
      * refusal, a SellerTransportError or the wire's WireError, with its code, status and cause.
      */
-    challengeOnWire: async (wire, { header, method, path, rawBody, body, onOpened }) => {
+    challengeOnWire: async (wire, { header, method, path, rawBody, body, onOpened, onIssueWithin }) => {
       const opened = await openWireRequest(wire, header, onOpened);
       const request = opened.payload;
       // K2 compares its route with the signed path as a fault of the host (`wire_input_invalid` 500): a request signed for another path is the peer's.
@@ -186,7 +187,7 @@ export function createSellerContextRoute({ listing, assertBuyerAccess, knownJob 
         // The two callbacks above may each take their full deadline, and nothing after this admission awaits: authority, the
         // delegation or readiness that closed meanwhile refuses here, before the ledger's insert.
         const current = await admittedUnlessStopped(admit(), wire.stopped);
-        return wire.store.challenges.issue(request, scopeHash, expiryRecheck(wire.now, request, current.delegationExpiresAt));
+        return wire.store.challenges.issue(request, scopeHash, expiryRecheck(wire.now, request, current.delegationExpiresAt), onIssueWithin);
       } catch (error) {
         throw error instanceof KitOperationGuardError ? new SellerTransportError(error.code, 503, { cause: error }) : error;
       }
