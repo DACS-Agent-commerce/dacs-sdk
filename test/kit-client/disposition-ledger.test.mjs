@@ -7,13 +7,14 @@ import { readFileSync, statSync, writeFileSync } from 'node:fs';
 import { request as httpsRequest } from 'node:https';
 import { connect } from 'node:tls';
 import { dirname, isAbsolute, join } from 'node:path';
-import { canonicalize, contentHash, logicalToStorageProgramName, sha256Hex } from '@kynesyslabs/dacs';
+import { canonicalize, contentHash, fixedPriceAgreementLogicalAddress, logicalToStorageProgramName, sha256Hex } from '@kynesyslabs/dacs';
 import { TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/wire';
 import { buildNativeTransferPayload } from '../../packages/dacs-client/src/dacs/wallet-transactions.mjs';
 import { signedTransaction } from '../../packages/dacs-client/test/helpers/seller-facade-confirm.mjs';
 import { appendApprovalLedgerLine } from '../../packages/dacs-seller/src/devnet-demo/approval-ledger-append.mjs';
 import { parsePolicyLedger } from '../../packages/dacs-seller/src/devnet-demo/operator-approval.mjs';
 import { deriveWalletIdentity, generateWalletMnemonic } from '../../packages/dacs-seller/src/cli/node-identity.mjs';
+import { logicalListingAddress } from '../../packages/dacs-seller/src/dacs/listing.mjs';
 import { buildStorageProgramCreatePayload, deriveStorageAddress } from '../../packages/dacs-seller/src/dacs/wallet-transactions.mjs';
 import { startSharedInstalledPurchaseNode } from '../../packages/dacs-seller/test/helpers/cli-https-fixture-node.mjs';
 import { privateDataDirectory, T0 } from '../../packages/dacs-seller/test/helpers/seller-node-wallet-world.mjs';
@@ -62,9 +63,10 @@ async function signerLane() {
   return { address, signer: await mnemonicSigner(mnemonic) };
 }
 
-// `lane`'s signed storage CREATE at `nonce` of a small artifact of `artifactKind`, on the approved chain.
-function storageCreate(lane, nonce, artifactKind) {
-  const artifact = { TEST: artifactKind, nonce }, logicalAddress = `dacs3:TEST:${artifactKind}:${nonce}`, programName = logicalToStorageProgramName(logicalAddress);
+// `lane`'s signed storage CREATE at `nonce` of a small artifact of `artifactKind`, on the approved chain. `artifact` and
+// `logicalAddress` replace the small artifact and its address.
+function storageCreate(lane, nonce, artifactKind, { artifact = { TEST: artifactKind, nonce }, logicalAddress = `dacs3:TEST:${artifactKind}:${nonce}` } = {}) {
+  const programName = logicalToStorageProgramName(logicalAddress);
   const payload = buildStorageProgramCreatePayload({ from: lane.address, storageAddress: deriveStorageAddress(lane.address, programName, nonce), programName, logicalAddress,
     signedListing: artifact, nonce, timestamp: T0 });
   Object.assign(payload.content, { from_ed25519_address: lane.address, chainIdentity: APPROVED_CHAIN });
@@ -73,9 +75,12 @@ function storageCreate(lane, nonce, artifactKind) {
   return signedTransaction(lane.signer, payload);
 }
 
-// The buyer's signed native payment of 1 DEM to the seller at `nonce`.
-const nativePayment = (buyer, seller, nonce) => signedTransaction(buyer.signer, buildNativeTransferPayload({ from: buyer.address, to: seller.address,
-  amountOs: '1000000000', nonce, timestamp: T0, encoding: 'os-string' }));
+// The buyer's signed native payment of 1 DEM to the seller at `nonce`, on the approved chain.
+function nativePayment(buyer, seller, nonce) {
+  const payload = buildNativeTransferPayload({ from: buyer.address, to: seller.address, amountOs: '1000000000', nonce, timestamp: T0, encoding: 'os-string' });
+  Object.assign(payload.content, { from_ed25519_address: buyer.address, chainIdentity: APPROVED_CHAIN });
+  return signedTransaction(buyer.signer, payload);
+}
 
 // Starts the shared installed node on `stateFile` in `directory` and closes it when the test ends.
 async function startLedger(t, directory, stateFile = join(directory, 'ledger.json')) {
@@ -188,6 +193,42 @@ test('a held signed CREATE is accepted, persisted and read back like a broadcast
   await node.close();
   const { node: reopened } = await startLedger(t, directory, stateFile);
   await assertHeld(reopened);
+});
+
+test('a held Listing, Agreement or transfer follows the ledger\'s next-nonce rule, and the held Listing is setup, not a purchase write', async (t) => {
+  const directory = privateDataDirectory(t), { node, stateFile } = await startLedger(t, directory);
+  const seller = await signerLane(), buyer = await signerLane();
+  const listing = { listingId: 'TEST-listing', listingVersion: 1, seller: { identity: { presentedBy: `did:demos:agent:${seller.address.slice(2)}` } } };
+  const listingCreate = (nonce) => storageCreate(seller, nonce, 'Listing', { artifact: listing, logicalAddress: logicalListingAddress(listing) });
+  const refused = (label) => ({ message: `TEST-held-${label}-refused:TEST-nonce-not-next` });
+
+  assert.throws(() => node.holdListing({ listing, signedTransaction: listingCreate(5) }), refused('listing'));
+  assert.deepEqual(await lanes(node, seller), [0], 'a refused Listing advances no lane');
+  assert.deepEqual(node.snapshot().hashes, []);
+
+  const held = listingCreate(1);
+  node.holdListing({ listing, signedTransaction: held });
+  assert.deepEqual(await lanes(node, seller), [1], 'the held Listing advances its signer\'s lane like a broadcast CREATE');
+  assert.deepEqual(node.snapshot(), { hashes: [], creates: [], payments: [] }, 'and is setup, not a purchase write');
+  assert.throws(() => node.holdListing({ listing, signedTransaction: listingCreate(1) }), refused('listing'), 'a used nonce is refused');
+
+  const agreement = { TEST: 'agreement', jobId: '01ARZ3NDEKTSV4RRFFQ69G5FAV', parties: [{ role: 'buyer', primaryClaim: `did:demos:agent:${buyer.address.slice(2)}` }] };
+  const agreementCreate = (nonce) => storageCreate(buyer, nonce, 'Agreement', { artifact: agreement, logicalAddress: fixedPriceAgreementLogicalAddress(agreement.jobId) });
+  assert.throws(() => node.holdAgreement({ agreement, signedTransaction: agreementCreate(3) }), refused('agreement'));
+  const heldAgreement = agreementCreate(1);
+  assert.equal(node.holdAgreement({ agreement, signedTransaction: heldAgreement }).blockNumber, 1);
+
+  assert.throws(() => node.holdTransfer({ signedTransaction: nativePayment(buyer, seller, 4) }), refused('transfer'));
+  const transfer = nativePayment(buyer, seller, 2), { blockNumber } = node.holdTransfer({ signedTransaction: transfer });
+  assert.equal((await nodeCall(node, 'getTxByHash', { hash: transfer.hash })).response.blockNumber, blockNumber, 'the held block is the block it reads in');
+  assert.deepEqual(node.snapshot().payments, [transfer.hash]);
+  assert.deepEqual(await lanes(node, buyer), [2]);
+
+  await node.close();
+  const { node: reopened } = await startLedger(t, directory, stateFile);
+  assert.deepEqual(await lanes(reopened, seller, buyer), [1, 2], 'held writes survive a reopen');
+  assert.deepEqual(reopened.snapshot().hashes, [heldAgreement.hash, transfer.hash], 'with the Listing still setup');
+  await assertReadBack(reopened, [held, heldAgreement, transfer]);
 });
 
 test('the purchase node returns the TLS leaf it serves', async (t) => {
