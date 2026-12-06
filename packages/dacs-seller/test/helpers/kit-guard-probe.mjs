@@ -137,6 +137,9 @@ async function effectEntries() {
   await attempt('createSellerEnrollmentSource', () => createSellerEnrollmentSource({ endpoint: 'https://rpc.example.invalid/', transportAuthority: 'TEST-probe',
     fetchImpl: () => { effects.sends++; }, claim: seller.claim, listingPin: { listingId: 'TEST-probe', version: 1, contentHash: 'b'.repeat(64) },
     trustedNode: { chainIdentity: 'c'.repeat(64), publicKey: 'A'.repeat(43) } }));
+  const { createSellerCapabilityFactory } = await import('../../src/cli/seller-composition.mjs');
+  await attempt('createSellerCapabilityFactory', () => createSellerCapabilityFactory({}, { now: () => 0, enrollmentSourceFactory: () => { effects.sends++; },
+    fetchImpl: () => { effects.sends++; } }));
   await attempt('createSellerAgent', () => createSellerAgent({}));
   await attempt('issue', () => ledger.issue());
   ledgerDb.close();
