@@ -12,6 +12,7 @@ import { wireEnvelopeSigningBytes } from '@kynesyslabs/dacs/wire';
 import { sellerDelegatedKeyInternals, sellerDelegatedKeyProbe, validateDelegatedSessions } from '../src/dacs/seller-delegated-keys.mjs';
 import { listingPin } from '../src/dacs/purchase-protocol.mjs';
 import { sellerStoreInternals } from '../src/dacs/seller-transport-auth.mjs';
+import { createSellerTransportStore } from './helpers/bound-transport-store.mjs';
 import { createOperatorBuyerAccess } from '../src/devnet-demo/buyer-access.mjs';
 import { SELLER_STATE_LOCK_FILE } from '../src/devnet-demo/seller-state-lock.mjs';
 import { KEY, LIFETIME_MS, NOW, OTHER_KEY, PIN, buyer, builtinCalls, custodyWorld, delegatedHostWorld, fileBytes, jobOf, keyRows, openDelegatedRequest,
@@ -226,6 +227,12 @@ test('seller shutdown cancels the retirement sweep before releasing its lock', a
   assert.throws(() => host.sessions.sweep(), stoppedRefusal);
   assert.throws(() => host.sessions.state(scope.jobId), stoppedRefusal);
   assert.throws(() => host.sessions.reports(), stoppedRefusal);
+  // The host's private handle shares the lease: it refuses from the same call.
+  const { internals, hostLease } = world.captured.at(-1);
+  assert.throws(() => internals.seal(new Uint8Array(1), { label: 'test-label', jobId: scope.jobId, version: 1 }), stoppedRefusal);
+  assert.throws(() => internals.transaction(() => undefined), stoppedRefusal);
+  assert.throws(() => internals.readSession(scope.jobId), stoppedRefusal);
+  assert.throws(() => internals.signDelegatedRequest({ jobId: scope.jobId, request: {}, generation: 0, lease: hostLease }), stoppedRefusal);
   assert.equal(keyRows(world.path).length, 1, 'the refused begin made no key');
   // The periodic sweep is held: the lock and the key copy stay until it ends.
   assert.equal(closed, false);
@@ -285,6 +292,36 @@ test('the key option is checked apart from its copy, and a custody\'s internals 
     [store, null], [null, custody.hostLease], [custody.internals, custody.hostLease]]) {
     assert.throws(() => sellerDelegatedKeyInternals(first, second), refused);
   }
+});
+
+test('the internals constructor builds the handle for a store and a host lease, and the custody takes its handle from it', async (t) => {
+  const { custody, store, dataDirectory, stop, clock } = await custodyWorld(t);
+  const { internals, hostLease, sessions } = custody;
+  const otherStore = createSellerTransportStore({ path: join(dataDirectory, 'transport', 'other.sqlite'), now: () => clock.time, delegatedKeys: true });
+  t.after(() => otherStore.close());
+  const plainStore = createSellerTransportStore({ path: join(dataDirectory, 'transport', 'plain.sqlite'), now: () => clock.time });
+  t.after(() => plainStore.close());
+  // The custody's own handle is the one the constructor gives for its store, every time.
+  assert.equal(sellerDelegatedKeyInternals(store, hostLease), internals);
+  assert.equal(sellerDelegatedKeyInternals(store, hostLease), internals);
+  // Another key store under the same lease gets a handle of its own, built over that store's database.
+  const built = sellerDelegatedKeyInternals(otherStore, hostLease);
+  assert.notEqual(built, internals);
+  assert.equal(sellerDelegatedKeyInternals(otherStore, hostLease), built);
+  assert.equal(built.db, sellerStoreInternals(otherStore).db);
+  assert.deepEqual(Object.keys(built).sort(), Object.keys(internals).sort());
+  const job = jobOf(1);
+  sessions.begin({ jobId: job, buyer: buyer.claim, listingPin: PIN, expiresAt: NOW + LIFETIME_MS });
+  assert.notEqual(internals.readSession(job), null);
+  assert.equal(built.readSession(job), null, 'the new handle reads its own store, not the custody\'s');
+  assert.equal(built.open(built.seal(new Uint8Array([7]), { label: 'test-label', jobId: job, version: 1 }), { label: 'test-label', jobId: job, version: 1 })[0], 7);
+  // A store without the key tables gets nothing, and a lease only `openDelegatedCustody` makes is required.
+  assert.throws(() => sellerDelegatedKeyInternals(plainStore, hostLease), (error) => error instanceof TypeError && error.code === undefined);
+  assert.throws(() => sellerDelegatedKeyInternals(otherStore, Object.freeze({ assertCurrent() {} })), (error) => error instanceof TypeError && error.code === undefined);
+  // The built handle ends with the lease it was built under.
+  stop(true);
+  assert.throws(() => built.transaction(() => undefined), stoppedRefusal);
+  assert.throws(() => built.seal(new Uint8Array([7]), { label: 'test-label', jobId: job, version: 1 }), stoppedRefusal);
 });
 
 test('the private key handle signs and seals only for a live row under the current lease', async (t) => {
