@@ -140,6 +140,7 @@ export const WEIGHTS = {
     "durable-initialization.test.mjs": 3,
     "durable-job-capacity.test.mjs": 0.9,
     "durable-sessions.test.mjs": 4.9,
+    "early-commitment-public.test.mjs": 3.8,
     "effect-boundary-barriers.test.mjs": 1.2,
     "effect-boundary.test.mjs": 3.2,
     "effect-history.test.mjs": 2.4,
