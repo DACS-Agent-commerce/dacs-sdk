@@ -441,6 +441,33 @@ test('a clean rerun after the client held the Listing CREATE it had just signed 
   assert.equal(w.asked.length, 1, 'and asks nothing');
 });
 
+test('a crash right after the client durably held the Listing CREATE it had just signed leaves no dispatch mark, and one clean rerun asks one approval, confirms and broadcasts the identical retained bytes once, signs nothing new and publishes stage 5', async (t) => {
+  const w = await commandWorld(t);
+  await storeIntent(w);
+  const crashed = await runStopChild(w, { ...CLIENT_HELD, exit: 'signedHeld' });
+  assert.deepEqual({ code: crashed.code, signal: crashed.signal, exited: crashed.result?.exited }, { code: 0, signal: null, exited: true }, crashed.stderr);
+  assert.deepEqual({ transactions: crashed.result.transactions, confirms: crashed.result.confirms, broadcasts: crashed.result.broadcasts, asked: crashed.result.asked },
+    { transactions: 1, confirms: 0, broadcasts: 0, asked: 1 }, 'the crashed run signed the CREATE once, asked its approval once and sent nothing');
+  assert.deepEqual(await createStates(t, w), ['signed', 'signed-held'], 'the signed bytes and the hold are durable, with no dispatch mark');
+  const { tx } = (await createHistory(t, w)).signed, before = effectsOf(w);
+  assert.equal(before.creates, 0, 'the parent world signed nothing');
+  const { w: again, error } = await rerun(t, w);
+  assert.equal(error, null, `${error?.code} ${error?.detail} ${error?.message}`);
+  assert.equal((await storedStages(again)).length, 5, 'stage 5 after the authenticated readback');
+  const sentOnce = { ...NOTHING, confirms: before.confirms + 1, broadcasts: before.broadcasts + 1 };
+  assert.deepEqual(effectsOf(again), sentOnce, 'one node confirmation and one broadcast, and no new signature');
+  const chain = JSON.parse(readFileSync(chainFile(again.dataDirectory), 'utf8'));
+  assert.deepEqual([chain.confirms, chain.broadcasts].map((sent) => sent.length), [1, 1]);
+  assert.deepEqual([chain.confirms[0], chain.broadcasts[0]], [tx, tx], 'the node was sent the identical retained bytes');
+  assert.equal(again.asked.length, 1, 'one approval prompt');
+  const { content } = again.asked[0].request;
+  assert.deepEqual({ hash: content.hash, nonce: content.nonce, debit: content.debit }, { hash: tx.hash, nonce: tx.content.nonce, debit: { totalOs: LISTING_CREATE_DEBIT_OS } });
+  assert.equal((await createHistory(t, w)).signed.tx.hash, tx.hash, 'the retained CREATE is the one the crashed run signed');
+  await again.run();
+  assert.deepEqual(effectsOf(again), sentOnce, 'a third run signs and sends nothing');
+  assert.equal(again.asked.length, 1, 'and asks nothing');
+});
+
 test('a declined approval of the resumed send, and an approval the operator\'s stop withdraws before the send, confirm and broadcast nothing and leave the Listing CREATE unsent', async (t) => {
   const declined = await clientHeld(t), before = effectsOf(declined);
   const again = await commandWorld(t, { dataDirectory: declined.dataDirectory });

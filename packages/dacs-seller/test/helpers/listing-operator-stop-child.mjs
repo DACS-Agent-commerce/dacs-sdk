@@ -4,7 +4,9 @@
 // `presentation` (signs the stored presentation), `publish` (also stores the draft and publishes it) or `retained` (sends the
 // retained CREATE of the stored stages through the effects' retained dispatch, as the signed-held first send when
 // `options.signedHeld`). With `options.exit` `broadcastTx` the process exits while the node holds that request, before it is
-// applied or answered: a crash during the send.
+// applied or answered: a crash during the send. With `options.exit` `signedHeld` the process exits the moment the command's
+// refusal reaches it, which is right after the client's durable `signed-held` append and before anything else is recorded or
+// closed: a crash after the Listing CREATE was held and before any dispatch mark.
 // The cut lands at the `options.nth` stop read of `options.read` that comes after `options.after` (null: from the start;
 // `presentation` or `listing`: that key signature; `transaction`: the first transaction signature). The reads are `kit` (the kit
 // boundary's), `wallet-final` (the wallet's final stop of a session pass) and `client-held` (the client boundary's check that
@@ -112,6 +114,8 @@ if (options.exit === 'broadcastTx') {
 }
 
 const result = { cut: false };
+const outcome = () => ({ cut: cutDone, gateHookRuns, keySignatures: w.keySignatures, transactions: w.signatures.length, confirms: w.node.confirms.length,
+  broadcasts: w.node.broadcasts.length, asked: w.asked.length });
 try {
   const opened = await openedPublication(w, { isStopped: stopCheck() });
   try {
@@ -130,10 +134,13 @@ try {
     const causes = [];
     for (let cause = error?.cause; cause !== undefined && cause !== null && causes.length < MAX_CAUSES; cause = cause.cause) causes.push(describe(cause));
     Object.assign(result, describe(error), { causes });
+    if (options.exit === 'signedHeld') {
+      fs.writeSync(1, `RESULT ${JSON.stringify({ ...result, ...outcome(), exited: true })}\n`);
+      process.exit(0);
+    }
   }
   await opened.close();
 } finally {
-  Object.assign(result, { cut: cutDone, gateHookRuns, keySignatures: w.keySignatures, transactions: w.signatures.length, confirms: w.node.confirms.length,
-    broadcasts: w.node.broadcasts.length, asked: w.asked.length });
+  Object.assign(result, outcome());
   process.stdout.write(`RESULT ${JSON.stringify(result)}\n`);
 }
