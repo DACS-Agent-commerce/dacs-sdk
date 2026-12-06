@@ -9,10 +9,10 @@ import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
 import { DELEGATED_COMMAND_ROUTES } from '../src/dacs/seller-delegated-capabilities.mjs';
 import { commandOf, commandRows, commandWorld, holdThroughOrdinaryHost, mint, refused, restart, send } from './helpers/delegated-command-world.mjs';
-import { LIFETIME_MS, buyer, jobOf } from './helpers/delegated-session-routes-world.mjs';
+import { LIFETIME_MS, beginWorld, buyer, jobOf } from './helpers/delegated-session-routes-world.mjs';
 import { seller as sellerKey } from './helpers/protocol-fixture.mjs';
 
-const { state: STATE_PATH, proposals: PROPOSALS_PATH, bundleBuyerCopy: BUYER_COPY_PATH } = DACS_SELLER_HTTP_PATHS;
+const { state: STATE_PATH, proposals: PROPOSALS_PATH, bundleBuyerCopy: BUYER_COPY_PATH, contextChallenge: CHALLENGE_PATH, context: CONTEXT_PATH } = DACS_SELLER_HTTP_PATHS;
 const SIGNED_LIFETIME_MS = 30_000;
 const BARRIER = Symbol.for('TEST-command-barrier');
 
@@ -236,21 +236,34 @@ test('seller prepared command keeps one nonce and expiry across restart', async 
 });
 
 test('the mounted delegated route reaches this card\'s command path', async (t) => {
-  await t.test('the host installs the factory\'s command and its two Base-path handlers unchanged', async (t) => {
+  await t.test('the host installs the factory\'s command and its two Base-path handlers unchanged, beside the two context handlers', async (t) => {
     const w = await commandWorld(t);
     const s = await mint(w);
     unknownJob(await send(w, commandOf(s)));
     assert.equal(commandRows(w).length, 1);
-    const option = w.seen.option;
+    const option = w.seen.option, { rows } = w.seen.options;
     assert.deepEqual(Object.keys(w.seen.returned).sort(), ['command', 'handlers']);
     assert.deepEqual(Object.keys(option).sort(), ['command', 'handlers']);
     assert.equal(typeof option, 'object');
     assert.equal(option.command, w.seen.returned.command);
-    assert.equal(option.handlers, w.seen.returned.handlers);
     assert.equal(typeof w.seen.made.command, 'function');
-    assert.deepEqual(Object.keys(option.handlers).sort(), [STATE_PATH, BUYER_COPY_PATH].sort());
+    assert.deepEqual(Object.keys(rows).sort(), ['context', 'contextChallenge']);
+    assert.deepEqual(option.handlers, { ...w.seen.returned.handlers, [CHALLENGE_PATH]: rows.contextChallenge.handler, [CONTEXT_PATH]: rows.context.handler });
+    assert.deepEqual(Object.keys(w.seen.returned.handlers).sort(), [STATE_PATH, BUYER_COPY_PATH].sort());
     for (const [path, handler] of Object.entries(option.handlers)) assert.ok(DELEGATED_COMMAND_ROUTES.includes(path) && typeof handler === 'function', path);
-    assert.equal(['state', 'buyerCopy'].some((label) => Object.hasOwn(option.handlers, label)), false);
+    assert.equal(['state', 'buyerCopy', 'contextChallenge', 'context'].some((label) => Object.hasOwn(option.handlers, label)), false);
+  });
+
+  await t.test('a host whose command factory returns only its command function fails to start', async (t) => {
+    const w = await beginWorld(t, { delegatedCommand: (create, options) => create(options).command });
+    await assert.rejects(w.start(), (error) => error instanceof TypeError && /delegatedCommands is \{ command, handlers \}/.test(error.message));
+  });
+
+  await t.test('the command factory refuses a row that takes the label or the path of its own state or buyer-copy rows', async (t) => {
+    const leg = (rows) => beginWorld(t, { delegatedCommand: (create, options) => create({ ...options, rows: { ...options.rows, ...rows } }) });
+    for (const rows of [{ state: { path: '/dacs/v1/TEST' } }, { bundleBuyerCopy: {} }, { other: { path: STATE_PATH } }]) {
+      await assert.rejects((await leg(rows)).start(), (error) => error instanceof TypeError && /rows is a plain record/.test(error.message), JSON.stringify(rows));
+    }
   });
 
   await t.test('every route with no row here is out of scope, and a route outside the capability is refused, with no row or signature', async (t) => {

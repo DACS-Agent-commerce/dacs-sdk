@@ -1,26 +1,29 @@
 // The seller's own endpoint proof (seller-endpoint-proof.mjs): read from the discovery document the host serves, verified by the
 // wire against the host's Listing, and the only way a delegated internal request is signed. The installed legs run on a real
 // delegated host over HTTP. The signing, refresh and Listing-window legs run on a real wire context over a durable agent that holds
-// a finalized commitment, with the real custody handle behind a recording spy.
+// a finalized commitment, with the real custody handle behind a recording spy. The context commands (seller-delegated-context.mjs)
+// run on the installed host too, with the Base context routes seen through recording wrappers.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
-import { canonicalize, contentHash, sha256Hex } from '@kynesyslabs/dacs';
+import { canonicalize, contentHash, identityBundleHash, sha256Hex } from '@kynesyslabs/dacs';
 import { DACS_SELLER_DISCOVERY_FORMAT, DACS_SELLER_HTTP_DOMAINS, DACS_SELLER_HTTP_PATHS, DACS_SELLER_HTTP_V1, TP1_CAPABILITIES, openWireEnvelope,
   signDiscoveryDocument } from '@kynesyslabs/dacs/wire';
 import { createBootstrapScopes } from '../src/dacs/bootstrap-scope.mjs';
 import { listingPin } from '../src/dacs/purchase-protocol.mjs';
 import { createDelegatedCommand } from '../src/dacs/seller-delegated-command.mjs';
 import { createSellerEndpointProof } from '../src/dacs/seller-endpoint-proof.mjs';
+import { sellerContextScopeHash } from '../src/dacs/seller-transport-auth.mjs';
 import { createSellerTransportStore } from './helpers/bound-transport-store.mjs';
-import { commandOf, commandRows, commandWorld, holdThroughOrdinaryHost, mint, refused, restart, send } from './helpers/delegated-command-world.mjs';
+import { commandOf, commandRows, commandWorld, contextCommand, contextWorld, derivedOf, holdThroughOrdinaryHost, mint, peerVerifies, refused, restart, send,
+  sentAnswer } from './helpers/delegated-command-world.mjs';
 import { custodyWorld, jobOf, privateDirectory, requestFor, withDatabase } from './helpers/delegated-custody-fixture.mjs';
 import { EXPORT_CLASSIFICATION, RETURNED_CLASSIFICATION } from './helpers/kit-guard-classification.mjs';
 import { NOW, buyer, seller } from './helpers/protocol-fixture.mjs';
 import { wireContinuationFixture, wireRouteFixture } from './helpers/wire-continuation-fixture.mjs';
 
 const { state: STATE, proposals: PROPOSALS, commitments: COMMITMENTS, payments: PAYMENTS, bundleRequest: BUNDLE_REQUEST,
-  bundleCountersignature: COUNTERSIGNATURE } = DACS_SELLER_HTTP_PATHS;
+  bundleCountersignature: COUNTERSIGNATURE, contextChallenge: CHALLENGE, context: CONTEXT } = DACS_SELLER_HTTP_PATHS;
 const UNAVAILABLE = 'seller_endpoint_proof_unavailable';
 const UNAVAILABLE_MESSAGE = 'The seller\'s endpoint proof is not available.';
 const DOCUMENT_LIFETIME_MS = 300_000;
@@ -404,4 +407,114 @@ test('the wire fixture signs the seller\'s discovery document for the endpoint i
   assert.equal(w.buyerWire.endpointProof.payload.publicEndpoint, w.own.publicEndpoint);
   const other = await w.wireWith({ publicEndpoint: OTHER_ENDPOINT });
   assert.equal(other.buyerWire.endpointProof.payload.publicEndpoint, OTHER_ENDPOINT);
+});
+
+// The job's context admission record and every capability row, read through a separate connection.
+const admissionOf = (w, jobId) => withDatabase(w.path, (db) => JSON.parse(db.prepare('SELECT record FROM kit_context_admissions WHERE jobId = ?').get(jobId).record));
+const capabilityRows = (w) => withDatabase(w.path, (db) => db.prepare('SELECT capabilityDigest, agreementHash, generation, revision FROM seller_delegated_capabilities ORDER BY jobId').all());
+// The command answer's fifteen-member request and its Base answer.
+const requestOf = (answer) => JSON.parse(answer.text).request;
+const baseAnswerOf = (answer) => JSON.parse(answer.text).result.answer;
+
+test('the context commands reach the Base context routes with the stored scope and presentation', async (t) => {
+  const w = await contextWorld(t);
+  const s = await mint(w);
+  const frozen = w.stores.at(-1).readFrozenBegin({ seller: w.seller, jobId: s.jobId, claim: s.claim, lease: w.lease() });
+  w.reset();
+  const challenge = await send(w, contextCommand(s, CHALLENGE, 'TEST-challenge'));
+  assert.equal(challenge.status, 200, challenge.text);
+  const context = await send(w, contextCommand(s, CONTEXT, 'TEST-context'));
+  assert.equal(context.status, 200, context.text);
+  assert.deepEqual([w.base.challenges.length, w.base.contexts.length], [1, 1]);
+  const [challenged] = w.base.challenges, [stepped] = w.base.contexts;
+  const contextScope = { ...frozen.challengeScope, buyerBundleHash: identityBundleHash(s.bundle) };
+  // The Base bodies: the frozen challenge scope, then that scope with the bundle hash and the stored presentation, byte for byte.
+  assert.equal(challenged.body, canonicalize({ scope: frozen.challengeScope }));
+  assert.equal(stepped.body, canonicalize({ scope: contextScope, buyerIdentityBundle: s.bundle }));
+  assert.ok(stepped.body.includes(canonicalize(s.bundle)), 'the presentation bytes the identity step stored');
+  assert.equal(baseAnswerOf(challenge).sessionNonce, s.sessionNonce);
+  // The internal request names the context scope hash the Base requires, while the answer's request carries the unbound capability's null.
+  assert.deepEqual([challenged.request.agreementHash, stepped.request.agreementHash], [sellerContextScopeHash(frozen.challengeScope), sellerContextScopeHash(contextScope)]);
+  for (const [answer, path] of [[challenge, CHALLENGE], [context, CONTEXT]]) {
+    const request = requestOf(answer);
+    assert.equal(Object.keys(request).length, 15, path);
+    assert.deepEqual([request.path, request.agreementHash, request.contextScopeHash], [path, null, s.scope.contextScopeHash], path);
+    assert.deepEqual(derivedOf(answer).request, request, path);
+    await peerVerifies(w, answer);
+  }
+  // The endpoint proof is read for each command with that command's own path, job, internal Agreement hash and buyer.
+  assert.deepEqual(w.spy.proofCalls, [[{ path: CHALLENGE, jobId: s.jobId, agreementHash: challenged.request.agreementHash, buyer: buyer.claim }],
+    [{ path: CONTEXT, jobId: s.jobId, agreementHash: stepped.request.agreementHash, buyer: buyer.claim }]]);
+  const admission = admissionOf(w, s.jobId);
+  assert.deepEqual([admission.state, admission.contextOutcome, admission.nonce], ['settled', 'success', s.sessionNonce]);
+  await restart(w);
+  w.reset();
+  w.base.clear();
+  assert.deepEqual(sentAnswer(await send(w, contextCommand(s, CHALLENGE, 'TEST-challenge'))), sentAnswer(challenge));
+  assert.deepEqual(sentAnswer(await send(w, contextCommand(s, CONTEXT, 'TEST-context'))), sentAnswer(context));
+  assert.deepEqual([w.base.challenges.length, w.base.contexts.length, w.spy.signer.length, w.spy.dispatches, w.spy.answerSigns], [0, 0, 0, 0, 0]);
+});
+
+test('a context command that carries its own scope or presentation is refused before any read', async (t) => {
+  const w = await contextWorld(t);
+  const s = await mint(w);
+  const reads = () => [w.spy.gate.length, w.spy.store, w.count('readFrozenBegin'), w.count('readIdentityPresentation'), w.count('bindDelegatedAgreement'),
+    w.spy.signer.length, w.spy.dispatches, w.base.challenges.length + w.base.contexts.length];
+  const withoutPayload = (route, requestId) => {
+    const unhashed = structuredClone(contextCommand(s, route, requestId));
+    delete unhashed.bodyHash;
+    delete unhashed.body.payload;
+    return { ...unhashed, bodyHash: sha256Hex(canonicalize(unhashed)) };
+  };
+  const payloads = [['null', null], ['an array', []], ['a string', 'TEST'], ['an extra member', { extra: 1 }], ['a scope', { scope: s.begin.challengeScope }],
+    ['a presentation', { buyerIdentityBundle: s.bundle }], ['an Agreement hash', { agreementHash: sha256Hex('TEST agreement') }], ['a nonce', { nonce: s.sessionNonce }]];
+  for (const route of [CHALLENGE, CONTEXT]) {
+    const forms = [['no payload', withoutPayload(route, 'TEST-form-missing')],
+      ...payloads.map(([leg, payload], n) => [`a payload of ${leg}`, contextCommand(s, route, `TEST-form-${n}`, payload)])];
+    for (const [leg, body] of forms) {
+      w.reset();
+      w.base.clear();
+      refused(await send(w, body), 400, 'bad_request', `${route}: ${leg}`);
+      assert.deepEqual(reads(), [0, 0, 0, 0, 0, 0, 0, 0], `${route}: ${leg}`);
+    }
+    // The control: an empty payload on the same host reaches the capability gate and the Base route.
+    w.reset();
+    const control = await send(w, contextCommand(s, route, `TEST-control-${route.split('/').pop()}`));
+    assert.equal(control.status, 200, control.text);
+    assert.equal(w.spy.gate.length, 1, route);
+  }
+});
+
+test('a changed challenge nonce is refused and the stored presentation is not sent', async (t) => {
+  const w = await contextWorld(t);
+
+  await t.test('a second challenge after the job\'s context ran gets the Base refusal, signed, stored and replayed', async () => {
+    const s = await mint(w, 1);
+    assert.equal((await send(w, contextCommand(s, CHALLENGE, 'TEST-challenge-1'))).status, 200);
+    assert.equal((await send(w, contextCommand(s, CONTEXT, 'TEST-context-1'))).status, 200);
+    const capabilities = capabilityRows(w);
+    w.reset();
+    w.base.clear();
+    const again = await send(w, contextCommand(s, CHALLENGE, 'TEST-challenge-again'));
+    assert.deepEqual([again.status, baseAnswerOf(again).error], [409, 'context_job_closed'], again.text);
+    await peerVerifies(w, again);
+    assert.deepEqual(sentAnswer(await send(w, contextCommand(s, CHALLENGE, 'TEST-challenge-again'))), sentAnswer(again));
+    assert.deepEqual([w.base.challenges.length, w.base.contexts.length, w.spy.dispatches, w.count('readIdentityPresentation')], [1, 0, 1, 0]);
+    assert.deepEqual(capabilityRows(w), capabilities);
+  });
+
+  await t.test('a challenge answered with another nonce is refused session_context_nonce_changed, and no context follows', async () => {
+    const s = await mint(w, 2);
+    const capabilities = capabilityRows(w);
+    w.reset();
+    w.base.clear();
+    w.base.challenge = (result) => ({ ...result, sessionNonce: sha256Hex('TEST another nonce') });
+    const changed = await send(w, contextCommand(s, CHALLENGE, 'TEST-challenge-2'));
+    w.base.challenge = null;
+    assert.deepEqual([changed.status, baseAnswerOf(changed)], [409, { error: 'session_context_nonce_changed', message: 'The context challenge was answered with a different nonce.' }]);
+    await peerVerifies(w, changed);
+    assert.deepEqual(sentAnswer(await send(w, contextCommand(s, CHALLENGE, 'TEST-challenge-2'))), sentAnswer(changed));
+    assert.deepEqual([w.base.challenges.length, w.base.contexts.length, w.spy.dispatches], [1, 0, 1]);
+    assert.deepEqual(capabilityRows(w), capabilities);
+  });
 });

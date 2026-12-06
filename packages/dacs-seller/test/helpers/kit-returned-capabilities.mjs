@@ -76,6 +76,7 @@ import { createDelegatedSessionRoutes } from '../../src/dacs/seller-delegated-se
 import { createDelegatedCommands } from '../../src/dacs/seller-delegated-commands.mjs';
 import { createDelegatedCommand } from '../../src/dacs/seller-delegated-command.mjs';
 import { createSellerEndpointProof } from '../../src/dacs/seller-endpoint-proof.mjs';
+import { createContextCommandRows } from '../../src/dacs/seller-delegated-context.mjs';
 import { openWireRequest, wireAuthenticator } from '../../src/dacs/seller-wire-requests.mjs';
 import { createOperatorBuyerAccess } from '../../src/devnet-demo/buyer-access.mjs';
 import { currentAuthorizationFor, lateSellerCreatePass } from '../../src/devnet-demo/create-pass.mjs';
@@ -240,12 +241,18 @@ export function capabilityBuilders(t) {
       return createSellerEndpointProof({ wire: w.context.wire, listing: w.context.listing, publicEndpoint: w.context.listing.seller.publicEndpoint,
         readDiscovery: never('readDiscovery'), handle: custody.internals, hostLease: custody.hostLease });
     }],
+    ['src/dacs/seller-delegated-context.mjs#createContextCommandRows', (w) => {
+      const custody = delegatedCustody();
+      return createContextCommandRows({ context: createSellerContextRoute({ listing: w.context.listing, assertBuyerAccess: async () => true }), wire: w.context.wire,
+        agent: { transportAgreementOf: () => null }, listing: w.context.listing, sessionStore: sellerSessionStore(custody.internals),
+        capabilityStore: sellerCapabilityStore(custody.internals), lease: custody.hostLease, admissionRecord: () => null, endpointProof: {} });
+    }],
     ['src/dacs/seller-delegated-command.mjs#createDelegatedCommand', (w) => {
       const custody = delegatedCustody();
       const endpointProof = createSellerEndpointProof({ wire: w.context.wire, listing: w.context.listing, publicEndpoint: w.context.listing.seller.publicEndpoint,
         readDiscovery: never('readDiscovery'), handle: custody.internals, hostLease: custody.hostLease });
       return createDelegatedCommand({ handle: custody.internals, hostLease: custody.hostLease, sessions: custody.sessions, sessionStore: sellerSessionStore(custody.internals),
-        capabilities: sellerCapabilityStore(custody.internals), listing: w.context.listing, now: () => 0, endpointProof });
+        capabilities: sellerCapabilityStore(custody.internals), listing: w.context.listing, now: () => 0, endpointProof, rows: {} });
     }],
     ['src/dacs/seller-delegated-keys.mjs#copyDelegatedKey', () => copyDelegatedKey({ encryptionKey: new Uint8Array(32) })],
     ['src/dacs/seller-delegated-keys.mjs#sellerDelegatedKeyProbe', () => sellerDelegatedKeyProbe({})],

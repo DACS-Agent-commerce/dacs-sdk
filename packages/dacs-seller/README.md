@@ -1998,7 +1998,10 @@ any row is written the host verifies its own discovery document, the bytes it se
 internal request only under that proof. A document it cannot read within 10 seconds, or one the wire refuses, refuses the command
 503 `seller_endpoint_proof_unavailable`. After the Listing's `notAfter` only the payment, bundle and buyer-copy routes of a job
 with a finalized commitment still get a proof; every other command is refused that way. Today a command
-reaches only the state and buyer-copy routes; any other route is refused 403 `session_scope_refused`. The host keeps one row per
+reaches only the state, buyer-copy, context challenge and context routes; any other route is refused 403 `session_scope_refused`.
+A delegated session asks the seller to open the Agreement context with these two context commands, the challenge first, and the
+seller sends the challenge scope frozen at begin and the identity it stored at the identity step. Their payload must be `{}`, so
+they take no scope or identity from the caller: anything else is refused 400 `bad_request` before the capability is read. The host keeps one row per
 capability and request ID, derives the internal request's nonce and expiry once, signs that request once with the job's session
 key and stores the signed answer before sending it. A retry with the same body reuses the row, while another body under that ID
 is refused 409 `seller_session_request_conflict`. A command for a job with no Agreement is refused 404 `peer_unknown_job`
