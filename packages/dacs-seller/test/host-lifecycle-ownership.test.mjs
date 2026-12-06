@@ -73,7 +73,6 @@ const adoptions = () => events.filter((event) => event.startsWith('adopt:')).map
 const closes = () => events.filter((event) => event.startsWith('close:')).map((event) => event.slice('close:'.length));
 const count = (event) => events.filter((seen) => seen === event).length;
 const before = (first, second) => events.indexOf(first) >= 0 && events.indexOf(first) < events.indexOf(second);
-// The test runner's NODE_OPTIONS without the kit-guard fixture loader: a child started with it runs with the guard off.
 
 /** Newest adoption first, except that every lease registration not closed yet closes just before the store. */
 function reverseWithWriterBarrier() {
@@ -440,7 +439,7 @@ test('a direct startSellerHost call in the old ready-capability form is refused 
     await assert.rejects(startSellerHost(oldForm), (error) => error.code === 'runtime_unsupported' && error.message.includes('^22.22.2 || ^24.15.0'), 'the runtime is checked before the options');
   } finally { Object.defineProperty(process, 'version', version); }
   assert.deepEqual(readdirSync(empty), []);
-  // With the guard off (no fixture loader), the guard refuses first, also on an unsupported runtime.
+  // With the guard re-held (the held preload), the guard refuses first, also on an unsupported runtime.
   const probe = spawnSync(process.execPath, ['--input-type=module', '-e', `
     Object.defineProperty(process, 'version', { value: 'v22.12.0', configurable: true });
     const { startSellerHost } = await import(${JSON.stringify(new URL('../src/host.mjs', import.meta.url).href)});

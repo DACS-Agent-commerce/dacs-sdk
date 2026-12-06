@@ -749,7 +749,7 @@ test('P10-T11 the host binds only the SDK\'s approved record; no option or envir
   assert.deepEqual(binding.profile, PROFILE);
 });
 
-test('P10-T14 with the shipped guard off, start refuses before the binding read, the marker, the lock and the journal', async (t) => {
+test('P10-T14 with the guard re-held, start refuses before the binding read, the marker, the lock and the journal', async (t) => {
   const directory = realpathSync(mkdtempSync(join(tmpdir(), 'TEST-host-wire-guard-')));
   chmodSync(directory, 0o700);
   t.after(() => rmSync(directory, { recursive: true, force: true }));
