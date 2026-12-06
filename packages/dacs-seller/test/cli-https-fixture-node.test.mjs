@@ -2,9 +2,10 @@
 // (npm run seller:prepare, DACS_SELLER_SMOKE_DIR): the installed bin's `listing publish` adopts a Listing the fixture holds only
 // over a trusted certificate and the approved chain, the production passive reader authenticates that Listing, the installed
 // `start` runs on a test-only signed deployment record only with that trust and chain while the shipped pins refuse the record's
-// bytes at the packaged paths, the start config writer replaces seller.json atomically, and the helpers
-// later installed-seller tests build on (the broadcast cut, the reviewed build's version, the unit's command-line mapping and
-// the seller-user child's protocol) do exactly what they say.
+// bytes at the packaged paths, the start config writer replaces seller.json atomically, the fixture answers a paid purchase's
+// buyer transactions and seller writes in their own blocks to the production readers, and the helpers later installed-seller
+// tests build on (the broadcast cut, the reviewed build's version, the unit's command-line mapping and the seller-user child's
+// protocol) do exactly what they say.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile, spawnSync } from 'node:child_process';
@@ -23,11 +24,17 @@ import { FIXTURE_ENROLLMENT_KEY, FIXTURE_START_CEILINGS, childEnvironment, close
   preparePrepublicationSeller, prepareStartWorld, rewriteSellerStartConfig, runInstalledBin, runSellerUserChild, sellerChildMode, startFromUnit } from './helpers/installed-cli-world.mjs';
 import { staleSetupReason } from '../../../scripts/prepare-seller-consumer.mjs';
 
-const { canonicalize, sha256Hex } = await import('@kynesyslabs/dacs');
+const { canonicalize, contentHash, createPayDemSellerObserver, finalityCommitmentAddress, fixedPriceAgreementLogicalAddress, logicalToStorageProgramName,
+  sha256Hex } = await import('@kynesyslabs/dacs');
 const { TP1_APPROVED_IDENTITY_RECORD: RECORD } = await import('@kynesyslabs/dacs/wire');
-const { createNodeTransportOwner } = await import('@kynesyslabs/dacs-client/node-wallet');
+const { createNodeObserver, createNodeTransportOwner } = await import('@kynesyslabs/dacs-client/node-wallet');
+const { buyer, protocolFixture, seller: otherWriter } = await import('./helpers/protocol-fixture.mjs');
 const { parseSellerConfig, sellerReceiptFeeCeilings } = await import('../src/cli/config.mjs');
+const { loadServiceProducer } = await import('../src/cli/service-producer.mjs');
+const { createDemosSr2Adapter, createInMemoryDemosSr2Journal, refuseSimulatedReply } = await import('../src/dacs/demos-sr2-adapter.mjs');
 const { logicalListingAddress } = await import('../src/dacs/listing.mjs');
+const { listingPin } = await import('../src/dacs/purchase-protocol.mjs');
+const { buildStorageProgramCreatePayload, deriveStorageAddress } = await import('../src/dacs/wallet-transactions.mjs');
 const { QUALIFIED_NODE_BUILDS } = await import('../src/devnet-demo/deployment-qualification.mjs');
 const { createPassiveListingReader } = await import('../src/devnet-demo/passive-listing-reader.mjs');
 
@@ -226,6 +233,122 @@ test('the installed-seller world leaves the held Listing adopted by the installe
   assert.deepEqual({ stage: stage.stage, origin: stage.origin, listing: canonicalize(stage.listing) }, { stage: 5, origin: 'adopted', listing: canonicalize(world.listing) });
   assert.equal(world.node, node);
   assert.equal(node.chainWrites(), 0);
+});
+
+const PURCHASE_READ_LIMITS = Object.freeze({ timeoutMs: 10_000, maxResponseBytes: 1024 * 1024 });
+const APPROVED_BINDING = Object.freeze({ network: RECORD.network, chainIdentity: RECORD.chainIdentity, pinVersion: RECORD.pinVersion });
+const nodeCall = async (node, message, data) => (await post(node, { method: 'nodeCall', params: [{ message, data }] })).json();
+
+// `transaction` hashed over its content and signed by `wallet` (a testWallet), as a Demos wallet signs it.
+function signedBy(wallet, transaction) {
+  transaction.hash = sha256Hex(JSON.stringify(transaction.content));
+  transaction.signature = { type: 'ed25519', data: `0x${wallet.signBytes(Buffer.from(transaction.hash)).toString('hex')}` };
+  return transaction;
+}
+
+// `writer`'s signed storage CREATE of `artifact` at `logicalAddress` on the approved chain.
+function signedCreate(writer, { artifact, artifactKind, logicalAddress, nonce, timestamp }) {
+  const programName = logicalToStorageProgramName(logicalAddress);
+  const transaction = buildStorageProgramCreatePayload({ from: writer.address, storageAddress: deriveStorageAddress(writer.address, programName, nonce), programName,
+    logicalAddress, signedListing: artifact, nonce, timestamp });
+  Object.assign(transaction.content, { from_ed25519_address: writer.address, network: RECORD.network, chainIdentity: RECORD.chainIdentity });
+  transaction.content.data[1].metadata = { logicalAddress, artifactKind, contentHash: contentHash(artifact), envelopeHash: sha256Hex(canonicalize(artifact)),
+    networkBinding: { ...APPROVED_BINDING } };
+  return signedBy(writer, transaction);
+}
+
+// `payer`'s signed native DEM send of `amountOs` to `payee` on the approved chain.
+const signedTransfer = (payer, { payee, amountOs, nonce, timestamp }) => signedBy(payer, { content: { type: 'native', from: payer.address, from_ed25519_address: payer.address,
+  to: payee, amount: amountOs, data: ['native', { nativeOperation: 'send', args: [payee, amountOs] }], nonce, timestamp,
+  transaction_fee: { network_fee: 1, rpc_fee: 0, additional_fee: 0, rpc_address: null }, network: RECORD.network, chainIdentity: RECORD.chainIdentity },
+signature: null, hash: '', status: '', blockNumber: null });
+
+// A read-only SR-2 reader of any writer's CREATE over `node`, set up as the passive Listing reader sets up its own.
+function passiveCreateReader(t, node) {
+  const fetchImpl = async (url, options) => {
+    const response = await trustingFetch(node.ca)(url, options);
+    await refuseSimulatedReply(response);
+    return response;
+  };
+  const owner = createNodeTransportOwner({ endpoint: node.rpcUrl, transportAuthority: 'TEST-passive-create-reader', fetchImpl });
+  t.after(() => owner.close());
+  const observer = createNodeObserver({ owner, reviewedNodeReplies: true });
+  return createDemosSr2Adapter({ rpcUrl: node.rpcUrl, journal: createInMemoryDemosSr2Journal(), fetchImpl: owner.fetchImpl, identityRecord: RECORD,
+    observeIdentity: async ({ signal }) => (await observer.observe({ signal })).chainIdentity });
+}
+
+test('the HTTPS fixture node answers a paid purchase\'s Agreement CREATE, transfer and block reads past height 1, and its held Listing\'s expected size matches the fixed-text report', { timeout: INSTALLED_TEST_TIMEOUT_MS }, async (t) => {
+  const app = preparedConsumer(), work = privateDirectory(t);
+  const { node, directory } = await fixtureNode(t, work, 'purchase');
+  const loader = cliFixtureLoader({ app, work: directory, allowedPorts: [portOf(node)], nodeCa: node.caFile });
+  const world = await preparePrepublicationSeller({ app, work: directory, fixtureNode: node, loader, publicOrigin: PUBLIC_ORIGIN });
+  t.after(() => world.close());
+  const { agreement } = await protocolFixture(), [payout] = agreement.terms.payoutBindings, amountOs = '2500000000';
+  const sellerClaim = world.listing.seller.identity.presentedBy, sellerAddress = `0x${sellerClaim.slice('did:demos:agent:'.length)}`;
+  const sellerNonce = await nodeCall(node, 'getAddressNonce', { address: sellerAddress });
+  const agreementAddress = fixedPriceAgreementLogicalAddress(agreement.jobId), now = Date.now();
+
+  // The buyer's signed Agreement CREATE and transfer are held in blocks two and three, after the Listing in block one; a CREATE
+  // another writer signs, one for another chain, and a transfer whose amount or signature is not the payer's are refused unheld.
+  const create = signedCreate(buyer, { artifact: agreement, artifactKind: 'Agreement', logicalAddress: agreementAddress, nonce: 1, timestamp: now });
+  const otherChain = structuredClone(create);
+  otherChain.content.chainIdentity = OTHER_GENESIS;
+  assert.throws(() => node.holdAgreement({ agreement, signedTransaction: signedBy(buyer, otherChain) }), { message: 'TEST-held-agreement-mismatch:chainIdentity' });
+  assert.throws(() => node.holdAgreement({ agreement, signedTransaction: signedCreate(otherWriter, { artifact: agreement, artifactKind: 'Agreement', logicalAddress: agreementAddress,
+    nonce: 1, timestamp: now }) }), { message: 'TEST-held-agreement-mismatch:from' });
+  assert.deepEqual(node.holdAgreement({ agreement, signedTransaction: create }), { txHash: create.hash, blockNumber: 2 });
+  const transfer = signedTransfer(buyer, { payee: payout.payeeAddress, amountOs, nonce: 2, timestamp: now + 1000 });
+  const otherAmount = structuredClone(transfer);
+  otherAmount.content.data[1].args[1] = '1';
+  assert.throws(() => node.holdTransfer({ signedTransaction: signedBy(buyer, otherAmount) }), { message: 'TEST-held-transfer-mismatch:amount' });
+  const forged = structuredClone(transfer);
+  forged.signature.data = `0x${'0'.repeat(128)}`;
+  assert.throws(() => node.holdTransfer({ signedTransaction: forged }), { message: 'TEST-held-transfer-mismatch:signature' });
+  assert.deepEqual(node.holdTransfer({ signedTransaction: transfer }), { txHash: transfer.hash, blockNumber: 3 });
+  assert.equal((await post(node, { method: 'nodeCall', params: [{ message: 'getBlockByNumber', data: { blockNumber: 4 } }] })).status, 500, 'no fourth block before a write');
+  assert.deepEqual(await nodeCall(node, 'getAddressNonce', { address: sellerAddress }), sellerNonce, 'held buyer transactions change no account nonce');
+  assert.equal(node.chainWrites(), 0, 'held buyer transactions are not chain writes');
+  assert.deepEqual(node.seedFixtureEnrollment({ participantClaim: buyer.claim, entries: [] }), [], 'the held Agreement is not a second held Listing');
+
+  // The production SR-2 readback authenticates the buyer's Agreement CREATE at block two, by its name, program, transaction and block.
+  const read = await passiveCreateReader(t, node).read(agreementAddress, { expectedWriter: buyer.claim, expectedArtifactKind: 'Agreement', signedProjection: create });
+  assert.equal(read.status, 'present');
+  assert.equal(canonicalize(read.artifact), canonicalize(agreement));
+  const block2 = (await nodeCall(node, 'getBlockByNumber', { blockNumber: 2 })).response;
+  assert.deepEqual({ transactionRef: read.demosEvidence.transactionRef, blockNumber: read.demosEvidence.blockNumber, blockHash: read.demosEvidence.blockHash },
+    { transactionRef: create.hash, blockNumber: 2, blockHash: block2.hash });
+
+  // The production pay-DEM observer sees the transfer executed in block three, from the buyer's key to the agreed payee and amount
+  // (it reports addresses without their 0x prefix).
+  const observer = createPayDemSellerObserver({ rpc: node.rpcUrl, ...PURCHASE_READ_LIMITS, fetchImpl: trustingFetch(node.ca) });
+  const block3 = (await nodeCall(node, 'getBlockByNumber', { blockNumber: 3 })).response;
+  assert.deepEqual(await observer.observeDemosTransfer(transfer.hash), { status: 'included', execution: 'executed', nonce: 2, txHash: transfer.hash,
+    payer: buyer.address.slice(2), payee: payout.payeeAddress.slice(2), amountOs, blockNumber: 3, includedAt: block3.content.timestamp * 1000 });
+
+  // A seller write is recorded with its hash, logical address and exact JSON text, and included in block four, linked to block three.
+  const commitment = signedCreate(otherWriter, { artifact: { record: 'TEST commitment' }, artifactKind: 'FinalityCommitmentRecord',
+    logicalAddress: finalityCommitmentAddress(agreement.jobId), nonce: 2, timestamp: now + 2000 });
+  const written = await post(node, { method: 'execute', params: [{ extra: 'broadcastTx', data: { response: { data: { transaction: commitment } } } }] });
+  assert.equal(written.status, 200);
+  assert.deepEqual(node.writeRecords(), [{ txHash: commitment.hash, logicalAddress: finalityCommitmentAddress(agreement.jobId), signedTransaction: JSON.stringify(commitment) }]);
+  assert.equal(node.chainWrites(), 1);
+  const [tx4, status4, block4] = await Promise.all([nodeCall(node, 'getTxByHash', { hash: commitment.hash }), nodeCall(node, 'getTransactionStatus', { hash: commitment.hash }),
+    nodeCall(node, 'getBlockByNumber', { blockNumber: 4 })]);
+  assert.deepEqual([tx4.response.blockNumber, tx4.response.status, status4.response], [4, 'confirmed', { state: 'included', blockNumber: 4 }]);
+  assert.deepEqual([block4.response.content.ordered_transactions, block4.response.content.previousHash], [[commitment.hash], block3.hash]);
+  const times = await Promise.all([1, 2, 3, 4].map(async (number) => (await nodeCall(node, 'getBlockByNumber', { blockNumber: number })).response.content.timestamp));
+  assert.deepEqual(times, [...times].sort((a, b) => a - b), 'block times never go back');
+
+  // A fixture restarted on the same chain file still answers the held buyer transactions in their blocks.
+  const restarted = await startHttpsCliFixtureNode({ directory: privateDirectory(t, join(work, 'purchase-restarted')), stateFile: join(directory, 'chain.json') });
+  t.after(() => restarted.close());
+  assert.deepEqual(await Promise.all([create.hash, transfer.hash].map(async (hash) => (await nodeCall(restarted, 'getTransactionStatus', { hash })).response)),
+    [{ state: 'included', blockNumber: 2 }, { state: 'included', blockNumber: 3 }]);
+
+  // The held Listing declares the exact size of the fixed-text report its seller produces for a paid job, so delivery is not refused.
+  const produce = await loadServiceProducer(world.config.service, sellerClaim);
+  const report = produce({ agreement: { ...agreement, listingRef: listingPin(world.listing) }, listing: world.listing, settlementId: `demos:${transfer.hash}` });
+  assert.equal(world.listing.offering.deliverable.expectedSizeBytes, Buffer.byteLength(canonicalize(report)));
 });
 
 test('arm `cutOnBroadcast` on a synthetic test-only broadcast and prove its one callback sees persisted application before the HTTP answer; removing the cut fails, and the adoption\'s write count remains zero', async (t) => {
