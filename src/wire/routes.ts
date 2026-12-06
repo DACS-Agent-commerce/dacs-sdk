@@ -3,9 +3,9 @@
 // The seven routes, commit-on-signature and the context route are the buyer
 // plugins' (taken from the plugin implementation; test/wire/wire.test.ts pins
 // them here); the context challenge route and discovery are new.
-// The four session routes carry no signed envelope: the table lists them so
-// the buyer's connector admits them, and the seller's session handlers
-// authenticate each request themselves.
+// The four session routes' requests carry no signed envelope header: the
+// table lists them so the buyer's connector admits them, and the seller's
+// session handlers authenticate each request themselves.
 // Paths are matched exactly against the raw request target: no query string,
 // alternate spelling or encoded alias reaches a handler.
 
@@ -70,8 +70,8 @@ export interface DacsSellerHttpRoute {
   /**
    * `signed`: request and response carry signed envelopes. `discovery`: the
    * body is a signed document. `session`: a category for the buyer's transport
-   * to admit; the request carries no signed envelope and is not a signed wire
-   * read.
+   * to admit; the request carries no signed envelope header and is not a
+   * signed wire read.
    */
   readonly auth: "signed" | "discovery" | "session";
   /**

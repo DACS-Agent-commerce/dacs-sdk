@@ -525,15 +525,21 @@ export function createSellerRequestRecords({ db, ops, transaction, holder, now, 
     holder.set(saved);
   }
   // A session request is found by its record key, not its path, and is not bound to the purchase stage: the key, the
-  // path and the canonical body hash bind it. A completed ID returns its stored answer as `replay` and writes nothing.
+  // path and the canonical body hash bind it. A retry sends the stored bytes; a completed ID returns its stored answer as
+  // `replay` and writes nothing.
   function startSession(row, path, body, canonical) {
-    const { key, text } = sessionRequest(body, canonical);
-    const protocol = row.state.protocol, prior = protocol.sellerRequests?.[key], bodyB64 = Buffer.from(text).toString('base64url');
+    const request = sessionRequest(body, canonical), { key } = request;
+    const protocol = row.state.protocol, prior = protocol.sellerRequests?.[key];
+    let text = request.text;
     if (prior) {
-      if (prior.path !== path || storedRequestBody(prior, path).canonical !== text) throw new OperationError('stored_request_mismatch', 'the seller session request differs from the stored one for this request ID');
+      const stored = prior.path === path ? storedRequestBody(prior, path) : null;
+      if (stored?.canonical !== text) throw new OperationError('stored_request_mismatch', 'the seller session request differs from the stored one for this request ID');
+      text = stored.text;
       const replay = storedSessionReplay(prior, key, path);
       if (replay) return { row, attempt: { ...attemptFor(path, text, false, () => {}), replay } };
-    } else admitNewSessionRequest(protocol, bodyB64);
+    }
+    const bodyB64 = Buffer.from(text).toString('base64url');
+    if (!prior) admitNewSessionRequest(protocol, bodyB64);
     const { attempts = 0, clearAttempts = 0 } = prior ?? {}, attemptId = randomUUID();
     const saved = write(row, key, { path, stage: prior?.stage ?? protocol.stage, bodyB64, bodyHash: sha256Hex(text), attemptId, attempts: attempts + 1, clearAttempts, lastClass: SELLER_ANSWER_CLASS.UNKNOWN });
     const finish = (answerClass, outcome) => {
