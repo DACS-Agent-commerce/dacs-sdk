@@ -663,25 +663,38 @@ test('the buyer opens a delegated seller session in three wallet steps', async (
     b.restart();
     await repeatAll('a repeat after a restart');
 
-    const q = b.purchase(), bootstrapped = await runSteps(b, q, 'agreementDelegation'), presentation = STEP_ARGS.agreementIdentityAccept(b, bootstrapped.out);
-    const identitySends = () => b.sent(IDENTITY).filter((request) => bodyOf(request).requestId === `${protocolOf(b, q).sessionBegin.requestId}-identity`);
-    b.gate(IDENTITY, 'lose-answer');
-    await assert.rejects(q.call('agreementIdentityAccept', presentation), 'an answer that never arrives is refused');
-    assert.equal(protocolOf(b, q).sessionCommandCapability, undefined);
-    b.restart();
-    const done = await q.call('agreementIdentityAccept', presentation);
-    assert.equal(typeof done.operation.state.protocol.sessionCommandCapability.token, 'string', 'the resend returns the capability');
-    const [lost, resent] = identitySends();
-    assert.ok(resent && lost.body.equals(resent.body), 'the restart resends the same request bytes');
-    await q.call('agreementIdentityAccept', presentation);
-    assert.equal(identitySends().length, 2, 'a repeat after the capability is saved sends nothing');
+    // The host handles each request and its answer never reaches the buyer; after a restart the same bytes go once more and the
+    // seller's recorded answer is saved, with no new wallet signature.
+    const saved = { [BEGIN]: (row) => row.sessionBegin.claim, [BOOTSTRAP]: (row) => row.challenge, [IDENTITY]: (row) => row.sessionCommandCapability };
+    for (const [path, step, prior] of [[BEGIN, 'agreementBeginAccept', 'agreementBeginRequest'], [BOOTSTRAP, 'agreementDelegation', 'agreementIdentity'],
+      [IDENTITY, 'agreementIdentityAccept', 'agreementDelegation']]) {
+      const q = b.purchase(), earlier = await runSteps(b, q, prior), args = STEP_ARGS[step](b, earlier.out), signatures = b.signatures();
+      const sends = () => b.sent(path).filter((request) => bodyOf(request).requestId.startsWith(protocolOf(b, q).sessionBegin.requestId));
+      b.gate(path, 'lose-answer');
+      await assert.rejects(q.call(step, args), `${path}: an answer that never arrives is refused`);
+      assert.equal(saved[path](protocolOf(b, q)), undefined, `${path}: nothing is saved from a lost answer`);
+      b.restart();
+      await q.call(step, args);
+      assert.ok(saved[path](protocolOf(b, q)), `${path}: the resend saves the seller's answer`);
+      const [lost, resent] = sends();
+      assert.ok(resent && lost.body.equals(resent.body), `${path}: the restart resends the same request bytes`);
+      await q.call(step, args);
+      assert.deepEqual([sends().length, b.signatures()], [2, signatures], `${path}: a repeat sends nothing and no wallet signs again`);
+    }
   });
 
   await t.test('the buyer keeps an admitted signed begin refusal and a rival cannot take the first claim', async (t) => {
     const b = await delegatedBuyerWorld(t), p = b.purchase(), { out } = await runSteps(b, p, 'agreementBeginRequest'), signed = STEP_ARGS.agreementBeginAccept(b, out);
     b.advanceBoth(600_001);
+    // The refusal's first answer is lost; after a restart the same request goes again and the seller answers the same refusal.
+    b.gate(BEGIN, 'lose-answer');
+    await assert.rejects(p.call('agreementBeginAccept', signed), 'a refusal whose answer never arrives is refused');
+    assert.equal(protocolOf(b, p).sessionBegin.refusal, undefined);
+    b.restart();
     const error = await refusal(p.call('agreementBeginAccept', signed), 'context_generated_at', 'a stale challenge time');
     assert.equal(error.details.status, 409);
+    const [lost, resent] = b.sent(BEGIN);
+    assert.ok(resent && lost.body.equals(resent.body), 'the restart resends the same begin bytes');
     const begin = protocolOf(b, p).sessionBegin, sent = frontCounts(b);
     assert.deepEqual([begin.refusal, begin.claim], [{ status: 409, error: 'context_generated_at', message: error.message }, undefined]);
     await refusal(p.call('agreementBeginAccept', signed), 'context_generated_at', 'an immediate repeat');
