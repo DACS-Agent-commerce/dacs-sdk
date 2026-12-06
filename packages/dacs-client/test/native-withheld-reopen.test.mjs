@@ -403,8 +403,13 @@ test('a reopen restores the retained confirmation byte for byte, gas included, a
     const w = await finalizedWorld(t);
     await w.build();
     const { withheldReopen, wallet, transport } = w.session;
-    assert.deepEqual(Object.keys(withheldReopen).sort(), ['eligibility', 'register', 'registerListingSignedHeld', 'reopen']);
+    assert.deepEqual(Object.keys(withheldReopen).sort(), ['eligibility', 'register', 'reopen']);
     assert.equal(Object.isFrozen(withheldReopen), true);
+    const buyer = await nodeWorld(t);
+    assert.deepEqual(Object.keys(buyer.session.withheldReopen).sort(), ['eligibility', 'register', 'reopen']);
+    assert.equal('registerListingSignedHeld' in buyer.session.withheldReopen, false, 'a buyer from createNodeWalletSession has no typed grant');
+    const seller = await nodeWorld(t, { createSession: api.createNodeSellerComposition, sessionOptions: { approveConfirmedWrite: null, publications: sellerPublications() } });
+    assert.deepEqual(Object.keys(seller.session.withheldReopen).sort(), ['eligibility', 'register', 'registerListingSignedHeld', 'reopen']);
     for (const surface of [wallet, transport]) {
       for (const name of ['register', 'registerListingSignedHeld', 'reopen', 'eligibility', 'reopenWithheldBroadcast', 'reopenEligibility', 'withheldReopen']) assert.equal(name in surface, false, name);
     }
@@ -503,13 +508,19 @@ test('the first send of a signed-held CREATE accepts only the held pass followed
 
 // A seller composition over the scripted TP-1 node with one own Listing CREATE that the client signed in pass p1 and then held:
 // its `signed` and `signed-held` records, and nothing else. `afterAppend(record)` runs after each durable history append.
-async function heldListingCreate(t, { transaction = listingCreate } = {}) {
+// `pinVersion` writes the first pass's records under that pin version instead of the session's; `retained: false` plants no `signed-held` record.
+async function heldListingCreate(t, { transaction = listingCreate, pinVersion, retained = true } = {}) {
   const hooks = { afterAppend: null };
   const journalWrap = journal => new Proxy(journal, { get(target, name) {
     const member = Reflect.get(target, name);
     if (typeof member !== 'function') return member;
     if (name !== 'appendUnderLock') return member.bind(target);
-    return async (...args) => { const answer = await member.apply(target, args); await hooks.afterAppend?.(args[2], target); return answer; };
+    return async (...args) => {
+      if (pinVersion !== undefined) args[2] = { ...args[2], pinVersion };
+      const answer = await member.apply(target, args);
+      await hooks.afterAppend?.(args[2], target);
+      return answer;
+    };
   } });
   const w = await nodeWorld(t, { createSession: api.createNodeSellerComposition, journalWrap, sessionOptions: { approveConfirmedWrite: null, publications: sellerPublications() } });
   const wallet = await signingWallet(w), tx = transaction(w, wallet), { pins } = w.session.transport;
@@ -522,7 +533,7 @@ async function heldListingCreate(t, { transaction = listingCreate } = {}) {
   const artifact = { ...signed };
   delete artifact.bytes;
   const plant = (passId, state, extra = {}, journal = w.journal()) => createEffectHistory({ journal }).append({ ...artifact, passId, state, ...extra });
-  await plant('p1', 'signed-held', { cause: { code: 'seller_stopped' } });
+  if (retained) await plant('p1', 'signed-held', { cause: { code: 'seller_stopped' } });
   const scope = { operationId: operation.operationId, lane, hash: tx.hash, operationClass: 'job-create', currentAuthorization: () => true };
   const signRpc = async digest => wallet.signBytes(Buffer.from(digest)).toString('hex');
   const states = async () => (await history.readOperation(operation)).map(record => `${record.passId} ${record.state}`);
@@ -609,6 +620,21 @@ test('a signed-held CREATE whose history is not exactly the held pass, a transac
   assert.equal((await held.reopen(capability)).result, 200, 'the new grant sends once');
   await assert.rejects(held.reopen(capability), code('reopen_capability_invalid'), 'a reused grant');
   assert.deepEqual(held.sent(), { confirms: 1, broadcasts: 1 });
+});
+
+test('the typed grant refuses a held pass under a retired pin, a lane row that names the hash or holds another unfinished transfer, and a signature whose retention failed, each with no node effect', async t => {
+  const refusals = [
+    ['a held pass written under another pin version', 'pin_version_retired', { pinVersion: 'TEST-retired-pin' }, async () => {}],
+    ['a lane row naming the held hash', 'outcome_unknown', {}, async held => { await held.w.journal().put(held.scope.lane, { stage: 'observed', hash: held.tx.hash }); }],
+    ['a lane row of another transfer at an unfinished stage', 'outcome_unknown', {}, async held => { await held.w.journal().put(held.scope.lane, { stage: 'broadcast-started', hash: 'b'.repeat(64) }); }],
+    ['a signed pass whose signed-held retention never happened', 'outcome_unknown', { retained: false }, async () => {}],
+  ];
+  for (const [label, refusal, options, change] of refusals) {
+    const held = await heldListingCreate(t, options);
+    await change(held);
+    await assert.rejects(held.reopen(held.w.session.withheldReopen.registerListingSignedHeld(held.scope)), code(refusal), label);
+    assert.deepEqual(held.sent(), { confirms: 0, broadcasts: 0 }, label);
+  }
 });
 
 // A signed-held record is a pass refused before its send whose bytes the wallet keeps; the history is not never-transmitted.
