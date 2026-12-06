@@ -514,7 +514,7 @@ test('P11a1-T20: the harness\'s old-domain proposal is refused; only the wire do
   assert.equal((await job.post()).status, 200, 'the same body under the wire domain is accepted');
 });
 
-test('P11a1-T21: with the shipped guard off, the host refuses and the handler\'s effect entries refuse as P51 defines', () => {
+test('P11a1-T21: with the guard re-held, the host refuses and the handler\'s effect entries refuse as P51 defines', () => {
   const packageDirectory = fileURLToPath(new URL('../', import.meta.url));
   const script = `const { createSellerHttpHandler } = await import('./src/dacs/seller-http.mjs');
     const { startSellerHost } = await import('./src/host.mjs');
@@ -525,7 +525,7 @@ test('P11a1-T21: with the shipped guard off, the host refuses and the handler\'s
   assert.deepEqual(JSON.parse(child.stdout.trim().split('\n').at(-1)), ['kit_operation_guard_off', 'kit_operation_guard_off']);
 });
 
-test('with the shipped guard off, the host refuses before it creates its data directory, and so does the handler composed as the host composes it', async (t) => {
+test('with the guard re-held, the host refuses before it creates its data directory, and so does the handler composed as the host composes it', async (t) => {
   const packageDirectory = fileURLToPath(new URL('../', import.meta.url));
   const dataDirectory = join(await mkdtemp(join(tmpdir(), 'TEST-guard-off-')), 'seller-data');
   t.after(() => rm(dirname(dataDirectory), { recursive: true, force: true }));
