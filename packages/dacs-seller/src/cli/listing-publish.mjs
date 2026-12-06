@@ -153,7 +153,7 @@ async function settleRetainedCreate(run, effects, { listing, logicalAddress, his
   let sendFailure = null;
   try {
     earlyPublicationRunning(run.dataDirectory);
-    await effects.dispatchRetained(history, { signedHeldListingCreate: choice.signedHeld === true });
+    await (choice.signedHeld === true ? effects.dispatchRetained(history, { signedHeldListingCreate: true }) : effects.dispatchRetained(history));
   } catch (error) { sendFailure = error; }
   const after = await effects.readCreateHistory(logicalAddress);
   if (after.signed !== null && retainedCreateAction(after).action === 'readback') return readBackRetained(run, { listing, logicalAddress, history: after });
