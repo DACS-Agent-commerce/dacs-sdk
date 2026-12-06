@@ -336,7 +336,7 @@ test('start refuses without a published Listing confirmed by chain readback', as
   assert.equal(lockPresent(world.dataDirectory), false);
 });
 
-test('start accepts manual approval mode: the factory opens the private approval channel, a stop closes it with no approval or ledger line, and an approver that cannot be built opens no channel', async (t) => {
+test('start accepts manual approval mode: the factory opens the private approval channel, a stop closes it with no approval or ledger line, and an approver that cannot be built leaves its opened channel closed', async (t) => {
   const world = await publishedWorld(t), manual = { ...world.config, sellerApproval: { mode: 'manual' } };
   writeConfig(world.dataDirectory, manual);
   const { root, pending, decisions } = approvalPaths(world.dataDirectory), ledgerPath = join(world.dataDirectory, APPROVAL_LEDGER);
@@ -351,12 +351,14 @@ test('start accepts manual approval mode: the factory opens the private approval
   assert.equal(readFileSync(ledgerPath, 'utf8'), ledgerBefore, 'neither approver wrote a ledger line');
   assert.equal(lockPresent(world.dataDirectory), false);
 
-  // A construction refusal comes before the channel opens, so nothing is left to close.
+  // The channel opens before the approvers, so a construction refusal closes it; its directories stay, with no ask in them.
   const dataDirectory = await initializedDirectory(t);
   await assert.rejects(createSellerApprovers({ config: parsed({ ...completeConfig(dataDirectory), sellerApproval: { mode: 'manual' } }), dataDirectory, claim: 'TEST-not-a-claim',
     listing: fixtureListing(fixtureSeller, { now: T0 }), buyerAccess: createOperatorBuyerAccess({ openBuyerAccess: true }), sellerSessions: { durableSessionOf: () => null },
     observePayment: () => null, artifactAuthority, manualApprovalSignal: new AbortController().signal, now: () => T0 }), /claim/i, 'the approver refuses its claim');
-  assert.equal(existsSync(approvalPaths(dataDirectory).root), false, 'no approval channel was opened');
+  const refused = approvalPaths(dataDirectory);
+  assert.equal(existsSync(refused.root), true, 'the approval channel was opened before the approvers');
+  assert.deepEqual(readdirSync(refused.pending), [], 'and closed with no ask left behind');
 });
 
 test('start refuses a relative or missing text module, or one whose export is not a function, before listening; loading checks the import and the exported function, and the producer checks each call\'s result', async (t) => {
