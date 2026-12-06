@@ -1,7 +1,7 @@
 // `dacs-seller status`: what it shows of a seller data directory, the bounds on what it reads, and that it only reads. Status runs
 // through `main` in this process under the guard fixture, unless a test runs the bin in a child. The read spy is imported first,
-// so every SQLite open of the seller modules loaded below is recorded; the start harness runs `start` in this process, which
-// then holds the state lock itself.
+// so every SQLite open of the seller modules loaded below is recorded; the start harness runs `start` in a child process,
+// which then holds the state lock.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -16,8 +16,7 @@ import { importSellerKey, loaderSpy } from './helpers/seller-key-fixture.mjs';
 
 // The key module loads first, with its secret loader served by the spy; then the start harness registers its redirects.
 await importSellerKey();
-const { runStartOver } = await import('./helpers/cli-start-run.mjs');
-const { purchaseWorld } = await import('./helpers/cli-start-purchase-world.mjs');
+const { runStartChild, startChildWorld } = await import('./helpers/cli-start-child.mjs');
 const { holdSellerStateLock } = await import('./helpers/status-lock-holder.mjs');
 const { identityDouble, mnemonicFor } = await import('./helpers/init-identity-fixture.mjs');
 const { main } = await import('../src/cli/main.mjs');
@@ -79,13 +78,14 @@ async function readOnlyStatus(t, ...trees) {
 const lockRecord = (fields) => `${JSON.stringify({ format: LOCK_FORMAT, host: hostname(), process: randomUUID(), pid: process.pid,
   namespace: { ns: PROCESS_NAMESPACE.ns, boot: PROCESS_NAMESPACE.boot, start: PROCESS_NAMESPACE.start }, acquiredAt: Date.now(), ...fields })}\n`;
 
-test('status reports guard, KILL, lock holder and pending asks, while start runs and while it is stopped', async (t) => {
-  const world = await purchaseWorld(t);
-  const run = await runStartOver(t, world);
-  assert.ok(run.host, 'start listens');
+test('status reports guard, KILL, lock holder and pending asks, while start runs and while it is stopped', { timeout: 120_000 }, async (t) => {
+  const world = await startChildWorld(t), child = runStartChild(world);
+  assert.ok(await child.host(), 'start listens');
+  // The ask ages are fixed against one pinned clock, however long the child takes to stop.
   const now = Date.now(), asks = join(world.dataDirectory, 'approvals', 'pending');
   writeFileSync(join(world.dataDirectory, 'KILL'), '');
   mkdirSync(asks, { recursive: true, mode: 0o700 });
+  t.mock.timers.enable({ apis: ['Date'], now });
   const ages = new Map([[askName(), 5], [askName(), 90]]);
   for (const [name, age] of ages) {
     writeFileSync(join(asks, name), '{}');
@@ -98,9 +98,11 @@ test('status reports guard, KILL, lock holder and pending asks, while start runs
   const running = await status(world.dataDirectory);
   assert.equal(running.status, 0, running.stderr);
   assert.deepEqual(running.lines.filter((line) => !line.startsWith('lock: ')), ['guard: on', 'kill: present{kill-present}', 'suspensions: ok', '  none', 'approvals: ok', ...askRows]);
-  assert.equal(running.lines[4].replace(/ age=\d+s /, ' age=<n>s '), `lock: held host=${host} pid=${process.pid} age=<n>s liveness=this-process`);
+  assert.equal(running.lines[4].replace(/ age=\d+s /, ' age=<n>s '), `lock: held host=${host} pid=${child.pid} age=<n>s liveness=live`);
+  assert.notEqual(child.pid, process.pid, 'the holder is the start child, not this process');
 
-  assert.deepEqual(await run.stop(), { error: null });
+  child.signal('SIGTERM');
+  assert.deepEqual(await child.exited, { code: 0, signal: null });
   assert.deepEqual(readdirSync(world.dataDirectory).filter((name) => name === SELLER_STATE_LOCK_FILE), [], 'the stop removed the lock');
   await suspend(world.dataDirectory, 'TEST-operation');
   const stopped = await status(world.dataDirectory);
@@ -125,6 +127,7 @@ test('status opens every store read-only and creates no file, before init too', 
   mkdirSync(pendingAsks(dataDirectory), { recursive: true, mode: 0o700 });
   const ask = askName();
   writeFileSync(join(pendingAsks(dataDirectory), ask), '{}');
+  t.mock.timers.enable({ apis: ['Date'], now: Math.ceil(statSync(join(pendingAsks(dataDirectory), ask)).mtimeMs) });
   await suspend(dataDirectory, 'TEST-operation');
   const used = await readOnlyStatus(t, parent, dataDirectory);
   assert.equal(used.run.status, 0, used.run.stderr);
