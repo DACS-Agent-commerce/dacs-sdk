@@ -1,9 +1,9 @@
 // `dacs-seller status`: the operator's read-only view of a seller data directory. It shows the operation guard, the KILL file,
-// the recorded suspensions, the state lock's holder and the pending approval asks. Every file and directory it reads is bounded
-// before it is parsed; a source over its bound shows as incomplete and an unreadable one as unreadable, never as healthy.
+// the recorded suspensions, the state lock's holder and the pending approval asks. The suspensions come from the suspension
+// store's own report; every other file and directory it reads is bounded before it is parsed. A source over its bound shows as
+// incomplete and an unreadable one as unreadable, never as healthy.
 import { lstat } from 'node:fs/promises';
 import { join } from 'node:path';
-import { DEFAULT_HISTORY_IO } from '../dacs/effect-history.mjs';
 import { suspensionState } from '../dacs/operation-suspension.mjs';
 import { SELLER_STATE_LOCK_FILE, sellerStateHolderState } from '../devnet-demo/seller-state-lock.mjs';
 import { kitOperationAdmitted } from '../kit-operation-guard.mjs';
@@ -51,27 +51,11 @@ function killSection(dataDirectory) {
   return [header('kill', present ? `present{${[cause, fsCode].filter((part) => part !== null).map(text).join(',')}}` : 'absent')];
 }
 
-// The suspension store's filesystem steps with its directory listings and file reads replaced by the bounded readers, so no
-// listing loads more than REPORT_DIRECTORY_MAX_ENTRIES + 1 entries and no file more than REPORT_FILE_MAX_BYTES + 1 bytes.
-// `overBound.hit` is set when one of them stopped at its bound; every other failure is thrown with its filesystem code.
-function boundedSuspensionIo(overBound) {
-  const completed = (read) => {
-    if (read.state === 'ok') return read;
-    overBound.hit ||= read.state === 'incomplete';
-    throw Object.assign(new Error(`the bounded read is ${read.state}`), { code: read.state === 'missing' ? 'ENOENT' : read.cause });
-  };
-  return Object.freeze({
-    ...DEFAULT_HISTORY_IO,
-    list: async (path) => completed(await readBoundedDirectory(path)).entries.map((entry) => entry.name),
-    read: async (path) => completed(await readBoundedFile(path)).bytes.toString('utf8'),
-  });
-}
-
-// The section's state comes from the items' problems before any row is printed, so no unavailable or unsynced item is under `ok`.
+// The section's state comes from the items of the suspension store's own report, whose bounds and lane reader it keeps, before any
+// row is printed, so no unavailable or unsynced item is under `ok`.
 async function suspensionsSection(dataDirectory) {
-  const overBound = { hit: false };
-  const items = await suspensionState(dataDirectory, { io: boundedSuspensionIo(overBound) });
-  if (overBound.hit || items.some((item) => item.problem === 'entry-limit')) return [header('suspensions', INCOMPLETE)];
+  const items = await suspensionState(dataDirectory);
+  if (items.some((item) => item.problem === 'entry-limit')) return [header('suspensions', INCOMPLETE)];
   const problem = UNREADABLE_SUSPENSION_PROBLEMS.find((code) => items.some((item) => item.problem === code));
   if (problem !== undefined) return [header('suspensions', unreadable(problem))];
   if (items.some((item) => item.state === 'unavailable' || !KNOWN_SUSPENSION_PROBLEMS.has(item.problem))) return [header('suspensions', unreadable('report_failed'))];
