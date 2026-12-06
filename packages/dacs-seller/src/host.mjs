@@ -700,8 +700,7 @@ export async function startSellerHost(options) {
     // serves, verified against its Listing, with the same custody handle and lease the command path holds.
     const endpointProof = custody === null ? null : createSellerEndpointProof({ wire, listing, publicEndpoint: listing.seller.publicEndpoint,
       readDiscovery: () => discovery.serve(), handle: custody.internals, hostLease: custody.hostLease });
-    // The context and effect rows join the command path, each effect row with the Agreement gates of its label, and their handlers
-    // join its handler table. A commitment or payment answer carries the same signed CREATEs a direct answer would.
+    // The context and effect rows, each effect row joined with the Agreement gates of its label, join the command path and its handlers.
     let delegatedCommands = null;
     if (custody !== null) {
       const rows = mergedCommandRows(createContextCommandRows({ context, wire, agent, listing, sessionStore, capabilityStore, lease: custody.hostLease,
