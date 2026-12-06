@@ -39,8 +39,6 @@ const PAYMENT_GROUPS = ['payment-pass', 'payment-adapter'];
 const START_AND_RESUME_GROUPS = ['cli-factory', 'resume'];
 const GROUPS = ['host', 'admission', 'state', 'journal', 'evidence', 'agreement', 'boundary', 'anchor', 'wallet', 'key', 'context-provider', 'agent-client', 'authority',
   'listing-publish', ...PAYMENT_GROUPS, ...START_AND_RESUME_GROUPS];
-// The worlds whose valid call crosses the client's purchase gate; their children start with the client admitted.
-const CLIENT_CROSSING_GROUPS = ['wallet', 'context-provider', 'agent-client', 'authority', 'listing-publish', ...PAYMENT_GROUPS, ...START_AND_RESUME_GROUPS];
 // The members the start command's capability factory hands the host.
 const FACTORY_MEMBERS = ['afterFinalize', 'artifactAnchor', 'buyerAccess', 'deliverableProducer', 'deliverySchemaVerifier', 'listener', 'listing', 'maxJobs', 'maxRecords', 'now',
   'participantImplementations', 'receiptFeeCeilings', 'signer', 'walletSession'];
@@ -48,12 +46,15 @@ const FACTORY_MEMBERS = ['afterFinalize', 'artifactAnchor', 'buyerAccess', 'deli
 // reads the packaged evidence or seller.json, or signs.
 const HELD_START_CHILD = { exit: { code: 1, signal: null }, listened: false, stderr: '{"code":"kit_operation_guard_off"}\n',
   effects: { packagedEvidenceReads: 0, configReads: 0, signatures: 0 } };
-// The payment answers: an approval taken ahead is a hold; a signature is one CREATE at the account's next nonce; a send is accepted
-// and applied on the node under the signed hash.
-const APPROVAL_HOLD = { answers: ['approval'], hold: true };
+// The payment answers: an approval taken ahead is a hold on the exact request the ledger recorded, which is the fixture's own request, and
+// the approval of a send also names the signed CREATE's bytes; a signature is that recorded CREATE at the account's next nonce; a send is
+// accepted and applied on the node under the signed hash.
+const APPROVAL_HOLD = { answers: ['approval'], hold: true, text: true, names: true };
 const PAYMENT_ADMITTED = { approveAhead: { outcome: APPROVAL_HOLD, signs: 0, sends: 0 },
-  signCreate: { outcome: { answers: ['nonce', 'signedTransaction', 'txHash'], sameHash: true, nonce: 1 }, signs: 1, sends: 0 },
-  approveSendAhead: { outcome: APPROVAL_HOLD, signs: 0, sends: 0 }, broadcast: { outcome: { status: 'accepted', sameHash: true, applied: true }, signs: 0, sends: 1 } };
+  signCreate: { outcome: { answers: ['nonce', 'signedTransaction', 'txHash'], sameHash: true, nonce: 1, recordedCreate: true }, signs: 1, sends: 0 },
+  approveSendAhead: { outcome: { ...APPROVAL_HOLD, createBytes: true }, signs: 0, sends: 0 }, broadcast: { outcome: { status: 'accepted', sameHash: true, applied: true }, signs: 0, sends: 1 } };
+// Every group's children start with the client admitted, so a world that crosses the client's purchase gate (the evidence and
+// wallet worlds compose the node wallet) is never measured under the client's hold, and a new world cannot be left out.
 const ADMITTED_CLIENT = 'testnet-tp1:true';
 // What each entry's valid call answers with the guard on, and the signatures and sends it made.
 const ADMITTED = {
@@ -116,7 +117,7 @@ const paymentAsks = (entries, admitted) => Object.fromEntries(entries.map((entry
 const COPIED_BINDING = { boundary: { name: 'WireError', code: 'tp1_binding_required' }, key: { name: 'SellerKeyError', code: 'seller_key_role_refused' },
   authority: { name: 'OperationError', code: 'authority_unbound' } };
 
-const groupChild = (group, guard, clientAdmission = CLIENT_CROSSING_GROUPS.includes(group)) => runProbe('admittedGroup', { guard, args: [group], clientAdmission });
+const groupChild = (group, guard, clientAdmission = true) => runProbe('admittedGroup', { guard, args: [group], clientAdmission });
 
 test('with the guard on, each seller inventory path proceeds under the approved binding', () => {
   const inventory = Object.values(GUARD_SITES).flat();
@@ -137,10 +138,8 @@ test('with the guard on, each seller inventory path proceeds under the approved 
     const admitted = groupChild(group, 'admitted'), held = groupChild(group, 'held');
     assert.deepEqual([admitted.guard, held.guard], ['admitted', 'held'], group);
     assert.deepEqual([Object.keys(admitted.entries), Object.keys(held.entries)], [entries, entries], `${group} measured every entry it owns`);
-    if (CLIENT_CROSSING_GROUPS.includes(group)) {
-      // The client stays admitted in the held child too, so the refusal there is the kit guard's and not the client's hold.
-      assert.deepEqual([admitted.clientStates, held.clientStates], [[ADMITTED_CLIENT], [ADMITTED_CLIENT]], `${group}: the client is admitted before each target`);
-    }
+    // The client stays admitted in the held child too, so the refusal there is the kit guard's and not the client's hold.
+    assert.deepEqual([admitted.clientStates, held.clientStates], [[ADMITTED_CLIENT], [ADMITTED_CLIENT]], `${group}: the client is admitted before each target`);
     for (const entry of entries) {
       assert.deepEqual(admitted.entries[entry], { refusal: null, ...ADMITTED[entry] }, `${group} › ${entry} proceeds with the guard on`);
       assert.deepEqual(held.entries[entry], { refusal: { name: 'KitOperationGuardError', code: GUARD_CODE, entry }, outcome: null, signs: 0, sends: 0 },
