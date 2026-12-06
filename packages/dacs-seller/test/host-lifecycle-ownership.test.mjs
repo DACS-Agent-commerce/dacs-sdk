@@ -47,6 +47,7 @@ import { proposalForInput } from './helpers/proposal-admission-fixture.mjs';
 import { JOB, NOW, buyer, seller } from './helpers/protocol-fixture.mjs';
 import { FIXTURE_ENDPOINT, wireBuyer } from './helpers/wire-buyer.mjs';
 import { PATHS } from './helpers/wire-routes-world.mjs';
+import { heldNodeOptions } from './helpers/kit-guard-fixture-register.mjs';
 
 const { startSellerHost, KIT_TP1_VET_MODE } = await importSpiedHost();
 const { receiptFeeCeilingsConfig } = await import('../src/dacs/seller-agent.mjs');
@@ -72,8 +73,6 @@ const adoptions = () => events.filter((event) => event.startsWith('adopt:')).map
 const closes = () => events.filter((event) => event.startsWith('close:')).map((event) => event.slice('close:'.length));
 const count = (event) => events.filter((seen) => seen === event).length;
 const before = (first, second) => events.indexOf(first) >= 0 && events.indexOf(first) < events.indexOf(second);
-// The test runner's NODE_OPTIONS without the kit-guard fixture loader: a child started with it runs with the guard off.
-const withoutGuardLoader = () => (process.env.NODE_OPTIONS ?? '').split(' ').filter((option) => option !== '' && !option.includes('kit-guard-fixture.mjs')).join(' ');
 
 /** Newest adoption first, except that every lease registration not closed yet closes just before the store. */
 function reverseWithWriterBarrier() {
@@ -440,13 +439,13 @@ test('a direct startSellerHost call in the old ready-capability form is refused 
     await assert.rejects(startSellerHost(oldForm), (error) => error.code === 'runtime_unsupported' && error.message.includes('^22.22.2 || ^24.15.0'), 'the runtime is checked before the options');
   } finally { Object.defineProperty(process, 'version', version); }
   assert.deepEqual(readdirSync(empty), []);
-  // With the guard off (no fixture loader), the guard refuses first, also on an unsupported runtime.
+  // With the guard re-held (the held preload), the guard refuses first, also on an unsupported runtime.
   const probe = spawnSync(process.execPath, ['--input-type=module', '-e', `
     Object.defineProperty(process, 'version', { value: 'v22.12.0', configurable: true });
     const { startSellerHost } = await import(${JSON.stringify(new URL('../src/host.mjs', import.meta.url).href)});
     const codes = [];
     for (const options of [{ dataDirectory: ${JSON.stringify(empty)} }, {}]) await startSellerHost(options).catch((error) => codes.push(error.code));
-    console.log(JSON.stringify(codes));`], { encoding: 'utf8', env: { ...process.env, NODE_OPTIONS: withoutGuardLoader() } });
+    console.log(JSON.stringify(codes));`], { encoding: 'utf8', env: { ...process.env, NODE_OPTIONS: heldNodeOptions() } });
   assert.equal(probe.status, 0, probe.stderr);
   assert.deepEqual(JSON.parse(probe.stdout.trim().split('\n').at(-1)), ['kit_operation_guard_off', 'kit_operation_guard_off']);
   assert.deepEqual(readdirSync(empty), []);

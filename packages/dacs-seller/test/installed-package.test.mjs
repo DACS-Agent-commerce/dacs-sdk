@@ -16,6 +16,7 @@ import { parse } from 'yaml';
 const root = fileURLToPath(new URL('../../../', import.meta.url));
 // The unshipped guard loader (K11 fixture bypass); the packed archive never carries it.
 const KIT_GUARD_FIXTURE_URL = new URL('./helpers/kit-guard-fixture.mjs', import.meta.url).href;
+const KIT_GUARD_REGISTER_URL = new URL('./helpers/kit-guard-fixture-register.mjs', import.meta.url).href;
 const HOST_CAPTURE_HOOK_URL = new URL('./helpers/host-factory-capture-hook.mjs', import.meta.url).href;
 const packageDirectory = join(root, 'packages', 'dacs-seller');
 // Entry modules that could not be imported without test hooks before the run-time port.
@@ -68,11 +69,15 @@ function preparedConsumer() {
   assert.equal(staleSetupReason(app), null, 'setup must provision these exact sources, lock and runtime');
   return app;
 }
-// NODE_OPTIONS that load the unshipped guard loader, told where the installed guard module of `app` is; the register file goes in `work`.
-function kitGuardLoaderOptions(app, work) {
-  const installedGuard = pathToFileURL(realpathSync(join(app, 'node_modules', '@kynesyslabs', 'dacs-seller', 'src', 'kit-operation-guard.mjs'))).href;
-  const registerLoader = join(work, 'register-kit-guard-fixture.mjs');
-  writeFileSync(registerLoader, `import { registerKitGuardFixture } from ${JSON.stringify(KIT_GUARD_FIXTURE_URL)};\nregisterKitGuardFixture([${JSON.stringify(installedGuard)}]);\n`);
+// NODE_OPTIONS that load the unshipped guard loader, told where the guard module of the kit installed in `app` and of each kit copy
+// in `extraKits` is, with the guard starting at `initial`: 'testnet-tp1' (admitted) or 'off' (re-held, whatever the shipped switch
+// says). The register file goes in `work`.
+function kitGuardLoaderOptions(app, work, { initial = 'testnet-tp1', extraKits = [] } = {}) {
+  const kits = [realpathSync(join(app, 'node_modules', '@kynesyslabs', 'dacs-seller')), ...extraKits];
+  const guards = kits.map((kit) => pathToFileURL(join(kit, 'src', 'kit-operation-guard.mjs')).href);
+  const registerLoader = join(work, `register-kit-guard-fixture-${initial}.mjs`);
+  writeFileSync(registerLoader, `import { registerKitGuardFixture } from ${JSON.stringify(KIT_GUARD_REGISTER_URL)};\n`
+    + `registerKitGuardFixture(${JSON.stringify(guards)}, { initial: ${JSON.stringify(initial)} });\n`);
   return `--import=${pathToFileURL(registerLoader).href}`;
 }
 
@@ -225,10 +230,13 @@ test('a packed kit installed outside the checkout imports its new modules', (t) 
 
 test('a packed kit installed outside the checkout imports the package root and exposes startSellerHost, and with the guard off start still refuses kit_operation_guard_off', (t) => {
   const app = preparedConsumer(), installed = join(app, 'node_modules', '@kynesyslabs', 'dacs-seller');
+  const work = realpathSync(mkdtempSync(join(tmpdir(), 'TEST-installed-held-')));
+  t.after(() => rmSync(work, { recursive: true, force: true }));
   const probe = `const kit = await import('@kynesyslabs/dacs-seller');
     const start = await kit.startSellerHost({}).then(() => 'started', (error) => ({ name: error.name, code: error.code }));
     console.log(JSON.stringify({ startSellerHost: typeof kit.startSellerHost, start }));`;
-  const result = spawnSync(process.execPath, ['--input-type=module', '-e', probe], { cwd: app, env: { PATH: process.env.PATH }, encoding: 'utf8', timeout: INSTALLED_RUN_TIMEOUT_MS });
+  const result = spawnSync(process.execPath, ['--input-type=module', '-e', probe], { cwd: app, env: { PATH: process.env.PATH, NODE_OPTIONS: kitGuardLoaderOptions(app, work, { initial: 'off' }) },
+    encoding: 'utf8', timeout: INSTALLED_RUN_TIMEOUT_MS });
   assert.equal(result.status, 0, result.stderr);
   assert.deepEqual(JSON.parse(result.stdout.trim().split('\n').at(-1)), { startSellerHost: 'function', start: { name: 'KitOperationGuardError', code: 'kit_operation_guard_off' } });
   // A copy of the installed package, resolving its dependencies from the consumer, with one of the host's readiness modules removed.
@@ -332,7 +340,7 @@ test('the packed host test passes with the wire buyer helper; the packed seller 
   assert.equal(manifest.peerDependencies['@kynesyslabs/dacs'], core.version);
   assert.ok(existsSync(join(root, 'dist', 'index.js')), 'the core is built (npm run build) before it is packed');
   assert.equal(manifest.exports['./PROFILE.json'], './PROFILE.json');
-  const { app, sellerPack, refused, out, loaderOptions } = packedHostRun();
+  const { app, sellerPack, refused, out, loaderOptions, heldOptions } = packedHostRun();
 
   // Exactly the shipped modules, the bin, the templates, the governing documents, the manifest, README and LICENSE.
   const packed = sellerPack.files.map((entry) => entry.path).sort();
@@ -340,7 +348,7 @@ test('the packed host test passes with the wire buyer helper; the packed seller 
   for (const file of ENTRY_MODULES) assert.ok(packed.includes(file), `${file} is shipped`);
 
   assert.ok(!existsSync(join(app,'node_modules','@kynesyslabs','dacs-seller','test')),'test files are not shipped');
-  assert.deepEqual(refused.environment, { execArgv: [], nodeOptions: null });
+  assert.deepEqual(refused.environment, { execArgv: [], nodeOptions: heldOptions });
   assert.deepEqual(refused.guardOff, { guard: 'off', start: { name: 'KitOperationGuardError', code: 'kit_operation_guard_off', entry: 'startSellerHost' } }, 'the packed host refuses to start while its guard is off');
   assert.equal(refused.imports, undefined, 'a refused start goes no further');
   assertInstalledRun(out, loaderOptions);
@@ -386,18 +394,19 @@ function packedHostRun() {
     writeFileSync(join(app, helper), readFileSync(new URL(`./helpers/${helper}`, import.meta.url)));
   }
   const { sellerPack } = JSON.parse(readFileSync(join(app, 'prepared.json'), 'utf8'));
-  // A clean child: no inherited flags, loaders, hooks or NODE_OPTIONS.
+  // Clean children: no inherited flags, loaders or hooks. The first runs under the held register preload and the second under the
+  // admitted one, each told where the installed guard module is.
   const env={PATH:process.env.PATH,TMPDIR:work,NPM_CONFIG_OFFLINE:'true',NPM_CONFIG_CACHE:join(work,'empty-npm-cache')};mkdirSync(env.NPM_CONFIG_CACHE);
   const runInstalled = (environment) => {
     const result = spawnSync(process.execPath, ['run.mjs'], { cwd: app, env: environment, encoding: 'utf8', timeout: INSTALLED_RUN_TIMEOUT_MS, maxBuffer: 8 * 1024 * 1024 });
     assert.equal(result.status, 0, `installed seller run failed\n${result.stdout}\n${result.stderr}`);
     return JSON.parse(result.stdout.trim().split('\n').at(-1));
   };
-  const refused = runInstalled(env);
-  // The same install under the unshipped loader, told where the installed guard module is.
+  const heldOptions = kitGuardLoaderOptions(app, work, { initial: 'off' });
+  const refused = runInstalled({ ...env, NODE_OPTIONS: heldOptions });
   const loaderOptions = kitGuardLoaderOptions(app, work);
   const out = runInstalled({ ...env, NODE_OPTIONS: loaderOptions });
-  packedHostResult = { app, sellerPack, refused, out, loaderOptions, env };
+  packedHostResult = { app, sellerPack, refused, out, loaderOptions, heldOptions, env };
   return packedHostResult;
 }
 
@@ -659,13 +668,14 @@ test('from the packed install under a test-only child clock near signed observed
   assert.deepEqual(pinnedClockRun(app, work, observedAt + DEPLOYMENT_EVIDENCE_MAX_AGE_MS + 1, LOADER_SCRIPT, [JSON.stringify([['installed', INSTALLED_COMPOSITION]])]),
     { installed: unverified }, 'one millisecond past its 30-day bound the deployment record refuses');
 
-  // With no hooks the shipped bin refuses at the operation guard. The copy whose rail pins are unset refuses with the same line,
-  // which it could not do had it read its rail record first. Node's warning about its experimental SQLite module is silenced
-  // so that stderr is the refusal line alone.
+  // Re-held by the held register preload, the shipped bin refuses at the operation guard. The copy whose rail pins are unset
+  // refuses with the same line, which it could not do had it read its rail record first. Node's warning about its experimental
+  // SQLite module is silenced so that stderr is the refusal line alone.
   const dataDirectory = realpathSync(mkdtempSync(join(work, 'seller-')));
+  const heldOptions = kitGuardLoaderOptions(app, work, { initial: 'off', extraKits: [join(work, 'rail-pins-unset', 'kit')] });
   const publishWith = (bin) => {
     const child = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', bin, 'listing', 'publish', '--data-dir', dataDirectory], { cwd: app, encoding: 'utf8', timeout: INSTALLED_RUN_TIMEOUT_MS,
-      env: { PATH: process.env.PATH, TMPDIR: work } });
+      env: { PATH: process.env.PATH, TMPDIR: work, NODE_OPTIONS: heldOptions } });
     return { status: child.status, stdout: child.stdout, stderr: child.stderr };
   };
   const guardOff = { status: 1, stdout: '', stderr: '{"code":"kit_operation_guard_off"}\n' };
@@ -787,7 +797,7 @@ test('the packed seller also ships node-chain-readers.mjs and the installed port
     refusals: ['wallet_session_not_finalized', 'wallet_session_not_finalized', 'wallet_session_not_finalized'], malformed: 'TypeError' });
 });
 
-test('from the packed archive with no hooks, a key opened while off yields its claim, and its returned sign refuses kit_operation_guard_off with zero cryptographic signer calls. (Round 4.) Its read-only role, given no current binding, signs nothing', { timeout: INSTALLED_TEST_TIMEOUT_MS }, (t) => {
+test('from the packed archive re-held, a key opened while off yields its claim, and its returned sign refuses kit_operation_guard_off with zero cryptographic signer calls. Its read-only role, given no current binding, signs nothing', { timeout: INSTALLED_TEST_TIMEOUT_MS }, (t) => {
   const preparedPath = process.env.DACS_SELLER_SMOKE_DIR;
   assert.ok(preparedPath, 'set DACS_SELLER_SMOKE_DIR to a directory made by npm run seller:prepare -- <dir>');
   const app = realpathSync(preparedPath);
@@ -821,9 +831,11 @@ test('from the packed archive with no hooks, a key opened while off yields its c
     const readOnly = await codeOf(() => key.readOnlyAnswerSigner({ purpose: 'discovery', binding: undefined, local: undefined }));
     key.close();
     process.stdout.write(JSON.stringify({ claim: key.claim === claim, effect, readOnly, signs, guard: KIT_OPERATION_GUARD, nodeOptions: process.env.NODE_OPTIONS ?? null }) + '\\n');`;
-  const child = spawnSync(process.execPath, ['--input-type=module', '-e', script, work], { cwd: app, env: { PATH: process.env.PATH, TMPDIR: work }, encoding: 'utf8', timeout: INSTALLED_RUN_TIMEOUT_MS, maxBuffer: 8 * 1024 * 1024 });
+  const heldOptions = kitGuardLoaderOptions(app, work, { initial: 'off' });
+  const child = spawnSync(process.execPath, ['--input-type=module', '-e', script, work], { cwd: app, env: { PATH: process.env.PATH, TMPDIR: work, NODE_OPTIONS: heldOptions }, encoding: 'utf8',
+    timeout: INSTALLED_RUN_TIMEOUT_MS, maxBuffer: 8 * 1024 * 1024 });
   assert.equal(child.status, 0, `the packed key custody run failed\n${child.stdout}\n${child.stderr}`);
-  assert.deepEqual(JSON.parse(child.stdout.trim().split('\n').at(-1)), { claim: true, effect: 'kit_operation_guard_off', readOnly: 'seller_key_role_refused', signs: 0, guard: 'off', nodeOptions: null });
+  assert.deepEqual(JSON.parse(child.stdout.trim().split('\n').at(-1)), { claim: true, effect: 'kit_operation_guard_off', readOnly: 'seller_key_role_refused', signs: 0, guard: 'off', nodeOptions: heldOptions });
 });
 
 test('importing every ./src/* path from the packed archive yields no guard bypass', { timeout: INSTALLED_TEST_TIMEOUT_MS }, (t) => {
@@ -933,7 +945,7 @@ test('in a fresh child in the seller consumer, the client entry resolved through
     const sent = await session.wallet.request({ method: 'sendTransaction', params: [{ content, signature: null, hash: '', status: '', blockNumber: null }] });
     await session.close(); owner.close();
     console.log(JSON.stringify({ factory, demosdkAtRefusal, demosdkAfterControl: demosdkModules() > 0, sent: sent.success, broadcasts: node.broadcasts.length,
-      clientEntry: clientEntry.startsWith(realpathSync('node_modules') + '/') }));`);
+      clientEntry: clientEntry.startsWith(realpathSync('node_modules') + '/') }));`, { nodeOptions: kitGuardLoaderOptions(app, work, { initial: 'off' }) });
   assert.deepEqual(answer, { factory: 'kit_operation_guard_off', demosdkAtRefusal: 0, demosdkAfterControl: true, sent: true, broadcasts: 1, clientEntry: true });
 });
 

@@ -19,6 +19,7 @@ import { isAbsolute, join, relative } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { startHttpsCliFixtureNode } from './helpers/cli-https-fixture-node.mjs';
 import { cliFixtureLoader, installedGuardUrl } from './helpers/cli-fixture-loader.mjs';
+import { admittedPurchaseHoldSource } from './helpers/cli-fixture-loader-hook.mjs';
 import { makeFixtureDeploymentRecord } from './helpers/fixture-deployment-record.mjs';
 import { FIXTURE_ENROLLMENT_KEY, FIXTURE_START_CEILINGS, childEnvironment, closeInReverse, configureSellerStart, installedBin, launchUnitStart, prepareInstalledSeller,
   preparePrepublicationSeller, prepareStartWorld, rewriteSellerStartConfig, runInstalledBin, runSellerUserChild, sellerChildMode, startFromUnit } from './helpers/installed-cli-world.mjs';
@@ -749,6 +750,16 @@ test('`rewriteSellerStartConfig` through the seller child sets the enrollment ke
   const shared = readFileSync(configPath);
   await assert.rejects(rewrite({}), { code: 'fixture_start_config_unavailable', field: 'seller.json' });
   unchanged('non-private', shared, 0o644);
+});
+
+test('the installed purchase hold is served admitted over either shipped declaration and refused for any other text', () => {
+  const admitted = "export const PURCHASE_ADMISSION = 'testnet-tp1';";
+  for (const declaration of ["export const PURCHASE_ADMISSION = 'held';", admitted]) {
+    assert.equal(admittedPurchaseHoldSource(`// fixture\n${declaration}\n`), `// fixture\n${admitted}\n`);
+  }
+  for (const source of ['', "// fixture\nexport const PURCHASE_ADMISSION = 'on';\n", `// fixture\n${admitted}\n${admitted}\n`, `// fixture\n${admitted}\nexport const PURCHASE_ADMISSION = 'held';\n`]) {
+    assert.throws(() => admittedPurchaseHoldSource(source), /TEST-cli-fixture-loader:purchase-hold-source:declaration/);
+  }
 });
 
 test('closeInReverse runs every closer once after the test, last added first, and reports a failed close instead of losing it', async () => {
