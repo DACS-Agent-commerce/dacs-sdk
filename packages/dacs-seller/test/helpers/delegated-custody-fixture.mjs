@@ -109,12 +109,14 @@ const seamedSessions = (source) => {
 // The host source with its custody passed through `testCapture`, each session store through `testStore`, its session route
 // options through `testRouteOptions` and the routes through `testRoutes`, the session routes module replaced by `sessionsUrl`, its
 // periodic admission sweep behind `testSweepBarrier`, its wire's bootstrap scopes through `testBootstrap` and its HTTP handler's
-// agent and options through `testHandlerOptions`, its command path factory through `testDelegatedCommand` and the command module
-// replaced by `commandUrl`, all read from a global the fixture sets, so one rewritten module serves every test.
+// agent and options through `testHandlerOptions`, its command path factory through `testDelegatedCommand`, its endpoint proof
+// factory through `testEndpointProof` and the command module replaced by `commandUrl`, all read from a global the fixture sets,
+// so one rewritten module serves every test.
 const seamedHost = (sessionsUrl, commandUrl) => (source) => {
   const replaced = source.replace('openDelegatedCustody(custodyOptions)', 'testCapture(openDelegatedCustody(custodyOptions))')
     .replace(`'${COMMAND_MODULE}'`, `'${commandUrl}'`)
     .replace('createDelegatedCommand({', 'testDelegatedCommand({')
+    .replace('createSellerEndpointProof({', 'testEndpointProof({')
     .replace('sellerSessionStore(custody.internals)', 'testStore(sellerSessionStore(custody.internals))')
     .replace('sellerCapabilityStore(custody.internals)', 'testCapabilities(sellerCapabilityStore(custody.internals))')
     .replace('createDelegatedSessionRoutes({', 'testRoutes({')
@@ -122,7 +124,7 @@ const seamedHost = (sessionsUrl, commandUrl) => (source) => {
     .replace('admission.sweep({ startup: false })', 'testSweepBarrier(() => admission.sweep({ startup: false }))')
     .replace('bootstrap: stages.bootstrap, signer', 'bootstrap: testBootstrap(stages.bootstrap), signer')
     .replace('createSellerHttpHandler(agent, {', 'testHandler(agent, {');
-  if (!['testCapture(', 'testStore(', 'testCapabilities(', 'testRoutes(', sessionsUrl, commandUrl, 'testDelegatedCommand(', 'testSweepBarrier(', 'testBootstrap(', 'testHandler(']
+  if (!['testCapture(', 'testStore(', 'testCapabilities(', 'testRoutes(', sessionsUrl, commandUrl, 'testDelegatedCommand(', 'testEndpointProof(', 'testSweepBarrier(', 'testBootstrap(', 'testHandler(']
     .every((seam) => replaced.includes(seam))) {
     throw new Error('TEST the host seams no longer match host.mjs');
   }
@@ -133,7 +135,8 @@ const testRoutes = (options) => globalThis[Symbol.for('TEST-host-seams')].testRo
 const testSweepBarrier = (run) => globalThis[Symbol.for('TEST-host-seams')].testSweepBarrier(run);
 const testBootstrap = (bootstrap) => globalThis[Symbol.for('TEST-host-seams')].testBootstrap(bootstrap);
 const testHandler = (agent, options) => createSellerHttpHandler(agent, globalThis[Symbol.for('TEST-host-seams')].testHandlerOptions(agent, options));
-const testDelegatedCommand = (options) => globalThis[Symbol.for('TEST-host-seams')].testDelegatedCommand(createDelegatedCommand, options);\n${replaced}`;
+const testDelegatedCommand = (options) => globalThis[Symbol.for('TEST-host-seams')].testDelegatedCommand(createDelegatedCommand, options);
+const testEndpointProof = (options) => globalThis[Symbol.for('TEST-host-seams')].testEndpointProof(createSellerEndpointProof, options);\n${replaced}`;
 };
 
 /**
@@ -144,7 +147,8 @@ const testDelegatedCommand = (options) => globalThis[Symbol.for('TEST-host-seams
  * return a replacement the host uses instead, and `wrap.verify(verify, ...args)` runs in place of the routes' delegation verifier
  * call. `wrap.bootstrap(scopes)` may return the bootstrap scopes the host's wire uses instead, and `wrap.handlerOptions(agent,
  * options)` the options its HTTP handler is built with. `wrap.delegatedCommand(create, options)` makes the command path in place of
- * `create(options)`, and `wrap.commandSource(source)` rewrites the command module's source. `holdSweep()`
+ * `create(options)`, `wrap.endpointProof(create, options)` the endpoint proof in place of `create(options)`, and
+ * `wrap.commandSource(source)` rewrites the command module's source. `holdSweep()`
  * makes the next periodic admission sweep wait until the returned release is called, and `heldSweeps()` counts the sweeps that waited.
  * `fixture` is the commitment fixture the host's capabilities come from.
  */
@@ -165,6 +169,7 @@ export async function delegatedHostWorld(t, wrap = {}) {
     testBootstrap: (scopes) => wrap.bootstrap?.(scopes) ?? scopes,
     testHandlerOptions: (agent, handlerOptions) => wrap.handlerOptions?.(agent, handlerOptions) ?? handlerOptions,
     testDelegatedCommand: (create, commandOptions) => (wrap.delegatedCommand === undefined ? create(commandOptions) : wrap.delegatedCommand(create, commandOptions)),
+    testEndpointProof: (create, proofOptions) => (wrap.endpointProof === undefined ? create(proofOptions) : wrap.endpointProof(create, proofOptions)),
     testSweepBarrier: (run) => { if (barrier === null) return run(); heldSweeps++; return barrier.then(run); } };
   t.after(() => { delete globalThis[SEAMS]; });
   const hostUrl = new URL('../../src/host.mjs', import.meta.url);
