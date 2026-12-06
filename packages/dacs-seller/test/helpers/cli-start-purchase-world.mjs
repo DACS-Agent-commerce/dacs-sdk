@@ -184,7 +184,7 @@ function transferReads(node) {
 // on the node; `commit(jobId)` sends the commit request with that CREATE; `pay(jobId)` includes one transfer for the job and
 // sends the payment request. `admit` and `agree` resolve the job's state `{ jobId, context, agreement, agreementHash, ... }`, the
 // others the host's answer `{ status, body }`; a refused challenge, context request or proposal rejects.
-async function buyerDriver(world, started) {
+export async function buyerDriver(world, started) {
   const { host, walletSession } = started, clock = () => T0, jobs = new Map();
   let sequence = 0, agreements = 0;
   const http = await hostBuyer(host, world.listing, { buyer, seller: world.signer, clock });
