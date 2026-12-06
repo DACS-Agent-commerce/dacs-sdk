@@ -329,13 +329,25 @@ test('a matching live Listing admits a testnet buyer when the port\'s own revoca
   const world = await startChildWorld(t), child = runStartChild(world);
   await child.host();
   const admitted = await contextOutcome(world, child, CHILD_JOBS[0]);
-  assert.deepEqual({ status: admitted.status, surfaces: admitted.surfaces, readbacks: admitted.readbacks }, { status: 'admitted', surfaces: [missAnswer()], readbacks: 1 });
+  // Two Listing reads: the buyer admission's own, then the seller policy's read before it holds its Vet write.
+  assert.deepEqual({ status: admitted.status, surfaces: admitted.surfaces, readbacks: admitted.readbacks }, { status: 'admitted', surfaces: [missAnswer()], readbacks: 2 });
   assert.deepEqual(admitted.admissions.map(({ testnetListingAdmission: { endpoint, listingCanonical } }) => ({ endpoint, listingCanonical })),
     [{ endpoint: world.https.endpoint, listingCanonical: canonicalize(world.listing) }], 'one admission record for the node and the exact Listing');
   // Without the node's signed enrollment proof the same buyer's next job is refused at its challenge.
   world.https.answer = ({ message }) => (message === 'getParticipantEnrollmentProof' ? nodeAnswer({ result: 500, response: 'TEST no enrollment proof' }) : undefined);
   assert.equal((await (await child.buyer()).challenge(CHILD_JOBS[1])).status, 503);
   await stopChild(child);
+});
+
+test('a buyer admission reads the Listing exactly once; the default policy adds one read of its own before its write and manual approval adds none (through the bin)', CHILD_TEST, async (t) => {
+  const readsFor = async (config) => {
+    const world = await startChildWorld(t, { config }), child = runStartChild(world);
+    await child.host();
+    const { readbacks } = await contextOutcome(world, child, CHILD_JOBS[0]);
+    await stopChild(child);
+    return readbacks;
+  };
+  assert.deepEqual({ manual: await readsFor((config) => ({ ...config, sellerApproval: { mode: 'manual' } })), policy: await readsFor((config) => config) }, { manual: 1, policy: 2 });
 });
 
 test('start passes no production `trustedFinality` and no fixture trust wiring, and on a production chain identity the wrapper is the readers\' own admission: an ordinary missing marker refuses 503 and a core-verified present revoked marker refuses 409, both with zero `getStorageProof` and `getFinalizedHead` RPCs (through the bin)', CHILD_TEST, async (t) => {
