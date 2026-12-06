@@ -114,6 +114,8 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
   'src/dacs/seller-delegated-sessions.mjs': { effect: {}, pure: ['createDelegatedSessionRoutes'] },
   // The command mount is built inside the guarded HTTP handler, from the handler's own wire, agent and routes.
   'src/dacs/seller-delegated-commands.mjs': { effect: {}, pure: ['createDelegatedCommands'] },
+  // Building the delegated command reads and signs nothing; it runs inside the guarded HTTP handler.
+  'src/dacs/seller-delegated-command.mjs': { effect: {}, pure: ['createDelegatedCommand'] },
   // Building the proof signs nothing; its returned signer reaches the custody handle's guarded signature.
   'src/dacs/seller-endpoint-proof.mjs': { effect: {}, pure: ['createSellerEndpointProof'] },
   // Building the context command rows reads nothing; their handlers run the Base context routes through the command mount.
@@ -339,6 +341,12 @@ export const RETURNED_CLASSIFICATION = Object.freeze({
     'readIdentityPresentation', 'requireDelegatedCapability'] },
   // The command mount runs a dispatched command on the handler's own Base routes, which reach the same guarded entries as the handler.
   'src/dacs/seller-delegated-commands.mjs#createDelegatedCommands': { role: [], effect: { serve: ['effectBoundary', 'issue', 'reserveCoordinated'] }, pure: ['admitDelegatedBasePath'] },
+  // `command` signs the internal request through the endpoint proof's guarded signer, then dispatches it to its Base route; each read
+  // handler runs its Base route once through the mount's runner, which reaches the guarded entries a direct request reaches.
+  'src/dacs/seller-delegated-command.mjs#createDelegatedCommand': { role: [],
+    effect: { command: ['sellerDelegatedKey.sign', 'effectBoundary', 'reserveCoordinated'],
+      'handlers./dacs/v1/agreements/state': ['effectBoundary', 'reserveCoordinated'], 'handlers./dacs/v1/bundles/buyer-copy': ['effectBoundary', 'reserveCoordinated'] },
+    pure: [] },
   // `current` reads the host's discovery document, which the seller key's closed discovery role signs; `signEnvelope` signs through
   // the custody handle's guarded signer.
   'src/dacs/seller-endpoint-proof.mjs#createSellerEndpointProof': { role: ['current'], effect: { signEnvelope: ['sellerDelegatedKey.sign'] }, pure: [] },
