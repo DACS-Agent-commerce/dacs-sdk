@@ -13,6 +13,7 @@ import { createPublicKey, verify } from 'node:crypto';
 import { closeSync, existsSync, fsyncSync, openSync, readFileSync, renameSync, writeSync } from 'node:fs';
 import { createServer } from 'node:https';
 import { dirname, join } from 'node:path';
+import { setTimeout } from 'node:timers/promises';
 import { canonicalize, contentHash, fixedPriceAgreementLogicalAddress, logicalToStorageProgramName, sha256Hex } from '@kynesyslabs/dacs';
 import { TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/wire';
 import { signResponse, successEnvelope, testOnlyNodeKey, unsignedResponse } from './enrollment-signing.mjs';
@@ -204,13 +205,19 @@ export async function startHttpsCliFixtureNode({ directory, stateFile, genesisHa
   // The block of an applied transaction is its place in the order the node applied them, from one; 0 when it is not applied.
   const blockNumberOf = (hash) => [...node.applied.keys()].indexOf(hash) + 1;
   const blockHash = (number) => (number === 1 ? BLOCK_ONE_HASH : sha256Hex(`TEST https fixture block ${number}`));
+  // The whole second a transaction's block is stamped with. A held transaction's is the second its timestamp falls in. A broadcast
+  // transaction's block closes at the first whole second at or after its timestamp, and the node answers the broadcast only then
+  // (answer), so a block time never precedes a reading its own transaction's timestamp came from, and no clock that signed the
+  // transaction and has run since the answer reads a time before it.
+  const closedSecond = new Map();
+  const secondOf = (tx) => closedSecond.get(tx.hash) ?? Math.floor(tx.content.timestamp / 1000);
   // Block `number` holds the transaction applied in that place (block one, on a chain with none, holds nothing). Its time is the
   // latest of its own and every earlier transaction's, so block times never go back.
   const block = (number) => {
     const included = [...node.applied.values()].slice(0, number);
-    const latest = Math.max(T0, ...included.map((tx) => tx.content.timestamp));
+    const latest = Math.max(Math.floor(T0 / 1000), ...included.map(secondOf));
     return { number, status: 'confirmed', hash: blockHash(number),
-      content: { previousHash: number === 1 ? APPROVED_CHAIN : blockHash(number - 1), timestamp: Math.floor(latest / 1000),
+      content: { previousHash: number === 1 ? APPROVED_CHAIN : blockHash(number - 1), timestamp: latest,
         ordered_transactions: included.slice(number - 1).map((tx) => tx.hash) },
       validation_data: { chainIdentity: APPROVED_CHAIN } };
   };
@@ -273,6 +280,11 @@ export async function startHttpsCliFixtureNode({ directory, stateFile, genesisHa
     writeRecords.push({ txHash: transaction?.hash ?? null, logicalAddress: transaction?.content?.data?.[1]?.metadata?.logicalAddress ?? null,
       signedTransaction: JSON.stringify(transaction) });
     const applied = await scripted();
+    if (node.applied.has(transaction?.hash) && Number.isSafeInteger(transaction.content?.timestamp)) {
+      const stamp = transaction.content.timestamp, second = Math.ceil(stamp / 1000);
+      closedSecond.set(transaction.hash, second);
+      await setTimeout(second * 1000 - stamp);
+    }
     const action = cut;
     cut = null;
     await action?.();
