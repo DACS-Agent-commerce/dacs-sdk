@@ -1,0 +1,296 @@
+// Unshipped test world for purchases through `dacs-seller start`'s capability factory: a data directory `init` made with the
+// fixture mnemonic, its seller.json complete for start, the seller's adopted stage 5 on the CLI fixture node, and a buyer that
+// drives jobs over loopback HTTP to a host startSellerHost runs with the real createSellerCapabilityFactory.
+//
+// Each stand-in is here because the real piece cannot run against the scripted node:
+// - The Listing carries its deliverable's size and is signed for the scripted node's clock (T0). `listing publish` signs neither:
+//   its terms have no expectedSizeBytes, which the seller agent requires before it answers a proposal, and its clock is the wall
+//   clock, while the scripted node's blocks are at T0. So stage 5 is adopted from a CREATE this world signs with the fixture key.
+// - The buyer's Agreement CREATE is signed here with the buyer's key and served by the fixture node; `node.serve` signs with the
+//   seller's key, and the seller's Agreement reader requires the buyer as writer.
+// - The buyer's transfer is answered by this world's node reads; the scripted node holds no transfer of its own.
+// - The Listing-revocation answer (cli-start-factory-stand-ins.mjs): the scripted node cannot prove a marker absent.
+import { mkdtempSync, readFileSync, realpathSync, rmSync, chmodSync } from 'node:fs';
+import { createServer } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { canonicalize, contentHash, createFixedPriceAgreementSignatureContribution, createFixedPriceAgreementSigningPlan, deriveFixedPriceAgreement, ed25519Sign,
+  finalityCommitmentAddress, finalizeFixedPriceAgreementContributions, listingAddress, logicalToStorageProgramName, privateKeyFromSeed, sha256Hex } from '@kynesyslabs/dacs';
+import { DACS_SELLER_HTTP_PATHS as PATHS, TP1_APPROVED_IDENTITY_RECORD as RECORD } from '@kynesyslabs/dacs/wire';
+import { ENDPOINT, FIXTURE_MNEMONIC, T0, jsonResponse, ok, setPurchaseAdmission, spyTransactionSignatures } from './seller-node-wallet-world.mjs';
+import { shippedEvidenceReader } from './shipped-build-evidence.mjs';
+import { sessionBuilds, standInFor, walletSessionCalls } from './cli-start-factory-stand-ins.mjs';
+
+const { demosNetworkBindingId } = await import('@kynesyslabs/dacs-client/node-wallet');
+const { buyer } = await import('./protocol-fixture.mjs');
+const { agreementCreateProjection } = await import('./agreement-create-projection.mjs');
+const { hostBuyer } = await import('./host-context-client.mjs');
+const { wireBuyer } = await import('./wire-buyer.mjs');
+const { railSteward } = await import('./rail-authority-fixture.mjs');
+const { startCliFixtureNode } = await import('./cli-fixture-node.mjs');
+const { answerEnrollmentProofs, FIXTURE_RECEIPT_FEE_CEILINGS, serveStorageProgram, TEST_ENROLLMENT_KEY } = await import('./cli-start-world.mjs');
+const { fixtureIdentity } = await import('./listing-publish-command-world.mjs');
+const { LISTING_ID, adoptedStageFields, completeConfig, sink, writeConfig } = await import('./listing-publish-world.mjs');
+const { parsePolicyLedger } = await import('../../src/devnet-demo/operator-approval.mjs');
+const { parseSellerConfig, SELLER_APPROVAL_LEDGER_FILE } = await import('../../src/cli/config.mjs');
+const { runInit } = await import('../../src/cli/init.mjs');
+const { deriveWalletIdentity } = await import('../../src/cli/node-identity.mjs');
+const { publishListingStage } = await import('../../src/cli/listing-publication-record.mjs');
+const { createSellerCapabilityFactory } = await import('../../src/cli/seller-composition.mjs');
+const { createSellerEnrollmentSource } = await import('../../src/cli/seller-enrollment-source.mjs');
+const { loadServiceProducer } = await import('../../src/cli/service-producer.mjs');
+const { attachIdentityPresentation, attachListingSignature, buildListingDraft, buildUnsignedIdentityBundle, listingSigningMessage } = await import('../../src/dacs/listing.mjs');
+const { NATIVE_PAYMENT_EVIDENCE } = await import('../../src/dacs/native-payment-evidence-consumer.mjs');
+const { contributionVerifier } = await import('../../src/dacs/purchase-protocol.mjs');
+const { buildStorageProgramCreatePayload, deriveStorageAddress } = await import('../../src/dacs/wallet-transactions.mjs');
+const { startSellerHost } = await import('../../src/host.mjs');
+
+const LISTING_LEAD_MS = 60_000;
+const LISTING_LIFETIME_MS = 7 * 24 * 3600_000;
+const PRESENTATION_LEAD_MS = 1000;
+const ED25519_SEED_BYTES = 32;
+// Generated job ids: this stem and a six-digit sequence, a canonical job id.
+const JOB_STEM = '01J8N4YV7YVYQ4DB7M8T';
+// The buyer's Agreement CREATEs and transfers are each included in their own block, numbered from these on, apart from the
+// fixture node's served records (block 7) and the identity blocks the port reads.
+const FIRST_AGREEMENT_BLOCK = 30;
+const FIRST_PAYMENT_BLOCK = 60;
+const TRANSFER_READS = new Set(['getTransactionStatus', 'getTxByHash']);
+// The seller's own connection as its Listing CREATE records it; a reader compares only the network, chain identity and pin version.
+const LISTING_BINDING = Object.freeze({ network: RECORD.network, chainIdentity: RECORD.chainIdentity, pinVersion: RECORD.pinVersion,
+  endpoint: 'https://seller-node.example.invalid/', transportAuthority: 'dacs-seller-tp1-node' });
+// The binding members a buyer's own Agreement CREATE carries: the seller's chain tuple with the buyer's endpoint and authority.
+const BINDING_CORE_KEYS = ['source', 'bindingVersion', 'network', 'chainIdentity', 'pinVersion'];
+const BUYER_CONNECTION = Object.freeze({ endpoint: 'https://buyer-node.test.invalid/', transportAuthority: 'TEST-buyer' });
+
+/** A loopback port that was free a moment ago: seller.json takes no port 0. */
+export const freePort = () => new Promise((resolve, reject) => {
+  const server = createServer().once('error', reject).listen(0, '127.0.0.1', () => {
+    const { port } = server.address();
+    server.close(() => resolve(port));
+  });
+});
+
+const signHash = (signer, tx) => {
+  tx.hash = sha256Hex(JSON.stringify(tx.content));
+  tx.signature = { type: 'ed25519', data: `0x${signer.signBytes(Buffer.from(tx.hash)).toString('hex')}` };
+};
+
+// The fixture mnemonic's key as a test signer `{ claim, address, signBytes }`, derived by the kit's own derivation.
+async function fixtureSigner() {
+  const identity = await deriveWalletIdentity(FIXTURE_MNEMONIC);
+  const privateKey = privateKeyFromSeed(Uint8Array.from(identity.privateKey.subarray(0, ED25519_SEED_BYTES)));
+  identity.privateKey.fill(0);
+  return { claim: identity.claim, address: identity.address, signBytes: (bytes) => Buffer.from(ed25519Sign(bytes, privateKey)) };
+}
+
+// The seller's signed Listing for seller.json's terms, valid around T0 and sized for the report `produce` makes.
+function purchaseListing(config, signer, produce) {
+  const unsigned = buildUnsignedIdentityBundle({ address: signer.address, presentedAt: T0 - PRESENTATION_LEAD_MS, sessionSeed: `dacs-seller-listing:${LISTING_ID}:1` });
+  const identityBundle = attachIdentityPresentation(unsigned, signer.signBytes(Buffer.from(unsigned.message)).toString('base64url'));
+  const terms = { ...config.listing, identityBundle, publicEndpoint: config.publicOrigin, listingVersion: 1, notBefore: T0 - LISTING_LEAD_MS, notAfter: T0 + LISTING_LIFETIME_MS };
+  const unsized = buildListingDraft(terms);
+  const listingRef = { listingId: unsized.listingId, version: unsized.listingVersion, contentHash: contentHash(unsized) };
+  const sample = produce({ agreement: { jobId: '0'.repeat(26), listingRef }, listing: unsized, settlementId: `demos:${'0'.repeat(64)}` });
+  const draft = buildListingDraft({ ...terms, expectedSizeBytes: Buffer.byteLength(canonicalize(sample)) });
+  return attachListingSignature(draft, signer.signBytes(Buffer.from(listingSigningMessage(draft))).toString('base64url'));
+}
+
+// Puts `listing`'s CREATE, signed by `signer`, on `node` as a TP-1 node holds it once confirmed in block 1. Returns the live
+// count `{ reads }` of the node's answers to the Listing program's read.
+function publishListing(node, listing, signer) {
+  const logicalAddress = listingAddress(signer.claim, listing.listingId, listing.listingVersion), programName = logicalToStorageProgramName(logicalAddress);
+  const storageAddress = deriveStorageAddress(signer.address, programName, 1);
+  const tx = buildStorageProgramCreatePayload({ from: signer.address, storageAddress, programName, logicalAddress, signedListing: listing, nonce: 1, timestamp: T0 });
+  Object.assign(tx.content, { from_ed25519_address: signer.address, network: RECORD.network, chainIdentity: RECORD.chainIdentity });
+  tx.content.data[1].metadata = { logicalAddress, artifactKind: 'Listing', contentHash: contentHash(listing), envelopeHash: sha256Hex(canonicalize(listing)), networkBinding: { ...LISTING_BINDING } };
+  signHash(signer, tx);
+  node.applied.set(tx.hash, { ...structuredClone(tx), status: 'confirmed', blockNumber: 1 });
+  serveStorageProgram(node, { success: true, storageAddress, owner: signer.address, programName, data: structuredClone(listing),
+    metadata: structuredClone(tx.content.data[1].metadata), createdByTx: tx.hash, interactionTxs: [tx.hash] });
+  const programReads = { reads: 0 }, answerOthers = node.intercept;
+  node.intercept = (row) => {
+    if (row.body === null && new URL(row.url).pathname === `/storage-program/${storageAddress}`) programReads.reads += 1;
+    return answerOthers(row);
+  };
+  return programReads;
+}
+
+// The buyer's own transport binding for a purchase on `sellerBinding`'s chain: the same tuple, the buyer's endpoint and authority.
+function buyerBindingFor(sellerBinding) {
+  const pinned = { ...Object.fromEntries(BINDING_CORE_KEYS.map((key) => [key, sellerBinding[key]])), ...BUYER_CONNECTION };
+  return { ...pinned, bindingId: demosNetworkBindingId(pinned) };
+}
+
+// The buyer-signed Agreement CREATE of `agreement` on `binding`, included in block `blockNumber`, as the fixture node serves it.
+function agreementRecord(agreement, binding, blockNumber) {
+  const projection = agreementCreateProjection(agreement);
+  Object.assign(projection.content, { network: binding.network, chainIdentity: binding.chainIdentity, timestamp: T0 });
+  projection.content.data[1].metadata.networkBinding = structuredClone(binding);
+  signHash(buyer, projection);
+  const { storageAddress, programName, metadata } = projection.content.data[1];
+  return { projection, tx: { ...structuredClone(projection), status: 'confirmed', blockNumber }, state: { rows: [{ programName, storageAddress }] },
+    native: { success: true, storageAddress, owner: buyer.address, programName, data: structuredClone(agreement), metadata: structuredClone(metadata), createdByTx: projection.hash,
+      interactionTxs: [projection.hash] },
+    block: { number: blockNumber, status: 'confirmed', hash: sha256Hex(`TEST agreement block ${blockNumber}`), content: { timestamp: T0 / 1000, ordered_transactions: [projection.hash] },
+      validation_data: { simulated: true } } };
+}
+
+// The buyer's transfers, each answered on `node` by its hash and its own block. `include` resolves the transfer's hash.
+function transferReads(node) {
+  const transfers = new Map(), blocks = new Map(), answerOthers = node.intercept;
+  const answer = (row) => {
+    const { message, data } = row.body?.params?.[0] ?? {};
+    if (message === 'getBlockByNumber' && blocks.has(data?.blockNumber)) {
+      const block = blocks.get(data.blockNumber);
+      return jsonResponse(ok({ number: block.number, status: 'confirmed', hash: sha256Hex(`TEST-payment-block:${block.number}`),
+        content: { timestamp: block.includedAt / 1000, previousHash: 'b'.repeat(64), ordered_transactions: [block.txHash] }, validation_data: { simulated: true } }));
+    }
+    const transfer = TRANSFER_READS.has(message) ? transfers.get(data?.hash) : undefined;
+    if (!transfer) return undefined;
+    return jsonResponse(ok(message === 'getTransactionStatus' ? { state: 'included', blockNumber: transfer.blockNumber } : structuredClone(transfer)));
+  };
+  node.intercept = async (row) => answer(row) ?? answerOthers(row);
+  const include = ({ payee, amountOs, includedAt }) => {
+    const blockNumber = FIRST_PAYMENT_BLOCK + blocks.size;
+    const content = { type: 'native', from: buyer.address, from_ed25519_address: buyer.address, to: payee, amount: amountOs,
+      data: ['native', { nativeOperation: 'send', args: [payee, amountOs] }], nonce: transfers.size + 1, timestamp: includedAt };
+    const txHash = sha256Hex(JSON.stringify(content));
+    transfers.set(txHash, { hash: txHash, content, signature: { type: 'ed25519', data: 'TEST-buyer-transfer' }, status: 'confirmed', blockNumber });
+    blocks.set(blockNumber, { number: blockNumber, includedAt, txHash });
+    return txHash;
+  };
+  return { include };
+}
+
+// The buyer's jobs on `started` (a host the world started). `newJobId()` makes a canonical job id; `admit(jobId)` sends the
+// challenge and the context request; `agree(jobId)` admits, proposes, finalizes the Agreement and serves its buyer-signed CREATE
+// on the node; `commit(jobId)` sends the commit request with that CREATE; `pay(jobId)` includes one transfer for the job and
+// sends the payment request. `admit` and `agree` resolve the job's state `{ jobId, context, agreement, agreementHash, ... }`, the
+// others the host's answer `{ status, body }`; a refused challenge, context request or proposal rejects.
+async function buyerDriver(world, started) {
+  const { host, walletSession } = started, clock = () => T0, jobs = new Map();
+  let sequence = 0, agreements = 0;
+  const http = await hostBuyer(host, world.listing, { buyer, seller: world.signer, clock });
+  const evidence = new Map();
+  const wire = await wireBuyer({ buyer: { claim: buyer.claim, sign: buyer.signBytes }, seller: { claim: world.signer.claim, sign: world.signer.signBytes }, listingPin: host.listingPin,
+    clock, publicEndpoint: world.listing.seller.publicEndpoint, readCommitmentReceipt: walletSession.readCommitmentReceipt,
+    evidenceFor: async (path, jobId) => (path === PATHS.payments ? evidence.get(jobId) : {}) });
+  const send = async (path, job, body) => {
+    const answer = await http.post(path, await wire.signRequest(path, body, { jobId: job.jobId, agreementHash: job.agreementHash }));
+    return { status: answer.status, body: answer.body };
+  };
+  const refused = (step, answer) => new Error(`TEST the ${step} was refused: ${answer.status} ${answer.text ?? JSON.stringify(answer.body)}`);
+  const jobOf = (jobId) => {
+    if (!jobs.has(jobId)) jobs.set(jobId, { jobId });
+    return jobs.get(jobId);
+  };
+  const newJobId = () => `${JOB_STEM}${String(++sequence).padStart(6, '0')}`;
+  async function admit(jobId = newJobId()) {
+    const job = jobOf(jobId), issued = await http.challenge(jobId);
+    if (issued.status !== 200) throw refused('challenge', issued);
+    const context = await http.context(jobId, issued.body.sessionNonce);
+    if (context.status !== 200) throw refused('context request', context);
+    job.context = context.body.value;
+    return job;
+  }
+  async function agree(jobId) {
+    const job = await admit(jobId), { input, scope } = job.context;
+    const plan = createFixedPriceAgreementSigningPlan(deriveFixedPriceAgreement(input));
+    const buyerContribution = await createFixedPriceAgreementSignatureContribution(plan, 'buyer', { party: buyer.claim, algorithm: 'ed25519', sign: buyer.signBytes });
+    const material = { proposalVersion: '1', plan, buyerContribution }, proposal = { ...material, proposalHash: sha256Hex(canonicalize(material)) };
+    Object.assign(job, { agreementHash: plan.agreementHash, amountOs: scope.price.amountOs });
+    const transportIdentity = { jobId: job.jobId, planHash: plan.planHash, agreementHash: plan.agreementHash, buyer: buyer.claim, seller: world.signer.claim, proposalHash: proposal.proposalHash };
+    const proposed = await send(PATHS.proposals, job, { proposal, buyerIdentityBundle: input.buyer.identityBundle, transportIdentity });
+    if (proposed.body.disposition !== 'complete') throw refused('proposal', proposed);
+    job.agreement = await finalizeFixedPriceAgreementContributions(plan, [buyerContribution, proposed.body.contribution], contributionVerifier);
+    const record = agreementRecord(job.agreement, buyerBindingFor(started.binding), FIRST_AGREEMENT_BLOCK + agreements++);
+    world.node.serveRecord(record);
+    job.signedProjection = record.projection;
+    return job;
+  }
+  const commit = (jobId) => send(PATHS.commitments, jobOf(jobId), { jobId, signedProjection: jobOf(jobId).signedProjection });
+  // The commitment a payment request carries: the record and receipt the port reads back, and the CREATE that wrote them.
+  async function commitmentEvidence(job) {
+    const logicalAddress = finalityCommitmentAddress(job.jobId);
+    const read = await walletSession.artifactAnchor.readRetained({ logicalAddress, artifactKind: 'FinalityCommitmentRecord' });
+    if (read.status !== 'present') throw new Error(`TEST the commitment of ${job.jobId} does not read back: ${read.status}`);
+    const created = world.node.broadcasts.find((tx) => tx.content?.data?.[1]?.metadata?.logicalAddress === logicalAddress);
+    const anchorTxRef = { kind: 'demos', txHash: created.hash, blockNumber: Number(read.receipt.blockRef.height) };
+    evidence.set(job.jobId, { commitment: Buffer.from(JSON.stringify({ record: read.artifact, nativeAddress: read.receipt.nativeAddress, anchorTxRef, anchorReceipt: read.receipt })),
+      agreement: Buffer.from(JSON.stringify(job.agreement)), signedListing: Buffer.from(JSON.stringify(world.listing)) });
+    return read.receipt.blockRef.timestamp;
+  }
+  async function pay(jobId) {
+    const job = jobOf(jobId), [payout] = job.agreement.terms.payoutBindings;
+    const finalizedAt = await commitmentEvidence(job);
+    job.txHash = world.transfers.include({ payee: payout.payeeAddress, amountOs: job.amountOs, includedAt: Math.max(T0, Math.ceil(finalizedAt / 1000) * 1000) });
+    return send(PATHS.payments, job, { jobId, txHash: job.txHash, payerPayingKey: buyer.claim, nativePaymentEvidence: NATIVE_PAYMENT_EVIDENCE });
+  }
+  return { admit, agree, commit, pay, newJobId };
+}
+
+/**
+ * The purchase world. Resolves `{ dataDirectory, config, node, signer, listing, stage5, listingProgram, signatures, manual, transfers,
+ * ledger(), start() }`:
+ * - `config` is the seller.json written, `options.config(config)` changing it first; `node` the CLI fixture node, answering the
+ *   enrollment proofs and the buyer's transfers; `signer` the seller key as a test signer; `listing` the adopted Listing and
+ *   `stage5` its stored stage-5 record; `listingProgram.reads` counts the node's answers to the Listing program's read;
+ * - `signatures` the nonce of each transaction a wallet built after the world signed (spyTransactionSignatures);
+ * - `manual` the factory's authorizeManual control: `asked` lists every request shown, and `answer(shown)` (true by default; a
+ *   test may replace it) gives the answer, a promise of one included;
+ * - `ledger()` resolves `{ rows, lines }`: the approval ledger's policy rows (parsePolicyLedger) and its raw lines, parsed;
+ * - `start({ beforeBuild, afterFactory })` starts a host over the data directory with the real factory at T0, the revocation
+ *   stand-in applied (`beforeBuild` as standInFor takes it) and `afterFactory(result)` called on the factory's result before
+ *   the host takes it. It resolves `{ host, walletSession, buyerAccess, approve, binding, buyer, close() }`: the host, the
+ *   factory's port and buyer access, the approval cell the port was given, the finalized seller transport binding, and the
+ *   buyer driver. The host is closed after the test when `close()` was not called.
+ * The test file registers installFactoryStandIns() before this module loads.
+ */
+export async function purchaseWorld(t, { config: change = (config) => config } = {}) {
+  setPurchaseAdmission('testnet-tp1');
+  t.after(() => setPurchaseAdmission('held'));
+  const parent = realpathSync(mkdtempSync(join(tmpdir(), 'TEST-start-purchase-')));
+  chmodSync(parent, 0o700);
+  t.after(() => rmSync(parent, { recursive: true, force: true }));
+  const dataDirectory = join(parent, 'seller');
+  await runInit({ dataDirectory, identity: fixtureIdentity, stdout: sink() });
+  const initial = completeConfig(dataDirectory);
+  const config = change({ ...initial, enrollmentAttestationKey: TEST_ENROLLMENT_KEY.trustedNode.publicKey, receiptFeeCeilings: { ...FIXTURE_RECEIPT_FEE_CEILINGS },
+    listener: { ...initial.listener, port: await freePort() } });
+  writeConfig(dataDirectory, config);
+  const { node } = startCliFixtureNode(t);
+  const signer = await fixtureSigner();
+  const listing = purchaseListing(config, signer, await loadServiceProducer(config.service, signer.claim));
+  const listingProgram = publishListing(node, listing, signer);
+  const stage5 = await publishListingStage(dataDirectory, LISTING_ID, 5, await adoptedStageFields(node, listing));
+  answerEnrollmentProofs(node);
+  const world = { dataDirectory, config, node, signer, listing, stage5, listingProgram, transfers: transferReads(node), signatures: await spyTransactionSignatures(t.mock),
+    manual: { asked: [], answer: () => true } };
+  const authorizeManual = (shown) => { world.manual.asked.push(shown); return world.manual.answer(shown); };
+  world.ledger = () => {
+    const text = readFileSync(join(dataDirectory, SELLER_APPROVAL_LEDGER_FILE), 'utf8');
+    return { rows: parsePolicyLedger(text).rows, lines: text.split('\n').filter(Boolean).map((line) => JSON.parse(line)) };
+  };
+  world.start = async ({ beforeBuild = null, afterFactory = () => {} } = {}) => {
+    standInFor(t, dataDirectory, { beforeBuild });
+    const build = createSellerCapabilityFactory(parseSellerConfig(Buffer.from(JSON.stringify(config))), { identity: fixtureIdentity, authorizeManual, now: () => T0,
+      railAuthority: railSteward().railAuthority(), readDeploymentEvidence: shippedEvidenceReader({ endpoint: ENDPOINT, clock: { now: () => T0 } }),
+      enrollmentSourceFactory: createSellerEnrollmentSource, fetchImpl: node.fetch });
+    let result = null;
+    const host = await startSellerHost({ dataDirectory, buildCapabilities: async (lease) => {
+      result = await build(lease);
+      afterFactory(result);
+      return result;
+    } });
+    let closing = null;
+    const close = () => (closing ??= host.close());
+    t.after(close);
+    const { args: [inputs] } = sessionBuilds.findLast((call) => call.args[0].walletSession === result.walletSession);
+    const { args: [walletOptions] } = walletSessionCalls().find((call) => call.result === result.walletSession);
+    const started = { host, walletSession: result.walletSession, buyerAccess: result.buyerAccess, approve: walletOptions.approve, binding: inputs.session.transport.transportBinding, close };
+    started.buyer = await buyerDriver(world, started);
+    return started;
+  };
+  return world;
+}
