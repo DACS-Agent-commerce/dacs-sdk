@@ -95,7 +95,7 @@ test('a proposal whose Agreement the world does not keep leaves the commitment r
   await step(w, s, PROPOSALS);
   assert.equal(w.native.agreementOf(s.jobId), undefined);
   const answer = await w.command(s, { route: COMMITMENTS, requestId: 'TEST-commitment', payload: await w.payload(s, COMMITMENTS) });
-  assert.equal(JSON.parse(answer.text).result.answer.error, 'agreement_not_anchored', answer.text);
+  assert.deepEqual([answer.status, JSON.parse(answer.text).result.answer.error], [422, 'agreement_not_anchored'], answer.text);
   assert.equal(w.createsAt(`dacs3:commit:${s.jobId}`), 0);
 });
 
