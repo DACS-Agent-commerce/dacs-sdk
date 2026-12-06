@@ -49,7 +49,7 @@ test('the real Listing publisher re-held as confirmation answers leaves the sign
   assert.equal(await w.eligibility(), 'never-transmitted');
 });
 
-test('a repeated Listing resume, two concurrent Listing resumes and a resume after the resumed CREATE is included make no second broadcast and refuse once the row is verified', async (t) => {
+test('a repeated Listing resume, two concurrent Listing resumes and a resume after the resumed CREATE is included make no second broadcast: a resume while another of the same CREATE runs refuses resume_in_progress, and one after it refuses once the row is verified', async (t) => {
   const { w, retained, start, approvals } = await withheldListing(t);
   const first = await w.resume();
   assertSentOnce(w, first, { retained, before: start, approvals, confirms: start.confirmTx });
@@ -72,7 +72,7 @@ test('a repeated Listing resume, two concurrent Listing resumes and a resume aft
   release();
   const [won, lost] = await Promise.all([winner, loser]);
   assertSentOnce(race.w, won, { retained: race.retained, before: race.start, approvals: race.approvals, confirms: race.start.confirmTx });
-  assert.deepEqual([lost.code, lost.error?.reason], ['not_resumable', 'already-verified'], lost.error?.message);
+  assert.equal(lost.code, 'resume_in_progress', lost.error?.message);
   assert.equal(race.w.node.broadcasts.length, 1, 'one broadcast for two concurrent resumes');
 });
 
@@ -362,15 +362,15 @@ test('an isolated retained Listing whose public projection fails authentication 
   }
 });
 
-test('an isolated retained Listing whose current authorization is withdrawn after its eligibility read refuses before registration', async () => {
+test('an isolated retained Listing whose current authorization is withdrawn after its eligibility read refuses before it asks for a new approval or registers', async () => {
   let answered = false;
   const f = await isolatedListing({ eligibility: async () => { answered = true; return { status: 'never-transmitted' }; } });
   const before = f.snapshot();
   const outcome = await f.resume({ currentAuthorization: () => !answered });
   assert.deepEqual([outcome.code, outcome.error?.reason], ['not-authorized', 'authorization-withdrawn'], outcome.error?.message);
   assert.equal(f.snapshot(), before);
-  assert.deepEqual([f.asked.length, f.released.length], [1, 1], 'the new approval the resume asked for was released unused');
-  assert.equal(f.reached.eligibility.length, 2, 'the resume read the history, and so did the release of its unused approval');
+  assert.deepEqual([f.asked.length, f.released.length], [0, 0], 'no new approval was asked for, so none was released');
+  assert.equal(f.reached.eligibility.length, 1, 'the resume read the history once');
   assert.deepEqual(f.reached.eligibility[0], { operationId: f.intentKey, lane: nativeWalletLaneKey(f.w.source.pins, f.w.owner), hash: f.signed.hash },
     'the read names the publication operation, the seller wallet lane and the retained hash');
 });
@@ -410,7 +410,7 @@ test('a host stop that answers stopped as the resume\'s pass opens refuses selle
   assert.equal((await w.resume()).error, undefined, 'once the stop clears, the explicit resume sends');
 });
 
-test('a Listing resume queued behind another resume\'s reopen pass for longer than the lock wait refuses journal-busy and sends nothing, and the other resume sends once', async (t) => {
+test('a Listing resume started while another resume of the same CREATE holds its reopen pass refuses resume_in_progress and sends nothing, and the other resume sends once', async (t) => {
   const { hookRequest } = await calibratedPoints(t);
   const { w, retained, start, approvals } = await withheldListing(t);
   let release, requests = 0, held = false;
@@ -420,10 +420,33 @@ test('a Listing resume queued behind another resume\'s reopen pass for longer th
   for (let turn = 0; turn < 500 && !held; turn++) await new Promise((resolve) => setImmediate(resolve));
   assert.equal(held, true, 'the first resume holds its reopen pass');
   const waiting = await w.resume();
-  assert.equal(waiting.code, 'journal-busy', waiting.error?.message);
+  assert.equal(waiting.code, 'resume_in_progress', waiting.error?.message);
   assert.equal(w.node.broadcasts.length, 0, 'the queued resume sent nothing');
   release();
   assertSentOnce(w, await winner, { retained, before: start, approvals, confirms: start.confirmTx });
+});
+
+test('an isolated Listing resume whose pass refuses before its work runs releases the new approval\'s unused hold and registers nothing', async () => {
+  const f = await isolatedListing({ eligibility: async () => ({ status: 'never-transmitted' }) });
+  const refusal = new OperationError('effect_pass_invalid', 'TEST the pass window ended before the fence');
+  f.w.controls.runCreate = Object.assign(async () => { throw refusal; }, { recordStoppedBeforePass: () => {} });
+  const before = f.snapshot();
+  const outcome = await f.resume();
+  assert.equal(outcome.error, refusal, 'the pass\'s own refusal');
+  assert.deepEqual([f.asked, f.released], [[f.request], [f.request]], 'the hold asked for was released unused');
+  assert.equal(f.snapshot(), before, 'nothing was written');
+});
+
+test('an isolated Listing resume whose node qualification moves to another connection generation, or is refused, while the operator answers refuses approval_request_changed and releases the unused hold', async () => {
+  const drift = Object.assign(new OperationError('deployment_unqualified', 'TEST the node reports another build'), { details: 'node_build_drift' });
+  for (const [label, qualify] of [['another generation', async () => 'TEST-other-generation'], ['a refused qualification', async () => { throw drift; }]]) {
+    const f = await isolatedListing({ eligibility: async () => ({ status: 'never-transmitted' }) });
+    const ask = f.w.controls.approveRecorded;
+    f.w.controls.approveRecorded = async (recorded) => { f.w.controls.qualify = qualify; return ask(recorded); };
+    const outcome = await f.resume();
+    assert.equal(outcome.code, 'approval_request_changed', `${label}: ${outcome.error?.message}`);
+    assert.deepEqual(f.released, [f.request], `${label}: the unused hold was released`);
+  }
 });
 
 test('the reopen\'s own refusals, an unknown capability and an outcome that may have been sent, reach the caller of resumeRetained unchanged with nothing written', async () => {
