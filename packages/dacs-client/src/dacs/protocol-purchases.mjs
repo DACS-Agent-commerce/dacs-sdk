@@ -736,7 +736,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     return createSellerSessionCommandClient({ endpoint, endpointProof: sellerTransport.endpointProofFor(operation), connector: sellerConnector, requestRecords, admission,
       assertNotStopped: requestRecords.assertNotStopped, now });
   }
-  const listingPinFor =operation => Object.fromEntries(['listingId', 'version', 'contentHash'].map(key => [key, operation.terms.listing[key]]));
+  const listingPinFor = operation => Object.fromEntries(['listingId', 'version', 'contentHash'].map(key => [key, operation.terms.listing[key]]));
   const delegationScope = operation => ({ binding: admission.binding, local: admission.currentLocal(), buyer: buyerClaim(operation), seller: operation.terms.seller.claim,
     listingPin: listingPinFor(operation), jobId: operation.terms.protocol.jobId, time: now() });
   // The route and retained-CREATE scope a buyer's explicit resume of a withheld CREATE selected belong to that one call: the call runs
