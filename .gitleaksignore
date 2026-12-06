@@ -132,3 +132,5 @@ c84d1d1cc0473191442d6c5c9149f221701c207a:packages/dacs-seller/test/vectors/revoc
 # Identity domain-claim test: Standard vector names mapped to diagnostic codes (test/identity/domainClaimVerification.test.ts on a contributor branch), not credentials.
 f34e08418bfc4316254d04bf9fac534c277118b3:test/identity/domainClaimVerification.test.ts:generic-api-key:78
 f34e08418bfc4316254d04bf9fac534c277118b3:test/identity/domainClaimVerification.test.ts:generic-api-key:79
+# dacs-seller doctor test: a deliberately malformed PEM fixture ("not base64" body) for the tls_key_malformed case, not a key.
+5ccd7d1bffd0e64c53bf8670bdce3d9be1f77e5c:packages/dacs-seller/test/cli-doctor.test.mjs:private-key:350
