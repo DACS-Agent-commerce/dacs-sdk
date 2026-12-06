@@ -233,6 +233,9 @@ test('every capability a shipped constructor returns, whatever its export class,
   const FINALIZED = `${PORT}.finalize()`, session = capabilities.get(FINALIZED);
   assert.deepEqual(capabilityDrift({ ...session, paymentEvidence: { ...session.paymentEvidence, injected } }, rowOf(FINALIZED)).unclassified, ['paymentEvidence.injected'],
     'an extra member of a capability another row covers');
+  const SESSION_CAPABILITIES = 'src/cli/testnet-capabilities.mjs#buildSessionCapabilities', hooked = capabilities.get(SESSION_CAPABILITIES);
+  assert.deepEqual(capabilityDrift({ ...hooked, injected, agreementAnchor: { ...hooked.agreementAnchor, injected } }, rowOf(SESSION_CAPABILITIES)).unclassified,
+    ['agreementAnchor.injected', 'injected'], 'an extra session capability or Agreement anchor member, whose export is pure');
   for (const key of [ROUTE, ANSWERS]) {
     assert.deepEqual(classificationDrift(returnedMembers({ ...capabilities.get(key), injected }), rowOf(key)).unclassified, ['injected'], `an extra member of ${key}, whose export is pure`);
   }

@@ -90,6 +90,7 @@ export const WEIGHTS = {
     "cli-listing-publish-stages.test.mjs": 11.9,
     "cli-listing-publish.test.mjs": 4.9,
     "cli-main.test.mjs": 1.6,
+    "cli-start-capabilities.test.mjs": 1.9,
     "closed-job-capacity-rows.test.mjs": 2.9,
     "commit-after-deadline.test.mjs": 3.2,
     "commitment-receipt-budget.test.mjs": 3.8,

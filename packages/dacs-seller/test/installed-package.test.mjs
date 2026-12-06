@@ -236,7 +236,7 @@ test('the packed seller ships the dacs-seller bin, the CLI modules and durable-f
   const manifest = JSON.parse(readFileSync(join(packageDirectory, 'package.json'), 'utf8'));
   assert.deepEqual(manifest.bin, { 'dacs-seller': './' + SELLER_BIN });
   const packed = sellerPackFiles();
-  for (const file of [SELLER_BIN, 'src/cli/main.mjs', 'src/cli/config.mjs', 'src/cli/init.mjs', 'src/devnet-demo/durable-file.mjs']) assert.ok(packed.includes(file), file);
+  for (const file of [SELLER_BIN, 'src/cli/main.mjs', 'src/cli/config.mjs', 'src/cli/init.mjs', 'src/cli/testnet-capabilities.mjs', 'src/devnet-demo/durable-file.mjs']) assert.ok(packed.includes(file), file);
   const app = process.env.DACS_SELLER_SMOKE_DIR;
   assert.ok(app, 'set DACS_SELLER_SMOKE_DIR to a directory made by npm run seller:prepare -- <dir>');
   assert.equal(staleSetupReason(app), null, 'setup must provision these exact sources, lock and runtime');
