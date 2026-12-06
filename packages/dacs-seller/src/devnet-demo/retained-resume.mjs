@@ -14,7 +14,12 @@ import { classifyStorageWriteSubmission } from './storage-write-recovery.mjs';
  */
 export const LISTING_RESUME_ACTION = Object.freeze({});
 
-const refuse = (code, message, fields = {}, cause = undefined) => { throw Object.assign(new Error(message, cause === undefined ? undefined : { cause }), { code, ...fields }); };
+const refusal = (code, message, fields = {}, cause = undefined) => Object.assign(new Error(message, cause === undefined ? undefined : { cause }), { code, ...fields });
+const refuse = (...args) => { throw refusal(...args); };
+// The refusals for a source that could not be read, as against one that read differently. The recheck after the answer keeps these as
+// they are, with their cause, where it turns a difference into approval_request_changed.
+const unreadSources = new WeakSet();
+const refuseUnread = (...args) => { const error = refusal(...args); unreadSources.add(error); throw error; };
 // The kinds whose Agreement scope is not a field of the artifact: the caller's lane passes the hash it holds as `expectedAgreementHash`.
 const LANE_SCOPED_KINDS = new Set(['Deliverable', 'SettlementEvidence', 'CompositeVerificationRecord']);
 // The errors a resume raised before it asked the wallet to register its reopen: nothing was registered or sent for them.
@@ -46,8 +51,8 @@ export const refusedBeforeRegister = (error) => beforeRegister.has(error);
  *    minutes while other writes go on. An ask that ends undecided refuses `approval_ask_expired` (it expired) or `operation_closed`
  *    (the seller stopped, or the operation closed, as when `currentAuthorization()` stops answering true while it waits).
  * 3. Under the locks again it repeats every step-1 check and requires the hold to be current and for exactly the recorded request.
- *    A refusal or a difference from what step 1 read refuses `approval_request_changed`; an approval ledger or a node qualification
- *    that cannot be read keeps its own refusal and cause. Then, in one runCreate pass ('job-resume'), the wallet's reopen sends
+ *    A refusal or a difference from what step 1 read refuses `approval_request_changed`; an approval ledger, a node qualification or a
+ *    dispatch history that cannot be read keeps its own refusal and cause. Then, in one runCreate pass ('job-resume'), the wallet's reopen sends
  *    the identical retained transaction once.
  * An action must also name that CREATE's job, Agreement, operation id, lane and hash, be the job's only such CREATE of its route, and
  * match one recorded approval (assertApprovedCreate), which only names the request: the first attempt's hold ended with its pass, so the
@@ -118,9 +123,9 @@ async function admittedState(anchor, { logicalAddress, artifactKind, explicit, c
   const { request: recorded, approvalHash } = await assertApprovedCreate(anchor, retained, projection);
   await anchor.reconcileApprovals?.();
   let generation;
-  try { generation = await anchor.qualify({ phase: 'recovery' }); } catch (cause) { refuse('deployment_unqualified', 'the node is not qualified for this resume; nothing was sent', {}, cause); }
+  try { generation = await anchor.qualify({ phase: 'recovery' }); } catch (cause) { (QUALIFICATION_READ_FAILURES.has(cause?.details) ? refuseUnread : refuse)('deployment_unqualified', 'the node is not qualified for this resume; nothing was sent', {}, cause); }
   const { status, cause } = await anchor.withheldReopen.eligibility(scope);
-  if (status !== 'never-transmitted') refuse('resume_not_eligible', `the retained CREATE is not proven withheld (${status}); nothing was sent`, { eligibility: status }, cause);
+  if (status !== 'never-transmitted') (status === 'unavailable' && cause !== undefined ? refuseUnread : refuse)('resume_not_eligible', `the retained CREATE is not proven withheld (${status}); nothing was sent`, { eligibility: status }, cause);
   const another = (other) => other.operationId !== scope.operationId && resumeRouteKinds(explicit.path).includes(other.artifactKind);
   if (action && (await withheldCreatesOf(anchor, { jobId: explicit.jobId })).some(another)) refuse('indeterminate', 'another withheld CREATE of this job and route is retained; nothing was sent');
   if (currentAuthorization() !== true) refuse('not-authorized', 'the caller withdrew this resume; nothing was sent', { reason: 'authorization-withdrawn' });
@@ -145,7 +150,7 @@ async function assertUnchanged(anchor, request, action, admitted, hold) {
   if (hold.revision() === null || hold.requestText !== JSON.stringify(admitted.recorded)) changed();
   let current;
   try { current = await admittedState(anchor, request, action); } catch (error) {
-    if (error === null || typeof error !== 'object' || !GUARD_REFUSALS.has(error.code) || unreadable(error)) throw error;
+    if (error === null || typeof error !== 'object' || !GUARD_REFUSALS.has(error.code) || unreadSources.has(error)) throw error;
     changed(error);
   }
   const compared = (state) => canonicalize({ row: ['stage', 'input', 'transaction', 'inputHash'].map((name) => state.retained[name] ?? null),
@@ -158,8 +163,6 @@ const changed = (cause) => refuse('approval_request_changed', 'the retained CREA
 const GUARD_REFUSALS = new Set(['not_resumable', 'rejected', 'invalid', 'indeterminate', 'explicit_resume_mismatch', 'approval_bytes_mismatch', 'deployment_unqualified', 'resume_not_eligible', 'not-authorized']);
 // Qualification refusals for an evidence read that did not answer: the node's state is unknown, not changed.
 const QUALIFICATION_READ_FAILURES = new Set(['node_build_unavailable', 'node_build_timeout']);
-const unreadable = (error) => (error.code === 'approval_bytes_mismatch' && error.cause !== undefined)
-  || (error.code === 'deployment_unqualified' && QUALIFICATION_READ_FAILURES.has(error.cause?.details));
 // The refusal for each detail of an ask that ended undecided.
 const ASK_ENDINGS = Object.freeze({ approval_ask_expired: 'approval_ask_expired', stopped: 'operation_closed', operation_closed: 'operation_closed' });
 
@@ -226,9 +229,10 @@ function assertRetainedScope(anchor, explicit, scope, retained, projection, { ex
 // { request, approvalHash } of that approval.
 async function assertApprovedCreate(anchor, retained, projection) {
   const mismatch = (message, cause) => refuse('approval_bytes_mismatch', `${message}; nothing was sent`, {}, cause);
+  const unread = (message, cause) => refuseUnread('approval_bytes_mismatch', `${message}; nothing was sent`, {}, cause);
   if (typeof anchor.approvedCreateRequests !== 'function') mismatch('this seller has no record of approved CREATE requests');
   let approved;
-  try { approved = await anchor.approvedCreateRequests(); } catch (cause) { mismatch('the recorded approvals cannot be read', cause); }
+  try { approved = await anchor.approvedCreateRequests(); } catch (cause) { unread('the recorded approvals cannot be read', cause); }
   const matches = approved.filter(({ request }) => approvedRequestMatches(anchor, request, retained, projection));
   if (matches.length === 0) mismatch('no recorded approval is of exactly this signed CREATE and its fees');
   if (new Set(matches.map(({ approvalHash }) => approvalHash)).size !== 1) mismatch('the recorded approvals of this signed CREATE differ');
