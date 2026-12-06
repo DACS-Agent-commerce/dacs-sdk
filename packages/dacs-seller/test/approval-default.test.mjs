@@ -11,7 +11,7 @@ import { address, artifactAuthority, buyer, deliveredHashFor, JOBS, PAYMENT_TX_R
 const { createExactOperatorApproval, createSellerContextAdmission, sellerApprovalSettings, SELLER_POLICY_DEFAULTS, SELLER_POLICY_MAX_WRITES } = await import('../src/devnet-demo/operator-approval.mjs');
 const { sellerApprovalFromConfig, SELLER_APPROVAL_LEDGER_FILE } = await import('../src/cli/config.mjs');
 const { createSellerApprovers } = await import('../src/cli/seller-approvers.mjs');
-const { approvalPaths } = await import('../src/cli/approval-files.mjs');
+const { openApprovalChannel } = await import('../src/cli/approval-channel.mjs');
 const { createOperatorBuyerAccess } = await import('../src/devnet-demo/buyer-access.mjs');
 const { seller: fixtureSeller } = await import('./helpers/protocol-fixture.mjs');
 const { fixtureListing } = await import('./fixtures/listings.mjs');
@@ -104,12 +104,45 @@ test('a failed seller approver construction closes the approval channel it opene
   const inputs = (claim) => ({ config: { sellerApproval: sellerApprovalFromConfig({ sellerApproval: null }) }, dataDirectory, claim, listing: fixtureListing(fixtureSeller, { now: T0 }),
     buyerAccess: createOperatorBuyerAccess({ openBuyerAccess: true }), sellerSessions: { durableSessionOf: () => null }, observePayment: () => null, artifactAuthority,
     manualApprovalSignal: new AbortController().signal, now: () => T0 });
-  await assert.rejects(createSellerApprovers(inputs('TEST-not-a-claim')), /claim/i, 'the policy approver refuses a claim it cannot address');
-  assert.equal(existsSync(approvalPaths(dataDirectory).root), false, 'the failed construction left no channel open');
-  const approvers = await createSellerApprovers(inputs(fixtureSeller.claim));
-  assert.equal(existsSync(approvalPaths(dataDirectory).pending), true, 'a later construction in the same directory opens its channel');
+  const opened = [];
+  const openChannel = async (options) => { const channel = await openApprovalChannel(options); opened.push({ options, channel }); return channel; };
+  await assert.rejects(createSellerApprovers({ ...inputs('TEST-not-a-claim'), openChannel }), /claim/i, 'the policy approver refuses a claim it cannot address');
+  assert.equal(opened.length, 1, 'the channel was opened once, before the approvers');
+  const [{ options, channel }] = opened;
+  assert.equal(options.dataDirectory, dataDirectory);
+  assert.equal(typeof options.signal?.aborted, 'boolean', 'with the manual approval signal');
+  await channel.closed;
+  assert.equal(channel.endSignal.aborted, true, 'the failed construction closed the channel it opened');
+  await assert.rejects(channel.authorize({ approvalHash: 'a'.repeat(64), request: {} }), (error) => error.detail === 'stopped', 'which refuses a later ask as stopped');
+  const approvers = await createSellerApprovers({ ...inputs(fixtureSeller.claim), openChannel });
+  assert.equal(opened.length, 2, 'a later construction in the same directory opens its own channel');
+  assert.equal(opened[1].channel.endSignal.aborted, false, 'and keeps it open');
   await approvers.stop();
   assert.equal(approvers.approve.endSignal.aborted, true, 'and its stop closes it');
+});
+
+test('a failed seller approver construction in manual mode closes its channel and keeps the original error', async (t) => {
+  const dataDirectory = privateDirectory(t);
+  const opened = [];
+  const openChannel = async (options) => { const channel = await openApprovalChannel(options); opened.push(channel); return channel; };
+  const refusal = new Error('TEST-listing-refused');
+  const listing = new Proxy({}, { get() { throw refusal; } });
+  await assert.rejects(createSellerApprovers({ config: { sellerApproval: { mode: 'manual' } }, dataDirectory, claim: fixtureSeller.claim, listing, buyerAccess: null,
+    sellerSessions: { durableSessionOf: () => null }, observePayment: () => null, artifactAuthority, manualApprovalSignal: new AbortController().signal, now: () => T0, openChannel }),
+  (error) => error === refusal, 'the construction error itself is rejected');
+  assert.equal(opened.length, 1);
+  await opened[0].closed;
+  assert.equal(opened[0].endSignal.aborted, true, 'the channel is closed');
+});
+
+test('a refused approval channel rejects its own error and builds no approver', async (t) => {
+  const dataDirectory = privateDirectory(t);
+  const refusal = new Error('TEST-channel-refused');
+  let calls = 0;
+  const openChannel = async () => { calls += 1; throw refusal; };
+  await assert.rejects(createSellerApprovers({ config: { sellerApproval: { mode: 'policy' } }, dataDirectory, claim: 'TEST-not-a-claim', openChannel }), (error) => error === refusal);
+  assert.equal(calls, 1);
+  assert.equal(existsSync(join(dataDirectory, SELLER_APPROVAL_LEDGER_FILE)), false, 'no ledger was created');
 });
 
 test('a direct manual approver without a callback or interactive terminal refuses before a decision', async (t) => {
