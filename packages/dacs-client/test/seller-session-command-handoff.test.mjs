@@ -5,7 +5,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { canonicalize } from '@kynesyslabs/dacs';
-import { DACS_SELLER_HTTP_PATHS, DACS_SELLER_SESSION_PATHS, TP1_APPROVED_IDENTITY_RECORD, bindTp1Profile } from '@kynesyslabs/dacs/wire';
+import { DACS_SELLER_HTTP_PATHS, DACS_SELLER_SESSION_PATHS, TP1_APPROVED_IDENTITY_RECORD, bindTp1Profile, signWireResponse } from '@kynesyslabs/dacs/wire';
 
 // Seller source loads after the kit guard fixture; the purchase fixture installs its admission double before any client source.
 await import('../../dacs-seller/test/helpers/kit-guard-fixture.mjs');
@@ -13,7 +13,7 @@ const { storedWorld } = await import('./helpers/stored-request-fixture.mjs');
 const { commandWorld, commandOf, openContext, proposalOf, send: sendToHost } = await import('../../dacs-seller/test/helpers/delegated-command-world.mjs');
 const { buyer, jobOf } = await import('../../dacs-seller/test/helpers/delegated-session-routes-world.mjs');
 const { fetchAsHost } = await import('../../dacs-seller/test/helpers/listener-host.mjs');
-const { testWallet } = await import('../../dacs-seller/test/helpers/protocol-fixture.mjs');
+const { seller: sellerKey, testWallet } = await import('../../dacs-seller/test/helpers/protocol-fixture.mjs');
 const { TEST_CONNECTION, authorityReader } = await import('../../dacs-seller/test/helpers/wire-authority-fixture.mjs');
 const { FIXTURE_ENDPOINT } = await import('../../dacs-seller/test/helpers/wire-buyer.mjs');
 const { createHostStop } = await import('../src/host-stop.mjs');
@@ -80,7 +80,7 @@ async function world(t) {
     assertNotStopped: records.assertNotStopped, now: () => w.clock.time });
   const secrets = () => [...capabilities, ...rig.relayed.flatMap((answer) => [answer.headers[PROOF], answer.headers[PEER], answer.headers[DERIVED], answer.body.toString('utf8')]),
     ...tls.seen.requests.map((request) => request.body.toString('utf8'))].filter((secret) => typeof secret === 'string' && secret.length >= 16);
-  return { w, store, rig, tls, connector, client, capabilities, secrets, sent: (path) => tls.seen.requests.filter((request) => request.path === path) };
+  return { w, store, binding, rig, tls, connector, client, capabilities, secrets, sent: (path) => tls.seen.requests.filter((request) => request.path === path) };
 }
 
 /**
@@ -227,6 +227,16 @@ test('the buyer refuses a foreign or changed command answer before transcript re
       x.rig.change = change;
       await refuses(x, c.command({ body, expected: retry }), code, leg);
     }
+    // The derived request and the outer body name another nonce, and the seller key signs the outer response again: only the
+    // comparison with the signed internal request can tell, since a first call expects any nonce.
+    x.rig.change = async (answer) => {
+      const derived = decode(answer.headers[DERIVED]), request = { ...derived.request, nonce: `${derived.request.nonce}x` };
+      const text = canonicalize({ ...json(answer.body), request });
+      const peer = await signWireResponse(derived.envelope.payload, answer.status, text, { signer: { claim: sellerKey.claim, sign: sellerKey.signBytes }, binding: x.binding,
+        local: TEST_CONNECTION, purchaseProfile: x.binding.profile, now: x.w.clock.time });
+      return { status: answer.status, headers: { [PEER]: peer, [DERIVED]: encode({ ...derived, request }) }, body: Buffer.from(text) };
+    };
+    await refuses(x, c.command({ body, expected: expectedOf(x, s, body) }), 'seller_command_answer_invalid', 'a derived request that differs from its signed request');
     assertUnanswered(x, body.requestId, UNKNOWN);
   });
 
