@@ -11,7 +11,7 @@ import { acquireSellerStateLock } from '../src/devnet-demo/seller-state-lock.mjs
 import { spyOnFsync } from './helpers/fsync-spy.mjs';
 import { address,seller,buyer,pin,sourceBinding,artifactAuthority,T0,JOBS,PAYMENT_TX_REF,deliveredHashFor,requestFor,confirmationFor,realPurchaseResolver } from './helpers/d5-policy-fixtures.mjs';
 const LOCK_FILE='seller-state.lock';
-const purchase=()=>({jobId:JOBS[0],seller,buyer,listingPin:pin,sourceBinding,agreementHash:'e'.repeat(64),amountOs:'1000000000',paymentObserved:true,paymentTxRef:{...PAYMENT_TX_REF},prePaymentOpen:false});
+const purchase=()=>({jobId:JOBS[0],seller,buyer,listingPin:pin,sourceBinding,verifiedAgreementBinding:sourceBinding,agreementHash:'e'.repeat(64),amountOs:'1000000000',paymentObserved:true,paymentTxRef:{...PAYMENT_TX_REF},prePaymentOpen:false});
 // An Agreement still unpaid, as seller records see it (buyer cancellation unknown).
 const unpaid=()=>({...purchase(),paymentObserved:false,paymentTxRef:null,prePaymentOpen:null});
 const policyInputs=(resolvePurchase,change={})=>({address,seller,sourceBinding,artifactAuthority,listingPin:()=>pin,resolvePurchase,paymentPhaseIndex:()=>2,deliveryPhaseIndex:()=>3,deliveredPayloadHash:deliveredHashFor,...change});
