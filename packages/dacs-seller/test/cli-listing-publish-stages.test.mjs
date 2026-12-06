@@ -368,12 +368,16 @@ const chainSends = (w) => {
 };
 
 /**
- * Records each attempt to open a packaged evidence file (under `vectors/testnet-records/`) until the test ends; the loader
- * opens them through node:fs/promises.
+ * Records each attempt to open a packaged evidence file (under `vectors/testnet-records/`) until the test ends, and answers
+ * it as a missing file; the loader opens them through node:fs/promises.
  */
-function recordEvidenceOpens(t) {
+function missingEvidenceOpens(t) {
   const opened = [], original = fsp.open;
-  fsp.open = async (path, ...rest) => { if (String(path).includes('testnet-records')) opened.push(String(path)); return original(path, ...rest); };
+  fsp.open = async (path, ...rest) => {
+    if (!String(path).includes('testnet-records')) return original(path, ...rest);
+    opened.push(String(path));
+    throw Object.assign(new Error(`TEST ${path} is missing`), { code: 'ENOENT' });
+  };
   syncBuiltinESMExports();
   t.after(() => { fsp.open = original; syncBuiltinESMExports(); });
   return opened;
@@ -465,10 +469,10 @@ test('the Listing CREATE approval binds the exact approval hash; any other answe
   assert.deepEqual(effectsOf(w), ONE_OF_EACH);
 });
 
-test('with the guard admitted and a publication branch selected, the real dispatcher passes the evidence loader to the command, which reads the packaged rail files and refuses listing_evidence_unavailable with zero key and wallet openings; a node_build_* deployment refusal from the loader reports deployment_unqualified with that cause as its detail', async (t) => {
+test('with the guard admitted and a publication branch selected, the real dispatcher passes the evidence loader to the command, which reads the packaged rail files and, with them missing, refuses listing_evidence_unavailable with zero key and wallet openings; a node_build_* deployment refusal from the loader reports deployment_unqualified with that cause as its detail', async (t) => {
   const w = await commandWorld(t);
   await storeIntent(w);
-  const opens = recordEvidenceOpens(t);
+  const opens = missingEvidenceOpens(t);
   const before = directorySnapshot(w.dataDirectory);
   const result = await dispatch(['listing', 'publish', '--data-dir', w.dataDirectory]);
   assert.deepEqual({ status: result.status, report: JSON.parse(result.stderr) }, { status: 1, report: { code: 'listing_evidence_unavailable' } });
