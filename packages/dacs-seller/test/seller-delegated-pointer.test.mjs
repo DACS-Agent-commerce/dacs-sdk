@@ -23,7 +23,7 @@ const sentAnswer = ({ status, text, derivedHeader, peerHeader }) => ({ status, t
 
 // Asserts that each entry of `pointers` names its own address and kind and carries a hash and a signature.
 function assertOwnEntries(pointers, addresses, labels) {
-  assert.deepEqual(Object.keys(pointers), labels.map((label) => addresses[label]));
+  assert.deepEqual(Object.keys(pointers ?? {}), labels.map((label) => addresses[label]));
   for (const label of labels) {
     const { hash, signature, content } = pointers[addresses[label]], { metadata } = content.data[1];
     assert.deepEqual([metadata.logicalAddress, metadata.artifactKind], [addresses[label], KIND_OF[label]], label);
