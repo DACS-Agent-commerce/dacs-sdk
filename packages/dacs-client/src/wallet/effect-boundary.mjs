@@ -117,6 +117,21 @@ function operationState(records, operation, pinVersion, stage) {
   return { state: possible ? 'possible' : held ? 'held' : 'signed', signed, passId: open ? signed.passId : `p${signedRecords.length + 1}`, fresh: !open };
 }
 
+// Open sends in commit order: a sending stage's `-started` that no later closing
+// record of that same pass has paired. The first one is the pass that may transmit.
+function openSendingPasses(records, stage) {
+  const sending = new Set(sendingStages(stage));
+  const open = new Map();
+  for (const record of records) {
+    const recordStage = stageOf(record.state);
+    if (!recordStage || !sending.has(recordStage)) continue;
+    const key = `${recordStage}:${record.passId}`;
+    if (record.state.endsWith('-started')) { if (!open.has(key)) open.set(key, key); }
+    else if (/-(?:withheld|acknowledged|unknown)$/.test(record.state)) open.delete(key);
+  }
+  return [...open.keys()];
+}
+
 // Runs the tasks of one key one after another, in call order; a task that fails does
 // not stop the next. An idle key keeps no entry.
 function createKeyedQueue() {
@@ -154,7 +169,10 @@ function createKeyedQueue() {
  * and approval, the binding and the stop seam again, then checks admission, fee,
  * connection and revision with no await before the effect. Pass entry points reject with
  * the signer's, transport's or authority reader's own error, or an OperationError
- * carrying a refusal code, and always releases the fence it acquired. When the work
+ * carrying a refusal code, and always releases the fence it acquired. The caller holds
+ * the wallet lane lock across a dispatch pass. The pass also claims that same lane for
+ * the history read, the `<stage>-started` append and the readback, and releases the
+ * claim before `send`. When the work
  * succeeded but the fence release failed, the pass rejects `eb_fence_release_failed`
  * instead: the work's return value (a send's result, a signed artifact) is
  * `error.details.result` and the release failure is `error.cause`.
@@ -191,7 +209,10 @@ function createKeyedQueue() {
  *   `stage_answer_not_accepted` and resolves the answer all the same.
  *   A non-callable `send` rejects TypeError before reading or writing history.
  *   A held or withheld artifact needs `explicit: true`, which a composition sets only for
- *   a fresh request of its own; a possible dispatch refuses `eb_readback_required`; an
+ *   a fresh request of its own. After `<stage>-started` is appended the pass re-reads the
+ *   lane. An earlier open send (another `passId`) records this pass's `<stage>-withheld`
+ *   and refuses `eb_readback_required` before `send`, so the first writer is the one that
+ *   sends. A possible dispatch refuses `eb_readback_required`; an
  *   artifact that is not the operation's one signed artifact refuses `eb_history_unavailable`.
  *   When `send` returned but the acknowledgement record could not be written, it rejects
  *   `eb_ack_not_persisted`: the artifact was sent, the send's return value is
@@ -234,6 +255,9 @@ export function createEffectBoundary({ binding, currentLocal, stopped, feeCeilin
   // tell two different signatures of one operation apart. Signing is queued per
   // operation and lane: a later call reads the earlier one's record before it signs.
   const signingQueue = createKeyedQueue();
+  // One claim at a time per lane on this boundary, including when the caller already
+  // holds the lane and a second resume would otherwise reuse that hold concurrently.
+  const dispatchQueue = createKeyedQueue();
 
   function assertNotStopped(isStopped) {
     if (typeof isStopped !== 'boolean') throw refusal('stop_check_invalid');
@@ -387,9 +411,9 @@ export function createEffectBoundary({ binding, currentLocal, stopped, feeCeilin
     };
   }
 
-  async function persist(record) {
+  async function persist(record, owner) {
     let result;
-    try { result = await history.append(record); } catch (cause) {
+    try { result = await history.append(record, owner === undefined ? undefined : { owner }); } catch (cause) {
       throw cause?.code === 'eb_persist_failed' ? cause : refusal('eb_persist_failed', cause);
     }
     if (result?.status !== 'appended') throw refusal('eb_persist_failed', refusal('eb_history_conflict'));
@@ -441,20 +465,41 @@ export function createEffectBoundary({ binding, currentLocal, stopped, feeCeilin
     }), checked);
   }
 
+  // The earliest open send transmits. A pass that appended `<stage>-started` and then
+  // sees an earlier open send withholds itself and refuses before `release`. An allowed
+  // CREATE or wire replay is the caller's second send and is not refused here.
+  async function assertFirstOpenSend(operation, stage, passId, owner, replayAllowed) {
+    if (replayAllowed || !sendingStages(stage).includes(stage)) return;
+    const open = openSendingPasses(await readOperation(operation), stage);
+    const own = `${stage}:${passId}`;
+    if (open[0] === own) return;
+    if (open.includes(own)) await persist({ ...operation, passId, state: `${stage}-withheld`, cause: { code: 'eb_readback_required' } }, owner).catch(() => {});
+    throw refusal('eb_readback_required');
+  }
+
   // Hands the operation's retained bytes to `release(bytes, passId)` once the history
-  // allows it and `<stage>-started` is durable.
+  // allows it and `<stage>-started` is durable. The read, the append and the readback
+  // are one lane claim, released before `release` (the send).
   async function dispatchRetained(frame, read, operation, { explicit, stage, confirmedDebitOs, authorize }, release) {
     const checked = feeView(operation, confirmedDebitOs);
-    const records = await readOperation(operation);
-    const { state, signed, passId, fresh } = operationState(records, operation, binding.profile?.pinVersion, stage);
-    if (state === 'none') throw refusal('eb_history_unavailable');
-    if (state === 'possible' && (!REPLAYABLE_KINDS.has(operation.kind) || replayPolicy?.(operation, records) !== true)) throw refusal('eb_readback_required');
-    if (state === 'held' && explicit !== true) throw refusal('eb_explicit_resume_required');
-    assertPurchaseActionsAdmitted();
-    if (fresh) await persist({ ...signed, passId, state: 'signed' });
-    assertPurchaseActionsAdmitted();
-    await persist({ ...operation, passId, state: `${stage}-started` });
-    return authorizeOrHold(frame, read, operation, passId, `${stage}-withheld`, () => release(Buffer.from(signed.bytes, 'base64'), passId), { checked, authorize });
+    const claimed = await dispatchQueue(operation.lane, () => {
+      const claim = async (owner) => {
+        const records = await readOperation(operation);
+        const { state, signed, passId, fresh } = operationState(records, operation, binding.profile?.pinVersion, stage);
+        if (state === 'none') throw refusal('eb_history_unavailable');
+        const replayAllowed = state === 'possible' && REPLAYABLE_KINDS.has(operation.kind) && replayPolicy?.(operation, records) === true;
+        if (state === 'possible' && !replayAllowed) throw refusal('eb_readback_required');
+        if (state === 'held' && explicit !== true) throw refusal('eb_explicit_resume_required');
+        assertPurchaseActionsAdmitted();
+        if (fresh) await persist({ ...signed, passId, state: 'signed' }, owner);
+        assertPurchaseActionsAdmitted();
+        await persist({ ...operation, passId, state: `${stage}-started` }, owner);
+        await assertFirstOpenSend(operation, stage, passId, owner, replayAllowed);
+        return { bytes: Buffer.from(signed.bytes, 'base64'), passId };
+      };
+      return typeof history.withLane === 'function' ? history.withLane(operation.lane, claim) : claim();
+    });
+    return authorizeOrHold(frame, read, operation, claimed.passId, `${stage}-withheld`, () => release(claimed.bytes, claimed.passId), { checked, authorize });
   }
 
   // The last check of a send that has awaits of its own before it reaches the transport. `final(check, effect)`
