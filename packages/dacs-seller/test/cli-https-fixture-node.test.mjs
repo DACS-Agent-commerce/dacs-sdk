@@ -9,11 +9,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile, spawnSync } from 'node:child_process';
-import { chmodSync, closeSync, copyFileSync, cpSync, existsSync, fstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readSync, realpathSync, rmSync, statSync,
+import { chmodSync, closeSync, copyFileSync, cpSync, existsSync, fstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync,
   symlinkSync, writeFileSync } from 'node:fs';
 import { request as httpRequest } from 'node:http';
 import { request } from 'node:https';
-import { createServer } from 'node:net';
+import { connect, createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join, relative } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -602,6 +602,7 @@ test('installed `start` refuses absent receipt fee ceilings as incomplete and a 
   const variants = { absent: [startConfig, 'seller_config_incomplete'], 'pay-only': [{ ...startConfig, receiptFeeCeilings: { payFeeCeilingOs } }, 'seller_config_invalid'],
     'anchor-only': [{ ...startConfig, receiptFeeCeilings: { anchorFeeCeilingOs } }, 'seller_config_invalid'] };
   const writer = cliFixtureLoader({ app, work, allowedPorts: [] });
+  const keyPath = join(world.dataDirectory, 'seller-key.json'), heldKeyPath = `${keyPath}.held`;
   for (const [label, [config, code]] of Object.entries(variants)) {
     await runSellerUserChild({ operation: 'writeSellerConfig', input: { dataDirectory: world.dataDirectory, config }, env: writer.env, mode: 'same-user' });
     let expected;
@@ -610,10 +611,18 @@ test('installed `start` refuses absent receipt fee ceilings as incomplete and a 
     assert.equal(expected.field, label === 'absent' ? 'receiptFeeCeilings.payFeeCeilingOs,receiptFeeCeilings.anchorFeeCeilingOs' : 'receiptFeeCeilings', label);
     const { work: startWork, loader } = startLoader(join(work, 'world'), `start-${label}`, { app, node, nodeCa: node.caFile, fixtureRecord });
     const readsBefore = node.reads().length;
-    const refused = await launchUnitStart({ app, work: startWork, dataDirectory: world.dataDirectory, loader });
-    defer(() => refused.stop());
-    assert.deepEqual([refused.url, (await refused.exit).status, refusalLine(refused)], [null, 1, expected], label);
+    // The seller key is moved away while start runs: a start that opened it before refusing the config would refuse for the key instead.
+    renameSync(keyPath, heldKeyPath);
+    let refused;
+    try {
+      refused = await launchUnitStart({ app, work: startWork, dataDirectory: world.dataDirectory, loader });
+      defer(() => refused.stop());
+      assert.deepEqual([refused.url, (await refused.exit).status, refusalLine(refused)], [null, 1, expected], label);
+    } finally { renameSync(heldKeyPath, keyPath); }
     assert.deepEqual([existsSync(join(world.dataDirectory, LOCK_FILE)), node.reads().length, node.chainWrites()], [false, readsBefore, 0], label);
+    // No HTTPS or other connection was attempted (the trap writes its calls as the child exits), and nothing listens for readiness.
+    assert.deepEqual(loader.transcript().connections, [], `${label}: no connection`);
+    await assert.rejects(new Promise((resolve, reject) => connect(listenerPort, '127.0.0.1').on('connect', resolve).on('error', reject)), { code: 'ECONNREFUSED' }, `${label}: no listener`);
   }
 });
 

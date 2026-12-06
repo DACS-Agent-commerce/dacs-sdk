@@ -11,6 +11,7 @@ import { test } from 'node:test';
 import { openDurableWalletJournal } from '../src/wallet/durable-journal.mjs';
 import { createEffectFence, FENCE_ACQUIRE_TIMEOUT_MS } from '../src/wallet/effect-fence.mjs';
 import { createEffectHistory } from '../src/wallet/effect-history.mjs';
+import { markNotSent } from '../src/wallet/not-sent-refusal.mjs';
 import { currentPassContext, passContext, runInPassContext } from '../src/wallet/pass-context.mjs';
 import { boundaryWorld, createEffectBoundary, setPurchaseAdmission, flush,
   code, digest, signedBytes, states, cutAppend, noEffects } from './helpers/effect-boundary-fixture.mjs';
@@ -279,6 +280,20 @@ test("a failed send still refuses with the send's own error and a lost unknown r
   await assert.rejects(w.boundary.dispatchPass(artifact, () => { throw sendFailure; }), error => error === sendFailure);
   assert.equal(w.held, false);
   assert.deepEqual(await states(w, artifact), ['signed', 'dispatch-started']);
+});
+
+test('a send whose cause chain holds a refusal marked not sent records the stage withheld with that refusal, and any other failure records it unknown', async t => {
+  const w = await boundaryWorld(t), artifact = await w.sign();
+  const refusal = markNotSent(Object.assign(new Error('TEST gate refused'), { code: 'seller_stopped' }));
+  const wrapped = new Error('TEST request failed', { cause: new Error('TEST rpc failed', { cause: refusal }) });
+  await assert.rejects(w.boundary.dispatchPass(artifact, () => { throw wrapped; }), error => error === wrapped);
+  const records = await w.history.read(artifact);
+  assert.deepEqual(records.map(record => record.state), ['signed', 'dispatch-started', 'dispatch-withheld']);
+  assert.equal(records.at(-1).cause.code, 'seller_stopped', 'the withheld record names the refusal, not the wrapper');
+  assert.equal(w.sent.length, 0);
+  const other = await boundaryWorld(t), otherArtifact = await other.sign();
+  await assert.rejects(other.boundary.dispatchPass(otherArtifact, () => { throw new Error('TEST request failed', { cause: new Error('TEST unmarked') }); }));
+  assert.deepEqual(await states(other, otherArtifact), ['signed', 'dispatch-started', 'dispatch-unknown']);
 });
 
 test("a failed persistence write transmits nothing and refuses eb_persist_failed with EIO as its cause", async t => {
