@@ -797,7 +797,7 @@ test('the packed seller also ships node-chain-readers.mjs and the installed port
     refusals: ['wallet_session_not_finalized', 'wallet_session_not_finalized', 'wallet_session_not_finalized'], malformed: 'TypeError' });
 });
 
-test('from the packed archive re-held, a key opened while off yields its claim, and its returned sign refuses kit_operation_guard_off with zero cryptographic signer calls. (Round 4.) Its read-only role, given no current binding, signs nothing', { timeout: INSTALLED_TEST_TIMEOUT_MS }, (t) => {
+test('from the packed archive re-held, a key opened while off yields its claim, and its returned sign refuses kit_operation_guard_off with zero cryptographic signer calls. Its read-only role, given no current binding, signs nothing', { timeout: INSTALLED_TEST_TIMEOUT_MS }, (t) => {
   const preparedPath = process.env.DACS_SELLER_SMOKE_DIR;
   assert.ok(preparedPath, 'set DACS_SELLER_SMOKE_DIR to a directory made by npm run seller:prepare -- <dir>');
   const app = realpathSync(preparedPath);
