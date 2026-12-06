@@ -1,7 +1,7 @@
 // What the through-publish rows stand on: the seller session host world starts the production host over the registered
 // wallet-session port with explicit receipt fee ceilings, and makes no CREATE, signature, broadcast or payment read doing so.
 // Over the real session, a publish passes the qualification preflight, the signing-check gate and the nonce-lane gate and
-// reaches its pass's own check, and the anchor's one resend reaches its caller's check after the recovery preflight.
+// reaches the job's own check before its pass opens, and the anchor's one resend reaches its caller's check after the recovery preflight.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { ENDPOINT, T0, api, inWalletPass, preparedWrite, replayNode } from './helpers/seller-node-wallet-world.mjs';
@@ -27,21 +27,19 @@ async function entryWorld(t) {
   return { world, session, listing: { logicalAddress: LISTING_ADDRESS, artifact: fixtureListing(world.signer, { now: T0 }), artifactKind: 'Listing' } };
 }
 
-// The entry probe: a publish whose pass check refuses. The base wallet asks its approval in the pass, then the sign phase's
-// synchronous run refuses with the probe's own code, after one admission read and one gated refresh read, with nothing
-// signed or sent.
+// The entry probe: a publish whose job check refuses. The base wallet asks its approval ahead, then the anchor asks the job's
+// check before it opens the pass and refuses under the check's own code, with no pass opened and nothing signed or sent.
 async function entryProbe(world, listing) {
   const since = world.trace.baseline();
   const outcome = await world.port.artifactAnchor.publish({ ...listing, authorizeSigning: () => true, operationClass: 'job-create',
-    currentAuthorization: world.trace.wrapCheck(probeCheck) });
-  assert.match(outcome.reason ?? '', /^TEST-entry-probe/, JSON.stringify(outcome));
+    currentAuthorization: world.trace.wrapCheck(probeCheck) }).then((answer) => answer, (error) => error);
+  assert.ok(outcome instanceof Error, `the publish is refused: ${JSON.stringify(outcome)}`);
+  assert.equal(outcome.code, 'TEST-entry-probe', outcome.message);
   assertOwnRefusal(outcome, 'TEST-entry-probe', { trace: world.trace, since });
   const events = world.trace.events(), details = world.trace.eventDetails();
   const kitReads = events.flatMap((event, at) => (at >= since && event === 'kit-read' ? [details[at].operationId] : []));
-  assert.equal(kitReads.length, 2, `S = 1 and F(sign) = 1: ${kitReads}`);
-  assert.equal(kitReads[0], null, 'the admission read comes before the pass opens');
-  assert.match(kitReads[1], /^demo\/artifact\//, 'the gated refresh read runs in the anchor\'s pass');
-  assert.ok(countOf(events.slice(since), 'approve') > 0, 'the base wallet asked its approval in the pass');
+  assert.deepEqual(kitReads, [], `the refused write opens no pass, so the pass's admission and refresh reads never run: ${kitReads}`);
+  assert.ok(countOf(events.slice(since), 'approve') > 0, 'the base wallet asked its approval ahead of the pass');
   assert.equal(world.executeStages(), 0, 'nothing was executed');
 }
 
