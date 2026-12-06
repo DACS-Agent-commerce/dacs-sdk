@@ -4,7 +4,7 @@
 // refusal below is a real seller answer changed in one way. A refused call returns nothing and leaves no answer snapshot.
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { canonicalize } from '@kynesyslabs/dacs';
+import { canonicalize, identityBundleHash, sha256Hex } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_PATHS, DACS_SELLER_SESSION_PATHS, TP1_APPROVED_IDENTITY_RECORD, bindTp1Profile, signWireResponse } from '@kynesyslabs/dacs/wire';
 
 // Seller source loads after the kit guard fixture; the purchase fixture installs its admission double before any client source.
@@ -105,13 +105,15 @@ async function openSession(x, c, n, before) {
   x.capabilities.push(minted.capability);
   const scope = { buyer: buyer.claim, seller: w.seller, jobId, listingPin: begin.scope.listingPin, contextScopeHash: begin.scope.contextScopeHash, agreementHash: null,
     route: DACS_SELLER_HTTP_PATHS.state, expiresAt: Math.min(begin.scope.expiresAt, delegation.payload.expiresAt) };
-  return { jobId, capability: minted.capability, generation: minted.generation, delegation, scope, bundle };
+  return { jobId, capability: minted.capability, generation: minted.generation, delegation, scope, bundle, challengeScope: begin.challengeScope };
 }
 
 /** What the buyer expects of command `body`'s derived request: the seller-derived members null unless `saved` gives them. */
-const expectedOf = (x, s, body, saved = {}) => ({ delegation: s.delegation, request: { requestId: body.requestId, method: 'POST', path: body.body.route, route: body.body.route,
+const expectedOf = (x, s, body, saved = {}) => ({ delegation: s.delegation, contextAgreementHash: contextHashOf(s), request: { requestId: body.requestId, method: 'POST', path: body.body.route, route: body.body.route,
   bodyHash: body.bodyHash, wireBodyHash: null, jobId: s.jobId, buyer: buyer.claim, seller: x.w.seller, listingPin: s.scope.listingPin, contextScopeHash: s.scope.contextScopeHash,
   agreementHash: body.scope.agreementHash, nonce: null, expiresAt: null, generation: s.generation, ...saved } });
+/** The Agreement hash the context step signs: the accepted challenge scope with the buyer's identity bundle hash added. */
+const contextHashOf = (s) => sha256Hex(canonicalize({ ...s.challengeScope, buyerBundleHash: identityBundleHash(s.bundle) }));
 const savedOf = ({ request }) => ({ wireBodyHash: request.wireBodyHash, nonce: request.nonce, expiresAt: request.expiresAt });
 
 /**
@@ -254,6 +256,28 @@ test('the buyer refuses a foreign or changed command answer before transcript re
     for (const third of [OTHER_HASH, [null, OTHER_HASH], [h, null], [null, h, OTHER_HASH]]) {
       await refuses(x, c.command({ body, expected: { ...retry, request: { ...retry.request, agreementHash: third } } }), 'seller_command_answer_invalid', `Agreement hash ${third}`);
     }
+  });
+
+  await t.test('the context command is accepted only for the exact signed context hash the caller expects', async (t) => {
+    const x = await world(t), c = x.client(), s = await openSession(x, c, 1);
+    const challenge = await sendToHost(x.w, challengeOf(s)), context = commandOf(s, { requestId: 'TEST-context-1', route: CONTEXT, payload: {} });
+    assert.equal(challenge.status, 200, challenge.text);
+    const answer = await sendToHost(x.w, context);
+    assert.equal(answer.status, 200, answer.text);
+    // The seller answers the context once; the rig repeats that answer for each attempt.
+    const canned = { status: answer.status, headers: { [PEER]: answer.peer, [DERIVED]: answer.derived }, body: Buffer.from(answer.text) };
+    x.rig.gate = () => canned;
+    const expected = expectedOf(x, s, context), exact = contextHashOf(s);
+    assert.equal(decode(answer.derived).envelope.payload.agreementHash, exact, 'the seller signs the scope hash with the bundle hash added');
+    const legs = [['no expected hash', without(expected, 'contextAgreementHash')], ['a null hash', { ...expected, contextAgreementHash: null }], ['another hash', { ...expected, contextAgreementHash: OTHER_HASH }],
+      ['the challenge scope hash without the bundle hash', { ...expected, contextAgreementHash: sha256Hex(canonicalize(s.challengeScope)) }],
+      ['the context scope hash of another buyer bundle', { ...expected, contextAgreementHash: sha256Hex(canonicalize({ ...s.challengeScope, buyerBundleHash: OTHER_HASH })) }],
+      ['the hash in upper case', { ...expected, contextAgreementHash: exact.toUpperCase() }]];
+    for (const [leg, wrong] of legs) {
+      await refuses(x, c.command({ body: context, expected: wrong }), 'seller_command_answer_invalid', leg);
+      assertUnanswered(x, context.requestId, UNKNOWN);
+    }
+    assert.equal((await c.command({ body: context, expected })).status, 200, 'the exact hash is accepted');
   });
 
   await t.test('a per-call deadline holds the context command open past the default deadline', async (t) => {

@@ -68,13 +68,15 @@ function expectedHolds(request, expected, route) {
 
 // True when `signed` is the Agreement hash the verified internal request may carry: the bound one, or before binding the
 // accepted context scope hash. The context step signs the hash of that scope with the buyer's identity bundle hash added,
-// which this client does not hold, so there it must only be a hash.
-const agreementHashMatches = (signed, request) => (request.agreementHash === null && request.route === DACS_SELLER_HTTP_PATHS.context
-  ? typeof signed === 'string' && HASH.test(signed) : signed === (request.agreementHash ?? request.contextScopeHash));
+// so there the caller supplies the exact hash it expects as `contextAgreementHash`.
+function agreementHashMatches(signed, request, contextAgreementHash) {
+  const want = request.agreementHash === null && request.route === DACS_SELLER_HTTP_PATHS.context ? contextAgreementHash : (request.agreementHash ?? request.contextScopeHash);
+  return typeof want === 'string' && signed === want;
+}
 
 // True when the verified internal request `payload` is the one the projection `request` names.
-const payloadMatches = (payload, request) => PAYLOAD_MEMBERS.every((name) => payload[name] === request[name]) && same(payload.listingPin, request.listingPin)
-  && payload.bodyHash === request.wireBodyHash && agreementHashMatches(payload.agreementHash, request);
+const payloadMatches = (payload, request, contextAgreementHash) => PAYLOAD_MEMBERS.every((name) => payload[name] === request[name]) && same(payload.listingPin, request.listingPin)
+  && payload.bodyHash === request.wireBodyHash && agreementHashMatches(payload.agreementHash, request, contextAgreementHash);
 
 // True when the authenticated outer body is a JSON object carrying the derived request and a result answer.
 function outerCarries(bytes, request) {
@@ -92,7 +94,9 @@ function outerCarries(bytes, request) {
  * Returns frozen `{begin, bootstrap, identity, command}`. `begin({body})`, `bootstrap({body})` and `identity({body})` resolve
  * `{status, bodyBytes, replayed, finish}` once the seller's session-answer proof verifies; `command({body, expected, timeoutMs})`
  * resolves `{status, bodyBytes, request, replayed, finish}` once the derived request's envelope, the outer response and every
- * member of `expected.request` and `expected.delegation` check. `timeoutMs`, when given, replaces the route's deadline for that
+ * member of `expected.request` and `expected.delegation` check. On the context route before an Agreement is bound, the signed
+ * Agreement hash must equal `expected.contextAgreementHash`: the hash of the accepted context scope with the buyer's identity
+ * bundle hash added. `timeoutMs`, when given, replaces the route's deadline for that
  * one call. `finish()` stores the answer for replay; the caller calls it once, after its own save. Nothing is returned, kept or
  * finished from an answer that fails a check.
  *
@@ -167,7 +171,7 @@ export function createSellerSessionCommandClient({ endpoint, endpointProof, conn
     await verifyWireResponse(opened.payload, { binding, local: admission.currentLocal(), header: peerHeader, status: answer.status, body: answer.body, now: now() });
     const route = body.body.route;
     if (request.bodyHash !== outerHash(body) || request.bodyHash !== body.bodyHash || request.requestId !== body.requestId || request.path !== route || request.route !== route
-      || request.seller !== seller || !expectedHolds(request, expected?.request, route) || !payloadMatches(opened.payload, request)
+      || request.seller !== seller || !expectedHolds(request, expected?.request, route) || !payloadMatches(opened.payload, request, expected.contextAgreementHash)
       || !isRecord(expected.delegation) || !same(opened.delegation, expected.delegation) || !outerCarries(answer.body, request)) throw commandRefused();
     return verified(path, sent, { bodyBytes: Uint8Array.from(answer.body), request: Object.freeze({ ...request, listingPin: Object.freeze({ ...request.listingPin }) }) });
   }
