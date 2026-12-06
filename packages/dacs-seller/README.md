@@ -1752,7 +1752,12 @@ CREATE: when a send may have
 reached the node it only reads the Listing back. When nothing may have reached
 the node, or the node confirmed the stored CREATE and it was never sent, a rerun
 asks for approval of it again and asks the node to confirm those same bytes once
-more before it sends them; an earlier confirmation is not reused.
+more before it sends them; an earlier confirmation is not reused. The same holds
+for a CREATE the wallet signed and held back right after signing it, when
+nothing else happened to it: the client checks its whole record again before
+each node call and sends those bytes at most once. A presentation or Listing
+signature held back right after it was made is reused, with no new signature,
+only while no CREATE is stored for the Listing.
 
 It refuses, among others: `listing_terms_differ_from_attempt` (seller.json changed
 during an unfinished attempt), `listing_pin_capacity` (32 published Listings),
@@ -1764,11 +1769,9 @@ CREATE, or one held with `outcome_unknown`, may still have reached the node:
 investigate it, then publish with a new `listingId`. A `confirmation-unknown` or
 `confirmation-not-usable` CREATE was never broadcast, but its confirmation may
 have reached the node without a usable answer, so a rerun sends nothing for it;
-publish with a new `listingId`. `listing_publication_held` with detail
-`signed-held-nothing-sent` is a CREATE the wallet signed and held back before any
-send: nothing was sent for it and its bytes are never sent; investigate, then
 publish with a new `listingId`. Detail `retained-signature` is a presentation or
-Listing signature that was held back after it was made, or a signature record that
+Listing signature that was held back after it was made while a CREATE is already
+stored, one that no longer matches its stored step, or a signature record that
 cannot be read: the outcome is unknown, so do not publish again; read the Listing
 back first. Until a release carries the reviewed rail and deployment
 records, publishing a new Listing refuses `listing_evidence_unavailable`.
