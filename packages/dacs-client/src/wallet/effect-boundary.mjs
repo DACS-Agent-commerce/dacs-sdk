@@ -169,7 +169,7 @@ function createKeyedQueue() {
  *   bytes are durable; a refusal after that leaves `signed-held`. Calls for one operation
  *   and lane that run together are queued: a later one is refused as above once the
  *   earlier one has recorded its artifact, and signs if the earlier one failed.
- * - `dispatchPass(artifact, send, { explicit, stage, material, confirmedDebitOs, authorize })`: passes the retained
+ * - `dispatchPass(artifact, send, { explicit, stage, material, confirmedDebitOs, authorize, postAcknowledgedStop })`: passes the retained
  *   bytes to `send(bytes, final)` once, after recording `<stage>-started`; a refusal then records
  *   `<stage>-withheld`. `authorize()` (optional, synchronous) runs with the dispatch checks, before `send` is
  *   called, so what `send` writes before its own last check is never written for a send that is already refused.
@@ -188,7 +188,9 @@ function createKeyedQueue() {
  *   keep the artifact's own fields. After `send` returns, `material(result)` (optional, called once)
  *   gives the extra fields of `<stage>-acknowledged`, or `undefined` when the answer is not
  *   acceptable: the stage then records `<stage>-unknown` with cause
- *   `stage_answer_not_accepted` and resolves the answer all the same.
+ *   `stage_answer_not_accepted` and resolves the answer all the same. When `postAcknowledgedStop(result)`
+ *   (optional) answers true, the stop check runs once more after `<stage>-acknowledged` is durable, and a
+ *   stop rejects with its refusal while that record stays as written.
  *   A non-callable `send` rejects TypeError before reading or writing history.
  *   A held or withheld artifact needs `explicit: true`, which a composition sets only for
  *   a fresh request of its own; a possible dispatch refuses `eb_readback_required`; an
@@ -530,7 +532,7 @@ export function createEffectBoundary({ binding, currentLocal, stopped, feeCeilin
     return sign();
   }
 
-  async function dispatchPass(input, send, { explicit = false, stage = 'dispatch', material, confirmedDebitOs, authorize } = {}) {
+  async function dispatchPass(input, send, { explicit = false, stage = 'dispatch', material, confirmedDebitOs, authorize, postAcknowledgedStop } = {}) {
     if (typeof send !== 'function') throw new TypeError('the effect boundary needs a callable send');
     if (!STAGES.includes(stage)) throw new TypeError(`an effect stage is one of ${STAGES.join(', ')}`);
     const operation = snapshotOperation(input);
@@ -558,6 +560,8 @@ export function createEffectBoundary({ binding, currentLocal, stopped, feeCeilin
         await recordUnknown(cause);
         throw new OperationError('eb_ack_not_persisted', 'the artifact was sent but its acknowledgement record was not persisted', { result }, { cause });
       }
+      // A stop that arrived while the node answered is reported once the acknowledgement is durable; the record stays as written.
+      if (postAcknowledgedStop?.(result) === true) await checkStop(createReadBudget(clock));
       return result;
     }));
   }
