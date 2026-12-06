@@ -74,16 +74,15 @@ export function createHostPhases({ dataDirectory, gate, writers }) {
     let drained = null, closed = null;
     endIdle = endIdleConnections;
     /** `running` to `draining`; resolves once discovery is signed again, or rejects with its error. Later calls get the first promise. */
-    const startDrain = (endNow) => {
+    const drain = () => {
       if (drained !== null) return drained;
       if (phase === 'closed') return Promise.resolve();
       phase = 'draining';
       approvals.abort();
-      if (endNow) endUnstarted();
+      endUnstarted();
       drained = Promise.resolve().then(markDraining).then(() => {});
       return drained;
     };
-    const drain = () => startDrain(true);
     /**
      * Resolves true once the tracked requests settled (work they start included), false when `deadlineMs` passes first; never
      * rejects, closes nothing. Throws the deadline TypeError synchronously unless `deadlineMs` is a positive safe integer up to
@@ -101,14 +100,15 @@ export function createHostPhases({ dataDirectory, gate, writers }) {
       stopSweep();
       const deadline = startDeadline(deadlineMs);
       try {
-        // A close with no deadline leaves a connection whose request is still arriving to the serving window; closing the server ends it.
-        const draining = startDrain(deadlineMs !== null), window = deadlineMs === null ? servingWindow() : null;
+        const draining = drain();
+        // A deadline close shuts the request gate and the effect gate in this same turn, before it waits for discovery or anything else.
+        if (deadlineMs !== null) { setClosingGate(); gate.close(); }
+        const window = deadlineMs === null ? servingWindow() : null;
         await withinDeadline(draining, deadline);
-        if (window === null) setClosingGate(); else await window;
+        if (window !== null) await window;
         writers.track('connections', stopAccepting());
-        // Without a deadline the requests in progress finish with their real outcomes before anything is aborted.
-        if (deadlineMs === null) await ownership.settled();
-        gate.close();
+        // Without a deadline the requests in progress finish with their real outcomes before the effect gate closes.
+        if (deadlineMs === null) { await ownership.settled(); gate.close(); }
         enterClosed();
         writers.track('host-work', backgroundWork());
         return await finish(deadline);
@@ -117,7 +117,7 @@ export function createHostPhases({ dataDirectory, gate, writers }) {
     /**
      * Closes once; a later call of either form gets the first outcome in its own form. `close()` keeps the serving window and the
      * requests' real outcomes, waits with no deadline and resolves undefined, or rejects with the cause. `close({ deadlineMs })`
-     * skips both and resolves `{ settled: true }` or `{ settled: false, cause }` (a TimeoutError whose `pending` names what still
+     * skips both, closes the request gate and the effect gate inside the call, and resolves `{ settled: true }` or `{ settled: false, cause }` (a TimeoutError whose `pending` names what still
      * ran, a stop's own error or the controller's cleanup AggregateError); a malformed `deadlineMs` rejects the deadline TypeError.
      */
     const close = (options) => {
