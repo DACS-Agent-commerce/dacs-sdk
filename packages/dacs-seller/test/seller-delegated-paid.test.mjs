@@ -42,6 +42,7 @@ const paymentOnNode = (w, s) => {
 };
 // The node's effects of exactly one Base payment.
 const ONE_PAYMENT = Object.freeze({ paymentEvidence: 1, deliveryEvidence: 1, buyerTransfers: 1 });
+// Asserts an unsigned refusal: HTTP `status`, error `code`, and neither the peer nor the derived header.
 const unsigned = (answer, status, code, leg) => assert.deepEqual([answer.status, answer.json.error, answer.peerHeader, answer.derivedHeader], [status, code, null, null], leg);
 // Sends the world's body of `route` for session `s` and requires a 200.
 const step = async (w, s, route) => {
