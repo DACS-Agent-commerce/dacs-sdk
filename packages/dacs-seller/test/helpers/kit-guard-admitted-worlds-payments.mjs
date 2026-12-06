@@ -38,8 +38,29 @@ async function measured(context, counts, entry, { prepare, call }) {
   } });
 }
 
-const holdOf = (answer) => ({ answers: Object.keys(answer), hold: typeof answer.approval?.revision === 'function' });
-const signedOf = (signed) => ({ answers: Object.keys(signed).sort(), sameHash: JSON.parse(signed.signedTransaction).hash === signed.txHash, nonce: signed.nonce });
+// The request the world's approval ledger recorded last (the adapter's approvals), and the write request the wallet's own approval
+// double accepted last (the issued wallet's approveAhead); `namesInput` tells whether a request names the job, address and writer of `input`.
+const recordedOf = ({ world }) => world.approval.prepared.at(-1);
+const acceptedOf = ({ world }) => world.approve.accepted.findLast((request) => request.method === 'sendTransaction');
+const namesInput = (input) => ({ content }) => content.jobId === input.jobId && content.logicalAddress === input.logicalAddress && content.owner === input.writer;
+// Whether `retained`'s signed CREATE is the one `request` names: its exact CREATE, nonce and timestamp, and the account and storage address.
+const namesCreate = ({ content }, { signedTransaction }) => {
+  const signed = JSON.parse(signedTransaction).content;
+  return content.exactCreate === JSON.stringify(signed.data[1]) && content.nonce === signed.nonce && content.timestamp === signed.timestamp
+    && content.wallet === signed.from && content.storageAddress === signed.to;
+};
+// An approval is a hold on exactly the request that was recorded (`text`), and that request is the fixture's own (`names`) and, once a
+// CREATE is signed, names its bytes (`createBytes`).
+const holdOf = (answer, recorded, { names, retained = null }) => {
+  const hold = { answers: Object.keys(answer), hold: typeof answer.approval?.revision === 'function',
+    text: answer.approval?.requestText === JSON.stringify(recorded), names: names(recorded) };
+  return retained === null ? hold : { ...hold, createBytes: namesCreate(recorded, retained) };
+};
+// A signed CREATE is the exact CREATE the recorded request names, at the nonce and time it names, under its own hash.
+const signedOf = (signed, recorded) => ({ answers: Object.keys(signed).sort(), sameHash: JSON.parse(signed.signedTransaction).hash === signed.txHash, nonce: signed.nonce,
+  recordedCreate: namesCreate(recorded, signed) && signed.nonce === recorded.content.nonce });
+// The wallet's own request, whole: the write the wallet's approval double accepted carries its kind, job, address and hashes.
+const namesRequest = (request) => ({ content }) => ['kind', 'owner', 'artifactKind', 'jobId', 'logicalAddress', 'contentHash', 'envelopeHash'].every((key) => content[key] === request.params[0][key]);
 const retainedOf = ({ signedTransaction, txHash }) => ({ signedTransaction, txHash });
 const sentOf = (answer, retained, world) => ({ status: answer.status, sameHash: answer.txHash === retained.txHash, applied: world.node.applied.has(retained.txHash) });
 
@@ -56,11 +77,11 @@ async function paymentPassGroup(context) {
   const sendApproved = async () => { const w = await signed(); return { ...w, approval: (await w.pass.approveSendAhead(w.retained, { signal, authorize })).approval }; };
   const entries = {
     'paymentEvidence.approveAhead': await measured(context, counts, 'paymentEvidence.approveAhead', { prepare: fresh,
-      call: async ({ pass, input }) => holdOf(await pass.approveAhead(input, { signal, authorize })) }),
+      call: async (w) => holdOf(await w.pass.approveAhead(w.input, { signal, authorize }), recordedOf(w), { names: namesInput(w.input) }) }),
     'paymentEvidence.signCreate': await measured(context, counts, 'paymentEvidence.signCreate', { prepare: approved,
-      call: async ({ pass, input, approval }) => signedOf(await pass.signCreate(input, { signal, approval, authorize })) }),
+      call: async (w) => signedOf(await w.pass.signCreate(w.input, { signal, approval: w.approval, authorize }), recordedOf(w)) }),
     'paymentEvidence.approveSendAhead': await measured(context, counts, 'paymentEvidence.approveSendAhead', { prepare: signed,
-      call: async ({ pass, retained }) => holdOf(await pass.approveSendAhead(retained, { signal, authorize })) }),
+      call: async (w) => holdOf(await w.pass.approveSendAhead(w.retained, { signal, authorize }), recordedOf(w), { names: namesInput(w.input), retained: w.retained }) }),
     'paymentEvidence.broadcast': await measured(context, counts, 'paymentEvidence.broadcast', { prepare: sendApproved,
       call: async ({ world, pass, input, retained, approval }) => sentOf(await pass.broadcast(retained, { signal, approval, authorize, jobId: input.jobId }), retained, world) }),
   };
@@ -94,15 +115,15 @@ async function paymentAdapterGroup(context) {
   const sendApproved = async () => { const w = await signed(); return { ...w, approval: (await w.adapter.approveSendAhead(w.retained, { signal })).approval }; };
   return {
     'paymentEvidenceAdapter.approveAhead': await measured(context, counts, 'paymentEvidenceAdapter.approveAhead', { prepare: fresh,
-      call: async ({ adapter, input }) => holdOf(await adapter.approveAhead(input, { signal })) }),
+      call: async (w) => holdOf(await w.adapter.approveAhead(w.input, { signal }), recordedOf(w), { names: namesInput(w.input) }) }),
     'paymentEvidenceAdapter.signCreate': await measured(context, counts, 'paymentEvidenceAdapter.signCreate', { prepare: approved,
-      call: async (w) => signedOf(await signIn(w, { measuredCall: true })) }),
+      call: async (w) => signedOf(await signIn(w, { measuredCall: true }), recordedOf(w)) }),
     'paymentEvidenceAdapter.approveSendAhead': await measured(context, counts, 'paymentEvidenceAdapter.approveSendAhead', { prepare: signed,
-      call: async ({ adapter, retained }) => holdOf(await adapter.approveSendAhead(retained, { signal })) }),
+      call: async (w) => holdOf(await w.adapter.approveSendAhead(w.retained, { signal }), recordedOf(w), { names: namesInput(w.input), retained: w.retained }) }),
     'paymentEvidenceAdapter.broadcast': await measured(context, counts, 'paymentEvidenceAdapter.broadcast', { prepare: sendApproved,
       call: async (w) => sentOf(await sendIn(w, { measuredCall: true }), w.retained, w.world) }),
     approveAhead: await measured(context, counts, 'approveAhead', { prepare: async () => { const w = await fresh(); return { ...w, ...(await preparedWrite(w.world)) }; },
-      call: async ({ wallet, request }) => holdOf(await wallet.approveAhead(request, { authorize })) }),
+      call: async (w) => holdOf(await w.wallet.approveAhead(w.request, { authorize }), acceptedOf(w), { names: namesRequest(w.request) }) }),
   };
 }
 

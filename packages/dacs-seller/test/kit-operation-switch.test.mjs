@@ -35,14 +35,15 @@ const SEPARATELY_PROBED = ['complete', 'terminalSession', 'sellerWalletSession.f
 const PAYMENT_GROUPS = ['payment-pass', 'payment-adapter'];
 const GROUPS = ['host', 'admission', 'state', 'journal', 'evidence', 'agreement', 'boundary', 'anchor', 'wallet', 'key', 'context-provider', 'agent-client', 'authority',
   'listing-publish', ...PAYMENT_GROUPS];
+// The payment answers: an approval taken ahead is a hold on the exact request the ledger recorded, which is the fixture's own request, and
+// the approval of a send also names the signed CREATE's bytes; a signature is that recorded CREATE at the account's next nonce; a send is
+// accepted and applied on the node under the signed hash.
+const APPROVAL_HOLD = { answers: ['approval'], hold: true, text: true, names: true };
+const PAYMENT_ADMITTED = { approveAhead: { outcome: APPROVAL_HOLD, signs: 0, sends: 0 },
+  signCreate: { outcome: { answers: ['nonce', 'signedTransaction', 'txHash'], sameHash: true, nonce: 1, recordedCreate: true }, signs: 1, sends: 0 },
+  approveSendAhead: { outcome: { ...APPROVAL_HOLD, createBytes: true }, signs: 0, sends: 0 }, broadcast: { outcome: { status: 'accepted', sameHash: true, applied: true }, signs: 0, sends: 1 } };
 // Every group's children start with the client admitted, so a world that crosses the client's purchase gate (the evidence and
 // wallet worlds compose the node wallet) is never measured under the client's hold, and a new world cannot be left out.
-// The payment answers: an approval taken ahead is a hold; a signature is one CREATE at the account's next nonce; a send is accepted
-// and applied on the node under the signed hash.
-const APPROVAL_HOLD = { answers: ['approval'], hold: true };
-const PAYMENT_ADMITTED = { approveAhead: { outcome: APPROVAL_HOLD, signs: 0, sends: 0 },
-  signCreate: { outcome: { answers: ['nonce', 'signedTransaction', 'txHash'], sameHash: true, nonce: 1 }, signs: 1, sends: 0 },
-  approveSendAhead: { outcome: APPROVAL_HOLD, signs: 0, sends: 0 }, broadcast: { outcome: { status: 'accepted', sameHash: true, applied: true }, signs: 0, sends: 1 } };
 const ADMITTED_CLIENT = 'testnet-tp1:true';
 // What each entry's valid call answers with the guard on, and the signatures and sends it made.
 const ADMITTED = {
