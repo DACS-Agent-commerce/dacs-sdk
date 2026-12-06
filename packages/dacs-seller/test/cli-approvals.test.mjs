@@ -384,7 +384,7 @@ test('after an ahead answer the anchor reacquires its locks and compares the sto
 });
 
 test('a job whose authorization ended while its operator answered, or whose check does not answer true, is refused after the answer before any pass starts, signs nothing and keeps the intent askable', async () => {
-  for (const [label, ended, code] of [['a check that throws', () => { throw new Error('TEST job released'); }, undefined], ['a check that answers false', () => false, 'not-authorized']]) {
+  for (const [label, ended, code] of [['a check that throws', () => { throw new Error('TEST job released'); }, 'not-authorized'], ['a check that throws with its own code', () => { throw Object.assign(new Error('TEST job released'), { code: 'TEST-own-code' }); }, 'TEST-own-code'], ['a check that answers false', () => false, 'not-authorized']]) {
     const w = await anchorFixture(), job = JOBS[0], passes = [], signed = [];
     let current = () => true, answerJob;
     const answered = new Promise((resolve) => { answerJob = resolve; });

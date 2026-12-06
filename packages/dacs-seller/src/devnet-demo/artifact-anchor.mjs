@@ -596,7 +596,11 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
           if(allowed!==true) fail('not-authorized',`the caller withdrew this write (${typeof allowed==='string'?allowed.slice(0,160):'no answer'}) after its approval; the intent stays askable and nothing was signed or sent`);
         }
         // The job's own check, as the pass asks it last: a job that ended while the operator answered never opens a pass.
-        if(currentAuthorization()!==true) fail('not-authorized','the job is no longer authorized for this write after its approval; the intent stays askable and nothing was signed or sent');
+        // A check that throws is refused under its own code, as a check that answers anything but true is.
+        let current;
+        try { current=currentAuthorization(); }
+        catch(error) { throw Object.assign(new Error(`the job's authorization check failed after its approval (${String(error?.message??error).slice(0,160)}); the intent stays askable and nothing was signed or sent`,{cause:error}),{code:typeof error?.code==='string'?error.code:'not-authorized'}); }
+        if(current!==true) fail('not-authorized','the job is no longer authorized for this write after its approval; the intent stays askable and nothing was signed or sent');
         answer=await runCreate({operationId:keyFor(logicalAddress),lane:SELLER_WALLET_LANE,operationClass,currentAuthorization,approvalRef:ahead.approval},
           ()=>wallet.request(createWalletRequest(transaction),{approval:ahead.approval}));
       }
