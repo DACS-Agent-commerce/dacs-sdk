@@ -283,7 +283,7 @@ test('a listen failure after the wallet and journals are built closes them and t
   taken.listen({ host: '127.0.0.1', port: 0 });
   await once(taken, 'listening');
   t.after(() => taken.close());
-  const endUnrelatedTimer = startUnrelatedTimer(t), handlesBefore = hostHandles();
+  const handlesBefore = hostHandles();
   const signalListeners = { added: 0, removed: 0 };
   t.mock.method(AbortSignal.prototype, 'addEventListener', function added(...args) { signalListeners.added++; return EventTarget.prototype.addEventListener.apply(this, args); });
   t.mock.method(AbortSignal.prototype, 'removeEventListener', function removed(...args) { signalListeners.removed++; return EventTarget.prototype.removeEventListener.apply(this, args); });
@@ -294,7 +294,6 @@ test('a listen failure after the wallet and journals are built closes them and t
   assert.equal(records.servers.length, 1, 'one server was constructed');
   assert.equal(records.servers[0].listening, false, 'and it is closed');
   assert.deepEqual([port.closes, lockPresent(f.dataDirectory)], [1, false], 'the port is closed and the lock is gone');
-  endUnrelatedTimer();
   await flush();
   assertNoHandleLeft(handlesBefore, hostHandles(), 'no server, socket or timer of the failed start is left');
   assert.equal(signalListeners.added, signalListeners.removed, 'every abort listener the start added was removed');
@@ -2051,7 +2050,7 @@ test('an abort during each awaited startup stage closes the gate at once, waits 
       const result = { ...members, walletSession: port.walletSession };
       return name === 'afterFinalize' ? withHook({ hook })(lease, result) : result;
     };
-    const listeners = callerListeners(t, controller.signal), endUnrelatedTimer = startUnrelatedTimer(t), handlesBefore = hostHandles();
+    const listeners = callerListeners(t, controller.signal), handlesBefore = hostHandles();
     const starting = failureOf(f.start(build, { signal: controller.signal, abortDeadlineMs: ABORT_DEADLINE_MS }));
     await reached.promise;
     controller.abort(reason);
@@ -2073,7 +2072,6 @@ test('an abort during each awaited startup stage closes the gate at once, waits 
     if (name === 'afterFinalize') assert.ok(before('close:lease:4', 'close:wallet-session'), 'the hook\'s late registration closed before the wallet session');
     assert.deepEqual([lockPresent(f.dataDirectory), port.closes > 0, f.counts.factory], [false, name !== 'lock', name === 'lock' ? 0 : 1], `${name}: lock released, late port closed`);
     assert.deepEqual([listeners.added(), listeners.live()], [1, 0], `${name}: the caller's abort listener was removed`);
-    endUnrelatedTimer();
     await flush();
     assertNoHandleLeft(handlesBefore, hostHandles(), `${name}: no server, socket or timer is left`);
     t.mock.restoreAll();
