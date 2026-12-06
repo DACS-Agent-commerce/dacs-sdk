@@ -1,0 +1,191 @@
+// Unshipped test child that does, as the seller's own user, what an operator's install does by hand around the installed
+// `dacs-seller` bin: stage a fresh seller key, write seller.json, sign a Listing and its storage CREATE with the installed key
+// custody, and report the publication stages and file modes. Run as `node seller-user-child.mjs <operation>` with one JSON
+// object of at most 64 KiB on stdin; it writes one JSON object to stdout. It imports the installed packages by absolute URL
+// only (under DACS_SELLER_APP, else /opt/dacs-seller) and returns no mnemonic, private key or key-record byte.
+// A refused request is the stdout line {"refusal":"<code>"} (protocol) or {"refusal":"<code>","field":<string|null>}
+// (operation), with exit status 2.
+import { closeSync, constants, fsyncSync, lstatSync, openSync, renameSync, statSync, writeSync } from 'node:fs';
+import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
+
+const MAX_INPUT_BYTES = 64 * 1024;
+const PRIVATE_DIRECTORY_MODE = 0o700;
+const PRIVATE_FILE_MODE = 0o600;
+const SESSION_NONCE = /^[0-9a-f]{64}$/;
+const app = process.env.DACS_SELLER_APP ?? '/opt/dacs-seller';
+
+class ChildRefusal extends Error {
+  constructor(code, field) {
+    super(code);
+    this.code = code;
+    this.field = field;
+  }
+}
+
+const installed = (path) => import(pathToFileURL(join(app, 'node_modules', '@kynesyslabs', path)).href);
+const statOf = (path) => { const { uid, gid, mode } = statSync(path); return { uid, gid, mode: mode & 0o7777 }; };
+
+// Writes `bytes` to a new file at `path` (mode 0600, refusing an existing file) and syncs it.
+function writeNewFile(path, bytes) {
+  const handle = openSync(path, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, PRIVATE_FILE_MODE);
+  try { writeSync(handle, bytes); fsyncSync(handle); } finally { closeSync(handle); }
+}
+
+function syncDirectory(path) {
+  const handle = openSync(path, constants.O_RDONLY);
+  try { fsyncSync(handle); } finally { closeSync(handle); }
+}
+
+// The installed identity seams `init` uses, and openSellerKey's `derive` over them, clearing the private key in `cleanup`.
+async function installedIdentity() {
+  const { generateWalletMnemonic, validateMnemonic, deriveWalletIdentity } = await installed('dacs-seller/src/cli/node-identity.mjs');
+  const derive = async (mnemonic) => {
+    const { claim, privateKey } = await deriveWalletIdentity(mnemonic);
+    return { claim, ed25519PrivateKey: privateKey, cleanup: () => privateKey.fill(0) };
+  };
+  return { generateWalletMnemonic, validateMnemonic, deriveWalletIdentity, derive };
+}
+
+// Writes a fresh key record, as init writes it, into an existing private data directory of this user; returns the identity.
+async function stageAdoptedKey({ dataDirectory }) {
+  let directory = null;
+  try { directory = lstatSync(dataDirectory); } catch { /* refused below */ }
+  if (!directory?.isDirectory() || (directory.mode & 0o777) !== PRIVATE_DIRECTORY_MODE || directory.uid !== process.getuid()) {
+    throw new ChildRefusal('TEST-seller-child:data-directory-missing', 'dataDirectory');
+  }
+  const [identity, { SELLER_KEY_FILE }, { SELLER_KEY_ALGORITHM, SELLER_KEY_FORMAT }, { readStoredIdentity }] = await Promise.all([installedIdentity(),
+    installed('dacs-seller/src/cli/config.mjs'), installed('dacs-seller/src/seller-key.mjs'), installed('dacs-seller/src/cli/init.mjs')]);
+  const mnemonic = await identity.generateWalletMnemonic();
+  if (identity.validateMnemonic(mnemonic) !== true) throw new ChildRefusal('TEST-seller-child:mnemonic-invalid', null);
+  const keyPath = join(dataDirectory, SELLER_KEY_FILE);
+  const record = Buffer.from(`${JSON.stringify({ format: SELLER_KEY_FORMAT, algorithm: SELLER_KEY_ALGORITHM, mnemonic })}\n`);
+  try { writeNewFile(keyPath, record); } finally { record.fill(0); }
+  syncDirectory(dataDirectory);
+  const { claim, address } = await readStoredIdentity(keyPath, identity);
+  return { claim, address, keyStat: statOf(keyPath) };
+}
+
+// Replaces seller.json whole through a synced temporary file in the same directory.
+async function writeSellerConfig({ dataDirectory, config }) {
+  if (config?.dataDirectory !== dataDirectory) throw new ChildRefusal('TEST-seller-child:config-directory', 'config.dataDirectory');
+  const { SELLER_CONFIG_FILE } = await installed('dacs-seller/src/cli/config.mjs');
+  const path = join(dataDirectory, SELLER_CONFIG_FILE), temporary = `${path}.${process.pid}.tmp`;
+  writeNewFile(temporary, Buffer.from(`${JSON.stringify(config, null, 2)}\n`));
+  renameSync(temporary, path);
+  syncDirectory(dataDirectory);
+  return { configStat: statOf(path) };
+}
+
+// Refuses a signing input value outside its form, naming the field.
+function assertSigningInput(input) {
+  const integer = (value, minimum) => Number.isSafeInteger(value) && value >= minimum;
+  const fields = { presentedAt: integer(input.presentedAt, 0), sessionNonce: SESSION_NONCE.test(input.sessionNonce ?? ''), listingVersion: integer(input.listingVersion, 1),
+    notBefore: integer(input.notBefore, 0), notAfter: integer(input.notAfter, 0) && input.notAfter > input.notBefore,
+    expectedSizeBytes: integer(input.expectedSizeBytes, 1), createNonce: integer(input.createNonce, 1), timestamp: integer(input.timestamp, 0) };
+  const refused = Object.keys(fields).find((field) => !fields[field]);
+  if (refused !== undefined) throw new ChildRefusal('TEST-seller-child:input-invalid', refused);
+}
+
+// The Listing seller.json describes, signed with the installed key custody, and its storage CREATE on the approved TP-1 chain,
+// hashed over its content and signed by the same key.
+async function signHeldListing(input) {
+  assertSigningInput(input);
+  const { dataDirectory, presentedAt, sessionNonce, listingVersion, notBefore, notAfter, expectedSizeBytes, createNonce, timestamp } = input;
+  const [identity, { listingTermsFromConfig, readBoundSellerConfig }, { readStoredIdentity }, { SELLER_KEY_FORMAT, openSellerKey }, listingModule,
+    { buildStorageProgramCreatePayload, deriveStorageAddress }, { canonicalize, contentHash, logicalToStorageProgramName, sha256Hex }, { TP1_APPROVED_IDENTITY_RECORD: record }] = await Promise.all([
+    installedIdentity(), installed('dacs-seller/src/cli/config.mjs'), installed('dacs-seller/src/cli/init.mjs'), installed('dacs-seller/src/seller-key.mjs'),
+    installed('dacs-seller/src/dacs/listing.mjs'), installed('dacs-seller/src/dacs/wallet-transactions.mjs'), installed('dacs/dist/index.js'), installed('dacs/dist/wire/index.js')]);
+  const { attachIdentityPresentation, attachListingSignature, buildListingDraft, buildUnsignedIdentityBundle, listingSigningMessage, logicalListingAddress } = listingModule;
+  const config = await readBoundSellerConfig(dataDirectory);
+  const { claim, address } = await readStoredIdentity(config.keyPath, identity);
+  const key = await openSellerKey({ filePath: config.keyPath, dataDirectory, keyFormat: SELLER_KEY_FORMAT, listingSeller: claim, validateMnemonic: identity.validateMnemonic, derive: identity.derive });
+  try {
+    const sign = (text) => key.sign(Buffer.from(text));
+    // The draft takes every term but the seller, whose identity is the presented bundle.
+    const terms = listingTermsFromConfig(config, claim);
+    delete terms.seller;
+    const unsigned = buildUnsignedIdentityBundle({ address, presentedAt, sessionNonce });
+    const identityBundle = attachIdentityPresentation(unsigned, sign(unsigned.message).toString('base64url'));
+    const draft = buildListingDraft({ ...terms, identityBundle, listingVersion, notBefore, notAfter, expectedSizeBytes });
+    const listing = attachListingSignature(draft, sign(listingSigningMessage(draft)).toString('base64url'));
+    const logicalAddress = logicalListingAddress(listing), programName = logicalToStorageProgramName(logicalAddress);
+    const signedTransaction = buildStorageProgramCreatePayload({ from: address, storageAddress: deriveStorageAddress(address, programName, createNonce), programName,
+      logicalAddress, signedListing: listing, nonce: createNonce, timestamp });
+    const { content } = signedTransaction;
+    Object.assign(content, { from_ed25519_address: address, network: record.network, chainIdentity: record.chainIdentity });
+    content.data[1].metadata = { logicalAddress, artifactKind: 'Listing', contentHash: contentHash(listing), envelopeHash: sha256Hex(canonicalize(listing)),
+      networkBinding: { network: record.network, chainIdentity: record.chainIdentity, pinVersion: record.pinVersion } };
+    signedTransaction.hash = sha256Hex(JSON.stringify(content));
+    signedTransaction.signature = { type: 'ed25519', data: `0x${sign(signedTransaction.hash).toString('hex')}` };
+    return { listing, signedTransaction, claim };
+  } finally { key.close(); }
+}
+
+// The Listing's validated publication stages and the modes of the key, seller.json and the data directory.
+async function inspectSellerState({ dataDirectory, listingId }) {
+  const [{ readListingPublication }, { SELLER_CONFIG_FILE, SELLER_KEY_FILE }] = await Promise.all([installed('dacs-seller/src/cli/listing-publication-record.mjs'),
+    installed('dacs-seller/src/cli/config.mjs')]);
+  const publication = await readListingPublication(dataDirectory, listingId);
+  return { publication, keyStat: statOf(join(dataDirectory, SELLER_KEY_FILE)), configStat: statOf(join(dataDirectory, SELLER_CONFIG_FILE)), directoryStat: statOf(dataDirectory) };
+}
+
+/**
+ * The child's operations, `{ <selector>: { inputFields, resultFields, run(input) } }`. A later operation is one more entry here,
+ * with its exact field lists; the argv, stdin, stdout, size and refusal rules apply to every entry.
+ */
+export const SELLER_CHILD_OPERATIONS = Object.freeze({
+  stageAdoptedKey: Object.freeze({ inputFields: ['dataDirectory'], resultFields: ['claim', 'address', 'keyStat'], run: stageAdoptedKey }),
+  writeSellerConfig: Object.freeze({ inputFields: ['dataDirectory', 'config'], resultFields: ['configStat'], run: writeSellerConfig }),
+  signHeldListing: Object.freeze({ inputFields: ['dataDirectory', 'presentedAt', 'sessionNonce', 'listingVersion', 'notBefore', 'notAfter', 'expectedSizeBytes',
+    'createNonce', 'timestamp'], resultFields: ['listing', 'signedTransaction', 'claim'], run: signHeldListing }),
+  inspectSellerState: Object.freeze({ inputFields: ['dataDirectory', 'listingId'], resultFields: ['publication', 'keyStat', 'configStat', 'directoryStat'], run: inspectSellerState }),
+});
+
+/** True when `value` is a plain JSON object whose own keys are exactly `fields`. */
+export const hasExactFields = (value, fields) => value !== null && typeof value === 'object' && !Array.isArray(value)
+  && JSON.stringify(Object.keys(value).sort()) === JSON.stringify([...fields].sort());
+
+// stdin as one JSON object, refusing more than MAX_INPUT_BYTES or anything else.
+async function readInput() {
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of process.stdin) {
+    size += chunk.length;
+    if (size > MAX_INPUT_BYTES) throw new ChildRefusal('TEST-seller-child:input-too-large');
+    chunks.push(chunk);
+  }
+  try { return JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { throw new ChildRefusal('TEST-seller-child:input-malformed'); }
+}
+
+// The operation entry and its input, checked before any private file is opened.
+async function readRequest() {
+  const [operation, ...extra] = process.argv.slice(2);
+  const entry = Object.hasOwn(SELLER_CHILD_OPERATIONS, operation ?? '') ? SELLER_CHILD_OPERATIONS[operation] : null;
+  if (entry === null || extra.length > 0) throw new ChildRefusal('TEST-seller-child:argv');
+  const input = await readInput();
+  if (!hasExactFields(input, entry.inputFields)) throw new ChildRefusal('TEST-seller-child:input-fields');
+  return { entry, input };
+}
+
+async function runChild() {
+  let request;
+  try { request = await readRequest(); } catch (refusal) {
+    process.stdout.write(JSON.stringify({ refusal: refusal.code }));
+    process.exitCode = 2;
+    return;
+  }
+  try {
+    process.stdout.write(JSON.stringify(await request.entry.run(request.input)));
+  } catch (error) {
+    if (typeof error?.code !== 'string') {
+      process.stderr.write('TEST-seller-child:failed\n');
+      process.exitCode = 1;
+      return;
+    }
+    process.stdout.write(JSON.stringify({ refusal: error.code, field: typeof error.field === 'string' ? error.field : null }));
+    process.exitCode = 2;
+  }
+}
+
+if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) await runChild();
