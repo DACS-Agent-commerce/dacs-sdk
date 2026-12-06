@@ -44,8 +44,8 @@ const isBuyerClaim = (claim) => { try { return claimForAddress(addressForClaim(c
 
 // The caller's `delegatedSessions` object, mapped to whether the host's copy of its key has been zero-filled.
 const copies = new WeakMap();
-// The host lease of each open custody, mapped to that custody's key store and internals handle.
-const custodies = new WeakMap();
+// The host lease `openDelegatedCustody` made, mapped to what its handles are built from and the handle built for each key store.
+const leases = new WeakMap();
 
 /**
  * Checks the host option `delegatedSessions`: it must be a plain object with exactly `encryptionKey`, a Uint8Array of 32 bytes.
@@ -124,19 +124,100 @@ function opens(key, row) {
   }
 }
 
-/**
- * The internals handle of the custody over `keyStore`, the transport store it was opened with, whose `hostLease` is given: the
- * same frozen object `openDelegatedCustody` returned as `internals`. The public `sessions` object finds nothing. Throws a
- * TypeError for any other pair.
- */
-export function sellerDelegatedKeyInternals(keyStore, hostLease) {
-  const custody = hostLease !== null && typeof hostLease === 'object' ? custodies.get(hostLease) : undefined;
-  if (custody === undefined || custody.keyStore !== keyStore) throw new TypeError('sellerDelegatedKeyInternals needs the store and host lease of an open delegated custody');
-  return custody.internals;
-}
-
 const rowView = (row) => deepFreeze({ claim: row.claim, scope: { jobId: row.jobId, buyer: row.buyer, seller: row.seller, listingPin: JSON.parse(row.listingPin) },
   generation: row.generation, expiresAt: row.expiresAt, status: row.status, revision: row.revision });
+
+const statementsOf = (db) => ({
+  rowOf: db.prepare('SELECT * FROM seller_delegated_keys WHERE jobId = ?'),
+  insertRow: db.prepare('INSERT INTO seller_delegated_keys VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, \'live\', 1)'),
+  livePage: db.prepare('SELECT * FROM seller_delegated_keys WHERE status = \'live\' AND jobId > ? ORDER BY jobId LIMIT ?'),
+  reportPage: db.prepare('SELECT jobId, code, at, revision FROM seller_delegated_retirement_reports WHERE jobId > ? ORDER BY jobId LIMIT ?'),
+  upsertReport: db.prepare(`INSERT INTO seller_delegated_retirement_reports VALUES (?, ?, ?, ?)
+    ON CONFLICT(jobId) DO UPDATE SET code = excluded.code, at = excluded.at, revision = excluded.revision`)
+});
+// Writes and returns the latest report for a row: proof unavailable for an intact live key, retirement failed for one that does not open.
+const reportWithin = ({ upsertReport }, encryptionKey, row, at) => {
+  const report = { jobId: row.jobId, code: row.status === 'live' && opens(encryptionKey, row) ? PROOF_UNAVAILABLE : RETIREMENT_FAILED, at, revision: row.revision };
+  upsertReport.run(report.jobId, report.code, report.at, report.revision);
+  return Object.freeze(report);
+};
+
+/**
+ * Builds the internals handle of the delegated custody whose `hostLease` `openDelegatedCustody` made, over `keyStore`, a transport
+ * store made with `delegatedKeys: true`. Returns the frozen handle the host hands to its own routes: `db`, `transaction(fn)`,
+ * `registerSchema(id, ddl)`, `assertLease(lease)`, `now()`, `readSession(jobId)`, `signDelegatedRequest({ jobId, request,
+ * generation, lease })`, `reportRetirement(jobId, at)`, `seal(bytes, { label, jobId, version })` and `open({ ciphertext, nonce },
+ * { label, jobId, version })`. The same store and lease give the same handle. Every refusal is a SellerTransportError with a fixed
+ * code and no cause. Throws a TypeError for a lease `openDelegatedCustody` did not make and for a store without the key tables.
+ */
+export function sellerDelegatedKeyInternals(keyStore, hostLease) {
+  const lease = hostLease !== null && typeof hostLease === 'object' ? leases.get(hostLease) : undefined;
+  if (lease === undefined) throw new TypeError('sellerDelegatedKeyInternals needs the host lease of a delegated custody');
+  const built = lease.handles.get(keyStore);
+  if (built !== undefined) return built;
+  const { db, transaction: storeTransaction, delegatedKeys } = sellerStoreInternals(keyStore);
+  if (!delegatedKeys) throw new TypeError('sellerDelegatedKeyInternals needs a transport store made with delegatedKeys: true');
+  const { encryptionKey, clock, assertReadable } = lease;
+  const statements = statementsOf(db), { rowOf } = statements;
+  const assertLease = (leaseArgument) => { if (leaseArgument !== hostLease) hostStopped(); hostLease.assertCurrent(); };
+  const withinLease = (fn) => storeTransaction(() => { hostLease.assertCurrent(); return fn(); });
+  const readSession = (jobId) => {
+    assertReadable();
+    if (!isCanonicalJobId(jobId)) requestInvalid();
+    const row = rowOf.get(jobId);
+    return row === undefined ? null : rowView(row);
+  };
+  const tx = Object.freeze({ db, readSession, assertLease });
+  const schemas = new Map();
+  const registerSchema = (id, ddl) => {
+    if (typeof id !== 'string' || !LABEL.test(id) || typeof ddl !== 'string' || ddl.length > MAX_SEALED_BYTES || (schemas.has(id) && schemas.get(id) !== ddl)) requestInvalid();
+    if (schemas.has(id)) return;
+    withinLease(() => db.exec(ddl));
+    schemas.set(id, ddl);
+  };
+  const transaction = (fn) => {
+    if (typeof fn !== 'function' || db.inTransaction) requestInvalid();
+    return withinLease(() => fn(tx));
+  };
+  const reportRetirement = (jobId, at) => {
+    hostLease.assertCurrent();
+    if (!isCanonicalJobId(jobId) || !uint(at)) requestInvalid();
+    clock();
+    return withinLease(() => {
+      const row = rowOf.get(jobId);
+      return row === undefined ? refuse('seller_session_unknown_job', 404) : reportWithin(statements, encryptionKey, row, at);
+    });
+  };
+  // Every check and the signature run in one synchronous turn; nothing is signed but the request's own signing bytes.
+  const signDelegatedRequest = (input) => {
+    assertKitOperationAdmitted('sellerDelegatedKey.sign');
+    assertLease(input?.lease);
+    const { jobId, request, generation } = exactKeys(input, SIGN_KEYS) ? input : requestInvalid();
+    if (!isCanonicalJobId(jobId) || !isWirePayload(request, 'request') || !uint(generation)) requestInvalid();
+    const signingBytes = wireEnvelopeSigningBytes(request);
+    const row = rowOf.get(jobId);
+    if (row === undefined) refuse('seller_session_unknown_job', 404);
+    if (request.jobId !== jobId || request.buyer !== row.buyer || request.seller !== row.seller || canonicalize(request.listingPin) !== row.listingPin
+      || row.status !== 'live') refuse('seller_session_request_conflict', 409);
+    if (row.expiresAt <= clock() || request.expiresAt > row.expiresAt) refuse('seller_session_expired', 408);
+    if (generation !== row.generation) refuse('seller_session_stale', 409);
+    const seed = openSeed(encryptionKey, row);
+    try { return Object.freeze({ claim: row.claim, signature: sign(null, signingBytes, privateKeyOf(seed)).toString('base64url') }); } finally { seed.fill(0); }
+  };
+  const seal = (bytes, meta) => {
+    hostLease.assertCurrent();
+    if (!(bytes instanceof Uint8Array) || bytes.byteLength === 0 || bytes.byteLength > MAX_SEALED_BYTES || !isMeta(meta) || meta.version !== FORMAT_VERSION) requestInvalid();
+    return Object.freeze(sealWith(encryptionKey, bytes, meta));
+  };
+  const open = (sealed, meta) => {
+    hostLease.assertCurrent();
+    if (!exactKeys(sealed, ['ciphertext', 'nonce']) || !(sealed.ciphertext instanceof Uint8Array) || !(sealed.nonce instanceof Uint8Array) || !isMeta(meta)) requestInvalid();
+    return openWith(encryptionKey, sealed, meta);
+  };
+  const internals = Object.freeze({ db, transaction, registerSchema, assertLease, now: clock, readSession, signDelegatedRequest, reportRetirement, seal, open });
+  lease.handles.set(keyStore, internals);
+  return internals;
+}
 
 /**
  * The host's custody of delegated session keys over `store`, a transport store made with `delegatedKeys: true`. `encryptionKey`
@@ -146,41 +227,20 @@ const rowView = (row) => deepFreeze({ claim: row.claim, scope: { jobId: row.jobI
  * - `sessions`, the host's public member: `begin({ jobId, buyer, listingPin, expiresAt }) -> { claim }` makes or replays a job's
  *   key, `state(jobId)` reads its row without decrypting it, `sweep() -> { scanned, reported }` writes each live key's report and
  *   `reports(cursor?) -> { items, nextCursor }` reads them, 100 per page.
- * - `internals`, the handle the host hands to its own routes: `db`, `transaction(fn)`, `registerSchema(id, ddl)`,
- *   `assertLease(lease)`, `now()`, `readSession(jobId)`, `signDelegatedRequest({ jobId, request, generation, lease })`,
- *   `reportRetirement(jobId, at)`, `seal(bytes, { label, jobId, version })` and `open({ ciphertext, nonce }, { label, jobId, version })`.
+ * - `internals`, the handle the host hands to its own routes, built by `sellerDelegatedKeyInternals(store, hostLease)`.
  * - `hostLease`, the token each `lease` argument must be.
  * Every refusal is a SellerTransportError with a fixed code and no cause. Throws a TypeError for a store without the key tables.
  */
 export function openDelegatedCustody({ store, lockHeld, stopped, closing, now, encryptionKey, seller, listingPin }) {
-  const { db, transaction: storeTransaction, delegatedKeys } = sellerStoreInternals(store);
-  if (!delegatedKeys) throw new TypeError('openDelegatedCustody needs a transport store made with delegatedKeys: true');
   const pinText = canonicalize(listingPin);
   const held = () => { try { return lockHeld() === true; } catch { return false; } };
   const hostLease = Object.freeze({ assertCurrent() { if (closing() || stopped() || !held()) hostStopped(); } });
   const assertReadable = () => { if (closing() || !held()) hostStopped(); };
-  const assertLease = (lease) => { if (lease !== hostLease) hostStopped(); hostLease.assertCurrent(); };
   const clock = () => { const time = now(); return uint(time) ? time : refuse('peer_clock_invalid', 503); };
-  const withinLease = (fn) => storeTransaction(() => { hostLease.assertCurrent(); return fn(); });
-  const rowOf = db.prepare('SELECT * FROM seller_delegated_keys WHERE jobId = ?');
-  const insertRow = db.prepare('INSERT INTO seller_delegated_keys VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, \'live\', 1)');
-  const livePage = db.prepare('SELECT * FROM seller_delegated_keys WHERE status = \'live\' AND jobId > ? ORDER BY jobId LIMIT ?');
-  const reportPage = db.prepare('SELECT jobId, code, at, revision FROM seller_delegated_retirement_reports WHERE jobId > ? ORDER BY jobId LIMIT ?');
-  const upsertReport = db.prepare(`INSERT INTO seller_delegated_retirement_reports VALUES (?, ?, ?, ?)
-    ON CONFLICT(jobId) DO UPDATE SET code = excluded.code, at = excluded.at, revision = excluded.revision`);
-  // The latest report for a row: proof unavailable for an intact live key, retirement failed for one that does not open.
-  const reportWithin = (row, at) => {
-    const report = { jobId: row.jobId, code: row.status === 'live' && opens(encryptionKey, row) ? PROOF_UNAVAILABLE : RETIREMENT_FAILED, at, revision: row.revision };
-    upsertReport.run(report.jobId, report.code, report.at, report.revision);
-    return Object.freeze(report);
-  };
-  const readSession = (jobId) => {
-    assertReadable();
-    if (!isCanonicalJobId(jobId)) requestInvalid();
-    const row = rowOf.get(jobId);
-    return row === undefined ? null : rowView(row);
-  };
-  const tx = Object.freeze({ db, readSession, assertLease });
+  leases.set(hostLease, { encryptionKey, clock, assertReadable, handles: new WeakMap() });
+  const internals = sellerDelegatedKeyInternals(store, hostLease);
+  const statements = statementsOf(internals.db), { rowOf, insertRow, livePage, reportPage } = statements;
+  const withinLease = (fn) => internals.transaction(() => fn());
 
   const begin = (input) => {
     hostLease.assertCurrent();
@@ -211,7 +271,7 @@ export function openDelegatedCustody({ store, lockHeld, stopped, closing, now, e
     const at = clock();
     let after = '', scanned = 0;
     for (;;) {
-      const page = withinLease(() => livePage.all(after, PAGE_SIZE).map((row) => reportWithin(row, at)));
+      const page = withinLease(() => livePage.all(after, PAGE_SIZE).map((row) => reportWithin(statements, encryptionKey, row, at)));
       scanned += page.length;
       if (page.length < PAGE_SIZE) return Object.freeze({ scanned, reported: scanned });
       after = page.at(-1).jobId;
@@ -228,55 +288,6 @@ export function openDelegatedCustody({ store, lockHeld, stopped, closing, now, e
     return deepFreeze({ items, nextCursor: rows.length > PAGE_SIZE ? Buffer.from(items.at(-1).jobId, 'utf8').toString('base64url') : null });
   };
 
-  const schemas = new Map();
-  const registerSchema = (id, ddl) => {
-    if (typeof id !== 'string' || !LABEL.test(id) || typeof ddl !== 'string' || ddl.length > MAX_SEALED_BYTES || (schemas.has(id) && schemas.get(id) !== ddl)) requestInvalid();
-    if (schemas.has(id)) return;
-    withinLease(() => db.exec(ddl));
-    schemas.set(id, ddl);
-  };
-  const transaction = (fn) => {
-    if (typeof fn !== 'function' || db.inTransaction) requestInvalid();
-    return withinLease(() => fn(tx));
-  };
-  const reportRetirement = (jobId, at) => {
-    hostLease.assertCurrent();
-    if (!isCanonicalJobId(jobId) || !uint(at)) requestInvalid();
-    clock();
-    return withinLease(() => {
-      const row = rowOf.get(jobId);
-      return row === undefined ? refuse('seller_session_unknown_job', 404) : reportWithin(row, at);
-    });
-  };
-  // Every check and the signature run in one synchronous turn; nothing is signed but the request's own signing bytes.
-  const signDelegatedRequest = (input) => {
-    assertKitOperationAdmitted('sellerDelegatedKey.sign');
-    assertLease(input?.lease);
-    const { jobId, request, generation } = exactKeys(input, SIGN_KEYS) ? input : requestInvalid();
-    if (!isCanonicalJobId(jobId) || !isWirePayload(request, 'request') || !uint(generation)) requestInvalid();
-    const signingBytes = wireEnvelopeSigningBytes(request);
-    const row = rowOf.get(jobId);
-    if (row === undefined) refuse('seller_session_unknown_job', 404);
-    if (request.jobId !== jobId || request.buyer !== row.buyer || request.seller !== row.seller || canonicalize(request.listingPin) !== row.listingPin
-      || row.status !== 'live') refuse('seller_session_request_conflict', 409);
-    if (row.expiresAt <= clock() || request.expiresAt > row.expiresAt) refuse('seller_session_expired', 408);
-    if (generation !== row.generation) refuse('seller_session_stale', 409);
-    const seed = openSeed(encryptionKey, row);
-    try { return Object.freeze({ claim: row.claim, signature: sign(null, signingBytes, privateKeyOf(seed)).toString('base64url') }); } finally { seed.fill(0); }
-  };
-  const seal = (bytes, meta) => {
-    hostLease.assertCurrent();
-    if (!(bytes instanceof Uint8Array) || bytes.byteLength === 0 || bytes.byteLength > MAX_SEALED_BYTES || !isMeta(meta) || meta.version !== FORMAT_VERSION) requestInvalid();
-    return Object.freeze(sealWith(encryptionKey, bytes, meta));
-  };
-  const open = (sealed, meta) => {
-    hostLease.assertCurrent();
-    if (!exactKeys(sealed, ['ciphertext', 'nonce']) || !(sealed.ciphertext instanceof Uint8Array) || !(sealed.nonce instanceof Uint8Array) || !isMeta(meta)) requestInvalid();
-    return openWith(encryptionKey, sealed, meta);
-  };
-
-  const sessions = Object.freeze({ begin, state: readSession, sweep, reports });
-  const internals = Object.freeze({ db, transaction, registerSchema, assertLease, now: clock, readSession, signDelegatedRequest, reportRetirement, seal, open });
-  custodies.set(hostLease, { keyStore: store, internals });
+  const sessions = Object.freeze({ begin, state: internals.readSession, sweep, reports });
   return Object.freeze({ sessions, internals, hostLease });
 }
