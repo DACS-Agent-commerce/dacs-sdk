@@ -38,8 +38,8 @@ const CONTEXT_VALUES = Object.freeze({
     'confirmation-unknown', 'confirmation-not-usable', 'broadcast-not-accepted', 'listing-command-stopped', 'not-authorized', 'outcome_unknown',
     'native_confirmation_required', 'seller_stopped', 'write-fee-cap', 'confirm_not_acknowledged', 'node_build_unverified', 'node_build_drift',
     'node_build_unavailable', 'node_build_timeout', 'node_build_fixture',
-    // A Listing rerun held before any send: the client held its CREATE after signing it, or the kit kept a signature back.
-    'signed-held-nothing-sent', 'retained-signature'],
+    // A Listing rerun held before any send because the kit kept a signature back that it may not reuse.
+    'retained-signature'],
   operation: ['release', 'deletion'],
   category: ['transient', 'permanent', 'counterparty', 'substrate'],
   writerCause: ['conflict', 'binding-changed', 'denied', 'rejected', 'indeterminate', 'invalid', 'closed', 'not-pending', 'capacity', 'busy', 'failed'],
