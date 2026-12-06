@@ -18,7 +18,8 @@ export function redirectImport({ target, from, replacement }) {
 /**
  * Records every call `from`'s module makes to `name`, exported by the module whose URL ends with `target`, and still calls the
  * real export with the same arguments and returns its result. The module's other exports pass through unchanged. Returns the
- * live list of calls `{ args, result }`, in call order; `result` is absent when the real export threw.
+ * live list of calls `{ args, result }`, in call order; `result` is absent when the real export threw. A test that sets
+ * `list.replaceResult = (result) => replacement` makes the caller get the replacement instead; `result` stays the real one.
  */
 export function recordCalls({ target, from, name }) {
   const realUrl = new URL(`../..${target}`, import.meta.url).href;
@@ -26,8 +27,8 @@ export function recordCalls({ target, from, name }) {
   const log = (logs[`${from}->${target}#${name}`] ??= []);
   const key = JSON.stringify(`${from}->${target}#${name}`);
   const source = `import { ${name} as real } from ${JSON.stringify(realUrl)};\nexport * from ${JSON.stringify(realUrl)};\n`
-    + `export function ${name}(...args) { const call = { args }; globalThis[Symbol.for(${JSON.stringify(CALL_LOGS.description)})][${key}].push(call);`
-    + ' call.result = real(...args); return call.result; }\n';
+    + `export function ${name}(...args) { const log = globalThis[Symbol.for(${JSON.stringify(CALL_LOGS.description)})][${key}], call = { args }; log.push(call);`
+    + ' call.result = real(...args); return log.replaceResult ? log.replaceResult(call.result) : call.result; }\n';
   redirectImport({ target, from, replacement: `data:text/javascript,${encodeURIComponent(source)}` });
   return log;
 }

@@ -89,7 +89,7 @@ import { isPaymentEvidenceWalletJournalPair } from './dacs/payment-evidence-wall
 import { publicSignedCreatesFor } from './dacs/public-signed-creates.mjs';
 import { listingPin } from './dacs/purchase-protocol.mjs';
 import { createResumeProofLedger } from './dacs/resume-proof-ledger.mjs';
-import { createContextAdmissionTransaction } from './dacs/seller-admission-transaction.mjs';
+import { admissionRecordReader, createContextAdmissionTransaction } from './dacs/seller-admission-transaction.mjs';
 import { createSellerAgent, receiptFeeCeilingsConfig } from './dacs/seller-agent.mjs';
 import { createClosedBootstrapGate } from './dacs/closed-bootstrap-gate.mjs';
 import { DEFAULT_SELLER_MAX_JOBS } from './dacs/seller-capacity-defaults.mjs';
@@ -507,6 +507,9 @@ export async function startSellerHost(options) {
       contextSessionState: contextSessionState ?? ((target) => abandonedPurchaseState(target)),
       wireOperationView: (target) => inspectWireOperation(journal, target), retainsUnfinishedWork: (target) => agent.retainsUnfinishedWork(target) });
     ownership.adopt('store', () => store.close());
+    // The lease's admission buyer reader reads the store's committed admission rows, so it is bound before the agent restores its
+    // retained sessions: restoring a session past Vet reads its buyer's Vet record through buyer access over this reader.
+    ownership.bindAdmissionBuyerLookup(admissionBuyerReader({ admissionRecord: admissionRecordReader(store), sellerClaim, sellerListingPin }));
     // The store reads the raw port only through its one observation adapter, which the capacity binds its cleanup to and then shares.
     const capacity = createPurchaseCapacity({ store, now, maxRecords: maxReservationUnits, sessionState: sellerStoreInternals(store).sessionState });
     // This host holds the state lock, so a validator left by an earlier process has no run left: it closes as lost.
@@ -576,8 +579,6 @@ export async function startSellerHost(options) {
     const admission = createContextAdmissionTransaction({ store, policy: NO_HOLD_POLICY, capacity, effectEvidence: vetAddressEvidence(artifact.anchor), inspectContextOutcome: contextOperationView(journal, sellerClaim),
       completeWire: (effect, outcome) => completeWireEffect(journal, effect, outcome), now, ready: hostReady, stopped: isStopped, deadlines: { policyMs: CONTEXT_POLICY_DEADLINE_MS } });
     admissionRecord = (jobId) => admission.admissionRecord(jobId);
-    // The lease's admission buyer reader, bound before any request is served.
-    ownership.bindAdmissionBuyerLookup(admissionBuyerReader({ admissionRecord: admission.admissionRecord, sellerClaim, sellerListingPin }));
     abandonedPurchaseState = createAbandonedPurchaseState({ admissionRecord: admission.admissionRecord, now, agreementDeadline: agent.retainedAgreementDeadline,
       operationState: ({ jobId, path }) => inspectWireOperation(journal, { jobId, seller: sellerClaim, path }).state,
       retainsCommitmentWork: (jobId) => agent.retainsCommitmentWork(jobId),

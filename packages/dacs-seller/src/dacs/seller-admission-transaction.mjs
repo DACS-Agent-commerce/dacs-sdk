@@ -63,6 +63,26 @@ function boundedWork(work, options) {
   const settled = started.then((value) => ({ status: 'fulfilled', value }), (reason) => ({ status: 'rejected', reason }));
   return { result, settled };
 }
+// A job's stored context admission row, parsed, or null when there is none.
+function readAdmissionRow(db, jobId) {
+  const found = db.prepare('SELECT record FROM kit_context_admissions WHERE jobId = ?').get(jobId);
+  return found ? JSON.parse(found.record) : null;
+}
+/**
+ * A read-only reader of `store`'s context admission rows, usable before the store's admission transaction exists. It returns
+ * `(jobId) => projection | null`: the frozen projection createContextAdmissionTransaction's `admissionRecord` answers, or null for
+ * a job with no row or an id that is not a canonical job id. It writes nothing. Throws sellerStoreInternals' TypeError for a value
+ * that is not a seller transport store.
+ */
+export function admissionRecordReader(store) {
+  const { db } = sellerStoreInternals(store);
+  return (jobId) => {
+    const row = isCanonicalJobId(jobId) ? readAdmissionRow(db, jobId) : null;
+    if (row === null) return null;
+    return Object.freeze({ jobId: row.jobId, buyer: row.buyer, seller: row.seller, listingPin: Object.freeze(row.listingPin), contextScopeHash: row.contextScopeHash,
+      nonce: row.nonce, presentationHash: row.presentationHash, state: row.state, rev: row.rev, admittedAt: row.admittedAt, contextOutcome: row.contextOutcome });
+  };
+}
 // The presenter of a retained bundle text, only when the text is the very presentation that was attempted.
 function bundlePresenter(text, presentationHash, nonce) {
   try {
@@ -146,10 +166,8 @@ export function createContextAdmissionTransaction({ store, policy, capacity, eff
   let hooksSealed = false, sweeping = null;
   acceptanceHooks.push(({ jobId, buyer, seller, listingPin }) => { capacity.allocateWithin({ jobId, buyer, seller, listingPin }); });
 
-  const read = (jobId) => {
-    const found = db.prepare('SELECT record FROM kit_context_admissions WHERE jobId = ?').get(jobId);
-    return found ? JSON.parse(found.record) : null;
-  };
+  const read = (jobId) => readAdmissionRow(db, jobId);
+  const admissionRecord = admissionRecordReader(store);
   // The CAS: the write lands only on the exact record that was read. A patch that names a state is a state change and so a new rev.
   function update(row, patch) {
     if (!db.inTransaction) throw new TypeError('admission rows change inside a store transaction');
@@ -654,12 +672,6 @@ export function createContextAdmissionTransaction({ store, policy, capacity, eff
     const fits = capacity.fitsNewPurchase();
     if (fits || db.inTransaction) return fits;
     return transaction(() => { retireSlotsWithin(clock(), undefined, { capacity: true, jobs: [] }); return capacity.fitsNewPurchase(); });
-  }
-  function admissionRecord(jobId) {
-    const row = isCanonicalJobId(jobId) ? read(jobId) : null;
-    if (row === null) return null;
-    return Object.freeze({ jobId: row.jobId, buyer: row.buyer, seller: row.seller, listingPin: Object.freeze(row.listingPin), contextScopeHash: row.contextScopeHash,
-      nonce: row.nonce, presentationHash: row.presentationHash, state: row.state, rev: row.rev, admittedAt: row.admittedAt, contextOutcome: row.contextOutcome });
   }
 
   const api = Object.freeze({ begin, reserveContext, runningCheck, jobEffectMutex, compensate, sweep, cleanupPending, readinessCleanupPending, fitsNewPurchase, admissionRecord,
