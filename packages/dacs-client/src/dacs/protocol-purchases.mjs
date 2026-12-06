@@ -61,6 +61,7 @@ import { isKeylessBoundary, stopSessionOfBoundary } from './keyless-brands.mjs';
 import { sessionDelegationRev } from './session-delegation-revision.mjs';
 import { verifySellerSessionDelegation, sellerSessionDelegationSigningBytes, DACS_SELLER_HTTP_LIMITS, DACS_SELLER_HTTP_PATHS, DACS_SELLER_HTTP_ROUTES } from '@kynesyslabs/dacs/wire';
 import { SELLER_ANSWER_CLASS } from './seller-response-class.mjs';
+import { admitNewSessionRequest, sealedSessionAnswer, sessionAnswerFits, sessionRequest, sessionSnapshot, storedSessionReplay } from './seller-session-records.mjs';
 import { createSellerWireAuthentication } from './seller-wire-authentication.mjs';
 import { anchoredTupleMembers, createContinuationEvidence, keepCommitmentTuple, matchesCommitmentSummary } from './continuation-evidence.mjs';
 import { readDemDeliveryReady } from './dem-delivery-consumer.mjs';
@@ -423,6 +424,11 @@ function storedRequestBody(record, path) {
  * refusal while purchases are held, or a host stop refusal (writes_stopped, stop_check_failed, stop_check_invalid, stop_check_timeout), also records a
  * suspension: on a route that stores its request whether or not work is queued, on a read route only with queued work.
  * A purchase keeps its first suspension and its id.
+ * On a route whose policy row is `session`, the request is kept under `session:<requestId>` as the canonical JSON of
+ * `body` (seller-session-records.mjs), and the attempt also carries `replay`: null, or for an ID with a stored answer that
+ * answer `{status, headers, body}`, with nothing to send. After the caller has authenticated the answer and saved its
+ * stage, `finish(answerClass, {status, headers, body})` stores it. A bad request ID or answer throws seller_request_invalid,
+ * and a new ID past the purchase's session bounds seller_request_limit.
  * `hostStop` is the factory's stop gate: `start` and the pre-send `check()` read it after the hold, and `assertNotStopped(path)` reads it for the wire signer.
  * `suspend(cause)` records one for a caller that saw the stop or re-hold, `resume(id)` clears it.
  * `failure(error)` records a swallowed failure for the operator, retaining its bounded class and cause.
@@ -506,6 +512,43 @@ export function createSellerRequestRecords({ db, ops, transaction, holder, now, 
   }
   const attemptFor = (path, text, newPurchase, finish) => ({ text, stored: SELLER_REQUEST_POLICY[path].durable, continuation: false, newPurchase,
     check: () => suspendOnHold(path, () => { const row = reload(); assertAuthorizes(row, path); holder.set(row); }), refused: (error) => noteRefusal(path, error), finish });
+  // Stores an authenticated answer for the attempt that is still the record's unresolved one; a snapshot over the
+  // session byte bound is not stored and leaves the request unanswered.
+  function finishSession(key, path, attemptId, answerClass, snapshot) {
+    const checked = sessionSnapshot(path, snapshot);
+    const saved = transaction(db, () => {
+      const row = reload(), prior = row.state.protocol.sellerRequests?.[key];
+      if (!prior || prior.attemptId !== attemptId || prior.lastClass !== SELLER_ANSWER_CLASS.UNKNOWN) return row;
+      const answer = sealedSessionAnswer(key, path, prior.bodyHash, checked);
+      return sessionAnswerFits(row.state.protocol, answer) ? write(row, key, { ...prior, lastClass: answerClass, answer }) : row;
+    });
+    holder.set(saved);
+  }
+  // A session request is found by its record key, not its path, and is not bound to the purchase stage: the key, the
+  // path and the canonical body hash bind it. A retry sends the stored bytes; a completed ID returns its stored answer as
+  // `replay` and writes nothing.
+  function startSession(row, path, body, canonical) {
+    const request = sessionRequest(body, canonical), { key } = request;
+    const protocol = row.state.protocol, prior = protocol.sellerRequests?.[key];
+    let text = request.text;
+    if (prior) {
+      const stored = prior.path === path ? storedRequestBody(prior, path) : null;
+      if (stored?.canonical !== text) throw new OperationError('stored_request_mismatch', 'the seller session request differs from the stored one for this request ID');
+      text = stored.text;
+      const replay = storedSessionReplay(prior, key, path);
+      if (replay) return { row, attempt: { ...attemptFor(path, text, false, () => {}), replay } };
+    }
+    const bodyB64 = Buffer.from(text).toString('base64url');
+    if (!prior) admitNewSessionRequest(protocol, bodyB64);
+    const { attempts = 0, clearAttempts = 0 } = prior ?? {}, attemptId = randomUUID();
+    const saved = write(row, key, { path, stage: prior?.stage ?? protocol.stage, bodyB64, bodyHash: sha256Hex(text), attemptId, attempts: attempts + 1, clearAttempts, lastClass: SELLER_ANSWER_CLASS.UNKNOWN });
+    const finish = (answerClass, outcome) => {
+      if (answerClass === SELLER_ANSWER_CLASS.SUSPENDED) return recordSuspension(outcome ?? answerClass, key, { attemptId });
+      if (answerClass === SELLER_ANSWER_CLASS.UNKNOWN || UNSTARTED_CLASSES.has(answerClass)) return finishAttempt(key, attemptId, answerClass);
+      return finishSession(key, path, attemptId, answerClass, outcome);
+    };
+    return { row: saved, attempt: { ...attemptFor(path, text, false, finish), replay: null } };
+  }
   return {
     /** Clears the suspension named `id` and nothing newer; throws StaleProtocolCheck when the row moved on or holds another id. */
     resume(id) {
@@ -531,6 +574,7 @@ export function createSellerRequestRecords({ db, ops, transaction, holder, now, 
           proposed = requestBody(JSON.stringify(body, (key, value) => { if (value === undefined) throw new Error(`undefined JSON member ${key}`); return value; }));
           if (proposed.canonical !== canonicalize(body)) throw new Error('lossy JSON');
         } catch { throw new OperationError('seller_request_invalid', 'the seller request is not lossless bounded JSON'); }
+        if (policy.session) return startSession(row, path, body, proposed.canonical);
         if (!policy.durable) return { row, attempt: attemptFor(path, proposed.text, false, () => {}) };
         const protocol = row.state.protocol, prior = protocol.sellerRequests?.[path];
         const text = prior ? storedText(row, path, prior, body) : proposed.text;
