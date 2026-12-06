@@ -77,6 +77,13 @@ route (`findDacsSellerHttpRoute`).
 | `POST /dacs/v1/agreements/context` | effect | seller option context route |
 | `POST /dacs/v1/agreements/context/challenge` | read: no journal operation, never answered as readback | seller option context route |
 | `GET /.well-known/dacs-seller.json` | read | always; signed document, no envelope |
+| `POST /dacs/v1/sessions/begin` | session: no envelope, no wire journal operation | seller host option `delegatedSessions` |
+| `POST /dacs/v1/sessions/bootstrap` | session: no envelope, no wire journal operation | seller host option `delegatedSessions` |
+| `POST /dacs/v1/sessions/identity` | session: no envelope, no wire journal operation | seller host option `delegatedSessions` |
+| `POST /dacs/v1/sessions/commands` | session: no envelope, no wire journal operation | seller host option `delegatedSessions` |
+
+The four session routes (`DACS_SELLER_SESSION_PATHS`) take a JSON body of at
+most 64 KiB. The seller's session handlers authenticate them, not the wire.
 
 ### Context challenge
 
