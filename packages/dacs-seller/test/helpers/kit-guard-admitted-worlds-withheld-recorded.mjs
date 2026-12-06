@@ -106,20 +106,42 @@ async function withheldReopenGroup(context) {
   };
 }
 
-// The issued wallet view's new approval of the request the manual approval recorded for the withheld Listing CREATE, which asks
-// the operator once more, and its release of the open sign lines that request's earlier decision left: the manual ledger keeps
-// decision lines only, so it releases none and the ledger is unchanged.
+// The issued wallet view's new approval of a recorded request and its release of the open sign lines that request's earlier
+// decision left, on the resume host world's withheld commitment CREATE (seller-resume-host-world.mjs) in policy approval mode: the
+// host restarted and the lease of the withheld attempt gone, so the attempt's sign line is open and unsent, as an explicit resume
+// finds it. `signs` counts transaction signatures and `sends` broadcasts.
 async function recordedApprovalGroup(context) {
-  const { counts, withheld } = await withheldListings(context);
+  const hosts = await import('./seller-resume-host-world.mjs');
+  const { readFileSync } = await import('node:fs');
+  const { join } = await import('node:path');
+  const { parsePolicyLedger } = await import('../../src/devnet-demo/operator-approval.mjs');
+  const { APPROVAL_LEDGER } = await import('./seller-wallet-session-world.mjs');
+  let r = null;
+  const counts = { get signs() { return r?.world.trace.events().filter((event) => event === 'sign').length ?? 0; }, get sends() { return r?.effects().broadcastTx ?? 0; } };
+  const rows = () => parsePolicyLedger(readFileSync(join(r.files.dataDirectory, APPROVAL_LEDGER), 'utf8')).rows;
+  // The sign lines of the withheld commitment CREATE's recorded request, open, and every one of them.
+  const linesOf = (request) => rows().filter((row) => row.signAuthorized && JSON.stringify(row.request) === JSON.stringify(request));
+  const openOf = (request) => linesOf(request).filter((row) => row.outcome === null);
+  const withheld = async () => {
+    let session = null;
+    r = await hosts.resumeHostWorld(context, { approval: 'policy', prePaymentOpen: null, afterFinalize: (input, members) => { session = input.session; return members; } });
+    const jobId = hosts.resumeJob(1);
+    await hosts.assertWithheld(r, jobId, await r.commit(jobId, { withhold: true }));
+    await r.restart();
+    r.clock.advance(hosts.PAST_LEASE_MS);
+    const [recorded] = rows().filter((row) => row.signAuthorized && row.jobId === jobId && row.artifactKind === 'FinalityCommitmentRecord' && row.outcome === null);
+    return { wallet: session.walletFactory(), request: recorded.request, earlier: recorded.reservationId, jobId };
+  };
   return {
-    approveRecorded: await target(context, counts, { issued: true, prepare: withheld, call: async ({ w, wallet, request }) => {
-      const before = w.approvals(), answer = await wallet.approveRecorded(request), after = w.approvals();
-      return { answers: Object.keys(answer), hold: typeof answer.approval?.revision === 'function', asked: after.asks - before.asks, decided: after.decisions - before.decisions };
+    approveRecorded: await target(context, counts, { issued: true, prepare: withheld, call: async ({ wallet, request, earlier }) => {
+      const answer = await wallet.approveRecorded(request), open = openOf(request);
+      return { answers: Object.keys(answer), hold: typeof answer.approval?.revision === 'function', earlierReleased: linesOf(request).find((row) => row.reservationId === earlier)?.outcome === 'released',
+        openNew: open.length === 1 && open[0].reservationId !== earlier };
     } }),
-    releaseRecordedUnsent: await target(context, counts, { issued: true, prepare: withheld, call: async ({ w, wallet, request }) => {
-      const before = w.world.ledgerLines().length;
+    releaseRecordedUnsent: await target(context, counts, { issued: true, prepare: withheld, call: async ({ wallet, request, earlier }) => {
+      const before = openOf(request).length;
       await wallet.releaseRecordedUnsent(request);
-      return { ledgerLinesAdded: w.world.ledgerLines().length - before };
+      return { openBefore: before, openAfter: openOf(request).length, earlierReleased: linesOf(request).find((row) => row.reservationId === earlier)?.outcome === 'released' };
     } }),
   };
 }

@@ -120,9 +120,10 @@ const ADMITTED = {
   'agreementContextProvider.resumeWithheldVet': { outcome: { status: 'present', retainedSent: true }, signs: 0, sends: 1 },
   'withheldReopen.register': { outcome: { frozenCapability: true, eligibility: 'never-transmitted' }, signs: 0, sends: 0 },
   'withheldReopen.reopen': { outcome: { disposition: 'included', retainedSent: true }, signs: 0, sends: 1 },
-  // A new approval of the recorded request asks the operator once; the manual ledger holds no sign line for the release to end.
-  approveRecorded: { outcome: { ...APPROVAL_HOLD, asked: 1, decided: 1 }, signs: 0, sends: 0 },
-  releaseRecordedUnsent: { outcome: { ledgerLinesAdded: 0 }, signs: 0, sends: 0 },
+  // On a withheld commitment CREATE whose attempt left an open unsent sign line in the policy ledger: a new approval of the recorded
+  // request ends that line and opens one new line for the exact request, and the release alone ends the one open line.
+  approveRecorded: { outcome: { answers: ['approval'], hold: true, earlierReleased: true, openNew: true }, signs: 0, sends: 0 },
+  releaseRecordedUnsent: { outcome: { openBefore: 1, openAfter: 0, earlierReleased: true }, signs: 0, sends: 0 },
 };
 // The approval asks of each payment call: each approval taken ahead of a CREATE asks once (the send's reopens the CREATE's), and
 // a call the guard refuses asks nothing.
@@ -136,22 +137,27 @@ const groupChild = (group, guard, clientAdmission = true) => runProbe('admittedG
 
 const sourceDirectory = fileURLToPath(new URL('../src/', import.meta.url));
 const LITERAL_GUARD = /assertKitOperationAdmitted\('([^']+)'\)/g;
-// The entry of every literal assertKitOperationAdmitted('<entry>') under src/, once per module that names it.
-const literalGuardEntries = () => readdirSync(sourceDirectory, { recursive: true }).filter((name) => name.endsWith('.mjs'))
-  .flatMap((name) => [...new Set([...readFileSync(join(sourceDirectory, name), 'utf8').matchAll(LITERAL_GUARD)].map(([, entry]) => entry))]);
 const sorted = (names) => [...names].sort();
-// Fails unless `inventory` names each entry once, and is exactly the entries the worlds own (each owned by one group) and exactly
-// the literal guards the source makes.
-function assertFullInventory(inventory) {
-  assert.equal(new Set(inventory).size, inventory.length, 'the inventory names each entry once');
-  assert.deepEqual(sorted(Object.values(ADMITTED_GROUPS).flatMap(({ entries }) => entries)), sorted(inventory), 'each guarded entry is owned by exactly one world');
-  assert.deepEqual(sorted(literalGuardEntries()), sorted(inventory), 'each literal guard in src is a guarded entry, and each guarded entry is a literal guard');
+const distinct = (names) => [...new Set(names)];
+// The entries of the literal assertKitOperationAdmitted('<entry>') calls of each module under src/, once per module and keyed as
+// GUARD_SITES keys its modules. A module may name an entry another module also guards, such as the two listing publish commands.
+const literalGuardsByModule = () => Object.fromEntries(readdirSync(sourceDirectory, { recursive: true }).filter((name) => name.endsWith('.mjs'))
+  .map((name) => [`src/${name}`, sorted(distinct([...readFileSync(join(sourceDirectory, name), 'utf8').matchAll(LITERAL_GUARD)].map(([, entry]) => entry)))])
+  .filter(([, entries]) => entries.length > 0));
+const literalGuardEntries = () => Object.values(literalGuardsByModule()).flat();
+// Fails unless each module of `sites` names each of its entries once, the distinct entries are exactly the entries the worlds own
+// (each owned by one group), and each module's row is exactly the literal guards that module makes.
+function assertFullInventory(sites) {
+  for (const [module, entries] of Object.entries(sites)) assert.equal(new Set(entries).size, entries.length, `${module} names each of its entries once`);
+  assert.deepEqual(sorted(Object.values(ADMITTED_GROUPS).flatMap(({ entries }) => entries)), sorted(distinct(Object.values(sites).flat())), 'each guarded entry is owned by exactly one world');
+  assert.deepEqual(literalGuardsByModule(), Object.fromEntries(Object.entries(sites).map(([module, entries]) => [module, sorted(entries)])),
+    'each module\'s literal guards are its guarded entries, and each guarded entry is a literal guard of its module');
 }
 
 test('with the guard on, each seller inventory path proceeds under the approved binding', () => {
   const inventory = Object.values(GUARD_SITES).flat();
   assert.deepEqual(Object.keys(ADMITTED_GROUPS), GROUPS);
-  assertFullInventory(inventory);
+  assertFullInventory(GUARD_SITES);
   assert.equal(literalGuardEntries().filter((entry) => entry === 'approveAhead').length, 1, 'the issued wallet\'s approveAhead is one literal guard, apart from the two qualified ones');
   const owned = GROUPS.flatMap((group) => ADMITTED_GROUPS[group].entries);
   const pinned = [...BASE_GUARD_ENTRIES, ...CAPABILITY_AND_COMMAND_GUARD_ENTRIES, ...PAYMENT_GUARD_ENTRIES, ...START_AND_RESUME_GUARD_ENTRIES, ...WITHHELD_AND_RECORDED_GUARD_ENTRIES];
@@ -205,11 +211,14 @@ test('with the guard on, each seller inventory path proceeds under the approved 
 });
 
 test('omitting the wallet approveAhead guard from the inventory fails the full guard equality', () => {
+  assertFullInventory(GUARD_SITES);
   const inventory = Object.values(GUARD_SITES).flat();
-  assertFullInventory(inventory);
-  const omitted = inventory.filter((entry) => entry !== 'approveAhead');
-  assert.deepEqual(inventory.filter((entry) => !omitted.includes(entry)), ['approveAhead'], 'only the wallet\'s approveAhead is left out; both qualified approveAhead entries stay');
+  const omitted = Object.fromEntries(Object.entries(GUARD_SITES).map(([module, entries]) => [module, entries.filter((entry) => entry !== 'approveAhead')]));
+  assert.deepEqual(inventory.filter((entry) => !Object.values(omitted).flat().includes(entry)), ['approveAhead'], 'only the wallet\'s approveAhead is left out; both qualified approveAhead entries stay');
   assert.throws(() => assertFullInventory(omitted), assert.AssertionError);
+  // Each module's own literal guards are compared, so an entry another module also guards cannot stand in for one left out here.
+  const listing = { ...GUARD_SITES, 'src/cli/main.mjs': [] };
+  assert.throws(() => assertFullInventory(listing), assert.AssertionError);
 });
 
 test('a shipped probe starts without the client preload however it is asked, so it reads the client\'s real state', () => {
