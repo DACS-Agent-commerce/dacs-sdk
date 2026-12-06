@@ -71,6 +71,7 @@ export const DELEGATED_COMMAND_REFUSALS = Object.freeze({
   session_context_nonce_changed: Object.freeze({ status: 409, message: 'The context challenge was answered with a different nonce.' }),
   session_agreement_unbound: Object.freeze({ status: 409, message: 'No Agreement is bound to this session.' }),
   session_agreement_mismatch: Object.freeze({ status: 409, message: 'The Agreement differs from the one bound to this session.' }),
+  signed_create_unavailable: Object.freeze({ status: 503, message: 'signed_create_unavailable' }),
 });
 
 // Refuses bad_request unless `body` is the closed command, with a closed delegation, sent as its own canonical bytes, whose
@@ -187,7 +188,8 @@ function updateCommand(tx, row, sql, values) {
  * - `rebuild(hookCtx)`, resolving with `{ wireBody, agreementHash }`, the Base body and the internal request's Agreement hash;
  * - `precheck(hookCtx)`, a read that may throw a SellerTransportError before the endpoint proof, the row and the signature;
  * - `afterEffect(hookCtx, { status, text })`, which runs on the Base outcome before the row completes, on the first dispatch and
- *   on every recovery of a pending row, and resolves with the `{ status, text }` stored and answered (a throw leaves it pending).
+ *   on every recovery of a pending row, and resolves with the `{ status, text }` stored and answered (a throw leaves it pending);
+ *   a proposal's also resolves with the `agreementHash` it bound, which the answer's request carries (null when it bound none).
  * `hookCtx` is `{ jobId, scope, generation, capabilityDigest, session, lease, payload, agreementHash, request }`: the gate's job,
  * scope and generation, the capability's digest, the live session, the host lease, the caller's payload, and, for `precheck` the
  * rebuilt and for `afterEffect` the signed Agreement hash, with `request` the signed internal request in `afterEffect` (else null).
@@ -249,13 +251,16 @@ export function createDelegatedCommand({ handle, hostLease, sessions, sessionSto
   // Dispatches `row`'s stored signed request, runs its row's `afterEffect` on the outcome, then signs and stores the answer before
   // returning it.
   const dispatchStored = async ({ wire, agent, dispatchSellerCommand, signCommandAnswer }, row, hookCtx) => {
-    const envelope = JSON.parse(row.envelope), request = projectionOf(row, hookCtx.scope);
+    const envelope = JSON.parse(row.envelope);
     const dispatched = await dispatchSellerCommand({ path: row.route, jobId: row.jobId, requestId: row.requestId, body: JSON.parse(row.wireBody), wire, agent,
       request: envelope });
     if (dispatched.openedRequest === null) throw unopenedRefusal(dispatched);
     const afterEffect = hookRowOf(row.route)?.afterEffect, signed = envelope.payload;
     const outcome = afterEffect === undefined ? dispatched
       : await afterEffect({ ...hookCtx, agreementHash: signed.agreementHash, request: signed }, { status: dispatched.status, text: dispatched.text });
+    // A proposal's answer names the Agreement its afterEffect bound, else null, never the hash its internal request signed.
+    const bound = row.route === DACS_SELLER_HTTP_PATHS.proposals ? { agreementHash: outcome.agreementHash ?? null } : {};
+    const request = { ...projectionOf(row, hookCtx.scope), ...bound };
     const answer = { status: outcome.status, text: canonicalize({ request, result: { answer: JSON.parse(outcome.text) } }),
       derivedHeader: encoded({ envelope, request }) };
     answer.peerHeader = await signCommandAnswer({ openedRequest: dispatched.openedRequest, status: answer.status, text: answer.text });

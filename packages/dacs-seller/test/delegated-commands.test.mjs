@@ -9,10 +9,12 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_HEADER, DACS_SELLER_HTTP_LIMITS, DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
+import { COSIGNATURE_ANSWER } from '../src/dacs/cosignature-answer.mjs';
 import { listingPin } from '../src/dacs/purchase-protocol.mjs';
 import { DELEGATED_COMMAND_ROUTES } from '../src/dacs/seller-delegated-capabilities.mjs';
 import { SELLER_DERIVED_REQUEST_HEADER_MAX_LENGTH } from '../src/dacs/seller-http.mjs';
 import { sellerContextScopeHash, SellerTransportError } from '../src/dacs/seller-transport-auth.mjs';
+import { commandRows, effectCommand, mint, openContext, proposalOf, purchaseWorld, refused, send } from './helpers/delegated-command-world.mjs';
 import { BOOTSTRAP_PATH, IDENTITY_PATH, beginWorld, buyer, jobOf } from './helpers/delegated-session-routes-world.mjs';
 import { fetchAsHost } from './helpers/listener-host.mjs';
 import { wireBuyer } from './helpers/wire-buyer.mjs';
@@ -626,4 +628,35 @@ test('eight concurrent granted context challenges each run inside their own boot
   w.hooks.challenge = null;
   const after = await post(w, commandBody(9));
   assert.deepEqual([after.status, typeof after.peer], [200, 'string']);
+});
+
+test('a fresh dispatched co-signature write goes out inside the pass and a refusing pass writes no bytes', async (t) => {
+  const w = await purchaseWorld(t);
+  const pass = { refuse: false, writes: 0 };
+  // The co-signature pass a fresh proposal answer carries, recorded around the agent's own; with `refuse` it refuses before writing.
+  w.base.settle = (outcome) => {
+    const own = outcome.value?.[COSIGNATURE_ANSWER];
+    if (own === undefined) return outcome;
+    const recorded = Object.freeze({ ...own, send: async ({ recheck, write }) => {
+      if (pass.refuse) throw new SellerTransportError('cosignature_answer_unavailable', 409);
+      return own.send({ recheck, write: () => { pass.writes++; write(); } });
+    } });
+    return { ...outcome, value: Object.defineProperty({ ...outcome.value }, COSIGNATURE_ANSWER, { value: recorded }) };
+  };
+  for (const [n, refuse] of [[1, false], [2, true]]) {
+    const s = await mint(w, n);
+    await openContext(w, s);
+    const request = await proposalOf(w, s);
+    Object.assign(pass, { refuse, writes: 0 });
+    const answer = await send(w, effectCommand(s, PROPOSALS_PATH, `TEST-proposal-${n}`, request));
+    const row = commandRows(w).find((stored) => stored.requestId === `TEST-proposal-${n}`);
+    assert.equal(typeof JSON.parse(row.text).result.answer.contribution.signature.value, 'string', 'the stored answer carries the co-signature');
+    if (refuse) {
+      refused(answer, 409, 'cosignature_answer_unavailable', 'a refusing pass');
+      assert.ok(!answer.text.includes(JSON.parse(row.text).result.answer.contribution.signature.value), 'no byte of the stored answer is written');
+      assert.equal(pass.writes, 0);
+    } else {
+      assert.deepEqual([answer.status, answer.text, answer.peer, answer.derived, pass.writes], [200, row.text, row.peerHeader, row.derivedHeader, 1], 'written once, inside the pass');
+    }
+  }
 });
