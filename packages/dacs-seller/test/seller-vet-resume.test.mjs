@@ -49,7 +49,7 @@ async function assertResumed(r, jobId, vet, { address, body, retained }, send = 
   return answer;
 }
 
-test('in the host\'s orchestrator Vet mode, a first context request whose seller Vet CREATE is withheld as the node answers its confirmation fails its provider on its own, and its retained SDK anchor step is one orchestrator reconciliation can take over: dispatch-started and dispatch-withheld of one pass, zero broadcasts', RESUME_TEST, async (t) => {
+test('in the host\'s orchestrator Vet mode, a first context request whose seller Vet CREATE is withheld as the node answers its confirmation fails its provider on its own, and its retained SDK anchor step is one orchestrator reconciliation can take over: the hold refuses the broadcast pass before any dispatch is recorded, so the history is signed, confirm-started and confirm-acknowledged only, never transmitted, zero broadcasts', RESUME_TEST, async (t) => {
   const r = await resumeHostWorld(t), jobId = resumeJob(200), address = vetAddress(r, jobId, VETS[0]);
   const { answer } = await r.firstContext(jobId, { withhold: address });
   assert.equal(answer.status >= 400, true, `the first context request fails: ${JSON.stringify(answer.body)}`);
@@ -281,7 +281,7 @@ async function endedAdmissions(t) {
   assert.deepEqual(observed, ['operator stop', 'startup sweep', 'running sweep'].map((name) => ({ case: name, ...closed })));
 }
 
-test('a context recovery without the header answers 503 seller_stopped with cause explicit_resume_required and sends nothing; a header on a first contact is ignored; a Vet withheld by an operator stop in a child process, an admission ended by the host\'s startup sweep and a direct request\'s admission fenced by the running sweep refuse context_admission_closed after restart with the proof unconsumed; a capability without the Vet members compensates the failed start as today; a proof for another route refuses with the wire\'s code as its cause; none transmits', { timeout: 1_200_000 }, async (t) => {
+test('a context recovery without the header answers 503 seller_stopped with cause explicit_resume_required and sends nothing; a header on a first contact is ignored; a Vet withheld by an operator stop in a child process, an admission ended by the host\'s startup sweep and a direct request\'s admission fenced by the running sweep refuse 500 tp1_participant_profile_mismatch after restart with the proof unconsumed; a capability without the Vet members compensates the failed start as today; a proof for another route refuses with the wire\'s code as its cause; none transmits', { timeout: 1_200_000 }, async (t) => {
   await recoveryAnswers(t);
   await endedAdmissions(t);
 });
