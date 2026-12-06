@@ -35,7 +35,7 @@ const runBase = ({ run }) => run();
  *   it retains none; the proposal's names the draft it carries when nothing is retained, and refuses peer_proposal_invalid (422)
  *   for a draft the signing plan refuses;
  * - `handler` runs the Base route once.
- * `commitment` and `payment` also have `afterEffect`, which adds the job's signed CREATE to a 200 answer through
+ * `commitment` and `payment` also have `afterEffect`, which adds the job's signed CREATEs to a 200 answer through
  * `publicSignedCreates`. The answer stays as the Base wrote it when there is no callback, the callback adds nothing, or the
  * decorated answer would make the command answer too large to send. A callback that throws refuses signed_create_unavailable (503).
  */
