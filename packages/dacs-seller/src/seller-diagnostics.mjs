@@ -31,6 +31,9 @@ const DIAGNOSTIC_CODES = new Set([
   'host_start_aborted', 'host_start_unsettled', 'drain_deadline_exceeded',
   // The revocation proof verifier's verdict on a node's storage proof of an authenticated marker (node-chain-readers.mjs).
   'revocation_proof_present', 'revocation_proof_unproven',
+  // Why a TLS connection to a public origin was refused, timed out or cancelled (cli/public-tls.mjs).
+  'public-tls-origin-invalid', 'public-tls-dns-unavailable', 'public-tls-dns-empty', 'public-tls-dns-oversized', 'public-tls-address-unsafe',
+  'public-tls-dns-timeout', 'public-tls-handshake-timeout', 'public-tls-timeout', 'public-tls-cancelled',
 ]);
 const CONTEXT_VALUES = Object.freeze({
   role: ['buyer', 'seller'],

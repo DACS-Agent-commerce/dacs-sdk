@@ -21,6 +21,8 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
   'src/cli/listing-publish-effects.mjs': { effect: { openListingPublication: ['createSellerWalletSession'] }, pure: ['publicationRunning'] },
   'src/cli/main.mjs': { effect: {}, pure: ['main', 'parseCliArguments'] },
   'src/cli/node-identity.mjs': { effect: {}, pure: ['deriveWalletIdentity', 'generateWalletMnemonic', 'validateMnemonic'] },
+  // One read-only TLS connection to a public origin; it signs and writes nothing.
+  'src/cli/public-tls.mjs': { effect: {}, pure: ['withAdmittedTlsConnection'] },
   // The retained Listing CREATE is sent only inside a pass of the guarded effect boundary, and the start's capability factory checks
   // the guard and builds the guarded port; the other pieces read or build values.
   'src/cli/seller-composition.mjs': { effect: { dispatchRetainedListingCreate: ['effectBoundary'], createSellerCapabilityFactory: ['createSellerCapabilityFactory', 'createSellerWalletSession'] },
