@@ -564,7 +564,7 @@ test('the approval cell carries every member of the composed approval, and befor
   const evidencePath = join(dataDirectory, APPROVAL_LEDGER);
   const seedPolicy = createExactOperatorApproval({ maxTotalOs: '10000000000', evidencePath, now: () => T0, sellerApproval: { mode: 'policy' },
     policy: policyOver(() => paidPurchase(bindings)) });
-  const bindings = await resolvedBindings(sourceBinding), request = requestFor();
+  const bindings = await resolvedBindings(t, sourceBinding), request = requestFor();
   const composed = composeSellerApproval({ mode: 'policy', policy: seedPolicy, manual: () => true });
   assert.equal(await composed(request), true, 'a policy-approved write opens an approval that is not yet completed');
   await seedPolicy.stop();
