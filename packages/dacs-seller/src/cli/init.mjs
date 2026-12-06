@@ -1,12 +1,10 @@
-import { chmod, lstat, mkdir, realpath } from 'node:fs/promises';
-import { dirname, isAbsolute, join } from 'node:path';
+import { lstat } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
 import { DURABLE_SYNC, publishFileExclusive, syncDirectory, syncFile } from '../devnet-demo/durable-file.mjs';
-import { isPrivateDirectory } from '../private-directory.mjs';
+import { createPrivateDirectory } from '../private-directory.mjs';
 import { SELLER_KEY_ALGORITHM, SELLER_KEY_FORMAT, SellerKeyError, loadKeyFile, parseSellerKeyRecord } from '../seller-key.mjs';
 import { SELLER_CONFIG_FILE, SELLER_CONFIG_FORMAT, SELLER_KEY_FILE, readBoundSellerConfig } from './config.mjs';
 
-const PRIVATE_DIRECTORY_MODE = 0o700;
-const GROUP_AND_OTHER_BITS = 0o077;
 const CLAIM_PATTERN = /^did:demos:agent:[0-9a-f]{64}$/;
 const ADDRESS_PATTERN = /^(?:0x)?[0-9a-f]{1,128}$/;
 // Operator-specific fields start unset; `assertSellerConfigComplete` refuses them until the operator fills them in.
@@ -20,36 +18,6 @@ async function lstatOrNull(path) {
     if (cause.code === 'ENOENT') return null;
     throw unavailable(cause);
   }
-}
-
-// An owner without full access leaves group and other with none: the mode of a creator stopped before its chmod.
-const lacksOwnerAccess = stat => stat.isDirectory() && stat.uid === process.getuid?.() && (stat.mode & GROUP_AND_OTHER_BITS) === 0 && (stat.mode & PRIVATE_DIRECTORY_MODE) !== PRIVATE_DIRECTORY_MODE;
-
-async function assertPrivateDirectory(path) {
-  if (isPrivateDirectory(path)) return;
-  const stat = await lstatOrNull(path);
-  throw refusal('data_directory_unsafe', stat !== null && lacksOwnerAccess(stat) ? 'owner-permissions' : 'not-private');
-}
-
-async function assertParentExists(parent) {
-  let real;
-  try { real = await realpath(parent); } catch (cause) {
-    throw cause.code === 'ENOENT' ? refusal('data_directory_parent_missing', undefined, cause) : unavailable(cause);
-  }
-  if (real !== parent) throw refusal('data_directory_unsafe', 'not-canonical');
-}
-
-// Only the directory this run creates is ever chmod-ed. EEXIST means a concurrent init created it: validate it like any existing one.
-/** Creates `path` private (0700) or checks an existing one is; throws data_directory_unsafe, _parent_missing or seller_data_directory_unavailable. */
-export async function ensurePrivateDirectory(path) {
-  if (!isAbsolute(path)) throw refusal('data_directory_unsafe', 'not-canonical');
-  if (await lstatOrNull(path) !== null) return assertPrivateDirectory(path);
-  await assertParentExists(dirname(path));
-  try { await mkdir(path, PRIVATE_DIRECTORY_MODE); } catch (cause) {
-    if (cause.code === 'EEXIST') return assertPrivateDirectory(path);
-    throw unavailable(cause);
-  }
-  try { await chmod(path, PRIVATE_DIRECTORY_MODE); } catch (cause) { throw unavailable(cause); }
 }
 
 // A failed sync means the file may not survive a power cut, so none may end in a printed identity.
@@ -128,7 +96,7 @@ const syncBarrier = (keyPath, configPath, dataDirectory) => durably(async () => 
  */
 export async function runInit({ dataDirectory, identity, stdout }) {
   if (identity === undefined) throw refusal('seller_identity_unavailable');
-  await ensurePrivateDirectory(dataDirectory);
+  await createPrivateDirectory(dataDirectory);
   const keyPath = join(dataDirectory, SELLER_KEY_FILE), configPath = join(dataDirectory, SELLER_CONFIG_FILE);
   await publishIfAbsent(keyPath, () => generatedKeyRecordText(identity));
   const { claim, address } = await readStoredIdentity(keyPath, identity);

@@ -10,6 +10,8 @@ export const REPORT_DIRECTORY_MAX_ENTRIES = 4096;
 export const REPORT_FILE_MAX_BYTES = 65_536;
 /** The most bytes of one approval ask summary, decision or abort request file; under REPORT_FILE_MAX_BYTES. */
 export const APPROVAL_SUMMARY_MAX_BYTES = 4_096;
+/** The most bytes of the approval ledger that `approvals list` reads and parses (64 MiB). */
+export const REPORT_LEDGER_MAX_BYTES = 67_108_864;
 
 // A link is ELOOP and a FIFO never blocks the open.
 const READ_FLAGS = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
