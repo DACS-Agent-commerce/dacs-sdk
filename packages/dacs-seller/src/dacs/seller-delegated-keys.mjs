@@ -701,8 +701,8 @@ export function sellerSessionStore(internals) {
 
 /**
  * The session store's row rules that `sellerCapabilityStore` (seller-delegated-capabilities.mjs) builds on over the same tables: its
- * refusals, input checks, digests, the answer-row validators and identity opener, the table DDL and the row reads. No other module
- * uses it.
+ * refusals, input checks, digests, the answer-row validators and identity opener, the table DDL and the row reads. The session
+ * routes (seller-delegated-sessions.mjs) use only its refusal and input checks.
  */
 export const delegatedSessionRows = Object.freeze({ refuse, requestInvalid, rowInvalid, conflict, uint, isPlainObject, exactKeys, isClaim, isHash, isRequestId,
   isLeaseToken, canonicalText, storedJson, liveClaim, delegatedDigest, delegationDigest, projectionProblem, answerView, openedIdentityBody, capabilityMeta, ROUTES,
