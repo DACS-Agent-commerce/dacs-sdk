@@ -1,11 +1,11 @@
 // Unshipped test child that does, as the seller's own user, what an operator's install does by hand around the installed
-// `dacs-seller` bin: stage a fresh seller key, write seller.json, sign a Listing and its storage CREATE with the installed key
-// custody, and report the publication stages and file modes. Run as `node seller-user-child.mjs <operation>` with one JSON
+// `dacs-seller` bin: stage a fresh seller key, write seller.json or set its start fields, sign a Listing and its storage CREATE
+// with the installed key custody, and report the publication stages and file modes. Run as `node seller-user-child.mjs <operation>` with one JSON
 // object of at most 64 KiB on stdin; it writes one JSON object to stdout. It imports the installed packages by absolute URL
 // only (under DACS_SELLER_APP, else /opt/dacs-seller) and returns no mnemonic, private key or key-record byte.
 // A refused request is the stdout line {"refusal":"<code>"} (protocol) or {"refusal":"<code>","field":<string|null>}
 // (operation), with exit status 2.
-import { closeSync, constants, fsyncSync, lstatSync, openSync, renameSync, statSync, writeSync } from 'node:fs';
+import { closeSync, constants, fstatSync, fsyncSync, lstatSync, openSync, readSync, renameSync, statSync, unlinkSync, writeSync } from 'node:fs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
@@ -13,6 +13,11 @@ const MAX_INPUT_BYTES = 64 * 1024;
 const PRIVATE_DIRECTORY_MODE = 0o700;
 const PRIVATE_FILE_MODE = 0o600;
 const SESSION_NONCE = /^[0-9a-f]{64}$/;
+// The enrollment attestation key's form (43 base64url characters) and canonical decimal OS text, checked before the parser runs.
+const ATTESTATION_KEY = /^[A-Za-z0-9_-]{43}$/;
+const OS_TEXT = /^(?:0|[1-9][0-9]*)$/;
+const CEILING_FIELDS = ['payFeeCeilingOs', 'anchorFeeCeilingOs'];
+const CONFIG_MAX_BYTES = 64 * 1024;
 const app = process.env.DACS_SELLER_APP ?? '/opt/dacs-seller';
 
 class ChildRefusal extends Error {
@@ -77,6 +82,55 @@ async function writeSellerConfig({ dataDirectory, config }) {
   return { configStat: statOf(path) };
 }
 
+// The bytes of this user's private regular seller.json at `path`, opened without following a link; refuses anything else.
+function readPrivateConfig(path) {
+  let handle;
+  try { handle = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW); } catch { throw new ChildRefusal('fixture_start_config_unavailable', 'seller.json'); }
+  try {
+    const { mode, uid, size } = fstatSync(handle);
+    if ((mode & constants.S_IFMT) !== constants.S_IFREG || (mode & 0o777) !== PRIVATE_FILE_MODE || uid !== process.getuid() || size > CONFIG_MAX_BYTES) {
+      throw new ChildRefusal('fixture_start_config_unavailable', 'seller.json');
+    }
+    const bytes = Buffer.alloc(size), bytesRead = readSync(handle, bytes, 0, size, 0);
+    if (bytesRead !== size) throw new ChildRefusal('fixture_start_config_unavailable', 'seller.json');
+    return bytes;
+  } finally { closeSync(handle); }
+}
+
+// Refuses a start-config input outside its form, naming the field.
+function assertStartConfigInput({ enrollmentAttestationKey, receiptFeeCeilings }) {
+  if (typeof enrollmentAttestationKey !== 'string' || !ATTESTATION_KEY.test(enrollmentAttestationKey)) throw new ChildRefusal('fixture_start_config_invalid', 'enrollmentAttestationKey');
+  if (!hasExactFields(receiptFeeCeilings, CEILING_FIELDS) || !CEILING_FIELDS.every((name) => typeof receiptFeeCeilings[name] === 'string' && OS_TEXT.test(receiptFeeCeilings[name]))) {
+    throw new ChildRefusal('fixture_start_config_invalid', 'receiptFeeCeilings');
+  }
+}
+
+// Sets the enrollment attestation key and both receipt fee ceilings in the existing private seller.json, keeping every other
+// field. The candidate is written beside it (mode 0600) and checked by the installed parser and sellerReceiptFeeCeilings; only an
+// accepted candidate is renamed over the old file, so a reader sees the old bytes or the new ones, never a partial file.
+async function writeStartConfig(input) {
+  const { dataDirectory, enrollmentAttestationKey, receiptFeeCeilings } = input;
+  assertStartConfigInput(input);
+  const { SELLER_CONFIG_FILE, parseSellerConfig, sellerReceiptFeeCeilings } = await installed('dacs-seller/src/cli/config.mjs');
+  const path = join(dataDirectory, SELLER_CONFIG_FILE), candidatePath = `${path}.${process.pid}.candidate`;
+  let config;
+  try { config = JSON.parse(readPrivateConfig(path).toString('utf8')); } catch (error) {
+    throw error instanceof ChildRefusal ? error : new ChildRefusal('fixture_start_config_invalid', 'seller.json');
+  }
+  config = { ...config, enrollmentAttestationKey, receiptFeeCeilings: { ...receiptFeeCeilings } };
+  const candidate = Buffer.from(`${JSON.stringify(config, null, 2)}\n`);
+  try { writeNewFile(candidatePath, candidate); } catch { throw new ChildRefusal('fixture_start_config_unavailable', 'seller.json'); }
+  try {
+    sellerReceiptFeeCeilings(parseSellerConfig(candidate));
+    renameSync(candidatePath, path);
+  } catch (error) {
+    unlinkSync(candidatePath);
+    throw typeof error?.code === 'string' && error.code.startsWith('seller_config_') ? error : new ChildRefusal('fixture_start_config_unavailable', 'seller.json');
+  }
+  syncDirectory(dataDirectory);
+  return { configPath: path, mode: statOf(path).mode, config };
+}
+
 // Refuses a signing input value outside its form, naming the field.
 function assertSigningInput(input) {
   const integer = (value, minimum) => Number.isSafeInteger(value) && value >= minimum;
@@ -137,6 +191,8 @@ async function inspectSellerState({ dataDirectory, listingId }) {
 export const SELLER_CHILD_OPERATIONS = Object.freeze({
   stageAdoptedKey: Object.freeze({ inputFields: ['dataDirectory'], resultFields: ['claim', 'address', 'keyStat'], run: stageAdoptedKey }),
   writeSellerConfig: Object.freeze({ inputFields: ['dataDirectory', 'config'], resultFields: ['configStat'], run: writeSellerConfig }),
+  writeStartConfig: Object.freeze({ inputFields: ['dataDirectory', 'enrollmentAttestationKey', 'receiptFeeCeilings'], resultFields: ['configPath', 'mode', 'config'],
+    run: writeStartConfig }),
   signHeldListing: Object.freeze({ inputFields: ['dataDirectory', 'presentedAt', 'sessionNonce', 'listingVersion', 'notBefore', 'notAfter', 'expectedSizeBytes',
     'createNonce', 'timestamp'], resultFields: ['listing', 'signedTransaction', 'claim'], run: signHeldListing }),
   inspectSellerState: Object.freeze({ inputFields: ['dataDirectory', 'listingId'], resultFields: ['publication', 'keyStat', 'configStat', 'directoryStat'], run: inspectSellerState }),

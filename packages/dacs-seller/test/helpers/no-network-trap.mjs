@@ -17,13 +17,21 @@ function connectTarget(args) {
 }
 
 // Replaces dns.lookup, dns.promises.lookup and every dns.resolve* and dns.promises.resolve* with a refusal recorded by `refuse`.
-function trapLookups(refuse) {
+// A lookup of an IP literal makes no DNS query (a listening server looks up its own host this way), so it runs and is recorded
+// by `admit`.
+function trapLookups(refuse, admit) {
   const replaced = [];
   for (const [module, promises] of [[dns, false], [dns.promises, true]]) {
     for (const name of Object.keys(module).filter((key) => (key === 'lookup' || key.startsWith('resolve')) && typeof module[key] === 'function')) {
-      replaced.push([module, name, module[name]]);
+      const original = module[name];
+      replaced.push([module, name, original]);
       module[name] = (hostname, ...rest) => {
-        const error = refuse(`dns.${promises ? 'promises.' : ''}${name}`, { hostname: String(hostname) });
+        const call = `dns.${promises ? 'promises.' : ''}${name}`;
+        if (name === 'lookup' && net.isIP(String(hostname)) !== 0) {
+          admit(call, { hostname: String(hostname) });
+          return Reflect.apply(original, module, [hostname, ...rest]);
+        }
+        const error = refuse(call, { hostname: String(hostname) });
         if (promises) return Promise.reject(error);
         const callback = rest.findLast((value) => typeof value === 'function');
         if (callback === undefined) throw error;
@@ -38,7 +46,8 @@ function trapLookups(refuse) {
 /**
  * Installs the trap. With no options every fetch and socket connection is refused at once and recorded by name. With
  * `allowLoopbackPorts`, fetch is kept and a socket connection is admitted only to an exact listed port on 127.0.0.1 or ::1; any
- * other destination is refused before it connects. `trapDns` refuses every lookup and resolve call. In either option mode each
+ * other destination is refused before it connects. `trapDns` refuses every lookup and resolve call except a lookup of an IP
+ * literal, which needs no DNS query and is admitted. In either option mode each
  * call is recorded as `{ call, admitted, ...destination }`. Returns `{ calls, restore }`.
  */
 export function installNoNetworkTrap({ allowLoopbackPorts = [], trapDns = false } = {}) {
@@ -76,7 +85,7 @@ export function installNoNetworkTrap({ allowLoopbackPorts = [], trapDns = false 
   dgram.createSocket = function createSocket() { return refuse('dgram.createSocket'); };
   datagram.send = function send() { return refuse('dgram.Socket.send'); };
   datagram.connect = function connect() { return refuse('dgram.Socket.connect'); };
-  const restoreLookups = trapDns ? trapLookups(refused) : () => {};
+  const restoreLookups = trapDns ? trapLookups(refused, (name, destination) => calls.push({ call: name, admitted: true, ...destination })) : () => {};
   syncBuiltinESMExports();
   const restore = () => {
     globalThis.fetch = original.fetch;
