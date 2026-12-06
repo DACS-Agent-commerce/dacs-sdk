@@ -214,11 +214,16 @@ export async function startHttpsCliFixtureNode({ directory, stateFile, genesisHa
       validation_data: { chainIdentity: APPROVED_CHAIN } };
   };
   const knownBlock = (number) => Number.isSafeInteger(number) && number >= 1 && number <= Math.max(1, node.applied.size);
-  // Applies a held transaction in the next block without touching the account nonce the scripted node answers.
-  const hold = (signedTransaction) => {
+  // Applies a held transaction in the next block without touching the account nonce the scripted node answers. On a purchase node
+  // the ledger's lane rule holds: a transaction that is not its signer's next is refused and nothing is held, and its block is the one
+  // that ledger reads every transaction in.
+  const hold = (label, signedTransaction) => {
+    if (purchaseNode !== undefined && signedTransaction.content.nonce !== purchaseNode.nextNonce(signedTransaction.content.from)) {
+      throw new Error(`TEST-held-${label}-refused:TEST-nonce-not-next`);
+    }
     node.applied.set(signedTransaction.hash, structuredClone(signedTransaction));
     node.save();
-    return { txHash: signedTransaction.hash, blockNumber: blockNumberOf(signedTransaction.hash) };
+    return { txHash: signedTransaction.hash, blockNumber: purchaseNode === undefined ? blockNumberOf(signedTransaction.hash) : 1 };
   };
   const historyPage = ({ query, options }) => {
     if (options?.offset !== HISTORY_PAGE.offset || options.limit !== HISTORY_PAGE.limit) return unscripted('searchStoragePrograms');
@@ -289,17 +294,17 @@ export async function startHttpsCliFixtureNode({ directory, stateFile, genesisHa
     holdListing({ listing, signedTransaction }) {
       assertHeld('listing', () => heldCreateMismatch({ artifact: listing, artifactKind: 'Listing', logicalAddress: logicalListingAddress(listing),
         writer: listing.seller.identity.presentedBy }, signedTransaction));
-      node.nonce = signedTransaction.content.nonce;
-      hold(signedTransaction);
+      if (purchaseNode === undefined) node.nonce = signedTransaction.content.nonce;
+      hold('listing', signedTransaction);
     },
     holdAgreement({ agreement, signedTransaction }) {
       assertHeld('agreement', () => heldCreateMismatch({ artifact: agreement, artifactKind: 'Agreement', logicalAddress: fixedPriceAgreementLogicalAddress(agreement.jobId),
         writer: agreement.parties.find((party) => party.role === 'buyer').primaryClaim }, signedTransaction));
-      return hold(signedTransaction);
+      return hold('agreement', signedTransaction);
     },
     holdTransfer({ signedTransaction }) {
       assertHeld('transfer', () => heldTransferMismatch(signedTransaction));
-      return hold(signedTransaction);
+      return hold('transfer', signedTransaction);
     },
     chainWrites: () => writeRecords.length,
     writeRecords: () => structuredClone(writeRecords),
@@ -321,7 +326,9 @@ const broadcastBody = (transaction) => JSON.stringify({ method: 'execute', param
  * Starts the HTTPS fixture node over one shared purchase ledger: a `sharedPurchaseNode` whose blocks carry the real clock's time,
  * loaded from `stateFile` when it exists and saved back to it before each accepted write is answered. Resolves what
  * `startHttpsCliFixtureNode` resolves for a purchase node, plus:
- * - `snapshot()`: the ledger's applied hashes in order, its storage CREATEs and its native payments (`sharedPurchaseNode`'s);
+ * - `snapshot()`: the ledger's applied hashes in order, its storage CREATEs and its native payments (`sharedPurchaseNode`'s), without
+ *   the held Listing's CREATE, which is setup. `holdListing`, `holdAgreement` and `holdTransfer` hold through the ledger's lane rule
+ *   too: a transaction that is not its signer's next nonce throws `TEST-held-<kind>-refused:TEST-nonce-not-next` and holds nothing;
  * - `holdSignedCreate({ signedTransaction })`: applies a storage CREATE its own `from` signed, through the same next-nonce acceptance
  *   and save as a broadcast, without counting as a chain write; resolves `{ hash }`. Throws `TEST-held-create-mismatch:<field>` for
  *   another transaction and `TEST-held-create-refused:<answer>` when the nonce is not its signer's next; neither changes the ledger;
@@ -340,5 +347,11 @@ export async function startSharedInstalledPurchaseNode({ directory, stateFile, g
     return { hash: signedTransaction.hash };
   }
   const close = async () => { try { await node.close(); } finally { await purchaseNode.close(); } };
-  return { ...node, snapshot: () => purchaseNode.snapshot(), holdSignedCreate, close };
+  // The ledger's snapshot without the setup Listing the node was given: a purchase never writes a Listing, so a purchase's counts
+  // start from what the Listing's setup left.
+  const snapshot = () => {
+    const all = purchaseNode.snapshot(), setup = new Set(all.creates.filter((create) => create.artifactKind === 'Listing').map((create) => create.hash));
+    return { hashes: all.hashes.filter((hash) => !setup.has(hash)), creates: all.creates.filter((create) => !setup.has(create.hash)), payments: all.payments };
+  };
+  return { ...node, snapshot, holdSignedCreate, close };
 }
