@@ -16,7 +16,7 @@ import { createSellerTransportStore } from './bound-transport-store.mjs';
 import { commitmentFixture, paymentEvidenceFor, withoutPaymentEvidence } from './commitment-fixture.mjs';
 import { hostAuthority } from './kit-wallet-session.mjs';
 import { proxyListener } from './listener-host.mjs';
-import { privateModule } from './private-module.mjs';
+import { privateModule, privateModuleUrl } from './private-module.mjs';
 import { NOW, buyer, seller } from './protocol-fixture.mjs';
 import { FIXTURE_PROFILE, TEST_CONNECTION, authorityReader } from './wire-authority-fixture.mjs';
 import { FIXTURE_ENDPOINT } from './wire-buyer.mjs';
@@ -98,18 +98,31 @@ export async function custodyWorld(t, { key = KEY, dataDirectory = privateDirect
 }
 
 const SEAMS = Symbol.for('TEST-host-seams');
-// The host source with its custody passed through `testCapture`, its session store through `testStore`, its session routes through
-// `testRoutes` and its periodic admission sweep behind `testSweepBarrier`, all read from a global the fixture sets, so one rewritten
-// module serves every test.
-const seamedHost = (source) => {
+const SESSIONS_MODULE = './dacs/seller-delegated-sessions.mjs';
+// The session routes source with its delegation verifier called through `testVerify`, read from the same global.
+const seamedSessions = (source) => {
+  const replaced = source.replace('await verifySellerSessionDelegation(', 'await testVerify(verifySellerSessionDelegation, ');
+  if (!replaced.includes('testVerify(')) throw new Error('TEST the session routes seam no longer matches seller-delegated-sessions.mjs');
+  return `const testVerify = (verify, ...args) => globalThis[Symbol.for('TEST-host-seams')].testVerify(verify, ...args);\n${replaced}`;
+};
+// The host source with its custody passed through `testCapture`, each session store through `testStore`, its session route
+// options through `testRouteOptions` and the routes through `testRoutes`, the session routes module replaced by `sessionsUrl`, and
+// its periodic admission sweep behind `testSweepBarrier`, all read from a global the fixture sets, so one rewritten module serves
+// every test.
+const seamedHost = (sessionsUrl) => (source) => {
   const replaced = source.replace('openDelegatedCustody(custodyOptions)', 'testCapture(openDelegatedCustody(custodyOptions))')
-    .replace('(store ??= sellerSessionStore(internals))', '(store ??= testStore(sellerSessionStore(internals)))')
+    .replace('sellerSessionStore(custody.internals)', 'testStore(sellerSessionStore(custody.internals))')
+    .replace('sellerCapabilityStore(custody.internals)', 'testCapabilities(sellerCapabilityStore(custody.internals))')
     .replace('createDelegatedSessionRoutes({', 'testRoutes({')
+    .replace(`'${SESSIONS_MODULE}'`, `'${sessionsUrl}'`)
     .replace('admission.sweep({ startup: false })', 'testSweepBarrier(() => admission.sweep({ startup: false }))');
-  if (!['testCapture(', 'testStore(', 'testRoutes(', 'testSweepBarrier('].every((seam) => replaced.includes(seam))) throw new Error('TEST the host seams no longer match host.mjs');
+  if (!['testCapture(', 'testStore(', 'testCapabilities(', 'testRoutes(', sessionsUrl, 'testSweepBarrier('].every((seam) => replaced.includes(seam))) {
+    throw new Error('TEST the host seams no longer match host.mjs');
+  }
   return `const testCapture = (custody) => globalThis[Symbol.for('TEST-host-seams')].testCapture(custody);
 const testStore = (store) => globalThis[Symbol.for('TEST-host-seams')].testStore(store);
-const testRoutes = (options) => globalThis[Symbol.for('TEST-host-seams')].testRoutes(createDelegatedSessionRoutes(options));
+const testCapabilities = (store) => globalThis[Symbol.for('TEST-host-seams')].testCapabilities(store);
+const testRoutes = (options) => globalThis[Symbol.for('TEST-host-seams')].testRoutes(createDelegatedSessionRoutes(globalThis[Symbol.for('TEST-host-seams')].testRouteOptions(options)));
 const testSweepBarrier = (run) => globalThis[Symbol.for('TEST-host-seams')].testSweepBarrier(run);\n${replaced}`;
 };
 
@@ -117,7 +130,9 @@ const testSweepBarrier = (run) => globalThis[Symbol.for('TEST-host-seams')].test
  * A real host over a private data directory, started through the commitment fixture's capabilities with a clock the test moves.
  * `start({ key, delegatedSessions, withoutCustody, ...capabilityChanges })` starts it with `{ encryptionKey: <a fresh copy of key> }`
  * unless `delegatedSessions` is given, and with no `delegatedSessions` option at all when `withoutCustody` is true. `captured` holds each started custody's `{ internals, hostLease }` and `routes` each started host's
- * session routes; `wrap.custody(custody)` and `wrap.store(store)` may return a replacement the host uses instead. `holdSweep()`
+ * session routes; `wrap.custody(custody)`, `wrap.store(store)`, `wrap.capabilities(store)` and `wrap.routeOptions(options)` may
+ * return a replacement the host uses instead, and `wrap.verify(verify, ...args)` runs in place of the routes' delegation verifier
+ * call. `holdSweep()`
  * makes the next periodic admission sweep wait until the returned release is called, and `heldSweeps()` counts the sweeps that waited.
  */
 export async function delegatedHostWorld(t, wrap = {}) {
@@ -130,10 +145,15 @@ export async function delegatedHostWorld(t, wrap = {}) {
   globalThis[SEAMS] = {
     testCapture: (custody) => { captured.push({ internals: custody.internals, hostLease: custody.hostLease }); return wrap.custody?.(custody) ?? custody; },
     testStore: (store) => wrap.store?.(store) ?? store,
+    testCapabilities: (store) => wrap.capabilities?.(store) ?? store,
+    testRouteOptions: (options) => wrap.routeOptions?.(options) ?? options,
+    testVerify: (verify, ...args) => (wrap.verify === undefined ? verify(...args) : wrap.verify(verify, ...args)),
     testRoutes: (built) => { routes.push(built); return built; },
     testSweepBarrier: (run) => { if (barrier === null) return run(); heldSweeps++; return barrier.then(run); } };
   t.after(() => { delete globalThis[SEAMS]; });
-  const api = await privateModule(new URL('../../src/host.mjs', import.meta.url), [], seamedHost);
+  const hostUrl = new URL('../../src/host.mjs', import.meta.url);
+  const sessionsUrl = await privateModuleUrl(new URL(SESSIONS_MODULE, hostUrl), [], seamedSessions);
+  const api = await privateModule(hostUrl, [], seamedHost(sessionsUrl));
   const options = { ...withoutPaymentEvidence(config), artifactAnchor: f.config.nativeArtifactAnchor, listener: proxyListener(), now: () => clock.time };
   const hosts = [];
   t.after(async () => { for (const host of hosts) await host.close().catch(() => {}); });

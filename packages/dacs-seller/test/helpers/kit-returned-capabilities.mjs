@@ -227,7 +227,8 @@ export function capabilityBuilders(t) {
     ['src/dacs/seller-delegated-sessions.mjs#createDelegatedSessionRoutes', (w) => {
       const custody = delegatedCustody();
       return createDelegatedSessionRoutes({ listing: w.context.listing, wire: w.context.wire, store: sellerSessionStore(custody.internals), internals: custody.internals,
-        sessions: custody.sessions, hostLease: custody.hostLease, publicEndpoint: 'https://seller.example.invalid', now: () => 0 });
+        sessions: custody.sessions, hostLease: custody.hostLease, publicEndpoint: 'https://seller.example.invalid', now: () => 0,
+        context: createSellerContextRoute({ listing: w.context.listing, assertBuyerAccess: async () => true }), capabilityStore: sellerCapabilityStore(custody.internals) });
     }],
     ['src/dacs/seller-delegated-keys.mjs#copyDelegatedKey', () => copyDelegatedKey({ encryptionKey: new Uint8Array(32) })],
     ['src/dacs/seller-delegated-keys.mjs#sellerDelegatedKeyProbe', () => sellerDelegatedKeyProbe({})],
