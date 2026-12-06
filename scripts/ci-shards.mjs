@@ -91,6 +91,7 @@ export const WEIGHTS = {
     "cli-config-producers.test.mjs": 1.1,
     "cli-config.test.mjs": 1.2,
     "cli-init.test.mjs": 4.1,
+    "cli-listing-publish-operator-stop.test.mjs": 37.5,
     "cli-listing-publish-stages.test.mjs": 11.9,
     "cli-listing-publish.test.mjs": 4.9,
     "cli-main.test.mjs": 1.6,
