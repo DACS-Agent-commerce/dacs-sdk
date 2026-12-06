@@ -6,7 +6,8 @@ import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { installPurchaseAdmissionHook, loadAdmissionDouble } from './helpers/purchase-admission-hook.mjs';
 
-// These cases run with purchase actions held, set through the test seam, whatever the shipped constant says.
+// The in-process cases run with purchase actions held, set through the test seam, whatever the shipped constant says. The two
+// cases that install the packed archives run the shipped constant.
 installPurchaseAdmissionHook();
 (await loadAdmissionDouble()).setPurchaseAdmission('held');
 const { bindFixture } = await import('./fixtures/tp1-authority-reader.mjs');

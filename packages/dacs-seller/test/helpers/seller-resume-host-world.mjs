@@ -59,7 +59,8 @@ const proofKey = (payload) => sha256Hex(canonicalize({ buyer: payload.buyer, sel
  * The resume world. `approval` is 'manual' (the kit's manual approval over the real ledger in the data directory, every ask
  * answered by `operator`, yes by default),'policy' (the kit's policy approval over the real ledger there, policyApprovalOver), or a function
  * `(dataDirectory) => ({ approve, approvalMode })`. `files` (`{ dataDirectory, vetDirectory }`) and
- * `stateFile` (the scripted node's state) open a world over what another process left, `prePaymentOpen` (true, or null as the shipped
+ * `stateFile` (the scripted node's state) open a world over what another process left, `manualAuthorize` (policy mode: the answer to each hold the
+ * policy refers to the operator, `(record) => Promise<boolean>`; yes by default), `prePaymentOpen` (true, or null as the shipped
  * purchase source records it) is the policy's view of the buyer's cancellation, and `kept` (an earlier world's
  * `snapshot()`) gives it that world's clock, driven jobs, anchored Agreements and paid transfers; the host then starts over the
  * existing files.
@@ -94,7 +95,7 @@ const proofKey = (payload) => sha256Hex(canonicalize({ buyer: payload.buyer, sel
  * given, is the host world's own hook (seller-session-host-world.mjs): it sees the finalized session in `input` and returns `members`.
  */
 export async function resumeHostWorld(t, { approval = 'manual', operator = async () => true, files: given = null, stateFile = undefined, kept = null, vetResume = false, prePaymentOpen = true,
-  afterFinalize = null } = {}) {
+  afterFinalize = null, manualAuthorize = null } = {}) {
   // `r` is the world returned below; a reopened host may read an Agreement back while it starts, before `r` is made.
   let world = null, at = kept?.at ?? T0, r = null;
   t.after(() => world?.close());
@@ -108,7 +109,7 @@ export async function resumeHostWorld(t, { approval = 'manual', operator = async
   const chosen = approval === 'manual'
     ? (dataDirectory) => ({ approve: manualApprovalFor({ t, directory: dataDirectory, operator, now: clock.now }).approve, approvalMode: 'manual' })
     : approval === 'policy' ? (dataDirectory) => {
-      const composed = policyApprovalOver({ t, dataDirectory, claim: sellerClaim, now: clock.now, purchaseOf: (jobId, sourceBinding) => purchaseOf(world?.driver.state(jobId)?.agreement ? world.driver.state(jobId) : jobs.get(jobId), jobId, sellerClaim, sourceBinding, prePaymentOpen) });
+      const composed = policyApprovalOver({ t, dataDirectory, claim: sellerClaim, now: clock.now, purchaseOf: (jobId, sourceBinding) => purchaseOf(world?.driver.state(jobId)?.agreement ? world.driver.state(jobId) : jobs.get(jobId), jobId, sellerClaim, sourceBinding, prePaymentOpen), manualAuthorize });
       decider = composed.decider;
       return { approve: composed.approve, approvalMode: 'policy' };
     } : approval;
@@ -258,7 +259,7 @@ export async function resumeHostWorld(t, { approval = 'manual', operator = async
 // wallet address, the session's source binding (taken from the first request the approval is asked about, the host's Listing), the
 // kit's demo publication authority and each job's purchase as `purchaseOf(jobId, sourceBinding)` answers it. The manual operator
 // answers yes to each hold the policy refers to it (the Vet record before an Agreement exists).
-function policyApprovalOver({ t, dataDirectory, claim, now, purchaseOf }) {
+function policyApprovalOver({ t, dataDirectory, claim, now, purchaseOf, manualAuthorize }) {
   const sourceBinding = {};
   let listingPin = null;
   const decider = createExactOperatorApproval({ maxTotalOs: POLICY_MAX_TOTAL_OS, evidencePath: join(dataDirectory, APPROVAL_LEDGER), now, sellerApproval: { mode: 'policy' },
@@ -270,7 +271,10 @@ function policyApprovalOver({ t, dataDirectory, claim, now, purchaseOf }) {
         return purchase;
       } } });
   t.after(() => decider.stop());
-  const composed = composeSellerApproval({ mode: 'policy', policy: decider, manual: async () => true });
+  // With `manualAuthorize`, the manual approval is the kit's, over the same ledger, and asks it; else it answers yes.
+  const manual = manualAuthorize ? createExactOperatorApproval({ maxTotalOs: POLICY_MAX_TOTAL_OS, evidencePath: join(dataDirectory, APPROVAL_LEDGER), now, sellerApproval: { mode: 'manual' }, authorize: manualAuthorize }) : async () => true;
+  if (manualAuthorize) t.after(() => manual.stop());
+  const composed = composeSellerApproval({ mode: 'policy', policy: decider, manual });
   const approve = Object.assign(async (request) => {
     if (Object.keys(sourceBinding).length === 0) Object.assign(sourceBinding, request.content.networkBinding);
     return composed(request);
