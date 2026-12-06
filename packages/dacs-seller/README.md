@@ -1997,7 +1997,12 @@ reaches only the state and buyer-copy routes; any other route is refused 403 `se
 capability and request ID, derives the internal request's nonce and expiry once, signs that request once with the job's session
 key and stores the signed answer before sending it. A retry with the same body reuses the row, while another body under that ID
 is refused 409 `seller_session_request_conflict`. A command for a job with no Agreement is refused 404 `peer_unknown_job`
-before anything is signed. The replay of a stored 200 is withheld with 503 `operation_uncertain`.
+before anything is signed. A stored 200 is sent again only after the current agent checks it, and nothing is signed again. A
+proposal or commitment answer is first read again from the seller's retained sources; a change there refuses 503
+`seller_source_unavailable`. Every replayed 200 then waits for the agent's credit check, and a failure or a wait over 10
+seconds refuses 503 `operation_uncertain`. A proposal answer that carries the Agreement co-signature is written only inside the
+agent's co-signature pass, which refuses 409 `cosignature_answer_unavailable` when the agent no longer names it. A stored
+payment 200 is withheld with 503 `operation_uncertain`.
 
 `completeSessionAnswer` (`src/dacs/seller-session-answer.mjs`) signs the stored answer of a session request (begin, bootstrap
 or identity) and returns it with its `x-dacs-session-answer` proof. The proof is canonical JSON of `version`, `seller`,
