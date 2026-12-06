@@ -187,7 +187,7 @@ function transferReads(node) {
 // sends the payment request. `admit` and `agree` resolve the job's state `{ jobId, context, agreement, agreementHash, ... }`, the
 // others the host's answer `{ status, body }`; a refused challenge, context request or proposal rejects.
 export async function buyerDriver(world, started) {
-  const { host, walletSession } = started, clock = () => T0, jobs = new Map();
+  const { host, walletSession } = started, clock = () => T0 + world.wall.offsetMs, jobs = new Map();
   let sequence = 0, agreements = 0;
   const http = await hostBuyer(host, world.listing, { buyer, seller: world.signer, clock });
   const evidence = new Map();
@@ -307,14 +307,14 @@ export async function purchaseWorld(t, { config: change = (config) => config, da
     : (await readListingPublication(dataDirectory, LISTING_ID)).find((record) => record.stage === 5);
   answerEnrollmentProofs(node);
   const world = { dataDirectory, config, chainFile, node, signer, listing, stage5, listingProgram, transfers: transferReads(node), signatures: await spyTransactionSignatures(t.mock),
-    manual: { asked: [], answer: () => true } };
+    manual: { asked: [], answer: () => true }, wall: { offsetMs: 0 } };
   world.ledger = () => {
     const text = readFileSync(join(dataDirectory, SELLER_APPROVAL_LEDGER_FILE), 'utf8');
     return { rows: parsePolicyLedger(text).rows, lines: text.split('\n').filter(Boolean).map((line) => JSON.parse(line)) };
   };
   world.start = async ({ beforeBuild = null, afterFactory = () => {} } = {}) => {
     standInFor(t, dataDirectory, { beforeBuild });
-    const build = createSellerCapabilityFactory(parseSellerConfig(Buffer.from(JSON.stringify(config))), { identity: fixtureIdentity, now: () => T0,
+    const build = createSellerCapabilityFactory(parseSellerConfig(Buffer.from(JSON.stringify(config))), { identity: fixtureIdentity, now: () => T0 + world.wall.offsetMs,
       railAuthority: railSteward().railAuthority(), readDeploymentEvidence: shippedEvidenceReader({ endpoint: ENDPOINT, clock: { now: () => T0 } }),
       enrollmentSourceFactory: createSellerEnrollmentSource, fetchImpl: node.fetch });
     let result = null, requestAdmissionCompensation = null;
