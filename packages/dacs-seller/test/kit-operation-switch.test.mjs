@@ -15,15 +15,21 @@ const BASE_GUARD_ENTRIES = ['startSellerHost', 'createSellerAgent', 'createSelle
   'createDevnetDemoAgreementContextProvider', 'createDevnetDemoListingPublisher', 'effectBoundary', 'publish', 'storageWriteRpcSigner', 'createSellerNodeWallet',
   'createSellerWalletSession', 'sellerWalletSession.finalize', 'sellerKey.sign', 'sellerKey.readOnlyAnswerSigner'];
 const REMOVED_GUARD_ENTRIES = ['createSellerWireClientAuth'];
+const CLIENT_METHODS = ['propose', 'agreementState', 'commit', 'commitOnSignature', 'submitPayment', 'bundleRequest', 'countersign', 'confirmBuyerCopy', 'agreementContext',
+  'contextChallenge'];
+// The Vet provider's and the kit client's methods, the three TP-1 token constructors and the listing publish command, pinned the same way.
+const CAPABILITY_AND_COMMAND_GUARD_ENTRIES = ['agreementContextProvider.resolveBuyer', 'agreementContextProvider.recoverBuyer', 'agreementContextProvider.resolveSeller',
+  ...CLIENT_METHODS.map((method) => `sellerAgentClient.${method}`), 'createDemDeliveryContext', 'createNativeDemDeliveryCapability', 'createDevnetDemoDeliveryCapability',
+  'runListingPublish'];
 // The entries the off-state probe cannot reach, in order: the capability-only and token entries, then the Vet provider's, the kit
-// client's and the wallet adapter's, then the Vet resume and the withheld-reopen members.
+// client's and the wallet adapter's, then the Vet resume, the withheld-reopen members and the issued wallet's own approveAhead.
 const SEPARATELY_PROBED = ['complete', 'terminalSession', 'sellerWalletSession.finalize', 'createDemDeliveryContext', 'createNativeDemDeliveryCapability',
   'createDevnetDemoDeliveryCapability', 'agreementContextProvider.resolveBuyer', 'agreementContextProvider.recoverBuyer', 'agreementContextProvider.resolveSeller',
-  ...['propose', 'agreementState', 'commit', 'commitOnSignature', 'submitPayment', 'bundleRequest', 'countersign', 'confirmBuyerCopy', 'agreementContext', 'contextChallenge']
-    .map((method) => `sellerAgentClient.${method}`),
+  ...CLIENT_METHODS.map((method) => `sellerAgentClient.${method}`),
   ...['approveAhead', 'signCreate', 'approveSendAhead', 'broadcast'].map((member) => `paymentEvidenceAdapter.${member}`),
-  'agreementContextProvider.resumeWithheldVet', 'withheldReopen.register', 'withheldReopen.reopen'];
-const GROUPS = ['host', 'admission', 'state', 'journal', 'evidence', 'agreement', 'boundary', 'anchor', 'wallet', 'key'];
+  'agreementContextProvider.resumeWithheldVet', 'withheldReopen.register', 'withheldReopen.reopen', 'approveAhead'];
+const GROUPS = ['host', 'admission', 'state', 'journal', 'evidence', 'agreement', 'boundary', 'anchor', 'wallet', 'key', 'context-provider', 'agent-client', 'authority',
+  'listing-publish'];
 // Every group's children start with the client admitted, so a world that crosses the client's purchase gate (the evidence and
 // wallet worlds compose the node wallet) is never measured under the client's hold, and a new world cannot be left out.
 const ADMITTED_CLIENT = 'testnet-tp1:true';
@@ -63,21 +69,31 @@ const ADMITTED = {
   'sellerWalletSession.finalize': { outcome: { finalized: true }, signs: 0, sends: 0 },
   'sellerKey.sign': { outcome: { signatureBytes: 64 }, signs: 1, sends: 0 },
   'sellerKey.readOnlyAnswerSigner': { outcome: { readyTrueSignatureBytes: 64 }, signs: 1, sends: 0 },
+  'agreementContextProvider.resolveBuyer': { outcome: { disposition: 'present', sameScope: true }, signs: 2, sends: 2 },
+  'agreementContextProvider.recoverBuyer': { outcome: { disposition: 'present', sameContext: true }, signs: 0, sends: 0 },
+  'agreementContextProvider.resolveSeller': { outcome: { disposition: 'present', sameContext: true }, signs: 0, sends: 0 },
+  ...Object.fromEntries(CLIENT_METHODS.map((method) => [`sellerAgentClient.${method}`, { outcome: { answer: { ok: true, method } }, signs: 0, sends: 1 }])),
+  createDemDeliveryContext: { outcome: { labelled: true }, signs: 0, sends: 0 },
+  createNativeDemDeliveryCapability: { outcome: { labelled: true }, signs: 0, sends: 0 },
+  createDevnetDemoDeliveryCapability: { outcome: { labelled: true, submits: true }, signs: 0, sends: 0 },
+  runListingPublish: { outcome: { reported: true, origin: 'adopted', listingVersion: 1 }, signs: 0, sends: 1 },
 };
-// A structured copy of the approved binding, which bindTp1Profile never made: the boundary and the key's read-only role refuse it.
-const COPIED_BINDING = { boundary: { name: 'WireError', code: 'tp1_binding_required' }, key: { name: 'SellerKeyError', code: 'seller_key_role_refused' } };
+// A structured copy of the approved binding, which bindTp1Profile never made: the boundary and the key's read-only role refuse it,
+// and a token-bearing constructor refuses it as another binding than the token's.
+const COPIED_BINDING = { boundary: { name: 'WireError', code: 'tp1_binding_required' }, key: { name: 'SellerKeyError', code: 'seller_key_role_refused' },
+  authority: { name: 'OperationError', code: 'authority_unbound' } };
 
 const groupChild = (group, guard, clientAdmission = true) => runProbe('admittedGroup', { guard, args: [group], clientAdmission });
 
 test('with the guard on, each seller inventory path proceeds under the approved binding', () => {
   const inventory = Object.values(GUARD_SITES).flat();
   assert.deepEqual(Object.keys(ADMITTED_GROUPS), GROUPS);
-  const owned = GROUPS.flatMap((group) => ADMITTED_GROUPS[group].entries);
-  for (const entry of BASE_GUARD_ENTRIES) {
+  const owned = GROUPS.flatMap((group) => ADMITTED_GROUPS[group].entries), pinned = [...BASE_GUARD_ENTRIES, ...CAPABILITY_AND_COMMAND_GUARD_ENTRIES];
+  for (const entry of pinned) {
     assert.ok(inventory.includes(entry), `${entry} is a guarded entry`);
     assert.equal(owned.filter((name) => name === entry).length, 1, `${entry} has exactly one world`);
   }
-  for (const entry of owned) assert.ok(BASE_GUARD_ENTRIES.includes(entry) && inventory.includes(entry), `${entry} is a pinned guarded entry`);
+  for (const entry of owned) assert.ok(pinned.includes(entry) && inventory.includes(entry), `${entry} is a pinned guarded entry`);
   for (const entry of REMOVED_GUARD_ENTRIES) assert.equal(inventory.includes(entry), false, `${entry} is no longer guarded`);
   assert.deepEqual(SEPARATELY_PROBED_GUARD_ENTRIES, SEPARATELY_PROBED);
   for (const entry of SEPARATELY_PROBED_GUARD_ENTRIES) assert.ok(inventory.includes(entry), `${entry} is a guarded entry`);
