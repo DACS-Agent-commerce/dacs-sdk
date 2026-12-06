@@ -408,8 +408,9 @@ test('after CREATE transmission before Listing readback, SIGTERM refuses without
 
 // SIGTERM while the client decides whether to hold the Listing CREATE it has just recorded signed: `signed` then `signed-held`.
 const CLIENT_HELD = Object.freeze({ flow: 'publish', read: 'client-held', after: 'transaction', nth: 1, window: 'pending', cut: 'signal', signal: 'SIGTERM' });
-// The Listing CREATE's signed debit: the 1 DEM network fee the wallet fills in, in OS.
-const LISTING_CREATE_DEBIT_OS = '1000000000';
+// The Listing CREATE's whole signed debit, in OS: the 1 DEM network fee the wallet fills in, plus the storage fee and the SDK gas
+// the CREATE's own edits remove from the sender.
+const LISTING_CREATE_DEBIT_OS = '3000000000';
 const EMPTY_CREATE_HISTORY = Object.freeze({ signed: null, records: [], submission: null });
 const isRetainedSignature = (error) => error.code === 'listing_publication_held' && error.detail === 'retained-signature';
 
