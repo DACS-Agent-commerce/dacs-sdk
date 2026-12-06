@@ -24,7 +24,7 @@ import { cliFixtureLoader, installedGuardUrl } from '../helpers/cli-fixture-load
 import { startHttpsCliFixtureNode } from '../helpers/cli-https-fixture-node.mjs';
 import { makeFixtureDeploymentRecord } from '../helpers/fixture-deployment-record.mjs';
 import { FIXTURE_ENROLLMENT_KEY, FIXTURE_START_CEILINGS, closeInReverse, preparePrepublicationSeller, rewriteSellerStartConfig, runInstalledBin, runSellerUserChild,
-  sellerChildMode } from '../helpers/installed-cli-world.mjs';
+  sellerChildMode, stagedChildDirectory } from '../helpers/installed-cli-world.mjs';
 import { caddyTestLines, readmeInstallSteps } from '../helpers/readme-steps.mjs';
 
 const { SELLER_CONFIG_FILE, SELLER_CONFIG_FORMAT, SELLER_KEY_FILE, assertConfigBindsDirectory, parseSellerConfig } = await import('../../src/cli/config.mjs');
@@ -394,6 +394,29 @@ function runReadmeLine(readme, text, { values = {}, env, cwd, detail = Object.ke
   return output(argv, { env, cwd });
 }
 
+/**
+ * The directories that `directories` and everything above them pass through and that others cannot search (no `o+x`), each with its
+ * mode, outermost first. A runner's home directory is often closed to other accounts, which then cannot reach files below it.
+ */
+function closedAncestors(directories) {
+  const closed = new Map();
+  for (const start of directories) {
+    for (let directory = start; directory !== dirname(directory); directory = dirname(directory)) {
+      const mode = statSync(directory).mode & 0o7777;
+      if ((mode & 0o001) === 0) closed.set(directory, mode);
+    }
+  }
+  return [...closed].map(([directory, mode]) => ({ directory, mode })).sort((a, b) => a.directory.length - b.directory.length);
+}
+
+/** Lets other accounts search every directory in `closedAncestors(directories)`; resolves the function that puts the original modes back. */
+function openSearchForSeller(directories) {
+  const closed = closedAncestors(directories);
+  const octal = (mode) => mode.toString(8).padStart(4, '0');
+  const restore = () => { for (const { directory, mode } of closed.toReversed()) sudo('chmod', octal(mode), directory); };
+  return { closed, restore, open: () => { for (const { directory, mode } of closed) sudo('chmod', octal(mode | 0o001), directory); } };
+}
+
 // Writes `bytes` to a private copy in `privateDirectory`, then installs it as `path`, owned by `owner`, with `mode`.
 function installFile(privateDirectory, path, bytes, mode, owner = 'root') {
   const source = join(privateDirectory, basename(path));
@@ -470,6 +493,23 @@ await attempt('127.0.0.1', otherPort);
 await dns.lookup('seller.example.invalid').catch(() => null);
 process.stdout.write(JSON.stringify({ pid: process.pid, status }));`;
 
+test('the seller account is given search access to exactly the closed directories above its staged files, and the staged child directory sits under RUNNER_TEMP', (t) => {
+  const work = privateWork(t), inner = join(work, 'open', 'closed');
+  mkdirSync(inner, { recursive: true });
+  chmodSync(join(work, 'open'), 0o755);
+  chmodSync(inner, 0o750);
+  const inWork = (list) => list.filter(({ directory }) => directory.startsWith(work));
+  assert.deepEqual(inWork(closedAncestors([inner])), [{ directory: work, mode: 0o700 }, { directory: inner, mode: 0o750 }]);
+  assert.deepEqual(inWork(closedAncestors([inner, inner, work])), [{ directory: work, mode: 0o700 }, { directory: inner, mode: 0o750 }]);
+  assert.deepEqual(inWork(closedAncestors([join(work, 'open')])), [{ directory: work, mode: 0o700 }]);
+  const runnerTemp = process.env.RUNNER_TEMP;
+  t.after(() => { if (runnerTemp === undefined) delete process.env.RUNNER_TEMP; else process.env.RUNNER_TEMP = runnerTemp; });
+  process.env.RUNNER_TEMP = work;
+  assert.equal(stagedChildDirectory(), join(work, 'dacs-seller-user-child'));
+  delete process.env.RUNNER_TEMP;
+  assert.throws(() => stagedChildDirectory(), { message: 'TEST-seller-child:runner-temp' });
+});
+
 test('the README adoption path runs from an empty directory with recorded fixture seeding of the externally held Listing prerequisite, through init, listing publish and start on the fixture node; publishing a Listing for a fresh key is outside this test', { timeout: ADOPTION_TEST_TIMEOUT_MS }, async (t) => {
   // Everywhere: the README reader against this plan, a removed privileged step or dropped sudo refused, the command mapping
   // and the sudoers drop-in's refusals.
@@ -528,6 +568,14 @@ test('the README adoption path runs from an empty directory with recorded fixtur
   const staging = realpathSync(mkdtempSync(join(process.env.RUNNER_TEMP, 'dacs-seller-readme-')));
   defer(() => rmSync(staging, { recursive: true, force: true }));
   chmodSync(staging, 0o755);
+  // The seller account reads the staging directory, the staged child and the checkout's loader hooks: it must search every directory above them.
+  const search = openSearchForSeller([staging, realpathSync(CHECKOUT)]);
+  defer(search.restore);
+  search.open();
+  defer(() => {
+    rmSync(stagedChildDirectory(), { recursive: true, force: true });
+    assert.equal(existsSync(stagedChildDirectory()), false, 'the staged seller-user child is removed');
+  });
   const nodeDirectory = join(staging, 'node');
   mkdirSync(nodeDirectory, { mode: 0o755 });
   const node = await startHttpsCliFixtureNode({ directory: nodeDirectory, stateFile: join(nodeDirectory, 'chain.json') });
