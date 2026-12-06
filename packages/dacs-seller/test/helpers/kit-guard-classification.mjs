@@ -4,7 +4,8 @@
 // rebroadcasts nothing itself. A new export fails the sweep until it is added
 // here. src/index.mjs only re-exports functions classified below.
 export const EXPORT_CLASSIFICATION = Object.freeze({
-  'src/cli/config.mjs': { effect: {}, pure: ['SellerConfigError', 'assertConfigBindsDirectory', 'assertSellerConfigComplete', 'listingTermsFromConfig', 'listingTermsFromListing', 'parseSellerConfig'] },
+  'src/cli/config.mjs': { effect: {}, pure: ['SellerConfigError', 'assertConfigBindsDirectory', 'assertSellerConfigComplete', 'listingTermsFromConfig', 'listingTermsFromListing', 'parseSellerConfig',
+    'sellerEnrollmentTrustPin', 'sellerReceiptFeeCeilings'] },
   'src/cli/init.mjs': { effect: {}, pure: ['readConfigBytes', 'readStoredIdentity', 'runInit'] },
   'src/cli/listing-create-history.mjs': { effect: {}, pure: ['retainedCreateAction'] },
   'src/cli/listing-history-scan.mjs': { effect: {}, pure: ['createListingHistoryScanner', 'scanListingHistory'] },
@@ -15,10 +16,22 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
   'src/cli/listing-publish-effects.mjs': { effect: { openListingPublication: ['createSellerWalletSession'] }, pure: ['publicationRunning'] },
   'src/cli/main.mjs': { effect: {}, pure: ['main', 'parseCliArguments'] },
   'src/cli/node-identity.mjs': { effect: {}, pure: ['deriveWalletIdentity', 'generateWalletMnemonic', 'validateMnemonic'] },
-  // The retained Listing CREATE is sent only inside a pass of the guarded effect boundary; the other pieces read or build values.
-  'src/cli/seller-composition.mjs': { effect: { dispatchRetainedListingCreate: ['effectBoundary'] }, pure: ['readListingCreateHistory', 'readPackagedListingEvidence',
-    'readRetainedListingPins', 'sellerJournalMode', 'sellerListingRailResolution', 'sellerNodeConnection', 'sellerPublicationAuthority', 'sellerPublications',
-    'sellerStageInputs', 'verifyPackagedListingEvidence'] },
+  // The retained Listing CREATE is sent only inside a pass of the guarded effect boundary, and the start's capability factory checks
+  // the guard and builds the guarded port; the other pieces read or build values.
+  'src/cli/seller-composition.mjs': { effect: { dispatchRetainedListingCreate: ['effectBoundary'], createSellerCapabilityFactory: ['createSellerCapabilityFactory', 'createSellerWalletSession'] },
+    pure: ['assertConfigMatchesListing', 'capabilityStep', 'listenerOptions', 'readListingCreateHistory', 'readPackagedListingEvidence',
+      'readRetainedListingPins', 'sellerJournalMode', 'sellerListingRailResolution', 'sellerNodeConnection', 'sellerPublicationAuthority', 'sellerPublications',
+      'sellerStageInputs', 'verifyPackagedListingEvidence'] },
+  // The approvers only decide; a write they approve signs inside the guarded boundary.
+  'src/cli/seller-approvers.mjs': { effect: {}, pure: ['capabilityUnavailable', 'createSellerApprovers'] },
+  'src/cli/service-producer.mjs': { effect: {}, pure: ['loadServiceProducer'] },
+  // The start's enrollment source: the verified enrollment reader, opened only while the guard admits.
+  'src/cli/seller-enrollment-source.mjs': { effect: { createSellerEnrollmentSource: ['createSellerEnrollmentSource'] }, pure: [] },
+  // The session capabilities are built by guarded constructors; building them signs and sends nothing.
+  'src/cli/testnet-capabilities.mjs': { effect: {}, pure: ['buildSessionCapabilities'] },
+  // `start` runs the host, which builds the guarded capabilities; the testnet admission reads and writes its admission record only.
+  'src/cli/start.mjs': { effect: { runStart: ['runStart', 'startSellerHost'] }, pure: [] },
+  'src/cli/testnet-admission.mjs': { effect: { createTestnetAdmission: ['createTestnetAdmission'] }, pure: [] },
   'src/dacs/abandoned-purchase.mjs': { effect: {}, pure: ['createAbandonedPurchaseState'] },
   'src/dacs/accounting-reconciliation.mjs': { effect: {  }, pure: ['createAccountingReconciler'] },
   // Its signer signs only inside a pass of the guarded effect boundary, with the key's guarded effect role.
@@ -69,11 +82,12 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
   'src/dacs/public-signed-creates.mjs': { effect: {  }, pure: ['publicSignedCreatesFor'] },
   'src/dacs/purchase-protocol.mjs': { effect: {  }, pure: ['agreementInput', 'agreementTerms', 'assembleBundleCopies', 'bundleAddress', 'bundleSession', 'bundleSigningPlan', 'claimPublicKeyRaw', 'commitmentReader', 'commitmentSession', 'commitmentVerifier', 'contributionVerifier', 'deliverableAddress', 'deliveryEvidenceAddress', 'finalityCommitmentAddress', 'fixedPriceAgreementLogicalAddress', 'listingPin', 'paymentEvidenceAddress', 'plainJson', 'protocolSupport', 'verifyAnchoredCopy', 'verifyDelivery', 'verifyPaymentEvidence', 'vetNotPerformedRef'] },
   'src/dacs/rail-authority.mjs': { effect: {  }, pure: ['intakeRailDefinition', 'railAuthorityConfig', 'validateSellerListing'] },
+  'src/dacs/receipt-fee-ceilings.mjs': { effect: {}, pure: ['receiptFeeCeilingsConfig'] },
   'src/dacs/revocation-absence-proof.mjs': { effect: {}, pure: ['verifyRevocationMarkerProof'] },
   'src/dacs/revocation-proof-encoding.mjs': { effect: {}, pure: ['nodeCanonicalJson', 'nodeJcs'] },
   'src/dacs/revocation-proof-storage.mjs': { effect: {}, pure: ['verifyRevocationStorage'] },
   'src/dacs/seller-agent.mjs': { effect: { createSellerAgent: ['createSellerAgent'] }, pure: ['SellerAgentError', 'buildReport', 'canonicalSignature', 'isFinalPaymentAnswer', 'isPendingPaymentAnswer', 'paymentTxHash', 'proposalTimeProblem', 'receiptFeeCeilingsConfig', 'transportOutcome'] },
-  'src/dacs/seller-admission-transaction.mjs': { effect: { createContextAdmissionTransaction: ['begin', 'runningCheck', 'reserveContext', 'complete', 'compensate'] }, pure: ['admissionTransactionInternals', 'assertAdmissionJobLease', 'evidenceProof', 'storedCause'] },
+  'src/dacs/seller-admission-transaction.mjs': { effect: { createContextAdmissionTransaction: ['begin', 'runningCheck', 'reserveContext', 'complete', 'compensate'] }, pure: ['admissionRecordReader', 'admissionTransactionInternals', 'assertAdmissionJobLease', 'evidenceProof', 'storedCause'] },
   'src/dacs/seller-challenge-ledger.mjs': { effect: { createSellerChallengeLedger: ['issue'] }, pure: ['deepFreeze'] },
   'src/dacs/seller-completion-records.mjs': { effect: {  }, pure: ['createCompletionRecords'] },
   'src/dacs/seller-context-attempt.mjs': { effect: {  }, pure: ['createContextAttempt'] },
@@ -254,6 +268,7 @@ export const RETURNED_CLASSIFICATION = Object.freeze({
     effect: { begin: ['begin'], compensate: ['compensate'], reserveContext: ['reserveContext'], runningCheck: ['runningCheck'] },
     pure: ['addAcceptanceHook', 'admissionRecord', 'cleanupPending', 'fitsNewPurchase', 'jobEffectMutex', 'readinessCleanupPending', 'sweep'] },
   'src/dacs/seller-admission-transaction.mjs#admissionTransactionInternals': { role: [], effect: {}, pure: ['ownedIntent'] },
+  'src/dacs/seller-admission-transaction.mjs#admissionRecordReader': { role: [], effect: {}, pure: ['()'] },
   'src/dacs/seller-reservation-accounting.mjs#createReservationCoordinator': { role: [], effect: { reserveCoordinated: ['reserveCoordinated'] }, pure: ['addPreAccountingGate'] },
   'src/dacs/seller-reservation-accounting.mjs#createReservationAccounting': { role: [], effect: { reserveAccounted: ['reserveAccounted'] }, pure: ['reservedRequest'] },
   'src/dacs/seller-reservation-accounting.mjs#createLiveAttemptGate': { role: [], effect: {}, pure: ['()'] },
@@ -323,6 +338,11 @@ export const RETURNED_CLASSIFICATION = Object.freeze({
   'src/devnet-demo/party-vet-store.mjs#createInMemoryPartyVetStore': PARTY_VET_STORE,
   'src/devnet-demo/party-vet-store.mjs#openPartyVetStore': PARTY_VET_STORE,
   'src/devnet-demo/seller-enrollment-reader.mjs#openVerifiedEnrollmentReader': { role: [], effect: {}, pure: ['close', 'entriesFor'] },
+  'src/cli/seller-enrollment-source.mjs#createSellerEnrollmentSource': { role: [], effect: {}, pure: ['close', 'entriesFor'] },
+  // The factory's build opens the guarded wallet-session port; nothing it builds signs or sends by itself.
+  'src/cli/seller-composition.mjs#createSellerCapabilityFactory': { role: [], effect: { '()': ['createSellerWalletSession'] }, pure: [] },
+  'src/cli/seller-approvers.mjs#createSellerApprovers': { role: [], effect: {}, pure: ['approve', 'bindSourceBinding', 'stop'] },
+  'src/cli/service-producer.mjs#loadServiceProducer': { role: [], effect: {}, pure: ['()'] },
   'src/devnet-demo/seller-purchase-source.mjs#sellerRecordsPurchaseResolver': { role: [], effect: {}, pure: ['()'] },
   'src/devnet-demo/seller-state-lock.mjs#acquireSellerStateLock': { role: [], effect: {}, pure: ['held', 'release'] },
   'src/devnet-demo/storage-write-recovery.mjs#storageWriteRpcSigner': { role: [], effect: { '()': ['storageWriteRpcSigner'] }, pure: [] },
@@ -340,7 +360,13 @@ export const RETURNED_CLASSIFICATION = Object.freeze({
       'artifactAnchor.hasIntent', 'artifactAnchor.verifyReceipt', 'artifactAnchor.withheldCreates', ...CHAIN_READER_MEMBERS] },
   'src/devnet-demo/seller-wallet-session.mjs#createNodeAuthorityReader': { ...CONNECTION_PAIR, pure: [...CONNECTION_PAIR.pure, ...CHAIN_READER_MEMBERS] },
   'src/devnet-demo/node-chain-readers.mjs#createNodeChainReaders': { role: [], effect: {}, pure: CHAIN_READER_MEMBERS },
+  // The Agreement anchor only reads; native delivery and the DEM context are registered descriptors and the rail record is data.
+  'src/cli/testnet-capabilities.mjs#buildSessionCapabilities': { role: [], effect: {},
+    pure: ['agreementAnchor.readAgreement', 'agreementAnchor.recheckAgreement', ...CHAIN_READER_MEMBERS.filter((member) => member !== 'observePayment')] },
   'src/devnet-demo/node-chain-readers.mjs#createReadOnlyDemosSr2Journal': { role: [], effect: {}, pure: ['get', 'put', 'records', 'withWalletLock'] },
+  // The testnet admission's six methods only read; its one write is the admission record on the operator's stdout.
+  'src/cli/testnet-admission.mjs#createTestnetAdmission': { role: [], effect: {},
+    pure: ['admit', 'readRevocationMarker', 'readRevocationSurfaces', 'readVetAnchorReceipt', 'resolveVetRecord', 'verifyVetAnchorReceipt'] },
   'src/devnet-demo/connection-authority.mjs#createConnectionAuthorityReader': CONNECTION_PAIR,
   // The doctor's read-only owner, connection reader and observer: the owner's fence is a read-ordering lease, and nothing signs or sends.
   'src/devnet-demo/doctor-node.mjs#openDoctorNode': { role: [], effect: {},
@@ -393,4 +419,5 @@ export const NO_CAPABILITY = Object.freeze({
 // `export function`'s return in src/. Each has a row.
 export const ALSO_CONSTRUCTORS = Object.freeze(['resumeContext', 'demDeliveryContextHost', 'wireAuthenticator', 'commitmentReader', 'currentAuthorizationFor',
   'sellerRecordsPurchaseResolver', 'signatureCommitmentAnchor', 'storageWriteRpcSigner', 'startSellerHost', 'contextOperationView', 'completedContextOutcome',
-  'sellerStoreInternals', 'admissionTransactionInternals', 'loadKeyFile', 'deliverableJournalFor', 'paymentEvidenceWalletJournalOf', 'acquireSellerStateLock', 'wireJournalState']);
+  'sellerStoreInternals', 'admissionTransactionInternals', 'admissionRecordReader', 'loadKeyFile', 'deliverableJournalFor', 'paymentEvidenceWalletJournalOf', 'acquireSellerStateLock', 'wireJournalState',
+  'buildSessionCapabilities', 'loadServiceProducer']);

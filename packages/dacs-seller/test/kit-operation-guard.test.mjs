@@ -46,6 +46,10 @@ const SEPARATELY_PROBED_GUARD_ENTRIES = ['complete', 'terminalSession', 'sellerW
 const GUARD_SITES = {
   'src/host.mjs': ['startSellerHost'],
   'src/cli/listing-publish.mjs': ['runListingPublish'],
+  'src/cli/seller-enrollment-source.mjs': ['createSellerEnrollmentSource'],
+  'src/cli/seller-composition.mjs': ['createSellerCapabilityFactory'],
+  'src/cli/start.mjs': ['runStart'],
+  'src/cli/testnet-admission.mjs': ['createTestnetAdmission'],
   'src/dacs/seller-agent.mjs': ['createSellerAgent'],
   'src/dacs/seller-admission-transaction.mjs': ['begin', 'runningCheck', 'reserveContext', 'complete', 'compensate'],
   'src/dacs/seller-challenge-ledger.mjs': ['issue'],
@@ -233,6 +237,9 @@ test('every capability a shipped constructor returns, whatever its export class,
   const FINALIZED = `${PORT}.finalize()`, session = capabilities.get(FINALIZED);
   assert.deepEqual(capabilityDrift({ ...session, paymentEvidence: { ...session.paymentEvidence, injected } }, rowOf(FINALIZED)).unclassified, ['paymentEvidence.injected'],
     'an extra member of a capability another row covers');
+  const SESSION_CAPABILITIES = 'src/cli/testnet-capabilities.mjs#buildSessionCapabilities', hooked = capabilities.get(SESSION_CAPABILITIES);
+  assert.deepEqual(capabilityDrift({ ...hooked, injected, agreementAnchor: { ...hooked.agreementAnchor, injected } }, rowOf(SESSION_CAPABILITIES)).unclassified,
+    ['agreementAnchor.injected', 'injected'], 'an extra session capability or Agreement anchor member, whose export is pure');
   for (const key of [ROUTE, ANSWERS]) {
     assert.deepEqual(classificationDrift(returnedMembers({ ...capabilities.get(key), injected }), rowOf(key)).unclassified, ['injected'], `an extra member of ${key}, whose export is pure`);
   }
