@@ -1,10 +1,56 @@
 // Unshipped HTTPS harness for the Directory hint: a loopback HTTPS server whose test-time certificate names the Directory's
 // test host, which records every request it receives and answers through the test's `respond`. The TLS dependency pair from
 // doctor-running-world.mjs maps the admitted public test address to it.
-import { readFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import https from 'node:https';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { setKitOperationGuardForTest } from '../../src/kit-operation-guard.mjs';
 import { LOOPBACK, harnessTlsPair, servedCertificate } from './doctor-running-world.mjs';
+
+const OPENSSL = '/usr/bin/openssl';
+const OPENSSL_TIMEOUT_MS = 15_000;
+const KEY_ARGUMENTS = ['-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes'];
+
+function openssl(directory, ...args) {
+  const made = spawnSync(OPENSSL, args, { cwd: directory, encoding: 'utf8', timeout: OPENSSL_TIMEOUT_MS });
+  if (made.error || made.status !== 0) throw new Error('TEST certificate generation failed');
+}
+
+/**
+ * A test certificate authority made with openssl in a private temporary directory. Returns `{ ca, caFile, issue({ host }), close() }`:
+ * `ca` is the authority's certificate (PEM text), `caFile` its path (for a client that trusts it through a file), `issue` makes a
+ * one-day certificate naming `host` and LOOPBACK, signed by the authority, as `{ cert, key }` PEM text, and `close()` removes the
+ * directory. A server serving an issued certificate is trusted by a client that trusts only `ca`.
+ */
+export function createTestCertificateAuthority() {
+  const directory = mkdtempSync(join(tmpdir(), 'dacs-test-authority-'));
+  try {
+    openssl(directory, 'req', '-x509', ...KEY_ARGUMENTS, '-days', '1', '-subj', '/CN=TEST certificate authority', '-addext', 'basicConstraints=critical,CA:TRUE',
+      '-addext', 'keyUsage=critical,keyCertSign', '-keyout', 'authority-key.pem', '-out', 'authority.pem');
+  } catch (error) { rmSync(directory, { recursive: true, force: true }); throw error; }
+  let issued = 0;
+  return {
+    ca: readFileSync(join(directory, 'authority.pem'), 'utf8'),
+    caFile: join(directory, 'authority.pem'),
+    issue({ host }) {
+      const name = `leaf-${issued += 1}`;
+      writeFileSync(join(directory, `${name}.ext`), `subjectAltName=DNS:${host},IP:${LOOPBACK}\nbasicConstraints=CA:FALSE\n`);
+      openssl(directory, 'req', '-new', ...KEY_ARGUMENTS, '-subj', `/CN=${host}`, '-keyout', `${name}-key.pem`, '-out', `${name}.csr`);
+      openssl(directory, 'x509', '-req', '-in', `${name}.csr`, '-CA', 'authority.pem', '-CAkey', 'authority-key.pem', '-CAcreateserial', '-days', '1',
+        '-extfile', `${name}.ext`, '-out', `${name}.pem`);
+      return { cert: readFileSync(join(directory, `${name}.pem`), 'utf8'), key: readFileSync(join(directory, `${name}-key.pem`), 'utf8') };
+    },
+    close() { rmSync(directory, { recursive: true, force: true }); },
+  };
+}
+
+/**
+ * The `{ dependencies, lookups, connects, sockets, secured }` TLS pair (doctor-running-world.mjs's harnessTlsPair) that maps one
+ * public test address to `harness` and trusts `harness.ca`; `options` are `{ answers, lookup, gate }`.
+ */
+export const createHarnessTlsDependencies = (harness, options) => harnessTlsPair(harness, options);
 
 /** The Directory's test host, named by the harness certificate. */
 export const DIRECTORY_HOST = 'directory.example.test';

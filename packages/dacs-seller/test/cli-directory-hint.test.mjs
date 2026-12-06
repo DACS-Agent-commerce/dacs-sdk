@@ -9,6 +9,7 @@ import dns from 'node:dns';
 import { realpathSync } from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
+import tls from 'node:tls';
 import { ADMITTED_ADDRESS, deferred, flush, harnessTlsPair, installConnectionGuard, watch } from './helpers/doctor-running-world.mjs';
 import { DIRECTORY_ANSWERS, DIRECTORY_HOST, DIRECTORY_ORIGIN, answerJson, countPostWrites, headerNames, headerValue, reHoldingPair, startHttpsHarness }
   from './helpers/public-tls-harness.mjs';
@@ -153,13 +154,16 @@ test('a Directory that saved the registration but dropped the answer is reported
   assert.deepEqual(harness.requests.map((request) => request.body.toString('utf8')), [JSON.stringify(HINT), JSON.stringify(HINT)], 'the same unsigned hint both times');
 });
 
-test('with the guard off, a direct import of the packed directory-hint module called with otherwise valid inputs and instrumented dependencies refuses kit_operation_guard_off with zero resolver, connector and request calls, and the refusal is not reported as directory_hint_failed', async (t) => {
+test('with the guard off, a direct import of the packed directory-hint module called with otherwise valid inputs and instrumented dependencies refuses kit_operation_guard_off with zero resolver, connector and socket writes, and the refusal is not reported as directory_hint_failed', async (t) => {
   const preparedPath = process.env.DACS_SELLER_SMOKE_DIR;
   assert.ok(preparedPath, 'set DACS_SELLER_SMOKE_DIR to a directory made by npm run seller:prepare -- <dir>');
   const script = `import https from 'node:https';
-const counts = { lookups: 0, connects: 0, requests: 0 };
+import tls from 'node:tls';
+const counts = { lookups: 0, connects: 0, requests: 0, socketWrites: 0 };
 const request = https.request;
 https.request = (...args) => { counts.requests += 1; return Reflect.apply(request, https, args); };
+const socketWrite = tls.TLSSocket.prototype.write;
+tls.TLSSocket.prototype.write = function countedWrite(...args) { counts.socketWrites += 1; return Reflect.apply(socketWrite, this, args); };
 const { postDirectoryHint } = await import('@kynesyslabs/dacs-seller/src/cli/directory-hint.mjs');
 let refused = null;
 try {
@@ -172,17 +176,19 @@ process.stdout.write(JSON.stringify({ refused, counts }) + '\\n');`;
     timeout: INSTALLED_RUN_TIMEOUT_MS, env: { PATH: process.env.PATH, TMPDIR: process.env.TMPDIR ?? '/tmp' } });
   assert.equal(child.status, 0, child.stderr);
   const answer = JSON.parse(child.stdout.trim().split('\n').at(-1));
-  assert.deepEqual(answer, { refused: { name: 'KitOperationGuardError', code: 'kit_operation_guard_off', entry: 'postDirectoryHint' }, counts: { lookups: 0, connects: 0, requests: 0 } });
+  assert.deepEqual(answer, { refused: { name: 'KitOperationGuardError', code: 'kit_operation_guard_off', entry: 'postDirectoryHint' }, counts: { lookups: 0, connects: 0, requests: 0, socketWrites: 0 } });
 
-  // The control: with the guard on, the same kind of spy on https.request counts the one real request, which writes one POST line.
-  const request = https.request;
-  let requests = 0;
+  // The control: with the guard on, the same spies count the one real request and the writes of its handshake and POST, so a zero above is a refusal, not a blind counter.
+  const request = https.request, socketWrite = tls.TLSSocket.prototype.write;
+  let requests = 0, socketWrites = 0;
   https.request = (...args) => { requests += 1; return Reflect.apply(request, https, args); };
-  t.after(() => { https.request = request; });
+  tls.TLSSocket.prototype.write = function countedWrite(...args) { socketWrites += 1; return Reflect.apply(socketWrite, this, args); };
+  t.after(() => { https.request = request; tls.TLSSocket.prototype.write = socketWrite; });
   const { pair } = await servedHarness(t);
   const posts = countPostWrites(pair);
   assert.deepEqual(await post(pair), { outcome: 'registered', status: 200 });
   assert.deepEqual({ requests, posts: posts.count }, { requests: 1, posts: 1 });
+  assert.ok(socketWrites >= 1, 'the socket-write counter sees the POST write');
 });
 
 test('invalid input refuses before DNS; admitted names remain inside the serialized request bound', async (t) => {

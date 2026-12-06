@@ -11,9 +11,7 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { deferred, flush, harnessTlsPair } from './helpers/doctor-running-world.mjs';
 import { DIRECTORY_ANSWERS, DIRECTORY_ORIGIN, answerJson, countPostWrites, reHoldingPair, startHttpsHarness } from './helpers/public-tls-harness.mjs';
-import { chainFile, commandWorld, storeIntent } from './helpers/listing-publish-command-world.mjs';
-import { makeSignedDirectoryHintListing, startDirectoryHintCliFixtureNode } from './helpers/directory-hint-cli-fixture-node.mjs';
-import { seller } from './helpers/protocol-fixture.mjs';
+import { chainFile, commandWorld } from './helpers/listing-publish-command-world.mjs';
 
 const { LISTING_ID, adoptedStageFields, installNodeFetch, publishedCreate, scriptedNode, sellerDataDirectory, signedListing, sink, writeConfig } = await import('./helpers/listing-publish-world.mjs');
 const { readListingPublication, publishListingStage } = await import('../src/cli/listing-publication-record.mjs');
@@ -53,11 +51,10 @@ async function heldListingWorld(t, { stored }) {
   return { ...w, node, run: (stdout) => runListingPublish({ dataDirectory: w.dataDirectory, stdout, identity: w.identity }) };
 }
 
-/** The new-publication world of listing-publish-command-world.mjs naming the Directory; with `resume`, stage 1 is stored first. */
-async function newListingWorld(t, { resume = false, dataDirectory = null } = {}) {
+/** The new-publication world of listing-publish-command-world.mjs naming the Directory. */
+async function newListingWorld(t, { dataDirectory = null } = {}) {
   const w = await commandWorld(t, { dataDirectory });
   nameDirectory(w.dataDirectory, w.config);
-  if (resume) await storeIntent(w);
   const run = w.run;
   return Object.assign(w, { run: (stdout) => run({ stdout }) });
 }
@@ -77,35 +74,41 @@ async function routedDirectory(t, stdout, answers = []) {
   return { harness, pair };
 }
 
-/** A seller data directory naming the Directory, as heldListingWorld's, for a child to run over; with `stored`, its stage 5 is stored first. */
-async function heldDirectory(t, { stored }) {
+/** A seller data directory naming the Directory, as heldListingWorld's, for a child to run over (the child's node holds the Listing). */
+async function heldDirectory(t) {
   const w = await sellerDataDirectory(t);
   nameDirectory(w.dataDirectory, w.config);
-  if (stored) {
-    const signed = await makeSignedDirectoryHintListing({ identity: seller, listing: w.config });
-    await publishListingStage(w.dataDirectory, LISTING_ID, PUBLISHED_STAGE, await adoptedStageFields(startDirectoryHintCliFixtureNode(t, { signed }), signed.listing));
-  }
   return w;
 }
 
-/** A new-publication data directory naming the Directory, for a child to run over; with `resume`, stage 1 is stored first. */
-async function newDirectory(t, { resume = false } = {}) {
+/** A new-publication data directory naming the Directory, for a child to run over (the child's node keeps the chain beside it). */
+async function newDirectory(t) {
   const w = await commandWorld(t);
   nameDirectory(w.dataDirectory, w.config);
-  if (resume) await storeIntent(w);
   return w;
 }
+
+const spawnDirectCall = (mode, dataDirectory, options) => spawnSync(process.execPath, [directChild, mode, dataDirectory, JSON.stringify(options)],
+  { encoding: 'utf8', timeout: CHILD_TIMEOUT_MS });
 
 /**
  * Runs a fresh direct-call child (directory-hint-direct-child.mjs) over `dataDirectory` and resolves its result: `{ runs: [{ stdout,
  * refusal }], requests, connections, deadlines, chainWrites }`.
  */
 function runDirectCall(mode, dataDirectory, options = {}) {
-  const child = spawnSync(process.execPath, [directChild, mode, dataDirectory, JSON.stringify(options)], { encoding: 'utf8', timeout: CHILD_TIMEOUT_MS });
+  const child = spawnDirectCall(mode, dataDirectory, options);
   const line = child.stdout.split('\n').find((text) => text.startsWith('RESULT '));
   assert.ok(line, `the child gave no result (status ${child.status}, signal ${child.signal}): ${child.stderr}`);
   assert.doesNotMatch(child.stderr, /private detail/);
   return JSON.parse(line.slice('RESULT '.length));
+}
+
+/** Runs a first invocation over `dataDirectory` that is killed the moment the node has applied its CREATE, and asserts it gave no result. */
+function runKilledAfterCreate(dataDirectory) {
+  const child = spawnDirectCall('new', dataDirectory, { killAfterCreate: true });
+  assert.equal(child.signal, 'SIGKILL', child.stderr);
+  assert.doesNotMatch(child.stdout, /RESULT /);
+  assert.equal(sentCreates(dataDirectory), 1, 'the CREATE reached the node before the stop');
 }
 
 /** The number of CREATEs the world's node has been sent, from the chain file the children share. */
@@ -122,32 +125,34 @@ function assertHintFor(bodyText, stage5, displayName) {
 
 test('the Directory hint is posted only after authenticated publication, unsigned, carrying only primaryClaim, displayName and the anchor', async (t) => {
   // Each outcome is one fresh child calling runListingPublish with its seven inputs over the Directory hint fixture node.
+  // The resumed publication's first invocation is killed once the CREATE has reached the node, so the rerun resumes from the retained dispatch.
   const outcomes = [
-    ['a new publication', 'local-stages', 'new', (st) => newDirectory(st)],
-    ['a resumed publication', 'local-stages', 'new', (st) => newDirectory(st, { resume: true })],
-    ['confirmed-earlier stage 5', 'adopted', 'held', (st) => heldDirectory(st, { stored: true })],
-    ['adoption', 'adopted', 'held', (st) => heldDirectory(st, { stored: false })],
+    { label: 'a new publication', origin: 'local-stages', mode: 'new', creates: 1, make: newDirectory },
+    { label: 'a resumed publication', origin: 'local-stages', mode: 'new', creates: 0, make: async (st) => { const w = await newDirectory(st); runKilledAfterCreate(w.dataDirectory); return w; } },
+    { label: 'confirmed-earlier stage 5', origin: 'adopted', mode: 'held', creates: 0, make: heldDirectory, options: { seedStage5: true } },
+    { label: 'adoption', origin: 'adopted', mode: 'held', creates: 0, make: heldDirectory },
   ];
-  for (const [label, origin, mode, makeDirectory] of outcomes) {
+  for (const { label, origin, mode, creates, make, options } of outcomes) {
     await t.test(`${label} posts one hint after its report`, async (st) => {
-      const w = await makeDirectory(st);
-      const result = runDirectCall(mode, w.dataDirectory);
+      const w = await make(st);
+      const result = runDirectCall(mode, w.dataDirectory, options);
       const stage5 = await stage5Of(w.dataDirectory);
       assert.equal(stage5.origin, origin);
       assert.deepEqual(result.runs, [{ refusal: null, stdout: `${report(stage5)}${REGISTERED}` }]);
       assert.equal(result.requests.length, 1);
       assert.equal(result.requests[0].stdoutAtArrival, report(stage5), 'the POST arrives after the publication report');
       assertHintFor(result.requests[0].body, stage5, w.config.listing.displayName);
-      assert.equal(result.chainWrites, origin === 'local-stages' ? 1 : 0, 'one CREATE for a publication, sent before the hint, and none otherwise');
+      assert.equal(result.chainWrites, creates, 'a new publication sends its CREATE before the hint; a resumed, adopted or confirmed one sends none');
+      if (mode === 'new') assert.equal(sentCreates(w.dataDirectory), 1, 'one CREATE in all');
     });
   }
 });
 
 test('a failed, slow, oversized, compressed or redirected Directory answer is reported and publication stays successful', async (t) => {
-  const w = await heldDirectory(t, { stored: true });
+  const w = await heldDirectory(t);
   const variants = [['status', 507], ['response-too-large'], ['encoding'], ['redirect'], ['public-tls-timeout']];
   // The last answer stalls: the child shortens the helper's deadline from the 10 s it is given, so the run ends at once.
-  const result = runDirectCall('held', w.dataDirectory, { answers: ['status', 'oversized', 'gzip', 'redirect', 'stall'], runs: variants.length, deadlineMs: 500 });
+  const result = runDirectCall('held', w.dataDirectory, { seedStage5: true, answers: ['status', 'oversized', 'gzip', 'redirect', 'stall'], runs: variants.length, deadlineMs: 500 });
   const stage5 = await stage5Of(w.dataDirectory);
   assert.deepEqual(result.runs, variants.map(([cause, status]) => ({ refusal: null, stdout: `${report(stage5)}${failureLine(cause, status)}` })));
   assert.deepEqual(result.deadlines, variants.map(() => DEADLINE_MS), 'each hint asks the helper for the 10 s deadline');
@@ -180,10 +185,11 @@ test('a Directory that saved the registration but dropped the answer is reported
 });
 
 test('a callback failure does not leak into the report of the seven-input direct call, bare or wrapped by the TLS helper', async (t) => {
-  const w = await heldDirectory(t, { stored: true });
-  const stage5 = await stage5Of(w.dataDirectory);
+  const w = await heldDirectory(t);
   for (const callbackFault of ['plain', 'wrapped']) {
-    const result = runDirectCall('held', w.dataDirectory, { callbackFault });
+    // The first child stores the confirmed Listing's stage 5; the second finds it stored.
+    const result = runDirectCall('held', w.dataDirectory, { callbackFault, seedStage5: callbackFault === 'plain' });
+    const stage5 = await stage5Of(w.dataDirectory);
     assert.deepEqual(result.runs, [{ refusal: null, stdout: `${report(stage5)}${failureLine('callback')}` }], callbackFault);
     assert.deepEqual({ requests: result.requests.length, connections: result.connections }, { requests: 0, connections: 1 }, callbackFault);
   }
