@@ -117,7 +117,9 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
   // Building the proof signs nothing; its returned signer reaches the custody handle's guarded signature.
   'src/dacs/seller-endpoint-proof.mjs': { effect: {}, pure: ['createSellerEndpointProof'] },
   // Building the context command rows reads nothing; their handlers run the Base context routes through the command mount.
-  'src/dacs/seller-delegated-context.mjs': { effect: {}, pure: ['createContextCommandRows'] },  'src/dacs/seller-context-attempt.mjs': { effect: {  }, pure: ['createContextAttempt'] },
+  'src/dacs/seller-delegated-context.mjs': { effect: {}, pure: ['createContextCommandRows'] },
+  // Building the effect command rows reads nothing; their handlers run the Base effect routes through the command mount.
+  'src/dacs/seller-effect-rows.mjs': { effect: {}, pure: ['createEffectCommandRows'] },  'src/dacs/seller-context-attempt.mjs': { effect: {  }, pure: ['createContextAttempt'] },
   'src/dacs/seller-context-continuation.mjs': { effect: {  }, pure: ['createAcceptedContinuation', 'createContextOutcomeRevalidation', 'createContinuationCheck'] },
   'src/dacs/seller-context-recovery.mjs': { effect: {  }, pure: ['resumeContext'] },
   'src/dacs/seller-context-route.mjs': { effect: {  }, pure: ['bundleAuthentic', 'completedContextOutcome', 'contextOperationView', 'createSellerContextRecords', 'createSellerContextRoute',
@@ -345,6 +347,11 @@ export const RETURNED_CLASSIFICATION = Object.freeze({
   'src/dacs/seller-delegated-context.mjs#createContextCommandRows': { role: [], effect: { 'contextChallenge.handler': ['issue'], 'context.handler': PROVIDER_CALLS },
     pure: ['commitment.precheck', 'context.rebuild', 'context.shape', 'contextChallenge.afterEffect', 'contextChallenge.rebuild', 'contextChallenge.shape',
       'payment.precheck', 'proposal.afterEffect', 'proposal.precheck'] },
+  // Each effect handler runs its Base effect route once through the mount's runner, which reaches the guarded entries a direct
+  // request of that route reaches; the rebuilds read the agent and the signed CREATE additions read the seller's own anchor.
+  'src/dacs/seller-effect-rows.mjs#createEffectCommandRows': { role: [],
+    effect: Object.fromEntries(['proposal', 'commitment', 'payment', 'bundleRequest', 'countersignature'].map((row) => [`${row}.handler`, ['effectBoundary', 'reserveCoordinated']])),
+    pure: ['bundleRequest.rebuild', 'commitment.afterEffect', 'commitment.rebuild', 'countersignature.rebuild', 'payment.afterEffect', 'payment.rebuild', 'proposal.rebuild'] },
   'src/dacs/closed-bootstrap-gate.mjs#createClosedBootstrapGate': { role: [], effect: {}, pure: ['()'] },
   'src/dacs/bootstrap-scope.mjs#createBootstrapScopes': { role: [], effect: {}, pure: ['current', 'enter'] },
   'src/dacs/abandoned-purchase.mjs#createAbandonedPurchaseState': { role: [], effect: {}, pure: ['()'] },

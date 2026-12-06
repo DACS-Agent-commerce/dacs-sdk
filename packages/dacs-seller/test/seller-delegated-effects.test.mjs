@@ -4,13 +4,16 @@
 // the same directory makes; the context commands run on the delegated host itself.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { canonicalize } from '@kynesyslabs/dacs';
+import { canonicalize, contentHash, sha256Hex } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_LIMITS, DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
+import { sellerCapabilityStore } from '../src/dacs/seller-delegated-capabilities.mjs';
 import { SELLER_DERIVED_REQUEST_HEADER_MAX_LENGTH } from '../src/dacs/seller-delegated-commands.mjs';
-import { commandOf, commandRows, commandWorld, contextCommand, contextWorld, derivedOf, holdThroughOrdinaryHost, mint, peerVerifies, refused, restart, send,
-  sentAnswer } from './helpers/delegated-command-world.mjs';
+import { createEffectCommandRows } from '../src/dacs/seller-effect-rows.mjs';
+import { anchorAgreement, commandOf, commandRows, commandWorld, contextCommand, contextWorld, derivedOf, effectCommand, holdThroughOrdinaryHost, mint, openContext,
+  peerVerifies, proposalOf, proposeAndAnchor, purchaseWorld, refused, restart, send, sentAnswer } from './helpers/delegated-command-world.mjs';
 
-const { contextChallenge: CHALLENGE, context: CONTEXT } = DACS_SELLER_HTTP_PATHS;
+const { contextChallenge: CHALLENGE, context: CONTEXT, state: STATE, proposals: PROPOSALS, commitments: COMMITMENTS, payments: PAYMENTS, bundleRequest: BUNDLE_REQUEST,
+  bundleCountersignature: COUNTERSIGNATURE } = DACS_SELLER_HTTP_PATHS;
 const BARRIER = Symbol.for('TEST-command-barrier');
 const LONGEST_REQUEST_ID = 'R'.repeat(128);
 
@@ -161,4 +164,75 @@ test('the largest derived request header is stored and replayed whole', async (t
   w.reset();
   assert.deepEqual(sentAnswer(await send(w, stateCommand(s, held, LONGEST_REQUEST_ID))), sentAnswer(first));
   assert.deepEqual(effects(w), [0, 0, 0]);
+});
+
+// Regression coverage: the state route is installed without the effect rows too.
+test('the mounted delegated state command reaches its Base route', async (t) => {
+  const w = await purchaseWorld(t);
+  const s = await mint(w);
+  const { request, h } = await proposeAndAnchor(w, s);
+  const read = (requestId, transportIdentity = request.transportIdentity) => effectCommand(s, STATE, requestId, { transportIdentity }, h);
+  w.reset();
+  const answer = await send(w, read('TEST-state-1'));
+  assert.equal(answer.status, 200, answer.text);
+  const { request: projected, envelope } = derivedOf(answer), sent = JSON.parse(answer.text).request;
+  assert.deepEqual([w.base.calls, envelope.payload.path, Object.keys(sent).length, sent.agreementHash], [['state'], STATE, 15, h]);
+  assert.deepEqual(projected, sent);
+  await peerVerifies(w, answer);
+  await send(w, read('TEST-state-2'));
+  await send(w, read('TEST-state-3', { ...request.transportIdentity, TEST: 1 }));
+  const [one, two, changed] = ['TEST-state-1', 'TEST-state-2', 'TEST-state-3'].map((requestId) => rowOf(w, requestId));
+  assert.deepEqual([one.bodyHash === two.bodyHash, one.wireBodyHash === two.wireBodyHash], [false, true], 'one payload under two request IDs');
+  assert.deepEqual([one.bodyHash === changed.bodyHash, one.wireBodyHash === changed.wireBodyHash], [false, false], 'a changed payload');
+});
+
+test('the five effect rows rebuild the Base body and name the hash the wire binds', async (t) => {
+  const rows = createEffectCommandRows({ agent: { transportAgreementOf: () => null }, publicSignedCreates: null });
+  assert.deepEqual(Object.keys(rows).filter((label) => Object.hasOwn(rows[label], 'afterEffect')), ['commitment', 'payment']);
+  const w = await purchaseWorld(t);
+  const signedHashOf = (requestId) => JSON.parse(rowOf(w, requestId).envelope).payload.agreementHash;
+  const s = await mint(w, 1);
+  await openContext(w, s);
+  const request = await proposalOf(w, s), h = request.transportIdentity.agreementHash;
+  // A draft the signing plan refuses is refused before any row, signature or Base call.
+  w.reset();
+  const unplanned = { ...request, proposal: { ...request.proposal, plan: { ...request.proposal.plan, draft: { TEST: 'not a draft' } } } };
+  refused(await send(w, effectCommand(s, PROPOSALS, 'TEST-proposal-unplanned', unplanned)), 422, 'peer_proposal_invalid', 'a draft the plan refuses');
+  assert.deepEqual([rowOf(w, 'TEST-proposal-unplanned'), ...effects(w), w.base.calls], [undefined, 0, 0, 0, []]);
+  // With nothing retained, a proposal names the hash of the draft it carries, and its payload goes to the Base as sent.
+  const proposed = await send(w, effectCommand(s, PROPOSALS, 'TEST-proposal', request));
+  assert.equal(proposed.status, 200, proposed.text);
+  assert.deepEqual([signedHashOf('TEST-proposal'), contentHash(request.proposal.plan.draft), rowOf(w, 'TEST-proposal').wireBody], [h, h, canonicalize(request)]);
+  await anchorAgreement(w, request, JSON.parse(proposed.text).result.answer);
+  // With an Agreement retained, an effect names the retained hash, whatever draft a proposal carries.
+  assert.equal((await send(w, effectCommand(s, COMMITMENTS, 'TEST-commit', { jobId: s.jobId }, h))).status, 200);
+  assert.deepEqual([signedHashOf('TEST-commit'), rowOf(w, 'TEST-commit').wireBody], [h, canonicalize({ jobId: s.jobId })]);
+  w.clock.time += 1;
+  const redrafted = await proposalOf(w, s);
+  assert.notEqual(contentHash(redrafted.proposal.plan.draft), h);
+  await send(w, effectCommand(s, PROPOSALS, 'TEST-proposal-redrafted', redrafted, h));
+  assert.equal(signedHashOf('TEST-proposal-redrafted'), h, 'the retained Agreement, not the new draft');
+
+  // With nothing retained, the bundle routes keep a prepared row and refuse unsigned, and commitment and payment are refused by
+  // their gate before any row: unbound, or bound to an Agreement the agent does not retain.
+  const empty = await mint(w, 2);
+  await openContext(w, empty);
+  for (const [route, requestId] of [[BUNDLE_REQUEST, 'TEST-bundle-empty'], [COUNTERSIGNATURE, 'TEST-countersignature-empty']]) {
+    w.reset();
+    refused(await send(w, effectCommand(empty, route, requestId, { jobId: empty.jobId })), 404, 'peer_unknown_job', route);
+    assert.deepEqual([rowOf(w, requestId).state, w.spy.signer.length, w.base.calls], ['prepared', 0, []], route);
+  }
+  const other = sha256Hex('TEST another Agreement');
+  for (const [hash, code, leg] of [[null, 'session_agreement_unbound', 'unbound'], [other, 'session_agreement_mismatch', 'mismatch']]) {
+    if (hash !== null) {
+      sellerCapabilityStore(w.captured.at(-1).internals).bindDelegatedAgreement({ jobId: empty.jobId, capabilityDigest: w.stores.at(-1).delegatedDigest(Buffer.from(empty.capability, 'utf8')),
+        agreementHash: other, expectedGeneration: 1, lease: w.lease() });
+    }
+    for (const route of [COMMITMENTS, PAYMENTS]) {
+      const count = commandRows(w).length;
+      w.reset();
+      refused(await send(w, effectCommand(empty, route, `TEST-${leg}-${route.split('/').pop()}`, { jobId: empty.jobId }, hash)), 409, code, route);
+      assert.deepEqual([commandRows(w).length, ...effects(w), w.spy.proofCalls.length], [count, 0, 0, 0, 0], route);
+    }
+  }
 });

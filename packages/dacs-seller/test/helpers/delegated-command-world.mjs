@@ -1,15 +1,18 @@
 // Test world for the delegated command path: a real delegated host (beginWorld) whose command factory, custody handle, capability
 // gate and agent are seen through spies, with the buyer's steps to mint a capability, build a command, send it through the installed
-// `POST /dacs/v1/sessions/commands` route, and hold a job through an ordinary host on the same directory.
+// `POST /dacs/v1/sessions/commands` route, open the context and propose through it, and hold a job through an ordinary host on the
+// same directory.
 import assert from 'node:assert/strict';
-import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
+import { canonicalize, finalizeFixedPriceAgreementContributions, fixedPriceAgreementLogicalAddress, sha256Hex } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_HEADER, DACS_SELLER_HTTP_PATHS, TP1_APPROVED_IDENTITY_RECORD, bindTp1Profile, verifyWireResponse } from '@kynesyslabs/dacs/wire';
-import { listingPin } from '../../src/dacs/purchase-protocol.mjs';
+import { agreementInput, contributionVerifier, listingPin } from '../../src/dacs/purchase-protocol.mjs';
+import { SELLER_REQUIREMENT } from '../../src/devnet-demo/agreement-context.mjs';
 import { withDatabase } from './delegated-custody-fixture.mjs';
 import { BOOTSTRAP_PATH, IDENTITY_PATH, LIFETIME_MS, beginWorld, buyer, jobOf } from './delegated-session-routes-world.mjs';
 import { fetchAsHost } from './listener-host.mjs';
+import { proposalForInput } from './proposal-admission-fixture.mjs';
 import { signedBuyerClient } from './signed-buyer-driver.mjs';
-import { seller as sellerKey } from './protocol-fixture.mjs';
+import { fixtureRecord, seller as sellerKey } from './protocol-fixture.mjs';
 import { TEST_CONNECTION, authorityReader } from './wire-authority-fixture.mjs';
 import { wireAuthentication } from './wire-buyer.mjs';
 
@@ -186,5 +189,90 @@ export async function holdThroughOrdinaryHost(w, s, more) {
   await w.start();
   return { request, answer };
 }
-/** Stops the running host cleanly and starts it again over the same directory. */
-export const restart = async (w) => { await w.running().close(); await w.start(); };
+/** Stops the running host cleanly and starts it again over the same directory, with `options` (delegatedHostWorld's start options). */
+export const restart = async (w, options) => { await w.running().close(); await w.start(options); };
+
+/**
+ * A command world whose agent's Base calls are recorded at every start, in order, in `base.calls`: 'proposal', 'commit', 'payment',
+ * 'state' and 'evidence' (a read of the job's retained commitment evidence); `base.commits` keeps each commit answer and `base.agent`
+ * the last started agent. While set, `base.settle(outcome)` maps the outcome a proposal settles its route with (the answer is
+ * `outcome.value`); `base.credit(run)` answers a credit check in place of `run()`, the agent's own; and `base.retained(run)` answers
+ * a read of the retained Agreement. `reset()` also empties `base.calls`.
+ */
+export async function purchaseWorld(t) {
+  const base = { calls: [], commits: [], agent: null, settle: null, credit: null, retained: null };
+  const recorded = (name, run) => { base.calls.push(name); return run(); };
+  // The proposal route's transport, whose settled outcome `base.settle` maps while set.
+  const settling = (transport) => (base.settle === null || transport === undefined ? transport
+    : Object.freeze({ ...transport, settle: (outcome) => transport.settle(base.settle(outcome)) }));
+  const onAgent = (agent) => {
+    const { receiveProposal, commit, submitPayment, agreementState, assertSettlementCredit, transportAgreementOf, continuationEvidenceOf } = agent;
+    base.agent = agent;
+    agent.receiveProposal = (body, options) => recorded('proposal', () => receiveProposal.call(agent, body, { ...options, transport: settling(options?.transport) }));
+    agent.commit = async (...args) => { base.calls.push('commit'); const answer = await commit.apply(agent, args); base.commits.push(answer); return answer; };
+    agent.submitPayment = (...args) => recorded('payment', () => submitPayment.apply(agent, args));
+    agent.agreementState = (...args) => recorded('state', () => agreementState.apply(agent, args));
+    agent.continuationEvidenceOf = (jobId) => recorded('evidence', () => continuationEvidenceOf.call(agent, jobId));
+    agent.assertSettlementCredit = (jobId) => (base.credit === null ? assertSettlementCredit.call(agent, jobId) : base.credit(() => assertSettlementCredit.call(agent, jobId)));
+    agent.transportAgreementOf = (jobId) => (base.retained === null ? transportAgreementOf.call(agent, jobId) : base.retained(() => transportAgreementOf.call(agent, jobId)));
+  };
+  const w = await commandWorld(t, { onAgent });
+  const reset = w.reset;
+  return Object.assign(w, { base, reset: () => { reset(); base.calls.length = 0; } });
+}
+
+/** Opens the Agreement context of session `s` through its two context commands, each answered 200. */
+export async function openContext(w, s) {
+  for (const route of [DACS_SELLER_HTTP_PATHS.contextChallenge, DACS_SELLER_HTTP_PATHS.context]) {
+    const answer = await send(w, contextCommand(s, route, `TEST-${route.split('/').pop()}-${s.jobId}`));
+    assert.equal(answer.status, 200, answer.text);
+  }
+}
+
+/**
+ * The proposal request of session `s`'s job as the buyer's client builds it, for the identity bundle the session presented, with
+ * the buyer's and the seller's Vet records the seller's context provider names for the job.
+ */
+export async function proposalOf(w, s) {
+  const { listing, admission, contexts } = w.fixture, sellerParty = { claim: sellerKey.claim, sign: sellerKey.signBytes };
+  const base = agreementInput({ jobId: s.jobId, listing, buyerBundle: s.bundle, generatedAt: w.clock.time });
+  const buyerRef = await admission.vetRecord(s.jobId, buyer.claim, s.bundle, { requirement: listing.buyerRequirement });
+  const sellerRef = await admission.vetRecord(s.jobId, sellerKey.claim, listing.seller.identity, { requirement: SELLER_REQUIREMENT, verifier: sellerParty });
+  const input = { ...base, buyer: { ...base.buyer, vetRecordRef: buyerRef }, seller: { ...base.seller, identityBundle: listing.seller.identity, vetRecordRef: sellerRef } };
+  const vetRequirements = [['buyer', buyer.claim, listing.buyerRequirement], ['seller', sellerKey.claim, SELLER_REQUIREMENT]].map(([role, evaluatedParty, requirement]) => (
+    { vetRecordRef: input[role].vetRecordRef, evaluatedParty, verifier: sellerKey.claim, requirement, freshness: [], dealSpecific: [] }));
+  contexts.set(s.jobId, structuredClone({ input, vetRequirements }));
+  return proposalForInput(input);
+}
+
+/**
+ * Anchors the Agreement of `request` that the seller's proposal `answer` co-signed, as the buyer anchors it before it commits. The
+ * fixture's Agreement anchor then answers each read with the Agreement anchored at the address read, through its own read.
+ */
+export async function anchorAgreement(w, request, answer) {
+  const agreement = await finalizeFixedPriceAgreementContributions(request.proposal.plan, [request.proposal.buyerContribution, answer.contribution], contributionVerifier);
+  const { controls, config: { agreementAnchor } } = w.fixture, address = fixedPriceAgreementLogicalAddress(agreement.jobId);
+  controls.anchored ??= new Map();
+  controls.anchored.set(address, fixtureRecord(address, agreement, buyer));
+  controls.read ??= (query) => {
+    const read = controls.read;
+    Object.assign(controls, { agreement: controls.anchored.get(query.logicalAddress) ?? null, read: null });
+    try { return agreementAnchor.readAgreement(query); } finally { controls.read = read; }
+  };
+}
+
+/** The command of session `s` for the effect `route` under `requestId`, with `payload` and the bound `agreementHash` in its scope. */
+export const effectCommand = (s, route, requestId, payload, agreementHash = null) => commandOf(s, { requestId, route, payload, scope: { agreementHash } });
+
+/**
+ * Opens session `s`'s context, proposes its job under `requestId` and anchors the Agreement the seller co-signed. Returns
+ * `{ request, h, answer }`: the proposal request, its Agreement hash and the command answer.
+ */
+export async function proposeAndAnchor(w, s, requestId = `TEST-proposal-${s.jobId}`) {
+  await openContext(w, s);
+  const request = await proposalOf(w, s);
+  const answer = await send(w, effectCommand(s, DACS_SELLER_HTTP_PATHS.proposals, requestId, request));
+  assert.equal(answer.status, 200, answer.text);
+  await anchorAgreement(w, request, JSON.parse(answer.text).result.answer);
+  return { request, h: request.transportIdentity.agreementHash, answer };
+}
