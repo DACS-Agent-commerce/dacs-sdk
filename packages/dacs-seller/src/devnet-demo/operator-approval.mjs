@@ -3,8 +3,8 @@ import { dirname, resolve } from 'node:path';
 import { mkdir, readFile } from 'node:fs/promises';
 import { truncateSync } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
-import { createInterface } from 'node:readline/promises';
 import { stopRequested, stopSignal } from './stop-request.mjs';
+import { askTerminalApproval, terminalApprovalAvailable } from './terminal-approval-prompt.mjs';
 import { admitRawJson, canonicalDemosAgentPublicKey, canonicalize, compositeVerificationAddress, contentHash, finalityCommitmentAddress, isCanonicalJobId, isCompositeVerificationRecord, isFinalityCommitmentRecord, isSettlementEvidence, paymentEvidenceAddress, sameCanonicalClaimIdentity, validateSettlementEvidenceStructure } from '@kynesyslabs/dacs';
 import { acquireSellerStateLock } from './seller-state-lock.mjs';
 import { isPaymentTxRef } from './seller-purchase-source.mjs';
@@ -50,11 +50,12 @@ const MANUAL_REASONS=Object.freeze({before:HOLD_REASONS,after:new Set(['write-fe
 const HELD_REASONS=new Set([...MANUAL_REASONS.before,...MANUAL_REASONS.after]);
 const paymentPhase=(kind)=>BEFORE_PAYMENT.has(kind)?'before':'after';
 const manualReason=(kind,reason)=>MANUAL_REASONS[paymentPhase(kind)].has(reason);
-// Validates the optional operator config field. Manual stays exactly
-// {mode:'manual'}; policy may set its limits, each defaulting as above.
-// purchaseSource is validated on its own and is not part of the settings.
+// Validates the optional operator config field. Absent, it is seller policy
+// with the limits above. Manual stays exactly {mode:'manual'}; policy may set
+// its limits, each defaulting as above. purchaseSource is validated on its own
+// and is not part of the settings.
 export function sellerApprovalSettings(value){
-  if(value===undefined)return Object.freeze({mode:'manual'});
+  if(value===undefined)return Object.freeze({mode:'policy',...SELLER_POLICY_DEFAULTS});
   if(value&&typeof value==='object'&&!Array.isArray(value)&&Object.hasOwn(value,'purchaseSource')){const{purchaseSource,...rest}=value;sellerPurchaseSource(purchaseSource);value=rest;}
   if(!value||typeof value!=='object'||Array.isArray(value)||!['manual','policy'].includes(value.mode)||(value.mode==='manual'&&!exact(value,['mode'])))throw new TypeError('sellerApproval must name exact manual or policy mode');
   if(value.mode==='manual')return Object.freeze({mode:'manual'});
@@ -532,7 +533,9 @@ const closingError=()=>Object.assign(new Error('the operator is closing: this se
 export const operatorClosingError=(detail,cause)=>Object.assign(closingError(),detail===undefined?{}:{detail},cause===undefined?{}:{cause});
 
 /** Create exact manual approval, or bounded seller policy approval with durable attempts and sign reservations.
- * Manual mode: approve(request, undefined, {attemptId}) asks authorize (or the TTY) and records the answer.
+ * An absent sellerApproval is policy mode with SELLER_POLICY_DEFAULTS, so it needs the policy context too.
+ * Manual mode: approve(request, undefined, {attemptId}) asks authorize (or, without it, the interactive terminal through
+ * askTerminalApproval) and records the answer.
  * Policy mode: decide(request) resolves {outcome:'approved'|'held'|'refused', reason, attemptId} (a hold also carries
  * requestBytes, the exact bytes its attempt and any sign line keep), and rejects with
  * code seller_approval_pending while the same request's held attempt waits for its manual answer, or while a sign
@@ -778,15 +781,12 @@ export function createExactOperatorApproval({maxTotalOs,evidencePath,authorize,s
       if(answer===STOPPED||closeSignal.aborted)throw closingError();
       accepted=answer===true;
     }else{
-      if(!process.stdin.isTTY||!process.stderr.isTTY)throw new Error('exact seller approval requires an interactive TTY');
+      const terminal={input:process.stdin,output:process.stderr};
+      if(!terminalApprovalAvailable(terminal))throw new Error('exact seller approval requires an interactive TTY');
       const listing=copy.content?.artifactKind==='Listing';
       if(listing&&stopRequested())return false;
-      if(notice)process.stderr.write(`${notice}\n`);
-      process.stderr.write(`${JSON.stringify({approvalHash,request:copy})}\n`);
-      const ui=createInterface({input:process.stdin,output:process.stderr});
-      try{accepted=(await ui.question(`Type APPROVE ${approvalHash} to authorize this exact seller transaction: `,{signal:listing?AbortSignal.any([stopSignal,closeSignal]):closeSignal}))===`APPROVE ${approvalHash}`;}
+      try{accepted=await askTerminalApproval({approvalHash,request:copy,notice,signal:listing?AbortSignal.any([stopSignal,closeSignal]):closeSignal,...terminal});}
       catch(error){if(listing&&stopRequested())return false;if(!closeSignal.aborted)throw error;throw closingError();}
-      finally{ui.close();}
     }
     live();
     if(closeSignal.aborted)throw closingError();

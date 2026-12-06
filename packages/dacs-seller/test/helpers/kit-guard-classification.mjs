@@ -5,7 +5,7 @@
 // here. src/index.mjs only re-exports functions classified below.
 export const EXPORT_CLASSIFICATION = Object.freeze({
   'src/cli/config.mjs': { effect: {}, pure: ['SellerConfigError', 'assertConfigBindsDirectory', 'assertSellerConfigComplete', 'listingTermsFromConfig', 'listingTermsFromListing', 'parseSellerConfig',
-    'readBoundSellerConfig', 'sellerEnrollmentTrustPin', 'sellerReceiptFeeCeilings'] },
+    'readBoundSellerConfig', 'sellerApprovalFromConfig', 'sellerEnrollmentTrustPin', 'sellerReceiptFeeCeilings'] },
   'src/cli/init.mjs': { effect: {}, pure: ['readStoredIdentity', 'runInit'] },
   // The operator's command only reads approval files and the ledger, and publishes decision and abort files; it signs nothing.
   'src/cli/approvals.mjs': { effect: {}, pure: ['runApprovals'] },
@@ -159,6 +159,8 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
   'src/devnet-demo/seller-wallet-session.mjs': { effect: { createSellerWalletSession: ['createSellerWalletSession', 'sellerWalletSession.finalize', 'publish'] },
     pure: ['createNodeAuthorityReader', 'isSellerWalletSession', 'sellerWithheldReopen'] },
   'src/devnet-demo/stop-request.mjs': { effect: {  }, pure: ['requestStop', 'stopRequested'] },
+  // The terminal prompt only shows an ask and reads its answer; the approver that asked records it, and signs nothing.
+  'src/devnet-demo/terminal-approval-prompt.mjs': { effect: {  }, pure: ['askTerminalApproval', 'terminalApprovalAvailable'] },
   'src/devnet-demo/storage-write-recovery.mjs': { effect: { storageWriteRpcSigner: ['storageWriteRpcSigner'] }, pure: ['classifyStorageWriteSubmission', 'rpcEnvelope', 'storageWriteAbsent', 'storageWriteAccountNonce', 'storageWriteConfirmationMatches', 'storageWriteIdentityMatches'] },
   'src/devnet-demo/wallet-signature-pass.mjs': { effect: { signInPass: ['effectBoundary'], signRetainedInPass: ['effectBoundary'] }, pure: [] },
   'src/devnet-demo/write-exclusion.mjs': { effect: {  }, pure: ['createWriteExclusionRule'] },

@@ -19,7 +19,7 @@ import { acquireSellerStateLock } from '../devnet-demo/seller-state-lock.mjs';
 import { requestStop, stopRequested, stopSignal } from '../devnet-demo/stop-request.mjs';
 import { assertKitOperationAdmitted } from '../kit-operation-guard.mjs';
 import { runtimeSupported } from '../seller-key.mjs';
-import { SellerConfigError, assertSellerConfigComplete, listingTermsFromConfig, listingTermsFromListing, readBoundSellerConfig } from './config.mjs';
+import { SellerConfigError, assertSellerConfigComplete, listingTermsFromConfig, listingTermsFromListing, readBoundSellerConfig, sellerApprovalFromConfig } from './config.mjs';
 import { readStoredIdentity } from './init.mjs';
 import { retainedCreateAction } from './listing-create-history.mjs';
 import { createListingHistoryScanner, scanListingHistory } from './listing-history-scan.mjs';
@@ -254,8 +254,10 @@ export async function runListingPublish({ dataDirectory, stdout, identity, autho
   fetchImpl = globalThis.fetch, historyScanner = null }) {
   assertKitOperationAdmitted('runListingPublish');
   if (!runtimeSupported(process.version)) throw listingRefusal('runtime_unsupported');
-  const config = await readBoundSellerConfig(dataDirectory);
-  assertSellerConfigComplete(config);
+  const bound = await readBoundSellerConfig(dataDirectory);
+  assertSellerConfigComplete(bound);
+  // A null approval is the seller policy default; the Listing CREATE itself is always asked manually.
+  const config = Object.freeze({ ...bound, sellerApproval: sellerApprovalFromConfig(bound) });
   const connection = sellerNodeConnection(config, { fetchImpl });
   for (const signal of STOP_SIGNALS) process.on(signal, requestStop);
   let lock = null, reader = null, published;

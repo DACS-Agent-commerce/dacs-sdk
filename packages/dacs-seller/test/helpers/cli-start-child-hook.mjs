@@ -9,7 +9,9 @@
 // - 'operatorAbortThrows': the host's operator-abort entry throws instead of compensating;
 // - 'killAfterOperatorAbort': the process is killed (SIGKILL) once the operator-abort entry first answered;
 // - 'killAfterAdmission': the process is killed (SIGKILL) once a context request's admission row is first admitted, before its
-//   context work runs.
+//   context work runs;
+// - 'ledgerAppendAfterAnswer': once a manual ask is answered, every append to the approval ledger fails.
+// A child on a pseudo-terminal (terminal-approval-child.mjs) also records its pid and whether stdin and stderr are terminals.
 // With `advanceAtFirstAskMs`, the pinned clock moves that many milliseconds forward as the manual approver is first asked, so
 // time passes between the start's evidence load and the write the ask is for. Each `manualAsk` record carries the clock's `nowMs`.
 // With `haltAt`, the first write to reach that point stops there for good, ignoring the stop, and a `halted` record names it:
@@ -32,6 +34,7 @@ import { join } from 'node:path';
 import { ARTIFACT_SEPARATORS } from '@kynesyslabs/dacs';
 import { registerKitGuardFixture } from './kit-guard-fixture.mjs';
 import { redirectImport } from './cli-start-hooks.mjs';
+import { TERMINAL_CHILD_ENV } from './terminal-approval-child.mjs';
 import { installPurchaseAdmissionHook, loadAdmissionDouble } from '../../../dacs-client/test/helpers/purchase-admission-hook.mjs';
 
 const { kit, recordFile, failures, advanceAtFirstAskMs = 0, haltAt = null, hold = null } = JSON.parse(process.env.DACS_SELLER_TEST_START_CHILD);
@@ -72,6 +75,17 @@ registerKitGuardFixture([new URL('src/kit-operation-guard.mjs', kit).href]);
 installPurchaseAdmissionHook();
 (await loadAdmissionDouble()).setPurchaseAdmission('testnet-tp1');
 const record = (entry) => appendFileSync(recordFile, `${JSON.stringify(entry)}\n`);
+if (process.env[TERMINAL_CHILD_ENV] === '1') record({ event: 'terminal', pid: process.pid, stdin: process.stdin.isTTY === true, stderr: process.stderr.isTTY === true });
+
+// From the call on, every append to the approval ledger fails.
+function failLedgerAppends() {
+  const { openSync } = fs;
+  fs.openSync = (path, flags, ...rest) => {
+    if (flags === 'a+' && String(path).endsWith(LEDGER_FILE)) throw Object.assign(new Error('TEST the approval ledger append failed'), { code: 'EIO' });
+    return openSync(path, flags, ...rest);
+  };
+  syncBuiltinESMExports();
+}
 
 // Each recorder, by the export it stands in for: given the real export, it returns the stand-in.
 const recorders = {
@@ -146,16 +160,24 @@ const recorders = {
   createExactOperatorApproval: (real) => (options) => {
     if (options.sellerApproval.mode !== 'manual') return real(options);
     seen.manualSignal = options.signal;
-    // Each ask the manual approver makes of the approval channel.
+    // Each ask the manual approver makes of its ask source, and how the ask ended: its answer, or its error's code and detail.
     const authorize = (shown) => {
+      const { approvalHash } = shown;
       if (advanceAtFirstAskMs > 0 && !clockAdvanced) {
         clockAdvanced = true;
         const later = Date.now() + advanceAtFirstAskMs;
         Date.now = () => later;
       }
       asked = true;
-      record({ event: 'manualAsk', approvalHash: shown.approvalHash, nowMs: Date.now() });
-      return options.authorize(shown);
+      record({ event: 'manualAsk', approvalHash, nowMs: Date.now() });
+      return Promise.resolve(options.authorize(shown)).then((answer) => {
+        record({ event: 'manualAnswer', approvalHash, answer });
+        if (failures.includes('ledgerAppendAfterAnswer')) failLedgerAppends();
+        return answer;
+      }, (error) => {
+        record({ event: 'manualAnswer', approvalHash, code: error?.code ?? null, detail: error?.detail ?? null });
+        throw error;
+      });
     };
     return real({ ...options, authorize });
   },
@@ -306,13 +328,4 @@ process.on('exit', () => {
 
 // From the first SIGTERM on, every approval-ledger append fails: both the manual approver's release, whose failure it ignores,
 // and the stop's own release. Start's handler, added later, runs after this one.
-if (failures.includes('ledgerReleaseAfterStop')) {
-  process.once('SIGTERM', () => {
-    const { openSync } = fs;
-    fs.openSync = (path, flags, ...rest) => {
-      if (flags === 'a+' && String(path).endsWith(LEDGER_FILE)) throw Object.assign(new Error('TEST the approval ledger append failed'), { code: 'EIO' });
-      return openSync(path, flags, ...rest);
-    };
-    syncBuiltinESMExports();
-  });
-}
+if (failures.includes('ledgerReleaseAfterStop')) process.once('SIGTERM', failLedgerAppends);
