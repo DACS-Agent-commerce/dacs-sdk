@@ -99,21 +99,35 @@ test('through the template entry with `DACS_SELLER_CADDY` set, `startCaddy` star
   await assert.rejects(servedCertificate(port, ca), { code: 'ECONNREFUSED' });
 });
 
+// The top-level results of a template entry run narrowed to the syntax test: that test by its title, and each other file in
+// test/templates/, which then has no matching test, as one passing file-level result named by its path.
+function narrowedRun(stdout) {
+  const results = [...stdout.matchAll(/^(not )?ok \d+ - (.+)$/gm)].map(([, failed, name]) => ({ failed: failed !== undefined, name }));
+  const syntax = results.filter(({ name }) => name === SYNTAX_TITLE);
+  assert.equal(syntax.length, 1, stdout);
+  for (const file of results.filter(({ name }) => name !== SYNTAX_TITLE)) {
+    assert.match(file.name, /^packages\/dacs-seller\/test\/templates\/[^/]+\.test\.mjs$/, stdout);
+    assert.equal(file.failed, false, stdout);
+  }
+  return { syntaxFailed: syntax[0].failed, tests: results.length };
+}
+
 test('with valid prerequisites the template entry starts the packed-template syntax test exactly once and returns a nested test failure', () => {
   // The nested entry is started as CI starts it: without this test process's loaders or its test-runner context.
   const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !['NODE_OPTIONS', 'NODE_TEST_CONTEXT'].includes(name)));
   const nested = (extra) => spawnSync('npm', ['run', '--silent', 'seller:templates-test', '--', '--caddy', process.env.DACS_SELLER_CADDY,
     '--test-name-pattern', exactPattern(SYNTAX_TITLE)], { cwd: root, encoding: 'utf8', env: { ...env, ...extra }, timeout: RUN_TIMEOUT_MS });
-  const title = exactPattern(SYNTAX_TITLE).slice(1, -1);
   const passing = nested({});
   assert.equal(passing.status, 0, passing.stderr);
-  assert.equal(passing.stdout.match(new RegExp(`^ok \\d+ - ${title}$`, 'gm'))?.length, 1, passing.stdout);
-  for (const count of ['# tests 1', '# pass 1', '# skipped 0']) assert.match(passing.stdout, new RegExp(`^${count}$`, 'm'));
+  const passed = narrowedRun(passing.stdout);
+  assert.equal(passed.syntaxFailed, false, passing.stdout);
+  for (const count of [`# tests ${passed.tests}`, `# pass ${passed.tests}`, '# fail 0', '# skipped 0']) assert.match(passing.stdout, new RegExp(`^${count}$`, 'm'));
 
   const failing = nested({ [BREAK_SYNTAX]: '1' });
   assert.equal(failing.status, 1, failing.stderr);
-  assert.equal(failing.stdout.match(new RegExp(`^not ok \\d+ - ${title}$`, 'gm'))?.length, 1, failing.stdout);
-  for (const count of ['# tests 1', '# fail 1', '# skipped 0']) assert.match(failing.stdout, new RegExp(`^${count}$`, 'm'));
+  const failed = narrowedRun(failing.stdout);
+  assert.equal(failed.syntaxFailed, true, failing.stdout);
+  for (const count of [`# tests ${failed.tests}`, `# pass ${failed.tests - 1}`, '# fail 1', '# skipped 0']) assert.match(failing.stdout, new RegExp(`^${count}$`, 'm'));
 });
 
 const PUBLIC_ORIGIN = `https://${LISTING_AUTHORITY}`;
