@@ -95,7 +95,7 @@ const retryPendingPayment = async (w, s, sent, pending, { proofReads }) => {
   await assertSigned(w, renewed);
   assertRequest(w, s, fresh, renewed);
   const { delivery, publicSignedCreates } = renewed.json.result.answer;
-  assert.deepEqual([delivery.status, Object.keys(publicSignedCreates)], ['delivered', [`dacs4:deliverable:${s.jobId}`]]);
+  assert.deepEqual([delivery.status, Object.keys(publicSignedCreates)], ['delivered', [`dacs4:deliverable:${s.jobId}`, `dacs4:evidence:${s.jobId}`]]);
   assert.deepEqual(moved(renewing, tally(w)), only({ proofReads, delegatedSignatures: 1, responseSignatures: 1, rows: 1 }), 'the kept outcome, with no Base call');
   assert.deepEqual(paymentOnNode(w, s), ONE_PAYMENT, 'still one Base payment');
 };
@@ -206,7 +206,7 @@ test('delegated payment reaches its Base route with a decorated signed answer, a
   await t.test('a delivered payment is signed once with its full request and the Deliverable pointer, and the bundle routes reach the Base once each', async (st) => {
     const w = await paidDelegatedHostWorld(st, { publishSignedCreates: true });
     const s = await paidReady(w);
-    const deliverable = `dacs4:deliverable:${s.jobId}`, lookups = [];
+    const deliverable = `dacs4:deliverable:${s.jobId}`, evidence = `dacs4:evidence:${s.jobId}`, lookups = [];
     w.lookupWith((input) => { lookups.push(input); return w.native.artifactAnchor.retainedSignedCreate(input); });
     const sent = { route: PAYMENTS, requestId: 'TEST-payment', payload: await w.payload(s, PAYMENTS) };
     const before = tally(w), answerSignatures = w.native.counts.responseSignatures;
@@ -220,8 +220,9 @@ test('delegated payment reaches its Base route with a decorated signed answer, a
     assert.deepEqual(moved(before, tally(w)), only({ delegatedSignatures: 1, responseSignatures: 1, journalRows: 1, evidenceSignatures: PAYMENT_EVIDENCE_SIGNATURES, rows: 1 }, { submitPayment: 1 }));
     const { delivery, publicSignedCreates } = paid.json.result.answer;
     assert.deepEqual([delivery.status, delivery.logicalAddress], ['delivered', deliverable]);
-    assert.deepEqual(lookups, [{ logicalAddress: deliverable, artifactKind: 'Deliverable' }], 'the answer looked up the Deliverable\'s signed CREATE once');
-    assert.deepEqual(Object.keys(publicSignedCreates), [deliverable]);
+    assert.deepEqual(lookups, [{ logicalAddress: deliverable, artifactKind: 'Deliverable' }, { logicalAddress: evidence, artifactKind: 'SettlementEvidence' }],
+      'the answer looked up the Deliverable\'s and then the delivery evidence\'s signed CREATE once each');
+    assert.deepEqual(Object.keys(publicSignedCreates), [deliverable, evidence]);
     assert.equal(publicSignedCreates[deliverable].content.data[1].metadata.logicalAddress, deliverable);
     assert.equal(w.createsAt(deliverable), 1);
 
