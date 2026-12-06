@@ -78,7 +78,7 @@ const payloadMatches = (payload, request) => PAYLOAD_MEMBERS.every((name) => pay
 
 // True when the authenticated outer body is a JSON object carrying the derived request and a result answer.
 function outerCarries(bytes, request) {
-  let outer = null;
+  let outer;
   try { outer = JSON.parse(STRICT_UTF8.decode(bytes)); } catch { return false; }
   return isRecord(outer) && isRecord(outer.request) && same(outer.request, request) && isRecord(outer.result) && Object.hasOwn(outer.result, 'answer');
 }
