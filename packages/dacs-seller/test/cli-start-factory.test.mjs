@@ -187,7 +187,7 @@ test('a shared chain tuple mismatch on either the seller write or buyer Agreemen
   }
 });
 
-test('the purchase rule compares a buyer binding with the seller\'s by the shared chain tuple only: one changed tuple member (each in turn), a missing member and a missing buyer binding refuse `purchase` with zero signatures and sends, and a buyer binding with its own endpoint and authority passes, so restoring whole-object comparison or dropping the tuple check fails this test', async (t) => {
+test('the purchase rule keeps P15b2bp3\'s shared-tuple refusals: a buyer binding with one changed tuple member, each member in turn, and a missing buyer binding refuse `purchase` with zero signatures and sends; reverting `purchaseState` to the Base whole-object `same(p.sourceBinding, policy.sourceBinding)` or dropping P15b2bp3\'s tuple check fails this test', async (t) => {
   const own = await resolvedBindings(t, BUYER_BINDING);
   // Whole-object comparison with the seller's binding would refuse this buyer binding: it differs from the seller's in both members.
   assert.notEqual(own.sourceBinding.endpoint, sourceBinding.endpoint, 'the buyer binding is not the seller\'s');
@@ -566,7 +566,7 @@ test('the approval cell carries every member of the composed approval, and befor
   const evidencePath = join(dataDirectory, APPROVAL_LEDGER);
   const seedPolicy = createExactOperatorApproval({ maxTotalOs: '10000000000', evidencePath, now: () => T0, sellerApproval: { mode: 'policy' },
     policy: policyOver(() => paidPurchase(bindings)) });
-  const bindings = await resolvedBindings(sourceBinding), request = requestFor();
+  const bindings = await resolvedBindings(t, sourceBinding), request = requestFor();
   const composed = composeSellerApproval({ mode: 'policy', policy: seedPolicy, manual: () => true });
   assert.equal(await composed(request), true, 'a policy-approved write opens an approval that is not yet completed');
   await seedPolicy.stop();
