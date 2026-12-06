@@ -228,7 +228,7 @@ test('a packed kit installed outside the checkout imports its new modules', (t) 
     discovery: { status: 200, cached: true, signs: 1, ready: true }, ready: { status: 200, body: { ready: true, causes: [] } } });
 });
 
-test('a packed kit installed outside the checkout imports the package root and exposes startSellerHost, and with the guard off start still refuses kit_operation_guard_off', (t) => {
+test('a packed kit installed outside the checkout imports the package root and exposes startSellerHost, and re-held its start still refuses kit_operation_guard_off', (t) => {
   const app = preparedConsumer(), installed = join(app, 'node_modules', '@kynesyslabs', 'dacs-seller');
   const work = realpathSync(mkdtempSync(join(tmpdir(), 'TEST-installed-held-')));
   t.after(() => rmSync(work, { recursive: true, force: true }));
@@ -326,7 +326,7 @@ test('the import scan sees static, side-effect, re-export and literal dynamic im
   assert.deepEqual(relativeImports('src/probe.mjs', probe).sort(), ['c.mjs', 'src/dacs/a.mjs', 'src/dacs/b.mjs', 'src/util/d.mjs']);
 });
 
-test('the packed host test passes with the wire buyer helper; the packed seller installs outside the repository, refuses to start while its guard is off, and serves one Listing only under the unshipped fixture loader', { timeout: INSTALLED_TEST_TIMEOUT_MS }, () => {
+test('the packed host test passes with the wire buyer helper; the packed seller installs outside the repository, refuses to start when re-held, and serves one Listing only under the unshipped fixture loader', { timeout: INSTALLED_TEST_TIMEOUT_MS }, () => {
   const manifestPath = join(packageDirectory, 'package.json');
   assert.ok(existsSync(manifestPath), 'packages/dacs-seller/package.json is the package manifest');
   const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
@@ -349,7 +349,7 @@ test('the packed host test passes with the wire buyer helper; the packed seller 
 
   assert.ok(!existsSync(join(app,'node_modules','@kynesyslabs','dacs-seller','test')),'test files are not shipped');
   assert.deepEqual(refused.environment, { execArgv: [], nodeOptions: heldOptions });
-  assert.deepEqual(refused.guardOff, { guard: 'off', start: { name: 'KitOperationGuardError', code: 'kit_operation_guard_off', entry: 'startSellerHost' } }, 'the packed host refuses to start while its guard is off');
+  assert.deepEqual(refused.guardOff, { guard: 'off', start: { name: 'KitOperationGuardError', code: 'kit_operation_guard_off', entry: 'startSellerHost' } }, 'the packed host refuses to start when re-held');
   assert.equal(refused.imports, undefined, 'a refused start goes no further');
   assertInstalledRun(out, loaderOptions);
 });
@@ -860,7 +860,7 @@ test('importing every ./src/* path from the packed archive yields no guard bypas
   const child = spawnSync(process.execPath, ['--input-type=module', '-e', script], { cwd: app, env, encoding: 'utf8', timeout: INSTALLED_RUN_TIMEOUT_MS, maxBuffer: 8 * 1024 * 1024 });
   assert.equal(child.status, 0, `importing the packed modules failed\n${child.stdout}\n${child.stderr}`);
   const answer = JSON.parse(child.stdout.trim().split('\n').at(-1));
-  assert.deepEqual(answer, { bypasses: [], exports: ['KIT_OPERATION_GUARD', 'KitOperationGuardError', 'assertKitOperationAdmitted', 'kitOperationAdmitted'], guard: 'off', admitted: false, nodeOptions: null });
+  assert.deepEqual(answer, { bypasses: [], exports: ['KIT_OPERATION_GUARD', 'KitOperationGuardError', 'assertKitOperationAdmitted', 'kitOperationAdmitted'], guard: 'testnet-tp1', admitted: true, nodeOptions: null });
 });
 
 // Runs `script` as a module in a child in `app` with only PATH, TMPDIR and `nodeOptions`, and returns the JSON of its last stdout line.

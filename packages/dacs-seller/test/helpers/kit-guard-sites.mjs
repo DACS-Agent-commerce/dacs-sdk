@@ -11,6 +11,7 @@ const FIXTURE_FILES = ['kit-guard-fixture.mjs', 'kit-guard-fixture-held.mjs'];
 // The preload each probe guard state starts the child with.
 const GUARD_PRELOADS = { held: [new URL('./kit-guard-fixture-held.mjs', import.meta.url).href], admitted: [new URL('./kit-guard-fixture.mjs', import.meta.url).href], shipped: [] };
 const CLIENT_ADMISSION_PRELOAD = new URL('./kit-guard-client-admitted.mjs', import.meta.url).href;
+const CLIENT_SHIPPED_PRELOAD = new URL('./kit-guard-client-shipped.mjs', import.meta.url).href;
 const PROBE_TIMEOUT_MS = 120000;
 
 const PROVIDER_ENTRIES = ['agreementContextProvider.resolveBuyer', 'agreementContextProvider.recoverBuyer', 'agreementContextProvider.resolveSeller'];
@@ -89,16 +90,20 @@ export function probeNodeOptions(guard) {
 /**
  * The node arguments and environment `runProbe` starts the child with. `clientAdmission` adds kit-guard-client-admitted.mjs,
  * which admits the client's purchase gate before any module links, unless `guard` is 'shipped': a shipped child links the
- * client's real state, whatever the caller asks for.
+ * client's real state, whatever the caller asks for, through kit-guard-client-shipped.mjs before any fixture loads. Only
+ * `clientSeam` starts a shipped child with the client admitted through its test seam instead, for a world whose setup
+ * re-holds the client through that seam; its kit guard still reads as shipped.
  */
-export function probeCommand(name, { guard, environment = {}, args = [], clientAdmission = false }) {
-  const entry = [...(clientAdmission && guard !== 'shipped' ? [`--import=${CLIENT_ADMISSION_PRELOAD}`] : []), probePath];
+export function probeCommand(name, { guard, environment = {}, args = [], clientAdmission = false, clientSeam = false }) {
+  const shippedClient = clientSeam ? CLIENT_ADMISSION_PRELOAD : CLIENT_SHIPPED_PRELOAD;
+  const client = guard === 'shipped' ? [shippedClient] : clientAdmission ? [CLIENT_ADMISSION_PRELOAD] : [];
+  const entry = [...client.map((url) => `--import=${url}`), probePath];
   return { args: ['--experimental-vm-modules', ...entry, name, ...args], env: { ...process.env, ...environment, NODE_OPTIONS: probeNodeOptions(guard) } };
 }
 
 /**
  * Runs the probe case `name` in a child under `guard` and returns the last line it printed, parsed. `environment` adds
- * variables, `args` follow the case name, and `clientAdmission` starts a held or admitted child with the client admitted
+ * variables, `args` follow the case name, and `clientAdmission` and `clientSeam` start a child with the client admitted
  * (see probeCommand). Fails the calling test when the child does not exit 0.
  */
 export function runProbe(name, options) {
