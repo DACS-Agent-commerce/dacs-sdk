@@ -595,6 +595,8 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
           const allowed=await authorize();
           if(allowed!==true) fail('not-authorized',`the caller withdrew this write (${typeof allowed==='string'?allowed.slice(0,160):'no answer'}) after its approval; the intent stays askable and nothing was signed or sent`);
         }
+        // The job's own check, as the pass asks it last: a job that ended while the operator answered never opens a pass.
+        if(currentAuthorization()!==true) fail('not-authorized','the job is no longer authorized for this write after its approval; the intent stays askable and nothing was signed or sent');
         answer=await runCreate({operationId:keyFor(logicalAddress),lane:SELLER_WALLET_LANE,operationClass,currentAuthorization,approvalRef:ahead.approval},
           ()=>wallet.request(createWalletRequest(transaction),{approval:ahead.approval}));
       }

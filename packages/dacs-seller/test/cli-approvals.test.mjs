@@ -383,6 +383,29 @@ test('after an ahead answer the anchor reacquires its locks and compares the sto
   assert.equal(passes.includes(first), false, 'the changed write never reached a pass');
 });
 
+test('a job whose authorization ended while its operator answered, or whose check does not answer true, is refused after the answer before any pass starts, signs nothing and keeps the intent askable', async () => {
+  for (const [label, ended, code] of [['a check that throws', () => { throw new Error('TEST job released'); }, undefined], ['a check that answers false', () => false, 'not-authorized']]) {
+    const w = await anchorFixture(), job = JOBS[0], passes = [], signed = [];
+    let current = () => true, answerJob;
+    const answered = new Promise((resolve) => { answerJob = resolve; });
+    w.controls.runCreate = async (input, work) => { passes.push(input.operationId); return work({}); };
+    w.controls.request = async (params) => { signed.push(params.jobId); return { success: false, error: { code: 'TEST-unsigned' } }; };
+    w.controls.approval = async () => { await answered; };
+    const outcome = watched(w.open().publish({ logicalAddress: finalityCommitmentAddress(job), artifact: await w.artifact(job), artifactKind: 'FinalityCommitmentRecord',
+      operationClass: 'job-create', currentAuthorization: () => current() }));
+    await until(() => w.captured.length === 1, `${label}: the ask`);
+    // The job's authorization ends after the question and before the operator's yes.
+    current = ended;
+    answerJob();
+    await outcome.done;
+    assert.ok(outcome.error, `${label}: the write is refused`);
+    if (code) assert.equal(outcome.error.code, code, `${label}: ${outcome.error.message}`);
+    assert.deepEqual([passes, signed], [[], []], `${label}: no pass started and nothing was signed`);
+    const [row] = [...w.journal.rows.values()].filter((value) => value?.input?.logicalAddress === finalityCommitmentAddress(job));
+    assert.equal(row?.stage, 'intent', `${label}: the intent stays askable`);
+  }
+});
+
 test('an ahead operation with no approvalRef remains open while its job authorization is current; a null, changed or consumed hold revision at the later pass refuses before signature', async () => {
   const job = { held: true };
   const currentAuthorization = () => { if (!job.held) throw new Error('TEST released'); return true; };
