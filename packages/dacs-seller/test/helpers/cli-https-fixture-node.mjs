@@ -10,9 +10,9 @@
 // `TEST-unscripted-node-read:<message>`.
 import { spawnSync } from 'node:child_process';
 import { createPublicKey, verify } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { closeSync, existsSync, fsyncSync, openSync, readFileSync, renameSync, writeSync } from 'node:fs';
 import { createServer } from 'node:https';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { canonicalize, contentHash, fixedPriceAgreementLogicalAddress, logicalToStorageProgramName, sha256Hex } from '@kynesyslabs/dacs';
 import { TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/wire';
 import { signResponse, successEnvelope, testOnlyNodeKey, unsignedResponse } from './enrollment-signing.mjs';
@@ -39,6 +39,8 @@ const BLOCK_ONE_HASH = sha256Hex('TEST https fixture block one');
 const ENROLLMENT_BLOCK = Object.freeze({ height: 1, blockHash: BLOCK_ONE_HASH });
 const ENROLLMENT_REQUEST_FIELDS = ['version', 'sellerClaim', 'participantClaim', 'listingPin', 'nonce'];
 const ENROLLMENT_ENTRY_FIELDS = ['claim', 'profile', 'modules', 'evidence', 'revoked'];
+// The reads a purchase node answers from its one ledger: each signer's nonce, transactions, their status and blocks after genesis.
+const PURCHASE_LEDGER_READS = new Set(['getAddressNonce', 'getTxByHash', 'getTransactionStatus', 'getBlockByNumber']);
 const ENROLLMENT_KEY = testOnlyNodeKey();
 const PUBLISHED_ENROLLMENT_KEY = JSON.parse(readFileSync(new URL('../vectors/enrollment/test-public-key.json', import.meta.url), 'utf8'));
 if (ENROLLMENT_KEY.publicKey !== PUBLISHED_ENROLLMENT_KEY.trustedNode.publicKey) throw new Error('TEST the derived enrollment key is not the published test key');
@@ -48,13 +50,23 @@ const rpc = (response) => json({ result: 200, response, require_reply: false, ex
 const unscripted = (message) => new Response(`TEST-unscripted-node-read:${message}`, { status: 500, headers: { 'content-type': 'text/plain' } });
 const enrollmentRefused = (reason) => new Response(`TEST-enrollment-request-refused:${reason}`, { status: 400, headers: { 'content-type': 'text/plain' } });
 
-// A self-signed certificate for IP 127.0.0.1, made in `directory`: `{ key, cert, certFile }`.
+// A self-signed certificate for IP 127.0.0.1, made in `directory`: `{ key, cert, certFile, keyFile }`.
 function nodeCertificate(directory) {
   const keyFile = join(directory, 'node-key.pem'), certFile = join(directory, 'node-cert.pem');
   const made = spawnSync('/usr/bin/openssl', ['req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1', '-nodes', '-days', '1',
     '-subj', '/CN=TEST-fixture-node', '-addext', 'subjectAltName=IP:127.0.0.1', '-keyout', keyFile, '-out', certFile], { encoding: 'utf8', timeout: OPENSSL_TIMEOUT_MS });
   if (made.error || made.status !== 0) throw new Error('TEST certificate generation failed');
-  return { key: readFileSync(keyFile), cert: readFileSync(certFile, 'utf8'), certFile };
+  return { key: readFileSync(keyFile), cert: readFileSync(certFile, 'utf8'), certFile, keyFile };
+}
+
+// Replaces `file` with the JSON of `value`: written and fsynced under a temporary name, renamed over it, then its directory fsynced
+// so the rename itself survives a power loss.
+function writeDurably(file, value) {
+  const temporary = `${file}.tmp`, fd = openSync(temporary, 'w', 0o600);
+  try { writeSync(fd, JSON.stringify(value)); fsyncSync(fd); } finally { closeSync(fd); }
+  renameSync(temporary, file);
+  const directory = openSync(dirname(file), 'r');
+  try { fsyncSync(directory); } finally { closeSync(directory); }
 }
 
 // True when the CREATE's `signature` is the claim key's Ed25519 signature over the UTF-8 bytes of its hash.
@@ -84,6 +96,15 @@ function heldCreateMismatch({ artifact, artifactKind, logicalAddress, writer }, 
     ['signature', createSignatureValid(signedTransaction, publicKeyHex)],
   ];
   return checks.find(([, holds]) => !holds)?.[0] ?? null;
+}
+
+// The first field in which `signedTransaction` is not a storage CREATE its own `from` signed, on the approved chain, of the artifact,
+// kind and logical address it names, or null when it is.
+function selfSignedCreateMismatch(signedTransaction) {
+  const { content } = signedTransaction, { data, metadata } = content.data[1];
+  if (typeof metadata.artifactKind !== 'string' || typeof metadata.logicalAddress !== 'string') return 'metadata';
+  return heldCreateMismatch({ artifact: data, artifactKind: metadata.artifactKind, logicalAddress: metadata.logicalAddress, writer: `${CLAIM_PREFIX}${content.from.slice(2)}` },
+    signedTransaction);
 }
 
 // The first field in which `signedTransaction` is not a native DEM send its payer signed on the approved chain, or null when it is.
@@ -148,10 +169,16 @@ async function requestText(request) {
  * A `getParticipantEnrollmentProof` request for the held Listing's seller claim and full pin is answered with the node envelope
  * of a fresh response, signed by the published test-only key at block one, over the participant's seeded snapshot (a complete
  * empty set when none was seeded). A request of another shape, seller or pin answers HTTP 400; nothing is answered unsigned.
+ * With `purchaseNode` (a `sharedPurchaseNode`), that node's one ledger replaces the scripted node: it answers each signer's nonce,
+ * confirmTx, broadcastTx, transaction, status, storage-program and block reads after genesis, and every save writes its
+ * `exportState()` to `stateFile` (atomically, fsynced) before the write is answered. The node then also resolves the TLS
+ * `certFile` and `keyFile` paths it serves from.
  */
-export async function startHttpsCliFixtureNode({ directory, stateFile, genesisHash = APPROVED_CHAIN }) {
-  const { key, cert, certFile } = nodeCertificate(directory);
-  const node = replayNode(stateFile);
+export async function startHttpsCliFixtureNode({ directory, stateFile, genesisHash = APPROVED_CHAIN, purchaseNode }) {
+  const { key, cert, certFile, keyFile } = nodeCertificate(directory);
+  const node = purchaseNode ?? replayNode(stateFile);
+  if (purchaseNode) node.save = () => writeDurably(stateFile, purchaseNode.exportState());
+  const ledgerRead = (message, data) => purchaseNode !== undefined && PURCHASE_LEDGER_READS.has(message) && !(message === 'getBlockByNumber' && data?.blockNumber === 0);
   const reads = [], writeRecords = [], balances = new Map(), enrollments = new Map();
   let cut = null, rpcUrl;
 
@@ -227,11 +254,12 @@ export async function startHttpsCliFixtureNode({ directory, stateFile, genesisHa
     if (text === '') {
       const path = new URL(url).pathname;
       reads.push(`GET ${path}`);
-      return storageProgram(path, scripted);
+      return purchaseNode ? scripted() : storageProgram(path, scripted);
     }
     const body = JSON.parse(text), call = body.params?.[0];
     if (body.method === 'nodeCall') {
       reads.push(call.message);
+      if (ledgerRead(call.message, call.data)) return scripted();
       return Object.hasOwn(scriptedReads, call.message) ? scriptedReads[call.message](call.data, scripted) : scripted();
     }
     if (call?.extra !== 'broadcastTx') return scripted();
@@ -256,7 +284,7 @@ export async function startHttpsCliFixtureNode({ directory, stateFile, genesisHa
   rpcUrl = `https://127.0.0.1:${server.address().port}/`;
 
   return {
-    rpcUrl, ca: cert, caFile: certFile,
+    rpcUrl, ca: cert, caFile: certFile, ...(purchaseNode ? { certFile, keyFile } : {}),
     credit(address, dem) { balances.set(address, BigInt(dem) * OS_PER_DEM); },
     holdListing({ listing, signedTransaction }) {
       assertHeld('listing', () => heldCreateMismatch({ artifact: listing, artifactKind: 'Listing', logicalAddress: logicalListingAddress(listing),
@@ -285,4 +313,32 @@ export async function startHttpsCliFixtureNode({ directory, stateFile, genesisHa
     },
     close: () => new Promise((resolve) => { server.close(resolve); server.closeAllConnections(); }),
   };
+}
+
+const broadcastBody = (transaction) => JSON.stringify({ method: 'execute', params: [{ message: '', data: { response: { data: { transaction } } }, extra: 'broadcastTx' }] });
+
+/**
+ * Starts the HTTPS fixture node over one shared purchase ledger: a `sharedPurchaseNode` whose blocks carry the real clock's time,
+ * loaded from `stateFile` when it exists and saved back to it before each accepted write is answered. Resolves what
+ * `startHttpsCliFixtureNode` resolves for a purchase node, plus:
+ * - `snapshot()`: the ledger's applied hashes in order, its storage CREATEs and its native payments (`sharedPurchaseNode`'s);
+ * - `holdSignedCreate({ signedTransaction })`: applies a storage CREATE its own `from` signed, through the same next-nonce acceptance
+ *   and save as a broadcast, without counting as a chain write; resolves `{ hash }`. Throws `TEST-held-create-mismatch:<field>` for
+ *   another transaction and `TEST-held-create-refused:<answer>` when the nonce is not its signer's next; neither changes the ledger;
+ * - `close()`: stops the server, then the ledger.
+ */
+export async function startSharedInstalledPurchaseNode({ directory, stateFile, genesisHash }) {
+  const { sharedPurchaseNode } = await import('../../../../test/kit-client/shared-purchase-node.mjs');
+  const initialState = existsSync(stateFile) ? JSON.parse(readFileSync(stateFile, 'utf8')) : undefined;
+  const purchaseNode = sharedPurchaseNode({ clock: { now: () => Date.now() }, initialState });
+  const node = await startHttpsCliFixtureNode({ directory, stateFile, genesisHash, purchaseNode });
+  async function holdSignedCreate({ signedTransaction }) {
+    assertHeld('create', () => selfSignedCreateMismatch(signedTransaction));
+    const answer = await (await purchaseNode.fetch(purchaseNode.endpoint, { method: 'POST', headers: { 'content-type': 'application/json' },
+      body: broadcastBody(signedTransaction) })).json();
+    if (answer.result !== 200) throw new Error(`TEST-held-create-refused:${answer.response}`);
+    return { hash: signedTransaction.hash };
+  }
+  const close = async () => { try { await node.close(); } finally { await purchaseNode.close(); } };
+  return { ...node, snapshot: () => purchaseNode.snapshot(), holdSignedCreate, close };
 }
