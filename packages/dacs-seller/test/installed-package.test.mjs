@@ -298,9 +298,9 @@ test('packed bin/main and identity/runtime imports avoid SQLite before doctor; o
     const child = runDoctor(nodeOptions);
     assert.equal(child.status, 1, child.stderr);
     const lines = child.stdout.split('\n');
-    assert.equal(lines.length, 15, 'thirteen checks, the verdict and the final newline');
+    assert.equal(lines.length, 16, 'fourteen checks, the verdict and the final newline');
     assert.equal(lines[5], runtimeLine);
-    assert.equal(lines[13], 'doctor: failed');
+    assert.equal(lines[14], 'doctor: failed');
     assert.deepEqual(readdirSync(work).sort(), ['node-20-19.mjs'], 'no data directory, store or lock was created');
   }
 });

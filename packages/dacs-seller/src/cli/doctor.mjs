@@ -1,7 +1,7 @@
 // `dacs-seller doctor`: the read-only preflight. It runs its checks in a fixed order, prints one bounded line for each and says
 // whether every applicable check passed. It signs nothing, takes no state lock, opens no store for writing and creates no file: the
-// seller key is loaded only to derive its claim and then cleared, the node is only read, the TLS files are only parsed, and the
-// transport store and suspension records are only read.
+// seller key is loaded only to derive its claim and then cleared, the node is only read, the TLS files are only parsed, the
+// Listing's stage records, transport store and suspension records are only read, and `--running` only reads the public origin.
 import { X509Certificate, createPrivateKey } from 'node:crypto';
 import { constants } from 'node:fs';
 import { open } from 'node:fs/promises';
@@ -21,13 +21,14 @@ import { SellerKeyError, loadKeyFile, parseSellerKeyRecord } from '../seller-key
 import { runtimeSupported } from '../seller-runtime.mjs';
 import { SELLER_CONFIG_FILE, SELLER_KEY_FILE, SellerConfigError, assertConfigBindsDirectory, assertSellerConfigComplete, parseSellerConfig,
   sellerEnrollmentTrustPin, sellerReceiptFeeCeilings } from './config.mjs';
+import { checkPublishedListing } from './doctor-listing-check.mjs';
 import { MAX_REPORT_BYTES, MAX_REPORT_ROWS, readAdmissionCleanupReport, readSellerCapacityReport } from './doctor-reports.mjs';
+import { CERT_RENEWAL_MARGIN_DAYS, certificateDaysLeft, checkResult as result } from './doctor-result.mjs';
+import { checkRunningSeller } from './doctor-running.mjs';
 import { readConfigBytes } from './init.mjs';
 
-/** Days before a certificate's end at which doctor fails it as near expiry: 30 days left fails, 31 passes. */
-export const CERT_RENEWAL_MARGIN_DAYS = 30;
+export { CERT_RENEWAL_MARGIN_DAYS };
 const TLS_FILE_MAX_BYTES = 65_536;
-const DAY_MS = 86_400_000;
 const DEPLOYMENT_EVIDENCE_MAX_AGE_MS = 2_592_000_000;
 const MAX_DETAIL_LENGTH = 128;
 // How many `cause` links below a failure the pin result is looked for in.
@@ -40,8 +41,9 @@ const ENCRYPTED_KEY_MARKERS = ['ENCRYPTED PRIVATE KEY', 'Proc-Type: 4,ENCRYPTED'
 const CANONICAL_DECIMAL = /^(?:0|[1-9][0-9]*)$/;
 const NODE_CHECKS = ['node-pin', 'node-qualification', 'balance'];
 const RUNNING_CHECKS = ['served-certificate', 'signed-discovery'];
+const LISTING = 'listing';
 const READINESS = 'readiness';
-const CHECK_ORDER = ['config', 'data-directory', 'seller-key', 'operation-guard', 'kill', 'runtime', ...NODE_CHECKS, 'tls', READINESS, ...RUNNING_CHECKS];
+const CHECK_ORDER = ['config', 'data-directory', 'seller-key', 'operation-guard', 'kill', 'runtime', ...NODE_CHECKS, 'tls', LISTING, READINESS, ...RUNNING_CHECKS];
 // The closed details a seller key refusal may show, by code; any other refusal is seller_key_unavailable with no detail.
 const KEY_DETAILS = Object.freeze({
   seller_key_unavailable: ['secret-file-path-invalid', 'secret-file-unavailable', 'secret-file-symlink', 'secret-file-not-regular', 'secret-empty', 'secret-too-large',
@@ -62,8 +64,6 @@ const PIN_CODES = Object.freeze({
 const QUALIFICATION_CODES = ['node_build_unverified', 'node_build_drift', 'node_build_unavailable', 'node_build_timeout', 'node_build_fixture'];
 const BALANCE_CODES = Object.freeze({ seller_balance_malformed: 'seller_balance_invalid', seller_balance_timeout: 'seller_balance_timeout' });
 
-const result = (name, status, code, detail, evidence) => Object.freeze({ name, status, ...(code === undefined ? {} : { code }),
-  ...(detail === undefined ? {} : { detail }), ...(evidence === undefined ? {} : { evidence: Object.freeze(evidence) }) });
 const passed = (name, code, evidence) => result(name, 'PASS', code, undefined, evidence);
 const failed = (name, code, detail, evidence) => result(name, 'FAIL', code, detail, evidence);
 const notRun = (name, because) => result(name, 'NOT-RUN', because);
@@ -262,15 +262,16 @@ function verifyTlsPair(certificateBytes, keyBytes, host, nowMs) {
   if (nowMs < Date.parse(certificate.validFrom)) return failed('tls', 'tls_certificate_not_yet_valid');
   if (!(nowMs <= validTo)) return failed('tls', 'tls_certificate_expired');
   if (certificate.checkHost(host) === undefined) return failed('tls', 'tls_certificate_wrong_host');
-  const evidence = { daysLeft: Math.floor((validTo - nowMs) / DAY_MS) };
+  const evidence = { daysLeft: certificateDaysLeft(validTo, nowMs) };
   return evidence.daysLeft <= CERT_RENEWAL_MARGIN_DAYS ? failed('tls', 'tls_certificate_near_expiry', undefined, evidence) : passed('tls', undefined, evidence);
 }
 
-// Checks 7–10 for a complete config and a derived claim, on one node connection that is closed before this resolves. A failed pin
-// stops every later node read. Returns { checks, binding, local }.
-async function nodeAndTlsChecks(config, sellerClaim) {
-  const pinFailed = async (pin) => ({ checks: [pin, ...NODE_CHECKS.slice(1).map((name) => notRun(name, 'pin_failed')), await checkLocalTls(config, Date.now())],
-    binding: null, local: null });
+// Checks 7–10 for a complete config and a derived claim, then `later({ binding, local })`, the checks that need the pinned
+// connection, all on one node connection that is closed before this resolves. A failed pin stops every later node read and gives
+// `later` a null binding and local. Returns the results in order.
+async function nodeChecks(config, sellerClaim, later) {
+  const pinFailed = async (pin) => [pin, ...NODE_CHECKS.slice(1).map((name) => notRun(name, 'pin_failed')), await checkLocalTls(config, Date.now()),
+    ...(await later({ binding: null, local: null }))];
   let node;
   try { node = openDoctorNode({ rpcUrl: config.rpcUrl, sellerClaim, fetchImpl: globalThis.fetch }); } catch {
     return pinFailed(failed('node-pin', 'rpc_url_not_canonical_root'));
@@ -281,10 +282,27 @@ async function nodeAndTlsChecks(config, sellerClaim) {
     const local = node.owner.currentLocal();
     const qualification = await checkQualification(node, pin.binding);
     const balance = await checkBalance(node, config, sellerClaim);
-    return { checks: [pin.result, qualification, balance, await checkLocalTls(config, Date.now())], binding: pin.binding, local };
+    return [pin.result, qualification, balance, await checkLocalTls(config, Date.now()), ...(await later({ binding: pin.binding, local }))];
   } finally {
     node.close();
   }
+}
+
+// Check 11, check 12, then the running checks (not yet applicable unless `running`), for `reached`, the pinned `{ binding, local }`
+// (both null without a pin, when check 11 is NOT-RUN for `listingNotRun`). Only a passing check 11's Listing reaches the running
+// checks. Records `reached` and the readiness rows in `context`; returns the results in order.
+async function laterChecks(context, { dataDirectory, privateDirectory, running, dependencies }, reached, listingNotRun) {
+  Object.assign(context, reached);
+  const { config, sellerClaim } = context;
+  const listing = reached.binding === null ? { result: notRun(LISTING, listingNotRun), authenticatedListing: null }
+    : await checkPublishedListing({ dataDirectory, config, sellerClaim, fetchImpl: dependencies.listingFetchImpl ?? globalThis.fetch });
+  const readiness = privateDirectory ? await checkReadiness(dataDirectory, config) : { result: notRun(READINESS, 'data_directory_unsafe'), causes: context.localReadinessCauses };
+  context.localReadinessCauses = readiness.causes;
+  const runningResults = running
+    ? await checkRunningSeller({ config, listing: listing.authenticatedListing, ...reached, now: Date.now(), localReadinessCauses: readiness.causes },
+      { discoveryDependencies: dependencies.discoveryDependencies, tlsDependencies: dependencies.tlsDependencies })
+    : RUNNING_CHECKS.map((name) => notYet(name, 'running_check'));
+  return [listing.result, readiness.result, ...runningResults];
 }
 
 // One suspension item as check 12 shows it: no stored cause, and each string only as visible text.
@@ -366,13 +384,15 @@ export function doctorExitCode(passed) {
 
 /**
  * Runs the preflight checks for `dataDirectory` in order (config, data directory, seller key, operation guard, KILL, runtime,
- * node pin, node qualification, balance, local TLS, readiness, then the checks only a running seller answers), renders them once to
- * `stdout` and resolves `{ passed, context }`. `context` is `{ config, sellerClaim, binding, local, checks, localReadinessCauses }`:
- * the parsed config, the derived seller claim, the TP-1 binding and the connection it was made on (null unless the pin passed; the
- * connection is closed by then), the frozen results and the frozen rows the readiness check shows. `identity` is the wallet identity
- * seam. A failed check never throws.
+ * node pin, node qualification, balance, local TLS, the published Listing, readiness, then the served certificate and signed
+ * discovery, which only a running seller answers and which run only when `running` is true), renders them once to `stdout` and
+ * resolves `{ passed, context }`. `context` is `{ config, sellerClaim, binding, local, checks, localReadinessCauses }`: the parsed
+ * config, the derived seller claim, the TP-1 binding and the connection it was made on (null unless the pin passed; the
+ * connection is closed by then), the frozen results and the frozen rows the readiness check shows. `identity` is the wallet
+ * identity seam. A failed check never throws. `testDependencies`, `{ listingFetchImpl, discoveryDependencies, tlsDependencies }`,
+ * replaces the Listing check's fetch and the running checks' public fetch and TLS pairs; the command never passes it.
  */
-export async function runDoctor({ dataDirectory, stdout, identity }) {
+export async function runDoctor({ dataDirectory, stdout, identity, running = false }, testDependencies = {}) {
   const configured = await checkConfig(dataDirectory);
   const context = { config: configured.config, sellerClaim: null, binding: null, local: null, checks: [configured.result], localReadinessCauses: Object.freeze([]) };
   if (configured.mismatch) {
@@ -383,21 +403,16 @@ export async function runDoctor({ dataDirectory, stdout, identity }) {
     context.sellerClaim = key.sellerClaim;
     context.checks.push(privateDirectory ? passed('data-directory') : failed('data-directory', 'data_directory_unsafe'), key.result,
       kitOperationAdmitted() ? passed('operation-guard') : failed('operation-guard', 'kit_operation_guard_off'), checkKill(dataDirectory), checkRuntime());
+    const options = { dataDirectory, privateDirectory, running, dependencies: testDependencies };
     if (context.config === null) {
-      context.checks.push(...[...NODE_CHECKS, 'tls', READINESS].map((name) => notRun(name, 'config_unavailable')));
+      context.checks.push(...[...NODE_CHECKS, 'tls', LISTING, READINESS].map((name) => notRun(name, 'config_unavailable')),
+        ...RUNNING_CHECKS.map((name) => (running ? notRun(name, 'config_unavailable') : notYet(name, 'running_check'))));
+    } else if (key.sellerClaim === null) {
+      context.checks.push(...NODE_CHECKS.map((name) => notRun(name, 'seller_key_unavailable')), await checkLocalTls(context.config, Date.now()),
+        ...(await laterChecks(context, options, { binding: null, local: null }, 'seller_key_unavailable')));
     } else {
-      if (key.sellerClaim === null) {
-        context.checks.push(...NODE_CHECKS.map((name) => notRun(name, 'seller_key_unavailable')), await checkLocalTls(context.config, Date.now()));
-      } else {
-        const reached = await nodeAndTlsChecks(context.config, key.sellerClaim);
-        Object.assign(context, { binding: reached.binding, local: reached.local });
-        context.checks.push(...reached.checks);
-      }
-      const readiness = privateDirectory ? await checkReadiness(dataDirectory, context.config) : { result: notRun(READINESS, 'data_directory_unsafe'), causes: context.localReadinessCauses };
-      context.localReadinessCauses = readiness.causes;
-      context.checks.push(readiness.result);
+      context.checks.push(...(await nodeChecks(context.config, key.sellerClaim, (reached) => laterChecks(context, options, reached, 'pin_failed'))));
     }
-    context.checks.push(...RUNNING_CHECKS.map((name) => notYet(name, 'running_check')));
   }
   Object.freeze(context.checks);
   return { passed: renderDoctorReport(context.checks, stdout), context: Object.freeze(context) };

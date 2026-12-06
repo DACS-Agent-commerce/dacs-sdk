@@ -33,12 +33,12 @@ export function watch(promise) {
   return state;
 }
 
-/** A self-signed certificate for SELLER_HOST and LOOPBACK, valid one day, as `{ cert, key }` PEM text. */
-function servedCertificate(t) {
+/** A self-signed certificate for SELLER_HOST and LOOPBACK, valid `days` days (one by default), as `{ cert, key }` PEM text. */
+export function servedCertificate(t, { days = 1 } = {}) {
   const directory = mkdtempSync(join(tmpdir(), 'dacs-doctor-running-'));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   const cert = join(directory, 'cert.pem'), key = join(directory, 'key.pem');
-  const made = spawnSync('/usr/bin/openssl', ['req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes', '-days', '1',
+  const made = spawnSync('/usr/bin/openssl', ['req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes', '-days', String(days),
     '-subj', `/CN=${SELLER_HOST}`, '-addext', `subjectAltName=DNS:${SELLER_HOST},IP:${LOOPBACK}`, '-keyout', key, '-out', cert],
   { encoding: 'utf8', timeout: OPENSSL_TIMEOUT_MS });
   if (made.error || made.status !== 0) throw new Error('TEST certificate generation failed');

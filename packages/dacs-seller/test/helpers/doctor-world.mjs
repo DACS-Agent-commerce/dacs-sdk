@@ -2,7 +2,9 @@
 // seller.json, a scripted TP-1 node that also answers the balance and node build reads, and a run of the real runDoctor with
 // that node as the process fetch behind the no-network trap. Certificates and keys are made at test time with openssl.
 import { spawnSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import { readFileSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
 import { jsonResponse, scriptedNode } from './kit-wallet-session.mjs';
 import { installNoNetworkTrap } from './no-network-trap.mjs';
@@ -67,6 +69,19 @@ export async function runDoctorWith({ dataDirectory, identity, node = doctorNode
   } finally {
     Date.now = realNow;
     trap.restore();
+  }
+}
+
+/** Runs `run` counting every node:crypto signature made meanwhile; resolves `{ result, signatures() }`. */
+export async function countingSignatures(run) {
+  const original = { sign: crypto.sign, createSign: crypto.createSign };
+  let signatures = 0;
+  crypto.sign = (...args) => { signatures += 1; return original.sign(...args); };
+  crypto.createSign = (...args) => { signatures += 1; return original.createSign(...args); };
+  syncBuiltinESMExports();
+  try { return { result: await run(), signatures: () => signatures }; } finally {
+    Object.assign(crypto, original);
+    syncBuiltinESMExports();
   }
 }
 
