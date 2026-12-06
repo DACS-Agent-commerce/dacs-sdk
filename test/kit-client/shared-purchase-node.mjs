@@ -102,7 +102,8 @@ function publicationsOf(authority) {
  * `fetch`, `applied`, `mode`, `calls`, `broadcasts`, `reads` and `reply` (the one test hook); `endpoint`; `sellerAuthority`;
  * `buyerJobs` (job id to buyer address, which the seller's job access reads); `buyerEnrollment` (the host's enrollment source);
  * the read-only slots `sellerPort`, `sellerProducer`, `sellerEndpointProof` and `sellerRoute` of the latest start;
- * `startSellerHost(t, changes?)`; `serve({ key, cert })`; `snapshot()`; `holdInclusion(hash)` and `releaseInclusion(hash)`, which
+ * `startSellerHost(t, changes?)`; `serve({ key, cert })`; `snapshot()`; `nextNonce(address)`, the nonce that signer's next write
+ * must carry; `holdInclusion(hash)` and `releaseInclusion(hash)`, which
  * make the status and by-hash reads of `hash` answer as for a transaction never applied and lift that; `exportState()`, the ledger
  * as `{ nonces, applied, hashes }` (each signer's last nonce by canonical address, the applied signed transactions and their hashes
  * in order); `close()`, which revokes everything the node gave out. `initialState`, a state `exportState()` returned, is applied
@@ -120,12 +121,13 @@ export function sharedPurchaseNode({ clock = { now: () => NOW }, sellerAuthority
   let testReply = null, closed = false, closing = null, port = null, producer = null, endpointProof = null, route = null;
   const nonceOf = (address) => Math.max(0, ...[...node.applied.values()].filter((tx) => addressOf(tx.content.from) === addressOf(address)).map((tx) => tx.content.nonce));
 
-  // A broadcast that does not carry its signer's next nonce is refused; only an accepted one advances that signer's lane.
+  // The nonce `address`'s next transaction must carry. A write that does not carry it is refused; only an accepted one advances the lane.
+  const nextNonce = (address) => nonceOf(address) + 1;
   const laneRefusal = (row) => {
     const call = row.body?.params[0];
     if (call?.extra !== 'broadcastTx') return undefined;
     const tx = call.data.response.data.transaction;
-    return tx.content.nonce === nonceOf(tx.content.from) + 1 ? undefined : reply({ result: 400, response: 'TEST-nonce-not-next' });
+    return tx.content.nonce === nextNonce(tx.content.from) ? undefined : reply({ result: 400, response: 'TEST-nonce-not-next' });
   };
   Object.defineProperty(node, 'reply', { enumerable: true, get: () => async (row) => (await testReply?.(row)) ?? laneRefusal(row), set: (value) => { testReply = value; } });
 
@@ -269,6 +271,6 @@ export function sharedPurchaseNode({ clock = { now: () => NOW }, sellerAuthority
   // A held hash reads as not yet included, whether it is applied before or after the hold; a release lifts it.
   const holdInclusion = (hash) => { heldInclusions.add(hash); };
   const releaseInclusion = (hash) => { heldInclusions.delete(hash); };
-  return Object.assign(node, { endpoint: ENDPOINT, sellerAuthority, buyerJobs, buyerEnrollment, startSellerHost, serve, snapshot, exportState, holdInclusion, releaseInclusion,
+  return Object.assign(node, { endpoint: ENDPOINT, sellerAuthority, buyerJobs, buyerEnrollment, startSellerHost, serve, snapshot, exportState, nextNonce, holdInclusion, releaseInclusion,
     close });
 }
