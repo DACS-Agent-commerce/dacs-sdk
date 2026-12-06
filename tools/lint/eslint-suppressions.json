@@ -362,9 +362,6 @@
   "packages/dacs-seller/src/dacs/seller-durable-state.mjs": {
     "no-unsafe-finally": {
       "count": 1
-    },
-    "no-unused-vars": {
-      "count": 4
     }
   },
   "packages/dacs-seller/src/dacs/seller-transport-auth.mjs": {
