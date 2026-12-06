@@ -167,6 +167,7 @@ export const WEIGHTS = {
     "seller-agent-contracts.test.mjs": 0.9,
     "seller-client-deadline.test.mjs": 0.5,
     "seller-commitment-resume.test.mjs": 240,
+    "seller-delegated-paid.test.mjs": 169,
     "seller-delivery-resume.test.mjs": 240,
     "seller-issuance.test.mjs": 1.1,
     "seller-key-diagnostics.test.mjs": 1.6,
