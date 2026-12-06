@@ -6,7 +6,6 @@
 // the retained CREATE once when nothing may have reached it or after a usable confirmation, and refuses otherwise. It never signs
 // or sends a second CREATE. With a stored stage 5 it reads the Listing back and reports it; with no stage and the Listing
 // already on chain it adopts it.
-import { join } from 'node:path';
 import { canonicalize, contentHash, listingAddress, sha256Hex } from '@kynesyslabs/dacs';
 import { TP1_APPROVED_IDENTITY_RECORD, WireError, isPublicEndpoint } from '@kynesyslabs/dacs/wire';
 import { addressForClaim } from '../dacs/demos-claims.mjs';
@@ -20,9 +19,8 @@ import { acquireSellerStateLock } from '../devnet-demo/seller-state-lock.mjs';
 import { requestStop, stopRequested, stopSignal } from '../devnet-demo/stop-request.mjs';
 import { assertKitOperationAdmitted } from '../kit-operation-guard.mjs';
 import { runtimeSupported } from '../seller-key.mjs';
-import { SELLER_CONFIG_FILE, SellerConfigError, assertConfigBindsDirectory, assertSellerConfigComplete, listingTermsFromConfig, listingTermsFromListing,
-  parseSellerConfig } from './config.mjs';
-import { readConfigBytes, readStoredIdentity } from './init.mjs';
+import { SellerConfigError, assertSellerConfigComplete, listingTermsFromConfig, listingTermsFromListing, readBoundSellerConfig } from './config.mjs';
+import { readStoredIdentity } from './init.mjs';
 import { retainedCreateAction } from './listing-create-history.mjs';
 import { createListingHistoryScanner, scanListingHistory } from './listing-history-scan.mjs';
 import { LISTING_COMMAND_STOPPED, openListingPublication, publicationRunning } from './listing-publish-effects.mjs';
@@ -256,8 +254,7 @@ export async function runListingPublish({ dataDirectory, stdout, identity, autho
   fetchImpl = globalThis.fetch, historyScanner = null }) {
   assertKitOperationAdmitted('runListingPublish');
   if (!runtimeSupported(process.version)) throw listingRefusal('runtime_unsupported');
-  const config = parseSellerConfig(await readConfigBytes(join(dataDirectory, SELLER_CONFIG_FILE)));
-  assertConfigBindsDirectory(config, dataDirectory);
+  const config = await readBoundSellerConfig(dataDirectory);
   assertSellerConfigComplete(config);
   const connection = sellerNodeConnection(config, { fetchImpl });
   for (const signal of STOP_SIGNALS) process.on(signal, requestStop);

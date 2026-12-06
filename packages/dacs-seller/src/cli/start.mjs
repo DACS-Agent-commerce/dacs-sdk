@@ -2,10 +2,8 @@
 // lock and builds its capabilities through the start capability factory; a stop drains the host, gives committed work a drain
 // period, then closes it within one deadline. A stop that does not settle in time keeps the lock and every journal for the next
 // start and ends the process.
-import { join } from 'node:path';
 import { listingRefusal, readListingPublication } from './listing-publication-record.mjs';
-import { assertConfigBindsDirectory, assertSellerConfigComplete, parseSellerConfig, SELLER_CONFIG_FILE } from './config.mjs';
-import { readConfigBytes } from './init.mjs';
+import { assertSellerConfigComplete, readBoundSellerConfig } from './config.mjs';
 import { createSellerCapabilityFactory, readPackagedListingEvidence, sellerNodeConnection } from './seller-composition.mjs';
 import { createSellerEnrollmentSource } from './seller-enrollment-source.mjs';
 import { createTestnetAdmission } from './testnet-admission.mjs';
@@ -65,8 +63,7 @@ async function stopHost(host) {
 export async function runStart({ dataDirectory, identity, stdout }) {
   assertKitOperationAdmitted('runStart');
   if (!runtimeSupported(process.version)) throw new OperationError('runtime_unsupported', 'this Node runtime is not supported');
-  const config = parseSellerConfig(await readConfigBytes(join(dataDirectory, SELLER_CONFIG_FILE)));
-  assertConfigBindsDirectory(config, dataDirectory);
+  const config = await readBoundSellerConfig(dataDirectory);
   assertSellerConfigComplete(config);
   if (identity === undefined) throw listingRefusal('seller_identity_unavailable');
   const startup = new AbortController();

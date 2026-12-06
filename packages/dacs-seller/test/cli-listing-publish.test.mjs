@@ -212,6 +212,26 @@ test('listing publish refuses seller_state_locked while a real acquireSellerStat
   assert.equal(stdout, report(w.logicalAddress));
 });
 
+test('listing publish reads seller.json through the bound config reader: it refuses a config naming another directory and an incomplete config before the lock, and publishes with a complete one', async (t) => {
+  const w = await publishWorld(t);
+  await storeAdopted(w);
+  const holder = await acquireSellerStateLock(w.dataDirectory);
+  writeConfig(w.dataDirectory, { ...w.config, dataDirectory: '/TEST-elsewhere', keyPath: '/TEST-elsewhere/seller-key.json' });
+  const elsewhere = await publish(w);
+  writeConfig(w.dataDirectory, { ...w.config, rpcUrl: null });
+  const incomplete = await publish(w);
+  assert.deepEqual([elsewhere, incomplete].map(({ stdout, error }) => ({ stdout, code: error?.code, field: error?.field })),
+    [{ stdout: '', code: 'seller_config_directory_mismatch', field: 'dataDirectory' }, { stdout: '', code: 'seller_config_incomplete', field: 'rpcUrl' }],
+    'each refusal is the config\'s, not the held lock\'s');
+  assert.deepEqual(w.node.calls, [], 'nothing was read');
+  assert.equal(holder.held(), true);
+  holder.release();
+  writeConfig(w.dataDirectory, w.config);
+  const { stdout, error } = await publish(w);
+  assert.equal(error, null, error?.stack);
+  assert.equal(stdout, report(w.logicalAddress));
+});
+
 test('two concurrent listing publish runs: one publishes, the other refuses seller_state_locked', async (t) => {
   const w = await publishWorld(t);
   await storeAdopted(w);
