@@ -325,7 +325,7 @@ test('accounting keeps a charged row reserving when the reservation fails with a
   assert.equal(f.rows()[0].state, 'reserving'); assert.equal(f.rows()[0].code, null);
 });
 
-test('P11b1-T13 with the shipped guard off, accounting refuses before any row', async t => {
+test('P11b1-T13 with the guard re-held, accounting refuses before any row', async t => {
   const f = await accountingFixture(t);
   const source = `import { createSellerTransportStore } from ${JSON.stringify(new URL('../src/dacs/seller-transport-auth.mjs', import.meta.url).href)};
     const store = createSellerTransportStore({path:process.argv[1]});
