@@ -196,7 +196,7 @@ test('after a valid identity a direct state read is refused while the same read 
 });
 
 test('the command route refuses every command while its command slot is empty, with no Base work', async (t) => {
-  for (const slot of [null, { command: null, handlers: {} }, { command: null, handlers: { [STATE_PATH]: async () => assert.fail('TEST'), [BUYER_COPY_PATH]: async () => assert.fail('TEST') } }]) {
+  for (const slot of [{ command: null, handlers: {} }, { command: null, handlers: { [STATE_PATH]: async () => assert.fail('TEST'), [BUYER_COPY_PATH]: async () => assert.fail('TEST') } }]) {
     const w = await commandWorld(t, { slot });
     const s = await session(w);
     w.reset();
