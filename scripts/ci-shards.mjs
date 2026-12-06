@@ -98,6 +98,7 @@ export const WEIGHTS = {
     "cli-start-recovery.test.mjs": 80.6,
     "cli-start.test.mjs": 72.8,
     "cli-status.test.mjs": 8,
+    "cli-templates.test.mjs": 3.1,
     "closed-job-capacity-rows.test.mjs": 2.9,
     "commit-after-deadline.test.mjs": 3.2,
     "commitment-receipt-budget.test.mjs": 3.8,
