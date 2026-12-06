@@ -854,6 +854,8 @@ test('the real seller wallet refuses signatures and transmissions when the host 
       assert.match(added[0], new RegExp(`^${stage}-(unknown|withheld|acknowledged)$`), `closed at admission ${n}: the closing label is the stage's own`);
       if (added[0].endsWith('-acknowledged')) assert.ok(sentStage, `closed at admission ${n}: only a stage the node saw is acknowledged`);
       if (!sentStage) assert.notEqual(added[0], `${stage}-acknowledged`, `closed at admission ${n}: nothing was sent, so nothing is acknowledged`);
+      // A stage whose own request never reached the node is withheld, never unknown.
+      if (!closed.hook.log.includes(stage === 'confirm' ? 'node:confirmTx' : 'node:broadcastTx')) assert.equal(added[0], `${stage}-withheld`, `closed at admission ${n}: the node never saw the ${stage} stage`);
     } else assert.deepEqual(added, [], `closed at admission ${n}: no stage was started, so the close adds no record`);
     seenLabels.add(added[0] ?? 'none');
     if (sentStage) seenLabels.add('sent');
@@ -864,14 +866,14 @@ test('the real seller wallet refuses signatures and transmissions when the host 
     await flush();
     assert.deepEqual([closed.world.executeStages() - before.stages, signatures.length - before.signatures], [0, 0], `closed at admission ${n}: the restart signs and sends nothing`);
     assert.deepEqual(transactionStates(closed.world.directory), history, `closed at admission ${n}: the restart adds nothing to the transaction's history`);
-    // The same request through the reopened wallet. Where a stage reached the node, or a dispatch started and its outcome is unknown, it is
-    // refused with no second signature and no second send. Otherwise nothing had gone out, and it completes: the CREATE is broadcast once in all.
+    // The same request through the reopened wallet. Where a stage reached the node it is refused, with no second signature and no second
+    // send. Otherwise nothing had gone out, and it completes: the CREATE is broadcast once in all.
     const wallet = reopened.session.walletFactory({ anchorJournal: reopened.session.artifactJournal });
     const retry = await agreementRequest({ session: { wallet }, node: closed.world.node });
     const beforeRetry = { stages: closed.world.executeStages(), signatures: signatures.length };
     const retried = await inSessionPass(reopened.session, wallet, retry).then((answer) => answer, (error) => error);
     const deltas = [closed.world.executeStages() - beforeRetry.stages, signatures.length - beforeRetry.signatures];
-    if (sentStage || states.includes('dispatch-started')) {
+    if (sentStage) {
       assert.equal(retried?.error?.code, 'outcome_unknown', `closed at admission ${n}: the retry is refused as unknown`);
       assert.deepEqual([deltas, transactionStates(closed.world.directory)], [[0, 0], history], `closed at admission ${n}: the refused retry signs, sends and records nothing`);
     } else {
@@ -880,9 +882,56 @@ test('the real seller wallet refuses signatures and transmissions when the host 
     }
     assert.ok(closed.world.node.reads.filter((read) => read === 'broadcastTx').length <= 1, `closed at admission ${n}: the CREATE is broadcast at most once in all`);
   }
-  // Every kind of close point showed up: before any record, a confirm stage and a dispatch stage each kept unknown after the refusal, and
-  // a stage the node had already seen.
-  assert.deepEqual([...seenLabels].sort(), ['confirm-unknown', 'dispatch-unknown', 'none', 'sent'], 'the close points leave each of the labels the wallet writes');
+  // Every kind of close point showed up: before any record, a confirm stage and a dispatch stage each withheld by the refusal, and a
+  // stage the node had already seen.
+  assert.deepEqual([...seenLabels].sort(), ['confirm-withheld', 'dispatch-withheld', 'none', 'sent'], 'the close points leave each of the labels the wallet writes');
+});
+
+// The rows in the client's journal that carry a signed transaction and a stage: `{ key, stage, failure }`, in write order.
+function signedTransactionRows(directory) {
+  const db = new Database(join(directory, COMPOSITION_JOURNAL), { readonly: true });
+  try {
+    return db.prepare('SELECT key, value FROM records ORDER BY seq').all().map(({ key, value }) => ({ key, row: JSON.parse(value) }))
+      .filter(({ row }) => row?.signedTransaction !== undefined && typeof row.stage === 'string').map(({ key, row }) => ({ key, stage: row.stage, failure: row.failure ?? null }));
+  } finally { db.close(); }
+}
+
+test("a host close at the wallet's own broadcast admission records dispatch-withheld, finishes the broadcast lane and intent withheld, and one restart sends nothing by itself", async (t) => {
+  let current = null;
+  const signatures = await spyTransactionSignatures(t.mock, undefined, { onInnerSign: () => current?.log.push('sign') });
+  const worldOf = async () => {
+    const world = await walletSessionWorld(t), hook = await admissionLog(world);
+    current = hook;
+    const { session } = await world.finalize(undefined, hook);
+    const wallet = session.walletFactory({ anchorJournal: session.artifactJournal });
+    const request = await agreementRequest({ session: { wallet }, node: world.node });
+    hook.log.length = 0;
+    return { world, hook, session, wallet, request };
+  };
+  // The control finds the wallet's own admission of the broadcast: the one straight before broadcastTx.
+  const control = await worldOf();
+  assert.equal((await inSessionPass(control.session, control.wallet, control.request)).success, true, 'the control signs and sends');
+  const log = control.hook.log, broadcastAdmission = log.slice(0, log.indexOf('node:broadcastTx')).filter((entry) => entry === 'admit').length;
+  const closed = await worldOf();
+  closed.hook.closeAfter(broadcastAdmission);
+  const outcome = await inSessionPass(closed.session, closed.wallet, closed.request).then((answer) => answer, (error) => error);
+  assert.notEqual(outcome?.success, true, 'the pass does not succeed');
+  assert.ok(closed.hook.log.includes('node:confirmTx'), 'the confirm stage reached the node before the close');
+  assert.equal(closed.hook.log.includes('node:broadcastTx'), false, 'the broadcast never reached the node');
+  assert.ok(closed.hook.refusals.length > 0 && closed.hook.refusals.every((reason) => reason === HOST_CLOSED_REASON), 'the refusal is the host\'s, with its reason');
+  // The client's history and the native transport's rows say the broadcast was withheld, never unknown.
+  const history = transactionStates(closed.world.directory), rows = signedTransactionRows(closed.world.directory);
+  assert.deepEqual(history, [['signed', 'confirm-started', 'confirm-acknowledged', 'signed', 'dispatch-started', 'dispatch-withheld']], 'the dispatch stage is withheld');
+  assert.deepEqual(rows.map(({ key, stage, failure }) => [key.split('/').slice(0, 2).join('/'), stage, failure]),
+    [['devnet/native-wallet', 'failed', { withheld: true }], ['devnet/native-transfer', 'failed', { withheld: true }]], 'the broadcast lane and its intent are finished withheld');
+  assert.deepEqual(await suspensionState(closed.world.directory), [], 'a close records no suspension');
+  // One clean restart over the same journals and node: nothing is signed or sent, and the history and rows stay as they were.
+  const before = { stages: closed.world.executeStages(), signatures: signatures.length };
+  await closed.world.restart();
+  await flush();
+  assert.deepEqual([closed.world.executeStages() - before.stages, signatures.length - before.signatures], [0, 0], 'the restart signs and sends nothing');
+  assert.deepEqual([transactionStates(closed.world.directory), signedTransactionRows(closed.world.directory)], [history, rows], 'the restart changes no record');
+  assert.equal(closed.world.node.reads.filter((read) => read === 'broadcastTx').length, 0, 'the CREATE was never broadcast');
 });
 
 // The host's own deadline close, through the phase controller over `gate`, with every other hook a no-op.
@@ -915,6 +964,11 @@ test('the real seller wallet, closed by the host while its transaction signature
   assert.deepEqual(await suspensionState(world.directory), [], 'a close records no suspension');
   // The client's history holds nothing that went out: no stage started, and a signature it kept is never followed by a send.
   const history = transactionStates(world.directory);
+  // The close came before the boundary retained the signature: the history and the transport keep nothing that could send it,
+  // and the caller is told the CREATE was not broadcast, never that its outcome is unknown.
+  assert.deepEqual([history, signedTransactionRows(world.directory)], [[], []], 'nothing was retained, so nothing can send it later');
+  assert.notEqual(outcome?.error?.code, 'outcome_unknown', 'the outcome is not reported as unknown');
+  assert.match(outcome?.error?.message ?? '', /it was not broadcast/, 'the caller is told the CREATE was not broadcast');
   assert.equal(history.flat().some((state) => STARTED_STATE.test(state)), false, 'no stage of the transaction started');
   for (const states of history) assert.equal(states.findIndex((state, at) => HELD_STATE.test(state) && states.slice(at + 1).some((later) => STARTED_STATE.test(later))), -1, 'nothing is sent after a held record');
   // One clean restart: the reopened wallet signs and sends nothing by itself and adds nothing to the history.
