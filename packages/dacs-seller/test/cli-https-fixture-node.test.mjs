@@ -377,6 +377,29 @@ test('arm `cutOnBroadcast` on a synthetic test-only broadcast and prove its one 
   assert.deepEqual(node.reads(), [], 'a broadcast is a write, not a read');
 });
 
+test('a broadcast transaction closes its block at the first whole second at or after its timestamp and is answered only then; one stamped on a whole second closes at it', async (t) => {
+  const directory = privateDirectory(t);
+  const node = await startHttpsCliFixtureNode({ directory, stateFile: join(directory, 'chain.json') });
+  t.after(() => node.close());
+  const wholeSecond = Math.floor(Date.now() / 1000) + 10;
+  const broadcastAt = async (label, nonce, timestamp) => {
+    const transaction = { hash: sha256Hex(label), content: { nonce, timestamp } }, started = Date.now();
+    const reply = await post(node, { method: 'execute', params: [{ extra: 'broadcastTx', data: { response: { data: { transaction } } } }] });
+    return { status: reply.status, answeredAfterMs: Date.now() - started };
+  };
+  const blockTime = async (blockNumber) => (await nodeCall(node, 'getBlockByNumber', { blockNumber })).response.content.timestamp;
+
+  const part = await broadcastAt('TEST part of a second', 1, wholeSecond * 1000 + 250);
+  assert.equal(part.status, 200);
+  assert.ok(part.answeredAfterMs >= 700, `answered after ${part.answeredAfterMs} ms, before the block's second`);
+  assert.equal(await blockTime(1), wholeSecond + 1);
+
+  const exact = await broadcastAt('TEST whole second', 2, (wholeSecond + 5) * 1000);
+  assert.equal(exact.status, 200);
+  assert.ok(exact.answeredAfterMs < 700, `answered after ${exact.answeredAfterMs} ms, though its timestamp is a whole second`);
+  assert.equal(await blockTime(2), wholeSecond + 5);
+});
+
 test('call `getNetworkInfo` through the fixture and assert `nodeVersion.version` equals the reviewed node build entry, with wrong or missing version failing', async (t) => {
   const directory = privateDirectory(t);
   const node = await startHttpsCliFixtureNode({ directory, stateFile: join(directory, 'chain.json') });
