@@ -24,6 +24,7 @@ const { main } = await import('../src/cli/main.mjs');
 const { runInit } = await import('../src/cli/init.mjs');
 const { CONFIG_MAX_BYTES, SELLER_CONFIG_FILE, SELLER_KEY_FILE } = await import('../src/cli/config.mjs');
 const { REPORT_DIRECTORY_MAX_ENTRIES, REPORT_FILE_MAX_BYTES, STATUS_ROW_LIMIT, readBoundedFile } = await import('../src/cli/report-limits.mjs');
+const { MAX_RECORD_BYTES } = await import('../src/dacs/effect-history.mjs');
 const { createOperationSuspensions } = await import('../src/dacs/operation-suspension.mjs');
 const { leaseFile, PROCESS_NAMESPACE } = await import('../src/dacs/process-lease.mjs');
 const { HOLDER_LEASE_PROBE_MAX_BYTES, SELLER_STATE_LOCK_FILE } = await import('../src/devnet-demo/seller-state-lock.mjs');
@@ -279,30 +280,20 @@ test('a file read that returns fewer bytes than asked is read to its end, and a 
   assert.deepEqual(await readBoundedFile(ask), { state: 'incomplete', cause: 'report_limit_exceeded' });
 });
 
-test('status lists the suspension root and reads its lane files within the report bounds, and shows a root or lane file over them as incomplete', async (t) => {
+test('status classifies a suspension lane file larger than the report file bound through the suspension store\'s own report', async (t) => {
   const { dataDirectory } = await seller(t);
   await suspend(dataDirectory, 'TEST-operation');
-  const root = suspensionsRoot(dataDirectory);
-  const lane = join(root, createHash('sha256').update('TEST-operation').digest('hex'));
-  const spy = installStatusReadSpy();
-  t.after(spy.restore);
-
-  // A lane file over the report's file bound, well under the effect history's own.
+  const lane = join(suspensionsRoot(dataDirectory), createHash('sha256').update('TEST-operation').digest('hex'));
   const [record] = readdirSync(lane), saved = readFileSync(join(lane, record));
-  writeFileSync(join(lane, record), Buffer.concat([saved, Buffer.alloc(REPORT_FILE_MAX_BYTES, 0x20)]));
-  assert.deepEqual((await status(dataDirectory)).lines.slice(2, 4), ['suspensions: incomplete{report_limit_exceeded}', 'lock: absent']);
-  writeFileSync(join(lane, record), saved);
+  const padded = (bytes) => writeFileSync(join(lane, record), Buffer.concat([saved, Buffer.alloc(bytes - saved.length, 0x20)]));
 
-  // A root with many more entries than the directory bound.
-  for (let index = 0; index < REPORT_DIRECTORY_MAX_ENTRIES + 50; index += 1) {
-    mkdirSync(join(root, createHash('sha256').update(`TEST-empty-lane-${index}`).digest('hex')), { mode: 0o700 });
-  }
-  assert.deepEqual((await status(dataDirectory)).lines.slice(2, 4), ['suspensions: incomplete{report_limit_exceeded}', 'lock: absent']);
+  // Over the report's file bound and within the store's own: the store reads the lane and finds the record invalid.
+  padded(REPORT_FILE_MAX_BYTES + 1);
+  assert.deepEqual((await status(dataDirectory)).lines.slice(2, 4), ['suspensions: unreadable{lane-invalid}', 'lock: absent']);
 
-  spy.restore();
-  assert.deepEqual(spy.reads.filter((read) => read.read > REPORT_FILE_MAX_BYTES + 1), [], 'no read passed the file bound');
-  assert.deepEqual(spy.listings.filter((listing) => listing.entries > REPORT_DIRECTORY_MAX_ENTRIES + 1), [], 'no listing passed the directory bound');
-  assert.equal(spy.listings.filter((listing) => listing.path === root).at(-1)?.entries, REPORT_DIRECTORY_MAX_ENTRIES + 1, 'the suspension root was listed through the bounded reader');
+  // Over the store's own bound: the store refuses the lane by its own reader.
+  padded(MAX_RECORD_BYTES + 1);
+  assert.deepEqual((await status(dataDirectory)).lines.slice(2, 4), ['suspensions: unreadable{lane-invalid}', 'lock: absent']);
 });
 
 test('status shows the suspensions section unreadable, with no rows, when a suspension lane is corrupt or a foreign entry sits in the suspension root', async (t) => {

@@ -325,11 +325,11 @@ async function stopChild(child) {
   assert.deepEqual(await child.exited, { code: 0, signal: null });
 }
 
-test('a matching live Listing admits a testnet buyer when the port\'s own revocation read answers exactly `name-index-miss`, keeping the port\'s other five methods, with one readback and one admission record; an unverified-enrollment answer refuses the same buyer (through the bin)', CHILD_TEST, async (t) => {
+test('a matching live Listing admits a testnet buyer when the port\'s own revocation read answers exactly `name-index-miss`, keeping the port\'s other five methods, with one admission record and two readbacks, the admission\'s and the fresh one before the seller\'s Vet write; an unverified-enrollment answer refuses the same buyer (through the bin)', CHILD_TEST, async (t) => {
   const world = await startChildWorld(t), child = runStartChild(world);
   await child.host();
   const admitted = await contextOutcome(world, child, CHILD_JOBS[0]);
-  assert.deepEqual({ status: admitted.status, surfaces: admitted.surfaces, readbacks: admitted.readbacks }, { status: 'admitted', surfaces: [missAnswer()], readbacks: 1 });
+  assert.deepEqual({ status: admitted.status, surfaces: admitted.surfaces, readbacks: admitted.readbacks }, { status: 'admitted', surfaces: [missAnswer()], readbacks: 2 });
   assert.deepEqual(admitted.admissions.map(({ testnetListingAdmission: { endpoint, listingCanonical } }) => ({ endpoint, listingCanonical })),
     [{ endpoint: world.https.endpoint, listingCanonical: canonicalize(world.listing) }], 'one admission record for the node and the exact Listing');
   // Without the node's signed enrollment proof the same buyer's next job is refused at its challenge.

@@ -12,7 +12,7 @@ import { spawnSync } from 'node:child_process';
 import { createPublicKey, verify } from 'node:crypto';
 import { closeSync, existsSync, fsyncSync, openSync, readFileSync, renameSync, writeSync } from 'node:fs';
 import { createServer } from 'node:https';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { canonicalize, contentHash, fixedPriceAgreementLogicalAddress, logicalToStorageProgramName, sha256Hex } from '@kynesyslabs/dacs';
 import { TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/wire';
 import { signResponse, successEnvelope, testOnlyNodeKey, unsignedResponse } from './enrollment-signing.mjs';
@@ -60,11 +60,14 @@ function nodeCertificate(directory) {
   return { key: readFileSync(keyFile), cert: readFileSync(certFile, 'utf8'), certFile, keyFile };
 }
 
-// Replaces `file` with the JSON of `value`: written and fsynced under a temporary name, then renamed over it.
+// Replaces `file` with the JSON of `value`: written and fsynced under a temporary name, renamed over it, then its directory fsynced
+// so the rename itself survives a power loss.
 function writeDurably(file, value) {
   const temporary = `${file}.tmp`, fd = openSync(temporary, 'w', 0o600);
   try { writeSync(fd, JSON.stringify(value)); fsyncSync(fd); } finally { closeSync(fd); }
   renameSync(temporary, file);
+  const directory = openSync(dirname(file), 'r');
+  try { fsyncSync(directory); } finally { closeSync(directory); }
 }
 
 // True when the CREATE's `signature` is the claim key's Ed25519 signature over the UTF-8 bytes of its hash.
@@ -325,7 +328,7 @@ const broadcastBody = (transaction) => JSON.stringify({ method: 'execute', param
  * transactions the node reads back in its own block, loaded from `stateFile` when it exists and saved back to it before each
  * accepted write is answered. `beforeReply` is `startHttpsCliFixtureNode`'s. Resolves what
  * `startHttpsCliFixtureNode` resolves for a purchase node, plus:
- * - `snapshot()`: the ledger's applied hashes in order and its storage CREATEs (`sharedPurchaseNode`'s);
+ * - `snapshot()`: the ledger's applied hashes in order, its storage CREATEs and its native payments (`sharedPurchaseNode`'s);
  * - `holdSignedCreate({ signedTransaction })`: applies a storage CREATE its own `from` signed, through the same next-nonce acceptance
  *   and save as a broadcast, without counting as a chain write; resolves `{ hash }`. Throws `TEST-held-create-mismatch:<field>` for
  *   another transaction and `TEST-held-create-refused:<answer>` when the nonce is not its signer's next; neither changes the ledger;

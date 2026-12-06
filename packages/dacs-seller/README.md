@@ -840,6 +840,11 @@ at most 15,000 ms, so a retained stage sent meanwhile can finish. An idle host c
 embedder that calls `close()` with requests in flight. SIGINT and SIGTERM set the process stop flag instead, and effect
 stages then refuse `seller_stopped`.
 
+Once the requests in progress have settled, `close()` closes the host's effect gate. `close({ deadlineMs })` stops taking
+requests and closes the effect gate at once, before it waits for discovery or for any request. The host's effect boundary and its wallet check that gate last before every signature and
+transmission, so from then on each effect is refused `seller_stopped` with `reason` `'host-closed'`. That refusal records
+no suspension, and a send it stopped before the request went out is recorded withheld, not unknown.
+
 ## Discovery and health routes
 
 The host serves four public GET routes from the readiness above. They are unsigned (discovery carries its own signature),
@@ -1921,7 +1926,11 @@ It asks for manual approval of the Listing CREATE on the TTY, also when
 the Listing reads back. SIGINT or SIGTERM stops it before its next signature or
 send (`seller_stopped`, detail `listing-command-stopped`); run it again to resume
 from the stored steps. A stop that lands after the CREATE was sent is reported
-the same way. A rerun never signs or sends a second CREATE: when a send may have
+the same way. A stop that lands in the last check before the CREATE's
+confirmation or its send is recorded as an unknown outcome, because that check
+cannot show that nothing was sent: a rerun sends nothing and refuses, as
+described below, and the Listing needs a new `listingId`. A rerun never signs or
+sends a second CREATE: when a send may have
 reached the node it only reads the Listing back. When nothing may have reached
 the node, or the node confirmed the stored CREATE and it was never sent, a rerun
 asks for approval of it again and asks the node to confirm those same bytes once
