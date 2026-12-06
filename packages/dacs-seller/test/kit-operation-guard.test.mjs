@@ -31,9 +31,9 @@ const NOT_SHIPPED = ['src/devnet-demo/operator-custody.mjs', 'src/devnet-demo/se
 // seller-effect-paths.test.mjs flips the guard off after construction and pins each refusal. The three delivery constructors guard
 // only a TP-1 token, which the off-state probe cannot make; tp1-authority.test.mjs builds each with one while the guard is off.
 // The seller Node wallet's `paymentEvidenceAdapter` exists only on a wallet built while the guard is on; seller-effect-paths.test.mjs
-// flips the guard off after construction and pins its four entries. The same holds for the wallet's `withheldReopen` and its two
+// flips the guard off after construction and pins its four entries. The same holds for the wallet's `withheldReopen` and its three
 // effect members, which seller-effect-paths.test.mjs pins the same way.
-const WITHHELD_REOPEN_ENTRIES = ['withheldReopen.register', 'withheldReopen.reopen'];
+const WITHHELD_REOPEN_ENTRIES = ['withheldReopen.register', 'withheldReopen.registerListingSignedHeld', 'withheldReopen.reopen'];
 const PROVIDER_ENTRIES = ['agreementContextProvider.resolveBuyer', 'agreementContextProvider.recoverBuyer', 'agreementContextProvider.resolveSeller', 'agreementContextProvider.resumeWithheldVet'];
 const CLIENT_METHODS = ['propose', 'agreementState', 'commit', 'commitOnSignature', 'submitPayment', 'bundleRequest', 'countersign', 'confirmBuyerCopy', 'agreementContext',
   'contextChallenge'].map((method) => `sellerAgentClient.${method}`);
