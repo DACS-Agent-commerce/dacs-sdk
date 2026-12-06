@@ -5,7 +5,8 @@
 // node is served over HTTPS on loopback with a certificate the child trusts only through NODE_EXTRA_CA_CERTS, so a buyer driven
 // from the test and the child share one chain. The child preloads cli-start-child-hook.mjs: the operation guard fixture, a clock
 // pinned at the fixture chain's time and the call recorders. None of these is a production input. A test approves the child's
-// held writes as an operator does, with the `approvals` command (approveAsk).
+// held writes as an operator does, with the `approvals` command (approveAsk). When DACS_SELLER_UNDER_TEST names a package copy
+// (package-under-test.mjs), the test copy is made from that copy, not from the checkout.
 import { spawn, spawnSync } from 'node:child_process';
 import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { get } from 'node:http';
@@ -17,6 +18,7 @@ import { ENDPOINT, T0 } from './seller-node-wallet-world.mjs';
 import { shippedBuildEvidence } from './shipped-build-evidence.mjs';
 import { signedDeploymentRecord, testDeployerKey } from './qualification-inputs.mjs';
 import { spawnOnTerminal } from './terminal-approval-child.mjs';
+import { PACKAGE_PARTS, PACKAGE_UNDER_TEST_ENV } from './package-under-test.mjs';
 
 const { railSteward } = await import('./rail-authority-fixture.mjs');
 const { buyerDriver, purchaseWorld } = await import('./cli-start-purchase-world.mjs');
@@ -28,8 +30,7 @@ const { listingPin } = await import('../../src/dacs/purchase-protocol.mjs');
 const { PINNED_RAIL_SHA256, PINNED_STEWARD_PUBLIC_KEY } = await import('../../src/cli/seller-composition.mjs');
 const { PINNED_DEPLOYMENT_SHA256, PINNED_DEPLOYER_PUBLIC_KEY } = await import('../../src/devnet-demo/deployment-qualification.mjs');
 
-const PACKAGE_DIRECTORY = fileURLToPath(new URL('../..', import.meta.url));
-const PACKAGE_PARTS = ['bin', 'src', 'vectors', 'package.json'];
+const PACKAGE_DIRECTORY = process.env[PACKAGE_UNDER_TEST_ENV] ?? fileURLToPath(new URL('../..', import.meta.url));
 const RECORDS = 'vectors/testnet-records';
 const HOOK_URL = new URL('./cli-start-child-hook.mjs', import.meta.url).href;
 const OPENSSL_TIMEOUT_MS = 30_000;
