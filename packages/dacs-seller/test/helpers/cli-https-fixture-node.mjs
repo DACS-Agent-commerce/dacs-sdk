@@ -266,7 +266,7 @@ export async function startHttpsCliFixtureNode({ directory, stateFile, genesisHa
       return purchaseNode ? scripted() : storageProgram(path, scripted);
     }
     const body = JSON.parse(text), call = body.params?.[0];
-    await beforeReply?.({ body, replied });
+    if (beforeReply !== undefined) await beforeReply({ body, replied });
     if (body.method === 'nodeCall') {
       reads.push(call.message);
       if (ledgerRead(call.message)) return scripted();
