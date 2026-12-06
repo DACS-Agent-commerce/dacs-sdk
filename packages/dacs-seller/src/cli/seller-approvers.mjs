@@ -42,9 +42,10 @@ const stage5Matches = (stage5, listing) => canonicalize(stage5?.listing ?? null)
     : stage5.origin === 'local-stages' && stage5.signedProjection !== null && typeof stage5.signedProjection === 'object');
 
 /**
- * Builds the policy approver and the exact manual approver over `<dataDirectory>/seller-approvals.jsonl`, both with the per-write
- * ceiling `config.sellerApproval.maxWriteTotalOs` (the policy default when unset), then opens the approval channel
- * (openApprovalChannel), and resolves frozen `{ approve, bindSourceBinding, bindFinalizedAdmission, stop }`:
+ * Opens the approval channel with `openChannel` (openApprovalChannel by default, called once with `{ dataDirectory, signal }`), builds
+ * the policy approver and the exact manual approver over `<dataDirectory>/seller-approvals.jsonl`, both with the per-write
+ * ceiling `config.sellerApproval.maxWriteTotalOs` (the policy default when unset), and resolves frozen
+ * `{ approve, bindSourceBinding, bindFinalizedAdmission, stop }`:
  * - The policy decides for the seller `claim` and its address, with `artifactAuthority`, the pin and the payment and delivery phase
  *   indexes of the confirmed `listing`, and a purchase resolver over `sellerSessions.durableSessionOf`, `buyerAccess`, `now` and
  *   `observePayment`. The manual approver asks on the terminal (askTerminalApproval) when stdin and stderr are both interactive,
@@ -68,12 +69,22 @@ const stage5Matches = (stage5, listing) => canonicalize(stage5?.listing ?? null)
  *   line to stderr and calls nothing else. Every other answer is the composed approval's own.
  * - `stop()` removes the admission, ends the terminal's asks, then stops both approvers and closes the channel, each even when
  *   another fails, and rejects with the first failure.
- * Rejects with the approvers' own TypeErrors before the channel opens, and with the channel's refusals.
+ * Rejects with the channel's refusals, and with the approvers' own TypeErrors after closing the channel it opened.
  */
-export async function createSellerApprovers({ config, dataDirectory, claim, listing, buyerAccess, sellerSessions, observePayment, artifactAuthority,
+export async function createSellerApprovers({ openChannel = openApprovalChannel, ...inputs }) {
+  const channel = await openChannel({ dataDirectory: inputs.dataDirectory, signal: inputs.manualApprovalSignal });
+  try {
+    return composeApprovers(channel, inputs);
+  } catch (error) {
+    await channel.close();
+    throw error;
+  }
+}
+
+// Everything `createSellerApprovers` builds over the channel it already holds; a throw leaves the closing to the caller.
+function composeApprovers(channel, { config, dataDirectory, claim, listing, buyerAccess, sellerSessions, observePayment, artifactAuthority,
   manualApprovalSignal, now }) {
   const { mode } = config.sellerApproval, evidencePath = join(dataDirectory, SELLER_APPROVAL_LEDGER_FILE);
-  let channel = null;
   const maxTotalOs = config.sellerApproval.maxWriteTotalOs ?? SELLER_POLICY_DEFAULTS.maxWriteTotalOs;
   const { phases } = protocolSupport(listing), pin = listingPin(listing);
   const admissionLog = createTestnetListingAdmissionLog({ dataDirectory });
@@ -140,8 +151,6 @@ export async function createSellerApprovers({ config, dataDirectory, claim, list
     const failed = (await Promise.allSettled([policy.stop(), manual.stop(), channel.close()])).find((result) => result.status === 'rejected');
     if (failed) throw failed.reason;
   };
-  // Opened last, so nothing that can fail runs after it before the caller holds `stop`.
-  channel = await openApprovalChannel({ dataDirectory, signal: manualApprovalSignal });
   approve.endSignal = channel.endSignal;
   return Object.freeze({ approve: Object.freeze(approve), bindSourceBinding, bindFinalizedAdmission, stop });
 }

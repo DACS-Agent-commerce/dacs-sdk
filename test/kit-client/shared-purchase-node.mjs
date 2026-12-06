@@ -236,15 +236,16 @@ export function sharedPurchaseNode({ clock = { now: () => NOW }, sellerAuthority
   }
 
   /**
-   * The ledger now: `{ hashes, creates }`, the hashes of the applied transactions in order and, for each applied storage CREATE,
-   * `{ hash, from, nonce, artifactKind, logicalAddress }` read from the CREATE's own metadata.
+   * The ledger now: `{ hashes, creates, payments }`, the hashes of the applied transactions in order; for each applied storage CREATE,
+   * `{ hash, from, nonce, artifactKind, logicalAddress }` read from the CREATE's own metadata; and the hashes of the applied native
+   * transfers.
    */
   function snapshot() {
     const applied = [...node.applied.values()];
     const creates = applied.filter((tx) => tx.content.data?.[0] === 'storageProgram' && tx.content.data[1]?.operation === 'CREATE_STORAGE_PROGRAM')
       .map((tx) => ({ hash: tx.hash, from: tx.content.from, nonce: tx.content.nonce, artifactKind: tx.content.data[1].metadata?.artifactKind ?? null,
         logicalAddress: tx.content.data[1].metadata?.logicalAddress ?? null }));
-    return { hashes: applied.map((tx) => tx.hash), creates };
+    return { hashes: applied.map((tx) => tx.hash), creates, payments: applied.filter((tx) => tx.content.type === 'native').map((tx) => tx.hash) };
   }
 
   function exportState() {
