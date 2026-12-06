@@ -7,6 +7,7 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import dns from 'node:dns';
 import { realpathSync } from 'node:fs';
+import http from 'node:http';
 import https from 'node:https';
 import { ADMITTED_ADDRESS, deferred, flush, harnessTlsPair, installConnectionGuard, watch } from './helpers/doctor-running-world.mjs';
 import { DIRECTORY_ANSWERS, DIRECTORY_HOST, DIRECTORY_ORIGIN, answerJson, countPostWrites, headerNames, headerValue, reHoldingPair, startHttpsHarness }
@@ -103,6 +104,13 @@ test('the real POST reaches the harness over the admitted socket with one lookup
     release.promise.then(() => response.end('true}'));
   }]);
   const posts = countPostWrites(pair);
+  const request = https.request, made = [];
+  https.request = (...args) => {
+    const sent = Reflect.apply(request, https, args);
+    made.push({ options: args[0], sent });
+    return sent;
+  };
+  t.after(() => { https.request = request; });
   const run = post(pair);
   const state = watch(run);
   await started.promise;
@@ -115,6 +123,11 @@ test('the real POST reaches the harness over the admitted socket with one lookup
   assert.deepEqual({ lookups: pair.lookups, connects: pair.connects.length, connections: harness.connections, requests: harness.requests.length },
     { lookups: [DIRECTORY_HOST], connects: 1, connections: 1, requests: 1 });
   assert.deepEqual({ count: posts.count, admitted: posts.sockets[0] === pair.sockets[0] }, { count: 1, admitted: true }, 'the one POST is written on the admitted socket');
+  // Node ignores createConnection for a request with an agent (agent: false included), so the request names none and hands out the admitted socket.
+  assert.equal(made.length, 1);
+  assert.deepEqual({ agentOption: made[0].options.agent, agent: made[0].sent.agent, connection: typeof made[0].options.createConnection },
+    { agentOption: undefined, agent: undefined, connection: 'function' });
+  assert.equal(made[0].options.createConnection(), pair.sockets[0], 'createConnection returns the admitted socket');
 });
 
 test("the request never opens its own connection: no lookup or connection besides the test pair's one admitted connection", async (t) => {
@@ -207,14 +220,37 @@ test('DNS-unavailable and DNS-empty are distinct closed causes', async () => {
 });
 
 test('declared response length over the bound refuses before body reads', async (t) => {
+  // Every way the hint could consume an answer's body: a data or readable listener, a read of the stream, or a data event delivered
+  // to a listener. The harness server's requests are the same class, so only a message that has a client request (an answer) is
+  // counted; Node's own cleanup of a destroyed answer resumes it, so a bare resume is not.
+  const consumed = [];
+  const prototype = http.IncomingMessage.prototype;
+  const wrap = (name, count) => {
+    const original = prototype[name];
+    prototype[name] = function counted(...args) { if (this.req !== undefined && count(...args)) consumed.push(`${name} ${args[0]}`); return Reflect.apply(original, this, args); };
+    t.after(() => { prototype[name] = original; });
+  };
+  wrap('on', (event) => event === 'data' || event === 'readable');
+  wrap('emit', (event) => event === 'data');
+  const offered = deferred();
   const { harness, pair } = await servedHarness(t, [
-    (response) => { response.writeHead(200, { 'content-type': 'application/json', 'content-length': String(MAX_BYTES + 1) }); response.flushHeaders(); },
+    // Headers declaring one byte over the bound, then body bytes the client is offered and must not read.
+    (response) => {
+      response.writeHead(200, { 'content-type': 'application/json', 'content-length': String(MAX_BYTES + 1) });
+      response.write(Buffer.alloc(1024, 0x20), () => offered.resolve());
+    },
     (response) => { response.writeHead(200, { 'content-type': 'application/json' }); response.end(Buffer.alloc(MAX_BYTES + 1, 0x20)); },
+    (response) => answerJson(response, 200, { ok: true }),
   ]);
   assertHintFailure(await refusal(post(pair)), 'response-too-large');
-  assert.equal(pair.sockets[0].destroyed, true, 'refused at the headers, with no body sent');
+  await offered.promise;
+  assert.deepEqual(consumed, [], 'nothing of the body was read before the refusal');
+  assert.equal(pair.sockets[0].destroyed, true, 'refused at the headers');
   assertHintFailure(await refusal(post(pair)), 'response-too-large');
-  assert.equal(harness.requests.length, 2);
+  consumed.length = 0;
+  assert.deepEqual(await post(pair), { outcome: 'registered', status: 200 });
+  assert.ok(consumed.includes('on data'), 'the same counters see the reads of an admitted answer');
+  assert.equal(harness.requests.length, 3);
 });
 
 test('raw JSON admission refuses each forbidden byte form', async (t) => {

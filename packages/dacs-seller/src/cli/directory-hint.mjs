@@ -98,6 +98,8 @@ function readAnswer(response, fail, resolve) {
 // `signal` or a socket failure is `connection`.
 function exchange(socket, signal, { url, body }, record) {
   return new Promise((resolve, reject) => {
+    // No `agent` option: Node ignores `createConnection` for a request with an agent, `agent: false` included, and would open its
+    // own connection instead of using the admitted socket.
     const request = https.request({ protocol: 'https:', hostname: url.hostname, port: url.port || 443, path: DIRECTORY_HINT_PATH, method: 'POST',
       createConnection: () => socket, headers: { host: url.host, 'content-type': 'application/json', accept: 'application/json', 'content-length': body.byteLength } });
     let settled = false;

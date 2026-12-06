@@ -1,15 +1,19 @@
 // `listing publish` posting the Directory hint after each successful publication outcome: a confirmed earlier stage 5, an
 // adoption, a new publication and a resumed one, through the real command, readback and publication worlds. The production TLS
 // pair is routed to a loopback HTTPS harness by the unshipped routing hook, registered first, before any kit module loads; the
-// admitted-connection helper and the request are the real ones.
+// admitted-connection helper and the request are the real ones. The command-behaviour rows run a fresh child that calls
+// `runListingPublish` directly with its seven inputs over the Directory hint fixture node (directory-hint-direct-child.mjs).
 import { routeDirectoryHint, wrapTlsHelper } from './helpers/directory-hint-routing.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { deferred, flush, harnessTlsPair } from './helpers/doctor-running-world.mjs';
 import { DIRECTORY_ANSWERS, DIRECTORY_ORIGIN, answerJson, countPostWrites, reHoldingPair, startHttpsHarness } from './helpers/public-tls-harness.mjs';
-import { commandWorld, storeIntent } from './helpers/listing-publish-command-world.mjs';
+import { chainFile, commandWorld, storeIntent } from './helpers/listing-publish-command-world.mjs';
+import { makeSignedDirectoryHintListing, startDirectoryHintCliFixtureNode } from './helpers/directory-hint-cli-fixture-node.mjs';
+import { seller } from './helpers/protocol-fixture.mjs';
 
 const { LISTING_ID, adoptedStageFields, installNodeFetch, publishedCreate, scriptedNode, sellerDataDirectory, signedListing, sink, writeConfig } = await import('./helpers/listing-publish-world.mjs');
 const { readListingPublication, publishListingStage } = await import('../src/cli/listing-publication-record.mjs');
@@ -19,10 +23,10 @@ const { KitOperationGuardError, setKitOperationGuardForTest } = await import('..
 
 const PUBLISHED_STAGE = 5;
 const DEADLINE_MS = 10_000;
-const MAX_BYTES = 16_384;
 const CHILD_TIMEOUT_MS = 120_000;
 const RULES = DIRECTORY_ANSWERS.registration;
 const killChild = fileURLToPath(new URL('./helpers/directory-hint-publish-child.mjs', import.meta.url));
+const directChild = fileURLToPath(new URL('./helpers/directory-hint-direct-child.mjs', import.meta.url));
 const DIRECT_HINT = Object.freeze({ primaryClaim: `did:demos:agent:${'a1'.repeat(32)}`, displayName: 'TEST seller', listingAnchors: [`stor-${'b2'.repeat(20)}`] });
 
 const report = (stage5) => `listing: ${stage5.logicalAddress}\nversion: ${stage5.listingVersion}\n`;
@@ -73,89 +77,116 @@ async function routedDirectory(t, stdout, answers = []) {
   return { harness, pair };
 }
 
-/** Asserts `body` is exactly the unsigned three-member hint for `stage5`, as the Directory's pinned registration rules admit it. */
-function assertHintFor(body, stage5, displayName) {
+/** A seller data directory naming the Directory, as heldListingWorld's, for a child to run over; with `stored`, its stage 5 is stored first. */
+async function heldDirectory(t, { stored }) {
+  const w = await sellerDataDirectory(t);
+  nameDirectory(w.dataDirectory, w.config);
+  if (stored) {
+    const signed = await makeSignedDirectoryHintListing({ identity: seller, listing: w.config });
+    await publishListingStage(w.dataDirectory, LISTING_ID, PUBLISHED_STAGE, await adoptedStageFields(startDirectoryHintCliFixtureNode(t, { signed }), signed.listing));
+  }
+  return w;
+}
+
+/** A new-publication data directory naming the Directory, for a child to run over; with `resume`, stage 1 is stored first. */
+async function newDirectory(t, { resume = false } = {}) {
+  const w = await commandWorld(t);
+  nameDirectory(w.dataDirectory, w.config);
+  if (resume) await storeIntent(w);
+  return w;
+}
+
+/**
+ * Runs a fresh direct-call child (directory-hint-direct-child.mjs) over `dataDirectory` and resolves its result: `{ runs: [{ stdout,
+ * refusal }], requests, connections, deadlines, chainWrites }`.
+ */
+function runDirectCall(mode, dataDirectory, options = {}) {
+  const child = spawnSync(process.execPath, [directChild, mode, dataDirectory, JSON.stringify(options)], { encoding: 'utf8', timeout: CHILD_TIMEOUT_MS });
+  const line = child.stdout.split('\n').find((text) => text.startsWith('RESULT '));
+  assert.ok(line, `the child gave no result (status ${child.status}, signal ${child.signal}): ${child.stderr}`);
+  assert.doesNotMatch(child.stderr, /private detail/);
+  return JSON.parse(line.slice('RESULT '.length));
+}
+
+/** The number of CREATEs the world's node has been sent, from the chain file the children share. */
+const sentCreates = (dataDirectory) => JSON.parse(readFileSync(chainFile(dataDirectory), 'utf8')).broadcasts.length;
+
+/** Asserts `bodyText` is exactly the unsigned three-member hint for `stage5`, as the Directory's pinned registration rules admit it. */
+function assertHintFor(bodyText, stage5, displayName) {
   const expected = { primaryClaim: stage5.listing.seller.identity.presentedBy, displayName, listingAnchors: [stage5.reference.nativeAddress] };
-  assert.equal(body.toString('utf8'), JSON.stringify(expected));
+  assert.equal(bodyText, JSON.stringify(expected));
   assert.match(expected.primaryClaim, new RegExp(RULES.primaryClaim));
   assert.match(expected.listingAnchors[0], new RegExp(RULES.listingAnchor));
   assert.ok(displayName.trim() !== '' && displayName.length <= RULES.displayNameMaxUnits);
 }
 
 test('the Directory hint is posted only after authenticated publication, unsigned, carrying only primaryClaim, displayName and the anchor', async (t) => {
-  // The publication worlds run first: the seller wallet must load the chain SDK before anything else in this process does.
+  // Each outcome is one fresh child calling runListingPublish with its seven inputs over the Directory hint fixture node.
   const outcomes = [
-    ['a new publication', 'local-stages', (st) => newListingWorld(st)],
-    ['a resumed publication', 'local-stages', (st) => newListingWorld(st, { resume: true })],
-    ['a confirmed earlier stage 5', 'adopted', (st) => heldListingWorld(st, { stored: true })],
-    ['an adoption', 'adopted', (st) => heldListingWorld(st, { stored: false })],
+    ['a new publication', 'local-stages', 'new', (st) => newDirectory(st)],
+    ['a resumed publication', 'local-stages', 'new', (st) => newDirectory(st, { resume: true })],
+    ['confirmed-earlier stage 5', 'adopted', 'held', (st) => heldDirectory(st, { stored: true })],
+    ['adoption', 'adopted', 'held', (st) => heldDirectory(st, { stored: false })],
   ];
-  for (const [label, origin, makeWorld] of outcomes) {
+  for (const [label, origin, mode, makeDirectory] of outcomes) {
     await t.test(`${label} posts one hint after its report`, async (st) => {
-      const w = await makeWorld(st);
-      const stdout = sink();
-      const { harness } = await routedDirectory(st, () => stdout);
-      await w.run(stdout);
+      const w = await makeDirectory(st);
+      const result = runDirectCall(mode, w.dataDirectory);
       const stage5 = await stage5Of(w.dataDirectory);
       assert.equal(stage5.origin, origin);
-      assert.equal(stdout.text, `${report(stage5)}${REGISTERED}`);
-      assert.equal(harness.requests.length, 1);
-      assert.equal(harness.requests[0].stdoutAtArrival, report(stage5), 'the POST arrives after the publication report');
-      assertHintFor(harness.requests[0].body, stage5, w.config.listing.displayName);
-      if (origin === 'local-stages') assert.equal(w.node.broadcasts.length, 1, 'one CREATE, sent before the hint');
+      assert.deepEqual(result.runs, [{ refusal: null, stdout: `${report(stage5)}${REGISTERED}` }]);
+      assert.equal(result.requests.length, 1);
+      assert.equal(result.requests[0].stdoutAtArrival, report(stage5), 'the POST arrives after the publication report');
+      assertHintFor(result.requests[0].body, stage5, w.config.listing.displayName);
+      assert.equal(result.chainWrites, origin === 'local-stages' ? 1 : 0, 'one CREATE for a publication, sent before the hint, and none otherwise');
     });
   }
 });
 
 test('a failed, slow, oversized, compressed or redirected Directory answer is reported and publication stays successful', async (t) => {
-  const w = await heldListingWorld(t, { stored: true });
-  let stdout = sink();
-  const stalled = deferred();
-  const variants = [
-    ['status', 507, (response) => answerJson(response, 507, { error: 'the Directory is full' })],
-    ['response-too-large', undefined, (response) => { response.writeHead(200, { 'content-type': 'application/json' }); response.end(Buffer.alloc(MAX_BYTES + 1, 0x20)); }],
-    ['encoding', undefined, (response) => { response.writeHead(200, { 'content-type': 'application/json', 'content-encoding': 'gzip' }); response.end('TEST'); }],
-    ['redirect', undefined, (response) => { response.writeHead(302, { location: 'https://elsewhere.example.test/' }); response.end(); }],
-    ['public-tls-timeout', undefined, (response) => { response.writeHead(200, { 'content-type': 'application/json' }); response.write('{'); stalled.resolve(); }],
-  ];
-  const { harness } = await routedDirectory(t, () => stdout, variants.map(([, , answer]) => answer));
+  const w = await heldDirectory(t, { stored: true });
+  const variants = [['status', 507], ['response-too-large'], ['encoding'], ['redirect'], ['public-tls-timeout']];
+  // The last answer stalls: the child shortens the helper's deadline from the 10 s it is given, so the run ends at once.
+  const result = runDirectCall('held', w.dataDirectory, { answers: ['status', 'oversized', 'gzip', 'redirect', 'stall'], runs: variants.length, deadlineMs: 500 });
   const stage5 = await stage5Of(w.dataDirectory);
-  for (const [cause, status] of variants.slice(0, -1)) {
-    stdout = sink();
-    await w.run(stdout);
-    assert.equal(stdout.text, `${report(stage5)}${failureLine(cause, status)}`, cause);
-  }
-  // The deadline runs on mocked timers from the moment the hint starts, after the publication report.
-  wrapTlsHelper(t, (real, options, dependencies, useSocket) => {
-    assert.equal(options.deadlineMs, DEADLINE_MS);
-    t.mock.timers.enable({ apis: ['setTimeout'] });
-    return real(options, dependencies, useSocket);
-  });
-  stdout = sink();
-  const run = w.run(stdout);
-  await stalled.promise;
-  await flush();
-  t.mock.timers.tick(DEADLINE_MS);
-  await run;
-  assert.equal(stdout.text, `${report(stage5)}${failureLine('public-tls-timeout')}`);
-  assert.equal(harness.requests.length, variants.length);
+  assert.deepEqual(result.runs, variants.map(([cause, status]) => ({ refusal: null, stdout: `${report(stage5)}${failureLine(cause, status)}` })));
+  assert.deepEqual(result.deadlines, variants.map(() => DEADLINE_MS), 'each hint asks the helper for the 10 s deadline');
+  assert.deepEqual({ requests: result.requests.length, chainWrites: result.chainWrites }, { requests: variants.length, chainWrites: 0 });
 });
 
 test('a rerun after a failed hint posts the hint again and creates nothing on chain', async (t) => {
-  const w = await newListingWorld(t);
-  let stdout = sink();
-  const { harness } = await routedDirectory(t, () => stdout, [(response) => answerJson(response, 507, { error: 'the Directory is full' })]);
-  await w.run(stdout);
+  const w = await newDirectory(t);
+  const first = runDirectCall('new', w.dataDirectory, { answers: ['status'] });
   const stage5 = await stage5Of(w.dataDirectory);
-  assert.equal(stdout.text, `${report(stage5)}${failureLine('status', 507)}`);
-  const published = effectsOf(w);
-  assert.equal(published.broadcasts, 1);
-  stdout = sink();
-  await w.run(stdout);
-  assert.equal(stdout.text, `${report(stage5)}${REGISTERED}`);
-  assert.deepEqual(effectsOf(w), published, 'the rerun signed and sent nothing');
-  assert.equal(harness.requests.length, 2);
-  assert.deepEqual(harness.requests[1].body, harness.requests[0].body, 'the same unsigned hint');
+  assert.deepEqual(first.runs, [{ refusal: null, stdout: `${report(stage5)}${failureLine('status', 507)}` }]);
+  assert.equal(first.chainWrites, 1);
+  const rerun = runDirectCall('new', w.dataDirectory);
+  assert.deepEqual(rerun.runs, [{ refusal: null, stdout: `${report(stage5)}${REGISTERED}` }]);
+  assert.equal(rerun.chainWrites, 0, 'the rerun sent nothing');
+  assert.equal(sentCreates(w.dataDirectory), 1, 'one CREATE in all');
+  assert.equal(rerun.requests.length, 1);
+  assert.equal(rerun.requests[0].body, first.requests[0].body, 'the same unsigned hint');
+});
+
+test('a Directory that saved the registration but dropped the answer is reported as a connection failure, and the rerun reports the exact already-registered answer as done and creates nothing on chain', async (t) => {
+  const w = await newDirectory(t);
+  const first = runDirectCall('new', w.dataDirectory, { answers: ['dropped'] });
+  const stage5 = await stage5Of(w.dataDirectory);
+  assert.deepEqual(first.runs, [{ refusal: null, stdout: `${report(stage5)}${failureLine('connection')}` }]);
+  const rerun = runDirectCall('new', w.dataDirectory, { answers: ['already-registered'] });
+  assert.deepEqual(rerun.runs, [{ refusal: null, stdout: `${report(stage5)}{"directoryHint":"already-registered"}\n` }]);
+  assert.deepEqual({ firstWrites: first.chainWrites, rerunWrites: rerun.chainWrites, creates: sentCreates(w.dataDirectory) }, { firstWrites: 1, rerunWrites: 0, creates: 1 });
+  assert.equal(rerun.requests[0].body, first.requests[0].body, 'the same unsigned hint');
+});
+
+test('a callback failure does not leak into the report of the seven-input direct call, bare or wrapped by the TLS helper', async (t) => {
+  const w = await heldDirectory(t, { stored: true });
+  const stage5 = await stage5Of(w.dataDirectory);
+  for (const callbackFault of ['plain', 'wrapped']) {
+    const result = runDirectCall('held', w.dataDirectory, { callbackFault });
+    assert.deepEqual(result.runs, [{ refusal: null, stdout: `${report(stage5)}${failureLine('callback')}` }], callbackFault);
+    assert.deepEqual({ requests: result.requests.length, connections: result.connections }, { requests: 0, connections: 1 }, callbackFault);
+  }
 });
 
 test('a callback failure, a handshake timeout, a body that stalls past the deadline and a DNS answer arriving after cancellation each give directory_hint_failed with its own cause, no second connection and a destroyed socket, and publication stays successful', async (t) => {
