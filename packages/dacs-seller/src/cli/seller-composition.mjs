@@ -307,11 +307,25 @@ export async function assertNoRetainedKitSignature({ dataDirectory, bundleHash, 
 const signedOs = (value) => (typeof value === 'string' && OS_DECIMAL.test(value) ? BigInt(value)
   : Number.isSafeInteger(value) && value >= 0 ? BigInt(value) * OS_PER_DEM : null);
 
-// The signed debit of `tx` in OS: its amount plus its three signed fees, as a canonical decimal string.
+// The edit types a storage CREATE signs, in order: its storage fee removal, the program, the SDK gas removal and the nonce step.
+const CREATE_EDIT_TYPES = ['balance', 'storageProgram', 'balance', 'nonce'];
+
+// The storage fee and SDK gas removals the CREATE `content` signs, as OS amounts (null for one that is not an amount), or null
+// when its edits are not exactly a CREATE's four or either removal is not a removal from its sender.
+function signedRemovalsOs(content) {
+  const edits = content?.gcr_edits;
+  if (!Array.isArray(edits) || edits.length !== CREATE_EDIT_TYPES.length || edits.some((edit, i) => edit?.type !== CREATE_EDIT_TYPES[i])) return null;
+  const removals = [edits[0], edits[2]];
+  if (removals.some((edit) => edit.operation !== 'remove' || edit.account !== content.from || edit.isRollback !== false)) return null;
+  return removals.map((edit) => signedOs(edit.amount));
+}
+
+// The whole debit of `tx` in OS, as a canonical decimal string: its amount, its three signed fees, and the storage fee and SDK
+// gas its signed edits remove from the sender. The node regenerates those edits and compares them with the signed ones.
 function signedDebitOs(tx) {
-  const fee = tx.content?.transaction_fee;
-  const amounts = [tx.content?.amount, fee?.network_fee, fee?.rpc_fee, fee?.additional_fee].map(signedOs);
-  if (amounts.includes(null)) throw historyUnavailable(new TypeError('the retained CREATE does not sign one canonical amount and fee set'));
+  const fee = tx.content?.transaction_fee, removals = signedRemovalsOs(tx.content);
+  const amounts = [tx.content?.amount, fee?.network_fee, fee?.rpc_fee, fee?.additional_fee].map(signedOs).concat(removals ?? [null]);
+  if (amounts.includes(null)) throw historyUnavailable(new TypeError('the retained CREATE does not sign one canonical amount, fee set and storage fee and gas removals'));
   return amounts.reduce((sum, amount) => sum + amount, 0n).toString();
 }
 
@@ -325,7 +339,7 @@ function retainedListingApproval(tx, totalOs) {
 
 /**
  * Sends `history.signed.tx`, the retained Listing CREATE readListingCreateHistory found, at most once. In order: the signed debit
- * (amount plus the three signed fees) must read; `approve(request)` must answer exactly true for the exact request of those bytes;
+ * (amount, the three signed fees, and the storage fee and SDK gas removals of its signed edits) must read; `approve(request)` must answer exactly true for the exact request of those bytes;
  * then, on the session's wallet nonce lane, `runCreate` opens one paid pass (`debitOs` that debit, with `currentAuthorization`)
  * in which the client's one-use reopen is registered for the operation and sends the bytes: it reads their whole history again,
  * refuses outcome_unknown unless nothing can have been sent, then asks the node once to confirm the bytes, even when it
