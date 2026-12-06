@@ -165,6 +165,7 @@ export const WEIGHTS = {
     "hold-release.test.mjs": 7.8,
     "host-context-routes.test.mjs": 18.7,
     "host-context-vet-evidence.test.mjs": 9.5,
+    "host-early-commitment.test.mjs": 7.2,
     "host-lifecycle-ownership.test.mjs": 144,
     "host-lifecycle.test.mjs": 11.2,
     "host-readiness.test.mjs": 18.2,
