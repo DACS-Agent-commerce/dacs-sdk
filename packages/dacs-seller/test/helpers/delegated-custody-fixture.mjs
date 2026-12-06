@@ -140,6 +140,34 @@ const testEndpointProof = (options) => globalThis[Symbol.for('TEST-host-seams')]
 };
 
 /**
+ * The host module rewritten with the seams above, for any host start. Returns `{ startSellerHost, captured, routes }`: the rewritten
+ * module's `startSellerHost`, each started custody's `{ internals, hostLease }` and each started host's session routes. `wrap` takes
+ * the members delegatedHostWorld documents, and `wrap.sweep(run)` runs each periodic admission sweep in place of `run()`. The seam
+ * global is deleted after the test.
+ */
+export async function seamedSellerHost(t, wrap = {}) {
+  const captured = [], routes = [];
+  globalThis[SEAMS] = {
+    testCapture: (custody) => { captured.push({ internals: custody.internals, hostLease: custody.hostLease }); return wrap.custody?.(custody) ?? custody; },
+    testStore: (store) => wrap.store?.(store) ?? store,
+    testCapabilities: (store) => wrap.capabilities?.(store) ?? store,
+    testRouteOptions: (options) => wrap.routeOptions?.(options) ?? options,
+    testVerify: (verify, ...args) => (wrap.verify === undefined ? verify(...args) : wrap.verify(verify, ...args)),
+    testRoutes: (built) => { routes.push(built); return built; },
+    testBootstrap: (scopes) => wrap.bootstrap?.(scopes) ?? scopes,
+    testHandlerOptions: (agent, handlerOptions) => wrap.handlerOptions?.(agent, handlerOptions) ?? handlerOptions,
+    testDelegatedCommand: (create, commandOptions) => (wrap.delegatedCommand === undefined ? create(commandOptions) : wrap.delegatedCommand(create, commandOptions)),
+    testEndpointProof: (create, proofOptions) => (wrap.endpointProof === undefined ? create(proofOptions) : wrap.endpointProof(create, proofOptions)),
+    testSweepBarrier: (run) => (wrap.sweep === undefined ? run() : wrap.sweep(run)) };
+  t.after(() => { delete globalThis[SEAMS]; });
+  const hostUrl = new URL('../../src/host.mjs', import.meta.url);
+  const sessionsUrl = await privateModuleUrl(new URL(SESSIONS_MODULE, hostUrl), [], seamedSessions);
+  const commandUrl = await privateModuleUrl(new URL(COMMAND_MODULE, hostUrl), [], wrap.commandSource);
+  const api = await privateModule(hostUrl, [], seamedHost(sessionsUrl, commandUrl));
+  return { startSellerHost: api.startSellerHost, captured, routes };
+}
+
+/**
  * A real host over a private data directory, started through the commitment fixture's capabilities with a clock the test moves.
  * `start({ key, delegatedSessions, withoutCustody, ...capabilityChanges })` starts it with `{ encryptionKey: <a fresh copy of key> }`
  * unless `delegatedSessions` is given, and with no `delegatedSessions` option at all when `withoutCustody` is true. `captured` holds each started custody's `{ internals, hostLease }` and `routes` each started host's
@@ -157,34 +185,19 @@ export async function delegatedHostWorld(t, wrap = {}) {
   // The agent's own options, which the host fixes or builds itself, are not host capabilities.
   const agentOnly = ['durableDirectory', 'commitOnSignature', 'nativeArtifactAnchor', 'vetMode', 'challengeLedger'];
   const config = Object.fromEntries(Object.keys(f.config).filter((key) => !agentOnly.includes(key)).map((key) => [key, f.config[key]]));
-  const dataDirectory = privateDirectory(t), clock = { time: NOW }, captured = [], routes = [];
+  const dataDirectory = privateDirectory(t), clock = { time: NOW };
   let barrier = null, heldSweeps = 0;
-  globalThis[SEAMS] = {
-    testCapture: (custody) => { captured.push({ internals: custody.internals, hostLease: custody.hostLease }); return wrap.custody?.(custody) ?? custody; },
-    testStore: (store) => wrap.store?.(store) ?? store,
-    testCapabilities: (store) => wrap.capabilities?.(store) ?? store,
-    testRouteOptions: (options) => wrap.routeOptions?.(options) ?? options,
-    testVerify: (verify, ...args) => (wrap.verify === undefined ? verify(...args) : wrap.verify(verify, ...args)),
-    testRoutes: (built) => { routes.push(built); return built; },
-    testBootstrap: (scopes) => wrap.bootstrap?.(scopes) ?? scopes,
-    testHandlerOptions: (agent, handlerOptions) => wrap.handlerOptions?.(agent, handlerOptions) ?? handlerOptions,
-    testDelegatedCommand: (create, commandOptions) => (wrap.delegatedCommand === undefined ? create(commandOptions) : wrap.delegatedCommand(create, commandOptions)),
-    testEndpointProof: (create, proofOptions) => (wrap.endpointProof === undefined ? create(proofOptions) : wrap.endpointProof(create, proofOptions)),
-    testSweepBarrier: (run) => { if (barrier === null) return run(); heldSweeps++; return barrier.then(run); } };
-  t.after(() => { delete globalThis[SEAMS]; });
-  const hostUrl = new URL('../../src/host.mjs', import.meta.url);
-  const sessionsUrl = await privateModuleUrl(new URL(SESSIONS_MODULE, hostUrl), [], seamedSessions);
-  const commandUrl = await privateModuleUrl(new URL(COMMAND_MODULE, hostUrl), [], wrap.commandSource);
-  const api = await privateModule(hostUrl, [], seamedHost(sessionsUrl, commandUrl));
+  const sweep = (run) => { if (barrier === null) return run(); heldSweeps++; return barrier.then(run); };
+  const { startSellerHost, captured, routes } = await seamedSellerHost(t, { ...wrap, sweep });
   const options = { ...withoutPaymentEvidence(config), artifactAnchor: f.config.nativeArtifactAnchor, listener: proxyListener(), now: () => clock.time };
   const hosts = [];
   t.after(async () => { for (const host of hosts) await host.close().catch(() => {}); });
   const start = async ({ key = KEY, delegatedSessions = { encryptionKey: Uint8Array.from(key) }, withoutCustody = false, ...changes } = {}) => {
-    const host = await api.startSellerHost({ dataDirectory, ...(withoutCustody ? {} : { delegatedSessions }), buildCapabilities: async (lease) => ({ ...options, ...paymentEvidenceFor(lease), ...hostAuthority(), ...changes }) });
+    const host = await startSellerHost({ dataDirectory, ...(withoutCustody ? {} : { delegatedSessions }), buildCapabilities: async (lease) => ({ ...options, ...paymentEvidenceFor(lease), ...hostAuthority(), ...changes }) });
     hosts.push(host);
     return host;
   };
   const holdSweep = () => { let release; barrier = new Promise((resolve) => { release = resolve; }); return () => { barrier = null; release(); }; };
-  return { start, startSellerHost: api.startSellerHost, dataDirectory, path: transportPath(dataDirectory), clock, captured, routes, holdSweep, heldSweeps: () => heldSweeps,
+  return { start, startSellerHost, dataDirectory, path: transportPath(dataDirectory), clock, captured, routes, holdSweep, heldSweeps: () => heldSweeps,
     options, fixture: f };
 }
