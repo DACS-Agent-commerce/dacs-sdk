@@ -169,6 +169,46 @@ test('a callback failure, a handshake timeout, a body that stalls past the deadl
     assert.equal(stdout.text, `${report(await stage5Of(w.dataDirectory))}${failureLine('callback')}`);
     assert.deepEqual({ connections: harness.connections, requests: harness.requests.length, destroyed: pair.sockets[0].destroyed }, { connections: 1, requests: 0, destroyed: true });
   });
+  await t.test('a handshake that completes after the deadline, through listing publish', async (st) => {
+    const w = await heldListingWorld(st, { stored: true });
+    const stdout = sink();
+    const harness = await startHttpsHarness(st);
+    const late = deferred();
+    const pair = harnessTlsPair(harness, { gate: late.promise });
+    routeDirectoryHint(st, pair);
+    // The deadline runs on mocked timers from the moment the hint starts, after the publication report.
+    wrapTlsHelper(st, (real, options, dependencies, useSocket) => {
+      st.mock.timers.enable({ apis: ['setTimeout'] });
+      return real(options, dependencies, useSocket);
+    });
+    const run = w.run(stdout);
+    await pair.secured;
+    st.mock.timers.tick(DEADLINE_MS);
+    await run;
+    late.resolve();
+    await flush();
+    assert.equal(stdout.text, `${report(await stage5Of(w.dataDirectory))}${failureLine('public-tls-handshake-timeout')}`);
+    assert.deepEqual({ connects: pair.connects.length, destroyed: pair.sockets[0].destroyed, requests: harness.requests.length }, { connects: 1, destroyed: true, requests: 0 });
+  });
+  await t.test('a DNS answer arriving after the deadline, through listing publish', async (st) => {
+    const w = await heldListingWorld(st, { stored: true });
+    const stdout = sink();
+    const late = deferred(), asked = deferred();
+    const pair = harnessTlsPair({ port: 1, ca: '' }, { lookup: () => { asked.resolve(); return late.promise; } });
+    routeDirectoryHint(st, pair);
+    wrapTlsHelper(st, (real, options, dependencies, useSocket) => {
+      st.mock.timers.enable({ apis: ['setTimeout'] });
+      return real(options, dependencies, useSocket);
+    });
+    const run = w.run(stdout);
+    await asked.promise;
+    st.mock.timers.tick(DEADLINE_MS);
+    await run;
+    late.resolve(['1.2.3.4']);
+    await flush();
+    assert.equal(stdout.text, `${report(await stage5Of(w.dataDirectory))}${failureLine('public-tls-dns-timeout')}`);
+    assert.equal(pair.connects.length, 0, 'the late answer is never connected to');
+  });
   await t.test('a handshake that completes after the deadline', async (st) => {
     const harness = await startHttpsHarness(st);
     const late = deferred();
