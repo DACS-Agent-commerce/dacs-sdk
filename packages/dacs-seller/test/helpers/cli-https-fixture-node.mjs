@@ -171,8 +171,11 @@ async function requestText(request) {
  * confirmTx, broadcastTx and storage-program reads, the transaction, status and block reads above answer from its applied
  * transactions, and every save writes its `exportState()` to `stateFile` (atomically, fsynced) before the write is answered. The
  * node then also resolves the TLS `certFile` and `keyFile` paths it serves from.
+ * With `beforeReply`, the node awaits `beforeReply({ body, replied })` for each JSON request, after parsing `body` and before it
+ * computes the answer; `replied` resolves true once that answer is written and false when the client closes first. A rejection
+ * answers HTTP 500. Body-less GETs pass through.
  */
-export async function startHttpsCliFixtureNode({ directory, stateFile, genesisHash = APPROVED_CHAIN, purchaseNode }) {
+export async function startHttpsCliFixtureNode({ directory, stateFile, genesisHash = APPROVED_CHAIN, purchaseNode, beforeReply }) {
   const { key, cert, certFile, keyFile } = nodeCertificate(directory);
   const node = purchaseNode ?? replayNode(stateFile);
   if (purchaseNode) node.save = () => writeDurably(stateFile, purchaseNode.exportState());
@@ -245,7 +248,7 @@ export async function startHttpsCliFixtureNode({ directory, stateFile, genesisHa
     return json({ ...(await (await scripted()).json()), createdByTx: created.hash, interactionTxs: [created.hash] });
   }
 
-  async function answer(request) {
+  async function answer(request, replied) {
     const text = await requestText(request), url = new URL(request.url, rpcUrl).href;
     const init = { method: request.method, headers: { 'content-type': 'application/json' }, ...(text === '' ? {} : { body: text }) };
     const scripted = () => node.fetch(url, init);
@@ -255,6 +258,7 @@ export async function startHttpsCliFixtureNode({ directory, stateFile, genesisHa
       return purchaseNode ? scripted() : storageProgram(path, scripted);
     }
     const body = JSON.parse(text), call = body.params?.[0];
+    await beforeReply?.({ body, replied });
     if (body.method === 'nodeCall') {
       reads.push(call.message);
       if (ledgerRead(call.message)) return scripted();
@@ -272,7 +276,8 @@ export async function startHttpsCliFixtureNode({ directory, stateFile, genesisHa
   }
 
   const server = createServer({ key, cert }, (request, response) => {
-    answer(request).catch((error) => (error.message.startsWith('TEST-unscripted-node-read:') ? unscripted(error.message.slice('TEST-unscripted-node-read:'.length))
+    const replied = new Promise((resolve) => { response.on('close', () => resolve(response.writableFinished)); });
+    answer(request, replied).catch((error) => (error.message.startsWith('TEST-unscripted-node-read:') ? unscripted(error.message.slice('TEST-unscripted-node-read:'.length))
       : new Response(`TEST-fixture-error:${error.message}`, { status: 500 }))).then(async (reply) => {
       response.writeHead(reply.status, { 'content-type': reply.headers.get('content-type') ?? 'application/json' });
       response.end(Buffer.from(await reply.arrayBuffer()));
@@ -318,7 +323,7 @@ const broadcastBody = (transaction) => JSON.stringify({ method: 'execute', param
 /**
  * Starts the HTTPS fixture node over one shared purchase ledger: a `sharedPurchaseNode` on the real clock, each of whose
  * transactions the node reads back in its own block, loaded from `stateFile` when it exists and saved back to it before each
- * accepted write is answered. Resolves what
+ * accepted write is answered. `beforeReply` is `startHttpsCliFixtureNode`'s. Resolves what
  * `startHttpsCliFixtureNode` resolves for a purchase node, plus:
  * - `snapshot()`: the ledger's applied hashes in order and its storage CREATEs (`sharedPurchaseNode`'s);
  * - `holdSignedCreate({ signedTransaction })`: applies a storage CREATE its own `from` signed, through the same next-nonce acceptance
@@ -326,11 +331,11 @@ const broadcastBody = (transaction) => JSON.stringify({ method: 'execute', param
  *   another transaction and `TEST-held-create-refused:<answer>` when the nonce is not its signer's next; neither changes the ledger;
  * - `close()`: stops the server, then the ledger.
  */
-export async function startSharedInstalledPurchaseNode({ directory, stateFile, genesisHash }) {
+export async function startSharedInstalledPurchaseNode({ directory, stateFile, genesisHash, beforeReply }) {
   const { sharedPurchaseNode } = await import('../../../../test/kit-client/shared-purchase-node.mjs');
   const initialState = existsSync(stateFile) ? JSON.parse(readFileSync(stateFile, 'utf8')) : undefined;
   const purchaseNode = sharedPurchaseNode({ clock: { now: () => Date.now() }, initialState });
-  const node = await startHttpsCliFixtureNode({ directory, stateFile, genesisHash, purchaseNode });
+  const node = await startHttpsCliFixtureNode({ directory, stateFile, genesisHash, purchaseNode, beforeReply });
   async function holdSignedCreate({ signedTransaction }) {
     assertHeld('create', () => selfSignedCreateMismatch(signedTransaction));
     const answer = await (await purchaseNode.fetch(purchaseNode.endpoint, { method: 'POST', headers: { 'content-type': 'application/json' },
