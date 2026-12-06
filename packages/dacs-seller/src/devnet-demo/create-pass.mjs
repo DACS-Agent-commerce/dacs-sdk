@@ -4,10 +4,23 @@
 // job's current-authorization check last.
 import { passContext } from '@kynesyslabs/dacs-client/node-wallet';
 import { effectBoundaryBinding, effectPassRemainingMs, jobPassContext } from '../dacs/effect-boundary.mjs';
+import { isHostClosed } from '../host-effect-gate.mjs';
 import { OperationError } from '../operations.mjs';
 
 // The longest session pass the client accepts, in milliseconds.
 const SESSION_PASS_MAX_MS = 10000;
+// How many errors of a wallet request refusal's cause chain are searched for the host-closed reason: the wallet, its HTTP
+// layer and the client boundary may each wrap the host's refusal.
+const MAX_REFUSAL_CAUSE_DEPTH = 8;
+
+// True when one of the first MAX_REFUSAL_CAUSE_DEPTH errors of `error`'s cause chain is host-closed.
+function hasHostClosedCause(error) {
+  let link = error;
+  for (let depth = 0; depth < MAX_REFUSAL_CAUSE_DEPTH && link !== null && typeof link === 'object'; depth += 1, link = link.cause) {
+    if (isHostClosed(link)) return true;
+  }
+  return false;
+}
 const SELLER_CREATE_KIND = 'seller-create';
 // Every runCreate this module hands out: a signature site accepts only these, so its signer always runs behind the boundary's checks.
 const issued = new WeakSet();
@@ -68,7 +81,8 @@ export function currentAuthorizationFor({ held, revision }) {
  * Resolves `work`'s answer. Rejects with the boundary's refusal, `effect_pass_invalid`, the session's own refusal or
  * `work`'s error, or a TypeError before the fence for a `resume` of another operation. Throws TypeError for a boundary createEffectBoundary did not make. The runCreate is issued
  * (isSellerCreatePass answers true for it). A stop the wallet refuses a request with inside the pass is recorded by the boundary
- * (recordClientStop) before the wallet's failed answer reaches `work`.
+ * (recordClientStop) before the wallet's failed answer reaches `work`, unless the pass's latest final stop refused with the
+ * host-closed reason or the refusal carries that reason within its first eight causes.
  * `runCreate.recordStoppedBeforePass({ operationId, cause })` is the boundary's method of that name: a caller that sees a stop
  * before it would start a pass queues that operation's suspension through it.
  */
@@ -87,10 +101,17 @@ export function createSellerCreatePass({ effectBoundary, session, stopped, feeCe
       const remaining = effectPassRemainingMs(held);
       if (!(remaining > 0)) throw new OperationError('effect_pass_invalid', 'the kit pass window ended before the session fence was granted; nothing was signed or sent');
       // The boundary records a stop the final check refuses with as this pass's suspension, then rethrows it; a stop the wallet
-      // itself refused a request with in this pass is recorded before that request's failed answer is returned.
+      // itself refused a request with in this pass is recorded before that request's failed answer is returned. A host that is
+      // closing gracefully suspends nothing: after this pass's latest final stop refused with the host-closed reason, or when the
+      // request's refusal carries that reason within MAX_REFUSAL_CAUSE_DEPTH causes, the request's refusal is not recorded.
+      let closedAtFinalStop = false;
+      const checkFinalStop = () => finalStop().then(() => { closedAtFinalStop = false; }, (refusal) => {
+        closedAtFinalStop = isHostClosed(refusal);
+        return effectBoundary.recordFinalStop(held, refusal);
+      });
       const handle = session.effectPass({ fence: lease, deadline: clock.now() + Math.min(remaining, SESSION_PASS_MAX_MS), refreshAuthority: () => effectBoundary.refresh(held),
-        finalStop: () => finalStop().catch((refusal) => effectBoundary.recordFinalStop(held, refusal)), synchronousChecks: [() => effectBoundary.checkNow(held)], feeCeilingOs, context: passContext({ operationClass, operationId, currentAuthorization }),
-        onRequestRefusal: (error) => effectBoundary.recordClientStop(held, error) });
+        finalStop: checkFinalStop, synchronousChecks: [() => effectBoundary.checkNow(held)], feeCeilingOs, context: passContext({ operationClass, operationId, currentAuthorization }),
+        onRequestRefusal: (error) => (closedAtFinalStop || hasHostClosedCause(error) ? undefined : effectBoundary.recordClientStop(held, error)) });
       const guardedSigner = (sign) => {
         const signer = effectBoundary.signerFor(held, { sign });
         return (message) => signer.sign(message);
