@@ -143,7 +143,10 @@ function demosNode(now = () => NOW) {
   // 61b8e75 (validateTransaction, mempool), a transaction whose nonce a later
   // write of the same account has reached can never be included.
   const pending = new Map();
+  // How many times each hash was submitted, including a submission of one the node already applied.
+  const submissions = new Map();
   const rebroadcast = (hash) => {
+    submissions.set(hash, (submissions.get(hash) ?? 0) + 1);
     const signed = pending.get(hash);
     if (!signed || signed.nonce <= (accountNonces.get(signed.owner) ?? 0)) return;
     pending.delete(hash);
@@ -183,7 +186,8 @@ function demosNode(now = () => NOW) {
   // applied (this node keeps no mempool, so anything else is absent).
   const accountNonce = (owner) => accountNonces.get(owner) ?? 0;
   const transactionState = (hash) => (txs.has(String(hash).toLowerCase()) ? 'applied' : 'absent');
-  return { fetchImpl, pay, create, rebroadcast, reader, creates, programs, faults, searches, inclusion, accountNonce, transactionState, blockHeight: () => blocks.length - 1, latestBlockMs: () => blocks.at(-1).content.timestamp * 1000 };
+  const submissionsOf = (hash) => submissions.get(hash) ?? 0;
+  return { fetchImpl, pay, create, rebroadcast, submissionsOf, reader, creates, programs, faults, searches, inclusion, accountNonce, transactionState, blockHeight: () => blocks.length - 1, latestBlockMs: () => blocks.at(-1).content.timestamp * 1000 };
 }
 
 // The application's Deliverable producer: a report bound to the job, its
@@ -3002,30 +3006,39 @@ test('lost delivery evidence CREATE response uses fresh authenticated readback w
   const checked = new Set(verified.map(({ artifact, signedProjection, receipt }) => JSON.stringify([core.canonicalize(artifact), signedProjection.hash, receipt.transactionRef.value])));
   assert.deepEqual([...checked], [JSON.stringify([core.canonicalize(evidence), signed.hash, signed.hash])], 'every check authenticates that exact artifact and the receipt of its one CREATE');
   assert.deepEqual(done.delivery.evidenceReceipt, verified.at(-1).receipt, 'the answer carries the receipt it authenticated');
-  assert.deepEqual(evidenceSends(w, p), { publishes: 1, creates: 1, resends: 0 }, 'one CREATE, asked and broadcast once');
+  assert.deepEqual(evidenceSends(w, p), { publishes: 1, creates: 1, resends: 0 }, 'one CREATE, asked once');
+  assert.equal(w.node.submissionsOf(signed.hash), 1, 'the node was sent that CREATE once');
 });
 
-test('repeating delivery evidence readback settles one authorization and sends no second CREATE', async (t) => {
+test('a seller cut after a valid delivery evidence readback and before its save answers one receipt after restart and sends no second CREATE', async (t) => {
   const w = await world(t, { deliveryEvidenceEnabled: true });
-  const p = await w.purchase(), tx = p.pay();
+  const p = await w.purchase(), tx = p.pay(), address = evidenceAddress(p);
   await evidenceAnswerLost(w, p, tx);
-  // The next readback is authenticated by the node, and the seller is cut before it saves the delivered answer.
-  let cut = true;
+  const { hash } = w.signedCreate(address);
+  // The node's own verdict on each readback is recorded and passed on unchanged.
+  const verdicts = [];
   w.faults.verifyReceipt = async ({ logicalAddress, artifact, artifactKind, receipt, signedProjection }) => {
-    if (artifactKind !== 'SettlementEvidence' || !cut) return undefined;
-    cut = false;
-    assert.equal(await w.node.reader.verifyReceipt({ receipt, logicalAddress, artifact, expectedWriter: w.sellerKey.claim, artifactKind, signedProjection }), 'valid');
-    throw new Error('TEST seller lost after the authenticated readback');
+    if (artifactKind !== 'SettlementEvidence') return undefined;
+    const verdict = await w.node.reader.verifyReceipt({ receipt, logicalAddress, artifact, expectedWriter: w.sellerKey.claim, artifactKind, signedProjection });
+    verdicts.push(verdict);
+    return verdict;
   };
-  const cutAnswer = await p.claim(tx);
-  assert.equal(cutAnswer.delivery?.evidencePublication, 'held-readback-only', shown(cutAnswer));
-  assert.equal(cut, false, 'the cut came after the readback');
+  // The seller is lost as it saves the delivered answer: only that write of the job row fails.
+  const state = new DatabaseSync(join(w.dataDirectory, 'seller', 'seller-state.sqlite'));
+  try {
+    state.exec(`CREATE TRIGGER cut_delivered_save BEFORE UPDATE ON seller_jobs WHEN NEW.job='${p.jobId}' AND instr(NEW.value,'"stage":"delivered"')>0 BEGIN SELECT RAISE(ABORT,'TEST seller lost before it saved the delivered answer'); END`);
+    const cutAnswer = await p.claim(tx);
+    assert.deepEqual({ error: cutAnswer.error, causeCode: cutAnswer.causeCode }, { error: 'seller_unavailable', causeCode: 'status-5xx' }, shown(cutAnswer));
+    assert.ok(verdicts.length > 0 && verdicts.every((verdict) => verdict === 'valid'), `the readback was valid before the cut: ${shown(verdicts)}`);
+    state.exec('DROP TRIGGER cut_delivered_save');
+  } finally { state.close(); }
   await w.restart();
   const answers = [await p.claim(tx), await p.claim(tx)];
   assert.deepEqual(answers.map((answer) => answer.delivery?.status), ['delivered', 'delivered'], shown(answers));
   const [{ evidenceReceipt }] = answers.map((answer) => answer.delivery);
   assert.deepEqual(answers[1].delivery.evidenceReceipt, evidenceReceipt, 'the repeated readback answers the same receipt');
   assert.deepEqual(evidenceSends(w, p), { publishes: 1, creates: 1, resends: 0 }, 'no second CREATE');
+  assert.equal(w.node.submissionsOf(hash), 1, 'the node was sent that CREATE once');
   assert.equal(w.effects.deliverySubmit.length, 1, 'the Deliverable is sent once');
   const saved = await w.retainedSession(p.jobId);
   assert.deepEqual([saved.stage, saved.deliveryEvidenceWork.receipt], ['delivered', evidenceReceipt], 'the job settles delivered once, with that one receipt');
