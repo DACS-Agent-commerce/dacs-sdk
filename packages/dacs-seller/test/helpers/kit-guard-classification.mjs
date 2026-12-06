@@ -13,13 +13,13 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
   'src/cli/listing-publish.mjs': { effect: { runListingPublish: ['runListingPublish'] }, pure: ['assertTp1ListingTerms'] },
   // The opener builds the port (guarded at construction) and the publisher; every signature and send it makes runs in a pass of
   // the guarded effect boundary. Its returned members are classified in RETURNED_CLASSIFICATION.
-  'src/cli/listing-publish-effects.mjs': { effect: { openListingPublication: ['createSellerWalletSession'] }, pure: ['publicationRunning'] },
+  'src/cli/listing-publish-effects.mjs': { effect: { openListingPublication: ['createSellerWalletSession'] }, pure: ['earlyPublicationRunning'] },
   'src/cli/main.mjs': { effect: {}, pure: ['main', 'parseCliArguments'] },
   'src/cli/node-identity.mjs': { effect: {}, pure: ['deriveWalletIdentity', 'generateWalletMnemonic', 'validateMnemonic'] },
   // The retained Listing CREATE is sent only inside a pass of the guarded effect boundary, and the start's capability factory checks
   // the guard and builds the guarded port; the other pieces read or build values.
   'src/cli/seller-composition.mjs': { effect: { dispatchRetainedListingCreate: ['effectBoundary'], createSellerCapabilityFactory: ['createSellerCapabilityFactory', 'createSellerWalletSession'] },
-    pure: ['assertConfigMatchesListing', 'capabilityStep', 'listenerOptions', 'readListingCreateHistory', 'readPackagedListingEvidence',
+    pure: ['assertConfigMatchesListing', 'assertNoRetainedKitSignature', 'capabilityStep', 'listenerOptions', 'readListingCreateHistory', 'readPackagedListingEvidence',
       'readRetainedListingPins', 'sellerJournalMode', 'sellerListingRailResolution', 'sellerNodeConnection', 'sellerPublicationAuthority', 'sellerPublications',
       'sellerStageInputs', 'verifyPackagedListingEvidence'] },
   // The approvers only decide; a write they approve signs inside the guarded boundary.
@@ -149,7 +149,7 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
   'src/discovery-document.mjs': { effect: {}, pure: ['createDiscoveryPublisher'] },
   'src/host-connections.mjs': { effect: {}, pure: ['trackConnections'] },
   // The gate only refuses; the owned work and the phases track, wait and abort, and sign or send nothing.
-  'src/host-effect-gate.mjs': { effect: {}, pure: ['createHostEffectGate'] },
+  'src/host-effect-gate.mjs': { effect: {}, pure: ['createHostEffectGate', 'isHostClosed'] },
   'src/host-owned-work.mjs': { effect: {}, pure: ['createOwnedWork', 'isDeadlineMs', 'startDeadline', 'withinDeadline'] },
   'src/host-phases.mjs': { effect: {}, pure: ['createHostPhases'] },
   'src/host-startup-abort.mjs': { effect: {}, pure: ['watchStartupAbort'] },
