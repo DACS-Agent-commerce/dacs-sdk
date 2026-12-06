@@ -34,7 +34,9 @@ const unavailable = (cause) => Object.assign(new SellerTransportError('seller_en
  * - `signEnvelope({ request, delegation, session, retry })` signs `request` through `signWireEnvelope` under the proof
  *   `current` gives for it, with the job's session key (`handle.signDelegatedRequest` under `hostLease`), and resolves with
  *   `{ header, envelope }`, `envelope` being the decoded `{ payload, signature, delegation }`. `retry` names a request whose
- *   command row was already prepared.
+ *   command row was already prepared. The host's authority reader names the job's buyer only inside a bootstrap scope, so the
+ *   signature runs inside the one `delegation` opens: it opens only when the buyer's wallet signed `delegation` for this seller
+ *   and Listing and the job is not revoked, it grants no authority beyond reading the job's parties, and it ends with the signature.
  * Both reject with SellerTransportError `seller_endpoint_proof_unavailable` (503, message "The seller's endpoint proof is not
  * available.") when the document cannot be read within 10 seconds or the wire refuses it (the cause is the timeout or the wire's
  * error); `signEnvelope` also rejects with the wire's own refusal of the request and the handle's own refusal (`seller_stopped`,
