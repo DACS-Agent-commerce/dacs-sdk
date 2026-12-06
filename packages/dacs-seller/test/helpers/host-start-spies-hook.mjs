@@ -1,5 +1,5 @@
 // Module-customization hook behind importSpiedHost: the copy of src/host.mjs loaded with the spy query takes its ownership
-// controller, stages, state lock, durable syncs, discovery publisher, HTTP servers and connection tracker from host-start-spies.mjs, records its lease's
+// controller, stages, state lock, durable syncs, discovery publisher, HTTP servers, connection tracker and startup abort watcher from host-start-spies.mjs, records its lease's
 // signal, and lets a test make its artifact drain reject. Unshipped, like the guard hook.
 let spy = null;
 
@@ -20,7 +20,8 @@ const edits = (spyUrl) => [
   ["import { DURABLE_SYNC } from './devnet-demo/durable-file.mjs';",
     `import { DURABLE_SYNC, records as spiedRecords, faults as spiedFaults } from '${spyUrl}';`],
   ["import { acquireSellerStateLock } from './devnet-demo/seller-state-lock.mjs';", `import { acquireSellerStateLock } from '${spyUrl}';`],
-  ['const lease = phases.own(ownership);', 'const lease = phases.own(ownership); spiedRecords.signals.push(lease.signal); spiedRecords.hostLeases.push(lease);'],
+  ["import { watchStartupAbort } from './host-startup-abort.mjs';", `import { watchStartupAbort } from '${spyUrl}';`],
+  ['lease = phases.own(ownership);', 'lease = phases.own(ownership); spiedRecords.signals.push(lease.signal); spiedRecords.hostLeases.push(lease);'],
   ['drain: () => Promise.allSettled([...pending].map((entry) => entry.work)),',
     'drain: () => (spiedFaults.artifactDrain === null ? Promise.allSettled([...pending].map((entry) => entry.work)) : Promise.reject(spiedFaults.artifactDrain)),'],
 ];
