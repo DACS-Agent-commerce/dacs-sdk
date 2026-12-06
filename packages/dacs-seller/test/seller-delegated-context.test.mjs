@@ -230,8 +230,8 @@ test('a delegated request is signed only under the seller\'s own current endpoin
     await assert.rejects(signWith(delegate(w.delegation.payload, seller)), { code: 'peer_delegation_signature_invalid', status: 401 });
     assert.deepEqual([inside, w.calls.length], [[], calls], 'a delegation the buyer did not sign signs nothing');
     const otherListing = delegate({ ...w.delegation.payload, listingPin: otherListingOf(w.own).listings[0] });
-    await signWith(otherListing).catch(() => {});
-    assert.deepEqual(inside.filter((scope) => scope !== null), [], 'a delegation for another Listing opens none');
+    await assert.rejects(signWith(otherListing), { code: 'peer_delegation_mismatch' });
+    assert.deepEqual([inside, w.calls.length], [[], calls], 'a delegation for another Listing opens no scope and signs nothing');
     assert.equal(scopes.current(w.jobId), null);
   });
 
