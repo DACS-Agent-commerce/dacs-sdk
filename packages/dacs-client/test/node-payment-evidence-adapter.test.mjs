@@ -87,7 +87,6 @@ test("signed bytes that were never sent hold the signer for every other input, a
 
 test("every unsigned exit retires the reservation, keeps the floor and releases a bound authorization once; a different evidence address then signs at the same nonce", async t => {
   const w = await adapterWorld(t), input = evidenceInput(w);
-  let late;
   const unsignedExits = {
     'approval refusal': { arrange: () => w.approval.script.push('refuse'), code: 'user_rejected' },
     'approval throw': { arrange: () => w.approval.script.push('throw'), code: 'user_rejected', cause: /TEST-approval-failed/ },
@@ -98,8 +97,6 @@ test("every unsigned exit retires the reservation, keeps the floor and releases 
     'gate refusal': { arrange: () => {}, run: () => w.adapter.signCreate(input), code: 'effect_pass_required' },
     'signer failure': { arrange: () => w.nodeDemosPrototype.sign.mock.mockImplementationOnce(async () => { throw new Error('TEST-signer-failed'); }), cause: /TEST-signer-failed/ },
     'abort before the approval request is stored': { arrange: () => { const stop = new AbortController(); w.stop = stop; sdkMessage(w, 'getNetworkInfo', () => { stop.abort(new Error('TEST-abort')); }); }, cause: /TEST-abort/ },
-    'abort during the inner signature': { arrange: () => { const stop = new AbortController(); w.stop = stop;
-      w.nodeDemosPrototype.sign.mock.mockImplementationOnce(() => { stop.abort(new Error('TEST-deadline')); return new Promise(resolve => { late = resolve; }); }); }, cause: /TEST-deadline/ },
   };
   for (const [name, exit] of Object.entries(unsignedExits)) {
     w.node.intercept = null; w.stop = undefined;
@@ -116,11 +113,26 @@ test("every unsigned exit retires the reservation, keeps the floor and releases 
   }
   assert.equal(new Set(releasedIds(w)).size, releasedIds(w).length, 'every authorization is released once');
   w.node.intercept = null;
-  const other = await signIn(w, evidenceInput(w, 'b')), afterOther = await w.journal().entries();
+  const other = await signIn(w, evidenceInput(w, 'b'));
   assert.equal(other.nonce, FIRST_NONCE, 'a different evidence address signs at the same nonce');
-  late({ hash: 'a'.repeat(64), content: {}, signature: { type: 'ed25519', data: '0'.repeat(128) } }); await settle();
-  assert.deepEqual(await w.journal().entries(), afterOther, 'a signature that arrives after the abort changes no record');
-  assert.equal(w.signsInsideSign, 1); assertNothingSent(w);
+  assertNothingSent(w);
+});
+
+test("an abort during the inner signature keeps the reservation until that signature settles, and another address cannot take the nonce before then", async t => {
+  const w = await adapterWorld(t), input = evidenceInput(w), stop = new AbortController();
+  let late;
+  w.nodeDemosPrototype.sign.mock.mockImplementationOnce(() => { stop.abort(new Error('TEST-deadline')); return new Promise(resolve => { late = resolve; }); });
+  await assert.rejects(signIn(w, input, { signal: stop.signal }), error => /TEST-deadline/.test(error.message));
+  const kept = await recordOf(w);
+  assert.equal(kept.active.signed, null, 'the late signature is not bound');
+  assert.equal(kept.active.nonce, FIRST_NONCE);
+  await assert.rejects(signIn(w, evidenceInput(w, 'b')), { code: 'signer_lane_busy' });
+  assert.deepEqual(await recordOf(w), kept, 'the other address changes nothing while the signature is pending');
+  late({ hash: 'a'.repeat(64), content: {}, signature: { type: 'ed25519', data: '0'.repeat(128) } });
+  for (let turn = 0; turn < 10; turn += 1) await settle();
+  assert.equal((await recordOf(w)).active, null, 'the reservation retires once the signature settles');
+  assert.equal((await signIn(w, evidenceInput(w, 'b'))).nonce, FIRST_NONCE, 'the nonce is free after the late signature is dropped');
+  assertNothingSent(w);
 });
 
 test("the approval request is stored before prepare, the returned id before the inner signature, and the signed bytes before signCreate returns", async t => {
@@ -139,19 +151,20 @@ test("the approval request is stored before prepare, the returned id before the 
   assert.equal((await recordOf(w)).active.signed.projectionText, signed.signedTransaction, 'the signed bytes are stored');
 });
 
-test("an abort while prepare has not settled keeps the reservation as signer_reservation_uncertain; later calls write nothing, and after recovery at a restart the next call signs at the same nonce", async t => {
+test("an abort while prepare has not settled keeps the reservation until the ledger can be read; the next call then releases that approval and signs at the same nonce", async t => {
   const w = await adapterWorld(t), input = evidenceInput(w), stop = new AbortController();
   w.approval.script.push(() => { stop.abort(new Error('TEST-deadline')); return new Promise(() => {}); });
   await assert.rejects(signIn(w, input, { signal: stop.signal }), error => error.code === 'signer_reservation_uncertain' && /TEST-deadline/.test(error.cause?.message));
   const kept = await recordOf(w);
   assert.equal(kept.active.approvalIntent, w.approval.entries[0].requestText, 'the request text is kept'); assert.deepEqual(releasedIds(w), []);
+  w.approval.lookupDown = true;
   await assert.rejects(signIn(w, input), { code: 'signer_reservation_uncertain' });
   await assert.rejects(signIn(w, evidenceInput(w, 'b')), { code: 'signer_lane_busy' });
-  assert.deepEqual(await recordOf(w), kept, 'later calls write nothing'); assert.equal(w.approval.prepared.length, 1, 'and prepare nothing');
-  await w.restart();
-  assert.deepEqual(releasedIds(w), ['TEST-ledger-1'], 'recovery finds the late preparation by its exact text and releases it once');
+  assert.deepEqual(await recordOf(w), kept, 'an unreadable ledger writes nothing'); assert.equal(w.approval.prepared.length, 1, 'and prepare nothing');
+  w.approval.lookupDown = false;
   const signed = await signIn(w, input);
-  assert.equal(signed.nonce, FIRST_NONCE); assertNothingSent(w);
+  assert.equal(signed.nonce, FIRST_NONCE, 'the same nonce is signed once the approval can be released');
+  assert.deepEqual(releasedIds(w), ['TEST-ledger-1']); assertNothingSent(w);
 });
 
 test("a committed preparation whose answer was lost is released by its exact request; a lookup that cannot decide keeps the reservation until recovery", async t => {
@@ -163,11 +176,9 @@ test("a committed preparation whose answer was lost is released by its exact req
   await assert.rejects(signIn(w, input), { code: 'approval_lookup_refused' });
   assert.equal((await recordOf(w)).active.approvalIntent, w.approval.entries[1].requestText, 'the request text is kept');
   w.approval.lookupDown = false;
-  await assert.rejects(signIn(w, input), { code: 'signer_reservation_uncertain' });
-  assert.deepEqual(releasedIds(w), ['TEST-ledger-1'], 'nothing is released while the lookup could not decide');
-  await w.restart();
-  assert.deepEqual(releasedIds(w), ['TEST-ledger-1', 'TEST-ledger-2']);
-  assert.equal((await signIn(w, input)).nonce, FIRST_NONCE); assertNothingSent(w);
+  const signed = await signIn(w, input);
+  assert.equal(signed.nonce, FIRST_NONCE, 'a working lookup releases the stored request and signs at the same nonce');
+  assert.deepEqual(releasedIds(w), ['TEST-ledger-1', 'TEST-ledger-2']); assertNothingSent(w);
 });
 
 test("a wallet locked during the SDK's fee read inside the signature refuses locked, stores no bytes and releases the approval", async t => {
@@ -204,12 +215,11 @@ test("a failed store of the signed bytes returns nothing: a read-back that prove
   await assert.rejects(signIn(w, input), error => error.code === 'signer_reservation_uncertain' && /TEST-put-failed/.test(error.cause?.message));
   Object.assign(faults, { failPut: null, getDown: false });
   const kept = await recordOf(w);
-  assert.deepEqual([kept.active.approvalId, kept.active.signed], ['TEST-ledger-2', null], 'the undecided reservation is kept');
+  assert.deepEqual([kept.active.approvalId, kept.active.signed], ['TEST-ledger-2', null], 'the undecided reservation is kept until it can be read');
   assert.deepEqual(releasedIds(w), ['TEST-ledger-1'], 'nothing is released while the result is undecided');
-  await assert.rejects(signIn(w, input), { code: 'signer_reservation_uncertain' });
-  await w.restart();
-  assert.deepEqual(releasedIds(w), ['TEST-ledger-1', 'TEST-ledger-2']);
-  assert.equal((await signIn(w, input)).nonce, FIRST_NONCE); assertNothingSent(w);
+  const signed = await signIn(w, input);
+  assert.equal(signed.nonce, FIRST_NONCE, 'a working read-back releases the bound approval and signs at the same nonce');
+  assert.deepEqual(releasedIds(w), ['TEST-ledger-1', 'TEST-ledger-2']); assertNothingSent(w);
 });
 
 test("a fee, storage-edit or denomination change at a barrier inside the SDK's preparation refuses at the final content check before the inner signature; a pre-fork CREATE signs", async t => {
@@ -1195,6 +1205,41 @@ test("a 55 KB evidence executes and the next 55 KB evidence signs at the next no
   applyWithoutBroadcast(w, first);
   assert.equal((await w.adapter.readTransactionState(first)).state, 'applied');
   assert.equal((await signIn(w, big('b'))).nonce, first.nonce + 1);
+});
+
+test("broadcast reads the chain nonce again under the signer lock and refuses nonce_consumed when another transaction has used it", async t => {
+  const w = await replayWorld(t), signed = await signIn(w, evidenceInput(w));
+  w.node.nonce = signed.nonce;
+  await assert.rejects(broadcastIn(w, signed), { code: 'nonce_consumed' });
+  assert.equal(w.node.broadcasts.length, 0, 'nothing was sent');
+  assert.equal(w.node.confirms.length, 1, 'the confirmation already happened');
+  const active = (await recordOf(w)).active;
+  assert.equal(active.dispatch, null, 'dispatch has not started');
+  assert.equal(active.signed.txHash, signed.txHash, 'the bytes stay held');
+});
+
+test("after a broadcast the same input is signer_lane_busy, and a later read by hash still finds the attempt once the reservation has ended", async t => {
+  const w = await replayWorld(t), signed = await signIn(w, evidenceInput(w));
+  await broadcastIn(w, signed);
+  assert.equal((await recordOf(w)).active.dispatch, 'answered');
+  await assert.rejects(signIn(w, evidenceInput(w)), { code: 'signer_lane_busy' });
+  assert.equal((await w.adapter.readTransactionState(signed)).state, 'applied');
+  assert.equal((await recordOf(w)).active, null);
+  const attempt = (await w.journal().entries()).map(([, row]) => row).find(row => row?.format === 'dacs-signer-attempt/v1' && row.txHash === signed.txHash);
+  assert.equal(attempt.projectionText, signed.signedTransaction, 'the attempt still names the bytes after the reservation ends');
+});
+
+test("a replacement authorization prepared while the reservation ends is released and nothing is sent", async t => {
+  const w = await replayWorld(t), signed = await signIn(w, evidenceInput(w)), key = signerReservationKey(TP1_APPROVED_IDENTITY_RECORD, signerOf(w));
+  await w.approval.settle(w.approval.bindingOf('TEST-ledger-1'), 'released', 'TEST-operator-released');
+  w.approval.script.push(async () => {
+    const record = await recordOf(w);
+    await w.journal().put(key, { ...record, revision: record.revision + 1, floor: record.active.nonce + 1, active: null });
+  });
+  await assert.rejects(broadcastIn(w, signed), error => codes(error).includes('approval_required') && codes(error).includes('signer_reservation_stale'));
+  assert.equal(w.node.broadcasts.length, 0, 'nothing was sent');
+  assert.equal(await w.approval.open(w.approval.entries[0].requestText), null, 'no authorization is left open');
+  assert.ok(releasedIds(w).includes('TEST-ledger-2'), releasedIds(w).join(','));
 });
 
 test("broadcast checks the node's chain identity before confirmTx: a node now serving another chain gets no confirmation, the approval sees nothing and nothing is broadcast", async t => {
