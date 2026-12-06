@@ -81,9 +81,11 @@ const lockRecord = (fields) => `${JSON.stringify({ format: LOCK_FORMAT, host: ho
 test('status reports guard, KILL, lock holder and pending asks, while start runs and while it is stopped', { timeout: 120_000 }, async (t) => {
   const world = await startChildWorld(t), child = runStartChild(world);
   assert.ok(await child.host(), 'start listens');
+  // The ask ages are fixed against one pinned clock, however long the child takes to stop.
   const now = Date.now(), asks = join(world.dataDirectory, 'approvals', 'pending');
   writeFileSync(join(world.dataDirectory, 'KILL'), '');
   mkdirSync(asks, { recursive: true, mode: 0o700 });
+  t.mock.timers.enable({ apis: ['Date'], now });
   const ages = new Map([[askName(), 5], [askName(), 90]]);
   for (const [name, age] of ages) {
     writeFileSync(join(asks, name), '{}');
@@ -125,6 +127,7 @@ test('status opens every store read-only and creates no file, before init too', 
   mkdirSync(pendingAsks(dataDirectory), { recursive: true, mode: 0o700 });
   const ask = askName();
   writeFileSync(join(pendingAsks(dataDirectory), ask), '{}');
+  t.mock.timers.enable({ apis: ['Date'], now: Math.ceil(statSync(join(pendingAsks(dataDirectory), ask)).mtimeMs) });
   await suspend(dataDirectory, 'TEST-operation');
   const used = await readOnlyStatus(t, parent, dataDirectory);
   assert.equal(used.run.status, 0, used.run.stderr);
