@@ -55,10 +55,11 @@ const refusedProof = (promise, causeCode, leg) => assert.rejects(promise, (error
 /**
  * A wire world over a durable agent that committed job `jobId` against a Listing ending at `notAfter` (a week after NOW by default),
  * with a custody session for that job. `reads` counts the proof's discovery reads (`fault`, while set, answers in place of the seller's
- * own document; `first` keeps the first bytes read), `calls` records each `signDelegatedRequest` input and `signatures` counts those
+ * own document; `first` keeps the first bytes read; `served` reads the document the wire fixture signed for the Listing's endpoint,
+ * `buyerWire.document`, instead of one signed here), `calls` records each `signDelegatedRequest` input and `signatures` counts those
  * that signed. `proof()` builds a maker over the current wire; `restart()` reopens the agent and builds a new wire.
  */
-async function wireWorld(t, { notAfter } = {}) {
+async function wireWorld(t, { notAfter, served = false } = {}) {
   const retained = await wireContinuationFixture(t, { notAfter });
   const { listing } = retained, own = ownOf(listing), jobId = retained.agreement.jobId;
   const custody = await custodyWorld(t, { listingPin: own.listingPin });
@@ -67,12 +68,12 @@ async function wireWorld(t, { notAfter } = {}) {
   t.after(() => store.close());
   const agent = { listingPin: own.listingPin, transportAgreementOf: (id) => retained.agent().transportAgreementOf(id),
     continuationEvidenceOf: (id) => retained.agent().continuationEvidenceOf(id) };
-  const makeWire = () => wireRouteFixture(t, { agent, listing, buyer: { claim: buyer.claim, sign: buyer.signBytes }, seller: { claim: seller.claim, sign: seller.signBytes },
-    store, now, readCommitmentReceipt: retained.readCommitmentReceipt });
+  const makeWire = (options = {}) => wireRouteFixture(t, { agent, listing, buyer: { claim: buyer.claim, sign: buyer.signBytes }, seller: { claim: seller.claim, sign: seller.signBytes },
+    store, now, readCommitmentReceipt: retained.readCommitmentReceipt, ...options });
   const w = { retained, listing, own, jobId, custody, now, reads: { count: 0, fault: null, first: null }, calls: [], signatures: 0, ...await makeWire() };
   const readDiscovery = async () => {
     w.reads.count++;
-    const bytes = w.reads.fault === null ? await documentFor(w.wire, own) : await w.reads.fault();
+    const bytes = w.reads.fault !== null ? await w.reads.fault() : served ? w.buyerWire.document : await documentFor(w.wire, own);
     w.reads.first ??= bytes;
     return bytes;
   };
@@ -88,7 +89,7 @@ async function wireWorld(t, { notAfter } = {}) {
   const delegation = { payload, signature: buyer.signBytes(Buffer.from(DACS_SELLER_HTTP_DOMAINS.delegation + canonicalize(payload), 'utf8')).toString('base64url') };
   const agreementHash = contentHash(retained.agent().transportAgreementOf(jobId));
   return Object.assign(w, {
-    delegation, agreementHash, hostLease: custody.custody.hostLease, session: () => custody.custody.sessions.state(jobId),
+    wireWith: makeWire, delegation, agreementHash, hostLease: custody.custody.hostLease, session: () => custody.custody.sessions.state(jobId),
     proofOptions: () => ({ wire: w.wire, listing, publicEndpoint: own.publicEndpoint, readDiscovery, handle, hostLease: custody.custody.hostLease }),
     proof: () => createSellerEndpointProof(w.proofOptions()),
     restart: async () => { await retained.reopen(); Object.assign(w, await makeWire()); },
@@ -237,8 +238,8 @@ test('a delegated request is signed only under the seller\'s own current endpoin
     await assert.rejects(signWith(delegate(w.delegation.payload, seller)), { code: 'peer_delegation_signature_invalid', status: 401 });
     assert.deepEqual([inside, w.calls.length], [[], calls], 'a delegation the buyer did not sign signs nothing');
     const otherListing = delegate({ ...w.delegation.payload, listingPin: otherListingOf(w.own).listings[0] });
-    await signWith(otherListing).catch(() => {});
-    assert.deepEqual(inside.filter((scope) => scope !== null), [], 'a delegation for another Listing opens none');
+    await assert.rejects(signWith(otherListing), { code: 'peer_delegation_mismatch' });
+    assert.deepEqual([inside, w.calls.length], [[], calls], 'a delegation for another Listing opens no scope and signs nothing');
     assert.equal(scopes.current(w.jobId), null);
   });
 
@@ -341,8 +342,17 @@ test('a command whose scope or delegation names an endpoint is refused', async (
   refused(scoped, 400, 'bad_request', 'a scope with an endpoint');
   const delegation = { ...s.delegation, payload: { ...s.delegation.payload, endpoint: w.listing.seller.publicEndpoint } };
   const delegated = await send(w, commandOf({ ...s, delegation }, { requestId: 'TEST-endpoint-delegation' }));
-  // The capability gate compares the delegation with the one stored at bootstrap, so an added member is not that delegation.
-  refused(delegated, 409, 'seller_session_request_conflict', 'a delegation with an endpoint');
+  refused(delegated, 400, 'bad_request', 'a delegation with an endpoint');
+  assert.deepEqual([w.spy.reads, commandRows(w).length, w.spy.signer.length], [0, 0, 0]);
+  const withoutKey = Object.fromEntries(Object.entries(s.delegation.payload).filter(([name]) => name !== 'sessionPublicKey'));
+  const shapes = {
+    'a delegation member beyond payload and signature': { ...s.delegation, endpoint: w.listing.seller.publicEndpoint },
+    'a delegation with no signature': { payload: s.delegation.payload },
+    'a delegation whose signature is not a string': { ...s.delegation, signature: 7 },
+    'a delegation payload with a member missing': { ...s.delegation, payload: withoutKey },
+    'a delegation that is not a record': 'TEST delegation',
+  };
+  for (const [leg, shaped] of Object.entries(shapes)) refused(await send(w, commandOf({ ...s, delegation: shaped }, { requestId: 'TEST-shape' })), 400, 'bad_request', leg);
   assert.deepEqual([w.spy.reads, commandRows(w).length, w.spy.signer.length], [0, 0, 0]);
   withDatabase(w.path, (db) => db.prepare('UPDATE seller_delegated_capabilities SET endpoint = ?').run(OTHER_ENDPOINT));
   refused(await send(w, commandOf(s, { requestId: 'TEST-endpoint-capability' })), 403, 'session_scope_refused', 'a capability for another endpoint');
@@ -350,7 +360,7 @@ test('a command whose scope or delegation names an endpoint is refused', async (
 });
 
 test('a paid continuation keeps its endpoint proof after the Listing window ends, and a new order does not', async (t) => {
-  const w = await wireWorld(t, { notAfter: NOW + 120_000 });
+  const w = await wireWorld(t, { notAfter: NOW + 120_000, served: true });
   assert.equal(w.listing.validity.notAfter, NOW + 120_000);
   const otherJob = jobOf(9), newOrder = w.call(PROPOSALS, { jobId: otherJob, agreementHash: sha256Hex('TEST other agreement') });
   let maker = w.proof();
@@ -363,6 +373,7 @@ test('a paid continuation keeps its endpoint proof after the Listing window ends
   await maker.current(w.call(PAYMENTS));
   await maker.current(w.call(PAYMENTS));
   assert.equal(w.reads.count, 1);
+  assert.equal(w.reads.first, w.buyerWire.document, 'the proof was read from the document the wire fixture signed');
   const keptProof = await verifiedDocument(w.reads.first);
   // Past the window, inside the kept proof's lifetime and margin.
   w.custody.clock.time = NOW + 150_000;
@@ -385,13 +396,21 @@ test('a paid continuation keeps its endpoint proof after the Listing window ends
   // One clean restart: a reopened agent, a new wire and a new maker with nothing kept.
   await w.restart();
   maker = w.proof();
-  await verifiedDocument(await documentFor(w.wire, w.own));
+  await verifiedDocument(w.buyerWire.document);
   assert.equal(await readsOf(() => maker.current(w.call(PAYMENTS))), 1);
+  assert.equal(w.reads.first === w.buyerWire.document, false, 'the new wire serves its own document');
   await refusedProof(maker.current(newOrder), 'listing_unsupported', 'a new order after the restart');
   await opened(w, (await createdSign(w, PAYMENTS, { maker })).header);
   assert.deepEqual([w.calls.length, w.signatures], [2, 2]);
   // A payment for a job whose agent retains no commitment gets the wire's own refusal, not a proof.
   await refusedProof(maker.current(w.call(PAYMENTS, { jobId: otherJob })), 'continuation_commitment_invalid', 'a payment with no retained commitment');
+});
+
+test('the wire fixture signs the seller\'s discovery document for the endpoint it is given, the Listing\'s own by default', async (t) => {
+  const w = await wireWorld(t);
+  assert.equal(w.buyerWire.endpointProof.payload.publicEndpoint, w.own.publicEndpoint);
+  const other = await w.wireWith({ publicEndpoint: OTHER_ENDPOINT });
+  assert.equal(other.buyerWire.endpointProof.payload.publicEndpoint, OTHER_ENDPOINT);
 });
 
 // The job's context admission record and every capability row, read through a separate connection.
