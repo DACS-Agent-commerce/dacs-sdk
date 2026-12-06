@@ -88,6 +88,7 @@ export const WEIGHTS = {
     "cli-approvals-command.test.mjs": 0.7,
     "cli-approvals-host.test.mjs": 41.9,
     "cli-approvals.test.mjs": 3.9,
+    "cli-backup-allowlist.test.mjs": 0.5,
     "cli-config-producers.test.mjs": 1.1,
     "cli-config.test.mjs": 1.2,
     "cli-init.test.mjs": 4.1,
