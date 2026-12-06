@@ -1,0 +1,137 @@
+// Test worlds for the seller's delegated session key custody: an isolated custody over a real state lock and transport store, a
+// real host whose custody the test captures through a source rewrite of host.mjs, a counter of random draws, and the buyer-side
+// check that a delegated signature opens as the wire opens a request.
+import crypto from 'node:crypto';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import Database from 'better-sqlite3';
+import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
+import { DACS_SELLER_HTTP_DOMAINS, TP1_APPROVED_IDENTITY_RECORD, bindTp1Profile, openWireEnvelope, wireEnvelopeSigningBytes } from '@kynesyslabs/dacs/wire';
+import { openDelegatedCustody } from '../../src/dacs/seller-delegated-keys.mjs';
+import { acquireSellerStateLock } from '../../src/devnet-demo/seller-state-lock.mjs';
+import { KIT_TP1_VET_MODE } from '../../src/host.mjs';
+import { createSellerTransportStore } from './bound-transport-store.mjs';
+import { commitmentFixture, paymentEvidenceFor, withoutPaymentEvidence } from './commitment-fixture.mjs';
+import { hostAuthority } from './kit-wallet-session.mjs';
+import { proxyListener } from './listener-host.mjs';
+import { privateModule } from './private-module.mjs';
+import { NOW, buyer, seller } from './protocol-fixture.mjs';
+import { FIXTURE_PROFILE, TEST_CONNECTION, authorityReader } from './wire-authority-fixture.mjs';
+import { FIXTURE_ENDPOINT } from './wire-buyer.mjs';
+
+export { NOW, buyer, seller };
+export const KEY = Buffer.alloc(32, 0x5a);
+export const OTHER_KEY = Buffer.alloc(32, 0x33);
+export const PIN = Object.freeze({ listingId: 'TEST-delegated-listing', version: 1, contentHash: sha256Hex('TEST delegated listing') });
+export const LIFETIME_MS = 600000;
+const CROCKFORD = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
+/** The `n`th canonical test job ID, in ascending order. */
+export const jobOf = (n) => `01J8N4YV7YVYQ4DB7M8T4C${[3, 2, 1, 0].map((shift) => CROCKFORD[(n >> (shift * 5)) & 31]).join('')}`;
+export const privateDirectory = (t) => {
+  const directory = realpathSync(mkdtempSync(join(tmpdir(), 'TEST-delegated-')));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  return directory;
+};
+export const transportPath = (dataDirectory) => join(dataDirectory, 'transport', 'transport.sqlite');
+/** Every key row, read through a separate connection. */
+export const keyRows = (path) => withDatabase(path, (db) => db.prepare('SELECT * FROM seller_delegated_keys ORDER BY jobId').all());
+/** Every report row, read through a separate connection. */
+export const reportRows = (path) => withDatabase(path, (db) => db.prepare('SELECT * FROM seller_delegated_retirement_reports ORDER BY jobId').all());
+export function withDatabase(path, work) {
+  const db = new Database(path);
+  try { return work(db); } finally { db.close(); }
+}
+export const fileBytes = (path) => readFileSync(path);
+
+/** A wire request for `scope` (`jobId`, `buyer`, `seller`, `listingPin`), expiring at `expiresAt`, with `change` applied. */
+export const requestFor = ({ jobId, buyer: buyerClaim = buyer.claim, seller: sellerClaim = seller.claim, listingPin = PIN }, expiresAt, change = {}) => ({
+  version: '1', kind: 'request', method: 'POST', path: '/dacs/v1/agreements/proposals', bodyHash: sha256Hex('{}'), jobId, buyer: buyerClaim, seller: sellerClaim,
+  listingPin, agreementHash: sha256Hex('TEST agreement'), nonce: Buffer.from('TEST-delegated-nonce-0001').toString('base64url'), expiresAt, profile: FIXTURE_PROFILE, ...change });
+
+/** A WireSigner for one request through the handle: it refuses any bytes but that request's signing bytes. */
+export const wireSignerFor = (internals, input) => ({ claim: internals.readSession(input.jobId).claim, sign(bytes) {
+  if (!Buffer.from(bytes).equals(wireEnvelopeSigningBytes(input.request))) throw new Error('TEST the delegated signer signs only its own request');
+  return internals.signDelegatedRequest(input).signature;
+} });
+
+/** Opens `request` signed with `signature` as the wire does, under a buyer delegation naming the session `claim`; rejects otherwise. */
+export async function openDelegatedRequest({ request, claim, signature }) {
+  const binding = await bindTp1Profile({ record: TP1_APPROVED_IDENTITY_RECORD, local: TEST_CONNECTION, readAuthority: authorityReader() });
+  const payload = { version: '1', kind: 'seller-session-delegation', buyer: request.buyer, seller: request.seller, sessionPublicKey: claim.split(':').at(-1),
+    listingPin: request.listingPin, jobId: request.jobId, notBefore: request.expiresAt - LIFETIME_MS, expiresAt: request.expiresAt, profile: FIXTURE_PROFILE };
+  const delegation = { payload, signature: buyer.signBytes(Buffer.from(DACS_SELLER_HTTP_DOMAINS.delegation + canonicalize(payload))).toString('base64url') };
+  const header = Buffer.from(canonicalize({ payload: request, signature, delegation })).toString('base64url');
+  return openWireEnvelope(header, 'request', { binding, local: TEST_CONNECTION, purchaseProfile: FIXTURE_PROFILE });
+}
+
+/**
+ * Records the first argument of each `crypto[name]` call made inside `during(work)`, a synchronous window, in `calls` (the size,
+ * for `randomBytes`). The builtin and its ESM export are restored after the test.
+ */
+export function builtinCalls(t, name) {
+  const original = crypto[name], calls = [];
+  let counting = false;
+  crypto[name] = (...args) => { if (counting) calls.push(args[0]); return original(...args); };
+  syncBuiltinESMExports();
+  t.after(() => { crypto[name] = original; syncBuiltinESMExports(); });
+  return { during(work) { calls.length = 0; counting = true; try { return work(); } finally { counting = false; } }, calls };
+}
+
+/**
+ * The custody the host opens, alone: a real state lock and a store with the key tables over `dataDirectory`, the protocol fixture's
+ * seller and PIN, and a clock the test moves. `close()` closes the host side (store, then lock); `stop(value)` sets the stop check.
+ */
+export async function custodyWorld(t, { key = KEY, dataDirectory = privateDirectory(t) } = {}) {
+  const clock = { time: NOW }, flags = { closing: false, stopped: false };
+  const lock = await acquireSellerStateLock(dataDirectory);
+  mkdirSync(join(dataDirectory, 'transport'), { recursive: true, mode: 0o700 });
+  const path = transportPath(dataDirectory);
+  const store = createSellerTransportStore({ path, now: () => clock.time, delegatedKeys: true });
+  const custody = openDelegatedCustody({ store, lockHeld: lock.held, stopped: () => flags.stopped, closing: () => flags.closing, now: () => clock.time,
+    encryptionKey: Uint8Array.from(key), seller: seller.claim, listingPin: PIN });
+  const close = () => { if (flags.closing) return; flags.closing = true; store.close(); lock.release(); };
+  t.after(close);
+  return { dataDirectory, path, store, lock, custody, clock, close, stop: (value) => { flags.stopped = value; } };
+}
+
+const SEAMS = Symbol.for('TEST-host-seams');
+// The host source with its custody passed through `testCapture` and its periodic admission sweep behind `testSweepBarrier`, both
+// read from a global the fixture sets, so one rewritten module serves every test.
+const seamedHost = (source) => {
+  const replaced = source.replace('openDelegatedCustody(custodyOptions)', 'testCapture(openDelegatedCustody(custodyOptions))')
+    .replace('admission.sweep({ startup: false })', 'testSweepBarrier(() => admission.sweep({ startup: false }))');
+  if (!replaced.includes('testCapture(') || !replaced.includes('testSweepBarrier(')) throw new Error('TEST the host seams no longer match host.mjs');
+  return `const testCapture = (custody) => globalThis[Symbol.for('TEST-host-seams')].testCapture(custody);
+const testSweepBarrier = (run) => globalThis[Symbol.for('TEST-host-seams')].testSweepBarrier(run);\n${replaced}`;
+};
+
+/**
+ * A real host over a private data directory, started through the commitment fixture's capabilities with a clock the test moves.
+ * `start({ key, delegatedSessions, ...capabilityChanges })` starts it with `{ encryptionKey: <a fresh copy of key> }` unless
+ * `delegatedSessions` is given. `captured` holds each started custody's `{ internals, hostLease }`; `holdSweep()` makes the next
+ * periodic admission sweep wait until the returned release is called, and `heldSweeps()` counts the sweeps that waited.
+ */
+export async function delegatedHostWorld(t) {
+  const f = await commitmentFixture(t, { vetMode: KIT_TP1_VET_MODE, publicEndpoint: FIXTURE_ENDPOINT });
+  // The agent's own options, which the host fixes or builds itself, are not host capabilities.
+  const agentOnly = ['durableDirectory', 'commitOnSignature', 'nativeArtifactAnchor', 'vetMode', 'challengeLedger'];
+  const config = Object.fromEntries(Object.keys(f.config).filter((key) => !agentOnly.includes(key)).map((key) => [key, f.config[key]]));
+  const dataDirectory = privateDirectory(t), clock = { time: NOW }, captured = [];
+  let barrier = null, heldSweeps = 0;
+  globalThis[SEAMS] = { testCapture: (custody) => { captured.push({ internals: custody.internals, hostLease: custody.hostLease }); return custody; },
+    testSweepBarrier: (run) => { if (barrier === null) return run(); heldSweeps++; return barrier.then(run); } };
+  t.after(() => { delete globalThis[SEAMS]; });
+  const api = await privateModule(new URL('../../src/host.mjs', import.meta.url), [], seamedHost);
+  const options = { ...withoutPaymentEvidence(config), artifactAnchor: f.config.nativeArtifactAnchor, listener: proxyListener(), now: () => clock.time };
+  const hosts = [];
+  t.after(async () => { for (const host of hosts) await host.close().catch(() => {}); });
+  const start = async ({ key = KEY, delegatedSessions = { encryptionKey: Uint8Array.from(key) }, ...changes } = {}) => {
+    const host = await api.startSellerHost({ dataDirectory, delegatedSessions, buildCapabilities: async (lease) => ({ ...options, ...paymentEvidenceFor(lease), ...hostAuthority(), ...changes }) });
+    hosts.push(host);
+    return host;
+  };
+  const holdSweep = () => { let release; barrier = new Promise((resolve) => { release = resolve; }); return () => { barrier = null; release(); }; };
+  return { start, startSellerHost: api.startSellerHost, dataDirectory, path: transportPath(dataDirectory), clock, captured, holdSweep, heldSweeps: () => heldSweeps, options };
+}

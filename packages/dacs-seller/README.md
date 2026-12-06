@@ -1965,6 +1965,27 @@ document it serves at `/.well-known/dacs-seller.json`, each read answer and each
 answer is signed with `sign` inside a short pass of the host's effect boundary, so it waits behind
 any pass that holds the boundary's fence, for up to 10 seconds (`tp1_fence_timeout`).
 
+### Delegated session keys
+
+A buyer's wallet can delegate a purchase's requests to a session key that the seller host keeps. Start the host with
+`delegatedSessions: { encryptionKey }`, beside `dataDirectory` and `buildCapabilities`. The key is a `Uint8Array` of exactly
+32 bytes that you generate and keep; there is no default. Any other value is refused with a TypeError of code
+`seller_session_key_invalid` before the state lock. The host works on its own copy and zero-fills it when it closes or fails to start.
+
+The started host then has `sessions`:
+
+- `begin({ jobId, buyer, listingPin, expiresAt })` makes one Ed25519 key for the job and returns only `{ claim }`. The same
+  call again returns the same claim. A different buyer or expiry for the job is refused `seller_session_request_conflict`, and
+  a key past its expiry `seller_session_expired`. A key that does not open under the current encryption key is refused
+  `seller_session_row_invalid` and is never replaced.
+- `state(jobId)` returns the key's claim, scope, expiry and status, or `null`. It never decrypts the key.
+- `sweep()` and `reports(cursor?)`: the host keeps every key. It has no authenticated proof yet that a purchase is over, so the
+  sweep records `seller_session_retirement_proof_unavailable` for each key, or `seller_session_retirement_failed` for one that
+  does not open. It runs at startup and after each periodic sweep. `reports` pages these records, 100 at a time.
+
+The keys are sealed with AES-256-GCM in the host's private transport store. Restart with the same encryption key to keep using
+them. Under `KILL` `state` and `reports` still answer while `begin`, `sweep` and signing refuse `seller_stopped`.
+
 To run a seller, use the `dacs-seller` command line as "Install a testnet seller"
 describes. To import the kit's modules from a checkout, build the core from the
 same checkout first.
