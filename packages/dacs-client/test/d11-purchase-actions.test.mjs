@@ -13,10 +13,10 @@ import { createOperationStore } from './helpers/purchase-integrity-operations.mj
 // actions only read, record observations or reach protocol steps through the
 // held protocol recheck.
 const SERVICE_HELD = ['prepare', 'issueApprovalChallenge', 'approve', 'prepareHandoff', 'nativePaymentLane',
-  'agreementBeginRequest', 'agreementBeginAccept', 'agreementIdentity', 'agreementDelegation', 'agreementIdentityAccept', 'sessionRenewal', 'sessionRenewalAccept', 'agreementPlan',
+  'agreementBeginRequest', 'agreementBeginAccept', 'agreementIdentity', 'agreementDelegation', 'agreementIdentityAccept', 'agreementContextAccept', 'sessionRenewal', 'sessionRenewalAccept', 'agreementPlan',
   'agreementSubmit', 'completionRequest', 'completionCountersign'];
 const SERVICE_OPEN = ['status', 'reportWalletResult', 'verifyDeal', 'cancel', 'portalOperation', 'portalEvidence', 'planRunning', 'protocolRecheck', 'nativePaymentLaneRead', 'verifyDealPassive'];
-const PROTOCOL_HELD = ['prepareTerms', 'sessionBeginRequest', 'sessionBeginAccept', 'identityRequest', 'sessionIdentityAccept', 'sessionRenewal', 'sessionRenewalAccept', 'planRequest', 'signRequest', 'submitAgreement',
+const PROTOCOL_HELD = ['prepareTerms', 'sessionBeginRequest', 'sessionBeginAccept', 'identityRequest', 'sessionIdentityAccept', 'sessionContextAccept', 'sessionRenewal', 'sessionRenewalAccept', 'planRequest', 'signRequest', 'submitAgreement',
   'recheckCommitment', 'recheck', 'withNativePaymentLane', 'readNativePaymentLane'];
 const PROTOCOL_COMPLETION_HELD = ['checkDelivery', 'countersignRequest', 'countersign'];
 const TABLES = ['operations', 'operation_events', 'challenges', 'approvals', 'write_coordinates', 'wallet_nonce_consumptions'];
@@ -99,7 +99,7 @@ for (const mode of [undefined, OFFLINE_AGREEMENT_MODE]) {
     assert.equal(w.db.prepare('SELECT count(*) n FROM operations').get().n, 0);
   });
 }
-for (const method of ['nativePaymentLane', 'agreementBeginRequest', 'agreementBeginAccept', 'agreementIdentity', 'agreementDelegation', 'agreementIdentityAccept', 'agreementPlan', 'agreementSubmit', 'completionRequest', 'completionCountersign']) {
+for (const method of ['nativePaymentLane', 'agreementBeginRequest', 'agreementBeginAccept', 'agreementIdentity', 'agreementDelegation', 'agreementIdentityAccept', 'agreementContextAccept', 'agreementPlan', 'agreementSubmit', 'completionRequest', 'completionCountersign']) {
   test(`${method} refuses before state, network and protocol calls`, async t => {
     const w = world(t);
     await assert.rejects(async () => w.service[method]({}), { code: 'profile_not_admitted' });
