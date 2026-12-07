@@ -1773,8 +1773,11 @@ publish with a new `listingId`. Detail `retained-signature` is a presentation or
 Listing signature that was held back after it was made while a CREATE is already
 stored, one that no longer matches its stored step, or a signature record that
 cannot be read: the outcome is unknown, so do not publish again; read the Listing
-back first. Until a release carries the reviewed rail and deployment
-records, publishing a new Listing refuses `listing_evidence_unavailable`.
+back first. A new Listing is published with the testnet records the
+package carries in `vectors/testnet-records/`: the DEM rail record signed by the testnet
+steward and the deployment record. Each must match its digest file and the release's pins.
+Once the deployment record is more than 30 days old, publishing a new Listing refuses
+`deployment_unqualified` until a release carries a newer record.
 
 ### Seller key custody
 

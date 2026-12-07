@@ -47,8 +47,8 @@ const EVIDENCE_FILE_MAX_BYTES = 4 * 1024 * 1024;
 const DEPLOYMENT_EVIDENCE_MAX_AGE_MS = 2_592_000_000;
 // Reviewed release data: the SHA-256 hex of the packaged rail record and the steward's raw Ed25519 key (base64url). Until a
 // reviewed release sets both, the packaged loader refuses listing_evidence_unavailable.
-const PINNED_RAIL_SHA256 = null;
-const PINNED_STEWARD_PUBLIC_KEY = null;
+export const PINNED_RAIL_SHA256 = '952fc8ea90c84bf9625d452fd975d70706605f5158a7c6c7e7cc0c677e898d0b';
+export const PINNED_STEWARD_PUBLIC_KEY = 's5RhP_Jo0RSPfVHbqwYmSiBELbCF_iqqAU6AMbF_B5M';
 const OS_DECIMAL = /^(?:0|[1-9][0-9]*)$/;
 const OS_PER_DEM = 1_000_000_000n;
 const RETAINED_CREATE_ACTION = 'retained DACS storage anchor CREATE';

@@ -626,7 +626,7 @@ test('every listing publish refusal reaches stderr with its own code; readback r
 
   const partial = await publishWorld(t);
   await publishListingStage(partial.dataDirectory, LISTING_ID, 1, partial.built.intent);
-  await refusedWith(partial, { code: 'listing_evidence_unavailable' });
+  await refusedWith(partial, { code: 'listing_evidence_unavailable' }, { commands: { 'listing publish': { run: runListingPublish, effect: true } } });
 
   const beside = await publishWorld(t);
   await publishListingStage(beside.dataDirectory, LISTING_ID, 1, beside.built.intent);
