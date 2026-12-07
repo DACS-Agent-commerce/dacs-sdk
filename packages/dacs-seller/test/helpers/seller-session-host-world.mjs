@@ -588,6 +588,8 @@ function withSessionHook(capabilities, hook) {
  *   its removal; `driver`: the buyer's `{ http, wire, state(jobId) }`; `renewBuyer()`: starts the buyer again with a fresh
  *   discovery proof (earlier jobs' driven state is not kept); `url` (the host's own origin) and `listing` (its signed Listing), for a
  *   buyer that reaches the host by itself; `close()`: what `t.after` does, once;
+ * - `withdrawBuyer(withdrawn = true)`: the buyer lookup answers no retained buyer for any job while `withdrawn`, so the anchor's
+ *   buyer admission refuses (buyer_access_closed);
  * - `replaceJobOwner(jobId)`, `replaceSignedJobRevision(jobId, lane)` and `replaceK1Revision(jobId)`: test-only moves of the state a
  *   real caller's CREATE check reads, each one statement on its own second connection, made while that CREATE is held. The first
  *   replaces the owner of the job's seller-state lock row and resolves undefined. The second re-signs the job's `seller_jobs` row
@@ -642,7 +644,8 @@ export async function createSellerSessionHostWorld(t, { now = () => T0, node = r
   replies = replyChain(node);
   replies.add(payments.answer);
   const participantImplementations = enrollment([buyer.claim]);
-  const buyerAccess = createOperatorBuyerAccess({ openBuyerAccess: false, custodyBuyer: buyer.claim, buyerForJob: () => buyer.address });
+  let buyerWithdrawn = false;
+  const buyerAccess = createOperatorBuyerAccess({ openBuyerAccess: false, custodyBuyer: buyer.claim, buyerForJob: () => (buyerWithdrawn ? null : buyer.address) });
   const chosen = approval?.(dataDirectory) ?? { approve: sellerApproval(), approvalMode: 'policy' };
   const portNow = now();
   const options = await portOptions(node, async () => keyRecordBytes(), { approve: publishTrace.approval(chosen.approve), approvalMode: chosen.approvalMode, clock: movingPortClock ? { now } : { now: () => portNow }, readDeploymentEvidence,
@@ -704,5 +707,5 @@ export async function createSellerSessionHostWorld(t, { now = () => T0, node = r
     get driver() { return driver.buyer; }, renewBuyer: async () => { driver = await jobDriver(driverInputs); }, url: host.url, listing,
     replaceJobOwner: async (jobId) => { replaceJobOwner(dataDirectory, jobId); },
     replaceSignedJobRevision: async (jobId, lane) => replaceSignedJobRevision({ dataDirectory, seller: signer.claim, integritySigner: integrityRoleOf(effectRole) }, jobId, lane),
-    replaceK1Revision: async (jobId) => replaceK1Revision(dataDirectory, jobId) };
+    replaceK1Revision: async (jobId) => replaceK1Revision(dataDirectory, jobId), withdrawBuyer: (withdrawn = true) => { buyerWithdrawn = withdrawn; } };
 }
