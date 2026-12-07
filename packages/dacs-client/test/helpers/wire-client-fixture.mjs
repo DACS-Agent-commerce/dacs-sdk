@@ -100,6 +100,18 @@ export const request = (w, path = wire.DACS_SELLER_HTTP_PATHS.state) => {
   const body = BOOTSTRAP_PATHS.has(path) ? { scope: { jobId: JOB } } : { transportIdentity: { jobId: JOB } };
   return w.auth.request(path, body, JSON.stringify(body));
 };
+/**
+ * A new purchase at its Start over the real protocol service, whose chain Listing is `fixtureListing(w.seller, listing)`: `start()`
+ * asks for the delegation message, and `accept(message)` has the buyer sign it and runs the delegation step, whose challenge
+ * request `w`'s seller answers. `posts` are the seller POSTs received (the discovery reads are `p.discovery.reads`).
+ */
+export async function startWorld(t, { listing = {} } = {}) {
+  const w = await world(t), posts = [], answer = challengeSeller(w);
+  const p = await purchase(t, w, { signedListing: fixtureListing(w.seller, { now: T0, ...listing }), seller: async (url, init) => { posts.push(init); return answer(url, init); } });
+  return { w, p, posts,
+    start: (operation = p.get()) => p.service.identityRequest(operation, w.buyer.address),
+    accept: (message, operation = p.get()) => p.service.agreementDelegation(operation, w.buyer.sign(Buffer.from(message, 'utf8')).toString('base64url')) };
+}
 // seller: answers the service's seller requests as `seller(url, init)` (default: no seller is reachable).
 export async function purchase(t, w, { policy = () => ({ expiresAt: T0 + 1800000 }), declaration, protocolPatch = {}, status = 'agreement_pending', paid = false, signedListing, configureTerms = () => {}, seller = unreachableSeller, sessionSignerFor = () => w.options.sessionSigner } = {}) {
   const { createSourceDemoSellerTransport } = await import('../../src/dacs/source-demo-seller-transport.mjs');
@@ -184,7 +196,9 @@ export async function purchase(t, w, { policy = () => ({ expiresAt: T0 + 1800000
   });
   db.prepare('INSERT INTO accounts (id,auth_issuer,auth_subject,created_at) VALUES (?,?,?,?)').run('TEST-buyer', 'TEST', 'TEST-buyer', new Date(T0).toISOString());
   configureTerms(terms, listing);
-  const discovery = answerDiscovery(t, { binding: w.binding, local: w.local, signer: w.seller, listingPin: terms.listing, publicEndpoint: listing.seller.publicEndpoint, now: () => w.state.time });
+  // `w.state.discoveryReady`, `discoveryAge` (how long ago each answer was issued) and `discoveryGate(request)` steer the seller's discovery answers.
+  const discovery = answerDiscovery(t, { binding: w.binding, local: w.local, signer: w.seller, listingPin: terms.listing, publicEndpoint: listing.seller.publicEndpoint,
+    now: () => w.state.time - (w.state.discoveryAge ?? 0), ready: () => w.state.discoveryReady ?? true, gate: async (request) => w.state.discoveryGate?.(request) });
   const op = ops.createIdempotent({
     accountId: 'TEST-buyer', kind: 'purchase', idempotencyKey: 'TEST-wire', request: {}, status, terms, termsHash: contentHash(terms), state: { protocol: { stage: 'identity', listing, ...protocolPatch } }, expiresAt: new Date(T0 + 3600000).toISOString()
   }).operation;

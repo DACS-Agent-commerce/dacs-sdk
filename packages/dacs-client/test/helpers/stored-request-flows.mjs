@@ -14,12 +14,14 @@ const { createProtocolPurchases } = await import('../../src/dacs/protocol-purcha
 const FLOW_PATHS = { agreement: PATHS.proposals, commit: PATHS.commitments, signature: PATHS.commitmentSignature, payment: PATHS.payments, replay: PATHS.commitments };
 
 /**
- * Runs one of the five seller flows through the real protocol service: `sellerFor`, the request records, wire
+ * Runs one of the five seller flows, or `route`, through the real protocol service: `sellerFor`, the request records, wire
  * verification, SQLite saves and the note reducers. The coordinator and the authenticated source readbacks are
  * supplied at their existing seams. `configOverrides` adds to or replaces the protocol config; it may be an async function of
  * the stored world that returns them. `factoryOptions` adds to or replaces the protocol factory's options: `stopped`, and the
  * per-write fee ceiling (50 DEM) and fee-reading chain (a 1 OS fee) it is given by default. `termsPatch` adds members to the
  * purchase's saved terms, such as the `network` a prepared purchase saves.
+ * `route` keeps the purchase uncommitted (no retained commitment) and submits its Agreement, whose exchange `beforeRun` sets on the
+ * state: it receives the service's own seller client. `rebuild()` builds the same service again, as after a clean restart.
  */
 export async function sellerFlow(t, kind, beforeRun = () => {}, configOverrides = {}, factoryOptions = {}, termsPatch = {}) {
   const s = await storedWorld(t, { paid: true, configureTerms(terms, listing) {
@@ -43,7 +45,7 @@ async function run(s, kind, beforeRun, configOverrides, factoryOptions) {
   const payload = { ...w.delegation.payload, expiresAt: made.agreement.terms.deadline };
   const delegation = { payload, signature: w.buyer.sign(await sellerSessionDelegationSigningBytes(payload, w.binding, w.local)).toString('base64url') };
   s.patch({ planned: { plan: { agreementHash: made.agreementHash }, draft: made.agreement, anchorAddress: address },
-    agreement, sessionDelegation: delegation, signatures: { agreement: 'TEST-retained-contribution' }, commitment: made.summaryWithBytes,
+    agreement, sessionDelegation: delegation, signatures: { agreement: 'TEST-retained-contribution' }, ...(kind === 'route' ? {} : { commitment: made.summaryWithBytes }),
     paymentEvidence: null });
   const state = globalThis[Symbol.for('TEST-stored-request-flows')] = {
     signature: null,
@@ -69,9 +71,10 @@ async function run(s, kind, beforeRun, configOverrides, factoryOptions) {
       return { disposition: 'indeterminate', stage: 'agreement-anchor', reason: 'TEST-retained' };
     };
   }
-  const service = createProtocolPurchases({ db: p.db, ops: p.ops, dacsProtocol: config, admission: w.admission,
+  const rebuild = () => createProtocolPurchases({ db: p.db, ops: p.ops, dacsProtocol: config, admission: w.admission,
     coordinates: { unresolvedForSender: () => [] }, buyerAccess: { assertWallet() {} }, store: createSqlitePurchaseStore(), now: () => w.state.time,
     feeCeilingOs: '50000000000', chain: { getTransactionFees: async () => 1n }, ...FIXTURE_RECEIPT_LIMITS, ...p.factory, ...factoryOptions });
+  const service = rebuild();
   await beforeRun(s, state, service);
   let result;
   if (kind === 'payment') {
@@ -83,5 +86,5 @@ async function run(s, kind, beforeRun, configOverrides, factoryOptions) {
     await service.recheckCommitment(p.get());
     result = p.get();
   } else result = await service.submitAgreement(p.get());
-  return { s, result, path: FLOW_PATHS[kind], service, commitmentAddress: finalityCommitmentAddress(jobId) };
+  return { s, result, path: FLOW_PATHS[kind], service, rebuild, commitmentAddress: finalityCommitmentAddress(jobId) };
 }
