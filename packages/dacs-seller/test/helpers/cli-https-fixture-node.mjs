@@ -223,15 +223,15 @@ export async function startHttpsCliFixtureNode({ directory, stateFile, genesisHa
   };
   const knownBlock = (number) => Number.isSafeInteger(number) && number >= 1 && number <= Math.max(1, node.applied.size);
   // Applies a held transaction in the next block without touching the account nonce the scripted node answers. On a purchase node
-  // the ledger's lane rule holds: a transaction that is not its signer's next is refused and nothing is held, and its block is the one
-  // that ledger reads every transaction in.
+  // the ledger's lane rule holds: a transaction that is not its signer's next is refused and nothing is held. Its block is the one the
+  // node reads it in, its place in the applied order.
   const hold = (label, signedTransaction) => {
     if (purchaseNode !== undefined && signedTransaction.content.nonce !== purchaseNode.nextNonce(signedTransaction.content.from)) {
       throw new Error(`TEST-held-${label}-refused:TEST-nonce-not-next`);
     }
     node.applied.set(signedTransaction.hash, structuredClone(signedTransaction));
     node.save();
-    return { txHash: signedTransaction.hash, blockNumber: purchaseNode === undefined ? blockNumberOf(signedTransaction.hash) : 1 };
+    return { txHash: signedTransaction.hash, blockNumber: blockNumberOf(signedTransaction.hash) };
   };
   const historyPage = ({ query, options }) => {
     if (options?.offset !== HISTORY_PAGE.offset || options.limit !== HISTORY_PAGE.limit) return unscripted('searchStoragePrograms');
