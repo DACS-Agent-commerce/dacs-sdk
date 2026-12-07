@@ -78,53 +78,27 @@ test('the packed client ships the private keyless brand module, and its installe
     import { existsSync } from 'node:fs';
     const client = await import('@kynesyslabs/dacs-client');
     for (const name of ['registerApprovalPort', 'registerBoundaryStop', 'createSellerSessionKeysInternal']) assert.equal(name in client, false, name);
-    assert.equal(typeof client.createSellerSessionKeys, 'function');
+    assert.equal('createSellerSessionKeys' in client, false, 'createSellerSessionKeys');
     assert.ok(existsSync(new URL('./node_modules/@kynesyslabs/dacs-client/src/dacs/keyless-brands.mjs', import.meta.url)));
-    for (const path of ['src/dacs/keyless-brands.mjs', 'src/dacs/seller-session-keys.mjs']) {
-      assert.throws(() => import.meta.resolve('@kynesyslabs/dacs-client/' + path), { code: 'ERR_PACKAGE_PATH_NOT_EXPORTED' });
-    }
+    assert.throws(() => import.meta.resolve('@kynesyslabs/dacs-client/src/dacs/keyless-brands.mjs'), { code: 'ERR_PACKAGE_PATH_NOT_EXPORTED' });
   `);
   run(process.execPath, ['keyless-brands.mjs'], app);
 });
 
-test('the packed client offers the keyless boundary factory at its own subpath only', t => {
+test('the packed client has no keyless boundary subpath, and its installed root exports no seller session key creator', t => {
   const manifest = JSON.parse(readFileSync(join(packageDir, 'package.json'), 'utf8'));
-  assert.equal(manifest.exports['./effect-boundary'], './src/wallet/keyless-effect-boundary.mjs');
-  for (const path of ['src/wallet/keyless-effect-boundary.mjs', 'src/dacs/session-delegation-revision.mjs']) {
-    assert.ok(manifest.files.includes(path), `${path} ships`);
-    assert.ok(entryPointClosure().includes(path), `${path} is reached from an entry point`);
-  }
+  assert.equal('./effect-boundary' in manifest.exports, false);
+  assert.equal(manifest.files.includes('src/wallet/keyless-effect-boundary.mjs'), false);
   const { app, run } = installPackedPair(t);
-  writeFileSync(join(app, 'keyless-boundary.mjs'), `
+  writeFileSync(join(app, 'no-keyless-boundary.mjs'), `
     import assert from 'node:assert/strict';
-    import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
-    import { tmpdir } from 'node:os';
-    import { join } from 'node:path';
-    import { createSellerSessionKeys } from '@kynesyslabs/dacs-client';
-    import { createKeylessEffectSources } from '@kynesyslabs/dacs-client/effect-sources';
-    import { openDurableWalletJournal } from '@kynesyslabs/dacs-client/wallet/durable-journal';
-    const subpath = await import('@kynesyslabs/dacs-client/effect-boundary');
-    assert.deepEqual(Object.keys(subpath), ['createKeylessEffectBoundary']);
-    const registry = createSellerSessionKeys({ guarded: true });
-    const directory = mkdtempSync(join(tmpdir(), 'packed-keyless-boundary-'));
-    const journal = openDurableWalletJournal({ path: join(directory, 'journal.sqlite'), mode: 'create' });
-    const binding = {}, currentLocal = () => ({});
-    const { history, fence } = createKeylessEffectSources({ binding, journal, acquire: async () => ({ release() {} }), currentLocal });
-    const options = { binding, currentLocal, stopped: () => false, now: () => 0, stopSession: registry.boundaryStop, history, fence,
-      approval: { read: () => ({ current: false, code: 'approval_missing' }), readForStart: () => ({ current: false, code: 'approval_missing' }) } };
-    const boundary = subpath.createKeylessEffectBoundary(options);
-    assert.deepEqual(Object.keys(boundary).sort(), ['dispatchPass', 'holdFence', 'replaceConnection', 'signAuthentication', 'signPass', 'signerFor', 'withOperation']);
-    // A history and fence the caller made itself are refused.
-    assert.throws(() => subpath.createKeylessEffectBoundary({ ...options, history: { append: history.append, readOperation: history.readOperation } }), { code: 'keyless_source_foreign' });
-    journal.close();
-    rmSync(directory, { recursive: true, force: true });
-    const pkg = JSON.parse(readFileSync(new URL('./node_modules/@kynesyslabs/dacs-client/package.json', import.meta.url), 'utf8'));
-    assert.deepEqual(Object.values(pkg.exports).filter((target) => target.includes('effect-boundary')), ['./src/wallet/keyless-effect-boundary.mjs']);
-    for (const path of ['src/dacs/session-delegation-revision.mjs', 'src/wallet/effect-boundary.mjs']) {
-      assert.throws(() => import.meta.resolve('@kynesyslabs/dacs-client/' + path), { code: 'ERR_PACKAGE_PATH_NOT_EXPORTED' });
+    const client = await import('@kynesyslabs/dacs-client');
+    assert.equal(client.createSellerSessionKeys, undefined);
+    for (const path of ['effect-boundary', 'src/wallet/keyless-effect-boundary.mjs']) {
+      assert.throws(() => import.meta.resolve('@kynesyslabs/dacs-client/' + path), { code: 'ERR_PACKAGE_PATH_NOT_EXPORTED' }, path);
     }
   `);
-  run(process.execPath, ['keyless-boundary.mjs'], app);
+  run(process.execPath, ['no-keyless-boundary.mjs'], app);
 });
 
 test('the packed client offers the keyless effect sources at their own subpath, keeps their brand module private, and a history built there reads back after its journal reopens', t => {
