@@ -19,14 +19,17 @@ permissions:
 # run is longer than the gap between merges, and cancelling the running run would leave no finished run at all.
 # GitHub keeps at most one pending run in the group; a run admitted later replaces it (shown as cancelled). Runs are
 # usually admitted in push order, so the pending run is usually the newest head, but GitHub does not promise that
-# order. Every other event gets its own group (run_id), so pull request, merge queue and main runs are never cancelled
-# or replaced.
-# A re-run joins the same group and also replaces the pending run. A re-run of a run created before this setting may
-# keep that run's old workflow file, including cancel-in-progress: true. Re-run only the newest head; if its run
-# shows cancelled, re-run it to get the base signal back.
+# order.
+# Pull request runs share one group per pull request, and a newer run cancels the older one, running or pending: only
+# the newest head of a pull request can merge, and a superseded run would otherwise hold runners that the newest
+# runs wait for. Merge queue, main and manual runs get their own group (run_id), so they are never cancelled or
+# replaced.
+# A re-run joins its run's group. Re-running an older pull request run therefore cancels the newest run of that pull
+# request, and a re-run of a phase0-completion push run replaces the pending run. Re-run only the newest head; if its
+# run shows cancelled, re-run it to get its signal back.
 concurrency:
-  group: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/phase0-completion') && 'ci-phase0-completion-push' || format('ci-{0}', github.run_id) }}
-  cancel-in-progress: false
+  group: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/phase0-completion') && 'ci-phase0-completion-push' || (github.event_name == 'pull_request' && format('ci-pr-{0}', github.event.pull_request.number)) || format('ci-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   build-test-plan:
