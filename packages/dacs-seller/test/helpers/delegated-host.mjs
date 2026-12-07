@@ -62,11 +62,14 @@ const readyOf = (bytes) => JSON.parse(Buffer.from(bytes).toString('utf8')).paylo
  * - `holdAfterCompletion()`: the next command that resolves waits after its command path returned (its row completed) and before the
  *   route writes its answer; returns `{ reached, release(error?) }`: `reached` settles once it waits, `release()` lets the answer go
  *   out, and `release(error)` makes the command throw `error`, so the route answers an unsigned refusal instead;
+ * - `interceptNextBaseCall(method, replacement)`: the next call to the agent method `method` of `BASE_METHODS`, on this host or a
+ *   restarted one, is counted in `counts.baseCalls` and answered by `replacement(...args)` (a throw propagates) in place of the method;
+ *   every later call runs the method;
  * - `native`: the native payment world.
  * A session of another world is refused with a `TEST` error.
  */
 export async function paidDelegatedHostWorld(t, { publishSignedCreates = true, listingNotAfterMs, maxReservationUnits, storeAgreement = true, vettedContext = null } = {}) {
-  let native = null, failing = null, pausing = null, binding = null, sessionCount = 0;
+  let native = null, failing = null, pausing = null, intercepting = null, binding = null, sessionCount = 0;
   const counts = { proofReads: 0, discoveryReady: null, delegatedSignatures: 0, responseSignatures: 0, contextChallenges: 0,
     baseCalls: Object.fromEntries(BASE_METHODS.map((name) => [name, 0])),
     get buyerTransfers() { return native.node.retain().transactions.filter(([, { content }]) => content.type === 'native' && content.from === native.buyerKey.address).length; },
@@ -93,7 +96,13 @@ export async function paidDelegatedHostWorld(t, { publishSignedCreates = true, l
     handlerOptions: (agent, options) => {
       for (const name of BASE_METHODS) {
         const run = agent[name];
-        agent[name] = (...args) => { counts.baseCalls[name]++; return run.apply(agent, args); };
+        agent[name] = (...args) => {
+          counts.baseCalls[name]++;
+          if (intercepting?.method !== name) return run.apply(agent, args);
+          const { replacement } = intercepting;
+          intercepting = null;
+          return replacement(...args);
+        };
       }
       const { challengeOnWire } = options.context;
       return { ...options, context: { ...options.context, challengeOnWire: (...args) => { counts.contextChallenges++; return challengeOnWire(...args); } } };
@@ -245,6 +254,7 @@ export async function paidDelegatedHostWorld(t, { publishSignedCreates = true, l
     pausing = { reach, released: new Promise((resolve) => { release = resolve; }) };
     return { reached, release: (error) => release(error) };
   };
+  const interceptNextBaseCall = (method, replacement) => { intercepting = { method, replacement }; };
   return { restart: () => native.restart(), session, payload, paymentTransfer, command, verifyPeer, lookupWith: native.lookupWith, createsAt: native.createsAt, counts,
-    advance: native.advance, native, failNextStart, holdAfterCompletion };
+    advance: native.advance, native, failNextStart, holdAfterCompletion, interceptNextBaseCall };
 }
