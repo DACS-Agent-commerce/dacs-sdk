@@ -357,6 +357,13 @@ const succeeds = (argv) => run(argv, { allowFailure: true }).status === 0;
 const sudo = (...argv) => output(['sudo', '-n', ...argv]);
 const asSeller = (...argv) => output(['sudo', '-n', '-u', SELLER, ...argv]);
 
+// Clears the failed state of `unit`. A stopped unit that is not enabled is unloaded by systemd and has no state to clear; that reply
+// ("not loaded") is the one failure accepted, any other non-zero exit fails the test.
+function resetFailed(unit) {
+  const result = run(['sudo', '-n', 'systemctl', 'reset-failed', unit], { allowFailure: true });
+  if (result.status !== 0) assert.ok(result.stderr.includes(`Unit ${unit}.service not loaded.`), `systemctl reset-failed ${unit}: ${result.error?.code ?? `exit ${result.status}`}\n${result.stderr}`);
+}
+
 /**
  * What stops this run before any privileged step: not a GitHub-hosted CI runner, or a missing prerequisite (the prepared
  * consumer, the pinned Caddy binary, systemd, passwordless sudo, curl and the account tools, a checkout not owned by root), or
@@ -732,7 +739,7 @@ test('the README adoption path runs from an empty directory with recorded fixtur
   assert.notEqual((await readyNow()).status, 200);
   assert.equal(node.chainWrites(), 0);
   sudo('systemctl', 'stop', 'dacs-seller');
-  sudo('systemctl', 'reset-failed', 'dacs-seller');
+  resetFailed('dacs-seller');
   sudo('chmod', '0600', installedPaths.digest);
 
   // Steps 10 and 11: the seller starts under systemd as its own user and is ready through Caddy.
