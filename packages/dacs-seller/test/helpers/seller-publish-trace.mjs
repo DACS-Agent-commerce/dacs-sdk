@@ -108,8 +108,9 @@ const deferred = () => { let resolve; const promise = new Promise((done) => { re
  *   (see `recoveryWindows` below);
  * - `holdKitRead(phase)`: holds the next gated kit read of `phase` (`sign`, `confirmTx` or `broadcastTx`) before it reaches the
  *   port's reader, and returns `{ reached, release }`: `reached` resolves when the read is held, `release()` lets it go;
- * - `finalStopIndex(phase)`: in the log's last CREATE, the index among the phase's `stop` events of the last one before the
- *   phase's effect event, which is the gate's final stop check;
+ * - `finalStopIndex(phase)`: in the log's last CREATE, the index among the phase's `stop` events of the last `stop` read before
+ *   the phase's effect event: the gate's final stop check, except on a pass that carries an approval hold, where that last
+ *   `stop` is the hold's read (see `assertCalibratedTail`);
  * - `clientFinalCheckIndex(phase)` (`confirmTx` or `broadcastTx`): in the log's last CREATE, the index among the phase's `stop`
  *   events of the client boundary's final check, which comes before the gate: the last `stop` before the phase's kit read
  *   that the pass's check (`ca`) directly follows;
