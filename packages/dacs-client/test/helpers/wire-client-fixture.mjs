@@ -48,18 +48,21 @@ export async function world(t, { pin: committedPin, agreementHash = sha256Hex('a
   t.after(() => setPurchaseAdmission('held'));
   const buyer = party(1), seller = party(2), session = party(3), other = party(4), local = { ...LOCAL };
   const state = { time: T0, gate: null, failure: null, signs: [], listingReaderFailure: null, listingExpiresAt: Number.MAX_SAFE_INTEGER };
+  const authorityAnswer = (scope, profileOf) => ({
+    local: { ...scope.local }, chainIdentity: wire.TP1_APPROVED_IDENTITY_RECORD.chainIdentity, provenance: 'TEST-C0', sessionId: scope.sessionId,
+    participants: scope.participants.map(claim => ({ claim, profile: profileOf(), modules: wire.TESTNET_PROFILE_TP1.tuple }))
+  });
   const binding = await wire.bindTp1Profile({
     record: wire.TP1_APPROVED_IDENTITY_RECORD, local, readAuthority: async (scope) => {
       if (state.gate)
         await state.gate(scope);
       if (state.failure)
         throw state.failure;
-      return {
-        local: { ...scope.local }, chainIdentity: wire.TP1_APPROVED_IDENTITY_RECORD.chainIdentity, provenance: 'TEST-C0', sessionId: scope.sessionId,
-        participants: scope.participants.map(claim => ({ claim, profile: binding.profile, modules: wire.TESTNET_PROFILE_TP1.tuple }))
-      };
+      return authorityAnswer(scope, () => binding.profile);
     }
   });
+  // The stand-in seller's own authority reads are not the buyer's: a test's hold or failure on the buyer's reads never reaches them.
+  const sellerBinding = await wire.bindTp1Profile({ record: wire.TP1_APPROVED_IDENTITY_RECORD, local, readAuthority: async (scope) => authorityAnswer(scope, () => sellerBinding.profile) });
   const requests = requestBoundary(t, { binding, currentLocal: () => ({ ...local }) });
   const admission = { binding, currentLocal: () => ({ ...local }) }, pin =committedPin ?? { listingId: 'tp1-vector-listing', version: 1, contentHash: sha256Hex('contracts-vector-listing') };
   const document = await wire.signDiscoveryDocument({
@@ -88,7 +91,7 @@ export async function world(t, { pin: committedPin, agreementHash = sha256Hex('a
   const { createSellerWireAuthentication } = await import('../../src/dacs/seller-wire-authentication.mjs');
   const options = { admission, sessionSigner, delegation, seller: seller.claim, publicEndpoint, endpointProof, job, now: () => state.time, effectBoundary: requests.boundary };
   const auth = createSellerWireAuthentication(options);
-  return { requests, buyer, seller, session, other, local, state, binding, admission, pin, endpointProof, publicEndpoint, payload, delegation, job, options, auth, createSellerWireAuthentication };
+  return { requests, buyer, seller, session, other, local, state, binding, sellerBinding, admission, pin, endpointProof, publicEndpoint, payload, delegation, job, options, auth, createSellerWireAuthentication };
 }
 /** A world whose endpoint proof names the fixture purchase's own Listing, so the purchase's seller requests can be signed. */
 export const sellerWorld = (t) => {
@@ -197,7 +200,7 @@ export async function purchase(t, w, { policy = () => ({ expiresAt: T0 + 1800000
   db.prepare('INSERT INTO accounts (id,auth_issuer,auth_subject,created_at) VALUES (?,?,?,?)').run('TEST-buyer', 'TEST', 'TEST-buyer', new Date(T0).toISOString());
   configureTerms(terms, listing);
   // `w.state.discoveryReady`, `discoveryAge` (how long ago each answer was issued) and `discoveryGate(request)` steer the seller's discovery answers.
-  const discovery = answerDiscovery(t, { binding: w.binding, local: w.local, signer: w.seller, listingPin: terms.listing, publicEndpoint: listing.seller.publicEndpoint,
+  const discovery = answerDiscovery(t, { binding: w.sellerBinding ?? w.binding, local: w.local, signer: w.seller, listingPin: terms.listing, publicEndpoint: listing.seller.publicEndpoint,
     now: () => w.state.time - (w.state.discoveryAge ?? 0), ready: () => w.state.discoveryReady ?? true, gate: async (request) => w.state.discoveryGate?.(request) });
   const op = ops.createIdempotent({
     accountId: 'TEST-buyer', kind: 'purchase', idempotencyKey: 'TEST-wire', request: {}, status, terms, termsHash: contentHash(terms), state: { protocol: { stage: 'identity', listing, ...protocolPatch } }, expiresAt: new Date(T0 + 3600000).toISOString()

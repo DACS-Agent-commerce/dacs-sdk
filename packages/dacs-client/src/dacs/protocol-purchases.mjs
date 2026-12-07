@@ -726,11 +726,17 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
   }
   // Before a wallet message or the delegation's acceptance: a ready proof inside its window and a fresh Listing read. A retained
   // session that is not ready is read again, so a seller that became ready is seen.
+  // The wire reads its authority with no deadline of its own, so the whole check ends at the seller request timeout.
   async function readyProofSession(operation) {
-    const retained = retainedSession(operation);
-    if (retained?.proof.ready) await retained.assertCurrent();
-    const session = retained?.proof.ready ? retained : await proofSessionFor(operation, { expired: retained ?? undefined });
-    if (!session.proof.ready) throw new OperationError('seller_not_ready', 'the seller is not ready; nothing was signed');
+    const signal = AbortSignal.timeout(sellerRequestTimeoutMs);
+    try {
+      const retained = retainedSession(operation);
+      if (retained?.proof.ready) await settleOnAbort(retained.assertCurrent(), signal);
+      const session = retained?.proof.ready ? retained : await proofSessionFor(operation, { signal, expired: retained ?? undefined });
+      if (!session.proof.ready) throw new OperationError('seller_not_ready', 'the seller is not ready; nothing was signed');
+    } catch (error) {
+      throw signal.aborted && error === signal.reason ? sellerAuthorityTimeout(error) : error;
+    }
   }
   // holder: the calling flow's `{get(), set(next)}` over its own `current`, so the request records advance the flow's row.
   function sellerFor(holder) {
@@ -947,8 +953,9 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
   };
   const buyerClaim = (operation) => claimForAddress(operation.terms.buyer.wallet);
   // The wire reads its authority with no deadline of its own: stop waiting for a read after the seller request timeout.
+  const sellerAuthorityTimeout = (cause) => new OperationError('seller_authority_timeout', 'the wire authority read did not finish in time; nothing was signed or sent', undefined, { cause });
   const withinSellerDeadline = (pending) => settleOnAbort(pending, AbortSignal.timeout(sellerRequestTimeoutMs))
-    .catch((error) => { throw error?.name === 'TimeoutError' ? new OperationError('seller_authority_timeout', 'the wire authority read did not finish in time; nothing was signed or sent', undefined, { cause: error }) : error; });
+    .catch((error) => { throw error?.name === 'TimeoutError' ? sellerAuthorityTimeout(error) : error; });
   // paymentOpen: a transfer for this purchase may already have been sent and is not verified, so the refusal must not invite a second payment.
   function requireDelegationMargin(operation, step, { paymentOpen = false } = {}) {
     if (!operation.terms.protocol?.sellerTransport?.delegation) return;

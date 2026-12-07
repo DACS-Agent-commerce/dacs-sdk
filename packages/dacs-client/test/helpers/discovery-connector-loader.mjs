@@ -11,7 +11,7 @@ const DISCOVERY_LIFETIME_MS = 600_000;
 
 /** The endpoint-proof module's connector import, served as the test's connector; null for any other import. */
 export function resolveDiscoveryConnector(specifier, context) {
-  if (!context.parentURL?.endsWith('/src/dacs/endpoint-proof.mjs') || !specifier.endsWith('/seller-https-connector.mjs')) return null;
+  if (!context.parentURL?.split('?')[0].endsWith('/src/dacs/endpoint-proof.mjs') || !specifier.endsWith('/seller-https-connector.mjs')) return null;
   const actual = JSON.stringify(new URL(specifier, context.parentURL).href);
   const text = `export * from ${actual};
     import { createSellerHttpsConnector as actual } from ${actual};

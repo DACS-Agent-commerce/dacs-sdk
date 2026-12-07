@@ -17,6 +17,8 @@ export function resolve(specifier, context, next) {
     import { connectorFromFetch } from ${JSON.stringify(new URL('./seller-https-rig.mjs', import.meta.url).href)};
     export const createSellerHttpsConnector = (...args) => { const seller = globalThis[Symbol.for('TEST-seller-stand-in')]; return seller ? connectorFromFetch(seller) : actual(...args); };`);
   if (context.parentURL !== parent) return next(specifier, context);
+  // Its own copy of the discovery read, so a copy another test file loaded earlier never keeps the real connector.
+  if (specifier.endsWith('/endpoint-proof.mjs')) return next(source('endpoint-proof') + '?stored-flow', context);
   for (const [name, replacement] of [
     ['purchase-protocol', `export const exchangeAgreement = input => ${state}.exchange(input);`],
     ['buyer-chain-readback', `export const createBuyerChainReadback = () => ${state}.chain;`],

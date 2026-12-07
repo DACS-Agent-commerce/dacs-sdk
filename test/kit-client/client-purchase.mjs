@@ -547,8 +547,9 @@ export async function openCompletedBuyerWorld(options) {
       bridgeFor: () => createPurchaseWalletBridge({ walletFactory: () => ({ rpcUrl: owner.local.endpoint, network: composition.transport.pins.network, journal,
         sourceCapability: composition.transport, requestWallet: (walletOptions) => composition.walletFactory(walletOptions) }) }) };
     const fetchSeller = recordingSeller({ reach: reachSellerHost({ node, fixture }), node, address: () => address, requests: sellerRequests });
-    // Discovery reads at the fixture Listing's endpoint reach the seller host's own signed discovery route.
-    forwardDiscovery({ after: (close) => register('discovery', close) }, reachSellerHost({ node, fixture }));
+    // Discovery reads at the fixture Listing's endpoint reach the seller host's own signed discovery route. The stand-in is taken
+    // down with the world, but it is not one of the world's opened objects, so `onClose` does not name it.
+    forwardDiscovery({ after: (close) => opened.push({ name: 'discovery', close }) }, reachSellerHost({ node, fixture }));
     const feeCeilingOs = PAID_WRITE_FEE_CEILING_OS, verifier = completedWorldVerifier(fixture);
     const protocol = withSeller(fetchSeller, () => createProtocolPurchases({ db, ops, coordinates, store, admission, chain, feeCeilingOs, now, buyerAccess: { assertWallet() {} },
       receiptFeeCeilings: WORLD_RECEIPT_FEE_CEILINGS, buyerMandateCapOs: MANDATE_CAP_OS, listingVerifier: verifier, service: { kind: 'fixed-text' },
