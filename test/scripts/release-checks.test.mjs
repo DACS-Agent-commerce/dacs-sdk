@@ -5,11 +5,13 @@ import { mkdtemp, mkdir, writeFile, rm, readFile, readdir, cp, symlink } from "n
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import {
   packages, plannedVersion, validateManifest, validateFiles, publicEntries,
   validateLock, checkInstalled, prepare, consume, dryRun, release, checkGenerator, validateArtifactSet,
+  expectedNode20Rejection, consumeImports as runImportCheck,
 } from "../../scripts/release-checks.mjs";
+import { IMPORT_CHECK_PACKAGE, writeImportCheckFixture } from "./helpers/import-check-fixture.mjs";
 
 const core = packages[0];
 const manifest = (definition = core) => ({
@@ -142,7 +144,6 @@ async function sourceTree(root, version = "0.1.0-alpha.0", native = false) {
       await writeFile(join(dir, "vectors/dacs-http-envelope-v1.json"), "{}");
     }
     if (definition.name === "@kynesyslabs/dacs-seller") {
-      p.exports["./src/*"] = "./src/*";
       p.exports["./package.json"] = "./package.json";
       delete p.scripts;
       await mkdir(join(dir, "src"), { recursive: true });
@@ -152,7 +153,7 @@ async function sourceTree(root, version = "0.1.0-alpha.0", native = false) {
   }
 }
 
-test("compiled builds, direct-source packs, wildcard/JSON imports and five dry-runs work without a registry", { timeout: 120_000 }, () => fixture(async root => {
+test("compiled builds, direct-source packs, JSON imports and five dry-runs work without a registry", { timeout: 120_000 }, () => fixture(async root => {
   await sourceTree(root, "0.1.0-alpha.0", true); const logs = [];
   const buildPath = join(root, "build.mjs");
   await writeFile(buildPath, (await readFile(buildPath, "utf8")) +
@@ -170,7 +171,9 @@ test("compiled builds, direct-source packs, wildcard/JSON imports and five dry-r
   assert.ok(logs.some(line => line.includes("0.1.0-alpha.1") && line.includes("0.1.0-alpha.0")));
   const installed = JSON.parse(await readFile(join(root, "scratch", "consumer", "node_modules", core.name, "package.json")));
   assert.equal(installed.version, "0.1.0-alpha.0");
-  assert.ok(logs.some(line => line.includes("imported @kynesyslabs/dacs-seller/src/entry0.mjs")));
+  assert.ok(logs.includes("imported @kynesyslabs/dacs-seller"));
+  assert.deepEqual([...new Set(logs.filter(line => line.startsWith("imported @kynesyslabs/dacs-seller")))],
+    ["imported @kynesyslabs/dacs-seller", "imported @kynesyslabs/dacs-seller/package.json"], "the seller's source files are not imported by package specifier");
   assert.ok(logs.some(line => line.includes("imported @kynesyslabs/dacs-node/vectors/dacs-http-envelope-v1.json")));
 }));
 
@@ -380,6 +383,71 @@ test("the allowed native dependency must have an exact version pin", async () =>
 async function consumeImports(...args) {
   return (await import("../../scripts/release-checks.mjs")).consumeImports(...args, () => {});
 }
+
+const node20SqliteRefusal = () => Object.assign(new Error("No such built-in module: node:sqlite"), { code: "ERR_UNKNOWN_BUILTIN_MODULE" });
+
+test("on Node 20 only the exact node:sqlite refusal of a listed subpath is accepted, and any other Node version, subpath, error code, message or thrown value is refused", () => {
+  const listed = ["./wallet/durable-journal"], subpath = "./wallet/durable-journal";
+  const refusedError = (overrides) => Object.assign(node20SqliteRefusal(), overrides);
+  const cases = [
+    [listed, subpath, node20SqliteRefusal(), "20.19.0", true],
+    [listed, subpath, node20SqliteRefusal(), "20.0.0", true],
+    ...["21.7.0", "22.22.2", "24.15.0", "19.9.0", "2.0.0", "200.1.0", "", undefined].map(node => [listed, subpath, node20SqliteRefusal(), node, false]),
+    [listed, "./other-sqlite", node20SqliteRefusal(), "20.19.0", false],
+    [subpath, subpath, node20SqliteRefusal(), "20.19.0", false],
+    [undefined, subpath, node20SqliteRefusal(), "20.19.0", false],
+    [listed, subpath, refusedError({ code: "ERR_MODULE_NOT_FOUND" }), "20.19.0", false],
+    [listed, subpath, refusedError({ message: "No such built-in module: node:fs" }), "20.19.0", false],
+    [listed, subpath, new Error("No such built-in module: node:sqlite"), "20.19.0", false],
+    [listed, subpath, Object.defineProperty({}, "code", { get() { throw new Error("TEST-getter"); } }), "20.19.0", false],
+    ...[undefined, null, "No such built-in module: node:sqlite", {}].map(error => [listed, subpath, error, "20.19.0", false]),
+  ];
+  // The source text alone, evaluated where no module variable exists, gives the same answers: the import child runs it.
+  const bare = new Function(`return (${expectedNode20Rejection.toString()});`)();
+  for (const predicate of [expectedNode20Rejection, bare]) {
+    for (const [index, [rejections, entry, error, node, accepted]] of cases.entries()) {
+      assert.equal(predicate(rejections, entry, error, node), accepted, `case ${index}: ${JSON.stringify(rejections)} ${entry} ${node}`);
+    }
+  }
+});
+
+test("the import child applies the rejection list: a listed subpath that throws the node:sqlite refusal is accepted on Node 20 and fails the import check on every newer Node, and an unlisted subpath that throws it always fails", { timeout: 120_000 }, () => fixture(async root => {
+  const { consumer, artifacts } = await writeImportCheckFixture(root, { sqliteMode: "thrown" });
+  const logged = [];
+  const error = await runImportCheck(consumer, artifacts, line => logged.push(line)).then(() => "", failure => failure.message);
+  const journal = `${IMPORT_CHECK_PACKAGE}/wallet/durable-journal`;
+  assert.ok(logged.includes(`imported ${IMPORT_CHECK_PACKAGE}`), logged.join("\n"));
+  for (const refused of ["other-sqlite", "exits-early"]) {
+    assert.ok(error.includes(`${IMPORT_CHECK_PACKAGE}/${refused}: `), error);
+    assert.ok(!logged.some(line => line.endsWith(`/${refused}`) || line.includes(`/${refused}:`)), logged.join("\n"));
+  }
+  if (process.versions.node.split(".")[0] === "20") {
+    assert.ok(logged.includes(`rejected ${journal}: node:sqlite is not available on Node 20`), logged.join("\n"));
+    assert.ok(!error.includes(`${journal}: `), error);
+  } else {
+    assert.ok(error.includes(`${journal}: `), error);
+    assert.deepEqual(logged.filter(line => line.includes(journal)), []);
+  }
+}));
+
+test("a malformed rejection list, or a listed subpath the package does not export, fails the import check before any child runs", () => fixture(async root => {
+  const malformed = [
+    ["not-an-array", "./wallet/durable-journal", /node20ImportRejections must be an array/],
+    ["not-a-string", [7], /node20ImportRejections item 7 is not a \.\/ subpath/],
+    ["no-dot-slash", ["wallet/durable-journal"], /node20ImportRejections item "wallet\/durable-journal" is not a \.\/ subpath/],
+    ["not-exported", ["./wallet/missing"], /node20ImportRejections item "\.\/wallet\/missing" is not a public export/],
+  ];
+  for (const [label, list, message] of malformed) {
+    const { consumer, artifacts, manifest, files, marker } = await writeImportCheckFixture(join(root, label), { sqliteMode: "thrown", rejections: ["./wallet/durable-journal"] });
+    const second = { definition: { node20ImportRejections: list }, manifest, files };
+    await assert.rejects(runImportCheck(consumer, [...artifacts, second], () => {}), error => {
+      assert.match(error.message, message);
+      assert.ok(error.message.startsWith(`${IMPORT_CHECK_PACKAGE}: `), error.message);
+      return true;
+    });
+    assert.equal(existsSync(marker), false, `${label}: no child imported the root`);
+  }
+}));
 
 test("public imports accept a symlinked scratch root and reject exports escaping node_modules", { timeout: 120_000 }, () => fixture(async root => {
   await sourceTree(root);

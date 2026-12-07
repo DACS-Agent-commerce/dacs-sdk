@@ -8,7 +8,6 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { realpathSync } from 'node:fs';
 import { join } from 'node:path';
 import { createNodeSellerComposition, releaseAbandonedJournalLocks } from '@kynesyslabs/dacs-client/node-wallet';
-import { openDurableWalletJournal } from '@kynesyslabs/dacs-client/wallet/durable-journal';
 import { validateMnemonic } from '../cli/node-identity.mjs';
 import { claimForAddress } from '../dacs/demos-claims.mjs';
 import { assertKitOperationAdmitted } from '../kit-operation-guard.mjs';
@@ -67,8 +66,9 @@ async function closeAll(opened) {
   if (failure) throw failure;
 }
 
-// Opens a client durable journal in the data directory; a first start creates it, every later one opens it, so a lost journal is never made anew.
-function openJournal(dataDirectory, name, journalMode, opened) {
+// Opens a client durable journal in the data directory with the client's `openDurableWalletJournal`; a first start creates
+// it, every later one opens it, so a lost journal is never made anew.
+function openJournal(openDurableWalletJournal, dataDirectory, name, journalMode, opened) {
   const journal = openDurableWalletJournal({ path: join(dataDirectory, name), mode: journalMode });
   opened.push(() => journal.close());
   return journal;
@@ -321,11 +321,14 @@ function qualificationStep({ admission, readDeploymentEvidence, clock = { now: (
 }
 
 async function composeWallet(options, opened) {
+  // The journal module needs node:sqlite, so it loads here, after the guard, the Node floor and the ownership checks, and
+  // never when the package root is imported.
+  const { openDurableWalletJournal } = await import('@kynesyslabs/dacs-client/wallet/durable-journal');
   const { admission, owner, dataDirectory, journalMode, stateLock, signer, keyRecord, approve, approvalMode, clock, publications, stopped, assertLocalEffectAdmission, feeCeilingOs, diagnostics } = options;
   const stateOwnership = { directory: dataDirectory, held: () => stateLock.held() };
   const approvalAttempt = createApprovalAttempt(approve, diagnostics, stopped);
-  const compositionJournal = openJournal(dataDirectory, COMPOSITION_JOURNAL, journalMode, opened);
-  const artifactJournal = openJournal(dataDirectory, ARTIFACT_JOURNAL, journalMode, opened);
+  const compositionJournal = openJournal(openDurableWalletJournal, dataDirectory, COMPOSITION_JOURNAL, journalMode, opened);
+  const artifactJournal = openJournal(openDurableWalletJournal, dataDirectory, ARTIFACT_JOURNAL, journalMode, opened);
   await releaseAbandonedJournalLocks({ journal: artifactJournal, stateOwnership });
   let composition;
   const qualify = qualificationStep(options, () => composition);

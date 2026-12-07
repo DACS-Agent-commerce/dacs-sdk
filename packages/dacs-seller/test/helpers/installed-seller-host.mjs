@@ -15,26 +15,29 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import * as core from '@kynesyslabs/dacs';
 import * as wire from '@kynesyslabs/dacs/wire';
 import * as seller from '@kynesyslabs/dacs-seller';
-import { createSellerAgent } from '@kynesyslabs/dacs-seller/src/dacs/seller-agent.mjs';
-import { createEffectBoundary } from '@kynesyslabs/dacs-seller/src/dacs/effect-boundary.mjs';
-import { createEffectHistory } from '@kynesyslabs/dacs-seller/src/dacs/effect-history.mjs';
-import { createOperationSuspensions } from '@kynesyslabs/dacs-seller/src/dacs/operation-suspension.mjs';
-import { createSellerTransportStore } from '@kynesyslabs/dacs-seller/src/dacs/seller-transport-auth.mjs';
-import { AGREEMENT_CONTEXT_SOURCE } from '@kynesyslabs/dacs-seller/src/dacs/agreement-context-consumer.mjs';
-import { purchaseSupport } from '@kynesyslabs/dacs-seller/src/dacs/listing.mjs';
-import { createDemDeliveryContext } from '@kynesyslabs/dacs-seller/src/dacs/dem-delivery-context-consumer.mjs';
-import { KIT_TP1_VET_MODE } from '@kynesyslabs/dacs-seller/src/host.mjs';
-import { createNativeDemDeliveryCapability } from '@kynesyslabs/dacs-seller/src/dacs/native-dem-delivery-consumer.mjs';
-import { createNativePaymentEvidenceConsumer } from '@kynesyslabs/dacs-seller/src/dacs/native-payment-evidence-consumer.mjs';
-// Copied next to this file by the test; it imports only through package names.
-import { signedBuyerClient } from './signed-buyer-driver.mjs';
+// Copied next to this file by the test; it imports through package names and the installed seller's files.
+import { sellerSource, signedBuyerClient } from './signed-buyer-driver.mjs';
+
+// The kit's own modules, which the package does not export, are read from the installed package's files for this test's
+// composition only: an installed copy of the package has no supported import of them.
+const { createSellerAgent } = await sellerSource('src/dacs/seller-agent.mjs');
+const { createEffectBoundary } = await sellerSource('src/dacs/effect-boundary.mjs');
+const { createEffectHistory } = await sellerSource('src/dacs/effect-history.mjs');
+const { createOperationSuspensions } = await sellerSource('src/dacs/operation-suspension.mjs');
+const { createSellerTransportStore } = await sellerSource('src/dacs/seller-transport-auth.mjs');
+const { AGREEMENT_CONTEXT_SOURCE } = await sellerSource('src/dacs/agreement-context-consumer.mjs');
+const { purchaseSupport } = await sellerSource('src/dacs/listing.mjs');
+const { createDemDeliveryContext } = await sellerSource('src/dacs/dem-delivery-context-consumer.mjs');
+const { KIT_TP1_VET_MODE } = await sellerSource('src/host.mjs');
+const { createNativeDemDeliveryCapability } = await sellerSource('src/dacs/native-dem-delivery-consumer.mjs');
+const { createNativePaymentEvidenceConsumer } = await sellerSource('src/dacs/native-payment-evidence-consumer.mjs');
 
 const require = createRequire(import.meta.url);
 const packageRoot = dirname(require.resolve('@kynesyslabs/dacs-seller/package.json'));
 const out = { environment: { execArgv: process.execArgv, nodeOptions: process.env.NODE_OPTIONS ?? null }, packageRoot: relative(process.cwd(), packageRoot) };
 // While the installed kit's guard is off (no fixture loader), the run only
 // proves that the host refuses to start, and ends there.
-const guard = await import('@kynesyslabs/dacs-seller/src/kit-operation-guard.mjs');
+const guard = await sellerSource('src/kit-operation-guard.mjs');
 if (!guard.kitOperationAdmitted()) {
   let refusal = null;
   try { await seller.startSellerHost({}); } catch (error) { refusal = { name: error.name, code: error.code, entry: error.entry }; }
@@ -60,8 +63,8 @@ if (second === null) {
     catch (error) { out.imports.push({ file: relative(packageRoot, path), loaded: false, code: error.code ?? null, message: String(error.message).slice(0, 300) }); }
   }
   out.exports = Object.keys(seller).sort();
-  out.subpath = {
-    artifactAnchor: typeof (await import('@kynesyslabs/dacs-seller/src/devnet-demo/artifact-anchor.mjs')).createDevnetDemoArtifactAnchor,
+  out.kitModules = {
+    artifactAnchor: typeof (await sellerSource('src/devnet-demo/artifact-anchor.mjs')).createDevnetDemoArtifactAnchor,
     contextRoute: typeof seller.createSellerContextRoute,
   };
 }
@@ -274,6 +277,8 @@ if (readmeMode) {
     demDeliveryContext: doubles.demDeliveryContext, railAuthority, sessionAdmission, readCommitmentReceipt: doubles.readCommitmentReceipt, ...doubles.receiptFeeCeilings,
     participantImplementations, artifactWrites: {}, walletPorts: {},
     createArtifactAnchor: () => ({ ...doubles.artifactAnchor, close() {} }), createExampleWalletSession: () => walletSession(),
+    // The two kit constructors the README leaves to a repository checkout, here the installed package's own.
+    createNativePaymentEvidenceConsumer, createNativeDemDeliveryCapability,
   });
   // Runs `source` as a module beside the installed packages, on a fresh data directory, and returns its exports.
   let runs = 0;

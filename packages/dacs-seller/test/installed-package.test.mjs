@@ -12,6 +12,7 @@ import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, relative } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parse } from 'yaml';
+import { INSTALLED_RUN_TIMEOUT_MS, installedSellerFile, preparedConsumer, runInConsumer } from './helpers/installed-consumer.mjs';
 
 const root = fileURLToPath(new URL('../../../', import.meta.url));
 // The unshipped guard loader (K11 fixture bypass); the packed archive never carries it.
@@ -35,8 +36,9 @@ const PUBLIC_API = ['SellerAgentError', 'agreementInput', 'attachIdentityPresent
   'createSellerTransportStore', 'createSellerWalletSession', 'createWireSellerContextRoute', 'listingPin', 'listingSigningMessage', 'openVerifiedEnrollmentReader', 'startSellerHost', 'validateListing'];
 // The seller's Node wallet suites.
 const NODE_WALLET_TESTS = ['node-wallet-approval.test.mjs', 'node-wallet-balance.test.mjs', 'node-wallet-composition.test.mjs', 'node-wallet-payment-evidence.test.mjs', 'node-wallet-sr2-bounds.test.mjs'];
-const INSTALLED_RUN_TIMEOUT_MS = 120000;
 const INSTALLED_TEST_TIMEOUT_MS = 600000;
+// The seller test that runs on its own, under its own root script and CI job, not in seller:test.
+const SEPARATE_RUN = 'node20-root-import.test.mjs';
 
 // Every source module in the checkout, package-relative.
 function sourceModules() {
@@ -59,15 +61,6 @@ function relativeImports(file, source = readFileSync(join(packageDirectory, file
 function bareImportPackages(file) {
   return importSpecifiers(readFileSync(join(packageDirectory, file), 'utf8')).filter((specifier) => !specifier.startsWith('.') && !isBuiltin(specifier))
     .map((specifier) => specifier.split('/').slice(0, specifier.startsWith('@') ? 2 : 1).join('/'));
-}
-// The prepared seller consumer (npm run seller:prepare), outside the repository and current for these sources.
-function preparedConsumer() {
-  const preparedPath = process.env.DACS_SELLER_SMOKE_DIR;
-  assert.ok(preparedPath, 'set DACS_SELLER_SMOKE_DIR to a directory made by npm run seller:prepare -- <dir>');
-  const app = realpathSync(preparedPath);
-  assert.ok(relative(root, app).startsWith('..') && isAbsolute(app), 'prepared consumer is outside the repository');
-  assert.equal(staleSetupReason(app), null, 'setup must provision these exact sources, lock and runtime');
-  return app;
 }
 // NODE_OPTIONS that load the unshipped guard loader, told where the guard module of the kit installed in `app` and of each kit copy
 // in `extraKits` is, with the guard starting at `initial`: 'testnet-tp1' (admitted) or 'off' (re-held, whatever the shipped switch
@@ -93,8 +86,8 @@ function readmeLoaderOptions(app, work, loaderOptions) {
 test('the seller test registry has two entries: every test/*.test.mjs is in seller:test, every test/templates/*.test.mjs is in seller:templates-test, CI runs each exactly once, and the template entry runs only in the seller-templates job',()=>{
  const testFiles=dir=>readdirSync(join(packageDirectory,dir)).filter(name=>name.endsWith('.test.mjs')).sort();
  const list=script=>JSON.parse(execFileSync(process.execPath,[script,'--list'],{cwd:root,encoding:'utf8'}));
- const actual=testFiles('test'),listed=list('scripts/run-seller-tests.mjs');
- assert.deepEqual(listed,actual);assert.equal(new Set(listed).size,actual.length);assert.ok(listed.includes('seller-wire-client-auth.test.mjs'));
+ const actual=testFiles('test').filter(name=>name!==SEPARATE_RUN),listed=list('scripts/run-seller-tests.mjs');
+ assert.deepEqual(listed,actual);assert.ok(testFiles('test').includes(SEPARATE_RUN));assert.equal(new Set(listed).size,actual.length);assert.ok(listed.includes('seller-wire-client-auth.test.mjs'));
  const templateTests=testFiles('test/templates'),templateListed=list('scripts/run-seller-template-tests.mjs');
  assert.ok(templateTests.length>0);assert.deepEqual(templateListed,templateTests);assert.deepEqual(listed.filter(name=>templateTests.includes(name)),[]);
  const scripts=JSON.parse(readFileSync(join(root,'package.json'),'utf8')).scripts;
@@ -296,7 +289,7 @@ test('the packed bin runs init on the running Node, and the identity entry it im
   assert.equal(child.stderr, '');
   assert.deepEqual(readdirSync(join(work, 'seller')).sort(), ['seller-key.json', 'seller.json']);
   const probe = `import { createRequire } from 'node:module';
-    const { generateWalletMnemonic, deriveWalletIdentity } = await import('@kynesyslabs/dacs-seller/src/cli/node-identity.mjs');
+    const { generateWalletMnemonic, deriveWalletIdentity } = await import(${JSON.stringify(installedSellerFile(app, 'src/cli/node-identity.mjs'))});
     await deriveWalletIdentity(await generateWalletMnemonic());
     process.stdout.write(JSON.stringify(Object.keys(createRequire(import.meta.url).cache).filter(path => /sqlite/i.test(path))));`;
   const loaded = spawnSync(process.execPath, ['--input-type=module', '-e', probe], { cwd: app, encoding: 'utf8', timeout: INSTALLED_RUN_TIMEOUT_MS, env: { PATH: process.env.PATH } });
@@ -335,7 +328,7 @@ test('the packed host test passes with the wire buyer helper; the packed seller 
   assert.equal(manifest.private, true, 'the fixture kit cannot be published independently of its unreleased core peer');
   assert.equal(manifest.version, core.version);
   assert.equal(manifest.type, 'module');
-  assert.deepEqual(manifest.exports, { '.': './src/index.mjs', './src/*': './src/*', './package.json': './package.json', './PROFILE.json': './PROFILE.json' });
+  assert.deepEqual(manifest.exports, { '.': './src/index.mjs', './package.json': './package.json', './PROFILE.json': './PROFILE.json' });
   assert.equal(manifest.engines.node,core.engines.node);
   assert.equal(manifest.peerDependencies['@kynesyslabs/dacs'], core.version);
   assert.ok(existsSync(join(root, 'dist', 'index.js')), 'the core is built (npm run build) before it is packed');
@@ -419,7 +412,7 @@ function assertInstalledRun(out, loaderOptions) {
   assert.deepEqual(out.imports.map((entry) => entry.file).sort(), shippedModules());
   for (const file of ENTRY_MODULES) assert.ok(out.imports.some((entry) => entry.file === file && entry.loaded), `${file} loads`);
   assert.deepEqual(out.exports, PUBLIC_API);
-  assert.deepEqual(out.subpath, { artifactAnchor: 'function', contextRoute: 'function' }, 'kit modules resolve by package subpath');
+  assert.deepEqual(out.kitModules, { artifactAnchor: 'function', contextRoute: 'function' }, 'the installed artifact anchor file and the root context route load');
 
   assert.match(out.refusedConfigurations.missingAgreementAnchor, /^TypeError: .*agreementAnchor/);
   assert.match(out.refusedConfigurations.missingDelivery, /^TypeError: .*requires nativeDemDelivery$/, 'the host starts only with the whole chain to delivery');
@@ -499,10 +492,10 @@ test('the packed seller ships capability-authority.mjs, connection-authority.mjs
     import { canonicalize } from '@kynesyslabs/dacs';
     import { TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/wire';
     import { createNodeTransportOwner, tp1AuthorityLabel } from '@kynesyslabs/dacs-client/node-wallet';
-    const { createNodeAuthorityReader, createSellerWalletSession } = await import('@kynesyslabs/dacs-seller/src/devnet-demo/seller-wallet-session.mjs');
-    const { openDoctorNode, readSellerBalance } = await import('@kynesyslabs/dacs-seller/src/devnet-demo/doctor-node.mjs');
-    const { SELLER_TRANSPORT_AUTHORITY } = await import('@kynesyslabs/dacs-seller/src/devnet-demo/connection-authority.mjs');
-    const { admitKitCapabilityAuthority } = await import('@kynesyslabs/dacs-seller/src/dacs/capability-authority.mjs');
+    const { createNodeAuthorityReader, createSellerWalletSession } = await import(${JSON.stringify(installedSellerFile(app, 'src/devnet-demo/seller-wallet-session.mjs'))});
+    const { openDoctorNode, readSellerBalance } = await import(${JSON.stringify(installedSellerFile(app, 'src/devnet-demo/doctor-node.mjs'))});
+    const { SELLER_TRANSPORT_AUTHORITY } = await import(${JSON.stringify(installedSellerFile(app, 'src/devnet-demo/connection-authority.mjs'))});
+    const { admitKitCapabilityAuthority } = await import(${JSON.stringify(installedSellerFile(app, 'src/dacs/capability-authority.mjs'))});
     const fetchImpl = async () => { throw new Error('TEST-offline'); };
     const owner = createNodeTransportOwner({ endpoint: 'https://rpc.example.invalid/', transportAuthority: SELLER_TRANSPORT_AUTHORITY, fetchImpl });
     const pair = createNodeAuthorityReader({ owner, claim: () => 'TEST-claim' });
@@ -537,7 +530,7 @@ test('the packed seller ships the signed testnet deployment record, and from the
     assert.deepEqual(readFileSync(join(installed, file)), readFileSync(new URL(`../${file}`, import.meta.url)), `${file} is installed byte for byte`);
   }
   const script = `
-    const { createVerifiedDeploymentEvidenceReader, readPackagedDeploymentRecord } = await import('@kynesyslabs/dacs-seller/src/devnet-demo/deployment-qualification.mjs');
+    const { createVerifiedDeploymentEvidenceReader, readPackagedDeploymentRecord } = await import(${JSON.stringify(installedSellerFile(app, 'src/devnet-demo/deployment-qualification.mjs'))});
     const recordBytes = await readPackagedDeploymentRecord();
     const { payload } = JSON.parse(new TextDecoder().decode(recordBytes));
     const read = createVerifiedDeploymentEvidenceReader({ recordBytes, evidenceMaxAgeMs: 2592000000, clock: { now: () => payload.observedAt } });
@@ -556,7 +549,7 @@ const RAIL_FILES = ['rail-record.json', 'rail.sha256', 'steward-public-key.json'
 const TESTNET_DEPLOYER_ED25519_HEX = '99937d163c9aa5e723e76860cc2e991c0ad17260ce96f0fa70ca9270a25ba1bc';
 const DEPLOYMENT_EVIDENCE_MAX_AGE_MS = 2_592_000_000;
 const PINNED_CLOCK_URL = new URL('./helpers/pinned-deployment-clock.mjs', import.meta.url).href;
-const INSTALLED_COMPOSITION = '@kynesyslabs/dacs-seller/src/cli/seller-composition.mjs';
+const installedComposition = (app) => installedSellerFile(app, 'src/cli/seller-composition.mjs');
 const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex');
 // `text` with its character at `index` changed; 'a' and 'b' are in both the hex and the base64url alphabet.
 const changedAt = (text, index) => text.slice(0, index) + (text[index] === 'a' ? 'b' : 'a') + text.slice(index + 1);
@@ -578,10 +571,10 @@ function pinnedClockRun(app, work, nowMs, script, args) {
 }
 
 // The four pins as named exports of the installed modules, and both records verified through the installed byte seam on the child's clock.
-const PINS_SCRIPT = `
+const pinsScript = (app) => `
   import { readFileSync } from 'node:fs';
-  const { PINNED_RAIL_SHA256, PINNED_STEWARD_PUBLIC_KEY, verifyPackagedListingEvidence } = await import(${JSON.stringify(INSTALLED_COMPOSITION)});
-  const { PINNED_DEPLOYMENT_SHA256, PINNED_DEPLOYER_PUBLIC_KEY, readPackagedDeploymentRecord } = await import('@kynesyslabs/dacs-seller/src/devnet-demo/deployment-qualification.mjs');
+  const { PINNED_RAIL_SHA256, PINNED_STEWARD_PUBLIC_KEY, verifyPackagedListingEvidence } = await import(${JSON.stringify(installedComposition(app))});
+  const { PINNED_DEPLOYMENT_SHA256, PINNED_DEPLOYER_PUBLIC_KEY, readPackagedDeploymentRecord } = await import(${JSON.stringify(installedSellerFile(app, 'src/devnet-demo/deployment-qualification.mjs'))});
   const [railBytes, digestBytes, keyBytes] = JSON.parse(process.argv[1]).map((path) => readFileSync(path));
   const verified = await verifyPackagedListingEvidence({ railBytes, digestBytes, keyBytes, pinnedRailSha256: PINNED_RAIL_SHA256, pinnedStewardPublicKey: PINNED_STEWARD_PUBLIC_KEY,
     readDeploymentRecord: readPackagedDeploymentRecord, clock: { now: () => Date.now() } });
@@ -615,7 +608,7 @@ test('from the packed install under a test-only child clock near signed observed
   assert.equal(read('deployment.sha256').toString('latin1'), deploymentDigest);
   assert.equal(read('deployer-public-key.json').toString('latin1'), JSON.stringify(TESTNET_DEPLOYER_ED25519_HEX));
   const { observedAt } = deployment.payload;
-  assert.deepEqual(pinnedClockRun(app, work, observedAt, PINS_SCRIPT, [JSON.stringify(RAIL_FILES.map((name) => recordPath(installed, name)))]), {
+  assert.deepEqual(pinnedClockRun(app, work, observedAt, pinsScript(app), [JSON.stringify(RAIL_FILES.map((name) => recordPath(installed, name)))]), {
     pins: { rail: railDigest, steward: steward.stewardPublicKey, deployment: deploymentDigest, deployer: TESTNET_DEPLOYER_ED25519_HEX }, railAuthority: rail, evidence: deployment.payload });
 
   // Isolated copies of the installed package, each with one change. A changed signature character alone is caught by the digest;
@@ -659,13 +652,13 @@ test('from the packed install under a test-only child clock near signed observed
   });
 
   const invalid = { code: 'listing_evidence_invalid' }, unverified = { code: 'deployment_unqualified', details: 'node_build_unverified' };
-  assert.deepEqual(pinnedClockRun(app, work, observedAt + 1, LOADER_SCRIPT, [JSON.stringify([['installed', INSTALLED_COMPOSITION], ...copies])]), {
+  assert.deepEqual(pinnedClockRun(app, work, observedAt + 1, LOADER_SCRIPT, [JSON.stringify([['installed', installedComposition(app)], ...copies])]), {
     installed: { railAuthority: rail, evidence: deployment.payload },
     'rail-byte': invalid, 'rail-digest': invalid, 'steward-key': invalid, 'rail-digest-pin': invalid, 'steward-key-pin': invalid, 'rail-signature': invalid,
     'rail-pins-unset': { code: 'listing_evidence_unavailable' },
     'deployment-byte': unverified, 'deployment-digest': unverified, 'deployer-key': unverified, 'deployment-digest-pin': unverified, 'deployer-key-pin': unverified,
     'deployment-signature': unverified });
-  assert.deepEqual(pinnedClockRun(app, work, observedAt + DEPLOYMENT_EVIDENCE_MAX_AGE_MS + 1, LOADER_SCRIPT, [JSON.stringify([['installed', INSTALLED_COMPOSITION]])]),
+  assert.deepEqual(pinnedClockRun(app, work, observedAt + DEPLOYMENT_EVIDENCE_MAX_AGE_MS + 1, LOADER_SCRIPT, [JSON.stringify([['installed', installedComposition(app)]])]),
     { installed: unverified }, 'one millisecond past its 30-day bound the deployment record refuses');
 
   // Re-held by the held register preload, the shipped bin refuses at the operation guard. The copy whose rail pins are unset
@@ -776,7 +769,7 @@ test('the packed seller also ships node-chain-readers.mjs and the installed port
   const work = realpathSync(mkdtempSync(join(tmpdir(), 'dacs-seller-chain-readers-')));
   t.after(() => rmSync(work, { recursive: true, force: true }));
   const script = `
-    const { createSellerWalletSession } = await import('@kynesyslabs/dacs-seller/src/devnet-demo/seller-wallet-session.mjs');
+    const { createSellerWalletSession } = await import(${JSON.stringify(installedSellerFile(app, 'src/devnet-demo/seller-wallet-session.mjs'))});
     const fetchImpl = async () => { throw new Error('TEST-offline'); };
     const options = { endpoint: 'https://rpc.example.invalid/', transportAuthority: 'TEST-node', fetchImpl,
       signer: { claim: 'TEST-claim', sign: () => new Uint8Array(64) }, loadKeyRecord: async () => new Uint8Array(1), approve: async () => true, approvalMode: 'policy',
@@ -815,8 +808,8 @@ test('from the packed archive re-held, a key opened while off yields its claim, 
     const realSign = crypto.sign;
     crypto.sign = (...args) => { signs += 1; return realSign(...args); };
     syncBuiltinESMExports();
-    const { openSellerKey } = await import('@kynesyslabs/dacs-seller/src/seller-key.mjs');
-    const { KIT_OPERATION_GUARD } = await import('@kynesyslabs/dacs-seller/src/kit-operation-guard.mjs');
+    const { openSellerKey } = await import(${JSON.stringify(installedSellerFile(app, 'src/seller-key.mjs'))});
+    const { KIT_OPERATION_GUARD } = await import(${JSON.stringify(installedSellerFile(app, 'src/kit-operation-guard.mjs'))});
     const seed = Buffer.alloc(32, 2);
     const privateKey = crypto.createPrivateKey({ key: Buffer.concat([Buffer.from('302e020100300506032b657004220420', 'hex'), seed]), format: 'der', type: 'pkcs8' });
     const publicKey = crypto.createPublicKey(privateKey).export({ format: 'der', type: 'spki' }).subarray(-32);
@@ -838,23 +831,45 @@ test('from the packed archive re-held, a key opened while off yields its claim, 
   assert.deepEqual(JSON.parse(child.stdout.trim().split('\n').at(-1)), { claim: true, effect: 'kit_operation_guard_off', readOnly: 'seller_key_role_refused', signs: 0, guard: 'off', nodeOptions: heldOptions });
 });
 
-test('importing every ./src/* path from the packed archive yields no guard bypass', { timeout: INSTALLED_TEST_TIMEOUT_MS }, (t) => {
-  const preparedPath = process.env.DACS_SELLER_SMOKE_DIR;
-  assert.ok(preparedPath, 'set DACS_SELLER_SMOKE_DIR to a directory made by npm run seller:prepare -- <dir>');
-  const app = realpathSync(preparedPath);
+// The packed seller's src/*.mjs files, package-relative, from the prepared consumer's record of the packed archive.
+function packedSourceModules(app) {
+  const { sellerPack } = JSON.parse(readFileSync(join(app, 'prepared.json'), 'utf8'));
+  return sellerPack.files.map((entry) => entry.path).filter((path) => path.startsWith('src/') && path.endsWith('.mjs')).sort();
+}
+
+test('every packed ./src/* package specifier of the installed seller is refused with ERR_PACKAGE_PATH_NOT_EXPORTED, while the root, package.json and PROFILE.json resolve', { timeout: INSTALLED_TEST_TIMEOUT_MS }, (t) => {
+  const app = preparedConsumer();
+  const work = realpathSync(mkdtempSync(join(tmpdir(), 'dacs-seller-exports-')));
+  t.after(() => rmSync(work, { recursive: true, force: true }));
+  const files = packedSourceModules(app);
+  assert.ok(files.includes('src/index.mjs') && files.includes('src/kit-operation-guard.mjs'), 'the packed list holds the source files');
+  const answer = runInConsumer(app, work, `
+    const refusals = {};
+    for (const file of ${JSON.stringify(files)}) {
+      refusals[file] = await import('@kynesyslabs/dacs-seller/' + file).then(() => 'imported', error => error.code);
+    }
+    const resolved = ['@kynesyslabs/dacs-seller', '@kynesyslabs/dacs-seller/package.json', '@kynesyslabs/dacs-seller/PROFILE.json']
+      .map(specifier => import.meta.resolve(specifier).startsWith('file:'));
+    console.log(JSON.stringify({ refusals, resolved }));`);
+  assert.deepEqual(answer, { refusals: Object.fromEntries(files.map((file) => [file, 'ERR_PACKAGE_PATH_NOT_EXPORTED'])), resolved: [true, true, true] });
+});
+
+test('importing every packed src file of the installed seller by file URL yields no guard bypass', { timeout: INSTALLED_TEST_TIMEOUT_MS }, (t) => {
+  const app = preparedConsumer();
   const { sellerPack } = JSON.parse(readFileSync(join(app, 'prepared.json'), 'utf8'));
   const packed = sellerPack.files.map((entry) => entry.path).sort();
   assert.ok(packed.includes('src/kit-operation-guard.mjs'), 'the guard ships');
   assert.deepEqual(packed.filter((path) => /fixture|loader|hook/i.test(path) && path.startsWith('test')), [], 'no loader ships');
   const work = realpathSync(mkdtempSync(join(tmpdir(), 'dacs-seller-guard-')));
   t.after(() => rmSync(work, { recursive: true, force: true }));
+  const modules = packedSourceModules(app).map((file) => [file, installedSellerFile(app, file)]);
   const script = `
     const bypasses = [];
-    for (const file of ${JSON.stringify(packed.filter((path) => path.startsWith('src/') && path.endsWith('.mjs')))}) {
-      const namespace = await import('@kynesyslabs/dacs-seller/' + file);
+    for (const [file, url] of ${JSON.stringify(modules)}) {
+      const namespace = await import(url);
       for (const name of Object.keys(namespace)) if (/kitoperation|operationguard|fortest|bypass/i.test(name) && !file.endsWith('kit-operation-guard.mjs')) bypasses.push(file + ':' + name);
     }
-    const guard = await import('@kynesyslabs/dacs-seller/src/kit-operation-guard.mjs');
+    const guard = await import(${JSON.stringify(installedSellerFile(app, 'src/kit-operation-guard.mjs'))});
     process.stdout.write(JSON.stringify({ bypasses, exports: Object.keys(guard).sort(), guard: guard.KIT_OPERATION_GUARD, admitted: guard.kitOperationAdmitted(), nodeOptions: process.env.NODE_OPTIONS ?? null }) + '\\n');`;
   const env = { PATH: process.env.PATH, TMPDIR: work };
   const child = spawnSync(process.execPath, ['--input-type=module', '-e', script], { cwd: app, env, encoding: 'utf8', timeout: INSTALLED_RUN_TIMEOUT_MS, maxBuffer: 8 * 1024 * 1024 });
@@ -862,14 +877,6 @@ test('importing every ./src/* path from the packed archive yields no guard bypas
   const answer = JSON.parse(child.stdout.trim().split('\n').at(-1));
   assert.deepEqual(answer, { bypasses: [], exports: ['KIT_OPERATION_GUARD', 'KitOperationGuardError', 'assertKitOperationAdmitted', 'kitOperationAdmitted'], guard: 'testnet-tp1', admitted: true, nodeOptions: null });
 });
-
-// Runs `script` as a module in a child in `app` with only PATH, TMPDIR and `nodeOptions`, and returns the JSON of its last stdout line.
-function runInConsumer(app, work, script, { nodeOptions, args = [] } = {}) {
-  const env = { PATH: process.env.PATH, TMPDIR: work, ...(nodeOptions ? { NODE_OPTIONS: nodeOptions } : {}) };
-  const child = spawnSync(process.execPath, ['--input-type=module', '-e', script, ...args], { cwd: app, env, encoding: 'utf8', timeout: INSTALLED_RUN_TIMEOUT_MS, maxBuffer: 8 * 1024 * 1024 });
-  assert.equal(child.status, 0, `the consumer child failed\n${child.stdout}\n${child.stderr}`);
-  return JSON.parse(child.stdout.trim().split('\n').at(-1));
-}
 
 // The start of a consumer child's script: the client's documented hold seam (its hook and double, copied beside the child) lifts
 // the hold, the client is imported where the installed seller resolves it, and the client fixture's own scripted node (its source
@@ -912,7 +919,7 @@ test('the packed seller, client and dacs-node install outside the repository and
   const answer = runInConsumer(app, work, `import { createRequire } from 'node:module';
     import { realpathSync } from 'node:fs';
     import { pathToFileURL } from 'node:url';
-    const wallet = await import('@kynesyslabs/dacs-seller/src/devnet-demo/seller-node-wallet.mjs');
+    const wallet = await import(${JSON.stringify(installedSellerFile(app, 'src/devnet-demo/seller-node-wallet.mjs'))});
     const clientEntry = realpathSync(createRequire(realpathSync('node_modules/@kynesyslabs/dacs-seller/package.json')).resolve('@kynesyslabs/dacs-client/node-wallet'));
     const client = await import(pathToFileURL(clientEntry).href);
     console.log(JSON.stringify({ factory: typeof wallet.createSellerNodeWallet, composition: typeof client.createNodeSellerComposition, clientEntry,
@@ -929,11 +936,11 @@ test('in a fresh child in the seller consumer, the client entry resolved through
     registerHooks({ load(url, context, next) { loaded.push(url); return next(url, context); } });
     const demosdkModules = () => loaded.filter(url => url.includes('/@kynesyslabs/demosdk/')).length;
     ${consumerWalletPrelude(app)}
-    const { createSellerNodeWallet } = await import('@kynesyslabs/dacs-seller/src/devnet-demo/seller-node-wallet.mjs');
+    const { createSellerNodeWallet } = await import(${JSON.stringify(installedSellerFile(app, 'src/devnet-demo/seller-node-wallet.mjs'))});
     const factory = await createSellerNodeWallet({}).then(() => 'built', error => error.code);
     const demosdkAtRefusal = demosdkModules();
     // The offline native-send control of the client's own packed test, through the client the seller resolves.
-    const { generateWalletMnemonic } = await import('@kynesyslabs/dacs-seller/src/cli/node-identity.mjs');
+    const { generateWalletMnemonic } = await import(${JSON.stringify(installedSellerFile(app, 'src/cli/node-identity.mjs'))});
     const rows = new Map(), journal = { get: async key => rows.get(key) ?? null, put: async (key, value) => rows.set(key, structuredClone(value)), entries: async () => [...rows],
       withWalletLock: async (key, work) => work(), withOwnedOrAcquiredLane: async (key, work) => work(),
       appendUnderLock: async (lane, key, value) => { if (rows.has(key)) throw Object.assign(new Error('exists'), { code: 'journal-key-exists' }); rows.set(key, structuredClone(value)); } };
@@ -957,9 +964,9 @@ test('in the installed consumer, through the documented test seams, a payment-ev
   chmodSync(dataDirectory, 0o700);
   cpSync(new URL('./helpers/shipped-build-evidence.mjs', import.meta.url), join(app, 'shipped-build-evidence.mjs'));
   const answer = runInConsumer(app, work, `${consumerWalletPrelude(app)}
-    const { createSellerNodeWallet } = await import('@kynesyslabs/dacs-seller/src/devnet-demo/seller-node-wallet.mjs');
-    const { acquireSellerStateLock } = await import('@kynesyslabs/dacs-seller/src/devnet-demo/seller-state-lock.mjs');
-    const { generateWalletMnemonic, deriveWalletIdentity } = await import('@kynesyslabs/dacs-seller/src/cli/node-identity.mjs');
+    const { createSellerNodeWallet } = await import(${JSON.stringify(installedSellerFile(app, 'src/devnet-demo/seller-node-wallet.mjs'))});
+    const { acquireSellerStateLock } = await import(${JSON.stringify(installedSellerFile(app, 'src/devnet-demo/seller-state-lock.mjs'))});
+    const { generateWalletMnemonic, deriveWalletIdentity } = await import(${JSON.stringify(installedSellerFile(app, 'src/cli/node-identity.mjs'))});
     const { createPaymentEvidenceWalletJournal } = await import('@kynesyslabs/dacs-seller');
     const { recordingApproval } = await import('./payment-evidence-approval-double.mjs');
     const { RECORDED_REVIEWED_BUILD, shippedEvidenceReader } = await import('./shipped-build-evidence.mjs');

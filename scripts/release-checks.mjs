@@ -423,21 +423,60 @@ export async function consume(artifacts, scratch, log = console.log, options = {
   await checkGenerator(consumer, artifacts, log);
 }
 
+/**
+ * Says whether an import error is the one refusal Node 20 may give a listed subpath: true only when `rejections` is an array
+ * holding `subpath`, `node` is a Node 20 version string, and `error` is the ERR_UNKNOWN_BUILTIN_MODULE refusal of node:sqlite.
+ * Returns false for anything else and never throws. It reads nothing but its arguments, because the import child runs its
+ * source text.
+ */
+export function expectedNode20Rejection(rejections, subpath, error, node) {
+  try {
+    return Array.isArray(rejections) && typeof subpath === "string" && rejections.includes(subpath) &&
+      typeof node === "string" && node.split(".")[0] === "20" &&
+      error?.code === "ERR_UNKNOWN_BUILTIN_MODULE" && error.message === "No such built-in module: node:sqlite";
+  } catch { return false; }
+}
+
+// Each artifact's Node 20 rejection list (absent means none), checked for every artifact before any import child runs: an
+// array of "./" subpaths, each one of that artifact's public entries.
+function node20Rejections(artifacts) {
+  return artifacts.map(({ definition, manifest, files }) => {
+    const list = definition?.node20ImportRejections ?? [];
+    if (!Array.isArray(list)) fail(`${manifest.name}: node20ImportRejections must be an array of ./ subpaths`);
+    const subpaths = publicEntries(manifest, files).map(entry => entry.subpath);
+    for (const item of list) {
+      if (typeof item !== "string" || !item.startsWith("./")) fail(`${manifest.name}: node20ImportRejections item ${JSON.stringify(item)} is not a ./ subpath`);
+      if (!subpaths.includes(item)) fail(`${manifest.name}: node20ImportRejections item ${JSON.stringify(item)} is not a public export`);
+    }
+    return list;
+  });
+}
+
 export async function consumeImports(consumer, artifacts, log = console.log, include = () => true) {
+  const rejectionLists = node20Rejections(artifacts);
   const base = await realpath(join(consumer, "node_modules"));
   const errors = [];
-  for (const artifact of artifacts) for (const entry of publicEntries(artifact.manifest, artifact.files)) {
+  for (const [index, artifact] of artifacts.entries()) for (const entry of publicEntries(artifact.manifest, artifact.files)) {
     if (!include(artifact, entry)) continue;
     const spec = artifact.manifest.name + (entry.subpath === "." ? "" : entry.subpath.slice(1));
-    const imported = `imported ${spec}`;
+    const imported = `imported ${spec}`, rejected = `rejected ${spec}: node:sqlite is not available on Node 20`;
+    // The child gets the list and the rule's source as literals; a resolve failure or an early exit is never excused.
     const code = `import {fileURLToPath} from 'node:url';
       ${CHILD_EXIT_GUARD}
       const spec = ${JSON.stringify(spec)};
+      const rejections = ${JSON.stringify(rejectionLists[index])};
+      const expectedNode20Rejection = ${expectedNode20Rejection.toString()};
       const filename = fileURLToPath(import.meta.resolve(spec));
       if (!filename.startsWith(${JSON.stringify(base + "/")})) throw Error('export resolves outside consumer');
       const attributes = filename.endsWith('.json') ? {with:{type:'json'}} : {};
-      await import(spec, attributes); finished = true; console.log(${JSON.stringify(imported)});`;
-    try { log(requireCompletion(run(process.execPath, ["--input-type=module", "-e", code], consumer), [imported], spec)); }
+      let completion = ${JSON.stringify(imported)};
+      try { await import(spec, attributes); }
+      catch (error) {
+        if (!expectedNode20Rejection(rejections, ${JSON.stringify(entry.subpath)}, error, process.versions.node)) throw error;
+        completion = ${JSON.stringify(rejected)};
+      }
+      finished = true; console.log(completion);`;
+    try { log(requireCompletion(run(process.execPath, ["--input-type=module", "-e", code], consumer), [imported, rejected], spec)); }
     catch (error) { errors.push(`${spec}: ${error.message}`); }
   }
   if (errors.length) fail(errors.join("\n"));

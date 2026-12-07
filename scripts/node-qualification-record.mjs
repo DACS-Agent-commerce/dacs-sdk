@@ -20,10 +20,10 @@ import { NetworkBindingError } from "@kynesyslabs/dacs-client";
 import { createQualificationObserverSource } from "@kynesyslabs/dacs-client/node-wallet";
 import {
   assertReleaseQualification, createVerifiedDeploymentEvidenceReader, QUALIFIED_NODE_BUILDS, readPackagedDeploymentRecord, readQualificationObservation,
-} from "@kynesyslabs/dacs-seller/src/devnet-demo/deployment-qualification.mjs";
-import { openDoctorNode } from "@kynesyslabs/dacs-seller/src/devnet-demo/doctor-node.mjs";
-import { QUALIFICATION_OPERATIONS } from "@kynesyslabs/dacs-seller/src/devnet-demo/qualification-operations.mjs";
-import { OperationError } from "@kynesyslabs/dacs-seller/src/operations.mjs";
+} from "../packages/dacs-seller/src/devnet-demo/deployment-qualification.mjs";
+import { openDoctorNode } from "../packages/dacs-seller/src/devnet-demo/doctor-node.mjs";
+import { QUALIFICATION_OPERATIONS } from "../packages/dacs-seller/src/devnet-demo/qualification-operations.mjs";
+import { OperationError } from "../packages/dacs-seller/src/operations.mjs";
 import { createEvidencePublisher, nodeEvidenceFs, QualificationEvidenceError } from "./produce-qualification-manifest.mjs";
 
 /** The largest node record file, in bytes. */
