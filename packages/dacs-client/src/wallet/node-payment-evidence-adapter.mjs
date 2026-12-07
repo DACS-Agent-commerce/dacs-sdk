@@ -50,6 +50,7 @@
 import { canonicalize, demosTransactionContentMatches, logicalToStorageProgramName, sha256Hex } from '@kynesyslabs/dacs';
 import { OperationError } from '../client-errors.mjs';
 import { creationProvenanceMatches } from '../dacs/demos-sr2-adapter.mjs';
+import { OPERATOR_CLOSING } from '../devnet-demo/operator-approval.mjs';
 import { buildStorageProgramCreatePayload, deriveStorageAddress } from '../dacs/wallet-transactions.mjs';
 import { classifyStorageWriteSubmission, rpcEnvelope, storageWriteAccountNonce, storageWriteConfirmationMatches, storageWriteIdentityMatches } from '../devnet-demo/storage-write-recovery.mjs';
 import { AUTHORITY_READ_DEADLINE_MS, notAdmittedError, purchaseActionsAdmitted } from '../public-admission.mjs';
@@ -165,7 +166,8 @@ function planCreate(request, { signer, nonce, timestamp, postFork, networkFeeDem
  * signCreate, broadcast, readAccountNonce, readTransactionState}`. `signCreate(input, {signal})` resolves `{signedTransaction, txHash, nonce}`: the JSON
  * of exactly `{hash, content, signature}`, its hash and its account nonce. It must run inside the caller's effect pass and
  * sends nothing. It rejects `signer_input_invalid`, `signer_lane_busy`, `locked` (the session's wallet is locked),
- * `user_rejected` (a refused or failed approval, cause kept), `approval_mismatch`, `node_reply_invalid`, the gate's or the
+ * `user_rejected` (a refused or failed approval, cause kept), `operator_closing` (an approval that ended undecided, cause
+ * kept; the reservation is retired, so the same bytes may be asked again), `approval_mismatch`, `node_reply_invalid`, the gate's or the
  * signer's own error, an abort's reason, the reservation's own refusals, and `signer_reservation_uncertain` when the
  * reservation is kept (see above). Given `{approval}`, a hold from `approveAhead`, it asks the ledger nothing and also rejects
  * `approval_required` (a hold not this adapter's or no longer current, or a changed reservation or authorization).
@@ -233,15 +235,15 @@ export function createPaymentEvidenceCreateAdapter({ reservations, approval, dem
     return { postFork, networkFeeDem: BigInt(parameters.networkFee), rpcFeeDem: BigInt(parameters.rpcFee) };
   }
 
-  // Asks the ledger once and returns `{ledgerId, requestText}`. A refusal or failure is user_rejected and an answer for other
-  // bytes is approval_mismatch (its hold released). An abort while `prepare` has not settled is `signer_reservation_uncertain`,
-  // as the preparation may still land.
+  // Asks the ledger once and returns `{ledgerId, requestText}`. A refusal or failure is user_rejected, an answer that ended
+  // undecided (operator_closing) is operator_closing, and an answer for other bytes is approval_mismatch (its hold released). An
+  // abort while `prepare` has not settled is `signer_reservation_uncertain`, as the preparation may still land.
   async function prepareApproval(requestText, signal) {
     const asked = JSON.parse(requestText), preparing = (async () => approval.prepare(asked))();
     let settled = false, answer;
     preparing.then(() => { settled = true; }, () => { settled = true; });
     try { answer = await settleOnAbort(preparing, signal); }
-    catch (error) { throw settled ? refuse('user_rejected', error) : refuse(UNCERTAIN, error); }
+    catch (error) { throw settled ? refuse(error?.code === OPERATOR_CLOSING ? OPERATOR_CLOSING : 'user_rejected', error) : refuse(UNCERTAIN, error); }
     if (!answer) throw refuse('user_rejected');
     if (!sameJson(asked, JSON.parse(requestText)) || answer.requestText !== requestText) {
       if (isText(answer.ledgerId)) await approval.settle({ ledgerId: answer.ledgerId, requestText }, 'released', 'approval-mismatch');

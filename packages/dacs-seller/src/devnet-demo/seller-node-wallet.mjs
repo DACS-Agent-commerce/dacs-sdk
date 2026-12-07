@@ -18,6 +18,7 @@ import { parseSellerKeyRecord, runtimeSupported, SellerKeyError } from '../selle
 import { boundedResolutionValue, isResolverDeadline, resolveWithDeadline } from '../util/bounded-resolution.mjs';
 import { assertNotStoppedNow, createApprovalHold, endApprovalHold, takeApprovalHold } from './approval-hold.mjs';
 import { OPERATOR_CLOSING, SELLER_ISSUANCE_JOURNALS } from './operator-approval.mjs';
+import { runAheadApproval } from './create-operation.mjs';
 import { assertQualifiedDeployment } from './deployment-qualification.mjs';
 import { SELLER_STATE_LOCK_FILE } from './seller-state-lock.mjs';
 
@@ -206,7 +207,8 @@ function createApprovalAttempt(approve, diagnostics, stopped) {
     async decide(request, requestText, authorize) {
       const attempt = newAttempt(authorize);
       let accepted, failure;
-      try { accepted = await scope.run(attempt, () => ask(request)); } catch (error) { failure = error; }
+      // The ask ends when the approval cell's end signal aborts or the request's own check stops answering true.
+      try { accepted = await runAheadApproval({ signal: approve.endSignal, authorize }, () => scope.run(attempt, () => ask(request))); } catch (error) { failure = error; }
       if (accepted === true && failure === undefined) return { approval: createApprovalHold({ requestText, attempt, stopped, settle: settleAttempt, settleSent: settleSentAttempt }) };
       await settleAttempt(attempt, undefined);
       return { answer: decisionAnswer(attempt, failure) };

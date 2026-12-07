@@ -10,7 +10,7 @@
 //   seller's key, and the seller's Agreement reader requires the buyer as writer.
 // - The buyer's transfer is answered by this world's node reads; the scripted node holds no transfer of its own.
 // - The Listing-revocation answer (cli-start-factory-stand-ins.mjs): the scripted node cannot prove a marker absent.
-import { mkdtempSync, readFileSync, realpathSync, rmSync, chmodSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, chmodSync, watch } from 'node:fs';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -33,6 +33,8 @@ const { fixtureIdentity } = await import('./listing-publish-command-world.mjs');
 const { LISTING_ID, adoptedStageFields, completeConfig, sink, writeConfig } = await import('./listing-publish-world.mjs');
 const { parsePolicyLedger } = await import('../../src/devnet-demo/operator-approval.mjs');
 const { parseSellerConfig, SELLER_APPROVAL_LEDGER_FILE, SELLER_CONFIG_FILE } = await import('../../src/cli/config.mjs');
+const { approvalIdOfName, approvalPaths, decisionRecord, parseAskSummary } = await import('../../src/cli/approval-files.mjs');
+const { publishFileExclusive } = await import('../../src/devnet-demo/durable-file.mjs');
 const { runInit } = await import('../../src/cli/init.mjs');
 const { deriveWalletIdentity } = await import('../../src/cli/node-identity.mjs');
 const { publishListingStage, readListingPublication } = await import('../../src/cli/listing-publication-record.mjs');
@@ -185,7 +187,7 @@ function transferReads(node) {
 // sends the payment request. `admit` and `agree` resolve the job's state `{ jobId, context, agreement, agreementHash, ... }`, the
 // others the host's answer `{ status, body }`; a refused challenge, context request or proposal rejects.
 export async function buyerDriver(world, started) {
-  const { host, walletSession } = started, clock = () => T0, jobs = new Map();
+  const { host, walletSession } = started, clock = () => T0 + world.wall.offsetMs, jobs = new Map();
   let sequence = 0, agreements = 0;
   const http = await hostBuyer(host, world.listing, { buyer, seller: world.signer, clock });
   const evidence = new Map();
@@ -246,6 +248,29 @@ export async function buyerDriver(world, started) {
   return { admit, agree, commit, pay, newJobId };
 }
 
+// The operator at the approval files: each new pending ask's summary is shown once to `world.manual.answer`, projected to the
+// `approvalHash` and `request.content` fields the tests read, and its answer is published as that ask's decision, as the
+// operator's command publishes one. Returns the function that stops watching.
+function answerAsks(world) {
+  const { pending, decisions } = approvalPaths(world.dataDirectory), answered = new Set();
+  let scanning = Promise.resolve();
+  const answerOne = async (name) => {
+    const approvalId = approvalIdOfName(name);
+    if (approvalId === null || answered.has(approvalId) || !existsSync(join(pending, name))) return;
+    const summary = parseAskSummary(readFileSync(join(pending, name)));
+    if (summary === null) return;
+    answered.add(approvalId);
+    const shown = { ...summary, request: { content: { artifactKind: summary.artifactKind, jobId: summary.jobId } } };
+    world.manual.asked.push(shown);
+    const decision = (await world.manual.answer(shown)) === true ? 'approve' : 'decline';
+    await publishFileExclusive(join(decisions, `${approvalId}.json`), JSON.stringify(decisionRecord({ approvalId, approvalHash: summary.approvalHash, decision, decidedAt: Date.now() })));
+  };
+  const scan = () => { scanning = scanning.then(async () => { for (const name of readdirSync(pending)) await answerOne(name); }).catch(() => {}); };
+  const watcher = watch(pending, scan);
+  scan();
+  return () => watcher.close();
+}
+
 /**
  * The purchase world. Resolves `{ dataDirectory, config, node, signer, listing, stage5, listingProgram, signatures, manual, transfers,
  * ledger(), start() }`:
@@ -253,8 +278,9 @@ export async function buyerDriver(world, started) {
  *   enrollment proofs and the buyer's transfers; `signer` the seller key as a test signer; `listing` the adopted Listing and
  *   `stage5` its stored stage-5 record; `listingProgram.reads` counts the node's answers to the Listing program's read;
  * - `signatures` the nonce of each transaction a wallet built after the world signed (spyTransactionSignatures);
- * - `manual` the factory's authorizeManual control: `asked` lists every request shown, and `answer(shown)` (true by default; a
- *   test may replace it) gives the answer, a promise of one included;
+ * - `manual` the operator at the approval files while a started host runs: `asked` lists every pending ask shown, and
+ *   `answer(shown)` (true by default; a test may replace it) gives the answer, a promise of one included, published as that
+ *   ask's decision. With `manual.watch = false` before `start()`, asks are left for the test to answer;
  * - `ledger()` resolves `{ rows, lines }`: the approval ledger's policy rows (parsePolicyLedger) and its raw lines, parsed;
  * - `start({ beforeBuild, afterFactory })` starts a host over the data directory with the real factory at T0, the revocation
  *   stand-in applied (`beforeBuild` as standInFor takes it) and `afterFactory(result)` called and awaited on the factory's result
@@ -280,15 +306,14 @@ export async function purchaseWorld(t, { config: change = (config) => config, da
     : (await readListingPublication(dataDirectory, LISTING_ID)).find((record) => record.stage === 5);
   answerEnrollmentProofs(node);
   const world = { dataDirectory, config, chainFile, node, signer, listing, stage5, listingProgram, transfers: transferReads(node), signatures: await spyTransactionSignatures(t.mock),
-    manual: { asked: [], answer: () => true } };
-  const authorizeManual = (shown) => { world.manual.asked.push(shown); return world.manual.answer(shown); };
+    manual: { asked: [], answer: () => true }, wall: { offsetMs: 0 } };
   world.ledger = () => {
     const text = readFileSync(join(dataDirectory, SELLER_APPROVAL_LEDGER_FILE), 'utf8');
     return { rows: parsePolicyLedger(text).rows, lines: text.split('\n').filter(Boolean).map((line) => JSON.parse(line)) };
   };
   world.start = async ({ beforeBuild = null, afterFactory = () => {} } = {}) => {
     standInFor(t, dataDirectory, { beforeBuild });
-    const build = createSellerCapabilityFactory(parseSellerConfig(Buffer.from(JSON.stringify(config))), { identity: fixtureIdentity, authorizeManual, now: () => T0,
+    const build = createSellerCapabilityFactory(parseSellerConfig(Buffer.from(JSON.stringify(config))), { identity: fixtureIdentity, now: () => T0 + world.wall.offsetMs,
       railAuthority: railSteward().railAuthority(), readDeploymentEvidence: shippedEvidenceReader({ endpoint: ENDPOINT, clock: { now: () => T0 } }),
       enrollmentSourceFactory: createSellerEnrollmentSource, fetchImpl: node.fetch });
     let result = null;
@@ -297,8 +322,9 @@ export async function purchaseWorld(t, { config: change = (config) => config, da
       await afterFactory(result);
       return result;
     } });
+    const stopAnswering = world.manual.watch === false ? () => {} : answerAsks(world);
     let closing = null;
-    const close = () => (closing ??= host.close());
+    const close = () => (closing ??= (stopAnswering(), host.close()));
     t.after(close);
     const { args: [inputs] } = sessionBuilds.findLast((call) => call.args[0].walletSession === result.walletSession);
     const { args: [walletOptions] } = walletSessionCalls().find((call) => call.result === result.walletSession);
