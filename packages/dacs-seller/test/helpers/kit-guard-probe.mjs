@@ -140,6 +140,11 @@ async function effectEntries() {
   const { createSellerCapabilityFactory } = await import('../../src/cli/seller-composition.mjs');
   await attempt('createSellerCapabilityFactory', () => createSellerCapabilityFactory({}, { now: () => 0, enrollmentSourceFactory: () => { effects.sends++; },
     fetchImpl: () => { effects.sends++; } }));
+  const { runStart } = await import('../../src/cli/start.mjs');
+  await attempt('runStart', () => runStart({ dataDirectory: directory, stdout: { write: () => { effects.sends++; } } }));
+  const { createTestnetAdmission } = await import('../../src/cli/testnet-admission.mjs');
+  await attempt('createTestnetAdmission', () => createTestnetAdmission({ sessionAdmission: {}, observeIdentity: () => { effects.sends++; },
+    stdout: { write: () => { effects.sends++; } } }));
   await attempt('createSellerAgent', () => createSellerAgent({}));
   await attempt('issue', () => ledger.issue());
   ledgerDb.close();

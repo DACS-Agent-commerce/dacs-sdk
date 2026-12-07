@@ -27,6 +27,8 @@ const DIAGNOSTIC_CODES = new Set([
   // A start's capability factory (cli/seller-composition.mjs): a capability it could not build, named in `capability`, and the
   // published Listing it could not confirm.
   'seller_capability_unavailable', 'seller_manual_approval_unavailable', 'seller_listing_unpublished', 'seller_listing_signature_invalid',
+  // A start stopped during startup, a startup or stop that did not settle in time (cli/start.mjs).
+  'host_start_aborted', 'host_start_unsettled', 'drain_deadline_exceeded',
   // The revocation proof verifier's verdict on a node's storage proof of an authenticated marker (node-chain-readers.mjs).
   'revocation_proof_present', 'revocation_proof_unproven',
 ]);
