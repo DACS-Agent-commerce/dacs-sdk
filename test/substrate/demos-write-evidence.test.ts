@@ -294,6 +294,37 @@ describe("Demos portable write evidence", () => {
   });
 });
 
+describe("Demos canonical JSON evidence errors", () => {
+  const thrownBy = (candidate: DemosWriteEvidence): unknown => {
+    try {
+      assertDemosWriteEvidence(candidate);
+    } catch (error) {
+      return error;
+    }
+    throw new Error("expected assertDemosWriteEvidence to throw");
+  };
+
+  it("keeps the original parse error as the cause of malformed JSON", () => {
+    const error = thrownBy({ ...evidence, signedTransaction: "{" });
+    expect(error).toBeInstanceOf(DacsError);
+    expect((error as DacsError).message).toBe(
+      "Demos signed transaction evidence is not canonical JSON",
+    );
+    expect((error as Error).cause).toBeInstanceOf(SyntaxError);
+  });
+
+  it("does not attach a cause to valid JSON that is not canonical", () => {
+    const pretty = JSON.stringify(JSON.parse(signedTransaction), null, 2);
+    expect(pretty).not.toBe(signedTransaction);
+    const error = thrownBy({ ...evidence, signedTransaction: pretty });
+    expect(error).toBeInstanceOf(DacsError);
+    expect((error as DacsError).message).toBe(
+      "Demos signed transaction evidence is not canonical JSON",
+    );
+    expect((error as Error).cause).toBeUndefined();
+  });
+});
+
 describe("Demos write evidence that is not final", () => {
   const portableInput = (candidate: DemosWriteEvidence) => ({
     logicalAddress: "dacs:test:v1",
