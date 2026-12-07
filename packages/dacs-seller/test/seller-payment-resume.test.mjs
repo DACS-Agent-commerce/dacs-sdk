@@ -183,6 +183,12 @@ test('withheld CREATE scope checks retain journal ownership and storage bounds',
   assert.deepEqual([failedWrite.status, /marker changed/.test(failedWrite.reason)], ['pending', true], JSON.stringify(failedWrite));
   assert.deepEqual([w.calls.sign, w.calls.broadcast, w.marker(input.logicalAddress).disposition], [1, 0, 'prepared']);
   assert.deepEqual(await scopeOf(journal, input), scope, 'still resumable: no broadcast was invoked');
+  // The `withheld` write fails after a refused send approval: the marker stays `prepared`, which still reads as never invoked.
+  w.rewriteMarker(input.logicalAddress, 'withheld');
+  Object.assign(w.grant, { send: 'declined', atSendApproval: () => { w.grant.atSendApproval = null; w.rewriteMarker(input.logicalAddress, 'prepared'); } });
+  assert.equal((await delegated(journal, input, { resume: true, scope })).status, 'pending');
+  assert.deepEqual([w.calls.sign, w.calls.broadcast, w.marker(input.logicalAddress).disposition], [1, 0, 'prepared']);
+  assert.deepEqual(await scopeOf(journal, input), scope, 'still resumable after the failed write');
 
   // The marker is bounded before anything is signed: a job id that would pass 4096 bytes, or one that is no string, is refused.
   const c = approvingWallet(t, { make: createSignedCreateJournal });
