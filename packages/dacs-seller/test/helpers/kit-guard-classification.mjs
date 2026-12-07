@@ -15,6 +15,8 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
   'src/cli/doctor-listing-check.mjs': { effect: {}, pure: ['checkPublishedListing'] },
   'src/cli/doctor-result.mjs': { effect: {}, pure: ['certificateDaysLeft', 'checkResult', 'failedCheck'] },
   'src/cli/doctor-running.mjs': { effect: {}, pure: ['checkRunningSeller'] },
+  // The Directory hint posts to the Directory, so it checks the guard itself, before DNS and again right before the POST.
+  'src/cli/directory-hint.mjs': { effect: { postDirectoryHint: ['postDirectoryHint'] }, pure: [] },
   'src/cli/init.mjs': { effect: {}, pure: ['readStoredIdentity', 'runInit'] },
   'src/cli/listing-create-history.mjs': { effect: {}, pure: ['retainedCreateAction'] },
   'src/cli/listing-history-scan.mjs': { effect: {}, pure: ['createListingHistoryScanner', 'scanListingHistory'] },

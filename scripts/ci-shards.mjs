@@ -86,6 +86,8 @@ export const WEIGHTS = {
     "challenge-route-wire.test.mjs": 14.7,
     "cli-config-producers.test.mjs": 1.1,
     "cli-config.test.mjs": 1.2,
+    "cli-directory-hint-publication.test.mjs": 10.5,
+    "cli-directory-hint.test.mjs": 0.7,
     "cli-doctor-running.test.mjs": 1.1,
     "cli-doctor.test.mjs": 35.5,
     "cli-init.test.mjs": 4.1,
