@@ -318,8 +318,9 @@ async function buildComponentSignatureFromSnapshot(
  * `signature.signer_inputs_mutated` and `signature.signer_output_invalid`.
  * The two errors raised while the artifact is copied, "… is not stable
  * canonical JSON" and "… must be a JSON object in canonical form", carry no code.
- * An error thrown by the `sign` callback itself is passed through unchanged and
- * is not a `DacsError`.
+ * An error thrown by the `sign` callback itself is rethrown unchanged: it is
+ * whatever the callback threw, so it is a `DacsError` only if the callback threw
+ * one.
  */
 export async function buildComponentSignature(
   artifact: object,
