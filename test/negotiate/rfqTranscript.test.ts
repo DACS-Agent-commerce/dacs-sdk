@@ -306,7 +306,11 @@ describe("RFQ private transcript verification", () => {
           },
           () => "pass",
         ),
-      ).resolves.toEqual({ decision: "fail", reason });
+      ).resolves.toEqual({
+        decision: "fail",
+        reason,
+        code: "rfq.transcript_invalid",
+      });
     }
   });
 });
@@ -448,6 +452,35 @@ describe("RFQ transcript disclosure policy", () => {
       ),
     ).resolves.toMatchObject({ decision: "fail" });
     expect(verifier).not.toHaveBeenCalled();
+  });
+
+  test("forwards the transcript error code from disclosure planning", async () => {
+    const value = await disclosureFixture("encrypted-anchored-required");
+    const [offer, accept] = value.transcript.messages;
+    const verifyConsent = vi.fn(() => "pass" as const);
+    await expect(
+      planRfqTranscriptDisclosure(
+        {
+          verifiedListing: verified(value.value),
+          session: value.session,
+          agreement: value.agreement,
+          transcript: {
+            ...value.transcript,
+            messages: [{ ...offer!, type: "counter" as const }, accept!],
+          },
+          consents,
+        },
+        {
+          verifyMessageSignature: () => "pass",
+          verifyConsent,
+        },
+      ),
+    ).resolves.toEqual({
+      decision: "fail",
+      reason: "RFQ transcript proposal type is invalid",
+      code: "rfq.transcript_invalid",
+    });
+    expect(verifyConsent).not.toHaveBeenCalled();
   });
 
   test("re-authenticates a supplied transcript before permitting disclosure", async () => {
