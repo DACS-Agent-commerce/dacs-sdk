@@ -10,6 +10,16 @@ test('a pass context names a job class or none, and any other class is a TypeErr
   for (const operationClass of ['native', 'JOB-CREATE', '', false, 7]) assert.throws(() => passContext({ operationClass }), TypeError);
 });
 
+test('an operation id is omitted or a non-empty string, and anything else is a TypeError', () => {
+  assert.equal(passContext().operationId, undefined);
+  assert.equal(passContext({ operationClass: 'job-create' }).operationId, undefined);
+  assert.equal(passContext({ operationClass: 'job-create', operationId: 'TEST-job' }).operationId, 'TEST-job');
+  for (const operationId of ['', 0, 123, null, {}]) {
+    assert.throws(() => passContext({ operationClass: 'job-create', operationId }), TypeError);
+    assert.throws(() => passContext({ operationId }), TypeError);
+  }
+});
+
 test('only a context made by passContext runs, and the running pass sees it where other code sees the plain one', async () => {
   assert.deepEqual(currentPassContext(), { operationClass: null });
   assert.ok(Object.isFrozen(currentPassContext()));
