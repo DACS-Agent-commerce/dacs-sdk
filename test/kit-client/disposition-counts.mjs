@@ -6,13 +6,16 @@ import { readFileSync } from 'node:fs';
 import { parsePolicyLedger } from '../../packages/dacs-seller/src/devnet-demo/operator-approval.mjs';
 import { readBuyerEvents } from './client-purchase.mjs';
 
-// Whether the sign-authorization row `row` is the seller's approval of the storage CREATE `create`: its request names the CREATE's
-// wallet, nonce, artifact kind and logical address. The parser has already checked that the exact request bytes the seller wrote
-// hash to the row's approval hash, so they are not hashed again here.
+// The action text of a storage CREATE's sign request.
+const CREATE_ACTION = 'immutable DACS storage anchor CREATE';
+
+// Whether the sign-authorization row `row` is the seller's approval of the storage CREATE `create`: its request is a CREATE request
+// that names the CREATE's wallet, nonce, artifact kind and logical address. The parser has already checked that the exact request
+// bytes the seller wrote hash to the row's approval hash, so they are not hashed again here.
 function approves(row, create) {
   const content = row.request?.content;
-  return content?.wallet === create.from && content.nonce === create.nonce && content.artifactKind === create.artifactKind
-    && content.logicalAddress === create.logicalAddress;
+  return content?.action === CREATE_ACTION && content.wallet === create.from && content.nonce === create.nonce
+    && content.artifactKind === create.artifactKind && content.logicalAddress === create.logicalAddress;
 }
 
 /**
