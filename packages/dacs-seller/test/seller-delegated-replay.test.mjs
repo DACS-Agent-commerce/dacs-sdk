@@ -101,6 +101,17 @@ function seedRows(w, rows) {
   });
 }
 
+/** `value` with its first character replaced by another one, so the result always differs (the last character of a 64-byte base64url signature can only be A, Q, g or w). */
+const withFirstCharacterChanged = (value) => `${value[0] === 'A' ? 'B' : 'A'}${value.slice(1)}`;
+
+test('a changed co-signature differs from the real one whatever its last character is', () => {
+  for (const real of ['A', 'Q', 'g', 'w'].map((last) => `abcdefg${last}`)) {
+    assert.notEqual(withFirstCharacterChanged(real), real, real);
+    assert.equal(withFirstCharacterChanged(real).length, real.length, real);
+  }
+  assert.notEqual(withFirstCharacterChanged('Abc'), 'Abc');
+});
+
 /** Asserts that `answer` is exactly the stored `row`: its status, text, derived header and peer header. */
 const storedAnswer = (answer, row, leg) => assert.deepEqual([answer.status, answer.text, answer.derived, answer.peer], [row.status, row.text, row.derivedHeader, row.peerHeader], leg);
 // Nothing was signed, dispatched or answer-signed again.
@@ -114,7 +125,7 @@ test('a completed command is replayed after a clean restart only through the cur
   assert.equal(typeof answer.contribution.signature.value, 'string', 'the proposal answer carries the co-signature');
   const proposal = completedRow(s, state.row, { requestId: 'TEST-proposal', route: PROPOSALS_PATH, payload: request, answer });
   const changed = completedRow(s, state.row, { requestId: 'TEST-proposal-changed', route: PROPOSALS_PATH, payload: request,
-    answer: { ...answer, contribution: { ...answer.contribution, signature: { ...answer.contribution.signature, value: `${answer.contribution.signature.value.slice(0, -1)}A` } } } });
+    answer: { ...answer, contribution: { ...answer.contribution, signature: { ...answer.contribution.signature, value: withFirstCharacterChanged(answer.contribution.signature.value) } } } });
   const missing = completedRow(s, state.row, { requestId: 'TEST-state-404', route: STATE_PATH, payload: { transportIdentity: request.transportIdentity },
     answer: { error: 'peer_unknown_job' }, status: 404 });
   const payment = completedRow(s, state.row, { requestId: 'TEST-payment', route: PAYMENTS_PATH, payload: { jobId: s.jobId }, answer: { status: 'paid' } });
