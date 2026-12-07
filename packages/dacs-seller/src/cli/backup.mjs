@@ -308,6 +308,13 @@ async function writeSnapshot(run) {
   return { files: files.length, unclassified: run.unclassified };
 }
 
+// Resolves once `stdout` has taken `line`; rejects with the write's error. A stream reports a failed write to the callback and
+// then as an 'error' event, so the listener stays on to keep that event from ending the process unhandled.
+const writeLine = (stdout, line) => new Promise((resolve, reject) => {
+  stdout.once('error', reject);
+  stdout.write(line, (error) => (error ? reject(error) : resolve()));
+});
+
 /**
  * Copies the seller's allowlisted stores from the canonical `dataDirectory` into `output`, a new directory beside it, and writes
  * one JSON line to `stdout`: `{ format, manifest, files, unclassified }`. It reads seller.json bound to the directory, then
@@ -332,6 +339,6 @@ export async function runBackup({ dataDirectory, output, stdout }) {
   }
   try { lock.release(); } catch (error) { throw uncertain({ step: 'lock-release', cause: causeOf(error) }); }
   try {
-    stdout.write(`${JSON.stringify({ format: BACKUP_MANIFEST_FORMAT, manifest: BACKUP_MANIFEST_FILE, ...summary })}\n`);
+    await writeLine(stdout, `${JSON.stringify({ format: BACKUP_MANIFEST_FORMAT, manifest: BACKUP_MANIFEST_FILE, ...summary })}\n`);
   } catch (error) { throw uncertain({ step: 'response', cause: causeOf(error) }); }
 }

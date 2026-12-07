@@ -45,7 +45,11 @@ const LANE = 'TEST-lane';
 const derive = (label) => createHash('sha256').update(String(label)).digest('hex');
 const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex');
 const modeOf = (path) => lstatSync(path).mode & 0o777;
-const sink = () => { const out = { text: '' }; out.write = (chunk) => { out.text += chunk; return true; }; return out; };
+const sink = () => {
+  const out = { text: '', once: () => out };
+  out.write = (chunk, done) => { out.text += chunk; done?.(); return true; };
+  return out;
+};
 const failed = (step, cause) => `{"code":"backup_failed","step":"${step}","cause":"${cause}"}\n`;
 const uncertain = (step, cause) => `{"code":"backup_durability_uncertain","step":"${step}","cause":"${cause}"}\n`;
 const outputInvalid = (reason) => `{"code":"backup_output_invalid","reason":"${reason}"}\n`;
