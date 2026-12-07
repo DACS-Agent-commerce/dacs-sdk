@@ -50,6 +50,25 @@ installPurchaseAdmissionHook();
 (await loadAdmissionDouble()).setPurchaseAdmission('testnet-tp1');
 const record = (entry) => appendFileSync(recordFile, `${JSON.stringify(entry)}\n`);
 
+// Each transaction the seller key signs is recorded when its signature completes. With 'signature', the first transaction to sign
+// after the operator's answer halts before the key signs it.
+const { Demos } = await (await import(new URL('./node-demos-loading.mjs', import.meta.resolve('@kynesyslabs/dacs-client/node-wallet')).href)).loadNodeDemos();
+const patched = new WeakSet(), connectWallet = Demos.prototype.connectWallet;
+Demos.prototype.connectWallet = function connectWalletWithSigningHook(...args) {
+  const prototype = Object.getPrototypeOf(this);
+  if (prototype !== Demos.prototype && !patched.has(prototype)) {
+    patched.add(prototype);
+    const sign = prototype.sign;
+    prototype.sign = async function signWithHook(transaction, ...rest) {
+      if (haltAt === 'signature' && asked && !halted) return halt({ step: 'signature', nonce: transaction.content.nonce });
+      const signed = await Reflect.apply(sign, this, [transaction, ...rest]);
+      record({ event: 'transactionSigned', nonce: transaction.content.nonce });
+      return signed;
+    };
+  }
+  return Reflect.apply(connectWallet, this, args);
+};
+
 // Each recorder, by the export it stands in for: given the real export, it returns the stand-in.
 const recorders = {
   startSellerHost: (real) => (options) => {
@@ -156,10 +175,7 @@ const recorders = {
       const written = await write(...args);
       return step === haltAt && !halted ? halt({ name, key, step }) : written;
     };
-    // After the operator's answer, a signing pass enters its wallet lane right before the key signs.
-    const withOwnedOrAcquiredLane = async (laneKey, ...rest) => (haltAt === 'signature' && asked && !halted ? halt({ name, key: laneKey, step: 'signature' })
-      : journal.withOwnedOrAcquiredLane(laneKey, ...rest));
-    return { ...journal, put: halting(journal.put), appendUnderLock: halting(journal.appendUnderLock), withOwnedOrAcquiredLane };
+    return { ...journal, put: halting(journal.put), appendUnderLock: halting(journal.appendUnderLock) };
   },
   // The artifact anchor, whose fresh readback of a Finality Commitment halts with 'commitment-readback'.
   createDevnetDemoArtifactAnchor: (real) => (...args) => {
