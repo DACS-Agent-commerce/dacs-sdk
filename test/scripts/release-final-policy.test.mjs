@@ -50,7 +50,7 @@ test("core's packed archive contains both TP-1 documents and the register, byte-
   await checkPackedContent(core, files, packageRoot);
 });
 
-test("the kit's packed archive contains no operator-custody.mjs and no guard-bypass module", { timeout: 120_000 }, async () => {
+test("the kit's packed archive contains no operator-custody.mjs and no module that switches off the operation guard", { timeout: 120_000 }, async () => {
   const seller = definitionOf("@kynesyslabs/dacs-seller");
   const { files, packageRoot } = packed(seller);
   assert.ok(files.includes("src/kit-operation-guard.mjs"), "the shipped guard module is packed");
