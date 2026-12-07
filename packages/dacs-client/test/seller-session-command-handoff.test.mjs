@@ -1559,7 +1559,8 @@ test('a paid delegated purchase asks the wallet for exactly three signatures, in
 });
 
 test('the saved payment entries equal the authenticated answers and hold no token', async (t) => {
-  const b = await delegatedBuyerWorld(t, { paid: true }), { p } = await paidPurchase(b);
+  // The production reader rejects the seller's fixture Deliverable, so no recheck retains an answer and only the commands' saves are seen.
+  const b = await delegatedBuyerWorld(t, { paid: true, fixtureReceipts: false }), { p } = await paidPurchase(b);
   await reportPayment(b, p);
   const saved = protocolOf(b, p), { token } = saved.sessionCommandCapability;
   const answered = b.commandSends().map(({ route }) => route).filter((route, at, all) => all.indexOf(route) === at).flatMap((route) => b.relayed(route).map(({ answer }) => json(answer.body)));
