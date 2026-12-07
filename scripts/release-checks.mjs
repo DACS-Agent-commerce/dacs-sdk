@@ -90,6 +90,7 @@ export async function loadPolicy(root) {
   requirePolicy(policy);
   return policy;
 }
+
 /**
  * The release label of each policy package, in policy order. A package's SBOM is written as `<label>.cdx.json` and made in
  * a directory named `sbom-<label>`, which npm names as the SBOM's root component.
@@ -218,11 +219,7 @@ function validateInternalPins(p, version, policy) {
   if (errors.length) fail(errors.join("\n"));
 }
 
-/**
- * Checks a set of artifacts (`{ manifest, releasable }`) under a validated `policy`: known, distinct identities at one
- * version with registry-only dependencies and exact internal pins; when `planned`, exactly the policy's five releasable
- * packages, each manifest valid, at the policy's planned version. Throws on the first defect.
- */
+// Checks an artifact set under a validated `policy`; when `planned`, exactly its five valid packages at its planned version.
 export function validateArtifactSet(artifacts, planned = false, policy) {
   requirePolicy(policy);
   const { packages: definitions } = policy;
@@ -266,11 +263,7 @@ function manifestProblems(p, definition, policy) {
   ]);
 }
 
-/**
- * Checks one package manifest against its policy `definition` under a validated `policy`: registry-only dependencies, the
- * release engines range, exact exports where the definition asks, runtime export and entry targets, public release identity
- * and strict semver. Throws one Error with one problem per line.
- */
+// Checks one manifest against its `definition` under a validated `policy`; throws one Error with one problem per line.
 export function validateManifest(p, definition, policy) {
   requirePolicy(policy);
   const errors = manifestProblems(p, definition, policy);
@@ -374,10 +367,7 @@ function requireCompletion(output, accepted, what) {
   return output.trim();
 }
 
-/**
- * Checks each installed artifact in `consumer`'s node_modules under a validated `policy`: a real directory inside the
- * consumer, the expected name and version, and a manifest valid for its policy definition. Throws on the first defect.
- */
+// Checks each installed artifact in `consumer` under a validated `policy`: inside the consumer, same identity, valid manifest.
 export async function checkInstalled(consumer, artifacts, policy) {
   requirePolicy(policy);
   const base = await realpath(consumer);
@@ -391,12 +381,8 @@ export async function checkInstalled(consumer, artifacts, policy) {
   }
 }
 
-/**
- * Loads `root`'s release policy, then builds, packs and checks each of its packages: the source and packed manifests, the
- * file allow-list and the packed-content rules. Every problem is both an error and a not-ready reason, and a package with
- * any problem is packed but left out of `artifacts`. Resolves `{ artifacts, errors, notReady, policy }`; rejects before any
- * command when the policy is refused.
- */
+// Loads `root`'s policy before any command, then builds, packs and checks each package. Every problem is an error and a
+// not-ready reason; a package with one is packed but left out of `artifacts`. Resolves { artifacts, errors, notReady, policy }.
 export async function prepare(root, scratch, log = console.log, execute = run) {
   const policy = await loadPolicy(root);
   await mkdir(scratch, { recursive: true });
@@ -469,11 +455,8 @@ export async function prepare(root, scratch, log = console.log, execute = run) {
   return { artifacts, errors, notReady, policy };
 }
 
-/**
- * Installs the artifacts into a clean consumer and checks the lock, the installed packages and every public import, with
- * and then without the optional native driver. The policy is `options.policy`, else the one `loadPolicy(options.sourceRoot)`
- * reads, else the repository's own checked-in policy. Throws on the first defect.
- */
+// Installs and checks the artifacts in a clean consumer under `options.policy`, else the policy of `options.sourceRoot`,
+// else the repository's own checked-in policy.
 export async function consume(artifacts, scratch, log = console.log, options = {}) {
   const policy = options.policy ?? await loadPolicy(options.sourceRoot ?? repositoryRoot);
   const execute = options.execute ?? run;
@@ -553,11 +536,7 @@ function node20Rejections(artifacts, policy) {
   });
 }
 
-/**
- * Imports every public entry of each installed artifact (those `include` keeps) in its own child process from `consumer`.
- * Under a validated `policy`, each child receives its package's Node 20 rejection list. Throws one Error naming every
- * entry that failed; a refused policy throws before any child runs.
- */
+// Imports each public entry in its own child, which gets its package's Node 20 rejection list from the validated `policy`.
 export async function consumeImports(consumer, artifacts, log = console.log, include = () => true, policy) {
   requirePolicy(policy);
   const rejectionLists = node20Rejections(artifacts, policy);
