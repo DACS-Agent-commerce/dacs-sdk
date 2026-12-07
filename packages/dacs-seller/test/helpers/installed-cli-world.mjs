@@ -59,9 +59,12 @@ export function sellerChildMode(env = process.env) {
   return succeeds('sudo', ['-n', 'true']) && existsSync('/run/systemd/system') && succeeds('id', ['-u', SELLER_ACCOUNT]) ? 'seller-user' : 'same-user';
 }
 
-// Runs `argv` with exactly `env` and `input` on stdin; resolves `{ pid, status, signal, stdout, stderr }`. Rejects when the child
-// cannot start or writes more than MAX_CHILD_OUTPUT_BYTES; a child still running at CHILD_TIMEOUT_MS is killed.
-function runChild(argv, { env, input = '', cwd }) {
+/**
+ * Runs `argv` with exactly `env` and `input` on stdin, without blocking this process's event loop, so a fixture node served from
+ * this process can answer the child. Resolves `{ pid, status, signal, stdout, stderr }`. Rejects when the child cannot start or
+ * writes more than MAX_CHILD_OUTPUT_BYTES; a child still running at CHILD_TIMEOUT_MS is killed.
+ */
+export function runChild(argv, { env, input = '', cwd }) {
   return new Promise((resolve, reject) => {
     const child = spawn(argv[0], argv.slice(1), { env, cwd, stdio: ['pipe', 'pipe', 'pipe'], timeout: CHILD_TIMEOUT_MS, killSignal: 'SIGKILL' });
     const output = { stdout: [], stderr: [] };
