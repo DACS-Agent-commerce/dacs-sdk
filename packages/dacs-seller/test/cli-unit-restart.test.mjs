@@ -160,6 +160,9 @@ const BUYER_SEED_BYTE = 12;
 const BUYER_SEED = Buffer.alloc(32, BUYER_SEED_BYTE).toString('hex');
 const PURCHASE_JOB_ID = '01J8N4YV7YVYQ4DB7M8T000001';
 const DELIVERED = ['delivered', 'delivery-ready'];
+// The seller clock file's name in the start directory. The fixture node stamps each block in whole seconds, as a chain does, and the
+// seller holds a delivery whose block time is before the preparation it follows, so a seller that is to deliver runs on whole seconds.
+const SELLER_CLOCK_FILE = 'seller-clock';
 // The writes the seller's policy holds for the operator in one purchase, sorted: its Vet record of each party, then its commitment.
 const HELD_WRITES = ['CompositeVerificationRecord', 'CompositeVerificationRecord', 'FinalityCommitmentRecord'];
 
@@ -242,7 +245,7 @@ async function purchase({ node, buyerChild, operator, sellerClaim }, payStep) {
 }
 
 test('the installed seller started from the unit\'s start line completes one paid purchase for a buyer that verified its served discovery, and refuses a tampered discovery signature and the three signing mutants', { timeout: INSTALLED_TEST_TIMEOUT_MS }, async (t) => {
-  const world = await startPurchaseWorld(t), { node, seller, buyerChild } = world;
+  const world = await startPurchaseWorld(t, { sellerClockFile: SELLER_CLOCK_FILE }), { node, seller, buyerChild } = world;
   const paid = await purchase(world, ({ commitment }) => buyerChild.call('pay', { jobId: PURCHASE_JOB_ID, commitment }));
 
   // The payment is evidenced by the seller's SettlementEvidence CREATE, sent once, and the report is delivered.
@@ -250,6 +253,7 @@ test('the installed seller started from the unit\'s start line completes one pai
   assert.ok(DELIVERED.includes(paid.body.delivery?.status), JSON.stringify(paid.body.delivery));
   const evidenceWrites = node.writeRecords().filter((write) => write.logicalAddress === paid.body.evidenceAddress);
   assert.deepEqual(evidenceWrites.map(writtenKind), ['SettlementEvidence']);
+  assert.deepEqual(evidenceWrites.map((write) => JSON.parse(write.signedTransaction).content.timestamp % 1000), [0]);
 
   const ready = await listenerGet(seller.url, '/ready');
   assert.equal(ready.status, 200, JSON.stringify(ready.body));
@@ -260,7 +264,6 @@ test('the installed seller started from the unit\'s start line completes one pai
 // The seller's wire journal lease (host.mjs): a dead holder's payment stays pending this long on the seller's clock.
 const WIRE_LEASE_MS = 300_000;
 const PAST_LEASE_MS = WIRE_LEASE_MS + 1;
-const SELLER_CLOCK_FILE = 'seller-clock';
 // A payment answer the seller could only read back, with its evidence held: not a recovered payment.
 const HELD_READBACK_ONLY = 'held-readback-only';
 
