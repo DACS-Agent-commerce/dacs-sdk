@@ -14,9 +14,10 @@ import { fetchBoundedJson, observeWithDeadline, settleOnAbort } from '../util/ht
 import { verifyDemosSignature } from '../signatures.mjs';
 import { canonicalChainIdentity, createEffectHistory, nativeWalletLaneKey } from './effect-history.mjs';
 import { assertCurrentAuthorization, currentPassContext, insideEffectPass, runInPassContext } from './pass-context.mjs';
-import { classifyDispatchHistory, nothingSent } from './native-dispatch-history.mjs';
+import { classifyDispatchHistory, isSignedHeldSendHistory, nothingSent } from './native-dispatch-history.mjs';
 import { wasNotSent } from './not-sent-refusal.mjs';
 import { signerReservationKey } from './signer-reservation.mjs';
+import { LISTING_SIGNED_HELD } from './withheld-reopen-grants.mjs';
 import { authorityLabel } from '../dacs/tp1-authority-token.mjs';
 import { createDemosChainReader, nonceFromNode, nodeProjectedNonce } from '../dacs/chain.mjs';
 import { demosTransactionContentMatches } from '@kynesyslabs/dacs';
@@ -143,6 +144,10 @@ const FEE_MEMBERS = ['network_fee', 'rpc_fee', 'additional_fee'];
 const SDK_GAS_OS = 1_000_000_000n;
 // The only own keys of a wallet nonce lane's scope.
 const NONCE_LANE_SCOPE_KEYS = ['owner', 'network', 'chainIdentity'];
+// How many of its own records (isSignedHeldSendHistory) the first send of a signed-held Listing CREATE has written when each
+// guard reads its history: none at the start and the takeover, `p2 confirm-started` before the node confirmation,
+// `p2 confirm-acknowledged` before the broadcast, and `p3 dispatch-started` at the transmission.
+const HELD_SEND_RECORDS = Object.freeze({ start: 0, confirm: 2, broadcast: 3, transmit: 5 });
 const fail = (code, message) => { throw Object.assign(new Error(message), { code }); };
 const ONLY_ORIGINAL_SENDS = 'only the original signed native DEM send or explicitly admitted immutable CREATE is relayed';
 const envelope = (response, result = 200) => ({ result, response, require_reply: false, extra: null });
@@ -515,16 +520,53 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
   };
   // Every guard that refuses to resend an issued native hash admits it only inside the explicit reopen of that exact hash, and
   // then only when the whole dispatch history shows no possible transmission. Any other refusal keeps the cause it was given.
-  async function refuseIssued(hash, message, scope) {
+  // `records` is the count of HELD_SEND_RECORDS the guard expects inside the send of a signed-held Listing CREATE.
+  async function refuseIssued(hash, message, scope, records = HELD_SEND_RECORDS.start) {
     if(scope?.hash !== hash) fail('outcome_unknown',message);
-    await requireNeverTransmitted(scope,message);
+    await requireNeverTransmitted(scope,message,records);
   }
-  // The retained signed transaction of `scope`, or `outcome_unknown` with the classification's cause.
-  async function requireNeverTransmitted(scope, message) {
+  // The retained signed transaction of `scope`, or `outcome_unknown` with the classification's cause. The send of a signed-held
+  // Listing CREATE is checked against its own bound history instead (requireHeldListingUnsent).
+  async function requireNeverTransmitted(scope, message, records = HELD_SEND_RECORDS.start) {
+    if(scope?.heldPass) return (await requireHeldListingUnsent(scope,records,message)).tx;
     const { status, message:why, cause, tx }=await nativeEligibility(scope);
     if(status !== 'never-transmitted') throw Object.assign(new Error(`${why}; ${message}`,cause === undefined ? undefined : { cause }),{ code:'outcome_unknown',eligibility:status });
     return tx;
   }
+  // The proof that a Listing CREATE the client held right after its signature was never sent, read again by every guard of its
+  // one send: resolves `{ tx, heldPass }`. The operation's whole history must be the held pass (the one bound in `scope.heldPass`
+  // once the send started) followed by exactly `records` of the send's own records (isSignedHeldSendHistory); its signed bytes must
+  // be this lane's own storage Listing CREATE of `scope.hash`; and no lane or intent row may name that hash or hold an unfinished
+  // transfer, as a dispatch writes them first. Anything else refuses outcome_unknown (`eligibility: 'unavailable'` with the read
+  // error as cause for an unreadable history), a retired pin pin_version_retired, and another transaction reopen_scope_invalid.
+  async function requireHeldListingUnsent(scope, records, message) {
+    const refuse = (why, cause, eligibility) => {
+      throw Object.assign(new Error(`${why}; ${message}`,cause === undefined ? undefined : { cause }),{ code:'outcome_unknown',...(eligibility ? { eligibility } : {}) });
+    };
+    let history;
+    try { history=await createEffectHistory({ journal }).readOperation({ lane:scope.lane,operationId:scope.operationId }); }
+    catch(cause) { refuse('the dispatch history cannot be read',cause,'unavailable'); }
+    const heldPass=history.slice(0,2);
+    if(!isSignedHeldSendHistory(history,records) || (scope.heldPass && JSON.stringify(heldPass) !== JSON.stringify(scope.heldPass))) refuse('the history is not the held pass followed by this send\'s own records');
+    if(heldPass[0].pinVersion !== pinned.pinVersion) fail('pin_version_retired','the history was written under another pin version; it is read back only, never resent');
+    let tx;
+    try { tx=decodeSignedTransaction(heldPass[0].bytes); } catch(cause) { refuse('the signed record is not a transaction',cause); }
+    const write=tx?.content?.data?.[1];
+    if(tx?.hash !== scope.hash || sha(JSON.stringify(tx)) !== heldPass[0].artifactHash || tx.content.type !== 'storageProgram' || write?.operation !== 'CREATE_STORAGE_PROGRAM'
+      || write.metadata?.artifactKind !== 'Listing' || !ADDRESS.test(tx.content.from ?? '') || lane(tx.content.from) !== scope.lane) fail('reopen_scope_invalid','the capability names no retained Listing CREATE of this operation and lane');
+    const row=await journal.get(scope.lane);
+    if(await journal.get(intent(scope.hash)) || (row && (row.hash === scope.hash || !['observed','failed'].includes(row.stage)))) refuse('a lane or intent row may mean a dispatch was attempted');
+    return { tx,heldPass };
+  }
+  // Inside the send of a signed-held Listing CREATE `tx`, reads its history again before the next node effect (requireHeldListingUnsent).
+  // Inside a stage, a refusal goes through the stage's `final` check, so the boundary records the pass withheld: nothing was sent.
+  const guardHeldSend = async (reopen, tx, records, final) => {
+    if(!reopen?.heldPass || reopen.hash !== tx.hash) return;
+    try { await requireHeldListingUnsent(reopen,records,'the held Listing CREATE is not sent'); } catch(refusal) {
+      if(final) await final(() => { throw refusal; },() => {});
+      throw refusal;
+    }
+  };
   const unavailable = (message, cause) => ({ status:'unavailable',message,cause });
   // Lane and intent rows that hold no broadcast answer: still at broadcast-started, or finished at the last check as withheld.
   const unanswered = (stored) => stored.stage === 'broadcast-started' || withheldBroadcast(stored);
@@ -1188,12 +1230,16 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
   // The one explicit send of a native broadcast whose history shows no possible transmission. The capability alone names it: the
   // bytes are the retained ones, and `signRpc` only signs the RPC authentication. The lease, confirmation and broadcast run as for
   // any send, under the retained operation's id and the private pass context the capability was registered with, and each guard
-  // admits these bytes only inside this scope. The capability is consumed before anything else can fail.
+  // admits these bytes only inside this scope. The capability is consumed before anything else can fail. A LISTING_SIGNED_HELD
+  // capability instead proves once, here, that its Listing CREATE was held right after its signature and never dispatched, and
+  // binds that held pass to the scope, so each later guard admits only it followed by this send's own records.
   async function reopenWithheldBroadcast({ capability, signRpc } = {}) {
-    const { operationId, lane:laneKey, hash, privateContext }=reopenGrants.consume(capability);
+    const { operationId, lane:laneKey, hash, privateContext, kind }=reopenGrants.consume(capability);
     if(typeof signRpc !== 'function') fail('invalid_params','a reopen signs its RPC authentication with signRpc');
-    const scope=Object.freeze({ operationId,lane:laneKey,hash });
-    const tx=await requireNeverTransmitted(scope,'the retained native broadcast cannot be reopened'), address=tx.content.from;
+    const named=Object.freeze({ operationId,lane:laneKey,hash }), message='the retained native broadcast cannot be reopened';
+    const held=kind === LISTING_SIGNED_HELD ? await requireHeldListingUnsent(named,HELD_SEND_RECORDS.start,message) : null;
+    const scope=held ? Object.freeze({ ...named,heldPass:held.heldPass }) : named;
+    const tx=held?.tx ?? await requireNeverTransmitted(scope,message), address=tx.content.from;
     const authenticate=async () => {
       const identity=`ed25519:${address}`,timestamp=String(stamps.next(identity));
       return { identity,timestamp,signature:await signRpc(sha(`${identity}:${timestamp}`)) };
@@ -1413,6 +1459,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
           await claimTransfer(l,transfer,true);
         });
         step(tx,'sign','complete',l.signStarted);
+        await guardHeldSend(reopen,tx,HELD_SEND_RECORDS.start);
         await continueSignedOperation(l,tx);
         // A CREATE's chain read happens here, under the operation's fence and before its confirmation. After the
         // confirmation the node receives only its broadcast, plus at most one getNetworkInfo read for the broadcast's
@@ -1436,6 +1483,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
         const started=monotonicNow();
         let accepted=false;
         const confirmOnce=async(bytes,final)=>{
+          await guardHeldSend(reopen,tx,HELD_SEND_RECORDS.confirm,final);
           const answer=await transmitWithoutWriteProof(body,headers,{ final,pass });
           step(tx,'validate','complete',started);
           accepted=acceptsConfirmation(answer,tx);
@@ -1468,7 +1516,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
             const rowsIssued=(previous && (!['observed','failed'].includes(previous.stage) || (previous.hash === tx.hash && !withheldBroadcast(previous)))) || (issuedBefore && !withheldBroadcast(issuedBefore));
             if(rowsIssued) { refuseRetiredPin(previous); refuseRetiredPin(issuedBefore); }
             // Inside a reopen the history is read again under the lane lock, with or without rows; outside one, issued rows refuse.
-            if(rowsIssued || reopen?.hash === tx.hash) await refuseIssued(tx.hash,'issued native transfers cannot be resent',reopen);
+            if(rowsIssued || reopen?.hash === tx.hash) await refuseIssued(tx.hash,'issued native transfers cannot be resent',reopen,HELD_SEND_RECORDS.broadcast);
             // The reopened hash's rows, both still at broadcast-started, already name these bytes: retaining them again would overwrite
             // them, so only the answer updates them.
             const rowsKept=rowsIssued && previous?.hash === tx.hash;
@@ -1482,6 +1530,8 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
             if(!rowsKept && create) { issued.storageWriteGas=clone(call.data?.response?.data?.gas_operation ?? null); issued.storageWriteReferenceBlock=referenceBlockOf(call.data); }
             // The one transmission, with the lane's intent retained just before it.
             const dispatch=async(bytes,final)=>{
+              // Before the rows: in the send of a signed-held Listing CREATE they would be the first sign of a dispatch.
+              await guardHeldSend(reopen,tx,HELD_SEND_RECORDS.transmit,final);
               if(!rowsKept) {
                 await retain(lane(tx.content.from),issued);
                 await retain(intent(tx.hash),issued);
