@@ -88,7 +88,10 @@ export interface BoundArtifactRepository {
    * those arguments, and `binding.artifact_invalid` when the artifact cannot
    * be cloned or is not a plain object. An adapter that returns an empty
    * owner or native address throws a `SubstrateError` coded
-   * `anchor.owner_address_empty` or `anchor.native_address_empty`.
+   * `anchor.owner_address_empty` or `anchor.native_address_empty`. The native
+   * address is checked only after `anchorWriteOnce` returns, so on
+   * `anchor.native_address_empty` the anchor may already be written: read it
+   * back before any resend.
    */
   write(
     logicalAddress: string,
@@ -297,7 +300,12 @@ export function createBoundArtifactRepository(
         ),
       );
       if (anchor.address.trim().length === 0) {
-        throw new SubstrateError("anchorWriteOnce returned an empty native address", { code: "anchor.native_address_empty" });
+        // anchorWriteOnce has already returned, so the immutable anchor may
+        // exist even though no usable native address came back.
+        throw new SubstrateError(
+          "anchorWriteOnce returned an empty native address; the anchor may already be written, so read it back before any resend",
+          { code: "anchor.native_address_empty" },
+        );
       }
 
       const binding: AnchorBinding = {
