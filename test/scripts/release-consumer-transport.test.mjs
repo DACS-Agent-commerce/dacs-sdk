@@ -21,6 +21,10 @@ const { NPM_HTTP_TIMEOUT_MS, NPM_METADATA_MAX_BYTES, NPM_TARBALL_MAX_UNPACKED_BY
 const registryFixture = pathToFileURL(join(repositoryRoot, "test/scripts/fixtures/loopback-npm-registry.mjs")).href;
 const materializeScript = join(repositoryRoot, "test/scripts/fixtures/materialize-install.mjs");
 const STALL_TEST_TIMEOUT_MS = 290_000;
+// npm asks for a failed packument from more than one place, each with its own retries. The install cases make each fetch
+// once, so a stalled answer costs one transport deadline per fetch and all three legs fit in the test's timeout. The
+// unbounded copy runs through the local runner, which sets its own retries.
+const ONE_FETCH_ATTEMPT = { npm_config_fetch_retries: "0" };
 
 // Answers every request with a declared length one byte over the transport's response limit and no body.
 function oversizedAnswer(request, response) {
@@ -183,7 +187,7 @@ async function blockedRun(outputRoot, command) {
 async function plainInstallCase(handler, kind) {
   await withDirectory(async (directory) => {
     const result = await preparedRelease(directory);
-    await withRegistry(handler, async (registry) => withEnvironment({ npm_config_registry: registry.url }, async () => {
+    await withRegistry(handler, async (registry) => withEnvironment({ ...ONE_FETCH_ATTEMPT, npm_config_registry: registry.url }, async () => {
       const { consume } = await import("../../scripts/release-checks.mjs");
       const direct = await consumeRejection(consume, result, await mkdtemp(join(directory, "direct-")), join(directory, "direct-output"));
       assertTransportCause(direct, kind);
@@ -210,7 +214,7 @@ async function nativeInstallCase(handler, kind) {
     const directOutput = join(directory, "direct-output");
     await mkdir(join(directOutput, "with-native"), { recursive: true });
     await writeFile(join(directOutput, "with-native/receipt.json"), JSON.stringify({ stale: true }));
-    await withRegistry(handler, async (registry) => withEnvironment({ npm_config_registry: registry.url, PATH: await shimPath(directory) }, async () => {
+    await withRegistry(handler, async (registry) => withEnvironment({ ...ONE_FETCH_ATTEMPT, npm_config_registry: registry.url, PATH: await shimPath(directory) }, async () => {
       const { consume } = await import("../../scripts/release-checks.mjs");
       const direct = await consumeRejection(consume, result, await mkdtemp(join(directory, "direct-")), directOutput);
       assertTransportCause(direct, kind);
