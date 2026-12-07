@@ -611,7 +611,8 @@ function withSessionHook(capabilities, hook) {
  * afterFinalize hook that resolves what this function returns for the host's hook input. `resumeDeliverableCreate`, when given,
  * goes to the host in the factory's result. The host's own errors pass through unchanged.
  * `onLease({ lease, startAnother })` is awaited first inside the factory, before the port opens, and
- * `onPortOpen({ lease, port, startAnother })` right after the port is open and registered. `startAnother()` starts one more host
+ * `onPortOpen({ lease, port, startAnother, listing, buyerAccess, signer })` right after the port is open and registered (`publications`, when given,
+ * replace the port's publications; the world then leaves `nativeDemDelivery` to its `afterFinalize`). `startAnother()` starts one more host
  * over the same directory through the same factory and resolves that host, whose factory opens its own port (and which the world's
  * close() closes); `stopHost()` closes the host the world started and resolves once it has. The port and the Vet store open only inside the factory, after the host holds the state lock,
  * and are closed by the host (the port by a registered fallback until the factory returns it). `t.after` un-parks every hold
@@ -620,7 +621,7 @@ function withSessionHook(capabilities, hook) {
  */
 export async function createSellerSessionHostWorld(t, { now = () => T0, node = replayNode(), readDeploymentEvidence, trace = true, afterPaymentObservation = null,
   receiptFeeCeilings = HOST_RECEIPT_FEE_CEILINGS, movingPortClock = false, files = null, approval = null, anchored = new Map(), railAuthority = railSteward().railAuthority(), paid = paidState(), vetResume = false,
-  beforeProvider = null, afterFinalize = null, resumeDeliverableCreate = undefined, onLease = null, onPortOpen = null } = {}) {
+  beforeProvider = null, afterFinalize = null, resumeDeliverableCreate = undefined, onLease = null, onPortOpen = null, publications = undefined } = {}) {
   const publishTrace = trace === true ? createPublishTrace() : trace;
   let host = null, port = null, opens = 0, others = [], holds = null, addresses = null, replies = null, unwatch = () => {}, unregisterPayments = () => {}, closing = null;
   // The port and the Vet store belong to the host's lease: the host closes them, also after a start that failed.
@@ -646,7 +647,7 @@ export async function createSellerSessionHostWorld(t, { now = () => T0, node = r
   const chosen = approval?.(dataDirectory) ?? { approve: sellerApproval(), approvalMode: 'policy' };
   const portNow = now();
   const options = await portOptions(node, async () => keyRecordBytes(), { approve: publishTrace.approval(chosen.approve), approvalMode: chosen.approvalMode, clock: movingPortClock ? { now } : { now: () => portNow }, readDeploymentEvidence,
-    buyerAccess, participantImplementations, publications: publicationsWithEvidence(), journalMode });
+    buyerAccess, participantImplementations, publications: publications ?? publicationsWithEvidence(), journalMode });
   const { signer } = options;
   const sign = publishTrace.wrapSigner(signer.sign), effectRole = { claim: signer.claim, sign }, integritySigner = integrityRoleOf(effectRole);
   const deliverableProducer = createDevnetPurchasedReportProducer({ producer: signer.claim, produce: () => 'A report bought from the seller session host world.' });
@@ -663,7 +664,7 @@ export async function createSellerSessionHostWorld(t, { now = () => T0, node = r
     port = opened;
     try {
       assert.ok(isSellerWalletSession(opened), 'the host world starts the host over the registered production port');
-      await onPortOpen?.({ lease, port: opened, startAnother });
+      await onPortOpen?.({ lease, port: opened, startAnother, listing, buyerAccess, signer });
       const vetStore = openPartyVetStore({ path: join(vetDirectory, 'party-vet.sqlite'), mode: opens === 1 ? journalMode : 'open' });
       lease.register(() => vetStore.close());
       await beforeProvider?.({ lease, port: opened, vetStore });
@@ -675,7 +676,8 @@ export async function createSellerSessionHostWorld(t, { now = () => T0, node = r
       const capabilities = { walletSession: opened, artifactAnchor: opened.artifactAnchor, listing, listener: proxyListener(),
         signer: { ...effectRole, integritySigner, readOnlyAnswerSigner: readOnlyRoleOf(effectRole) },
         buyerAccess, agreementAnchor: agreementReadback(anchored), deliverableProducer, demDeliveryContext, deliveryEvidenceEnabled: true,
-        nativeDemDelivery: createDevnetDemoDeliveryCapability({ authority: opened.artifactAnchor.authority, anchor: opened.artifactAnchor, deliveryEvidenceEnabled: true }),
+        // With `publications` given the world's caller builds nativeDemDelivery in afterFinalize: a bound anchor authority needs a token.
+        nativeDemDelivery: publications === undefined ? createDevnetDemoDeliveryCapability({ authority: opened.artifactAnchor.authority, anchor: opened.artifactAnchor, deliveryEvidenceEnabled: true }) : undefined,
         railAuthority, sessionAdmission: listingAdmissionOver(opened, now), participantImplementations, readCommitmentReceipt: opened.readCommitmentReceipt,
         receiptFeeCeilings, afterPaymentObservation, now, ...(resumeDeliverableCreate === undefined ? {} : { resumeDeliverableCreate }) };
       handedOff = true;
