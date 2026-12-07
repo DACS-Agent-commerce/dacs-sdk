@@ -17,8 +17,9 @@ const NODE_PATH = new URL('../src/wallet/node-wallet-session.mjs', import.meta.u
 const WIRE_PATH = import.meta.resolve('@kynesyslabs/dacs/wire');
 const heightOf = row => row.body.params[0].data.blockNumber;
 const blockZero = hash => ({ number: 0, status: 'confirmed', hash, content: {} });
-// The node's recorded answers: block zero is its four-field error, then block one and block two.
-const recorded = ['tp1-node-observations/block0-2026-10-20.json', 'tp1-node-observations/block1-2026-10-20.json', 'tp1-node-observations-2026-11-08/block2-2026-11-08.json']
+// The node's recorded answers: block zero is its four-field error, then block one, block two and its string "0" genesis.
+const recorded = ['tp1-node-observations/block0-2026-10-20.json', 'tp1-node-observations/block1-2026-10-20.json', 'tp1-node-observations-2026-11-08/block2-2026-11-08.json',
+  'tp1-node-observations/genesis-string-zero-2026-10-20.json']
   .map(file => JSON.parse(JSON.parse(readFileSync(new URL(`../../../conformance/${file}`, import.meta.url))).body));
 const literalError = () => jsonResponse(JSON.stringify(recorded[0]));
 const recordedBlock = (index, change = body => body) => () => jsonResponse(JSON.stringify(change(structuredClone(recorded[index]))));
@@ -32,9 +33,12 @@ function observerWorld(options = {}) {
   const observer = api.createNodeObserver({ owner, clock: { now: () => T0 }, reviewedNodeReplies: true, ...options });
   return { node, owner, observer, signals };
 }
-// Numeric 0 and string "0" share an object key, so string zero is answered with the recorded genesis projection before the table.
-const answerWith = (w, byHeight) => { w.node.intercept = row => heightOf(row) === '0'
-  ? jsonResponse(JSON.stringify({ result: 200, response: { number: 0, hash: CHAIN }, require_reply: false, extra: '' }))
+// Numeric 0 and string "0" share an object key, so string zero is answered with a genesis projection before the table:
+// a minimal one by default, or the node's recorded string "0" genesis when given.
+const syntheticGenesis = () => jsonResponse(JSON.stringify({ result: 200, response: { number: 0, hash: CHAIN }, require_reply: false, extra: '' }));
+const recordedGenesis = recordedBlock(3);
+const answerWith = (w, byHeight, genesis = syntheticGenesis) => { w.node.intercept = row => heightOf(row) === '0'
+  ? genesis()
   : byHeight[heightOf(row)]?.(row); };
 
 test('the observer is built from an unopened transport owner and bindTp1Profile completes with it while custody, SQLite and journal opens stay 0', async t => {
@@ -135,23 +139,15 @@ test('the expected identity and block-one fallback come from TP1_APPROVED_IDENTI
   await assert.rejects(supplied.observer.observe({}), { code: 'identity_mismatch' }, 'a caller-supplied identity is ignored');
 });
 
-// The approved testnet node's recorded answers to the identity reads: its four-field block-zero error, its string "0" genesis,
-// and blocks one and two.
-const recordedBody = file => () => jsonResponse(JSON.parse(readFileSync(new URL(`../../../conformance/${file}`, import.meta.url), 'utf8')).body);
-const RECORDED_IDENTITY_ANSWERS = { 0: recordedBody('tp1-node-observations/block0-2026-10-20.json'), 1: recordedBody('tp1-node-observations/block1-2026-10-20.json'),
-  2: recordedBody('tp1-node-observations-2026-11-08/block2-2026-11-08.json') };
-const recordedGenesis = recordedBody('tp1-node-observations/genesis-string-zero-2026-10-20.json');
-const answerRecorded = (w, byHeight) => { w.node.intercept = row => (heightOf(row) === '0' ? recordedGenesis() : byHeight[heightOf(row)]?.(row)); };
-
 test('with reviewedNodeReplies the observer reads the approved node from its four-field block-zero error and the reviewed blocks one and two, and refuses the two-field error', async () => {
   const reviewed = observerWorld({ reviewedNodeReplies: true });
-  answerRecorded(reviewed, RECORDED_IDENTITY_ANSWERS);
+  answerWith(reviewed, recordedAnswers, recordedGenesis);
   assert.equal((await reviewed.observer.observe({})).chainIdentity, CHAIN, 'the recorded answers give the approved chain');
   const older = observerWorld({ reviewedNodeReplies: false });
-  answerRecorded(older, RECORDED_IDENTITY_ANSWERS);
+  answerWith(older, recordedAnswers, recordedGenesis);
   await assert.rejects(older.observer.observe({}), 'without the option the four-field error is not read as the block-zero error');
   const twoField = observerWorld({ reviewedNodeReplies: true });
-  answerRecorded(twoField, { ...RECORDED_IDENTITY_ANSWERS, 0: () => jsonResponse(JSON.stringify({ result: 400, response: 'error' })) });
+  answerWith(twoField, { ...recordedAnswers, 0: () => jsonResponse(JSON.stringify({ result: 400, response: 'error' })) }, recordedGenesis);
   await assert.rejects(twoField.observer.observe({}), error => error.code === 'unavailable' && error.cause?.code === 'malformed_observation',
     'the reviewed policy refuses the two-field error');
 });
