@@ -1,6 +1,6 @@
 # @kynesyslabs/dacs-client
 
-JavaScript ESM services for experimental host integrations and read-only diagnostics of retained DACS testnet operations using their original chain/RPC. This private package candidate is outside the repository's three-package release set. It is not a registry installation. It admits purchases on the DACS TP-1 testnet only. TypeScript, browser, public remote-seller transport and full agreement-capability transport integrations are outside this candidate's supported surface.
+JavaScript ESM services for experimental host integrations and read-only diagnostics of retained DACS testnet operations using their original chain/RPC. The package is one of the SDK's five release packages. It admits purchases on the DACS TP-1 testnet only. TypeScript, browser, public remote-seller transport and full agreement-capability transport integrations are outside its supported surface.
 
 Use the SDK workspace after `npm ci` and `npm run build`, or install paired local artifacts into a JavaScript ESM application:
 
@@ -11,12 +11,12 @@ mkdir -p /tmp/dacs-artifacts
 npm pack --ignore-scripts --pack-destination /tmp/dacs-artifacts
 npm pack --workspace @kynesyslabs/dacs-client --pack-destination /tmp/dacs-artifacts
 npm pack --workspace @kynesyslabs/dacs-node --pack-destination /tmp/dacs-artifacts
-npm install /tmp/dacs-artifacts/kynesyslabs-dacs-0.1.0-alpha.0.tgz /tmp/dacs-artifacts/kynesyslabs-dacs-client-0.1.0-alpha.0.tgz /tmp/dacs-artifacts/kynesyslabs-dacs-node-0.1.0-alpha.0.tgz
+npm install /tmp/dacs-artifacts/*.tgz
 ```
 
-All three artifacts must come from the same reviewed SDK revision. Release-set admission requires coordinated artifact, lifecycle, SBOM and publication checks; `private: true` prevents publication until that happens.
+All three artifacts must come from the same reviewed SDK revision. Release-set admission requires coordinated artifact, lifecycle, SBOM and publication checks.
 
-Every public entry point requires Node ^22.22.2 or ^24.15.0, except `@kynesyslabs/dacs-client/listing/read-only`, which also runs on Node 20.19 at runtime (see "Read-only Listing verifier"; the package still declares engines Node ^22.22.2 or ^24.15.0, so npm warns on Node 20 and Yarn 1 refuses to install without `--ignore-engines`). The root does not load SQLite during import. `@kynesyslabs/dacs-client/wallet/durable-journal` separately exports the durable wallet journal, its format/version constants and the wallet-lane view. Source paths are private.
+The package installs on Node `^20.19.0 || >=22.12.0`. Purchases and wallet operations need Node `^22.22.2 || ^24.15.0` and refuse any other version with `runtime_unsupported`. `@kynesyslabs/dacs-client/listing/read-only` also runs on Node 20.19 (see "Read-only Listing verifier"). The root does not load SQLite during import. `@kynesyslabs/dacs-client/wallet/durable-journal` separately exports the durable wallet journal, its format/version constants and the wallet-lane view; it loads `node:sqlite`, so it cannot be imported on Node 20. Source paths are private.
 
 The client depends on `@kynesyslabs/dacs-node` (the exact same release), `@kynesyslabs/demosdk` (`^4.0.16`) and `@scure/bip39` (exact). The Node wallet session loads demosdk's websdk through an internal loading module that is not a package export and that the root import never reaches. It imports `@kynesyslabs/dacs-node/demos-loader`, which registers the SDK's package-scoped resolver for demosdk's one extensionless directory import, and then registers a reviewed load transform. The transform removes demosdk's own diagnostic output on the signing paths by replacing only these statements with an empty statement on the same line: GCRGeneration.js lines 173, 246, 249, 250 and demosclass.js lines 719, 1547 (demosdk 4.0.16), GCRGeneration.js lines 178, 302, 305, 306 and demosclass.js lines 738, 1767, 1773 (demosdk 4.0.17), GCRGeneration.js lines 178, 302, 305, 306 and demosclass.js lines 738, 1775, 1781 (demosdk 4.0.18), or GCRGeneration.js lines 254, 378, 381, 382 and demosclass.js lines 788, 2054, 2060 (demosdk 4.0.23). It first checks the source's SHA-256 against a reviewed table, then each listed line against its recorded text, then the output's SHA-256 against its recorded digest, and refuses any other source shape with `node_wallet_sdk_unreviewed`. Nothing assigns `console`, `process.stdout` or `process.stderr`. Host rule: build the composition before any other import of `@kynesyslabs/demosdk/websdk` in the process; a module imported earlier never passes through the transform, so loading refuses `node_wallet_sdk_preloaded`.
 
@@ -48,7 +48,7 @@ Journal errors reach you unchanged. The native transfer lane is a separate lane.
 
 The package is cleared for TP-1 testnet purchases only; it is not cleared for mainnet or any other network. These conditions came from the package hold and still apply:
 
-- Keep `private: true` and the reviewed public exports. Publishing needs the coordinated release-set admission described above.
+- Keep the reviewed public exports. Publishing needs the coordinated release-set admission described above.
 - Run `test/purchase-integrity.test.mjs`, `test/purchase-review-races.test.mjs` and `test/readback-review-decisions.test.mjs` against the host's deployed purchase store, not only this package's SQLite store. Cover both completion orders, same-hash terminal decisions, native supersession and restart. The store must give a synchronous, re-entrant, serializing transaction (`BEGIN IMMEDIATE` or equivalent) in which nested calls join the outer one.
 - Bind the approved, immutable DEC-16 testnet identity record. Refuse missing or fixture pins and non-approved identities before any effect, and rerun the zero-signature and zero-broadcast cases.
 - Finish the independent programme review.
@@ -242,7 +242,7 @@ Anything else throws `NetworkBindingError` `rpc_endpoint_invalid`, synchronously
 
 ## Read-only Listing verifier
 
-`@kynesyslabs/dacs-client/listing/read-only` exports `createReadOnlyListingVerifier` and `ReadOnlyListingError`. It shows one Listing; it cannot purchase. It holds no key, opens no store, signs nothing and sends only Directory reads and read-only chain reads. It runs on Node 20.19 as well as on the purchase floor; the purchase entries keep their floor. The claim is about runtime only: the packages declare engines Node ^22.22.2 or ^24.15.0, so installing on Node 20 makes npm warn and Yarn 1 refuse unless you pass `--ignore-engines`.
+`@kynesyslabs/dacs-client/listing/read-only` exports `createReadOnlyListingVerifier` and `ReadOnlyListingError`. It shows one Listing; it cannot purchase. It holds no key, opens no store, signs nothing and sends only Directory reads and read-only chain reads. It runs on Node 20.19 as well as on the purchase floor; the purchase entries keep their floor. The package engines admit Node 20.19, but the `@kynesyslabs/demosdk` dependency chain requires `^22.22.2 || ^24.15.0 || >=26.0.0`, so installing on Node 20 makes npm warn (`EBADENGINE`) and fail under `engine-strict`.
 
 `createReadOnlyListingVerifier({ directoryOrigin, rpcUrl, network, pinnedIdentity, directoryFetchImpl, chainFetchImpl, now })` takes the Directory origin (an origin, with no path), the testnet RPC URL, `network: 'testnet'` and the testnet genesis identity as 64 lowercase hex. The two fetch functions default to the global `fetch` and `now` to `Date.now`. It returns a frozen `{ verify }`.
 

@@ -11,7 +11,7 @@ import {
 const BASE = Object.freeze({
   phase: "pre-start" as const,
   scope: "start" as const,
-  sdkVersion: "0.1.0-alpha.0",
+  sdkVersion: "0.1.0-alpha.1",
   standardRevision: "a".repeat(40),
   profile: "dacs-sdk:fixed-price-x402:v1",
   now: () => 1_000,

@@ -415,7 +415,9 @@ test("every test/**/*.test.mjs and packages/*/test/**/*.test.mjs file is selecte
   const commands = selectingCommands();
   const discovered = [
     ...testFilesUnder("test"),
-    ...readdirSync(join(repoRoot, "packages")).flatMap((name) => testFilesUnder(`packages/${name}/test`)),
+    ...readdirSync(join(repoRoot, "packages"))
+      .filter((name) => existsSync(join(repoRoot, "packages", name, "test")))
+      .flatMap((name) => testFilesUnder(`packages/${name}/test`)),
   ];
   assert.ok(discovered.includes("packages/dacs-seller/test/seller-wire-client-auth.test.mjs"));
   assert.ok(discovered.includes("test/scripts/release-five-package.test.mjs"));

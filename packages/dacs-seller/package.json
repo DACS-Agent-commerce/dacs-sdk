@@ -1,6 +1,6 @@
 {
   "name": "@kynesyslabs/dacs-seller",
-  "version": "0.1.0-alpha.0",
+  "version": "0.1.0-alpha.1",
   "description": "Self-hosted DACS seller kit and its dacs-seller CLI for the DACS TP-1 testnet: one seller agent for one signed Listing behind the authenticated seller transport, served through a TLS-terminating proxy (Caddy and systemd templates included) or its own TLS.",
   "license": "MIT",
   "repository": {
@@ -17,7 +17,7 @@
     "dacs-seller": "./bin/dacs-seller.mjs"
   },
   "engines": {
-    "node": "^22.22.2 || ^24.15.0"
+    "node": "^20.19.0 || >=22.12.0"
   },
   "exports": {
     ".": "./src/index.mjs",
@@ -36,12 +36,15 @@
     "SOURCES.md"
   ],
   "peerDependencies": {
-    "@kynesyslabs/dacs": "0.1.0-alpha.0"
+    "@kynesyslabs/dacs": "0.1.0-alpha.1"
   },
-  "private": true,
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
+  },
   "dependencies": {
-    "@kynesyslabs/dacs-client": "0.1.0-alpha.0",
-    "@kynesyslabs/dacs-node": "0.1.0-alpha.0",
+    "@kynesyslabs/dacs-client": "0.1.0-alpha.1",
+    "@kynesyslabs/dacs-node": "0.1.0-alpha.1",
     "@kynesyslabs/demosdk": "4.0.18",
     "@scure/bip39": "2.2.0",
     "better-sqlite3": "12.6.2"

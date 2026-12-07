@@ -325,7 +325,8 @@ test('the packed host test passes with the wire buyer helper; the packed seller 
   const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
   const core = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
   assert.equal(manifest.name, '@kynesyslabs/dacs-seller');
-  assert.equal(manifest.private, true, 'the fixture kit cannot be published independently of its unreleased core peer');
+  assert.equal(Object.hasOwn(manifest, 'private'), false, 'the seller is one of the five release packages');
+  assert.deepEqual(manifest.publishConfig, { access: 'public', provenance: true });
   assert.equal(manifest.version, core.version);
   assert.equal(manifest.type, 'module');
   assert.deepEqual(manifest.exports, { '.': './src/index.mjs', './package.json': './package.json', './PROFILE.json': './PROFILE.json' });

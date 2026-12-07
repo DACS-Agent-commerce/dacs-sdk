@@ -175,10 +175,11 @@ for (const subpath of ['src/purchases.mjs', 'src/config.mjs', 'util/http', 'brow
   });
 }
 
-test('candidate manifest uses release metadata and the exact public boundary', async () => {
+test('the client manifest is public, carries the release metadata and declares the exact public boundary', async () => {
   const client = JSON.parse(readFileSync(new URL('../package.json', import.meta.resolve('@kynesyslabs/dacs-client'))));
   const core = JSON.parse(readFileSync(new URL('../package.json', import.meta.resolve('@kynesyslabs/dacs'))));
-  assert.equal(client.private, true);
+  assert.equal(Object.hasOwn(client, 'private'), false);
+  assert.deepEqual(client.publishConfig, { access: 'public', provenance: true });
   assert.equal(client.engines.node, core.engines.node);
   assert.equal(client.type, 'module');
   assert.equal(client.version, core.version);
@@ -189,7 +190,6 @@ test('candidate manifest uses release metadata and the exact public boundary', a
     './wallet/devnet-delivery-transport': './src/wallet/devnet-delivery-transport.mjs', './dacs/sr2-receipts': './src/dacs/sr2-receipts.mjs',
     './listing/read-only': './src/listing/read-only-verifier.mjs', './effect-boundary': './src/wallet/keyless-effect-boundary.mjs',
     './effect-sources': './src/wallet/keyless-effect-sources.mjs' });
-  assert.equal(client.publishConfig, undefined, 'release-set admission is pending');
   assert.deepEqual(client.repository, { type: 'git', url: core.repository.url, directory: 'packages/dacs-client' });
   assert.equal(client.bugs.url, core.bugs.url);
   assert.match(client.homepage, /packages\/dacs-client#readme$/);
