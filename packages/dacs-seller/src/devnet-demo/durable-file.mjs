@@ -25,9 +25,17 @@ export async function readFileUpTo(path,maxBytes){
 }
 
 // A failed open or sync is rethrown with the path in its message, the original error as `cause` and its `code`.
+function syncError(path,cause){return Object.assign(new Error(`cannot sync ${path}: ${cause?.message??cause}`,{cause}),{code:cause?.code});}
+
 async function syncPath(path){
   try{const handle=await open(path,'r');try{await handle.sync();}finally{await handle.close();}}
-  catch(cause){throw Object.assign(new Error(`cannot sync ${path}: ${cause?.message??cause}`,{cause}),{code:cause?.code});}
+  catch(cause){throw syncError(path,cause);}
+}
+
+/** Flushes a file written through `handle` to disk. Throws an error naming `path`, with the original as `cause`, if the sync fails. */
+async function syncHandle(handle,path){
+  try{await handle.sync();}
+  catch(cause){throw syncError(path,cause);}
 }
 
 /** Flushes the entries of a directory to disk. Throws an error naming the directory, with the original as `cause`, if it cannot be opened or synced. */
@@ -40,7 +48,7 @@ export const syncFile=syncPath;
  * The sync steps durable publishing takes: `file(handle, path)` for a file written through `handle`,
  * `directory(path)` for the entries of a directory. A caller may pass its own to observe or fail them.
  */
-export const DURABLE_SYNC=Object.freeze({file:(handle)=>handle.sync(),directory:syncDirectory});
+export const DURABLE_SYNC=Object.freeze({file:syncHandle,directory:syncDirectory});
 
 /**
  * Writes `text` to a new file at `path`, exactly mode 0600 whatever the umask, so that the file is there whole or not at all.
