@@ -6,13 +6,15 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { canonicalize } from '@kynesyslabs/dacs';
 import * as wire from '@kynesyslabs/dacs/wire';
-import { keylessWorld, signedDelegation, sessionDelegationRev, createKeylessEffectBoundary, DEADLINE, PATHS, BODY } from './helpers/keyless-boundary-world.mjs';
+import { keylessWorld, signedDelegation, sessionDelegationRev, createKeylessEffectBoundary, DEADLINE, PATHS } from './helpers/keyless-boundary-world.mjs';
 import { world, sellerWorld, purchase, challengeSeller, setPurchaseAdmission, code, JOB, T0, PUBLIC_ENDPOINT } from './helpers/wire-client-fixture.mjs';
 import { flush, settleUntil } from './helpers/effect-boundary-fixture.mjs';
 const { createSellerSessionKeys } = await import('../src/dacs/seller-session-keys.mjs');
 const { brandWireWrapper, isRegisteredApprovalPort, registerApprovalPort } = await import('../src/dacs/keyless-brands.mjs');
 const { createSellerHttpsClient } = await import('../src/dacs/seller-http.mjs');
 const { AUTHORITY_READ_DEADLINE_MS } = await import('../src/public-admission.mjs');
+const { createSellerRequestRecords } = await import('../src/dacs/protocol-purchases.mjs');
+const { createSqlitePurchaseStore } = await import('../src/seams/purchase-store-not-wired.mjs');
 
 const BYTES = Buffer.from('TEST-request-bytes');
 const CLOSED_ANSWERS = [['approval_missing', 'approval_missing'], ['approval_withdrawn', 'approval_withdrawn'], ['approval_terminal', 'approval_terminal'],
@@ -125,13 +127,22 @@ test('the keyless boundary sends nothing after a stop, kill or bad stop answer',
   await signed.transmitGuards.prepareTransmit();
   k.stopped = true;
   assert.throws(() => signed.transmitGuards.beforeTransmit(), code('writes_stopped'));
-  // Through seller HTTP, the stop is recorded as the purchase's suspension and nothing is written.
-  const refused = [];
-  const client = createSellerHttpsClient({ publicEndpoint: PUBLIC_ENDPOINT, authentication: k.wire(), connector: { send: async () => { k.bytes++; throw new Error('TEST no seller'); } },
-    requestRecords: { start: () => ({ stored: true, check() {}, refused: (error) => refused.push(error.code), finish() {} }) } });
-  await assert.rejects(client.request(PATHS.proposals, BODY), code('writes_stopped'));
-  assert.deepEqual(refused, ['writes_stopped']);
   assert.deepEqual([k.signatures, k.bytes], [1, 0]);
+  // Through a real purchase over seller HTTP, the stop is recorded as the purchase's suspension and nothing is signed or sent.
+  const { k: stopping, p, sends } = await keylessPurchase(t);
+  const { delegation } = await identity(p);
+  const signedPayload = buyerSigns(stopping.w, delegation.payload), revision = p.get().state.protocol.revision;
+  stopping.stopped = true;
+  await assert.rejects(p.service.agreementDelegation(p.get(), signedPayload), (error) => error.code === 'writes_stopped' || error.cause?.code === 'writes_stopped');
+  assert.deepEqual([stopping.signatures, stopping.bytes, sends()], [0, 0, 0]);
+  assert.deepEqual(await stopping.states(), []);
+  assert.notEqual(p.get().state.protocol.revision, revision, 'the refused request is recorded on the purchase row');
+  const suspension = p.get().state.protocol.sellerSuspension;
+  assert.ok(suspension, 'the purchase row records a durable sellerSuspension');
+  assert.equal(suspension.cause, 'writes_stopped');
+  assert.equal(suspension.path, PATHS.contextChallenge);
+  assert.equal(typeof suspension.id, 'string');
+  assert.equal(typeof suspension.at, 'string');
 });
 
 test('the approval gate holds a payment-evidence request without a current approval', async (t) => {
@@ -216,12 +227,21 @@ test('a signature made before a change is held and not sent', async (t) => {
 });
 
 test('an explicit resume through seller HTTP is refused before any attempt', async (t) => {
-  const k = await keylessWorld(t);
-  let starts = 0;
-  const client = createSellerHttpsClient({ publicEndpoint: PUBLIC_ENDPOINT, authentication: k.wire(), connector: { send: async () => { k.bytes++; throw new Error('TEST no seller'); } },
-    requestRecords: { start: () => { starts++; return { stored: true, check() {}, refused() {}, finish() {} }; } }, explicitResume: (path) => path === PATHS.commitments });
+  // Through a real purchase's keyless boundary and SQLite-backed request records, the resume is refused before any request record, signature or byte.
+  const { k: resumed, p, sends } = await keylessPurchase(t);
+  const recorded = structuredClone(p.get().state);
+  const { transaction } = createSqlitePurchaseStore();
+  let current = p.get();
+  const holder = { get: () => current, set: (next) => { current = next; } };
+  const requestRecords = createSellerRequestRecords({ db: p.db, ops: p.ops, transaction, holder, now: () => resumed.w.state.time });
+  const client = createSellerHttpsClient({ publicEndpoint: PUBLIC_ENDPOINT, authentication: resumed.wire(), connector: { send: async () => { resumed.bytes++; throw new Error('TEST no seller'); } },
+    requestRecords, explicitResume: (path) => path === PATHS.commitments });
   await assert.rejects(client.request(PATHS.commitments, { jobId: JOB }), (error) => error.code === 'keyless_explicit_resume_forbidden' && error.name === 'OperationError');
-  assert.deepEqual([starts, k.signatures, k.bytes], [0, 0, 0]);
+  assert.deepEqual(p.get().state, recorded, 'the purchase row is unchanged');
+  assert.equal(p.get().state.protocol.sellerRequests, undefined, 'no request record is written to the purchase row');
+  assert.deepEqual([resumed.signatures, resumed.bytes, sends()], [0, 0, 0]);
+  assert.deepEqual(await resumed.states(), []);
+  const k = await keylessWorld(t);
   const auth = k.wire(), signed = await auth.request(PATHS.commitments, { jobId: JOB }, JSON.stringify({ jobId: JOB }));
   await refusesQuietly(k, auth.resumeProof(signed), 'keyless_explicit_resume_forbidden');
 });
