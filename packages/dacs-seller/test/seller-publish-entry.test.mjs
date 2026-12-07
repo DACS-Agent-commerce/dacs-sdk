@@ -50,7 +50,7 @@ test('the seller session host world starts with explicit receipt fee ceilings an
   const readDeploymentEvidence = shippedEvidenceReader({ endpoint: ENDPOINT, clock: { now: () => T0 } });
   const world = await createSellerSessionHostWorld(t, { readDeploymentEvidence });
   assert.deepEqual(Object.keys(world).sort(), ['addReply', 'authorityCalibration', 'close', 'driver', 'holdAuthority', 'job', 'listing', 'node', 'payShared', 'port', 'renewBuyer',
-    'replaceJobOwner', 'replaceK1Revision', 'replaceSignedJobRevision', 'reservationCount', 'secondJob', 'settlementRow', 'signer', 'startAnother', 'stopHost', 'trace', 'url']);
+    'replaceJobOwner', 'replaceK1Revision', 'replaceSignedJobRevision', 'reservationCount', 'secondJob', 'settlementRow', 'signer', 'startAnother', 'stopHost', 'trace', 'url', 'withdrawBuyer']);
   assert.equal(isSellerWalletSession(world.port), true, 'the host was given the registered production port');
   const events = world.trace.events();
   // The host's start signs with the seller key outside any pass and site (signer-other); no other signer class runs.
