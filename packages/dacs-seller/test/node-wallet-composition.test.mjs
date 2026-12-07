@@ -1,4 +1,4 @@
-// The seller's Node wallet, built through the client's held Node composition: the kit guard and the state lock come first,
+// The seller's Node wallet, built through the client's Node composition: the kit guard and the state lock come first,
 // the key copy and every derived copy are zeroed, the custody claim must match, the client's lock recovery runs on the
 // journals the wallet opens, and the kit builders that need the devnet source accept only the client's own capability.
 import test from 'node:test';
@@ -14,6 +14,7 @@ import { api, ARTIFACT_JOURNAL, COMPOSITION_JOURNAL, createSellerNodeWallet, evi
   privateDataDirectory, restartedWorld, runWalletChild, sellerWalletWorld, setPurchaseAdmission, walletOptions } from './helpers/seller-node-wallet-world.mjs';
 import { productionObserveIdentity } from './helpers/sr2-live-fixture.mjs';
 import { journalOverAdapter } from './helpers/payment-evidence-test-journals.mjs';
+import { heldNodeOptions } from './helpers/kit-guard-fixture-register.mjs';
 
 const egress = installNoEgress();
 const { acquireSellerStateLock } = await import('../src/devnet-demo/seller-state-lock.mjs');
@@ -57,9 +58,8 @@ test('an environment variable or seller.json key cannot turn the guard or the cl
   const probe = `const { createSellerNodeWallet } = await import(${JSON.stringify(pathToFileURL(WALLET_MODULE).href)});
     try { await createSellerNodeWallet({ kitOperationGuard: 'testnet-tp1', purchaseAdmission: 'testnet-tp1', keyRecord: new Uint8Array(1) }); console.log('built'); }
     catch (error) { console.log(error.code); }`;
-  const nodeOptions = (process.env.NODE_OPTIONS ?? '').split(' ').filter(option => option && !option.includes('kit-guard-fixture.mjs')).join(' ');
   const child = spawnSync(process.execPath, ['--input-type=module', '-e', probe], { cwd: packageDirectory, encoding: 'utf8',
-    env: { ...process.env, NODE_OPTIONS: nodeOptions, DACS_KIT_GUARD: 'testnet-tp1', DACS_KIT_OPERATION_GUARD: 'testnet-tp1', DACS_PURCHASE_ADMISSION: 'testnet-tp1' } });
+    env: { ...process.env, NODE_OPTIONS: heldNodeOptions(), DACS_KIT_GUARD: 'testnet-tp1', DACS_KIT_OPERATION_GUARD: 'testnet-tp1', DACS_PURCHASE_ADMISSION: 'testnet-tp1' } });
   assert.equal(child.stdout.trim(), 'kit_operation_guard_off', child.stderr);
   process.env.DACS_PURCHASE_ADMISSION = 'testnet-tp1';
   t.after(() => { delete process.env.DACS_PURCHASE_ADMISSION; });

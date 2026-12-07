@@ -1,11 +1,10 @@
-// DC-CW11: behaviour of the packed archives after the hold is switched. The switched
-// copy rewrites only purchase-admission-state.mjs (P35's diff) in a temporary
-// directory; nothing here is committed, published or pinned.
+// Behaviour of the packed archives as they ship, admitting TP-1 testnet purchases, installed in an
+// empty directory; nothing here is committed, published or pinned.
 import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
 import { cpSync, mkdirSync, symlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { installPackedPair, packageDir, switchedCopy } from './helpers/packed-install.mjs';
+import { installPackedPair, packageDir } from './helpers/packed-install.mjs';
 
 // The node RPC endpoint tests share one app with the packed client as it ships, plus the URL cases they judge.
 const rpcEndpointCleanups = [];
@@ -23,8 +22,8 @@ function installedRpcEndpointApp() {
 const COMPOSITION_FILES = ['test/public-composition.test.mjs', 'test/helpers/public-composition-world.mjs', 'test/helpers/purchase-integrity-operations.mjs',
   'test/helpers/purchase-integrity-database.mjs', 'test/helpers/passive-native-world.mjs', 'test/helpers/read-only-boundary.mjs', 'test/fixtures/listings.mjs', 'test/fixtures/wallet.mjs', 'test/fixtures/tp1-authority-reader.mjs'];
 
-test('tests 24-29\'s composition passes from the packed client and core archives installed in an empty directory (switched-copy archive, DC-CW11)', t => {
-  const { app, run } = installPackedPair(t, { clientDir: switchedCopy(t) });
+test('tests 24-29\'s composition passes from the packed client and core archives installed in an empty directory', t => {
+  const { app, run } = installPackedPair(t);
   for (const path of COMPOSITION_FILES) {
     mkdirSync(dirname(join(app, path)), { recursive: true });
     cpSync(join(packageDir, path), join(app, path));
@@ -36,8 +35,8 @@ test('tests 24-29\'s composition passes from the packed client and core archives
   assert.match(output, /^# fail 0$/m);
 });
 
-test('the installed ./substrate/demos entry exports one testnet-pinned reader that both public factories use unchanged, and no reader internals or source paths (switched-copy archive)', t => {
-  const { app, run } = installPackedPair(t, { clientDir: switchedCopy(t) });
+test('the installed ./substrate/demos entry exports one testnet-pinned reader that both public factories use unchanged, and no reader internals or source paths', t => {
+  const { app, run } = installPackedPair(t);
   writeFileSync(join(app, 'demos-reader.mjs'), `
     import assert from 'node:assert/strict';
     import { DatabaseSync } from 'node:sqlite';
@@ -111,8 +110,8 @@ test('the installed root exports the Agreement CREATE storage reserve as a posit
   run(process.execPath, ['anchor-exports.mjs'], app);
 });
 
-test('a binding made through the consumer\'s own @kynesyslabs/dacs/wire import is accepted by the packed client (switched-copy archive)', t => {
-  const { app, run } = installPackedPair(t, { clientDir: switchedCopy(t) });
+test('a binding made through the consumer\'s own @kynesyslabs/dacs/wire import is accepted by the packed client', t => {
+  const { app, run } = installPackedPair(t);
   writeFileSync(join(app, 'identity.mjs'), `
     import assert from 'node:assert/strict';
     import { bindTp1Profile, TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/wire';
@@ -123,7 +122,7 @@ test('a binding made through the consumer\'s own @kynesyslabs/dacs/wire import i
     const store = createSqlitePurchaseStore(), currentLocal = () => ({ ...local });
     const feeCeiling = { feeCeilingOs: '50000000000', chain: { getTransactionFees: async () => 1n } };
     const accepted = createProtocolPurchases({ store, ...feeCeiling, admission: { binding, currentLocal } });
-    assert.equal(accepted.actionsAdmitted, true, 'the switched copy is admitted');
+    assert.equal(accepted.actionsAdmitted, true, 'the shipped package is admitted');
     // Admitted: the original ran and gave its own refusal, not the wrapper's.
     await assert.rejects(accepted.prepareTerms({ verification: {}, domain: {}, sellerClaim: 'TEST-seller' }), { code: 'dacs_protocol_unavailable' });
     const cloned = createProtocolPurchases({ store, ...feeCeiling, admission: { binding: structuredClone(binding), currentLocal } });

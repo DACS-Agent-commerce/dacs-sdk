@@ -1,4 +1,4 @@
-// The seller's Node wallet, built through the client's held Node composition (`@kynesyslabs/dacs-client/node-wallet`).
+// The seller's Node wallet, built through the client's Node composition (`@kynesyslabs/dacs-client/node-wallet`), held while purchase actions are held.
 // The kit has no wallet of its own: the composition signs and sends through the client's effect gate, under the kit's
 // operation guard and the client's purchase hold. This module adds the seller state directory's ownership proof, the
 // recovery of lock rows a dead holder left in the client journals it opens, the custody claim check, the approval
@@ -352,7 +352,7 @@ async function composeWallet(options, opened) {
 }
 
 /**
- * Builds the seller's Node wallet through the client's held Node composition. Checks, in order and before anything in
+ * Builds the seller's Node wallet through the client's Node composition, held while purchase actions are held. Checks, in order and before anything in
  * `dataDirectory` is opened: the kit operation guard, the Node floor, and `stateLock` (the `acquireSellerStateLock(dataDirectory)`
  * result, still held). It then opens the composition and artifact journals (`journalMode` 'create' on the first start, 'open'
  * after), removes the artifact journal's lock rows of dead holders with the same ownership proof (the composition does the same

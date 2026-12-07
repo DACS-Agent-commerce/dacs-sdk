@@ -19,9 +19,10 @@ import { isAbsolute, join, relative } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { startHttpsCliFixtureNode } from './helpers/cli-https-fixture-node.mjs';
 import { cliFixtureLoader, installedGuardUrl } from './helpers/cli-fixture-loader.mjs';
+import { admittedPurchaseHoldSource } from './helpers/cli-fixture-loader-hook.mjs';
 import { makeFixtureDeploymentRecord } from './helpers/fixture-deployment-record.mjs';
 import { FIXTURE_ENROLLMENT_KEY, FIXTURE_START_CEILINGS, childEnvironment, closeInReverse, configureSellerStart, installedBin, launchUnitStart, prepareInstalledSeller,
-  preparePrepublicationSeller, prepareStartWorld, rewriteSellerStartConfig, runInstalledBin, runSellerUserChild, sellerChildMode, startFromUnit } from './helpers/installed-cli-world.mjs';
+  preparePrepublicationSeller, prepareStartWorld, rewriteSellerStartConfig, runChild, runInstalledBin, runSellerUserChild, sellerChildMode, startFromUnit } from './helpers/installed-cli-world.mjs';
 import { staleSetupReason } from '../../../scripts/prepare-seller-consumer.mjs';
 
 const { canonicalize, contentHash, createPayDemSellerObserver, finalityCommitmentAddress, fixedPriceAgreementLogicalAddress, logicalToStorageProgramName,
@@ -81,6 +82,15 @@ const trustingFetch = (ca) => (url, init = {}) => new Promise((resolve, reject) 
 const post = (node, body) => trustingFetch(node.ca)(node.rpcUrl, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
 const portOf = (node) => Number(new URL(node.rpcUrl).port);
 const readNames = (reads) => reads.map((read) => (read.startsWith('GET /storage-program/') ? 'GET /storage-program/' : read));
+
+test('a child run through runChild reads the HTTPS fixture node that lives in this process', async (t) => {
+  const { node } = await fixtureNode(t, privateDirectory(t), 'child-read');
+  const read = `const status = await fetch(process.argv[1]).then((reply) => reply.status, (error) => error.cause?.code ?? error.message);
+process.stdout.write(JSON.stringify({ status }));`;
+  const child = await runChild([process.execPath, '--input-type=module', '-e', read, node.rpcUrl], { env: { PATH: process.env.PATH, NODE_EXTRA_CA_CERTS: node.caFile } });
+  const { status } = JSON.parse(child.stdout);
+  assert.deepEqual([child.status, typeof status], [0, 'number'], `${child.stdout}${child.stderr}`);
+});
 
 // A fixture node in its own private directory under `work`, closed after the test.
 async function fixtureNode(t, work, label, options = {}) {
@@ -376,6 +386,29 @@ test('arm `cutOnBroadcast` on a synthetic test-only broadcast and prove its one 
   assert.deepEqual(node.reads(), [], 'a broadcast is a write, not a read');
 });
 
+test('a broadcast transaction closes its block at the first whole second at or after its timestamp and is answered only then; one stamped on a whole second closes at it', async (t) => {
+  const directory = privateDirectory(t);
+  const node = await startHttpsCliFixtureNode({ directory, stateFile: join(directory, 'chain.json') });
+  t.after(() => node.close());
+  const wholeSecond = Math.floor(Date.now() / 1000) + 10;
+  const broadcastAt = async (label, nonce, timestamp) => {
+    const transaction = { hash: sha256Hex(label), content: { nonce, timestamp } }, started = Date.now();
+    const reply = await post(node, { method: 'execute', params: [{ extra: 'broadcastTx', data: { response: { data: { transaction } } } }] });
+    return { status: reply.status, answeredAfterMs: Date.now() - started };
+  };
+  const blockTime = async (blockNumber) => (await nodeCall(node, 'getBlockByNumber', { blockNumber })).response.content.timestamp;
+
+  const part = await broadcastAt('TEST part of a second', 1, wholeSecond * 1000 + 250);
+  assert.equal(part.status, 200);
+  assert.ok(part.answeredAfterMs >= 700, `answered after ${part.answeredAfterMs} ms, before the block's second`);
+  assert.equal(await blockTime(1), wholeSecond + 1);
+
+  const exact = await broadcastAt('TEST whole second', 2, (wholeSecond + 5) * 1000);
+  assert.equal(exact.status, 200);
+  assert.ok(exact.answeredAfterMs < 700, `answered after ${exact.answeredAfterMs} ms, though its timestamp is a whole second`);
+  assert.equal(await blockTime(2), wholeSecond + 5);
+});
+
 test('call `getNetworkInfo` through the fixture and assert `nodeVersion.version` equals the reviewed node build entry, with wrong or missing version failing', async (t) => {
   const directory = privateDirectory(t);
   const node = await startHttpsCliFixtureNode({ directory, stateFile: join(directory, 'chain.json') });
@@ -460,7 +493,6 @@ const START_CONFIRMATION_READS = ['getBlockByNumber', 'searchStoragePrograms', '
 const LOCK_FILE = 'seller-state.lock';
 const INSTALLED_SELLER = ['node_modules', '@kynesyslabs', 'dacs-seller'];
 const QUALIFICATION_MODULE = [...INSTALLED_SELLER, 'src', 'devnet-demo', 'deployment-qualification.mjs'];
-const PURCHASE_HOLD_MODULE = ['node_modules', '@kynesyslabs', 'dacs-client', 'src', 'dacs', 'purchase-admission-state.mjs'];
 const PACKAGED_RECORDS = [...INSTALLED_SELLER, 'vectors', 'testnet-records'];
 const RECORD_FILE_NAMES = { record: 'deployment-record.json', digest: 'deployment.sha256', key: 'deployer-public-key.json' };
 const installedUrl = (app, segments) => pathToFileURL(realpathSync(join(app, ...segments))).href;
@@ -534,11 +566,12 @@ test('installed `start` loads the test-only signed record and reaches the HTTPS 
   assert.deepEqual(await listenerGet(started.url, '/ready'), { status: 200, body: { ready: true, causes: [] } });
   assert.equal(node.chainWrites(), 0);
   assert.deepEqual(await started.stop(), { status: 0, signal: null });
-  // The start child ran exactly the guard, the record-pinned qualification module and the admitted purchase hold substituted, and
-  // connected only to the node's port, looking up nothing but its own listener's IP literal (the trap writes these as it exits).
+  // The start child ran exactly the guard and the record-pinned qualification module substituted (the shipped purchase hold already
+  // admits, so its source is served as it is), and connected only to the node's port, looking up nothing but its own listener's IP
+  // literal (the trap writes these as it exits).
   const { moduleSubstitutions, connections } = trusted.loader.transcript(), [{ pid: startPid }] = moduleSubstitutions;
   assert.deepEqual(moduleSubstitutions.map((record) => record.url).sort(),
-    [installedGuardUrl(app), installedUrl(app, QUALIFICATION_MODULE), installedUrl(app, PURCHASE_HOLD_MODULE)].sort());
+    [installedGuardUrl(app), installedUrl(app, QUALIFICATION_MODULE)].sort());
   assert.ok(moduleSubstitutions.every((record) => record.pid === startPid) && connections.every((record) => record.pid === startPid), 'one start child');
   assert.deepEqual(new Set(connectionsOf(trusted.loader, startPid).map(canonicalize)), new Set([canonicalize({ call: 'net.Socket.connect', admitted: true, host: '127.0.0.1', port: portOf(node) }),
     canonicalize({ call: 'dns.lookup', admitted: true, hostname: '127.0.0.1' })]));
@@ -749,6 +782,16 @@ test('`rewriteSellerStartConfig` through the seller child sets the enrollment ke
   const shared = readFileSync(configPath);
   await assert.rejects(rewrite({}), { code: 'fixture_start_config_unavailable', field: 'seller.json' });
   unchanged('non-private', shared, 0o644);
+});
+
+test('the installed purchase hold is served admitted over either shipped declaration and refused for any other text', () => {
+  const admitted = "export const PURCHASE_ADMISSION = 'testnet-tp1';";
+  for (const declaration of ["export const PURCHASE_ADMISSION = 'held';", admitted]) {
+    assert.equal(admittedPurchaseHoldSource(`// fixture\n${declaration}\n`), `// fixture\n${admitted}\n`);
+  }
+  for (const source of ['', "// fixture\nexport const PURCHASE_ADMISSION = 'on';\n", `// fixture\n${admitted}\n${admitted}\n`, `// fixture\n${admitted}\nexport const PURCHASE_ADMISSION = 'held';\n`]) {
+    assert.throws(() => admittedPurchaseHoldSource(source), /TEST-cli-fixture-loader:purchase-hold-source:declaration/);
+  }
 });
 
 test('closeInReverse runs every closer once after the test, last added first, and reports a failed close instead of losing it', async () => {

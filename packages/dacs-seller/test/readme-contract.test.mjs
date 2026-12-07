@@ -14,7 +14,6 @@ test('the packaged readers\' authority claim names the TEST- label and the bound
   // A blanket claim that the kit cannot reach a real Demos node is therefore false.
   assert.doesNotMatch(readme, /cannot start against, or read from, a real Demos node/);
   assert.match(readme, /native DEM delivery capability and the DEM delivery context accept a fixture\s+`TEST-` authority, or a TP-1 token admitted for the composition's own binding/);
-  assert.match(readme, /createNativePaymentEvidenceConsumer` accepts only a literal `127\.0\.0\.1` RPC\s+origin/);
   assert.match(readme, /`agreementAnchor` and `artifactAnchor` only by shape/);
   assert.match(readme, /`broadcast` is the operator's own callback/);
 });
@@ -29,7 +28,7 @@ test('the README and ADMISSION.md warn operators that a buyer with several enrol
 test('the required-capability bullet does not claim the host cannot start against a real node', () => {
   assert.doesNotMatch(readme, /so the host does not start against a real node/);
   const bullet = readme.match(/It starts only with the whole chain to delivery:[\s\S]*?\n- It signs no completed DACS-5 bundle/)?.[0] ?? '';
-  assert.match(bullet, /accept a `TEST-` authority or a bound TP-1 token, and native payment\s+evidence only a loopback fixture node\./);
+  assert.match(bullet, /accept a `TEST-` authority or a bound TP-1 token, and native payment\s+evidence a loopback fixture node or the\s+Node wallet's own source capability\./);
   assert.match(bullet, /`agreementAnchor` and `artifactAnchor` only by shape/);
   assert.match(bullet, /`broadcast`\s+is the operator's own callback/);
 });

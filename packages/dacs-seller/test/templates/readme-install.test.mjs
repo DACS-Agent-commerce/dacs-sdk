@@ -1,7 +1,7 @@
 // The README install's seller commands run from the prepared consumer (DACS_SELLER_SMOKE_DIR) as this test's own user, each world
 // with its own HTTPS fixture node: `init`, `status`, `approvals list` and `listing publish` reach their handlers; `start` with a
 // complete seller.json reaches the unpublished-Listing refusal, and with the receipt fee pair or enrollment pin left out stops at
-// its own config refusal; the packed guard, off as shipped, refuses `listing publish` and `start` before any read. Every guard-on
+// its own config refusal; the packed guard, served off by the test-only loader, refuses `listing publish` and `start` before any read. Every guard-on
 // `start` here stops before its first node read.
 // The last test runs the README install itself as the seller account under systemd, with Caddy, on a disposable GitHub-hosted
 // runner only; anywhere else it checks the README reader and its own command mapping, then fails `disposable_runner_required`.
@@ -21,9 +21,10 @@ import { canonicalize } from '@kynesyslabs/dacs';
 import { runtimeKey } from '../../../../scripts/prepare-seller-consumer.mjs';
 import { freePort } from '../helpers/caddy-harness.mjs';
 import { cliFixtureLoader, installedGuardUrl } from '../helpers/cli-fixture-loader.mjs';
+import { heldNodeOptions } from '../helpers/kit-guard-fixture-register.mjs';
 import { startHttpsCliFixtureNode } from '../helpers/cli-https-fixture-node.mjs';
 import { makeFixtureDeploymentRecord } from '../helpers/fixture-deployment-record.mjs';
-import { FIXTURE_ENROLLMENT_KEY, FIXTURE_START_CEILINGS, closeInReverse, preparePrepublicationSeller, rewriteSellerStartConfig, runInstalledBin, runSellerUserChild,
+import { FIXTURE_ENROLLMENT_KEY, FIXTURE_START_CEILINGS, childEnvironment, closeInReverse, preparePrepublicationSeller, rewriteSellerStartConfig, runChild, runInstalledBin, runSellerUserChild,
   sellerChildMode, stagedChildDirectory } from '../helpers/installed-cli-world.mjs';
 import { caddyTestLines, readmeInstallSteps } from '../helpers/readme-steps.mjs';
 
@@ -198,8 +199,8 @@ test('installed seller commands reach their handlers in same-user fixture worlds
 
 test('guard-off commands refuse before fixture reads', { timeout: TEST_TIMEOUT_MS }, async (t) => {
   const app = preparedConsumer(), work = privateWork(t), defer = closeInReverse(t);
-  const { kitOperationAdmitted } = await import(installedGuardUrl(app));
-  assert.equal(kitOperationAdmitted(), false, 'the installed package bytes keep the guard off');
+  // The test-only loader serves the installed guard off, as a re-held build ships it.
+  const held = Object.freeze({ env: Object.freeze({ NODE_OPTIONS: heldNodeOptions([installedGuardUrl(app)]) }) });
   const complete = await completeStartWorld({ app, work, defer, label: 'complete' });
   // A fresh directory made by the installed init, holding the complete config rebound to it and no stage.
   const parent = join(work, 'guard-off');
@@ -211,17 +212,23 @@ test('guard-off commands refuse before fixture reads', { timeout: TEST_TIMEOUT_M
   const assertUntouched = (label) => assert.deepEqual([directorySnapshot(dataDirectory), complete.node.reads().length], [before, readsBefore], label);
 
   for (const command of [['listing', 'publish'], ['start']]) {
-    const refused = await runInstalledBin({ app, work: parent, loader: NO_FIXTURE_LOADER, args: [...command, '--data-dir', dataDirectory] });
+    const refused = await runInstalledBin({ app, work: parent, loader: held, args: [...command, '--data-dir', dataDirectory] });
     assert.deepEqual([refused.status, refusalOf(refused.stderr).code], [1, 'kit_operation_guard_off'], command.join(' '));
     assertUntouched(command.join(' '));
   }
 
-  // The installed runListingPublish called directly refuses the same way and writes nothing.
-  const [{ runListingPublish }, identity] = await Promise.all([import(installedModuleUrl(app, 'src', 'cli', 'listing-publish.mjs')),
-    import(installedModuleUrl(app, 'src', 'cli', 'node-identity.mjs'))]);
-  let written = '';
-  await assert.rejects(runListingPublish({ dataDirectory, stdout: { write: (text) => { written += text; } }, identity }), { code: 'kit_operation_guard_off' });
-  assert.equal(written, '');
+  // The installed runListingPublish called directly, in a child under the same loader, refuses the same way and writes nothing.
+  const direct = `const { kitOperationAdmitted } = await import(${JSON.stringify(installedGuardUrl(app))});
+    const { runListingPublish } = await import(${JSON.stringify(installedModuleUrl(app, 'src', 'cli', 'listing-publish.mjs'))});
+    const identity = await import(${JSON.stringify(installedModuleUrl(app, 'src', 'cli', 'node-identity.mjs'))});
+    let written = '';
+    const refusal = await runListingPublish({ dataDirectory: ${JSON.stringify(dataDirectory)}, stdout: { write: (text) => { written += text; } }, identity })
+      .then(() => null, (error) => error.code);
+    console.log(JSON.stringify({ admitted: kitOperationAdmitted(), refusal, written }));`;
+  const child = spawnSync(process.execPath, ['--input-type=module', '-e', direct], { cwd: app, encoding: 'utf8', timeout: TEST_TIMEOUT_MS,
+    env: childEnvironment(parent, held) });
+  assert.equal(child.status, 0, child.stderr);
+  assert.deepEqual(JSON.parse(child.stdout.trim().split('\n').at(-1)), { admitted: false, refusal: 'kit_operation_guard_off', written: '' });
   assertUntouched('direct runListingPublish');
 });
 
@@ -346,6 +353,13 @@ function run(argv, { env = SYSTEM_ENV, cwd, allowFailure = false } = {}) {
   return result;
 }
 const output = (argv, options) => run(argv, options).stdout;
+
+// Like `output`, but waits for the child without blocking this process: the fixture node runs here and must answer the child's reads.
+async function outputWhileServing(argv, { env, cwd }) {
+  const result = await runChild(argv, { env, cwd });
+  assert.equal(result.status, 0, `${argv.join(' ')}: ${result.signal ?? `exit ${result.status}`}\n${result.stderr}`);
+  return result.stdout;
+}
 const succeeds = (argv) => run(argv, { allowFailure: true }).status === 0;
 const sudo = (...argv) => output(['sudo', '-n', ...argv]);
 const asSeller = (...argv) => output(['sudo', '-n', '-u', SELLER, ...argv]);
@@ -387,11 +401,21 @@ function readmeRecord(kindOf) {
   return { handled, substitutions, record, handle };
 }
 
-/** Runs README line `text` with `values` filled (readmeArgv) and records it in `readme`; resolves its stdout. */
-function runReadmeLine(readme, text, { values = {}, env, cwd, detail = Object.keys(values).length === 0 ? null : values } = {}) {
+// The argv of README line `text` with `values` filled (readmeArgv), recorded in `readme` as handled.
+function readmeCommand(readme, text, { values = {}, detail = Object.keys(values).length === 0 ? null : values } = {}) {
   const argv = readmeArgv(text, values);
   readme.handle(text, detail);
-  return output(argv, { env, cwd });
+  return argv;
+}
+
+/** Runs README line `text` with `values` filled (readmeArgv) and records it in `readme`; returns its stdout. */
+function runReadmeLine(readme, text, { env, cwd, ...record } = {}) {
+  return output(readmeCommand(readme, text, record), { env, cwd });
+}
+
+/** Like runReadmeLine, for a line whose command reads the fixture node: resolves its stdout without blocking this process's event loop. */
+function runReadmeLineWhileServing(readme, text, { env, cwd, ...record } = {}) {
+  return outputWhileServing(readmeCommand(readme, text, record), { env, cwd });
 }
 
 /**
@@ -613,7 +637,7 @@ test('the README adoption path runs from an empty directory with recorded fixtur
     [[0, loader.env.NODE_OPTIONS], [0, loader.env.NODE_EXTRA_CA_CERTS], [1, ''], [1, '']]);
   // The trap in a seller process: the HTTPS fixture read admitted with the loader's CA; another address, another port and a name lookup refused.
   const sellerEnv = { PATH: process.env.PATH, ...loader.env }, otherPort = await freePort();
-  const probe = JSON.parse(output(['sudo', '-n', '-u', SELLER, 'node', '--input-type=module', '-e', TRAP_PROBE_SOURCE, node.rpcUrl, String(nodePort), String(otherPort)], { env: sellerEnv }));
+  const probe = JSON.parse(await outputWhileServing(['sudo', '-n', '-u', SELLER, 'node', '--input-type=module', '-e', TRAP_PROBE_SOURCE, node.rpcUrl, String(nodePort), String(otherPort)], { env: sellerEnv }));
   const probed = loader.transcript().connections.filter((record) => record.pid === probe.pid);
   assert.equal(typeof probe.status, 'number', String(probe.status));
   assert.ok(probed.some((record) => record.admitted && record.call === 'net.Socket.connect' && record.port === nodePort), JSON.stringify(probed));
@@ -652,7 +676,7 @@ test('the README adoption path runs from an empty directory with recorded fixtur
 
   // Step 8: `listing publish` under the guard admitted by the loader adopts the held Listing with no chain write.
   const readsBefore = node.reads().length, substitutionsBefore = loader.transcript().moduleSubstitutions.length;
-  runReadmeLine(readme, LINE.publish, { env: sellerEnv });
+  await runReadmeLineWhileServing(readme, LINE.publish, { env: sellerEnv });
   assert.ok(loader.transcript().moduleSubstitutions.slice(substitutionsBefore).some((record) => record.url === installedGuardUrl(APP)), 'the installed guard was substituted');
   assert.deepEqual(node.reads().slice(readsBefore).map((read) => (read.startsWith('GET /storage-program/') ? 'GET /storage-program/' : read)), ADOPTION_READS);
   const state = await child('inspectSellerState', { dataDirectory: DATA_DIRECTORY, listingId: config.listing.listingId });
@@ -728,7 +752,7 @@ test('the README adoption path runs from an empty directory with recorded fixtur
   assert.equal(output(['ps', '-o', 'uid=', '-p', String(sellerPid)]).trim(), String(seller.uid));
   const installedModule = (...segments) => pathToFileURL(realpathSync(join(APP, 'node_modules', '@kynesyslabs', ...segments))).href;
   assert.deepEqual(loader.transcript().moduleSubstitutions.filter((record) => record.pid === sellerPid).map((record) => record.url).sort(), [installedGuardUrl(APP),
-    installedModule('dacs-seller', 'src', 'devnet-demo', 'deployment-qualification.mjs'), installedModule('dacs-client', 'src', 'dacs', 'purchase-admission-state.mjs')].sort());
+    installedModule('dacs-seller', 'src', 'devnet-demo', 'deployment-qualification.mjs')].sort());
 
   // Stopped, the seller wrote its connections: each one admitted, to the fixture node.
   sudo('systemctl', 'stop', 'dacs-seller');

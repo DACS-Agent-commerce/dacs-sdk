@@ -11,18 +11,21 @@ host requires. The `dacs-seller` command line has six commands: `init`,
 `listing publish`, `start`, `status`, `approvals` and `backup`. The package also
 ships a Caddyfile and a systemd unit in `templates/`; "Install a testnet seller"
 below uses both. The kit is ported from the plugin seller kit (see
-[SOURCES.md](SOURCES.md)). It builds its Node wallet through the client's held
-Node composition, which the kit guard and the client hold keep off. The
+[SOURCES.md](SOURCES.md)). It builds its Node wallet through the client's Node
+composition, which runs for DACS TP-1 testnet operation only, under the kit
+guard and the client's purchase admission. The
 native DEM delivery capability and the DEM delivery context accept a fixture
 `TEST-` authority, or a TP-1 token admitted for the composition's own binding
 (`src/dacs/native-dem-delivery-consumer.mjs`,
 `src/dacs/dem-delivery-context-consumer.mjs`); they keep only the label string.
-`createNativePaymentEvidenceConsumer` accepts only a literal `127.0.0.1` RPC
-origin (`src/dacs/native-payment-evidence-consumer.mjs`). The host checks
-`agreementAnchor` and `artifactAnchor` only by shape, and the wallet journal's
-`broadcast` is the operator's own callback, so an operator-supplied anchor or
-broadcast can still reach a real Demos node: keep them on the fixture too. It
-is not qualified for mainnet. The standalone host preserves job ownership and refuses
+`createNativePaymentEvidenceConsumer` accepts the loopback fixture RPC origin,
+or the exact origin of the Node wallet's source capability, which is how the
+testnet RPC origin reaches it (`src/dacs/native-payment-evidence-consumer.mjs`).
+The host checks `agreementAnchor` and `artifactAnchor` only by shape, and the
+wallet journal's `broadcast` is the operator's own callback, so an
+operator-supplied anchor or broadcast can still reach a real Demos node: take
+them only from the reviewed, pinned TP-1 testnet composition. It is not
+qualified for mainnet. The standalone host preserves job ownership and refuses
 new jobs before admission at `maxJobs` (default 10,000) unless completed work
 can safely retire. Terminal DACS-5 bundle completion is not wired; slot retirement
 needs a terminal session state, which the `contextSessionState` capability or the
@@ -34,8 +37,8 @@ The repository's `engines` require Node.js `^22.22.2 || ^24.15.0`; the
 durable stores use the native `better-sqlite3` module. Use the same version of
 `@kynesyslabs/dacs` as this kit.
 The private package uses a core tarball built from the same checkout.
-This build's `start` and `listing publish` refuse `kit_operation_guard_off` until
-the testnet switch, and every other entry that signs for a send or sends refuses too. A
+This build's `start`, `listing publish` and every other entry that signs for a
+send or sends run for DACS TP-1 testnet operation only. A
 durable store still signs its own local records, with the key's integrity role
 only: when it creates a new store and when it creates or updates an
 authenticated record (reopening a store or taking a lock signs nothing). The
@@ -1073,8 +1076,8 @@ must send the public `Host`, or it is answered 421.
   is constructed only with the source capability of the seller's Node wallet
   (`createSellerNodeWallet`, below); `isDevnetDemoTransport`
   (`src/dacs/devnet-source.mjs`, the client's own check) refuses any other
-  value. Every write it makes is still held by the kit operation guard and the
-  client's purchase hold. `publish` and the recovery resend run the wallet's `qualify`
+  value. Every write it makes still passes the kit operation guard and the
+  client's purchase admission. `publish` and the recovery resend run the wallet's `qualify`
   as a preflight; the effect gate runs it again. It also needs `runCreate` from
   `createSellerCreatePass` (`src/devnet-demo/create-pass.mjs`): each wallet
   CREATE, and the one resend of a retained CREATE, runs after the kit effect
@@ -1685,7 +1688,8 @@ must send the public `Host`, or it is answered 421.
   payment evidence (`native_evidence_required`), so these capabilities and the supported Listing size are checked before
   commitment or payment intake. Actual delivery still depends on valid producer
   output and available operator capabilities. The delivery capabilities
-  accept a `TEST-` authority or a bound TP-1 token, and native payment evidence only a loopback fixture node.
+  accept a `TEST-` authority or a bound TP-1 token, and native payment evidence a loopback fixture node or the
+  Node wallet's own source capability.
   The host checks `agreementAnchor` and `artifactAnchor` only by shape, and
   the wallet journal's `broadcast` is the operator's own callback, so those
   can still reach a real node; keep them on the fixture too (see the start of
@@ -1780,8 +1784,7 @@ must send the public `Host`, or it is answered 421.
   answer `true` or `false` synchronously; a stop check that answers a promise
   makes `approveAhead` refuse `stop_check_invalid`. A signature or send is also
   refused while the kit
-  operation guard is off or the client's purchase hold is held, which is how
-  both ship. `start` does not build the wallet. The delivery constructors take a `TEST-` label or a TP-1 token with
+  operation guard is off or the client's purchase hold is held. `start` does not build the wallet. The delivery constructors take a `TEST-` label or a TP-1 token with
   the composition's own `binding`; a token is refused in that same state, and a `TP1-` label string grants nothing.
   `createSellerNodeWallet` requires `readDeploymentEvidence({ signal })` (a TypeError before anything
   opens) and returns `qualify({ phase, signal })`, which the effect gate runs first before each signature
