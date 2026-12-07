@@ -210,6 +210,12 @@ test('a retained paid CREATE reaches journal recovery after a clean restart', as
   await w.restart();
   const agent = w.agent(), body = await w.payload(s, PAYMENTS), scope = await w.scopeOf(s.jobId);
   const resumed = (jobId, resumeScope) => agent.withPaymentResume({ jobId, scope: resumeScope }, () => agent.submitDelegatedPayment(body));
+  // The seller's own direct recovery reaches the withheld marker and is held for the buyer's explicit resume, sending nothing.
+  w.wallet.grant.send = 'open';
+  const direct = await agent.resume({ jobId: s.jobId });
+  assert.deepEqual([direct.delivery?.status, direct.delivery?.reason?.split(':')[0]], ['held', 'explicit_resume_required'], JSON.stringify(direct.delivery));
+  assert.deepEqual([w.wallet.record.sign, w.wallet.record.broadcast], [1, 0], 'a direct recovery sends no withheld CREATE');
+  assert.deepEqual(w.wallet.record.admissions.at(-1), { admission: { mode: 'direct', jobId: s.jobId }, delegated: null });
   Object.assign(w.wallet.grant, { send: 'open', broadcast: 'lost' });
   await assert.rejects(agent.submitDelegatedPayment(body), { code: 'session_scope_refused' }, 'no delegated admission');
   await assert.rejects(resumed(other.jobId, null), { code: 'session_scope_refused' }, 'the admission of another job');

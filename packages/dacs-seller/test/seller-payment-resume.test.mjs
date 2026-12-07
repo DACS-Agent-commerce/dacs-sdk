@@ -30,11 +30,17 @@ function approvingWallet(t, { make = createDeliverableWalletJournal } = {}) {
     const db = new DatabaseSync(path, { readonly: true });
     try { const row = db.prepare('SELECT value FROM journal_meta WHERE key = ?').get(`payment-create:${address}`); return row ? JSON.parse(row.value) : null; } finally { db.close(); }
   };
+  // Another writer moves the marker to `disposition` behind the journal's back.
+  const rewriteMarker = (address, disposition) => {
+    const db = new DatabaseSync(path);
+    try { db.prepare('UPDATE journal_meta SET value = ? WHERE key = ?').run(JSON.stringify({ ...marker(address), disposition }), `payment-create:${address}`); } finally { db.close(); }
+  };
   const open = () => make({ path, readTimeoutMs: 200, readNetworkInfo: readInactiveForkNetworkInfo, ...(make === createDeliverableWalletJournal ? {} : { table: 'deliverable_creates' }),
     approveAhead: async () => { steps.push('approveAhead'); return { approval: { release: async () => { steps.push('releaseSignature'); } } }; },
     signCreate: async (asked, { authorize }) => { assert.equal(authorize(), true); calls.sign++; steps.push('sign'); return node.signCreate(asked); },
     approveSendAhead: async (retained, { signal, authorize }) => {
       steps.push({ approveSendAhead: marker(JSON.parse(retained.signedTransaction).content.data[1].metadata.logicalAddress), authorized: authorize() });
+      grant.atSendApproval?.();
       if (grant.send === 'declined') throw declined();
       if (grant.send === 'hang') { grant.waiting?.(); return new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true })); }
       return { approval: { release: async () => {} } };
@@ -48,7 +54,7 @@ function approvingWallet(t, { make = createDeliverableWalletJournal } = {}) {
     },
     readAccountNonce: async () => ({ nonce: node.accountNonce(), blockHeight: node.accountNonce() }),
     readTransactionState: async ({ txHash }) => ({ state: node.transactionState(txHash), checkedThroughBlock: node.accountNonce() }) });
-  return { node, path, steps, calls, grant, faults, marker, open, input: (extra) => deliverableInput(node.claim, extra) };
+  return { node, path, steps, calls, grant, faults, marker, rewriteMarker, open, input: (extra) => deliverableInput(node.claim, extra) };
 }
 
 // The journal's two calls as the agent makes them: under the seller's admission of `admitted.jobId`, naming `mode`.
@@ -171,6 +177,12 @@ test('withheld CREATE scope checks retain journal ownership and storage bounds',
   w.grant.send = 'open';
   await assert.rejects(delegated(journal, input, { resume: true, scope, authorize: () => false }), { code: 'wallet_not_authorized' });
   assert.deepEqual([w.calls.sign, w.calls.broadcast, w.marker(input.logicalAddress).disposition], [1, 0, 'withheld']);
+  // The `sending` write fails because the marker changed after the decision: the broadcast is never invoked and nothing completes.
+  w.grant.atSendApproval = () => { w.grant.atSendApproval = null; w.rewriteMarker(input.logicalAddress, 'prepared'); };
+  const failedWrite = await delegated(journal, input, { resume: true, scope });
+  assert.deepEqual([failedWrite.status, /marker changed/.test(failedWrite.reason)], ['pending', true], JSON.stringify(failedWrite));
+  assert.deepEqual([w.calls.sign, w.calls.broadcast, w.marker(input.logicalAddress).disposition], [1, 0, 'prepared']);
+  assert.deepEqual(await scopeOf(journal, input), scope, 'still resumable: no broadcast was invoked');
 
   // The marker is bounded before anything is signed: a job id that would pass 4096 bytes, or one that is no string, is refused.
   const c = approvingWallet(t, { make: createSignedCreateJournal });
