@@ -274,6 +274,18 @@ describe("wallet-spend EVM reader", () => {
     expect((error as Error).cause).toBeInstanceOf(Error);
   });
 
+  it("names a connection cut mid-body as unavailable", async () => {
+    const stub = await rpcStub((call, response) => {
+      response.writeHead(200, { "content-type": "application/json" });
+      response.write(JSON.stringify(result(call, word(1))).slice(0, 20), () => response.destroy());
+    });
+    const error: unknown = await reader(stub.url).readBalance(balanceInput)
+      .then(() => undefined, (reason: unknown) => reason);
+    expect(error).toMatchObject({ message: "wallet-spend-evm-rpc-unavailable" });
+    expect((error as Error).cause).toBeInstanceOf(Error);
+    expect(String(error)).not.toContain(stub.url);
+  });
+
   it("refuses a balance outside the policy scope without a request", async () => {
     const stub = await rpcStub(onBaseSepolia(() => word(1)));
     const scoped = reader(stub.url);
