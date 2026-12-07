@@ -495,7 +495,7 @@ test('a retained resume asks with no lock held: another write reaches its own pr
   assert.deepEqual([r.w.node.broadcasts.length, r.releases.length, r.cw.pendingIds()], [1, 1, []], 'the retry released, asked and sent nothing');
 });
 
-test('after the operator answers, a retained resume repeats its checks under its locks: a changed retained row, signed projection, recorded approval, current authorization or eligibility, or a hold revoked after acceptance, refuses approval_request_changed; an approval ledger or node qualification that cannot be read keeps approval_bytes_mismatch or deployment_unqualified with its read error as cause; each sends nothing and releases the unused hold', async (t) => {
+test('after the operator answers, a retained resume repeats its checks under its locks: a changed retained row, signed projection, recorded approval, current authorization (withdrawn by an answer or by a throw) or eligibility, or a hold revoked after acceptance, refuses approval_request_changed; an approval ledger or node qualification that cannot be read keeps approval_bytes_mismatch or deployment_unqualified with its read error as cause; each sends nothing and releases the unused hold', async (t) => {
   const r = await channelResumeWorld(t), journal = r.w.session.artifactJournal, auth = { ok: true }, readFailure = new Error('TEST the approval ledger cannot be read'), historyFailure = new Error('TEST the dispatch history cannot be read');
   const changeRow = (test, change) => async () => {
     const [key, row] = (await journal.entries()).find(test);
@@ -509,6 +509,7 @@ test('after the operator answers, a retained resume repeats its checks under its
     ['the signed projection', changeRow(([key]) => key.startsWith('demo/wallet/'), (row) => ({ ...row, signedTransaction: { ...row.signedTransaction, signature: { ...row.signedTransaction.signature, data: `0x${'0'.repeat(128)}` } } }))],
     ['the recorded approval', replaceRead((own) => async (scope) => (await own(scope)).map((approved) => ({ ...approved, approvalHash: 'f'.repeat(64) })))],
     ['current authorization withdrawn after the answer', afterAnswer(() => { auth.ok = false; })],
+    ['current authorization withdrawn by a throw after the answer', afterAnswer(() => { auth.throws = true; })],
     ['a hold revoked after acceptance', afterAnswer(() => { r.stop.on = true; })],
     ['an unreadable approval ledger', replaceRead(() => async () => { throw readFailure; }), 'approval_bytes_mismatch'],
     ['an unreadable node qualification', () => { r.w.controls.evidenceUnavailable = true; return () => { r.w.controls.evidenceUnavailable = false; }; }, 'deployment_unqualified'],
@@ -526,9 +527,9 @@ test('after the operator answers, a retained resume repeats its checks under its
     }],
   ];
   for (const [label, change, code = 'approval_request_changed'] of cases) {
-    Object.assign(auth, { ok: true });
+    Object.assign(auth, { ok: true, throws: false });
     r.stop.on = false;
-    const outcome = r.resume(() => auth.ok), ask = await outcome.ask(), earlier = r.settlements.length;
+    const outcome = r.resume(() => { if (auth.throws) throw new Error('TEST the route withdrew its authorization'); return auth.ok; }), ask = await outcome.ask(), earlier = r.settlements.length;
     const restore = await change();
     await r.answer(ask, outcome);
     await restore();
@@ -649,7 +650,19 @@ test('a job-route resume whose job Agreement binding changes while the operator 
   const outcome = w.resume(), ask = await outcome.ask();
   w.afterAnswer = async () => { w.afterAnswer = null; await r.world.replaceSignedJobRevision(jobId, 'commitment'); };
   const answer = await w.answer(ask, outcome);
-  await assertRefusedBeforeRegister(r, jobId, answer, 'job_revision_changed', before);
+  await assertRefusedBeforeRegister(r, jobId, answer, 'approval_request_changed', before);
+  assert.equal(answer.body.cause, 'approval_request_changed');
+  assert.deepEqual([r.signatures(jobId).total, w.open(), w.spent()], [signatures, [], []], 'no signature, no open sign line and nothing spent');
+  assert.deepEqual((await r.policy().reconcile()).held, [], 'the policy holds nothing outstanding');
+});
+
+test('a job-route resume whose buyer is no longer admitted while the operator answers refuses approval_request_changed, sends and signs nothing and leaves no sign line open, spent or held', { timeout: 300_000 }, async (t) => {
+  const w = await jobResumeWorld(t, 64), { r, jobId } = w, signatures = r.signatures(jobId).total, before = r.effects();
+  const outcome = w.resume(), ask = await outcome.ask();
+  w.afterAnswer = async () => { w.afterAnswer = null; r.world.withdrawBuyer(); };
+  const answer = await w.answer(ask, outcome);
+  r.world.withdrawBuyer(false);
+  await assertRefusedBeforeRegister(r, jobId, answer, 'approval_request_changed', before);
   assert.deepEqual([r.signatures(jobId).total, w.open(), w.spent()], [signatures, [], []], 'no signature, no open sign line and nothing spent');
   assert.deepEqual((await r.policy().reconcile()).held, [], 'the policy holds nothing outstanding');
 });
