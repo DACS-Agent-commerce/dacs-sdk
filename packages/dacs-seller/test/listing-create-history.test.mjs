@@ -18,7 +18,7 @@ const unresolved = (detail) => ({ code: 'listing_publication_unresolved', detail
 test('on rerun each Listing CREATE history state takes its action for its egress stage: signed, signed-held, a withheld confirmation with no earlier dispatch, confirm-acknowledged, confirm-unknown, broadcast dispatch-started, dispatch-unknown, dispatch-acknowledged, observed, and an earlier unknown broadcast followed by a withheld replay', () => {
   const cases = {
     signed: [[signed()], DISPATCH],
-    'signed-held': [[signed(), record('signed-held', 'p1', { cause: { code: 'seller_stopped' } })], { code: 'listing_publication_held', detail: 'outcome_unknown' }],
+    'signed-held': [[signed(), record('signed-held', 'p1', { cause: { code: 'seller_stopped' } })], { action: 'dispatch', signedHeld: true }],
     'a withheld confirmation with no earlier dispatch': [[signed(), record('confirm-started', 'p1'), withheld('confirm', 'p1')], DISPATCH],
     'a withheld broadcast with no earlier dispatch': [[signed(), signed('p2'), record('dispatch-started', 'p2'), withheld('dispatch', 'p2')], DISPATCH],
     'confirm-acknowledged': [[signed(), record('confirm-started', 'p1'), acknowledged('p1')], DISPATCH],
@@ -61,6 +61,30 @@ test('on rerun each Listing CREATE history state takes its action for its egress
       record('confirm-started', 'p2'), withheld('confirm', 'p2'), signed('p3'), record('dispatch-started', 'p3'), withheld('dispatch', 'p3')], READBACK],
     'a broadcast started with no answer, withheld only by a later pass': [[signed(), record('dispatch-started', 'p1'), signed('p2'), record('dispatch-started', 'p2'),
       withheld('dispatch', 'p2')], READBACK],
+  };
+  for (const [label, [records, expected]] of Object.entries(cases)) assert.deepEqual(retainedCreateAction({ signed: { tx }, records }), expected, label);
+});
+
+test('a Listing CREATE the client held right after its signature, with nothing after the held pass, takes its one first send; with anything after it, a possible broadcast is read back, an unsure confirmation is unresolved and everything else stays held without asking', () => {
+  const heldPass = [signed(), record('signed-held', 'p1', { cause: { code: 'seller_stopped' } })];
+  const HELD = { code: 'listing_publication_held', detail: 'outcome_unknown' };
+  const cases = {
+    'the held pass alone': [heldPass, { action: 'dispatch', signedHeld: true }],
+    'a held record of a later pass': [[signed(), record('confirm-started', 'p1'), withheld('confirm', 'p1'), record('signed-held', 'p1')], HELD],
+    'the held pass, then a usable acknowledged confirmation': [[...heldPass, signed('p2'), record('confirm-started', 'p2'), acknowledged('p2')], HELD],
+    'the held pass, then a broadcast its own pass withheld': [[...heldPass, signed('p2'), record('dispatch-started', 'p2'), withheld('dispatch', 'p2')], HELD],
+    'the held pass, then a confirmation its own pass withheld': [[...heldPass, signed('p2'), record('confirm-started', 'p2'), withheld('confirm', 'p2')], HELD],
+    'the held pass, then two confirmations their own passes withheld': [[...heldPass, signed('p2'), record('confirm-started', 'p2'), withheld('confirm', 'p2'),
+      signed('p3'), record('confirm-started', 'p3'), withheld('confirm', 'p3')], HELD],
+    'the held pass, then a confirmation its own pass withheld and a broadcast its own pass withheld': [[...heldPass, signed('p2'), record('confirm-started', 'p2'),
+      withheld('confirm', 'p2'), signed('p3'), record('dispatch-started', 'p3'), withheld('dispatch', 'p3')], HELD],
+    'the held pass, then a confirmation its own pass withheld and one whose answer was lost': [[...heldPass, signed('p2'), record('confirm-started', 'p2'),
+      withheld('confirm', 'p2'), signed('p3'), record('confirm-started', 'p3'), unknown('confirm', 'p3')], unresolved('confirmation-unknown')],
+    'the held pass, then a broadcast started': [[...heldPass, signed('p2'), record('dispatch-started', 'p2')], READBACK],
+    'the held pass, then an acknowledged broadcast': [[...heldPass, signed('p2'), record('dispatch-started', 'p2'), record('dispatch-acknowledged', 'p2')], READBACK],
+    'the held pass, then a confirmation whose answer was lost': [[...heldPass, signed('p2'), record('confirm-started', 'p2'), unknown('confirm', 'p2')], unresolved('confirmation-unknown')],
+    'the held pass, then a refused confirmation': [[...heldPass, signed('p2'), record('confirm-started', 'p2'), unknown('confirm', 'p2', 'stage_answer_not_accepted')],
+      unresolved('confirmation-not-usable')],
   };
   for (const [label, [records, expected]] of Object.entries(cases)) assert.deepEqual(retainedCreateAction({ signed: { tx }, records }), expected, label);
 });
