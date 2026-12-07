@@ -1,0 +1,17 @@
+{
+  "alreadyRegistered": {
+    "source": "DACS-Agent-commerce/Community@796822fe849846a812ad3896d720632d46e80b6d:reference-implementations/dacs-directory/app/api/dacs/register/route.ts:60-65",
+    "status": 403,
+    "body": { "error": "this agent is already registered — updates must be signed by its key" }
+  },
+  "registration": {
+    "source": [
+      "DACS-Agent-commerce/Community@796822fe849846a812ad3896d720632d46e80b6d:reference-implementations/dacs-directory/src/catalog/registration.ts:5,45-57",
+      "DACS-Agent-commerce/Community@796822fe849846a812ad3896d720632d46e80b6d:reference-implementations/dacs-directory/src/catalog/claimRef.ts:99"
+    ],
+    "primaryClaim": "^did:demos:agent:[0-9a-f]{64}$",
+    "listingAnchor": "^stor-[0-9a-f]{40}$",
+    "maxListingAnchors": 32,
+    "displayNameMaxUnits": 100
+  }
+}

@@ -15,10 +15,12 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
   'src/cli/doctor-listing-check.mjs': { effect: {}, pure: ['checkPublishedListing'] },
   'src/cli/doctor-result.mjs': { effect: {}, pure: ['certificateDaysLeft', 'checkResult', 'failedCheck'] },
   'src/cli/doctor-running.mjs': { effect: {}, pure: ['checkRunningSeller'] },
-  'src/cli/init.mjs': { effect: {}, pure: ['ensurePrivateDirectory', 'readStoredIdentity', 'runInit'] },
   // The approval files are named and parsed without I/O; the channel publishes asks and reads decisions, and signs nothing.
   'src/cli/approval-files.mjs': { effect: {}, pure: ['approvalIdOfName', 'approvalPaths', 'askSummary', 'decisionRecord', 'parseAskSummary', 'parseDecision'] },
   'src/cli/approval-channel.mjs': { effect: {}, pure: ['openApprovalChannel'] },
+  // The Directory hint posts to the Directory, so it checks the guard itself, before DNS and again right before the POST.
+  'src/cli/directory-hint.mjs': { effect: { postDirectoryHint: ['postDirectoryHint'] }, pure: [] },
+  'src/cli/init.mjs': { effect: {}, pure: ['ensurePrivateDirectory', 'readStoredIdentity', 'runInit'] },
   'src/cli/listing-create-history.mjs': { effect: {}, pure: ['retainedCreateAction'] },
   'src/cli/listing-history-scan.mjs': { effect: {}, pure: ['createListingHistoryScanner', 'scanListingHistory'] },
   'src/cli/listing-publication-record.mjs': { effect: {}, pure: ['isListingBody', 'listingRefusal', 'publishListingStage', 'readListingPublication', 'syncListingStages', 'validateListingStageRecord'] },
