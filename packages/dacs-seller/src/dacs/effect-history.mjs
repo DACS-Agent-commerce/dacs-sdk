@@ -60,8 +60,8 @@ export const DEFAULT_HISTORY_IO = Object.freeze({
  * sync that failed on an earlier call is retried even though the directory exists. Every directory the
  * kit creates under dataDirectory goes through this helper; the parent must exist. A directory this
  * call's own mkdir created is set to mode 0700 whatever the umask; an existing one is left as it is.
- * Returns after both syncs. A failed sync throws an error naming the directory, with the filesystem
- * error as `cause` and its `code`. A failed mkdir or chmod throws the filesystem's error, or the
+ * Returns after both syncs. A failed sync throws an error naming the directory or parent whose sync
+ * failed, with the filesystem error as `cause` and its `code`. A failed mkdir or chmod throws the filesystem's error, or the
  * existing entry's EEXIST when it is not a real directory.
  */
 export async function initHistory(path, io = DEFAULT_HISTORY_IO) {
