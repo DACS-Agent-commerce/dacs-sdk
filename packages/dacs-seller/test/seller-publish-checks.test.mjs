@@ -49,7 +49,7 @@ describe('through publish over the real seller session: the boundary\'s failure 
     assert.equal(verdict, 'valid', 'the finalized receipt authenticates');
   });
 
-  test('the boundary\'s pass and failure vectors through the kit composition', async (t) => {
+  test('the boundary\'s failure vectors through the kit composition', async (t) => {
     // Each vector is set by the anchor's caller check on its second ask, the last step before runCreate starts, so the
     // anchor's own reads and the approval, which runs before the pass, have already passed. The kit pre-check refuses.
     await authorizedControl(t);
@@ -61,11 +61,6 @@ describe('through publish over the real seller session: the boundary\'s failure 
       const outcome = await outcomeOf(publishListing(world, listing, () => true, { authorize }));
       guard.setKitOperationGuardForTest('testnet-tp1');
       const events = world.trace.events().slice(since);
-      if (vector.refusal === null) {
-        assert.equal(outcome.status, 'present', `${vector.name}: ${JSON.stringify(outcome)}`);
-        assertTransmittedOnce(world, since);
-        continue;
-      }
       assertOwnRefusal(outcome, vector.refusal, { trace: world.trace, since });
       assert.deepEqual({ approvals: countOf(events, 'approve'), signs: countOf(events, 'sign'), kitReads: countOf(events, 'kit-read') }, { approvals: 1, signs: 0, kitReads: vector.kitReads },
         `${vector.name}: the approval was asked once, nothing was signed and S = ${vector.kitReads}`);
@@ -150,7 +145,7 @@ describe('through publish over the real seller session: the boundary\'s failure 
 });
 
 // Each vector set at the anchor's caller check, on its second ask. `arrange` changes the world there and may return the stop check's new answer;
-// `refusal` is the kit pre-check's code (null for a vector that passes) and `kitReads` the admission reads it made.
+// `refusal` is the kit pre-check's code and `kitReads` the admission reads it made.
 const FENCE_VECTORS = Object.freeze([
   { name: 'the guard turned off', refusal: 'kit_operation_guard_off', kitReads: 0, arrange: ({ t }) => { guardOff(t); } },
   { name: 'stopped', refusal: 'seller_stopped', kitReads: 0, arrange: () => () => true },
