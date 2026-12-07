@@ -122,7 +122,7 @@ it("the write-attempt-guard entry and declaration are packed and release-listed"
   expect(rootPolicy.requiredExports).toContain(SUBPATH);
   expect(packedFiles).toEqual(expect.arrayContaining([ENTRY, DECLARATION]));
   const declaration = readFileSync(join(consumer, "node_modules", "@kynesyslabs", "dacs", DECLARATION), "utf8");
-  expect(declaration).toContain("export declare function installWriteAttemptGuard(instance: Demos, guard: () => void): void;");
+  expect(declaration).toContain("export declare function installWriteAttemptGuard(instance: Demos, guard: () => undefined): void;");
   expect(declaration).toContain("export declare class WriteAttemptRefusedError extends Error");
   expect(declaration).toContain("export declare class WriteAttemptInstallError extends Error");
 });

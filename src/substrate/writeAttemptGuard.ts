@@ -146,6 +146,20 @@ function refuse(scope: AttemptScope, value: unknown): unknown {
   return value;
 }
 
+/**
+ * Marks a thenable verdict's rejection as handled, so an async guard's rejected promise never reaches the process as
+ * an unhandled rejection. A `then` getter or call that throws is ignored: the attempt is refused either way.
+ */
+function handleThenableRejection(verdict: unknown): void {
+  if ((typeof verdict !== "object" && typeof verdict !== "function") || verdict === null) return;
+  try {
+    const then: unknown = Reflect.get(verdict, "then");
+    if (typeof then === "function") Reflect.apply(then, verdict, [undefined, () => undefined]);
+  } catch {
+    // The refusal below does not depend on the thenable.
+  }
+}
+
 /** Calls the guard for one attempt. Throws the stored refusal without calling the guard again once one is recorded. */
 function checkAttempt(scope: AttemptScope, signerAlgorithm: unknown = SUPPORTED_ALGORITHM): void {
   if (scope.refusal) throw scope.refusal.value;
@@ -158,7 +172,10 @@ function checkAttempt(scope: AttemptScope, signerAlgorithm: unknown = SUPPORTED_
   } catch (thrown) {
     throw refuse(scope, thrown);
   }
-  if (verdict !== undefined) throw refuse(scope, new WriteAttemptRefusedError());
+  if (verdict !== undefined) {
+    handleThenableRejection(verdict);
+    throw refuse(scope, new WriteAttemptRefusedError());
+  }
 }
 
 /** The adapter boundary: a refusal becomes a signal with nothing demosdk's retry loop would retry on. */
@@ -299,6 +316,8 @@ function applyPatches(patches: SlotPatch[]): void {
 /**
  * Installs `guard` on one connected ed25519 `Demos` instance. From then on the instance calls `guard()` right
  * before each signature and each POST attempt of a write, retries included. Only an `undefined` return passes.
+ * The guard must be synchronous: a returned promise is a value other than `undefined`, so an async guard refuses
+ * every attempt with {@link WriteAttemptRefusedError}, and a rejection of that promise is handled and discarded.
  * A thrown value stops the attempt and reaches the caller of the demosdk method unchanged, even through
  * demosdk's `{ result: 500 }` envelopes; any other return value stops it with {@link WriteAttemptRefusedError}.
  * After a refusal the same call makes no further attempt and does not call the guard again. Unsigned reads
@@ -312,7 +331,7 @@ function applyPatches(patches: SlotPatch[]): void {
  *   not a function, a demosdk other than 4.0.17, a demosdk-resolved Axios other than 1.17.0 or other than the copy
  *   this package resolves, an Axios layout the guard cannot hold, or a property that cannot be replaced.
  */
-export function installWriteAttemptGuard(instance: Demos, guard: () => void): void {
+export function installWriteAttemptGuard(instance: Demos, guard: () => undefined): void {
   if (!(instance instanceof Demos)) throw invalid("the guard installs only on a demosdk Demos instance");
   if (installedInstances.has(instance)) throw new WriteAttemptInstallError("write_attempt_already_installed", "a guard is already installed on this instance");
   if (instance.walletConnected !== true) throw invalid("the instance has no connected wallet");
