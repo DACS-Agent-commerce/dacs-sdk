@@ -163,7 +163,7 @@ export const WEIGHTS = {
     "journal-directory-state.test.mjs": 0.5,
     "kill-switch.test.mjs": 0.5,
     "kit-operation-guard.test.mjs": 3.8,
-    "kit-operation-switch.test.mjs": 59.1,
+    "kit-operation-switch.test.mjs": 10.7,
     "kit-store-format.test.mjs": 4.7,
     "late-vet-write-watch.test.mjs": 0.5,
     "listing-create-history.test.mjs": 0.5,
