@@ -11,6 +11,7 @@ import { fixtureListing } from '../fixtures/listings.mjs';
 import { readOnlyBoundary } from './read-only-boundary.mjs';
 import { requestBoundary } from './request-boundary.mjs';
 import { withSeller } from './seller-stand-in.mjs';
+import { answerDiscovery } from './discovery-connector-loader.mjs';
 installPurchaseAdmissionHook();
 export const { setPurchaseAdmission } = await loadAdmissionDouble();
 const { openDatabase } = await import('./purchase-integrity-database.mjs');
@@ -116,7 +117,10 @@ export async function purchase(t, w, { policy = () => ({ expiresAt: T0 + 1800000
       jobId: JOB, profile: 'dacs-chatgpt-plugin/sr2-wallet-agreement/v1', sellerAgent: w.publicEndpoint, sellerTransport: declaration ?? transport.declaration, wireProfile: w.binding.profile
     }
   };
-  const config = { sellerTransport: transport, sellerEndpoint: () => w.publicEndpoint };
+  const config = { sellerTransport: transport };
+  // The host's trusted Listing verifier answers with the purchase's chain Listing, and its seller signs the discovery reads.
+  const listingVerifier = { queries: [], async verify(query) { listingVerifier.queries.push(query); return { transactable: true, checks: [], listing }; } };
+  const factory = { listingVerifier, service: { kind: 'fixed-text' } };
   let journalReads = 0;
   if (paid) {
     const { createDevnetSettlementTransport, DEVNET_SETTLEMENT_POLICY } = await import('../../src/wallet/devnet-native-transport.mjs');
@@ -170,7 +174,7 @@ export async function purchase(t, w, { policy = () => ({ expiresAt: T0 + 1800000
     ops = createOperationStore({ db, handoffSecret: 'TEST-wire-fixture-'.repeat(3), now: () => w.state.time });
     service = withSeller(seller, () => createProtocolPurchases({
       db, ops, admission: w.admission, now: () => w.state.time, store: createSqlitePurchaseStore(), coordinates: { unresolvedForSender: () => [] }, buyerAccess: { assertWallet() {
-        } }, dacsProtocol: config, feeCeilingOs: '50000000000', chain: { getTransactionFees: async () => 1n }, ...FIXTURE_RECEIPT_LIMITS
+        } }, dacsProtocol: config, feeCeilingOs: '50000000000', chain: { getTransactionFees: async () => 1n }, ...FIXTURE_RECEIPT_LIMITS, ...factory
     }));
   };
   reopen();
@@ -180,6 +184,7 @@ export async function purchase(t, w, { policy = () => ({ expiresAt: T0 + 1800000
   });
   db.prepare('INSERT INTO accounts (id,auth_issuer,auth_subject,created_at) VALUES (?,?,?,?)').run('TEST-buyer', 'TEST', 'TEST-buyer', new Date(T0).toISOString());
   configureTerms(terms, listing);
+  const discovery = answerDiscovery(t, { binding: w.binding, local: w.local, signer: w.seller, listingPin: terms.listing, publicEndpoint: listing.seller.publicEndpoint, now: () => w.state.time });
   const op = ops.createIdempotent({
     accountId: 'TEST-buyer', kind: 'purchase', idempotencyKey: 'TEST-wire', request: {}, status, terms, termsHash: contentHash(terms), state: { protocol: { stage: 'identity', listing, ...protocolPatch } }, expiresAt: new Date(T0 + 3600000).toISOString()
   }).operation;
@@ -190,6 +195,6 @@ export async function purchase(t, w, { policy = () => ({ expiresAt: T0 + 1800000
       return ops;
     }, get db() {
       return db;
-    }, op, config, get: () => ops.get(op.accountId, op.id), reopen, policies: () => policies, transport, journalReads: () => journalReads
+    }, op, config, factory, discovery, get: () => ops.get(op.accountId, op.id), reopen, policies: () => policies, transport, journalReads: () => journalReads
   };
 }

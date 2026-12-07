@@ -49,6 +49,15 @@ test('the packed client ships the purchase wallet bridge entry and its reviewed 
   assert.ok(client.allow.includes('src/**/*.mjs'));
 });
 
+test('the package files and exact packed entry-point closure include both proof modules', () => {
+  const manifest = JSON.parse(readFileSync(join(packageDir, 'package.json'), 'utf8'));
+  const closure = entryPointClosure();
+  for (const path of ['src/dacs/endpoint-proof.mjs', 'src/dacs/listing-eligibility-reader.mjs']) {
+    assert.ok(manifest.files.includes(path), `${path} is listed in files`);
+    assert.ok(closure.includes(path), `${path} is reached from a package entry point`);
+  }
+});
+
 test('the packed source reader and delivery options are recorded by the client release policy', t => {
   const manifest = JSON.parse(readFileSync(join(packageDir, 'package.json'), 'utf8'));
   const policy = JSON.parse(readFileSync(join(packageDir, '../../scripts/release-policy.json'), 'utf8'));

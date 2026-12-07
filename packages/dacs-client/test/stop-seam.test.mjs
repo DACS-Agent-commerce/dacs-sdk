@@ -29,14 +29,13 @@ const events = (s, type) => s.p.ops.history(s.p.op.id).filter(event => event.typ
 const hostStopRefusal = code => error => error.code === code && error.message === `host stop refused: ${code}`;
 const queueWork = s => s.patch({ signatures: { agreement: 'TEST-queued-contribution' } });
 
-// The purchase service over the public protocol factory, both built with `stopped`; seller lookups are counted.
-// `ops` is the service's own operation store.
+// The purchase service over the public protocol factory, both built with `stopped`; seller lookups (discovery reads, the first
+// seller contact) are counted. `ops` is the service's own operation store.
 function stoppedService(s, stopped, ops = s.p.ops) {
-  const counters = { sellerLookups: 0 };
-  const dacsProtocol = { ...s.p.config, sellerEndpoint: (...args) => { counters.sellerLookups++; return s.p.config.sellerEndpoint(...args); } };
-  const protocol = createProtocolPurchases({ db: s.p.db, ops: s.p.ops, coordinates: { unresolvedForSender: () => [] }, dacsProtocol, admission: s.w.admission,
+  const counters = { get sellerLookups() { return s.p.discovery.reads.length; } };
+  const protocol = createProtocolPurchases({ db: s.p.db, ops: s.p.ops, coordinates: { unresolvedForSender: () => [] }, dacsProtocol: s.p.config, admission: s.w.admission,
     store: createSqlitePurchaseStore(), now: () => s.w.state.time, buyerAccess: { assertWallet() {} }, stopped,
-    feeCeilingOs: '50000000000', chain: { getTransactionFees: async () => 1n }, ...FIXTURE_RECEIPT_LIMITS });
+    feeCeilingOs: '50000000000', chain: { getTransactionFees: async () => 1n }, ...FIXTURE_RECEIPT_LIMITS, ...s.p.factory });
   s.p.db.prepare('UPDATE operations SET handoff_expires_at = expires_at WHERE id = ?').run(s.p.op.id);
   const service = createPurchaseService({ db: s.p.db, ops, coordinates: { get: () => null }, protocol, chain: { broadcastTransaction() { throw new Error('TEST-unexpected-broadcast'); } },
     config: {}, store: createSqlitePurchaseStore(), now: () => s.w.state.time, purposes: { APPROVE_PURCHASE: 'TEST-approve' }, stopped });
@@ -629,7 +628,7 @@ const typeErrorOf = message => error => error instanceof TypeError && error.mess
 const MEMBER_TABLE = {
   protocol: {
     passive: ['assertBuyerAccess', 'assertSellerReceiptReservation', 'observeReportedPayment', 'readIssued', 'readIssuedPayment', 'readRetainedNativePaymentLane', 'supportsMode'],
-    active: ['agreementDelegation', 'assertSellerAdmission', 'cancelNativePayment', 'checkDelivery', 'countersign', 'countersignRequest', 'holdChainReadback', 'identityRequest',
+    active: ['agreementDelegation', 'cancelNativePayment', 'checkDelivery', 'countersign', 'countersignRequest', 'holdChainReadback', 'identityRequest',
       'nativeIntentsSupersededBy', 'nativePaymentClaimed', 'nativePaymentFailed', 'nativePaymentRefused', 'nativePaymentSuperseded', 'nativePaymentTermsCancelled',
       'planFlightsRunning', 'planRequest', 'planRunning', 'prepareTerms', 'readIssuedPaymentForHandoff', 'readNativePaymentLane', 'recheck', 'recheckCommitment', 'runningPlan', 'sessionRenewal',
       'sessionRenewalAccept', 'signRequest', 'submitAgreement', 'withNativePaymentLane'],

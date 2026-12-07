@@ -2,11 +2,15 @@
 // reaches the flow's `connector` when one is set, and otherwise a stand-in that answers from the flow's `fetch`;
 // a flow's `clock`, when set, times its retries.
 // The real protocol entry keeps every module except its seller connector, and only for a service built inside withSeller.
+import { resolveDiscoveryConnector } from './discovery-connector-loader.mjs';
 const source = name => new URL('../../src/dacs/' + name + '.mjs', import.meta.url).href;
 const parent = source('protocol-purchases') + '?stored-flow';
 const state = "globalThis[Symbol.for('TEST-stored-request-flows')]";
 const fake = text => ({ url: 'data:text/javascript,' + encodeURIComponent(text), shortCircuit: true });
 export function resolve(specifier, context, next) {
+  // The discovery read reaches a test's stand-in seller (discovery-connector-loader.mjs).
+  const discovery = resolveDiscoveryConnector(specifier, context);
+  if (discovery) return discovery;
   // The public protocol service builds its seller connector once, when it is constructed: one built inside withSeller answers from that seller.
   if (context.parentURL === source('protocol-purchases') && specifier.endsWith('/seller-https-connector.mjs')) return fake(`export * from ${JSON.stringify(source('seller-https-connector'))};
     import { createSellerHttpsConnector as actual } from ${JSON.stringify(source('seller-https-connector'))};

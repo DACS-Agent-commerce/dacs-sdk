@@ -41,6 +41,7 @@ import { readOnlyBoundary } from '../../packages/dacs-client/test/helpers/read-o
 import { requestBoundary } from '../../packages/dacs-client/test/helpers/request-boundary.mjs';
 import { kitEndpointProof } from '../../packages/dacs-client/test/helpers/kit-endpoint-proof.mjs';
 import { withSeller } from '../../packages/dacs-client/test/helpers/seller-stand-in.mjs';
+import { forwardDiscovery } from '../../packages/dacs-client/test/helpers/discovery-connector-loader.mjs';
 import { bindFixture, createAuthorityFixture } from '../../packages/dacs-client/test/fixtures/tp1-authority-reader.mjs';
 import { createEphemeralWallet } from '../../packages/dacs-client/test/fixtures/wallet.mjs';
 import { NOW, buyer, seller, RECEIPT_FEE_CEILINGS } from '../../packages/dacs-seller/test/helpers/protocol-fixture.mjs';
@@ -119,19 +120,22 @@ export async function purchaseWorld(t, { host, listing }) {
     settlementPublication: { policy: DEVNET_SETTLEMENT_POLICY, artifactKind: 'SettlementEvidence', phase: 'pay-dem', railId: 'demos-native:DEM', phaseIndex: 2, authority: COMMITMENT_AUTHORITY },
     expected: { network: 'testnet', chainIdentity: IDENTITY, pinVersion: 'TEST-pin', endpoint: native.source.pins.endpoint, transportAuthority: 'TEST-owner' },
     transportOwner: { getContext: unused('evidence context'), acquireConnectionFence: unused('evidence fence') } });
+  // The service's discovery reads at the Listing's endpoint, answered by the host's own signed discovery route.
+  const discovery = forwardDiscovery(t, (url, init) => fetchAsHost()(url.replace(FIXTURE_ENDPOINT, host.url), init));
   // The testnet host's per-write fee ceiling, passed explicitly to both factories.
   const feeCeilingOs = PAID_WRITE_FEE_CEILING_OS;
+  // Prepare and the protocol's eligibility reads use the same trusted Listing verifier.
   const protocol = withSeller(reachHost, () => createProtocolPurchases({ db, ops, coordinates, store, admission, chain, feeCeilingOs, now, buyerAccess: { assertWallet() {} },
-    receiptFeeCeilings: RECEIPT_FEE_CEILINGS, buyerMandateCapOs: MANDATE_CAP_OS,
+    receiptFeeCeilings: RECEIPT_FEE_CEILINGS, buyerMandateCapOs: MANDATE_CAP_OS, listingVerifier: verifier, service: { kind: 'fixed-text' },
     dacsProtocol: { walletAgreement: { sourceCapability: native.source, network: 'testnet', rpcUrl: native.source.pins.endpoint, journal: native.journal, bridgeFor: () => ({}) },
       nativeSellerCommitment: commitment, nativeAgreementPayment: native.source, sellerTransport,
       nativePaymentEvidence: createNativePaymentEvidenceConsumer({ rpcUrl: native.source.pins.endpoint, sourceCapability: evidenceSource }),
-      agreementContext, sellerEndpoint: () => FIXTURE_ENDPOINT } }));
+      agreementContext } }));
   const service = createPurchaseService({ db, ops, coordinates, store, accounts: { listWallets: () => [{ address: buyer.address }] }, verifier, chain, protocol,
     challenges: {}, config: { demAmountEncoding: 'os-string', publicOrigin: 'https://portal.example.invalid' }, now, purposes: { APPROVE_PURCHASE: 'TEST-approve' }, feeCeilingOs, admission });
   const prepare = () => service.prepare({ accountId: ACCOUNT_ID, listingId: listing.listingId, version: listing.listingVersion, seller: seller.claim,
     idempotencyKey: IDEMPOTENCY_KEY, walletAddress: buyer.address, protocol: OFFLINE_AGREEMENT_MODE });
-  return { service, ops, prepare, sellerRequests, challengeAnswers, contextAnswers, contextFailures, native, chain };
+  return { service, ops, prepare, sellerRequests, challengeAnswers, contextAnswers, contextFailures, native, chain, discovery };
 }
 
 /**
@@ -543,16 +547,18 @@ export async function openCompletedBuyerWorld(options) {
       bridgeFor: () => createPurchaseWalletBridge({ walletFactory: () => ({ rpcUrl: owner.local.endpoint, network: composition.transport.pins.network, journal,
         sourceCapability: composition.transport, requestWallet: (walletOptions) => composition.walletFactory(walletOptions) }) }) };
     const fetchSeller = recordingSeller({ reach: reachSellerHost({ node, fixture }), node, address: () => address, requests: sellerRequests });
-    const feeCeilingOs = PAID_WRITE_FEE_CEILING_OS;
+    // Discovery reads at the fixture Listing's endpoint reach the seller host's own signed discovery route.
+    forwardDiscovery({ after: (close) => register('discovery', close) }, reachSellerHost({ node, fixture }));
+    const feeCeilingOs = PAID_WRITE_FEE_CEILING_OS, verifier = completedWorldVerifier(fixture);
     const protocol = withSeller(fetchSeller, () => createProtocolPurchases({ db, ops, coordinates, store, admission, chain, feeCeilingOs, now, buyerAccess: { assertWallet() {} },
-      receiptFeeCeilings: WORLD_RECEIPT_FEE_CEILINGS, buyerMandateCapOs: MANDATE_CAP_OS,
+      receiptFeeCeilings: WORLD_RECEIPT_FEE_CEILINGS, buyerMandateCapOs: MANDATE_CAP_OS, listingVerifier: verifier, service: { kind: 'fixed-text' },
       dacsProtocol: { walletAgreement, nativeSellerCommitment: built.commitment, nativeAgreementPayment: composition.transport, sellerTransport: built.transport, nativePaymentEvidence,
         demDeliveryContext: createDemDeliveryContextRouteCaller({ authority: ROUTE_CONTEXT_AUTHORITY, binding }),
         nativeDemDelivery: createNativeDemDeliveryCapability({ authority: ROUTE_CONTEXT_AUTHORITY, binding, submit: noSellerJournal, reconcile: noSellerJournal, read: noSellerJournal, verifyReceipt: noSellerJournal }),
-        sellerEndpoint: () => fixture.sellerPublicEndpoint, ...(sellerRequestTimeoutMs === undefined ? {} : { sellerRequestTimeoutMs }) } }));
+        ...(sellerRequestTimeoutMs === undefined ? {} : { sellerRequestTimeoutMs }) } }));
     const account = createLocalPurchaseAccount({ db, store, wallet: address, now });
     const challenges = createPurchaseChallenges({ db, store, origin: APPROVAL_ORIGIN, purpose: APPROVAL_PURPOSE, ttlMs: CHALLENGE_TTL_MS, now });
-    const service = createPurchaseService({ db, ops, coordinates, store, accounts: account, verifier: completedWorldVerifier(fixture), chain, protocol, challenges,
+    const service = createPurchaseService({ db, ops, coordinates, store, accounts: account, verifier, chain, protocol, challenges,
       config: { demAmountEncoding: 'os-string', publicOrigin: APPROVAL_ORIGIN }, now, purposes: { APPROVE_PURCHASE: APPROVAL_PURPOSE }, feeCeilingOs, admission });
     node?.buyerEnrollment.entries.set(walletClaim, [enrolled(walletClaim)]);
     if (scanEvents(buyerEventsPath).corrupt) throw new TypeError(CORRUPT_EVENTS);

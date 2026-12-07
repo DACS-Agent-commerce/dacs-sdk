@@ -71,7 +71,7 @@ async function run(s, kind, beforeRun, configOverrides, factoryOptions) {
   }
   const service = createProtocolPurchases({ db: p.db, ops: p.ops, dacsProtocol: config, admission: w.admission,
     coordinates: { unresolvedForSender: () => [] }, buyerAccess: { assertWallet() {} }, store: createSqlitePurchaseStore(), now: () => w.state.time,
-    feeCeilingOs: '50000000000', chain: { getTransactionFees: async () => 1n }, ...FIXTURE_RECEIPT_LIMITS, ...factoryOptions });
+    feeCeilingOs: '50000000000', chain: { getTransactionFees: async () => 1n }, ...FIXTURE_RECEIPT_LIMITS, ...p.factory, ...factoryOptions });
   await beforeRun(s, state, service);
   let result;
   if (kind === 'payment') {
