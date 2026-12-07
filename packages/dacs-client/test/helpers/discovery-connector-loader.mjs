@@ -23,6 +23,7 @@ export const resolve = (specifier, context, next) => resolveDiscoveryConnector(s
 
 /**
  * Makes `fetchImpl(url, {method, headers})` answer every discovery read for the rest of test `t`, as a running seller host would.
+ * Each read closes its connection, so no idle socket it leaves is reused by the test's later requests to the same host.
  * Returns `seen`, whose `reads` are the requests received.
  */
 export function forwardDiscovery(t, fetchImpl) {
@@ -30,7 +31,7 @@ export function forwardDiscovery(t, fetchImpl) {
   globalThis[DISCOVERY_STAND_IN] = Object.freeze({
     async send(request) {
       seen.reads.push(request);
-      const response = await fetchImpl(`${request.origin}${request.path}`, { method: request.method, headers: request.headers });
+      const response = await fetchImpl(`${request.origin}${request.path}`, { method: request.method, headers: { ...request.headers, connection: 'close' } });
       return { status: response.status, headers: Object.fromEntries(response.headers), body: new Uint8Array(await response.arrayBuffer()) };
     },
   });
