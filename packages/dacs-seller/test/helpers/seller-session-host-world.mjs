@@ -703,6 +703,6 @@ export async function createSellerSessionHostWorld(t, { now = () => T0, node = r
     stopHost: () => host.close(), startAnother, holdAuthority: holds.holdAuthority, authorityCalibration: holds.authorityCalibration, addReply: (reply) => replies.add(reply, { first: true }), close,
     get driver() { return driver.buyer; }, renewBuyer: async () => { driver = await jobDriver(driverInputs); }, url: host.url, listing,
     replaceJobOwner: async (jobId) => { replaceJobOwner(dataDirectory, jobId); },
-    replaceSignedJobRevision: async (jobId, lane) => replaceSignedJobRevision({ dataDirectory, seller: signer.claim, integritySigner }, jobId, lane),
+    replaceSignedJobRevision: async (jobId, lane) => replaceSignedJobRevision({ dataDirectory, seller: signer.claim, integritySigner: integrityRoleOf(effectRole) }, jobId, lane),
     replaceK1Revision: async (jobId) => replaceK1Revision(dataDirectory, jobId) };
 }

@@ -95,6 +95,7 @@ export const WEIGHTS = {
     "cli-seller-purchase-source.test.mjs": 11.2,
     "cli-start-capabilities.test.mjs": 1.9,
     "cli-start-factory.test.mjs": 3.7,
+    "cli-start-recovery.test.mjs": 6.8,
     "closed-job-capacity-rows.test.mjs": 2.9,
     "commit-after-deadline.test.mjs": 3.2,
     "commitment-receipt-budget.test.mjs": 3.8,

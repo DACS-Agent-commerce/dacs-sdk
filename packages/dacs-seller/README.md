@@ -319,7 +319,9 @@ that job, this seller and this exact Listing pin that is admitted, running, or s
 Any other row answers `null`, as does no row: an intent, a compensating or aborted row, a row settled without
 success, or one whose buyer is not a well-formed claim. The buyer access then refuses that job
 `buyer_access_closed`. A compensating row still keeps its hold and its slot. `admissionBuyerLookupReady()` turns
-true once the host binds the reader, before it serves any request, whatever a row answers.
+true once the host binds the reader, whatever a row answers. The host binds it as soon as its transport store is
+open, before the agent restores the sessions an earlier run kept and before it serves any request, so a restart
+can read a kept job's buyer.
 
 Before the wire opens a signed request, the host checks the buyer's own
 signature on it (the buyer wallet's on a delegation, or the buyer's on a direct
