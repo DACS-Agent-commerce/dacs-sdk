@@ -117,7 +117,7 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
     'readPackagedDeploymentRecord', 'readQualificationObservation'] },
   'src/devnet-demo/deployment-record-verifier.mjs': { effect: {  }, pure: ['deploymentEvidenceProblem', 'verifyDeploymentRecord'] },
   'src/devnet-demo/doctor-node.mjs': { effect: {}, pure: ['openDoctorNode', 'readSellerBalance'] },
-  'src/devnet-demo/node-chain-readers.mjs': { effect: {}, pure: ['createNodeChainReaders', 'createReadOnlyDemosSr2Journal'] },
+  'src/devnet-demo/node-chain-readers.mjs': { effect: {}, pure: ['createNodeChainReaders', 'createReadOnlyDemosSr2Journal', 'revocationProofAnswers'] },
   'src/devnet-demo/durable-file.mjs': { effect: {  }, pure: ['publishFileExclusive', 'readFileUpTo', 'syncDirectory', 'syncFile'] },
   'src/devnet-demo/late-write-watch.mjs': { effect: {  }, pure: ['lateWriteWatchOpen', 'watchLateWrite'] },
   'src/devnet-demo/listing.mjs': { effect: { createDevnetDemoListingPublisher: ['createDevnetDemoListingPublisher'],

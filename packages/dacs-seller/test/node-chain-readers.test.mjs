@@ -15,7 +15,7 @@ const { buyer, seller, NOW, protocolFixture } = await import('./helpers/protocol
 const { readbackFixture } = await import('./helpers/sr2-readback-fixture.mjs');
 const { productionObserveIdentity, registeredSource, resign, sellerWalletWorld } = await import('./helpers/sr2-live-fixture.mjs');
 const { confirmedNativeTransferNode } = await import('./helpers/confirmed-native-transfer-fixture.mjs');
-const { createNodeChainReaders, createReadOnlyDemosSr2Journal } = await import('../src/devnet-demo/node-chain-readers.mjs');
+const { createNodeChainReaders, createReadOnlyDemosSr2Journal, revocationProofAnswers } = await import('../src/devnet-demo/node-chain-readers.mjs');
 const { createDemosSr2Adapter } = await import('../src/dacs/demos-sr2-adapter.mjs');
 const { agreementTerms } = await import('../src/dacs/purchase-protocol.mjs');
 const { isBoundedCallTimeout } = await import('../src/dacs/bounded-call.mjs');
@@ -95,6 +95,31 @@ const transferNode = (transferFacts) => (row) => {
 const NODE_TRANSFER = { txHash: TX, payer: buyer.address, payee: TERMS.payee, amountOs: TERMS.price.amountOs, blockNumber: BLOCK, includedAt: NOW / 1000 };
 
 const UNAVAILABLE = (readFailureReason) => [{ kind: 'catalog', status: 'active', readStatus: 'unavailable', readFailureReason }];
+
+test('the optional revocation proof reads reject with the caller abort reason while a proof read is pending, and answer null for a refused proof read or a surface deadline with the caller unaborted', async () => {
+  const calls = [];
+  const pending = { readRpc: (_path, body, { signal }) => {
+    calls.push(body.params[0].message);
+    return new Promise((_resolve, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }));
+  } };
+  const caller = new AbortController(), surface = new AbortController(), reason = new Error('TEST caller abort');
+  const answer = refusalOf(revocationProofAnswers(pending, 'TEST-native-address', { ends: AbortSignal.any([caller.signal, surface.signal]), signal: caller.signal }));
+  await flush();
+  assert.deepEqual(calls, ['getStorageProof'], 'the proof read is pending');
+  caller.abort(reason);
+  assert.equal(await answer, reason, 'the caller abort rejects with its own reason');
+  assert.deepEqual(calls, ['getStorageProof'], 'no head read follows the abort');
+
+  const refused = { readRpc: async () => { throw new Error('TEST node down'); } };
+  const quiet = new AbortController();
+  assert.equal(await revocationProofAnswers(refused, 'TEST-native-address', { ends: quiet.signal, signal: quiet.signal }), null, 'a refused proof read is discarded');
+
+  const unaborted = new AbortController(), deadline = new AbortController();
+  const late = revocationProofAnswers(pending, 'TEST-native-address', { ends: AbortSignal.any([unaborted.signal, deadline.signal]), signal: unaborted.signal });
+  await flush();
+  deadline.abort(new DOMException('TEST surface deadline', 'TimeoutError'));
+  assert.equal(await late, null, 'a surface deadline with the caller unaborted is discarded');
+});
 
 test('the three chain readers reject wallet_session_not_finalized before finalize and wallet_session_closed after close with no read made, and a reader built without a chain thunk rejects reader_input_missing', async (t) => {
   const world = await walletSessionWorld(t, { options: { participantImplementations: enrollment(), sessionOf: () => paidSession() } });
