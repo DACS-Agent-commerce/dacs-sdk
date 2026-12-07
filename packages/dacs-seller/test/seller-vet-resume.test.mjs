@@ -281,7 +281,7 @@ async function endedAdmissions(t) {
   assert.deepEqual(observed, ['operator stop', 'startup sweep', 'running sweep'].map((name) => ({ case: name, ...closed })));
 }
 
-test('a context recovery without the header answers 503 seller_stopped with cause explicit_resume_required and sends nothing; a header on a first contact is ignored; a Vet withheld by an operator stop in a child process, an admission ended by the host\'s startup sweep and a direct request\'s admission fenced by the running sweep refuse 500 tp1_participant_profile_mismatch after restart with the proof unconsumed; a capability without the Vet members compensates the failed start as today; a proof for another route refuses with the wire\'s code as its cause; none transmits', { timeout: 1_200_000 }, async (t) => {
+test('a context recovery without the header answers 503 seller_stopped with cause explicit_resume_required and sends nothing; a header on a first contact is ignored; a Vet withheld by an operator stop in a child process, an admission ended by the host\'s startup sweep and a direct request\'s admission fenced by the running sweep refuse 500 tp1_participant_profile_mismatch after restart with the proof unconsumed; a capability without the Vet members compensates the failed start; a proof for another route refuses with the wire\'s code as its cause; none transmits', { timeout: 1_200_000 }, async (t) => {
   await recoveryAnswers(t);
   await endedAdmissions(t);
 });
