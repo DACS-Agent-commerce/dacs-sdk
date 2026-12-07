@@ -219,6 +219,7 @@ export const WEIGHTS = {
     "resume-proof-ledger.test.mjs": 0.5,
     "retained-resume.test.mjs": 0.5,
     "retained-vet-readers.test.mjs": 4.3,
+    "revocation-absence-proof-early-years.test.mjs": 0.5,
     "revocation-absence-proof.test.mjs": 0.5,
     "revocation-proof-primitives.test.mjs": 0.5,
     "route-recovery-table.test.mjs": 68,
