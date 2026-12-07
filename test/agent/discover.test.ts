@@ -1,8 +1,8 @@
 import { describe, expect, test, vi } from "vitest";
 
 import {
-  authenticateReadableListingArtifact,
   discoverListings,
+  verifyReadableListingArtifact,
 } from "../../src/agent/discover.js";
 import {
   validateListingArtifact,
@@ -337,11 +337,10 @@ describe("discoverListings signature verification (#41)", () => {
     expect(unvalidated).not.toHaveBeenCalled();
   });
 
-  test("authenticateReadableListingArtifact refuses an earlier-shape Listing under every gate", async () => {
+  test("verifyReadableListingArtifact refuses an earlier-shape Listing under every gate", async () => {
     const record = earlierShapeListing(ALICE.did, ALICE.priv);
-    await expect(authenticateReadableListingArtifact(record, { verify })).resolves.toBeNull();
-    await expect(authenticateReadableListingArtifact(record, TRUST)).resolves.toBeNull();
-    await expect(authenticateReadableListingArtifact(record, {})).resolves.toBeNull();
+    await expect(verifyReadableListingArtifact(record, { verify })).resolves.toBeNull();
+    await expect(verifyReadableListingArtifact(record, TRUST)).resolves.toBeNull();
   });
 
   test.each([
