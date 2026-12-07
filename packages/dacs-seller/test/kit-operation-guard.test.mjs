@@ -46,6 +46,7 @@ const SEPARATELY_PROBED_GUARD_ENTRIES = ['complete', 'terminalSession', 'sellerW
 const GUARD_SITES = {
   'src/host.mjs': ['startSellerHost'],
   'src/cli/listing-publish.mjs': ['runListingPublish'],
+  'src/cli/seller-enrollment-source.mjs': ['createSellerEnrollmentSource'],
   'src/dacs/seller-agent.mjs': ['createSellerAgent'],
   'src/dacs/seller-admission-transaction.mjs': ['begin', 'runningCheck', 'reserveContext', 'complete', 'compensate'],
   'src/dacs/seller-challenge-ledger.mjs': ['issue'],

@@ -1,0 +1,109 @@
+// The shipped seller purchase resolver over a real agent session: the buyer signs its Agreement CREATE, the agent's Agreement
+// read authenticates that signature, and the agent retains the CREATE when it commits. Each malformed binding member must leave
+// the purchase without authority before any payment observation; a valid one projects the binding the buyer signed.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { contentHash, sha256Hex } from '@kynesyslabs/dacs';
+import { demosNetworkBindingId, DEVNET_DELIVERY_POLICY, DEVNET_DEMO_ARTIFACT_POLICY, DEVNET_DEMO_ARTIFACT_TYPES } from '@kynesyslabs/dacs-client/node-wallet';
+import { JOB, NOW } from './helpers/protocol-fixture.mjs';
+import { sourceBinding } from './helpers/d5-policy-fixtures.mjs';
+import { retainedWorld } from './helpers/signed-agreement-world.mjs';
+
+const { sellerRecordsPurchaseResolver } = await import('../src/devnet-demo/seller-purchase-source.mjs');
+
+const SETTLEMENT_PUBLICATION = Object.freeze({ policy: 'dacs-native-settlement-publication/v1', artifactKind: 'SettlementEvidence', phase: 'pay-dem',
+  railId: 'demos-native:DEM', phaseIndex: 2, authority: 'TEST-buyer-settlement' });
+// The buyer's own valid binding: the shared tuple of the fixture source, its own endpoint and authority, one publication declaration.
+const BUYER_BINDING = Object.freeze({ ...sourceBinding, endpoint: 'https://buyer-node.test.invalid/', transportAuthority: 'TEST-buyer',
+  bindingId: demosNetworkBindingId({ ...sourceBinding, endpoint: 'https://buyer-node.test.invalid/', transportAuthority: 'TEST-buyer' }),
+  settlementPublication: SETTLEMENT_PUBLICATION });
+const withId = (binding) => ({ ...binding, bindingId: demosNetworkBindingId(binding) });
+const without = (record, name) => Object.fromEntries(Object.entries(record).filter(([key]) => key !== name));
+
+test('the shipped seller purchase resolver validates each independently mutated signed Agreement binding member before payment observation, keeps both draft bindings null, and projects a valid matching Agreement', async (t) => {
+  await t.test('a valid signed binding projects both bindings and reads payment once', async (t) => {
+    const w = await retainedWorld(t, BUYER_BINDING);
+    const writes = w.f.local.writes.length, projection = await w.resolve(JOB);
+    assert.deepEqual(projection.sourceBinding, BUYER_BINDING);
+    assert.deepEqual(projection.verifiedAgreementBinding, BUYER_BINDING);
+    assert.ok(Object.isFrozen(projection.verifiedAgreementBinding) && Object.isFrozen(projection.verifiedAgreementBinding.settlementPublication));
+    assert.notEqual(projection.sourceBinding, projection.verifiedAgreementBinding, 'the two members are separate copies');
+    assert.equal(projection.agreementHash, contentHash(w.agreement));
+    assert.deepEqual([projection.paymentObserved, projection.paymentTxRef, w.reads.count], [false, null, 1]);
+    assert.equal(w.f.local.writes.length, writes, 'resolving writes nothing');
+  });
+  await t.test('a draft with no retained signed CREATE keeps both bindings null and reads no payment', async (t) => {
+    const w = await retainedWorld(t, BUYER_BINDING), session = w.agent.durableSessionOf(JOB);
+    const draft = { jobId: JOB, proposal: structuredClone(session.proposal), buyerBundle: structuredClone(session.buyerBundle) };
+    let observations = 0;
+    const resolve = sellerRecordsPurchaseResolver({ sessionOf: () => draft, buyerAccess: () => ({ allowsWallet: () => true }), now: () => NOW, observePayment: () => { observations += 1; } });
+    const projection = await resolve(JOB);
+    assert.deepEqual([projection.agreementHash, projection.sourceBinding, projection.verifiedAgreementBinding, projection.paymentObserved, observations], [null, null, null, null, 0]);
+  });
+  const publication = (change) => ({ ...BUYER_BINDING, settlementPublication: change(SETTLEMENT_PUBLICATION) });
+  for (const [label, binding] of [
+    ['an extra core key', { ...BUYER_BINDING, TEST: 'TEST-extra' }],
+    ['a missing core key', without(BUYER_BINDING, 'bindingVersion')],
+    ['another source literal', { ...BUYER_BINDING, source: 'devnet-agreement-transport/v2' }],
+    ['a bindingVersion that is not text', { ...BUYER_BINDING, bindingVersion: 1 }],
+    ['a noncanonical bindingVersion', { ...BUYER_BINDING, bindingVersion: ' dacs-demos-network-binding/v1' }],
+    ['a bindingId in upper case', { ...BUYER_BINDING, bindingId: BUYER_BINDING.bindingId.toUpperCase() }],
+    ['a bindingId that is not the hash of the pin', { ...BUYER_BINDING, bindingId: sha256Hex('TEST another pin') }],
+    ['a network that is not text', withId({ ...BUYER_BINDING, network: 7 })],
+    ['a noncanonical network', withId({ ...BUYER_BINDING, network: 'Demos-Devnet' })],
+    ['a noncanonical chainIdentity', withId({ ...BUYER_BINDING, chainIdentity: `0x${BUYER_BINDING.chainIdentity}` })],
+    ['a pinVersion that is not text', withId({ ...BUYER_BINDING, pinVersion: 1 })],
+    ['a noncanonical pinVersion', withId({ ...BUYER_BINDING, pinVersion: 'TEST pin' })],
+    ['a query-bearing endpoint', withId({ ...BUYER_BINDING, endpoint: 'https://buyer-node.test.invalid/?node=1' })],
+    ['an endpoint with a path', withId({ ...BUYER_BINDING, endpoint: 'https://buyer-node.test.invalid/rpc' })],
+    ['an invalid transportAuthority', withId({ ...BUYER_BINDING, transportAuthority: 'TEST buyer!' })],
+    ['a publication declaration missing a member', publication((d) => without(d, 'railId'))],
+    ['a publication declaration with an extra member', publication((d) => ({ ...d, TEST: 'TEST-extra' }))],
+    ['an altered publication declaration', publication((d) => ({ ...d, phaseIndex: 3 }))],
+    ['a publication declaration with an invalid authority', publication((d) => ({ ...d, authority: '' }))],
+    ['an unknown publication member', { ...BUYER_BINDING, refundPublication: { ...SETTLEMENT_PUBLICATION } }],
+  ]) await t.test(`${label} leaves no purchase authority and reads no payment`, async (t) => {
+    const w = await retainedWorld(t, binding);
+    const projection = await w.resolve(JOB);
+    assert.deepEqual([projection.sourceBinding, projection.verifiedAgreementBinding, projection.paymentObserved, projection.paymentTxRef], [null, null, null, null]);
+    assert.equal(w.reads.count, 0, 'observePayment is never called');
+  });
+
+  // Each publication kind in turn: its valid declaration projects, and a missing, extra, altered or wrongly labelled one leaves no authority.
+  const TP1_LABEL = `TP1-${'0123456789abcdef'.repeat(2)}`;
+  const KINDS = [
+    ['settlementPublication', SETTLEMENT_PUBLICATION, { policy: 'dacs-native-settlement-publication/v2' }],
+    ['deliveryPublication', { policy: DEVNET_DELIVERY_POLICY, artifactKind: 'Deliverable', phase: 'deliver-storage-program', phaseIndex: 3, authority: 'TEST-buyer-delivery' },
+      { phaseIndex: -1 }],
+    ['demoArtifactPublication', { policy: DEVNET_DEMO_ARTIFACT_POLICY, artifactKinds: [...DEVNET_DEMO_ARTIFACT_TYPES], authority: 'TEST-RUN-buyer-run-01' },
+      { artifactKinds: ['Listing'] }],
+  ];
+  for (const [key, valid, altered] of KINDS) {
+    const bound = (declaration) => ({ ...BUYER_BINDING, [key]: declaration });
+    const wrong = ['an unissued label', 'UNBOUND'], malformed = ['a malformed TP1- label', 'TP1-xyz'], upper = ['a TP1- label in upper case', TP1_LABEL.toUpperCase()];
+    const lacking = ['no TEST- or TP1- prefix', 'buyer-authority'];
+    await t.test(`a valid ${key} projects and reads payment once, with a TEST- or a canonical TP1- label`, async (t) => {
+      for (const authority of [valid.authority, TP1_LABEL]) {
+        const w = await retainedWorld(t, bound({ ...valid, authority }));
+        const projection = await w.resolve(JOB);
+        assert.deepEqual(projection.verifiedAgreementBinding?.[key], { ...valid, authority }, authority);
+        assert.equal(w.reads.count, 1, authority);
+      }
+    });
+    const cases = [
+      [`${key} missing a member`, bound(without(valid, 'policy'))],
+      [`${key} with an extra member`, bound({ ...valid, TEST: 'TEST-extra' })],
+      [`${key} altered`, bound({ ...valid, ...altered })],
+      [`${key} with an empty authority`, bound({ ...valid, authority: '' })],
+      [`${key} with an authority that is not text`, bound({ ...valid, authority: 7 })],
+      ...[wrong, malformed, upper, lacking].map(([label, authority]) => [`${key} with ${label}`, bound({ ...valid, authority })]),
+    ];
+    if (key === 'demoArtifactPublication') cases.push(['a demo artifact declaration with a TEST- label that is not run-scoped', bound({ ...valid, authority: 'TEST-buyer' })]);
+    for (const [label, binding] of cases) await t.test(`${label} leaves no purchase authority and reads no payment`, async (t) => {
+      const w = await retainedWorld(t, binding);
+      const projection = await w.resolve(JOB);
+      assert.deepEqual([projection.sourceBinding, projection.verifiedAgreementBinding, projection.paymentObserved, projection.paymentTxRef], [null, null, null, null]);
+      assert.equal(w.reads.count, 0, 'observePayment is never called');
+    });
+  }
+});
