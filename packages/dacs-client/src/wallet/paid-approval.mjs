@@ -110,9 +110,9 @@ const refusalEnvelope = error => ({ success: false, data: null, error: { code: e
  * EmbeddedWalletError(paid_approval_mismatch, the cause kept) otherwise, or (paid_approval_required) outside an entered request.
  */
 export function createPaidApproval({ session, transport, transactionTransport, relayOrigin, feeCeilingOs: sessionCeilingOs, projectPaidWrite, EmbeddedWalletError }) {
-  // The records a later one-use approval checks against, keyed by the handle; the composition's own identity and each view's token bind them.
+  // The records a later one-use approval checks against, keyed by the handle; this composition's own maps and each view's token bind them.
   // A record moves prepared → authorized → inFlight → consumed, and never back; `permits` maps each minted permit to its record.
-  const ownerSession = Object.freeze({}), preparedRecords = new WeakMap(), permits = new WeakMap(), requestScope = new AsyncLocalStorage();
+  const preparedRecords = new WeakMap(), permits = new WeakMap(), requestScope = new AsyncLocalStorage();
   const refusePaid = (code, cause) => new EmbeddedWalletError(code, REFUSALS[code], cause === undefined ? {} : { cause });
   async function prepare(viewToken, anchorJournal, request, options) {
     const feeCeilingOs = passCeilingOf(options, sessionCeilingOs);
@@ -129,7 +129,7 @@ export function createPaidApproval({ session, transport, transactionTransport, r
     if (session.getPublicAccount()?.address !== address) fail('locked', 'the wallet was locked or replaced while the paid write was prepared');
     const callbackCanonical = strictPaidJson(withCeiling(projection.callback, feeCeilingOs));
     const signedCanonical = strictPaidJson(projection.signedContent), prepared = Object.freeze({});
-    preparedRecords.set(prepared, { ownerSession, viewToken, requestCanonical, callbackCanonical, signedCanonical, feeCeilingOs, state: 'prepared' });
+    preparedRecords.set(prepared, { viewToken, requestCanonical, callbackCanonical, signedCanonical, feeCeilingOs, state: 'prepared' });
     return Object.freeze({ content: frozenCopy(callbackCanonical), signedContent: frozenCopy(signedCanonical), prepared });
   }
   async function authorize(viewToken, prepared, approvedContent) {
