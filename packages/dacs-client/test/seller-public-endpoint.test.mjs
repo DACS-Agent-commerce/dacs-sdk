@@ -38,7 +38,8 @@ test('a public endpoint written with a trailing slash is reached at the same add
 test('preparing a purchase keeps the public https origin of a seller whose transport is declared', async (t) => {
   const w = await world(t, { publicEndpoint: SELLER_ORIGIN });
   const p = await purchase(t, w, { paid: true });
-  const listing = fixtureListing(w.seller, { now: T0 });
+  // The seller agent origin is the verified Listing's own endpoint.
+  const listing = fixtureListing(w.seller, { now: T0, publicEndpoint: SELLER_ORIGIN });
   const { terms } = await p.service.prepareTerms({ verification: { listing }, domain: { mode: 'public-chain-read', network: 'testnet', chainIdentity: w.binding.profile.chainIdentity }, sellerClaim: w.seller.claim });
   assert.equal(terms.sellerAgent, SELLER_ORIGIN);
   assert.deepEqual(terms.sellerTransport, p.transport.declaration);
@@ -49,7 +50,7 @@ for (const missing of ['sellerTransport', 'nativePaymentEvidence']) {
   test(`preparing a payable purchase at a public https seller without ${missing} is refused before anything is signed`, async (t) => {
     const w = await world(t, { publicEndpoint: SELLER_ORIGIN });
     const p = await purchase(t, w, { paid: true });
-    const listing = fixtureListing(w.seller, { now: T0 });
+    const listing = fixtureListing(w.seller, { now: T0, publicEndpoint: SELLER_ORIGIN });
     const prepare = () => p.service.prepareTerms({ verification: { listing }, domain: { mode: 'public-chain-read', network: 'testnet', chainIdentity: w.binding.profile.chainIdentity }, sellerClaim: w.seller.claim });
     assert.equal((await prepare()).terms.sellerAgent, SELLER_ORIGIN);
     delete p.config[missing];
@@ -122,4 +123,18 @@ test('a public endpoint request is refused while purchase actions are held, befo
   await assert.rejects(client.agreementState({ jobId: JOB }), (error) => error.code === 'seller_unavailable' && error.answerClass === SELLER_ANSWER_CLASS.NOT_SENT);
   assert.equal(w.state.signs.length, 0);
   assert.deepEqual(calls, []);
+});
+
+// Regression coverage: the public seller client's authentication has no route preparation, so its path is unchanged.
+test('public createPublicSellerClient with authentication exposing only request and verifyResponse signs and sends through the unchanged path through the existing start/finish path', async (t) => {
+  const w = await world(t, { publicEndpoint: SELLER_ORIGIN });
+  const calls = [], sent = [];
+  // Records with the existing start and finish: a two-method authentication never prepares a route, previews or reserves.
+  const requestRecords = { start(_path, body) { calls.push('start'); return { text: JSON.stringify(body), stored: false, continuation: false, newPurchase: false, check() {}, refused() {}, finish: (answerClass) => calls.push(`finish:${answerClass}`) }; },
+    preview() { calls.push('preview'); throw new Error('TEST no preview'); }, reserve() { calls.push('reserve'); throw new Error('TEST no reserve'); }, failure() {} };
+  const authentication = { request: w.auth.request, verifyResponse: w.auth.verifyResponse };
+  const client = clientOverFetch({ url: SELLER_ORIGIN, authentication, requestRecords, fetchImpl: async (url) => { sent.push(url); throw new Error('seller unreachable'); } });
+  await assert.rejects(client.agreementState({ jobId: JOB }), (error) => error.code === 'seller_unavailable');
+  assert.deepEqual({ calls, sent, signs: w.state.signs.length },
+    { calls: ['start', `finish:${SELLER_ANSWER_CLASS.UNKNOWN}`], sent: [`${SELLER_ORIGIN}${wire.DACS_SELLER_HTTP_PATHS.state}`], signs: 1 });
 });
