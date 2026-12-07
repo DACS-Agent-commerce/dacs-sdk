@@ -277,7 +277,8 @@ async function agreementGroup(context) {
 
 // The artifact anchor over helpers/anchor-isolated-fixture.mjs with its default wallet answer, which captures the request without
 // signing, and an issued runCreate; and the storage-write RPC signer over the fixture seller. For publish, `signs` counts signed
-// rows in the source journal and `sends` counts wallet requests plus rows the anchor journal gains.
+// rows in the source journal and `sends` counts the wallet requests it captured; the unsigned anchor-journal row it leaves is
+// checked separately as `unsignedRows`.
 async function anchorGroup(context) {
   const { seller } = await import('./protocol-fixture.mjs');
   const { anchorFixture } = await import('./anchor-isolated-fixture.mjs');
@@ -285,7 +286,7 @@ async function anchorGroup(context) {
   const { storageWriteRpcSigner } = await import('../../src/devnet-demo/storage-write-recovery.mjs');
   let w = null;
   const unsignedRows = () => [...w.journal.rows.values()].filter((row) => row.stage === 'unsigned').length;
-  const published = { get signs() { return w?.sourceJournal.rows.size ?? 0; }, get sends() { return (w?.captured.length ?? 0) + (w?.journal.rows.size ?? 0); } };
+  const published = { get signs() { return w?.sourceJournal.rows.size ?? 0; }, get sends() { return w?.captured.length ?? 0; } };
   const publish = await target(context, published, { issued: true,
     prepare: async () => { w = await anchorFixture(); w.controls.runCreate = testRunCreate().runCreate; return { anchor: w.open(), unsigned: unsignedRows() }; },
     call: async ({ anchor, unsigned }) => ({ status: (await w.publish(anchor, ARTIFACT_JOB)).status, unsignedRows: unsignedRows() - unsigned, capturedRequests: w.captured.length }) });

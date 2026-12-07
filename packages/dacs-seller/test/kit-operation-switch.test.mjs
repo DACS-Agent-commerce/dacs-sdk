@@ -85,7 +85,7 @@ const ADMITTED = {
   createDevnetDemoAgreementContextProvider: { outcome: { disposition: 'present' }, signs: 2, sends: 2 },
   createDevnetDemoListingPublisher: { outcome: { listingPinned: true }, signs: 1, sends: 1 },
   effectBoundary: { outcome: { transmitted: 'accepted' }, signs: 1, sends: 1 },
-  publish: { outcome: { status: 'indeterminate', unsignedRows: 1, capturedRequests: 1 }, signs: 0, sends: 2 },
+  publish: { outcome: { status: 'indeterminate', unsignedRows: 1, capturedRequests: 1 }, signs: 0, sends: 1 },
   storageWriteRpcSigner: { outcome: { hexSignature: true }, signs: 1, sends: 0 },
   createSellerNodeWallet: { outcome: { address: true, clientRequestAnswered: true }, signs: 0, sends: 0 },
   createSellerWalletSession: { outcome: { finalize: true }, signs: 0, sends: 0 },
