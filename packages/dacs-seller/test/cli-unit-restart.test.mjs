@@ -23,7 +23,7 @@ import { FIXTURE_ENROLLMENT_KEY, FIXTURE_START_CEILINGS, approvingAsks, closeInR
 import { testWallet } from './helpers/protocol-fixture.mjs';
 import { staleSetupReason } from '../../../scripts/prepare-seller-consumer.mjs';
 
-const { contentHash, paymentEvidenceAddress } = await import('@kynesyslabs/dacs');
+const { contentHash, finalityCommitmentAddress, paymentEvidenceAddress } = await import('@kynesyslabs/dacs');
 const { DACS_SELLER_DISCOVERY_PATH, DACS_SELLER_HTTP_LIMITS } = await import('@kynesyslabs/dacs/wire');
 const { SELLER_CONFIG_FILE, parseSellerConfig, sellerReceiptFeeCeilings } = await import('../src/cli/config.mjs');
 const { createPaymentEvidenceWalletJournal } = await import('../src/dacs/payment-evidence-wallet-journal.mjs');
@@ -238,7 +238,7 @@ async function purchase({ node, buyerChild, operator, sellerClaim }, payStep) {
     // The commitment route writes the seller's commitment; the buyer reads that one write back from the node, so a purchase
     // whose route wrote nothing fails here.
     const committed = await buyerChild.call('commit', { jobId: PURCHASE_JOB_ID });
-    assert.deepEqual([committed.status, committed.body.status], [200, 'committed'], JSON.stringify(committed.body));
+    assert.deepEqual([committed.status, committed.body.status, committed.body.address], [200, 'committed', finalityCommitmentAddress(PURCHASE_JOB_ID)], JSON.stringify(committed.body));
     const commitment = await readRoutedCommitment({ node, buyer: buyerChild, jobId: PURCHASE_JOB_ID });
     assert.deepEqual([commitment.record.jobId, commitment.record.agreementHash, commitment.record.signature.signer], [PURCHASE_JOB_ID, agreed.agreementHash, sellerClaim]);
 
