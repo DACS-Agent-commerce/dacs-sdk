@@ -1,19 +1,59 @@
 import { randomUUID } from "node:crypto";
 import { link, lstat, mkdir, open, readdir, rename, rm } from "node:fs/promises";
-import { dirname } from "node:path";
+import { dirname, join } from "node:path";
 
 import { canonicalize } from "@kynesyslabs/dacs/canonical";
 
 const DIRECTORY_MODE = 0o700;
 const FILE_MODE = 0o600;
 const TEMPORARY_SUFFIX = ".tmp";
+const TEMPORARY_NAME =
+  /\.(\d+)\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.tmp$/;
 
 function ownedByThisProcess(uid: number): boolean {
   return typeof process.getuid !== "function" || uid === process.getuid();
 }
 
+/** True when the process may still be running; only ESRCH proves it has exited. */
+function processMayBeRunning(pid: number): boolean {
+  if (pid === process.pid) return true;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code !== "ESRCH";
+  }
+}
+
 /**
- * Creates the directory with mode 0700 when it is missing, then checks it.
+ * Removes temporary files left in the directory by writers that stopped mid-write.
+ * Only regular files owned by this process's user, named like writeTemporary's output,
+ * whose writer process has exited are removed; files of running writers are kept.
+ *
+ * @throws The file-system error when the directory cannot be read or a file cannot be removed.
+ */
+export async function removeStaleTemporaryFiles(directory: string): Promise<void> {
+  for (const name of await readdir(directory)) {
+    const match = TEMPORARY_NAME.exec(name);
+    if (match === null || processMayBeRunning(Number(match[1]))) continue;
+    const path = join(directory, name);
+    let metadata;
+    try {
+      metadata = await lstat(path);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
+      throw error;
+    }
+    if (!metadata.isFile() || metadata.isSymbolicLink() || !ownedByThisProcess(metadata.uid)) {
+      continue;
+    }
+    await rm(path, { force: true });
+  }
+}
+
+/**
+ * Creates the directory with mode 0700 when it is missing, then checks it and
+ * removes stale temporary files left by interrupted writes.
  *
  * @throws Error `wallet-spend-file-directory-unsafe` when the path is a symlink,
  *   not a directory, not mode 0700, or not owned by this process.
@@ -30,6 +70,7 @@ export async function ensurePrivateDirectory(path: string): Promise<void> {
       !ownedByThisProcess(metadata.uid)) {
     throw new Error("wallet-spend-file-directory-unsafe");
   }
+  await removeStaleTemporaryFiles(path);
 }
 
 const UNSUPPORTED_DIRECTORY_SYNC = new Set(["EINVAL", "ENOSYS", "ENOTSUP"]);
