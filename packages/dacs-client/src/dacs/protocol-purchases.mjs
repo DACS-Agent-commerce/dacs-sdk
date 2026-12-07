@@ -758,14 +758,15 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
       get failureCause() { return pipe.failures.cause; },
       get failureDispatched() { return pipe.failures.dispatched; } };
   }
-  // One context command on `route`. Its request ID and body are saved once, with a 'pending' handoff entry; a restart sends the same ID and bytes.
+  // One context command on `route`. Its request ID and body are saved once, with a 'pending' handoff entry; a restart sends the same
+  // ID and bytes, and a saved answer or signed refusal answers with nothing sent.
   async function contextCommand(pipe, route) {
     const field = CONTEXT_COMMAND_FIELDS[route];
     if (!pipe.holder.get().state.protocol[field]) admitCommand(pipe, route, {}, { patch: (requestId, body) => ({ [field]: { requestId, body } }) });
     return runCommand(pipe, pipe.holder.get().state.protocol[field].requestId, route === DACS_SELLER_HTTP_PATHS.context ? SELLER_REQUEST_POLICY[route].timeoutMs : undefined);
   }
-  // The proposal: the latest entry with the same payload answers or is sent again, and only without one is a new ID admitted. The
-  // first send carries no Agreement hash and accepts an answer that bound the planned Agreement or none.
+  // The proposal: the latest entry with the same payload answers or is sent again, and only without one is a new ID admitted. Before
+  // the seller bound an Agreement it carries no Agreement hash and accepts an answer that bound the planned Agreement or none.
   async function proposalCommand(pipe, payload) {
     const route = DACS_SELLER_HTTP_PATHS.proposals;
     keepSavedBinding(pipe.holder);
