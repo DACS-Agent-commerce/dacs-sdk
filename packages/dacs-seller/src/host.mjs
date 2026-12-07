@@ -402,7 +402,9 @@ function admitListener(listener, listing) {
 // signed reads, refusals and readback stay available.
 export async function startSellerHost(options) {
   assertKitOperationAdmitted('startSellerHost');
-  const { dataDirectory, buildCapabilities, signal, abortDeadlineMs, beforeListen, delegatedSessions } = admitStartOptions(options);
+  const { dataDirectory, buildCapabilities, signal, abortDeadlineMs, beforeListen } = admitStartOptions(options);
+  // The seller's key option is read once, here: the admission helper admits its name and hands its value to no one.
+  const { delegatedSessions } = options;
   // The caller's startup abort; a signal already aborted refuses here, before the lock.
   const startup = watchStartupAbort({ signal, abortDeadlineMs });
   // The process stop flag or `<dataDirectory>/KILL`, read again at every boundary that makes or admits an effect.
