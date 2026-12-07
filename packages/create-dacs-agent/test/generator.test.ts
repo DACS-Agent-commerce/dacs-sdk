@@ -17,7 +17,7 @@ import { fileURLToPath } from "node:url";
 
 import { afterEach, describe, expect, test, vi } from "vitest";
 
-import { createDacsAgentProject } from "../src/index.js";
+import { CREATE_DACS_AGENT_VERSION, createDacsAgentProject } from "../src/index.js";
 import { parseCreateDacsAgentArguments } from "../src/cli.js";
 import { publishCompleteStagingDirectory } from "../src/publication.js";
 
@@ -224,6 +224,24 @@ describe("create-dacs-agent", () => {
     await expect(
       createDacsAgentProject({ targetDirectory: linked, install: false }),
     ).rejects.toThrow(/symbolic link/);
+  });
+
+  test("the generated upgrade tests derive their newer registry release from the installed version", async () => {
+    const target = join(await temporaryDirectory(), "live-agent");
+    await createDacsAgentProject({
+      targetDirectory: target,
+      mode: "live-demos",
+      profile: "dacs-sdk:fixed-price-x402:v1",
+      role: "buyer",
+      deployment: "docker",
+      rails: "both",
+      install: false,
+    });
+    const source = await readFile(join(target, "test/live-bootstrap.test.ts"), "utf8");
+    expect(source).toContain(`const NEWER_REGISTRY_VERSION = "${CREATE_DACS_AGENT_VERSION}.1";`);
+    expect(source.match(/readRegistryManifest: async/gu)).toHaveLength(2);
+    expect(source.match(/version: NEWER_REGISTRY_VERSION,/gu)).toHaveLength(2);
+    expect(source).not.toMatch(/version: "\d+\.\d+\.\d+[^"]*"/u);
   });
 
   test("generates a guarded authority-separated dual-rail Docker bootstrap", async () => {

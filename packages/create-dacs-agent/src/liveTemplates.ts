@@ -4691,12 +4691,14 @@ const releaseMetadata = Object.freeze({
   supportedSqliteMigrationFrom: Object.freeze([1, 2, 3, 4, 5, 6, 7, 8]),
   breakingConfigurationChanges: Object.freeze([]),
 });
+// A registry release one prerelease step above the installed one, whatever that is.
+const NEWER_REGISTRY_VERSION = "${SDK_VERSION}.1";
 
 test("upgrade check proves compatible stores without writing", async () => {
   const report = await checkGeneratedUpgradeV1({
     readRegistryManifest: async (packageName) => Object.freeze({
       name: packageName,
-      version: "0.1.0-alpha.1",
+      version: NEWER_REGISTRY_VERSION,
       dacs: releaseMetadata,
     }),
     inspectActor: async (role) => Object.freeze({
@@ -4750,7 +4752,7 @@ test("upgrade check blocks an unfinished irreversible effect", async () => {
   const report = await checkGeneratedUpgradeV1({
     readRegistryManifest: async (packageName) => Object.freeze({
       name: packageName,
-      version: "0.1.0-alpha.1",
+      version: NEWER_REGISTRY_VERSION,
       dacs: releaseMetadata,
     }),
     inspectActor: async (role) => Object.freeze({
