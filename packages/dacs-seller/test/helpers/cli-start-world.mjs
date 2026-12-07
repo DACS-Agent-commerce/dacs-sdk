@@ -46,9 +46,11 @@ export function answerEnrollmentProofs(node, { entries = (claim) => [entryFor(cl
   return control;
 }
 
-// Makes `node` answer the storage program read of `native` with the program as a TP-1 node holds it, its creating transaction
-// included; the node's own answer from `applied` names no creating transaction.
-function serveStorageProgram(node, native) {
+/**
+ * Makes `node` answer the storage program read of `native` with the program as a TP-1 node holds it, its creating transaction
+ * included; the node's own answer from `applied` names no creating transaction.
+ */
+export function serveStorageProgram(node, native) {
   const answerOthers = node.intercept;
   node.intercept = async (row) => (row.body === null && new URL(row.url).pathname === `/storage-program/${native.storageAddress}`
     ? json(native) : answerOthers(row));
