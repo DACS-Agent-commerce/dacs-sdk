@@ -849,9 +849,9 @@ test('the buyer accepts a delegated seller context through two commands', async 
     assert.equal(protocolOf(b, p).contextAcceptance, undefined);
     b.setEndpoint(() => ({ endpoint: listed }));
 
-    // The process stops at the first write of the challenge command, after the capability is saved; the endpoint then changes.
+    // The process stops after the request records admit the challenge command and before its ID is saved; the endpoint then changes.
     const q = b.purchase({ agreementContext: AGREEMENT_CONTEXT_SOURCE }), earlier = await runSteps(b, q, 'agreementDelegation'), signed = STEP_ARGS.agreementIdentityAccept(b, earlier.out);
-    b.failWrites(({ state }) => Object.values(state.protocol.sellerRequests ?? {}).some((record) => record.path === COMMANDS));
+    b.failWrites(({ event }) => event === 'protocol_seller_command_saved');
     await assert.rejects(q.call('agreementIdentityAccept', signed), /TEST the process stops/);
     b.failWrites(null);
     b.restart();
@@ -859,6 +859,10 @@ test('the buyer accepts a delegated seller context through two commands', async 
     await unchanged(q, () => q.call('agreementIdentityAccept', signed), 'seller_agent_changed', 'a restart after the capability with a changed endpoint');
     assert.deepEqual([typeof protocolOf(b, q).sessionCommandCapability.token, protocolOf(b, q).contextChallenge], ['string', undefined]);
     b.setEndpoint(() => ({ endpoint: listed }));
+    // The admitted request was never sent: the step completes with one challenge under a new ID.
+    const challenges = commandsTo(b, CHALLENGE).length;
+    await q.call('agreementIdentityAccept', signed);
+    assert.deepEqual([commandsTo(b, CHALLENGE).length - challenges, typeof protocolOf(b, q).contextChallenge.answer], [1, 'object']);
 
     const r = b.purchase({ agreementContext: AGREEMENT_CONTEXT_SOURCE }), bootstrapped = await runSteps(b, r, 'agreementDelegation'), { identity, challenge } = protocolOf(b, r);
     b.seedProtocol(r.id, { buyerBundle: attachIdentityPresentation(identity, b.walletSign(bootstrapped.out.agreementDelegation.message)), contextChallenge: { answer: challenge } });
