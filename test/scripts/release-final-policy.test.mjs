@@ -7,8 +7,13 @@ import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import semver from "semver";
 import { parse } from "yaml";
-import { createBoundedSourceReader, loadPolicy, readBoundedFile, validateManifest } from "../../scripts/release-checks.mjs";
+import { admitQualifiedRelease, dependencyGraphIdentity } from "../../scripts/qualification-manifest.mjs";
+import { checkGenerator, createBoundedSourceReader, loadPolicy, readBoundedFile, validateManifest } from "../../scripts/release-checks.mjs";
+import { admittedNativeDriver } from "../../scripts/release-consumer-commands.mjs";
+import { assertFinalInstallLock, finalInstallRecipe } from "../../scripts/release-install-recipe.mjs";
 import { validateExactExports, validatePackedContent } from "../../scripts/release-policy-rules.mjs";
+import { CORE, FIVE, PLANNED, publish, publisherFixture, registryLock } from "./fixtures/publisher-harness.mjs";
+import { admissionFixture } from "./helpers/release-admission-fixture.mjs";
 
 const CLIENT_EXPORTS = [
   ".", "./wallet/durable-journal", "./node-wallet", "./substrate/demos", "./purchase/evidence-recorder", "./rpc-endpoint",
@@ -80,6 +85,84 @@ test("every client export in the installed inventory is a required export, and n
   const { ["./purchase/evidence-recorder"]: removed, ...exports } = manifest.exports;
   assert.equal(removed, CLIENT_TARGETS["./purchase/evidence-recorder"]);
   assert.throws(() => validateManifest({ ...manifest, exports }, client, policy), /missing public export \.\/purchase\/evidence-recorder/);
+});
+
+// Asserts that `run()` (sync or async) throws `expected`: a message pattern, or an error code, with a kept cause when
+// `withCause`.
+async function assertMissingEvidenceRefused(label, run, expected, withCause = false) {
+  let outcome;
+  try { outcome = await run(); } catch (error) { outcome = error; }
+  assert.ok(outcome instanceof Error, `${label}: refused, not ${JSON.stringify(outcome)?.slice(0, 200)}`);
+  if (expected instanceof RegExp) assert.match(outcome.message, expected, label);
+  else assert.equal(outcome.code, expected, `${label}: ${outcome.message}`);
+  if (withCause) assert.ok(outcome.cause instanceof Error, `${label}: the cause is kept`);
+}
+
+test("one table-driven missing-evidence matrix runs validateManifest exports, checkGenerator pins, the final-install lock check, dependencyGraphIdentity and manifest-versus-provenance fields with the required item absent, undefined on both sides, empty and root-only where the input is a lock; every case refuses with no success or passing record and pre-publication cases make 0 publish calls. Use each owner's real exported validator and valid composition-specific controls; no copied validator", { timeout: 240_000 }, async () => {
+  const core = definitionOf("@kynesyslabs/dacs"), seller = definitionOf("@kynesyslabs/dacs-seller"), node = definitionOf("@kynesyslabs/dacs-node");
+  // validateManifest: one required export of the real core manifest.
+  const [requiredExport] = core.requiredExports.filter(key => key !== ".");
+  assert.doesNotThrow(() => validateManifest(manifestOf(core), core, policy), "control");
+  for (const [label, edit] of [["absent", exports => { delete exports[requiredExport]; }], ["undefined", exports => { exports[requiredExport] = undefined; }],
+    ["empty", exports => { exports[requiredExport] = ""; }]]) {
+    const manifest = structuredClone(manifestOf(core));
+    edit(manifest.exports);
+    await assertMissingEvidenceRefused(`export ${label}`, () => validateManifest(manifest, core, policy), /export/);
+  }
+  // checkGenerator: the seller's and dacs-node's driver pins, refused before the generator runs.
+  const pinned = () => [seller, node].map(definition => ({ manifest: structuredClone(manifestOf(definition)) }));
+  const [sellerPin, nodePin] = [a => a[0].manifest.dependencies, a => a[1].manifest.optionalDependencies];
+  assert.deepEqual(admittedNativeDriver(pinned()), { name: "better-sqlite3", version: manifestOf(seller).dependencies["better-sqlite3"] }, "control");
+  for (const [label, edit] of [
+    ["seller pin absent", a => { delete sellerPin(a)["better-sqlite3"]; }], ["seller pin empty", a => { sellerPin(a)["better-sqlite3"] = ""; }],
+    ["node pin absent", a => { delete nodePin(a)["better-sqlite3"]; }], ["node pin empty", a => { nodePin(a)["better-sqlite3"] = ""; }],
+    ["both pins undefined", a => { sellerPin(a)["better-sqlite3"] = undefined; nodePin(a)["better-sqlite3"] = undefined; }],
+  ]) {
+    const artifacts = pinned();
+    edit(artifacts);
+    await assertMissingEvidenceRefused(label, () => checkGenerator("/no-generated-consumer", artifacts, () => {}), /native dependency must use an exact version/);
+  }
+  // The final-install lock check and the graph identity, on the registry lock of the five releases.
+  const receipts = Object.fromEntries(FIVE.map(name => [name, { integrity: `sha512-${Buffer.from(`TEST ${name}`).toString("base64")}` }]));
+  const archives = FIVE.map(name => ({ name, version: PLANNED, integrity: receipts[name].integrity }));
+  const recipe = finalInstallRecipe(FIVE.map(name => ({ name, version: PLANNED })), FIVE.map(name => `${name}@${PLANNED}`),
+    { cache: "/final-install-cache", source: "registry" });
+  const lock = registryLock(receipts), bytesOf = value => Buffer.from(typeof value === "string" ? value : JSON.stringify(value));
+  const rootOnly = { ...lock, packages: { "": lock.packages[""] } };
+  assert.equal(assertFinalInstallLock({ lockBytes: bytesOf(lock), recipe, archives }), dependencyGraphIdentity(lock, archives), "control");
+  for (const [label, input, withCause] of [
+    ["lock absent", { recipe, archives }], ["lock undefined", { lockBytes: undefined, recipe, archives }],
+    ["lock empty", { lockBytes: bytesOf(""), recipe, archives }, true], ["lock root-only", { lockBytes: bytesOf(rootOnly), recipe, archives }, true],
+    ["recipe absent", { lockBytes: bytesOf(lock), archives }], ["archives absent", { lockBytes: bytesOf(lock), recipe }],
+    ["archives empty", { lockBytes: bytesOf(lock), recipe, archives: [] }],
+    ["an SDK entry from a file", { lockBytes: bytesOf({ ...lock, packages: { ...lock.packages, [`node_modules/${CORE}`]: { ...lock.packages[`node_modules/${CORE}`], resolved: "file:../core.tgz" } } }), recipe, archives }],
+  ]) await assertMissingEvidenceRefused(label, () => assertFinalInstallLock(input), "final_install_lock_invalid", withCause);
+  for (const [label, value] of [["absent", undefined], ["no packages", {}], ["undefined packages", { packages: undefined }],
+    ["empty packages", { packages: {} }], ["root-only", rootOnly]]) {
+    await assertMissingEvidenceRefused(`graph of a lock ${label}`, () => dependencyGraphIdentity(value, archives), "graph_lock_malformed");
+  }
+  // Manifest against provenance: the admission core refuses before any node read, and the publisher before any publish.
+  const admitted = admissionFixture(), reads = [];
+  const admit = provenance => admitQualifiedRelease({ ...admitted, provenance, deadlineMs: 5_000, readNodeBuild: async () => { reads.push(1); } });
+  for (const [label, provenance] of [["provenance absent", undefined], ["provenance empty", {}],
+    ["provenance toolchain undefined", { ...admitted.provenance, toolchain: undefined }], ["provenance source empty", { ...admitted.provenance, source: {} }]]) {
+    const outcome = await admit(provenance);
+    assert.equal(outcome.ok, false, label);
+  }
+  assert.equal(reads.length, 0);
+  for (const [label, fixture, env, code] of [
+    ["admission absent", publisherFixture({ admission: null }), {}, /strict five-package admission/],
+    ["admission empty", publisherFixture({ admission: "" }), {}, /strict five-package admission/],
+    ["manifest absent", publisherFixture(), { DACS_QUALIFICATION_MANIFEST: null }, /qualification_manifest_digest/],
+    ["manifest empty", publisherFixture(), { DACS_QUALIFICATION_MANIFEST: "" }, /qualification_manifest_digest|manifest_/],
+  ]) {
+    const result = publish(fixture, env);
+    assert.notEqual(result.status, 0, `${label}: ${result.output}`);
+    assert.match(result.output, code, label);
+    assert.deepEqual(result.npmCalls, [], `${label}: no publish`);
+    assert.deepEqual(result.installCalls, [], `${label}: no install`);
+    assert.doesNotMatch(result.output, /all five packages are at/, label);
+  }
 });
 
 test("workflow tarball names follow package.json, so a version change edits no workflow", () => {

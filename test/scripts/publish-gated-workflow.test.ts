@@ -413,7 +413,10 @@ const SBOM_CHANGED = "qualification_sbom_changed";
 
 type HookPlan = { node?: string; consume?: string; graphs?: string; receipts?: Record<string, unknown> };
 type ConsumedArchive = { name: string; tarball: string; files: string[]; releasable: boolean };
-type HookEntry = { phase: string; deadlineMs?: number; outputDirectory?: string; receiptsDirectory?: string; archives?: ConsumedArchive[] };
+type HookEntry = {
+  phase: string; deadlineMs?: number; outputDirectory?: string; receiptsDirectory?: string; archives?: ConsumedArchive[]; sourceRoot?: string;
+  policyOfSetCheck?: boolean;
+};
 type JobOptions = {
   hook?: HookPlan | false; inputs?: Record<string, string>; vars?: Record<string, string | undefined>;
   runner?: Record<string, string | undefined>; npmVersion?: string; npmFails?: boolean; prepare?: (releaseSet: string) => void;
@@ -537,6 +540,15 @@ function runPublishJob(world: World, options: JobOptions = {}): JobRun {
 }
 
 const phaseCounts = (run: JobRun) => ["node", "consume", "graphs"].map((phase) => run.hook.filter((entry) => entry.phase === phase).length);
+
+// The recorded strict consume call got the admitted checkout as its source root and the very policy object the strict set
+// check used.
+function expectPolicyForwarded(run: JobRun) {
+  const consumed = run.hook.find((entry) => entry.phase === "consume");
+  expect(consumed?.sourceRoot).toBe(checkout.root);
+  expect(consumed?.policyOfSetCheck).toBe(true);
+  expect(consumed?.outputDirectory).toBe(join(releaseSetCopy(), "consumer-receipts"));
+}
 
 function expectAdmitted(run: JobRun, world: World, label: string) {
   expect(run.admitted, `${label}\n${run.stderr}`).toEqual([`qualification admitted: manifest ${world.manifest.sha256}`]);
@@ -708,20 +720,25 @@ describe("release admission in the gated publish workflow", () => {
     const releaseSet = join(directory, "release-set"), workspace = join(directory, "scratch"), receipts = join(releaseSet, "consumer-receipts");
     cpSync(reviewed.releaseSet, releaseSet, { recursive: true });
     mkdirSync(workspace);
-    const calls: string[] = [], deadlines: number[] = [], consumed: { artifacts: DirectArtifact[]; outputDirectory?: string }[] = [];
+    type ConsumeOptions = { outputDirectory?: string; sourceRoot?: string; policy?: unknown };
+    const calls: string[] = [], deadlines: number[] = [], consumed: ({ artifacts: DirectArtifact[] } & ConsumeOptions)[] = [];
     const result = await admitDispatchedRelease({
       env: { ...manifestEnvironment(reviewed), DACS_PUBLISH_JOB_STARTED_AT: startedRecently() }, artifactDir: releaseSet,
       source: { ...checkout.source, workflowCommit: checkout.head }, toolchain: MEASURED_TOOLCHAIN, scratch: workspace, log: () => undefined,
       readNodeBuild: async ({ deadlineMs }: { deadlineMs: number }) => { calls.push("node"); deadlines.push(deadlineMs); return expectedNode; },
-      consume: async (artifacts: DirectArtifact[], scratchPath: string, log: unknown, options: { outputDirectory?: string }) => {
+      consume: async (artifacts: DirectArtifact[], scratchPath: string, log: unknown, options: ConsumeOptions) => {
         calls.push("consume");
-        consumed.push({ artifacts, outputDirectory: options.outputDirectory });
+        consumed.push({ artifacts, ...options });
       },
       admitGraphs: async ({ receiptsDirectory }: { receiptsDirectory: string }) => { calls.push(`graphs ${receiptsDirectory}`); return {}; },
     });
     expect(result).toEqual({ ok: true, manifestSha256: reviewed.manifest.sha256, graphs: {} });
     expect(calls).toEqual(["node", "consume", `graphs ${receipts}`]);
     expect(consumed.map(({ outputDirectory }) => outputDirectory)).toEqual([receipts]);
+    // The command passes strict consume the checkout it runs in and that checkout's own policy.
+    const ownRoot = realpathSync(process.cwd());
+    expect(consumed[0]?.sourceRoot).toBe(ownRoot);
+    expect(consumed[0]?.policy).toEqual(JSON.parse(readFileSync(join(ownRoot, "scripts/release-policy.json"), "utf8")));
     expect(consumed[0]?.artifacts.map(({ definition, manifest, tarball, files, releasable }) => ({ name: definition.name, packedName: manifest.name,
       tarball, files, releasable }))).toEqual(consumedArchives(reviewed, releaseSet).map((archive) => ({ ...archive, packedName: archive.name })));
     expect(readdirSync(workspace)).toEqual([]);
@@ -861,8 +878,37 @@ describe("release admission in the gated publish workflow", () => {
     const [node, consumed, graphs] = run.hook;
     expect(node?.deadlineMs).toBeGreaterThan(0);
     expect(node?.deadlineMs).toBeLessThanOrEqual(NODE_READ_LIMIT_MS);
-    expect(consumed).toEqual({ phase: "consume", outputDirectory: receipts, archives: consumedArchives(reviewed, releaseSetCopy()) });
+    expect(consumed).toEqual({ phase: "consume", outputDirectory: receipts, sourceRoot: checkout.root, policyOfSetCheck: true,
+      archives: consumedArchives(reviewed, releaseSetCopy()) });
     expect(graphs).toEqual({ phase: "graphs", receiptsDirectory: receipts });
+  }, RUN_TIMEOUT_MS);
+
+  it("the real admission command gives strict consume the checkout root it admitted and the policy loaded from that root, and uses that policy for its set check", () => {
+    const run = runPublishJob(reviewed, { hook: { node: "fixture", consume: "record", graphs: "record" } });
+    expectAdmitted(run, reviewed, "the reviewed release set");
+    expectPolicyForwarded(run);
+    const policyPath = join(checkout.root, "scripts/release-policy.json"), checkedIn = readFileSync(policyPath, "utf8");
+    writeFileSync(policyPath, JSON.stringify({ ...JSON.parse(checkedIn), preparationBlockers: [] }));
+    try {
+      const refused = runPublishJob(reviewed, { hook: { node: "fixture", consume: "record", graphs: "record" } });
+      expectRefusedBeforeUpload(refused, "qualification_consume_failed", "an invalid checkout policy");
+      expect(phaseCounts(refused)).toEqual(NODE_READ_ONLY);
+    } finally { writeFileSync(policyPath, checkedIn); }
+  }, RUN_TIMEOUT_MS);
+
+  it("the policy-forwarding check fails on a copy of the admission command whose consume call drops the policy", () => {
+    const hook: HookPlan = { node: "fixture", consume: "record", graphs: "record" };
+    expectPolicyForwarded(runPublishJob(reviewed, { hook }));
+    // Only the working copy of the command changes; the admitted commit, tree and lock stay the same.
+    const commandPath = join(checkout.root, "scripts/admit-qualified-release.mjs"), command = readFileSync(commandPath, "utf8");
+    const needle = "{ policy, sourceRoot, outputDirectory: receiptsDirectory }";
+    expect(command.split(needle)).toHaveLength(2);
+    writeFileSync(commandPath, command.replace(needle, "{ sourceRoot, outputDirectory: receiptsDirectory }"));
+    try {
+      const run = runPublishJob(reviewed, { hook });
+      expectAdmitted(run, reviewed, "a command that drops the policy still admits");
+      expect(() => expectPolicyForwarded(run)).toThrow();
+    } finally { writeFileSync(commandPath, command); }
   }, RUN_TIMEOUT_MS);
 
   it("the admission command reads the release policy of the checkout it admitted, and a checkout whose policy is refused stops before strict consume and makes no receipts directory", () => {

@@ -1,6 +1,6 @@
-// A module hook for the publish workflow tests. It changes three imports of `scripts/admit-qualified-release.mjs` and nothing
-// else: `createReleaseNodeReader` and `admitConsumedGraphs` from the qualification module, and `consume` from the release
-// checks. Every other export stays the real one. A JSON plan file, named by DACS_ADMISSION_HOOK_PLAN, picks each replacement:
+// A module hook for the publish workflow tests. It changes four imports of `scripts/admit-qualified-release.mjs` and nothing
+// else: `createReleaseNodeReader` and `admitConsumedGraphs` from the qualification module, and `consume` and
+// `validateArtifactSet` (the real one, recording its policy) from the release checks. Every other export stays the real one. A JSON plan file, named by DACS_ADMISSION_HOOK_PLAN, picks each replacement:
 //   node: "fixture" (the real reader over the signed-record node fixture), "throws:<code>" or "drift";
 //   consume: "record", "write-receipts" (writes the plan's `receipts` locks) or "throw";
 //   graphs: "real" or "record".
@@ -30,8 +30,11 @@ export async function load(url, context, nextLoad) {
        export * from ${real};
        export const createReleaseNodeReader = () => replacedNodeReader(real);
        export const admitConsumedGraphs = (input) => replacedGraphAdmission(real, input);`
-    : `export * from ${real};
-       export { replacedConsume as consume } from ${hook};`;
+    : `import * as real from ${real};
+       import { recordedSetCheck } from ${hook};
+       export * from ${real};
+       export { replacedConsume as consume } from ${hook};
+       export const validateArtifactSet = (...args) => recordedSetCheck(real, ...args);`;
   return { format: "module", source, shortCircuit: true };
 }
 
@@ -77,10 +80,22 @@ export function replacedNodeReader(real) {
   };
 }
 
-/** Strict consume in place of the real one: records the archives it was given, then does what the plan says. */
-export async function replacedConsume(artifacts, scratch, log, { outputDirectory } = {}) {
+// The policy the command's last strict set check was given.
+let setCheckPolicy;
+
+/** The real strict set check, remembering the policy it was given. */
+export function recordedSetCheck(real, artifacts, planned, policy) {
+  setCheckPolicy = policy;
+  return real.validateArtifactSet(artifacts, planned, policy);
+}
+
+/**
+ * Strict consume in place of the real one: records the archives, the output directory, the source root and whether the
+ * policy is the very object the set check used, then does what the plan says.
+ */
+export async function replacedConsume(artifacts, scratch, log, { outputDirectory, sourceRoot, policy } = {}) {
   const { consume, receipts } = plan();
-  record({ phase: "consume", outputDirectory,
+  record({ phase: "consume", outputDirectory, sourceRoot, policyOfSetCheck: policy !== undefined && policy === setCheckPolicy,
     archives: artifacts.map(({ manifest, tarball, files, releasable }) => ({ name: manifest.name, tarball, files, releasable })) });
   if (consume === "throw") throw new Error("TEST-strict consume failed");
   if (consume === "write-receipts") {

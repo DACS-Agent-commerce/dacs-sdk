@@ -2,7 +2,7 @@
 // build and pack offline, and a stand-in for the npm commands strict consume runs in its two consumers.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -16,6 +16,8 @@ const [core] = repositoryPolicy.packages;
 export const NATIVE_DRIVER_VERSION = "12.6.2";
 /** The external peer the client asks for when a tree is made with `externalPeer`. */
 export const FIXTURE_PEER = { name: "dacs-fixture-peer", version: "1.0.0" };
+/** The external dependency the client needs when a tree is made with `externalDependency`. */
+export const FIXTURE_DEPENDENCY = { name: "dacs-fixture-dependency", version: "1.0.0" };
 const INSTALL_FLAGS = ["--ignore-scripts", "--no-audit", "--no-fund", "--omit=optional"];
 
 /** A copy of the repository's policy for fixture roots, which hold no core release documents; `edit` changes the copy. */
@@ -44,9 +46,10 @@ export const manifest = (definition = core) => ({
 
 /**
  * Writes a five-package source tree under `root` at `version`. With `native`, dacs-node allows and the seller requires the
- * native driver at its exact version, as the real manifests do. With `externalPeer`, the client asks for FIXTURE_PEER.
+ * native driver at its exact version, as the real manifests do. With `externalPeer`, the client asks for FIXTURE_PEER;
+ * with `externalDependency`, it needs FIXTURE_DEPENDENCY.
  */
-export async function sourceTree(root, version = "0.1.0-alpha.0", native = false, policy = fixturePolicy(), { externalPeer = false } = {}) {
+export async function sourceTree(root, version = "0.1.0-alpha.0", native = false, policy = fixturePolicy(), { externalPeer = false, externalDependency = false } = {}) {
   await writePolicy(root, policy);
   for (const definition of policy.packages) {
     const dir = join(root, definition.directory); const p = { ...manifest(definition), version };
@@ -81,6 +84,7 @@ export async function sourceTree(root, version = "0.1.0-alpha.0", native = false
       await writeFile(join(dir, "vectors/dacs-http-envelope-v1.json"), "{}");
     }
     if (definition.name === "@kynesyslabs/dacs-client" && externalPeer) p.peerDependencies[FIXTURE_PEER.name] = FIXTURE_PEER.version;
+    if (definition.name === "@kynesyslabs/dacs-client" && externalDependency) p.dependencies = { [FIXTURE_DEPENDENCY.name]: FIXTURE_DEPENDENCY.version };
     if (definition.name === "@kynesyslabs/dacs-seller") {
       Object.assign(p.exports, { "./package.json": "./package.json", "./PROFILE.json": "./PROFILE.json" });
       p.files.push("PROFILE.json");
@@ -96,12 +100,52 @@ export async function sourceTree(root, version = "0.1.0-alpha.0", native = false
 
 const packedManifestOf = tarball => JSON.parse(execFileSync("tar", ["-xOzf", tarball, "package/package.json"], { encoding: "utf8" }));
 
+// The locations Node searches for `name` required from the package at `parent`, nearest first.
+function resolutionCandidates(parent, name) {
+  const candidates = [];
+  for (let base = parent; base !== ""; base = base.slice(0, Math.max(0, base.lastIndexOf("/node_modules/")))) {
+    candidates.push(`${base}/node_modules/${name}`);
+  }
+  return [...candidates, `node_modules/${name}`];
+}
+
+// Copies the real native driver and every package its install script needs, found as Node finds them in the completed
+// install at `root`, into the same locations under `cwd`, after checking each installed version against the lock entry
+// of that location (the repository lock, else npm's record of the installed tree); adds their entries to `lock`. A copied
+// driver carries no build output, so its rebuild starts from nothing.
+function copyInstalledDriver(cwd, root, lock) {
+  const locks = ["package-lock.json", "node_modules/.package-lock.json"].map(path => JSON.parse(readFileSync(join(root, path), "utf8")).packages);
+  const queue = [["", "better-sqlite3"]], visited = new Set();
+  while (queue.length > 0) {
+    const [parent, name] = queue.shift();
+    const location = resolutionCandidates(parent, name).find(candidate => existsSync(join(root, candidate, "package.json")));
+    assert.ok(location, `the completed install holds ${name} for ${parent || "the root"}`);
+    if (visited.has(location)) continue;
+    visited.add(location);
+    const { version, bin, dependencies = {} } = JSON.parse(readFileSync(join(root, location, "package.json"), "utf8"));
+    const entry = locks.map(packages => packages[location]).find(found => found !== undefined);
+    assert.equal(entry?.version, version, location);
+    // A nested package was copied with the package that holds it.
+    if (location === `node_modules/${name}`) {
+      cpSync(join(root, location), join(cwd, location), { recursive: true, filter: source => source !== join(root, location, "build") });
+      // npm links each installed package's commands, which the driver's install script runs.
+      for (const [command, target] of Object.entries(typeof bin === "string" ? { [name.split("/").pop()]: bin } : bin ?? {})) {
+        mkdirSync(join(cwd, "node_modules/.bin"), { recursive: true });
+        symlinkSync(join("..", name, target), join(cwd, "node_modules/.bin", command));
+      }
+    }
+    lock.packages[location] = { version, resolved: entry.resolved, integrity: entry.integrity, dependencies: entry.dependencies };
+    queue.push(...Object.keys(dependencies).map(dependency => [location, dependency]));
+  }
+}
+
 /**
  * Does what npm install of the archives `tarballs` does in `cwd`, offline: extracts each into node_modules, and installs
- * the native driver (a stand-in module) when an installed package lists it in `dependencies`, which --omit=optional does
- * not omit. Writes the consumer's package.json and package-lock.json.
+ * the native driver when an installed package lists it in `dependencies`, which --omit=optional does not omit: a
+ * stand-in module, or with `driverFrom` the real driver copied from the completed install at that directory. Writes the
+ * consumer's package.json and package-lock.json.
  */
-export function materializeInstall(cwd, tarballs) {
+export function materializeInstall(cwd, tarballs, { driverFrom } = {}) {
   const p = JSON.parse(readFileSync(join(cwd, "package.json"), "utf8"));
   const lock = { lockfileVersion: 3, packages: { "": p } };
   p.dependencies ??= {};
@@ -115,7 +159,8 @@ export function materializeInstall(cwd, tarballs) {
     lock.packages[`node_modules/${packed.name}`] = { version: packed.version, resolved: `file:${tarball}` };
     driver ??= packed.dependencies?.["better-sqlite3"];
   }
-  if (driver !== undefined) {
+  if (driver !== undefined && driverFrom !== undefined) copyInstalledDriver(cwd, driverFrom, lock);
+  else if (driver !== undefined) {
     const dir = join(cwd, "node_modules/better-sqlite3"); mkdirSync(dir);
     writeFileSync(join(dir, "package.json"), JSON.stringify({ name: "better-sqlite3", version: driver, main: "index.cjs" }));
     writeFileSync(join(dir, "index.cjs"), "module.exports = class { prepare() { return { get: () => ({ready: 1}) }; } close() {} };\n");
