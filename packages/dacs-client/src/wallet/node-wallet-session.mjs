@@ -564,10 +564,11 @@ function createBindingRelay(transport) {
 
 /**
  * Returns a Promise for `{wallet, walletFactory({anchorJournal}), internalCauseOf(envelope), effectPass(pass), runInEffectPass(handle, work), effectBoundary, transport, withheldReopen, close()}`.
- * `withheldReopen` is `{register(scope), reopen({capability, signRpc}), eligibility(scope)}`, for the trusted composition only: `register({operationId, lane, hash, operationClass, currentAuthorization})`
+ * `withheldReopen` is `{register(scope), reopen({capability, signRpc}), eligibility(scope)}`, plus `registerListingSignedHeld(scope)` on a seller composition only, for the trusted composition only: `register({operationId, lane, hash, operationClass, currentAuthorization})`
  * returns a one-use capability for the retained native transaction `hash` of that operation on wallet lane `lane` (`reopen_scope_invalid` for a malformed scope), and
  * `reopen` sends that transaction once, when its whole dispatch history shows no possible transmission (otherwise `outcome_unknown`; `reopen_capability_invalid` for an
- * unknown or used capability). A seller composition runs `reopen` inside its effect pass. `eligibility({operationId, lane, hash})` resolves the classification that
+ * unknown or used capability). `registerListingSignedHeld(scope)` returns the one capability whose `reopen` also sends a Listing CREATE the client held right after
+ * its signature: only when its history is exactly that held pass and no row names it; the member exists on seller compositions only. A seller composition runs `reopen` inside its effect pass. `eligibility({operationId, lane, hash})` resolves the classification that
  * `reopen` reads first, a frozen `{status, message, cause?}` with status `never-transmitted`, `earlier-possible` or `unavailable` (`cause` keeps a history read error);
  * it never returns the transaction, writes nothing and takes no lock, and rejects as `reopen` does (`reopen_scope_invalid`, `pin_version_retired`).
  * `effectBoundary` is the client's effect boundary, built here from `stopped` and `feeCeilingOs` and held by the native transport; `transport` is the held facade of
@@ -767,7 +768,8 @@ async function buildNodeComposition(options, seller, requirePass = false) {
     const wallet = walletFactory();
     const composition = Object.freeze({ wallet, walletFactory, ...(paidApproval ? { preparePaidWrite: (...args) => wallet.preparePaidWrite(...args), authorizePaidWrite: (...args) => wallet.authorizePaidWrite(...args) } : {}), internalCauseOf, effectPass: gate.effectPass, runInEffectPass: gate.runInEffectPass, effectBoundary,
       transport: createHeldTransportFacade({ admission, transport }), ...(seller ? { observer, paymentEvidenceAdapter } : {}),
-      withheldReopen: Object.freeze({ register: scope => reopenGrants.register(scope), reopen: request => transport.reopenWithheldBroadcast(request),
+      withheldReopen: Object.freeze({ register: scope => reopenGrants.register(scope), ...(seller ? { registerListingSignedHeld: scope => reopenGrants.registerListingSignedHeld(scope) } : {}),
+        reopen: request => transport.reopenWithheldBroadcast(request),
         eligibility: scope => transport.reopenEligibility(scope) }),
       async close() { session.lock(); evidenceDemos?.disconnect(); await transport.close(); } });
     if (seller) sellerReservations.set(composition, reservations);
