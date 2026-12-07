@@ -67,12 +67,13 @@ const readyOf = (bytes) => JSON.parse(Buffer.from(bytes).toString('utf8')).paylo
  * - `interceptNextBaseCall(method, replacement)`: the next call to the agent method `method` of `BASE_METHODS`, on this host or a
  *   restarted one, is counted in `counts.baseCalls` and answered by `replacement(...args)` (a throw propagates) in place of the method;
  *   every later call runs the method;
- * - `native`: the native payment world.
+ * - `native`: the native payment world;
+ * - `agent()`: the seller agent of the host started last.
  * A session of another world is refused with a `TEST` error.
  */
 export async function paidDelegatedHostWorld(t, { publishSignedCreates = true, listingNotAfterMs, maxReservationUnits, storeAgreement = true, vettedContext = null, sourceBinding = null,
   capabilities = (built) => built } = {}) {
-  let native = null, failing = null, pausing = null, intercepting = null, binding = null, sessionCount = 0;
+  let native = null, failing = null, pausing = null, intercepting = null, binding = null, sessionCount = 0, hostAgent = null;
   const counts = { proofReads: 0, discoveryReady: null, delegatedSignatures: 0, responseSignatures: 0, contextChallenges: 0,
     baseCalls: Object.fromEntries(BASE_METHODS.map((name) => [name, 0])),
     get buyerTransfers() { return native.node.retain().transactions.filter(([, { content }]) => content.type === 'native' && content.from === native.buyerKey.address).length; },
@@ -97,6 +98,7 @@ export async function paidDelegatedHostWorld(t, { publishSignedCreates = true, l
       } };
     },
     handlerOptions: (agent, options) => {
+      hostAgent = agent;
       for (const name of BASE_METHODS) {
         const run = agent[name];
         agent[name] = (...args) => {
@@ -259,5 +261,5 @@ export async function paidDelegatedHostWorld(t, { publishSignedCreates = true, l
   };
   const interceptNextBaseCall = (method, replacement) => { intercepting = { method, replacement }; };
   return { restart: () => native.restart(), session, payload, paymentTransfer, command, verifyPeer, lookupWith: native.lookupWith, createsAt: native.createsAt, counts,
-    advance: native.advance, native, failNextStart, holdAfterCompletion, interceptNextBaseCall };
+    advance: native.advance, native, failNextStart, holdAfterCompletion, interceptNextBaseCall, agent: () => hostAgent };
 }

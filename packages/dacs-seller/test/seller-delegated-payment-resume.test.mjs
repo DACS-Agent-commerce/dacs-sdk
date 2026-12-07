@@ -11,11 +11,10 @@ import { join } from 'node:path';
 import { sha256Hex } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
 import { createDeliverableWalletJournal } from '../src/index.mjs';
-import { startSellerHost } from '../src/host.mjs';
 import { createNativeDemDeliveryCapability } from '../src/dacs/native-dem-delivery-consumer.mjs';
-import { readDelegatedPaymentCreate, readPaymentCreateAdmission } from '../src/dacs/seller-payment-resume.mjs';
+import { readDelegatedPaymentCreate, readPaymentCreateAdmission, withDelegatedPaymentCreate } from '../src/dacs/seller-payment-resume.mjs';
 import { commandRows } from './helpers/delegated-command-world.mjs';
-import { transportPath } from './helpers/delegated-custody-fixture.mjs';
+import { seamedSellerHost, transportPath } from './helpers/delegated-custody-fixture.mjs';
 import { paidDelegatedHostWorld } from './helpers/delegated-host.mjs';
 import { fetchAsHost } from './helpers/listener-host.mjs';
 import { nativePaymentWorld } from './helpers/native-payment-wire-fixture.mjs';
@@ -27,7 +26,8 @@ const ATTEMPT_LEASE_MS = 300_000;
 const declined = () => Object.assign(new Error('TEST the operator declined the send'), { code: 'approval_required' });
 
 // The seller's Deliverable journal and the native delivery capability made from it, over the node of the world `holder.native`
-// names once it exists. `grant.send` ('declined' or 'open') answers each send approval; `record` keeps every wallet step, the
+// names once it exists. `grant.send` ('declined' or 'open') answers each send approval, and `grant.broadcast = 'lost'` makes each
+// broadcast fail with no answer and nothing applied; `record` keeps every wallet step, the
 // signature and broadcast counts, and the payment admission the journal saw on each call, and runs `record.atSignatureApproval()`,
 // when set, while a signature approval is asked. `withJournal(built)` gives a host start
 // the capability and the journal's resume; `reopen()` closes the journal so the next host start opens it again.
@@ -54,7 +54,11 @@ function journalWallet(t, holder) {
       if (grant.send === 'declined') throw declined();
       return { approval: { release: async () => {} } };
     },
-    broadcast: async ({ signedTransaction }) => { record.broadcast++; record.steps.push('broadcast'); node().receive(signedTransaction); },
+    broadcast: async ({ signedTransaction }) => {
+      record.broadcast++; record.steps.push('broadcast');
+      if (grant.broadcast === 'lost') throw new Error('TEST the broadcast answer was lost');
+      node().receive(signedTransaction);
+    },
     readAccountNonce: async () => ({ nonce: node().accountNonce(key().address), blockHeight: node().blockHeight() }),
     readTransactionState: async ({ txHash }) => ({ state: node().transactionState(txHash), checkedThroughBlock: node().blockHeight() }) });
   // The Deliverable as the node reads it back, authenticated against the exact signed CREATE the journal kept.
@@ -88,11 +92,13 @@ async function controlledDelegatedPaymentWorld(t) {
 }
 
 // The ordinary host: the native payment world, no delegated sessions, its Deliverable signed through the journal wallet above.
+// `agent()` is the seller agent of the host started last.
 async function controlledOrdinaryPaymentWorld(t) {
-  const holder = { native: null }, wallet = journalWallet(t, holder);
-  holder.native = await nativePaymentWorld(t, { startHost: ({ dataDirectory, buildCapabilities }) => startSellerHost({ dataDirectory,
+  const holder = { native: null, agent: null }, wallet = journalWallet(t, holder);
+  const seamed = await seamedSellerHost(t, { handlerOptions: (agent, options) => { holder.agent = agent; return options; } });
+  holder.native = await nativePaymentWorld(t, { startHost: ({ dataDirectory, buildCapabilities }) => seamed.startSellerHost({ dataDirectory,
     buildCapabilities: async (lease) => wallet.withJournal(await buildCapabilities(lease)) }) });
-  return { native: holder.native, wallet };
+  return { native: holder.native, wallet, agent: () => holder.agent };
 }
 
 // Sends the world's body of `route` for session `s` under `requestId`.
@@ -194,4 +200,42 @@ test('an ordinary paid route reaches the guarded Deliverable journal', async (t)
   assert.deepEqual(admissions, admissions.map(() => ({ admission: { mode: 'direct', jobId: p.jobId }, delegated: null })));
   const scope = await o.wallet.journal().readWithheldCreateScope({ logicalAddress: `dacs4:deliverable:${p.jobId}`, jobId: p.jobId, expectedJournalId: o.wallet.journal().journalId });
   assert.equal(scope, null, 'a direct CREATE keeps no delegated marker');
+});
+
+test('a retained paid CREATE reaches journal recovery after a clean restart', async (t) => {
+  // Delegated: the withheld CREATE survives one clean restart of the host and its journal, and only its exact scope sends it.
+  const w = await controlledDelegatedPaymentWorld(t), s = await paidReady(w), other = await w.session();
+  assert.equal((await send(w, s, PAYMENTS)).json.result.answer.cause, 'explicit_resume_required');
+  w.wallet.reopen();
+  await w.restart();
+  const agent = w.agent(), body = await w.payload(s, PAYMENTS), scope = await w.scopeOf(s.jobId);
+  const resumed = (jobId, resumeScope) => agent.withPaymentResume({ jobId, scope: resumeScope }, () => agent.submitDelegatedPayment(body));
+  Object.assign(w.wallet.grant, { send: 'open', broadcast: 'lost' });
+  await assert.rejects(agent.submitDelegatedPayment(body), { code: 'session_scope_refused' }, 'no delegated admission');
+  await assert.rejects(resumed(other.jobId, null), { code: 'session_scope_refused' }, 'the admission of another job');
+  await assert.rejects(resumed(other.jobId, scope), { code: 'session_scope_refused' }, 'a scope of another job');
+  assert.deepEqual([w.wallet.record.sign, w.wallet.record.broadcast], [1, 0], 'nothing signed or sent for a refused admission');
+  const sent = await resumed(s.jobId, scope);
+  assert.equal(sent.delivery?.status, 'held', JSON.stringify(sent));
+  assert.deepEqual([w.wallet.record.sign, w.wallet.record.broadcast], [1, 1], 'the retained bytes sent once, with no second signature');
+  assert.deepEqual(w.wallet.record.admissions.at(-1), { admission: { mode: 'delegated', jobId: s.jobId }, delegated: { jobId: s.jobId, explicitResumeScope: scope } });
+  // That send's answer was lost: it may have reached the node, so it is read back only.
+  assert.equal(await w.scopeOf(s.jobId), null);
+  assert.equal((await resumed(s.jobId, null)).delivery?.status, 'held');
+  await assert.rejects(resumed(s.jobId, scope), { code: 'session_scope_refused' }, 'the scope cannot send it again');
+  assert.deepEqual([w.wallet.record.sign, w.wallet.record.broadcast], [1, 1], 'read back only');
+
+  // Direct: the seller's own recovery of a kept CREATE whose send approval was refused sends the same bytes once after a restart.
+  const o = await controlledOrdinaryPaymentWorld(t), p = await o.native.purchase(), txHash = p.pay();
+  await p.claim(txHash).catch(() => {});
+  assert.deepEqual([o.wallet.record.sign, o.wallet.record.broadcast], [1, 0]);
+  o.wallet.reopen();
+  await o.native.restart();
+  o.wallet.grant.send = 'open';
+  await assert.rejects(withDelegatedPaymentCreate({ jobId: p.jobId, explicitResumeScope: null }, () => o.agent().resume({ jobId: p.jobId })), { code: 'session_scope_refused' },
+    'the seller\'s recovery never runs inside a delegated admission');
+  assert.equal(o.wallet.record.broadcast, 0);
+  const recovered = await o.agent().resume({ jobId: p.jobId });
+  assert.deepEqual([recovered.delivery?.status, o.wallet.record.sign, o.wallet.record.broadcast], ['held', 1, 1], JSON.stringify(recovered));
+  assert.deepEqual(o.wallet.record.admissions.at(-1), { admission: { mode: 'direct', jobId: p.jobId }, delegated: null });
 });
