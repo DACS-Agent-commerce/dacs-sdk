@@ -146,7 +146,10 @@ async function makePrivateDirectory(run, path) {
     throw failure('mkdir', causeOf(error));
   }
   run.directories.push(path);
-  try { await chmod(path, PRIVATE_DIRECTORY_MODE); } catch { throw failure('chmod', 'output-mode-invalid'); }
+  // The output directory itself reports a mode it could not set; a directory inside it reports the filesystem's own code.
+  try { await chmod(path, PRIVATE_DIRECTORY_MODE); } catch (error) {
+    throw failure('chmod', path === run.output ? 'output-mode-invalid' : causeOf(error));
+  }
   await assertMode(path, (stat) => stat.isDirectory(), PRIVATE_DIRECTORY_MODE);
 }
 
