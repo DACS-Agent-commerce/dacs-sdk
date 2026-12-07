@@ -937,7 +937,7 @@ test('host stop during first new-purchase signing records durable suspension thr
   assert.deepEqual({ signs: control.signs, posts: control.posts, suspended: suspension(control.s) }, { signs: 1, posts: 1, suspended: undefined });
 });
 
-test('a host stop and, separately, an admission re-hold during `prepareRoute` and during signing of a first new-purchase request (before `reserve`) each call the `preview` handle\'s `refused(error)`, which records the P19 suspension for the durable route; no attempt row, counter or dispatch history exists afterwards, and key calls and POSTs are zero; a proof-expiry refusal at the same point records no suspension; removing the handle call loses the suspension and fails', async (t) => {
+test('a host stop and, separately, an admission re-hold during `prepareRoute` and during signing of a first new-purchase request (before `reserve`) each call the `preview` handle\'s `refused(error)`, which records the purchase suspension for the durable route; no attempt row, counter or dispatch history exists afterwards, and key calls and POSTs are zero; a proof-expiry refusal at the same point records no suspension; removing the handle call loses the suspension and fails', async (t) => {
   t.after(() => { worldStop.value = false; setPurchaseAdmission('held'); });
   const emptyHistory = '[]';
   for (const during of ['prepareRoute', 'signing']) {

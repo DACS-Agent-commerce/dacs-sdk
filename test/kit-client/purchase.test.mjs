@@ -36,7 +36,7 @@ const paymentQuestions = (world) => world.approver.contents.filter((content) => 
 const answerSignatures = (fixture) => fixture.signed.filter((text) => !text.startsWith(DACS_SELLER_HTTP_DOMAINS.discovery)).length;
 const discoverySignatures = (fixture) => fixture.signed.filter((text) => text.startsWith(DACS_SELLER_HTTP_DOMAINS.discovery)).map((text) => JSON.parse(text.slice(DACS_SELLER_HTTP_DOMAINS.discovery.length)));
 
-// On the Base stand-in world a purchase through the public entries still stops at its first incompatibility with no downstream request or effect.
+// On the stand-in world a purchase through the public entries still stops at its first incompatibility with no downstream request or effect.
 test('the composed kit host reaches discovery and preserves the existing purchase assertions', async (t) => {
   // One clock for both sides: the client's portal capability also reads the real clock.
   t.mock.method(Date, 'now', () => NOW);

@@ -258,7 +258,7 @@ test('after a clean restart with an empty proof-session Map, the first precommit
 
 test('after a clean restart, stored bytes and attempt class replay with no second seller effect, including an unknown dispatch retry', async (t) => {
   const outcomes = [];
-  const flow = await routeFlow(t, async (seller, s, state) => {
+  const flow = await routeFlow(t, async (seller, s) => {
     // The first process's answer is unsigned, so its outcome stays unknown.
     const reply = s.reply;
     if (outcomes.length === 0) s.reply = async () => new Response('TEST unsigned', { status: 503 });
@@ -336,7 +336,7 @@ async function sessionClient(t) {
 const CHALLENGE = PATHS.contextChallenge;
 const sentMatchesStored = (s, init) => nonce(init).bodyHash === sha256Hex(Buffer.from(init.body)) && Buffer.from(s.record(CHALLENGE).bodyB64, 'base64url').toString('utf8') === init.body;
 
-test('two concurrent first requests retain Base winner-only `newPurchase`, stored bytes match the signed header and POST body, and a different candidate body refuses `stored_request_mismatch`', async (t) => {
+test('two concurrent first requests retain the existing winner-only `newPurchase`, stored bytes match the signed header and POST body, and a different candidate body refuses `stored_request_mismatch`', async (t) => {
   const { s, client, attempts, onRead } = await sessionClient(t);
   const body = bodyFor(CHALLENGE);
   const winner = client.request(CHALLENGE, body);
