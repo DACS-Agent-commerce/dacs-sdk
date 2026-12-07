@@ -2049,8 +2049,8 @@ pinned by integrity) and runs `npm ci`, whose `better-sqlite3` install script
 fetches or builds the native binding. It writes `prepared.json` last. It
 refuses a path that already exists and leaves it untouched; a failed setup
 removes only the directory it created. Without a directory it creates a fresh
-temporary one and prints its path. Tests run every executable seller file once
-and use the prepared consumer offline; they fail with "prepare a fresh
+temporary one and prints its path. Tests run every executable seller file in
+`test/` once, except the Node 20 test below, and use the prepared consumer offline; they fail with "prepare a fresh
 directory" when `prepared.json` does not match this checkout's packed files,
 lock or Node runtime. Root `npm test` runs the separate TypeScript suite.
 
@@ -2066,3 +2066,15 @@ It needs the Caddy binary whose SHA-256 `scripts/seller-template-caddy.json` pin
 `DACS_SELLER_SMOKE_DIR`. It checks each of them first and exits 1, running no test,
 when one is missing or differs; it downloads nothing. The default seller suite
 reports those cases as skipped (`delegated to seller-templates`), never as passed.
+
+`test/node20-root-import.test.mjs` imports the packed package root and runs the
+release import check on Node 20.19.0, the oldest Node the release range admits,
+so it has its own entry too, which `npm run seller:test` does not run:
+
+```sh
+DACS_NODE20_BIN=/absolute/path/to/node-20.19.0/bin/node npm run seller:node20-root-import
+```
+
+It starts every child with that binary and needs the prepared consumer named by
+`DACS_SELLER_SMOKE_DIR`. It fails, never skips, when `DACS_NODE20_BIN` does not
+name a Node 20.19.0 binary.
