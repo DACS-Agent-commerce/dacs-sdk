@@ -128,6 +128,48 @@ test("a symlink at the node record leaf and a changed leaf during read are refus
   assert.equal(realLink.code, "node_record_invalid");
 });
 
+// The model's file operations with each opened handle changed by `change`.
+function withHandles(model, change) {
+  return { lstat: (path) => model.fs.lstat(path), open: async (path, flags) => change(await model.fs.open(path, flags)) };
+}
+
+test("a node record handle that returns its bytes in small chunks is read to the end", async () => {
+  let reads = 0;
+  const chunked = (handle) => ({
+    stat: () => handle.stat(), close: () => handle.close(),
+    read: (buffer, offset, length, position) => { reads += 1; return handle.read(buffer, offset, Math.min(length, 7), position); },
+  });
+  const admitted = await readNodeQualificationRecord(RECORD_PATH, { fs: withHandles(modelWith(LIVE_BYTES), chunked) });
+  assert.deepEqual([admitted.record, admitted.bytes, admitted.sha256], [liveRecord(), LIVE_BYTES, sha256(LIVE_BYTES)], "the unchanged record is admitted");
+  assert.ok(reads > 1, "the bytes arrived over more than one read");
+
+  const oversized = Buffer.concat([LIVE_BYTES, Buffer.alloc(NODE_QUALIFICATION_RECORD_MAX_BYTES + 1 - LIVE_BYTES.length, 0x20)]);
+  const tooLarge = await readNodeQualificationRecord(RECORD_PATH, { fs: withHandles(modelWith(oversized), chunked) }).catch((error) => error);
+  assert.deepEqual([tooLarge.code, tooLarge.cause?.code], ["node_record_invalid", "BYTE-LIMIT-EXCEEDED"], "4097 bytes read in chunks");
+
+  const replaced = modelWith(LIVE_BYTES);
+  const pause = replaced.pauseAfterRead(RECORD_PATH);
+  pause.reached.then(() => { replaced.replaceLeaf(RECORD_PATH, LIVE_BYTES); pause.resume(); });
+  const changed = await readNodeQualificationRecord(RECORD_PATH, { fs: withHandles(replaced, chunked) }).catch((error) => error);
+  assert.deepEqual([changed.code, changed.message], ["node_record_invalid", `${RECORD_PATH} changed while it was read`], "a replaced leaf");
+});
+
+test("a node record handle that fails to close is refused without hiding an earlier refusal", async () => {
+  const closeFailure = Object.assign(new Error("TEST close failed"), { code: "EIO" });
+  const failingClose = (handle) => ({
+    stat: () => handle.stat(), read: (buffer, offset, length, position) => handle.read(buffer, offset, length, position),
+    close: async () => { await handle.close(); throw closeFailure; },
+  });
+  const unclosed = await readNodeQualificationRecord(RECORD_PATH, { fs: withHandles(modelWith(LIVE_BYTES), failingClose) }).catch((error) => error);
+  assert.equal(unclosed.name, "QualificationEvidenceError");
+  assert.deepEqual([unclosed.code, unclosed.cause], ["node_record_unavailable", closeFailure], "a valid record whose handle fails to close");
+
+  const extraKey = canonicalBytes(liveRecord((record) => { record.note = "TEST"; }));
+  const refused = await readNodeQualificationRecord(RECORD_PATH, { fs: withHandles(modelWith(extraKey), failingClose) }).catch((error) => error);
+  assert.equal(refused.name, "QualificationEvidenceError");
+  assert.deepEqual([refused.code, refused.cause], ["node_record_invalid", undefined], "the earlier refusal is kept");
+});
+
 // The manifest producer's use of the reader: it reads the record once, keeps the evidence digest as `recordSha256` and the
 // build identities from the record, and writes its index entry only after the record is admitted.
 async function manifestIdentities(model) {
