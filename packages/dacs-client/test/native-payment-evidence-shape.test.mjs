@@ -2,8 +2,9 @@
 // check; it never throws.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { ARTIFACT_SEPARATORS, ed25519Sign, privateKeyFromSeed, publicKeyFromSeed, rawPublicKey, signComponentArtifact } from '@kynesyslabs/dacs';
-import { checkNativePaymentEvidence } from '../src/dacs/native-payment-evidence-consumer.mjs';
+import { ARTIFACT_SEPARATORS, ed25519Sign, paymentEvidenceAddress, privateKeyFromSeed, publicKeyFromSeed, rawPublicKey, signComponentArtifact } from '@kynesyslabs/dacs';
+import { checkNativePaymentEvidence, createNativePaymentEvidenceConsumer } from '../src/dacs/native-payment-evidence-consumer.mjs';
+import { FIRST_OBSERVATION_MS, offeredCommitmentNode, PINS, signedCreate, writerFromSeed } from './helpers/offered-commitment-node.mjs';
 
 const SCOPE_MISMATCH = { decision: 'fail', reasons: ['native-payment-evidence-scope-mismatch'] };
 const JOB = '01J8N4YV7YVYQ4DB7M8T4C7W0A', OBSERVED_AT = 1_780_000_000_000;
@@ -60,4 +61,49 @@ for (const field of ['paymentAmount', 'settlementFinality', 'signature']) for (c
 
 test('the native evidence check does not read the artifact fields of a writer that is not the seller', async () => {
   assert.deepEqual(await checkNativePaymentEvidence({ artifact: { ...await signedArtifact(), paymentTxRefs: [null] }, ...input, writer: buyer }), SCOPE_MISMATCH);
+});
+
+test('`readEvidence` keeps the retained payment projection and payment state on each unauthenticated signature, hash, transaction, block or foreign failure; an injected source lookup error survives by identity as cause with the retained-payment-projection or seller-answer attribution passed by the caller; it neither rejects as seller contradiction nor offers another payment', async (t) => {
+  const artifact = await signedArtifact(), sellerWriter = writerFromSeed(17), evidenceAddress = paymentEvidenceAddress(JOB, 'demos-native:DEM', 2);
+  const created = signedCreate(artifact, { writer: sellerWriter, logicalAddress: evidenceAddress, artifactKind: 'SettlementEvidence' });
+  const node = await offeredCommitmentNode({ record: artifact, projection: created, settlement: true });
+  let paymentOffers = 0;
+  const consumer = createNativePaymentEvidenceConsumer({ rpcUrl: PINS.endpoint, sourceCapability: node.sourceCapability, now: () => FIRST_OBSERVATION_MS,
+    anchorEvidence: async () => { paymentOffers++; } });
+  const read = (signedProjection, projectionAttribution = 'retained-payment-projection') => {
+    const retained = structuredClone(signedProjection);
+    return consumer.readEvidence({ ...input, committedAt: OBSERVED_AT - 1000, signedProjection, projectionAttribution }).then((result) => {
+      assert.deepEqual(signedProjection, retained, 'the retained payment projection is unchanged');
+      return result;
+    });
+  };
+  const unestablished = (result) => {
+    assert.equal(result.disposition, 'indeterminate', JSON.stringify(result));
+    assert.equal(result.authenticated, undefined);
+  };
+  const restoredTx = () => ({ ...structuredClone(created), status: 'confirmed', blockNumber: 7 });
+  const unsigned = { ...structuredClone(created), signature: { type: 'ed25519', data: `0x${'00'.repeat(64)}` } };
+  const cases = [
+    ['a signature that does not verify', () => { node.facts.tx.signature = unsigned.signature; }, unsigned],
+    ['a hash that is not of the signed bytes', () => {}, { ...structuredClone(created), content: { ...structuredClone(created.content), amount: 1 } }],
+    ['an unrelated node transaction', () => { node.facts.tx = { ...signedCreate({ TEST: 'other' }, { writer: sellerWriter, logicalAddress: evidenceAddress, artifactKind: 'SettlementEvidence' }), status: 'confirmed', blockNumber: 7 }; }],
+    ['an unconfirmed block', () => { node.facts.block.status = 'pending'; }],
+    ['a foreign error', () => { node.fail('getBlockByNumber', 500); }],
+  ];
+  for (const [label, change, projection = created] of cases) await t.test(label, async () => {
+    const block = structuredClone(node.facts.block);
+    change();
+    try { unestablished(await read(projection)); } finally { node.facts.tx = restoredTx(); node.facts.block = block; node.fail('getBlockByNumber', undefined); }
+  });
+  for (const attribution of ['retained-payment-projection', 'seller-answer']) await t.test(`an injected source lookup error with the ${attribution} attribution`, async () => {
+    const injected = new Error('TEST source read down');
+    node.fail('getTxByHash', injected);
+    try {
+      const result = await read(created, attribution);
+      unestablished(result);
+      assert.equal(result.cause.cause, injected, 'the source read error, whose cause is the injected error');
+      assert.equal(result.projectionAttribution, attribution);
+    } finally { node.fail('getTxByHash', undefined); }
+  });
+  assert.equal(paymentOffers, 0, 'no payment is offered again');
 });

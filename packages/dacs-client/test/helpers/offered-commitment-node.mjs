@@ -7,7 +7,7 @@ import {
   canonicalize, contentHash, ed25519Sign, finalityCommitmentAddress, FINALITY_COMMITMENT_SEPARATOR, logicalToStorageProgramName,
   privateKeyFromSeed, publicKeyFromSeed, rawPublicKey, sha256Hex, signComponentArtifact,
 } from '@kynesyslabs/dacs';
-import { createDevnetAgreementTransport } from '../../src/wallet/devnet-native-transport.mjs';
+import { createDevnetAgreementTransport, createDevnetSettlementTransport, DEVNET_SETTLEMENT_POLICY } from '../../src/wallet/devnet-native-transport.mjs';
 import { deriveStorageAddress } from '../../src/dacs/wallet-transactions.mjs';
 import { createDemosSr2Adapter, createInMemoryDemosSr2Journal, demosSr2TxRef } from '../../src/dacs/demos-sr2-adapter.mjs';
 import { readOnlyBoundary } from './read-only-boundary.mjs';
@@ -20,13 +20,13 @@ export const BLOCK_SECONDS = 1_790_000_010;
 export const FIRST_OBSERVATION_MS = 1_790_000_020_000;
 export const INACTIVE_DOMAIN = Object.freeze({ forks: { osDenomination: { activated: true }, signatureDomain: { activated: false, activationHeight: null } }, chainId: 1 });
 
-// A writer: its Demos address, its claim and its signing function over bytes.
-const keyPair = (seedByte) => {
+/** A TEST writer from a fixed seed byte: its Demos address, its claim and its signing function over bytes. */
+export const writerFromSeed = (seedByte) => {
   const seed = new Uint8Array(32).fill(seedByte), hex = Buffer.from(rawPublicKey(publicKeyFromSeed(seed))).toString('hex'), key = privateKeyFromSeed(seed);
   return { owner: `0x${hex}`, claim: `did:demos:agent:${hex}`, sign: (bytes) => Buffer.from(ed25519Sign(bytes, key)) };
 };
-export const SELLER = keyPair(41);
-export const BUYER = keyPair(43);
+export const SELLER = writerFromSeed(41);
+export const BUYER = writerFromSeed(43);
 export const LISTING = Object.freeze({ listingId: 'TEST-offered', listingVersion: 1, seller: { identity: { presentedBy: SELLER.claim } } });
 const pin = { listingId: LISTING.listingId, version: LISTING.listingVersion, contentHash: contentHash(LISTING) };
 export const AGREEMENT = Object.freeze({ jobId: JOB_ID, listingRef: pin,
@@ -60,9 +60,9 @@ const reply = (value) => new Response(JSON.stringify(value), { headers: { 'conte
  * `failures` maps a read name ('binding', 'storage', 'getTxByHash', 'getNetworkInfo', 'getBlockByNumber') to the
  * error its fetch throws or the HTTP status it answers; `failBindingAfterStorage` fails only the chain-identity read
  * that follows the native storage read. `hold(name)` returns a release function and keeps that read pending until it
- * is called.
+ * is called. With `settlement`, the source is the SettlementEvidence transport for the pay-dem phase.
  */
-export async function offeredCommitmentNode({ record: given, projection: givenProjection } = {}) {
+export async function offeredCommitmentNode({ record: given, projection: givenProjection, settlement = false } = {}) {
   const record = given ?? await signedRecord(), projection = givenProjection ?? signedCreate(record);
   const op = projection.content.data[1];
   const facts = {
@@ -95,8 +95,11 @@ export async function offeredCommitmentNode({ record: given, projection: givenPr
   };
   const journal = { get: async () => null, put: async () => { throw new Error('TEST read-only journal'); }, entries: async () => [], withWalletLock: (_key, work) => work() };
   const context = { network: PINS.network, endpoint: PINS.endpoint, transportAuthority: PINS.transportAuthority, connectionId: 'TEST-connection' };
-  const sourceCapability = createDevnetAgreementTransport({ boundary: readOnlyBoundary, expected: PINS, journal, now: () => FIRST_OBSERVATION_MS, fetchImpl,
-    transportOwner: { getContext: () => ({ ...context }), acquireConnectionFence: () => ({ context: { ...context }, release() {} }) } });
+  const options = { boundary: readOnlyBoundary, expected: PINS, journal, now: () => FIRST_OBSERVATION_MS, fetchImpl,
+    transportOwner: { getContext: () => ({ ...context }), acquireConnectionFence: () => ({ context: { ...context }, release() {} }) } };
+  const sourceCapability = settlement
+    ? createDevnetSettlementTransport({ ...options, settlementPublication: { policy: DEVNET_SETTLEMENT_POLICY, artifactKind: 'SettlementEvidence', phase: 'pay-dem', railId: 'demos-native:DEM', phaseIndex: 2, authority: 'TEST-offered' } })
+    : createDevnetAgreementTransport(options);
   return {
     sourceCapability, facts, trace, projection, record,
     /** The source reads after the chain-identity reads are removed. */
