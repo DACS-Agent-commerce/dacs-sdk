@@ -3,11 +3,13 @@
 // while the answer is pending, the approval is refused; on approval the request
 // is frozen, as the seller package's approver does.
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, test } from 'node:test';
+import { canonicalize, contentHash, finalityCommitmentAddress } from '@kynesyslabs/dacs';
 import { createExactOperatorApproval, OPERATOR_CLOSING } from '../src/devnet-demo/operator-approval.mjs';
 
 const MAX_TOTAL_OS = '4000000000', DECLARED_OS = '1000000000', FAR_ABOVE_LIMIT_OS = '900000000000000';
@@ -97,3 +99,64 @@ test('a stop while the answer is pending still ends with operator_closing and re
   assert.equal(existsSync(evidencePath), false);
   assert.equal(Object.isFrozen(request), false);
 });
+
+// Policy mode: a buyer's source binding must share only the network,
+// chain identity, pin version and binding version with the seller's.
+const POLICY_JOB_ID = '01M4GJE5V777F9AH9SF0QBCKGF';
+const SELLER_KEY = 'a'.repeat(64), SELLER_ADDRESS = '0x' + SELLER_KEY, SELLER = `did:demos:agent:${SELLER_KEY}`;
+const BUYER = `did:demos:agent:${'b'.repeat(64)}`;
+const LISTING_PIN = Object.freeze({ listingId: 'test-listing', version: '1' });
+const SELLER_BINDING = Object.freeze({ network: 'devnet', chainIdentity: 'c'.repeat(64), pinVersion: '1', bindingVersion: '1',
+  endpoint: 'https://seller.example/rpc', transportAuthority: 'seller-transport', bindingId: 'seller-binding' });
+
+const policyRequestOf = () => {
+  const logicalAddress = finalityCommitmentAddress(POLICY_JOB_ID), programName = logicalAddress.replace(/:/g, '%3A');
+  const storageAddress = 'stor-' + '0'.repeat(40), artifactKind = 'FinalityCommitmentRecord';
+  const artifact = { jobId: POLICY_JOB_ID, note: 'policy binding test' };
+  const exactStorageBytes = JSON.stringify(artifact), hash = contentHash(artifact);
+  const envelopeHash = createHash('sha256').update(canonicalize(artifact)).digest('hex');
+  const exactCreate = JSON.stringify({ operation: 'CREATE_STORAGE_PROGRAM', storageAddress, programName, salt: '', data: artifact, encoding: 'json',
+    acl: { mode: 'public' }, storageLocation: 'onchain', metadata: { logicalAddress, artifactKind, contentHash: hash, envelopeHash, networkBinding: { ...SELLER_BINDING } } });
+  return { method: 'sendTransaction', address: SELLER_ADDRESS, purpose: 'store a finality commitment', content: {
+    kind: 'devnet-demo-artifact-storage-create', action: 'immutable DACS storage anchor CREATE', artifactKind, jobId: POLICY_JOB_ID,
+    owner: SELLER, wallet: SELLER_ADDRESS, logicalAddress, storageAddress, programName, contentHash: hash,
+    contentHashProfile: 'SDK CF-1 signed scope (top-level signature/signatures omitted)', envelopeHash,
+    storageBytes: Buffer.byteLength(exactStorageBytes), exactStorageBytes, exactCreate, nonce: 1, timestamp: 1,
+    debit: { storageFeeDem: '1', sellerAmountDem: '0', sdkGasDem: '1', networkFeeDem: '1', rpcFeeDem: '1', additionalFeeDem: '0', totalDem: '4', totalOs: '4000000000', note: 'test debit' },
+    network: SELLER_BINDING.network, chainIdentity: SELLER_BINDING.chainIdentity, networkBinding: { ...SELLER_BINDING }, evidence: 'test evidence', sending: 'test sending' } };
+};
+
+const policyApproverFor = (buyerBinding) => createExactOperatorApproval({ maxTotalOs: MAX_TOTAL_OS, evidencePath, authorize: async () => true,
+  sellerApproval: { mode: 'policy' }, sellerNotice: () => null,
+  policy: { address: SELLER_ADDRESS, seller: SELLER, sourceBinding: SELLER_BINDING, listingPin: () => ({ ...LISTING_PIN }),
+    resolvePurchase: (jobId) => ({ jobId, seller: SELLER, buyer: BUYER, listingPin: { ...LISTING_PIN }, sourceBinding: buyerBinding,
+      agreementHash: 'd'.repeat(64), amountOs: '1000000000', paymentObserved: false, prePaymentOpen: true }) } });
+
+test('policy mode approves a buyer binding that shares the tuple but differs in its own members', async () => {
+  const buyerBinding = { ...SELLER_BINDING, endpoint: 'https://buyer.example/rpc', transportAuthority: 'buyer-transport', bindingId: 'buyer-binding' };
+  const approve = policyApproverFor(buyerBinding);
+  assert.equal(await approve(policyRequestOf()), true);
+  const lines = evidenceLines();
+  assert.equal(lines.some((line) => line.decision === 'approved'), true);
+  assert.equal(lines.some((line) => line.decision === 'rejected'), false);
+});
+
+const withoutKey = (key) => { const binding = { ...SELLER_BINDING, endpoint: 'https://buyer.example/rpc' }; delete binding[key]; return binding; };
+for (const [label, buyerBinding] of [
+  ['a different network', { ...SELLER_BINDING, network: 'testnet' }],
+  ['a different chain identity', { ...SELLER_BINDING, chainIdentity: 'e'.repeat(64) }],
+  ['a different pin version', { ...SELLER_BINDING, pinVersion: '2' }],
+  ['a different binding version', { ...SELLER_BINDING, bindingVersion: '2' }],
+  ['a missing pin version', withoutKey('pinVersion')],
+  ['an empty binding version', { ...SELLER_BINDING, bindingVersion: '' }],
+]) {
+  test(`policy mode refuses a buyer binding with ${label} as purchase`, async () => {
+    const approve = policyApproverFor(buyerBinding);
+    assert.equal(await approve(policyRequestOf()), false);
+    const lines = evidenceLines();
+    assert.equal(lines.some((line) => line.decision === 'approved'), false);
+    const refused = lines.filter((line) => line.decision === 'rejected');
+    assert.equal(refused.length, 1);
+    assert.equal(refused[0].policyReason ?? refused[0].reason, 'purchase');
+  });
+}
