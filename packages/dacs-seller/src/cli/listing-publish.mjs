@@ -25,7 +25,7 @@ import { retainedCreateAction } from './listing-create-history.mjs';
 import { createListingHistoryScanner, scanListingHistory } from './listing-history-scan.mjs';
 import { LISTING_COMMAND_STOPPED, earlyPublicationRunning, openListingPublication } from './listing-publish-effects.mjs';
 import { LISTING_HISTORY_SCAN_LIMIT, listingRefusal, publishListingStage, readListingPublication, syncListingStages } from './listing-publication-record.mjs';
-import { assertNoRetainedKitSignature, readRetainedListingPins, sellerNodeConnection } from './seller-composition.mjs';
+import { assertRetainedKitSignaturesReusable, readRetainedListingPins, sellerNodeConnection } from './seller-composition.mjs';
 
 const PUBLISHED_STAGE = 5;
 // A new Listing's validity starts this long before its presentation and lasts NEW_LISTING_VALIDITY_MS.
@@ -142,17 +142,16 @@ async function readBackRetained({ reader }, { listing, logicalAddress, history }
 
 // Follows the retained CREATE history of `listing` to an authenticated readback: one explicit send when the history allows it,
 // then the history again decides. Resolves the readback; throws listing_publication_unresolved or listing_publication_held. A
-// CREATE the client held after its signature, before any send, is held with detail `signed-held-nothing-sent`: its bytes are
-// never sent, so the operator publishes under a new listingId.
+// CREATE the client held right after its signature, with nothing after that held pass, is sent through the client's signed-held
+// grant; any other history holding a held signature stays held with detail `outcome_unknown`.
 async function settleRetainedCreate(run, effects, { listing, logicalAddress, history }) {
   const choice = retainedCreateAction(history);
-  if (choice.code === 'listing_publication_held') throw listingRefusal(choice.code, { detail: 'signed-held-nothing-sent' });
   if (choice.code !== undefined) throw listingRefusal(choice.code, { detail: choice.detail });
   if (choice.action === 'readback') return readBackRetained(run, { listing, logicalAddress, history });
   let sendFailure = null;
   try {
     earlyPublicationRunning(run.dataDirectory);
-    await effects.dispatchRetained(history);
+    await (choice.signedHeld === true ? effects.dispatchRetained(history, { signedHeldListingCreate: true }) : effects.dispatchRetained(history));
   } catch (error) { sendFailure = error; }
   const after = await effects.readCreateHistory(logicalAddress);
   if (after.signed !== null && retainedCreateAction(after).action === 'readback') return readBackRetained(run, { listing, logicalAddress, history: after });
@@ -162,12 +161,13 @@ async function settleRetainedCreate(run, effects, { listing, logicalAddress, his
 
 // Signs and publishes what stages 2 to 4 still miss, then sends the CREATE or follows its retained history, and resolves the
 // stage-5 fields after an authenticated finalized readback. A presentation or Listing signature the kit held back after it was
-// made ends the run held before anything is signed or sent (assertNoRetainedKitSignature).
+// made is reused only while no Listing CREATE is retained; otherwise the run ends held before anything is signed or sent
+// (assertRetainedKitSignaturesReusable).
 async function publishStoredStages(run, effects) {
   const { dataDirectory, config } = run, { listingId } = config.listing;
   const stage = async (number) => (await readListingPublication(dataDirectory, listingId)).find((record) => record.stage === number);
   const intent = await stage(1);
-  await assertNoRetainedKitSignature({ dataDirectory, bundleHash: intent.bundleHash, draft: (await stage(3))?.draft });
+  await assertRetainedKitSignaturesReusable({ dataDirectory, stages: await readListingPublication(dataDirectory, listingId), readCreateHistory: effects.readCreateHistory });
   if ((await stage(3)) === undefined) {
     earlyPublicationRunning(dataDirectory);
     const presentationSignature = await effects.signPresentation(intent);
@@ -253,7 +253,7 @@ async function settlePublication(run) {
  * listing_already_published, listing_terms_differ_from_attempt, listing_pin_capacity, listing_evidence_unavailable,
  * listing_evidence_invalid, deployment_unqualified, listing_publication_unconfirmed{detail}, listing_publication_unresolved
  * (detail history-unavailable, broadcast-not-accepted, confirmation-unknown or confirmation-not-usable),
- * listing_publication_held{cause, signed-held-nothing-sent or retained-signature}, seller_stopped,
+ * listing_publication_held{cause, outcome_unknown or retained-signature}, seller_stopped,
  * listing_durability_failed and eb_history_unavailable.
  */
 export async function runListingPublish({ dataDirectory, stdout, identity, authorize, railAuthority, readDeploymentEvidence, readPackagedListingEvidence = null,
