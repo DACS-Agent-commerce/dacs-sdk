@@ -100,3 +100,23 @@ test('chain and native transport callers keep their not-found and invalid branch
   await settles(assert.rejects(reader(never).readStorageProgram(locator), isDeadlineTimeout));
   await assert.rejects(reader(async () => new Response('<html>', { headers: { 'content-type': 'text/html' } })).readStorageProgram(locator), { kind: 'invalid' });
 });
+
+// A JSON storage-program answer whose encoding is about `bytes` long.
+const storageBody = (bytes) => `{"success":true,"data":{"x":"${'a'.repeat(bytes)}"}}`;
+
+test('storageMaxBytes narrows the storage-program limit and a larger value is capped at the default', async () => {
+  const locator = `stor-${'a'.repeat(40)}`;
+  const reader = (body, storageMaxBytes) => createDemosChainReader({ rpcUrl: 'https://rpc.invalid', network: 'testnet', timeoutMs: 10_000, storageMaxBytes,
+    fetchImpl: async () => new Response(body, { headers: JSON_HEADERS }) });
+  const underDefault = await reader(storageBody(200 * 1024), 1024 * 1024).readStorageProgram(locator);
+  assert.equal(underDefault.status, 'found');
+  await assert.rejects(reader(storageBody(300 * 1024), 1024 * 1024).readStorageProgram(locator));
+  await assert.rejects(reader(storageBody(2 * 1024), 1024).readStorageProgram(locator));
+});
+
+test('identityMaxBytes above the node call default is capped for the genesis block read', async () => {
+  const oversizedBlock = `{"result":200,"response":{"number":0,"hash":"${'b'.repeat(64)}","pad":"${'a'.repeat(4 * 1024 * 1024 + 1024)}"}}`;
+  const reader = createDemosChainReader({ rpcUrl: 'https://rpc.invalid', network: 'testnet', timeoutMs: 10_000, identityMaxBytes: 8 * 1024 * 1024,
+    fetchImpl: async () => new Response(oversizedBlock, { headers: JSON_HEADERS }) });
+  await assert.rejects(reader.networkIdentity());
+});
