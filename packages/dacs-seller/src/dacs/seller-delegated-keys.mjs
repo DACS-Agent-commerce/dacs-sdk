@@ -160,7 +160,8 @@ export function sellerDelegatedKeyInternals(keyStore, hostLease) {
   const { encryptionKey, clock, assertReadable } = lease;
   const statements = statementsOf(db), { rowOf } = statements;
   const assertLease = (leaseArgument) => { if (leaseArgument !== hostLease) hostStopped(); hostLease.assertCurrent(); };
-  const withinLease = (fn) => storeTransaction(() => { hostLease.assertCurrent(); return fn(); });
+  // The lease is checked before the store is touched, and again once its transaction has begun.
+  const withinLease = (fn) => { hostLease.assertCurrent(); return storeTransaction(() => { hostLease.assertCurrent(); return fn(); }); };
   const readSession = (jobId) => {
     assertReadable();
     if (!isCanonicalJobId(jobId)) requestInvalid();
@@ -176,6 +177,7 @@ export function sellerDelegatedKeyInternals(keyStore, hostLease) {
     schemas.set(id, ddl);
   };
   const transaction = (fn) => {
+    hostLease.assertCurrent();
     if (typeof fn !== 'function' || db.inTransaction) requestInvalid();
     return withinLease(() => fn(tx));
   };
