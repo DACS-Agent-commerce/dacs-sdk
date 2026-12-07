@@ -44,6 +44,9 @@ const packageDefinitions = Object.freeze(policy.packages.map((definition) => Obj
   directory: resolve(repoRoot, definition.directory),
 })));
 const INTERNAL_DEPENDENCY_SECTIONS = ["dependencies", "peerDependencies", "optionalDependencies"];
+// Packages whose dependency trees come from the registry. A consumer installs them with
+// `--omit=optional`, so their SBOMs leave out the optional packages that install skips.
+const SBOM_OMITS_OPTIONAL = new Set(["core", "client", "seller"]);
 
 const args = process.argv.slice(2);
 const strict = args.includes("--strict");
@@ -197,11 +200,11 @@ async function createSbom(definition, artifacts, scratch) {
   }, null, 2)}\n`);
   run("npm", [
     "install", "--package-lock-only", "--ignore-scripts", "--no-audit", "--no-fund",
-    ...(definition.label === "core" ? ["--omit=optional"] : []),
+    ...(SBOM_OMITS_OPTIONAL.has(definition.label) ? ["--omit=optional"] : []),
   ], { cwd: consumer });
   const raw = run("npm", [
     "sbom", "--package-lock-only", "--sbom-format", "cyclonedx", "--omit=dev",
-    ...(definition.label === "core" ? ["--omit=optional"] : []),
+    ...(SBOM_OMITS_OPTIONAL.has(definition.label) ? ["--omit=optional"] : []),
   ], { cwd: consumer });
   const sbom = JSON.parse(raw);
   if (sbom.bomFormat !== "CycloneDX" || typeof sbom.specVersion !== "string" ||
