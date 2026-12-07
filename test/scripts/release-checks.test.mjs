@@ -1,23 +1,47 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { execFileSync } from "node:child_process";
-import { mkdtemp, mkdir, writeFile, rm, readFile, readdir, cp, symlink } from "node:fs/promises";
+import { execFileSync, spawnSync } from "node:child_process";
+import { mkdtemp, mkdir, writeFile, rm, readFile, readdir, cp, symlink, chmod } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import * as releaseChecks from "../../scripts/release-checks.mjs";
 import {
-  packages, plannedVersion, validateManifest, validateFiles, publicEntries,
-  validateLock, checkInstalled, prepare, consume, dryRun, release, checkGenerator, validateArtifactSet,
-  expectedNode20Rejection, consumeImports as runImportCheck,
+  packages, plannedVersion, validateFiles, publicEntries, loadPolicy, readBoundedFile, createBoundedSourceReader,
+  validateLock, prepare, consume, dryRun, release, checkGenerator, expectedNode20Rejection,
 } from "../../scripts/release-checks.mjs";
+import { MAX_ARCHIVE_BYTES } from "../../scripts/publish-exact-local-registry.mjs";
+import { validatePackedContent, validatePolicy } from "../../scripts/release-policy-rules.mjs";
 import { IMPORT_CHECK_PACKAGE, writeImportCheckFixture } from "./helpers/import-check-fixture.mjs";
+
+const repositoryRoot = fileURLToPath(new URL("../..", import.meta.url));
+const repositoryPolicy = await loadPolicy(repositoryRoot);
+// The existing cases check against the repository's own policy.
+const validateManifest = (p, definition) => releaseChecks.validateManifest(p, definition, repositoryPolicy);
+const validateArtifactSet = (artifacts, planned) => releaseChecks.validateArtifactSet(artifacts, planned, repositoryPolicy);
+const checkInstalled = (consumer, artifacts) => releaseChecks.checkInstalled(consumer, artifacts, repositoryPolicy);
+const ENGINES = repositoryPolicy.engines.node;
+
+// A copy of the checked-in policy for fixture roots, which hold no core release documents; `edit` changes the copy.
+function fixturePolicy(edit = () => {}) {
+  const policy = structuredClone(repositoryPolicy);
+  delete policy.packages[0].packedContent;
+  edit(policy);
+  return policy;
+}
+async function writePolicy(root, policy) {
+  await mkdir(join(root, "scripts"), { recursive: true });
+  await writeFile(join(root, "scripts/release-policy.json"), JSON.stringify(policy));
+}
+const definitionOf = (policy, name) => policy.packages.find(definition => definition.name === name);
 
 const core = packages[0];
 const manifest = (definition = core) => ({
   name: definition.name, version: "0.1.0-alpha.0", type: "module",
   license: "MIT", repository: { url: "git+https://github.com/DACS-Agent-commerce/dacs-sdk.git" },
-  publishConfig: { access: "public", provenance: true },
+  publishConfig: { access: "public", provenance: true }, engines: { node: ENGINES },
   exports: Object.fromEntries(definition.requiredExports.map((key, i) =>
     [key, definition.directory.match(/dacs-(client|seller)$/) ? `./src/entry${i}.mjs` :
       { types: `./dist/entry${i}.d.ts`, import: `./dist/entry${i}.js` }])),
@@ -108,13 +132,14 @@ test("installed package directories cannot resolve through workspace symlinks", 
   await assert.rejects(checkInstalled(consumer, [{ manifest: manifest(), definition: core }]), /link|outside/);
 }));
 
-async function sourceTree(root, version = "0.1.0-alpha.0", native = false) {
-  for (const definition of packages) {
+async function sourceTree(root, version = "0.1.0-alpha.0", native = false, policy = fixturePolicy()) {
+  await writePolicy(root, policy);
+  for (const definition of policy.packages) {
     const dir = join(root, definition.directory); const p = { ...manifest(definition), version };
     await mkdir(join(dir, "dist"), { recursive: true });
     p.scripts = { clean: 'node -e "require(\'fs\').rmSync(\'dist\',{recursive:true,force:true})"', build: "node build.mjs" };
     p.files = ["dist"];
-    if (definition !== core) p.peerDependencies = { [core.name]: p.version };
+    if (definition.name !== core.name) p.peerDependencies = { [core.name]: p.version };
     const count = Object.keys(p.exports).length;
     const direct = definition.directory.match(/dacs-(client|seller)$/);
     const output = direct ? "src" : "dist";
@@ -144,10 +169,12 @@ async function sourceTree(root, version = "0.1.0-alpha.0", native = false) {
       await writeFile(join(dir, "vectors/dacs-http-envelope-v1.json"), "{}");
     }
     if (definition.name === "@kynesyslabs/dacs-seller") {
-      p.exports["./package.json"] = "./package.json";
+      Object.assign(p.exports, { "./package.json": "./package.json", "./PROFILE.json": "./PROFILE.json" });
+      p.files.push("PROFILE.json");
       delete p.scripts;
       await mkdir(join(dir, "src"), { recursive: true });
       await writeFile(join(dir, "src/entry0.mjs"), "export const ready = true;");
+      await writeFile(join(dir, "PROFILE.json"), "{}");
     }
     await writeFile(join(dir, "package.json"), JSON.stringify(p));
   }
@@ -173,7 +200,8 @@ test("compiled builds, direct-source packs, JSON imports and five dry-runs work 
   assert.equal(installed.version, "0.1.0-alpha.0");
   assert.ok(logs.includes("imported @kynesyslabs/dacs-seller"));
   assert.deepEqual([...new Set(logs.filter(line => line.startsWith("imported @kynesyslabs/dacs-seller")))],
-    ["imported @kynesyslabs/dacs-seller", "imported @kynesyslabs/dacs-seller/package.json"], "the seller's source files are not imported by package specifier");
+    ["imported @kynesyslabs/dacs-seller", "imported @kynesyslabs/dacs-seller/package.json", "imported @kynesyslabs/dacs-seller/PROFILE.json"],
+    "the seller's source files are not imported by package specifier");
   assert.ok(logs.some(line => line.includes("imported @kynesyslabs/dacs-node/vectors/dacs-http-envelope-v1.json")));
 }));
 
@@ -264,17 +292,6 @@ test("wildcard exports pair every condition with the same concrete subpath", () 
   assert.throws(() => validateFiles(core, p, ["package.json", "dist/a.d.ts"]), /missing|no packed/);
 });
 
-test("each pinned preparation manifest hash matches its package's current manifest", () => {
-  const snapshot = value => createHash("sha256").update(JSON.stringify(value, (_, member) => member && typeof member === "object" && !Array.isArray(member) ?
-    Object.fromEntries(Object.entries(member).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)) : member)).digest("hex");
-  const pinned = packages.filter(definition => definition.preparationManifestSha256);
-  assert.ok(pinned.some(definition => definition.name === "@kynesyslabs/dacs-seller"));
-  for (const definition of pinned) {
-    const source = JSON.parse(readFileSync(new URL(`../../${definition.directory}/package.json`, import.meta.url), "utf8"));
-    assert.equal(snapshot(source), definition.preparationManifestSha256, `${definition.name}: update preparationManifestSha256`);
-  }
-});
-
 test("nested internal lock entries must resolve to supplied tarballs", () => {
   const name = `node_modules/${packages[1].name}/node_modules/${core.name}`;
   for (const resolved of ["https://registry.npmjs.org/@kynesyslabs/dacs/-/dacs-0.1.0-alpha.0.tgz", undefined, "file:/tmp/other.tgz"]) {
@@ -315,16 +332,16 @@ test("strict release rejects a private package even when the surviving subset im
   assert.ok(!logs.some(line => line.includes("Release checks passed")));
 }));
 
-test("preparation dry run reports not ready without failing on private packages", { timeout: 120_000 }, () => fixture(async root => {
+test("a dry run refuses private packages, names each one and publishes none of them", { timeout: 120_000 }, () => fixture(async root => {
   await sourceTree(root);
   await changeManifest(root, packages[2], { private: true });
   await changeManifest(root, packages[3], { private: true });
-  const logs = [];
-  const result = await release("dry-run", { root, log: line => logs.push(line) });
-  assert.equal(result.ready, false);
-  assert.ok(logs.some(line => line.includes("not ready") && line.includes("private package")));
-  assert.ok(logs.some(line => line.includes("not ready") && line.includes(packages[3].name)));
-  assert.ok(logs.some(line => line.includes("npm publish --dry-run")));
+  const logs = [], blocked = [packages[2], packages[3]].map(definition => `${definition.name}: private package is not releasable`);
+  await assert.rejects(release("dry-run", { root, log: line => logs.push(line) }), error =>
+    error.message.startsWith("Release checks blocked") && blocked.every(blocker => error.message.includes(blocker)));
+  for (const blocker of blocked) assert.ok(logs.includes(`not ready: ${blocker}`), blocker);
+  const published = logs.filter(line => line.includes(": npm publish --dry-run")).map(line => line.split(":")[0]);
+  assert.deepEqual(published, [core.name, packages[1].name, packages[4].name]);
 }));
 
 test("preparation dry run still fails on build defects", { timeout: 120_000 }, () => fixture(async root => {
@@ -380,9 +397,7 @@ test("the allowed native dependency must have an exact version pin", async () =>
 });
 
 // Recheck public imports after mutating the installed consumer.
-async function consumeImports(...args) {
-  return (await import("../../scripts/release-checks.mjs")).consumeImports(...args, () => {});
-}
+const consumeImports = (consumer, artifacts) => releaseChecks.consumeImports(consumer, artifacts, () => {}, undefined, repositoryPolicy);
 
 const node20SqliteRefusal = () => Object.assign(new Error("No such built-in module: node:sqlite"), { code: "ERR_UNKNOWN_BUILTIN_MODULE" });
 
@@ -414,7 +429,8 @@ test("on Node 20 only the exact node:sqlite refusal of a listed subpath is accep
 test("the import child applies the rejection list: a listed subpath that throws the node:sqlite refusal is accepted on Node 20 and fails the import check on every newer Node, and an unlisted subpath that throws it always fails", { timeout: 120_000 }, () => fixture(async root => {
   const { consumer, artifacts } = await writeImportCheckFixture(root, { sqliteMode: "thrown" });
   const logged = [];
-  const error = await runImportCheck(consumer, artifacts, line => logged.push(line)).then(() => "", failure => failure.message);
+  const error = await releaseChecks.consumeImports(consumer, artifacts, line => logged.push(line), undefined, repositoryPolicy)
+    .then(() => "", failure => failure.message);
   const journal = `${IMPORT_CHECK_PACKAGE}/wallet/durable-journal`;
   assert.ok(logged.includes(`imported ${IMPORT_CHECK_PACKAGE}`), logged.join("\n"));
   for (const refused of ["other-sqlite", "exits-early"]) {
@@ -431,18 +447,20 @@ test("the import child applies the rejection list: a listed subpath that throws 
 }));
 
 test("a malformed rejection list, or a listed subpath the package does not export, fails the import check before any child runs", () => fixture(async root => {
+  const withList = list => fixturePolicy(policy => { definitionOf(policy, IMPORT_CHECK_PACKAGE).node20ImportRejections = list; });
   const malformed = [
-    ["not-an-array", "./wallet/durable-journal", /node20ImportRejections must be an array/],
-    ["not-a-string", [7], /node20ImportRejections item 7 is not a \.\/ subpath/],
-    ["no-dot-slash", ["wallet/durable-journal"], /node20ImportRejections item "wallet\/durable-journal" is not a \.\/ subpath/],
-    ["not-exported", ["./wallet/missing"], /node20ImportRejections item "\.\/wallet\/missing" is not a public export/],
+    ["not-an-array", withList("./wallet/durable-journal"), /release policy refused: invalid: .*node20ImportRejections must be/],
+    ["not-a-string", withList([7]), /release policy refused: invalid: .*node20ImportRejections must be/],
+    ["no-dot-slash", withList(["wallet/durable-journal"]), /release policy refused: invalid: .*node20ImportRejections must be/],
+    ["not-exported", repositoryPolicy, new RegExp(`^${IMPORT_CHECK_PACKAGE}: node20ImportRejections item "\\./wallet/durable-journal" is not a public export`)],
   ];
-  for (const [label, list, message] of malformed) {
-    const { consumer, artifacts, manifest, files, marker } = await writeImportCheckFixture(join(root, label), { sqliteMode: "thrown", rejections: ["./wallet/durable-journal"] });
-    const second = { definition: { node20ImportRejections: list }, manifest, files };
-    await assert.rejects(runImportCheck(consumer, [...artifacts, second], () => {}), error => {
+  for (const [label, policy, message] of malformed) {
+    const { consumer, artifacts, manifest, files, marker } = await writeImportCheckFixture(join(root, label), { sqliteMode: "thrown" });
+    const { "./wallet/durable-journal": journal, ...exports } = manifest.exports;
+    assert.ok(journal);
+    const second = { manifest: { ...manifest, exports }, files };
+    await assert.rejects(releaseChecks.consumeImports(consumer, [...artifacts, second], () => {}, undefined, policy), error => {
       assert.match(error.message, message);
-      assert.ok(error.message.startsWith(`${IMPORT_CHECK_PACKAGE}: `), error.message);
       return true;
     });
     assert.equal(existsSync(marker), false, `${label}: no child imported the root`);
@@ -498,7 +516,7 @@ test("a package whose archive filename repeats another's cannot replace an archi
   await changeManifest(root, generator, { name: core.name });
   const result = await prepare(root, join(root, "scratch"), () => {});
   assert.ok(result.errors.some(e => e.startsWith("create-dacs-agent: ")), result.errors.join("\n"));
-  const accepted = result.artifacts.find(a => a.definition === core);
+  const accepted = result.artifacts.find(a => a.definition.name === core.name);
   assert.ok(accepted);
   assert.deepEqual(execute("tar", ["-tzf", accepted.tarball], root).trim().split("\n").map(path => path.slice(8)).filter(path => path && !path.endsWith("/")).sort(), [...accepted.files].sort());
 }));
@@ -595,14 +613,28 @@ test("strict release requires the planned version and admits a coherent complete
   assert.deepEqual(receipt.artifacts.map(a => a.name), packages.map(p => p.name), "success must consume all five artifacts");
 }));
 
-test("not-ready manifests still build, pack and enforce the file policy", { timeout: 120_000 }, () => fixture(async root => {
+// Runs each command for real and counts `npm pack` per package directory.
+function countingExecute() {
+  const packs = new Map();
+  return {
+    execute: (command, args, cwd) => {
+      if (command === "npm" && args[0] === "pack") packs.set(cwd, (packs.get(cwd) ?? 0) + 1);
+      return execute(command, args, cwd);
+    },
+    packs: (root, definition) => packs.get(join(root, definition.directory)) ?? 0,
+  };
+}
+
+test("packages with blockers still build and pack, every blocker is an error, and none of those packages is handed on", { timeout: 120_000 }, () => fixture(async root => {
   await sourceTree(root);
   await changeManifest(root, packages[1], { devDependencies: { [core.name]: "file:../.." } });
   await changeManifest(root, packages[2], { private: true });
-  const result = await prepare(root, join(root, "scratch"), () => {});
-  assert.equal(result.artifacts.length, 5);
-  assert.deepEqual(result.errors, []);
-  assert.equal(result.notReady.length, 2);
+  const counted = countingExecute();
+  const result = await prepare(root, join(root, "scratch"), () => {}, counted.execute);
+  assert.equal(result.errors.length, 2);
+  assert.deepEqual(result.errors, result.notReady);
+  assert.deepEqual(result.artifacts.map(a => a.manifest.name), [core.name, packages[3].name, packages[4].name]);
+  for (const definition of packages) assert.equal(counted.packs(root, definition), 1, definition.name);
   await changeManifest(root, packages[1], { devDependencies: { [core.name]: "file:../..", extra: "github:org/extra" } });
   const masked = await prepare(root, join(root, "masked"), () => {});
   assert.ok(masked.errors.some(e => e.includes("github:org/extra")), "an expected blocker must not hide a second defect");
@@ -610,11 +642,11 @@ test("not-ready manifests still build, pack and enforce the file policy", { time
   await writeFile(path, "throw Error('blocked package build still runs');");
   const broken = await prepare(root, join(root, "broken"), () => {});
   assert.ok(broken.errors.some(e => e.includes("blocked package build still runs")));
-  await changeManifest(root, core, { dependencies: { external: "github:org/external" }, files: ["dist", "scripts"] });
-  await mkdir(join(root, "scripts")); await writeFile(join(root, "scripts/leak.mjs"), "export {};");
+  await changeManifest(root, core, { dependencies: { external: "github:org/external" }, files: ["dist", "tools"] });
+  await mkdir(join(root, "tools")); await writeFile(join(root, "tools/leak.mjs"), "export {};");
   const invalid = await prepare(root, join(root, "invalid"), () => {});
   assert.ok(invalid.errors.some(e => e.includes("non-registry")));
-  assert.ok(invalid.errors.some(e => e.includes("outside allow-list: scripts/leak.mjs")));
+  assert.ok(invalid.errors.some(e => e.includes("outside allow-list: tools/leak.mjs")));
 }));
 
 test("consumer retains locks, resolutions, artifact hashes and toolchain after scratch removal", { timeout: 120_000 }, () => fixture(async root => {
@@ -681,9 +713,9 @@ test("public packages cannot import the optional driver at module load", { timeo
 
 
 const client = packages[2];
-const clientNotReady = [`${client.name}: private package is not releasable`, `${client.name}: release identity or publish policy is invalid`];
 
-// The other packages come from the fixture tree, at the real package's version; the named one is the real package.
+// The other packages come from the fixture tree, at the real package's version; the named one is the real package. The
+// fixture policy holds the checked-in entries of the client and the seller.
 async function treeWithRealPackage(root, definition) {
   const real = new URL(`../../${definition.directory}/`, import.meta.url);
   await sourceTree(root, JSON.parse(readFileSync(new URL("package.json", real), "utf8")).version);
@@ -694,7 +726,20 @@ async function treeWithRealPackage(root, definition) {
 }
 const treeWithRealClient = root => treeWithRealPackage(root, client);
 
-test("the real client package prepares as releasable with no blockers", { timeout: 120_000 }, () => fixture(async root => {
+// A changed license is a release identity defect; a changed description is not, since no manifest hash is pinned.
+async function changedRealManifest(root, definition) {
+  for (const [damage, errors, count] of [[{ license: "UNLICENSED" }, [`${definition.name}: release identity or publish policy is invalid`], 4],
+    [{ description: "changed description" }, [], 5]]) {
+    const caseRoot = join(root, Object.keys(damage)[0]);
+    await treeWithRealPackage(caseRoot, definition);
+    await changeManifest(caseRoot, definition, damage);
+    const result = await prepare(caseRoot, join(caseRoot, "scratch"), () => {});
+    assert.deepEqual(result.errors, errors, JSON.stringify(damage));
+    assert.equal(result.artifacts.length, count, JSON.stringify(damage));
+  }
+}
+
+test("the public client package prepares with no blocker", { timeout: 120_000 }, () => fixture(async root => {
   await treeWithRealClient(root);
   const result = await prepare(root, join(root, "scratch"), () => {});
   assert.deepEqual(result.errors, []);
@@ -703,15 +748,8 @@ test("the real client package prepares as releasable with no blockers", { timeou
   assert.equal(result.artifacts.find(a => a.manifest.name === client.name).releasable, true);
 }));
 
-test("a changed client manifest is refused, even for a harmless field", { timeout: 120_000 }, () => fixture(async root => {
-  await treeWithRealClient(root);
-  for (const damage of [{ license: "UNLICENSED" }, { description: "changed description" }]) {
-    await changeManifest(root, client, damage);
-    const result = await prepare(root, join(root, `scratch-${Object.keys(damage)[0]}`), () => {});
-    assert.ok(result.errors.includes(clientNotReady[1]), `${Object.keys(damage)[0]} change must refuse the identity blocker`);
-    assert.equal(result.artifacts.length, 4);
-  }
-}));
+test("a client manifest with a changed license is refused and one with a changed description is admitted", { timeout: 120_000 },
+  () => fixture(root => changedRealManifest(root, client)));
 
 test("files beside the client that its manifest does not list are not packed", { timeout: 120_000 }, () => fixture(async root => {
   const dir = await treeWithRealClient(root);
@@ -734,10 +772,9 @@ test("a client manifest that lists a path outside the allow-list cannot pack it"
 }));
 
 const seller = packages[3];
-const sellerNotReady = [`${seller.name}: private package is not releasable`, `${seller.name}: release identity or publish policy is invalid`];
 const treeWithRealSeller = root => treeWithRealPackage(root, seller);
 
-test("the real seller package prepares as releasable with no blockers and its real files", { timeout: 120_000 }, () => fixture(async root => {
+test("the public seller package prepares with no blocker and its real files", { timeout: 120_000 }, () => fixture(async root => {
   await treeWithRealSeller(root);
   const result = await prepare(root, join(root, "scratch"), () => {});
   assert.deepEqual(result.errors, []);
@@ -749,15 +786,8 @@ test("the real seller package prepares as releasable with no blockers and its re
   assert.ok(!packed.files.includes("src/devnet-demo/operator-custody.mjs"), "excluded demo custody module stays out");
 }));
 
-test("a changed seller manifest is refused, even for a harmless field", { timeout: 120_000 }, () => fixture(async root => {
-  await treeWithRealSeller(root);
-  for (const damage of [{ license: "UNLICENSED" }, { description: "changed description" }]) {
-    await changeManifest(root, seller, damage);
-    const result = await prepare(root, join(root, `scratch-${Object.keys(damage)[0]}`), () => {});
-    assert.ok(result.errors.includes(sellerNotReady[1]), `${Object.keys(damage)[0]} change must refuse the identity blocker`);
-    assert.equal(result.artifacts.length, 4);
-  }
-}));
+test("a seller manifest with a changed license is refused and one with a changed description is admitted", { timeout: 120_000 },
+  () => fixture(root => changedRealManifest(root, seller)));
 
 test("a missing seller manifest is an error, not an accepted blocker", { timeout: 120_000 }, () => fixture(async root => {
   await sourceTree(root);
@@ -1365,7 +1395,7 @@ test("generated native runtime declarations reject mismatched pins", () => fixtu
 }));
 
 test("packed imports use the selected conditional target's JSON attribute", { timeout: 120_000 }, () => fixture(async root => {
-  await sourceTree(root, plannedVersion, true);
+  await sourceTree(root, plannedVersion, true, fixturePolicy(policy => { definitionOf(policy, client.name).requiredExports.push("./metadata", "./fallback"); }));
   const definition = packages[2], path = join(root, definition.directory, "package.json");
   const p = JSON.parse(await readFile(path, "utf8"));
   p.exports["."] = { node: "./src/entry0.mjs", default: "./package.json" };
@@ -1407,13 +1437,328 @@ test("module-sync export conditions are refused because Node 22 resolves them be
   }
 });
 
-test("each private package's recorded preparation manifest hash is the hash of its checked-in manifest", () => {
-  const snapshot = p => createHash("sha256").update(JSON.stringify(p, (_, value) => value && typeof value === "object" && !Array.isArray(value) ?
-    Object.fromEntries(Object.entries(value).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)) : value)).digest("hex");
-  const recorded = packages.filter(p => p.preparationManifestSha256);
-  assert.deepEqual(recorded.map(p => p.name), ["@kynesyslabs/dacs-client", "@kynesyslabs/dacs-seller"]);
-  for (const definition of recorded) {
-    const manifestPath = new URL(`../../${definition.directory}/package.json`, import.meta.url);
-    assert.equal(snapshot(JSON.parse(readFileSync(manifestPath, "utf8"))), definition.preparationManifestSha256, `${definition.name}: update preparationManifestSha256 in scripts/release-policy.json`);
+// ---- The release policy each check is handed ----
+
+// An executor that records every command and runs none.
+function recordingExecute() {
+  const calls = [];
+  return { calls, execute: (...call) => { calls.push(call); return ""; } };
+}
+
+test("loadPolicy returns the validated policy of the root it is given, the repository's checked-in policy included, and refuses a missing, symlinked, oversize, unparsable or invalid policy file with its cause before any pack", () => fixture(async root => {
+  assert.deepEqual(repositoryPolicy.packages.map(definition => definition.name), packages.map(definition => definition.name));
+  assert.ok(definitionOf(repositoryPolicy, seller.name).packedContent.forbidden.includes("test/**/*"));
+  assert.ok(!JSON.stringify(repositoryPolicy).includes("preparation"));
+  await writePolicy(root, fixturePolicy());
+  assert.deepEqual(await loadPolicy(root), fixturePolicy());
+  const policyFile = join(root, "scripts/release-policy.json"), elsewhere = join(root, "elsewhere.json");
+  await writeFile(elsewhere, JSON.stringify(fixturePolicy()));
+  const cases = [
+    ["missing", async () => {}, /release policy refused: source read refused: missing: scripts\/release-policy\.json/],
+    ["symlinked", () => symlink(elsewhere, policyFile), /release policy refused: source read refused: symlinked: /],
+    ["oversize", () => writeFile(policyFile, Buffer.alloc(MAX_ARCHIVE_BYTES + 1, 0x20)), /release policy refused: source read refused: too-large: /],
+    ["a directory", () => mkdir(policyFile), /release policy refused: source read refused: not-regular: /],
+    ["invalid UTF-8", () => writeFile(policyFile, Buffer.from([0x7b, 0xff, 0x7d])), /release policy refused: unparsable/],
+    ["a trailing comma", () => writeFile(policyFile, '{"plannedVersion": "1.0.0",}'), /release policy refused: unparsable/],
+    ["an invalid policy", () => writeFile(policyFile, JSON.stringify({ ...fixturePolicy(), plannedVersion: "next" })),
+      /release policy refused: invalid: plannedVersion must be a semver version/],
+  ];
+  for (const [label, damage, pattern] of cases) {
+    await rm(policyFile, { recursive: true, force: true });
+    await damage();
+    await assert.rejects(loadPolicy(root), error => pattern.test(error.message) && error.cause instanceof Error, label);
+    const recorded = recordingExecute();
+    await assert.rejects(prepare(root, join(root, "scratch"), () => {}, recorded.execute), pattern, label);
+    assert.deepEqual(recorded.calls, [], label);
+    assert.equal(existsSync(join(root, "scratch")), false, label);
   }
+  await assert.rejects(loadPolicy(join(root, "absent")), /release policy refused: root missing/);
+  await assert.rejects(loadPolicy(undefined), /release policy refused: root must be a path/);
+}));
+
+test("prepare refuses each single policy defect (unknown key, preparation field, duplicate package, bad path or glob, engine range, packed-content shape, widened import rejection list) with zero pack calls", () => fixture(async root => {
+  await sourceTree(root);
+  assert.doesNotThrow(() => validatePolicy(fixturePolicy()));
+  const rows = [
+    ["an unknown key", policy => { policy.extra = true; }, /unknown policy key: extra/],
+    ["a preparation field", policy => { policy.packages[2].preparationBlockers = []; }, /preparation field is not allowed: preparationBlockers/],
+    ["a duplicate package", policy => { policy.packages[4] = policy.packages[3]; }, /packages\[4\] must be create-dacs-agent in packages\/create-dacs-agent/],
+    ["a parent path", policy => { policy.packages[0].allow.push("../outside.js"); }, /entry "\.\.\/outside\.js" is not a relative path/],
+    ["a trailing **", policy => { policy.packages[3].packedContent.forbidden.push("test/**"); }, /entry "test\/\*\*" uses \*\* other than as a whole segment/],
+    ["a ** inside a segment", policy => { policy.packages[3].packedContent.forbidden.push("te**st/x"); }, /entry "te\*\*st\/x" uses \*\* other than/],
+    ["an engine range", policy => { policy.engines.node = "not a range"; }, /engines must hold exactly node, a semver range/],
+    ["a packed-content shape", policy => { policy.packages[3].packedContent = { allowed: ["x"] }; }, /packedContent must hold required, forbidden or both/],
+    ["a widened import rejection list", policy => { policy.packages[2].node20ImportRejections.push("./node-wallet"); },
+      /node20ImportRejections must be \["\.\/wallet\/durable-journal"\]/],
+  ];
+  for (const [label, edit, pattern] of rows) {
+    await writePolicy(root, fixturePolicy(edit));
+    const recorded = recordingExecute();
+    await assert.rejects(prepare(root, join(root, "scratch"), () => {}, recorded.execute), error =>
+      error.message.startsWith("release policy refused: invalid: ") && pattern.test(error.message), label);
+    assert.deepEqual(recorded.calls, [], label);
+    assert.equal(existsSync(join(root, "scratch")), false, label);
+  }
+}));
+
+test("prepare, the strict set check, the installed check, the import child and release check each use the policy of the root they are given, not the checkout's", { timeout: 240_000 }, () => fixture(async root => {
+  const childCode = join(root, "child-code.txt");
+  const policyA = fixturePolicy(policy => {
+    policy.plannedVersion = "0.1.0-alpha.0";
+    definitionOf(policy, client.name).requiredExports.push("./extra");
+    delete definitionOf(policy, client.name).node20ImportRejections;
+  });
+  const rootA = join(root, "a");
+  await sourceTree(rootA, "0.1.0-alpha.0", true, policyA);
+  // The client's journal entry records the code of the import child that loads it.
+  const build = join(rootA, client.directory, "build.mjs");
+  const journal = `import { writeFileSync } from 'node:fs';\nwriteFileSync(${JSON.stringify(childCode)}, process.execArgv.at(-1));\n`;
+  await writeFile(build, (await readFile(build, "utf8")) + `fs.writeFileSync('src/entry1.mjs', ${JSON.stringify(journal)});`);
+  const result = await release("check", { root: rootA, log: () => {}, execute: nativeFixtureExecutor() });
+  assert.equal(result.ready, true);
+  assert.deepEqual(result.policy, policyA);
+  assert.match(await readFile(childCode, "utf8"), /const rejections = \[\];/);
+  assert.doesNotThrow(() => releaseChecks.validateArtifactSet(result.artifacts, true, policyA));
+  assert.throws(() => validateArtifactSet(result.artifacts, true), /unlisted \[\.\/extra\]/);
+  const policyB = structuredClone(policyA);
+  definitionOf(policyB, client.name).requiredExports.push("./missing");
+  await writePolicy(rootA, policyB);
+  const refused = await prepare(rootA, join(rootA, "scratch-b"), () => {});
+  assert.ok(refused.errors.includes(`${client.name}: missing public export ./missing`), refused.errors.join("\n"));
+  assert.ok(!refused.artifacts.some(artifact => artifact.manifest.name === client.name));
+}));
+
+test("validateArtifactSet, checkInstalled, consumeImports and validateManifest each refuse a missing or invalid policy before checking anything, and consume with neither a policy nor a source root uses the repository's own checked-in policy", async () => {
+  const invalid = { ...repositoryPolicy, preparationBlockers: [] };
+  for (const policy of [undefined, invalid]) {
+    assert.throws(() => releaseChecks.validateManifest({}, core, policy), /release policy refused/);
+    assert.throws(() => releaseChecks.validateArtifactSet([{ manifest: { name: "unknown" } }], true, policy), /release policy refused/);
+    await assert.rejects(releaseChecks.checkInstalled("/nonexistent-consumer", [{ manifest: manifest() }], policy), /release policy refused/);
+    await assert.rejects(releaseChecks.consumeImports("/nonexistent-consumer", [{ manifest: manifest(), files: [] }], () => {}, undefined, policy),
+      /release policy refused/);
+  }
+  await assert.rejects(consume([{ manifest: manifest() }], "/unused", () => {}, { policy: invalid }), /release policy refused/);
+  await assert.rejects(consume([{ manifest: manifest() }], "/unused", () => {}, { sourceRoot: "/nonexistent-root" }), /release policy refused: root missing/);
+  const generator = { ...manifest(packages[4]), dependencies: { [core.name]: "0.1.0-alpha.0" } };
+  await assert.rejects(consume([{ manifest: generator }], "/unused"), /missing packed internal dependency: @kynesyslabs\/dacs/);
 });
+
+const VALID_PUBLISH = { access: "public", provenance: true };
+const PUBLISH_DAMAGES = [
+  ["no publishConfig object", undefined], ["no provenance field", { access: "public" }], ["an array", []],
+  ["restricted access", { access: "restricted", provenance: true }], ["provenance off", { access: "public", provenance: false }],
+  ["a registry key", { ...VALID_PUBLISH, registry: "https://registry.example.invalid/" }], ["a tag key", { ...VALID_PUBLISH, tag: "next" }],
+  ["another key", { ...VALID_PUBLISH, directory: "dist" }],
+];
+// Build code that sets the package's publishConfig before it is packed, or removes it for undefined.
+const buildSetsPublishConfig = value => `const p=JSON.parse(fs.readFileSync('package.json'));` +
+  `${value === undefined ? "delete p.publishConfig" : `p.publishConfig=${JSON.stringify(value)}`};fs.writeFileSync('package.json',JSON.stringify(p));`;
+
+test("source and packed manifests independently refuse a missing publishConfig object or field, an array, inherited fields, wrong access or provenance values, and registry, tag or any other extra key", { timeout: 300_000 }, () => fixture(async root => {
+  const built = packages.filter(definition => definition !== seller);
+  const control = join(root, "control");
+  await sourceTree(control);
+  assert.deepEqual((await prepare(control, join(control, "scratch"), () => {})).errors, []);
+  for (const side of ["source", "packed"]) for (let start = 0; start < PUBLISH_DAMAGES.length; start += built.length) {
+    const caseRoot = join(root, `${side}-${start}`);
+    await sourceTree(caseRoot);
+    const cases = PUBLISH_DAMAGES.slice(start, start + built.length).map((damage, index) => [built[index], ...damage]);
+    for (const [definition, , value] of cases) {
+      const build = join(caseRoot, definition.directory, "build.mjs");
+      await writeFile(build, (await readFile(build, "utf8")) + buildSetsPublishConfig(side === "source" ? VALID_PUBLISH : value));
+      if (side === "source") await changeManifest(caseRoot, definition, { publishConfig: value });
+    }
+    const result = await prepare(caseRoot, join(caseRoot, "scratch"), () => {});
+    for (const [definition, label] of cases) {
+      assert.ok(result.errors.includes(`${definition.name}: release identity or publish policy is invalid`), `${side}, ${label}: ${result.errors.join("\n")}`);
+      assert.ok(!result.artifacts.some(artifact => artifact.manifest.name === definition.name), `${side}, ${label}`);
+    }
+  }
+  const inherited = Object.assign(Object.create({ access: "public" }), { provenance: true });
+  assert.throws(() => validateManifest({ ...manifest(), publishConfig: inherited }, core), /release identity or publish policy is invalid/);
+}));
+
+test("the final policy has no preparation blockers, and strict admission fails on any blocker", { timeout: 300_000 }, () => fixture(async root => {
+  assert.doesNotMatch(readFileSync(new URL("../../scripts/release-policy.json", import.meta.url), "utf8"), /"preparation/);
+  await sourceTree(root);
+  const control = countingExecute();
+  const valid = await prepare(root, join(root, "control"), () => {}, control.execute);
+  assert.deepEqual([valid.errors, valid.notReady, valid.artifacts.length], [[], [], 5]);
+  for (const definition of packages) assert.equal(control.packs(root, definition), 1, definition.name);
+  await changeManifest(root, packages[1], { devDependencies: { [core.name]: "file:../.." } });
+  await changeManifest(root, client, { private: true });
+  await rm(join(root, seller.directory, "package.json"));
+  const blockers = [`${packages[1].name}: non-registry dependency in devDependencies: file:../.. (@kynesyslabs/dacs)`,
+    `${client.name}: private package is not releasable`, `${seller.name}: missing package manifest`];
+  const counted = countingExecute();
+  const blocked = await prepare(root, join(root, "blocked"), () => {}, counted.execute);
+  for (const blocker of blockers) assert.ok(blocked.errors.includes(blocker) && blocked.notReady.includes(blocker), blocker);
+  assert.deepEqual([packages[1], client, seller].map(definition => counted.packs(root, definition)), [1, 1, 0]);
+  assert.deepEqual(blocked.artifacts.map(artifact => artifact.manifest.name), [core.name, packages[4].name]);
+  const outputDirectory = join(root, "results");
+  for (const mode of ["check", "dry-run"]) {
+    await assert.rejects(release(mode, { root, outputDirectory, log: () => {} }), error =>
+      error.message.startsWith("Release checks blocked") && blockers.every(blocker => error.message.includes(blocker)), mode);
+  }
+  const [run] = await readdir(outputDirectory);
+  const result = JSON.parse(await readFile(join(outputDirectory, run, "result.json"), "utf8"));
+  assert.deepEqual(result.artifacts.map(artifact => artifact.name), [core.name, packages[4].name]);
+}));
+
+test("for client and kit, an extra literal export, a pattern export or a missing listed export fails strict admission on the source manifest and on the packed manifest each on its own", { timeout: 300_000 }, () => fixture(async root => {
+  // One change adds a literal and a pattern key and drops the last listed key.
+  const damage = exports => ({ ...Object.fromEntries(Object.entries(exports).slice(0, -1)), "./extra": exports["."], "./src/*": "./src/*" });
+  const buildSetsExports = exports => `const p=JSON.parse(fs.readFileSync('package.json'));p.exports=${JSON.stringify(exports)};fs.writeFileSync('package.json',JSON.stringify(p));`;
+  for (const side of ["neither", "source", "packed"]) {
+    const caseRoot = join(root, side);
+    await sourceTree(caseRoot);
+    await changeManifest(caseRoot, seller, { scripts: { build: "node build.mjs" } });
+    const expected = [];
+    for (const definition of [client, seller]) {
+      const { exports } = JSON.parse(await readFile(join(caseRoot, definition.directory, "package.json"), "utf8"));
+      const build = join(caseRoot, definition.directory, "build.mjs");
+      await writeFile(build, (await readFile(build, "utf8")) + buildSetsExports(side === "packed" ? damage(exports) : exports));
+      if (side === "source") await changeManifest(caseRoot, definition, { exports: damage(exports) });
+      expected.push(`${definition.name}: export keys differ from the policy: missing [${Object.keys(exports).at(-1)}], unlisted [./extra, ./src/*]`);
+    }
+    const result = await prepare(caseRoot, join(caseRoot, "scratch"), () => {});
+    if (side === "neither") assert.deepEqual(result.errors, []);
+    else for (const message of expected) assert.ok(result.errors.includes(message), `${side}: ${message}\n${result.errors.join("\n")}`);
+  }
+}));
+
+test("types-only, empty and null-only packed export trees are each refused by admission and by Node's own resolution", () => fixture(async root => {
+  const subpath = "./rpc-endpoint", refusal = /(runtime target required for|missing) public export \.\/rpc-endpoint/;
+  const valid = { ...manifest(client), version: plannedVersion };
+  const setWith = clientManifest => packages.map(definition =>
+    ({ manifest: definition === client ? clientManifest : { ...manifest(definition), version: plannedVersion }, releasable: true }));
+  assert.doesNotThrow(() => validateArtifactSet(setWith(valid), true));
+  for (const [label, tree] of [["types-only", { types: "./src/rpc.d.ts" }], ["empty", {}], ["null-only", { import: null, default: null }]]) {
+    const damaged = { ...valid, exports: { ...valid.exports, [subpath]: tree } };
+    assert.throws(() => validateManifest(damaged, client), refusal, label);
+    assert.throws(() => validateArtifactSet(setWith(damaged), true), refusal, label);
+    const consumer = join(root, label), installed = join(consumer, "node_modules", client.name);
+    await mkdir(join(installed, "src"), { recursive: true });
+    await writeFile(join(installed, "package.json"), JSON.stringify(damaged));
+    await writeFile(join(installed, "src/rpc.d.ts"), "export {};");
+    const resolved = execFileSync(process.execPath, ["--input-type=module", "-e",
+      `try { import.meta.resolve(${JSON.stringify(client.name + subpath.slice(1))}); console.log("resolved"); } catch (error) { console.log(error.code); }`],
+    { cwd: consumer, encoding: "utf8" });
+    assert.equal(resolved.trim(), "ERR_PACKAGE_PATH_NOT_EXPORTED", label);
+  }
+}));
+
+test("required packed files must exist and equal their source bytes, and forbidden packed paths, nested ones under a forbidden directory included, must be absent", () => fixture(async root => {
+  const source = join(root, "source"), packed = join(root, "packed");
+  for (const base of [source, packed]) {
+    await mkdir(join(base, "docs"), { recursive: true });
+    await writeFile(join(base, "docs/profile.md"), "profile\n");
+  }
+  const definition = { packedContent: { required: ["docs/profile.md"], forbidden: ["test/**/*"] } };
+  const check = files => validatePackedContent(definition, files, path => readBoundedFile(packed, path), path => readBoundedFile(source, path));
+  await check(["docs/profile.md", "testing/x.mjs", "src/test.mjs"]);
+  await assert.rejects(check(["src/index.mjs"]), /missing required packed file: docs\/profile\.md/);
+  for (const member of ["test/a.mjs", "test/deep/nested/b.mjs"]) {
+    await assert.rejects(check(["docs/profile.md", member]), error => error.message === `forbidden packed file: ${member}`, member);
+  }
+  await writeFile(join(packed, "docs/profile.md"), "Profile\n");
+  await assert.rejects(check(["docs/profile.md"]), error => error.message === "packed file differs from source: docs/profile.md");
+}));
+
+test("the bounded source reader returns the exact bytes of a regular file and refuses an absolute, parent, symlinked, missing, unreadable, non-regular or out-of-artifact path and a file one byte over the limit, each by name", { timeout: 120_000 }, () => fixture(async root => {
+  const base = join(root, "package"), locked = join(base, "docs/locked");
+  await mkdir(locked, { recursive: true });
+  const bytes = Buffer.from([0, 1, 2, 255]);
+  await writeFile(join(base, "docs/file.bin"), bytes);
+  await writeFile(join(base, "limit.bin"), Buffer.alloc(MAX_ARCHIVE_BYTES, 1));
+  await writeFile(join(base, "over.bin"), Buffer.alloc(MAX_ARCHIVE_BYTES + 1, 1));
+  await symlink(join(base, "docs/file.bin"), join(base, "link.bin"));
+  await symlink(join(base, "docs"), join(base, "linked-dir"));
+  await writeFile(join(locked, "file.txt"), "locked");
+  const read = createBoundedSourceReader(root, { directory: "package" });
+  assert.ok((await read("docs/file.bin")).equals(bytes));
+  assert.equal((await read("limit.bin")).length, MAX_ARCHIVE_BYTES);
+  const refusals = [
+    ["/etc/hostname", "absolute"], ["\\docs\\file.bin", "absolute"], ["C:/docs/file.bin", "absolute"], ["docs/../docs/file.bin", "parent"],
+    ["", "out-of-artifact"], [".", "out-of-artifact"], ["docs\\file.bin", "out-of-artifact"], ["docs/file\0.bin", "out-of-artifact"],
+    ["link.bin", "symlinked"], ["linked-dir/file.bin", "symlinked"], ["docs/absent.bin", "missing"], ["docs/file.bin/inner", "missing"],
+    ["docs/locked/file.txt", "unreadable"], ["docs", "not-regular"], ["over.bin", "too-large"],
+  ];
+  await chmod(locked, 0o000);
+  try {
+    for (const [path, cause] of refusals) {
+      await assert.rejects(read(path), error => error.message === `source read refused: ${cause}: ${path}`, `${cause}: ${JSON.stringify(path)}`);
+    }
+  } finally { await chmod(locked, 0o700); }
+  assert.throws(() => createBoundedSourceReader(root, {}), TypeError);
+}));
+
+test("prepare refuses a required source file that is a symlink, which npm leaves out of the archive, as a missing packed file, and one over the limit with the reader's named cause, and accepts neither package", { timeout: 240_000 }, () => fixture(async root => {
+  const required = "docs/required.txt";
+  const policy = fixturePolicy(edited => {
+    edited.packages[0].packedContent = { required: [required] };
+    edited.packages[0].allow.push(required);
+  });
+  const prepareWith = async (label, write) => {
+    const caseRoot = join(root, label);
+    await sourceTree(caseRoot, undefined, false, policy);
+    await changeManifest(caseRoot, core, { files: ["dist", "docs"] });
+    await mkdir(join(caseRoot, "docs"));
+    await write(join(caseRoot, required));
+    return prepare(caseRoot, join(caseRoot, "scratch"), () => {});
+  };
+  assert.deepEqual((await prepareWith("control", path => writeFile(path, "required\n"))).errors, []);
+  await writeFile(join(root, "target.txt"), "required\n");
+  const linked = await prepareWith("linked", path => symlink(join(root, "target.txt"), path));
+  assert.deepEqual(linked.errors, [`${core.name}: missing required packed file: ${required}`]);
+  assert.ok(!linked.artifacts.some(artifact => artifact.manifest.name === core.name));
+  const large = await prepareWith("large", path => writeFile(path, Buffer.alloc(MAX_ARCHIVE_BYTES + 1, 1)));
+  assert.deepEqual(large.errors, [`${core.name}: cannot read ${required}: source read refused: too-large: ${required}`]);
+  assert.ok(!large.artifacts.some(artifact => artifact.manifest.name === core.name));
+}));
+
+test("the import child receives the rejection list of the policy it is given, and a call without a policy starts no child", { timeout: 120_000 }, () => fixture(async root => {
+  const { consumer, artifacts, marker } = await writeImportCheckFixture(root, { sqliteMode: "thrown" });
+  const installed = join(consumer, "node_modules", IMPORT_CHECK_PACKAGE), childCode = join(installed, "child-code.txt");
+  await writeFile(join(installed, "wallet/durable-journal.mjs"),
+    "import { writeFileSync } from 'node:fs';\nwriteFileSync(new URL('../child-code.txt', import.meta.url), process.execArgv.at(-1));\n");
+  const journalOnly = (_, entry) => entry.subpath === "./wallet/durable-journal";
+  const received = async policy => {
+    await releaseChecks.consumeImports(consumer, artifacts, () => {}, journalOnly, policy);
+    return JSON.parse(/const rejections = (.*);/.exec(await readFile(childCode, "utf8"))[1]);
+  };
+  assert.deepEqual(await received(repositoryPolicy), ["./wallet/durable-journal"]);
+  assert.deepEqual(await received(fixturePolicy(policy => { delete definitionOf(policy, client.name).node20ImportRejections; })), []);
+  await rm(childCode);
+  await assert.rejects(releaseChecks.consumeImports(consumer, artifacts, () => {}, undefined, undefined), /release policy refused/);
+  assert.equal(existsSync(childCode), false);
+  assert.equal(existsSync(marker), false);
+}));
+
+test("a release check whose policy is refused writes a blocked result and runs no pack", () => fixture(async root => {
+  await sourceTree(root);
+  await writePolicy(root, { ...fixturePolicy(), preparationBlockers: [] });
+  const outputDirectory = join(root, "results");
+  await assert.rejects(release("check", { root, outputDirectory, log: () => {} }), /release policy refused: invalid: preparation field is not allowed: preparationBlockers/);
+  const [run] = await readdir(outputDirectory);
+  const result = JSON.parse(await readFile(join(outputDirectory, run, "result.json"), "utf8"));
+  assert.equal(result.status, "blocked");
+  assert.match(result.errors[0], /release policy refused/);
+  assert.equal(existsSync(join(root, "dist/entry0.js")), false, "no build ran");
+}));
+
+test("a malformed checked-in policy file stops the import of the release checks before any pack", () => fixture(async root => {
+  await mkdir(join(root, "scripts"));
+  for (const script of ["release-checks.mjs", "release-identity.mjs", "release-policy-rules.mjs", "publish-exact-local-registry.mjs"]) {
+    await cp(join(repositoryRoot, "scripts", script), join(root, "scripts", script));
+  }
+  await symlink(join(repositoryRoot, "node_modules"), join(root, "node_modules"));
+  await writeFile(join(root, "scripts/release-policy.json"), '{"plannedVersion": ');
+  const child = spawnSync(process.execPath, ["--input-type=module", "-e",
+    "const { prepare } = await import('./scripts/release-checks.mjs'); await prepare(process.cwd(), 'scratch'); console.log('prepared');"],
+  { cwd: root, encoding: "utf8" });
+  assert.notEqual(child.status, 0);
+  assert.match(child.stderr, /SyntaxError/);
+  assert.equal(child.stdout, "");
+  assert.equal(existsSync(join(root, "scratch")), false);
+}));

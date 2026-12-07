@@ -22,7 +22,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        node-version: ["22.22.2", "24.15.0"]
+        node-version: ["20.19.0", "22.22.2", "24.15.0"]
     name: five-package preparation (node ${{ matrix.node-version }})
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4

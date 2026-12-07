@@ -44,14 +44,14 @@ test("required build CI builds the Node host kit before it prepares the seller c
   assert.ok(hostBuild < runs.indexOf("npm run seller:test"));
 });
 
-test("main, pull requests and merge queues prepare on both pinned Node versions", () => {
+test("main, pull requests and merge queues prepare on the three pinned Node versions", () => {
   for (const event of ["push", "pull_request", "merge_group", "workflow_dispatch"]) assert.ok(Object.hasOwn(workflow.on, event));
   assert.ok(workflow.on.push.branches.includes("main"));
   assert.ok(release);
   assert.equal(release.if, undefined);
   assert.ok(!release["continue-on-error"]);
   assert.equal(release.strategy["fail-fast"], false);
-  assert.deepEqual(release.strategy.matrix["node-version"], ["22.22.2", "24.15.0"]);
+  assert.deepEqual(release.strategy.matrix["node-version"], ["20.19.0", "22.22.2", "24.15.0"]);
   const setup = release.steps.find(step => step.uses?.startsWith("actions/setup-node@"));
   assert.equal(setup.with["node-version"], "${{ matrix.node-version }}");
   assert.equal(release.steps.find(step => step.name === "Pin release npm client").if, undefined);

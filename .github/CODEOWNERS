@@ -35,6 +35,7 @@
 /scripts/verify-release-set.mjs @randomblocker
 /scripts/release-checks.mjs @randomblocker
 /scripts/release-policy.json @randomblocker
+/scripts/release-policy-rules.mjs @randomblocker
 /scripts/release-identity.mjs @randomblocker
 /scripts/qualification-manifest.mjs @randomblocker
 /scripts/admit-qualified-release.mjs @randomblocker

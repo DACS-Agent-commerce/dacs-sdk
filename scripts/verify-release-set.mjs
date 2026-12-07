@@ -12,10 +12,15 @@ import {
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { RELEASE_PACKAGE_LABELS, packages as policyPackages, validateArtifactSet, validateFiles } from "./release-checks.mjs";
+import {
+  RELEASE_PACKAGE_LABELS, createBoundedSourceReader, loadPolicy, readBoundedFile, validateArtifactSet, validateFiles,
+} from "./release-checks.mjs";
 import { validateReleaseIdentity } from "./release-identity.mjs";
+import { validatePackedContent } from "./release-policy-rules.mjs";
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+// One validated policy, read from this checkout, serves the whole run.
+const policy = await loadPolicy(repoRoot);
 // Compiled-package file checks per policy package. Client and kit have
 // no compiled output; their packed files are checked against the policy's allow-list.
 const packageDetails = Object.freeze({
@@ -34,13 +39,10 @@ const packageDetails = Object.freeze({
     requiredFiles: ["dist/index.js", "dist/index.d.ts", "dist/bin.js", "LICENSE"],
   },
 });
-const packageDefinitions = Object.freeze(policyPackages.map((policy) => {
-  if (!Object.hasOwn(RELEASE_PACKAGE_LABELS, policy.name)) throw new Error(`release policy names unknown package ${policy.name}`);
-  return Object.freeze({
-    ...packageDetails[policy.name], label: RELEASE_PACKAGE_LABELS[policy.name], name: policy.name, policy,
-    directory: resolve(repoRoot, policy.directory),
-  });
-}));
+const packageDefinitions = Object.freeze(policy.packages.map((definition) => Object.freeze({
+  ...packageDetails[definition.name], label: RELEASE_PACKAGE_LABELS[definition.name], name: definition.name, policy: definition,
+  directory: resolve(repoRoot, definition.directory),
+})));
 const INTERNAL_DEPENDENCY_SECTIONS = ["dependencies", "peerDependencies", "optionalDependencies"];
 
 const args = process.argv.slice(2);
@@ -126,6 +128,15 @@ async function inspectPackedManifest(definition, artifact, scratch) {
       if (!observed.isFile()) throw new Error("not a file");
     } catch {
       throw new Error(`${definition.label} packed artifact is missing ${file}`);
+    }
+  }
+  if (strict) {
+    const files = artifact.metadata.files.map((file) => file.path);
+    try {
+      await validatePackedContent(definition.policy, files, (path) => readBoundedFile(packageRoot, path),
+        createBoundedSourceReader(repoRoot, definition.policy));
+    } catch (error) {
+      throw new Error(`${definition.label} packed content refused: ${error.message}`, { cause: error });
     }
   }
   return Object.freeze({ manifest, packageRoot });
@@ -250,7 +261,7 @@ try {
     throw new Error("release package versions, compatibility metadata or host peer diverge");
   }
   if (strict) {
-    validateArtifactSet(Object.values(artifacts).map(({ manifest }) => ({ manifest, releasable: true })), true);
+    validateArtifactSet(Object.values(artifacts).map(({ manifest }) => ({ manifest, releasable: true })), true, policy);
     assertInternalDependenciesPrecede(artifacts);
   }
   const sboms = {};
