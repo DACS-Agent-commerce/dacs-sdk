@@ -129,6 +129,7 @@ export const WEIGHTS = {
     "d5-recovery.test.mjs": 0.6,
     "d5-vet-decisions.test.mjs": 0.9,
     "delegated-key-lifecycle.test.mjs": 19.7,
+    "delegated-session-routes.test.mjs": 5.9,
     "deliverable-restart-resend.test.mjs": 0.6,
     "deliverable-wallet-journal.test.mjs": 2,
     "delivery-capabilities.test.mjs": 1.4,
