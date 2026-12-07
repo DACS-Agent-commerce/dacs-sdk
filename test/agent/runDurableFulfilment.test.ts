@@ -6343,7 +6343,76 @@ describe("durable fulfilment TP-1 G3 orchestrator Vet mode", () => {
 
     const refused = await runDurableFulfilmentCore(h.fixture.request, h.deps, h.durability);
 
-    expect(refused).toMatchObject({ decision: "indeterminate", safeToRetryDelivery: false });
+    expect(refused).toMatchObject({
+      decision: "indeterminate",
+      code: "durable-vet-mode-mismatch",
+      safeToRetryDelivery: false,
+    });
+    expect(JSON.stringify(refused)).toContain("vet_mode_mismatch:");
+    expect(h.counts).toEqual({ payload: 0, delivery: 0, evidence: 0, final: 0 });
+  });
+
+  test("a handoff of the other Vet mode found when recovering an ambiguous consumePermit failure is refused as durable-vet-mode-mismatch", async () => {
+    const other = harnessIn(modes.counterparty);
+    await reachStage(other, "delivery-ready handle");
+    const retainedHandoff = other.fixture.store.handoffValue!;
+    const h = harnessIn(modes.tp1G3Orchestrator);
+    const { store } = h.fixture;
+    let calls = 0;
+    vi.spyOn(store, "inspectPermit").mockImplementation(async () => {
+      calls += 1;
+      if (calls <= 2) {
+        return { status: "available", claim: structuredClone(store.claimValue) };
+      }
+      store.consumed = true;
+      store.handoffValue = structuredClone(retainedHandoff);
+      return {
+        status: "already-consumed",
+        claim: structuredClone(store.claimValue),
+        handoff: structuredClone(retainedHandoff),
+      };
+    });
+    vi.spyOn(store, "consumePermit").mockRejectedValueOnce(new Error("lost consume response"));
+
+    const refused = await runDurableFulfilmentCore(h.fixture.request, h.deps, h.durability);
+
+    expect(refused).toMatchObject({
+      decision: "indeterminate",
+      code: "durable-vet-mode-mismatch",
+      safeToRetryDelivery: false,
+    });
+    expect(JSON.stringify(refused)).toContain("vet_mode_mismatch:");
+    expect(h.counts).toEqual({ payload: 0, delivery: 0, evidence: 0, final: 0 });
+  });
+
+  test("a handoff of the other Vet mode learned during core inspectPermit is refused as durable-vet-mode-mismatch", async () => {
+    const other = harnessIn(modes.counterparty);
+    await reachStage(other, "delivery-ready handle");
+    const retainedHandoff = other.fixture.store.handoffValue!;
+    const h = harnessIn(modes.tp1G3Orchestrator);
+    const { store } = h.fixture;
+    let calls = 0;
+    vi.spyOn(store, "inspectPermit").mockImplementation(async () => {
+      calls += 1;
+      if (calls === 1) {
+        return { status: "available", claim: structuredClone(store.claimValue) };
+      }
+      store.consumed = true;
+      store.handoffValue = structuredClone(retainedHandoff);
+      return {
+        status: "already-consumed",
+        claim: structuredClone(store.claimValue),
+        handoff: structuredClone(retainedHandoff),
+      };
+    });
+
+    const refused = await runDurableFulfilmentCore(h.fixture.request, h.deps, h.durability);
+
+    expect(refused).toMatchObject({
+      decision: "indeterminate",
+      code: "durable-vet-mode-mismatch",
+      safeToRetryDelivery: false,
+    });
     expect(JSON.stringify(refused)).toContain("vet_mode_mismatch:");
     expect(h.counts).toEqual({ payload: 0, delivery: 0, evidence: 0, final: 0 });
   });
