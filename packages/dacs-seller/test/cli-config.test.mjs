@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
@@ -268,4 +268,35 @@ test('init\'s output parses, and every use refuses it with seller_config_incompl
   assert.equal(complete.directoryOrigin, null);
   assert.doesNotThrow(() => assertSellerConfigComplete(complete));
   assert.throws(() => assertSellerConfigComplete(parseSellerConfig(bytes(set(config(), 'listing.title', null)))), fieldError('listing.title', 'seller_config_incomplete'));
+});
+
+/** A fresh private directory, removed after the test; its `seller` member does not exist yet. */
+function freshRoot(t) {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'TEST-config-')));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  return root;
+}
+
+test('readBoundSellerConfig returns seller.json with its operator fields unset once it names its directory', async t => {
+  const { parseSellerConfig, readBoundSellerConfig } = await load();
+  const { runInit } = await import('../src/cli/init.mjs');
+  const { identityDouble } = await import('./helpers/init-identity-fixture.mjs');
+  const dataDirectory = join(freshRoot(t), 'seller'), configPath = join(dataDirectory, 'seller.json');
+  await runInit({ dataDirectory, identity: identityDouble(), stdout: { write() {} } });
+  const initial = await readBoundSellerConfig(dataDirectory);
+  assert.deepEqual(initial, parseSellerConfig(readFileSync(configPath)));
+  assert.equal(initial.rpcUrl, null, 'operator fields stay unset: no completeness check');
+  writeFileSync(configPath, bytes({ ...config(), dataDirectory, keyPath: join(dataDirectory, 'seller-key.json') }));
+  assert.deepEqual(await readBoundSellerConfig(dataDirectory), parseSellerConfig(readFileSync(configPath)));
+});
+
+test('readBoundSellerConfig refuses a seller.json naming another directory by its field, and a missing one with its ENOENT cause, and creates nothing', async t => {
+  const { readBoundSellerConfig } = await load();
+  const named = join(freshRoot(t), 'seller');
+  mkdirSync(named, { mode: 0o700 });
+  writeFileSync(join(named, 'seller.json'), bytes(config()));
+  await assert.rejects(readBoundSellerConfig(named), fieldError('dataDirectory', 'seller_config_directory_mismatch'));
+  const missing = join(freshRoot(t), 'seller');
+  await assert.rejects(readBoundSellerConfig(missing), error => error.code === 'seller_data_directory_unavailable' && error.cause?.code === 'ENOENT');
+  assert.equal(existsSync(missing), false, 'the missing data directory was not created');
 });

@@ -5,7 +5,7 @@
 // here. src/index.mjs only re-exports functions classified below.
 export const EXPORT_CLASSIFICATION = Object.freeze({
   'src/cli/config.mjs': { effect: {}, pure: ['SellerConfigError', 'assertConfigBindsDirectory', 'assertSellerConfigComplete', 'listingTermsFromConfig', 'listingTermsFromListing', 'parseSellerConfig',
-    'sellerEnrollmentTrustPin', 'sellerReceiptFeeCeilings'] },
+    'readBoundSellerConfig', 'sellerEnrollmentTrustPin', 'sellerReceiptFeeCeilings'] },
   'src/cli/config-error.mjs': { effect: {}, pure: ['SellerConfigError'] },
   // The preflight reads the config, key, node and TLS files; it signs, sends and writes nothing.
   'src/cli/doctor.mjs': { effect: {}, pure: ['doctorExitCode', 'keyFailure', 'renderDoctorReport', 'runDoctor'] },
@@ -17,7 +17,7 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
   'src/cli/doctor-running.mjs': { effect: {}, pure: ['checkRunningSeller'] },
   // The Directory hint posts to the Directory, so it checks the guard itself, before DNS and again right before the POST.
   'src/cli/directory-hint.mjs': { effect: { postDirectoryHint: ['postDirectoryHint'] }, pure: [] },
-  'src/cli/init.mjs': { effect: {}, pure: ['readConfigBytes', 'readStoredIdentity', 'runInit'] },
+  'src/cli/init.mjs': { effect: {}, pure: ['readStoredIdentity', 'runInit'] },
   'src/cli/listing-create-history.mjs': { effect: {}, pure: ['retainedCreateAction'] },
   'src/cli/listing-history-scan.mjs': { effect: {}, pure: ['createListingHistoryScanner', 'scanListingHistory'] },
   'src/cli/listing-publication-record.mjs': { effect: {}, pure: ['isListingBody', 'listingRefusal', 'publishListingStage', 'readListingPublication', 'syncListingStages', 'validateListingStageRecord'] },
@@ -29,6 +29,8 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
   'src/cli/node-identity.mjs': { effect: {}, pure: ['deriveWalletIdentity', 'generateWalletMnemonic', 'validateMnemonic'] },
   // One read-only TLS connection to a public origin; it signs and writes nothing.
   'src/cli/public-tls.mjs': { effect: {}, pure: ['withAdmittedTlsConnection'] },
+  'src/cli/report-limits.mjs': { effect: {}, pure: ['filesystemCause', 'readBoundedDirectory', 'readBoundedFile'] },
+  'src/cli/status.mjs': { effect: {}, pure: ['runStatus'] },
   // The retained Listing CREATE is sent only inside a pass of the guarded effect boundary, and the start's capability factory checks
   // the guard and builds the guarded port; the other pieces read or build values.
   'src/cli/seller-composition.mjs': { effect: { dispatchRetainedListingCreate: ['effectBoundary'], createSellerCapabilityFactory: ['createSellerCapabilityFactory', 'createSellerWalletSession'] },
@@ -151,7 +153,7 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
   'src/devnet-demo/seller-node-wallet.mjs': { effect: { createSellerNodeWallet: ['createSellerNodeWallet'] }, pure: [] },
   'src/devnet-demo/seller-enrollment-reader.mjs': { effect: {  }, pure: ['openVerifiedEnrollmentReader'] },
   'src/devnet-demo/seller-purchase-source.mjs': { effect: {  }, pure: ['isPaymentTxRef', 'sellerHeldEvidenceJobs', 'sellerHoldNotice', 'sellerRecordsPurchaseResolver'] },
-  'src/devnet-demo/seller-state-lock.mjs': { effect: {  }, pure: ['acquireSellerStateLock'] },
+  'src/devnet-demo/seller-state-lock.mjs': { effect: {  }, pure: ['acquireSellerStateLock', 'sellerStateHolderState'] },
   'src/devnet-demo/seller-wallet-session.mjs': { effect: { createSellerWalletSession: ['createSellerWalletSession', 'sellerWalletSession.finalize', 'publish'] },
     pure: ['createNodeAuthorityReader', 'isSellerWalletSession', 'sellerWithheldReopen'] },
   'src/devnet-demo/stop-request.mjs': { effect: {  }, pure: ['requestStop', 'stopRequested'] },

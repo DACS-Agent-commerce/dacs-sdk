@@ -19,13 +19,12 @@ import { OperationError } from '../operations.mjs';
 import { isPrivateDirectory } from '../private-directory.mjs';
 import { SellerKeyError, loadKeyFile, parseSellerKeyRecord } from '../seller-key.mjs';
 import { runtimeSupported } from '../seller-runtime.mjs';
-import { SELLER_CONFIG_FILE, SELLER_KEY_FILE, SellerConfigError, assertConfigBindsDirectory, assertSellerConfigComplete, parseSellerConfig,
-  sellerEnrollmentTrustPin, sellerReceiptFeeCeilings } from './config.mjs';
+import { SELLER_KEY_FILE, SellerConfigError, assertSellerConfigComplete, readBoundSellerConfig, sellerEnrollmentTrustPin,
+  sellerReceiptFeeCeilings } from './config.mjs';
 import { checkPublishedListing } from './doctor-listing-check.mjs';
 import { MAX_REPORT_BYTES, MAX_REPORT_ROWS, readAdmissionCleanupReport, readSellerCapacityReport } from './doctor-reports.mjs';
 import { CERT_RENEWAL_MARGIN_DAYS, certificateDaysLeft, checkResult as result } from './doctor-result.mjs';
 import { checkRunningSeller } from './doctor-running.mjs';
-import { readConfigBytes } from './init.mjs';
 
 export { CERT_RENEWAL_MARGIN_DAYS };
 const TLS_FILE_MAX_BYTES = 65_536;
@@ -73,8 +72,7 @@ const notYet = (name, reason) => result(name, 'NOT-APPLICABLE-YET', reason);
 async function checkConfig(dataDirectory) {
   let config;
   try {
-    config = parseSellerConfig(await readConfigBytes(join(dataDirectory, SELLER_CONFIG_FILE)));
-    assertConfigBindsDirectory(config, dataDirectory);
+    config = await readBoundSellerConfig(dataDirectory);
     assertStartFieldsSet(config);
   } catch (error) {
     return { result: configFailure(error), config: null, mismatch: error?.code === 'seller_config_directory_mismatch' };
