@@ -259,9 +259,10 @@ describe("the publication runbook", () => {
 });
 
 describe("code ownership", () => {
-  it("CODEOWNERS covers release-checks, release-policy, release-policy-rules and release-identity", () => {
+  it("CODEOWNERS covers release-checks, the consumer commands, release-policy, release-policy-rules and release-identity", () => {
     const owners = readFileSync(join(repoRoot, ".github/CODEOWNERS"), "utf8").split("\n");
-    for (const path of ["scripts/release-checks.mjs", "scripts/release-policy.json", "scripts/release-policy-rules.mjs", "scripts/release-identity.mjs"]) {
+    for (const path of ["scripts/release-checks.mjs", "scripts/release-consumer-commands.mjs", "scripts/release-policy.json",
+      "scripts/release-policy-rules.mjs", "scripts/release-identity.mjs"]) {
       expect(owners, path).toContain(`/${path} @randomblocker`);
     }
   });
