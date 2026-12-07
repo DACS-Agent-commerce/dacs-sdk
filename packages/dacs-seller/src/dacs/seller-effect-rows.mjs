@@ -5,6 +5,7 @@
 // does, before the command stores and signs it.
 import { canonicalize, contentHash, createFixedPriceAgreementSigningPlan } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_LIMITS, DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
+import { resumeRequired } from './explicit-resume.mjs';
 import { DELEGATED_COMMAND_REFUSALS, withSignedCreateTexts } from './seller-delegated-command.mjs';
 import { SELLER_DERIVED_REQUEST_HEADER_MAX_LENGTH } from './seller-delegated-commands.mjs';
 import { SellerTransportError } from './seller-transport-auth.mjs';
@@ -39,6 +40,8 @@ const runBase = ({ run }) => run();
  * `commitment` and `payment` also have `afterEffect`, which adds the job's signed CREATEs to a 200 answer through
  * `publicSignedCreates`. The answer stays as the Base wrote it when there is no callback, the callback adds nothing, or the
  * decorated answer would make the command answer too large to send. A callback that throws refuses signed_create_unavailable (503).
+ * The payment's `afterEffect` first asks `agent.retainedPaymentCreate(jobId)`: while the job keeps a Deliverable CREATE withheld
+ * before any broadcast, it answers 503 `{ error: 'seller_stopped', message, cause: 'explicit_resume_required' }` instead.
  */
 export function createEffectCommandRows({ agent, publicSignedCreates }) {
   const retainedHash = (jobId) => { const retained = agent.transportAgreementOf(jobId); return retained === null ? null : contentHash(retained); };
@@ -57,10 +60,17 @@ export function createEffectCommandRows({ agent, publicSignedCreates }) {
   };
   const row = (path, rebuild, extra = {}) => Object.freeze({ path, rebuild, handler: runBase, ...extra });
   const { proposals, commitments, payments, bundleRequest, bundleCountersignature } = DACS_SELLER_HTTP_PATHS;
+  // A payment whose job keeps a Deliverable CREATE withheld before any broadcast answers the closed seller_stopped refusal with cause
+  // explicit_resume_required, whatever the Base route answered; only the buyer's explicit resume sends that CREATE.
+  const paymentAnswer = async (hookCtx, outcome) => {
+    if (await agent.retainedPaymentCreate(hookCtx.jobId) === null) return pointAnswer(payments)(hookCtx, outcome);
+    const { code, message, cause } = resumeRequired();
+    return { status: 503, text: JSON.stringify({ error: code, message, cause }) };
+  };
   return Object.freeze({
     proposal: row(proposals, proposed),
     commitment: row(commitments, asSent, { afterEffect: pointAnswer(commitments) }),
-    payment: row(payments, asSent, { afterEffect: pointAnswer(payments) }),
+    payment: row(payments, asSent, { afterEffect: paymentAnswer }),
     bundleRequest: row(bundleRequest, asSent),
     countersignature: row(bundleCountersignature, asSent),
   });

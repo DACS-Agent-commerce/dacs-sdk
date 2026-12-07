@@ -33,10 +33,12 @@ const SETTLEMENT_CREDIT_TIMEOUT_MS = 10000;
 const REVALIDATED_ROUTES = new Set([DACS_SELLER_HTTP_PATHS.proposals, DACS_SELLER_HTTP_PATHS.commitments]);
 const SCHEMA_ID = 'delegated-command-requests';
 // One row per capability digest and request ID. `envelope` is the signed internal request, stored before it is dispatched; a
-// completed row keeps the exact answer `status` and `text` with its two headers.
+// completed row keeps the exact answer `status` and `text` with its two headers. A payment whose Deliverable CREATE was withheld
+// before any broadcast is `suspended`: it keeps its signed 503 explicit_resume_required answer the same way, and its payment is
+// not complete.
 const SCHEMA = `CREATE TABLE IF NOT EXISTS delegated_command_requests (capabilityDigest TEXT NOT NULL, requestId TEXT NOT NULL,
   jobId TEXT NOT NULL, route TEXT NOT NULL, bodyHash TEXT NOT NULL, wireBody TEXT NOT NULL, wireBodyHash TEXT NOT NULL, generation INTEGER NOT NULL,
-  nonce TEXT NOT NULL, expiresAt INTEGER NOT NULL, state TEXT NOT NULL CHECK (state IN ('prepared', 'pending', 'completed')), envelope TEXT,
+  nonce TEXT NOT NULL, expiresAt INTEGER NOT NULL, state TEXT NOT NULL CHECK (state IN ('prepared', 'pending', 'completed', 'suspended')), envelope TEXT,
   status INTEGER, text TEXT, derivedHeader TEXT CHECK (length(derivedHeader) <= ${SELLER_DERIVED_REQUEST_HEADER_MAX_LENGTH}),
   peerHeader TEXT CHECK (length(peerHeader) <= ${DACS_SELLER_HTTP_LIMITS.maxHeaderLength}), revision INTEGER NOT NULL CHECK (revision >= 1),
   PRIMARY KEY (capabilityDigest, requestId))`;
@@ -174,8 +176,12 @@ const INSERT_SQL = `INSERT INTO delegated_command_requests (capabilityDigest, re
   expiresAt, state, revision) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'prepared', 1)`;
 const PENDING_SQL = `UPDATE delegated_command_requests SET state = 'pending', envelope = ?, revision = revision + 1
   WHERE capabilityDigest = ? AND requestId = ? AND state = 'prepared' AND revision = ?`;
-const COMPLETE_SQL = `UPDATE delegated_command_requests SET state = 'completed', status = ?, text = ?, derivedHeader = ?, peerHeader = ?, revision = revision + 1
+const finishSql = (state) => `UPDATE delegated_command_requests SET state = '${state}', status = ?, text = ?, derivedHeader = ?, peerHeader = ?, revision = revision + 1
   WHERE capabilityDigest = ? AND requestId = ? AND state = 'pending' AND revision = ?`;
+const COMPLETE_SQL = finishSql('completed');
+const SUSPEND_SQL = finishSql('suspended');
+// True for a payment answer that is the seller's signed withheld refusal (seller-effect-rows.mjs), which suspends its row.
+const suspends = (route, status, answer) => route === DACS_SELLER_HTTP_PATHS.payments && status === 503 && answer?.cause === 'explicit_resume_required';
 // The stored row of `key` ({ capabilityDigest, requestId }) read through `tx`, or null.
 const readCommand = (tx, { capabilityDigest, requestId }) => tx.db.prepare(ROW_SQL).get(capabilityDigest, requestId) ?? null;
 // Inserts `row` as prepared unless a row of its key exists: one with the same body hash is returned, one with another is a conflict.
@@ -217,6 +223,9 @@ function updateCommand(tx, row, sql, values) {
  *   `{ envelope: { payload, signature, delegation }, request }`; `peerHeader` is the seller's signature of the Base answer. The
  *   replay of a completed proposal answer that carries the Agreement co-signature resolves with `answerPass` too, whose
  *   `send({ recheck, write })` runs the credit check and the agent's co-signature pass around the mount's write.
+ *   A payment is dispatched inside the agent's delegated admission of its job (`agent.withPaymentResume`). When its row answers
+ *   the signed 503 seller_stopped with cause explicit_resume_required (its Deliverable CREATE was withheld before any broadcast),
+ *   the row is suspended, and a repeat with the same body resolves with that stored answer with nothing dispatched.
  *   It rejects with a SellerTransportError: bad_request (400) for a body that is not the closed canonical command (its delegation
  *   closed too) or whose headers would pass their limits, a row's own `shape`, `rebuild` and `precheck` refusals, the capability
  *   gate's own refusals, session_scope_refused (403) for a supplied scope member that is not the capability's, a capability
@@ -268,19 +277,22 @@ export function createDelegatedCommand({ handle, hostLease, sessions, sessionSto
   // returning it.
   const dispatchStored = async ({ wire, agent, dispatchSellerCommand, signCommandAnswer }, row, hookCtx) => {
     const envelope = JSON.parse(row.envelope);
-    const dispatched = await dispatchSellerCommand({ path: row.route, jobId: row.jobId, requestId: row.requestId, body: JSON.parse(row.wireBody), wire, agent,
+    const dispatch = () => dispatchSellerCommand({ path: row.route, jobId: row.jobId, requestId: row.requestId, body: JSON.parse(row.wireBody), wire, agent,
       request: envelope });
+    // A payment runs inside the delegated admission of its job, which its Deliverable CREATE needs (seller-payment-resume.mjs).
+    const dispatched = row.route === DACS_SELLER_HTTP_PATHS.payments ? await agent.withPaymentResume({ jobId: row.jobId, scope: null }, dispatch) : await dispatch();
     if (dispatched.openedRequest === null) throw unopenedRefusal(dispatched);
     const afterEffect = hookRowOf(row.route)?.afterEffect, signed = envelope.payload;
     const outcome = afterEffect === undefined ? dispatched
       : await afterEffect({ ...hookCtx, agreementHash: signed.agreementHash, request: signed }, { status: dispatched.status, text: dispatched.text });
     // A proposal's answer names the Agreement its afterEffect bound, else null, never the hash its internal request signed.
     const bound = row.route === DACS_SELLER_HTTP_PATHS.proposals ? { agreementHash: outcome.agreementHash ?? null } : {};
-    const request = { ...projectionOf(row, hookCtx.scope), ...bound };
-    const answer = { status: outcome.status, text: canonicalize({ request, result: { answer: withSignedCreateTexts(JSON.parse(outcome.text)) } }),
+    const request = { ...projectionOf(row, hookCtx.scope), ...bound }, baseAnswer = JSON.parse(outcome.text);
+    const answer = { status: outcome.status, text: canonicalize({ request, result: { answer: withSignedCreateTexts(baseAnswer) } }),
       derivedHeader: encoded({ envelope, request }) };
     answer.peerHeader = await signCommandAnswer({ openedRequest: dispatched.openedRequest, status: answer.status, text: answer.text });
-    inStore((tx) => updateCommand(tx, row, COMPLETE_SQL, [answer.status, answer.text, answer.derivedHeader, answer.peerHeader]));
+    const finish = suspends(row.route, answer.status, baseAnswer) ? SUSPEND_SQL : COMPLETE_SQL;
+    inStore((tx) => updateCommand(tx, row, finish, [answer.status, answer.text, answer.derivedHeader, answer.peerHeader]));
     return answer;
   };
 
@@ -331,6 +343,8 @@ export function createDelegatedCommand({ handle, hostLease, sessions, sessionSto
     // The live check of a replayed co-signature answer whose signature was not yet acknowledged: the capability and its session
     // must still be current when it is written.
     if (stored?.state === 'completed') return replayCompleted(ctx.agent, stored, () => { const current = requireCapability(); liveSession(current.jobId, current.generation); });
+    // A suspended payment is answered its stored signed refusal again, with nothing dispatched.
+    if (stored?.state === 'suspended') return { status: stored.status, text: stored.text, derivedHeader: stored.derivedHeader, peerHeader: stored.peerHeader };
     const hookCtx = Object.freeze({ jobId: gate.jobId, scope: gate.scope, generation: gate.generation, capabilityDigest: key.capabilityDigest, session,
       lease: hostLease, payload: body.payload, agreementHash: null, request: null });
     const rebuild = rebuildOf(body.route, hookCtx) ?? scopeRefused();

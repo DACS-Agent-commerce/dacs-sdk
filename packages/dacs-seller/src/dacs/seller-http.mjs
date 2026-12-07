@@ -405,16 +405,16 @@ export function createSellerHttpHandler(agent, { authentication, bodyTimeoutMs =
   // The public routes, the context challenge and a signed read run no effect, so a resume header there is refused before any work.
   const refuseMisplacedResume = (resumeHeader) => { if (resumeHeader !== null) throw new SellerTransportError('explicit_resume_mismatch', 409); };
   // The Base route of an exact request path, if any: its table entry, or the context challenge or context step.
-  const baseRouteOf = (path) => ({ route: routes[path], contextChallenge: context !== null && path === DACS_SELLER_HTTP_PATHS.contextChallenge,
+  const baseRouteOf = (path, table = routes) => ({ route: table[path], contextChallenge: context !== null && path === DACS_SELLER_HTTP_PATHS.contextChallenge,
     contextStep: typeof context?.handleContext === 'function' && path === DACS_SELLER_HTTP_PATHS.context });
   // Runs one admitted request on the Base route of `path` and writes its answer to `res`, an HTTP response or a DispatchedAnswer.
   // `header` is the signed request envelope and `onOpened` receives the request the wire opened, before the answer is written.
-  const runRoute = async (res, { path, method, header, rawBody, body: admittedBody, resumeHeader, onOpened }) => {
+  const runRoute = async (res, { path, method, header, rawBody, body: admittedBody, resumeHeader, onOpened, table }) => {
     let request;
     let reservation;
     let body = admittedBody;
     let bootstrapScope;
-    const { route, contextChallenge, contextStep } = baseRouteOf(path);
+    const { route, contextChallenge, contextStep } = baseRouteOf(path, table);
     // An attempt is answered once, in this order: sign its exact bytes, await the credit check of a 200, end the attempt
     // through `end` (which first checks the attempt is still current), write. Nothing is awaited between that check and the write.
     // Only the routes the wire serves have table rows, looked up by their exact path.
@@ -575,10 +575,13 @@ export function createSellerHttpHandler(agent, { authentication, bodyTimeoutMs =
       bootstrapScope?.end();
     }
   };
+  // The Base routes a dispatched command runs: a payment enters the agent's delegated payment entry, which runs only inside the
+  // delegated admission its command made; the ordinary route keeps the direct entry.
+  const commandRoutes = Object.freeze({ ...routes, [PAYMENT_PATH]: (agent, body, options) => agent.submitDelegatedPayment(body, options) });
   // A dispatched command's Base route: run as a direct request runs it, and its unsigned answer returned (seller-delegated-commands.mjs).
   const runBaseRoute = async ({ path, header, rawBody, body, onOpened }) => {
     const answer = new DispatchedAnswer();
-    await runRoute(answer, { path, method: 'POST', header, rawBody, body, resumeHeader: null, onOpened });
+    await runRoute(answer, { path, method: 'POST', header, rawBody, body, resumeHeader: null, onOpened, table: commandRoutes });
     return answer;
   };
   const delegated = delegatedCommands === null ? null

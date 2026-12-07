@@ -1160,7 +1160,13 @@ must send the public `Host`, or it is answered 421.
   `expectedJournalId` (else `wallet_journal_changed`) and an `authorize` that
   answers `true`, synchronously, under the journal's lock and right before each
   signature and broadcast (else `wallet_not_authorized`: nothing more is signed
-  or sent); the agent passes its job fence and settlement-credit check.
+  or sent); the agent passes its job fence and settlement-credit check. Both
+  also require the agent's own admission of the payment running now
+  (`paymentCreateAdmission`, else `session_scope_refused`), so only the agent
+  calls them. A delegated payment's CREATE whose send stopped before any
+  broadcast (the operator declined the send approval, for example) is kept
+  withheld: only the buyer's explicit resume sends it, and the payment command
+  answers a signed `503 seller_stopped` with cause `explicit_resume_required`.
   `submitAuthorized` is the capability's `submitAuthorized` (and `submit`): it
   signs once, keeps the exact signed CREATE before it broadcasts it, and
   answers `{ status: "accepted", reconciliationId }`. `signCreate` is asked for

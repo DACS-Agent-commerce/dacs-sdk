@@ -24,8 +24,9 @@ import { FIXTURE_PROFILE, TEST_CONNECTION, authorityReader } from './wire-author
 const DERIVED_HEADER = 'x-dacs-derived-request';
 const { contextChallenge: CHALLENGE, context: CONTEXT, proposals: PROPOSALS, commitments: COMMITMENTS, payments: PAYMENTS, bundleRequest: BUNDLE_REQUEST,
   bundleCountersignature: COUNTERSIGNATURE, bundleBuyerCopy: BUYER_COPY } = DACS_SELLER_HTTP_PATHS;
-// The agent methods the Base effect routes call, each counted in `counts.baseCalls`.
-const BASE_METHODS = ['receiveProposal', 'commit', 'submitPayment', 'bundleRequest', 'countersign', 'confirmBuyerCopy'];
+// The agent methods the Base effect routes call, each counted in `counts.baseCalls`: a payment command reaches the delegated payment
+// entry, the ordinary payment route the direct one.
+const BASE_METHODS = ['receiveProposal', 'commit', 'submitPayment', 'submitDelegatedPayment', 'bundleRequest', 'countersign', 'confirmBuyerCopy'];
 // An attempt file of the host's wire journal: one per operation attempt.
 const JOURNAL_ATTEMPT = /^o-[0-9a-f]+-\d+$/;
 // A countersignature body names a buyer signature; the seller refuses bundle finalization before it reads one.
@@ -37,7 +38,8 @@ const readyOf = (bytes) => JSON.parse(Buffer.from(bytes).toString('utf8')).paylo
  * A paid delegated host world. Options: `publishSignedCreates` (default true) as the native world takes it; `listingNotAfterMs`, the
  * Listing's validity after the clock's start (none by default); `maxReservationUnits`, the host's capacity capability (the host's
  * default when absent); `storeAgreement` (default true), false to leave the finalized Agreement out of the native world; and
- * `vettedContext` and `sourceBinding` (none by default) as the native world takes them.
+ * `vettedContext` and `sourceBinding` (none by default) as the native world takes them; and `capabilities(built)` (none by default),
+ * which returns the capabilities each host start takes in place of the world's own `built` ones.
  *
  * Returns:
  * - `session()`: begins, bootstraps and identifies the buyer for the next job; resolves `{ jobId, capability, delegation, scope, bundle,
@@ -68,7 +70,8 @@ const readyOf = (bytes) => JSON.parse(Buffer.from(bytes).toString('utf8')).paylo
  * - `native`: the native payment world.
  * A session of another world is refused with a `TEST` error.
  */
-export async function paidDelegatedHostWorld(t, { publishSignedCreates = true, listingNotAfterMs, maxReservationUnits, storeAgreement = true, vettedContext = null, sourceBinding = null } = {}) {
+export async function paidDelegatedHostWorld(t, { publishSignedCreates = true, listingNotAfterMs, maxReservationUnits, storeAgreement = true, vettedContext = null, sourceBinding = null,
+  capabilities = (built) => built } = {}) {
   let native = null, failing = null, pausing = null, intercepting = null, binding = null, sessionCount = 0;
   const counts = { proofReads: 0, discoveryReady: null, delegatedSignatures: 0, responseSignatures: 0, contextChallenges: 0,
     baseCalls: Object.fromEntries(BASE_METHODS.map((name) => [name, 0])),
@@ -115,7 +118,7 @@ export async function paidDelegatedHostWorld(t, { publishSignedCreates = true, l
     const built = await buildCapabilities(lease), { signer } = built;
     const readOnlyAnswerSigner = async (request) => (request.purpose === 'session-answer' ? Object.freeze({ claim: signer.claim, sign: (bytes) => signer.sign(bytes) })
       : signer.readOnlyAnswerSigner(request));
-    return { ...built, signer: { ...signer, readOnlyAnswerSigner }, ...(maxReservationUnits === undefined ? {} : { maxReservationUnits }) };
+    return capabilities({ ...built, signer: { ...signer, readOnlyAnswerSigner }, ...(maxReservationUnits === undefined ? {} : { maxReservationUnits }) });
   };
   // Every host start is the seamed delegated host. An armed failNextStart closes the started host before it throws, since the native
   // world lists a host only once its start returned.
