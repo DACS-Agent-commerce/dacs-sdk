@@ -24,7 +24,7 @@ import { cliFixtureLoader, installedGuardUrl } from '../helpers/cli-fixture-load
 import { heldNodeOptions } from '../helpers/kit-guard-fixture-register.mjs';
 import { startHttpsCliFixtureNode } from '../helpers/cli-https-fixture-node.mjs';
 import { makeFixtureDeploymentRecord } from '../helpers/fixture-deployment-record.mjs';
-import { FIXTURE_ENROLLMENT_KEY, FIXTURE_START_CEILINGS, childEnvironment, closeInReverse, preparePrepublicationSeller, rewriteSellerStartConfig, runInstalledBin, runSellerUserChild,
+import { FIXTURE_ENROLLMENT_KEY, FIXTURE_START_CEILINGS, childEnvironment, closeInReverse, preparePrepublicationSeller, rewriteSellerStartConfig, runChild, runInstalledBin, runSellerUserChild,
   sellerChildMode, stagedChildDirectory } from '../helpers/installed-cli-world.mjs';
 import { caddyTestLines, readmeInstallSteps } from '../helpers/readme-steps.mjs';
 
@@ -353,6 +353,13 @@ function run(argv, { env = SYSTEM_ENV, cwd, allowFailure = false } = {}) {
   return result;
 }
 const output = (argv, options) => run(argv, options).stdout;
+
+// Like `output`, but waits for the child without blocking this process: the fixture node runs here and must answer the child's reads.
+async function outputWhileServing(argv, { env, cwd }) {
+  const result = await runChild(argv, { env, cwd });
+  assert.equal(result.status, 0, `${argv.join(' ')}: ${result.signal ?? `exit ${result.status}`}\n${result.stderr}`);
+  return result.stdout;
+}
 const succeeds = (argv) => run(argv, { allowFailure: true }).status === 0;
 const sudo = (...argv) => output(['sudo', '-n', ...argv]);
 const asSeller = (...argv) => output(['sudo', '-n', '-u', SELLER, ...argv]);
@@ -394,11 +401,21 @@ function readmeRecord(kindOf) {
   return { handled, substitutions, record, handle };
 }
 
-/** Runs README line `text` with `values` filled (readmeArgv) and records it in `readme`; resolves its stdout. */
-function runReadmeLine(readme, text, { values = {}, env, cwd, detail = Object.keys(values).length === 0 ? null : values } = {}) {
+// The argv of README line `text` with `values` filled (readmeArgv), recorded in `readme` as handled.
+function readmeCommand(readme, text, { values = {}, detail = Object.keys(values).length === 0 ? null : values } = {}) {
   const argv = readmeArgv(text, values);
   readme.handle(text, detail);
-  return output(argv, { env, cwd });
+  return argv;
+}
+
+/** Runs README line `text` with `values` filled (readmeArgv) and records it in `readme`; returns its stdout. */
+function runReadmeLine(readme, text, { env, cwd, ...record } = {}) {
+  return output(readmeCommand(readme, text, record), { env, cwd });
+}
+
+/** Like runReadmeLine, for a line whose command reads the fixture node: resolves its stdout without blocking this process's event loop. */
+function runReadmeLineWhileServing(readme, text, { env, cwd, ...record } = {}) {
+  return outputWhileServing(readmeCommand(readme, text, record), { env, cwd });
 }
 
 /**
@@ -620,7 +637,7 @@ test('the README adoption path runs from an empty directory with recorded fixtur
     [[0, loader.env.NODE_OPTIONS], [0, loader.env.NODE_EXTRA_CA_CERTS], [1, ''], [1, '']]);
   // The trap in a seller process: the HTTPS fixture read admitted with the loader's CA; another address, another port and a name lookup refused.
   const sellerEnv = { PATH: process.env.PATH, ...loader.env }, otherPort = await freePort();
-  const probe = JSON.parse(output(['sudo', '-n', '-u', SELLER, 'node', '--input-type=module', '-e', TRAP_PROBE_SOURCE, node.rpcUrl, String(nodePort), String(otherPort)], { env: sellerEnv }));
+  const probe = JSON.parse(await outputWhileServing(['sudo', '-n', '-u', SELLER, 'node', '--input-type=module', '-e', TRAP_PROBE_SOURCE, node.rpcUrl, String(nodePort), String(otherPort)], { env: sellerEnv }));
   const probed = loader.transcript().connections.filter((record) => record.pid === probe.pid);
   assert.equal(typeof probe.status, 'number', String(probe.status));
   assert.ok(probed.some((record) => record.admitted && record.call === 'net.Socket.connect' && record.port === nodePort), JSON.stringify(probed));
@@ -659,7 +676,7 @@ test('the README adoption path runs from an empty directory with recorded fixtur
 
   // Step 8: `listing publish` under the guard admitted by the loader adopts the held Listing with no chain write.
   const readsBefore = node.reads().length, substitutionsBefore = loader.transcript().moduleSubstitutions.length;
-  runReadmeLine(readme, LINE.publish, { env: sellerEnv });
+  await runReadmeLineWhileServing(readme, LINE.publish, { env: sellerEnv });
   assert.ok(loader.transcript().moduleSubstitutions.slice(substitutionsBefore).some((record) => record.url === installedGuardUrl(APP)), 'the installed guard was substituted');
   assert.deepEqual(node.reads().slice(readsBefore).map((read) => (read.startsWith('GET /storage-program/') ? 'GET /storage-program/' : read)), ADOPTION_READS);
   const state = await child('inspectSellerState', { dataDirectory: DATA_DIRECTORY, listingId: config.listing.listingId });
