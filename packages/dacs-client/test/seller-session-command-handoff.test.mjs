@@ -1614,7 +1614,7 @@ test('no payment is sent while an answered payment candidate exists', async (t) 
 
   // With the transfer's own payload the saved answer is replayed; the purchase settles, and later rechecks send nothing.
   await p.call('protocolRecheck');
-  assert.notEqual(protocolOf(b, p).stage, 'native-payment-evidence-held', 'the evidence read back and the purchase settled');
+  assert.deepEqual([b.stored(p.id).status, protocolOf(b, p).stage], ['settled_verified', 'delivered'], 'the evidence read back and the purchase settled');
   await p.call('protocolRecheck');
   b.restart();
   await p.call('protocolRecheck');

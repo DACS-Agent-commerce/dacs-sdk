@@ -34,6 +34,7 @@ const { NATIVE_AGREEMENT_PAYMENT } = await import('../../src/dacs/native-agreeme
 const { NATIVE_PAYMENT_EVIDENCE } = await import('../../src/dacs/native-payment-evidence-consumer.mjs');
 const { createNativeDemDeliveryCapability } = await import('../../src/dacs/native-dem-delivery-consumer.mjs');
 const { routeEntries, savedAnswer, savedCommandBody } = await import('../../src/dacs/delegated-commands.mjs');
+const { useFixtureReceiptReadProfile } = await import('../../src/dacs/fixture-receipt-read-profile.mjs');
 const { readOnlyBoundary } = await import('./read-only-boundary.mjs');
 const { DEMOS_SR2_FIXTURE_CHAIN_IDENTITY } = await import('../../../dacs-seller/src/dacs/demos-sr2-adapter.mjs');
 const { RECEIPT_FEE_CEILINGS } = await import('../../../dacs-seller/test/helpers/protocol-fixture.mjs');
@@ -209,8 +210,11 @@ function paidBuyer(t, { nativeOf, now, stored, seed, sends }) {
  * the buyer never needs because it reads both from the chain) and `editBindingAfterAnchor(id, patch)`, which arms one edit of
  * purchase `id`'s protocol state: after its next anchored Agreement save, at the commitment step's read of the wallet journal; it
  * counts in `bindingEditFired`, with `bindingEditAt` the number of seller commands sent when it fired.
+ * `fixtureReceipts` (default `paid`) marks both protocols' buyer chain readers with the fixture receipt read profile, again at each
+ * `restart()`: the host writes its Deliverable through the seller's fixture adapter, whose receipts carry fixture labels where the
+ * buyer's own read carries live ones. `fixtureReceipts: false` is the production composition, which rejects those receipts.
  */
-export async function delegatedBuyerWorld(t, { resolvers = 'both', operatorContext, paid = false } = {}) {
+export async function delegatedBuyerWorld(t, { resolvers = 'both', operatorContext, paid = false, fixtureReceipts = paid } = {}) {
   setPurchaseAdmission('testnet-tp1');
   t.after(() => setPurchaseAdmission('held'));
   // The DEM delivery reader takes Vet records the seller signs; the operator reader takes the seller's own record only from another signer.
@@ -301,6 +305,7 @@ export async function delegatedBuyerWorld(t, { resolvers = 'both', operatorConte
     const coordinates = createCoordinateStore({ db, now });
     const options = { db, ops, coordinates, store, admission, stopped: isStopped, chain, feeCeilingOs: PAID_WRITE_FEE_CEILING_OS, now, buyerAccess, dacsProtocol, ...(paid ? PAID_RECEIPT_LIMITS : {}) };
     const { protocol, internalProtocol } = withSeller(connector, () => ({ protocol: createProtocolPurchases(options), internalProtocol: createInternalProtocolPurchases(options) }));
+    if (fixtureReceipts) for (const built of [protocol, internalProtocol]) useFixtureReceiptReadProfile(built.chainReadback);
     // A paid purchase is approved through real challenges over the purchase's own Listing terms.
     const approval = paid ? { verifier: { verify: async () => ({ transactable: true, payee: support.payee, price: { ...support.price }, contentHash: listingPin(listing).contentHash, checks: [],
       evidence: { chainMode: 'public-chain-read' } }) }, challenges: createPurchaseChallenges({ db, store, origin: PUBLIC_ORIGIN, purpose: APPROVE_PURPOSE, ttlMs: APPROVAL_TTL_MS, now }) }

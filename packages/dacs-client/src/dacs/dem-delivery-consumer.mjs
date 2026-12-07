@@ -8,12 +8,14 @@ import { isDevnetPurchasedReport } from '../devnet-demo/deliverable.mjs';
 import { isDemosSr2Contradiction } from './demos-sr2-adapter.mjs';
 import { signedCreateFor } from './buyer-chain-readback.mjs';
 import { deliverableAccessModel } from './listing.mjs';
+import { FIXTURE_DELIVERY_SUBSTRATE, RECEIPT_LABEL_KEYS, fixtureReceiptLabels, readsFixtureReceipts } from './fixture-receipt-read-profile.mjs';
 
 const object = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 const same = (left, right) => { try { return canonicalize(left) === canonicalize(right); } catch { return false; } };
-const sameNativeReceipt = (left, right) => object(left) && object(right) &&
+// skip: keys left out of the comparison.
+const sameNativeReceipt = (left, right, skip = []) => object(left) && object(right) &&
   ['receiptVersion','substrate','finalityProfile','logicalAddress','nativeAddress','contentHash','writer','nonce','state','observationDisposition']
-    .every((key)=>same(left[key],right[key])) && same(left.transactionRef,right.transactionRef) && same(left.blockRef,right.blockRef);
+    .filter((key)=>!skip.includes(key)).every((key)=>same(left[key],right[key])) && same(left.transactionRef,right.transactionRef) && same(left.blockRef,right.blockRef);
 
 // chainReadback (chain readback) replaces the seller-journal
 // readers of the devnet purchased report and its evidence with chain reads.
@@ -49,7 +51,11 @@ export async function readDemDeliveryReady({ anchors, nativeDemDelivery = null, 
   const report = record.artifact;
   const reportShape=isDevnetPurchasedReport(report,{jobId:agreement.jobId,agreementHash:contentHash(agreement),producer:seller}) && record.receipt?.writer===seller
     && report.settlementId===answer.settlementId && same(report.listing,listingPin(listing));
-  if (contentHash(report) !== delivery.contentHash || !(native?sameNativeReceipt(record.receipt,delivery.anchorReceipt):same(record.receipt, delivery.anchorReceipt)) || !reportShape) {
+  // A reader that test code marked (fixture-receipt-read-profile.mjs) also takes a
+  // seller fixture receipt for its own live read when every other field is equal.
+  const fixtureRead = readsFixtureReceipts(chain) && fixtureReceiptLabels(record.receipt, delivery.anchorReceipt)
+    && sameNativeReceipt(record.receipt, delivery.anchorReceipt, RECEIPT_LABEL_KEYS);
+  if (contentHash(report) !== delivery.contentHash || !(native?sameNativeReceipt(record.receipt,delivery.anchorReceipt)||fixtureRead:same(record.receipt, delivery.anchorReceipt)) || !reportShape) {
     return { disposition: 'rejected', reason: 'canonical deliverable bytes differ from the bound SDK delivery-ready result', ...(chain?{authenticated:true}:{}) };
   }
   // DACS-4 §9.6.1 DV-2: this readback resolves the Deliverable as public. A
@@ -91,7 +97,7 @@ export async function readDemDeliveryReady({ anchors, nativeDemDelivery = null, 
       ...(evidenceRead?{evidenceRef:{anchor:{kind:'storage-program',locator:deliveryEvidenceAddress(agreement.jobId)},contentHash:delivery.evidenceHash},evidenceReceipt:structuredClone(evidenceRead.receipt)}:{}),
       ...(evidenceHold?{evidenceHold}:{}),
       deliveredAt: record.receipt.blockRef.timestamp,
-      substrate: native?'source-native-one-node-delivery':'loopback-sr2-fixture',
+      substrate: native?(fixtureRead?FIXTURE_DELIVERY_SUBSTRATE:'source-native-one-node-delivery'):'loopback-sr2-fixture',
       report: structuredClone(report),
     },
     ...(chain ? { chainSignedCreates: { [address]: record.signedProjection, ...(evidenceRead ? { [deliveryEvidenceAddress(agreement.jobId)]: evidenceRead.signedProjection } : {}) } } : {}),
