@@ -842,13 +842,14 @@ test('a delegated commitment reaches its Base route with a decorated signed answ
   // `answer` is the Base's commit answer the padded projections are measured against.
   const pointer = { mode: 'canned', lookups: [], answer: null };
   const projectionFor = ({ logicalAddress, artifactKind }, pad = '') => ({ content: { data: [null, { metadata: { logicalAddress, artifactKind } }] }, pad });
-  // The seller's retained signed CREATE: canned, a thrown read, none, or padded so that the decorated commit answer has `mode` canonical bytes.
+  // The seller's retained signed CREATE: canned, a thrown read, none, or padded so that the decorated commit answer, which carries
+  // the CREATE as its signed text, has `mode` canonical bytes.
   const retainedSignedCreate = async (input) => {
     pointer.lookups.push(input);
     if (pointer.mode === 'throw') throw new Error('TEST the signed CREATE cannot be read');
     if (pointer.mode === 'none') return null;
     if (pointer.mode === 'canned') return projectionFor(input);
-    const bytes = Buffer.byteLength(canonicalize({ ...pointer.answer, publicSignedCreates: { [input.logicalAddress]: projectionFor(input) } }));
+    const bytes = Buffer.byteLength(canonicalize({ ...pointer.answer, publicSignedCreates: { [input.logicalAddress]: JSON.stringify(projectionFor(input)) } }));
     return projectionFor(input, 'x'.repeat(pointer.mode - bytes));
   };
   const pointed = { publishSignedCreates: true, artifactAnchor: { ...w.options.artifactAnchor, retainedSignedCreate } };
@@ -875,7 +876,7 @@ test('a delegated commitment reaches its Base route with a decorated signed answ
   assert.equal(decorated.status, 200, decorated.text);
   pointer.answer = JSON.parse(JSON.stringify(w.base.commits.at(-1)));
   const address = finalityCommitmentAddress(s.jobId), lookup = { logicalAddress: address, artifactKind: 'FinalityCommitmentRecord' };
-  assert.deepEqual([baseAnswerOf(decorated).publicSignedCreates, first.lookups], [{ [address]: projectionFor(lookup) }, [lookup]]);
+  assert.deepEqual([baseAnswerOf(decorated).publicSignedCreates, first.lookups], [{ [address]: JSON.stringify(projectionFor(lookup)) }, [lookup]]);
   assert.deepEqual([first.row.text, w.spy.answerSigns, baseCalls(w, 'commit')], [decorated.text, 1, 1], 'the decorated answer is what is stored and signed once');
   assert.deepEqual([Object.keys(requestOf(decorated)).length, requestOf(decorated).agreementHash, derivedOf(decorated).envelope.payload.path], [15, h, COMMITMENTS]);
   assert.deepEqual(derivedOf(decorated).request, requestOf(decorated));

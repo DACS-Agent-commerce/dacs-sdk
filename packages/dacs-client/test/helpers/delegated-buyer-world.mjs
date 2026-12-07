@@ -86,7 +86,8 @@ function agreementReceipt(node, signed, { logicalAddress, writer, receiptContent
  * through `nativeOf()`, once a call needs it. `stored(id)` reads a purchase row, `seed(id, patch)` edits its protocol state and `sends()`
  * is the number of seller commands so far. Returns the buyer's Agreement source and the read-only evidence source (each closed after
  * the test), `sourceBinding` (the network, chain and transport binding the host's CREATEs must bind), the `dacsProtocol` members of a
- * paid purchase, the service's `chain`, the counted commitment anchor `anchorCalls`, and the timed binding edit:
+ * paid purchase, the service's `chain`, the refused calls `anchorCalls` (commitment anchor) and `deliveryCalls` (delivery capability),
+ * and the timed binding edit:
  * `editBindingAfterAnchor(id, patch)`, `transitioned(id, write)` for the store and `edits` (`{ fired, at }`).
  */
 function paidBuyer(t, { nativeOf, now, stored, seed, sends }) {
@@ -204,7 +205,8 @@ function paidBuyer(t, { nativeOf, now, stored, seed, sends }) {
  * CREATE, written once the seller took the Agreement in from the stored proposal's two contributions, and the commitment, approval and
  * payment run against the real host. A paid world also returns `native` (the host's native world), `handOff(p)` (the buyer's approval,
  * which leaves the row in `payment_handoff`), `buyerPays(p)` (the wallet's transfer on the node; its hash), `coordinates(id)`,
- * `anchorCalls` (the commitment capability anchor's refused calls) and `editBindingAfterAnchor(id, patch)`, which arms one edit of
+ * `anchorCalls` and `deliveryCalls` (the refused calls of the commitment capability's anchor and of the delivery capability, which
+ * the buyer never needs because it reads both from the chain) and `editBindingAfterAnchor(id, patch)`, which arms one edit of
  * purchase `id`'s protocol state: after its next anchored Agreement save, at the commitment step's read of the wallet journal; it
  * counts in `bindingEditFired`, with `bindingEditAt` the number of seller commands sent when it fired.
  */

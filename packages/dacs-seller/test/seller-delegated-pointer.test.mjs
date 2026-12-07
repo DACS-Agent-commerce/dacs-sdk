@@ -21,11 +21,11 @@ const effectsOf = (w, addresses) => ({ creates: Object.values(addresses).map((ad
   journalRows: w.counts.journalRows, baseCalls: { ...w.counts.baseCalls } });
 const sentAnswer = ({ status, text, derivedHeader, peerHeader }) => ({ status, text, derivedHeader, peerHeader });
 
-// Asserts that each entry of `pointers` names its own address and kind and carries a hash and a signature.
+// Asserts that each entry of `pointers`, a signed CREATE's signed text, names its own address and kind and carries a hash and a signature.
 function assertOwnEntries(pointers, addresses, labels) {
   assert.deepEqual(Object.keys(pointers ?? {}), labels.map((label) => addresses[label]));
   for (const label of labels) {
-    const { hash, signature, content } = pointers[addresses[label]], { metadata } = content.data[1];
+    const { hash, signature, content } = JSON.parse(pointers[addresses[label]]), { metadata } = content.data[1];
     assert.deepEqual([metadata.logicalAddress, metadata.artifactKind], [addresses[label], KIND_OF[label]], label);
     assert.equal(typeof hash, 'string', label);
     assert.equal(typeof signature?.data, 'string', label);
