@@ -18,6 +18,7 @@ const { readbackFixture } = await import('./sr2-readback-fixture.mjs');
 const { attachIdentityPresentation, attachListingSignature, buildListingDraft, buildUnsignedIdentityBundle, listingSigningMessage } = await import('../../src/dacs/listing.mjs');
 const { createPassiveListingReader } = await import('../../src/devnet-demo/passive-listing-reader.mjs');
 const { publishListingStage } = await import('../../src/cli/listing-publication-record.mjs');
+const { listingTermsFromListing } = await import('../../src/cli/config.mjs');
 const { railSteward } = await import('./rail-authority-fixture.mjs');
 
 const RECORD = TP1_APPROVED_IDENTITY_RECORD;
@@ -91,6 +92,19 @@ export async function makeSignedDirectoryHintListing({ identity, listing }) {
     reference: { nativeAddress: receipt.nativeAddress, transactionRef: receipt.transactionRef } };
 }
 
+// Stores stages 1 to 4 of `listing` (as `identity` made it) in `directory`: the steps a new publication stores before stage 5.
+async function publishLocalStages(directory, listing, identity) {
+  const { listingId } = listing, { presentedAt, sessionNonce, presentation } = listing.seller.identity;
+  const unsigned = buildUnsignedIdentityBundle({ address: identity.address, presentedAt, sessionNonce });
+  const { signature, ...draft } = listing;
+  await publishListingStage(directory, listingId, 1, { listingVersion: listing.listingVersion, terms: listingTermsFromListing(listing), presentedAt,
+    notBefore: listing.validity.notBefore, notAfter: listing.validity.notAfter, unsignedIdentityBundle: unsigned.bundle, bundleHash: unsigned.bundleHash,
+    message: unsigned.message });
+  await publishListingStage(directory, listingId, 2, { presentationSignature: presentation.signatures[0].signature });
+  await publishListingStage(directory, listingId, 3, { draft });
+  await publishListingStage(directory, listingId, 4, { signature });
+}
+
 // The passive reader's receipt for `signed`, read once through `fetchImpl` at `endpoint` and closed.
 async function readReceipt({ endpoint, fetchImpl }, signed) {
   const reader = createPassiveListingReader({ endpoint, fetchImpl });
@@ -106,10 +120,12 @@ async function readReceipt({ endpoint, fetchImpl }, signed) {
  * - `rpcUrl`, `caFile`: the node's https root, and the certificate authority file whose certificate it serves;
  * - `holdListing()`: the node holds the signed CREATE of `listing` for `identity` from now on (a confirmed earlier publication or an
  *   adoption), and a broadcast is refused; resolves the makeSignedDirectoryHintListing result;
- * - `seedStage5()`: stores that Listing's stage 5 in `directory`, adopted through a readback of the node (after holdListing);
- * - `armPublication({ killAfterCreate })`: the node keeps a chain in `stateFile` (nonce, applied transactions and broadcasts, so a
- *   later process sees what an earlier one sent) that confirms, applies and serves what it is sent; with `killAfterCreate` this process
- *   is killed (SIGKILL) the moment the CREATE has been applied, as a first run that stops after the CREATE reached the node;
+ * - `seedStage5({ origin, listing })`: stores the stage 5 of `listing` (the held Listing by default; after holdListing) in `directory`,
+ *   through a readback of the node: with `origin` `adopted` (the default) alone, and with `local-stages` after stages 1 to 4 that
+ *   produced it, as a publication this seller made itself;
+ * - `armPublication({ stopAfter })`: the node keeps a chain in `stateFile` (nonce, applied transactions and broadcasts, so a
+ *   later process sees what an earlier one sent) that confirms, applies and serves what it is sent; with `stopAfter: 'create'` this
+ *   process is killed (SIGKILL) the moment the CREATE has been applied, as a first run that stops after the CREATE reached the node;
  * - `publicationInputs({ stdout, identity })`: the seven inputs `runListingPublish` is called with: the data directory, `stdout`, the
  *   identity seams `identity`, an approval callback that answers only the exact hash of the request it is shown, the rail authority,
  *   the deployment evidence reader and the fetch that reaches this node;
@@ -118,7 +134,7 @@ async function readReceipt({ endpoint, fetchImpl }, signed) {
  */
 export async function startDirectoryHintCliFixtureNode({ directory, stateFile, identity, listing }) {
   const authority = createTestCertificateAuthority();
-  const { cert, key } = authority.issue({ host: NODE_HOST });
+  const { certPem: cert, keyPem: key } = authority.issue(NODE_HOST);
   let held = null, chain = null, signed = null, writes = 0;
   const messages = [];
   const handle = async (url, init) => {
@@ -147,7 +163,7 @@ export async function startDirectoryHintCliFixtureNode({ directory, stateFile, i
   const rpcUrl = `https://${LOOPBACK}:${server.address().port}/`;
   const config = { ...listing, rpcUrl };
   writeFileSync(join(directory, 'seller.json'), `${JSON.stringify(config, null, 2)}\n`);
-  const nodeFetch = httpsFetch(authority.ca);
+  const nodeFetch = httpsFetch(authority.caPem);
   const exactApproval = (shown) => shown.approvalHash === sha256Hex(JSON.stringify(shown.request));
 
   return {
@@ -158,17 +174,20 @@ export async function startDirectoryHintCliFixtureNode({ directory, stateFile, i
       held = publishedCreate(signed.listing, identity);
       return signed;
     },
-    async seedStage5() {
-      if (signed === null) throw new Error('TEST holdListing comes before seedStage5');
-      const { receipt } = await readReceipt({ endpoint: rpcUrl, fetchImpl: nodeFetch }, signed.listing);
-      await publishListingStage(directory, config.listing.listingId, PUBLISHED_STAGE, { origin: 'adopted', listing: signed.listing,
-        logicalAddress: listingAddress(signed.listing.seller.identity.presentedBy, signed.listing.listingId, signed.listing.listingVersion),
-        listingVersion: signed.listing.listingVersion, reference: { nativeAddress: receipt.nativeAddress, transactionRef: receipt.transactionRef },
-        signedProjection: null, contentHash: contentHash(signed.listing), observedAt: receipt.observedAt });
+    async seedStage5({ origin = 'adopted', listing: held = signed } = {}) {
+      if (held === null) throw new Error('TEST holdListing comes before seedStage5');
+      const { listing: stored, signedCreate } = held;
+      const { receipt } = await readReceipt({ endpoint: rpcUrl, fetchImpl: nodeFetch }, stored);
+      if (origin === 'local-stages') await publishLocalStages(directory, stored, identity);
+      await publishListingStage(directory, config.listing.listingId, PUBLISHED_STAGE, { origin, listing: stored,
+        logicalAddress: listingAddress(stored.seller.identity.presentedBy, stored.listingId, stored.listingVersion),
+        listingVersion: stored.listingVersion, reference: { nativeAddress: receipt.nativeAddress, transactionRef: receipt.transactionRef },
+        signedProjection: origin === 'adopted' ? null : signedCreate, contentHash: contentHash(stored), observedAt: receipt.observedAt });
     },
-    armPublication({ killAfterCreate = false } = {}) {
+    armPublication({ stopAfter = null } = {}) {
       chain = replayNode(stateFile);
-      if (!killAfterCreate) return;
+      if (stopAfter === null) return;
+      if (stopAfter !== 'create') throw new Error(`TEST armPublication stops only after the CREATE, not after ${stopAfter}`);
       chain.reply = (row) => {
         const call = row.body?.params[0];
         if (call?.extra !== 'broadcastTx') return undefined;

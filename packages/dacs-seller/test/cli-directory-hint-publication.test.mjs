@@ -105,7 +105,7 @@ function runDirectCall(mode, dataDirectory, options = {}) {
 
 /** Runs a first invocation over `dataDirectory` that is killed the moment the node has applied its CREATE, and asserts it gave no result. */
 function runKilledAfterCreate(dataDirectory) {
-  const child = spawnDirectCall('new', dataDirectory, { killAfterCreate: true });
+  const child = spawnDirectCall('new', dataDirectory, { stopAfter: 'create' });
   assert.equal(child.signal, 'SIGKILL', child.stderr);
   assert.doesNotMatch(child.stdout, /RESULT /);
   assert.equal(sentCreates(dataDirectory), 1, 'the CREATE reached the node before the stop');
@@ -129,7 +129,7 @@ test('the Directory hint is posted only after authenticated publication, unsigne
   const outcomes = [
     { label: 'a new publication', origin: 'local-stages', mode: 'new', creates: 1, make: newDirectory },
     { label: 'a resumed publication', origin: 'local-stages', mode: 'new', creates: 0, make: async (st) => { const w = await newDirectory(st); runKilledAfterCreate(w.dataDirectory); return w; } },
-    { label: 'confirmed-earlier stage 5', origin: 'adopted', mode: 'held', creates: 0, make: heldDirectory, options: { seedStage5: true } },
+    { label: 'confirmed-earlier stage 5', origin: 'local-stages', mode: 'held', creates: 0, make: heldDirectory, options: { seedStage5: { origin: 'local-stages' } } },
     { label: 'adoption', origin: 'adopted', mode: 'held', creates: 0, make: heldDirectory },
   ];
   for (const { label, origin, mode, creates, make, options } of outcomes) {
@@ -204,7 +204,7 @@ test('a callback failure, a handshake timeout, a body that stalls past the deadl
       (socket) => useSocket(socket, { addEventListener() { throw new Error('TEST callback fault: private detail'); }, removeEventListener() {} })));
     await w.run(stdout);
     assert.equal(stdout.text, `${report(await stage5Of(w.dataDirectory))}${failureLine('callback')}`);
-    assert.deepEqual({ connections: harness.connections, requests: harness.requests.length, destroyed: pair.sockets[0].destroyed }, { connections: 1, requests: 0, destroyed: true });
+    assert.deepEqual({ connections: harness.connections, requests: harness.requests().length, destroyed: pair.sockets[0].destroyed }, { connections: 1, requests: 0, destroyed: true });
   });
   await t.test('a handshake that completes after the deadline, through listing publish', async (st) => {
     const w = await heldListingWorld(st, { stored: true });
@@ -225,7 +225,7 @@ test('a callback failure, a handshake timeout, a body that stalls past the deadl
     late.resolve();
     await flush();
     assert.equal(stdout.text, `${report(await stage5Of(w.dataDirectory))}${failureLine('public-tls-handshake-timeout')}`);
-    assert.deepEqual({ connects: pair.connects.length, destroyed: pair.sockets[0].destroyed, requests: harness.requests.length }, { connects: 1, destroyed: true, requests: 0 });
+    assert.deepEqual({ connects: pair.connects.length, destroyed: pair.sockets[0].destroyed, requests: harness.requests().length }, { connects: 1, destroyed: true, requests: 0 });
   });
   await t.test('a DNS answer arriving after the deadline, through listing publish', async (st) => {
     const w = await heldListingWorld(st, { stored: true });
@@ -257,7 +257,7 @@ test('a callback failure, a handshake timeout, a body that stalls past the deadl
     assert.equal((await run).cause, 'public-tls-handshake-timeout');
     late.resolve();
     await flush();
-    assert.deepEqual({ connects: pair.connects.length, destroyed: pair.sockets[0].destroyed, requests: harness.requests.length }, { connects: 1, destroyed: true, requests: 0 });
+    assert.deepEqual({ connects: pair.connects.length, destroyed: pair.sockets[0].destroyed, requests: harness.requests().length }, { connects: 1, destroyed: true, requests: 0 });
   });
   await t.test('a body that stalls past the deadline', async (st) => {
     const stalled = deferred();
@@ -290,7 +290,7 @@ test('with the fixture guard on, the real POST reaches the harness; a re-hold du
   const stdout = sink();
   const { harness, pair } = await routedDirectory(t, () => stdout);
   assert.deepEqual(await postDirectoryHint({ directoryOrigin: DIRECTORY_ORIGIN, hint: DIRECT_HINT }, pair.dependencies), { outcome: 'registered', status: 200 });
-  assert.equal(harness.requests.length, 1, 'the guard admits the real POST');
+  assert.equal(harness.requests().length, 1, 'the guard admits the real POST');
 
   const direct = reHoldingPair(t, harness);
   const directPosts = countPostWrites(direct);
@@ -304,7 +304,7 @@ test('with the fixture guard on, the real POST reaches the harness; a re-hold du
   routeDirectoryHint(t, command);
   await w.run(stdout);
   assert.equal(stdout.text, `${report(await stage5Of(w.dataDirectory))}{"code":"kit_operation_guard_off","entry":"postDirectoryHint"}\n`);
-  assert.deepEqual({ posts: commandPosts.count, requests: harness.requests.length, destroyed: command.sockets[0].destroyed }, { posts: 0, requests: 1, destroyed: true });
+  assert.deepEqual({ posts: commandPosts.count, requests: harness.requests().length, destroyed: command.sockets[0].destroyed }, { posts: 0, requests: 1, destroyed: true });
 });
 
 test('a process killed after publication and before the hint never republishes: the rerun signs and sends nothing and posts the hint once', async (t) => {
@@ -319,7 +319,7 @@ test('a process killed after publication and before the hint never republishes: 
   const { harness } = await routedDirectory(t, () => stdout);
   await rerun.run(stdout);
   assert.equal(stdout.text, `${report(stage5)}${REGISTERED}`);
-  assert.deepEqual({ ...effectsOf(rerun), posts: harness.requests.length }, { presentation: 0, listing: 0, transactions: 0, broadcasts: 1, posts: 1 });
+  assert.deepEqual({ ...effectsOf(rerun), posts: harness.requests().length }, { presentation: 0, listing: 0, transactions: 0, broadcasts: 1, posts: 1 });
 });
 
 test('a refused publication never posts a hint: an unconfirmed readback, a held publication and a command guard refusal make no lookup, connection or POST', async (t) => {
@@ -337,5 +337,5 @@ test('a refused publication never posts a hint: an unconfirmed readback, a held 
   setKitOperationGuardForTest('off');
   await assert.rejects(held.run(stdout), { code: 'kit_operation_guard_off', entry: 'runListingPublish' });
   setKitOperationGuardForTest('testnet-tp1');
-  assert.deepEqual({ lookups: pair.lookups, connects: pair.connects.length, requests: harness.requests.length, stdout: stdout.text }, { lookups: [], connects: 0, requests: 0, stdout: '' });
+  assert.deepEqual({ lookups: pair.lookups, connects: pair.connects.length, requests: harness.requests().length, stdout: stdout.text }, { lookups: [], connects: 0, requests: 0, stdout: '' });
 });

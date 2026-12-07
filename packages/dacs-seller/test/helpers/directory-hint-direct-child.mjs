@@ -3,9 +3,10 @@
 // directory, a stdout sink, the identity seams, an approval callback, the rail authority, the deployment evidence reader and the
 // node's fetch) over the Directory hint fixture node, with the production TLS pair routed to a loopback Directory harness.
 // - mode `held`: the data directory the parent made with sellerDataDirectory; the node already holds the seller's signed Listing,
-//   and with `options.seedStage5` that Listing's stage 5 is stored first, as a confirmed earlier publication.
+//   and with `options.seedStage5` (`true` for an adopted stage 5, or `{ origin }`) that Listing's stage 5 is stored first, as a confirmed
+//   earlier publication; origin `local-stages` stores stages 1 to 4 before it.
 // - mode `new`: a data directory from commandWorld; the node keeps its chain in chain.json beside it, and with
-//   `options.killAfterCreate` the process is killed the moment the CREATE has been applied.
+//   `options.stopAfter: 'create'` the process is killed the moment the CREATE has been applied.
 // Options: `answers`, the names of the Directory's answers in the order its POSTs arrive (`ok` after they run out), any of `ok`,
 // `already-registered`, `dropped`, `status`, `oversized`, `gzip`, `redirect` and `stall`; `deadlineMs`, a shorter deadline for the
 // hint's connection helper; `callbackFault`, `plain` or `wrapped`, makes the hint's callback throw a private-detail exception,
@@ -54,8 +55,8 @@ const fixture = await startDirectoryHintCliFixtureNode({ directory: dataDirector
 cleanups.push(() => fixture.close());
 if (held) {
   await fixture.holdListing();
-  if (options.seedStage5) await fixture.seedStage5();
-} else fixture.armPublication({ killAfterCreate: options.killAfterCreate === true });
+  if (options.seedStage5) await fixture.seedStage5(options.seedStage5 === true ? {} : options.seedStage5);
+} else fixture.armPublication({ stopAfter: options.stopAfter ?? null });
 // The identity seams: the identity double of the held seller's key, or the kit's real derivation over the fixture mnemonic.
 const seams = held ? identityDouble(HELD_SELLER_SEED) : { generateWalletMnemonic: async () => FIXTURE_MNEMONIC, validateMnemonic: nodeIdentity.validateMnemonic,
   deriveWalletIdentity: nodeIdentity.deriveWalletIdentity };
@@ -90,7 +91,7 @@ for (let run = 0; run < (options.runs ?? 1); run += 1) {
   } catch (error) { outcome.refusal = error?.code ?? String(error); }
   runs.push({ ...outcome, stdout: current.text });
 }
-const requests = harness.requests.map(({ method, url, body, stdoutAtArrival }) => ({ method, url, body: body.toString('utf8'), stdoutAtArrival }));
+const requests = harness.requests().map(({ method, url, body, stdoutAtArrival }) => ({ method, url, body: body.toString('utf8'), stdoutAtArrival }));
 process.stdout.write(`RESULT ${JSON.stringify({ runs, requests, connections: harness.connections, deadlines, chainWrites: fixture.chainWrites() })}\n`);
 for (const close of cleanups.reverse()) await close();
 process.exit(0);

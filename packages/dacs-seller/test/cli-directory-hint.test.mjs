@@ -6,13 +6,14 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import dns from 'node:dns';
+import { X509Certificate, createHash } from 'node:crypto';
 import { realpathSync } from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
 import tls from 'node:tls';
 import { ADMITTED_ADDRESS, deferred, flush, harnessTlsPair, installConnectionGuard, watch } from './helpers/doctor-running-world.mjs';
-import { DIRECTORY_ANSWERS, DIRECTORY_HOST, DIRECTORY_ORIGIN, answerJson, countPostWrites, headerNames, headerValue, reHoldingPair, startHttpsHarness }
-  from './helpers/public-tls-harness.mjs';
+import { DIRECTORY_ANSWERS, DIRECTORY_HOST, DIRECTORY_ORIGIN, answerJson, countPostWrites, createHarnessTlsDependencies, createTestCertificateAuthority, headerNames,
+  headerValue, reHoldingPair, startHttpsHarness } from './helpers/public-tls-harness.mjs';
 
 const { postDirectoryHint } = await import('../src/cli/directory-hint.mjs');
 const { KitOperationGuardError, setKitOperationGuardForTest } = await import('../src/kit-operation-guard.mjs');
@@ -46,14 +47,39 @@ test("the harness receives POST /api/dacs/register with exactly the fixed header
     const { harness, pair } = await servedHarness(t);
     const extras = { cookie: 'TEST-cookie', authorization: 'TEST-credential', headers: { cookie: 'TEST-cookie' } };
     assert.deepEqual(await post(pair, { ...HINT, ...extras }, origin), { outcome: 'registered', status: 200 });
-    assert.equal(harness.requests.length, 1);
-    const [request] = harness.requests;
+    assert.equal(harness.requests().length, 1);
+    const [request] = harness.requests();
     assert.deepEqual({ method: request.method, url: request.url }, { method: 'POST', url: '/api/dacs/register' });
     assert.deepEqual(headerNames(request), ['accept', 'connection', 'content-length', 'content-type', 'host'], "only the fixed headers and Node's connection header");
     assert.deepEqual({ host: headerValue(request, 'host'), type: headerValue(request, 'content-type'), accept: headerValue(request, 'accept'),
       length: headerValue(request, 'content-length'), connection: headerValue(request, 'connection') },
     { host, type: 'application/json', accept: 'application/json', length: String(request.body.byteLength), connection: 'close' });
     assert.equal(request.body.toString('utf8'), JSON.stringify(HINT), 'the body is the three members, rebuilt');
+  }
+});
+
+test('the TLS harness helpers give the authority, the leaf, the server and the dependency pair their documented shapes, and the server needs no test context', async () => {
+  const authority = createTestCertificateAuthority();
+  let harness = null;
+  try {
+    assert.match(authority.caPem, /^-----BEGIN CERTIFICATE-----/);
+    const leaf = authority.issue('leaf.example.test');
+    assert.deepEqual({ hostname: leaf.hostname, keys: Object.keys(leaf).sort() }, { hostname: 'leaf.example.test', keys: ['certPem', 'hostname', 'keyPem', 'sha256'] });
+    const certificate = new X509Certificate(leaf.certPem);
+    assert.equal(certificate.checkHost('leaf.example.test'), 'leaf.example.test', 'issue(hostname) names that hostname');
+    assert.equal(certificate.checkIssued(new X509Certificate(authority.caPem)), true, 'the authority signed it');
+    assert.equal(leaf.sha256, createHash('sha256').update(certificate.raw).digest('hex'));
+    assert.match(leaf.keyPem, /PRIVATE KEY-----/);
+
+    harness = await startHttpsHarness({ hostname: 'served.example.test', ca: authority, respond: (request, response) => answerJson(response, 200, { ok: true }) });
+    assert.deepEqual({ origin: harness.origin, ca: harness.ca, port: harness.address.port }, { origin: 'https://served.example.test', ca: authority.caPem, port: harness.port });
+    const pair = createHarnessTlsDependencies(harness);
+    assert.deepEqual([typeof pair.resolveHost, typeof pair.connectTls], ['function', 'function'], 'the pair is at the top level');
+    assert.deepEqual(await postDirectoryHint({ directoryOrigin: harness.origin, hint: HINT }, pair), { outcome: 'registered', status: 200 });
+    assert.deepEqual({ lookups: pair.lookups, requests: harness.requests().length, connections: harness.connections }, { lookups: ['served.example.test'], requests: 1, connections: 1 });
+  } finally {
+    await harness?.close();
+    authority.close();
   }
 });
 
@@ -66,7 +92,7 @@ test('the hint refuses private, loopback and mixed DNS answers before connecting
   const { harness, pair } = await servedHarness(t);
   const wrongName = await refusal(post(pair, HINT, 'https://other.example.test'));
   assertHintFailure(wrongName, 'tls', { tlsCode: 'ERR_TLS_CERT_ALTNAME_INVALID' });
-  assert.equal(harness.requests.length, 0, 'nothing is posted over a refused certificate');
+  assert.equal(harness.requests().length, 0, 'nothing is posted over a refused certificate');
   const reset = Object.assign(new Error('TEST reset'), { code: 'ECONNRESET' });
   const resetPair = { dependencies: { resolveHost: async () => [ADMITTED_ADDRESS], connectTls: async () => { throw reset; } } };
   const failed = await refusal(post(resetPair));
@@ -121,7 +147,7 @@ test('the real POST reaches the harness over the admitted socket with one lookup
   release.resolve();
   assert.deepEqual(await run, { outcome: 'registered', status: 200 });
   assert.equal(pair.sockets[0].destroyed, true, 'the socket is destroyed after the body');
-  assert.deepEqual({ lookups: pair.lookups, connects: pair.connects.length, connections: harness.connections, requests: harness.requests.length },
+  assert.deepEqual({ lookups: pair.lookups, connects: pair.connects.length, connections: harness.connections, requests: harness.requests().length },
     { lookups: [DIRECTORY_HOST], connects: 1, connections: 1, requests: 1 });
   assert.deepEqual({ count: posts.count, admitted: posts.sockets[0] === pair.sockets[0] }, { count: 1, admitted: true }, 'the one POST is written on the admitted socket');
   // Node ignores createConnection for a request with an agent (agent: false included), so the request names none and hands out the admitted socket.
@@ -150,8 +176,8 @@ test('a Directory that saved the registration but dropped the answer is reported
   ]);
   assertHintFailure(await refusal(post(pair)), 'connection');
   assert.deepEqual(await post(pair), { outcome: 'already-registered', status: 403 });
-  assert.equal(harness.requests.length, 2);
-  assert.deepEqual(harness.requests.map((request) => request.body.toString('utf8')), [JSON.stringify(HINT), JSON.stringify(HINT)], 'the same unsigned hint both times');
+  assert.equal(harness.requests().length, 2);
+  assert.deepEqual(harness.requests().map((request) => request.body.toString('utf8')), [JSON.stringify(HINT), JSON.stringify(HINT)], 'the same unsigned hint both times');
 });
 
 test('with the guard off, a direct import of the packed directory-hint module called with otherwise valid inputs and instrumented dependencies refuses kit_operation_guard_off with zero resolver, connector and socket writes, and the refusal is not reported as directory_hint_failed', async (t) => {
@@ -206,7 +232,7 @@ test('invalid input refuses before DNS; admitted names remain inside the seriali
   const names = { long: ` ${'n'.repeat(150)} `, astral: `${'a'.repeat(99)}\u{1F600}${'b'.repeat(50)}`, multibyte: '€'.repeat(200), control: '\u0001'.repeat(200) };
   const { harness, pair: served } = await servedHarness(t, Object.keys(names).map(() => (response) => answerJson(response, 200, { ok: true })));
   for (const name of Object.values(names)) assert.deepEqual(await post(served, { ...HINT, displayName: name }), { outcome: 'registered', status: 200 });
-  const posted = harness.requests.map((request) => ({ bytes: request.body.byteLength, hint: JSON.parse(request.body) }));
+  const posted = harness.requests().map((request) => ({ bytes: request.body.byteLength, hint: JSON.parse(request.body) }));
   assert.deepEqual(posted.map(({ hint }) => hint.displayName), ['n'.repeat(100), 'a'.repeat(99), '€'.repeat(100), '\u0001'.repeat(100)]);
   for (const { bytes, hint } of posted) {
     assert.ok(bytes < MAX_BYTES);
@@ -256,7 +282,7 @@ test('declared response length over the bound refuses before body reads', async 
   consumed.length = 0;
   assert.deepEqual(await post(pair), { outcome: 'registered', status: 200 });
   assert.ok(consumed.includes('on data'), 'the same counters see the reads of an admitted answer');
-  assert.equal(harness.requests.length, 3);
+  assert.equal(harness.requests().length, 3);
 });
 
 test('raw JSON admission refuses each forbidden byte form', async (t) => {
@@ -289,7 +315,7 @@ test('callback failure retains the original exception without leaking it into th
     setKitOperationGuardForTest('testnet-tp1');
     assert.equal(refused, wrapped.cause, `${code}: the identical guard refusal`);
     assert.ok(refused instanceof KitOperationGuardError);
-    assert.deepEqual({ posts: posts.count, requests: harness.requests.length }, { posts: 0, requests: 0 });
+    assert.deepEqual({ posts: posts.count, requests: harness.requests().length }, { posts: 0, requests: 0 });
   }
 });
 
