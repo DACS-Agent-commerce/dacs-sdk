@@ -16,7 +16,7 @@
 // Readback verification below does not depend on it: a transaction is accepted
 // only if the chain shows the exact payer, payee, amount and expected nonce.
 import { createHash } from 'node:crypto';
-import { canonicalize } from './listing.mjs';
+import { canonicalize } from '@kynesyslabs/dacs/canonical';
 
 const sha256Hex = (s) => createHash('sha256').update(s).digest('hex');
 
