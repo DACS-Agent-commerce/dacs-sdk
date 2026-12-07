@@ -46,9 +46,11 @@ export function answerEnrollmentProofs(node, { entries = (claim) => [entryFor(cl
   return control;
 }
 
-// Makes `node` answer the storage program read of `native` with the program as a TP-1 node holds it, its creating transaction
-// included; the node's own answer from `applied` names no creating transaction.
-function serveStorageProgram(node, native) {
+/**
+ * Makes `node` answer the storage program read of `native` with the program as a TP-1 node holds it, its creating transaction
+ * included; the node's own answer from `applied` names no creating transaction.
+ */
+export function serveStorageProgram(node, native) {
   const answerOthers = node.intercept;
   node.intercept = async (row) => (row.body === null && new URL(row.url).pathname === `/storage-program/${native.storageAddress}`
     ? json(native) : answerOthers(row));
@@ -60,10 +62,11 @@ function serveStorageProgram(node, native) {
  * written there, the CLI fixture node's endpoint and its `node` (the same replayNode instance `startCliFixtureNode` returned, with
  * `node.fetch` and `node.applied`), the seller-signed Listing, its CREATE (`published.tx` is in `node.applied` under its hash), the
  * adopted stage 5 record read back through the production passive reader, and the enrollment control of `answerEnrollmentProofs`.
- * `options.config(config)` may change seller.json before it is written; `options.enrollment` is passed to `answerEnrollmentProofs`;
+ * `options.config(config)` may change seller.json before it is written; `options.listing(listing)` may change a copy of the signed
+ * Listing before its CREATE is signed and stage 5 is adopted; `options.enrollment` is passed to `answerEnrollmentProofs`;
  * `options.node.observe(fixture)` is given `startCliFixtureNode`'s own result as soon as it returns.
  */
-export async function startWorld(t, { config: change = (config) => config, enrollment: enrollmentOptions, node: nodeOptions = {} } = {}) {
+export async function startWorld(t, { config: change = (config) => config, listing: changeListing = () => {}, enrollment: enrollmentOptions, node: nodeOptions = {} } = {}) {
   const { parent, dataDirectory, identity, config: initConfig } = await sellerDataDirectory(t);
   const config = change({ ...initConfig, enrollmentAttestationKey: TEST_ENROLLMENT_KEY.trustedNode.publicKey,
     receiptFeeCeilings: { ...FIXTURE_RECEIPT_FEE_CEILINGS } });
@@ -71,7 +74,8 @@ export async function startWorld(t, { config: change = (config) => config, enrol
   const fixture = startCliFixtureNode(t);
   nodeOptions.observe?.(fixture);
   const { endpoint, node } = fixture;
-  const { listing } = signedListing(config);
+  const listing = structuredClone(signedListing(config).listing);
+  changeListing(listing);
   const published = publishedCreate(listing);
   node.applied.set(published.tx.hash, structuredClone(published.tx));
   serveStorageProgram(node, published.native);

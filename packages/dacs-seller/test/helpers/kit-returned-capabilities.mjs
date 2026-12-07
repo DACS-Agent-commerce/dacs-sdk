@@ -52,7 +52,7 @@ import { createPaymentEvidenceWalletJournal, createSignedCreateJournal, paymentE
 import { takeLease } from '../../src/dacs/process-lease.mjs';
 import { createApprovalHold, takeApprovalHold } from '../../src/devnet-demo/approval-hold.mjs';
 import { commitmentReader } from '../../src/dacs/purchase-protocol.mjs';
-import { admissionTransactionInternals } from '../../src/dacs/seller-admission-transaction.mjs';
+import { admissionRecordReader, admissionTransactionInternals } from '../../src/dacs/seller-admission-transaction.mjs';
 import { createSellerChallengeLedger } from '../../src/dacs/seller-challenge-ledger.mjs';
 import { createCompletionRecords } from '../../src/dacs/seller-completion-records.mjs';
 import { createContextAttempt } from '../../src/dacs/seller-context-attempt.mjs';
@@ -86,8 +86,15 @@ import { createInMemoryPartyVetStore, openPartyVetStore } from '../../src/devnet
 import { createPassiveListingReader } from '../../src/devnet-demo/passive-listing-reader.mjs';
 import { createListingHistoryScanner } from '../../src/cli/listing-history-scan.mjs';
 import { buildSessionCapabilities } from '../../src/cli/testnet-capabilities.mjs';
+import { createTestnetAdmission } from '../../src/cli/testnet-admission.mjs';
 import { openVerifiedEnrollmentReader } from '../../src/devnet-demo/seller-enrollment-reader.mjs';
 import { createSellerEnrollmentSource } from '../../src/cli/seller-enrollment-source.mjs';
+import { parseSellerConfig } from '../../src/cli/config.mjs';
+import { createSellerApprovers } from '../../src/cli/seller-approvers.mjs';
+import { createSellerCapabilityFactory } from '../../src/cli/seller-composition.mjs';
+import { loadServiceProducer } from '../../src/cli/service-producer.mjs';
+import { completeConfig } from './listing-publish-world.mjs';
+import { fixtureListing } from '../fixtures/listings.mjs';
 import { sellerRecordsPurchaseResolver } from '../../src/devnet-demo/seller-purchase-source.mjs';
 import { testOnlyNodeKey, trustedNodeFor } from './enrollment-signing.mjs';
 import { storageWriteRpcSigner } from '../../src/devnet-demo/storage-write-recovery.mjs';
@@ -112,6 +119,9 @@ const journalOptions = (directory, name) => ({ path: join(directory, name), sign
  */
 // A hold over an approval attempt that recorded no request, with a stop check that answers false.
 const UNUSED_HOLD = Object.freeze({ requestText: '{"method":"sendTransaction"}', attempt: Object.freeze({ requests: [] }), stopped: () => false, settle: async () => {}, settleSent: async () => {} });
+// A parsed seller.json complete for `start`, over `dataDirectory`.
+const startConfig = (dataDirectory) => parseSellerConfig(Buffer.from(JSON.stringify({ ...completeConfig(dataDirectory),
+  enrollmentAttestationKey: trustedNodeFor(testOnlyNodeKey()).publicKey, receiptFeeCeilings: { payFeeCeilingOs: '1', anchorFeeCeilingOs: '1' } })));
 
 export function capabilityBuilders(t) {
   const signer = { claim: seller.claim, sign: seller.signBytes };
@@ -129,6 +139,10 @@ export function capabilityBuilders(t) {
     ['src/devnet-demo/passive-listing-reader.mjs#createPassiveListingReader', () => onClose(createPassiveListingReader({ endpoint: 'https://rpc.example.invalid/', fetchImpl: never('a fetch') }))],
     ['src/cli/listing-history-scan.mjs#createListingHistoryScanner', () => createListingHistoryScanner({ endpoint: 'https://rpc.example.invalid/' })],
     ['src/cli/testnet-capabilities.mjs#buildSessionCapabilities', async () => buildSessionCapabilities((await sessionCapabilityInputs(t, startCliFixtureNode(t))).inputs)],
+    ['src/cli/testnet-admission.mjs#createTestnetAdmission', () => createTestnetAdmission({ sessionAdmission: Object.fromEntries(['admit', 'resolveVetRecord',
+      'readVetAnchorReceipt', 'verifyVetAnchorReceipt', 'readRevocationSurfaces', 'readRevocationMarker'].map((name) => [name, never(name)])),
+    chainIdentity: TP1_APPROVED_IDENTITY_RECORD.chainIdentity, observeIdentity: never('observeIdentity'), reader: null, logicalAddress: null,
+    listing: fixtureListing(seller, { now: 0 }), reference: null, signedProjection: null, endpoint: 'https://rpc.example.invalid/', stdout: null, now: never('now') })],
     ['src/devnet-demo/listing.mjs#createDevnetDemoListingPublisher', () => createDevnetDemoListingPublisher({ anchor: { publish: async () => {}, read: async () => {}, verifyReceipt: async () => {} },
       sign: signer.sign, scanOwnListings: async () => ({ status: 'ok', anchors: [] }), loadRailResolution: async () => null, runCreate: testRunCreate().runCreate })],
     ['src/devnet-demo/create-pass.mjs#createSellerCreatePass', () => testRunCreate()],
@@ -184,6 +198,7 @@ export function capabilityBuilders(t) {
     ['src/dacs/dem-delivery-context-consumer.mjs#demDeliveryContextHost', (w) => demDeliveryContextHost(w.demContext)],
     ['src/dacs/seller-admission-transaction.mjs#createContextAdmissionTransaction', (w) => w.context.admission],
     ['src/dacs/seller-admission-transaction.mjs#admissionTransactionInternals', (w) => admissionTransactionInternals(w.context.admission)],
+    ['src/dacs/seller-admission-transaction.mjs#admissionRecordReader', (w) => admissionRecordReader(w.context.store)],
     ['src/dacs/seller-reservation-accounting.mjs#createReservationCoordinator', (w) => w.context.coordinator],
     ['src/dacs/seller-reservation-accounting.mjs#createReservationAccounting', () => createReservationAccounting({ store: {}, now: () => 0,
       limits: { maxRecords: 1, maxJobs: 1, maxContextRecords: 1, maxNoncesPerBuyerPerWindow: 1 } })],
@@ -274,6 +289,17 @@ export function capabilityBuilders(t) {
     ['src/devnet-demo/seller-node-wallet.mjs#createSellerNodeWallet', (w) => w.nodeWallet.wallet],
     ['src/cli/seller-enrollment-source.mjs#createSellerEnrollmentSource', (w) => onClose(createSellerEnrollmentSource({ endpoint: 'https://rpc.example.invalid/',
       transportAuthority: 'TEST-inventory', fetchImpl: never('a fetch'), claim: seller.claim, listingPin: w.context.pin, trustedNode: trustedNodeFor(testOnlyNodeKey()) }))],
+    ['src/cli/seller-composition.mjs#createSellerCapabilityFactory', () => createSellerCapabilityFactory(startConfig(directory()), { identity: {}, authorizeManual: never('the operator'),
+      now: never('now'), railAuthority: null, readDeploymentEvidence: never('readDeploymentEvidence'), enrollmentSourceFactory: never('enrollmentSourceFactory'), fetchImpl: never('a fetch') })],
+    ['src/cli/seller-approvers.mjs#createSellerApprovers', () => {
+      const dataDirectory = directory();
+      const approvers = createSellerApprovers({ config: startConfig(dataDirectory), dataDirectory, claim: seller.claim, listing: fixtureListing(seller, { now: 0 }),
+        buyerAccess: createOperatorBuyerAccess({ openBuyerAccess: true }), sellerSessions: { durableSessionOf: never('durableSessionOf') }, observePayment: never('observePayment'),
+        artifactAuthority: 'TEST-inventory', authorizeManual: never('the operator'), manualApprovalSignal: new AbortController().signal, now: () => 0 });
+      t.after(() => approvers.stop());
+      return approvers;
+    }],
+    ['src/cli/service-producer.mjs#loadServiceProducer', () => loadServiceProducer({ kind: 'fixed-text', text: 'TEST inventory text' }, seller.claim)],
     ['src/devnet-demo/seller-enrollment-reader.mjs#openVerifiedEnrollmentReader', (w) => onClose(openVerifiedEnrollmentReader({ endpoint: 'https://rpc.example.invalid/',
       transportAuthority: 'TEST-inventory', fetchImpl: never('a fetch'), claim: seller.claim, listingPin: w.context.pin, trustedNode: trustedNodeFor(testOnlyNodeKey()) }))],
     ['src/devnet-demo/seller-purchase-source.mjs#sellerRecordsPurchaseResolver', () => sellerRecordsPurchaseResolver({ sessionOf: () => null, buyerAccess: createOperatorBuyerAccess({ openBuyerAccess: false, custodyBuyer: seller.claim }),

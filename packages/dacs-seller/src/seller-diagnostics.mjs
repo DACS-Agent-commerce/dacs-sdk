@@ -24,6 +24,11 @@ const DIAGNOSTIC_CODES = new Set([
   'listing_durability_failed', 'listing_publication_unresolved', 'eb_history_unavailable', 'eb_persist_failed',
   'listing_publication_held', 'listing_terms_differ_from_attempt', 'listing_pin_capacity', 'listing_evidence_unavailable', 'listing_evidence_invalid',
   'deployment_unqualified',
+  // A start's capability factory (cli/seller-composition.mjs): a capability it could not build, named in `capability`, and the
+  // published Listing it could not confirm.
+  'seller_capability_unavailable', 'seller_manual_approval_unavailable', 'seller_listing_unpublished', 'seller_listing_signature_invalid',
+  // A start stopped during startup, a startup or stop that did not settle in time (cli/start.mjs).
+  'host_start_aborted', 'host_start_unsettled', 'drain_deadline_exceeded',
   // The revocation proof verifier's verdict on a node's storage proof of an authenticated marker (node-chain-readers.mjs).
   'revocation_proof_present', 'revocation_proof_unproven',
 ]);
@@ -45,6 +50,8 @@ const CONTEXT_VALUES = Object.freeze({
   fsCode: ['EACCES', 'EPERM', 'EIO', 'ELOOP', 'ENAMETOOLONG', 'ENOTDIR', 'ENOENT', 'other'],
   proofCause: ['input_invalid', 'trust_pin_invalid', 'chain_mismatch', 'proof_malformed', 'checkpoint_mismatch', 'finality_unproven', 'head_mismatch',
     'proof_invalid', 'marker_address_determinism_unresolved', 'marker_mismatch'],
+  capability: ['listener', 'buyerAccess', 'approval', 'deliverableProducer', 'enrollmentSource', 'walletSession', 'railAuthority', 'agreementAnchor',
+    'nativeDemDelivery', 'demDeliveryContext', 'sessionAdmission', 'readCommitmentReceipt'],
 });
 
 /**

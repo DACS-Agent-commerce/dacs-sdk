@@ -149,6 +149,20 @@ test("this checkout: the plan has every seller shard on both legs and the split 
   }
 });
 
+// A file at the default weight counts as half a minute. These run for minutes, so planning them at the default left
+// the shard that held several of them past the job time limit.
+test("the seller files that take over a minute are planned at their measured time, not the default", () => {
+  const slow = {
+    "host-lifecycle-ownership.test.mjs": 100, "seller-commitment-resume.test.mjs": 100, "seller-delivery-resume.test.mjs": 100,
+    "seller-payment-evidence-final-checks.test.mjs": 100, "seller-publish-caller-checks.test.mjs": 100,
+    "seller-publish-lanes.test.mjs": 100, "seller-vet-resume.test.mjs": 100,
+  };
+  for (const [file, atLeast] of Object.entries(slow)) {
+    assert.ok(Object.hasOwn(WEIGHTS.seller, file), `${file} has a weight`);
+    assert.ok(WEIGHTS.seller[file] >= atLeast, `${file} is planned at ${WEIGHTS.seller[file]} s`);
+  }
+});
+
 test("checkWeights refuses a seller file that has no recorded weight", () => {
   const files = ["payment-recovery.test.mjs", "brand-new.test.mjs"];
   assert.deepEqual(checkWeights("seller", files, assignUnits("seller", files)), ["seller brand-new.test.mjs: no recorded weight"]);
