@@ -32,7 +32,7 @@ import { listTests } from "./ci-test-names.mjs";
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
 
 export const NODE_LEGS = ["22", "24"];
-export const SHARDS = { seller: 4, client: 4, unit: 2, "kit-client": 1 };
+export const SHARDS = { seller: 5, client: 4, unit: 2, "kit-client": 1 };
 export const DEFAULT_WEIGHT = 30;
 // unit: most root Vitest files take well under a second, so a file with no weight counts as the mean of those that do.
 export const DEFAULT_WEIGHTS = { unit: 0.2 };
@@ -69,6 +69,7 @@ export const WEIGHTS = {
     "abandoned-purchase.test.mjs": 1,
     "admission-docs.test.mjs": 0.5,
     "agent-construction.test.mjs": 5.9,
+    "approval-default.test.mjs": 1.1,
     "approval-ledger.test.mjs": 0.5,
     "approval-regressions.test.mjs": 1.7,
     "approval-retained.test.mjs": 2.6,
@@ -84,6 +85,7 @@ export const WEIGHTS = {
     "capacity-reconciliation.test.mjs": 17.3,
     "challenge-ledger.test.mjs": 6.5,
     "challenge-route-wire.test.mjs": 14.7,
+    "cli-approval-public.test.mjs": 39.3,
     "cli-config-producers.test.mjs": 1.1,
     "cli-config.test.mjs": 1.2,
     "cli-init.test.mjs": 4.1,
@@ -258,6 +260,7 @@ export const WEIGHTS = {
     "seller-payment-evidence-live-selection.test.mjs": 3.5,
     "seller-payment-observation-callback.test.mjs": 13.1,
     "seller-payment-retry.test.mjs": 13.6,
+    "seller-policy-delivery-evidence.test.mjs": 0.5,
     "seller-publish-caller-checks.test.mjs": 190,
     "seller-publish-checks.test.mjs": 8.1,
     "seller-publish-crash.test.mjs": 5.2,
@@ -294,6 +297,7 @@ export const WEIGHTS = {
     "sr2-program-name.test.mjs": 0.5,
     "sr2-readback.test.mjs": 0.7,
     "sr2-receipt-verification.test.mjs": 1.1,
+    "terminal-approval.test.mjs": 22.4,
     "terminal-session-payment.test.mjs": 11.3,
     "testnet-admission-binder.test.mjs": 0.5,
     "tp1-authority.test.mjs": 0.8,
