@@ -4,7 +4,7 @@
 // signatures, the calls that reach the agent's Base methods, the node's transfers and CREATEs, and the command rows.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { canonicalize, paymentEvidenceAddress, sha256Hex } from '@kynesyslabs/dacs';
+import { canonicalize, finalityCommitmentAddress, paymentEvidenceAddress, sha256Hex } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
 import { commandOf, commandRows, derivedOf } from './helpers/delegated-command-world.mjs';
 import { transportPath } from './helpers/delegated-custody-fixture.mjs';
@@ -223,7 +223,7 @@ test('delegated payment reaches its Base route with a decorated signed answer, a
     assert.deepEqual(lookups, [{ logicalAddress: deliverable, artifactKind: 'Deliverable' }, { logicalAddress: evidence, artifactKind: 'SettlementEvidence' }],
       'the answer looked up the Deliverable\'s and then the delivery evidence\'s signed CREATE once each');
     assert.deepEqual(Object.keys(publicSignedCreates), [deliverable, evidence]);
-    assert.equal(publicSignedCreates[deliverable].content.data[1].metadata.logicalAddress, deliverable);
+    assert.equal(JSON.parse(publicSignedCreates[deliverable]).content.data[1].metadata.logicalAddress, deliverable);
     assert.equal(w.createsAt(deliverable), 1);
 
     // The agent refuses bundle finalization: a native payment records no bundle payment, and no finalizer is wired.
@@ -259,6 +259,41 @@ test('delegated payment reaches its Base route with a decorated signed answer, a
     w.lookupWith(null);
     await retryPendingPayment(w, s, sent, pending, { proofReads: 0 });
   });
+});
+
+// Asserts that `text` is a signed CREATE's exact signed JSON text: its hash covers its content in the order it was written, and
+// canonical JSON, which sorts keys, would write it otherwise. Returns the CREATE.
+const assertSignedText = (text, what) => {
+  assert.equal(typeof text, 'string', `${what} travels as text`);
+  const create = JSON.parse(text);
+  assert.equal(sha256Hex(JSON.stringify(create.content)), create.hash, `${what}: the hash covers the content as written`);
+  assert.notEqual(canonicalize(create), text, `${what}: canonical JSON would reorder it`);
+  return create;
+};
+
+test('delegated commitment and payment answers carry each signed CREATE as its signed text, which canonical JSON would reorder', async (t) => {
+  const w = await paidDelegatedHostWorld(t);
+  const s = await w.session();
+  await step(w, s, PROPOSALS);
+  const committed = await step(w, s, COMMITMENTS);
+  w.paymentTransfer(s);
+  const paid = await step(w, s, PAYMENTS);
+  const retained = async (logicalAddress, artifactKind) => JSON.stringify(await w.native.artifactAnchor.retainedSignedCreate({ logicalAddress, artifactKind }));
+
+  const commitment = finalityCommitmentAddress(s.jobId), commitmentCreates = committed.json.result.answer.publicSignedCreates;
+  assert.deepEqual(Object.keys(commitmentCreates), [commitment]);
+  assertSignedText(commitmentCreates[commitment], 'the commitment CREATE');
+  assert.equal(commitmentCreates[commitment], await retained(commitment, 'FinalityCommitmentRecord'), 'the commitment CREATE as the anchor retains it');
+
+  const { publicSignedCreates, signedProjection } = paid.json.result.answer;
+  for (const [address, kind] of [[`dacs4:deliverable:${s.jobId}`, 'Deliverable'], [`dacs4:evidence:${s.jobId}`, 'SettlementEvidence']]) {
+    assertSignedText(publicSignedCreates[address], kind);
+    assert.equal(publicSignedCreates[address], await retained(address, kind), `the ${kind} CREATE as the anchor retains it`);
+  }
+  const { railId, phaseIndex } = w.native.agreementOf(s.jobId).terms.payoutBindings[0];
+  const projection = assertSignedText(signedProjection, 'the payment evidence projection');
+  assert.equal(projection.content.data[1].metadata.logicalAddress, paymentEvidenceAddress(s.jobId, railId, phaseIndex));
+  await assertSigned(w, paid);
 });
 
 test('the mounted delegated `buyerCopy` command reaches its Base route after delivery', async (t) => {

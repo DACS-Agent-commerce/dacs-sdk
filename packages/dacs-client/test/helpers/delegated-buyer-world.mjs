@@ -5,9 +5,9 @@
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { contentHash } from '@kynesyslabs/dacs';
-import { TP1_APPROVED_IDENTITY_RECORD, bindTp1Profile } from '@kynesyslabs/dacs/wire';
-import { setPurchaseAdmission } from './wire-client-fixture.mjs';
+import { canonicalize, contentHash, demosSignedTransactionProofHash, logicalToStorageProgramName, sha256Hex } from '@kynesyslabs/dacs';
+import { DACS_SELLER_HTTP_PATHS, TP1_APPROVED_IDENTITY_RECORD, bindTp1Profile } from '@kynesyslabs/dacs/wire';
+import { FIXTURE_RECEIPT_LIMITS, setPurchaseAdmission } from './wire-client-fixture.mjs';
 import { withSeller } from './seller-stand-in.mjs';
 
 // Everything that loads client or seller source comes after the admission hook and the stored-flow loader above.
@@ -26,6 +26,17 @@ const { createCoordinateStore, createDemDeliveryContextRouteCaller, createProtoc
   OperationError, PAID_WRITE_FEE_CEILING_OS } = await import('../../src/index.mjs');
 const { createProtocolPurchases: createInternalProtocolPurchases, OFFLINE_AGREEMENT_PROFILE } = await import('../../src/dacs/protocol-purchases.mjs');
 const { createSellerHttpsConnector } = await import('../../src/dacs/seller-https-connector.mjs');
+const { createNativePaymentEvidenceConsumer, createPurchaseChallenges } = await import('../../src/index.mjs');
+const { createDevnetAgreementTransport, createDevnetSettlementTransport, DEVNET_SETTLEMENT_POLICY } = await import('../../src/wallet/devnet-native-transport.mjs');
+const { createDevnetNativeCommitmentCapability, DEVNET_NATIVE_COMMITMENT_MARKER } = await import('../../src/devnet-demo/commitment-consumer.mjs');
+const { SELLER_SR2_PUBLIC_PROJECTION } = await import('../../src/dacs/seller-sr2-agreement-consumer.mjs');
+const { NATIVE_AGREEMENT_PAYMENT } = await import('../../src/dacs/native-agreement-payment-consumer.mjs');
+const { NATIVE_PAYMENT_EVIDENCE } = await import('../../src/dacs/native-payment-evidence-consumer.mjs');
+const { createNativeDemDeliveryCapability } = await import('../../src/dacs/native-dem-delivery-consumer.mjs');
+const { routeEntries, savedAnswer, savedCommandBody } = await import('../../src/dacs/delegated-commands.mjs');
+const { readOnlyBoundary } = await import('./read-only-boundary.mjs');
+const { DEMOS_SR2_FIXTURE_CHAIN_IDENTITY } = await import('../../../dacs-seller/src/dacs/demos-sr2-adapter.mjs');
+const { RECEIPT_FEE_CEILINGS } = await import('../../../dacs-seller/test/helpers/protocol-fixture.mjs');
 
 const ACCOUNT_ID = 'TEST-buyer';
 const HANDOFF_SECRET = 'TEST-delegated-buyer-'.repeat(2);
@@ -44,6 +55,124 @@ const COMMANDS_PATH = '/dacs/v1/sessions/commands';
 const routeOf = (record) => (record.path === COMMANDS_PATH ? JSON.parse(record.body.toString('utf8')).body.route : record.path);
 // A session claim of the right form for the counting signer double; nothing ever signs with it.
 const SIGNER_CLAIM = `did:demos:agent:${'d'.repeat(64)}`;
+const PUBLIC_ORIGIN = 'https://portal.example.invalid';
+const APPROVE_PURPOSE = 'TEST-approve';
+const APPROVAL_TTL_MS = 5 * 60 * 1000;
+// The paid buyer's sources pin this endpoint and reach the paid host's scripted node through its own fetch.
+const PAID_RPC = 'https://rpc.invalid/';
+const COMMITMENT_AUTHORITY = 'TEST-RUN-delegated-buyer';
+const DELIVERY_AUTHORITY = 'TEST-delegated-buyer-delivery';
+// The four protocol terms of a paid native purchase: the seller's native commitment, read from the buyer's public signed CREATE,
+// and the native payment with its evidence.
+const PAID_TERMS = Object.freeze({ sellerCommitment: DEVNET_NATIVE_COMMITMENT_MARKER, sellerAgreementProjection: SELLER_SR2_PUBLIC_PROJECTION,
+  nativePayment: NATIVE_AGREEMENT_PAYMENT, nativePaymentEvidence: NATIVE_PAYMENT_EVIDENCE });
+// The buyer's receipt limits: the paid host's own fee ceilings, so the seller's reservation fits them exactly, and the fixture's mandate cap.
+const PAID_RECEIPT_LIMITS = Object.freeze({ receiptFeeCeilings: { ...RECEIPT_FEE_CEILINGS }, buyerMandateCapOs: FIXTURE_RECEIPT_LIMITS.buyerMandateCapOs });
+
+// The finalized receipt of the buyer's Agreement CREATE `signed` once the node included it, with the write proof
+// decodeDemosAnchorReceiptProof reads.
+function agreementReceipt(node, signed, { logicalAddress, writer, receiptContentHash }) {
+  const { blockNumber, includedAt } = node.inclusion(signed.hash), [, operation] = signed.content.data;
+  const proof = { proofVersion: '1', chainIdentity: DEMOS_SR2_FIXTURE_CHAIN_IDENTITY, writer, operation: 'create', signedTransactionHash: demosSignedTransactionProofHash(signed),
+    finalityProofHash: sha256Hex(`TEST-final:${signed.hash}`), nativeRead: { programName: logicalToStorageProgramName(logicalAddress), valueHash: sha256Hex(`TEST-value:${signed.hash}`), observedAt: includedAt } };
+  return { receiptVersion: '1', substrate: 'demos', finalityProfile: 'demos-bft-confirmed-native-read', state: 'finalized', observationDisposition: 'established', logicalAddress,
+    nativeAddress: operation.storageAddress, contentHash: receiptContentHash, transactionRef: { kind: 'demos-storage-program', value: signed.hash }, writer, nonce: String(signed.content.nonce),
+    observedAt: includedAt, blockRef: { id: sha256Hex(`TEST-block:${blockNumber}:${signed.hash}`), height: String(blockNumber), timestamp: includedAt },
+    evidence: { kind: 'demos-bft-write-proof-v1', value: Buffer.from(canonicalize(proof)).toString('base64url') } };
+}
+
+/**
+ * The paid buyer's side on the paid host's scripted node. It is built before the host, so it reaches the host's native world only
+ * through `nativeOf()`, once a call needs it. `stored(id)` reads a purchase row, `seed(id, patch)` edits its protocol state and `sends()`
+ * is the number of seller commands so far. Returns the buyer's Agreement source and the read-only evidence source (each closed after
+ * the test), `sourceBinding` (the network, chain and transport binding the host's CREATEs must bind), the `dacsProtocol` members of a
+ * paid purchase, the service's `chain`, the counted commitment anchor `anchorCalls`, and the timed binding edit:
+ * `editBindingAfterAnchor(id, patch)`, `transitioned(id, write)` for the store and `edits` (`{ fired, at }`).
+ */
+function paidBuyer(t, { nativeOf, now, stored, seed, sends }) {
+  const nodeOf = () => nativeOf().node, fetchImpl = (...args) => nodeOf().fetchImpl(...args);
+  const expected = { network: 'testnet', chainIdentity: DEMOS_SR2_FIXTURE_CHAIN_IDENTITY, pinVersion: 'TEST-pin', endpoint: PAID_RPC, transportAuthority: 'TEST-owner' };
+  const context = { network: expected.network, endpoint: PAID_RPC, transportAuthority: expected.transportAuthority, connectionId: 'TEST-connection' };
+  const records = new Map(), locks = new Map();
+  const journal = { get: async (key) => structuredClone(records.get(key)), entries: async () => structuredClone([...records]),
+    put: async (key, value) => { records.set(key, structuredClone(value)); },
+    withWalletLock: async (key, work) => {
+      const prior = locks.get(key) ?? Promise.resolve();
+      let release;
+      const gate = new Promise((resolve) => { release = resolve; });
+      locks.set(key, prior.then(() => gate));
+      await prior;
+      try { return await work(); } finally { release(); }
+    } };
+  // Both sources observe the node's chain under the same read connection; neither signs or sends anything.
+  const transportOwner = { getContext: () => ({ ...context }), acquireConnectionFence: async () => ({ context: { ...context }, release() {} }) };
+  const source = createDevnetAgreementTransport({ boundary: readOnlyBoundary, expected, journal, now, fetchImpl, transportOwner });
+  t.after(() => source.close());
+  const sourceBinding = { network: expected.network, chainIdentity: expected.chainIdentity, transportBinding: source.transportBinding };
+  const evidenceJournal = { get: async () => null, entries: async () => [], put: async () => { throw new Error('TEST the evidence source writes nothing'); }, withWalletLock: (_key, work) => work() };
+  const evidenceSource = createDevnetSettlementTransport({ boundary: readOnlyBoundary, expected, journal: evidenceJournal, now, fetchImpl, transportOwner,
+    settlementPublication: { policy: DEVNET_SETTLEMENT_POLICY, artifactKind: 'SettlementEvidence', phase: 'pay-dem', railId: 'demos-native:DEM', phaseIndex: 2, authority: 'TEST-delegated-buyer-settlement' } });
+  t.after(() => evidenceSource.close());
+
+  // The seller commitment and delivery capabilities. The buyer reads the commitment and the Deliverable from the chain, so their
+  // operations refuse and count.
+  const anchorCalls = { readRetained: 0, verifyReceipt: 0 }, deliveryCalls = { submit: 0, reconcile: 0, read: 0, verifyReceipt: 0 };
+  const refused = (calls, name) => () => { calls[name]++; throw new Error(`TEST the buyer reads from the chain, not through the capability's ${name}`); };
+  const commitment = createDevnetNativeCommitmentCapability({ authority: COMMITMENT_AUTHORITY,
+    anchor: { authority: COMMITMENT_AUTHORITY, readRetained: refused(anchorCalls, 'readRetained'), verifyReceipt: refused(anchorCalls, 'verifyReceipt') } });
+  const delivery = createNativeDemDeliveryCapability({ authority: DELIVERY_AUTHORITY,
+    ...Object.fromEntries(Object.keys(deliveryCalls).map((name) => [name, refused(deliveryCalls, name)])) });
+
+  // The timed binding edit: armed for one purchase, it waits for that purchase's anchored Agreement save and then applies at the
+  // next read of the wallet journal, which the commitment step makes before it sends.
+  let armed = null;
+  const edits = { fired: 0, at: null };
+  const editBindingAfterAnchor = (id, patch) => { if (armed) throw new Error('TEST a binding edit is already armed'); armed = { id, patch, anchored: false }; };
+  const transitioned = (id, write) => { if (armed?.id === id && write?.event === 'protocol_agreement' && write.data?.outcome === 'anchored') armed.anchored = true; };
+  const walletJournal = { ...journal, entries: async () => {
+    if (armed?.anchored) { const { id, patch } = armed; armed = null; seed(id, patch); edits.fired++; edits.at = sends(); }
+    return journal.entries();
+  } };
+
+  // The Agreement wallet. The seller takes the Agreement in from the stored proposal's two contributions and must keep exactly the
+  // Agreement the buyer anchors; then the buyer's signed CREATE reaches the node and its verified record the wallet journal.
+  const answers = new Map();
+  const takeIn = async (id, { jobId, artifact }) => {
+    const p = stored(id).state.protocol, plan = p.planned?.plan, [, entry] = routeEntries(p, DACS_SELLER_HTTP_PATHS.proposals).find(([, saved]) => saved.answer && !saved.refusal) ?? [];
+    if (entry === undefined) throw new Error('TEST the Agreement wallet needs an answered proposal');
+    const buyerContribution = savedCommandBody(entry).body.payload.proposal.buyerContribution, sellerContribution = savedAnswer(entry).contribution;
+    if (sellerContribution === undefined) throw new Error('TEST the proposal answer carries no seller contribution');
+    if (plan === undefined || buyerContribution.planHash !== plan.planHash || sellerContribution.planHash !== plan.planHash) throw new Error('TEST the contributions are not the stored plan\'s');
+    nativeOf().takeBuyerBundle(jobId, p.buyerBundle);
+    const kept = await nativeOf().takeAgreement(jobId, plan, [buyerContribution, sellerContribution]);
+    if (canonicalize(kept) !== canonicalize(artifact)) throw new Error('TEST the seller keeps another Agreement than the buyer anchors');
+  };
+  // The buyer's CREATE binds the source as the shipped artifact anchor binds a CREATE.
+  const writeAgreement = async (id, wanted) => {
+    await takeIn(id, wanted);
+    const node = nodeOf(), signed = node.create(nativeOf().buyerKey, { logicalAddress: wanted.logicalAddress, artifact: wanted.artifact, artifactKind: 'Agreement' }, sourceBinding);
+    node.apply(signed);
+    await journal.put(`sr2/adapter/${signed.hash}`, { stage: 'verified', authorizationProfile: 'embedded-storage-anchor-create', logicalAddress: wanted.logicalAddress, writer: wanted.writer,
+      transactionHash: signed.hash, hash: wanted.receiptContentHash, authorizedTransaction: signed });
+    return { status: 'native-read-visible', artifact: wanted.artifact, receipt: agreementReceipt(node, signed, wanted) };
+  };
+  const anchored = async (id, wanted) => {
+    if (!answers.has(wanted.logicalAddress)) answers.set(wanted.logicalAddress, await writeAgreement(id, wanted));
+    return structuredClone(answers.get(wanted.logicalAddress));
+  };
+  const bridgeFor = (operation) => ({ anchor: (wanted) => anchored(operation.id, wanted), resume: (wanted) => anchored(operation.id, wanted),
+    verifyReceipt: async ({ receipt, logicalAddress }) => (answers.has(logicalAddress) && canonicalize(answers.get(logicalAddress).receipt) === canonicalize(receipt) ? 'valid' : 'invalid') });
+
+  const reader = source.chainReader();
+  const chain = { network: 'testnet', pinnedIdentity: DEMOS_SR2_FIXTURE_CHAIN_IDENTITY, networkIdentity: async () => ({ identity: DEMOS_SR2_FIXTURE_CHAIN_IDENTITY, mode: 'public-chain-read' }),
+    getAddressBalance: async () => 10n ** 20n, getTransactionFees: async () => 1n, getAddressNonce: async (address) => nodeOf().accountNonce(address),
+    observePurchaseTransfer: (hash, options) => reader.observePurchaseTransfer(hash, options), observeTransfer: (hash, options) => reader.observeTransfer(hash, options),
+    getTransaction: (hash, options) => reader.getTransaction(hash, options), findTransferAtNonce: (address, nonce, options) => reader.findTransferAtNonce(address, nonce, options) };
+  const dacsProtocol = { walletAgreement: { sourceCapability: source, network: 'testnet', rpcUrl: PAID_RPC, journal: walletJournal, bridgeFor },
+    nativeSellerCommitment: commitment, nativeAgreementPayment: source, nativeDemDelivery: delivery,
+    nativePaymentEvidence: createNativePaymentEvidenceConsumer({ rpcUrl: PAID_RPC, sourceCapability: evidenceSource, fetchImpl, now }) };
+  return { source, sourceBinding, dacsProtocol, chain, anchorCalls, deliveryCalls, editBindingAfterAnchor, transitioned, edits };
+}
 
 /**
  * The world. `resolvers` is `'both'` (delegated resolver and a counting session signer double), `'delegated-only'` or `'none'`.
@@ -69,18 +198,31 @@ const SIGNER_CLAIM = `did:demos:agent:${'d'.repeat(64)}`;
  * - `beforeConnect(hook)`: `hook()` runs once inside the connector's address lookup, after the request is reserved and before it is sent;
  * - `setEndpoint(resolve)`: `delegatedCommandsFor` answers `resolve(operation)` from now on;
  * - `setLocal(local)`, `setBuyerAccessClosed(on)`, `setStopped(on)`, `advanceBoth(ms)` (both clocks), `now()`, `signerCalls()`, `host`
- *   (the paid delegated host world), `admission` and `post(path, body)` (a raw POST of the canonical body to the host).
+ *   (the paid delegated host world), `admission` and `post(path, body)` (a raw POST of the canonical body to the host);
+ * - `commandSends(route)`: the `{ route, requestId }` of each seller command the front received, in order, on `route` or on every route.
+ * `paid: true` makes each purchase a paid native purchase on the paid host's node: its Agreement CREATE is the buyer's real signed
+ * CREATE, written once the seller took the Agreement in from the stored proposal's two contributions, and the commitment, approval and
+ * payment run against the real host. A paid world also returns `native` (the host's native world), `handOff(p)` (the buyer's approval,
+ * which leaves the row in `payment_handoff`), `buyerPays(p)` (the wallet's transfer on the node; its hash), `coordinates(id)`,
+ * `anchorCalls` (the commitment capability anchor's refused calls) and `editBindingAfterAnchor(id, patch)`, which arms one edit of
+ * purchase `id`'s protocol state: after its next anchored Agreement save, at the commitment step's read of the wallet journal; it
+ * counts in `bindingEditFired`, with `bindingEditAt` the number of seller commands sent when it fired.
  */
-export async function delegatedBuyerWorld(t, { resolvers = 'both', operatorContext } = {}) {
+export async function delegatedBuyerWorld(t, { resolvers = 'both', operatorContext, paid = false } = {}) {
   setPurchaseAdmission('testnet-tp1');
   t.after(() => setPurchaseAdmission('held'));
   // The DEM delivery reader takes Vet records the seller signs; the operator reader takes the seller's own record only from another signer.
-  const host = await paidDelegatedHostWorld(t, { vettedContext: operatorContext ? 'independent' : 'seller' }), { native } = host, { listing, buyerKey } = native;
+  // A paid buyer's sources come first, so the host's CREATEs bind the source the buyer verifies them with.
+  let native = null;
+  const now = () => native.clock();
+  const paidSide = paid ? paidBuyer(t, { nativeOf: () => native, now, stored: (id) => stored(id), seed: (id, patch) => seedProtocol(id, patch), sends: () => commandSends().length }) : null;
+  const host = await paidDelegatedHostWorld(t, { vettedContext: operatorContext ? 'independent' : 'seller', sourceBinding: paidSide?.sourceBinding ?? null });
+  native = host.native;
+  const { listing, buyerKey } = native;
   const endpoint = listing.seller.publicEndpoint, sellerHost = new URL(endpoint).hostname, seller = listing.seller.identity.presentedBy;
   const binding = await bindTp1Profile({ record: TP1_APPROVED_IDENTITY_RECORD, local: { ...TEST_CONNECTION }, readAuthority: authorityReader() });
   let local = { ...TEST_CONNECTION }, closed = false, stopped = false, signed = 0, signerCalls = 0, jobs = FIRST_JOB;
   const admission = { binding, currentLocal: () => ({ ...local }) };
-  const now = () => native.clock();
 
   // The front: each request goes to the running host as the seller's own listener receives it, unless a gate takes it.
   const forward = fetchAsHost({ authority: new URL(endpoint).host }), gates = new Map(), changes = new Map(), holds = new Map(), relayed = [];
@@ -132,12 +274,12 @@ export async function delegatedBuyerWorld(t, { resolvers = 'both', operatorConte
   };
   const agreementWallet = { anchor: anchorVisible, resume: anchorVisible,
     verifyReceipt: async ({ receipt, logicalAddress }) => (JSON.stringify(anchored.get(logicalAddress)) === JSON.stringify(receipt) ? 'valid' : 'invalid') };
-  const chain ={ network: 'testnet', pinnedIdentity: IDENTITY, networkIdentity: async () => ({ identity: IDENTITY, mode: 'public-chain-read' }),
+  const chain = paidSide?.chain ?? { network: 'testnet', pinnedIdentity: IDENTITY, networkIdentity: async () => ({ identity: IDENTITY, mode: 'public-chain-read' }),
     getAddressBalance: async () => 10n ** 20n, getTransactionFees: async () => 1n, getAddressNonce: async () => 0 };
   const buyerAccess = { assertWallet() { if (closed) throw new OperationError('buyer_access_closed', 'TEST buyer access is closed'); } };
   const context = operatorContext ? { agreementContext: operatorContext } : { demDeliveryContext: createDemDeliveryContextRouteCaller({ authority: 'TEST-delegated-buyer-context' }) };
-  const dacsProtocol = { walletAgreement: { sourceCapability: source.source, network: 'testnet', rpcUrl: source.source.pins.endpoint, journal: source.journal, bridgeFor: () => agreementWallet },
-    sellerTransport: transport, sellerEndpoint: () => endpoint, ...context };
+  const dacsProtocol = { ...(paidSide?.dacsProtocol ?? { walletAgreement: { sourceCapability: source.source, network: 'testnet', rpcUrl: source.source.pins.endpoint, journal: source.journal,
+    bridgeFor: () => agreementWallet } }), sellerTransport: transport, sellerEndpoint: () => endpoint, ...context };
   const isStopped = () => stopped;
 
   // The store: one file, opened again by each restart; the operation store's reads and writes are counted.
@@ -147,19 +289,24 @@ export async function delegatedBuyerWorld(t, { resolvers = 'both', operatorConte
     ...Object.fromEntries(['transition', 'record', 'appendEvent'].map((name) => [name, (...args) => {
       if (name === 'transition' && writeFault?.(args[3])) throw new Error('TEST the process stops at this store write');
       calls.writes++;
-      return ops[name](...args);
+      const written = ops[name](...args);
+      if (name === 'transition') paidSide?.transitioned(args[0], args[3]);
+      return written;
     }])) });
   const open = () => {
     const db = openDatabase(file), store = createSqlitePurchaseStore(), raw = createOperationStore({ db, handoffSecret: HANDOFF_SECRET, now }), ops = counted(raw);
     connections.push(db);
     const coordinates = createCoordinateStore({ db, now });
-    const options = { db, ops, coordinates, store, admission, stopped: isStopped, chain, feeCeilingOs: PAID_WRITE_FEE_CEILING_OS, now, buyerAccess, dacsProtocol };
+    const options = { db, ops, coordinates, store, admission, stopped: isStopped, chain, feeCeilingOs: PAID_WRITE_FEE_CEILING_OS, now, buyerAccess, dacsProtocol, ...(paid ? PAID_RECEIPT_LIMITS : {}) };
     const { protocol, internalProtocol } = withSeller(connector, () => ({ protocol: createProtocolPurchases(options), internalProtocol: createInternalProtocolPurchases(options) }));
-    const service = createPurchaseService({ db, ops, coordinates, store, accounts: { listWallets: () => [{ address: buyerKey.address }] }, chain, protocol, admission,
-      verifier: { verify: async () => { throw new Error('TEST no Listing is verified'); } }, challenges: { issue: () => { throw new Error('TEST no approval challenge'); } },
-      config: { demAmountEncoding: 'os-string', publicOrigin: 'https://portal.example.invalid', purchaseLimits: PURCHASE_LIMITS }, now, purposes: { APPROVE_PURCHASE: 'TEST-approve' }, stopped: isStopped,
+    // A paid purchase is approved through real challenges over the purchase's own Listing terms.
+    const approval = paid ? { verifier: { verify: async () => ({ transactable: true, payee: support.payee, price: { ...support.price }, contentHash: listingPin(listing).contentHash, checks: [],
+      evidence: { chainMode: 'public-chain-read' } }) }, challenges: createPurchaseChallenges({ db, store, origin: PUBLIC_ORIGIN, purpose: APPROVE_PURPOSE, ttlMs: APPROVAL_TTL_MS, now }) }
+      : { verifier: { verify: async () => { throw new Error('TEST no Listing is verified'); } }, challenges: { issue: () => { throw new Error('TEST no approval challenge'); } } };
+    const service = createPurchaseService({ db, ops, coordinates, store, accounts: { listWallets: () => [{ address: buyerKey.address }] }, chain, protocol, admission, ...approval,
+      config: { demAmountEncoding: 'os-string', publicOrigin: PUBLIC_ORIGIN, purchaseLimits: PURCHASE_LIMITS }, now, purposes: { APPROVE_PURCHASE: APPROVE_PURPOSE }, stopped: isStopped,
       feeCeilingOs: PAID_WRITE_FEE_CEILING_OS });
-    return { db, raw, service, protocol, internalProtocol };
+    return { db, raw, service, protocol, internalProtocol, coordinates };
   };
   let current = open();
   t.after(() => {
@@ -171,9 +318,13 @@ export async function delegatedBuyerWorld(t, { resolvers = 'both', operatorConte
   const support = purchaseSupport(listing);
   const purchase = ({ agreementContext } = {}) => {
     const jobId = jobOf(jobs++);
+    const transportBinding = (paidSide?.source ?? source.source).transportBinding;
     const terms = { buyer: { wallet: buyerKey.address }, seller: { claim: seller, payee: support.payee }, listing: listingPin(listing), price: { ...support.price },
-      rail: 'demos-native:DEM', domain: DOMAIN, protocol: { jobId, profile: OFFLINE_AGREEMENT_PROFILE, sellerAgent: endpoint, wireProfile: binding.profile,
-        sellerTransport: transport.declaration, transportBinding: source.source.transportBinding, ...(agreementContext ? { agreementContext } : {}) } };
+      rail: 'demos-native:DEM', domain: paid ? { ...DOMAIN, chainIdentity: chain.pinnedIdentity } : DOMAIN, ...(paid ? { network: DOMAIN.network } : {}),
+      protocol: { jobId, profile: OFFLINE_AGREEMENT_PROFILE, sellerAgent: endpoint, wireProfile: binding.profile, sellerTransport: transport.declaration, transportBinding,
+        ...(agreementContext ? { agreementContext } : {}), ...(paid ? PAID_TERMS : {}) } };
+    if (paid && [terms.network, terms.domain.network, transportBinding.network].some((network) => network !== chain.network)) throw new Error('TEST the paid terms name another network');
+    if (paid && [terms.domain.chainIdentity, transportBinding.chainIdentity].some((identity) => identity !== chain.pinnedIdentity)) throw new Error('TEST the paid terms name another chain');
     // The service also reads purchase and handoff expiry against the wall clock, which the host world's fixed clock does not follow.
     const later = (ms) => new Date(Math.max(Date.now(), now()) + ms).toISOString();
     const { operation } = current.raw.createIdempotent({ accountId: ACCOUNT_ID, kind: 'purchase', idempotencyKey: `TEST-${jobId}`, request: {}, status: 'agreement_pending', terms,
@@ -183,17 +334,35 @@ export async function delegatedBuyerWorld(t, { resolvers = 'both', operatorConte
     return { id: operation.id, jobId, token, call: (method, args = {}) => current.service[method]({ operationId: operation.id, token, ...args }) };
   };
   const stored = (id) => current.raw.get(ACCOUNT_ID, id);
+  const seedProtocol = (id, patch) => {
+    const row = stored(id);
+    current.raw.transition(id, row.status, row.status, { state: { protocol: { ...row.state.protocol, ...patch } }, event: 'TEST-seeded', data: {} });
+  };
+  const commandSends = (route) => tls.seen.requests.filter((request) => request.path === COMMANDS_PATH).map((request) => JSON.parse(request.body.toString('utf8')))
+    .map((body) => ({ route: body.body.route, requestId: body.requestId })).filter((sent) => route === undefined || sent.route === route);
+  // The buyer approves purchase `p` with its wallet's signature over a real challenge; the row must then wait for the wallet's payment.
+  const handOff = async (p) => {
+    const request = { operationId: p.id, token: p.token };
+    const challenge = await current.service.issueApprovalChallenge({ ...request, address: buyerKey.address });
+    const handoff = await current.service.approve({ ...request, challengeId: challenge.challengeId, signature: buyerKey.signWallet(challenge.message) });
+    if (!handoff.payload) throw new Error(`TEST the approval was refused: ${handoff.refused ?? handoff.operation?.status}`);
+    if (stored(p.id).status !== 'payment_handoff') throw new Error(`TEST the approval left the purchase ${stored(p.id).status}`);
+    return handoff;
+  };
   return {
     get service() { return current.service; },
     get protocol() { return current.protocol; },
     get internalProtocol() { return current.internalProtocol; },
-    purchase, stored, host, now, address: buyerKey.address,
+    purchase, stored, host, now, address: buyerKey.address, seedProtocol, commandSends,
+    // How often the armed binding edit fired, and the number of seller commands sent when it last fired (paid worlds only).
+    get bindingEditFired() { return paidSide?.edits.fired; },
+    get bindingEditAt() { return paidSide?.edits.at; },
+    ...(paid ? { native, handOff, anchorCalls: paidSide.anchorCalls, deliveryCalls: paidSide.deliveryCalls, editBindingAfterAnchor: paidSide.editBindingAfterAnchor,
+      coordinates: (id) => current.coordinates.get(id),
+      // The buyer's wallet makes the handoff's transfer on the node and returns its hash, which the purchase learns only when it is reported.
+      buyerPays: (p) => { const { from, target, amountOs } = current.coordinates.get(p.id); return native.node.pay({ from, to: target, amountOs }); } } : {}),
     records: (id) => Object.entries(stored(id).state.protocol.sellerRequests ?? {}).filter(([key]) => key.startsWith('session:')),
     storeCalls: () => ({ ...calls }),
-    seedProtocol: (id, patch) => {
-      const row = stored(id);
-      current.raw.transition(id, row.status, row.status, { state: { protocol: { ...row.state.protocol, ...patch } }, event: 'TEST-seeded', data: {} });
-    },
     sent: (path) => tls.seen.requests.filter((request) => request.path === path),
     signatures: () => signed,
     signerCalls: () => signerCalls,
