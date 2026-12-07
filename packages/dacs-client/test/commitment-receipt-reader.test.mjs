@@ -7,7 +7,7 @@ import { canonicalize, decodeDemosAnchorReceiptProof } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_PATHS as PATHS } from '@kynesyslabs/dacs/wire';
 import { world, purchase, PUBLIC_ENDPOINT, JOB } from './helpers/wire-client-fixture.mjs';
 import { committedPurchase } from './helpers/wire-committed-purchase.mjs';
-import { anchoredTuple, BUYER, COMMITMENT_ADDRESS, FIRST_OBSERVATION_MS, INACTIVE_DOMAIN, LISTING, offeredCommitmentNode, PINS, retainedPurchase, SELLER, signedCreate, signedRecord } from './helpers/offered-commitment-node.mjs';
+import { BUYER, COMMITMENT_ADDRESS, FIRST_OBSERVATION_MS, INACTIVE_DOMAIN, LISTING, offeredCommitmentNode, PINS, retainedPurchase, SELLER, signedCreate, signedRecord } from './helpers/offered-commitment-node.mjs';
 
 const { createBuyerChainReadback } = await import('../src/dacs/buyer-chain-readback.mjs');
 const { createCommitmentReceiptReader } = await import('../src/dacs/commitment-receipt-reader.mjs');

@@ -89,7 +89,8 @@ test('readCommitment with malformed local now refuses before resume; a permanent
   const node = await offeredCommitmentNode();
   const seller = party(2);
   const made = await committedPurchase({ jobId: JOB, publicEndpoint: PUBLIC_ENDPOINT });
-  const { signature: _signature, ...unsigned } = { ...made.anchored.record, agreementHash: 'd'.repeat(64) };
+  const unsigned = { ...made.anchored.record, agreementHash: 'd'.repeat(64) };
+  delete unsigned.signature;
   // The seller signed a record that binds another Agreement: an authenticated contradiction of this purchase.
   const contradicting = { ...unsigned, signature: { algorithm: 'ed25519', signer: seller.claim, value: seller.sign(Buffer.from(`dacs-finality-commitment:v1:${contentHash(unsigned)}`, 'utf8')).toString('base64url') } };
   for (const now of [Number.NaN, -1, 1.5, '1793102400000']) await t.test(`a local clock of ${String(now)}`, async () => {
