@@ -308,10 +308,19 @@ test('with listingVerifier or service missing, supportsMode is false and prepare
 
 test('a session is dropped at lookup for each of terminal purchase, abandoned purchase, changed binding, changed endpoint and changed pin, each paired with an active control that reuses it with no second GET; removing any one branch changes the discovery count and fails; only state written by current code is used', async (t) => {
   // Changed binding: a Start under another actor connection is refused by the admission check before any lookup or read.
-  const binding = await startedOnce(t);
-  binding.w.local.connectionId = 'TEST-other-connection';
-  await assert.rejects(binding.start(), refused('profile_not_admitted'));
-  assert.equal(binding.p.discovery.reads.length, 1, 'changed binding');
+  const refusedStart = await startedOnce(t);
+  refusedStart.w.local.connectionId = 'TEST-other-connection';
+  await assert.rejects(refusedStart.start(), refused('profile_not_admitted'));
+  assert.equal(refusedStart.p.discovery.reads.length, 1, 'a Start refused at admission reads nothing');
+  // The connection changes after the admission check, at the session lookup itself: the session is dropped and discovery is read again.
+  // The lookup's own clock read is where the connection changes.
+  const binding = await startedOnce(t), time = binding.w.state.time;
+  Object.defineProperty(binding.w.state, 'time', { configurable: true, get() {
+    if (new Error().stack.includes('retainedSession')) binding.w.local.connectionId = 'TEST-other-connection';
+    return time;
+  } });
+  await binding.start().catch(() => {});
+  assert.equal(binding.p.discovery.reads.length, 2, 'changed binding');
   // Changed endpoint: the retained Listing names another endpoint.
   const endpoint = await startedOnce(t), listing = endpoint.p.get().state.protocol.listing;
   moveOn(endpoint, { listing: { ...listing, seller: { ...listing.seller, publicEndpoint: 'https://seller2.example.test' } } });
@@ -323,11 +332,14 @@ test('a session is dropped at lookup for each of terminal purchase, abandoned pu
   setTerms(pin, { ...terms, listing: { ...terms.listing, contentHash: 'f'.repeat(64) } });
   await pin.start().catch(() => {});
   assert.equal(pin.p.discovery.reads.length, 2, 'changed pin');
-  // Terminal and abandoned purchases: Start refuses them before any lookup, so no session of theirs is read or reused.
-  const terminal = await startedOnce(t), row = terminal.p.get();
-  terminal.p.ops.transition(row.id, row.status, 'cancelled', { state: row.state, event: 'TEST-cancelled', data: {} });
-  await assert.rejects(terminal.start(), refused('invalid_state'));
-  assert.equal(terminal.p.discovery.reads.length, 1, 'terminal');
+  // Terminal and abandoned purchases: a Start that read the purchase before it ended still reaches the lookup, which drops the ended
+  // purchase's session, so the session is not reused.
+  for (const [label, status] of [['terminal', 'settled_verified'], ['abandoned', 'cancelled']]) {
+    const ended = await startedOnce(t), stale = ended.p.get();
+    ended.p.ops.transition(stale.id, stale.status, status, { state: stale.state, event: 'TEST-ended', data: {} });
+    await ended.start(stale).catch(() => {});
+    assert.equal(ended.p.discovery.reads.length, 2, label);
+  }
   // The active control: the same purchase, unchanged, reuses its session with no second GET.
   const control = await startedOnce(t);
   await control.start();

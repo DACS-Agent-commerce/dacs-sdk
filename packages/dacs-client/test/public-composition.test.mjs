@@ -49,6 +49,22 @@ test('a Listing whose seller endpoint is not a public origin refuses prepare and
   assert.deepEqual(world.tableCounts(), before);
 });
 
+test('a new purchase\'s Start reads the seller\'s discovery once, before any wallet message, and a seller that is not ready refuses it with no message', async (t) => {
+  admitted(t);
+  const ready = await compositionWorld(t);
+  const { operation } = await ready.prepare();
+  assert.equal(ready.counters.sellerLookups, 0, 'prepare reads no discovery');
+  const { delegation } = await ready.service.agreementIdentity({ operationId: operation.id, token: ready.ops.handoffTokenFor(operation.id), address: ready.wallet.address });
+  assert.ok(delegation.message, 'a ready seller yields the delegation message');
+  assert.equal(ready.counters.sellerLookups, 1);
+  const notReady = await compositionWorld(t, { ready: () => false });
+  const { operation: held } = await notReady.prepare();
+  await assert.rejects(notReady.service.agreementIdentity({ operationId: held.id, token: notReady.ops.handoffTokenFor(held.id), address: notReady.wallet.address }),
+    (error) => [error, error?.cause].some((value) => value?.code === 'seller_not_ready'));
+  assert.equal(notReady.counters.sellerLookups, 1);
+  assert.equal(notReady.ops.get(ACCOUNT_ID, held.id).state.protocol.delegationMessage, undefined, 'no wallet message was saved');
+});
+
 test('agreementPlan with no running flight (runningPlan resolves null) starts exactly one plan', async (t) => {
   admitted(t);
   const world = await compositionWorld(t);

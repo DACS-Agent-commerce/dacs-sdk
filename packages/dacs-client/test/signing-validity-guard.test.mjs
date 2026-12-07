@@ -218,11 +218,12 @@ test('precommit context challenge, context, proposal, commitment, commitment sig
   await routeFlow(t, async (seller, s) => {
     s.w.state.discoveryAge = SHORT_LIVED_AGE;
     for (const path of NEW_PURCHASE_ROUTES) {
-      const before = routeCounts(s), rowsBefore = JSON.stringify(s.p.get().state.protocol.sellerRequests ?? null);
+      const before = routeCounts(s), rowsBefore = JSON.stringify(s.p.get().state.protocol.sellerRequests ?? null), historyBefore = JSON.stringify(await s.w.requests.records());
       await seller.request(path, bodyFor(path));
       const after = routeCounts(s);
       outcomes.push({ path, selected: { keyCalls: after.keyCalls - before.keyCalls, posts: after.posts - before.posts, freshListingRead: after.listingReads > before.listingReads },
-        rowsUnchanged: path === PATHS.state ? JSON.stringify(s.p.get().state.protocol.sellerRequests ?? null) === rowsBefore : undefined });
+        rowsUnchanged: path === PATHS.state ? JSON.stringify(s.p.get().state.protocol.sellerRequests ?? null) === rowsBefore : undefined,
+        historyUnchanged: path === PATHS.state ? JSON.stringify(await s.w.requests.records()) === historyBefore : undefined });
     }
     assert.equal(s.p.discovery.reads.length, 1, 'all six routes used the one discovery session');
     for (const path of NEW_PURCHASE_ROUTES) {
@@ -242,6 +243,7 @@ test('precommit context challenge, context, proposal, commitment, commitment sig
     assert.deepEqual(outcomes.find((entry) => entry.path === path && entry.expired).expired, { refusedPass: { keyCalls: 0, posts: 0 }, refetches: 1, keyCalls: 1, posts: 1 }, path);
   }
   assert.equal(outcomes.find((entry) => entry.path === PATHS.state && entry.selected).rowsUnchanged, true, 'the state read writes no request row');
+  assert.equal(outcomes.find((entry) => entry.path === PATHS.state && entry.selected).historyUnchanged, true, 'the state read adds no dispatch history');
 });
 
 test('after a clean restart with an empty proof-session Map, the first precommit request performs a new signed discovery GET and fresh Listing eligibility read; a newly returned `ready:false` document refuses an uncommitted effect route without continuation before signing or POST, even when the old process had a ready proof', async (t) => {

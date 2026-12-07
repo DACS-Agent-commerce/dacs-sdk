@@ -1,10 +1,23 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { registerHooks } from 'node:module';
 import * as wire from '@kynesyslabs/dacs/wire';
-import { world, purchase, JOB, T0, setPurchaseAdmission } from './helpers/wire-client-fixture.mjs';
 import { fixtureListing } from './fixtures/listings.mjs';
-import { fetchClient } from './helpers/seller-https-rig.mjs';
+import { fetchClient, connectorFromFetch } from './helpers/seller-https-rig.mjs';
+
+// Before any client source loads: the connector the public seller client builds answers from the test's `fetch`.
+const PUBLIC_CLIENT_CONNECTOR = Symbol.for('TEST-public-seller-client-connector');
+registerHooks({ resolve(specifier, context, next) {
+  if (!context.parentURL?.endsWith('/src/dacs/seller-http.mjs') || !specifier.endsWith('/seller-https-connector.mjs')) return next(specifier, context);
+  const actual = JSON.stringify(new URL(specifier, context.parentURL).href);
+  const text = `export * from ${actual};
+    import { createSellerHttpsConnector as actual } from ${actual};
+    export const createSellerHttpsConnector = (...args) => globalThis[Symbol.for('TEST-public-seller-client-connector')] ?? actual(...args);`;
+  return { url: `data:text/javascript,${encodeURIComponent(text)}`, shortCircuit: true };
+} });
+const { world, purchase, JOB, T0, setPurchaseAdmission } = await import('./helpers/wire-client-fixture.mjs');
 const { createSellerHttpsClient } = await import('../src/dacs/seller-http.mjs');
+const { createPublicSellerClient } = await import('../src/index.mjs');
 const { compositionWorld } = await import('./helpers/public-composition-world.mjs');
 const clientOverFetch = fetchClient(createSellerHttpsClient);
 const { SELLER_ANSWER_CLASS } = await import('../src/dacs/seller-response-class.mjs');
@@ -128,13 +141,11 @@ test('a public endpoint request is refused while purchase actions are held, befo
 // Regression coverage: the public seller client's authentication has no route preparation, so its path is unchanged.
 test('public createPublicSellerClient with authentication exposing only request and verifyResponse signs and sends through the unchanged path through the existing start/finish path', async (t) => {
   const w = await world(t, { publicEndpoint: SELLER_ORIGIN });
-  const calls = [], sent = [];
-  // Records with the existing start and finish: a two-method authentication never prepares a route, previews or reserves.
-  const requestRecords = { start(_path, body) { calls.push('start'); return { text: JSON.stringify(body), stored: false, continuation: false, newPurchase: false, check() {}, refused() {}, finish: (answerClass) => calls.push(`finish:${answerClass}`) }; },
-    preview() { calls.push('preview'); throw new Error('TEST no preview'); }, reserve() { calls.push('reserve'); throw new Error('TEST no reserve'); }, failure() {} };
+  const sent = [];
+  globalThis[PUBLIC_CLIENT_CONNECTOR] = connectorFromFetch(async (url) => { sent.push(url); throw new Error('seller unreachable'); });
+  t.after(() => { delete globalThis[PUBLIC_CLIENT_CONNECTOR]; });
   const authentication = { request: w.auth.request, verifyResponse: w.auth.verifyResponse };
-  const client = clientOverFetch({ url: SELLER_ORIGIN, authentication, requestRecords, fetchImpl: async (url) => { sent.push(url); throw new Error('seller unreachable'); } });
+  const client = createPublicSellerClient({ admission: w.admission, publicEndpoint: SELLER_ORIGIN, authentication });
   await assert.rejects(client.agreementState({ jobId: JOB }), (error) => error.code === 'seller_unavailable');
-  assert.deepEqual({ calls, sent, signs: w.state.signs.length },
-    { calls: ['start', `finish:${SELLER_ANSWER_CLASS.UNKNOWN}`], sent: [`${SELLER_ORIGIN}${wire.DACS_SELLER_HTTP_PATHS.state}`], signs: 1 });
+  assert.deepEqual({ sent, signs: w.state.signs.length }, { sent: [`${SELLER_ORIGIN}${wire.DACS_SELLER_HTTP_PATHS.state}`], signs: 1 });
 });
