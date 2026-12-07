@@ -91,6 +91,7 @@ export const WEIGHTS = {
     "cli-doctor-running.test.mjs": 1.1,
     "cli-doctor.test.mjs": 35.5,
     "cli-init.test.mjs": 4.1,
+    "cli-listing-publish-operator-stop.test.mjs": 39,
     "cli-listing-publish-stages.test.mjs": 11.9,
     "cli-listing-publish.test.mjs": 4.9,
     "cli-main.test.mjs": 1.6,

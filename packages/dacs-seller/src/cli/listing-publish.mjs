@@ -27,9 +27,9 @@ import { postDirectoryHint } from './directory-hint.mjs';
 import { readConfigBytes, readStoredIdentity } from './init.mjs';
 import { retainedCreateAction } from './listing-create-history.mjs';
 import { createListingHistoryScanner, scanListingHistory } from './listing-history-scan.mjs';
-import { LISTING_COMMAND_STOPPED, openListingPublication, publicationRunning } from './listing-publish-effects.mjs';
+import { LISTING_COMMAND_STOPPED, earlyPublicationRunning, openListingPublication } from './listing-publish-effects.mjs';
 import { LISTING_HISTORY_SCAN_LIMIT, listingRefusal, publishListingStage, readListingPublication, syncListingStages } from './listing-publication-record.mjs';
-import { readRetainedListingPins, sellerNodeConnection } from './seller-composition.mjs';
+import { assertRetainedKitSignaturesReusable, readRetainedListingPins, sellerNodeConnection } from './seller-composition.mjs';
 
 const PUBLISHED_STAGE = 5;
 // A new Listing's validity starts this long before its presentation and lasts NEW_LISTING_VALIDITY_MS.
@@ -117,7 +117,7 @@ function assertSameAttempt([intent], config, claim) {
 async function publishIntent({ dataDirectory, config, claim }, terms, version) {
   const { listingId } = config.listing, presentedAt = Date.now(), notBefore = presentedAt - NOT_BEFORE_LEAD_MS;
   const { bundle, bundleHash, message } = buildUnsignedIdentityBundle({ address: addressForClaim(claim), presentedAt, sessionSeed: `dacs-seller-listing:${listingId}:${version}` });
-  publicationRunning();
+  earlyPublicationRunning(dataDirectory);
   await publishListingStage(dataDirectory, listingId, 1, { listingVersion: version, terms, presentedAt, notBefore, notAfter: notBefore + NEW_LISTING_VALIDITY_MS,
     unsignedIdentityBundle: bundle, bundleHash, message });
 }
@@ -145,15 +145,17 @@ async function readBackRetained({ reader }, { listing, logicalAddress, history }
 }
 
 // Follows the retained CREATE history of `listing` to an authenticated readback: one explicit send when the history allows it,
-// then the history again decides. Resolves the readback; throws listing_publication_unresolved or listing_publication_held.
+// then the history again decides. Resolves the readback; throws listing_publication_unresolved or listing_publication_held. A
+// CREATE the client held right after its signature, with nothing after that held pass, is sent through the client's signed-held
+// grant; any other history holding a held signature stays held with detail `outcome_unknown`.
 async function settleRetainedCreate(run, effects, { listing, logicalAddress, history }) {
   const choice = retainedCreateAction(history);
   if (choice.code !== undefined) throw listingRefusal(choice.code, { detail: choice.detail });
   if (choice.action === 'readback') return readBackRetained(run, { listing, logicalAddress, history });
   let sendFailure = null;
   try {
-    publicationRunning();
-    await effects.dispatchRetained(history);
+    earlyPublicationRunning(run.dataDirectory);
+    await (choice.signedHeld === true ? effects.dispatchRetained(history, { signedHeldListingCreate: true }) : effects.dispatchRetained(history));
   } catch (error) { sendFailure = error; }
   const after = await effects.readCreateHistory(logicalAddress);
   if (after.signed !== null && retainedCreateAction(after).action === 'readback') return readBackRetained(run, { listing, logicalAddress, history: after });
@@ -162,13 +164,16 @@ async function settleRetainedCreate(run, effects, { listing, logicalAddress, his
 }
 
 // Signs and publishes what stages 2 to 4 still miss, then sends the CREATE or follows its retained history, and resolves the
-// stage-5 fields after an authenticated finalized readback.
+// stage-5 fields after an authenticated finalized readback. A presentation or Listing signature the kit held back after it was
+// made is reused only while no Listing CREATE is retained; otherwise the run ends held before anything is signed or sent
+// (assertRetainedKitSignaturesReusable).
 async function publishStoredStages(run, effects) {
   const { dataDirectory, config } = run, { listingId } = config.listing;
   const stage = async (number) => (await readListingPublication(dataDirectory, listingId)).find((record) => record.stage === number);
   const intent = await stage(1);
+  await assertRetainedKitSignaturesReusable({ dataDirectory, stages: await readListingPublication(dataDirectory, listingId), readCreateHistory: effects.readCreateHistory });
   if ((await stage(3)) === undefined) {
-    publicationRunning();
+    earlyPublicationRunning(dataDirectory);
     const presentationSignature = await effects.signPresentation(intent);
     const identityBundle = attachIdentityPresentation({ bundle: intent.unsignedIdentityBundle, bundleHash: intent.bundleHash }, presentationSignature);
     const draft = buildListingDraft({ ...intent.terms, identityBundle, listingVersion: intent.listingVersion, notBefore: intent.notBefore, notAfter: intent.notAfter });
@@ -184,7 +189,7 @@ async function publishStoredStages(run, effects) {
       return { listing, logicalAddress, readback };
     }
   }
-  publicationRunning();
+  earlyPublicationRunning(dataDirectory);
   let published;
   try { published = await effects.publisher(draft); } catch (error) {
     // The core reports a refused CREATE as an indeterminate publication; once the command was asked to stop, the stop is the cause.
@@ -261,8 +266,10 @@ async function reportDirectoryHint(stdout, { directoryOrigin, listing }, claim, 
  * `{"directoryHint":"already-registered"}`, `{"code":"directory_hint_failed","cause":...}` or, if the guard was turned off
  * meanwhile, `{"code":"kit_operation_guard_off","entry":"postDirectoryHint"}`; none of them changes the command's result.
  * It reads and checks seller.json before it takes the seller state lock, and holds the lock until the passive reader has closed;
- * a reader that fails to close keeps the lock until this process exits. SIGINT and SIGTERM ask it to stop while it runs: no stage file or dispatch record is removed, and what was
- * not yet signed or sent is not. `identity` supplies `validateMnemonic` and `deriveWalletIdentity`; `authorize({ approvalHash,
+ * a reader that fails to close keeps the lock until this process exits. SIGINT and SIGTERM ask it to stop while it runs: no stage
+ * file or dispatch record is removed, what was not yet signed or sent is not, and no operation suspension is recorded, so a
+ * rerun in a new process continues from the stored stages; a KILL entry is recorded as the operation's suspension. `identity`
+ * supplies `validateMnemonic` and `deriveWalletIdentity`; `authorize({ approvalHash,
  * request })` answers the CREATE approval (without it the operator is asked on the TTY). Only a branch that signs or sends loads
  * the rail and deployment evidence: from `readPackagedListingEvidence({ signal })`, or the explicit `railAuthority` and
  * `readDeploymentEvidence`. `fetchImpl` is the node connection's fetch; `historyScanner` replaces the keyless history scanner.
@@ -271,7 +278,7 @@ async function reportDirectoryHint(stdout, { directoryOrigin, listing }, claim, 
  * listing_already_published, listing_terms_differ_from_attempt, listing_pin_capacity, listing_evidence_unavailable,
  * listing_evidence_invalid, deployment_unqualified, listing_publication_unconfirmed{detail}, listing_publication_unresolved
  * (detail history-unavailable, broadcast-not-accepted, confirmation-unknown or confirmation-not-usable),
- * listing_publication_held{cause}, seller_stopped,
+ * listing_publication_held{cause, outcome_unknown or retained-signature}, seller_stopped,
  * listing_durability_failed and eb_history_unavailable.
  */
 export async function runListingPublish({ dataDirectory, stdout, identity, authorize, railAuthority, readDeploymentEvidence, readPackagedListingEvidence = null,
