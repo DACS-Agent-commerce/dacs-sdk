@@ -469,7 +469,7 @@ export function createEffectBoundary({ binding, currentLocal, stopped, feeCeilin
         gate(frame, checked);
         check();
       } catch (cause) {
-        refused.cause = cause;
+        refused.hit = true; refused.cause = cause;
         throw cause;
       }
       return effect();
@@ -544,7 +544,7 @@ export function createEffectBoundary({ binding, currentLocal, stopped, feeCeilin
         result = await send(bytes, finalCheck(frame, read, feeView(operation, confirmedDebitOs), refused));
       } catch (cause) {
         // Withheld when this boundary's last check refused, or when the host's admission in a gate further down refused before its transport was invoked.
-        if (refused.cause === undefined && !wasNotSent(cause)) await recordUnknown(cause);
+        if (!refused.hit && !wasNotSent(cause)) await recordUnknown(cause);
         else await persist({ ...operation, passId, state: `${stage}-withheld`, cause: failureCode(refused.cause ?? notSentRefusal(cause)) }).catch(() => {});
         throw cause;
       }
