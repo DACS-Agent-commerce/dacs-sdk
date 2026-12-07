@@ -185,7 +185,7 @@ test('the buyer refuses a foreign or changed command answer before transcript re
       ['a missing request member', derivedAs((h) => encode({ ...decode(h), request: without(decode(h).request, 'generation') })), 'seller_command_answer_invalid'],
       ['two request members joined into one name', derivedAs((h) => encode({ ...decode(h), request: { ...without(without(decode(h).request, 'generation'), 'jobId'), 'generation,jobId': 1 } })), 'seller_command_answer_invalid'],
       ['two envelope members joined into one name', derivedAs((h) => encode({ ...decode(h), envelope: { 'delegation,payload': 1, signature: decode(h).envelope.signature } })), 'seller_command_answer_invalid'],
-      ['two header members joined into one name', derivedAs((h) => encode({ 'envelope,request': 1 })), 'seller_command_answer_invalid'],
+      ['two header members joined into one name', derivedAs(() => encode({ 'envelope,request': 1 })), 'seller_command_answer_invalid'],
       ['no peer header', (answer) => ({ ...answer, headers: without(answer.headers, PEER) }), 'seller_command_answer_invalid'],
     ];
     for (const [leg, change, code] of cases) await refuses(x, call(change), code, leg);
