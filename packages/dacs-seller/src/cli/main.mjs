@@ -2,11 +2,10 @@ import { lstat, realpath } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, normalize } from 'node:path';
 import { sellerDiagnostic } from '../seller-diagnostics.mjs';
 import { SellerConfigError } from './config-error.mjs';
+import { filesystemCause } from './report-limits.mjs';
 
 const EXIT_OK = 0, EXIT_REFUSED = 1, EXIT_USAGE = 2;
 const MAX_REPORTED_FIELD_LENGTH = 128;
-// Filesystem causes worth naming to the operator; anything else is reported generically.
-const REPORTED_FILESYSTEM_CODES = ['ENOENT', 'ENOTDIR', 'EACCES', 'EPERM', 'ELOOP', 'ENAMETOOLONG', 'EIO'];
 // Refusals whose filesystem cause is reported beside their code.
 const FILESYSTEM_REFUSAL_CODES = ['seller_data_directory_unavailable', 'init_durability_failed', 'listing_durability_failed'];
 
@@ -20,6 +19,12 @@ async function runInitCommand(input) {
 async function runDoctorCommand(input) {
   const { doctorExitCode, runDoctor } = await import('./doctor.mjs');
   return doctorExitCode((await runDoctor(input)).passed);
+}
+
+// `status` prints its own report, read-only; its modules load only when it runs.
+async function runStatusCommand(input) {
+  const { runStatus } = await import('./status.mjs');
+  return runStatus(input);
 }
 
 // `listing publish` with the package's own rail and deployment evidence loader. Its modules, which build the seller wallet, load
@@ -41,7 +46,8 @@ async function runStartCommand(input) {
 const COMMANDS = Object.freeze({ init: Object.freeze({ run: runInitCommand, effect: false }),
   doctor: Object.freeze({ run: runDoctorCommand, effect: false }),
   'listing publish': Object.freeze({ run: runPackagedListingPublish, effect: true }),
-  start: Object.freeze({ run: runStartCommand, effect: true }) });
+  start: Object.freeze({ run: runStartCommand, effect: true }),
+  status: Object.freeze({ run: runStatusCommand, effect: false }) });
 const MAX_COMMAND_WORDS = 2;
 // The option only doctor takes.
 const RUNNING_OPTION = '--running', RUNNING_COMMAND = 'doctor';
@@ -52,7 +58,8 @@ const USAGE = 'Usage: dacs-seller <command> --data-dir <absolute canonical path>
   + '  doctor           check the setup without signing or writing, print each check, and exit 1 if one fails;\n'
   + '                   --running also checks the certificate and signed discovery the public origin serves\n'
   + '  listing publish  publish the Listing seller.json describes, or resume or confirm it, and report it\n'
-  + '  start            run the seller from seller.json until SIGTERM or SIGINT\n';
+  + '  start            run the seller from seller.json until SIGTERM or SIGINT\n'
+  + '  status           print the seller\'s state, read-only\n';
 const usageError = message => Object.assign(new TypeError(message), { code: 'cli_usage' });
 
 async function canonicalDirectory(value) {
@@ -118,8 +125,7 @@ export async function parseCliArguments(argv) {
 function refusalReport(error) {
   if (error instanceof SellerConfigError) return { code: error.code, field: error.field.slice(0, MAX_REPORTED_FIELD_LENGTH) };
   if (FILESYSTEM_REFUSAL_CODES.includes(error.code)) {
-    const reason = REPORTED_FILESYSTEM_CODES.includes(error.cause?.code) ? error.cause.code : 'filesystem-error';
-    return { code: error.code, reason };
+    return { code: error.code, reason: filesystemCause(error.cause) };
   }
   return sellerDiagnostic(error.code, { detail: error.detail ?? error.details, capability: error.capability });
 }
