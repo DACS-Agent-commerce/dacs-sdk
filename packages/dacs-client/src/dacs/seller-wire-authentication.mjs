@@ -34,8 +34,9 @@ const resumeForbidden = () => new OperationError('keyless_explicit_resume_forbid
  * Rejects with wire errors, profile_not_admitted or the host stop's refusal (writes_stopped, stop_check_failed, stop_check_invalid); malformed configuration throws TypeError, and a missing delegation throws OperationError(seller_delegation_unavailable). No transport is invoked.
  * `request` takes optional `{ signal, checkDeadline }` guards for one absolute deadline: once it aborts, the session signer is not called and a late signature is dropped.
  * On a keyless effect boundary (one from `createKeylessEffectBoundary`) the wire also needs `approvalRef` `{ purchaseId, rev }`, the retained signed delegation's
- * revision, and `admission.binding` must be the binding object that boundary was built with: without them it throws OperationError(approval_missing) or
- * TypeError(admission_required). Every request then carries `approvalRef` and `needsApproval` (true when it is signed with commitment evidence), `sessionSigner`
+ * revision, and `admission.binding` must be a binding from a keyless factory: without them it throws OperationError(approval_missing) or
+ * TypeError(admission_required). Construction checks only that the binding is keyless-branded; a keyless binding that does not match the boundary
+ * builds the wire and is refused when a request is made, with tp1_binding_required, before anything is signed. Every request then carries `approvalRef` and `needsApproval` (true when it is signed with commitment evidence), `sessionSigner`
  * must come from the boundary's guarded registry, read routes are refused too once the delegation expired, and no explicit resume is signed
  * (`assertResumeAllowed` and `resumeProof` refuse with OperationError(keyless_explicit_resume_forbidden)).
  */
