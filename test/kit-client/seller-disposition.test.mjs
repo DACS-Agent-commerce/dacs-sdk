@@ -118,8 +118,26 @@ function checkpointOf({ artifactKind, logicalAddress }, { jobId, buyerClaim, sel
 }
 const byRole = (entries) => [...entries].sort((a, b) => String(a.role).localeCompare(String(b.role)));
 
-// The lines of the ledger text `text` that ask for a native transfer or name the payment `paymentHash`.
-const paymentLines = (text, paymentHash) => text.split('\n').filter(Boolean).filter((line) => line.includes(paymentHash) || line.includes('native DEM transfer'));
+// Whether `value`, at any depth, is a native transaction (`type: 'native'`) or a request with the native transfer's action text.
+const isNativeTransfer = (value) => value !== null && typeof value === 'object'
+  && (value.type === 'native' || value.action === 'native DEM transfer' || Object.values(value).some(isNativeTransfer));
+
+// The lines of the ledger text `text` that name the payment `paymentHash` or whose stored request is a native transfer.
+function paymentLines(text, paymentHash) {
+  return text.split('\n').filter(Boolean).filter((line) => line.includes(paymentHash)
+    || isNativeTransfer(JSON.parse(JSON.parse(line).requestBytes ?? 'null')));
+}
+
+// Asserts `paymentLines` finds a line added to `ledger` that names the payment, that carries the transfer's action text, or whose
+// request is a native transaction with neither, at the top of the request or nested.
+function assertPaymentLinesFindInserted(ledger, paymentHash) {
+  const first = JSON.parse(ledger.split('\n')[0]);
+  for (const request of [{ content: { action: 'native DEM transfer' } }, { content: { txHash: paymentHash } }, { content: { type: 'native', amount: 1 } },
+    { transaction: { content: { type: 'native' } } }]) {
+    const inserted = JSON.stringify({ ...first, requestBytes: JSON.stringify(request) });
+    assert.equal(paymentLines(`${ledger}${inserted}\n`, paymentHash).length, 1, JSON.stringify(request));
+  }
+}
 
 // Every entry the fixture node signs for `participantClaim` in the installed seller's Listing, read over HTTPS and verified with the
 // install's own trust pin at the block the node signs at.
@@ -364,8 +382,7 @@ test('Policy mode: same-process passive reconciliation changes no payment, CREAT
   // No ledger line asks for a native transfer or names the buyer's payment; the check finds an inserted one.
   const ledger = readFileSync(ledgerPath, 'utf8');
   assert.deepEqual(paymentLines(ledger, drive.paymentHash), []);
-  const inserted = JSON.stringify({ ...JSON.parse(ledger.split('\n')[0]), requestBytes: canonicalize({ content: { action: 'native DEM transfer', txHash: drive.paymentHash } }) });
-  assert.equal(paymentLines(`${ledger}${inserted}\n`, drive.paymentHash).length, 1);
+  assertPaymentLinesFindInserted(ledger, drive.paymentHash);
 });
 
 test('Policy mode: a passive answer that is not the authenticated signed rejection stays indeterminate and never settles', { timeout: INSTALLED_TEST_TIMEOUT_MS }, async () => {
@@ -580,8 +597,7 @@ test('Policy mode: resumed public statuses and private ledger disclose no seller
   // No ledger line asks for a native transfer or names the buyer's payment; the check finds an inserted one.
   const ledger = readFileSync(ledgerPath, 'utf8');
   assert.deepEqual(paymentLines(ledger, crashTx.hash), []);
-  const inserted = JSON.stringify({ ...JSON.parse(ledger.split('\n')[0]), requestBytes: canonicalize({ content: { action: 'native DEM transfer', txHash: crashTx.hash } }) });
-  assert.equal(paymentLines(`${ledger}${inserted}\n`, crashTx.hash).length, 1);
+  assertPaymentLinesFindInserted(ledger, crashTx.hash);
 
   // Without the commitment's sign decision, or without that decision's confirmation link, its CREATE pairs with nothing.
   const commitment = createsSince(before, world.node.snapshot()).find((create) => create.artifactKind === 'FinalityCommitmentRecord'), rows = ledgerRows();
