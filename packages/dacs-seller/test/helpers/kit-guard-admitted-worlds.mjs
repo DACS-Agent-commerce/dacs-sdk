@@ -275,18 +275,26 @@ async function agreementGroup(context) {
 // The artifact anchor over helpers/anchor-isolated-fixture.mjs with its default wallet answer, which captures the request without
 // signing, and an issued runCreate; and the storage-write RPC signer over the fixture seller. For publish, `signs` counts signed
 // rows in the source journal and `sends` counts the wallet requests it captured; the unsigned anchor-journal row it leaves is
-// checked separately as `unsignedRows`.
-async function anchorGroup(context) {
+// checked separately as `unsignedRows`, and a publish that refuses after adding any anchor-journal row is reported as
+// `publish_left_journal_row` instead of its own refusal. `fixture` (optional) replaces the anchor fixture.
+async function anchorGroup(context, { fixture } = {}) {
   const { seller } = await import('./protocol-fixture.mjs');
-  const { anchorFixture } = await import('./anchor-isolated-fixture.mjs');
+  const anchorFixture = fixture ?? (await import('./anchor-isolated-fixture.mjs')).anchorFixture;
   const { testRunCreate } = await import('./agent-signing.mjs');
   const { storageWriteRpcSigner } = await import('../../src/devnet-demo/storage-write-recovery.mjs');
   let w = null;
   const unsignedRows = () => [...w.journal.rows.values()].filter((row) => row.stage === 'unsigned').length;
   const published = { get signs() { return w?.sourceJournal.rows.size ?? 0; }, get sends() { return w?.captured.length ?? 0; } };
   const publish = await target(context, published, { issued: true,
-    prepare: async () => { w = await anchorFixture(); w.controls.runCreate = testRunCreate().runCreate; return { anchor: w.open(), unsigned: unsignedRows() }; },
-    call: async ({ anchor, unsigned }) => ({ status: (await w.publish(anchor, ARTIFACT_JOB)).status, unsignedRows: unsignedRows() - unsigned, capturedRequests: w.captured.length }) });
+    prepare: async () => { w = await anchorFixture(); w.controls.runCreate = testRunCreate().runCreate; return { anchor: w.open(), unsigned: unsignedRows(), rows: w.journal.rows.size }; },
+    call: async ({ anchor, unsigned, rows }) => {
+      let result;
+      try { result = await w.publish(anchor, ARTIFACT_JOB); } catch (error) {
+        if (w.journal.rows.size !== rows) throw Object.assign(new Error('publish refused but left a row in the anchor journal'), { code: 'publish_left_journal_row' });
+        throw error;
+      }
+      return { status: result.status, unsignedRows: unsignedRows() - unsigned, capturedRequests: w.captured.length };
+    } });
   const signed = { signs: 0, sends: 0 };
   const rpcSigner = storageWriteRpcSigner({ claim: seller.claim, sign: (bytes) => { signed.signs++; return seller.signBytes(bytes); } }, seller.claim);
   const storageWriteRpcSignerEntry = await target(context, signed, { call: async () => ({ hexSignature: /^0x[0-9a-f]{128}$/.test(await rpcSigner('TEST exact RPC bytes')) }) });
