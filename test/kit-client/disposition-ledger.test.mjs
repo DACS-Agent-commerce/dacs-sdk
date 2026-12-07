@@ -113,12 +113,12 @@ async function assertReadBack(node, writes) {
 
 // The seller's sign-authorization line for `create` and its linked approved confirmation, with the request in the shape the seller
 // writes: its own action text and its `JSON.stringify` bytes, whose key order is not the canonical one. `kind` replaces the
-// request's artifact kind.
-function approvalLines(create, index, { kind = create.artifactKind } = {}) {
+// request's artifact kind and `action` its action text.
+function approvalLines(create, index, { kind = create.artifactKind, action = SELLER_CREATE_ACTION } = {}) {
   const reservationId = `00000000-0000-4000-8000-${String(index + 1).padStart(12, '0')}`;
   const storageAddress = deriveStorageAddress(create.from, logicalToStorageProgramName(create.logicalAddress), create.nonce);
   const requestBytes = JSON.stringify({ method: 'signTransaction', address: create.from, purpose: 'storage-create', content: { kind: 'TEST-seller-write',
-    action: SELLER_CREATE_ACTION, artifactKind: kind, jobId: 'TEST-job', wallet: create.from, logicalAddress: create.logicalAddress, storageAddress,
+    action, artifactKind: kind, jobId: 'TEST-job', wallet: create.from, logicalAddress: create.logicalAddress, storageAddress,
     nonce: create.nonce, debit: { totalOs: '4' } } });
   const approvalHash = sha256Hex(requestBytes);
   return [{ format: SIGN_FORMAT, reservationId, approvalHash, requestBytes, totalOs: '4', recordedAt: 100 + index },
@@ -278,6 +278,11 @@ test('deleting a sign line or its confirmation\'s reservation link fails the CRE
 
   const swapped = pairCreatesWithApprovals(sellerCreates, ledgerRows([...approvalLines(first, 0, { kind: second.artifactKind }), ...approvalLines(second, 1, { kind: first.artifactKind })]));
   assert.deepEqual([swapped.pairs.length, swapped.unpairedCreates.length, swapped.unpairedApprovals.length], [0, 2, 2], 'approvals naming the other CREATE\'s kind pair neither');
+
+  const otherAction = pairCreatesWithApprovals(sellerCreates, ledgerRows([...approvalLines(first, 0, { action: 'native DEM transfer' }), ...approvalLines(second, 1)]));
+  assert.deepEqual(otherAction.pairs.map(({ create }) => create.hash), [second.hash], 'an approval of another action pairs no CREATE even when its identity fields match');
+  assert.deepEqual(otherAction.unpairedCreates.map((create) => create.hash), [first.hash]);
+  assert.equal(otherAction.unpairedApprovals.length, 1, 'and it is left over as an unpaired approval');
 });
 
 test('dispositionCounts counts each source and only completed grants', async (t) => {
