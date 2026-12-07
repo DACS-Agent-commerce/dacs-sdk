@@ -340,6 +340,17 @@ test('a session is dropped at lookup for each of terminal purchase, abandoned pu
     await ended.start(stale).catch(() => {});
     assert.equal(ended.p.discovery.reads.length, 2, label);
   }
+  // Abandoned by absence: the purchase row is gone when the lookup runs.
+  const gone = await startedOnce(t), seen = gone.p.get();
+  gone.p.db.prepare('DELETE FROM operation_events WHERE operation_id = ?').run(seen.id);
+  gone.p.db.prepare('DELETE FROM operations WHERE id = ?').run(seen.id);
+  await gone.start(seen).catch(() => {});
+  assert.equal(gone.p.discovery.reads.length, 2, 'purchase row gone');
+  // Abandoned by commitment: the purchase committed after the Start read it, so it is no longer eligible for a new-purchase request.
+  const committed = await startedOnce(t), before = committed.p.get();
+  moveOn(committed, { commitment: { TEST: 'committed' } });
+  await committed.start(before).catch(() => {});
+  assert.equal(committed.p.discovery.reads.length, 2, 'purchase committed');
   // The active control: the same purchase, unchanged, reuses its session with no second GET.
   const control = await startedOnce(t);
   await control.start();
