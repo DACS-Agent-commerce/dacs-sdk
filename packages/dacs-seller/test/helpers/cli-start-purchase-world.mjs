@@ -241,8 +241,8 @@ async function buyerDriver(world, started) {
  *   test may replace it) gives the answer, a promise of one included;
  * - `ledger()` resolves `{ rows, lines }`: the approval ledger's policy rows (parsePolicyLedger) and its raw lines, parsed;
  * - `start({ beforeBuild, afterFactory })` starts a host over the data directory with the real factory at T0, the revocation
- *   stand-in applied (`beforeBuild` as standInFor takes it) and `afterFactory(result)` called on the factory's result before
- *   the host takes it. It resolves `{ host, walletSession, buyerAccess, approve, binding, buyer, close() }`: the host, the
+ *   stand-in applied (`beforeBuild` as standInFor takes it) and `afterFactory(result)` called and awaited on the factory's result
+ *   before the host takes it. It resolves `{ host, walletSession, buyerAccess, approve, binding, buyer, close() }`: the host, the
  *   factory's port and buyer access, the approval cell the port was given, the finalized seller transport binding, and the
  *   buyer driver. The host is closed after the test when `close()` was not called.
  * The test file registers installFactoryStandIns() before this module loads.
@@ -280,7 +280,7 @@ export async function purchaseWorld(t, { config: change = (config) => config } =
     let result = null;
     const host = await startSellerHost({ dataDirectory, buildCapabilities: async (lease) => {
       result = await build(lease);
-      afterFactory(result);
+      await afterFactory(result);
       return result;
     } });
     let closing = null;
