@@ -288,5 +288,13 @@ async function admittedGroup([name, client]) {
   } finally { for (const cleanup of cleanups.reverse()) await cleanup(); }
 }
 
-const CASES = { startWithHostileOptions, concurrentStarts, namedGuardInputs, guardValues, fixtureAdmits, artifactReadRecovery, effectEntries, admittedGroup };
+// The shipped constants alone: the client's two admission readers, which kit-guard-client-shipped.mjs linked before anything
+// else, and the kit's guard, with no seam and no fixture in the child.
+async function shippedConstants() {
+  const { KIT_OPERATION_GUARD, kitOperationAdmitted } = await import('../../src/kit-operation-guard.mjs');
+  const { shippedClientAdmission } = await import('./kit-guard-client-shipped.mjs');
+  return { client: shippedClientAdmission(), kit: { guard: KIT_OPERATION_GUARD, admitted: kitOperationAdmitted() } };
+}
+
+const CASES = { startWithHostileOptions, concurrentStarts, namedGuardInputs, guardValues, fixtureAdmits, artifactReadRecovery, effectEntries, admittedGroup, shippedConstants };
 process.stdout.write(JSON.stringify(await CASES[caseName](caseArguments)) + '\n');

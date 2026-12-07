@@ -735,7 +735,7 @@ test('the README adoption path runs from an empty directory with recorded fixtur
   assert.equal(output(['ps', '-o', 'uid=', '-p', String(sellerPid)]).trim(), String(seller.uid));
   const installedModule = (...segments) => pathToFileURL(realpathSync(join(APP, 'node_modules', '@kynesyslabs', ...segments))).href;
   assert.deepEqual(loader.transcript().moduleSubstitutions.filter((record) => record.pid === sellerPid).map((record) => record.url).sort(), [installedGuardUrl(APP),
-    installedModule('dacs-seller', 'src', 'devnet-demo', 'deployment-qualification.mjs'), installedModule('dacs-client', 'src', 'dacs', 'purchase-admission-state.mjs')].sort());
+    installedModule('dacs-seller', 'src', 'devnet-demo', 'deployment-qualification.mjs')].sort());
 
   // Stopped, the seller wrote its connections: each one admitted, to the fixture node.
   sudo('systemctl', 'stop', 'dacs-seller');

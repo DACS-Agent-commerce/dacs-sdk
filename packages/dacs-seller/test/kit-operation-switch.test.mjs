@@ -197,6 +197,10 @@ test('with the guard on, each seller inventory path proceeds under the approved 
   assert.deepEqual(SEPARATELY_PROBED_GUARD_ENTRIES, SEPARATELY_PROBED);
   for (const entry of SEPARATELY_PROBED_GUARD_ENTRIES) assert.ok(inventory.includes(entry), `${entry} is a guarded entry`);
 
+  // The groups that re-hold the client through its test seam cannot read the shipped readers after their fixtures load, so both
+  // shipped constants and the client's two real readers are read once here, in a child that has no seam.
+  assert.deepEqual(runProbe('shippedConstants', { guard: 'shipped' }), { client: SHIPPED_CLIENT, kit: { guard: 'testnet-tp1', admitted: true } },
+    'the shipped client and kit constants admit, through the real readers');
   for (const group of GROUPS) {
     const { entries } = ADMITTED_GROUPS[group];
     // The shipped child has no kit guard loader and no client admission preload: the shipped constants alone admit its calls.

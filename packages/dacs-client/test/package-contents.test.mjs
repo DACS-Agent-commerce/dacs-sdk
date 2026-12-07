@@ -4,7 +4,7 @@ import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } f
 import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
-import { installPackedPair } from './helpers/packed-install.mjs';
+import { copyWithAdmission, installPackedPair } from './helpers/packed-install.mjs';
 import { LOADING_MODULES, entryPointClosure, packageDir } from './helpers/entry-point-closure.mjs';
 import { validateFiles } from '../../../scripts/release-checks.mjs';
 
@@ -237,7 +237,8 @@ test('the packed client includes the incarnation module, ships no lease fixture,
 });
 
 test('paired packed artifacts with dacs-node supply the schema needed by every buyer factory, and dacs-node resolves to its packed archive', async t => {
-  const { app, run, nodeArchive } = installPackedPair(t);
+  // The held factories are those of the packed client re-held: a copy whose purchase hold constant is 'held'.
+  const { app, run, nodeArchive } = installPackedPair(t, { clientDir: copyWithAdmission(t, 'held') });
   await t.test('installed dacs-node is the candidate archive and exports the demos loader', () => {
     const listing = JSON.parse(run('npm', ['ls', '--json', '--all', '@kynesyslabs/dacs-node'], app));
     assert.equal(listing.dependencies['@kynesyslabs/dacs-node'].resolved, nodeArchive);

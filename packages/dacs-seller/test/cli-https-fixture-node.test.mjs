@@ -484,7 +484,6 @@ const START_CONFIRMATION_READS = ['getBlockByNumber', 'searchStoragePrograms', '
 const LOCK_FILE = 'seller-state.lock';
 const INSTALLED_SELLER = ['node_modules', '@kynesyslabs', 'dacs-seller'];
 const QUALIFICATION_MODULE = [...INSTALLED_SELLER, 'src', 'devnet-demo', 'deployment-qualification.mjs'];
-const PURCHASE_HOLD_MODULE = ['node_modules', '@kynesyslabs', 'dacs-client', 'src', 'dacs', 'purchase-admission-state.mjs'];
 const PACKAGED_RECORDS = [...INSTALLED_SELLER, 'vectors', 'testnet-records'];
 const RECORD_FILE_NAMES = { record: 'deployment-record.json', digest: 'deployment.sha256', key: 'deployer-public-key.json' };
 const installedUrl = (app, segments) => pathToFileURL(realpathSync(join(app, ...segments))).href;
@@ -558,11 +557,12 @@ test('installed `start` loads the test-only signed record and reaches the HTTPS 
   assert.deepEqual(await listenerGet(started.url, '/ready'), { status: 200, body: { ready: true, causes: [] } });
   assert.equal(node.chainWrites(), 0);
   assert.deepEqual(await started.stop(), { status: 0, signal: null });
-  // The start child ran exactly the guard, the record-pinned qualification module and the admitted purchase hold substituted, and
-  // connected only to the node's port, looking up nothing but its own listener's IP literal (the trap writes these as it exits).
+  // The start child ran exactly the guard and the record-pinned qualification module substituted (the shipped purchase hold already
+  // admits, so its source is served as it is), and connected only to the node's port, looking up nothing but its own listener's IP
+  // literal (the trap writes these as it exits).
   const { moduleSubstitutions, connections } = trusted.loader.transcript(), [{ pid: startPid }] = moduleSubstitutions;
   assert.deepEqual(moduleSubstitutions.map((record) => record.url).sort(),
-    [installedGuardUrl(app), installedUrl(app, QUALIFICATION_MODULE), installedUrl(app, PURCHASE_HOLD_MODULE)].sort());
+    [installedGuardUrl(app), installedUrl(app, QUALIFICATION_MODULE)].sort());
   assert.ok(moduleSubstitutions.every((record) => record.pid === startPid) && connections.every((record) => record.pid === startPid), 'one start child');
   assert.deepEqual(new Set(connectionsOf(trusted.loader, startPid).map(canonicalize)), new Set([canonicalize({ call: 'net.Socket.connect', admitted: true, host: '127.0.0.1', port: portOf(node) }),
     canonicalize({ call: 'dns.lookup', admitted: true, hostname: '127.0.0.1' })]));
