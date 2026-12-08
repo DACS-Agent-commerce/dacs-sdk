@@ -1,0 +1,228 @@
+// The command path of a delegated seller host: what `POST /dacs/v1/sessions/commands` (seller-delegated-commands.mjs) runs for one
+// admitted command, and the handlers of the two read routes a command may reach, the Agreement state and the buyer copy. A command
+// names one mapped Base path. The seller checks the body's form, the buyer's capability and the scope the buyer supplies, keeps one
+// durable row per capability and request ID, derives the internal request's nonce and expiry once, signs that request once with the
+// job's session key, stores the signed request, dispatches it to the Base route, and stores the signed answer before it is sent.
+// A retry with the same body reuses the stored row and never signs a second time; another body under the same request ID is refused.
+import { canonicalize, contentHash, sha256Hex } from '@kynesyslabs/dacs';
+import { DACS_SELLER_HTTP_LIMITS, DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
+import { SELLER_DERIVED_REQUEST_HEADER_MAX_LENGTH } from './seller-delegated-commands.mjs';
+import { delegatedSessionRows } from './seller-delegated-keys.mjs';
+import { SellerTransportError } from './seller-transport-auth.mjs';
+
+const { refuse, isPlainObject, exactKeys } = delegatedSessionRows;
+
+const COMMAND_KEYS = ['capability', 'requestId', 'bodyHash', 'scope', 'delegation', 'body'];
+const SCOPE_KEYS = ['buyer', 'seller', 'jobId', 'listingPin', 'contextScopeHash', 'agreementHash', 'route', 'expiresAt'];
+const BODY_KEYS = ['route', 'jobId', 'payload'];
+const NONCE_DOMAIN = 'dacs-delegated-command-nonce:v1:';
+// The header bounds are checked before signing with a stand-in for the signature, which is always 86 base64url characters, and
+// for an Agreement hash not yet known.
+const STAND_IN_SIGNATURE = 'A'.repeat(86);
+const STAND_IN_HASH = '0'.repeat(64);
+const SCHEMA_ID = 'delegated-command-requests';
+// One row per capability digest and request ID. `envelope` is the signed internal request, stored before it is dispatched; a
+// completed row keeps the exact answer `status` and `text` with its two headers.
+const SCHEMA = `CREATE TABLE IF NOT EXISTS delegated_command_requests (capabilityDigest TEXT NOT NULL, requestId TEXT NOT NULL,
+  jobId TEXT NOT NULL, route TEXT NOT NULL, bodyHash TEXT NOT NULL, wireBody TEXT NOT NULL, wireBodyHash TEXT NOT NULL, generation INTEGER NOT NULL,
+  nonce TEXT NOT NULL, expiresAt INTEGER NOT NULL, state TEXT NOT NULL CHECK (state IN ('prepared', 'pending', 'completed')), envelope TEXT,
+  status INTEGER, text TEXT, derivedHeader TEXT CHECK (length(derivedHeader) <= ${SELLER_DERIVED_REQUEST_HEADER_MAX_LENGTH}),
+  peerHeader TEXT CHECK (length(peerHeader) <= ${DACS_SELLER_HTTP_LIMITS.maxHeaderLength}), revision INTEGER NOT NULL CHECK (revision >= 1),
+  PRIMARY KEY (capabilityDigest, requestId))`;
+
+const badRequest = () => refuse('bad_request', 400);
+const scopeRefused = () => refuse('session_scope_refused', 403);
+const conflict = () => refuse('seller_session_request_conflict', 409);
+const encoded = (value) => Buffer.from(canonicalize(value), 'utf8').toString('base64url');
+
+// The read routes' wire body is the payload as sent. Its Agreement hash is the retained Agreement's, else the planned Agreement's,
+// else null; a planned Agreement that cannot be read is refused.
+async function rebuildRead({ wire, agent, jobId, payload }) {
+  const retained = agent.transportAgreementOf(jobId);
+  if (retained !== null) return { wireBody: payload, agreementHash: contentHash(retained) };
+  const planned = await wire.plannedAgreementOf(jobId);
+  if (planned?.kind === 'unavailable') throw new SellerTransportError('seller_source_unavailable', 503, { cause: planned.cause });
+  return { wireBody: payload, agreementHash: planned?.kind === 'present' ? planned.retained.agreementHash : null };
+}
+// A read route's handler: the Base route, run once.
+const runBaseRead = ({ run }) => run();
+// The rebuild of each Base path this module has a row for, keyed by that path, which is also the command's `body.route`.
+const REBUILDS = Object.freeze({ [DACS_SELLER_HTTP_PATHS.state]: rebuildRead, [DACS_SELLER_HTTP_PATHS.bundleBuyerCopy]: rebuildRead });
+
+// Refuses bad_request unless `body` is the closed command, sent as its own canonical bytes, whose `bodyHash` is the hash of the
+// canonical body without that member.
+function admitCommandForm(rawBody, body) {
+  if (!exactKeys(body, COMMAND_KEYS)) badRequest();
+  let canonical = null;
+  try { canonical = canonicalize(body); } catch { badRequest(); }
+  if (Buffer.compare(Buffer.from(rawBody), Buffer.from(canonical, 'utf8')) !== 0) badRequest();
+  const { scope, body: inner } = body;
+  if (!exactKeys(scope, SCOPE_KEYS) || !exactKeys(inner, BODY_KEYS) || typeof inner.route !== 'string' || typeof inner.jobId !== 'string'
+    || !isPlainObject(inner.payload)) badRequest();
+  const unhashed = { ...body };
+  delete unhashed.bodyHash;
+  if (body.bodyHash !== sha256Hex(canonicalize(unhashed))) badRequest();
+}
+// Refuses session_scope_refused unless each supplied scope member but the expiry equals the capability gate's.
+function assertSuppliedScope({ scope, body }, { jobId, scope: held }) {
+  if (scope.buyer !== held.buyer || scope.seller !== held.seller || scope.jobId !== jobId || body.jobId !== jobId
+    || canonicalize(scope.listingPin) !== canonicalize(held.listingPin) || scope.contextScopeHash !== held.contextScopeHash
+    || scope.agreementHash !== held.agreementHash || scope.route !== body.route) scopeRefused();
+}
+
+// The command's request as its answer and derived header carry it: the fifteen members, from the row and the capability's scope.
+const projectionOf = (row, scope) => ({ requestId: row.requestId, method: 'POST', path: row.route, route: row.route, bodyHash: row.bodyHash,
+  wireBodyHash: row.wireBodyHash, jobId: row.jobId, buyer: scope.buyer, seller: scope.seller, listingPin: scope.listingPin, contextScopeHash: scope.contextScopeHash,
+  agreementHash: scope.agreementHash, nonce: row.nonce, expiresAt: row.expiresAt, generation: row.generation });
+// The internal Base request for `row`, which the job's session key signs.
+const internalRequest = (row, scope, agreementHash, profile) => ({ version: '1', kind: 'request', method: 'POST', path: row.route, bodyHash: row.wireBodyHash,
+  jobId: row.jobId, buyer: scope.buyer, seller: scope.seller, listingPin: scope.listingPin, agreementHash, nonce: row.nonce, expiresAt: row.expiresAt, profile });
+// Refuses bad_request when the encoded envelope would pass the wire's header limit or the derived header its own.
+function assertHeaderBounds(payload, delegation, request) {
+  const envelope = { payload, signature: STAND_IN_SIGNATURE, delegation };
+  if (encoded(envelope).length > DACS_SELLER_HTTP_LIMITS.maxHeaderLength || encoded({ envelope, request }).length > SELLER_DERIVED_REQUEST_HEADER_MAX_LENGTH) badRequest();
+}
+// The refusal of a dispatch that refused before its Base route opened the request, with the Base answer's own code and status.
+function unopenedRefusal({ status, text }) {
+  let code = null;
+  try { code = JSON.parse(text).error; } catch { /* no code: operation_uncertain below */ }
+  return typeof code === 'string' ? new SellerTransportError(code, status) : new SellerTransportError('operation_uncertain', 503);
+}
+
+const ROW_SQL = 'SELECT * FROM delegated_command_requests WHERE capabilityDigest = ? AND requestId = ?';
+const INSERT_SQL = `INSERT INTO delegated_command_requests (capabilityDigest, requestId, jobId, route, bodyHash, wireBody, wireBodyHash, generation, nonce,
+  expiresAt, state, revision) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'prepared', 1)`;
+const PENDING_SQL = `UPDATE delegated_command_requests SET state = 'pending', envelope = ?, revision = revision + 1
+  WHERE capabilityDigest = ? AND requestId = ? AND state = 'prepared' AND revision = ?`;
+const COMPLETE_SQL = `UPDATE delegated_command_requests SET state = 'completed', status = ?, text = ?, derivedHeader = ?, peerHeader = ?, revision = revision + 1
+  WHERE capabilityDigest = ? AND requestId = ? AND state = 'pending' AND revision = ?`;
+// The stored row of `key` ({ capabilityDigest, requestId }) read through `tx`, or null.
+const readCommand = (tx, { capabilityDigest, requestId }) => tx.db.prepare(ROW_SQL).get(capabilityDigest, requestId) ?? null;
+// Inserts `row` as prepared unless a row of its key exists: one with the same body hash is returned, one with another is a conflict.
+function insertCommand(tx, row) {
+  const stored = readCommand(tx, row);
+  if (stored !== null) return stored.bodyHash === row.bodyHash ? stored : conflict();
+  tx.db.prepare(INSERT_SQL).run(row.capabilityDigest, row.requestId, row.jobId, row.route, row.bodyHash, row.wireBody, row.wireBodyHash, row.generation,
+    row.nonce, row.expiresAt);
+  return readCommand(tx, row);
+}
+// Moves `row` on with one compare-and-swap of its state and revision, and returns the row as stored.
+function updateCommand(tx, row, sql, values) {
+  if (tx.db.prepare(sql).run(...values, row.capabilityDigest, row.requestId, row.revision).changes !== 1) refuse('operation_uncertain', 503);
+  return readCommand(tx, row);
+}
+
+/**
+ * Builds a delegated host's command path over the host's custody: `handle` is its internals handle (`transaction`, `registerSchema`,
+ * `signDelegatedRequest`), `hostLease` the lease token, `sessions` its `{ state(jobId) }`, `sessionStore` the host's session store
+ * (its `delegatedDigest`), `capabilities` the host's capability store (its `requireDelegatedCapability`) and `now()` the host clock.
+ * Returns `{ command, handlers }` for createSellerHttpHandler's `delegatedCommands`:
+ * - `command(ctx)`, with the mount's frozen `{ rawBody, body, wire, agent, dispatchSellerCommand, signCommandAnswer }`, resolves with
+ *   `{ status, text, derivedHeader, peerHeader }`: `text` is the canonical `{ request, result: { answer } }`, `request` the command's
+ *   fifteen-member request and `answer` the Base route's answer; `derivedHeader` is the unpadded base64url of the canonical
+ *   `{ envelope: { payload, signature, delegation }, request }`; `peerHeader` is the seller's signature of the Base answer.
+ *   It rejects with a SellerTransportError: bad_request (400) for a body that is not the closed canonical command or whose headers would
+ *   pass their limits, the capability gate's own refusals, session_scope_refused (403) for a supplied scope member that is not the
+ *   capability's or a route with no row here, seller_session_request_conflict (409) for another body under a stored request ID,
+ *   peer_unknown_job (404) while the job has no Agreement (the row stays prepared), seller_command_store_unavailable (503) when the
+ *   command row cannot be read or written (or the host stopped before the answer's completion write), and operation_uncertain (503) for the
+ *   replay of a stored 200, which is withheld. A Base answer of 408 or 5xx is returned signed and leaves the row pending for the next retry.
+ * - `handlers`, keyed by Base path: the state and buyer-copy handlers, each running its Base route once.
+ */
+export function createDelegatedCommand({ handle, hostLease, sessions, sessionStore, capabilities, now }) {
+  // Answers in progress, by capability digest and request ID: an identical request made meanwhile waits for the same answer.
+  const inFlight = new Map();
+  const inStore = (fn) => {
+    try { return handle.transaction(fn); } catch (error) {
+      if (error instanceof SellerTransportError) throw error;
+      throw new SellerTransportError('seller_command_store_unavailable', 503, { cause: error });
+    }
+  };
+  // The job's session, live at `generation` and unexpired, under the host's current lease.
+  const liveSession = (jobId, generation) => {
+    hostLease.assertCurrent();
+    const session = sessions.state(jobId);
+    if (session?.status !== 'live') conflict();
+    if (session.generation !== generation) refuse('seller_session_stale', 409);
+    if (session.expiresAt <= now()) refuse('seller_session_expired', 408);
+    return session;
+  };
+
+  // Dispatches `row`'s stored signed request, then signs and stores the answer before returning it.
+  const dispatchStored = async ({ wire, agent, dispatchSellerCommand, signCommandAnswer }, row, scope) => {
+    const envelope = JSON.parse(row.envelope), request = projectionOf(row, scope);
+    const dispatched = await dispatchSellerCommand({ path: row.route, jobId: row.jobId, requestId: row.requestId, body: JSON.parse(row.wireBody), wire, agent,
+      request: envelope });
+    if (dispatched.openedRequest === null) throw unopenedRefusal(dispatched);
+    const answer = { status: dispatched.status, text: canonicalize({ request, result: { answer: JSON.parse(dispatched.text) } }),
+      derivedHeader: encoded({ envelope, request }) };
+    answer.peerHeader = await signCommandAnswer({ openedRequest: dispatched.openedRequest, status: answer.status, text: answer.text });
+    // A refusal that does not settle the request (an expired request, an unresolved outcome or a Base failure) is answered, signed, and
+    // leaves the row pending for the next retry.
+    if (answer.status !== 408 && answer.status < 500) completeCommand(row, answer);
+    return answer;
+  };
+  // Stores the answer as the row's completion. A host that stopped before the write withholds the answer and leaves the row pending.
+  const completeCommand = (row, answer) => {
+    try {
+      inStore((tx) => { tx.assertLease(hostLease); return updateCommand(tx, row, COMPLETE_SQL, [answer.status, answer.text, answer.derivedHeader, answer.peerHeader]); });
+    } catch (error) {
+      throw error?.code === 'seller_stopped' ? new SellerTransportError('seller_command_store_unavailable', 503, { cause: error }) : error;
+    }
+  };
+  // The stored answer of a completed row; a stored 200 is withheld until the replay checks of its route run on the current agent.
+  const replayCompleted = (row) => {
+    if (row.status === 200) refuse('operation_uncertain', 503);
+    return { status: row.status, text: row.text, derivedHeader: row.derivedHeader, peerHeader: row.peerHeader };
+  };
+
+  // Prepares the row (or reuses `stored`), then, once the job has an Agreement, signs its internal request once and dispatches it.
+  const prepareAndSign = async (ctx, { key, stored, gate, session, rebuild }) => {
+    const { bodyHash, delegation, body: { route, jobId, payload } } = ctx.body;
+    const { wireBody, agreementHash } = await rebuild({ wire: ctx.wire, agent: ctx.agent, jobId, payload });
+    const wireText = canonicalize(wireBody);
+    const fresh = { ...key, jobId, route, bodyHash, wireBody: wireText, wireBodyHash: sha256Hex(wireText), generation: gate.generation,
+      nonce: stored?.nonce ?? Buffer.from(sha256Hex(NONCE_DOMAIN + canonicalize({ ...key, bodyHash, generation: gate.generation })), 'hex').toString('base64url'),
+      expiresAt: stored?.expiresAt ?? Math.min(now() + DACS_SELLER_HTTP_LIMITS.maxSignedLifetimeMs, session.expiresAt, delegation.payload.expiresAt) };
+    assertHeaderBounds(internalRequest(fresh, gate.scope, agreementHash ?? STAND_IN_HASH, ctx.wire.binding.profile), delegation, projectionOf(fresh, gate.scope));
+    const row = inStore((tx) => {
+      tx.assertLease(hostLease);
+      if (tx.readSession(jobId)?.generation !== gate.generation) refuse('seller_session_stale', 409);
+      return insertCommand(tx, fresh);
+    });
+    // A row another run already took past prepared is never signed again.
+    if (row.state !== 'prepared') return row.state === 'pending' ? dispatchStored(ctx, row, gate.scope) : replayCompleted(row);
+    if (agreementHash === null) refuse('peer_unknown_job', 404);
+    // The last checks before the signature run in the same synchronous turn as it.
+    liveSession(jobId, gate.generation);
+    if (row.expiresAt <= now()) refuse('peer_expired', 408);
+    const payloadToSign = internalRequest(row, gate.scope, agreementHash, ctx.wire.binding.profile);
+    const { signature } = handle.signDelegatedRequest({ jobId, request: payloadToSign, generation: row.generation, lease: hostLease });
+    const envelope = canonicalize({ payload: payloadToSign, signature, delegation });
+    const pending = inStore((tx) => { tx.assertLease(hostLease); return updateCommand(tx, row, PENDING_SQL, [envelope]); });
+    return dispatchStored(ctx, pending, gate.scope);
+  };
+
+  const command = async (ctx) => {
+    admitCommandForm(ctx.rawBody, ctx.body);
+    const { capability, requestId, bodyHash, scope, delegation, body } = ctx.body;
+    const gate = capabilities.requireDelegatedCapability({ capability, delegation, requestId, route: body.route, bodyHash, now: now(), lease: hostLease });
+    assertSuppliedScope(ctx.body, gate);
+    const session = liveSession(gate.jobId, gate.generation);
+    if (scope.expiresAt !== Math.min(session.expiresAt, delegation.payload.expiresAt)) scopeRefused();
+    handle.registerSchema(SCHEMA_ID, SCHEMA);
+    const key = { capabilityDigest: sessionStore.delegatedDigest(Buffer.from(capability, 'utf8')), requestId };
+    const stored = inStore((tx) => readCommand(tx, key));
+    if (stored !== null && stored.bodyHash !== bodyHash) conflict();
+    if (stored?.state === 'completed') return replayCompleted(stored);
+    const rebuild = REBUILDS[body.route] ?? scopeRefused();
+    const flight = `${key.capabilityDigest}:${requestId}`, joined = inFlight.get(flight);
+    // The run in progress is never replaced: an identical request joins it and another body under the ID is a conflict.
+    if (joined !== undefined) return joined.bodyHash === bodyHash ? joined.answer : conflict();
+    const answer = stored?.state === 'pending' ? dispatchStored(ctx, stored, gate.scope) : prepareAndSign(ctx, { key, stored, gate, session, rebuild });
+    inFlight.set(flight, { bodyHash, answer });
+    try { return await answer; } finally { if (inFlight.get(flight)?.answer === answer) inFlight.delete(flight); }
+  };
+
+  return { command, handlers: { [DACS_SELLER_HTTP_PATHS.state]: runBaseRead, [DACS_SELLER_HTTP_PATHS.bundleBuyerCopy]: runBaseRead } };
+}
