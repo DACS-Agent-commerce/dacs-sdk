@@ -81,10 +81,15 @@ export function runInstalledBin({ app, work, loader, args }) {
   return runChild([process.execPath, installedBin(app), ...args], { env: childEnvironment(work, loader), cwd: work });
 }
 
-// The child entry the seller account runs: a copy in a 0755 directory under RUNNER_TEMP, made unless `dryRun`.
-function stagedChildPath(dryRun) {
+/** The 0755 directory under RUNNER_TEMP that holds the staged seller-user child; the caller removes it. Throws `TEST-seller-child:runner-temp` without RUNNER_TEMP. */
+export function stagedChildDirectory() {
   if (!process.env.RUNNER_TEMP) throw new Error('TEST-seller-child:runner-temp');
-  const directory = join(process.env.RUNNER_TEMP, 'dacs-seller-user-child'), path = join(directory, 'seller-user-child.mjs');
+  return join(process.env.RUNNER_TEMP, 'dacs-seller-user-child');
+}
+
+// The child entry the seller account runs: a copy in `stagedChildDirectory()`, made unless `dryRun`.
+function stagedChildPath(dryRun) {
+  const directory = stagedChildDirectory(), path = join(directory, 'seller-user-child.mjs');
   if (!dryRun) {
     mkdirSync(directory, { recursive: true, mode: 0o755 });
     chmodSync(directory, 0o755);
