@@ -519,12 +519,22 @@ function filledCaddyfile(template, { globalBlock, tlsLine }, values) {
   return `${globalBlock}\n\n${lines.join('\n')}`;
 }
 
-// Run by the seller account under the loader: one HTTPS read of the fixture node, a connection to another loopback address and
-// to another port, and a name lookup. Prints its pid and the read's status, or the read's error code.
-const TRAP_PROBE_SOURCE = `import net from 'node:net';
+// One HTTPS read of the URL in `process.argv[1]`, as `read`: `{ status }` when a reply came, or `{ failure }` with the error's code
+// (or message). It uses `https.request` with a 60 s socket limit rather than `fetch`, whose connect limit is a fixed 10 s.
+const READ_PROBE_SOURCE = `import { request } from 'node:https';
+const read = await new Promise((resolve) => {
+  const call = request(process.argv[1], { agent: false, timeout: 60_000 }, (reply) => { reply.resume(); resolve({ status: reply.statusCode }); });
+  call.on('timeout', () => call.destroy(new Error('read timed out')));
+  call.on('error', (error) => resolve({ failure: error.code ?? error.message }));
+  call.end();
+});`;
+
+// Run by the seller account under the loader: the read above, a connection to another loopback address and to another port, and a
+// name lookup. Prints its pid and the read's result.
+const TRAP_PROBE_SOURCE = `${READ_PROBE_SOURCE}
+import net from 'node:net';
 import { promises as dns } from 'node:dns';
 const [rpcUrl, port, otherPort] = process.argv.slice(1);
-const status = await fetch(rpcUrl).then((reply) => reply.status, (error) => error.cause?.code ?? error.message);
 const attempt = (host, to) => new Promise((resolve) => {
   const socket = net.connect({ host, port: Number(to) });
   socket.on('error', resolve);
@@ -533,7 +543,7 @@ const attempt = (host, to) => new Promise((resolve) => {
 await attempt('127.0.0.2', port);
 await attempt('127.0.0.1', otherPort);
 await dns.lookup('seller.example.invalid').catch(() => null);
-process.stdout.write(JSON.stringify({ pid: process.pid, status }));`;
+process.stdout.write(JSON.stringify({ pid: process.pid, ...read }));`;
 
 test('the seller account is given search access to exactly the closed directories above its staged files, and the staged child directory sits under RUNNER_TEMP', (t) => {
   const work = privateWork(t), inner = join(work, 'open', 'closed');
@@ -552,7 +562,7 @@ test('the seller account is given search access to exactly the closed directorie
   assert.throws(() => stagedChildDirectory(), { message: 'TEST-seller-child:runner-temp' });
 });
 
-test('a command that reads a server of this process completes through the async runner, which still fails a non-zero exit and output over its bound', async (t) => {
+test('a command that reads a server of this process completes through the async runner, which still fails a non-zero exit and output over its bound, and the probe read reports a failure as a failure', async (t) => {
   const server = createServer((request, reply) => reply.end('served'));
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   t.after(() => server.close());
@@ -561,6 +571,18 @@ test('a command that reads a server of this process completes through the async 
   await assert.rejects(runAsync([process.execPath, '-e', 'process.exit(3)']), /exit 3/);
   assert.equal((await runAsync([process.execPath, '-e', 'process.exit(3)'], { allowFailure: true })).status, 3);
   await assert.rejects(runAsync([process.execPath, '-e', "process.stdout.write('x'.repeat(100))"], { maxBytes: 10 }), /TEST-command-output-too-large/);
+  // The probe's HTTPS read: a status from the fixture node when its certificate is trusted; otherwise the failure's code, never a status.
+  const directory = join(privateWork(t), 'node');
+  mkdirSync(directory);
+  const node = await startHttpsCliFixtureNode({ directory, stateFile: join(directory, 'chain.json') });
+  t.after(() => node.close());
+  const readOf = async (url, env) => JSON.parse(await outputAsync([process.execPath, '--input-type=module', '-e', `${READ_PROBE_SOURCE}\nprocess.stdout.write(JSON.stringify(read));`, url],
+    { env: { PATH: process.env.PATH, ...env } }));
+  const served = await readOf(node.rpcUrl, { NODE_EXTRA_CA_CERTS: node.caFile });
+  assert.deepEqual(Object.keys(served), ['status']);
+  assert.equal(typeof served.status, 'number');
+  assert.deepEqual(await readOf(node.rpcUrl, {}), { failure: 'DEPTH_ZERO_SELF_SIGNED_CERT' });
+  assert.deepEqual(await readOf(`https://127.0.0.1:${await freePort()}/`, {}), { failure: 'ECONNREFUSED' });
 });
 
 test('the README adoption path runs from an empty directory with recorded fixture seeding of the externally held Listing prerequisite, through init, listing publish and start on the fixture node; publishing a Listing for a fresh key is outside this test', { timeout: ADOPTION_TEST_TIMEOUT_MS }, async (t) => {
@@ -675,7 +697,8 @@ test('the README adoption path runs from an empty directory with recorded fixtur
   const sellerEnv = { PATH: process.env.PATH, ...loader.env }, otherPort = await freePort();
   const probe = JSON.parse(await outputAsync(['sudo', '-n', '-u', SELLER, 'node', '--input-type=module', '-e', TRAP_PROBE_SOURCE, node.rpcUrl, String(nodePort), String(otherPort)], { env: sellerEnv }));
   const probed = loader.transcript().connections.filter((record) => record.pid === probe.pid);
-  assert.equal(typeof probe.status, 'number', String(probe.status));
+  assert.equal(probe.failure, undefined, `the fixture read failed: ${probe.failure}`);
+  assert.equal(typeof probe.status, 'number');
   assert.ok(probed.some((record) => record.admitted && record.call === 'net.Socket.connect' && record.port === nodePort), JSON.stringify(probed));
   assert.deepEqual(probed.filter((record) => !record.admitted), [{ pid: probe.pid, call: 'net.Socket.connect', admitted: false, host: '127.0.0.2', port: nodePort },
     { pid: probe.pid, call: 'net.Socket.connect', admitted: false, host: '127.0.0.1', port: otherPort },
