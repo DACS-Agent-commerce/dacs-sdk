@@ -110,7 +110,8 @@ test("final install lock admission skips the registry check only for an optional
   const admitted = lockWith(optionalGit);
   assert.equal(admit(admitted), dependencyGraphIdentity(admitted, ARCHIVES));
 
-  const { optional: _dropped, ...required } = optionalGit;
+  const required = { ...optionalGit };
+  delete required.optional;
   const refusals = {
     "the same entry without optional": () => admit(lockWith(required)),
     "optional as a string": () => admit(lockWith({ ...optionalGit, optional: "true" })),
