@@ -149,6 +149,27 @@ source, never dispatch inputs. Each refusal prints `qualification refused:
 A rerun runs the whole admission again, with a new node read and a new strict
 consume, and never reuses an earlier result.
 
+## Auditing the qualified dependency graphs
+
+The step after admission, `Audit the qualified dependency graphs`, runs
+`npm audit --package-lock-only` on seven graphs: each package's SBOM consumer
+and both strict-consume installs. The audit reads the same manifest inputs as
+admission. Each graph's retained `package.json` and `package-lock.json` must
+match the manifest's graph identity, the release set's archives, SBOMs and
+provenance, and, for the consume graphs, their receipts. Each pair is copied
+into a new directory and audited there against the public registry, and the
+lock must be unchanged afterwards.
+
+Every affected combination (advisory, graph, released package, lock location and
+version) needs a record in `scripts/release-advisory-assessments.json`. Each
+record names a `##` section of `docs/release-advisory-assessments.md`. The
+records and the combinations must match exactly, and a high or critical
+advisory on a direct dependency of a released package refuses even when it is
+assessed. Until those two files exist the step refuses, so publication stays
+closed. A refusal prints `dependency audit refused: <code>: <reason>` and stops
+the job before the upload and the publish. Pull-request CI runs the same audit
+in preparation mode on the SBOM consumers and reports findings as warnings.
+
 ## Rerunning an interrupted or timed-out publication
 
 Rerun the same workflow for the same tag. Every error below is raised by the

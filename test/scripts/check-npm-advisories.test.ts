@@ -1,9 +1,14 @@
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import { gzipSync } from "node:zlib";
 import { describe, expect, it, vi } from "vitest";
 
 // Keep the production gate executable as plain Node ESM; a computed import lets
 // this TypeScript suite exercise it without shipping a second declaration API.
 const auditModulePath = "../../scripts/check-npm-advisories.mjs";
+const cliPath = resolve(import.meta.dirname, auditModulePath);
 const {
   collectAuditVersions,
   decodeAuditResponse,
@@ -228,5 +233,40 @@ describe("npm bulk advisory gate", () => {
         { package: { ecosystem: "npm", name: "direct" }, version: "1.0.1" },
       ],
     });
+  });
+
+  it("bulk-advisory function and CLI defaults ignore hostile npm_config_registry while an explicit loopback registry works", async () => {
+    const hostile = "https://registry.example.invalid/";
+    const bulkUrl = (registry: string) => `${registry}-/npm/v1/security/advisories/bulk`;
+    const recorded = (registry?: string) => {
+      const fetchImpl = vi.fn().mockResolvedValue(new Response("{}", { status: 200 }));
+      return { fetchImpl, request: requestBulkAdvisories({ direct: ["1.0.0"] }, { ...(registry ? { registry } : {}), attempts: 1, fetchImpl }) };
+    };
+    vi.stubEnv("npm_config_registry", hostile);
+    try {
+      const byDefault = recorded();
+      await byDefault.request;
+      expect(String(byDefault.fetchImpl.mock.calls[0]?.[0])).toBe(bulkUrl("https://registry.npmjs.org/"));
+      const loopback = recorded("http://127.0.0.1:4873/");
+      await loopback.request;
+      expect(String(loopback.fetchImpl.mock.calls[0]?.[0])).toBe(bulkUrl("http://127.0.0.1:4873/"));
+    } finally { vi.unstubAllEnvs(); }
+
+    // The command line, with a preloaded fetch that records each URL and answers without the network.
+    const directory = mkdtempSync(join(tmpdir(), "dacs-advisory-registry-"));
+    try {
+      const log = join(directory, "urls.log"), stub = join(directory, "record-fetch.mjs");
+      writeFileSync(join(directory, "package-lock.json"), JSON.stringify(lockfile));
+      writeFileSync(stub, `import { appendFileSync } from "node:fs";
+globalThis.fetch = async (url) => { appendFileSync(${JSON.stringify(log)}, String(url) + "\\n"); return new Response("{}", { status: 200 }); };\n`);
+      const firstUrl = (registryArguments: string[]) => {
+        rmSync(log, { force: true });
+        spawnSync(process.execPath, ["--import", stub, cliPath, "--prefix", directory, "--scope", "all", "--threshold", "none", ...registryArguments],
+          { encoding: "utf8", env: { PATH: process.env.PATH ?? "", npm_config_registry: hostile } });
+        return readFileSync(log, "utf8").split("\n")[0];
+      };
+      expect(firstUrl([])).toBe(bulkUrl("https://registry.npmjs.org/"));
+      expect(firstUrl(["--registry", "http://127.0.0.1:4873/"])).toBe(bulkUrl("http://127.0.0.1:4873/"));
+    } finally { rmSync(directory, { recursive: true, force: true }); }
   });
 });

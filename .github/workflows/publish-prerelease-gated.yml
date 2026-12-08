@@ -228,6 +228,18 @@ jobs:
           DACS_QUALIFICATION_MANIFEST_REVIEWED_SHA256: ${{ vars.DACS_QUALIFICATION_MANIFEST_SHA256 }}
         run: node scripts/admit-qualified-release.mjs --artifact-dir package-artifacts/release-set
 
+      # Audits the seven admitted dependency graphs (five SBOM consumers and
+      # both strict-consume receipts) with npm audit on each retained lock,
+      # after checking every lock against the same reviewed manifest. Every
+      # affected combination must have its assessment record, and no high or
+      # critical advisory may sit on a direct dependency of a released package.
+      - name: Audit the qualified dependency graphs
+        env:
+          DACS_QUALIFICATION_MANIFEST: ${{ inputs.qualification_manifest }}
+          DACS_QUALIFICATION_MANIFEST_INPUT_SHA256: ${{ inputs.qualification_manifest_sha256 }}
+          DACS_QUALIFICATION_MANIFEST_REVIEWED_SHA256: ${{ vars.DACS_QUALIFICATION_MANIFEST_SHA256 }}
+        run: node scripts/release-dependency-audit.mjs --mode strict --release-set package-artifacts/release-set --receipts package-artifacts/release-set/consumer-receipts
+
       - name: Upload exact reviewed release set
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:

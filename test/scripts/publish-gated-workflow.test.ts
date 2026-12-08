@@ -271,6 +271,11 @@ describe("code ownership", () => {
     const owners = readFileSync(join(repoRoot, ".github/CODEOWNERS"), "utf8").split("\n");
     expect(owners).toContain("/scripts/admit-qualified-release.mjs @randomblocker");
   });
+
+  it("CODEOWNERS covers the dependency audit script", () => {
+    const owners = readFileSync(join(repoRoot, ".github/CODEOWNERS"), "utf8").split("\n");
+    expect(owners).toContain("/scripts/release-dependency-audit.mjs @randomblocker");
+  });
 });
 
 // The release suite is run either through its npm script or by `node --test` over the release test glob. Words may be
@@ -383,9 +388,10 @@ describe("every workflow", () => {
 // Release admission in the publish job. The `Admit qualified release` step runs the real command in a checkout that is its own
 // git repository, on a fresh copy of a release set built with real archives, as a re-run job gets a fresh runner. The test hook
 // (helpers/admission-hook.mjs) replaces the node reader, strict consume and graph admission as each run's plan says, and
-// records every call. A step that passes is followed by stand-ins for the upload and publish steps, recorded by name.
+// records every call. A step that passes is followed by stand-ins for the audit, upload and publish steps, recorded by name.
 const QUALIFIED_ADMISSION_STEP = "Admit qualified release";
 const VERIFY_STEP = "Verify package lifecycle and exact release set";
+const AUDIT_STEP = "Audit the qualified dependency graphs";
 const UPLOAD_STEP = "Upload exact reviewed release set";
 const PUBLISH_STEP = "Publish or safely resume the exact release set";
 const ADMISSION_COMMAND = "node scripts/admit-qualified-release.mjs --artifact-dir package-artifacts/release-set";
@@ -552,7 +558,7 @@ function expectPolicyForwarded(run: JobRun) {
 
 function expectAdmitted(run: JobRun, world: World, label: string) {
   expect(run.admitted, `${label}\n${run.stderr}`).toEqual([`qualification admitted: manifest ${world.manifest.sha256}`]);
-  expect(run.recorded, label).toEqual([UPLOAD_STEP, PUBLISH_STEP]);
+  expect(run.recorded, label).toEqual([AUDIT_STEP, UPLOAD_STEP, PUBLISH_STEP]);
   expect(run.scratchLeft, label).toEqual([]);
 }
 
@@ -794,7 +800,7 @@ describe("release admission in the gated publish workflow", () => {
     const names = publishSteps.map((step) => step.name);
     const at = names.indexOf(QUALIFIED_ADMISSION_STEP);
     expect(names.filter((name) => name === QUALIFIED_ADMISSION_STEP)).toHaveLength(1);
-    expect(names.slice(at - 1, at + 3)).toEqual([VERIFY_STEP, QUALIFIED_ADMISSION_STEP, UPLOAD_STEP, PUBLISH_STEP]);
+    expect(names.slice(at - 1, at + 4)).toEqual([VERIFY_STEP, QUALIFIED_ADMISSION_STEP, AUDIT_STEP, UPLOAD_STEP, PUBLISH_STEP]);
     expect(Object.keys(admissionStep()).sort()).toEqual(["env", "name", "run"]);
     expect(admissionStep().env).toEqual(STEP_ENVIRONMENT);
     expect(admissionStep().run?.trim()).toBe(ADMISSION_COMMAND);
@@ -804,7 +810,7 @@ describe("release admission in the gated publish workflow", () => {
     }
     const run = runPublishJob(reviewed);
     expectAdmitted(run, reviewed, "the reviewed release set");
-    expect([...run.hook.map((entry) => entry.phase), ...run.recorded]).toEqual(["node", "consume", "graphs", UPLOAD_STEP, PUBLISH_STEP]);
+    expect([...run.hook.map((entry) => entry.phase), ...run.recorded]).toEqual(["node", "consume", "graphs", AUDIT_STEP, UPLOAD_STEP, PUBLISH_STEP]);
     for (const phase of ["without-native", "with-native"]) {
       expect(existsSync(join(releaseSetCopy(), "consumer-receipts", phase, "package-lock.json")), phase).toBe(true);
     }
@@ -990,5 +996,64 @@ describe("release admission in the gated publish workflow", () => {
     const run = runPublishJob(over);
     expectRefusedBeforeUpload(run, EVIDENCE_UNREADABLE, "an SBOM one byte over 8 MiB");
     expect(phaseCounts(run)).toEqual(NO_CALLS);
+  }, RUN_TIMEOUT_MS);
+});
+
+// The strict dependency audit in the publish job. Its parsed step runs the real command in a checkout whose release set
+// holds the seven retained graphs where admission leaves them, with a recording npm answering every audit.
+const AUDIT_COMMAND = "node scripts/release-dependency-audit.mjs --mode strict --release-set package-artifacts/release-set " +
+  "--receipts package-artifacts/release-set/consumer-receipts";
+type NpmReply = { stdout: string; exitCode: number };
+type AuditWorldModule = {
+  auditWorld(root: string): { releaseSet: string; receipts: string; environment(): Record<string, string>; retained(graph: string): string };
+  recordingNpm(directory: string, replies: Record<string, NpmReply>): { PATH: string; calls(): { args: string[] }[] };
+  auditReport(advisories: unknown[]): unknown;
+  reportReply(report: unknown): NpmReply;
+};
+const auditWorldPath = "./helpers/release-audit-world.mjs";
+
+describe("the dependency audit in the gated publish workflow", () => {
+  it("the gated workflow runs the strict SBOM checks before admission, and the strict audit after the consumed-graph admission and before upload and publish", async () => {
+    const names = publishSteps.map((step) => step.name);
+    const at = names.indexOf(AUDIT_STEP);
+    expect(names.slice(at - 2, at + 3)).toEqual([VERIFY_STEP, QUALIFIED_ADMISSION_STEP, AUDIT_STEP, UPLOAD_STEP, PUBLISH_STEP]);
+    expect(commandsOf(publishSteps.filter((step) => step.name === VERIFY_STEP)))
+      .toContain("npm run release:set:verify -- --output-dir package-artifacts/release-set --strict");
+    const step = required(publishSteps[at], "audit step");
+    expect(Object.keys(step).sort()).toEqual(["env", "name", "run"]);
+    expect(step.env).toEqual(STEP_ENVIRONMENT);
+    expect(step.run?.trim()).toBe(AUDIT_COMMAND);
+
+    const { auditWorld, recordingNpm, auditReport, reportReply }: AuditWorldModule = await import(auditWorldPath);
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "dacs-gated-audit-")));
+    scratch.push(root);
+    const world = auditWorld(join(root, "package-artifacts"));
+    renameSync(world.receipts, join(world.releaseSet, "consumer-receipts"));
+    mkdirSync(join(root, "scripts"));
+    mkdirSync(join(root, "docs"));
+    symlinkSync(join(repoRoot, "scripts/release-dependency-audit.mjs"), join(root, "scripts/release-dependency-audit.mjs"));
+    writeFileSync(join(root, "scripts/release-advisory-assessments.json"), JSON.stringify({ schema: "dacs-release-advisory-assessments/v1", assessments: [] }));
+    writeFileSync(join(root, "docs/release-advisory-assessments.md"), "# Release advisory assessments\n");
+    const npm = recordingNpm(root, { default: reportReply(auditReport([])) });
+    const audits = () => npm.calls().filter(({ args }) => args[0] === "audit");
+    const manifest = world.environment();
+    const dispatch = dispatchOf(manifest.DACS_QUALIFICATION_MANIFEST ?? "", manifest.DACS_QUALIFICATION_MANIFEST_INPUT_SHA256);
+    const runStep = (vars: Record<string, string | undefined>) => runBash(["-e", "-c", workflowStepScript(AUDIT_STEP, gatedPath)],
+      { cwd: root, env: { ...stepEnvironment(step, dispatch.inputs, vars), PATH: npm.PATH, TMPDIR: tmpdir() } });
+
+    const passed = runStep(dispatch.vars);
+    expect(passed.status, passed.stderr).toBe(0);
+    expect(passed.stdout).toBe("dependency audit passed: 7 graphs\n");
+    expect(audits()).toHaveLength(7);
+    expect(audits().every(({ args }) => args.includes("--registry=https://registry.npmjs.org/"))).toBe(true);
+
+    const refused = runStep({ DACS_QUALIFICATION_MANIFEST_SHA256: undefined });
+    expect(refused.status).not.toBe(0);
+    expect(refused.stderr).toMatch(/^dependency audit refused: qualification_manifest_digest_missing/m);
+    unlinkSync(join(world.releaseSet, "consumer-receipts/with-native/package-lock.json"));
+    const unadmitted = runStep(dispatch.vars);
+    expect(unadmitted.status).not.toBe(0);
+    expect(unadmitted.stderr).toMatch(/^dependency audit refused: graph_receipt_unreadable/m);
+    expect(audits()).toHaveLength(7);
   }, RUN_TIMEOUT_MS);
 });

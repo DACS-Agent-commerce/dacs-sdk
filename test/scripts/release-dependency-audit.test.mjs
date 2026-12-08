@@ -2,14 +2,19 @@
 // dependencies, the affected lock combinations and their assessments. Inputs are npm-shaped locks (entries without
 // `name`, except aliases), npm audit report objects and real packed tarball files.
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtempSync, rmSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, truncateSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { after, test } from "node:test";
 import { gzipSync } from "node:zlib";
 import { dependencyGraphIdentity } from "../../scripts/qualification-manifest.mjs";
-import { evaluateReleaseGraph } from "../../scripts/release-dependency-audit.mjs";
+import { auditAdvisories } from "../../scripts/registry-container-disposition.mjs";
+import { assertSevenGraphResults, auditQualifiedGraphs, evaluateReleaseGraph, readAssessmentRecords } from "../../scripts/release-dependency-audit.mjs";
+import {
+  affectedTuple, auditReport, auditWorld, consumerName, everyVulnTuple, NAMES, PHASE_RELEASES, recordingNpm, reportReply, SEVEN,
+} from "./helpers/release-audit-world.mjs";
 
 const VERSION = "0.1.0-alpha.1";
 const CORE = "@kynesyslabs/dacs";
@@ -429,4 +434,312 @@ test("an assessed high advisory on a released archive installed directly at the 
   const transitive = decide(hostOnly);
   assert.deepEqual(transitive.directAdvisories, []);
   assert.equal(transitive.passed, true);
+});
+
+// The seven-graph audit. Each world is written to disk and audited by the real runner, with a recording npm answering
+// fixture reports; the assessment files are read from the working directory, as from the checkout in the workflow.
+const AUDIT_SCRIPT = new URL("../../scripts/release-dependency-audit.mjs", import.meta.url).pathname;
+const ASSESSMENTS_FILE = "scripts/release-advisory-assessments.json";
+const DOCUMENT_FILE = "docs/release-advisory-assessments.md";
+const ASSESSMENT_SCHEMA = "dacs-release-advisory-assessments/v1";
+const PUBLIC_REGISTRY = "https://registry.npmjs.org/";
+const VULN_HIGH = { name: "vuln", id: ADVISORY, severity: "high", range: "<2.0.0" };
+const CLEAN = reportReply(auditReport([]));
+const OTHER_IDENTITY = "f".repeat(64);
+
+// The assessment JSON and document for `tuples`: one record and one section per advisory ID.
+function assessmentFiles(tuples) {
+  const ids = [...new Set(tuples.map(({ id }) => id))];
+  const assessments = ids.map((id) => ({ id, section: `Assessment of ${id}`, affected: tuples.filter((affected) => affected.id === id)
+    .map(({ graph, releasePackage, location, version }) => ({ graph, package: releasePackage, location, version })) }));
+  const document = ["# Release advisory assessments", "", ...assessments.flatMap(({ section }) => [`## ${section}`, "", "Reachability and decision.", ""])].join("\n");
+  return { json: { schema: ASSESSMENT_SCHEMA, assessments }, document };
+}
+
+function writeAssessments(root, { json, document }) {
+  mkdirSync(join(root, "scripts"), { recursive: true });
+  mkdirSync(join(root, "docs"), { recursive: true });
+  writeFileSync(join(root, ASSESSMENTS_FILE), JSON.stringify(json));
+  writeFileSync(join(root, DOCUMENT_FILE), document);
+}
+
+// A new world with a recording npm answering `replies` and, unless `assessed` is false, assessment files for `assessed`.
+function setUp({ replies = { default: CLEAN }, assessed = [] } = {}) {
+  const world = auditWorld(mkdtempSync(join(scratch, "world-")));
+  const npm = recordingNpm(world.root, replies);
+  if (assessed !== false) writeAssessments(world.root, assessmentFiles(assessed));
+  return { world, npm, env: { ...world.environment(), PATH: npm.PATH } };
+}
+
+async function audit({ world, env }, { mode = "strict", registry, environment = env } = {}) {
+  const previous = process.cwd();
+  process.chdir(world.root);
+  try {
+    return await auditQualifiedGraphs({ mode, releaseSetDirectory: world.releaseSet, receiptsDirectory: world.receipts, registry, env: environment });
+  } finally { process.chdir(previous); }
+}
+
+function cli({ world, env }, args, environment = env) {
+  const { status, stdout, stderr } = spawnSync(process.execPath, [AUDIT_SCRIPT, ...args], { cwd: world.root, env: { TMPDIR: tmpdir(), ...environment }, encoding: "utf8" });
+  return { status, stdout, stderr };
+}
+const strictArgs = ({ world }) => ["--mode", "strict", "--release-set", world.releaseSet, "--receipts", world.receipts];
+const audits = ({ npm }) => npm.calls().filter(({ args }) => args[0] === "audit");
+const rewriteJson = (path, edit) => { const value = JSON.parse(readFileSync(path, "utf8")); edit(value); writeFileSync(path, JSON.stringify(value)); };
+const replaceWithLink = (path) => { renameSync(path, `${path}.target`); symlinkSync(`${path}.target`, path); };
+const assessedVuln = everyVulnTuple(ADVISORY);
+const vulnReply = (vulnerability = {}) => {
+  const report = auditReport([VULN_HIGH]);
+  Object.assign(report.vulnerabilities.vuln, vulnerability);
+  return reportReply(report);
+};
+
+test("an unreferenced assessment heading or a record without its heading is refused", () => {
+  const tuples = [affectedTuple(ADVISORY, `sbom:${CORE}`, CORE), affectedTuple(OTHER_ADVISORY, "consume:with-native", SELLER)];
+  const valid = assessmentFiles(tuples);
+  const read = ({ json = valid.json, document = valid.document } = {}) => readAssessmentRecords(Buffer.from(JSON.stringify(json)), Buffer.from(document));
+  assert.deepEqual(read(), [
+    { ...tuples[0], assessment: `Assessment of ${ADVISORY}` },
+    { ...tuples[1], assessment: `Assessment of ${OTHER_ADVISORY}` },
+  ]);
+  const edited = (edit) => { const json = structuredClone(valid.json); edit(json); return json; };
+  const first = (json) => json.assessments[0];
+  const rows = [
+    ["an unknown top-level key", { json: edited((json) => { json.extra = true; }) }],
+    ["another schema", { json: edited((json) => { json.schema = "dacs-release-advisory-assessments/v2"; }) }],
+    ["assessments that are not an array", { json: edited((json) => { json.assessments = {}; }) }],
+    ["an unknown record key", { json: edited((json) => { first(json).note = "x"; }) }],
+    ["a missing section key", { json: edited((json) => { delete first(json).section; }) }],
+    ["an empty ID", { json: edited((json) => { first(json).id = ""; }) }],
+    ["an ID outside the advisory pattern", { json: edited((json) => { first(json).id = "CVE-2024-0001"; }) }],
+    ["a duplicate ID", { json: edited((json) => { json.assessments[1].id = first(json).id; }) }],
+    ["a duplicate affected tuple", { json: edited((json) => { first(json).affected.push({ ...first(json).affected[0] }); }) }],
+    ["no affected tuple", { json: edited((json) => { first(json).affected = []; }) }],
+    ["an unknown affected key", { json: edited((json) => { first(json).affected[0].name = "vuln"; }) }],
+    ["a plugin graph", { json: edited((json) => { first(json).affected[0].graph = "plugin:stdio"; }) }],
+    ["a vulnerable dependency named as the release package", { json: edited((json) => { first(json).affected[0].package = "vuln"; }) }],
+    ["a version npm's semver does not read", { json: edited((json) => { first(json).affected[0].version = "1.0"; }) }],
+    ["a numeric version", { json: edited((json) => { first(json).affected[0].version = 1; }) }],
+    ["a location outside node_modules", { json: edited((json) => { first(json).affected[0].location = "lib/vuln"; }) }],
+    ["an empty section", { json: edited((json) => { first(json).section = " "; }) }],
+    ["JSON that does not parse", { json: "{" }],
+    ["a record whose heading is missing", { document: valid.document.replace(`## Assessment of ${ADVISORY}\n`, "") }],
+    ["a heading written twice", { document: `${valid.document}\n## Assessment of ${ADVISORY}\n` }],
+    ["an unreferenced heading", { document: `${valid.document}\n## Assessment of nothing recorded\n` }],
+  ];
+  for (const [label, change] of rows) assert.throws(() => read(change), { code: "audit_assessments_malformed" }, label);
+  assert.throws(() => readAssessmentRecords(Buffer.alloc(256 * 1024 + 1, " "), Buffer.from(valid.document)), { code: "audit_assessments_malformed" });
+  assert.throws(() => readAssessmentRecords(Buffer.from(JSON.stringify(valid.json)), Buffer.alloc(1024 * 1024 + 1, "\n")), { code: "audit_assessments_malformed" });
+});
+
+test("malformed audit JSON, or an audit that cannot evaluate a range, refuses with its cause", async () => {
+  const malformed = setUp({ replies: { default: { stdout: "{\"auditReportVersion\": 2,", exitCode: 1 } } });
+  await assert.rejects(audit(malformed), (error) => error.code === "audit_report_malformed" && error.cause instanceof SyntaxError);
+  assert.equal(audits(malformed).length, 1);
+  const range = setUp({ replies: { default: vulnReply({ via: [{ ...auditReport([VULN_HIGH]).vulnerabilities.vuln.via[0], range: "not a range" }] }) }, assessed: assessedVuln });
+  await assert.rejects(audit(range), { message: /^advisory applicability unevaluated: unreadable range "not a range" for vuln/ });
+  const counts = setUp({ replies: { default: { stdout: JSON.stringify({ ...auditReport([VULN_HIGH]), metadata: { vulnerabilities: { high: 2 } } }), exitCode: 1 } } });
+  await assert.rejects(audit(counts), UNEVALUATED);
+  const endpoint = setUp({ replies: { default: { stdout: JSON.stringify({ message: "audit endpoint returned an error", statusCode: 503 }), exitCode: 1 } } });
+  await assert.rejects(audit(endpoint), (error) => error.code === "audit_command_failed" && /503/.test(error.message) && /audit endpoint returned an error/.test(error.message));
+});
+
+test("audit exit 1 with an assessed transitive finding is classified, not refused; an exit code other than 0 or 1, or one that differs from expectedAuditExitCode, refuses", async () => {
+  const finding = setUp({ replies: { default: vulnReply() }, assessed: assessedVuln });
+  const passed = await audit(finding);
+  assert.equal(passed.passed, true);
+  assert.deepEqual(passed.affected, [...assessedVuln].sort((left, right) => (JSON.stringify(Object.values(left)) < JSON.stringify(Object.values(right)) ? -1 : 1)));
+  const rows = [
+    ["exit 2 with a report", { ...vulnReply(), exitCode: 2 }, "audit_command_failed"],
+    ["exit 0 with a finding", { ...vulnReply(), exitCode: 0 }, "audit_exit_mismatch"],
+    ["exit 1 with a clean report", { ...CLEAN, exitCode: 1 }, "audit_exit_mismatch"],
+    ["exit 2 without a report", { stdout: "", exitCode: 2 }, "audit_command_failed"],
+  ];
+  for (const [label, reply, code] of rows) {
+    await assert.rejects(audit(setUp({ replies: { default: reply }, assessed: assessedVuln })), { code }, label);
+  }
+});
+
+test("SBOM and audit commands run in their own consumer directory; a spawn failure keeps its original cause; oversized output refuses", async () => {
+  const run = setUp();
+  assert.equal((await audit(run)).passed, true);
+  const calls = audits(run);
+  const omitsOptional = [true, false, true, true, false, true, true];
+  assert.deepEqual(calls.map(({ args }) => args), SEVEN.map((graph, index) => ["audit", "--json", "--package-lock-only", "--audit-level=low",
+    `--registry=${PUBLIC_REGISTRY}`, "--omit=dev", ...(omitsOptional[index] ? ["--omit=optional"] : [])]));
+  assert.equal(new Set(calls.map(({ cwd }) => cwd)).size, SEVEN.length);
+  calls.forEach(({ cwd, files, lockSha256 }, index) => {
+    assert.deepEqual(files, ["package-lock.json", "package.json"], SEVEN[index]);
+    assert.equal(lockSha256, createHash("sha256").update(readFileSync(join(run.world.retained(SEVEN[index]), "package-lock.json"))).digest("hex"), SEVEN[index]);
+    assert.ok(!cwd.startsWith(run.world.root), `${SEVEN[index]} ran in ${cwd}`);
+    assert.throws(() => readFileSync(join(cwd, "package.json")), { code: "ENOENT" }, `${SEVEN[index]} left its audit directory`);
+  });
+  const hostile = setUp();
+  await audit(hostile, { environment: { ...hostile.env, npm_config_registry: "https://registry.example.invalid/" } });
+  assert.ok(audits(hostile).every(({ args }) => args.includes(`--registry=${PUBLIC_REGISTRY}`)));
+  const loopback = setUp();
+  await audit(loopback, { registry: "http://127.0.0.1:4873/" });
+  assert.ok(audits(loopback).every(({ args }) => args.includes("--registry=http://127.0.0.1:4873/")));
+  const remote = setUp();
+  await assert.rejects(audit(remote, { registry: "https://registry.example.invalid/" }), { code: "audit_registry_refused" });
+  assert.equal(audits(remote).length, 0);
+  const missing = setUp();
+  const empty = mkdtempSync(join(scratch, "empty-path-"));
+  await assert.rejects(audit(missing, { environment: { ...missing.env, PATH: empty } }), (error) => error.code === "audit_command_failed" && error.cause?.code === "ENOENT");
+  const oversized = setUp({ replies: { default: { stdout: " ".repeat(32 * 1024 * 1024 + 1), exitCode: 0 } } });
+  await assert.rejects(audit(oversized), (error) => error.code === "audit_command_failed" && error.cause?.code === "output_oversized");
+});
+
+test("an audited lock whose graph identity differs from the manifest's refuses before classification, and a lock whose bytes change during the audit refuses", async () => {
+  const retainedFile = (graph, file) => (world) => join(world.retained(graph), file);
+  const sbomLock = retainedFile(`sbom:${CORE}`, "package-lock.json");
+  const nativeDirectory = (world) => world.retained("consume:with-native");
+  const provenance = (world) => join(world.releaseSet, "release-provenance.json");
+  const archive = (world, name = CORE) => join(world.releaseSet, world.provenance.packages[name].filename);
+  const onProvenance = (name, edit) => (world) => rewriteJson(provenance(world), (value) => edit(value.packages[name]));
+  const onReceipt = (edit) => (world) => rewriteJson(join(nativeDirectory(world), "receipt.json"), edit);
+  const otherGraph = (graph) => ({ manifest: (pieces) => { pieces.manifest.dependencyGraphs[graph] = OTHER_IDENTITY; } });
+  const rows = [
+    ...[sbomLock, retainedFile("consume:with-native", "package.json")].flatMap((path) => [
+      ["missing", (world) => unlinkSync(path(world))],
+      ["linked", (world) => replaceWithLink(path(world))],
+      ["a directory", (world) => { unlinkSync(path(world)); mkdirSync(path(world)); }],
+      ["oversized", (world) => writeFileSync(path(world), Buffer.alloc(8 * 1024 * 1024 + 1, " "))],
+      ["malformed", (world) => writeFileSync(path(world), "{")],
+    ].map(([what, change]) => [`a ${what} ${path === sbomLock ? "SBOM lock" : "receipt manifest"}`, change, "audit_evidence_unreadable"])),
+    ...NAMES.map((name) => [`another sbom:${name} identity in the manifest`, otherGraph(`sbom:${name}`), "audit_graph_mismatch"]),
+    ...Object.keys(PHASE_RELEASES).map((phase) => [`another consume:${phase} identity in the manifest`, otherGraph(`consume:${phase}`), "qualification_dependency_graph_changed"]),
+    ["a missing receipt lock", (world) => unlinkSync(join(nativeDirectory(world), "package-lock.json")), "graph_receipt_unreadable"],
+    ["another archive SHA-256 in the provenance", onProvenance(CORE, (entry) => { entry.sha256 = OTHER_IDENTITY; }), "audit_evidence_mismatch"],
+    ["another archive integrity in the provenance", onProvenance(CORE, (entry) => { entry.integrity = `sha512-${Buffer.alloc(64, 1).toString("base64")}`; }), "audit_evidence_mismatch"],
+    ["other archive bytes", (world) => writeFileSync(archive(world), "TEST-other archive"), "audit_evidence_mismatch"],
+    ["a missing archive", (world) => unlinkSync(archive(world)), "audit_evidence_unreadable"],
+    ["a linked archive", (world) => replaceWithLink(archive(world)), "audit_evidence_unreadable"],
+    ["an oversized archive", (world) => writeFileSync(archive(world), Buffer.alloc(16 * 1024 * 1024 + 1)), "audit_evidence_unreadable"],
+    ["another SBOM file name", onProvenance(CORE, (entry) => { entry.sbom = "node.cdx.json"; }), "audit_evidence_mismatch"],
+    ["another SBOM digest in the provenance", onProvenance(CORE, (entry) => { entry.sbomSha256 = OTHER_IDENTITY; }), "audit_evidence_mismatch"],
+    ["another SBOM subject digest", onProvenance(CORE, (entry) => { entry.sbomSubjectSha512 = "ab".repeat(64); }), "audit_evidence_mismatch"],
+    ["another SBOM graph in the provenance", onProvenance(CORE, (entry) => { entry.sbomGraph = OTHER_IDENTITY; }), "audit_evidence_mismatch"],
+    ["a changed SBOM file", (world) => writeFileSync(join(world.releaseSet, "core.cdx.json"), "{}\n"), "audit_evidence_mismatch"],
+    ...NAMES.map((name) => [`another manifest SBOM digest for ${name}`, { manifest: (pieces) => { pieces.sboms[name].specVersion = "1.6"; } }, "audit_evidence_mismatch"]),
+    ["a receipt resolving another graph", onReceipt((receipt) => { receipt.resolved["node_modules/extra"] = { version: "1.0.0" }; }), "audit_evidence_mismatch"],
+    ["a receipt naming another archive SHA-512", onReceipt((receipt) => { receipt.artifacts[0].sha512 = "ab".repeat(64); }), "audit_evidence_mismatch"],
+    ["a receipt missing an archive", onReceipt((receipt) => { receipt.artifacts.pop(); }), "audit_evidence_mismatch"],
+    ["a receipt from another npm", onReceipt((receipt) => { receipt.npm = "0.0.1"; }), "audit_evidence_mismatch"],
+    ["a receipt from another platform", onReceipt((receipt) => { receipt.platform = "TEST-platform"; }), "audit_evidence_mismatch"],
+    ["a receipt manifest declaring another dependency", (world) => rewriteJson(join(nativeDirectory(world), "package.json"), (manifest) => { manifest.dependencies.extra = "1.0.0"; }), "audit_evidence_mismatch"],
+  ];
+  for (const [label, change, code] of rows) {
+    const run = setUp();
+    if (typeof change === "function") change(run.world);
+    const env = typeof change === "function" ? run.env : { ...run.world.environment(change.manifest), PATH: run.npm.PATH };
+    await assert.rejects(audit({ ...run, env }), { code }, label);
+    assert.equal(audits(run).length, 0, `${label} ran npm`);
+  }
+  const mismatch = setUp();
+  await assert.rejects(audit({ ...mismatch, env: { ...mismatch.world.environment(otherGraph(`sbom:${SELLER}`).manifest), PATH: mismatch.npm.PATH } }),
+    (error) => assert.deepEqual(error.detail, { graph: `sbom:${SELLER}`, expected: OTHER_IDENTITY, observed: mismatch.world.graphs[`sbom:${SELLER}`] }) ?? true);
+  for (const [label, reply] of [["rewritten", { ...CLEAN, rewriteLock: true }], ["removed", { ...CLEAN, removeLock: true }]]) {
+    const run = setUp({ replies: { [consumerName("consume:with-native")]: reply, default: CLEAN } });
+    await assert.rejects(audit(run), { code: "audit_graph_resolved_again" }, label);
+  }
+  const unreadable = setUp();
+  unlinkSync(join(unreadable.world.retained("consume:without-native"), "package-lock.json"));
+  const refused = cli(unreadable, strictArgs(unreadable));
+  assert.equal(refused.status, 1);
+  assert.match(refused.stderr, /^dependency audit refused: graph_receipt_unreadable/m);
+  assert.equal(audits(unreadable).length, 0);
+  const undigested = setUp();
+  const missingDigest = cli(undigested, strictArgs(undigested), { ...undigested.env, DACS_QUALIFICATION_MANIFEST_REVIEWED_SHA256: "" });
+  assert.match(missingDigest.stderr, /^dependency audit refused: qualification_manifest_digest_missing/m);
+  assert.equal(audits(undigested).length, 0);
+  const clean = setUp();
+  const passed = cli(clean, strictArgs(clean));
+  assert.equal(passed.status, 0, passed.stderr);
+  assert.equal(passed.stdout, "dependency audit passed: 7 graphs\n");
+});
+
+test("table-driven audit reports for a one-package high advisory that an assessment covers: missing, null, string and number isDirect refuse before classification; boolean isDirect is classified and false cannot hide a direct high advisory", async () => {
+  assert.throws(() => auditAdvisories({ ...auditReport([VULN_HIGH]), vulnerabilities: { vuln: { ...auditReport([VULN_HIGH]).vulnerabilities.vuln, isDirect: undefined } } }),
+    { message: "npm audit directness must be an explicit boolean" });
+  const malformed = [["missing", (entry) => { delete entry.isDirect; }], ["null", (entry) => { entry.isDirect = null; }],
+    ["the string true", (entry) => { entry.isDirect = "true"; }], ["the number 1", (entry) => { entry.isDirect = 1; }]];
+  for (const [label, edit] of malformed) {
+    const report = auditReport([VULN_HIGH]);
+    edit(report.vulnerabilities.vuln);
+    const run = setUp({ replies: { default: reportReply(report) }, assessed: assessedVuln });
+    await assert.rejects(audit(run), { message: /^advisory applicability unevaluated: npm audit directness must be an explicit boolean/ }, label);
+    const refused = cli(run, strictArgs(run));
+    assert.equal(refused.status, 1, label);
+    assert.doesNotMatch(refused.stdout, /passed/, label);
+  }
+  for (const isDirect of [true, false]) assert.equal((await audit(setUp({ replies: { default: vulnReply({ isDirect }) }, assessed: assessedVuln }))).passed, true);
+  const directHigh = auditReport([{ name: "dep-a", id: ADVISORY, severity: "high", range: "<2.0.0" }]);
+  const directTuples = everyVulnTuple(ADVISORY).map((affected) => ({ ...affected, location: "node_modules/dep-a" }));
+  const hidden = setUp({ replies: { default: reportReply(directHigh) }, assessed: directTuples });
+  await assert.rejects(audit(hidden), { code: "audit_graph_failed" });
+});
+
+test("observation inventories all seven retained graphs without assessment files and never passes", async () => {
+  const finding = setUp({ replies: { default: vulnReply() }, assessed: false });
+  const observed = await audit(finding, { mode: "observation" });
+  assert.equal(observed.passed, false);
+  assert.deepEqual(observed.graphs.map(({ graph }) => graph), SEVEN);
+  assert.deepEqual(new Set(observed.affected.map(JSON.stringify)), new Set(assessedVuln.map(JSON.stringify)));
+  assert.equal(observed.affected.length, assessedVuln.length);
+  const clean = setUp({ assessed: false });
+  assert.deepEqual(await audit(clean, { mode: "observation" }), { graphs: SEVEN.map((graph) => ({ graph, graphIdentity: clean.world.graphs[graph] })), affected: [], passed: false, warnings: [] });
+  const printed = cli(clean, ["--mode", "observation", "--release-set", clean.world.releaseSet, "--receipts", clean.world.receipts]);
+  assert.equal(printed.status, 0, printed.stderr);
+  assert.equal(JSON.parse(printed.stdout).passed, false);
+  await assert.rejects(audit(setUp({ assessed: false })), { code: "audit_evidence_unreadable" });
+});
+
+test("strict refuses both missing and extra assessment tuples, including an extra tuple on a clean audit", async () => {
+  const check = async (assessed, reply = vulnReply()) => audit(setUp({ replies: { default: reply }, assessed }));
+  assert.equal((await check(assessedVuln)).passed, true);
+  const [first] = assessedVuln;
+  const rows = [
+    ["a missing tuple", assessedVuln.slice(1)],
+    ["an extra tuple in another graph's name", [...assessedVuln, { ...first, graph: "consume:with-native", releasePackage: GENERATOR, location: "node_modules/dep-a" }]],
+    ...["id", "graph", "releasePackage", "location", "version"].map((key) => [`a changed ${key}`, [{ ...first, [key]: { id: OTHER_ADVISORY, graph: `sbom:${HOST}`,
+      releasePackage: HOST, location: "node_modules/dep-a", version: "1.0.1" }[key] }, ...assessedVuln.slice(1)]]),
+  ];
+  for (const [label, assessed] of rows) await assert.rejects(check(assessed), { code: "audit_assessments_mismatch" }, label);
+  assert.equal((await check([], CLEAN)).passed, true);
+  await assert.rejects(check([first], CLEAN), { code: "audit_assessments_mismatch" });
+});
+
+test("assertSevenGraphResults accepts only seven distinct passing results in graph order", () => {
+  const results = SEVEN.map((graph) => ({ graph, passed: true }));
+  assert.doesNotThrow(() => assertSevenGraphResults(results));
+  const rows = [
+    ["a missing result", results.slice(1)],
+    ["a repeated result", [...results.slice(0, 6), results[0]]],
+    ["another order", [...results.slice(1), results[0]]],
+    ["one failed result", results.map((result, index) => (index === 3 ? { ...result, passed: false } : result))],
+    ["an eighth result", [...results, { graph: "plugin:stdio", passed: true }]],
+  ];
+  for (const [label, list] of rows) assert.throws(() => assertSevenGraphResults(list), { code: "audit_graph_failed" }, label);
+});
+
+test("preparation audits the available SBOM consumers, warns on an npm failure or an unassessed finding, and exits nonzero on malformed evidence", () => {
+  const prepare = (run) => cli(run, ["--mode", "preparation", "--release-set", run.world.releaseSet]);
+  const clean = setUp({ assessed: false });
+  const passed = prepare(clean);
+  assert.equal(passed.status, 0, passed.stderr);
+  assert.deepEqual(audits(clean).map(({ args }) => args.at(-1) === "--omit=optional"), [true, false, true, true, false]);
+  assert.doesNotMatch(passed.stdout, /passed/);
+  const failing = setUp({ replies: { default: { stdout: "", exitCode: 2 } }, assessed: false });
+  const warned = prepare(failing);
+  assert.equal(warned.status, 0, warned.stderr);
+  assert.match(warned.stderr, /^warning: sbom:@kynesyslabs\/dacs: /m);
+  const finding = prepare(setUp({ replies: { default: vulnReply() }, assessed: false }));
+  assert.equal(finding.status, 0, finding.stderr);
+  assert.match(finding.stderr, /^warning: GHSA-2222-3333-4444 affects @kynesyslabs\/dacs at node_modules\/vuln@1.0.0 in sbom:@kynesyslabs\/dacs and is not assessed$/m);
+  const broken = setUp({ assessed: false });
+  writeFileSync(join(broken.world.retained(`sbom:${CLIENT}`), "package-lock.json"), "{");
+  const refused = prepare(broken);
+  assert.equal(refused.status, 1);
+  assert.match(refused.stderr, /^dependency audit refused: audit_evidence_unreadable/m);
 });

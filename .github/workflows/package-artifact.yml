@@ -182,6 +182,11 @@ jobs:
       - name: Verify exact release set, provenance, checksums and SBOMs
         run: npm run release:set:verify -- --output-dir package-artifacts/release-set
 
+      # Reports advisories in the release set's SBOM consumers as warnings;
+      # only the gated publish workflow enforces the strict audit.
+      - name: Audit the release set's dependency graphs (preparation)
+        run: npm run release:dependency-audit -- --mode preparation --release-set package-artifacts/release-set
+
       - name: Upload exact package and provenance
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
