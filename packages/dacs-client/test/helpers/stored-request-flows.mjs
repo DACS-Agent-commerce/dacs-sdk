@@ -113,6 +113,11 @@ async function run(s, kind, beforeRun, configOverrides, factoryOptions) {
   return { s, result, path: FLOW_PATHS[kind], service, rebuild, commitmentAddress: finalityCommitmentAddress(jobId), node: s.node };
 }
 
+/** The 'commit' flow whose Agreement exchange runs `drive(seller, s, state)` with the service's own seller client of the committed purchase. */
+export const committedRequests = (t, drive, configOverrides) => sellerFlow(t, 'commit', (s, state) => {
+  state.exchange = async ({ seller }) => { await drive(seller, s, state); return { disposition: 'indeterminate', stage: 'proposal', reason: 'TEST-committed-requests' }; };
+}, configOverrides);
+
 /** The payment recheck the 'payment' flow makes; a test makes it again to send the committed payment request once more. */
 export const PAYMENT_RECHECK = Object.freeze({ verifiedAt: 'TEST-verified', reportedTxHash: 'a'.repeat(64), observation: { observation: { blockNumber: 1 } } });
 

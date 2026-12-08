@@ -6,8 +6,8 @@ import { setImmediate as turn } from 'node:timers/promises';
 import * as wire from '@kynesyslabs/dacs/wire';
 import { answer, createListingEligibilityReader, discoveryWorld, ENDPOINT, FIXED_TEXT, obtainEndpointProof, serveDiscovery, T0 } from './helpers/discovery-fixture.mjs';
 import { answerDiscovery } from './helpers/discovery-connector-loader.mjs';
-import { competingWrite, PAYMENT_RECHECK, recordPreparations, requestMembers, sellerFlow } from './helpers/stored-request-flows.mjs';
-import { nonce, PATHS } from './helpers/stored-request-fixture.mjs';
+import { committedRequests, competingWrite, PAYMENT_RECHECK, recordPreparations, requestMembers, sellerFlow } from './helpers/stored-request-flows.mjs';
+import { bodyFor, nonce, PATHS } from './helpers/stored-request-fixture.mjs';
 import { JOB } from './helpers/wire-client-fixture.mjs';
 import { SellerHttpsConnectorError } from '../src/dacs/seller-https-connector.mjs';
 const { createBuyerChainReadback } = await import('../src/dacs/buyer-chain-readback.mjs');
@@ -380,12 +380,7 @@ const requestOf = (s, path) => ({ path, jobId: JOB, agreementHash: s.made.agreem
 const moveTo = (s, at) => s.advance(at - s.w.state.time);
 // The receipt checks the fixture node served since `from` trace entries: each full check ends with its block read.
 const receiptChecks = (node, from = 0) => node.trace.slice(from).filter((name) => name === 'getBlockByNumber').length;
-// The 'commit' flow, whose Agreement exchange runs `reads(seller, s)` with the service's own seller client of the committed purchase.
-const committedFlow = (t, reads, configOverrides) => sellerFlow(t, 'commit', (_s, state) => {
-  state.exchange = async ({ seller }) => { await reads(seller, _s); return { disposition: 'indeterminate', stage: 'proposal', reason: 'TEST-committed-reads' }; };
-}, configOverrides);
 const readState = (seller, s) => seller.agreementState({ jobId: JOB, buyer: s.w.buyer.claim, seller: s.w.seller.claim, agreementHash: s.made.agreementHash });
-const PAYMENT_BODY = Object.freeze({ jobId: JOB, txHash: 'a'.repeat(64), payerPayingKey: 'TEST-payer', nativePaymentEvidence: 'TEST-evidence' });
 // From now on the seller's discovery answers announce `listingPin` in place of the purchase's own pin.
 const announce = (t, w, publicEndpoint, listingPin) => answerDiscovery(t, { binding: w.sellerBinding, local: w.local, signer: w.seller, listingPin, publicEndpoint, now: () => w.state.time });
 
@@ -401,10 +396,10 @@ test('a refetched document omitting the pin is discovery_listing_missing for a n
 
   // A continuation: its committed payment request reads discovery again, and the refetched document omits the pin.
   const outcome = {};
-  const { s, node } = await committedFlow(t, async (seller, flowWorld) => {
+  const { s, node } = await committedRequests(t, async (seller, flowWorld) => {
     const listing = flowWorld.p.get().state.protocol.listing;
     outcome.reads = announce(t, flowWorld.w, listing.seller.publicEndpoint, { ...flowWorld.p.get().terms.listing, contentHash: 'f'.repeat(64) }).reads;
-    outcome.payment = await settled(seller.submitPayment(PAYMENT_BODY));
+    outcome.payment = await settled(seller.submitPayment(bodyFor(PATHS.payments)));
   });
   assert.ok(refused('discovery_listing_missing')(outcome.payment.error), String(outcome.payment.error));
   assert.deepEqual({ refetches: outcome.reads.length, keyCalls: s.w.state.signs.length, payments: sentTo(s, PATHS.payments).length }, { refetches: 1, keyCalls: 0, payments: 0 });
@@ -450,7 +445,7 @@ test('an expired proof is refetched once at signing and after a restart the proo
 
   await t.test('two consecutive committed requests in one process each read discovery for their own request', async (t) => {
     const reads = [];
-    await committedFlow(t, async (seller, flowWorld) => {
+    await committedRequests(t, async (seller, flowWorld) => {
       for (let n = 0; n < 2; n++) { await readState(seller, flowWorld); reads.push(flowWorld.p.discovery.reads.length); }
     });
     assert.deepEqual(reads, [1, 2], 'no committed session was kept for the next request');
@@ -469,7 +464,7 @@ test('an expired proof is refetched once at signing and after a restart the proo
 test('state and buyer-copy reads of a committed purchase carry its commitment evidence and answer after Listing expiry, a later revocation and ready false', async (t) => {
   const outcomes = [];
   let directoryReads = 0;
-  const { s } = await committedFlow(t, async (seller, flowWorld) => {
+  const { s } = await committedRequests(t, async (seller, flowWorld) => {
     moveTo(flowWorld, AFTER_WINDOW);
     // The Directory now refuses the Listing, and the seller says it is not ready.
     flowWorld.p.factory.listingVerifier.verify = async () => { directoryReads++; throw Object.assign(new Error('TEST revoked Listing'), { code: 'listing_revoked' }); };
