@@ -1999,6 +1999,11 @@ The started host then has `sessions`:
 The keys are sealed with AES-256-GCM in the host's private transport store. Restart with the same encryption key to keep using
 them. Under `KILL` `state` and `reports` still answer while `begin`, `sweep` and signing refuse `seller_stopped`.
 
+A host started this way requires every signed request to carry a buyer delegation, and serves its purchase routes only to its
+own delegated commands. A direct request to any of them is refused 403 `seller_session_identity_required` before its body is
+read; discovery, `/health`, `/ready` and `/status` are served as usual. Commands go to `POST /dacs/v1/sessions/commands`,
+which refuses every command the same way until a command path is installed (`src/dacs/seller-delegated-commands.mjs`).
+
 `completeSessionAnswer` (`src/dacs/seller-session-answer.mjs`) signs the stored answer of a session request (begin, bootstrap
 or identity) and returns it with its `x-dacs-session-answer` proof. The proof is canonical JSON of `version`, `seller`,
 `endpoint`, `path`, `requestId`, `requestHash`, `status`, `bodyHash`, `issuedAt` and `expiresAt`, plus `signature`: the seller

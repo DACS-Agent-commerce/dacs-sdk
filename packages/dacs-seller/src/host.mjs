@@ -344,7 +344,9 @@ function admitListener(listener, listing) {
 // soon as a start fails, and on close after the store closed and before the lock is released.
 // With `delegatedSessions` the host also serves `POST /dacs/v1/sessions/begin` (seller-delegated-sessions.mjs): a buyer that proves
 // control of its wallet gets one session claim in an answer signed with the seller key's read-only role. Without it that path is
-// not found.
+// not found. Such a host also refuses every direct request to a Base route other than the public ones with 403
+// seller_session_identity_required, and serves `POST /dacs/v1/sessions/commands` (seller-delegated-commands.mjs), which refuses
+// every command the same way until a command path is installed.
 // `url` is the local listener's address (http in proxy mode, https in tls mode) and
 // `publicOrigin` the origin the Listing advertises.
 // It takes two options, `{ dataDirectory, buildCapabilities }`, and four optional ones: an AbortSignal `signal` with
@@ -630,8 +632,9 @@ export async function startSellerHost(options) {
     reservations.addPreAccountingGate(createLiveAttemptGate({ accounting: store.reservationAccounting, now }));
     const completion = createOrdinaryCompletionPort({ journal, store, capacity });
     // The one context every signed route on `./wire` uses, with SQL accounting before wire reservation. Each signed request and
-    // answer reads the wallet session's current connection again through it, and opens under its own bootstrap scope.
-    const wire = createWireContext({ binding, tp1Network: { connection: stages.local }, bootstrap: stages.bootstrap, signer, effectBoundary, store, journal, ready: hostReady, stopped: isStopped, now, agent, requireDelegation: false, signedListing, readCommitmentReceipt, capacity, reservations, completion });
+    // answer reads the wallet session's current connection again through it, and opens under its own bootstrap scope. A delegated
+    // host's requests all come from its own dispatched commands, each signed under the buyer's delegation, so it requires one.
+    const wire = createWireContext({ binding, tp1Network: { connection: stages.local }, bootstrap: stages.bootstrap, signer, effectBoundary, store, journal, ready: hostReady, stopped: isStopped, now, agent, requireDelegation: delegatedKey !== null, signedListing, readCommitmentReceipt, capacity, reservations, completion });
     // The discovery document is signed through the read-only role and cached; its closer runs on a failed start and in close().
     const discovery = createDiscoveryPublisher({ seller: signer.claim, readSigner: wire.readSigner, binding, local: stages.local, publicOrigin: listenerPolicy.publicOrigin,
       listingPin: agent.listingPin, readiness, now, monotonicNow: () => performance.now() });
@@ -676,8 +679,10 @@ export async function startSellerHost(options) {
     await startup.step('directory-sync', DURABLE_SYNC.directory(dataDirectory));
     // The commit answer's signed CREATE comes only from the seller's own anchor journal, never from the caller.
     const publicSignedCreates = publishSignedCreates ? publicSignedCreatesFor(artifact.anchor) : null;
+    // A delegated host refuses direct Base requests and mounts the command route, whose command slot is empty: every command is refused.
+    const delegatedCommands = custody === null ? null : { command: null, handlers: {} };
     const handler = createSellerHttpHandler(agent, { wire, context, listener: { mode: listenerPolicy.mode, expectedHost: listenerPolicy.expectedHost }, publicSignedCreates, now, explicitResume, sessionRoutes,
-      publicRoutes: createPublicRoutes({ readiness, discovery, listingPin: agent.listingPin }) });
+      delegatedCommands, publicRoutes: createPublicRoutes({ readiness, discovery, listingPin: agent.listingPin }) });
     // close()'s serving window, while it is open: called each time dispatched work settles or an owed response is handed off.
     let windowIdle = null;
     const servingIdle = () => connections.owedCount() === 0 && ownership.trackedCount() === 0;
