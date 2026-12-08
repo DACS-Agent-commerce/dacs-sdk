@@ -331,6 +331,17 @@ test('dispositionCounts counts each source and only completed grants', async (t)
   const oneSign = join(directory, 'one-sign.jsonl'), duplicated = join(directory, 'duplicated.jsonl');
   writeLedger(oneSign, lines.slice(2));
   assert.deepEqual(counted({ sellerLedgerPath: oneSign }), { ...control, sellerApprovals: 1, ledgerDecisions: 1 });
+
+  // The sign line is the decision: it counts once as soon as it is written, before its confirmation and whatever that decides.
+  const [signA, confirmA, ...secondWrite] = lines, unconfirmed = join(directory, 'unconfirmed.jsonl'), refused = join(directory, 'refused.jsonl');
+  writeLedger(unconfirmed, [signA, ...secondWrite]);
+  assert.deepEqual(counted({ sellerLedgerPath: unconfirmed }), control, 'a sign line awaiting its confirmation is one approval and one decision');
+  writeLedger(refused, [signA, { ...confirmA, decision: 'rejected' }, ...secondWrite]);
+  assert.deepEqual(counted({ sellerLedgerPath: refused }), control, 'a sign line whose confirmation did not approve is still one decision');
+  const hold = { format: EVIDENCE_FORMAT, decision: 'rejected', approvalMode: 'policy', policyReason: 'write-fee-cap', attemptId: '00000000-0000-4000-8000-0000000000a1',
+    approvalHash: signA.approvalHash, requestBytes: signA.requestBytes, recordedAt: 99 }, held = join(directory, 'held.jsonl');
+  writeLedger(held, [hold, ...lines]);
+  assert.deepEqual(counted({ sellerLedgerPath: held }), control, 'an open policy hold is no decision');
   writeLedger(duplicated, [...lines, lines[0]]);
   assert.throws(() => counted({ sellerLedgerPath: duplicated }), MALFORMED_LEDGER, 'a repeated sign line is refused, not counted');
 });
