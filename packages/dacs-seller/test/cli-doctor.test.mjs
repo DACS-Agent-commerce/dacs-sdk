@@ -247,6 +247,8 @@ test('doctor reads the balance once on the pinned connection and compares it exa
     'one below the default ceiling': [{}, { balance: () => ({ balance: String(BigInt(CEILING_OS) - 1n) }) }, 'FAIL seller_balance_insufficient'],
     'exactly the default ceiling': [{}, {}, 'PASS'],
     'manual mode uses the default ceiling': [{ sellerApproval: { mode: 'manual' } }, { balance: () => ({ balance: String(BigInt(CEILING_OS) - 1n) }) }, 'FAIL seller_balance_insufficient'],
+    'a null approval setting uses the default ceiling, one below it': [{ sellerApproval: null }, { balance: () => ({ balance: String(BigInt(CEILING_OS) - 1n) }) }, 'FAIL seller_balance_insufficient'],
+    'a null approval setting passes at exactly the default ceiling': [{ sellerApproval: null }, {}, 'PASS'],
     'one below a lower policy ceiling': [lowerCeiling, { balance: () => ({ balance: '999' }) }, 'FAIL seller_balance_insufficient'],
     'exactly a lower policy ceiling': [lowerCeiling, { balance: () => ({ balance: '1000' }) }, 'PASS'],
   };
