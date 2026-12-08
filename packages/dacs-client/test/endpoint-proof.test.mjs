@@ -13,6 +13,7 @@ const { committedRequests, competingWrite, PAYMENT_RECHECK, recordPreparations, 
 const { bodyFor, nonce, PATHS } = await import('./helpers/stored-request-fixture.mjs');
 const { createBuyerChainReadback } = await import('../src/dacs/buyer-chain-readback.mjs');
 const { createCommitmentReceiptReader } = await import('../src/dacs/commitment-receipt-reader.mjs');
+const { committedSellerWire } = await import('./helpers/committed-seller-wire.mjs');
 
 const MAX_DISCOVERY_BYTES = wire.DACS_SELLER_HTTP_LIMITS.maxDiscoveryBytes;
 const DISCOVERY_DEADLINE_MS = 15_000;
@@ -513,5 +514,71 @@ test('after a restart a committed purchase takes its endpoint and pin from the r
     const end = committedCounts(cs);
     assert.deepEqual({ reads: end.reads - start.reads, keyCalls: end.keyCalls - start.keyCalls, posts: end.posts - start.posts, listingReads: end.listingReads }, { reads: 2, keyCalls: 2, posts: 1, listingReads: 0 });
     assert.deepEqual(requestMembers(nonce(sentTo(cs, PATHS.payments).at(-1))), requestOf(cs, PATHS.payments), 'the winner request names its proof request');
+  });
+});
+
+// The routes a committed world sends to the real seller wire; every other request keeps the world's own seller.
+const SELLER_WIRE_PATHS = new Set([PATHS.state, PATHS.bundleBuyerCopy, PATHS.payments]);
+
+// Puts the world's seller wire, stopped or not, in front of its read and payment routes before the flow's first request.
+function routeToSellerWire(t, s, state, stopped) {
+  const sellerWire = committedSellerWire(t, s);
+  sellerWire.setSellerStop(stopped);
+  assert.equal(state.connector, undefined, 'the seller client reaches the world through its fetch');
+  const own = state.fetch;
+  state.fetch = (url, init) => (SELLER_WIRE_PATHS.has(new URL(url).pathname) ? sellerWire.fetch(url, init) : own(url, init));
+  return sellerWire;
+}
+
+// A committed world whose service sends the state and buyer-copy reads to its seller wire, and one whose payment recheck sends
+// its payment request there. Resolves the two read outcomes, each with the commitment receipt checks the fixture node served for
+// it, and both seller wires.
+async function committedSellerWires(t, stopped) {
+  const reads = {};
+  let readWire, paymentWire;
+  await sellerFlow(t, 'commit', (s, state) => {
+    readWire = routeToSellerWire(t, s, state, stopped);
+    const read = async (send) => { const from = s.node.trace.length; return { ...(await settled(send())), receiptChecks: receiptChecks(s.node, from) }; };
+    state.exchange = async ({ seller }) => {
+      reads.state = await read(() => readState(seller, s));
+      reads.buyerCopy = await read(() => seller.confirmBuyerCopy(JOB));
+      return { disposition: 'indeterminate', stage: 'proposal', reason: 'TEST-retained' };
+    };
+  });
+  await sellerFlow(t, 'payment', (s, state) => { paymentWire = routeToSellerWire(t, s, state, stopped); });
+  return { reads, readWire, paymentWire };
+}
+
+// Each committed read was answered, and the client signed it on a commitment receipt it authenticated at the fixture node.
+function assertCommittedReads(reads) {
+  for (const [name, outcome] of Object.entries(reads)) {
+    assert.equal(outcome.error, undefined, `${name}: ${outcome.error}`);
+    assert.ok(outcome.receiptChecks >= 1, `${name} was signed on the authenticated commitment receipt`);
+  }
+}
+
+test('under seller stop the committed state and buyer-copy reads answer with zero effects', async (t) => {
+  const answered = (sellerWire, path) => sellerWire.seen.answers.filter((answer) => answer.path === path).map(({ status, code }) => ({ status, code }));
+  let stoppedReads;
+  await t.test('stopped: the reads answer through the seller verifier and the payment request is refused seller_stopped', async (t) => {
+    const { reads, readWire, paymentWire } = await committedSellerWires(t, true);
+    assertCommittedReads(reads);
+    assert.deepEqual({ state: answered(readWire, PATHS.state), buyerCopy: answered(readWire, PATHS.bundleBuyerCopy) },
+      { state: [{ status: 200, code: null }], buyerCopy: [{ status: 200, code: null }] });
+    assert.ok(readWire.seen.receiptChecks >= 1, 'the seller checked the buyer-copy read\'s commitment receipt');
+    assert.ok(readWire.seen.resumeHints >= 1, 'the state read asked for its resume hint');
+    assert.deepEqual(answered(paymentWire, PATHS.payments), [{ status: 503, code: 'seller_stopped' }], 'the stop is live: the payment request is refused');
+    for (const sellerWire of [readWire, paymentWire]) {
+      assert.deepEqual(sellerWire.effects, [], 'no effect method ran');
+      assert.deepEqual(sellerWire.seen.answers.map((answer) => answer.mutating), sellerWire.seen.answers.map(() => 0), 'the seller wrote nothing');
+    }
+    stoppedReads = reads;
+  });
+  await t.test('not stopped: the same reads answer the same and the payment request reaches the seller once', async (t) => {
+    const { reads, paymentWire } = await committedSellerWires(t, false);
+    assertCommittedReads(reads);
+    assert.deepEqual(reads, stoppedReads);
+    assert.deepEqual(answered(paymentWire, PATHS.payments), [{ status: 200, code: null }]);
+    assert.deepEqual(paymentWire.effects, ['submitPayment']);
   });
 });
