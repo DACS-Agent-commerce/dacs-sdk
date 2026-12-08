@@ -44,6 +44,9 @@ const paymentOnNode = (w, s) => {
 const ONE_PAYMENT = Object.freeze({ paymentEvidence: 1, deliveryEvidence: 1, buyerTransfers: 1 });
 // Asserts an unsigned refusal: HTTP `status`, error `code`, and neither the peer nor the derived header.
 const unsigned = (answer, status, code, leg) => assert.deepEqual([answer.status, answer.json.error, answer.peerHeader, answer.derivedHeader], [status, code, null, null], leg);
+// Asserts that `answer` is the completed `row`'s stored answer, byte for byte: its status, text and both headers.
+const storedAnswer = (answer, row, leg) => assert.deepEqual([answer.status, answer.text, answer.derivedHeader, answer.peerHeader],
+  [row.status, row.text, row.derivedHeader, row.peerHeader], leg);
 // Sends the world's body of `route` for session `s` and requires a 200.
 const step = async (w, s, route) => {
   const answer = await w.command(s, { route, requestId: `TEST-${route.split('/').pop()}-${s.jobId}`, payload: await w.payload(s, route) });
@@ -121,7 +124,7 @@ test('a not-ready seller refuses a new purchase and lets an admitted one continu
   assert.equal(w.createsAt(`dacs3:commit:${admitted.jobId}`), 1);
 });
 
-test('a paid continuation keeps its endpoint proof after the Listing window ends, a retried payment is withheld, and a new order is refused', async (t) => {
+test('a paid continuation keeps its endpoint proof after the Listing window ends, a retried payment gets its stored answer, and a new order is refused', async (t) => {
   const w = await paidDelegatedHostWorld(t, { listingNotAfterMs: LISTING_WINDOW_MS });
   const s = await paidReady(w);
   const second = await w.session();
@@ -142,7 +145,7 @@ test('a paid continuation keeps its endpoint proof after the Listing window ends
   await w.restart();
   const restarted = tally(w);
   const retried = await w.command(s, sent);
-  unsigned(retried, 503, 'operation_uncertain', 'a completed payment is never answered again');
+  storedAnswer(retried, stored, 'a completed payment is answered again from its row');
   assert.deepEqual(moved(restarted, tally(w)), NONE, 'the retry read, signed, wrote, transferred and dispatched nothing');
   assert.deepEqual(rowOf(w, sent.requestId), stored, 'the stored row keeps its nonce, expiry and bytes');
   assert.equal(w.counts.baseCalls.submitPayment, 1, 'one Base payment over the whole run');
@@ -173,7 +176,7 @@ test('a retried delegated payment after a crash never repeats the effect', async
     await retryPendingPayment(w, s, sent, pending, { proofReads: 1 });
   });
 
-  await t.test('a payment whose answer is lost after its row completed is withheld on retry with no further effect', async (st) => {
+  await t.test('a payment whose answer is lost after its row completed gets its stored answer on retry with no further effect', async (st) => {
     const w = await paidDelegatedHostWorld(st);
     const s = await paidReady(w);
     const sent = { route: PAYMENTS, requestId: 'TEST-payment-cut-after-completion', payload: await w.payload(s, PAYMENTS) };
@@ -194,7 +197,7 @@ test('a retried delegated payment after a crash never repeats the effect', async
     await w.restart();
     const restarted = tally(w);
     const retried = await w.command(s, sent);
-    unsigned(retried, 503, 'operation_uncertain', 'a completed payment is never answered again');
+    storedAnswer(retried, stored, 'a completed payment is answered again from its row');
     assert.deepEqual(moved(restarted, tally(w)), NONE);
     assert.deepEqual(rowOf(w, sent.requestId), stored);
     assert.deepEqual(paymentOnNode(w, s), ONE_PAYMENT);

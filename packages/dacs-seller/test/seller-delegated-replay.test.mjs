@@ -251,10 +251,10 @@ test('a completed command is replayed after a clean restart only through the cur
     unchanged('pass refuses');
   });
 
-  await t.test('a stored payment 200 is withheld with operation_uncertain and reaches no agent check', async () => {
+  await t.test('a stored payment 200 whose payment the agent does not retain is withheld with seller_source_unavailable before the credit check', async () => {
     await w.fresh();
-    refused(await send(w, payment.command), 503, 'operation_uncertain');
-    assert.deepEqual(w.calls, []);
+    refused(await send(w, payment.command), 503, 'seller_source_unavailable');
+    assert.deepEqual(w.calls, [['revalidate', PAYMENTS_PATH]]);
     nothingSigned(w);
     unchanged('payment');
   });
