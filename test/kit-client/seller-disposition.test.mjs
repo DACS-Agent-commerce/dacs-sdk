@@ -31,6 +31,8 @@ const PRIVATE_MEMBERS = ['anchorError', 'reconcileError', 'nativeReadCode', 'mes
 // The stages a buyer reaches only once a payment is settled and its delivery ready.
 const FINAL_STAGES = ['delivery-ready', 'delivered'];
 const OS_PER_DEM = 1_000_000_000n;
+// How long a held seller reply stays held before the recheck's request runs into its deadline.
+const HELD_REPLY_DEADLINE_MS = 1000;
 const OVER_CEILINGS = Object.freeze({ payFeeCeilingOs: '4000000000', anchorFeeCeilingOs: '4000000000' });
 
 // One installed rejection world and its one rejected purchase, shared by the tests that read it and closed after the last test.
@@ -326,9 +328,11 @@ test('Policy mode: a passive answer that is not the authenticated signed rejecti
     assert.deepEqual(recheck.state, state, variant ?? 'genuine');
   }
 
-  // A reply held past the request's deadline ends the recheck the same way, and so does the held reply's later release.
-  const held = await buyer.call({ type: 'recheck', variant: 'held' });
+  // A reply held past the request's deadline ends the recheck the same way, with the timeout as its recorded cause, and so does the
+  // held reply's later release.
+  const held = await buyer.call({ type: 'recheck', variant: 'held', deadlineMs: HELD_REPLY_DEADLINE_MS });
   assert.deepEqual([held.outcome.result?.status, held.paymentsRequests, held.unserved], [state.status, 1, 0]);
+  assert.equal(held.outcome.result?.attempt?.causeCode, 'timeout', 'the recheck ended when the held reply ran into its deadline');
   assert.deepEqual(held.state, state);
   assert.deepEqual((await buyer.call({ type: 'release' })).state, state, 'the late reply changes nothing');
   assert.deepEqual(await stateOf(buyer), state);
