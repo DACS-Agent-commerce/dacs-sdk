@@ -2,16 +2,18 @@
 // canonical root form seller.json and the node client accept. Its certificate is made at start for IP 127.0.0.1, so a child
 // trusts it only through NODE_EXTRA_CA_CERTS. Each request is answered by the persisted scripted node (replayNode), with the
 // reads a passive Listing adoption makes scripted here: the chain identity call answers 404 so the genesis block is read, the
-// genesis answers `genesisHash`, block one includes every applied transaction, and the Listing a test holds is found by the
-// history scan's prefix page, the reader's exact-name search, its transaction and its storage program. A participant's
-// enrollment proof is signed fresh for each request, over the snapshot a test seeded, by the published test-only enrollment key.
-// Any other read answers HTTP 500 with the scripted node's `TEST-unscripted-node-read:<message>`.
+// genesis answers `genesisHash`, and the Listing a test holds is found by the history scan's prefix page, the reader's exact-name
+// search, its transaction and its storage program. Each transaction the node holds or applies is included in its own block,
+// numbered from one in that order, so a buyer's Agreement CREATE and transfer, held after the Listing, and the seller's later
+// writes each have their own block. A participant's enrollment proof is signed fresh for each request, over the snapshot a test
+// seeded, by the published test-only enrollment key. Any other read answers HTTP 500 with the scripted node's
+// `TEST-unscripted-node-read:<message>`.
 import { spawnSync } from 'node:child_process';
 import { createPublicKey, verify } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { createServer } from 'node:https';
 import { join } from 'node:path';
-import { canonicalize, contentHash, logicalToStorageProgramName, sha256Hex } from '@kynesyslabs/dacs';
+import { canonicalize, contentHash, fixedPriceAgreementLogicalAddress, logicalToStorageProgramName, sha256Hex } from '@kynesyslabs/dacs';
 import { TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/wire';
 import { signResponse, successEnvelope, testOnlyNodeKey, unsignedResponse } from './enrollment-signing.mjs';
 import { replayNode, T0 } from './seller-node-wallet-world.mjs';
@@ -63,23 +65,49 @@ function createSignatureValid({ hash, signature }, publicKeyHex) {
   return verify(null, Buffer.from(hash), key, Buffer.from(signature.data.slice(2), 'hex'));
 }
 
-// The first field in which `signedTransaction` is not the Listing's own signed storage CREATE, or null when it is.
-function heldListingMismatch(listing, signedTransaction) {
+// The first field in which `signedTransaction` is not `writer`'s own signed storage CREATE of `artifact` (of `artifactKind`, at
+// `logicalAddress`, on the approved chain), or null when it is.
+function heldCreateMismatch({ artifact, artifactKind, logicalAddress, writer }, signedTransaction) {
   const { content } = signedTransaction, operation = content.data[1], { metadata } = operation;
-  const publicKeyHex = listing.seller.identity.presentedBy.slice(CLAIM_PREFIX.length), logicalAddress = logicalListingAddress(listing);
+  const publicKeyHex = writer.slice(CLAIM_PREFIX.length);
   const checks = [
     ['hash', signedTransaction.hash === sha256Hex(JSON.stringify(content))],
     ['nonce', Number.isSafeInteger(content.nonce) && content.nonce >= 1],
-    ['from', content.from === `0x${publicKeyHex}`],
-    ['data', canonicalize(operation.data) === canonicalize(listing)],
+    ['from', content.from === `0x${publicKeyHex}` && content.from_ed25519_address === content.from],
+    ['chainIdentity', content.chainIdentity === APPROVED_CHAIN && metadata.networkBinding?.chainIdentity === APPROVED_CHAIN],
+    ['artifactKind', metadata.artifactKind === artifactKind],
+    ['data', canonicalize(operation.data) === canonicalize(artifact)],
     ['logicalAddress', metadata.logicalAddress === logicalAddress],
-    ['contentHash', metadata.contentHash === contentHash(listing)],
-    ['envelopeHash', metadata.envelopeHash === sha256Hex(canonicalize(listing))],
+    ['contentHash', metadata.contentHash === contentHash(artifact)],
+    ['envelopeHash', metadata.envelopeHash === sha256Hex(canonicalize(artifact))],
     ['storageAddress', operation.programName === logicalToStorageProgramName(logicalAddress) && operation.storageAddress === content.to
       && content.to === deriveStorageAddress(content.from, operation.programName, content.nonce)],
     ['signature', createSignatureValid(signedTransaction, publicKeyHex)],
   ];
   return checks.find(([, holds]) => !holds)?.[0] ?? null;
+}
+
+// The first field in which `signedTransaction` is not a native DEM send its payer signed on the approved chain, or null when it is.
+function heldTransferMismatch(signedTransaction) {
+  const { content } = signedTransaction, [kind, send] = content.data;
+  const checks = [
+    ['hash', signedTransaction.hash === sha256Hex(JSON.stringify(content))],
+    ['nonce', Number.isSafeInteger(content.nonce) && content.nonce >= 1],
+    ['from', /^0x[0-9a-f]{64}$/.test(content.from) && content.from_ed25519_address === content.from],
+    ['chainIdentity', content.chainIdentity === APPROVED_CHAIN],
+    ['send', content.type === 'native' && kind === 'native' && send.nativeOperation === 'send' && send.args.length === 2],
+    ['to', send.args[0] === content.to],
+    ['amount', /^[1-9][0-9]*$/.test(content.amount) && send.args[1] === content.amount],
+    ['signature', createSignatureValid(signedTransaction, content.from.slice(2))],
+  ];
+  return checks.find(([, holds]) => !holds)?.[0] ?? null;
+}
+
+// Runs `mismatch`, taking a transaction of another shape as the field `shape`, and throws `TEST-held-<label>-mismatch:<field>`.
+function assertHeld(label, mismatch) {
+  let field;
+  try { field = mismatch(); } catch { field = 'shape'; }
+  if (field !== null) throw new Error(`TEST-held-${label}-mismatch:${field}`);
 }
 
 // The request body as text, refusing more than MAX_REQUEST_BYTES.
@@ -100,9 +128,18 @@ async function requestText(request) {
  * block zero answers. Resolves:
  * - `rpcUrl` (`https://127.0.0.1:<port>/`), `ca` (the certificate) and `caFile` (its path);
  * - `credit(address, dem)`: getAddressInfo answers `balance` = `dem` DEM in OS for `address`;
- * - `holdListing({ listing, signedTransaction })`: holds the Listing's signed storage CREATE as applied at block one, as the
- *   chain holds it, without a broadcast; throws `TEST-held-listing-mismatch:<field>` and holds nothing for any other CREATE;
- * - `chainWrites()`: the broadcastTx bodies received; `reads()`: each read's message (a nodeCall message, or `GET <path>`);
+ * - `holdListing({ listing, signedTransaction })`: holds the Listing's signed storage CREATE as applied in the next block (block
+ *   one on a new chain), as the chain holds it, without a broadcast; throws `TEST-held-listing-mismatch:<field>` and holds nothing
+ *   for any other CREATE;
+ * - `holdAgreement({ agreement, signedTransaction })`: holds the buyer's signed storage CREATE of `agreement` in the next block,
+ *   readable by its exact-name search, storage program, transaction and block; resolves `{ txHash, blockNumber }`; throws
+ *   `TEST-held-agreement-mismatch:<field>` and holds nothing for a CREATE another writer, chain or artifact gives;
+ * - `holdTransfer({ signedTransaction })`: holds a native DEM send its payer signed in the next block, readable by its status,
+ *   transaction and block; resolves `{ txHash, blockNumber }`; throws `TEST-held-transfer-mismatch:<field>` and holds nothing for
+ *   any other transaction. Held transactions change no account nonce and are not chain writes;
+ * - `chainWrites()`: the number of broadcastTx bodies received; `writeRecords()`: one `{ txHash, logicalAddress,
+ *   signedTransaction }` per broadcast, in arrival order, with the storage CREATE's logical address (null for another
+ *   transaction) and the broadcast transaction's JSON text; `reads()`: each read's message (a nodeCall message, or `GET <path>`);
  * - `cutOnBroadcast(action)`: for the next broadcastTx, awaits `action()` after the node applied and saved it and before the
  *   HTTP answer is written;
  * - `seedFixtureEnrollment({ participantClaim, entries })`: replaces the participant's complete enrollment snapshot with a copy of
@@ -116,13 +153,13 @@ async function requestText(request) {
 export async function startHttpsCliFixtureNode({ directory, stateFile, genesisHash = APPROVED_CHAIN }) {
   const { key, cert, certFile } = nodeCertificate(directory);
   const node = replayNode(stateFile);
-  const reads = [], balances = new Map(), enrollments = new Map();
-  let writes = 0, cut = null, rpcUrl;
+  const reads = [], writeRecords = [], balances = new Map(), enrollments = new Map();
+  let cut = null, rpcUrl;
 
   const appliedCreates = () => [...node.applied.values()].filter((tx) => tx.content.data?.[1]?.operation === 'CREATE_STORAGE_PROGRAM');
   // The seller claim and full pin of the one Listing the node holds, or null when it holds none or several.
   const heldListingPin = () => {
-    const creates = appliedCreates();
+    const creates = appliedCreates().filter((tx) => tx.content.data[1].metadata?.artifactKind === 'Listing');
     if (creates.length !== 1) return null;
     const listing = creates[0].content.data[1].data;
     return { sellerClaim: listing.seller.identity.presentedBy, listingPin: listingPin(listing) };
@@ -138,11 +175,25 @@ export async function startHttpsCliFixtureNode({ directory, stateFile, genesisHa
       structuredClone(enrollments.get(participantClaim) ?? []));
     return json(successEnvelope(signResponse(unsigned, ENROLLMENT_KEY)));
   };
-  const blockOne = () => {
-    const latest = Math.max(T0, ...[...node.applied.values()].map((tx) => tx.content.timestamp));
-    return { number: 1, status: 'confirmed', hash: BLOCK_ONE_HASH,
-      content: { previousHash: APPROVED_CHAIN, timestamp: Math.floor(latest / 1000), ordered_transactions: [...node.applied.keys()] },
+  // The block of an applied transaction is its place in the order the node applied them, from one; 0 when it is not applied.
+  const blockNumberOf = (hash) => [...node.applied.keys()].indexOf(hash) + 1;
+  const blockHash = (number) => (number === 1 ? BLOCK_ONE_HASH : sha256Hex(`TEST https fixture block ${number}`));
+  // Block `number` holds the transaction applied in that place (block one, on a chain with none, holds nothing). Its time is the
+  // latest of its own and every earlier transaction's, so block times never go back.
+  const block = (number) => {
+    const included = [...node.applied.values()].slice(0, number);
+    const latest = Math.max(T0, ...included.map((tx) => tx.content.timestamp));
+    return { number, status: 'confirmed', hash: blockHash(number),
+      content: { previousHash: number === 1 ? APPROVED_CHAIN : blockHash(number - 1), timestamp: Math.floor(latest / 1000),
+        ordered_transactions: included.slice(number - 1).map((tx) => tx.hash) },
       validation_data: { chainIdentity: APPROVED_CHAIN } };
+  };
+  const knownBlock = (number) => Number.isSafeInteger(number) && number >= 1 && number <= Math.max(1, node.applied.size);
+  // Applies a held transaction in the next block without touching the account nonce the scripted node answers.
+  const hold = (signedTransaction) => {
+    node.applied.set(signedTransaction.hash, structuredClone(signedTransaction));
+    node.save();
+    return { txHash: signedTransaction.hash, blockNumber: blockNumberOf(signedTransaction.hash) };
   };
   const historyPage = ({ query, options }) => {
     if (options?.offset !== HISTORY_PAGE.offset || options.limit !== HISTORY_PAGE.limit) return unscripted('searchStoragePrograms');
@@ -152,7 +203,10 @@ export async function startHttpsCliFixtureNode({ directory, stateFile, genesisHa
   const scriptedReads = {
     getChainIdentity: () => new Response('', { status: 404 }),
     getBlockByNumber: ({ blockNumber }) => blockNumber === 0 ? rpc({ number: 0, status: 'confirmed', hash: genesisHash, content: {} })
-      : blockNumber === 1 ? rpc(blockOne()) : unscripted('getBlockByNumber'),
+      : knownBlock(blockNumber) ? rpc(block(blockNumber)) : unscripted('getBlockByNumber'),
+    getTxByHash: ({ hash }, scripted) => (node.applied.has(hash)
+      ? rpc({ ...structuredClone(node.applied.get(hash)), status: 'confirmed', blockNumber: blockNumberOf(hash) }) : scripted()),
+    getTransactionStatus: ({ hash }, scripted) => (node.applied.has(hash) ? rpc({ state: 'included', blockNumber: blockNumberOf(hash) }) : scripted()),
     searchStoragePrograms: (data, scripted) => data?.options?.exactMatch === false ? historyPage(data) : scripted(),
     getAddressInfo: ({ address }) => rpc({ balance: String(balances.get(address) ?? 0n) }),
     getParticipantEnrollmentProof: (data) => signFixtureEnrollmentAnswer(data),
@@ -183,7 +237,9 @@ export async function startHttpsCliFixtureNode({ directory, stateFile, genesisHa
       return Object.hasOwn(scriptedReads, call.message) ? scriptedReads[call.message](call.data, scripted) : scripted();
     }
     if (call?.extra !== 'broadcastTx') return scripted();
-    writes += 1;
+    const transaction = call.data?.response?.data?.transaction;
+    writeRecords.push({ txHash: transaction?.hash ?? null, logicalAddress: transaction?.content?.data?.[1]?.metadata?.logicalAddress ?? null,
+      signedTransaction: JSON.stringify(transaction) });
     const applied = await scripted();
     const action = cut;
     cut = null;
@@ -205,14 +261,22 @@ export async function startHttpsCliFixtureNode({ directory, stateFile, genesisHa
     rpcUrl, ca: cert, caFile: certFile,
     credit(address, dem) { balances.set(address, BigInt(dem) * OS_PER_DEM); },
     holdListing({ listing, signedTransaction }) {
-      let field;
-      try { field = heldListingMismatch(listing, signedTransaction); } catch { field = 'shape'; }
-      if (field !== null) throw new Error(`TEST-held-listing-mismatch:${field}`);
-      node.applied.set(signedTransaction.hash, structuredClone(signedTransaction));
+      assertHeld('listing', () => heldCreateMismatch({ artifact: listing, artifactKind: 'Listing', logicalAddress: logicalListingAddress(listing),
+        writer: listing.seller.identity.presentedBy }, signedTransaction));
       node.nonce = signedTransaction.content.nonce;
-      node.save();
+      hold(signedTransaction);
     },
-    chainWrites: () => writes,
+    holdAgreement({ agreement, signedTransaction }) {
+      assertHeld('agreement', () => heldCreateMismatch({ artifact: agreement, artifactKind: 'Agreement', logicalAddress: fixedPriceAgreementLogicalAddress(agreement.jobId),
+        writer: agreement.parties.find((party) => party.role === 'buyer').primaryClaim }, signedTransaction));
+      return hold(signedTransaction);
+    },
+    holdTransfer({ signedTransaction }) {
+      assertHeld('transfer', () => heldTransferMismatch(signedTransaction));
+      return hold(signedTransaction);
+    },
+    chainWrites: () => writeRecords.length,
+    writeRecords: () => structuredClone(writeRecords),
     reads: () => [...reads],
     cutOnBroadcast(action) { cut = action; },
     seedFixtureEnrollment({ participantClaim, entries }) {
