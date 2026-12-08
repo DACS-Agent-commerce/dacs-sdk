@@ -22,6 +22,8 @@ const SELLER_ACCOUNT = 'dacs-seller';
 const CHILD_TIMEOUT_MS = 120_000;
 const GATE_TIMEOUT_MS = 10_000;
 const MAX_CHILD_OUTPUT_BYTES = 1024 * 1024;
+// The most a unit-started seller may write to each of stdout and stderr.
+const MAX_UNIT_OUTPUT_BYTES = 32 * 1024;
 // The unit's paths that the command-line probe maps onto the prepared consumer and the test's data directory.
 const UNIT_APP_ROOT = '/opt/dacs-seller';
 const UNIT_DATA_DIRECTORY = '/var/lib/dacs-seller';
@@ -198,12 +200,34 @@ function onlyValue(entries, key) {
   return values[0];
 }
 
+// Starts capturing `child`'s stdout and stderr as UTF-8 text, each at most MAX_UNIT_OUTPUT_BYTES: a stream that would pass it
+// kills the child, and `exited` then rejects TEST-unit-output-overflow:<stream>. Returns `{ exited, output }`: `exited` resolves
+// `{ code, signal }` once the child exited and both streams closed; `output[stream]` is the text so far.
+function captureUnitChild(child) {
+  const output = { stdout: '', stderr: '' };
+  let overflow = null;
+  for (const stream of ['stdout', 'stderr']) {
+    child[stream].setEncoding('utf8');
+    child[stream].on('data', (text) => {
+      if (Buffer.byteLength(output[stream]) + Buffer.byteLength(text) > MAX_UNIT_OUTPUT_BYTES) {
+        overflow ??= stream;
+        child.kill('SIGKILL');
+      } else output[stream] += text;
+    });
+  }
+  const exited = new Promise((resolve, reject) => child.on('close', (code, signal) => (overflow === null ? resolve({ code, signal })
+    : reject(new Error(`TEST-unit-output-overflow:${overflow}`)))));
+  return { exited, output };
+}
+
 /**
  * The packed unit's command line run as the unit would run it: its one ExecStart with `<node-path>` as this Node binary,
  * `/opt/dacs-seller` as the prepared consumer `app` and `/var/lib/dacs-seller` as `dataDirectory`, under its UMask through
  * `/bin/sh -c 'umask <mask>; exec "$@"'`, with the environment childEnvironment(work, loader). With `dryRun` resolves
- * `{ argv, env, umask }` and spawns nothing; otherwise also `child`, whose stdout and stderr are pipes the caller reads, and
- * `exit`, a promise of `{ status, signal }`. Throws
+ * `{ argv, env, umask }` and spawns nothing; otherwise also the running child: `child`, its `pid`, `signal(name)` (sends that
+ * signal to it), `exited` (a promise of `{ code, signal }` once it exited and its output closed) and `stdout` and `stderr`, its
+ * output so far as UTF-8 text, final once `exited` resolved. Each stream is drained as it arrives and capped at 32 KiB: more
+ * kills the child and `exited` rejects TEST-unit-output-overflow:<stream>. Throws
  * TEST-unit-mapping:<what> for a unit without exactly one ExecStart and UMask, or with a word it cannot map.
  */
 export async function startFromUnit({ unitText, app, work, dataDirectory, loader, dryRun = false }) {
@@ -219,8 +243,9 @@ export async function startFromUnit({ unitText, app, work, dataDirectory, loader
   const argv = ['/bin/sh', '-c', `umask ${umask}; exec "$@"`, 'sh', ...command], env = childEnvironment(work, loader);
   if (dryRun) return { argv, env, umask };
   const child = spawn(argv[0], argv.slice(1), { env, cwd: work, stdio: ['ignore', 'pipe', 'pipe'] });
-  const exit = new Promise((resolve) => child.on('exit', (status, signal) => resolve({ status, signal })));
-  return { argv, env, umask, child, exit };
+  const { exited, output } = captureUnitChild(child);
+  return { argv, env, umask, child, pid: child.pid, signal: (name) => child.kill(name), exited,
+    get stdout() { return output.stdout; }, get stderr() { return output.stderr; } };
 }
 
 /**
@@ -283,23 +308,23 @@ export async function prepareStartWorld({ app, directory, defer, publicOrigin })
 
 /**
  * Launches the packed unit's command line (startFromUnit) for `dataDirectory` and resolves once the seller writes its
- * `listening: <url>` line or exits: `{ url, exit, output(), stop() }`. `url` is the listener's URL, or null when the child exited
- * first; `exit` resolves `{ status, signal }` once the child exited and its output closed; `output()` is `{ stdout, stderr }` so
+ * `listening: <url>` line or exits: `{ url, pid, signal(name), exit, output(), stop() }`. `url` is the listener's URL, or null
+ * when the child exited first; `pid` and `signal` are startFromUnit's; `exit` resolves `{ status, signal }` once the child exited
+ * and its output closed (and rejects as startFromUnit's `exited` does on too much output); `output()` is `{ stdout, stderr }` so
  * far; `stop()` sends SIGTERM unless the child exited and resolves `exit`.
  */
 export async function launchUnitStart({ app, work, dataDirectory, loader }) {
-  const { child } = await startFromUnit({ unitText: installedUnitText(app), app, work, dataDirectory, loader });
-  const exit = new Promise((resolve) => child.on('close', (status, signal) => resolve({ status, signal })));
-  const output = { stdout: '', stderr: '' };
+  const running = await startFromUnit({ unitText: installedUnitText(app), app, work, dataDirectory, loader });
+  const { child, pid, signal } = running;
+  const exit = running.exited.then(({ code, signal: name }) => ({ status: code, signal: name }));
   let exited = false;
   const listening = new Promise((resolve) => {
-    child.stdout.on('data', (chunk) => {
-      output.stdout += chunk;
-      const url = LISTENING_LINE.exec(output.stdout)?.[1];
+    child.stdout.on('data', () => {
+      const url = LISTENING_LINE.exec(running.stdout)?.[1];
       if (url !== undefined) resolve(url);
     });
   });
-  child.stderr.on('data', (chunk) => { output.stderr += chunk; });
-  const url = await Promise.race([listening, exit.then(() => { exited = true; return null; })]);
-  return { url, exit, output: () => ({ ...output }), stop: () => { if (!exited && child.exitCode === null) child.kill('SIGTERM'); return exit; } };
+  const url = await Promise.race([listening, exit.then(() => { exited = true; return null; }, () => { exited = true; return null; })]);
+  return { url, pid, signal, exit, output: () => ({ stdout: running.stdout, stderr: running.stderr }),
+    stop: () => { if (!exited && child.exitCode === null) child.kill('SIGTERM'); return exit; } };
 }
