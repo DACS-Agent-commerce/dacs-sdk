@@ -433,8 +433,9 @@ describe("read-only steward runtime", () => {
       authority: STEWARD,
       demosIdentity,
       writePolicy: "read-only",
-      createAdapter: (input) => {
+      createAdapter: async (input) => {
         created = new DemosAdapter(input);
+        await created.initialize();
         vi.spyOn(created.raw, "connect").mockResolvedValue(undefined as never);
         vi.spyOn(created.raw, "connectWallet").mockResolvedValue(undefined as never);
         vi.spyOn(created.raw, "getAddress").mockReturnValue(OWNER);

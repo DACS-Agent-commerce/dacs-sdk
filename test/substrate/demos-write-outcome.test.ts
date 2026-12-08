@@ -90,11 +90,12 @@ function answerAt<T>(answers: readonly T[], index: number): T | undefined {
 }
 
 /** An adapter whose node answers from `script` and records the order of reads. */
-function scriptedAdapter(script: NodeScript) {
+async function scriptedAdapter(script: NodeScript) {
   const adapter = new DemosAdapter({ rpc: RPC, chainIdentity: CHAIN });
   vi.spyOn(adapter, "getChainIdentityDetails").mockResolvedValue({
     chainId: null, genesisHash: CHAIN, genesisDataHash: null, source: "genesis-read",
   });
+  await adapter.initialize();
   Object.assign(adapter, { connected: true });
   const reads: string[] = [];
   let statusReads = 0;
@@ -199,6 +200,7 @@ function stages(lease: DemosWriteJournalLease): string[] {
 /** The value demosdk's `call()` returns when its HTTP post throws. */
 async function sdkTransportFailure(): Promise<unknown> {
   const adapter = new DemosAdapter({ rpc: RPC, chainIdentity: CHAIN });
+  await adapter.initialize();
   Object.assign(adapter.raw, {
     _doPost: async () => {
       throw new Error("socket hang up");
@@ -223,7 +225,7 @@ afterEach(() => {
 describe("Demos write outcome from recorded testnet answers", () => {
   it("keeps polling a pending write until its row reads confirmed", async () => {
     const { write, rounds } = pending;
-    const { adapter, reads } = scriptedAdapter({
+    const { adapter, reads } = await scriptedAdapter({
       reads: [rounds.B1, rounds.B36, rounds.C],
       block: blockListing(74_920, write.hash),
       accountNonce: rounds.C.getAddressNonce,
@@ -240,7 +242,7 @@ describe("Demos write outcome from recorded testnet answers", () => {
 
   it("decides nothing from a null row while the status already reads included", async () => {
     const { write, rounds } = pending;
-    const { adapter, reads } = scriptedAdapter({
+    const { adapter, reads } = await scriptedAdapter({
       // The status index and the row can advance in either order; this pairs
       // round C's status with the null row every earlier round returned.
       reads: [
@@ -261,7 +263,7 @@ describe("Demos write outcome from recorded testnet answers", () => {
 
   it("reads the hash again after the nonce before stopping an unknown write", async () => {
     const { write, rounds } = pending;
-    const { adapter, reads } = scriptedAdapter({
+    const { adapter, reads } = await scriptedAdapter({
       // Round B36 showed the nonce moving before any hash read showed the
       // write. This keeps that order: the first hash read answers as for a
       // hash the node does not hold, then the nonce moves, then round C.
@@ -285,7 +287,7 @@ describe("Demos write outcome from recorded testnet answers", () => {
 
   it("stops a journalled write the node does not know and keeps the wallet blocked", async () => {
     const { writes, rounds } = late;
-    const { adapter, broadcast } = scriptedAdapter({
+    const { adapter, broadcast } = await scriptedAdapter({
       reads: [rounds.B1.L],
       nonces: [rounds.B1.getAddressNonce],
       lastBlock: rounds.B1.getLastBlockNumber,
@@ -305,7 +307,7 @@ describe("Demos write outcome from recorded testnet answers", () => {
 
   it("reads a zero account nonce as a real nonce, not as a failed read", async () => {
     const { write, rounds } = pending;
-    const { adapter } = scriptedAdapter({
+    const { adapter } = await scriptedAdapter({
       reads: [pending.neverSeen.B1],
       nonces: [readOnly.returned.getAddressNonceMalformedAddress],
       lastBlock: rounds.B36.getLastBlockNumber,
@@ -323,7 +325,7 @@ describe("Demos write outcome from recorded testnet answers", () => {
     ["an unknown-message object", () => sameBlock.unknownMessage],
   ])("fails closed on %s as the account nonce", async (_label, nonceAnswer) => {
     const { write, rounds } = pending;
-    const { adapter } = scriptedAdapter({
+    const { adapter } = await scriptedAdapter({
       reads: [pending.neverSeen.B1],
       nonces: [await nonceAnswer()],
       lastBlock: rounds.B36.getLastBlockNumber,
@@ -343,7 +345,7 @@ describe("Demos write outcome from recorded testnet answers", () => {
     ["an unknown-message object", () => sameBlock.unknownMessage],
   ])("fails closed on %s as the status, even beside a confirmed row", async (_label, status) => {
     const { write, rounds } = pending;
-    const { adapter } = scriptedAdapter({
+    const { adapter } = await scriptedAdapter({
       reads: [{ getTransactionStatus: await status(), getTxByHash: rounds.C.getTxByHash }],
       lastBlock: rounds.B36.getLastBlockNumber,
       block: blockListing(74_920, write.hash),
@@ -362,7 +364,7 @@ describe("Demos write outcome from recorded testnet answers", () => {
     ["an unknown-message object", () => sameBlock.unknownMessage],
   ])("fails closed on %s as the transaction row", async (_label, row) => {
     const { write, rounds } = pending;
-    const { adapter } = scriptedAdapter({
+    const { adapter } = await scriptedAdapter({
       reads: [{ getTransactionStatus: rounds.C.getTransactionStatus, getTxByHash: await row() }],
       lastBlock: rounds.B36.getLastBlockNumber,
     });
@@ -376,7 +378,7 @@ describe("Demos write outcome from recorded testnet answers", () => {
 
   it("returns included once the status reads included and the row reads confirmed", async () => {
     const { writes, rounds, block74933 } = sameBlock;
-    const { adapter } = scriptedAdapter({
+    const { adapter } = await scriptedAdapter({
       reads: [rounds.B40.B],
       block: block74933,
       accountNonce: rounds.B40.getAddressNonce,
@@ -395,7 +397,7 @@ describe("Demos write outcome from recorded testnet answers", () => {
 
   it("ends the same-block loser failed although its status reads included", async () => {
     const { writes, rounds } = sameBlock;
-    const { adapter, broadcast } = scriptedAdapter({ reads: [rounds.B1.A, rounds.B40.A] });
+    const { adapter, broadcast } = await scriptedAdapter({ reads: [rounds.B1.A, rounds.B40.A] });
     const lease = await journalledTransfer(writes.A);
 
     expect(await reconcile(adapter, lease)).toBeUndefined();
@@ -407,7 +409,7 @@ describe("Demos write outcome from recorded testnet answers", () => {
 
   it("never returns success for an included write whose row then reads failed", async () => {
     const { writes, rounds } = sameBlock;
-    const { adapter, reads } = scriptedAdapter({
+    const { adapter, reads } = await scriptedAdapter({
       // Included before the row is readable, as the nonce and status can lead
       // the row; then the loser's recorded failed row.
       reads: [
@@ -426,7 +428,7 @@ describe("Demos write outcome from recorded testnet answers", () => {
 
   it("a transport failure then a confirmed row ends confirmed", async () => {
     const { write, rounds } = pending;
-    const { adapter, broadcast } = scriptedAdapter({
+    const { adapter, broadcast } = await scriptedAdapter({
       reads: [
         { getTransactionStatus: await sdkTransportFailure(), getTxByHash: rounds.B1.getTxByHash },
         rounds.C,
@@ -450,7 +452,7 @@ describe("Demos write outcome from recorded testnet answers", () => {
 
   it("the node's read-error status beside a confirmed row ends confirmed", async () => {
     const { write, rounds } = pending;
-    const { adapter, broadcast } = scriptedAdapter({
+    const { adapter, broadcast } = await scriptedAdapter({
       reads: [{ getTransactionStatus: nodeReadError, getTxByHash: rounds.C.getTxByHash }],
       block: blockListing(74_920, write.hash),
       accountNonce: rounds.C.getAddressNonce,
@@ -466,7 +468,7 @@ describe("Demos write outcome from recorded testnet answers", () => {
 
   it("a pending write, then the node's read-error status, then a confirmed row ends confirmed", async () => {
     const { write, rounds } = pending;
-    const { adapter, broadcast } = scriptedAdapter({
+    const { adapter, broadcast } = await scriptedAdapter({
       reads: [
         rounds.B1,
         { getTransactionStatus: nodeReadError, getTxByHash: rounds.B1.getTxByHash },
@@ -486,7 +488,7 @@ describe("Demos write outcome from recorded testnet answers", () => {
 
   it("a transport failure then a failed row ends failed", async () => {
     const { writes, rounds } = sameBlock;
-    const { adapter, broadcast } = scriptedAdapter({
+    const { adapter, broadcast } = await scriptedAdapter({
       reads: [
         { getTransactionStatus: rounds.B1.A.getTransactionStatus, getTxByHash: await sdkTransportFailure() },
         rounds.B40.A,
@@ -503,7 +505,7 @@ describe("Demos write outcome from recorded testnet answers", () => {
 
   it("status transport failures beside a missing row until the deadline end demos-write-unresolved", async () => {
     const { write, rounds } = pending;
-    const { adapter, reads, broadcast } = scriptedAdapter({
+    const { adapter, reads, broadcast } = await scriptedAdapter({
       reads: [{ getTransactionStatus: await sdkTransportFailure(), getTxByHash: rounds.B1.getTxByHash }],
       nonces: [rounds.B36.getAddressNonce],
       lastBlock: rounds.B36.getLastBlockNumber,
@@ -522,7 +524,7 @@ describe("Demos write outcome from recorded testnet answers", () => {
 
   it("a transport failure on the nonce read then a confirmed row ends confirmed", async () => {
     const { write, rounds } = pending;
-    const { adapter, reads, broadcast } = scriptedAdapter({
+    const { adapter, reads, broadcast } = await scriptedAdapter({
       reads: [pending.neverSeen.B1, rounds.C],
       nonces: [await sdkTransportFailure()],
       lastBlock: rounds.B36.getLastBlockNumber,
@@ -541,7 +543,7 @@ describe("Demos write outcome from recorded testnet answers", () => {
 
   it("reads a decimal-string account nonce as the nonce", async () => {
     const { writes, rounds } = late;
-    const { adapter } = scriptedAdapter({
+    const { adapter } = await scriptedAdapter({
       reads: [rounds.B1.L],
       nonces: [String(rounds.B1.getAddressNonce)],
       lastBlock: rounds.B1.getLastBlockNumber,
@@ -556,7 +558,7 @@ describe("Demos write outcome from recorded testnet answers", () => {
 
   it("a nonce-read transport failure then pending answers until the deadline is a plain timeout", async () => {
     const { write, rounds } = pending;
-    const { adapter, broadcast } = scriptedAdapter({
+    const { adapter, broadcast } = await scriptedAdapter({
       reads: [pending.neverSeen.B1, rounds.B1],
       nonces: [await sdkTransportFailure()],
       lastBlock: rounds.B36.getLastBlockNumber,
@@ -573,7 +575,7 @@ describe("Demos write outcome from recorded testnet answers", () => {
 
   it("transport failures on the nonce read until the deadline end demos-write-unresolved", async () => {
     const { write, rounds } = pending;
-    const { adapter, reads, broadcast } = scriptedAdapter({
+    const { adapter, reads, broadcast } = await scriptedAdapter({
       reads: [pending.neverSeen.B1],
       nonces: [await sdkTransportFailure()],
       lastBlock: rounds.B36.getLastBlockNumber,
@@ -595,7 +597,7 @@ describe("Demos write outcome from recorded testnet answers", () => {
   it("transport failures until the deadline end demos-write-unresolved with their count", async () => {
     const { write, rounds } = pending;
     const transportFailure = await sdkTransportFailure();
-    const { adapter, reads, broadcast } = scriptedAdapter({
+    const { adapter, reads, broadcast } = await scriptedAdapter({
       reads: [{ getTransactionStatus: transportFailure, getTxByHash: transportFailure }],
       nonces: [rounds.B36.getAddressNonce],
       lastBlock: rounds.B36.getLastBlockNumber,
@@ -620,7 +622,7 @@ describe("Demos write outcome from recorded testnet answers", () => {
     async (accountNonce) => {
       const { write, rounds } = pending;
       const transportFailure = await sdkTransportFailure();
-      const { adapter, reads, broadcast } = scriptedAdapter({
+      const { adapter, reads, broadcast } = await scriptedAdapter({
         reads: [{ getTransactionStatus: transportFailure, getTxByHash: transportFailure }],
         nonces: accountNonce === undefined
           ? [transportFailure]
@@ -642,7 +644,7 @@ describe("Demos write outcome from recorded testnet answers", () => {
 
   it("a last-block read cut off by the deadline keeps the block number read before it", async () => {
     const { write, rounds } = pending;
-    const { adapter, broadcast } = scriptedAdapter({
+    const { adapter, broadcast } = await scriptedAdapter({
       reads: [pending.neverSeen.B1],
       nonces: [await sdkTransportFailure()],
       lastBlock: rounds.B36.getLastBlockNumber,
@@ -658,7 +660,7 @@ describe("Demos write outcome from recorded testnet answers", () => {
 
   it("a deadline between a round's status read and its nonce read, after a nonce-read transport failure, ends demos-write-unresolved", async () => {
     const { write, rounds } = pending;
-    const { adapter, reads, broadcast } = scriptedAdapter({
+    const { adapter, reads, broadcast } = await scriptedAdapter({
       reads: [pending.neverSeen.B1],
       nonces: [await sdkTransportFailure()],
       lastBlock: rounds.B36.getLastBlockNumber,
@@ -682,7 +684,7 @@ describe("Demos write outcome from recorded testnet answers", () => {
   it("an account-nonce read cut off by the deadline keeps the nonce read before it", async () => {
     const { write, rounds } = pending;
     const transportFailure = await sdkTransportFailure();
-    const { adapter, broadcast } = scriptedAdapter({
+    const { adapter, broadcast } = await scriptedAdapter({
       reads: [{ getTransactionStatus: transportFailure, getTxByHash: transportFailure }],
       nonces: [rounds.B36.getAddressNonce],
       lastBlock: rounds.B36.getLastBlockNumber,
