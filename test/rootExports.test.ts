@@ -94,6 +94,7 @@ test("the package root exports exactly the reviewed list", () => {
     removedFromRoot: listed.filter((name) => !actualSet.has(name)),
   }).toEqual({ addedToRoot: [], removedFromRoot: [] });
   expect(listed).toEqual([...listed].sort());
+  expect(listed.filter((name, index) => listed.indexOf(name) !== index)).toEqual([]);
 }, 120_000);
 
 test("a type-only re-export of a class is listed as a type", () => {

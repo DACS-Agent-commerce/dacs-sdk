@@ -392,13 +392,16 @@ describe("build-test shards (.github/workflows/ci.yml, scripts/ci-shards.mjs)", 
   });
 
   it("plans every shard of each suite wherever the suite runs, and only there", () => {
+    // The shard counts come from SHARDS, so changing one never leaves this plan out of date; the suites' order and the legs
+    // each runs on stay pinned here.
+    const parts = (suite: string) => Array.from({ length: shards.SHARDS[suite] }, (_, i) => `${suite}-${i + 1}`);
+    const expected = [
+      ...["seller", "client", "unit", "kit-client"].flatMap((suite) => parts(suite).map((part) => `22 ${part}`)),
+      ...["seller", "unit"].flatMap((suite) => parts(suite).map((part) => `24 ${part}`)),
+    ];
     expect(shards.checkPlan()).toEqual([]);
-    expect(shards.plan("pull_request").map((e: Entry) => `${e["node-version"]} ${e.part}`)).toEqual([
-      "22 seller-1", "22 seller-2", "22 seller-3", "22 seller-4", "22 seller-5", "22 client-1", "22 client-2", "22 client-3",
-      "22 client-4", "22 unit-1", "22 unit-2", "22 kit-client-1",
-      "24 seller-1", "24 seller-2", "24 seller-3", "24 seller-4", "24 seller-5", "24 unit-1", "24 unit-2",
-    ]);
-    for (const event of EVENTS) expect(shards.plan(event)).toHaveLength(19);
+    expect(shards.plan("pull_request").map((e: Entry) => `${e["node-version"]} ${e.part}`)).toEqual(expected);
+    for (const event of EVENTS) expect(shards.plan(event)).toHaveLength(expected.length);
   });
 
   it("keeps the required check names on build-test-result only, one job per leg that needs every build-test job", () => {
@@ -494,27 +497,50 @@ describe("build-test shards (.github/workflows/ci.yml, scripts/ci-shards.mjs)", 
     });
 
     it("refuses a shard count that differs from the suite's", () => {
-      expect(shards.parseShard("5/5", "seller")).toEqual({ index: 5, count: 5 });
-      for (const text of ["1/2", "1/4", "6/5", "0/5", "5", "", undefined, " 1/5x"]) expect(() => shards.parseShard(text, "seller")).toThrow();
+      const count: number = shards.SHARDS.seller;
+      expect(shards.parseShard(`${count}/${count}`, "seller")).toEqual({ index: count, count });
+      for (const text of [`1/${count - 1}`, `1/${count + 1}`, `${count + 1}/${count}`, `0/${count}`, `${count}`, "", undefined, ` 1/${count}x`]) {
+        expect(() => shards.parseShard(text, "seller"), String(text)).toThrow();
+      }
     });
   });
 });
 
 describe("run concurrency (.github/workflows/ci.yml)", () => {
-  const group = (event: string, ref: string, runId = 7) => {
-    const match = /^\$\{\{([\s\S]*)\}\}$/.exec(String(workflow.concurrency?.group ?? "").trim());
-    if (!match) throw new Error("concurrency group is not a single expression");
-    return evaluate(match[1] ?? "", { github: { event_name: event, ref, run_id: runId } });
+  const expression = (value: unknown) => {
+    const match = /^\$\{\{([\s\S]*)\}\}$/.exec(String(value ?? "").trim());
+    if (!match) throw new Error(`${String(value)} is not a single expression`);
+    return match[1] ?? "";
   };
+  const context = (event: string, ref: string, runId = 7, pr?: number) =>
+    ({ github: { event_name: event, ref, run_id: runId, event: pr === undefined ? {} : { pull_request: { number: pr } } } });
+  const group = (event: string, ref: string, runId = 7, pr?: number) =>
+    evaluate(expression(workflow.concurrency?.group), context(event, ref, runId, pr));
+  const cancels = (event: string, ref: string, pr?: number) =>
+    evaluate(expression(workflow.concurrency?.["cancel-in-progress"]), context(event, ref, 7, pr));
 
-  it("never cancels a running run, so a phase0-completion push run always finishes", () => {
-    expect(workflow.concurrency?.["cancel-in-progress"]).toBe(false);
+  // A phase0-completion push run must finish, so the base always has a finished run to compare a red PR check with.
+  it("never cancels a running push, merge queue or manual run, so a phase0-completion push run always finishes", () => {
+    expect(cancels("push", "refs/heads/phase0-completion")).toBe(false);
+    expect(cancels("push", "refs/heads/main")).toBe(false);
+    expect(cancels("merge_group", "refs/heads/gh-readonly-queue/phase0-completion/x")).toBe(false);
+    expect(cancels("workflow_dispatch", "refs/heads/some-branch")).toBe(false);
   });
 
-  it("puts phase0-completion push runs in one shared group and every other run in its own", () => {
+  // Only a pull request's newest head can merge; an older run of it only holds runners.
+  it("lets a newer run of a pull request cancel its older one", () => {
+    expect(cancels("pull_request", "refs/pull/9/merge", 9)).toBe(true);
+  });
+
+  it("puts phase0-completion push runs in one shared group, each pull request's runs in one group, and every other run in its own", () => {
     expect(group("push", "refs/heads/phase0-completion", 1)).toBe(group("push", "refs/heads/phase0-completion", 2));
     expect(group("push", "refs/heads/main", 3)).toBe("ci-3");
-    expect(group("pull_request", "refs/pull/9/merge", 4)).toBe("ci-4");
+    expect(group("pull_request", "refs/pull/9/merge", 4, 9)).toBe("ci-pr-9");
+    expect(group("pull_request", "refs/pull/9/merge", 5, 9)).toBe(group("pull_request", "refs/pull/9/merge", 4, 9));
+    expect(group("pull_request", "refs/pull/10/merge", 4, 10)).not.toBe(group("pull_request", "refs/pull/9/merge", 4, 9));
     expect(group("merge_group", "refs/heads/gh-readonly-queue/main/x", 5)).toBe("ci-5");
+    expect(group("workflow_dispatch", "refs/heads/some-branch", 6)).toBe("ci-6");
+    // Run ids and pull request numbers never share a group name.
+    expect(group("push", "refs/heads/main", 9)).not.toBe(group("pull_request", "refs/pull/9/merge", 4, 9));
   });
 });
