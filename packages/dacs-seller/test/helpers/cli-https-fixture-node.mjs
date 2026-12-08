@@ -3,8 +3,9 @@
 // trusts it only through NODE_EXTRA_CA_CERTS. Each request is answered by the persisted scripted node (replayNode), with the
 // reads a passive Listing adoption makes scripted here: the chain identity call answers 404 so the genesis block is read, the
 // genesis answers `genesisHash`, block one includes every applied transaction, and the Listing a test holds is found by the
-// history scan's prefix page, the reader's exact-name search, its transaction and its storage program. Any other read answers
-// HTTP 500 with the scripted node's `TEST-unscripted-node-read:<message>`.
+// history scan's prefix page, the reader's exact-name search, its transaction and its storage program. A participant's
+// enrollment proof is signed fresh for each request, over the snapshot a test seeded, by the published test-only enrollment key.
+// Any other read answers HTTP 500 with the scripted node's `TEST-unscripted-node-read:<message>`.
 import { spawnSync } from 'node:child_process';
 import { createPublicKey, verify } from 'node:crypto';
 import { readFileSync } from 'node:fs';
@@ -12,11 +13,14 @@ import { createServer } from 'node:https';
 import { join } from 'node:path';
 import { canonicalize, contentHash, logicalToStorageProgramName, sha256Hex } from '@kynesyslabs/dacs';
 import { TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/wire';
+import { signResponse, successEnvelope, testOnlyNodeKey, unsignedResponse } from './enrollment-signing.mjs';
 import { replayNode, T0 } from './seller-node-wallet-world.mjs';
+import { hasExactFields } from './seller-user-child.mjs';
 
 const { QUALIFIED_NODE_BUILDS } = await import('../../src/devnet-demo/deployment-qualification.mjs');
 const { LISTING_HISTORY_SCAN_LIMIT } = await import('../../src/cli/listing-publication-record.mjs');
 const { logicalListingAddress } = await import('../../src/dacs/listing.mjs');
+const { listingPin } = await import('../../src/dacs/purchase-protocol.mjs');
 const { deriveStorageAddress } = await import('../../src/dacs/wallet-transactions.mjs');
 
 const APPROVED_CHAIN = TP1_APPROVED_IDENTITY_RECORD.chainIdentity;
@@ -29,10 +33,19 @@ const OS_PER_DEM = 10n ** 9n;
 const OPENSSL_TIMEOUT_MS = 15_000;
 const CLAIM_PREFIX = 'did:demos:agent:';
 const BLOCK_ONE_HASH = sha256Hex('TEST https fixture block one');
+// Enrollment proofs are signed at block one, the block the fixture answers with BLOCK_ONE_HASH.
+const ENROLLMENT_BLOCK = Object.freeze({ height: 1, blockHash: BLOCK_ONE_HASH });
+const isNonEmptyString = (value) => typeof value === 'string' && value.length > 0;
+const ENROLLMENT_REQUEST_FIELDS =['version', 'sellerClaim', 'participantClaim', 'listingPin', 'nonce'];
+const ENROLLMENT_ENTRY_FIELDS = ['claim', 'profile', 'modules', 'evidence', 'revoked'];
+const ENROLLMENT_KEY = testOnlyNodeKey();
+const PUBLISHED_ENROLLMENT_KEY = JSON.parse(readFileSync(new URL('../vectors/enrollment/test-public-key.json', import.meta.url), 'utf8'));
+if (ENROLLMENT_KEY.publicKey !== PUBLISHED_ENROLLMENT_KEY.trustedNode.publicKey) throw new Error('TEST the derived enrollment key is not the published test key');
 
 const json = (value, status = 200) => new Response(JSON.stringify(value), { status, headers: { 'content-type': 'application/json' } });
 const rpc = (response) => json({ result: 200, response, require_reply: false, extra: null });
 const unscripted = (message) => new Response(`TEST-unscripted-node-read:${message}`, { status: 500, headers: { 'content-type': 'text/plain' } });
+const enrollmentRefused = (reason) => new Response(`TEST-enrollment-request-refused:${reason}`, { status: 400, headers: { 'content-type': 'text/plain' } });
 
 // A self-signed certificate for IP 127.0.0.1, made in `directory`: `{ key, cert, certFile }`.
 function nodeCertificate(directory) {
@@ -92,15 +105,39 @@ async function requestText(request) {
  * - `chainWrites()`: the broadcastTx bodies received; `reads()`: each read's message (a nodeCall message, or `GET <path>`);
  * - `cutOnBroadcast(action)`: for the next broadcastTx, awaits `action()` after the node applied and saved it and before the
  *   HTTP answer is written;
+ * - `seedFixtureEnrollment({ participantClaim, entries })`: replaces the participant's complete enrollment snapshot with a copy of
+ *   `entries` (each exactly `{ claim, profile, modules, evidence, revoked }`) and returns the stored copy; throws
+ *   `TEST-enrollment-seed:<what>` for another entry shape or a node holding other than one Listing;
  * - `close()`: stops the server and drops its connections.
+ * A `getParticipantEnrollmentProof` request for the held Listing's seller claim and full pin is answered with the node envelope
+ * of a fresh response, signed by the published test-only key at block one, over the participant's seeded snapshot (a complete
+ * empty set when none was seeded). A request of another shape, seller or pin answers HTTP 400; nothing is answered unsigned.
  */
 export async function startHttpsCliFixtureNode({ directory, stateFile, genesisHash = APPROVED_CHAIN }) {
   const { key, cert, certFile } = nodeCertificate(directory);
   const node = replayNode(stateFile);
-  const reads = [], balances = new Map();
+  const reads = [], balances = new Map(), enrollments = new Map();
   let writes = 0, cut = null, rpcUrl;
 
   const appliedCreates = () => [...node.applied.values()].filter((tx) => tx.content.data?.[1]?.operation === 'CREATE_STORAGE_PROGRAM');
+  // The seller claim and full pin of the one Listing the node holds, or null when it holds none or several.
+  const heldListingPin = () => {
+    const creates = appliedCreates();
+    if (creates.length !== 1) return null;
+    const listing = creates[0].content.data[1].data;
+    return { sellerClaim: listing.seller.identity.presentedBy, listingPin: listingPin(listing) };
+  };
+  // The signed answer to one enrollment request, after checking it is exactly a request for the held Listing.
+  const signFixtureEnrollmentAnswer = (data) => {
+    if (!hasExactFields(data, ENROLLMENT_REQUEST_FIELDS) || data.version !== 1 || !isNonEmptyString(data.sellerClaim) || !isNonEmptyString(data.participantClaim)
+      || typeof data.nonce !== 'string' || !/^[0-9a-f]{64}$/.test(data.nonce)) return enrollmentRefused('malformed');
+    const held = heldListingPin();
+    if (held === null || data.sellerClaim !== held.sellerClaim || canonicalize(data.listingPin) !== canonicalize(held.listingPin)) return enrollmentRefused('not-the-held-listing');
+    const { sellerClaim, participantClaim, listingPin: pin, nonce } = data;
+    const unsigned = unsignedResponse({ request: { sellerClaim, participantClaim, listingPin: pin, nonce }, observedBlock: ENROLLMENT_BLOCK },
+      structuredClone(enrollments.get(participantClaim) ?? []));
+    return json(successEnvelope(signResponse(unsigned, ENROLLMENT_KEY)));
+  };
   const blockOne = () => {
     const latest = Math.max(T0, ...[...node.applied.values()].map((tx) => tx.content.timestamp));
     return { number: 1, status: 'confirmed', hash: BLOCK_ONE_HASH,
@@ -118,6 +155,7 @@ export async function startHttpsCliFixtureNode({ directory, stateFile, genesisHa
       : blockNumber === 1 ? rpc(blockOne()) : unscripted('getBlockByNumber'),
     searchStoragePrograms: (data, scripted) => data?.options?.exactMatch === false ? historyPage(data) : scripted(),
     getAddressInfo: ({ address }) => rpc({ balance: String(balances.get(address) ?? 0n) }),
+    getParticipantEnrollmentProof: (data) => signFixtureEnrollmentAnswer(data),
     getNetworkInfo: async (data, scripted) => {
       const base = await (await scripted()).json();
       return rpc({ ...base.response, nodeVersion: { version: REVIEWED_NODE_BUILD.reportedVersion } });
@@ -177,6 +215,13 @@ export async function startHttpsCliFixtureNode({ directory, stateFile, genesisHa
     chainWrites: () => writes,
     reads: () => [...reads],
     cutOnBroadcast(action) { cut = action; },
+    seedFixtureEnrollment({ participantClaim, entries }) {
+      if (heldListingPin() === null) throw new Error('TEST-enrollment-seed:held-listing');
+      if (!isNonEmptyString(participantClaim)) throw new Error('TEST-enrollment-seed:participantClaim');
+      if (!Array.isArray(entries) || !entries.every((entry) => hasExactFields(entry, ENROLLMENT_ENTRY_FIELDS))) throw new Error('TEST-enrollment-seed:entries');
+      enrollments.set(participantClaim, structuredClone(entries));
+      return structuredClone(entries);
+    },
     close: () => new Promise((resolve) => { server.close(resolve); server.closeAllConnections(); }),
   };
 }

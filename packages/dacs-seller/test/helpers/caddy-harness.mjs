@@ -12,8 +12,8 @@ const START_TIMEOUT_MS = 30_000;
 const MAX_LOG_BYTES = 256 * 1024;
 const SITE_BLOCK_OPENING = /^\S.*\{\s*$/;
 
-// A loopback port nothing listens on now: one the kernel gave a server that is closed again.
-async function freePort() {
+/** A loopback port nothing listens on now: one the kernel gave a server that is closed again. */
+export async function freePort() {
   const server = createServer();
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   const { port } = server.address();

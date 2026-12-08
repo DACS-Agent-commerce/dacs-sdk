@@ -1,16 +1,21 @@
 // Unshipped test helpers for a seller installed from the prepared consumer: run its `dacs-seller` bin and the seller-user child
 // under the fixture loader, set up a data directory whose Listing the HTTPS fixture node already holds (before or after
-// `listing publish` adopts it), and map the packed systemd unit's ExecStart line onto the prepared consumer.
+// `listing publish` adopts it), map the packed systemd unit's ExecStart line onto the prepared consumer, and ready such a seller
+// for that line's `start` and launch it.
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { canonicalize } from '@kynesyslabs/dacs';
+import { freePort } from './caddy-harness.mjs';
+import { cliFixtureLoader } from './cli-fixture-loader.mjs';
+import { startHttpsCliFixtureNode } from './cli-https-fixture-node.mjs';
+import { makeFixtureDeploymentRecord } from './fixture-deployment-record.mjs';
 import { SELLER_CHILD_OPERATIONS, hasExactFields } from './seller-user-child.mjs';
 
-const { SELLER_KEY_FILE, listingTermsFromConfig, listingTermsFromListing, parseSellerConfig } = await import('../../src/cli/config.mjs');
+const { SELLER_CONFIG_FILE, SELLER_KEY_FILE, listingTermsFromConfig, listingTermsFromListing, parseSellerConfig, sellerReceiptFeeCeilings } = await import('../../src/cli/config.mjs');
 
 const SELLER_CHILD_PATH = fileURLToPath(new URL('./seller-user-child.mjs', import.meta.url));
 const SELLER_ACCOUNT = 'dacs-seller';
@@ -28,6 +33,11 @@ const LISTING_LEAD_MS = 60_000;
 const LISTING_VALIDITY_MS = 7 * 24 * 3600_000;
 const EXPECTED_SIZE_BYTES = 1024;
 const FUNDING_DEM = 1000;
+/** The published test-only enrollment attestation key (base64url) that every installed `start` here pins. */
+export const FIXTURE_ENROLLMENT_KEY = JSON.parse(readFileSync(new URL('../vectors/enrollment/test-public-key.json', import.meta.url), 'utf8')).trustedNode.publicKey;
+/** The testnet receipt fee ceilings, in OS, that every installed `start` here runs with. */
+export const FIXTURE_START_CEILINGS = Object.freeze({ payFeeCeilingOs: '4000000000', anchorFeeCeilingOs: '4000000000' });
+const LISTENING_LINE = /^listening: (\S+)$/m;
 
 /**
  * `'seller-user'` exactly when this is the disposable GitHub-hosted runner prepared for the seller account
@@ -103,6 +113,19 @@ export async function runSellerUserChild({ operation, input, env, mode, dryRun =
   if (status === 2 && typeof result?.refusal === 'string') throw Object.assign(new Error(`TEST-seller-child:${operation}:${result.refusal}`), { code: result.refusal, field: result.field ?? null });
   if (status !== 0 || !hasExactFields(result, SELLER_CHILD_OPERATIONS[operation].resultFields)) throw new Error(`TEST-seller-child:${operation}:result`);
   return result;
+}
+
+/**
+ * Sets `enrollmentAttestationKey` and both `receiptFeeCeilings` members in the private seller.json of `dataDirectory` through the
+ * seller-user child (operation `writeStartConfig`, in the mode sellerChildMode gives `loader.env`), keeping every other field and
+ * replacing the file atomically. Resolves `{ configPath, mode: 384, config }` (the public config). Rejects with the child's refusal
+ * `code` and `field`: `fixture_start_config_unavailable` (a missing, linked or non-private seller.json, or a failed write),
+ * `fixture_start_config_invalid` (a key or ceiling pair outside its form) or the installed parser's own code; the file is then
+ * unchanged. An `app` or `work` member is accepted and not read: the child runs the install `loader` was made for.
+ */
+export function rewriteSellerStartConfig({ dataDirectory, loader, enrollmentAttestationKey, receiptFeeCeilings }) {
+  return runSellerUserChild({ operation: 'writeStartConfig', input: { dataDirectory, enrollmentAttestationKey, receiptFeeCeilings }, env: loader.env,
+    mode: sellerChildMode(loader.env) });
 }
 
 // The complete seller.json of the fixture world.
@@ -193,4 +216,85 @@ export async function startFromUnit({ unitText, app, work, dataDirectory, loader
   const child = spawn(argv[0], argv.slice(1), { env, cwd: work, stdio: ['ignore', 'pipe', 'pipe'] });
   const exit = new Promise((resolve) => child.on('exit', (status, signal) => resolve({ status, signal })));
   return { argv, env, umask, child, exit };
+}
+
+/**
+ * One close order for a test's fixtures. `defer(close)` adds a closer; after the test, whether it passed, failed an assertion or
+ * stopped part way through setup, each added closer runs once, last added first: Caddy stops before the start child it proxies
+ * to, the start child before its world is removed, and the world before its node closes. Every closer runs even when one fails;
+ * the failures are then thrown together as one AggregateError `TEST-fixture-close-failed`, so a failed close fails the test
+ * instead of being lost. Returns `defer`.
+ */
+export function closeInReverse(t) {
+  const closers = [];
+  t.after(async () => {
+    const failures = [];
+    for (const close of closers.reverse()) {
+      try { await close(); } catch (error) { failures.push(error); }
+    }
+    if (failures.length > 0) throw new AggregateError(failures, 'TEST-fixture-close-failed');
+  });
+  return (close) => { closers.push(close); };
+}
+
+/** The packed systemd unit of the prepared consumer `app`. */
+export const installedUnitText = (app) => readFileSync(join(app, 'node_modules', '@kynesyslabs', 'dacs-seller', 'templates', 'dacs-seller.service'), 'utf8');
+
+/**
+ * Readies `world`'s seller.json for `start`: its listener on `listenerPort` and its node at `rpcUrl` (the world's by default),
+ * written whole, then the fixture enrollment key and receipt fee ceilings set through rewriteSellerStartConfig. Checks that the
+ * file on disk parses with both values and that sellerReceiptFeeCeilings accepts it. Resolves rewriteSellerStartConfig's result.
+ */
+export async function configureSellerStart({ world, loader, listenerPort, rpcUrl = world.config.rpcUrl }) {
+  const config = { ...world.config, rpcUrl, listener: { ...world.config.listener, port: listenerPort } };
+  await runSellerUserChild({ operation: 'writeSellerConfig', input: { dataDirectory: world.dataDirectory, config }, env: loader.env, mode: 'same-user' });
+  const rewritten = await rewriteSellerStartConfig({ dataDirectory: world.dataDirectory, loader, enrollmentAttestationKey: FIXTURE_ENROLLMENT_KEY,
+    receiptFeeCeilings: FIXTURE_START_CEILINGS });
+  const parsed = parseSellerConfig(readFileSync(join(world.dataDirectory, SELLER_CONFIG_FILE)));
+  assert.deepEqual([parsed.enrollmentAttestationKey, { ...sellerReceiptFeeCeilings(parsed) }, parsed.rpcUrl, parsed.listener.port],
+    [FIXTURE_ENROLLMENT_KEY, { ...FIXTURE_START_CEILINGS }, rpcUrl, listenerPort], 'seller.json holds the start values');
+  return rewritten;
+}
+
+/**
+ * An installed seller ready for `start`, in `directory` (made private): a fresh HTTPS fixture node, the world
+ * prepareInstalledSeller adopted over a connection that trusts the node's CA, its seller.json readied by configureSellerStart on
+ * a free listener port, and a test-only deployment record for the node's rpcUrl. Adds the node's and the world's closers to
+ * `defer` (closeInReverse), node first. Resolves `{ node, world, listenerPort, fixtureRecord }`.
+ */
+export async function prepareStartWorld({ app, directory, defer, publicOrigin }) {
+  mkdirSync(directory, { recursive: true, mode: 0o700 });
+  chmodSync(directory, 0o700);
+  const node = await startHttpsCliFixtureNode({ directory, stateFile: join(directory, 'chain.json') });
+  defer(() => node.close());
+  const loader = cliFixtureLoader({ app, work: directory, allowedPorts: [Number(new URL(node.rpcUrl).port)], nodeCa: node.caFile });
+  const world = await prepareInstalledSeller({ app, work: directory, fixtureNode: node, loader, publicOrigin });
+  defer(() => world.close());
+  const listenerPort = await freePort();
+  await configureSellerStart({ world, loader, listenerPort });
+  const fixtureRecord = makeFixtureDeploymentRecord({ rpcUrl: node.rpcUrl, now: Date.now(), directory: join(directory, 'deployment-record') });
+  return { node, world, listenerPort, fixtureRecord };
+}
+
+/**
+ * Launches the packed unit's command line (startFromUnit) for `dataDirectory` and resolves once the seller writes its
+ * `listening: <url>` line or exits: `{ url, exit, output(), stop() }`. `url` is the listener's URL, or null when the child exited
+ * first; `exit` resolves `{ status, signal }` once the child exited and its output closed; `output()` is `{ stdout, stderr }` so
+ * far; `stop()` sends SIGTERM unless the child exited and resolves `exit`.
+ */
+export async function launchUnitStart({ app, work, dataDirectory, loader }) {
+  const { child } = await startFromUnit({ unitText: installedUnitText(app), app, work, dataDirectory, loader });
+  const exit = new Promise((resolve) => child.on('close', (status, signal) => resolve({ status, signal })));
+  const output = { stdout: '', stderr: '' };
+  let exited = false;
+  const listening = new Promise((resolve) => {
+    child.stdout.on('data', (chunk) => {
+      output.stdout += chunk;
+      const url = LISTENING_LINE.exec(output.stdout)?.[1];
+      if (url !== undefined) resolve(url);
+    });
+  });
+  child.stderr.on('data', (chunk) => { output.stderr += chunk; });
+  const url = await Promise.race([listening, exit.then(() => { exited = true; return null; })]);
+  return { url, exit, output: () => ({ ...output }), stop: () => { if (!exited && child.exitCode === null) child.kill('SIGTERM'); return exit; } };
 }
