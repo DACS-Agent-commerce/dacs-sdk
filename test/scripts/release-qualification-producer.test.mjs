@@ -981,6 +981,27 @@ test("a run record is published once under runs/<run-id>/ and an identical repea
   }
 });
 
+test("a restart after a run-record publication cut (temporary written; linked before the directory fsync) leaves no partial record and the rerun completes", async () => {
+  const path = `${RUNS}/run-7/r1.json`;
+  const cuts = {
+    "temporary written": (operation, target) => operation === "fsync" && target.startsWith(`${RUNS}/run-7/.staging-`),
+    // Creating the run directory synchronizes its parent, so the first sync of the directory itself follows the link.
+    "linked before the directory fsync": (operation, target, details) => operation === "open" && target === `${RUNS}/run-7` && details.flags === "r",
+  };
+  for (const [label, isCut] of Object.entries(cuts)) {
+    const model = modelWithParent();
+    model.intercept = (operation, target, details) => { if (isCut(operation, target, details)) throw model.kill(); };
+    await refusal(publishRunRecord(publisherOn(model, "crashed"), EVIDENCE, "run-7", RUN_RECORD));
+    model.intercept = undefined;
+    model.powerLoss();
+    if (finalNames(model, `${RUNS}/run-7`).includes("r1.json")) assert.deepEqual(model.read(path), canonicalBytes(RUN_RECORD), `${label}: no partial record`);
+    const rerun = await publishRunRecord(publisherOn(model, "rerun"), EVIDENCE, "run-7", RUN_RECORD);
+    assert.ok(["created", "identical"].includes(rerun.outcome), label);
+    model.powerLoss();
+    assert.deepEqual(model.readDurable(path), canonicalBytes(RUN_RECORD), label);
+  }
+});
+
 test("a changed record under the same run id and kind refuses with run_record_conflict and keeps the first", async () => {
   const model = modelWithParent();
   await publishRunRecord(publisherOn(model, "first"), EVIDENCE, "run-7", RUN_RECORD);
