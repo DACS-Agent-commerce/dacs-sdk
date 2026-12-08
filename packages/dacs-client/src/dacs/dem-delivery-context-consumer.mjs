@@ -65,10 +65,8 @@ export function createDemDeliveryContext({ authority, binding, resolveBuyer, res
   return capability;
 }
 
-// A route capability's readback: the seller keeps its Vet records and a draining seller refuses the context route, so it has
-// no readback that can answer present. It reads, signs and sends nothing.
+// A route capability's Vet records are the seller's, so nothing can read them back as present; it reads, signs and sends nothing.
 const routeReadBack = async () => held('indeterminate', 'DEM delivery context has no readback');
-
 /**
  * Creates the buyer's route capability: the same opaque capability as createDemDeliveryContext, whose buyer context is the
  * seller's signed answer on its context route, sent through the purchase's own authenticated seller session. It has no seller

@@ -59,9 +59,8 @@ const resumeForbidden = () => new OperationError('keyless_explicit_resume_forbid
  * `request` given `committed: {operation, request}` signs with that operation, guards the key call without a Listing decision,
  * rejects OperationError(committed_request_mismatch) before sending a payload that does not repeat the four members, and on
  * `discovery_expired` holds and releases the fence again and selects through `prepareRoute` before its one new pass.
- * `request` given `retained: {decide, authorizeCurrent}` (a retained route's) awaits `decide({binding, endpoint})` on each pass
- * whose proof is not ready and signs with the capability it returns (none for null), and calls `authorizeCurrent()` right
- * before the key call; the signed request then carries `continuation`, the capability's kind or null.
+ * `request` given `retained: {decide, authorizeCurrent}` signs a not-ready pass with the capability `decide` returns (none for
+ * null) and calls `authorizeCurrent()` right before the key call; the signed request carries `continuation`, its kind or null.
  */
 export function createSellerWireAuthentication({ admission, sessionSigner, delegation, seller, publicEndpoint, endpointProof, proofForRoute, committedRoute, job, evidence, effectBoundary, approvalRef, assertNotStopped = () => {}, now = () => Date.now() }) {
   if (typeof effectBoundary?.signerFor !== 'function') throw new TypeError('effect_boundary_required');
@@ -81,7 +80,6 @@ export function createSellerWireAuthentication({ admission, sessionSigner, deleg
   // A discovery session's guard is the last step before the key call: no await separates them. It checks the connection again
   // against this signing pass's `localDigest`, after the checks above. A committed request's guard checks the proof's window
   // without a Listing decision (`newPurchase: false`): its Listing was decided when the purchase committed.
-  // `authorizeCurrent` (a retained request's) checks the stored purchase again after every other check, with no await before the key call.
   const signerFor = (path, localDigest, retainedDelegation, { signal, checkDeadline, session, newPurchase = true, authorizeCurrent }) => branded({ claim: sessionSigner.claim, async sign(bytes) {
     signal?.throwIfAborted(); checkDeadline();
     assertPurchaseActionsAdmitted();
@@ -150,8 +148,7 @@ export function createSellerWireAuthentication({ admission, sessionSigner, deleg
         const local = currentLocal(), retainedDelegation = JSON.parse(JSON.stringify(delegation));
         // The effect boundary's signer runs the final stop check, then admission and the connection, before it calls the route's session signer.
         const operation = committed?.operation ?? requestOperation(binding, keyless ? { approvalRef, needsApproval: kept !== undefined } : {});
-        // Under a not-ready proof a retained request carries the capability its records grant, made for this pass only; with none
-        // the wire refuses seller_not_ready before any signature. The member is left out when there is none.
+        // A capability made for this pass only; with none the wire refuses seller_not_ready before any signature.
         const continuation = retained && !proof.ready ? await retained.decide({ binding, endpoint: publicEndpoint }) : null;
         const routeSigner = signerFor(path, canonicalize(local), retainedDelegation, { signal, checkDeadline, session, newPurchase: !committed, authorizeCurrent: retained?.authorizeCurrent });
         const signer = effectBoundary.signerFor(operation, routeSigner, { transient: true });

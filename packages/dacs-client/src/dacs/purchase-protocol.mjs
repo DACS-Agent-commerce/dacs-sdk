@@ -277,21 +277,24 @@ export function commitmentReader(anchors, orchestrator) {
 // six-member proposal identity before each proposal publish or Agreement state
 // read that names it; it saves the identity with the purchase, and a throw or
 // rejection refuses that call, which then sends nothing.
-// `proposalResultGate` `{verify, save, revalidate}` (required) holds the anchor: the
-// Agreement is anchored, and commitments/signature fired, only on a durably saved
-// proposal result that verifies (see `anchorGate`).
+// `proposalResultGate` `{verify, save, revalidate}` (required): the anchor, and so commitments/signature, runs only on a
+// saved proposal result that verifies again, or on this exchange's own complete answer once it verified and was saved.
 export async function exchangeAgreement({ plan, draft, buyerClaim, buyerBundle, agreementSignature, seller, anchorAdapter, retainTransportIdentity, proposalResultGate, commitOnSignature = false, workerId = 'plugin-buyer' }) {
   assertPurchaseActionsAdmitted();
   if (!anchorAdapter) throw new TypeError('native Agreement anchor adapter is required');
   if (typeof retainTransportIdentity !== 'function') throw new TypeError('the Agreement exchange needs retainTransportIdentity');
   if (!['verify', 'save', 'revalidate'].every((name) => typeof proposalResultGate?.[name] === 'function')) throw new TypeError('the Agreement exchange needs a proposal result gate');
-  const walletSignature = walletSignatureFor(plan, buyerClaim, agreementSignature);
+  const signature = canonicalSignature(agreementSignature);
+  const planned = Buffer.from(fixedPriceAgreementSignedBytes(plan));
   // A definite seller refusal (seller-http SellerRefusedError) is a rejection;
   // anything that did not answer is indeterminate.
   const indeterminate = (error) => ({ disposition: error?.name === 'SellerRefusedError' ? 'rejected' : 'indeterminate', reason: String(error?.message ?? error).slice(0, 200) });
+  const walletSignature = (bytes, { party }) => {
+    if (party !== buyerClaim || !planned.equals(Buffer.from(bytes))) throw new Error('the wallet signed only the planned Agreement bytes');
+    return signature;
+  };
   // This exchange's wire-verified complete proposal answer and the contribution the seller's state read returned.
   let completeAnswer = null, stateContribution = null;
-  // The anchor's refusal, or null once a saved proposal result revalidates, or the captured answer verifies and is saved.
   const anchorRefusal = async (anchorInput) => {
     const saved = await proposalResultGate.revalidate({ anchorInput });
     if (saved.result) return null;
@@ -311,7 +314,7 @@ export async function exchangeAgreement({ plan, draft, buyerClaim, buyerBundle, 
       workerId,
       leaseTtlMs: 60_000,
       reconcileBuyerSignature: ({ planHash, party }) =>
-        planHash === plan.planHash && party === buyerClaim ? { disposition: 'present', value: canonicalSignature(agreementSignature) } : { disposition: 'rejected', reason: 'no wallet signature for this plan' },
+        planHash === plan.planHash && party === buyerClaim ? { disposition: 'present', value: signature } : { disposition: 'rejected', reason: 'no wallet signature for this plan' },
       verifyContribution: contributionVerifier,
       transport: {
         publishProposal: async (proposal, identity) => {
@@ -349,50 +352,35 @@ export async function exchangeAgreement({ plan, draft, buyerClaim, buyerBundle, 
           }
         },
       },
-      // The gate runs before the wallet anchor and before commitments/signature fires, in both commitment modes.
+      // The gate runs before the wallet anchor and commitments/signature, in both commitment modes.
       anchor: { ...signatureAnchor, anchorAgreement: gated(signatureAnchor.anchorAgreement), reconcileAgreementAnchor: gated(signatureAnchor.reconcileAgreementAnchor) },
     },
   );
 }
 
-// The coordinator's buyer signer: it returns the wallet's detached signature only for the exact planned bytes and the buyer.
-function walletSignatureFor(plan, buyerClaim, agreementSignature) {
-  const signature = canonicalSignature(agreementSignature), planned = Buffer.from(fixedPriceAgreementSignedBytes(plan));
-  return (bytes, { party } = {}) => {
-    if (party !== buyerClaim || !planned.equals(Buffer.from(bytes))) throw new Error('the wallet signed only the planned Agreement bytes');
-    return signature;
-  };
-}
-
 const PROPOSAL_ANSWER_MEMBERS = 'contribution,disposition';
 const proposalAnswerHash = (contribution) => sha256Hex(canonicalize({ disposition: 'complete', contribution }));
 
-// `result` checked against the plan: both contributions finalize with the client's verifier into exactly the planned
-// Agreement, and `anchorInput`, when given, names its hash and, when it carries one, that artifact (a reconciliation
-// input carries none). Resolves `{result}` or `{refusal}`.
+// `result` with the buyer's saved signature finalizes, under the client's verifier (which checks both signatures over the
+// planned bytes), into the planned Agreement, and into `anchorInput`'s hash and artifact when given. `{result}` or `{refusal}`.
 async function finalizedResult({ plan, buyerSignature, result, anchorInput }) {
-  const buyerClaim = plan.requiredSigners.find((entry) => entry.role === 'buyer')?.party;
+  const party = plan.requiredSigners.find((entry) => entry.role === 'buyer')?.party;
   let agreement;
   try {
-    const sign = walletSignatureFor(plan, buyerClaim, buyerSignature);
-    const buyer = await createFixedPriceAgreementSignatureContribution(plan, 'buyer', { party: buyerClaim, algorithm: 'ed25519', sign: (bytes) => sign(bytes, { party: buyerClaim }) });
+    const buyer = await createFixedPriceAgreementSignatureContribution(plan, 'buyer', { party, algorithm: 'ed25519', sign: () => canonicalSignature(buyerSignature) });
     agreement = await finalizeFixedPriceAgreementContributions(plan, [buyer, result.sellerContribution], contributionVerifier);
   } catch (error) {
     return { refusal: `the proposal result does not finalize the planned Agreement: ${cutText(String(error?.message ?? error), 160)}` };
   }
   const otherArtifact = anchorInput?.artifact !== undefined && canonicalize(anchorInput.artifact) !== canonicalize(agreement);
-  if (contentHash(agreement) !== plan.agreementHash || (anchorInput && anchorInput.agreementHash !== plan.agreementHash) || otherArtifact) {
-    return { refusal: 'the finalized Agreement differs from the planned Agreement or the anchor input' };
-  }
+  if (contentHash(agreement) !== plan.agreementHash || (anchorInput && anchorInput.agreementHash !== plan.agreementHash) || otherArtifact) return { refusal: 'the finalized Agreement differs from the plan or the anchor input' };
   return { result };
 }
 
 /**
- * Verifies the seller's wire-verified proposal answer `answer` for the stored proposal bytes `storedProposalText`: it must be
- * exactly `{disposition: 'complete', contribution}`, its contribution the one the seller's state read returned
- * (`stateContribution`), and with the buyer's saved signature `buyerSignature` it must finalize into the planned Agreement of
- * `plan` (and `anchorInput`'s, when given). Resolves `{result: {acceptedRequestHash, answerBodyHash, sellerContribution}}` or
- * `{refusal}`; no wallet is asked.
+ * Verifies the complete proposal answer `answer` (exactly `{disposition, contribution}`, its contribution the one the
+ * seller's state read returned) for the stored proposal bytes, as `finalizedResult` does. Resolves
+ * `{result: {acceptedRequestHash, answerBodyHash, sellerContribution}}` or `{refusal}`; no wallet is asked.
  */
 export async function verifyProposalResult({ plan, buyerSignature, storedProposalText, answer, stateContribution, anchorInput }) {
   if (typeof storedProposalText !== 'string' || !answer || typeof answer !== 'object' || Object.keys(answer).sort().join() !== PROPOSAL_ANSWER_MEMBERS
@@ -402,9 +390,8 @@ export async function verifyProposalResult({ plan, buyerSignature, storedProposa
 }
 
 /**
- * Checks `row`'s saved proposal result again: its request hash against the stored proposal bytes `storedProposalText`, its
- * answer hash against the answer rebuilt from its contribution, and its contribution, with the row's saved buyer signature,
- * against the row's plan (and `anchorInput`, when given). Resolves `{result}` or `{refusal}`; a hash alone proves nothing.
+ * Checks `row`'s saved proposal result again: both hashes against the stored proposal bytes and its own contribution, then
+ * the contribution against the row's plan and saved buyer signature. Resolves `{result}` or `{refusal}`.
  */
 export async function revalidateProposalResult({ row, storedProposalText, anchorInput }) {
   const p = row.state.protocol, result = p.proposalResult;

@@ -536,16 +536,14 @@ export function createSellerRequestRecords({ db, ops, transaction, holder, now, 
     if (prior && !readbackReplay) assertResolved(path, prior);
     return { policy, prior, text };
   }
-  // The dispatch log patch that registers one more attempt on a retained route, in the same write as its request, or
-  // `{registered: false}` when the route keeps no log or its log is full. A pass that carried a capability is refused at a full log.
+  // A reservation's dispatch log registration on a retained route (`signedWith` set), written with its request; a full log refuses a capability.
   function registration(protocol, path, bodyHash, signedWith) {
     if (signedWith === undefined || !RETAINED_ROUTES.has(path)) return { registered: false };
     const log = registerDispatchAttempt(protocol.sellerDispatchHistory?.[path], bodyHash);
     if (log === null && signedWith !== null) throw new OperationError('seller_dispatch_history_full', 'this seller route has registered its last attempt; nothing was sent');
     return log === null ? { registered: false } : { registered: true, patch: { sellerDispatchHistory: { ...protocol.sellerDispatchHistory, [path]: log } } };
   }
-  // Writes the attempt `draft` described against the same row; a route that is not durable writes nothing. `signedWith` is a
-  // reservation's: the continuation kind its signature carried, or null; `start` passes none and registers no dispatch.
+  // Writes the attempt `draft` described against the same row; a route that is not durable writes nothing.
   function record(row, path, { policy, prior, text }, signedWith) {
     if (!policy.durable) return { row, attempt: attemptFor(path, text, false, () => {}) };
     const protocol = row.state.protocol;
@@ -587,10 +585,8 @@ export function createSellerRequestRecords({ db, ops, transaction, holder, now, 
      * Writes the attempt for a `preview` taken earlier, as `start` would, only while the row is still at the preview's revision
      * with the same bytes; a route that is not durable writes nothing. Returns the attempt, or `{conflict: true, winner}` with
      * nothing written when the row moved on, where `winner` is a new preview of that row. Throws as `start` does.
-     * `signedWith` is the continuation kind the pass's signature carried (`'retry'`, `'next-stage'` or null). On a retained route
-     * the attempt is registered in the route's dispatch log in the same write and carries `continuation` (true when a capability
-     * signed), `attemptId` and `registered`; a log that is full registers nothing for a send with no capability, and refuses one
-     * with a capability with OperationError(seller_dispatch_history_full), writing nothing.
+     * `signedWith` is the continuation kind the signature carried, or null. On a retained route the same write registers the attempt
+     * (`attemptId`, `registered`); a full log registers nothing, or refuses a capability with seller_dispatch_history_full.
      */
     reserve(path, body, preview, { signedWith = null } = {}) {
       const result = onRow(path, (row) => {
@@ -601,18 +597,11 @@ export function createSellerRequestRecords({ db, ops, transaction, holder, now, 
       holder.set(result.row);
       return result.conflict ? { conflict: true, winner: result.winner } : result.attempt;
     },
-    /**
-     * Appends one `state` row for pass `passId` of the registered attempt `attemptId` to the dispatch log of `path`, in one
-     * transaction on the reloaded row, and returns the saved row. Throws StaleProtocolCheck when the row moved on and
-     * seller_dispatch_history_unavailable when the log has no room.
-     */
+    /** Appends a `state` row for `passId` of the registered `attemptId` to the log of `path` and returns the saved row; throws as `start` does, or seller_dispatch_history_unavailable. */
     recordDispatch({ path, attemptId, passId, state }) {
-      const saved = transaction(db, () => {
-        const row = reload(), logs = row.state.protocol.sellerDispatchHistory;
-        return writeProtocol(row, { sellerDispatchHistory: { ...logs, [path]: appendDispatchRow(logs?.[path], { attemptId, passId, state }) } }, 'seller_dispatch_recorded', { path, attemptId, state });
-      });
-      holder.set(saved);
-      return saved;
+      holder.set(onRow(path, (row) => writeProtocol(row, { sellerDispatchHistory: { ...row.state.protocol.sellerDispatchHistory,
+        [path]: appendDispatchRow(row.state.protocol.sellerDispatchHistory?.[path], { attemptId, passId, state }) } }, 'seller_dispatch_recorded', { path, attemptId, state })));
+      return holder.get();
     },
     failure(error) { ops.record(holder.get().id, 'seller_request_failed', { code: error instanceof OperationError ? error.code : 'seller_unavailable', ...(Object.values(SELLER_ANSWER_CLASS).includes(error?.answerClass) ? { answerClass: error.answerClass } : {}), ...(sellerFailureCause(error?.causeCode) ? { causeCode: error.causeCode } : {}) }); },
   };
@@ -673,7 +662,6 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
   // Optional operator configuration only (agreement-context-consumer.mjs).
   const agreementContext = agreementContextConfig(dacsProtocol?.agreementContext);
   const demDeliveryContext = demDeliveryContextConfig(dacsProtocol?.demDeliveryContext);
-  // A retained purchase's next stage needs its DEM delivery context read back while the seller drains.
   if (demDeliveryContext && !demDeliveryContextReadBackSupplied(demDeliveryContext)) throw new TypeError('demDeliveryContext requires readBack');
   const nativeDemDelivery = nativeDemDeliveryConfig(dacsProtocol?.nativeDemDelivery);
   if (agreementContext && demDeliveryContext) throw new TypeError('configure one Agreement context capability');
@@ -830,8 +818,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
       assertNotStopped: requestRecords.assertNotStopped,
       job: { jobId: operation.terms.protocol.jobId, listingPin: listingPinFor(operation), profile: operation.terms.protocol.wireProfile,
         ...(agreement ? { agreementHash: p.agreement?.hash ?? p.planned.plan.agreementHash, deadline: agreement.terms.deadline } : {}) } });
-    // A retained route's signing pass over `preview`: under a not-ready proof the capability the stored row grants, and right
-    // before the key call a fresh preview that must still be the one signed.
+    // A retained route's pass over `preview`: the capability the stored row grants, and a fresh preview right before the key call.
     const retainedRequest = (path, body, preview) => ({
       decide: ({ binding, endpoint }) => {
         const row = holder.get();
@@ -1537,39 +1524,28 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
   // Native receipt contract for the bounded offline mode. Retain the exact
   // SDK-produced artifact before wallet approval. An intent with no surviving
   // handoff stays indeterminate; re-entry never substitutes a new send.
-  // Saves `result` as the purchase's proposal result by compare-and-set: only while the stored row has `operation`'s status,
-  // revision `expectedRevision` and the proposal result `expectedPrior` (null for none), so a stored result is replaced only
-  // by naming it. Resolves `{saved}`, the new row (also given to `holder`), or `{refusal}` with nothing written.
+  // Saves `result` by compare-and-set: only while the stored row keeps `operation`'s status, `expectedRevision` and the saved
+  // result `expectedPrior` (null for none), so a result is replaced only by naming it. `{saved}` (also set on `holder`) or `{refusal}`.
   async function saveProposalResult({ holder, operation, result, expectedRevision, expectedPrior }) {
     try {
-      const saved = transaction(db, () => {
+      holder.set(transaction(db, () => {
         const row = ops.get(operation.accountId, operation.id), p = row?.state.protocol;
         if (row?.status !== operation.status || (p.revision ?? 0) !== expectedRevision || canonicalize(p.proposalResult ?? null) !== canonicalize(expectedPrior)) throw new StaleProtocolCheck(operation);
         return ops.transition(row.id, row.status, row.status, { state: { protocol: { ...p, proposalResult: result, revision: (p.revision ?? 0) + 1, progressGeneration: progressGenerationOf(row) + 1 } },
           event: 'protocol_proposal_result_saved', data: { acceptedRequestHash: result.acceptedRequestHash } });
-      });
-      holder.set(saved);
-      return { saved };
-    } catch (error) {
-      return { refusal: `the proposal result was not saved: ${cutText(String(error?.message ?? error), 160)}` };
-    }
+      }));
+      return { saved: holder.get() };
+    } catch (error) { return { refusal: `the proposal result was not saved: ${cutText(String(error?.message ?? error), 160)}` }; }
   }
-  // The proposal result gate of one Agreement exchange over the flow's holder: each member reads the holder's current row,
-  // its saved plan, buyer signature, checked stored proposal bytes, revision and saved result.
+  // One Agreement exchange's proposal result gate: each member reads the flow holder's current row.
   function proposalResultGateFor(holder) {
+    const read = () => { const row = holder.get(); return { row, p: row.state.protocol, storedProposalText: storedProposalTextOf(row) }; };
     return {
-      verify: ({ answer, stateContribution, anchorInput }) => {
-        const row = holder.get(), p = row.state.protocol;
-        return verifyProposalResult({ plan: p.planned.plan, buyerSignature: p.signatures.agreement, storedProposalText: storedProposalTextOf(row), answer, stateContribution, anchorInput });
-      },
-      save: ({ result }) => {
-        const row = holder.get();
-        return saveProposalResult({ holder, operation: row, result, expectedRevision: row.state.protocol.revision ?? 0, expectedPrior: row.state.protocol.proposalResult ?? null });
-      },
-      revalidate: ({ anchorInput }) => revalidateProposalResult({ row: holder.get(), storedProposalText: storedProposalTextOf(holder.get()), anchorInput }),
+      verify: ({ answer, stateContribution, anchorInput }) => { const { p, storedProposalText } = read(); return verifyProposalResult({ plan: p.planned.plan, buyerSignature: p.signatures.agreement, storedProposalText, answer, stateContribution, anchorInput }); },
+      save: ({ result }) => { const { row, p } = read(); return saveProposalResult({ holder, operation: row, result, expectedRevision: p.revision ?? 0, expectedPrior: p.proposalResult ?? null }); },
+      revalidate: ({ anchorInput }) => { const { row, storedProposalText } = read(); return revalidateProposalResult({ row, storedProposalText, anchorInput }); },
     };
   }
-
   async function continueWalletAgreement(operation) {
     // Browser authentication must precede a fresh retained CREATE intent. The
     // loopback broker's resumed bridge cannot deliver or broadcast again.
