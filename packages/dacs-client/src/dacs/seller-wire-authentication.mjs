@@ -59,6 +59,9 @@ const resumeForbidden = () => new OperationError('keyless_explicit_resume_forbid
  * `request` given `committed: {operation, request}` signs with that operation, guards the key call without a Listing decision,
  * rejects OperationError(committed_request_mismatch) before sending a payload that does not repeat the four members, and on
  * `discovery_expired` holds and releases the fence again and selects through `prepareRoute` before its one new pass.
+ * `request` given `retained: {decide, authorizeCurrent}` (a retained route's) awaits `decide({binding, endpoint})` on each pass
+ * whose proof is not ready and signs with the capability it returns (none for null), and calls `authorizeCurrent()` right
+ * before the key call; the signed request then carries `continuation`, the capability's kind or null.
  */
 export function createSellerWireAuthentication({ admission, sessionSigner, delegation, seller, publicEndpoint, endpointProof, proofForRoute, committedRoute, job, evidence, effectBoundary, approvalRef, assertNotStopped = () => {}, now = () => Date.now() }) {
   if (typeof effectBoundary?.signerFor !== 'function') throw new TypeError('effect_boundary_required');
@@ -78,14 +81,16 @@ export function createSellerWireAuthentication({ admission, sessionSigner, deleg
   // A discovery session's guard is the last step before the key call: no await separates them. It checks the connection again
   // against this signing pass's `localDigest`, after the checks above. A committed request's guard checks the proof's window
   // without a Listing decision (`newPurchase: false`): its Listing was decided when the purchase committed.
-  const signerFor = (path, localDigest, retainedDelegation, { signal, checkDeadline, session, newPurchase = true }) => branded({ claim: sessionSigner.claim, async sign(bytes) {
+  // `authorizeCurrent` (a retained request's) checks the stored purchase again after every other check, with no await before the key call.
+  const signerFor = (path, localDigest, retainedDelegation, { signal, checkDeadline, session, newPurchase = true, authorizeCurrent }) => branded({ claim: sessionSigner.claim, async sign(bytes) {
     signal?.throwIfAborted(); checkDeadline();
     assertPurchaseActionsAdmitted();
     assertNotStopped(path);
     if (canonicalize(currentLocal()) !== localDigest) throw new OperationError('tp1_local_binding_changed', 'the actor connection changed before signing');
     if ((keyless || !isReadRoute(path)) && now() >= retainedDelegation.payload.expiresAt) throw new WireError('peer_delegation_expired', 500);
     signal?.throwIfAborted(); checkDeadline();
-    const keySigner = session ? session.guardSigner(sessionSigner, { newPurchase, currentLocal, localDigest }) : sessionSigner;
+    const fenced = authorizeCurrent ? { claim: sessionSigner.claim, sign: (signed) => { authorizeCurrent(); return sessionSigner.sign(signed); } } : sessionSigner;
+    const keySigner = session ? session.guardSigner(fenced, { newPurchase, currentLocal, localDigest }) : fenced;
     const signature = await keySigner.sign(bytes);
     signal?.throwIfAborted(); checkDeadline();
     return signature;
@@ -132,7 +137,7 @@ export function createSellerWireAuthentication({ admission, sessionSigner, deleg
   return Object.freeze({
     ...(proofForRoute ? { prepareRoute } : {}),
     ...committedPath,
-    async request(path, body, text, { signal, checkDeadline = () => {}, route = { endpointProof, session: null }, committed } = {}) {
+    async request(path, body, text, { signal, checkDeadline = () => {}, route = { endpointProof, session: null }, committed, retained } = {}) {
       assertOpen(path, { signal, checkDeadline });
       const { bootstrap, jobId, agreementHash } = requestIdentity(path, body);
       const kept = carriesEvidence(path) ? await evidence?.() : undefined;
@@ -145,15 +150,19 @@ export function createSellerWireAuthentication({ admission, sessionSigner, deleg
         const local = currentLocal(), retainedDelegation = JSON.parse(JSON.stringify(delegation));
         // The effect boundary's signer runs the final stop check, then admission and the connection, before it calls the route's session signer.
         const operation = committed?.operation ?? requestOperation(binding, keyless ? { approvalRef, needsApproval: kept !== undefined } : {});
-        const routeSigner = signerFor(path, canonicalize(local), retainedDelegation, { signal, checkDeadline, session, newPurchase: !committed });
+        // Under a not-ready proof a retained request carries the capability its records grant, made for this pass only; with none
+        // the wire refuses seller_not_ready before any signature. The member is left out when there is none.
+        const continuation = retained && !proof.ready ? await retained.decide({ binding, endpoint: publicEndpoint }) : null;
+        const routeSigner = signerFor(path, canonicalize(local), retainedDelegation, { signal, checkDeadline, session, newPurchase: !committed, authorizeCurrent: retained?.authorizeCurrent });
         const signer = effectBoundary.signerFor(operation, routeSigner, { transient: true });
         const signing = () => signWireRequest({ binding, local, signer, delegation: retainedDelegation, endpointProof: proof, publicEndpoint, path, jobId, text, seller, ...evidenceMembers(kept),
+          ...(continuation ? { continuation } : {}),
           job: { listingPin: job.listingPin, agreementHash, profile: job.profile, ...(bootstrap || job.deadline === undefined ? {} : { deadline: job.deadline }) }, now: now() });
         const signed = await (session ? session.runSign(signing) : signing());
         // The wire builds the expiry from the clock read above, before its awaited authority reads; a slow read can leave the request already expired.
         if (signed.payload.expiresAt <= now()) throw new WireError('peer_expired', 500);
         if (committed && !sameRequest(signed.payload, committed.request)) throw new OperationError('committed_request_mismatch', 'the signed request differs from the request its proof was verified for; nothing was sent');
-        return { ...signed, transmitGuards: signer.guardTransmit() };
+        return { ...signed, transmitGuards: signer.guardTransmit(), continuation: continuation?.kind ?? null };
       };
       try { return await signPass(route); } catch (error) {
         if (!route.session || error?.code !== 'discovery_expired') throw error;

@@ -17,11 +17,14 @@ import { createSellerHttpsConnector, SellerHttpsConnectorError } from './seller-
 import { commitOnSignatureConfig } from './commit-on-signature.mjs';
 import { isHostStopRefusal } from '../host-stop.mjs';
 import { OperationError } from '../client-errors.mjs';
+import { DISPATCH_STATE } from './seller-wire-dispatch-history.mjs';
 
 const MAX_BODY = 64 * 1024;
 /** The most response header bytes the connector reads from a seller. */
 const SELLER_RESPONSE_HEADER_BYTES = 16 * 1024;
-const CLIENT_OPTIONS = new Set(['publicEndpoint', 'timeoutMs', 'commitOnSignature', 'authentication', 'connector', 'requestRecords', 'clock', 'explicitResume']);
+const CLIENT_OPTIONS = new Set(['publicEndpoint', 'timeoutMs', 'commitOnSignature', 'authentication', 'connector', 'requestRecords', 'clock', 'explicitResume', 'retainedRequest']);
+/** The retained routes: a seller that drains still admits them for a purchase it retains, under a continuation capability. */
+export const RETAINED_ROUTES = new Set([DACS_SELLER_HTTP_PATHS.context, DACS_SELLER_HTTP_PATHS.proposals, DACS_SELLER_HTTP_PATHS.commitments, DACS_SELLER_HTTP_PATHS.commitmentSignature]);
 const PUBLIC_CLIENT_OPTIONS = new Set(['admission', 'publicEndpoint', 'timeoutMs', 'commitOnSignature', 'authentication']);
 
 // The third argument is the classifier's {answerClass, code}: the class of the seller's answer and its error code.
@@ -172,6 +175,10 @@ export const sellerEndpointOrigin = (publicEndpoint) => parsePublicEndpoint(publ
  * fresh proof of the resume, signed over that scope (see `authentication.resumeProof`), in the `x-dacs-seller-resume` header.
  * No other call sends one; the proof is never kept. When the authentication has `assertResumeAllowed()`, it runs
  * first, before the attempt is started, and its refusal rejects the call as it is.
+ * `retainedRequest(path, body, preview)` (optional) returns the `{decide, authorizeCurrent}` a retained route's signing pass hands
+ * to the authentication when the route is signed with a discovery session; the reservation records the continuation kind the
+ * signature carried (`signedWith`). An attempt the reservation registered writes the route's dispatch log through the records'
+ * `recordDispatch`: a start row right before the first byte, whose failed write sends nothing, and one end row for the send.
  * A verified `503 seller_stopped` answer whose `cause` is `explicit_resume_required` or `operation_suspended` finishes its attempt
  * with that cause, so the purchase records a withheld CREATE or a seller-held suspension; any other suspended answer, a bare
  * `seller_stopped` included, finishes with its error code.
@@ -184,7 +191,7 @@ export const sellerEndpointOrigin = (publicEndpoint) => parsePublicEndpoint(publ
 export function createSellerHttpsClient(options) {
   const unaccepted = Object.keys(options).find((name) => !CLIENT_OPTIONS.has(name));
   if (unaccepted !== undefined) throw new TypeError(`seller client option is not accepted: ${unaccepted}`);
-  const { publicEndpoint, timeoutMs, authentication, commitOnSignature = false, requestRecords, clock = SELLER_CLOCK, connector, explicitResume = null } = options;
+  const { publicEndpoint, timeoutMs, authentication, commitOnSignature = false, requestRecords, clock = SELLER_CLOCK, connector, explicitResume = null, retainedRequest = null } = options;
   if (typeof authentication?.request !== 'function' || typeof authentication.verifyResponse !== 'function') throw new TypeError('seller client requires a wire authentication');
   if (typeof connector?.send !== 'function') throw new TypeError('seller client requires a connector');
   const origin = parsePublicEndpoint(publicEndpoint).origin;
@@ -255,28 +262,36 @@ export function createSellerHttpsClient(options) {
   async function send(path, requestBody, staged, deadline, { prepareTransmit, beforeTransmit }, resumeScope) {
     lastFailureCause = undefined;
     lastFailureDispatched = undefined;
-    let phase = 'other', signal, dispatched = false;
+    let phase = 'other', signal, dispatched = false, started = false, ended = false;
     const checkDeadline = () => {
       signal?.throwIfAborted();
       if (clock.now() >= deadline) throw new DOMException('seller request deadline elapsed', 'TimeoutError');
     };
-    // One signing pass over `text`, the exact bytes that are sent; `committed` is a committed request's `{operation, request}`.
-    const signPass = async (text, route, committed) => {
+    // A registered attempt's dispatch log: a start before the first byte, then one terminal row for the send.
+    const recordDispatch = (state) => {
+      const { attempt } = staged;
+      if (attempt?.registered) requestRecords.recordDispatch({ path, attemptId: attempt.attemptId, passId: `${attempt.attemptId}#0`, state });
+    };
+    const endDispatch = (state) => { if (started && !ended) { ended = true; recordDispatch(state); } };
+    // One signing pass over `text`, the exact bytes that are sent; `committed` is a committed request's `{operation, request}`,
+    // and `retained` a retained route's continuation context for the preview the pass signs.
+    const signPass = async (text, route, committed, retained) => {
       phase = 'other';
       if (Buffer.byteLength(text) > MAX_BODY) throw new Error('request exceeds byte limit');
       checkDeadline();
       phase = 'client-sign';
-      const signed = await settleOnAbort(authentication.request(path, requestRecords ? JSON.parse(text) : requestBody, text, { signal, checkDeadline, ...(route ? { route } : {}), ...(committed ? { committed } : {}) }), signal);
+      const signed = await settleOnAbort(authentication.request(path, requestRecords ? JSON.parse(text) : requestBody, text, { signal, checkDeadline, ...(route ? { route } : {}), ...(committed ? { committed } : {}), ...(retained ? { retained } : {}) }), signal);
       const resumeHeader = resumeScope ? await settleOnAbort(authentication.resumeProof(signed, { scope: resumeScope, signal, checkDeadline }), signal) : null;
       return { text, signed, resumeHeader };
     };
-    // The attempt is written only after signing. When another call reserved this route first, its stored bytes are signed once, never rebuilt.
+    // The attempt is written only after signing, with the capability kind the signature carried. When another call reserved this
+    // route first, its stored bytes are signed once, never rebuilt.
     const reserveSigned = async (pass, signWinner) => {
-      let reserved = recorded(() => requestRecords.reserve(path, requestBody, staged.preview));
+      let reserved = recorded(() => requestRecords.reserve(path, requestBody, staged.preview, { signedWith: pass.signed.continuation ?? null }));
       if (reserved.conflict) {
         const { winner } = reserved;
-        pass = await signWinner(winner.text);
-        reserved = recorded(() => requestRecords.reserve(path, requestBody, winner));
+        pass = await signWinner(winner);
+        reserved = recorded(() => requestRecords.reserve(path, requestBody, winner, { signedWith: pass.signed.continuation ?? null }));
       }
       if (reserved.conflict) recorded(() => { throw new OperationError('stored_request_mismatch', 'the stored seller request changed again while this request was signed; nothing was sent'); });
       staged.attempt = reserved;
@@ -296,12 +311,19 @@ export function createSellerHttpsClient(options) {
       let pass;
       if (staged.preview && authentication.committedRoute?.(path)) {
         // A committed request: after the preview, a released hold, then its proof, receipt reads and signature, and the reservation last.
-        pass = await settleOnAbort(authentication.withCommittedReadAuthorization(path, async (operation) => reserveSigned(await committedPass(operation, staged.preview.text), (text) => committedPass(operation, text))), signal);
+        pass = await settleOnAbort(authentication.withCommittedReadAuthorization(path, async (operation) => reserveSigned(await committedPass(operation, staged.preview.text), (winner) => committedPass(operation, winner.text))), signal);
       } else {
         const route = authentication.prepareRoute ? await settleOnAbort(authentication.prepareRoute(path, { signal, checkDeadline }), signal) : undefined;
         if (staged.preview && !route?.session) staged.attempt = recorded(() => requestRecords.start(path, requestBody));
-        pass = await signPass(staged.attempt?.text ?? staged.preview?.text ?? JSON.stringify(requestBody), route);
-        if (!staged.attempt && staged.preview) pass = await reserveSigned(pass, (text) => signPass(text, route));
+        // A retained route signed with a discovery session takes its continuation context from the preview each pass signs.
+        // Its last check before the key call is a record refusal: it reaches the caller as it is.
+        const retainedFor = (preview) => {
+          if (!retainedRequest || !route?.session || !RETAINED_ROUTES.has(path)) return undefined;
+          const { decide, authorizeCurrent } = retainedRequest(path, requestBody, preview);
+          return { decide, authorizeCurrent: () => recorded(authorizeCurrent) };
+        };
+        pass = await signPass(staged.attempt?.text ?? staged.preview?.text ?? JSON.stringify(requestBody), route, undefined, staged.attempt ? undefined : staged.preview && retainedFor(staged.preview));
+        if (!staged.attempt && staged.preview) pass = await reserveSigned(pass, (winner) => signPass(winner.text, route, undefined, retainedFor(winner)));
       }
       const { text, signed, resumeHeader } = pass, { attempt } = staged;
       checkDeadline();
@@ -319,7 +341,8 @@ export function createSellerHttpsClient(options) {
           deadlineMs: Math.max(1, Math.ceil(deadline - clock.now())), maxResponseBytes: DACS_SELLER_HTTP_LIMITS.maxResponseBodyBytes,
           maxResponseHeaderBytes: SELLER_RESPONSE_HEADER_BYTES,
           prepareTransmit: async () => { await guards.prepareTransmit(); await prepareTransmit?.(); },
-          beforeTransmit: () => { guards.beforeTransmit(); beforeTransmit?.(); } });
+          // The start row is the last check before the first byte: a failed write sends nothing.
+          beforeTransmit: () => { guards.beforeTransmit(); beforeTransmit?.(); recordDispatch(DISPATCH_STATE.STARTED); started = true; } });
         dispatched = true;
       } catch (failure) {
         // Only a rejection that says nothing was written leaves the call unsent.
@@ -333,6 +356,7 @@ export function createSellerHttpsClient(options) {
       // Unsigned 429/404/415/503 answers cannot authenticate their status.
       // Verify first: these failures stay response-auth, including signer fallback 503.
       const answer = (await settleOnAbort(authentication.verifyResponse(signed.payload, { header: response.headers[DACS_SELLER_HTTP_HEADER], status: response.status, body: response.body }), signal)).body;
+      endDispatch(DISPATCH_STATE.ACKNOWLEDGED);
       if (response.status >= 500 && response.status <= 599) phase = 'status-5xx';
       if (!/^application\/json(?:;\s*charset=utf-8)?$/i.test(response.headers['content-type'] ?? '')) throw new Error('response did not return JSON');
       if (!answer || typeof answer !== 'object' || Array.isArray(answer)) throw new Error('response JSON is not an object');
@@ -342,6 +366,7 @@ export function createSellerHttpsClient(options) {
       const verdict = classifySellerAnswer({ status: response.status, signed: true, body: answer }, { path, dispatched: true, continuation: attempt?.continuation ?? false, newPurchase: attempt?.newPurchase ?? false });
       return { body: answerOrError(verdict, answer, response.status), answerClass: verdict.answerClass };
     } catch (error) {
+      try { endDispatch(dispatched ? DISPATCH_STATE.UNKNOWN : DISPATCH_STATE.WITHHELD); } catch { /* a failed end write leaves the start row: possibly dispatched */ }
       if (recordRefusals.has(error)) throw error;
       const local = dispatched ? undefined : localRefusalOf(error);
       if (isHostStopRefusal(local)) throw local;
