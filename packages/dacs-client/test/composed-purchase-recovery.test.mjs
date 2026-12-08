@@ -204,6 +204,7 @@ for (const commitOnSignature of MODES) {
     await recheck(world, a);
     assert.ok(world.discovery.reads.length > reads, 'the restarted client read a fresh discovery proof');
     const proposals = world.sent(PATHS.proposals);
+    assert.equal(proposals.length, 2, 'the recovery call sends the stored proposal again');
     assert.equal(proposals[1].body, proposals[0].body, 'the proposal replay carries the stored bytes');
     assert.deepEqual(kindsOn(world, PATHS.proposals), ['next-stage', 'retry']);
     assertReplayFirst(world, mark, 'proposal replay');
