@@ -189,7 +189,11 @@ test('the installed seller started from the unit\'s start line completes one pai
   defer(() => buyerChild.close());
   const opened = await buyerChild.call('open', { rpcUrl: node.rpcUrl, listenerUrl: seller.url, publicOrigin: PUBLIC_ORIGIN, sellerClaim, listing, buyerSeed: BUYER_SEED,
     attestationKey: FIXTURE_ENROLLMENT_KEY });
-  assert.deepEqual(opened, { claim: buyer.claim, address: buyer.address, discoveredSeller: sellerClaim, tamperedRefusal: 'discovery_signature_invalid' });
+  assert.deepEqual(opened, { claim: buyer.claim, address: buyer.address, discoveredSeller: sellerClaim, tamperedRefusal: 'discovery_signature_invalid',
+    sellerEntries: [entries.seller], discoveryParticipants: [sellerClaim] });
+  assert.equal(opened.sellerEntries[0].revoked, false);
+  // Before the paid write, the node's signed answer for the buyer is its one current entry.
+  assert.deepEqual(await buyerChild.call('entriesFor', { claim: buyer.claim }), [entries.buyer]);
   assert.equal(node.chainWrites(), 0);
 
   // The operator approves each write the seller holds for approval while the buyer purchases.
