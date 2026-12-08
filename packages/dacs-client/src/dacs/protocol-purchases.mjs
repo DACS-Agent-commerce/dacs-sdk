@@ -2357,9 +2357,9 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
   // entry, in one write with the suspension's clear and the mark. Refuses before anything is cleared or sent: with
   // explicit_resume_unavailable once the window closed or after a broadcast whose answer was lost, and with seller_request_limit
   // when the state read and the resume do not both fit.
-  async function resumeWithheldPayment(holder, suspension, resume) {
+  async function resumeWithheldPayment(holder, records, suspension, resume) {
     await readBackResume(holder);
-    const p = holder.get().state.protocol, [headId, head] = resumeHead(p) ?? [], records = createSellerRequestRecords({ db, ops, transaction, holder, now, hostStop });
+    const p = holder.get().state.protocol, [headId, head] = resumeHead(p) ?? [];
     if (resumeWindowClosed(holder.get())) throw closedResumeWindow(head);
     if (head?.resumeReadback === 'included') throw new OperationError('explicit_resume_unavailable', `${LOST_PAID_ANSWER}; the purchase stays suspended and nothing more is sent`);
     const act = randomUUID(), inFlight = { act, until: now() + RESUME_IN_FLIGHT_MS };
@@ -2402,11 +2402,12 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
       // Only a withheld CREATE or an operation the seller holds suspended needs the seller's retained scope, read and frozen before
       // the suspension is cleared; a bare seller_stopped resumes with the stored request and no proof.
       const withheld = proofSigned && suspension?.id === resumeSuspensionId && [EXPLICIT_RESUME_REQUIRED, OPERATION_SUSPENDED].includes(suspension.cause);
+      const records = createSellerRequestRecords({ db, ops, transaction, holder, now, hostStop });
       // A delegated payment the seller withheld resumes as a new payment command, admitted with the suspension's clear.
-      if (withheld && isDelegated(stored) && suspension.path === DACS_SELLER_HTTP_PATHS.payments && withheldEntry(stored.state.protocol)) await resumeWithheldPayment(holder, suspension, resume);
+      if (withheld && isDelegated(stored) && suspension.path === DACS_SELLER_HTTP_PATHS.payments && withheldEntry(stored.state.protocol)) await resumeWithheldPayment(holder, records, suspension, resume);
       else {
         const scope = withheld ? await withheldResumeScope(holder, stored, suspension.path) : null;
-        createSellerRequestRecords({ db, ops, transaction, holder, now, hostStop }).resume(resumeSuspensionId);
+        records.resume(resumeSuspensionId);
         if (scope) Object.assign(resume, { path: suspension.path, scope });
       }
     } else {
