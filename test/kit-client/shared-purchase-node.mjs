@@ -58,9 +58,10 @@ export function agreementAnchorOver(node) {
   return { source: AGREEMENT_SOURCE, readAgreement };
 }
 
-// The seller's Listing for `signer`, at the kit's public endpoint, declaring the exact size of the report `produce` makes.
-async function oneSellerListing(signer, produce) {
-  const draft = fixtureListing(signer, { now: NOW });
+// The seller's Listing for `signer`, at the kit's public endpoint, declaring the exact size of the report `produce` makes. Its window
+// ends at `notAfter` when given, and otherwise the fixture Listing's own end.
+async function oneSellerListing(signer, produce, notAfter) {
+  const draft = fixtureListing(signer, { now: NOW, notAfter });
   delete draft.signature;
   draft.seller.publicEndpoint = FIXTURE_ENDPOINT;
   const pin = { listingId: draft.listingId, version: draft.listingVersion, contentHash: contentHash(draft) };
@@ -157,18 +158,18 @@ export function sharedPurchaseNode({ clock = { now: () => NOW }, sellerAuthority
 
   /**
    * Starts the seller host on a fresh production port over this node. `changes` replaces host options; its node-only keys are
-   * `journalMode` (the port's, 'create' by default) and `endpointSigner` (`{ claim, signBytes }`, or null for no endpoint-proof
-   * capability). Resolves `{ host, dataDirectory, seller: { claim, listing, listingPin } }`; the test's end closes the host.
+   * `journalMode` (the port's, 'create' by default), `endpointSigner` (`{ claim, signBytes }`, or null for no endpoint-proof
+   * capability) and `listingNotAfter` (the Listing window's end in ms; seven days after NOW by default). Resolves `{ host, dataDirectory, seller: { claim, listing, listingPin } }`; the test's end closes the host.
    */
   async function startSellerHost(t, changes = {}) {
     if (closed) throw new TypeError('the shared node is closed');
-    const { journalMode = 'create', endpointSigner, ...hostChanges } = changes;
+    const { journalMode = 'create', endpointSigner, listingNotAfter, ...hostChanges } = changes;
     setPurchaseAdmission('testnet-tp1');
     t.after(() => setPurchaseAdmission('held'));
     const seller = await mnemonicSigner();
     Object.assign(seller, { integritySigner: integrityRoleOf(seller), readOnlyAnswerSigner: readOnlyRoleOf(seller) });
     const deliverableProducer = createDevnetPurchasedReportProducer({ producer: seller.claim, produce: () => REPORT_TEXT });
-    const listing = await oneSellerListing(seller, deliverableProducer);
+    const listing = await oneSellerListing(seller, deliverableProducer, listingNotAfter);
     const buyerAccess = hostChanges.buyerAccess ?? createOperatorBuyerAccess({ openBuyerAccess: true, buyerForJob: (jobId) => buyerJobs.get(jobId) ?? null });
     const sellerPort = createSellerWalletSession({ endpoint: ENDPOINT, transportAuthority: NODE_AUTHORITY, fetchImpl: node.fetch, signer: seller, loadKeyRecord: async () => keyRecordBytes(),
       approve: sellerApproval(), approvalMode: 'policy', journalMode, publications: publicationsOf(sellerAuthority), clock,

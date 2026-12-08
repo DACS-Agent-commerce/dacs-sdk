@@ -14,8 +14,8 @@ import { createOperatorBuyerAccess } from '../../packages/dacs-seller/src/devnet
 import { DEMOS_SR2_FIXTURE_RECEIPT } from '../../packages/dacs-seller/src/dacs/demos-sr2-adapter.mjs';
 import { buyer as rawSeedBuyer, seller as rawSeedSeller } from '../../packages/dacs-seller/test/helpers/protocol-fixture.mjs';
 import { captureServers } from '../../packages/dacs-seller/test/helpers/listener-host.mjs';
-import { NOW, beginCompletedPurchase, buyerCommitmentReceipts, completedWorld, completedWorldBuyer, completedWorldFixture, drivePurchase, driveCompletedPurchase,
-  openCompletedBuyerWorld, payCompletedPurchase, purchaseWorld, savedOperation, sellerAuthorityOf, sellerRequestsOf, signAsBuyer, submitCompletedAgreement,
+import { FIRST_CLAIM_STOP_CODE, NOW, beginCompletedPurchase, buyerCommitmentReceipts, committedKitReads, completedWorld, completedWorldBuyer, completedWorldFixture, drivePurchase, driveCompletedPurchase,
+  openCompletedBuyerWorld, payCompletedPurchase, proofReadsOf, purchaseWorld, savedOperation, sellerAuthorityOf, sellerRequestsOf, signAsBuyer, submitCompletedAgreement,
   worldPaths } from './client-purchase.mjs';
 import { composedKitHost } from './kit-host.mjs';
 import { progressProblems, purchaseCaseOf } from './index-rules.mjs';
@@ -26,6 +26,8 @@ const PURCHASE_CASE = purchaseCaseOf(JSON.parse(readFileSync(new URL('./harness-
 const { current: CURRENT } = PURCHASE_CASE;
 const REQUEST_COUNTERS = ['contextChallenge', 'context', 'proposals', 'commitments', 'commitmentSignature', 'payments'];
 const HOST_PATHS = ['contextChallenge', 'context', 'proposals', 'commitments'];
+// The routes a purchase signs only as a committed request.
+const COMMITTED_ROUTES = ['payments', 'bundleRequest', 'bundleCountersignature', 'bundleBuyerCopy'];
 const nodeAnswer = (value) => new Response(JSON.stringify(value), { status: 200, headers: { 'content-type': 'application/json' } });
 const nodeCallOf = (row) => row.body?.params?.[0];
 const posts = (world, name) => sellerRequestsOf(world).filter((entry) => entry.path === DACS_SELLER_HTTP_PATHS[name]);
@@ -174,6 +176,38 @@ test('a purchase through the public entries on the fixture node reaches a verifi
   // The Deliverable came from the payments answer's own pointer.
   const [payment] = posts(world, 'payments');
   assert.ok(JSON.parse(payment.text).publicSignedCreates?.[deliverableAddress(result.jobId)], 'the payments answer offers the signed Deliverable CREATE');
+
+  // Each committed request read its own proof from the seller host's discovery route; the transport's fixed proof was never asked for.
+  const committedCalls = COMMITTED_ROUTES.reduce((total, name) => total + posts(world, name).length, 0), proofs = proofReadsOf(world);
+  assert.ok(committedCalls >= 1, 'the purchase sent committed requests');
+  assert.ok(proofs.discoveryReads > committedCalls, `a discovery read for the new purchase and one per committed request: ${proofs.discoveryReads} reads, ${committedCalls} committed requests`);
+  assert.equal(proofs.endpointProofCalls, 0, 'no proof came from endpointProofFor');
+});
+
+test('on the completed kit world, state and buyer-copy reads of a committed purchase carry its commitment evidence, are answered by the kit seller host after the Listing window ends, and use a newly fetched production proof with no call to the harness endpointProofFor', async (t) => {
+  // The purchase commits and pays at NOW inside a ten-minute Listing window; the reads go out a minute after it ends, still inside the
+  // seller session and the Agreement's settle-by time. The seller host runs on the same clock, so its discovery documents are current.
+  // The node keeps the kit's own clock: it stamps its recorded block when it answers, so on this clock the commitment's block would move.
+  let at = NOW;
+  const clock = { now: () => at };
+  const { world, started } = await completedWorld(t, { clock, node: sharedPurchaseNode(), changes: { listingNotAfter: NOW + 600_000, now: clock.now } });
+  const reads = committedKitReads(world, { beforeReads: () => { at = NOW + 660_000; } });
+  // The drive stops at its first seller claim answer: with the seller host and the node on different clocks, the fixture seller's
+  // delivery after the payment does not complete, which is not what this test checks.
+  const drive = await driveCompletedPurchase(world, { onPrepared: reads.onPrepared, stopAfterFirstClaim: true }).catch((error) => error);
+  const settled = await reads.settled;
+  assert.ok(drive.checkpoint === 'delivery-ready' || drive.code === FIRST_CLAIM_STOP_CODE, String(drive));
+  assert.ok(settled.at > started.seller.listing.validity.notAfter, 'the reads were sent after the Listing window ended');
+  assert.deepEqual(settled.requests.map((entry) => entry.path), [DACS_SELLER_HTTP_PATHS.state, DACS_SELLER_HTTP_PATHS.bundleBuyerCopy]);
+  for (const entry of settled.requests) assert.equal(entry.signed, true, `the seller host signed its ${entry.path} answer`);
+  assert.equal(settled.state.error, undefined, String(settled.state.error));
+  // The seller holds no bundle yet, so its own buyer-copy answer may refuse; no refusal may come from the commitment or the proof.
+  const refusedFor = [settled.state.error, settled.buyerCopy.error].flatMap((error) => [error?.code, error?.cause?.code]).filter(Boolean);
+  for (const code of refusedFor) assert.ok(!/^commitment_|^continuation_commitment_|^discovery_/.test(code), `a read was refused for its commitment or proof: ${code}`);
+  assert.equal(settled.discoveryReads, 2, 'each read made its own discovery GET');
+  assert.equal(proofReadsOf(world).endpointProofCalls, 0, 'no proof came from endpointProofFor');
+  const [payment] = posts(world, 'payments');
+  assert.deepEqual({ status: payment?.status, signed: payment?.signed }, { status: 200, signed: true }, 'the committed payment after the window was signed, sent and answered');
 });
 
 test('public buyer entries carry the saved Agreement plan through its exact native CREATE', async (t) => {
@@ -284,12 +318,6 @@ test('the seller host\'s job access lets the completed world\'s buyer reach the 
 });
 
 test('the endpoint proof is signed by the test seller, and a replaced, missing or closed seller signer stops the purchase before any seller request', async (t) => {
-  const stopped = async (world, node, expected) => {
-    await assert.rejects(driveCompletedPurchase(world), (error) => [error, error?.cause].some((value) => value?.code === expected || value?.message === expected));
-    assert.deepEqual(sellerRequestsOf(world), [], 'no seller request was sent');
-    assert.deepEqual(world.approver.seen, []);
-    assert.deepEqual(buyerTransfers(node, world.wallet.getPublicAccount().address), []);
-  };
   await t.test('the default signer', async (run) => {
     const { node, world } = await completedWorld(run);
     assert.equal(typeof node.sellerEndpointProof, 'function');
@@ -308,9 +336,11 @@ test('the endpoint proof is signed by the test seller, and a replaced, missing o
     assert.deepEqual(onClose, ['wallet', 'host', 'journal', 'database'], 'the world closed what it opened');
   });
   await t.test('a missing signer', async (run) => {
-    const { node, world } = await completedWorld(run, { changes: { endpointSigner: null } });
+    // A seller with no endpoint signer can sign no discovery document, so the world does not open and no seller request can be made.
+    const node = sharedPurchaseNode(), onClose = [];
+    await assert.rejects(completedWorld(run, { node, changes: { endpointSigner: null }, onClose }), { name: 'TypeError', message: 'the buyer world has no seller signer' });
     assert.equal(node.sellerEndpointProof, null);
-    await stopped(world, node, 'the buyer world has no seller signer');
+    assert.deepEqual(onClose, ['wallet', 'host', 'journal', 'database'], 'the world closed what it opened');
   });
   await t.test('a closed signer', async (run) => {
     run.mock.method(Date, 'now', () => NOW);
@@ -385,18 +415,24 @@ test('the buyer checks the commitment receipt itself, on its own node reads', as
   await t.test('the seller port closed after the payment', async (run) => {
     const { node, world, seen, fixture } = await completedWorld(run, { created: captureServers(run) });
     const buyerAddress = world.wallet.getPublicAccount().address;
-    let closing = null;
+    const purchase = await beginCompletedPurchase(world);
+    await submitCompletedAgreement(world, purchase);
+    const commitmentCreate = savedOperation(world, purchase.operationId).state.protocol.chainReadback[finalityCommitmentAddress(purchase.jobId)].hash;
+    // The seller's port closes once the buyer paid and its committed payment request, already holding the seller's current discovery
+    // proof, checks the commitment receipt: from the commitment CREATE's lookup on, only the buyer's own node reads remain.
+    let paid = false, closing = null;
+    const discoveryBeforePayment = proofReadsOf(world).discoveryReads;
     node.reply = async (row) => {
-      if (nodeCallOf(row)?.extra === 'broadcastTx' && nodeCallOf(row).data.response.data.transaction.content.from === buyerAddress
-        && nodeCallOf(row).data.response.data.transaction.content.type === 'native') closing ??= node.sellerPort.close();
+      const call = nodeCallOf(row);
+      if (call?.extra === 'broadcastTx' && call.data.response.data.transaction.content.from === buyerAddress && call.data.response.data.transaction.content.type === 'native') paid = true;
+      if (paid && proofReadsOf(world).discoveryReads > discoveryBeforePayment && call?.message === 'getTxByHash' && call.data?.hash === commitmentCreate) closing ??= node.sellerPort.close();
       await closing;
       return undefined;
     };
-    const purchase = await beginCompletedPurchase(world);
-    await submitCompletedAgreement(world, purchase);
     const { sent } = await payCompletedPurchase(world, purchase);
     await world.service.reportWalletResult({ operationId: purchase.operationId, token: purchase.token, txHash: sent.data.hash }).catch(() => null);
     const arrived = seen.filter((entry) => entry.path === DACS_SELLER_HTTP_PATHS.payments);
+    assert.ok(closing, 'the seller port closed before the payment request was signed');
     assert.ok(arrived.length >= 1, 'the buyer\'s own reader let the payments request go to the host');
     assert.ok(arrived.every((entry) => entry.host === new URL(fixture.sellerPublicEndpoint).host));
     assert.notEqual(savedOperation(world, purchase.operationId).state.protocol.stage, 'delivery-ready');
