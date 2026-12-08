@@ -41,6 +41,8 @@
 /scripts/qualification-manifest.mjs @randomblocker
 /scripts/admit-qualified-release.mjs @randomblocker
 /scripts/node-qualification-record.mjs @randomblocker
+/scripts/qualification-result-records.mjs @randomblocker
+/scripts/qualification-producer.mjs @randomblocker
 /scripts/verify-package-lifecycle.mjs @randomblocker
 /scripts/verify-package.mjs @randomblocker
 /scripts/check-npm-advisories.mjs @randomblocker
