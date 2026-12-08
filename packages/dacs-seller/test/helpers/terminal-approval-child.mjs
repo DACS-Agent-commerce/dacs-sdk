@@ -23,7 +23,10 @@ export function assertTerminalAvailable() {
  */
 export function spawnOnTerminal(command, args, { cwd, env }) {
   assertTerminalAvailable();
-  return spawn(SCRIPT, ['-q', '-f', '-e', '-c', [command, ...args].map(quoted).join(' '), '/dev/null'], { cwd, env: { ...env, [TERMINAL_CHILD_ENV]: '1' }, stdio: 'pipe' });
+  const child = spawn(SCRIPT, ['-q', '-f', '-e', '-c', [command, ...args].map(quoted).join(' '), '/dev/null'], { cwd, env: { ...env, [TERMINAL_CHILD_ENV]: '1' }, stdio: 'pipe' });
+  // A line typed after the command has ended its asks and exited reaches no one: that is not a failure of the row.
+  child.stdin.on('error', (error) => { if (error.code !== 'EPIPE') throw error; });
+  return child;
 }
 
 /** The approval hashes the terminal output `text` has prompted for, each once, in the order first shown. */
