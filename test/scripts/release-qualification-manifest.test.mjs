@@ -10,14 +10,16 @@ import { QUALIFICATION_OPERATIONS } from "../../packages/dacs-seller/src/devnet-
 import { PINNED_ACCEPTANCE_NPM_VERSION } from "../../scripts/publish-exact-local-registry.mjs";
 import {
   CONSUME_RECEIPT_LOCK_MAX_BYTES, QUALIFICATION_GRAPH_NAMES, QUALIFICATION_MANIFEST_MAX_BYTES, QualificationManifestError,
-  REQUIRED_QUALIFICATION_RESULTS, admitConsumedGraphs, admittedArchivesOf, assertFinalInstallGraph, dependencyGraphIdentity, lockEntryName,
-  validateQualificationManifest,
+  REQUIRED_QUALIFICATION_RESULTS, admitConsumedGraphs, admitQualifiedRelease, admittedArchivesOf, assertFinalInstallGraph, dependencyGraphIdentity,
+  lockEntryName, validateQualificationManifest,
 } from "../../scripts/qualification-manifest.mjs";
 import { runReleaseCommand, withoutCredentials } from "../../scripts/release-command.mjs";
 import { packages } from "../../scripts/release-checks.mjs";
 import { consumerPackages, externalPeers } from "../../scripts/release-consumer-commands.mjs";
 import { finalInstallRecipe } from "../../scripts/release-install-recipe.mjs";
 import { registryClosureOf, startLoopbackNpmRegistry } from "./fixtures/loopback-npm-registry.mjs";
+import { RELEASE_SET_TEST_TIMEOUT_MS, releaseFixture, releaseSet } from "./fixtures/release-set-harness.mjs";
+import { admissionFixture } from "./helpers/release-admission-fixture.mjs";
 
 const REPOSITORY = fileURLToPath(new URL("../../", import.meta.url));
 const MODULE_PATH = join(REPOSITORY, "scripts", "qualification-manifest.mjs");
@@ -874,5 +876,41 @@ test("the loopback registry answers a path with an invalid percent-escape 404, n
     assert.deepEqual(registry.failures, []);
   } finally {
     await registry.close();
+  }
+});
+
+test("release admission admits the normalized SBOMs a strict release set writes, and refuses a wrong subject SHA-512, npm's synthetic root or a changed SBOM byte", { timeout: RELEASE_SET_TEST_TIMEOUT_MS }, async () => {
+  const run = releaseSet(releaseFixture(), { strict: true });
+  assert.equal(run.status, 0, run.output);
+  const written = Object.fromEntries(await Promise.all(SDK_NAMES.map(async (name) => {
+    const record = run.provenance.packages[name];
+    return [name, { record, archive: await readFile(join(run.outputDirectory, record.filename)), sbom: await readFile(join(run.outputDirectory, record.sbom)) }];
+  })));
+  // Admission inputs around the written archives and SBOMs; the fixture derives every digest and the manifest from them.
+  const inputsWith = ({ edit = () => {}, tamper } = {}) => admissionFixture({ tamper, edit: (pieces) => {
+    for (const name of SDK_NAMES) {
+      pieces.archives[name].bytes = written[name].archive;
+      pieces.sboms[name] = JSON.parse(written[name].sbom.toString("utf8"));
+    }
+    edit(pieces);
+  } });
+  const admit = (inputs) => admitQualifiedRelease({ ...inputs, readNodeBuild: async () => inputs.manifest.node, deadlineMs: 10_000 });
+  const inputs = inputsWith();
+  for (const name of SDK_NAMES) {
+    assert.ok(inputs.sbomFiles[name].equals(written[name].sbom), `${name} SBOM is admitted as written`);
+    for (const field of ["sha256", "integrity", "sbomSha256", "sbomSubjectSha512"]) {
+      assert.equal(inputs.provenance.packages[name][field], written[name].record[field], `${name} ${field}`);
+    }
+  }
+  assert.deepEqual(await admit(inputs), { ok: true });
+  const [core] = SDK_NAMES;
+  const refusals = {
+    "a wrong subject SHA-512": inputsWith({ edit: (pieces) => { pieces.sboms[core].metadata.component.hashes[0].content = "ab".repeat(64); } }),
+    "npm's synthetic root": inputsWith({ edit: (pieces) => { pieces.sboms[core].metadata.component.name = "sbom-core"; } }),
+    "a changed SBOM byte": inputsWith({ tamper: (set) => { set.sbomFiles[core] = Buffer.from(set.sbomFiles[core]); set.sbomFiles[core][0] ^= 1; } }),
+  };
+  for (const [label, refused] of Object.entries(refusals)) {
+    const result = await admit(refused);
+    assert.deepEqual([result.ok, result.codes], [false, ["qualification_sbom_changed"]], label);
   }
 });
