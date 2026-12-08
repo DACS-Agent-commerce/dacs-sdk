@@ -13,7 +13,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
-  RELEASE_PACKAGE_LABELS, createBoundedSourceReader, loadPolicy, readBoundedFile, validateArtifactSet, validateFiles,
+  RELEASE_PACKAGE_LABELS, SBOM_OMITS_OPTIONAL, createBoundedSourceReader, loadPolicy, readBoundedFile, validateArtifactSet, validateFiles,
 } from "./release-checks.mjs";
 import { runConsumerCommand } from "./release-consumer-commands.mjs";
 import { validateReleaseIdentity } from "./release-identity.mjs";
@@ -45,9 +45,6 @@ const packageDefinitions = Object.freeze(policy.packages.map((definition) => Obj
   directory: resolve(repoRoot, definition.directory),
 })));
 const INTERNAL_DEPENDENCY_SECTIONS = ["dependencies", "peerDependencies", "optionalDependencies"];
-// Packages whose dependency trees come from the registry. A consumer installs them with
-// `--omit=optional`, so their SBOMs leave out the optional packages that install skips.
-const SBOM_OMITS_OPTIONAL = new Set(["core", "client", "seller"]);
 // The largest `npm sbom` answer decoded, in bytes (core's raw JSON admission ceiling).
 const SBOM_RAW_MAX_BYTES = 10_000_000;
 // The largest SBOM written, in bytes: release admission reads each SBOM whole up to this size.

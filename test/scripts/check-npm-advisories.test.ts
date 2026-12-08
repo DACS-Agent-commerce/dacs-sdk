@@ -7,6 +7,7 @@ const auditModulePath = "../../scripts/check-npm-advisories.mjs";
 const {
   collectAuditVersions,
   decodeAuditResponse,
+  directDependencyEntries,
   requestBulkAdvisories,
   requestOsvAdvisories,
   validateAdvisories,
@@ -54,6 +55,24 @@ describe("npm bulk advisory gate", () => {
       optional: ["2.0.0"],
       "shared-optional-dev": ["5.0.0"],
     });
+  });
+
+  it("resolves a dependency upward to its lock location, and on request past omitted entries, absent optional ones and links", () => {
+    const packages = {
+      "": { dependencies: { a: "1.0.0" } },
+      "node_modules/a": { version: "1.0.0", dependencies: { b: "^1.0.0" } },
+      "node_modules/a/node_modules/b": { version: "2.0.0", optional: true },
+      "node_modules/b": { version: "1.0.0" },
+      "node_modules/linked": { resolved: "../linked", link: true },
+    };
+    const resolveFrom = (location: string, dependencies: Record<string, string>, options?: object) =>
+      directDependencyEntries(packages, location, { dependencies }, new Set(["optional"]), options);
+    expect(resolveFrom("node_modules/a", { b: "^1.0.0" })).toEqual([{ name: "b", version: "2.0.0", location: "node_modules/a/node_modules/b" }]);
+    expect(resolveFrom("node_modules/a", { b: "^1.0.0" }, { skipOmitted: true })).toEqual([{ name: "b", version: "1.0.0", location: "node_modules/b" }]);
+    expect(() => resolveFrom("node_modules/a", { absent: "1.0.0" })).toThrow("cannot resolve direct dependency absent from node_modules/a");
+    expect(resolveFrom("node_modules/a", { absent: "1.0.0" }, { allowMissing: true })).toEqual([]);
+    expect(resolveFrom("", { linked: "1.0.0" })).toEqual([]);
+    expect(resolveFrom("", { linked: "1.0.0" }, { includeLinks: true })).toEqual([{ name: "linked", version: undefined, location: "node_modules/linked" }]);
   });
 
   it("decodes both ordinary JSON and unlabelled gzip responses", () => {

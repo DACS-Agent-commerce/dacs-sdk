@@ -29,7 +29,8 @@ function packageNameFromLockPath(lockPath) {
   return parts.length === 1 ? parts[0] : undefined;
 }
 
-function isOmitted(entry, omit) {
+/** Whether npm leaves the lock `entry` uninstalled under the omitted classes in `omit` (a Set of dev, optional, peer). */
+export function isOmitted(entry, omit) {
   if (omit.has("dev") && entry.dev === true) return true;
   if (omit.has("optional") && (entry.optional === true || entry.devOptional === true)) {
     return true;
@@ -52,7 +53,13 @@ function addVersion(result, name, version) {
   result.set(name, versions);
 }
 
-function directDependencyEntries(packages, manifestPath, entry, omit) {
+/**
+ * Resolves each dependency `entry` declares, by its key, from the lock location `manifestPath` upward as Node does.
+ * Returns `{name, version, location}` for each. By default a missing dependency throws and a link is left out;
+ * `skipOmitted` passes over an entry `omit` leaves uninstalled and keeps searching upward, `allowMissing` leaves out a
+ * dependency with no installed candidate, and `includeLinks` returns a link's location.
+ */
+export function directDependencyEntries(packages, manifestPath, entry, omit, { skipOmitted = false, allowMissing = false, includeLinks = false } = {}) {
   const dependencies = {
     ...(isObject(entry.dependencies) ? entry.dependencies : {}),
     ...(omit.has("optional") || !isObject(entry.optionalDependencies)
@@ -69,7 +76,8 @@ function directDependencyEntries(packages, manifestPath, entry, omit) {
       const candidate = current
         ? `${current}/node_modules/${dependencyName}`
         : `node_modules/${dependencyName}`;
-      if (Object.hasOwn(packages, candidate)) {
+      const omitted = skipOmitted && isObject(packages[candidate]) && isOmitted(packages[candidate], omit);
+      if (Object.hasOwn(packages, candidate) && !omitted) {
         resolvedEntry = packages[candidate];
         resolvedPath = candidate;
         break;
@@ -80,6 +88,7 @@ function directDependencyEntries(packages, manifestPath, entry, omit) {
     }
 
     if (!isObject(resolvedEntry) || typeof resolvedPath !== "string") {
+      if (allowMissing && resolvedEntry === undefined) continue;
       throw new Error(
         `cannot resolve direct dependency ${dependencyName} from ${manifestPath || "the root"}`,
       );
@@ -87,10 +96,11 @@ function directDependencyEntries(packages, manifestPath, entry, omit) {
     // npm audit excludes workspace/file links because no registry version is
     // installed at that node. Their external dependencies are considered from
     // each workspace's own manifest below.
-    if (resolvedEntry.link === true) continue;
+    if (resolvedEntry.link === true && !includeLinks) continue;
     found.push({
       name: typeof resolvedEntry.name === "string" ? resolvedEntry.name : dependencyName,
       version: resolvedEntry.version,
+      location: resolvedPath,
     });
   }
   return found;

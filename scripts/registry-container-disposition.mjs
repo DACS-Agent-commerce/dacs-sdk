@@ -16,7 +16,8 @@ export const RUNTIME_IMAGE_POLICY_SCHEMA = "dacs-runtime-image-policy/v1";
 export const POLICY_FINDINGS_SCHEMA = "dacs-registry-policy-findings/v1";
 export const RELEASE_VERSION = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version;
 const baselinePath = new URL("./registry-container-audit-baseline.json", import.meta.url);
-const advisoryId = /^GHSA-[23456789cfghjmpqrvwx]{4}-[23456789cfghjmpqrvwx]{4}-[23456789cfghjmpqrvwx]{4}$/;
+/** The GitHub advisory ID form npm audit reports. */
+export const advisoryId = /^GHSA-[23456789cfghjmpqrvwx]{4}-[23456789cfghjmpqrvwx]{4}-[23456789cfghjmpqrvwx]{4}$/;
 
 function validIds(ids) {
   return Array.isArray(ids) && [...ids].every(id => typeof id === "string" && advisoryId.test(id)) &&
@@ -61,12 +62,12 @@ const AUDIT_SEVERITIES = ["info", "low", "moderate", "high", "critical"];
 const DIRECT_BLOCKING_SEVERITIES = ["high", "critical"];
 const MAX_AUDIT_PACKAGES = 100_000;
 const MAX_ADVISORY_EDGES = 1000;
-// How npm tests an installed version against an advisory's range
-// (@npmcli/metavuln-calculator).
-const NPM_ADVISORY_SEMVER = { includePrerelease: true, loose: true };
+/** How npm tests an installed version against an advisory's range (@npmcli/metavuln-calculator). */
+export const NPM_ADVISORY_SEMVER = Object.freeze({ includePrerelease: true, loose: true });
 const ROOT_FIELDS_AUDITED_AS_DIRECT = ["dependencies", "optionalDependencies", "devDependencies", "peerDependencies"];
 const severityRank = severity => AUDIT_SEVERITIES.indexOf(severity);
-const advisoryUrlId = url => url.replace(/^https:\/\/github\.com\/advisories\//, "");
+/** The advisory ID part of a GitHub advisory URL; any other URL is returned unchanged. */
+export const advisoryUrlId = url => url.replace(/^https:\/\/github\.com\/advisories\//, "");
 
 function validateAuditCounts(counts) {
   const valid = isPlainObject(counts) &&
@@ -108,8 +109,9 @@ function checkReachableSeverities(entries, own, dependents) {
   }
 }
 
-// The advisory edges of a report whose counts, references and severities agree.
-function auditAdvisories(audit) {
+/** The advisory edges (`via` objects with name, url, severity and range) of an `npm audit --json` report. Throws
+ * unless its counts, package references, explicit `isDirect` booleans and severities agree. */
+export function auditAdvisories(audit) {
   const counts = audit?.metadata?.vulnerabilities;
   validateAuditCounts(counts);
   if (!isPlainObject(audit.vulnerabilities)) throw new Error("npm audit vulnerability graph missing");
@@ -185,11 +187,11 @@ function directVersions(lock) {
   return new Map(Object.entries(versions));
 }
 
-// The high/critical advisory IDs whose range, as npm reads it, covers a
-// direct version of their package.
-function directAdvisoryIds(advisories, lock) {
+/** The high/critical advisory IDs whose range, as npm reads it, covers a direct version of their package;
+ * `versions` maps each direct package name to its installed versions. Throws "advisory applicability unevaluated"
+ * for a range npm cannot read. */
+export function directAdvisoryIds(advisories, versions) {
   const semver = npmModule("semver");
-  const versions = directVersions(lock);
   const direct = new Set();
   for (const advisory of advisories) {
     if (semver.validRange(advisory.range, NPM_ADVISORY_SEMVER) === null) {
@@ -213,7 +215,7 @@ function directAdvisoryIds(advisories, lock) {
 export function registryAuditPolicy(audit, lock, baseline) {
   const advisories = auditAdvisories(audit);
   const policy = classifyRegistryAudit([...new Set(advisories.map(advisory => advisoryUrlId(advisory.url)))], baseline,
-    directAdvisoryIds(advisories, lock));
+    directAdvisoryIds(advisories, directVersions(lock)));
   const passed = policy.assessedAdvisories.length === policy.observedAdvisories.length && policy.directAdvisories.length === 0;
   return { schema: AUDIT_POLICY_SCHEMA, observed: audit.metadata.vulnerabilities, ...policy, passed };
 }
@@ -265,10 +267,10 @@ const DEPENDENCY_POLICY_SCHEMA = "dacs-registry-dependency-policy/v1";
 const specFields = ["dependencies", "optionalDependencies", "peerDependencies", "devDependencies"];
 const isPlainObject = value => typeof value === "object" && value !== null && !Array.isArray(value);
 
-// A module of the executing npm. Acceptance pins npm, so dependency grammar
-// and advisory ranges are read exactly as it reads them.
 let npmRequire;
-function npmModule(name) {
+/** Loads the module `name` of the executing npm. Acceptance pins npm, so dependency grammar and advisory ranges are
+ * read exactly as it reads them. */
+export function npmModule(name) {
   if (!npmRequire) {
     const npmEntry = process.env.npm_execpath ?? join(execFileSync("npm", ["root", "--global"],
       { encoding: "utf8" }).trim(), "npm/bin/npm-cli.js");
