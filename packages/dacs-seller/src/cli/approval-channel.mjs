@@ -8,9 +8,9 @@ import { join } from 'node:path';
 import { publishFileExclusive, syncDirectory } from '../devnet-demo/durable-file.mjs';
 import { operatorClosingError } from '../devnet-demo/operator-approval.mjs';
 import { OperationError } from '../operations.mjs';
+import { createPrivateDirectory } from '../private-directory.mjs';
 import { sellerDiagnostic } from '../seller-diagnostics.mjs';
 import { APPROVAL_ASK_MAX_LIFETIME_MS, APPROVAL_POLL_INTERVAL_MS, approvalIdOfName, approvalPaths, askSummary, jobIdOfAbortName, parseAbort, parseDecision } from './approval-files.mjs';
-import { ensurePrivateDirectory } from './init.mjs';
 import { APPROVAL_SUMMARY_MAX_BYTES, readBoundedDirectory, readBoundedFile } from './report-limits.mjs';
 
 const SYSTEM_CLOCK = Object.freeze({ wall: () => Date.now(), monotonic: () => performance.now() });
@@ -53,7 +53,7 @@ async function clearDeadFiles(paths) {
  */
 export async function openApprovalChannel({ dataDirectory, signal, clock = SYSTEM_CLOCK, timer = UNREF_TIMER }) {
   const paths = approvalPaths(dataDirectory);
-  for (const path of [paths.root, paths.pending, paths.decisions, paths.aborts]) await ensurePrivateDirectory(path);
+  for (const path of [paths.root, paths.pending, paths.decisions, paths.aborts]) await createPrivateDirectory(path);
   await syncDirectory(dataDirectory);
   await syncDirectory(paths.root);
   await clearDeadFiles(paths);

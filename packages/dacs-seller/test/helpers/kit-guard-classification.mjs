@@ -6,6 +6,10 @@
 export const EXPORT_CLASSIFICATION = Object.freeze({
   'src/cli/config.mjs': { effect: {}, pure: ['SellerConfigError', 'assertConfigBindsDirectory', 'assertSellerConfigComplete', 'listingTermsFromConfig', 'listingTermsFromListing', 'parseSellerConfig',
     'readBoundSellerConfig', 'sellerEnrollmentTrustPin', 'sellerReceiptFeeCeilings'] },
+  'src/cli/init.mjs': { effect: {}, pure: ['readStoredIdentity', 'runInit'] },
+  // The operator's command only reads approval files and the ledger, and publishes decision and abort files; it signs nothing.
+  'src/cli/approvals.mjs': { effect: {}, pure: ['runApprovals'] },
+  'src/cli/usage-error.mjs': { effect: {}, pure: ['usageError'] },
   'src/cli/config-error.mjs': { effect: {}, pure: ['SellerConfigError'] },
   // The preflight reads the config, key, node and TLS files; it signs, sends and writes nothing.
   'src/cli/doctor.mjs': { effect: {}, pure: ['doctorExitCode', 'keyFailure', 'renderDoctorReport', 'runDoctor'] },
@@ -21,7 +25,6 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
   'src/cli/approval-channel.mjs': { effect: {}, pure: ['openApprovalChannel', 'serveApprovalAborts'] },
   // The Directory hint posts to the Directory, so it checks the guard itself, before DNS and again right before the POST.
   'src/cli/directory-hint.mjs': { effect: { postDirectoryHint: ['postDirectoryHint'] }, pure: [] },
-  'src/cli/init.mjs': { effect: {}, pure: ['ensurePrivateDirectory', 'readStoredIdentity', 'runInit'] },
   'src/cli/listing-create-history.mjs': { effect: {}, pure: ['retainedCreateAction'] },
   'src/cli/listing-history-scan.mjs': { effect: {}, pure: ['createListingHistoryScanner', 'scanListingHistory'] },
   'src/cli/listing-publication-record.mjs': { effect: {}, pure: ['isListingBody', 'listingRefusal', 'publishListingStage', 'readListingPublication', 'syncListingStages', 'validateListingStageRecord'] },
@@ -182,7 +185,7 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
   'src/kit-operation-guard.mjs': { effect: {}, pure: ['KitOperationGuardError', 'assertKitOperationAdmitted', 'kitOperationAdmitted'] },
   'src/mcp/seller-content.mjs': { effect: {  }, pure: ['escapeJson', 'sellerData'] },
   'src/operations.mjs': { effect: {  }, pure: ['OperationError'] },
-  'src/private-directory.mjs': { effect: {  }, pure: ['isPrivateDirectory'] },
+  'src/private-directory.mjs': { effect: {  }, pure: ['createPrivateDirectory', 'isPrivateDirectory'] },
   'src/public-routes.mjs': { effect: {}, pure: ['createPublicRoutes'] },
   'src/readiness.mjs': { effect: {}, pure: ['createHostReadiness'] },
   'src/seller-diagnostics.mjs': { effect: {  }, pure: ['sellerDiagnostic'] },
@@ -444,6 +447,8 @@ export const NO_CAPABILITY = Object.freeze({
   'src/devnet-demo/approval-hold.mjs': ['takeApprovalHold'],
   // Whether a late write is still watched.
   'src/devnet-demo/late-write-watch.mjs': ['lateWriteWatchOpen'],
+  // Nothing: it makes a private directory.
+  'src/private-directory.mjs': ['createPrivateDirectory'],
 });
 
 // Exports outside the constructor name rule that return a function or an object with function members, read from each
