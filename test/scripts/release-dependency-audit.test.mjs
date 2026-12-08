@@ -659,7 +659,7 @@ test("an audited lock whose graph identity differs from the manifest's refuses b
   assert.equal(passed.stdout, "dependency audit passed: 7 graphs\n");
 });
 
-test("table-driven audit reports for a one-package high advisory that an assessment covers: missing, null, string and number isDirect refuse before classification; boolean isDirect is classified and false cannot hide a direct high advisory", async () => {
+test("table-driven audit reports for a one-package high finding that an assessment covers: missing, null, string and number isDirect refuse before classification; boolean isDirect is classified and false cannot hide a direct high finding", async () => {
   assert.throws(() => auditAdvisories({ ...auditReport([VULN_HIGH]), vulnerabilities: { vuln: { ...auditReport([VULN_HIGH]).vulnerabilities.vuln, isDirect: undefined } } }),
     { message: "npm audit directness must be an explicit boolean" });
   const malformed = [["missing", (entry) => { delete entry.isDirect; }], ["null", (entry) => { entry.isDirect = null; }],
