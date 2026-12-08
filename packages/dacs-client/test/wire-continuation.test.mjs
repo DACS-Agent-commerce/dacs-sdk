@@ -90,17 +90,21 @@ test('a lost commitment answer with possible dispatch is retried with the stored
   assert.equal(world.s.fetches.at(-1).body, sent);
 });
 
-test('proposals after verified context and commitments after a verified saved result use next-stage capabilities in both commitment modes', async (t) => {
+test('proposals after the verified accepted context, and commitments and commitments/signature after the persisted verified proposal result, are signed with next-stage capabilities, in both commitment modes', async (t) => {
   for (const mode of MODES) {
+    // A proposal never sent is the next stage of the verified context.
+    const fresh = await drainedWithContext(t, demContext(), { commitOnSignature: mode.commitOnSignature });
+    assert.equal(await attempt(fresh, send(PATHS.proposals)), 'sent', mode.name);
+    assert.equal(fresh.kinds.at(-1), 'next-stage', mode.name);
     const context = demContext();
     const world = await retainedWorld(t, { commitOnSignature: mode.commitOnSignature, configPatch: { demDeliveryContext: context } });
     await savedResult(world);
     saveDemContext(world, context);
     world.restart();
     world.drain();
-    // The stored proposal is the next stage of the verified context.
+    // The same proposal after it was sent, with a saved result and a verified context, is still a retry: the seller may hold it.
     assert.equal(await attempt(world, send(PATHS.proposals, sentBody(world, PATHS.proposals))), 'sent', mode.name);
-    assert.equal(world.kinds.at(-1), 'next-stage', mode.name);
+    assert.equal(world.kinds.at(-1), 'retry', mode.name);
     // The mode's commitment request is the next stage of the saved result: the one the anchor fired, or a first commitment.
     const commitment = mode.commitOnSignature ? send(PATHS.commitmentSignature, sentBody(world, PATHS.commitmentSignature)) : send(PATHS.commitments);
     assert.equal(await attempt(world, commitment), 'sent', mode.name);
@@ -608,14 +612,14 @@ test('a ready:true proposal with a saved valid result and pending wallet anchor 
   assert.equal(proposalPosts(world), posts, 'nothing is sent again');
 });
 
-test('after all ready:true proposal answers are lost with room in the log, the recorded `dispatch-started` row is read and a later call posts the exact stored bytes, saves the verified result and anchors; under ready:false the same replay carries a `retry` capability', async (t) => {
+test('after all ready:true proposal answers are lost with room in the log, the recorded `dispatch-started` row is read and a later call posts the exact stored bytes with a `retry` capability, saves the verified result and anchors; under ready:false the same retry is still admitted', async (t) => {
   for (const mode of MODES) {
     const { world, stored } = await lostProposal(t, { commitOnSignature: mode.commitOnSignature });
     assert.deepEqual({ registered: world.log(PATHS.proposals).registered, states: states(world.log(PATHS.proposals)) }, { registered: 1, states: [STARTED, UNKNOWN] }, mode.name);
     const from = mark(world);
     await world.recheck();
     assert.equal(world.s.fetches[from.sent].body, stored, mode.name);
-    assert.deepEqual(kindsSince(world, from, PATHS.proposals), [null], `${mode.name}: a ready proof needs no capability`);
+    assert.deepEqual(kindsSince(world, from, PATHS.proposals), ['retry'], `${mode.name}: a ready proof carries the retry capability too`);
     assert.deepEqual(anchorEffects(world), ANCHORED(mode), mode.name);
     assert.ok(world.anchors[0].resultSaved, `${mode.name}: the result is saved before the anchor`);
   }
@@ -627,7 +631,7 @@ test('after all ready:true proposal answers are lost with room in the log, the r
   assert.ok(world.row().state.protocol.proposalResult);
 });
 
-test('with the log already at its 64-row bound, the ordinary ready:true attempt is unregistered and its answer lost; a later call posts the exact stored bytes as an ordinary request with no continuation capability, saves and anchors; ready:false refuses before signing', async (t) => {
+test('with the log already at its 64-row bound, the ordinary ready:true attempt is unregistered and its answer lost; a later call posts the exact stored bytes in `ordinaryOnly` mode with no continuation capability, saves and anchors; ready:false refuses before signing', async (t) => {
   for (const mode of MODES) {
     const { world, stored, accept } = await lostProposal(t, { commitOnSignature: mode.commitOnSignature });
     const full = fillProposalLog(world);
@@ -650,7 +654,7 @@ test('with the log already at its 64-row bound, the ordinary ready:true attempt 
   const counts = world.counts();
   await world.recheck();
   assert.deepEqual(world.counts(), counts, 'nothing is signed or sent');
-  assertPending(world, /seller_dispatch_history_full/, 'a draining seller');
+  assertPending(world, /seller_not_ready/, 'a draining seller');
 });
 
 test('restart without a valid saved result replays the exact possibly dispatched proposal before coordinator recovery', async (t) => {

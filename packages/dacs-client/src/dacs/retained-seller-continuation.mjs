@@ -32,12 +32,12 @@ export async function revalidateClientContext({ operation, demDeliveryContext })
 }
 
 // The kind of continuation the purchase's durable records grant on `path`, or null. A stored request that may have reached the
-// seller is a retry when its outcome is unresolved, and a proposal also when no saved result verifies, since only its answer
-// gives that result. This holds after a verified context too: the seller may hold the proposal already. Otherwise a proposal
-// follows a verified context, and a commitment a saved verified proposal result.
+// seller is a retry when its outcome is unresolved, and a proposal always: the seller may hold it already, with or without a
+// saved result and after a verified context too. Otherwise a proposal follows a verified context, and a commitment a saved
+// verified proposal result.
 async function continuationKind({ operation, path, history, demDeliveryContext, savedResultValid }) {
   const p = operation.state.protocol, possible = history.classification.status === 'earlier-possible';
-  if (possible && (UNRESOLVED.has(p.sellerRequests?.[path]?.lastClass) || (path === PATHS.proposals && !await savedResultValid()))) return 'retry';
+  if (possible && (path === PATHS.proposals || UNRESOLVED.has(p.sellerRequests?.[path]?.lastClass))) return 'retry';
   if (path === PATHS.proposals) {
     if (!p.planned || p.agreementContext?.source !== DEM_DELIVERY_CONTEXT_SOURCE) return null;
     await revalidateClientContext({ operation, demDeliveryContext });
