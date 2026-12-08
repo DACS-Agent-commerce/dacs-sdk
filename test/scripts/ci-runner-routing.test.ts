@@ -392,13 +392,16 @@ describe("build-test shards (.github/workflows/ci.yml, scripts/ci-shards.mjs)", 
   });
 
   it("plans every shard of each suite wherever the suite runs, and only there", () => {
+    // The shard counts come from SHARDS, so changing one never leaves this plan out of date; the suites' order and the legs
+    // each runs on stay pinned here.
+    const parts = (suite: string) => Array.from({ length: shards.SHARDS[suite] }, (_, i) => `${suite}-${i + 1}`);
+    const expected = [
+      ...["seller", "client", "unit", "kit-client"].flatMap((suite) => parts(suite).map((part) => `22 ${part}`)),
+      ...["seller", "unit"].flatMap((suite) => parts(suite).map((part) => `24 ${part}`)),
+    ];
     expect(shards.checkPlan()).toEqual([]);
-    expect(shards.plan("pull_request").map((e: Entry) => `${e["node-version"]} ${e.part}`)).toEqual([
-      "22 seller-1", "22 seller-2", "22 seller-3", "22 seller-4", "22 seller-5", "22 client-1", "22 client-2", "22 client-3", "22 client-4",
-      "22 unit-1", "22 unit-2", "22 kit-client-1",
-      "24 seller-1", "24 seller-2", "24 seller-3", "24 seller-4", "24 seller-5", "24 unit-1", "24 unit-2",
-    ]);
-    for (const event of EVENTS) expect(shards.plan(event)).toHaveLength(19);
+    expect(shards.plan("pull_request").map((e: Entry) => `${e["node-version"]} ${e.part}`)).toEqual(expected);
+    for (const event of EVENTS) expect(shards.plan(event)).toHaveLength(expected.length);
   });
 
   it("keeps the required check names on build-test-result only, one job per leg that needs every build-test job", () => {
@@ -494,8 +497,11 @@ describe("build-test shards (.github/workflows/ci.yml, scripts/ci-shards.mjs)", 
     });
 
     it("refuses a shard count that differs from the suite's", () => {
-      expect(shards.parseShard("5/5", "seller")).toEqual({ index: 5, count: 5 });
-      for (const text of ["1/2", "1/4", "6/5", "0/5", "5", "", undefined, " 1/5x"]) expect(() => shards.parseShard(text, "seller")).toThrow();
+      const count: number = shards.SHARDS.seller;
+      expect(shards.parseShard(`${count}/${count}`, "seller")).toEqual({ index: count, count });
+      for (const text of [`1/${count - 1}`, `1/${count + 1}`, `${count + 1}/${count}`, `0/${count}`, `${count}`, "", undefined, ` 1/${count}x`]) {
+        expect(() => shards.parseShard(text, "seller"), String(text)).toThrow();
+      }
     });
   });
 });
