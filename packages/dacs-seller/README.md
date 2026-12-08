@@ -7,8 +7,8 @@ of loopback, or its own TLS; see "Listener modes"). Its modules implement
 negotiation (DACS-3), the finalized commitment, `pay-dem` payment intake and
 delivery through the core SDK (`@kynesyslabs/dacs`), with the operator's Vet
 context, native payment evidence and native DEM delivery capabilities, which the
-host requires. The `dacs-seller` command line has six commands: `init`,
-`listing publish`, `start`, `status`, `approvals` and `backup`. The package also
+host requires. The `dacs-seller` command line has seven commands: `init`,
+`doctor`, `listing publish`, `start`, `status`, `approvals` and `backup`. The package also
 ships a Caddyfile and a systemd unit in `templates/`; "Install a testnet seller"
 below uses both. The kit is ported from the plugin seller kit (see
 [SOURCES.md](SOURCES.md)). It builds its Node wallet through the client's held
