@@ -185,7 +185,8 @@ function transferReads(node) {
 // makes a canonical job id; `admit(jobId)` sends the
 // challenge and the context request; `agree(jobId)` admits, proposes, finalizes the Agreement and serves its buyer-signed CREATE
 // on the node; `commit(jobId)` sends the commit request with that CREATE, which `signCommit(jobId)` resolves signed anew
-// (`{ payload, header, text }`) for a host to be sent; `pay(jobId)` includes one transfer for the job and sends the payment request. `admit` and `agree` resolve the job's state `{ jobId, context, agreement, agreementHash,
+// (`{ payload, header, text }`) for a host to be sent; `pay(jobId, { txHash })` includes one transfer for the job (or names the
+// transfer `txHash`, one already included) and sends the payment request. `admit` and `agree` resolve the job's state `{ jobId, context, agreement, agreementHash,
 // ... }`, the others the host's answer `{ status, body }`; a refused challenge, context request or proposal rejects.
 export async function buyerDriver(world, started, { clock = () => T0 + world.wall.offsetMs } = {}) {
   const { host, walletSession } = started, jobs = new Map();
@@ -242,10 +243,10 @@ export async function buyerDriver(world, started, { clock = () => T0 + world.wal
       agreement: Buffer.from(JSON.stringify(job.agreement)), signedListing: Buffer.from(JSON.stringify(world.listing)) });
     return read.receipt.blockRef.timestamp;
   }
-  async function pay(jobId) {
+  async function pay(jobId, { txHash = null } = {}) {
     const job = jobOf(jobId), [payout] = job.agreement.terms.payoutBindings;
     const finalizedAt = await commitmentEvidence(job);
-    job.txHash = world.transfers.include({ payee: payout.payeeAddress, amountOs: job.amountOs, includedAt: Math.max(T0, Math.ceil(finalizedAt / 1000) * 1000) });
+    job.txHash = txHash ?? world.transfers.include({ payee: payout.payeeAddress, amountOs: job.amountOs, includedAt: Math.max(T0, Math.ceil(finalizedAt / 1000) * 1000) });
     return send(PATHS.payments, job, { jobId, txHash: job.txHash, payerPayingKey: buyer.claim, nativePaymentEvidence: NATIVE_PAYMENT_EVIDENCE });
   }
   return { admit, agree, commit, signCommit, pay, newJobId };

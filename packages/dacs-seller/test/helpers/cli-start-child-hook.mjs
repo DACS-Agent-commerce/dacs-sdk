@@ -16,18 +16,41 @@
 // - 'signature': after the operator's answer, as a signing pass enters its wallet lane, before the key signs;
 // - a client journal record's state or stage ('signed', 'dispatch-started', 'dispatch-unknown', ...): once that record is written;
 // - 'commitment-readback': the artifact anchor's readback of a Finality Commitment, before anything of it is written.
+// With `hold`, one write waits at a named point, and a record names it:
+// - 'delivery': the first Deliverable submission's answer reaches the agent only after SIGUSR2, so the agent keeps that
+//   settlement's signing gate until then (`deliveryHeld`);
+// - 'evidence-signature': the first settlement evidence signature (`signatureHeld`) starts its sign pass PASS_LEAD_MS before the
+//   stop's drain period ends, and the signer's answer returns only once the host's effect gate has closed (`signatureReturned`);
+// - 'final-stop-check': the same signature starts as late, returns at once, and the host's stop check that follows it answers
+//   only once the gate has closed (`stopCheckHeld`, then `stopCheckAnswered`).
+// Each close of the host's effect gate is recorded (`gateClosed`).
 import './pinned-deployment-clock.mjs';
 import fs, { appendFileSync, existsSync } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
+import { ARTIFACT_SEPARATORS } from '@kynesyslabs/dacs';
 import { registerKitGuardFixture } from './kit-guard-fixture.mjs';
 import { redirectImport } from './cli-start-hooks.mjs';
 import { installPurchaseAdmissionHook, loadAdmissionDouble } from '../../../dacs-client/test/helpers/purchase-admission-hook.mjs';
 
-const { kit, recordFile, failures, advanceAtFirstAskMs = 0, haltAt = null } = JSON.parse(process.env.DACS_SELLER_TEST_START_CHILD);
+const { kit, recordFile, failures, advanceAtFirstAskMs = 0, haltAt = null, hold = null } = JSON.parse(process.env.DACS_SELLER_TEST_START_CHILD);
 const LEDGER_FILE = 'seller-approvals.jsonl';
 const LOCK_FILE = 'seller-state.lock';
+const SIGNATURE_HOLDS = ['evidence-signature', 'final-stop-check'];
+// How long before the drain period ends a held signature's pass starts: well inside the effect boundary's 10 s pass and sign
+// windows, so the gate's closing, not one of those windows, is what ends the hold.
+const PASS_LEAD_MS = 4_000;
+// Settles once the host's effect gate has closed.
+let closeGate;
+const gateClosed = new Promise((resolve) => { closeGate = resolve; });
+// Settles PASS_LEAD_MS before the stop's drain period ends.
+let enterLateDrain;
+const lateInDrain = new Promise((resolve) => { enterLateDrain = resolve; });
+// Settles on SIGUSR2, with hold 'delivery'.
+const deliveryReleased = new Promise((resolve) => { if (hold === 'delivery') process.once('SIGUSR2', resolve); });
+// Whether the next host stop check waits for the gate to close, and whether the Deliverable answer has been held.
+let holdNextStopCheck = false, deliveryHeld = false;
 // The objects a later record compares: the lease the factory ran on, the manual approver's signal, the verified deployment reader.
 const seen = {};
 // Whether the first ask has moved the pinned clock (advanceAtFirstAskMs).
@@ -71,9 +94,62 @@ Demos.prototype.connectWallet = function connectWalletWithSigningHook(...args) {
 
 // Each recorder, by the export it stands in for: given the real export, it returns the stand-in.
 const recorders = {
-  startSellerHost: (real) => (options) => {
+  // With a signature hold, start's timed wait for committed work also times the late part of the drain period.
+  startSellerHost: (real) => async (options) => {
     record({ event: 'startSellerHost', dataDirectory: options.dataDirectory });
-    return real(options);
+    const host = await real(options);
+    if (!SIGNATURE_HOLDS.includes(hold)) return host;
+    const idle = (waiting) => {
+      setTimeout(enterLateDrain, waiting.deadlineMs - PASS_LEAD_MS).unref();
+      return host.idle(waiting);
+    };
+    return Object.freeze({ ...host, idle });
+  },
+  // The host's effect gate: its close is recorded, and with 'final-stop-check' the stop check it asks may wait for that close.
+  createHostEffectGate: (real) => (stopCheck) => {
+    const askStopCheck = () => {
+      if (!holdNextStopCheck) return stopCheck();
+      holdNextStopCheck = false;
+      record({ event: 'stopCheckHeld' });
+      return gateClosed.then(() => { record({ event: 'stopCheckAnswered' }); return stopCheck(); });
+    };
+    const gate = real(askStopCheck);
+    const close = () => {
+      gate.close();
+      record({ event: 'gateClosed' });
+      closeGate();
+    };
+    return Object.freeze({ ...gate, close });
+  },
+  // The agent's effect signer, for the signature holds: the first settlement evidence signature is the one held.
+  createAgentEffectSigner: (real) => (options) => {
+    if (!SIGNATURE_HOLDS.includes(hold)) return real(options);
+    let evidenceSeen = false, holdNextPass = false;
+    const signPass = async (op, innerSign) => {
+      if (!holdNextPass) return options.effectBoundary.signPass(op, innerSign);
+      holdNextPass = false;
+      record({ event: 'signatureHeld', lane: op.lane, operationId: op.operationId });
+      await lateInDrain;
+      return options.effectBoundary.signPass(op, () => {
+        const signature = innerSign();
+        if (hold === 'final-stop-check') { holdNextStopCheck = true; return signature; }
+        return gateClosed.then(() => { record({ event: 'signatureReturned' }); return signature; });
+      });
+    };
+    const sign = real({ ...options, effectBoundary: { signPass } });
+    return (bytes, context) => {
+      if (!evidenceSeen && Buffer.from(bytes).toString('utf8').startsWith(ARTIFACT_SEPARATORS.SettlementEvidence)) evidenceSeen = holdNextPass = true;
+      return sign(bytes, context);
+    };
+  },
+  // With 'delivery', the first Deliverable submission's answer waits for SIGUSR2 before the agent sees it.
+  submitNativeDemDelivery: (real) => async (capability, input, authorize) => {
+    const answer = await real(capability, input, authorize);
+    if (hold !== 'delivery' || deliveryHeld) return answer;
+    deliveryHeld = true;
+    record({ event: 'deliveryHeld', address: input.logicalAddress, status: answer?.status ?? null });
+    await deliveryReleased;
+    return answer;
   },
   createSellerCapabilityFactory: (real) => (config, options) => {
     const build = real(config, options);
@@ -177,12 +253,24 @@ const recorders = {
     };
     return { ...journal, put: halting(journal.put), appendUnderLock: halting(journal.appendUnderLock) };
   },
-  // The artifact anchor, whose fresh readback of a Finality Commitment halts with 'commitment-readback'.
+  // The artifact anchor, whose fresh readback of a Finality Commitment halts with 'commitment-readback'. Each readback of a
+  // Finality Commitment that answers present is recorded as a `commitmentRead`, the answer whole, for a buyer to pay against.
   createDevnetDemoArtifactAnchor: (real) => (...args) => {
     const anchor = real(...args);
-    const readRetained = async (query, ...rest) => (haltAt === 'commitment-readback' && query?.artifactKind === 'FinalityCommitmentRecord' && !halted
-      ? halt({ key: query.logicalAddress, step: 'commitment-readback' }) : anchor.readRetained(query, ...rest));
+    const readRetained = async (query, ...rest) => {
+      const commitment = query?.artifactKind === 'FinalityCommitmentRecord';
+      if (haltAt === 'commitment-readback' && commitment && !halted) return halt({ key: query.logicalAddress, step: 'commitment-readback' });
+      const read = await anchor.readRetained(query, ...rest);
+      if (commitment && read?.status === 'present') record({ event: 'commitmentRead', logicalAddress: query.logicalAddress, read });
+      return read;
+    };
     return Object.freeze({ ...anchor, readRetained });
+  },
+  // The agent's settlement binding: a bind that finds the settlement held by another job's signing gate is recorded as a
+  // `settlementWait` before it waits (or, in a copy without the wait, binds at once).
+  bindWhenNoSigningGate: (real) => (gates, settlementId, bind) => {
+    if (gates.has(settlementId)) record({ event: 'settlementWait', settlementId });
+    return real(gates, settlementId, bind);
   },
   createTestnetAdmission: (real) => (options) => {
     const port = options.sessionAdmission;
@@ -214,6 +302,10 @@ const RECORDED = [
   ['/src/cli/seller-composition.mjs', '/src/devnet-demo/seller-wallet-session.mjs', 'createSellerWalletSession'],
   ['/src/devnet-demo/seller-wallet-session.mjs', '/src/devnet-demo/artifact-anchor.mjs', 'createDevnetDemoArtifactAnchor'],
   ['/src/devnet-demo/seller-node-wallet.mjs', CLIENT_JOURNAL, 'openDurableWalletJournal'],
+  ['/src/dacs/seller-agent.mjs', '/src/dacs/signing-gate-bind.mjs', 'bindWhenNoSigningGate'],
+  ['/src/dacs/seller-agent.mjs', '/src/dacs/agent-effect-signer.mjs', 'createAgentEffectSigner'],
+  ['/src/dacs/seller-agent.mjs', '/src/dacs/native-dem-delivery-consumer.mjs', 'submitNativeDemDelivery'],
+  ['/src/host.mjs', '/src/host-effect-gate.mjs', 'createHostEffectGate'],
   ['/src/cli/testnet-capabilities.mjs', '/src/dacs/dem-delivery-context-consumer.mjs', 'createDemDeliveryContext'],
 ];
 for (const [from, target, name] of RECORDED) {
