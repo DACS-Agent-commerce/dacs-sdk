@@ -1,7 +1,7 @@
 import { canonicalize, contentHash, decodeDemosAnchorReceiptProof, demosSignedTransactionProofHash, sha256Hex } from '@kynesyslabs/dacs';
 import { agreementTerms, boundTermsMismatch, deliverableAddress, deliveryEvidenceAddress, deliveryIsFinal, fixedPriceAgreementLogicalAddress, paymentEvidenceAddress, protocolSupport } from './purchase-protocol.mjs';
 import { addressForClaim, verifyDemosSignature } from '../signatures.mjs';
-import { FIXTURE_DELIVERY_SUBSTRATE, RECEIPT_LABEL_KEYS, fixtureReceiptLabels } from './fixture-receipt-read-profile.mjs';
+import { FIXTURE_DELIVERY_SUBSTRATE, RECEIPT_LABEL_KEYS, fixtureReceiptLabels } from './receipt-label-read-profile.mjs';
 
 const object=(value)=>value!==null&&typeof value==='object'&&!Array.isArray(value);
 const HASH=/^[0-9a-f]{64}$/;
@@ -28,7 +28,7 @@ const NATIVE_RECEIPT=['receiptVersion','substrate','finalityProfile','logicalAdd
 const same=(left,right)=>{try{return canonicalize(left)===canonicalize(right);}catch{return false;}};
 const sameOn=(keys,left,right)=>keys.every((key)=>same(left[key],right[key]));
 // A delivery that a test-marked reader verified against a seller fixture receipt
-// (fixture-receipt-read-profile.mjs) also takes that receipt's fixture labels.
+// (receipt-label-read-profile.mjs) also takes that receipt's fixture labels.
 const fixtureReceiptMatches=(delivery,receipt)=>fixtureReceiptLabels(delivery.anchorReceipt,receipt)
   &&sameOn(NATIVE_RECEIPT.filter((key)=>!RECEIPT_LABEL_KEYS.includes(key)),delivery.anchorReceipt,receipt);
 const sameDeliveryReceipt=(delivery,receipt)=>object(receipt)&&(delivery.substrate==='source-native-one-node-delivery'
