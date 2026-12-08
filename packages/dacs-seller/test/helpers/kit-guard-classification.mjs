@@ -257,7 +257,7 @@ const sessionRow = () => ({ ...nodeWalletRow('transport', ['acquireConnectionFen
 const EVIDENCE_JOURNAL = { role: [], effect: { anchorEvidence: ['anchorEvidence'], ensureEvidence: ['ensureEvidence'], reconcilePaymentEvidence: ['reconcilePaymentEvidence'] },
   pure: ['clearHeldWrite', 'close', 'readSignedProjection'] };
 const DELIVERABLE_JOURNAL = { role: [], effect: { submitAuthorized: ['guardedCreate'], resume: ['guardedCreate'] },
-  pure: ['clearHeldWrite', 'close', 'readSignedProjection', 'readWithheldCreateScope', 'requireWithheldCreateScope'] };
+  pure: ['clearHeldWrite', 'close', 'readSignedProjection', 'readWithheldCreateScope', 'requireWithheldCreateScope', 'withheldMarkerOf'] };
 const LEDGER_LOCAL = ['accept', 'acceptWithin', 'attempt', 'closeLostValidations', 'importAccepted', 'jobBinding', 'recordFailed', 'recordFailedWithin', 'retained', 'retainedForSession'];
 const AGENT_EFFECTS = ['agreementState', 'bundleRequest', 'commit', 'commitOnSignature', 'countersign', 'receiveProposal', 'reconcileTransport', 'resume', 'submitDelegatedPayment', 'submitPayment'];
 const EFFECT_ROUTE_PATHS = ['/dacs/v1/agreements/proposals', '/dacs/v1/bundles/countersignature', '/dacs/v1/bundles/request', '/dacs/v1/commitments', '/dacs/v1/commitments/signature', '/dacs/v1/payments'];
@@ -389,7 +389,7 @@ export const RETURNED_CLASSIFICATION = Object.freeze({
       ...prefixed('receiptStore', ['claim', 'consumePermit', 'inspectPermit'])] },
   'src/dacs/seller-agent.mjs#createSellerAgent': { role: [], effect: Object.fromEntries(AGENT_EFFECTS.map((name) => [name, ['effectBoundary', 'signOnce', 'anchor']])),
     pure: ['admitSessionPresentation', 'assertAuthenticatedPayment', 'assertSettlementCredit', 'close', 'confirmBuyerCopy', 'continuationEvidenceOf', 'deliveryStateOf', 'durableSessionOf', 'durableSessions',
-      'finalityCommitmentAddress', 'holdsRecordedPayment', 'readCommitment', 'reconcile', 'releaseStaleLocks', 'retainedAgreementDeadline', 'retainsCommitmentWork', 'retainsPaymentClaim', 'retainsPaymentWork',
+      'finalityCommitmentAddress', 'holdsRecordedPayment', 'paymentWithheldNeverInvoked', 'readCommitment', 'reconcile', 'releaseStaleLocks', 'retainedAgreementDeadline', 'retainsCommitmentWork', 'retainsPaymentClaim', 'retainsPaymentWork',
       'resumeHint', 'retainedPaymentCreate', 'retainsProposalWork', 'retainsUnfinishedWork', 'revalidateCompletedAnswer', 'stageOf', 'transportAgreementOf',
       // It only runs the work it is given, inside the payment's delegated admission; that work reaches the agent's guarded entries.
       'withPaymentResume'] },
@@ -403,10 +403,10 @@ export const RETURNED_CLASSIFICATION = Object.freeze({
   [EVIDENCE_JOURNAL_KEY]: EVIDENCE_JOURNAL,
   'src/dacs/payment-evidence-wallet-journal.mjs#paymentEvidenceWalletJournalOf': EVIDENCE_JOURNAL,
   'src/dacs/payment-evidence-wallet-journal.mjs#createSignedCreateJournal': { role: [], effect: { guardedCreate: ['guardedCreate'] },
-    pure: ['clearHeldWrite', 'close', 'readSignedProjection', 'readWithheldCreateScope', 'requireWithheldCreateScope'] },
+    pure: ['clearHeldWrite', 'close', 'readSignedProjection', 'readWithheldCreateScope', 'requireWithheldCreateScope', 'withheldMarkerOf'] },
   // The marker of a kept Deliverable CREATE: journal rows read and moved; nothing is signed or sent.
   'src/dacs/payment-create-markers.mjs#createPaymentCreateMarkers': { role: [], effect: {},
-    pure: ['keepPrepared', 'markedSend', 'readWithheldCreateScope', 'requireWithheldCreateScope', 'sendDecision'] },
+    pure: ['keepPrepared', 'markedSend', 'readWithheldCreateScope', 'requireWithheldCreateScope', 'sendDecision', 'withheldMarkerOf'] },
   'src/dacs/deliverable-wallet-journal.mjs#createDeliverableWalletJournal': DELIVERABLE_JOURNAL,
   'src/dacs/deliverable-wallet-journal.mjs#deliverableJournalFor': DELIVERABLE_JOURNAL,
   'src/dacs/native-payment-evidence-consumer.mjs#createNativePaymentEvidenceConsumer': { role: [], effect: { anchorEvidence: ['anchorEvidence'] }, pure: ['observeDemosTransfer', 'readEvidence'] },

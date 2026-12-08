@@ -786,8 +786,7 @@ export function createSignedCreateJournal({ table, path, signCreate, broadcast, 
     });
   }
 
-  const operations = table === EVIDENCE_TABLE ? { anchor: anchorCreate, reconcile: reconcileCreate, ensureEvidence } : { guardedCreate, readWithheldCreateScope: markers.readWithheldCreateScope, requireWithheldCreateScope: markers.requireWithheldCreateScope,
-    withheldMarkerOf: markers.withheldMarkerOf };
+  const operations = table === EVIDENCE_TABLE ? { anchor: anchorCreate, reconcile: reconcileCreate, ensureEvidence } : { guardedCreate, readWithheldCreateScope: markers.readWithheldCreateScope, requireWithheldCreateScope: markers.requireWithheldCreateScope, withheldMarkerOf: markers.withheldMarkerOf };
   const close = () => { closingJournal.abort(Object.assign(new Error(JOURNAL_CLOSED), { code: CLOSING })); db.close(); };
   return Object.freeze({ ...operations, readSignedProjection, clearHeldWrite, journalId, close });
 }
