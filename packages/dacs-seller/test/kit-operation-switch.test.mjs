@@ -410,3 +410,20 @@ test('guard off with queued work, then on again: the work stays suspended until 
     await unchanged(label);
   }
 });
+
+test('a held publish that leaves an anchor-journal row is reported, not passed as the guard\'s refusal', async (t) => {
+  const { anchorFixture } = await import('./helpers/anchor-isolated-fixture.mjs');
+  const cleanups = [];
+  const context = { guard: 'held', setGuard: () => {}, after: (cleanup) => cleanups.push(cleanup), mock: {}, controls: {}, noteClient: () => {} };
+  t.after(async () => { for (const cleanup of cleanups.reverse()) await cleanup(); });
+  const writesThenRefuses = async () => {
+    const world = await anchorFixture();
+    return { ...world, publish: async () => {
+      world.journal.rows.set('TEST-intent', { stage: 'unsigned' });
+      const { KitOperationGuardError } = await import('../src/kit-operation-guard.mjs');
+      throw new KitOperationGuardError('publish');
+    } };
+  };
+  const entries = await ADMITTED_GROUPS.anchor.run(context, { fixture: writesThenRefuses });
+  assert.deepEqual(entries.publish, { refusal: { name: 'Error', code: 'publish_left_journal_row', entry: undefined }, outcome: null, signs: 0, sends: 0 });
+});
