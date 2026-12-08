@@ -12,24 +12,21 @@ export interface EvidenceRow { key: string; file: string; title: string }
 
 const NATIVE = "packages/dacs-client/test/native-effect-paths.test.mjs";
 const NATIVE_TITLE = "native payment, storage CREATE, confirmation, broadcast and recovery sign and transmit zero times for a mainnet-labelled, self-approved or refused record";
-const REOPEN_TITLE = "the explicit withheld reopen refuses a changed live connection after restart with retained bytes and zero transmissions";
 const CLIENT_BOUNDARY = "packages/dacs-client/src/wallet/effect-boundary.mjs";
-const FINAL_SEND_CHECK = "        await checkStop(read);\n        gate(frame, checked);\n        check();";
-const FINAL_SEND_CHECK_REVERTED = "        await checkStop(read);\n        check();";
 
 /**
- * The guard-revert probes, by mapped declaration. A checked path needs a probe for every recorded row. Declarations with no
- * probe here cannot read checked: the seller's composed-host rows and the client signature-path declaration, whose refusals
- * happen at the awaited authority read rather than at the final synchronous check, have none yet.
+ * The guard-revert probes, by mapped declaration. A checked path needs a probe for every recorded row, so a declaration with
+ * no probe here keeps its path Blocked. None exists yet for the seller's rows, for the client signature-path declaration (its
+ * refusals happen at the awaited authority read, not at the final synchronous check), or for the explicit-reopen declaration
+ * (reverting the final send check alone leaves another check that withholds its broadcast).
  */
 export const PROBES: readonly Probe[] = [
   { key: "client-node:signature-refusal", file: NATIVE, title: NATIVE_TITLE, source: CLIENT_BOUNDARY,
     before: "      await refresh(read, checked);\n      gate(frame, checked);\n      const bytes", after: "      await refresh(read, checked);\n      const bytes",
     assertion: "assert.equal(changed.counts.signatures, 0, 'inner signatures after the connection changed at the final check');" },
-  { key: "client-node:broadcast-refusal", file: NATIVE, title: NATIVE_TITLE, source: CLIENT_BOUNDARY, before: FINAL_SEND_CHECK, after: FINAL_SEND_CHECK_REVERTED,
+  { key: "client-node:broadcast-refusal", file: NATIVE, title: NATIVE_TITLE, source: CLIENT_BOUNDARY,
+    before: "        await checkStop(read);\n        gate(frame, checked);\n        check();", after: "        await checkStop(read);\n        check();",
     assertion: "assert.equal(refused.sent, 0, `${name}: transmissions after the connection changed at the final check`);" },
-  { key: "client-node:broadcast-refusal", file: NATIVE, title: REOPEN_TITLE, source: CLIENT_BOUNDARY, before: FINAL_SEND_CHECK, after: FINAL_SEND_CHECK_REVERTED,
-    assertion: "assert.equal(w.next.node.calls.filter(row => row.body?.params?.[0]?.extra === 'broadcastTx').length, 0, 'transmissions after the live connection changed at the final check');" },
 ];
 
 /** The source trees, map and probe table a recorded commit must still match for its evidence to stand. */
