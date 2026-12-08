@@ -76,8 +76,12 @@ async function rejectPurchase() {
 }
 const rejectedPurchase = () => (shared ??= rejectPurchase());
 
-// Whether a request body the buyer proxy received is the broadcast of a native payment.
-const isPaymentBroadcast = (body) => body?.params?.[0]?.data?.response?.data?.transaction?.content?.type === 'native';
+// Whether a request body the buyer proxy received is the broadcast of a native payment signed by `payer`: a native transaction
+// whose sender is the payer's address.
+const isPaymentBroadcast = (payer) => (body) => {
+  const content = body?.params?.[0]?.data?.response?.data?.transaction?.content;
+  return content?.type === 'native' && content.from === payer;
+};
 let crashed = null;
 
 // A second installed world, shared by the crash tests: the buyer process completes a purchase while the proxy holds the node's
@@ -87,7 +91,7 @@ let crashed = null;
 async function crashAndResume() {
   const world = await openRejectionWorld({ close: (name, close) => sharedClosers.push({ name, close }) }), { buyer, proxy, node } = world;
   await buyer.call({ type: 'open', access: 'installed' });
-  const before = node.snapshot(), holding = proxy.hold({ method: 'broadcastTx', phase: 'response', matches: isPaymentBroadcast });
+  const before = node.snapshot(), holding = proxy.hold({ method: 'broadcastTx', phase: 'response', matches: isPaymentBroadcast(world.buyerIdentity.address) });
   const { result: cut } = await world.approving(async () => {
     const from = buyer.messages.length;
     buyer.send({ type: 'complete' });
@@ -493,7 +497,7 @@ test('Policy mode: SIGKILL after payment issue leaves one proven payment before 
 
   // The buyer was killed while its payment broadcast's answer was held, and the node had included that payer-signed transfer.
   assert.deepEqual([cut.prepared?.type, cut.held?.method, cut.killed.signal], ['prepared', 'broadcastTx', 'SIGKILL']);
-  assert.deepEqual([crashTx.content.type, crashTx.content.from, crashTx.content.to, crashTx.content.amount], ['native', buyerIdentity.address, addressForClaim(sellerClaim), String(credit.priceOs)]);
+  assert.deepEqual([cut.held.answer.status, cut.held.answer.body?.result], [200, 200], 'the node accepted the held payment broadcast');  assert.deepEqual([crashTx.content.type, crashTx.content.from, crashTx.content.to, crashTx.content.amount], ['native', buyerIdentity.address, addressForClaim(sellerClaim), String(credit.priceOs)]);
   assert.equal((await nodeRead(node, 'getTransactionStatus', { hash: crashTx.hash })).state, 'included');
   assert.deepEqual(paymentsSince(before, atCrash.snapshot), [crashTx.hash], 'exactly one accepted payment');
 
