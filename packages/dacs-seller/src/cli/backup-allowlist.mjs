@@ -1,8 +1,8 @@
-// Which entries of a seller data directory a backup copies, judged by name alone. The copied stores are exactly the rows of the
-// start's source-store inventory: a row's path, or a name its pattern admits, is copied by the row's kind (`plain` byte for byte,
-// `sqlite` through SQLite's online backup, `directory` made and walked) and looked for with the row's requirement. A named family
-// of keys, locks, temporaries and side files is excluded. Every other entry is unclassified: the backup counts it and copies
-// nothing. Nothing here reads, walks or checks the disk.
+// Which entries of a seller data directory a backup copies, judged by name alone. The copied stores are the rows of the start's
+// source-store inventory, except the resume proof ledger: a row's path, or a name its pattern admits, is copied by the row's kind
+// (`plain` byte for byte, `sqlite` through SQLite's online backup, `directory` made and walked) and looked for with the row's
+// requirement. A named family of keys, locks, temporaries, side files and the resume proof ledger is excluded. Every other entry
+// is unclassified: the backup counts it and copies nothing. Nothing here reads, walks or checks the disk.
 import { SUSPENSIONS_ROOT } from '../dacs/effect-history.mjs';
 import { SELLER_STATE_LOCK_FILE } from '../devnet-demo/seller-state-lock.mjs';
 import { SELLER_APPROVAL_LEDGER_FILE, SELLER_KEY_FILE } from './config.mjs';
@@ -55,8 +55,13 @@ function compileStorePath(path) {
   return { expression: new RegExp(`^${source}$`), placeholders };
 }
 
-// The inventory's rows, compiled once; each carries the frozen answer for a path it admits.
-const STORE_ROWS = Object.freeze(START_SOURCE_STORE_INVENTORY.map(({ path, kind, requirement }) => {
+// The resume proof ledger's directory. Its records only stop the host from accepting one resume proof twice; they are not
+// among the stores a backup keeps as recovery evidence, so the backup excludes the directory and everything in it.
+const RESUME_PROOF_LEDGER = 'resume-proofs';
+
+// The inventory's rows a backup copies, compiled once; each carries the frozen answer for a path it admits.
+const BACKED_UP_ROWS = START_SOURCE_STORE_INVENTORY.filter(({ path }) => !path.startsWith(`${RESUME_PROOF_LEDGER}/`));
+const STORE_ROWS = Object.freeze(BACKED_UP_ROWS.map(({ path, kind, requirement }) => {
   if (!KINDS.includes(kind) || !REQUIREMENTS.includes(requirement)) throw new TypeError(`the start inventory row ${path} has an unknown kind or requirement`);
   return Object.freeze({ ...compileStorePath(path), answer: Object.freeze({ disposition: 'copy', kind, requirement }) });
 }));
@@ -76,6 +81,8 @@ const BACKUP_NEVER_COPIED = Object.freeze([
   escapeRegExp(SELLER_STATE_LOCK_FILE), below('holders'), below('seller/holders'),
   // The approval ledger's policy lock, and the files of the approval channel, which belong to one host run.
   below(`${SELLER_APPROVAL_LEDGER_FILE}.policy-lock`), 'approvals/.+',
+  // The resume proof ledger, as a directory and with every entry in it.
+  below(RESUME_PROOF_LEDGER),
   // The reserved wallet store a start refuses, and the evidence files of the unshipped issuance tool.
   'seller-wallet\\.sqlite', below('evidence'),
   // SQLite's side files, and the seller state's interrupted initialization.
@@ -100,9 +107,10 @@ const isRelativePath = (path) => typeof path === 'string'
  * Classifies one data-directory entry by its relative POSIX path (a directory's ends in `/`), without touching the disk.
  * Returns a frozen `{ disposition: 'copy', kind, requirement }` with the kind and requirement of the start-inventory row that
  * admits the path; else `{ disposition: 'excluded' }` for an entry a backup never copies (the key, locks, temporaries, side
- * files and the approval channel's files); else `{ disposition: 'unclassified' }`, which is also the answer for a parent
- * directory of patterned stores and for a path with an empty, `.` or `..` segment. An inventory row wins over an exclusion:
- * the approval channel's directories are rows, the files in them are not. Throws nothing.
+ * files, the approval channel's files and the resume proof ledger); else `{ disposition: 'unclassified' }`, which is also the
+ * answer for a parent directory of patterned stores and for a path with an empty, `.` or `..` segment. An inventory row wins
+ * over an exclusion: the approval channel's directories are rows, the files in them are not. The resume proof ledger's rows
+ * are left out, so its exclusion covers its directory too. Throws nothing.
  */
 export function classifyDataDirectoryEntry(relativePath) {
   if (!isRelativePath(relativePath)) return UNCLASSIFIED;
