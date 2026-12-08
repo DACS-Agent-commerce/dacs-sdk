@@ -19,6 +19,7 @@ installPurchaseAdmissionHook();
 const { setPurchaseAdmission } = await loadAdmissionDouble();
 setPurchaseAdmission('testnet-tp1');
 const { exchangeAgreement, planAgreement, listingPin } = await import('../../dacs-client/src/dacs/purchase-protocol.mjs');
+const { acceptingProposalResultGate } = await import('../../dacs-client/test/helpers/accepting-proposal-result-gate.mjs');
 // These seller modules reach the client (through the devnet source checks), so they load after the hold double is installed.
 const { createOrdinaryCompletionPort, createSellerHttpHandler } = await import('../src/dacs/seller-http.mjs');
 const { createSellerWireClientAuth, signedBuyerClient } = await import('./helpers/signed-buyer-driver.mjs');
@@ -92,8 +93,9 @@ async function firstProposalWorld(t, { clientPackage = false, timeoutMs } = {}) 
       local: connection(), purchaseProfile: wire.binding.profile, now: T0 });
     return { text, status, headers: { 'content-type': 'application/json', [DACS_SELLER_HTTP_HEADER]: signed } };
   };
+  const agreementSignature = buyer.signBytes(Buffer.from(planned.agreementMessage)).toString('hex');
   const run = () => exchangeAgreement({ ...planned, buyerClaim: buyer.claim, buyerBundle,
-    agreementSignature: buyer.signBytes(Buffer.from(planned.agreementMessage)).toString('hex'), seller: client, retainTransportIdentity: () => {},
+    agreementSignature, seller: client, retainTransportIdentity: () => {}, proposalResultGate: acceptingProposalResultGate({ plan: planned.plan, agreementSignature }),
     anchorAdapter: { anchorAgreement: () => { effects.anchors++; throw new Error('TEST anchor must not run'); },
       reconcileAgreementAnchor: () => { throw new Error('TEST anchor read must not run'); }, verifyAnchorReceipt: () => 'indeterminate' } });
   return { run, effects, faults, signedError, client, responses, proposal: () => proposal };

@@ -7,6 +7,7 @@ import * as wire from '@kynesyslabs/dacs/wire';
 import { CHALLENGE, JOB, JOB2, buyer, bootstrapThroughChallenge, bootstrapWorld, walletSign } from './helpers/kit-bootstrap-world.mjs';
 
 const { createDemDeliveryContext, DEM_DELIVERY_CONTEXT_SOURCE } = await import('../src/dacs/dem-delivery-context-consumer.mjs');
+const { presentReadBack } = await import('./helpers/dem-delivery-readback-stub.mjs');
 const { SellerRefusedError, SellerUnavailableError } = await import('../src/dacs/seller-http.mjs');
 const { classifySellerAnswer, SELLER_ANSWER_CLASS } = await import('../src/dacs/seller-response-class.mjs');
 const { purchaseNext } = await import('../src/index.mjs');
@@ -37,7 +38,7 @@ const vetNonPass = (errorClass = 'counterparty', extra = {}) => ({ disposition: 
 async function contextWorld(t) {
   const calls = [], script = [];
   const capability = createDemDeliveryContext({
-    authority: 'TEST-bootstrap-failure',
+    authority: 'TEST-bootstrap-failure', readBack: presentReadBack,
     async resolveBuyer(request) {
       calls.push(request);
       const next = script.length ? script.shift() : timedOut();
