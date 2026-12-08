@@ -30,7 +30,7 @@ const STAND_IN_HASH = '0'.repeat(64);
 // How long a replayed 200 waits for the agent's credit check, as a Base route waits before it sends a 200.
 const SETTLEMENT_CREDIT_TIMEOUT_MS = 10000;
 // The effect routes whose completed answer the agent reads again from its retained sources before it is replayed.
-const REVALIDATED_ROUTES = new Set([DACS_SELLER_HTTP_PATHS.proposals, DACS_SELLER_HTTP_PATHS.commitments]);
+const REVALIDATED_ROUTES = new Set([DACS_SELLER_HTTP_PATHS.proposals, DACS_SELLER_HTTP_PATHS.commitments, DACS_SELLER_HTTP_PATHS.payments]);
 const SCHEMA_ID = 'delegated-command-requests';
 // One row per capability digest and request ID. `envelope` is the signed internal request, stored before it is dispatched; a
 // completed row keeps the exact answer `status` and `text` with its two headers.
@@ -136,14 +136,21 @@ const answerPassFor = (agent, row, pass, live) => Object.freeze({
     await pass.send({ recheck: ({ readback }) => { if (!readback) live(); recheck({ readback }); }, write });
   },
 });
+// Refuses a stored payment 200 as the Base payment route refuses a cached one: on a host not assembled for authenticated payment
+// (the agent's own refusal), and with payment_already_recorded (409) while the payment work the agent retains for the job is not
+// this row's claim, its transaction and payer.
+function assertPaymentClaim(agent, row) {
+  agent.assertAuthenticatedPayment?.();
+  if (agent.retainsPaymentWork(row.jobId) && !agent.retainsPaymentClaim(row.jobId, JSON.parse(row.wireBody))) refuse('payment_already_recorded', 409);
+}
 // The stored answer of a completed row, replayed only after its route's checks run on the current agent. None of the checks
-// writes, signs or dispatches anything. A stored 200 of a proposal or commitment is read again from the agent's retained sources
-// (their typed refusals pass through); a proposal answer that carries the co-signature then goes out through `answerPass`, and
-// every other 200 only after the current credit check. A stored payment 200 is withheld with operation_uncertain.
+// writes, signs or dispatches anything. A stored payment 200 first passes the payment claim check. A stored 200 of a proposal,
+// commitment or payment is read again from the agent's retained sources (their typed refusals pass through); a proposal answer
+// that carries the co-signature then goes out through `answerPass`, and every other 200 only after the current credit check.
 async function replayCompleted(agent, row, live) {
   const answer = { status: row.status, text: row.text, derivedHeader: row.derivedHeader, peerHeader: row.peerHeader };
   if (row.status !== 200) return answer;
-  if (row.route === DACS_SELLER_HTTP_PATHS.payments) uncertain();
+  if (row.route === DACS_SELLER_HTTP_PATHS.payments) assertPaymentClaim(agent, row);
   const stored = JSON.parse(row.text).result.answer;
   if (REVALIDATED_ROUTES.has(row.route)) {
     await agent.revalidateCompletedAnswer({ path: row.route, jobId: row.jobId, outcome: { status: row.status, text: canonicalize(stored) } });
@@ -210,8 +217,9 @@ function updateCommand(tx, row, sql, values) {
  *   peer_unknown_job (404) while the job has no Agreement (the row stays prepared), seller_command_store_unavailable (503) when the
  *   command row cannot be read or written, and, on the replay of a stored 200, the agent's own refusal when it reads the answer's
  *   sources again (seller_source_unavailable (503) or closed buyer access), cosignature_answer_unavailable (409) when the agent names
- *   no co-signature pass for it, and operation_uncertain (503) when the credit check or the pass lookup fails or the row is a
- *   payment's.
+ *   no co-signature pass for it, operation_uncertain (503) when the credit check or the pass lookup fails, and, for a payment's,
+ *   payment_already_recorded (409) when the agent retains another claim's payment work for the job and the agent's own refusal on
+ *   a host not assembled for authenticated payment.
  * - `handlers`, keyed by Base path: the state and buyer-copy handlers, each running its Base route once. The host adds the
  *   handlers of its other rows beside them.
  */
