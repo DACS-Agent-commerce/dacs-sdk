@@ -154,11 +154,14 @@ test('a restart mints a capability again from durable records and revalidates a 
   const saved = world.row().state.protocol.proposalResult;
   const forged = { ...contribution, signature: { ...contribution.signature, value: 'A'.repeat(86) } };
   world.s.patch({ proposalResult: { ...saved, sellerContribution: forged, answerBodyHash: sha256Hex(JSON.stringify({ contribution: forged, disposition: 'complete' })) } });
+  // The stored proposal is sent again instead, here with its answer lost, so the commitments/signature request never runs.
+  world.answer[PATHS.proposals] = LOST_ANSWER;
   world.restart();
   world.drain();
-  const counts = world.counts();
-  assert.ok(refusal('seller_not_ready')(await attempt(world, send(PATHS.commitmentSignature))));
-  assert.deepEqual(world.counts(), counts);
+  const sent = world.s.fetches.length;
+  assert.equal(await attempt(world, send(PATHS.commitmentSignature)), undefined, 'the call ends before its commitments/signature request');
+  assert.deepEqual(world.s.fetches.slice(sent).map((init) => payloadOf(init).path), [PATHS.proposals]);
+  assert.equal(world.kinds.at(-1), 'retry', 'the capability is the stored proposal\'s, not the invalid result\'s');
 });
 
 test('attempt counts, unsigned text and withheld-only history grant no retry while an earlier possible pass survives a later withheld pass', async (t) => {
@@ -195,6 +198,17 @@ const signaturePosts = (world) => world.s.fetches.filter((init) => payloadOf(ini
 // What the anchor started: the retained wallet intent, the wallet bridge's anchor calls and commitments/signature requests.
 const anchorEffects = (world) => ({ walletAnchor: Boolean(world.row().state.protocol.walletAnchor), bridgeAnchors: world.anchors.length, signaturePosts: signaturePosts(world) });
 const NO_ANCHOR = { walletAnchor: false, bridgeAnchors: 0, signaturePosts: 0 };
+// Runs the coordinator until it saves the verified result and stops at the anchor, then replaces the saved result with one whose
+// hashes still match the stored proposal and its contribution but whose seller signature does not verify. Returns that result.
+async function invalidSavedResult(world, contribution) {
+  world.coordinate(stopsAtAnchor);
+  await world.submit().catch(() => {});
+  const forged = { ...contribution, signature: { ...contribution.signature, value: 'A'.repeat(86) } };
+  const invalid = { ...world.row().state.protocol.proposalResult, sellerContribution: forged, answerBodyHash: sha256Hex(JSON.stringify({ contribution: forged, disposition: 'complete' })) };
+  world.s.patch({ proposalResult: invalid });
+  world.restart();
+  return invalid;
+}
 // One write of another flow's request record: the row's revision moves and its progress does not.
 function requestRecordWrite(s) {
   const row = s.p.get(), protocol = row.state.protocol;
@@ -242,35 +256,23 @@ test('a failed proposal result save starts no wallet intent or commitment reques
 
 test('a saved proposal result that fails revalidation after restart grants no capability or wallet intent', async (t) => {
   const world = await retainedWorld(t);
-  const { contribution, held } = await realProposal(world);
-  world.coordinate(stopsAtAnchor);
-  await world.submit().catch(() => {});
-  const saved = world.row().state.protocol.proposalResult;
-  // The hashes still match the stored proposal and the saved contribution, but the seller's signature does not verify.
-  const forged = { ...contribution, signature: { ...contribution.signature, value: 'A'.repeat(86) } };
-  const invalid = { ...saved, sellerContribution: forged, answerBodyHash: sha256Hex(JSON.stringify({ contribution: forged, disposition: 'complete' })) };
-  world.s.patch({ proposalResult: invalid });
-  world.restart();
+  const { contribution } = await realProposal(world);
+  const invalid = await invalidSavedResult(world, contribution);
+  // The seller's answer to the stored proposal sent again is lost, so no verified answer can replace the invalid result.
+  world.answer[PATHS.proposals] = LOST_ANSWER;
   world.drain();
-  const counts = world.counts();
-  assert.ok(refusal('seller_not_ready')(await attempt(world, send(PATHS.commitments))));
-  assert.deepEqual(world.counts(), counts, 'no capability: nothing signed or sent');
+  const sent = world.s.fetches.length;
+  assert.equal(await attempt(world, send(PATHS.commitments)), undefined, 'the call ends before its commitments request');
+  assert.deepEqual(world.s.fetches.slice(sent).map((init) => payloadOf(init).path), [PATHS.proposals], 'no commitment is signed or sent');
   world.s.w.state.discoveryReady = true;
   world.restart();
   world.coordinate();
   await world.submit();
   assert.deepEqual(anchorEffects(world), NO_ANCHOR, 'the invalid result is never used');
   assert.deepEqual(world.row().state.protocol.proposalResult, invalid, 'and never cleared');
-  // A seller that holds the proposal no more is asked again: its verified complete answer replaces the invalid result by naming it.
-  held.proposal = null;
-  world.restart();
-  world.coordinate();
-  await world.submit();
-  assert.deepEqual(world.row().state.protocol.proposalResult.sellerContribution, contribution);
-  assert.deepEqual(anchorEffects(world), { walletAnchor: true, bridgeAnchors: 1, signaturePosts: 0 });
 });
 
-test('a lost complete proposal answer with no saved result stays pending with no wallet intent or commitment', async (t) => {
+test('the in-call leg of a lost complete answer without a saved result stays pending with no wallet intent or commitment', async (t) => {
   for (const mode of MODES) {
     const world = await retainedWorld(t, { commitOnSignature: mode.commitOnSignature });
     const { held } = await realProposal(world);
@@ -279,9 +281,6 @@ test('a lost complete proposal answer with no saved result stays pending with no
     world.coordinate();
     await world.submit();
     assert.ok(held.proposal, 'the seller accepted the proposal');
-    world.restart();
-    world.coordinate();
-    await world.submit();
     const p = world.row().state.protocol;
     assert.deepEqual({ status: world.row().status, proposalResult: p.proposalResult, effects: anchorEffects(world) }, { status: 'agreement_pending', proposalResult: undefined, effects: NO_ANCHOR }, mode.name);
   }
@@ -513,4 +512,256 @@ test('a retained retry or next-stage request whose Listing window ends during th
       }
     }
   }
+});
+
+// ------------------------------------------------------------------------- a lost proposal answer, sent again before the coordinator
+
+const pathOf = (init) => payloadOf(init).path;
+const proposalPosts = (world) => world.s.fetches.filter((init) => pathOf(init) === PATHS.proposals).length;
+const stateReads = (world) => world.s.fetches.filter((init) => pathOf(init) === PATHS.state).length;
+// Where the next call's sent and signed requests start; the routes sent since, and the continuation kinds signed on `path` since.
+const mark = (world) => ({ sent: world.s.fetches.length, signed: world.signed.length });
+const sentSince = (world, from) => world.s.fetches.slice(from.sent).map(pathOf);
+const kindsSince = (world, from, path) => world.signed.slice(from.signed).filter((entry) => entry.path === path).map((entry) => entry.kind);
+const lastAttempt = (world) => world.row().state.protocol.attempts.at(-1);
+const ANCHORED = (mode) => ({ walletAnchor: true, bridgeAnchors: 1, signaturePosts: mode.commitOnSignature ? 1 : 0 });
+
+// The real coordinator runs once under a ready proof: the seller accepts the proposal, but every proposals answer is lost, so
+// no result is saved. The process then restarts. `stored` is the proposal body the seller accepted, `accept` its answer.
+async function lostProposal(t, options = {}) {
+  const world = await retainedWorld(t, options);
+  const proposal = await realProposal(world);
+  const accept = world.answer[PATHS.proposals];
+  world.answer[PATHS.proposals] = (body) => { accept(body); return LOST_ANSWER(); };
+  world.coordinate();
+  await world.submit();
+  assert.ok(proposal.held.proposal, 'the seller accepted the proposal');
+  assert.equal(world.row().state.protocol.proposalResult, undefined);
+  world.answer[PATHS.proposals] = accept;
+  world.restart();
+  return { world, ...proposal, accept, stored: world.s.fetches.findLast((init) => pathOf(init) === PATHS.proposals).body };
+}
+
+// The proposals log at its bound: 32 earlier attempts whose passes were all withheld before their first byte. The current
+// stored attempt is not among them, as when it was sent after the log had filled.
+function fillProposalLog(world) {
+  const { bodyHash } = world.log(PATHS.proposals);
+  const rows = Array.from({ length: MAX_DISPATCH_ATTEMPTS }, (_, n) => [STARTED, WITHHELD].map((state, k) => ({ seq: 2 * n + k, passId: `TEST-attempt-${n}#0`, attemptId: `TEST-attempt-${n}`, state }))).flat();
+  const full = { bodyHash, registered: MAX_DISPATCH_ATTEMPTS, nextSeq: MAX_DISPATCH_ROWS, rows };
+  world.s.patch({ sellerDispatchHistory: { [PATHS.proposals]: full } });
+  return full;
+}
+
+// The process stops at the next proposal result write: that write never lands.
+function stopAtResultWrite(world) {
+  const { ops } = world.s.p, transition = ops.transition;
+  ops.transition = (...args) => {
+    if (args[3]?.event !== 'protocol_proposal_result_saved') return transition.apply(ops, args);
+    ops.transition = transition;
+    throw new Error('TEST the process stopped at the result write');
+  };
+}
+
+// The call ended pending with no saved result and nothing anchored, its recorded reason matching `cause`.
+function assertPending(world, cause, name) {
+  const { status } = world.row(), { proposalResult } = world.row().state.protocol;
+  assert.deepEqual({ status, proposalResult, effects: anchorEffects(world) }, { status: 'agreement_pending', proposalResult: undefined, effects: NO_ANCHOR }, name);
+  assert.match(lastAttempt(world).reason, cause, name);
+}
+
+test('a lost proposal answer is replayed before the coordinator with the original body and a retry capability', async (t) => {
+  const { world, stored } = await lostProposal(t);
+  world.drain();
+  const from = mark(world);
+  await world.recheck();
+  const sent = sentSince(world, from);
+  assert.equal(sent[0], PATHS.proposals, 'the stored proposal is the first request of the call');
+  assert.equal(world.s.fetches[from.sent].body, stored);
+  assert.deepEqual(kindsSince(world, from, PATHS.proposals), ['retry']);
+  assert.ok(sent.includes(PATHS.state), 'the coordinator reads the Agreement state afterwards');
+  assert.ok(kindsSince(world, from, PATHS.state).every((kind) => kind === null), 'with no capability');
+  assert.ok(world.row().state.protocol.proposalResult, 'the verified answer is saved');
+});
+
+test('an actual replay POST of a possibly dispatched stored proposal with verified context carries a `retry` capability, never `next-stage`', async (t) => {
+  const context = demContext();
+  const { world, stored } = await lostProposal(t, { configPatch: { demDeliveryContext: context } });
+  saveDemContext(world, context);
+  world.drain();
+  const from = mark(world);
+  await world.recheck();
+  assert.equal(world.s.fetches[from.sent].body, stored);
+  assert.deepEqual(kindsSince(world, from, PATHS.proposals), ['retry']);
+});
+
+test('a ready:true proposal with a saved valid result and pending wallet anchor re-enters without reading capability history and resumes the real anchor', async (t) => {
+  const world = await retainedWorld(t);
+  await savedResult(world);
+  assert.ok(world.row().state.protocol.walletAnchor, 'the wallet anchor is pending');
+  // Any read of this proposals log refuses: only the saved result decides.
+  world.s.patch({ sellerDispatchHistory: { [PATHS.proposals]: { ...world.log(PATHS.proposals), rows: 'TEST-unreadable' } } });
+  world.restart();
+  const posts = proposalPosts(world), resumes = world.resumes;
+  await world.submit();
+  assert.equal(world.resumes, resumes + 1, 'the retained wallet anchor is resumed');
+  assert.equal(proposalPosts(world), posts, 'nothing is sent again');
+});
+
+test('after all ready:true proposal answers are lost with room in the log, the recorded `dispatch-started` row is read and a later call posts the exact stored bytes, saves the verified result and anchors; under ready:false the same replay carries a `retry` capability', async (t) => {
+  for (const mode of MODES) {
+    const { world, stored } = await lostProposal(t, { commitOnSignature: mode.commitOnSignature });
+    assert.deepEqual({ registered: world.log(PATHS.proposals).registered, states: states(world.log(PATHS.proposals)) }, { registered: 1, states: [STARTED, UNKNOWN] }, mode.name);
+    const from = mark(world);
+    await world.recheck();
+    assert.equal(world.s.fetches[from.sent].body, stored, mode.name);
+    assert.deepEqual(kindsSince(world, from, PATHS.proposals), [null], `${mode.name}: a ready proof needs no capability`);
+    assert.deepEqual(anchorEffects(world), ANCHORED(mode), mode.name);
+    assert.ok(world.anchors[0].resultSaved, `${mode.name}: the result is saved before the anchor`);
+  }
+  const { world } = await lostProposal(t);
+  world.drain();
+  const from = mark(world);
+  await world.recheck();
+  assert.deepEqual(kindsSince(world, from, PATHS.proposals), ['retry']);
+  assert.ok(world.row().state.protocol.proposalResult);
+});
+
+test('with the log already at its 64-row bound, the ordinary ready:true attempt is unregistered and its answer lost; a later call posts the exact stored bytes as an ordinary request with no continuation capability, saves and anchors; ready:false refuses before signing', async (t) => {
+  for (const mode of MODES) {
+    const { world, stored, accept } = await lostProposal(t, { commitOnSignature: mode.commitOnSignature });
+    const full = fillProposalLog(world);
+    world.answer[PATHS.proposals] = (body) => { accept(body); return LOST_ANSWER(); };
+    await world.recheck();
+    assert.equal(world.row().state.protocol.proposalResult, undefined, mode.name);
+    world.answer[PATHS.proposals] = accept;
+    world.restart();
+    const from = mark(world);
+    await world.recheck();
+    assert.equal(world.s.fetches[from.sent].body, stored, mode.name);
+    assert.deepEqual(kindsSince(world, from, PATHS.proposals), [null], mode.name);
+    assert.deepEqual(world.log(PATHS.proposals), full, `${mode.name}: no attempt is registered and no row appended`);
+    assert.deepEqual(anchorEffects(world), ANCHORED(mode), mode.name);
+    assert.ok(world.anchors[0].resultSaved, mode.name);
+  }
+  const { world } = await lostProposal(t);
+  fillProposalLog(world);
+  world.drain();
+  const counts = world.counts();
+  await world.recheck();
+  assert.deepEqual(world.counts(), counts, 'nothing is signed or sent');
+  assertPending(world, /seller_dispatch_history_full/, 'a draining seller');
+});
+
+test('restart without a valid saved result replays the exact possibly dispatched proposal before coordinator recovery', async (t) => {
+  const { world, stored } = await lostProposal(t);
+  const from = mark(world);
+  await world.recheck();
+  const sent = sentSince(world, from);
+  assert.equal(world.s.fetches[from.sent].body, stored);
+  assert.ok(sent[0] === PATHS.proposals && sent.indexOf(PATHS.state) > 0, `the replay precedes the coordinator's state reads: ${sent}`);
+  assert.equal(sent.filter((path) => path === PATHS.proposals).length, 1, 'the coordinator finds the proposal and does not publish it again');
+  assert.deepEqual(world.anchors.map((anchor) => anchor.resultSaved), [true]);
+});
+
+test('all first proposal answers are lost and restart replays the accepted proposal before saving its result and anchoring in both modes', async (t) => {
+  for (const mode of MODES) {
+    const { world, stored, contribution } = await lostProposal(t, { commitOnSignature: mode.commitOnSignature });
+    world.drain();
+    const from = mark(world);
+    await world.recheck();
+    assert.equal(world.s.fetches[from.sent].body, stored, mode.name);
+    assert.deepEqual(kindsSince(world, from, PATHS.proposals), ['retry'], mode.name);
+    assert.deepEqual(world.row().state.protocol.proposalResult.sellerContribution, contribution, mode.name);
+    assert.deepEqual(anchorEffects(world), ANCHORED(mode), mode.name);
+    assert.ok(world.anchors[0].resultSaved, mode.name);
+    if (mode.commitOnSignature) assert.deepEqual(kindsSince(world, from, PATHS.commitmentSignature), ['next-stage'], 'commitments/signature follows the saved result');
+  }
+});
+
+test('a crash before replay CAS, unknown or suspended replay, or unavailable dispatch history leaves the proposal pending without an anchor, wallet intent or commitment; safe retry follows restored admission, and definite rejection follows coordinator state', async (t) => {
+  const mode = MODES[1], { world, stored, accept } = await lostProposal(t, { commitOnSignature: mode.commitOnSignature });
+  world.drain();
+  // An unreadable log: nothing is sent, the coordinator's state reads included.
+  const log = world.log(PATHS.proposals);
+  world.s.patch({ sellerDispatchHistory: { [PATHS.proposals]: { ...log, nextSeq: log.nextSeq + 1 } } });
+  let from = mark(world);
+  await world.recheck();
+  assert.deepEqual(sentSince(world, from), [], 'unavailable history');
+  assertPending(world, /seller_dispatch_history_unavailable/, 'unavailable history');
+  world.s.patch({ sellerDispatchHistory: { [PATHS.proposals]: log } });
+  // A discovery read that fails: the proof is read afresh and nothing is sent.
+  world.restart();
+  let discoveryReads = 0;
+  world.s.w.state.discoveryGate = () => { discoveryReads++; throw new Error('TEST discovery unavailable'); };
+  from = mark(world);
+  await world.recheck();
+  delete world.s.w.state.discoveryGate;
+  assert.ok(discoveryReads > 0, 'a fresh discovery read');
+  assert.deepEqual(sentSince(world, from), [], 'unavailable proof');
+  assertPending(world, /^proposal: seller_unavailable/, 'unavailable proof');
+  assert.deepEqual({ causeCode: lastAttempt(world).causeCode, dispatched: lastAttempt(world).dispatched }, { causeCode: 'client-sign', dispatched: false });
+  // An unknown and a suspended replay each send the stored bytes with a retry capability and stop before the coordinator.
+  const replays = { unknown: [(body) => { accept(body); return LOST_ANSWER(); }, /^proposal: seller_unavailable/], suspended: [(_body, signed) => signed(503, { error: 'seller_stopped' }), /seller_stopped/] };
+  for (const [name, [answer, cause]] of Object.entries(replays)) {
+    world.answer[PATHS.proposals] = answer;
+    from = mark(world);
+    await world.recheck();
+    assert.deepEqual(sentSince(world, from), [PATHS.proposals], name);
+    assert.equal(world.s.fetches[from.sent].body, stored, name);
+    assert.deepEqual(kindsSince(world, from, PATHS.proposals), ['retry'], name);
+    assertPending(world, cause, name);
+  }
+  const { sellerSuspension } = world.row().state.protocol;
+  assert.equal(sellerSuspension.cause, 'seller_stopped');
+  // Seller work resumes by naming the suspension; the stored bytes are sent again, and the process stops at the result write.
+  world.answer[PATHS.proposals] = accept;
+  stopAtResultWrite(world);
+  from = mark(world);
+  await world.recheck(undefined, { resumeSuspensionId: sellerSuspension.id });
+  assert.deepEqual(sentSince(world, from), [PATHS.proposals], 'crash before the result write');
+  assertPending(world, /the proposal result was not saved/, 'crash before the result write');
+  world.restart();
+  await world.recheck();
+  assert.deepEqual(anchorEffects(world), ANCHORED(mode), 'the restarted replay saves the result and anchors');
+  // A definite refusal of the stored proposal: the coordinator's own state read decides, and the rejection is final.
+  const refused = await lostProposal(t);
+  refused.held.proposal = null;
+  refused.world.answer[PATHS.proposals] = (_body, signed) => signed(409, { error: 'peer_operation_mismatch' });
+  await refused.world.recheck();
+  assert.equal(refused.world.row().status, 'agreement_rejected');
+  const posts = proposalPosts(refused.world);
+  await refused.world.recheck().catch(() => {});
+  assert.deepEqual({ status: refused.world.row().status, posts: proposalPosts(refused.world), effects: anchorEffects(refused.world) }, { status: 'agreement_rejected', posts, effects: NO_ANCHOR });
+  // A progress answer stays pending; a verified rejected answer goes to the coordinator, whose unknown state read stays pending and is read again.
+  const rejected = await lostProposal(t);
+  rejected.world.answer[PATHS.proposals] = () => ({ disposition: 'indeterminate', reason: 'TEST-progress' });
+  from = mark(rejected.world);
+  await rejected.world.recheck();
+  assert.deepEqual(sentSince(rejected.world, from), [PATHS.proposals], 'progress');
+  assertPending(rejected.world, /the seller answered indeterminate/, 'progress');
+  rejected.world.answer[PATHS.proposals] = () => ({ disposition: 'rejected', reason: 'TEST-rejected' });
+  rejected.world.answer[PATHS.state] = LOST_ANSWER;
+  for (const call of [1, 2]) {
+    const reads = stateReads(rejected.world);
+    await rejected.world.recheck();
+    assert.ok(stateReads(rejected.world) > reads, `call ${call} reads the Agreement state`);
+    assertPending(rejected.world, /^proposal-publication: /, `rejected, call ${call}`);
+  }
+});
+
+test('a verified replay replaces an invalid saved result by CAS naming the old value and revision', async (t) => {
+  const world = await retainedWorld(t);
+  const { contribution } = await realProposal(world);
+  const invalid = await invalidSavedResult(world, contribution);
+  const { revision } = world.row().state.protocol;
+  world.coordinate();
+  const from = mark(world);
+  await world.submit();
+  assert.equal(sentSince(world, from)[0], PATHS.proposals, 'the stored proposal is sent again first');
+  const replaced = world.row().state.protocol;
+  assert.notDeepEqual(invalid.sellerContribution, contribution);
+  assert.deepEqual(replaced.proposalResult.sellerContribution, contribution);
+  assert.ok(replaced.revision > revision);
+  assert.deepEqual(anchorEffects(world), { walletAnchor: true, bridgeAnchors: 1, signaturePosts: 0 });
+  assert.ok(world.anchors[0].resultSaved);
 });
