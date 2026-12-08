@@ -754,10 +754,11 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
   }
   async function acquireCommittedProof(operation, path, request) {
     const p = operation.state.protocol, jobId = operation.terms.protocol.jobId;
-    const readCommitmentReceipt = createCommitmentReceiptReader({ chainReadback, sourceCapability, now, purchase: { agreement: p.agreement?.artifact, listing: p.listing,
-      seller: operation.terms.seller.claim, jobId, signedProjection: signedCreateFor(finalityCommitmentAddress(jobId), { retained: p.chainReadback }) } });
-    // Every route outside the new-purchase list, and the state read, carries the commitment evidence the wire checks.
+    // Every route outside the new-purchase list, and the state read, carries the commitment evidence the wire checks. Only those routes
+    // are given the receipt reader: a stage route replayed to recover the commitment's signed CREATE has no receipt to authenticate.
     const evidence = !NEW_PURCHASE_PATHS.has(path) || path === DACS_SELLER_HTTP_PATHS.state ? await continuationEvidence(operation) : undefined;
+    const readCommitmentReceipt = evidence && createCommitmentReceiptReader({ chainReadback, sourceCapability, now, purchase: { agreement: p.agreement?.artifact, listing: p.listing,
+      seller: operation.terms.seller.claim, jobId, signedProjection: signedCreateFor(finalityCommitmentAddress(jobId), { retained: p.chainReadback }) } });
     return obtainEndpointProof({ listing: proofScope(operation), binding: admission.binding, local: admission.currentLocal(), now, readListingEligibility, readCommitmentReceipt, request, ...evidence });
   }
   // holder: the calling flow's `{get(), set(next)}` over its own `current`, so the request records advance the flow's row.
