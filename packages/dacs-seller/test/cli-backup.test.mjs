@@ -29,6 +29,7 @@ const { START_SOURCE_STORE_INVENTORY } = await import('../src/cli/start-source-s
 const { classifyDataDirectoryEntry } = await import('../src/cli/backup-allowlist.mjs');
 const { MAX_RECORDS_PER_LANE } = await import('../src/dacs/effect-history.mjs');
 const { createOperationSuspensions } = await import('../src/dacs/operation-suspension.mjs');
+const { createResumeProofLedger } = await import('../src/dacs/resume-proof-ledger.mjs');
 const { acquireSellerStateLock, SELLER_STATE_LOCK_FILE } = await import('../src/devnet-demo/seller-state-lock.mjs');
 
 const binPath = fileURLToPath(new URL('../bin/dacs-seller.mjs', import.meta.url));
@@ -45,7 +46,11 @@ const LANE = 'TEST-lane';
 const derive = (label) => createHash('sha256').update(String(label)).digest('hex');
 const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex');
 const modeOf = (path) => lstatSync(path).mode & 0o777;
-const sink = () => { const out = { text: '' }; out.write = (chunk) => { out.text += chunk; return true; }; return out; };
+const sink = () => {
+  const out = { text: '', once: () => out };
+  out.write = (chunk, done) => { out.text += chunk; done?.(); return true; };
+  return out;
+};
 const failed = (step, cause) => `{"code":"backup_failed","step":"${step}","cause":"${cause}"}\n`;
 const uncertain = (step, cause) => `{"code":"backup_durability_uncertain","step":"${step}","cause":"${cause}"}\n`;
 const outputInvalid = (reason) => `{"code":"backup_output_invalid","reason":"${reason}"}\n`;
@@ -175,6 +180,8 @@ function startBackupChild({ parent, dataDirectory, output }, plan = {}) {
 }
 const runBackupChild = (seller, plan) => startBackupChild(seller, plan).result;
 const successLine = (stdout) => JSON.parse(stdout.split('\n')[0]);
+// The inventory rows a start creates and a backup neither copies, requires nor lists: the approval channel and the resume proof ledger.
+const isLeftOut = (path) => path.startsWith('approvals/') || path.startsWith('resume-proofs/');
 
 test('backup refuses while start holds the state lock', async (t) => {
   const world = await purchaseWorld(t);
@@ -224,8 +231,7 @@ test('backup writes a new 0700 directory of 0600 files whose manifest hashes mat
   for (const directory of ['seller/', 'seller/sdk-agreements/', 'seller/sdk-agreements/sessions/', 'transport/', 'wire-journal/', 'effects/', 'effects/suspensions/',
     `effects/suspensions/${derive('TEST-operation')}/`]) assert.ok(directories.includes(directory), directory);
   // Every exact store of the inventory is classified with its row's kind and requirement, and is copied or listed absent.
-  const channel = (path) => path.startsWith('approvals/');
-  for (const { path, kind, requirement } of START_SOURCE_STORE_INVENTORY.filter((row) => !/[<{]/.test(row.path) && !channel(row.path))) {
+  for (const { path, kind, requirement } of START_SOURCE_STORE_INVENTORY.filter((row) => !/[<{]/.test(row.path) && !isLeftOut(row.path))) {
     assert.deepEqual(classifyDataDirectoryEntry(path), { disposition: 'copy', kind, requirement }, path);
     assert.ok(manifest.absent.includes(path) || (kind === 'directory' ? directories.includes(path) : kinds[path] === kind), path);
   }
@@ -306,6 +312,31 @@ test('backup does not require or inspect the approval channel: a missing one and
   assert.equal(existsSync(join(linked, 'approvals')), false);
 });
 
+test('backup never enters, copies, requires or lists the resume proof ledger: one holding a used proof and a missing one both back up', async (t) => {
+  const world = await stoppedWorld(t);
+  const ledger = join(world.dataDirectory, 'resume-proofs');
+  assert.ok(existsSync(ledger), 'the start made the resume proof ledger');
+  const T = 1_780_000_000_000;
+  assert.equal(await createResumeProofLedger({ dataDirectory: world.dataDirectory }).claim(derive('TEST-proof'), T + 30_000, T), true);
+  const leftOut = (manifest, directories) => [...directories, ...manifest.absent, ...manifest.files.map(({ path }) => path)].filter((path) => path.startsWith('resume-proofs'));
+
+  const run = await runBackupChild({ parent: dirname(world.dataDirectory), dataDirectory: world.dataDirectory, output: world.output });
+  assert.deepEqual({ code: run.code, stderr: run.stderr }, { code: 0, stderr: '' });
+  assert.equal(successLine(run.stdout).unclassified, 0, 'the ledger is not counted as unknown');
+  const manifest = readSnapshot(world.output, world.dataDirectory);
+  assert.deepEqual(leftOut(manifest, assertOnlyListed(world.output, manifest)), []);
+  assert.equal(existsSync(join(world.output, 'resume-proofs')), false);
+  const entered = run.trace.filter(({ op }) => op === 'opendir').map(({ path }) => path);
+  assert.ok(!entered.some((path) => path === ledger || path.startsWith(`${ledger}/`)), 'the ledger is never entered');
+
+  rmSync(ledger, { recursive: true });
+  const missing = join(dirname(world.dataDirectory), 'backup-without-ledger');
+  const second = await backup(world.dataDirectory, missing);
+  assert.equal(second.status, 0, second.stderr);
+  const withoutLedger = readSnapshot(missing, world.dataDirectory);
+  assert.deepEqual(leftOut(withoutLedger, assertOnlyListed(missing, withoutLedger)), []);
+});
+
 test('with the format marker present, a missing payment evidence store fails the backup before any output is created', async (t) => {
   const world = await stoppedWorld(t);
   rmSync(join(world.dataDirectory, 'seller-payment-evidence.sqlite'));
@@ -321,8 +352,8 @@ test('an init-only directory needs only seller.json and lists every other exact 
   const manifest = readSnapshot(seller.output, seller.dataDirectory);
   assert.deepEqual(manifest.files.map(({ path, kind }) => [path, kind]), [[SELLER_CONFIG_FILE, 'plain']]);
   // The inventory's paths with no placeholder, a trailing `{a,b}` written out as one path per name.
-  // The approval channel is left out: a backup does not list it.
-  const exact = START_SOURCE_STORE_INVENTORY.map(({ path }) => path).filter((path) => !path.includes('<') && !path.startsWith('approvals/')).flatMap((path) => {
+  // The approval channel and the resume proof ledger are left out: a backup does not list them.
+  const exact = START_SOURCE_STORE_INVENTORY.map(({ path }) => path).filter((path) => !path.includes('<') && !isLeftOut(path)).flatMap((path) => {
     const [base, names] = path.split(/[{}]/);
     return names === undefined ? [path] : names.split(',').map((name) => base + name);
   });
@@ -376,6 +407,26 @@ test('backup refuses a source directory replaced or whose stored entries change 
       }
     });
   }
+});
+
+test('a Listing or lane directory named like a temporary or a SQLite side file is entered and its records are copied', async (t) => {
+  const seller = await initSeller(t);
+  const names = ['shop', 'shop.1.a.tmp', 'shop.sqlite-wal', 'shop.sqlite-shm', 'shop.sqlite-journal'];
+  for (const name of names) {
+    mkdirSync(join(seller.dataDirectory, 'listing', name), { recursive: true });
+    writeFileSync(join(seller.dataDirectory, 'listing', name, '1-intent.json'), `{"id":"${name}"}`);
+    mkdirSync(join(seller.dataDirectory, 'effects', name), { recursive: true });
+    writeFileSync(join(seller.dataDirectory, 'effects', name, '00000001.json'), `{"lane":"${name}"}`);
+  }
+  const run = await backup(seller.dataDirectory, seller.output);
+  assert.equal(run.status, 0, run.stderr);
+  const manifest = readSnapshot(seller.output, seller.dataDirectory);
+  const copied = manifest.files.map(({ path }) => path);
+  for (const name of names) {
+    assert.ok(copied.includes(`listing/${name}/1-intent.json`), `listing/${name}`);
+    assert.ok(copied.includes(`effects/${name}/00000001.json`), `effects/${name}`);
+  }
+  assert.equal(manifest.unclassified, 0);
 });
 
 test('backup copies an effect lane of 1024 published records beside a crash-left temporary and refuses a lane of 1025', async (t) => {
