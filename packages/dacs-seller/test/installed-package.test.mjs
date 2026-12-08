@@ -253,6 +253,17 @@ test('the packed seller ships the dacs-seller bin, the CLI modules and durable-f
   assert.match(child.stdout, /--data-dir/);
 });
 
+test('the packed seller release contains the backup command and no restore command', () => {
+  const packed = sellerPackFiles();
+  for (const file of ['src/cli/backup.mjs', 'src/cli/backup-allowlist.mjs']) assert.ok(packed.includes(file), `${file} ships`);
+  assert.deepEqual(packed.filter((path) => /restore|backup-hooks/.test(path)), []);
+  const app = preparedConsumer();
+  const child = spawnSync(join(app, 'node_modules', '.bin', 'dacs-seller'), ['--help'], { cwd: app, encoding: 'utf8', timeout: INSTALLED_RUN_TIMEOUT_MS, env: { PATH: process.env.PATH } });
+  assert.equal(child.status, 0, child.stderr || child.error?.message);
+  assert.match(child.stdout, /^ {2}backup +copy the allowlisted stores to a new private directory \(--output <absolute new dir>\)$/m);
+  assert.doesNotMatch(child.stdout, /restore/);
+});
+
 test('the packed bin runs init on the running Node, and the identity entry it imports loads no SQLite', t => {
   const app = process.env.DACS_SELLER_SMOKE_DIR;
   assert.ok(app, 'prepare a locked installed consumer');

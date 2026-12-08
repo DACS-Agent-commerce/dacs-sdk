@@ -394,11 +394,11 @@ describe("build-test shards (.github/workflows/ci.yml, scripts/ci-shards.mjs)", 
   it("plans every shard of each suite wherever the suite runs, and only there", () => {
     expect(shards.checkPlan()).toEqual([]);
     expect(shards.plan("pull_request").map((e: Entry) => `${e["node-version"]} ${e.part}`)).toEqual([
-      "22 seller-1", "22 seller-2", "22 seller-3", "22 seller-4", "22 client-1", "22 client-2", "22 client-3", "22 client-4",
+      "22 seller-1", "22 seller-2", "22 seller-3", "22 seller-4", "22 seller-5", "22 client-1", "22 client-2", "22 client-3", "22 client-4",
       "22 unit-1", "22 unit-2", "22 kit-client-1",
-      "24 seller-1", "24 seller-2", "24 seller-3", "24 seller-4", "24 unit-1", "24 unit-2",
+      "24 seller-1", "24 seller-2", "24 seller-3", "24 seller-4", "24 seller-5", "24 unit-1", "24 unit-2",
     ]);
-    for (const event of EVENTS) expect(shards.plan(event)).toHaveLength(17);
+    for (const event of EVENTS) expect(shards.plan(event)).toHaveLength(19);
   });
 
   it("keeps the required check names on build-test-result only, one job per leg that needs every build-test job", () => {
@@ -494,8 +494,8 @@ describe("build-test shards (.github/workflows/ci.yml, scripts/ci-shards.mjs)", 
     });
 
     it("refuses a shard count that differs from the suite's", () => {
-      expect(shards.parseShard("4/4", "seller")).toEqual({ index: 4, count: 4 });
-      for (const text of ["1/2", "1/5", "5/4", "0/4", "4", "", undefined, " 1/4x"]) expect(() => shards.parseShard(text, "seller")).toThrow();
+      expect(shards.parseShard("5/5", "seller")).toEqual({ index: 5, count: 5 });
+      for (const text of ["1/2", "1/4", "6/5", "0/5", "5", "", undefined, " 1/5x"]) expect(() => shards.parseShard(text, "seller")).toThrow();
     });
   });
 });
