@@ -281,6 +281,21 @@ test('deleting a sign line or its confirmation\'s reservation link fails the CRE
   assert.deepEqual(otherAction.pairs.map(({ create }) => create.hash), [second.hash], 'an approval of another action pairs no CREATE even when its identity fields match');
   assert.deepEqual(otherAction.unpairedCreates.map((create) => create.hash), [first.hash]);
   assert.equal(otherAction.unpairedApprovals.length, 1, 'and it is left over as an unpaired approval');
+
+  // A policy hold line opens an attempt that decides nothing, whether it is still open (the parser adds a row for it) or released.
+  const attemptId = '00000000-0000-4000-8000-0000000000a1';
+  const hold = { format: EVIDENCE_FORMAT, decision: 'rejected', approvalMode: 'policy', policyReason: 'write-fee-cap', attemptId,
+    approvalHash: signA.approvalHash, requestBytes: signA.requestBytes, recordedAt: 99 };
+  const release = { format: 'dacs-node2-seller-policy-attempt/v1', approvalHash: signA.approvalHash, outcome: 'released', recordedAt: 102, attemptId, reason: 'operator-released' };
+  const openHold = ledgerRows([hold]);
+  assert.equal(openHold.some((row) => row.openAttempt === true), true, 'the parser keeps an open hold as a held row');
+  const alone = pairCreatesWithApprovals([], openHold);
+  assert.deepEqual([alone.pairs, alone.unpairedCreates, alone.unpairedApprovals], [[], [], []], 'an open hold alone is no approval');
+  const beside = pairCreatesWithApprovals(sellerCreates, ledgerRows([hold, ...lines]));
+  assert.equal(beside.pairs.length, 2);
+  assert.deepEqual([beside.unpairedCreates, beside.unpairedApprovals], [[], []], 'and beside paired approvals it leaves none over');
+  const released = pairCreatesWithApprovals([], ledgerRows([hold, release]));
+  assert.deepEqual([released.pairs, released.unpairedCreates, released.unpairedApprovals], [[], [], []], 'a released hold is no approval either');
 });
 
 test('dispositionCounts counts each source and only completed grants', async (t) => {
