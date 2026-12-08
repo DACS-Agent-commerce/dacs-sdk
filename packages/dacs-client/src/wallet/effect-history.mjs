@@ -18,6 +18,10 @@ const ARTIFACT_HASH_LENGTH = 64;
 const HISTORY_KEY_SUFFIX_RESERVE_BYTES = 64;
 const NATIVE_WALLET_LANE_PREFIX = 'devnet/native-wallet/';
 const BARE_CHAIN_IDENTITY = /^(?:0x)?([0-9a-f]{64})$/;
+const OPERATION_FIELDS = ['operationId', 'lane', 'kind', 'paidWrite', 'debitOs', 'approvalRef', 'needsApproval', 'k1Rev', 'pinVersion'];
+
+/** Returns the operation members (`operationId`, `lane`, `kind`, `paidWrite`, `debitOs`, `pinVersion`, ...) every record of an operation repeats, omitting absent ones. */
+export const operationMetadata = (record) => Object.fromEntries(OPERATION_FIELDS.filter((field) => record[field] !== undefined).map((field) => [field, record[field]]));
 
 const lanePrefix = (lane) => `eb/${encodeURIComponent(lane)}/`;
 const historyPrefix = (lane, artifactHash) => `${lanePrefix(lane)}${artifactHash}/`;
