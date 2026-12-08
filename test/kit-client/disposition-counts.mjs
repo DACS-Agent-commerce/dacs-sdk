@@ -6,6 +6,10 @@ import { readFileSync } from 'node:fs';
 import { parsePolicyLedger } from '../../packages/dacs-seller/src/devnet-demo/operator-approval.mjs';
 import { readBuyerEvents } from './client-purchase.mjs';
 
+// The seller's decisions in parsed ledger rows: one per sign-authorization line. Open holds, releases, completions and the
+// confirmations that link to a sign line are other rows and are not decisions.
+const decisionRows = (ledgerRows) => ledgerRows.filter((row) => row.signAuthorized === true);
+
 // The action text of a storage CREATE's sign request.
 const CREATE_ACTION = 'immutable DACS storage anchor CREATE';
 
@@ -26,7 +30,7 @@ function approves(row, create) {
  * approved policy confirmation that links to no sign-authorization row, is an unpaired approval.
  */
 export function pairCreatesWithApprovals(newCreates, ledgerRows) {
-  const signRows = ledgerRows.filter((row) => row.signAuthorized === true);
+  const signRows = decisionRows(ledgerRows);
   // The parser adds a held row for an attempt whose hold line has no completion line yet; it stands for the hold, not an approval.
   const unlinked = ledgerRows.filter((row) => row.policy === true && row.decision === 'approved' && row.signAuthorized !== true && row.openAttempt !== true);
   const pairs = [], unpairedCreates = [], paired = new Set();
@@ -46,14 +50,14 @@ export function pairCreatesWithApprovals(newCreates, ledgerRows) {
  * seller's approval ledger and `buyerEventsPath` the buyer's event file. Returns `{ creates, payments, buyerSendTransactions,
  * nativePaymentApprovalAttempts, nativePaymentApprovals, sellerApprovals, ledgerDecisions }`: the applied storage CREATEs; the applied
  * native payments (no other kind of transaction counts); the buyer's `send`, `approval-attempt` and `approval-grant` records (a grant is written
- * only after the wallet call returned); the sign-authorization rows whose linked confirmation approved them; and every
- * sign-authorization row, each one decision. Throws the parser's error for a malformed ledger, including a repeated reservation.
+ * only after the wallet call returned); and the sign-authorization rows, each one seller decision, counted by both `sellerApprovals`
+ * and `ledgerDecisions` whether or not its confirmation has been written. Throws the parser's error for a malformed ledger, including a repeated reservation.
  */
 export function dispositionCounts({ node, sellerLedgerPath, buyerEventsPath }) {
   const { creates, payments } = node.snapshot();
   const events = readBuyerEvents(buyerEventsPath), kindCount = (kind) => events.filter((event) => event.kind === kind).length;
-  const signRows = parsePolicyLedger(readFileSync(sellerLedgerPath, 'utf8')).rows.filter((row) => row.signAuthorized === true);
+  const decisions = decisionRows(parsePolicyLedger(readFileSync(sellerLedgerPath, 'utf8')).rows);
   return { creates: creates.length, payments: payments.length, buyerSendTransactions: kindCount('send'),
     nativePaymentApprovalAttempts: kindCount('approval-attempt'), nativePaymentApprovals: kindCount('approval-grant'),
-    sellerApprovals: signRows.filter((row) => row.confirmed === 'approved').length, ledgerDecisions: signRows.length };
+    sellerApprovals: decisions.length, ledgerDecisions: decisions.length };
 }
