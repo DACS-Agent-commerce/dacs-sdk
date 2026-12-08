@@ -666,6 +666,9 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     let result;
     try { transport.check();const answer=await resumeAdmission.run(admission,()=>transportAuthority.run(transport,()=>fn(input,{transport})));transport.check();result={answer}; } catch (error) { result = { error }; }
     result = await withheldAnswer(transport.path, jobId, result, admission);
+    // A fresh delegated payment whose Deliverable CREATE was withheld before its broadcast settles the resume answer, which ends its
+    // attempt with no outcome (seller-effect-routes.mjs), so the buyer's resume recovers the operation at once.
+    if (transport.path === '/dacs/v1/payments') result = delegatedWithheldAnswer(jobId, result);
     await transport.settle?.(transportOutcome(transport.path, result, { retained: retainedWork(transport.path, jobId) }));
     if (Object.hasOwn(result, 'error')) throw result.error;
     return result.answer;
@@ -1012,10 +1015,13 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     return Object.defineProperty(answer, COSIGNATURE_ANSWER, { value: Object.freeze({ jobId: session.jobId, operationId: op.operationId, send }) });
   }
 
-  // A signed state answer's read-only hint, `{ path, operationId, lane, hash }` of the job's one resumable withheld CREATE, or null.
+  // A signed state answer's read-only hint, `{ path, operationId, lane, hash }` of the job's one resumable withheld CREATE, or null: one
+  // the artifact anchor withheld, or a delegated payment's Deliverable CREATE that the Deliverable journal kept. Two give no hint.
   async function resumeHint(identity) {
     try {
-      const [one, ...more] = (await nativeArtifactAnchor.withheldCreates({ jobId: identity?.jobId })).filter((candidate) => resumeRouteOf(candidate.artifactKind) !== null);
+      const anchored = (await nativeArtifactAnchor.withheldCreates({ jobId: identity?.jobId })).filter((candidate) => resumeRouteOf(candidate.artifactKind) !== null);
+      const payment = await retainedPaymentCreate(identity?.jobId);
+      const [one, ...more] = payment === null ? anchored : [...anchored, { artifactKind: 'Deliverable', ...payment }];
       return one && more.length === 0 ? { path: resumeRouteOf(one.artifactKind), operationId: one.operationId, lane: one.lane, hash: one.hash } : null;
     } catch { return null; }
   }
@@ -2440,6 +2446,19 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     const query = retainedCreateQuery(jobId);
     return query === null ? null : deliverableJournal.readWithheldCreateScope(query);
   }
+  // Whether the job's retained delegated Deliverable CREATE is withheld with its broadcast never invoked: read synchronously, and false
+  // when the journal cannot tell.
+  function paymentWithheldNeverInvoked(jobId) {
+    const query = retainedCreateQuery(jobId);
+    try { return query !== null && query.expectedJournalId === deliverableJournal.journalId && deliverableJournal.withheldMarkerOf(query) === 'withheld'; } catch { return false; }
+  }
+  // The resume answer in place of `result`, an unfinished result of the delegated payment of `jobId` running now, while its Deliverable
+  // CREATE is withheld with its broadcast never invoked; otherwise `result` unchanged.
+  function delegatedWithheldAnswer(jobId, result) {
+    const finished = Object.hasOwn(result, 'answer') && !isPendingPaymentAnswer(result.answer);
+    if (finished || isResumeAnswer(result.error) || readDelegatedPaymentCreate()?.jobId !== jobId) return result;
+    return paymentWithheldNeverInvoked(jobId) ? { error: resumeRequired() } : result;
+  }
   // Runs `work()` as the delegated payment of `jobId`: fresh with a null `scope`, else as the buyer's explicit resume of the retained
   // CREATE `scope` names, which is compared with the journal first (session_scope_refused when it is not that CREATE).
   async function withPaymentResume({ jobId, scope }, work) {
@@ -2492,7 +2511,12 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
           sessions.delete(jobId); await restore(session);
           // A live recovery runs with the request's explicit resume and the claim's check; a read-only one ignores it.
           const recovery = typeof claimed?.check==='function'?claimed:undefined, admission = readOnly || !recovery ? null : admissionFor(path, admitResume, () => recovery.check());
-          result = await withheldAnswer(path, jobId, await resumeAdmission.run(admission, () => recoverTransport({ ...input, readOnly, transport: recovery })), admission);
+          // The buyer's explicit resume of a delegated payment runs every heldFor check with the claim's own, and a send that stops
+          // again before its broadcast answers the resume answer, which ends this attempt with no outcome.
+          const scoped = recovery !== undefined && !readOnly && readDelegatedPaymentCreate()?.explicitResumeScope != null;
+          const recover = () => recoverTransport({ ...input, readOnly, transport: recovery });
+          result = await withheldAnswer(path, jobId, await resumeAdmission.run(admission, scoped ? () => transportAuthority.run(recovery, recover) : recover), admission);
+          if (scoped) result = delegatedWithheldAnswer(jobId, result);
         }
         const outcome = transportOutcome(path, result, { retained: retainedWork(path, jobId), recovering: true, readOnly });
         if (outcome.settle) await transport?.settle(outcome);
@@ -2509,6 +2533,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     submitDelegatedPayment: gated('submitDelegatedPayment', recoveryCall(delegatedPayment)),
     withPaymentResume,
     retainedPaymentCreate,
+    paymentWithheldNeverInvoked,
     bundleRequest: gated('bundleRequest', recoveryCall(bundleRequest)),
     countersign: gated('countersign', recoveryCall(countersign)),
     confirmBuyerCopy: gated('confirmBuyerCopy', recoveryCall(confirmBuyerCopy)),

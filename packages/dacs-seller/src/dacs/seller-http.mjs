@@ -24,7 +24,7 @@ import { createCompletionRecords } from './seller-completion-records.mjs';
 import { ownsPurchaseCapacity } from './seller-purchase-capacity.mjs';
 import { createSellerEffectRoutes } from './seller-effect-routes.mjs';
 import { COSIGNATURE_ANSWER } from './cosignature-answer.mjs';
-import { carryResumeHeader, resumeRouteKinds } from './explicit-resume.mjs';
+import { carryResumeHeader, carryResumeScope, EXPLICIT_RESUME_SCOPE_HEADER, resumeRouteKinds } from './explicit-resume.mjs';
 import { createDelegatedCommands, DELEGATED_COMMANDS_PATH } from './seller-delegated-commands.mjs';
 export { SELLER_DERIVED_REQUEST_HEADER_MAX_LENGTH } from './seller-delegated-commands.mjs';
 
@@ -42,7 +42,7 @@ const MAX_CLIENT_TIMEOUT_MS = 2 ** 31 - 1;
 const SETTLEMENT_CREDIT_TIMEOUT_MS = 10000;
 const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]', '::1']);
 // A request that repeats one of these is refused before its body is read: Node joins or drops the later copies in `req.headers`.
-const SINGLE_VALUE_HEADERS = Object.freeze(['content-type', 'content-encoding', DACS_SELLER_HTTP_HEADER]);
+const SINGLE_VALUE_HEADERS = Object.freeze(['content-type', 'content-encoding', DACS_SELLER_HTTP_HEADER, EXPLICIT_RESUME_SCOPE_HEADER]);
 const DEFAULT_HTTPS_PORT = 443;
 // The header that carries a session route answer's seller-signed proof (seller-session-answer.mjs).
 const SESSION_ANSWER_HEADER = 'x-dacs-session-answer';
@@ -106,8 +106,11 @@ function routeEvidence(agent, path, jobId, outcome) {
     if (path === PAYMENT_PATH && work === false) work = agent.retainsPaymentWork?.(jobId);
   } catch { work = undefined; }
   const retained = work === true ? 'work' : work === false ? 'none' : 'unknown';
+  // A delegated payment whose Deliverable CREATE the journal proves was withheld before any broadcast was invoked.
+  let withheldNeverInvoked = false;
+  try { withheldNeverInvoked = path === PAYMENT_PATH && agent.paymentWithheldNeverInvoked?.(jobId) === true; } catch { /* not proved */ }
   return Object.freeze({ retained, workerQuiescent: retained === 'none', signatureIntent: path === PROPOSAL_PATH && retained === 'work', createIntent: commitment && retained === 'work',
-    final: outcome.status === 200 && !outcome.retry && !outcome.noEffect });
+    final: outcome.status === 200 && !outcome.retry && !outcome.noEffect, withheldNeverInvoked });
 }
 
 const ROUTES = {
@@ -606,6 +609,10 @@ export function createSellerHttpHandler(agent, { authentication, bodyTimeoutMs =
       if (req.method !== 'POST') return await send(res, 405, { error: 'method_not_allowed' }, null, { close: true });
       // A delegated host serves a Base route only to a dispatched command, never to a direct request.
       if (delegated !== null && sessionHandler === null && !commandRoute) delegated.admitDelegatedBasePath({ path: req.url, dispatch: null });
+      // A command's buyer holds no session key to sign a resume proof, so the command path refuses one and reads only the unsigned
+      // scope pointer, before the command is admitted.
+      let explicitResumeScope = null;
+      if (commandRoute) { refuseMisplacedResume(resumeHeader); explicitResumeScope = carryResumeScope(req.headers); }
       if (!/^application\/json(?:;\s*charset=utf-8)?$/i.test(req.headers['content-type'] ?? '')) return await send(res, 415, { error: 'json_required' }, null, { close: true });
       if (req.headers['content-encoding'] && req.headers['content-encoding'] !== 'identity') return await send(res, 415, { error: 'encoded_body_unsupported' }, null, { close: true });
       if (req.headers['content-length'] && Number(req.headers['content-length']) > MAX_BODY) return await send(res, 413, { error: 'body_too_large' }, null, { close: true });
@@ -616,7 +623,7 @@ export function createSellerHttpHandler(agent, { authentication, bodyTimeoutMs =
       if (!body || typeof body !== 'object' || Array.isArray(body)) return await send(res, 400, { error: 'bad_request' }, null);
       // A session route carries no wire envelope: its buyer proof is in the body, and its answer's proof is the session answer header.
       if (sessionHandler !== null) return await serveSession(sessionHandler, res, rawBody, body);
-      if (commandRoute) return await delegated.serve(res, rawBody, body);
+      if (commandRoute) return await delegated.serve(res, rawBody, body, explicitResumeScope);
       return await runRoute(res, { path: req.url, method: req.method, header: req.headers[DACS_SELLER_HTTP_HEADER], rawBody, body, resumeHeader, onOpened: () => {} });
     } catch (error) {
       // A request refused before its route ran was never opened: its refusal goes out unsigned, and closes the connection while the

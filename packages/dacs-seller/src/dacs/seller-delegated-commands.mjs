@@ -54,8 +54,10 @@ function writableAnswer(result, freshPass) {
  * status, headers, text)` writes an answer and `refuseUnsigned(res, error)` writes a refusal. `command` is null (every command is
  * refused) or `command(ctx)`, resolving with `{ status, text, derivedHeader, peerHeader }` and, on a replayed answer that carries the
  * Agreement co-signature, `answerPass`. `handlers` maps delegated Base paths to `handler(ctx) -> { status, text }`. Returns a frozen
- * `{ admitDelegatedBasePath({ path, dispatch }), serve(res, rawBody, body) }`: the first refuses a Base path unless `dispatch` is
- * the spent grant of that path, and the second answers one admitted command. Throws a TypeError for a malformed `delegatedCommands`.
+ * `{ admitDelegatedBasePath({ path, dispatch }), serve(res, rawBody, body, explicitResumeScope) }`: the first refuses a Base path
+ * unless `dispatch` is the spent grant of that path, and the second answers one admitted command, whose frozen context is
+ * `{ rawBody, body, wire, agent, dispatchSellerCommand, signCommandAnswer, explicitResumeScope }` (the request's decoded scope
+ * pointer, or null). Throws a TypeError for a malformed `delegatedCommands`.
  */
 export function createDelegatedCommands({ delegatedCommands, wire, agent, auth, runBaseRoute, assertAnswerable, write, refuseUnsigned }) {
   const { command, handlers: given } = exactKeys(delegatedCommands, ['command', 'handlers']) ? delegatedCommands : {};
@@ -159,14 +161,14 @@ export function createDelegatedCommands({ delegatedCommands, wire, agent, auth, 
   };
 
   // Answers one admitted command. An answer that fails the mount's checks is withheld: the connection closes with nothing written.
-  const serve = async (res, rawBody, body) => {
+  const serve = async (res, rawBody, body, explicitResumeScope) => {
     const state = { dispatched: false, openedRequest: null, freshPass: null };
     let result;
     try {
       if (command === null) identityRequired();
       result = await command(Object.freeze({ rawBody, body, wire, agent,
         dispatchSellerCommand: (input) => dispatchSellerCommand(state, body.requestId, input),
-        signCommandAnswer: (input) => signCommandAnswer(state, input) }));
+        signCommandAnswer: (input) => signCommandAnswer(state, input), explicitResumeScope }));
     } catch (error) {
       return await refuseUnsigned(res, error?.code === 'session_scope_refused' ? new SellerTransportError(error.code, 403) : error);
     }

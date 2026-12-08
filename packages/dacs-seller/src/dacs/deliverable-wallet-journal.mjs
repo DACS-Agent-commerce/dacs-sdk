@@ -16,7 +16,7 @@
 // answers is checked as that journal checks one, and its metadata must carry
 // exactly that deliveryBinding.
 // Returns { submitAuthorized, resume, readSignedProjection, readWithheldCreateScope,
-// requireWithheldCreateScope, clearHeldWrite, journalId, close }.
+// requireWithheldCreateScope, withheldMarkerOf, clearHeldWrite, journalId, close }.
 // Both wallet operations take (input, authorize) and are guarded: input names
 // the journal the seller recorded for the order before anything could be signed
 // (expectedJournalId; another is wallet_journal_changed), and authorize() must
@@ -38,6 +38,8 @@
 //    resume scope { operationId, lane, hash } of a delegated CREATE that never
 //    reached a broadcast, or null, and requireWithheldCreateScope({ ..., scope })
 //    refuses any other scope (session_scope_refused, as for another journal or job);
+//  - withheldMarkerOf({ logicalAddress, jobId }) reads synchronously, writing nothing,
+//    'withheld' while that CREATE's send stopped before its broadcast was invoked, else null;
 //  - clearHeldWrite({ logicalAddress, txHash }) is the operator's step for a kept
 //    CREATE held above the per-write ceiling, as the payment-evidence journal's.
 // input is { logicalAddress, report, writer, jobId, receiptContentHash,
@@ -117,7 +119,7 @@ export function createDeliverableWalletJournal(options) {
   const submitAuthorized = async (input, authorize) => ({ status: 'accepted', reconciliationId: (await guarded(input, authorize, false)).txHash });
   const resume = async (input, authorize) => guarded(input, authorize, true);
   const journal = Object.freeze({ submitAuthorized, resume, readSignedProjection: core.readSignedProjection, readWithheldCreateScope: core.readWithheldCreateScope,
-    requireWithheldCreateScope: core.requireWithheldCreateScope, clearHeldWrite: core.clearHeldWrite, journalId: core.journalId, close: core.close });
+    requireWithheldCreateScope: core.requireWithheldCreateScope, withheldMarkerOf: core.withheldMarkerOf, clearHeldWrite: core.clearHeldWrite, journalId: core.journalId, close: core.close });
   journals.set(submitAuthorized, journal);
   journals.set(resume, journal);
   return journal;

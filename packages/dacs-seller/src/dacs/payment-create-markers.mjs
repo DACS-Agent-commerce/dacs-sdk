@@ -39,7 +39,7 @@ export function assertMarkerBound(mode, jobId) {
 
 /**
  * The markers of the journal open on `db`, whose CREATE rows are in `table` and whose id is `journalId`. Returns
- * `{ keepPrepared, markedSend, sendDecision, readWithheldCreateScope, requireWithheldCreateScope }` (each described below).
+ * `{ keepPrepared, markedSend, sendDecision, readWithheldCreateScope, requireWithheldCreateScope, withheldMarkerOf }` (each described below).
  */
 export function createPaymentCreateMarkers({ db, table, journalId }) {
   // The marker of a delegated CREATE kept at `logicalAddress`, or null; unreadable bytes are refused as a storage failure.
@@ -95,5 +95,13 @@ export function createPaymentCreateMarkers({ db, table, journalId }) {
   async function requireWithheldCreateScope({ scope, ...where }) {
     if (!sameScope(await readWithheldCreateScope(where), scope ?? null)) throw paymentScopeRefused();
   }
-  return Object.freeze({ keepPrepared, markedSend, sendDecision, readWithheldCreateScope, requireWithheldCreateScope });
+  // Read only and synchronous: 'withheld' when the live CREATE at `logicalAddress` is `jobId`'s and its send stopped before the
+  // broadcast was invoked, else null. Unreadable marker bytes are refused as a storage failure.
+  function withheldMarkerOf({ logicalAddress, jobId }) {
+    const marker = readMarker(logicalAddress);
+    if (marker?.disposition !== 'withheld' || marker.jobId !== jobId) return null;
+    const live = db.prepare(`SELECT tx_hash FROM ${table} WHERE logical_address = ? AND superseded_at IS NULL`).get(logicalAddress);
+    return live?.tx_hash === marker.hash ? 'withheld' : null;
+  }
+  return Object.freeze({ keepPrepared, markedSend, sendDecision, readWithheldCreateScope, requireWithheldCreateScope, withheldMarkerOf });
 }
