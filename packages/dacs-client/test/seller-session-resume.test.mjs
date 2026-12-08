@@ -27,6 +27,8 @@ const SUSPENDED_MODE = Object.freeze({ answerClass: 'suspended', cause: 'explici
 const SUSPENDED_FINISH_REFUSED = 'the suspended finish needs the signed explicit_resume_required payment answer';
 // The seller's expiry of a command it derives the request of, from its own clock.
 const COMMAND_LIFETIME_MS = 30_000;
+// A resume's deadline: the command's lifetime and five seconds, so a seller still waiting on its send approval answers on the call.
+const RESUME_DEADLINE_MS = 35_000;
 const HEADER_MAX = 4096;
 
 const scopeText = (scope) => Buffer.from(canonicalize(scope), 'utf8').toString('base64url');
@@ -52,14 +54,19 @@ async function agreedPurchase(w) {
 
 /**
  * A paid purchase whose first payment command the seller withheld: the buyer approves and pays, the first send approval is refused,
- * and the reported transfer sends the payment command. Returns `{ p, requestId, entry, reported }`: the payment command's ID, its
- * handoff entry and what the public report call resolved.
+ * and the reported transfer sends the payment command. It waits for the host's own answer to that command, which a loaded machine
+ * may give after the buyer's call ended. Returns `{ p, requestId, entry, reported }`: the payment command's ID, its handoff entry and
+ * what the public report call resolved.
  */
 async function withheldPurchase(w) {
   const p = await agreedPurchase(w);
   await w.handOff(p);
   w.approval.script.push('refuse');
+  let answered;
+  const hostAnswered = new Promise((resolve) => { answered = resolve; });
+  w.changeNext(PAYMENTS, (answer) => { answered(); return answer; });
   const reported = await p.call('reportWalletResult', { txHash: w.buyerPays(p) });
+  await hostAnswered;
   const [[requestId, entry]] = routeEntries(w.stored(p.id).state.protocol, PAYMENTS);
   return { p, requestId, entry, reported };
 }
@@ -135,8 +142,8 @@ test('a command resume carries one canonical scope without changing its stored b
     const capabilities = (built) => ({ ...built, nativePaymentEvidence: createNativePaymentEvidenceConsumer({ rpcUrl: 'http://127.0.0.1:1',
       anchorEvidence: built.nativePaymentEvidence.anchorEvidence, fetchImpl: unreachable }) });
     const w = await delegatedBuyerWorld(t, { paid: true, sendControl: { capabilities } }), { requestId } = await withheldPurchase(w);
-    const [relayed] = w.relayed(PAYMENTS);
-    assert.notEqual(relayed.answer.status === 503 && answerOf(relayed.answer)?.cause, 'explicit_resume_required');
+    const [{ answer }] = w.relayed(PAYMENTS), cause = answer.status === 503 ? answerOf(answer)?.cause : undefined;
+    assert.notEqual(cause, 'explicit_resume_required', 'the seller did not withhold');
     assert.notEqual(w.sellerCommandRows().find((r) => r.requestId === requestId)?.state, 'suspended');
     assert.equal(w.approval.prepared.length, 0, 'no Deliverable reached its send approval');
   });
@@ -156,7 +163,7 @@ test('a command resume carries one canonical scope without changing its stored b
     assert.notEqual(body.requestId, requestId);
     assert.equal(canonicalize(body.body), canonicalize(savedCommandBody(entry).body), 'the inner payment body is the suspended one');
     const sentAt = w.now(), applied = deliverablesOn(w).length, prepared = w.approval.prepared.length;
-    const resumed = await client.command({ body, expected, explicitResumeScope: scope });
+    const resumed = await client.command({ body, expected, timeoutMs: RESUME_DEADLINE_MS, explicitResumeScope: scope });
     assert.equal(resumed.status, 200, Buffer.from(resumed.bodyBytes).toString('utf8'));
     assert.equal(resumed.replayed, false);
     assert.deepEqual([resumed.request.requestId, resumed.request.expiresAt], [body.requestId, sentAt + COMMAND_LIFETIME_MS], 'the seller derived the new command\'s expiry');
@@ -176,7 +183,7 @@ test('a command resume carries one canonical scope without changing its stored b
     const sends = w.sent(COMMANDS).length, again = await client.command({ body, expected, explicitResumeScope: scope });
     assert.deepEqual([again.replayed, again.status, Buffer.from(again.bodyBytes).equals(Buffer.from(resumed.bodyBytes))], [true, 200, true]);
     assert.equal(w.sent(COMMANDS).length, sends);
-    assert.deepEqual(deliverablesOn(w).length, applied + 1);
+    assert.equal(deliverablesOn(w).length, applied + 1);
   });
 
   await t.test('a malformed scope or a scope on another route is refused before anything is reserved or sent', async (t) => {
@@ -264,7 +271,7 @@ test('a command resume carries one canonical scope without changing its stored b
     assert.throws(() => read.finish(SUSPENDED_MODE), typeRefusal);
     assert.equal(recordOf('TEST-state-read').lastClass, SELLER_ANSWER_CLASS.UNKNOWN);
     // The paid answer of the resume.
-    const resumed = await client.command({ ...paymentCommand(w, p, 'TEST-resume-paid', payload), explicitResumeScope: await w.withheldScope(p.jobId) });
+    const resumed = await client.command({ ...paymentCommand(w, p, 'TEST-resume-paid', payload), timeoutMs: RESUME_DEADLINE_MS, explicitResumeScope: await w.withheldScope(p.jobId) });
     assert.equal(resumed.status, 200);
     assert.throws(() => resumed.finish(SUSPENDED_MODE), typeRefusal);
     assert.equal(recordOf('TEST-resume-paid').lastClass, SELLER_ANSWER_CLASS.UNKNOWN);

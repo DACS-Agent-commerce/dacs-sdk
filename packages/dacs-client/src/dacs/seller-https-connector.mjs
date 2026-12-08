@@ -21,11 +21,9 @@ const MIN_STATUS = 200;
 const MAX_STATUS = 599;
 const USER_AGENT = 'dacs-seller-https/v1';
 const ALLOWED_REQUEST_HEADERS = new Set(['accept', 'content-type', 'x-dacs-seller-peer', 'x-dacs-seller-resume']);
-/**
- * The header a delegated buyer's payment command carries to name the withheld seller CREATE it resumes. The connector sends it on
- * the session commands path only, at most the seller's header limit long.
- */
-export const EXPLICIT_RESUME_SCOPE_HEADER = 'x-dacs-explicit-resume-scope';
+// The header a delegated buyer's payment command carries to name the withheld seller CREATE it resumes: sent on the session
+// commands path only, at most the seller's header limit long.
+const EXPLICIT_RESUME_SCOPE_HEADER = 'x-dacs-explicit-resume-scope';
 // Before `transmit` nothing has been written, so a failure there proves nothing was sent.
 const PHASES_BEFORE_TRANSMIT = new Set(['resolve', 'admit', 'connect', 'tls', 'prepare']);
 const DEFAULT_DEPENDENCIES = Object.freeze({ resolveHost: resolveDacsPublicHostV1, request: https.request });

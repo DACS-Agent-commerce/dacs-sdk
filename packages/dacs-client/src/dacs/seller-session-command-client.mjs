@@ -8,7 +8,6 @@ import { DACS_SELLER_HTTP_HEADER, DACS_SELLER_HTTP_LIMITS, DACS_SELLER_HTTP_PATH
 import { OperationError } from '../client-errors.mjs';
 import { isRecord } from './chain.mjs';
 import { EXPLICIT_RESUME_REQUIRED, SELLER_REQUEST_POLICY } from './seller-http.mjs';
-import { EXPLICIT_RESUME_SCOPE_HEADER } from './seller-https-connector.mjs';
 import { SELLER_ANSWER_CLASS } from './seller-response-class.mjs';
 import { verifySessionAnswer } from './session-answer-proof.mjs';
 
@@ -16,6 +15,8 @@ import { verifySessionAnswer } from './session-answer-proof.mjs';
 const DERIVED_REQUEST_HEADER_MAX_BYTES = 8192;
 const DERIVED_REQUEST_HEADER = 'x-dacs-derived-request';
 const SESSION_ANSWER_HEADER = 'x-dacs-session-answer';
+// The pointer a payment command carries to name the withheld seller CREATE it resumes; the connector admits it on this path only.
+const EXPLICIT_RESUME_SCOPE_HEADER = 'x-dacs-explicit-resume-scope';
 /** The most response header bytes read from the seller, as for the signed routes. */
 const RESPONSE_HEADER_MAX_BYTES = 16384;
 /** The range of a per-call command deadline, in milliseconds: the buyer's seller timeout range. */
