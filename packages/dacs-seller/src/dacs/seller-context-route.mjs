@@ -88,7 +88,8 @@ async function admittedUnlessStopped(admission, stopped) {
   }
 }
 
-function bundleAuthentic(bundle) {
+/** True when `bundle` is a one-claim identity bundle whose presenter signed its presentation with a canonical Ed25519 signature. */
+export function bundleAuthentic(bundle) {
   try {
     if (!isIdentityBundle(bundle) || bundle.claims.length !== 1 || bundle.claims[0].ref !== bundle.presentedBy) return false;
     const proof = bundle.presentation?.kind === 'per-claim' && bundle.presentation.signatures.find((entry) => entry.ref === bundle.presentedBy);
@@ -104,7 +105,7 @@ const VET_FAILURE_CLASSES = ['counterparty', 'permanent'];
  * A context scope against the host's own values (`seller`, Listing `pin`, purchase `support` and the `now` clock). With a `bundleHash`
  * the scope must also carry it: the challenge scope has none. Returns the refusal code, or null when the scope is admissible.
  */
-function scopeTermsProblem(scope, bundleHash, { seller, pin, support, now }) {
+export function scopeTermsProblem(scope, bundleHash, { seller, pin, support, now }) {
   let wallet = null;
   try { wallet = addressForClaim(scope.buyer); } catch { /* refused below */ }
   if (scope.source !== AGREEMENT_CONTEXT_SOURCE || scope.wallet !== wallet || scope.seller !== seller || !same(scope.listingPin, pin)

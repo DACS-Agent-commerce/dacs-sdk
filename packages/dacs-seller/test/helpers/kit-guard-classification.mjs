@@ -123,10 +123,13 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
   'src/dacs/seller-delegated-capabilities.mjs': { effect: {}, pure: ['sellerCapabilityStore'] },
   // A session answer is signed only by the read-only role of the wire its caller passes in.
   'src/dacs/seller-session-answer.mjs': { effect: {}, pure: ['completeSessionAnswer', 'signSessionAnswer'] },
+  // The session routes write only the session store's rows and sign only through completeSessionAnswer's read-only role.
+  'src/dacs/seller-delegated-sessions.mjs': { effect: {}, pure: ['createDelegatedSessionRoutes'] },
   'src/dacs/seller-context-attempt.mjs': { effect: {  }, pure: ['createContextAttempt'] },
   'src/dacs/seller-context-continuation.mjs': { effect: {  }, pure: ['createAcceptedContinuation', 'createContextOutcomeRevalidation', 'createContinuationCheck'] },
   'src/dacs/seller-context-recovery.mjs': { effect: {  }, pure: ['resumeContext'] },
-  'src/dacs/seller-context-route.mjs': { effect: {  }, pure: ['completedContextOutcome', 'contextOperationView', 'createSellerContextRecords', 'createSellerContextRoute', 'createWireSellerContextRoute'] },
+  'src/dacs/seller-context-route.mjs': { effect: {  }, pure: ['bundleAuthentic', 'completedContextOutcome', 'contextOperationView', 'createSellerContextRecords', 'createSellerContextRoute',
+    'createWireSellerContextRoute', 'scopeTermsProblem'] },
   'src/dacs/seller-durable-state.mjs': { effect: { createSellerDurableState: ['signOnce', 'anchor'] }, pure: ['SellerRecoveryError'] },
   'src/dacs/seller-effect-routes.mjs': { effect: {  }, pure: ['createSellerEffectRoutes'] },
   'src/dacs/seller-http.mjs': { effect: { createSellerHttpHandler: ['createSellerHttpHandler'], createSellerAgentClient: ['createSellerAgentClient'] }, pure: ['SellerRefusedError', 'SellerTlsUnusableError', 'SellerUnavailableError', 'createCompletedOutcomeReader', 'createOrdinaryCompletionPort', 'endWireAttempt', 'loopbackSocket', 'refusalMessage', 'sellerFailureAttempt', 'sellerFailureCause'] },
@@ -336,6 +339,8 @@ export const RETURNED_CLASSIFICATION = Object.freeze({
   // The session store writes only its own rows; the challenge ledger's guarded issue runs its bootstrap callback.
   'src/dacs/seller-delegated-keys.mjs#sellerSessionStore': { role: [], effect: {}, pure: ['bootstrapAnswerOnIssue', 'completeAnswerRow', 'consumeChallengeUse',
     'delegatedDigest', 'delegationDigest', 'readAnswerRow', 'readFrozenBegin', 'reservePreCapability', 'stageBeginAnswer', 'stageRefusalAnswer'] },
+  // The begin route signs its staged answer only through the read-only role (completeSessionAnswer).
+  'src/dacs/seller-delegated-sessions.mjs#createDelegatedSessionRoutes': { role: ['handlers./dacs/v1/sessions/begin'], effect: {}, pure: [] },
   // The capability store writes only its own rows and the session generation; it signs nothing.
   'src/dacs/seller-delegated-capabilities.mjs#sellerCapabilityStore': { role: [], effect: {}, pure: ['bindDelegatedAgreement', 'mintCapability', 'readBootstrapDelegation',
     'readIdentityPresentation', 'requireDelegatedCapability'] },

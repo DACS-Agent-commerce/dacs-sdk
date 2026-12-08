@@ -99,7 +99,8 @@ import { completedContextOutcome, contextOperationView, createSellerContextRecor
 import { SELLER_HTTP_MAX_CONCURRENT, createOrdinaryCompletionPort, createSellerHttpHandler } from './dacs/seller-http.mjs';
 import { createPurchaseCapacity } from './dacs/seller-purchase-capacity.mjs';
 import { createLiveAttemptGate, createReservationCoordinator } from './dacs/seller-reservation-accounting.mjs';
-import { copyDelegatedKey, openDelegatedCustody } from './dacs/seller-delegated-keys.mjs';
+import { copyDelegatedKey, openDelegatedCustody, sellerSessionStore } from './dacs/seller-delegated-keys.mjs';
+import { createDelegatedSessionRoutes } from './dacs/seller-delegated-sessions.mjs';
 import { SellerTransportError, createSellerTransportStore, pinValid, sellerStoreInternals } from './dacs/seller-transport-auth.mjs';
 import { createWireContext } from './dacs/seller-wire-requests.mjs';
 import { operatorBuyerAccessConfig } from './devnet-demo/buyer-access.mjs';
@@ -177,6 +178,13 @@ function admissionBuyerReader({ admissionRecord, sellerClaim, sellerListingPin }
       throw error;
     }
   };
+}
+
+// The session store registers its tables under the host lease, which a host started under KILL or a stop request does not hold, so
+// the one store over the custody's handle is made by the first request that reaches it (a stopped host refuses before that).
+function deferredSessionStore(internals) {
+  let store = null;
+  return new Proxy(Object.freeze({}), { get: (_, member) => (store ??= sellerSessionStore(internals))[member] });
 }
 
 // The startup pass over the delegated session keys, before the host listens. Under KILL or a stop request it writes nothing and
@@ -332,6 +340,9 @@ function admitListener(listener, listing) {
 // `seller_session_key_invalid` before the lock. The host copies the key before it takes the lock, keeps the keys sealed under that
 // copy in its transport store, and reports every key once at startup and after each periodic sweep. It zero-fills the copy as
 // soon as a start fails, and on close after the store closed and before the lock is released.
+// With `delegatedSessions` the host also serves `POST /dacs/v1/sessions/begin` (seller-delegated-sessions.mjs): a buyer that proves
+// control of its wallet gets one session claim in an answer signed with the seller key's read-only role. Without it that path is
+// not found.
 // `url` is the local listener's address (http in proxy mode, https in tls mode) and
 // `publicOrigin` the origin the Listing advertises.
 // It takes two options, `{ dataDirectory, buildCapabilities }`, and four optional ones: an AbortSignal `signal` with
@@ -643,6 +654,9 @@ export async function startSellerHost(options) {
       encryptionKey: delegatedKey?.bytes, seller: sellerClaim, listingPin: sellerListingPin };
     const custody = delegatedKey === null ? null : openDelegatedCustody(custodyOptions);
     if (custody !== null) sweepDelegatedKeysAtStartup(custody.sessions, isStopped);
+    // The begin route is mounted only with delegated custody, over the one session store made from the custody's handle.
+    const sessionRoutes = custody === null ? null : createDelegatedSessionRoutes({ listing, wire, store: deferredSessionStore(custody.internals), internals: custody.internals,
+      sessions: custody.sessions, hostLease: custody.hostLease, publicEndpoint: listing.seller.publicEndpoint, now });
     // The caller's last step before anything is served, such as delivering the operator's queued abort requests.
     if (beforeListen !== undefined) {
       await startup.step('beforeListen', beforeListen({ requestAdmissionCompensation: createOperatorAbort(admission), register: lease.register }));
@@ -658,7 +672,7 @@ export async function startSellerHost(options) {
     await startup.step('directory-sync', DURABLE_SYNC.directory(dataDirectory));
     // The commit answer's signed CREATE comes only from the seller's own anchor journal, never from the caller.
     const publicSignedCreates = publishSignedCreates ? publicSignedCreatesFor(artifact.anchor) : null;
-    const handler = createSellerHttpHandler(agent, { wire, context, listener: { mode: listenerPolicy.mode, expectedHost: listenerPolicy.expectedHost }, publicSignedCreates, now, explicitResume,
+    const handler = createSellerHttpHandler(agent, { wire, context, listener: { mode: listenerPolicy.mode, expectedHost: listenerPolicy.expectedHost }, publicSignedCreates, now, explicitResume, sessionRoutes,
       publicRoutes: createPublicRoutes({ readiness, discovery, listingPin: agent.listingPin }) });
     // close()'s serving window, while it is open: called each time dispatched work settles or an owed response is handed off.
     let windowIdle = null;
