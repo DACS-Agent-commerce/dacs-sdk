@@ -96,7 +96,11 @@ export async function acquireSellerStateLock(directory, options) {
 
 const writeStdout = process.stdout.write.bind(process.stdout);
 process.stdout.write = (chunk, ...rest) => {
-  step('before', 'response', 'stdout');
+  try { step('before', 'response', 'stdout'); } catch (error) {
+    // A stream does not throw from write: it reports a failed write to the callback and then as an 'error' event.
+    process.nextTick(() => { rest.find((argument) => typeof argument === 'function')?.(error); process.stdout.emit('error', error); });
+    return false;
+  }
   return writeStdout(chunk, ...rest);
 };
 
