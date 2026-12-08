@@ -149,6 +149,27 @@ const DELEGATED_KEY_TABLES = `CREATE TABLE IF NOT EXISTS seller_delegated_keys (
 // an hour (operator-approval.mjs SELLER_POLICY_DEFAULTS) at two Vet CREATEs a start. They count the durable admission records, so only
 // accepted new starts count, also after a restart.
 const SELLER_CONTEXT_START_LIMITS = Object.freeze({ maxStartsPerHour: 12, maxStartsPerBuyerPerHour: 5 });
+/** The store's default window for a buyer's nonces, in milliseconds. */
+export const DEFAULT_NONCE_WINDOW_MS = 60_000;
+// An accounting row stops counting once its request has expired (a request admitted at `at` is expired by
+// `at` plus one transport lifetime, and the wire journal refuses its nonce key again). It is kept while it is `reserving`
+// (a crash left it) and, while its job is not retired, while it is the first settled row of its job and route, the witness of
+// that route's one effect (`terminalStartWithin`). Once the job is retired every expired row except
+// a `reserving` one stops counting, witnesses included; the rows stay in the table and keep answering that read.
+// The one parameter is the cutoff time.
+const RETIRABLE_RESERVATION = `at <= ? AND state <> 'reserving' AND (state = 'refused'
+  OR EXISTS (SELECT 1 FROM kit_slot_retirements r WHERE r.job = kit_reservations.jobId AND r.job_retired = 1)
+  OR EXISTS (SELECT 1 FROM kit_reservations w
+  WHERE w.jobId = kit_reservations.jobId AND w.route = kit_reservations.route AND w.state IN ('new', 'recover', 'completed') AND w.key < kit_reservations.key))`;
+
+/**
+ * The accounting rows that still count at `nowMs`, for a store whose nonce window is `nonceWindowMs`: frozen `{ where, cutoff }`, an
+ * SQL condition over `kit_reservations` (unaliased) with one `?` and the value to bind to it, `nowMs` less the longer of one transport
+ * lifetime and the nonce window. The purchase capacity's `used` is the count of these rows. Never throws.
+ */
+export function retainedReservationRead({ nonceWindowMs, nowMs }) {
+  return Object.freeze({ where: `NOT (${RETIRABLE_RESERVATION})`, cutoff: nowMs - Math.max(MAX_TRANSPORT_LIFETIME_MS, nonceWindowMs) });
+}
 /**
  * Opens the private transport journal and the one challenge ledger on its SQLite handle.
  * `generation` names this process (drawn after the seller state lock), `ready` and `stopped` are
@@ -165,7 +186,7 @@ const SELLER_CONTEXT_START_LIMITS = Object.freeze({ maxStartsPerHour: 12, maxSta
  */
 export function createSellerTransportStore({ path, maxRecords = 10000, maxJobs = maxRecords, maxChallenges = maxRecords, maxContextRecords = maxRecords, contextSessionState: readSessionState = () => null,
   contextStartLimits = SELLER_CONTEXT_START_LIMITS, generation = randomBytes(16).toString('hex'), ready = () => true, stopped = () => false,
-  maxNoncesPerBuyerPerWindow = 120, nonceWindowMs = 60000, now = () => Date.now(), contextRecords, wireOperationView = () => null, retainsUnfinishedWork = () => true, delegatedKeys = false }) {
+  maxNoncesPerBuyerPerWindow = 120, nonceWindowMs = DEFAULT_NONCE_WINDOW_MS, now = () => Date.now(), contextRecords, wireOperationView = () => null, retainsUnfinishedWork = () => true, delegatedKeys = false }) {
   if (typeof path !== 'string' || !isAbsolute(path) || !uint(maxRecords) || maxRecords === 0) throw new Error('a persistent absolute path and positive store capacity are required');
   if (!uint(maxJobs) || maxJobs === 0) throw new Error('positive job capacity required');
   if (!uint(maxChallenges) || maxChallenges === 0 || typeof readSessionState !== 'function') throw new Error('positive challenge capacity and seller session-state reader required');
@@ -321,17 +342,6 @@ export function createSellerTransportStore({ path, maxRecords = 10000, maxJobs =
       ON CONFLICT(job) DO UPDATE SET agreement_hash = COALESCE(kit_job_owners.agreement_hash, excluded.agreement_hash)`,
     p.jobId, p.buyer, p.seller, canonicalize(p.listingPin), p.path === CONTEXT ? null : p.agreementHash);
   }
-  // An accounting row stops counting once its request has expired (a request admitted at `at` is expired by
-  // `at` plus one transport lifetime, and the wire journal refuses its nonce key again). It is kept while it is `reserving`
-  // (a crash left it) and, while its job is not retired, while it is the first settled row of its job and route, the witness of
-  // that route's one effect (`terminalStartWithin`). Once the job is retired every expired row except
-  // a `reserving` one stops counting, witnesses included; the rows stay in the table and keep answering that read.
-  // The one parameter is the cutoff time.
-  const reservationRetentionMs = Math.max(MAX_TRANSPORT_LIFETIME_MS, nonceWindowMs);
-  const RETIRABLE_RESERVATION = `at <= ? AND state <> 'reserving' AND (state = 'refused'
-    OR EXISTS (SELECT 1 FROM kit_slot_retirements r WHERE r.job = kit_reservations.jobId AND r.job_retired = 1)
-    OR EXISTS (SELECT 1 FROM kit_reservations w
-    WHERE w.jobId = kit_reservations.jobId AND w.route = kit_reservations.route AND w.state IN ('new', 'recover', 'completed') AND w.key < kit_reservations.key))`;
   const admissions = () => Boolean(get("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'peer_context_admissions'"));
   if (admissions()) db.exec(CONTEXT_EFFECT_INDEX);
   // RESERVATION_LEDGER's sources in this store: the context admission table exists only once a first admission commits.
@@ -353,7 +363,10 @@ export function createSellerTransportStore({ path, maxRecords = 10000, maxJobs =
     return ![undefined, null, 'none'].includes(view?.state) && view.binding === wireOperationBinding(p);
   };
   // The accounting rows that still count at `time`; the purchase capacity's `used` is this count too.
-  const retainedReservationCount = (time) => get(`SELECT COUNT(*) AS n FROM kit_reservations WHERE NOT (${RETIRABLE_RESERVATION})`, time - reservationRetentionMs).n;
+  const retainedReservationCount = (time) => {
+    const { where, cutoff } = retainedReservationRead({ nonceWindowMs, nowMs: time });
+    return get(`SELECT COUNT(*) AS n FROM kit_reservations WHERE ${where}`, cutoff).n;
+  };
   // Every read runs in the caller's transaction.
   const reservationLedger = Object.freeze({
     recordCountWithin: (time) => retainedReservationCount(time),

@@ -82,6 +82,7 @@ import { DemosClaimFormatError, addressForClaim } from './dacs/demos-claims.mjs'
 import { createExplicitResume } from './dacs/explicit-resume.mjs';
 import { createHostOwnership, hostStartUnsettled } from './dacs/host-ownership.mjs';
 import { openSellerStages } from './dacs/host-stages.mjs';
+import { JOURNAL_ACCOUNTING_FILE } from './dacs/journal-accounting-file.mjs';
 import { admitCapabilityNames, admitFinalizedCapabilities, admitStartOptions, connectionIdentityObserver, productionPaymentPairOptionError } from './dacs/host-start-options.mjs';
 import { assertKitDataFormat } from './dacs/kit-data-format.mjs';
 import { PASSIVE_RETAINED_READ, isDeadRefusedCreate, isProvenUnsignedAbsence } from './dacs/native-dem-delivery-consumer.mjs';
@@ -126,8 +127,6 @@ const KIT_JOURNAL_LEASE_MS = 300000;
 const DEFAULT_MAX_RECORDS = 10000;
 const JOURNAL_DIRECTORY = 'wire-journal';
 const TRANSPORT_STORE_FILE = join('transport', 'transport.sqlite');
-// The journal's nonce-key (`k-`) and operation (`o-`) files: reservations a fresh kit store knows nothing of.
-const JOURNAL_ACCOUNTING_FILE = /^[ko]-/;
 const LOOPBACK = new Set(['127.0.0.1', '::1']);
 // Deadlines for reading a request; the handler bounds the body itself.
 const TIMEOUTS = Object.freeze({ headersTimeout: 10000, requestTimeout: 15000, keepAliveTimeout: 5000 });
