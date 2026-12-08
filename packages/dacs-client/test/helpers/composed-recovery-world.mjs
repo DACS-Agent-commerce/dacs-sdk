@@ -695,7 +695,7 @@ function cutCoordinator(hooks, coordinator) {
     const reserve = input.checked.reserve;
     const checked = { ...input.checked, async reserve(...args) {
       if (kind === 'accounting') throw new Error('TEST cut before the journal reserve');
-      const effect = await reserve(...args);
+      await reserve(...args);
       hooks.cutOperations.push(input.operationId);
       throw new Error('TEST cut after the journal reserve');
     } };

@@ -350,7 +350,8 @@ for (const commitOnSignature of MODES) {
     await world.restartSeller({ context: {} });
 
     // The first admitted state read precedes the first proposals POST and answers no proposal and no contribution.
-    let handled = world.stateHandlerCalls.length, mark = world.requests.length;
+    const handled = world.stateHandlerCalls.length;
+    let mark = world.requests.length;
     world.lose(PATHS.proposals, { times: 1 });
     await submit(world, a);
     const first = since(world, mark), paths = first.map((request) => request.path);
@@ -366,7 +367,7 @@ for (const commitOnSignature of MODES) {
 
     // After both restarts the stored proposal is sent again before the coordinator's state reads.
     await restartBoth(world);
-    handled = world.stateHandlerCalls.length; mark = world.requests.length;
+    mark = world.requests.length;
     await recheck(world, a);
     const proposals = world.sent(PATHS.proposals);
     assert.equal(proposals.at(-1).body, proposals[0].body, 'the replay carries the stored bytes');
