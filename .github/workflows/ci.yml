@@ -19,14 +19,20 @@ permissions:
 # run is longer than the gap between merges, and cancelling the running run would leave no finished run at all.
 # GitHub keeps at most one pending run in the group; a run admitted later replaces it (shown as cancelled). Runs are
 # usually admitted in push order, so the pending run is usually the newest head, but GitHub does not promise that
-# order. Every other event gets its own group (run_id), so pull request, merge queue and main runs are never cancelled
-# or replaced.
-# A re-run joins the same group and also replaces the pending run. A re-run of a run created before this setting may
-# keep that run's old workflow file, including cancel-in-progress: true. Re-run only the newest head; if its run
-# shows cancelled, re-run it to get the base signal back.
+# order.
+# Pull request runs share one group per pull request, and the run admitted to the group last cancels the one already
+# there, running or pending: only the newest head of a pull request can merge, and a superseded run would otherwise
+# hold runners that the newest runs wait for. Runs are usually admitted in push order, so the run left is usually the
+# newest head's, but GitHub does not promise that order. A cancelled pull request run still runs its build-test
+# (node N) result jobs (if: always()), and they finish as failed by design; the next run of the group starts after
+# they finish. Merge queue, main and manual runs get their own group (run_id), so they are never cancelled or
+# replaced.
+# A re-run joins its run's group. Re-running an older pull request run therefore cancels the newest run of that pull
+# request, and a re-run of a phase0-completion push run replaces the pending run. Re-run only the newest head; if its
+# run shows cancelled, re-run it to get its signal back.
 concurrency:
-  group: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/phase0-completion') && 'ci-phase0-completion-push' || format('ci-{0}', github.run_id) }}
-  cancel-in-progress: false
+  group: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/phase0-completion') && 'ci-phase0-completion-push' || (github.event_name == 'pull_request' && format('ci-pr-{0}', github.event.pull_request.number)) || format('ci-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   build-test-plan:
@@ -36,7 +42,7 @@ jobs:
     outputs:
       matrix: ${{ steps.plan.outputs.matrix }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
       - name: List the shard jobs for this event
         id: plan
@@ -49,7 +55,7 @@ jobs:
 
   build-test:
     # The node 22 leg can run on the project's own one-job runners (label dacs-pool) for our own pull requests only
-    # (one pool job per node 22 shard, plus build-test-main's node 22 job: 12 on a pull request),
+    # (one pool job per node 22 shard, plus build-test-main's node 22 job: 13 on a pull request),
     # when ALL of these hold:
     #   - the repository variable SDK_SELF_HOSTED is 'on';
     #   - the event is pull_request and the head branch is in this repository;
@@ -95,11 +101,11 @@ jobs:
       matrix: ${{ fromJSON(needs.build-test-plan.outputs.matrix) }}
     name: build-test shard (node ${{ matrix.node-version }}, ${{ matrix.part }})
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           fetch-depth: 0
 
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: ${{ matrix.node-version }}
 
@@ -172,11 +178,11 @@ jobs:
         node-version: ["22", "24"]
     name: build-test main (node ${{ matrix.node-version }})
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           fetch-depth: 0
 
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: ${{ matrix.node-version }}
 
@@ -271,7 +277,7 @@ jobs:
       # 22.13.0 for these checks only, and sets up its own Node again after them.
       - name: Use Node 20.19.0 for the buyer refusal check
         if: matrix.node-version == '22'
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: "20.19.0"
 
@@ -313,7 +319,7 @@ jobs:
 
       - name: Use Node 22.13.0 for the buyer refusal check
         if: matrix.node-version == '22'
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: "22.13.0"
 
@@ -326,7 +332,7 @@ jobs:
 
       - name: Use this leg's Node again after the refusal checks
         if: matrix.node-version == '22'
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: ${{ matrix.node-version }}
 
@@ -629,7 +635,7 @@ jobs:
         node-version: ["22", "24"]
     name: build-test (node ${{ matrix.node-version }})
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
       - name: Check this leg's build-test jobs
         env:
@@ -671,9 +677,9 @@ jobs:
           --health-timeout 5s
           --health-retries 12
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: "22.22.2"
 
@@ -694,9 +700,9 @@ jobs:
         rail: [x402, pay-dem]
     name: packed live consumer (${{ matrix.rail }})
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: "22.22.2"
 
@@ -779,8 +785,8 @@ jobs:
       matrix:
         node-version: ["22.22.2", "24"]
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: ${{ matrix.node-version }}
       - run: npm ci --no-audit
