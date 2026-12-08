@@ -36,10 +36,11 @@
     {
       "name": "@kynesyslabs/dacs-seller", "directory": "packages/dacs-seller",
       "preparationBlockers": ["private package is not releasable"],
-      "preparationManifestSha256": "eefa44774f47002bc05a67ac9ba381345b6ff2f91e54fbeadde7f4e3bf8a39c3",
+      "preparationManifestSha256": "07fd832ba1fe18ffae6a360330b478a81c009ab504731ca9d6ca2f850a324dfc",
       "preparationSnapshotBlockers": ["@kynesyslabs/dacs-seller: release identity or publish policy is invalid"],
       "requiredExports": ["."],
       "allow": ["package.json", "README.md", "LICENSE", "bin/**/*.mjs", "src/**/*.mjs", "PROFILE.json", "ADMISSION.md", "SOURCES.md",
+        "templates/Caddyfile", "templates/dacs-seller.service",
         "vectors/testnet-records/deployment-record.json", "vectors/testnet-records/deployment.sha256", "vectors/testnet-records/deployer-public-key.json",
         "vectors/testnet-records/rail-record.json", "vectors/testnet-records/rail.sha256", "vectors/testnet-records/steward-public-key.json"]
     },

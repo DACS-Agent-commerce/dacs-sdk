@@ -46,6 +46,7 @@ const SEPARATELY_PROBED_GUARD_ENTRIES = ['complete', 'terminalSession', 'sellerW
 const GUARD_SITES = {
   'src/host.mjs': ['startSellerHost'],
   'src/cli/listing-publish.mjs': ['runListingPublish'],
+  'src/cli/main.mjs': ['runListingPublish'],
   'src/cli/directory-hint.mjs': ['postDirectoryHint'],
   'src/cli/seller-enrollment-source.mjs': ['createSellerEnrollmentSource'],
   'src/cli/seller-composition.mjs': ['createSellerCapabilityFactory'],

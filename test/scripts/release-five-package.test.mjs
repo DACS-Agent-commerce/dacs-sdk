@@ -401,9 +401,11 @@ function selectingCommands() {
     const files = (command.match(/\S+\.test\.mjs/gu) ?? []).flatMap((argument) => argument.includes("*") ? expandGlob(argument) : [argument]);
     if (files.length > 0) commands.set(`npm run ${name}`, files);
   }
-  // The kit's runner takes no file arguments; its --list output is its selection.
-  const listed = spawnSync(process.execPath, [join(repoRoot, scripts["seller:test"].replace(/^node /u, "")), "--list"], { encoding: "utf8" });
-  commands.set("npm run seller:test", JSON.parse(listed.stdout).map((name) => `packages/dacs-seller/test/${name}`));
+  // The kit's runners take no file arguments; each one's --list output is its selection.
+  for (const [script, directory] of [["seller:test", "packages/dacs-seller/test"], ["seller:templates-test", "packages/dacs-seller/test/templates"]]) {
+    const listed = spawnSync(process.execPath, [join(repoRoot, scripts[script].replace(/^node /u, "")), "--list"], { encoding: "utf8" });
+    commands.set(`npm run ${script}`, JSON.parse(listed.stdout).map((name) => `${directory}/${name}`));
+  }
   commands.set("npm test --workspace @kynesyslabs/dacs-client",
     discoverTests(join(repoRoot, "packages/dacs-client")).map((file) => `packages/dacs-client/${file}`));
   return commands;
