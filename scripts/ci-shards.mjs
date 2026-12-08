@@ -32,7 +32,7 @@ import { listTests } from "./ci-test-names.mjs";
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
 
 export const NODE_LEGS = ["22", "24"];
-export const SHARDS = { seller: 4, client: 4, unit: 2, "kit-client": 1 };
+export const SHARDS = { seller: 5, client: 4, unit: 2, "kit-client": 1 };
 export const DEFAULT_WEIGHT = 30;
 // unit: most root Vitest files take well under a second, so a file with no weight counts as the mean of those that do.
 export const DEFAULT_WEIGHTS = { unit: 0.2 };
@@ -92,8 +92,13 @@ export const WEIGHTS = {
     "cli-backup.test.mjs": 63.9,
     "cli-config-producers.test.mjs": 1.1,
     "cli-config.test.mjs": 1.2,
+    "cli-directory-hint-publication.test.mjs": 10.5,
+    "cli-directory-hint.test.mjs": 0.7,
+    "cli-doctor-running.test.mjs": 1.1,
+    "cli-doctor.test.mjs": 35.5,
     "cli-https-fixture-node.test.mjs": 6.9,
     "cli-init.test.mjs": 4.1,
+    "cli-listing-publish-operator-stop.test.mjs": 39,
     "cli-listing-publish-stages.test.mjs": 11.9,
     "cli-listing-publish.test.mjs": 4.9,
     "cli-main.test.mjs": 1.6,

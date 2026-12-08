@@ -11,6 +11,8 @@ import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { compositeVerificationAddress, finalityCommitmentAddress } from '@kynesyslabs/dacs';
 import { approverCalls, installFactoryStandIns, resolutions, walletSessionCalls } from './helpers/cli-start-factory-stand-ins.mjs';
+import Database from 'better-sqlite3';
+import { PAYMENT_EVIDENCE_JOURNAL, journalOverPass } from './helpers/payment-evidence-test-journals.mjs';
 
 // Registered before the composition module is first imported, as cli-start-factory.test.mjs does.
 installFactoryStandIns();
@@ -37,6 +39,8 @@ const MANUAL = (config) => ({ ...config, sellerApproval: { mode: 'manual' } });
 const PAST_ASK_LIFETIME_MS = 600_001;
 // How long a test lets the host's poll (once a second) run before it checks that a late decision changed nothing.
 const POLL_SETTLE_MS = 1_100;
+// How far a test moves the host's wall clock to pass the wire journal's 300,000 ms attempt lease.
+const WIRE_LEASE_LAPSE_MS = 300_001;
 
 // What one ledger line records: a policy decision, a manual answer, a sign authorization or an attempt's outcome.
 function ledgerStep(line) {
@@ -247,10 +251,20 @@ test('in full manual mode the host approves a job write through the ahead channe
   assert.ok(changedConfirms > 0, `the changed confirmation was given (${refusedChange.asked.length} asks; ${refusedChange.error?.message})`);
   assert.equal(world.signatures.length - signedBeforeChange, refusedChange.asked.length, 'each approved write signed once, never twice');
   assert.equal(jobBroadcasts(changed).length, 0, 'and never broadcast');
+  // The refusal leaves no retained confirmation, no issued intent and no send record for those bytes: the anchor's row for the write
+  // is an unsigned intent with no hash, no signed transaction and no issue time.
+  const artifacts = new Database(join(world.dataDirectory, 'seller-artifacts.sqlite'), { readonly: true });
+  const changedRows = artifacts.prepare('SELECT value FROM records').all().map(({ value }) => JSON.parse(value)).filter((row) => JSON.stringify(row).includes(changed));
+  artifacts.close();
+  assert.ok(changedRows.length > 0, 'the changed write is recorded');
+  for (const row of changedRows) {
+    assert.equal(row.stage, 'unsigned', 'its row is an unsigned intent, never issued');
+    assert.deepEqual(['hash', 'issuedAt', 'signedTransaction', 'confirmation'].filter((key) => key in row), [], 'with no hash, issue time, signed transaction or confirmation');
+  }
   await started.close();
 });
 
-test('an unanswered non-Listing ask that expires ends undecided through OPERATOR_CLOSING, with no rejected evidence line, no user_rejected result and a held attempt released as manual-undecided; the retained artifact stays askable, not denied, and nothing is signed', async (t) => {
+test('an unanswered non-Listing ask that expires ends undecided through OPERATOR_CLOSING, with no rejected evidence line, no user_rejected result and a held attempt released as manual-undecided; a later explicit request re-asks the same retained artifact through the real wallet and anchor, without a reaskDenied override, under a fresh approvalId that a fresh decision approves, and the old decision file neither authorizes nor blocks it', async (t) => {
   const world = await purchaseWorld(t);
   world.manual.watch = false;
   const started = await world.start(), operator = operatorOf(world);
@@ -277,6 +291,20 @@ test('an unanswered non-Listing ask that expires ends undecided through OPERATOR
   assert.deepEqual(operator.ids(), [], 'a late decision opens no ask');
   assert.equal(world.signatures.length - signatures, 0, 'a late decision signs nothing');
   assert.equal(broadcastsAt(world, finalityCommitmentAddress(job.jobId)).length, 0);
+  // A later explicit request asks again, with no override of a denial: the old decision file is still in the decisions directory.
+  const lateFile = join(approvalPaths(world.dataDirectory).decisions, `${first.approvalId}.json`);
+  assert.ok(existsSync(lateFile), 'the old decision file is still there');
+  // The host's wire journal holds the earlier attempt's operation until its lease (300 s) lapses on the host's wall clock.
+  world.wall.offsetMs = WIRE_LEASE_LAPSE_MS;
+  const again = await operator.approvingAll(started.buyer.commit(job.jobId), (summary) => {
+    assert.notEqual(summary.approvalId, first.approvalId, 'the new ask has a fresh approvalId');
+    assert.equal(world.signatures.length - signatures, 0, 'the old decision signed nothing before the fresh answer');
+  });
+  assert.equal(again.error, undefined, JSON.stringify(again.error));
+  assert.equal(again.asked.length, 1, `one fresh ask ${JSON.stringify(again.value)}`);
+  assert.equal(again.value.body.status, 'committed', 'the fresh decision approves the same retained artifact');
+  assert.equal(world.signatures.length - signatures, 1, 'signed once');
+  assert.equal(broadcastsAt(world, finalityCommitmentAddress(job.jobId)).length, 1, 'and sent once');
 });
 
 test('an ahead job ask may wait up to the channel\'s ten-minute monotonic deadline without taking `approvalQueueKey`, a job fence or a connection fence; expiry ends `approval_ask_expired` with no approval or signature; a second job write reaches its own preparation/policy check without waiting behind the first ask (a nonce conflict may refuse promptly); an accepted answer opens a fresh at-most-ten-second pass', async (t) => {
@@ -308,7 +336,7 @@ test('an ahead job ask may wait up to the channel\'s ten-minute monotonic deadli
   assert.equal(world.signatures.length, signedWithFirstOpen, 'the expired ask signed nothing');
 });
 
-test('a payment-evidence ask made ahead of its pass through the kit pass and the real adapter ends undecided when its ahead call is cancelled or its authorization ends: pending is removed and a late decision grants nothing; cancellation before prepare settles returns signer_reservation_uncertain and blocks same-byte retry until restart recovery; settled OPERATOR_CLOSING returns public operator_closing and retires the unsigned reservation, so an explicit same-byte retry receives a fresh approvalId; neither case signs', async (t) => {
+test('a payment-evidence ask made ahead of its pass through the kit pass and the real adapter ends undecided when its ahead call is cancelled or its authorization ends: pending is removed and a late decision grants nothing; cancellation before prepare settles returns signer_reservation_uncertain and blocks same-byte retry until restart recovery; settled OPERATOR_CLOSING returns public operator_closing, retires the unsigned reservation and leaves no journal terminal row, so an explicit same-byte retry receives a fresh approvalId; neither case signs', async (t) => {
   const signatures = await spyTransactionSignatures(t.mock), operator = await channelWorld(t), approve = operator.composed('manual');
   const world = await sellerWalletWorld(t, { directory: operator.dataDirectory, options: { approve, approvalMode: 'manual' } });
   const pass = () => createPaymentEvidencePass({ runCreate: () => assert.fail('TEST no pass runs'), adapter: world.wallet.paymentEvidenceAdapter });
@@ -344,6 +372,25 @@ test('a payment-evidence ask made ahead of its pass through the kit pass and the
   assert.equal(ended.answer.error.cause?.code, OPERATOR_CLOSING, 'with the closing error as its cause');
   await until(() => operator.pendingIds().length === 0, 'the ended ask\'s pending summary removed');
   assert.deepEqual(operator.ledgerLines().filter((line) => line.approvalMode === 'manual' && line.decision !== 'approved'), [], 'the undecided ending left no refusal line');
+
+  // Through the payment-evidence wallet journal the same settled ending leaves no row of any kind: nothing was signed or kept.
+  const chain = journalOverPass(world), journalFile = join(world.directory, PAYMENT_EVIDENCE_JOURNAL);
+  // Every table but the journal's own identity row.
+  const journalRows = () => {
+    const db = new Database(journalFile, { readonly: true });
+    try { return db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name <> 'journal_meta'").all().map(({ name }) => [name, db.prepare(`SELECT COUNT(*) AS n FROM "${name}"`).get().n]).filter(([, n]) => n > 0); } finally { db.close(); }
+  };
+  let journalCurrent = true;
+  const journaled = watched(chain.journal.ensureEvidence({ ...input, expectedJournalId: chain.journal.journalId, authorize: () => journalCurrent }));
+  asked.push(await operator.nextAsk(asked));
+  journalCurrent = false;
+  await operator.tick();
+  await journaled.done;
+  assert.ok(journaled.error, 'the journal refuses the undecided ending');
+  assert.match(`${journaled.error.code} ${journaled.error.cause?.code}`, /operator_closing/i, `the journal's undecided ending: ${journaled.error.code} ${journaled.error.message}`);
+  assert.deepEqual(journalRows(), [], 'no journal row, terminal or otherwise, for the undecided ending');
+  assert.equal(signatures.length, 0, 'and nothing was signed');
+  await until(() => operator.pendingIds().length === 0, 'the journaled ask\'s pending summary removed');
 
   // The unsigned reservation was retired: the same bytes, asked again, get a fresh approvalId and can proceed.
   const retried = await askAhead({ signal: new AbortController().signal, authorize: () => true });
