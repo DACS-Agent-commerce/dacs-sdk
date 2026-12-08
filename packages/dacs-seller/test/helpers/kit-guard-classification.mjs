@@ -9,6 +9,8 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
   'src/cli/init.mjs': { effect: {}, pure: ['readStoredIdentity', 'runInit'] },
   // The operator's command only reads approval files and the ledger, and publishes decision and abort files; it signs nothing.
   'src/cli/approvals.mjs': { effect: {}, pure: ['runApprovals'] },
+  // The backup's name classifier only judges relative paths; it reads and writes nothing.
+  'src/cli/backup-allowlist.mjs': { effect: {}, pure: ['classifyDataDirectoryEntry'] },
   'src/cli/usage-error.mjs': { effect: {}, pure: ['usageError'] },
   'src/cli/config-error.mjs': { effect: {}, pure: ['SellerConfigError'] },
   // The preflight reads the config, key, node and TLS files; it signs, sends and writes nothing.
