@@ -7,7 +7,7 @@ import { canonicalize, decodeDemosAnchorReceiptProof } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_PATHS as PATHS } from '@kynesyslabs/dacs/wire';
 import { world, purchase, PUBLIC_ENDPOINT, JOB } from './helpers/wire-client-fixture.mjs';
 import { committedPurchase } from './helpers/wire-committed-purchase.mjs';
-import { BUYER, COMMITMENT_ADDRESS, FIRST_OBSERVATION_MS, INACTIVE_DOMAIN, LISTING, offeredCommitmentNode, PINS, retainedPurchase, SELLER, signedCreate, signedRecord } from './helpers/offered-commitment-node.mjs';
+import { BUYER, COMMITMENT_ADDRESS, FIRST_OBSERVATION_MS, INACTIVE_DOMAIN, LISTING, commitmentFixtureNode, PINS, retainedPurchase, SELLER, signedCreate, signedRecord } from './helpers/commitment-fixture-node.mjs';
 
 const { createBuyerChainReadback } = await import('../src/dacs/buyer-chain-readback.mjs');
 const { createCommitmentReceiptReader } = await import('../src/dacs/commitment-receipt-reader.mjs');
@@ -19,7 +19,7 @@ const ONE_DAY_MS = 86_400_000;
 
 // A node, its offered tuple and a reader built from the retained purchase. `clock` drives readback and reader.
 async function readerWorld({ node: given, purchase: purchaseFor = retainedPurchase } = {}) {
-  const node = given ?? await offeredCommitmentNode();
+  const node = given ?? await commitmentFixtureNode();
   const offered = await node.offer();
   const clock = { now: FIRST_OBSERVATION_MS };
   const now = () => clock.now;
@@ -225,7 +225,7 @@ test('the configured node selects the bare or fork domain for every authenticate
     ['the domain form with the fork active', (hash) => `demos-tx:v1:7:${hash}`, domainActive(7)],
     ['the bare hash for a block before the fork activates', (hash) => hash, domainActive(7, 8)],
   ]) await t.test(label, async () => {
-    const node = await offeredCommitmentNode({ record, projection: signedCreate(record, { messageFor }) });
+    const node = await commitmentFixtureNode({ record, projection: signedCreate(record, { messageFor }) });
     node.facts.networkInfo = networkInfo;
     const r = await readerWorld({ node });
     assert.equal(await r.reader(r.offered, CHAIN), 'valid');
@@ -244,8 +244,8 @@ test('the configured node selects the bare or fork domain for every authenticate
     assert.deepEqual(r.node.sites(), ['storage', 'getTxByHash', 'getNetworkInfo'], 'no block is read without a signature domain');
   });
   await t.test('a CREATE signed in the domain form while the fork is reported inactive', async () => {
-    const node = await offeredCommitmentNode({ record, projection: signedCreate(record, { messageFor: (hash) => `demos-tx:v1:1:${hash}` }) });
-    const offeredBy = await readerWorld({ node: await offeredCommitmentNode({ record }) });
+    const node = await commitmentFixtureNode({ record, projection: signedCreate(record, { messageFor: (hash) => `demos-tx:v1:1:${hash}` }) });
+    const offeredBy = await readerWorld({ node: await commitmentFixtureNode({ record }) });
     const reader = createCommitmentReceiptReader({ chainReadback: createBuyerChainReadback({ sourceCapability: node.sourceCapability, now: () => FIRST_OBSERVATION_MS }),
       sourceCapability: node.sourceCapability, purchase: retainedPurchase(node.projection), now: () => FIRST_OBSERVATION_MS });
     assert.equal(await reader(offeredBy.offered, CHAIN), 'indeterminate');
@@ -257,7 +257,7 @@ test('an unrelated node transaction, invalid signature or hash, unconfirmed bloc
   const adapterFor = (node) => createDemosSr2Adapter({ rpcUrl: PINS.endpoint, sourceCapability: node.sourceCapability, journal: createInMemoryDemosSr2Journal(), now: () => FIRST_OBSERVATION_MS });
   const checkOf = (node, offered, projection = node.projection) => adapterFor(node).verifyReceiptDiagnostic({ receipt: offered.anchorReceipt, logicalAddress: COMMITMENT_ADDRESS,
     artifact: offered.record, expectedWriter: SELLER.claim, artifactKind: 'FinalityCommitmentRecord', signedProjection: projection });
-  const node = await offeredCommitmentNode({ record }), offered = await node.offer();
+  const node = await commitmentFixtureNode({ record }), offered = await node.offer();
   await t.test('an unrelated transaction the node returns', async () => {
     node.facts.tx = { ...signedCreate(await signedRecord({ createdAt: 9 })), status: 'confirmed', blockNumber: 7 };
     try { assert.deepEqual(await checkOf(node, offered), { verdict: 'indeterminate' }); } finally { node.facts.tx = { ...structuredClone(node.projection), status: 'confirmed', blockNumber: 7 }; }
@@ -294,7 +294,7 @@ test('an unrelated node transaction, invalid signature or hash, unconfirmed bloc
 });
 
 test('constructing the receipt reader over a readback whose adapter lacks the offered entry refuses before source reads; ordinary injected two-method readback still constructs', async () => {
-  const node = await offeredCommitmentNode();
+  const node = await commitmentFixtureNode();
   const adapter = createDemosSr2Adapter({ rpcUrl: PINS.endpoint, sourceCapability: node.sourceCapability, journal: createInMemoryDemosSr2Journal(), now: () => FIRST_OBSERVATION_MS });
   const twoMethod = { read: (...args) => adapter.read(...args), verifyReceipt: (input) => adapter.verifyReceipt(input) };
   const chainReadback = createBuyerChainReadback({ sourceCapability: node.sourceCapability, reader: twoMethod });

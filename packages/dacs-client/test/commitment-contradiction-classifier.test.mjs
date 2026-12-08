@@ -53,7 +53,7 @@ test('commitmentContradicted: only a literal true mark counts', () => {
 // retains the verified adapter plan for it, as after the CREATE read back once; `wallet.requests` counts sends.
 async function bridgeWorld({ seedPlan }) {
   const { ARTIFACT_SEPARATORS, canonicalize, contentHash, paymentEvidenceAddress, sha256Hex, signComponentArtifact } = await import('@kynesyslabs/dacs');
-  const { FIRST_OBSERVATION_MS, offeredCommitmentNode, PINS, signedCreate, writerFromSeed } = await import('./helpers/offered-commitment-node.mjs');
+  const { FIRST_OBSERVATION_MS, commitmentFixtureNode, PINS, signedCreate, writerFromSeed } = await import('./helpers/commitment-fixture-node.mjs');
   const { createDemosSr2WalletBridge } = await import('../src/dacs/demos-sr2-wallet-bridge.mjs');
   const { DEVNET_AGREEMENT_PROFILE, DEVNET_SETTLEMENT_KIND } = await import('../src/wallet/devnet-native-transport.mjs');
   const job = '01J8N4YV7YVYQ4DB7M8T4C7W0A', seller = writerFromSeed(19), logicalAddress = paymentEvidenceAddress(job, 'demos-native:DEM', 2);
@@ -61,7 +61,7 @@ async function bridgeWorld({ seedPlan }) {
     paymentTxRefs: [{ kind: 'demos', txHash: 'a'.repeat(64), blockNumber: 77 }], paymentAmount: { amount: '2.5', currency: 'DEM' }, settlementFinality: { model: 'bft-final', finalityObservedAt: 1_780_000_000_000 } },
   ARTIFACT_SEPARATORS.SettlementEvidence, { algorithm: 'ed25519', signer: seller.claim, sign: seller.sign });
   const created = signedCreate(artifact, { writer: seller, logicalAddress, artifactKind: 'SettlementEvidence' });
-  const node = await offeredCommitmentNode({ record: artifact, projection: created, settlement: true });
+  const node = await commitmentFixtureNode({ record: artifact, projection: created, settlement: true });
   const entries = new Map();
   const journal = { get: async (key) => structuredClone(entries.get(key)), put: async (key, value) => { entries.set(key, structuredClone(value)); },
     entries: async () => [...entries].map(([key, value]) => [key, structuredClone(value)]), withWalletLock: (_key, work) => work() };

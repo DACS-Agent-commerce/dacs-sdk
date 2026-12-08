@@ -155,7 +155,10 @@ export const sellerEndpointOrigin = (publicEndpoint) => parsePublicEndpoint(publ
  * refused(error)}`), then prepares the route under the request's deadline. A route with a discovery session is signed over the
  * preview's text and only then written by `reserve(path, body, preview)`, which returns the attempt or `{conflict: true, winner}`
  * when another call wrote first: the winner's stored text is signed once more and reserved, and a second conflict rejects
- * OperationError(stored_request_mismatch). Any other route calls `start` before signing. Every call sends at most once and
+ * OperationError(stored_request_mismatch). A route the authentication's `committedRoute(path)` names takes the same preview, then
+ * runs inside `withCommittedReadAuthorization(path, work)`: once its hold is released, it prepares the route for the preview's own
+ * `committedRequest`, signs the preview's text and reserves it the same way, and a winner's text is prepared and signed for its own
+ * request. Any other route calls `start` before signing. Every call sends at most once and
  * never retries: an unknown outcome stays recorded, and the records refuse a later call on that route with
  * seller_request_readback_required until a readback replay settles it. A suspended answer is recorded the same way.
  * A host stop raised before the first byte, while signing or by the transmit guards, rejects as the stop's own OperationError,
@@ -257,34 +260,48 @@ export function createSellerHttpsClient(options) {
       signal?.throwIfAborted();
       if (clock.now() >= deadline) throw new DOMException('seller request deadline elapsed', 'TimeoutError');
     };
-    // One signing pass over `text`, the exact bytes that are sent.
-    const signPass = async (text, route) => {
+    // One signing pass over `text`, the exact bytes that are sent; `committed` is a committed request's `{operation, request}`.
+    const signPass = async (text, route, committed) => {
       phase = 'other';
       if (Buffer.byteLength(text) > MAX_BODY) throw new Error('request exceeds byte limit');
       checkDeadline();
       phase = 'client-sign';
-      const signed = await settleOnAbort(authentication.request(path, requestRecords ? JSON.parse(text) : requestBody, text, { signal, checkDeadline, ...(route ? { route } : {}) }), signal);
+      const signed = await settleOnAbort(authentication.request(path, requestRecords ? JSON.parse(text) : requestBody, text, { signal, checkDeadline, ...(route ? { route } : {}), ...(committed ? { committed } : {}) }), signal);
       const resumeHeader = resumeScope ? await settleOnAbort(authentication.resumeProof(signed, { scope: resumeScope, signal, checkDeadline }), signal) : null;
       return { text, signed, resumeHeader };
+    };
+    // The attempt is written only after signing. When another call reserved this route first, its stored bytes are signed once, never rebuilt.
+    const reserveSigned = async (pass, signWinner) => {
+      let reserved = recorded(() => requestRecords.reserve(path, requestBody, staged.preview));
+      if (reserved.conflict) {
+        const { winner } = reserved;
+        pass = await signWinner(winner.text);
+        reserved = recorded(() => requestRecords.reserve(path, requestBody, winner));
+      }
+      if (reserved.conflict) recorded(() => { throw new OperationError('stored_request_mismatch', 'the stored seller request changed again while this request was signed; nothing was sent'); });
+      staged.attempt = reserved;
+      return pass;
+    };
+    // A committed request's pass over `text`: the route's proof is acquired for that text's own request, then signed with the operation.
+    const committedPass = async (operation, text) => {
+      const request = authentication.committedRequest(path, text);
+      const route = await settleOnAbort(authentication.prepareRoute(path, { signal, checkDeadline, request }), signal);
+      return signPass(text, route, { operation, request });
     };
     try {
       // One deadline covers the route's proof and signing too: the discovery read, the wire's authority and proof reads and the host's signer.
       checkDeadline();
       signal = AbortSignal.timeout(Math.ceil(deadline - clock.now()));
       phase = 'client-sign';
-      const route = authentication.prepareRoute ? await settleOnAbort(authentication.prepareRoute(path, { signal, checkDeadline }), signal) : undefined;
-      if (staged.preview && !route?.session) staged.attempt = recorded(() => requestRecords.start(path, requestBody));
-      let pass = await signPass(staged.attempt?.text ?? staged.preview?.text ?? JSON.stringify(requestBody), route);
-      if (!staged.attempt && staged.preview) {
-        // The attempt is written only after signing. When another call reserved this route first, its stored bytes are signed once, never rebuilt.
-        let reserved = recorded(() => requestRecords.reserve(path, requestBody, staged.preview));
-        if (reserved.conflict) {
-          const { winner } = reserved;
-          pass = await signPass(winner.text, route);
-          reserved = recorded(() => requestRecords.reserve(path, requestBody, winner));
-        }
-        if (reserved.conflict) recorded(() => { throw new OperationError('stored_request_mismatch', 'the stored seller request changed again while this request was signed; nothing was sent'); });
-        staged.attempt = reserved;
+      let pass;
+      if (staged.preview && authentication.committedRoute?.(path)) {
+        // A committed request: after the preview, a released hold, then its proof, receipt reads and signature, and the reservation last.
+        pass = await settleOnAbort(authentication.withCommittedReadAuthorization(path, async (operation) => reserveSigned(await committedPass(operation, staged.preview.text), (text) => committedPass(operation, text))), signal);
+      } else {
+        const route = authentication.prepareRoute ? await settleOnAbort(authentication.prepareRoute(path, { signal, checkDeadline }), signal) : undefined;
+        if (staged.preview && !route?.session) staged.attempt = recorded(() => requestRecords.start(path, requestBody));
+        pass = await signPass(staged.attempt?.text ?? staged.preview?.text ?? JSON.stringify(requestBody), route);
+        if (!staged.attempt && staged.preview) pass = await reserveSigned(pass, (text) => signPass(text, route));
       }
       const { text, signed, resumeHeader } = pass, { attempt } = staged;
       checkDeadline();

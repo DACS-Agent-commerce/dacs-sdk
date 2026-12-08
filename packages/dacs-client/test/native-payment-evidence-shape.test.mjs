@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { ARTIFACT_SEPARATORS, ed25519Sign, paymentEvidenceAddress, privateKeyFromSeed, publicKeyFromSeed, rawPublicKey, signComponentArtifact } from '@kynesyslabs/dacs';
 import { checkNativePaymentEvidence, createNativePaymentEvidenceConsumer } from '../src/dacs/native-payment-evidence-consumer.mjs';
-import { FIRST_OBSERVATION_MS, offeredCommitmentNode, PINS, signedCreate, writerFromSeed } from './helpers/offered-commitment-node.mjs';
+import { FIRST_OBSERVATION_MS, commitmentFixtureNode, PINS, signedCreate, writerFromSeed } from './helpers/commitment-fixture-node.mjs';
 
 const SCOPE_MISMATCH = { decision: 'fail', reasons: ['native-payment-evidence-scope-mismatch'] };
 const JOB = '01J8N4YV7YVYQ4DB7M8T4C7W0A', OBSERVED_AT = 1_780_000_000_000;
@@ -66,7 +66,7 @@ test('the native evidence check does not read the artifact fields of a writer th
 test('`readEvidence` keeps the retained payment projection and payment state on each unauthenticated signature, hash, transaction, block or foreign failure; an injected source lookup error survives by identity as cause with the retained-payment-projection or seller-answer attribution passed by the caller; it neither rejects as seller contradiction nor offers another payment', async (t) => {
   const artifact = await signedArtifact(), sellerWriter = writerFromSeed(17), evidenceAddress = paymentEvidenceAddress(JOB, 'demos-native:DEM', 2);
   const created = signedCreate(artifact, { writer: sellerWriter, logicalAddress: evidenceAddress, artifactKind: 'SettlementEvidence' });
-  const node = await offeredCommitmentNode({ record: artifact, projection: created, settlement: true });
+  const node = await commitmentFixtureNode({ record: artifact, projection: created, settlement: true });
   let paymentOffers = 0;
   const consumer = createNativePaymentEvidenceConsumer({ rpcUrl: PINS.endpoint, sourceCapability: node.sourceCapability, now: () => FIRST_OBSERVATION_MS,
     anchorEvidence: async () => { paymentOffers++; } });
