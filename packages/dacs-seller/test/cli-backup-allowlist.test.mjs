@@ -36,8 +36,13 @@ const classifies = (paths, expected) => {
   for (const path of paths) assert.deepEqual(classifyDataDirectoryEntry(path), expected, path);
 };
 
+// The resume proof ledger's rows: a start creates them, and a backup leaves them out.
+const isResumeProofLedger = (path) => path.startsWith('resume-proofs/');
+
 test('backup classifier derives its methods and requirements from the start inventory', () => {
-  for (const { path, kind, requirement } of START_SOURCE_STORE_INVENTORY) classifies(expand(path), copy(kind, requirement));
+  for (const { path, kind, requirement } of START_SOURCE_STORE_INVENTORY.filter((row) => !isResumeProofLedger(row.path))) {
+    classifies(expand(path), copy(kind, requirement));
+  }
   assert.deepEqual(new Set(START_SOURCE_STORE_INVENTORY.map((row) => row.kind)), new Set(['plain', 'sqlite', 'directory']));
   assert.deepEqual(new Set(START_SOURCE_STORE_INVENTORY.map((row) => row.requirement)), new Set(['always', 'after-marker', 'optional']));
 
@@ -90,7 +95,13 @@ test('backup classifier excludes every named non-store family and counts unknown
     for (const path of paths) assert.deepEqual(classifyDataDirectoryEntry(path), EXCLUDED, `${family}: ${path}`);
   }
   // Anything neither listed nor excluded is unknown: the backup counts it and copies nothing.
-  classifies(['notes.txt', 'seller/notes.sqlite', 'transport/other.sqlite', 'wire-journal/notes', 'resume-proofs/notes'], UNCLASSIFIED);
+  classifies(['notes.txt', 'seller/notes.sqlite', 'transport/other.sqlite', 'wire-journal/notes'], UNCLASSIFIED);
+});
+
+test('backup classifier excludes the resume proof ledger a start creates: its directory and every entry in it', () => {
+  assert.deepEqual(START_SOURCE_STORE_INVENTORY.filter((row) => isResumeProofLedger(row.path)).map((row) => row.path), ['resume-proofs/', 'resume-proofs/<key>'],
+    'a start creates the ledger');
+  classifies(['resume-proofs', 'resume-proofs/', `resume-proofs/${HEX64}`, `resume-proofs/${HEX64}.123.abcdef.tmp`, 'resume-proofs/notes'], EXCLUDED);
 });
 
 test('backup classifier validates effect, suspension, Listing, wire and fenced-store names', async (t) => {
