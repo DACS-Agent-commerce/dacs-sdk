@@ -109,7 +109,7 @@ const npmCliVersion = (cli) => execFileSync(process.execPath, [cli, "--version"]
 
 // The pinned npm's npm-cli.js: the first npm on PATH when it is that version, else a reviewed bootstrap into `directory`.
 async function pinnedNpmCli(directory) {
-  const first = (process.env.PATH ?? "").split(delimiter).map((entry) => join(entry, "npm")).find((path) => existsSync(path));
+  const first = (process.env.PATH ?? "").split(delimiter).filter(Boolean).map((entry) => join(entry, "npm")).find((path) => existsSync(path));
   const cli = first === undefined ? undefined : realpathSync(first);
   if (cli?.endsWith("/npm/bin/npm-cli.js") && npmCliVersion(cli) === PINNED_ACCEPTANCE_NPM_VERSION) return cli;
   try {
@@ -213,7 +213,11 @@ async function startRegistryWorker(data) {
     await worker.terminate();
     throw setupError("registry", cause.message, cause);
   }
-  return { url, call, terminate: () => worker.terminate() };
+  // Closes the registry and its connections, then ends the worker even when the close message fails.
+  const close = async () => {
+    try { await call("close"); } finally { await worker.terminate(); }
+  };
+  return { url, call, close };
 }
 
 /**
@@ -251,8 +255,7 @@ export async function createConsumeIntegrationWorld(directory) {
     return worldMembers({ root, source, artifacts, policy, archives, admitted, manifests, toolchain, environment, npmWrapper, npmBin, npmCli,
       preparationNpmCalls, callLog, registry });
   } catch (error) {
-    await registry.call("close");
-    await registry.terminate();
+    await registry.close();
     throw error;
   }
 }
@@ -300,10 +303,7 @@ function worldMembers(world) {
     npmGroups: () => [...new Set([...seenGroups, ...readCalls(callLog).map(({ pid }) => pid)])],
     takeRequests: () => registry.call("requests"),
     failures: () => registry.call("failures"),
-    async close() {
-      await registry.call("close");
-      await registry.terminate();
-    },
+    close: registry.close,
   };
 }
 

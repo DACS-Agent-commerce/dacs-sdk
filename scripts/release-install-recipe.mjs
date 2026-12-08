@@ -103,7 +103,8 @@ function checkSdkEntries(entries, archives) {
  * Checks the raw lock `lockBytes` of the final registry install that `recipe` (a registry-form finalInstallRecipe answer)
  * ran: each of the five `archives` ({name, version, integrity}, policy order) installed once at `node_modules/<name>` with
  * its version, integrity and canonical registry tarball, and every other entry resolved from the registry, apart from the
- * optional entries of a recipe that omits them. Returns the lock's dependencyGraphIdentity. Throws ReleaseError `final_install_lock_invalid`, with the parse or validation cause kept.
+ * optional entries of a recipe that omits them. Returns the lock's dependencyGraphIdentity. Throws ReleaseError
+ * `final_install_lock_invalid`, with the parse or validation cause kept.
  */
 export function assertFinalInstallLock({ lockBytes, recipe, archives }) {
   if (!(lockBytes instanceof Uint8Array)) throw lockRefusal("the lock bytes are missing");
