@@ -130,6 +130,7 @@ export const WEIGHTS = {
     "d5-limits-before-effects.test.mjs": 0.6,
     "d5-recovery.test.mjs": 0.6,
     "d5-vet-decisions.test.mjs": 0.9,
+    "delegated-commands.test.mjs": 11.3,
     "delegated-key-lifecycle.test.mjs": 19.7,
     "delegated-session-routes.test.mjs": 5.9,
     "deliverable-restart-resend.test.mjs": 0.6,
