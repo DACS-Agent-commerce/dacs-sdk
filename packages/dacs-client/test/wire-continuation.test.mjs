@@ -15,6 +15,7 @@ import { demContext, LOST_ANSWER, payloadOf, realProposal, refusal, retainedWorl
 const { MAX_DISPATCH_ATTEMPTS, MAX_DISPATCH_ROWS, readSellerWireDispatch } = await import('../src/dacs/seller-wire-dispatch-history.mjs');
 const { createDemDeliveryContext, createDemDeliveryContextRouteCaller, demDeliveryContextReadBackSupplied, readBackDemDeliveryContext } = await import('../src/dacs/dem-delivery-context-consumer.mjs');
 const { AGREEMENT_CONTEXT_SOURCE } = await import('../src/dacs/agreement-context-consumer.mjs');
+const { verifyProposalResult } = await import('../src/dacs/purchase-protocol.mjs');
 const { admitTp1Authority } = await import('../src/wallet/node-wallet-session.mjs');
 
 const STARTED = 'dispatch-started', UNKNOWN = 'dispatch-unknown', ACKNOWLEDGED = 'dispatch-acknowledged', WITHHELD = 'dispatch-withheld';
@@ -764,4 +765,16 @@ test('a verified replay replaces an invalid saved result by CAS naming the old v
   assert.ok(replaced.revision > revision);
   assert.deepEqual(anchorEffects(world), { walletAnchor: true, bridgeAnchors: 1, signaturePosts: 0 });
   assert.ok(world.anchors[0].resultSaved);
+});
+
+test('a proposal answer is checked against the seller state contribution the coordinator supplies, and a replay that supplies none still needs a seller signature that finalizes the plan', async (t) => {
+  const { world, stored, contribution, plan } = await lostProposal(t);
+  const check = (answerContribution, stateContribution) => verifyProposalResult({ plan, buyerSignature: world.row().state.protocol.signatures.agreement,
+    storedProposalText: stored, answer: { disposition: 'complete', contribution: answerContribution }, stateContribution });
+  const forged = { ...contribution, signature: { ...contribution.signature, value: 'A'.repeat(86) } };
+  assert.deepEqual((await check(contribution, undefined)).result?.sellerContribution, contribution, 'a replay with no state read');
+  assert.deepEqual((await check(contribution, contribution)).result?.sellerContribution, contribution, 'the coordinator with the same state contribution');
+  assert.match((await check(contribution, null)).refusal, /not the seller's complete contribution/, 'the coordinator before any state contribution');
+  assert.match((await check(contribution, forged)).refusal, /not the seller's complete contribution/, 'the coordinator with another state contribution');
+  assert.match((await check(forged, undefined)).refusal, /does not finalize the planned Agreement/, 'a replay whose seller signature does not verify');
 });
