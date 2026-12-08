@@ -1,8 +1,10 @@
 // Restarts of the installed seller through the packed systemd unit's command line, run by hand as the unit runs it (no systemd),
 // against the prepared consumer (npm run seller:prepare, DACS_SELLER_SMOKE_DIR) and the HTTPS fixture node: a second `start` on a
 // running seller's data directory refuses on its lock, and a `start` after the holder was killed takes the directory over with no
-// chain write and only private files. Also the seller-user child's read of a kept payment-evidence CREATE from the seller's
-// journal, which compares a retained effect's signed bytes across a relaunch without opening anything for writing.
+// chain write and only private files. A seller started the same way completes one paid purchase for a buyer in its own child
+// that verified the served discovery, with the operator approving held writes through the installed `approvals`. Also the
+// seller-user child's read of a kept payment-evidence CREATE from the seller's journal, which compares a retained effect's signed
+// bytes across a relaunch without opening anything for writing.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync } from 'node:fs';
@@ -13,10 +15,12 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import DatabaseSync from 'better-sqlite3';
 import { cliFixtureLoader } from './helpers/cli-fixture-loader.mjs';
 import { substitutedQualificationSource } from './helpers/cli-fixture-loader-hook.mjs';
-import { FIXTURE_ENROLLMENT_KEY, FIXTURE_START_CEILINGS, closeInReverse, installedUnitText, launchUnitStart, prepareStartWorld, rewriteSellerStartConfig,
-  runSellerUserChild, sellerChildMode, startFromUnit } from './helpers/installed-cli-world.mjs';
+import { FIXTURE_ENROLLMENT_KEY, FIXTURE_START_CEILINGS, approvingAsks, closeInReverse, installedUnitText, launchUnitStart, preparePaidPurchase, prepareStartWorld,
+  readRoutedCommitment, rewriteSellerStartConfig, runSellerUserChild, sellerChildMode, startFromUnit, startInstalledBuyer } from './helpers/installed-cli-world.mjs';
+import { testWallet } from './helpers/protocol-fixture.mjs';
 import { staleSetupReason } from '../../../scripts/prepare-seller-consumer.mjs';
 
+const { contentHash, finalityCommitmentAddress } = await import('@kynesyslabs/dacs');
 const { DACS_SELLER_DISCOVERY_PATH } = await import('@kynesyslabs/dacs/wire');
 const { SELLER_CONFIG_FILE, parseSellerConfig, sellerReceiptFeeCeilings } = await import('../src/cli/config.mjs');
 const { createPaymentEvidenceWalletJournal } = await import('../src/dacs/payment-evidence-wallet-journal.mjs');
@@ -147,6 +151,88 @@ test('the shipped unit\'s start line takes over a killed holder\'s directory wit
   assert.deepEqual(await takeover.stop(), { status: 0, signal: null });
   // Each of the three start children was served the qualification module pinned to the fixture record, once.
   for (const pid of [holder.pid, second.pid, takeover.pid]) assert.deepEqual(substitutionsOf(loader, pid).filter((url) => url === qualificationUrl), [qualificationUrl], `child ${pid}`);
+});
+
+// The buyer's key: the seed byte of the test wallet the buyer child derives it from.
+const BUYER_SEED_BYTE = 12;
+const BUYER_SEED = Buffer.alloc(32, BUYER_SEED_BYTE).toString('hex');
+const PURCHASE_JOB_ID = '01J8N4YV7YVYQ4DB7M8T000001';
+const DELIVERED = ['delivered', 'delivery-ready'];
+// The writes the seller's policy holds for the operator in one purchase, sorted: its Vet record of each party, then its commitment.
+const HELD_WRITES = ['CompositeVerificationRecord', 'CompositeVerificationRecord', 'FinalityCommitmentRecord'];
+
+// The artifact kind of the storage CREATE a write record's transaction text carries.
+const writtenKind = (write) => JSON.parse(write.signedTransaction).content.data[1].metadata.artifactKind;
+
+test('the installed seller started from the unit\'s start line completes one paid purchase for a buyer that verified its served discovery, and refuses a tampered discovery signature and the three signing mutants', { timeout: INSTALLED_TEST_TIMEOUT_MS }, async (t) => {
+  const app = preparedConsumer(), work = privateDirectory(t), defer = closeInReverse(t);
+  const { node, world, listenerPort, fixtureRecord } = await prepareStartWorld({ app, directory: join(work, 'world'), defer, publicOrigin: PUBLIC_ORIGIN });
+  const { dataDirectory, listing } = world, sellerClaim = listing.seller.identity.presentedBy, buyer = testWallet(BUYER_SEED_BYTE), nodePort = Number(new URL(node.rpcUrl).port);
+  const entries = preparePaidPurchase({ node, sellerClaim, buyerClaim: buyer.claim });
+  assert.deepEqual([entries.buyer.claim, entries.seller.claim, entries.buyer.revoked], [buyer.claim, sellerClaim, false]);
+
+  // The seller starts from the packed unit's start line.
+  const startWork = join(work, 'world', 'start');
+  mkdirSync(startWork, { mode: PRIVATE_DIRECTORY_MODE });
+  const loader = cliFixtureLoader({ app, work: startWork, allowedPorts: [nodePort], nodeCa: node.caFile, fixtureRecord });
+  await rewriteBeforeStart({ dataDirectory, loader });
+  const seller = await launchUnitStart({ app, work: startWork, dataDirectory, loader });
+  defer(() => seller.stop());
+  assert.ok(seller.url !== null, seller.output().stderr);
+  const operator = { app, work: startWork, loader, dataDirectory };
+
+  // The buyer, in its own child, reaches only the node and the seller's listener. It reads the held Listing back from the node,
+  // refuses the served discovery document with its signature changed, and verifies the document as served.
+  const buyerWork = join(work, 'buyer');
+  mkdirSync(buyerWork, { mode: PRIVATE_DIRECTORY_MODE });
+  const buyerChild = startInstalledBuyer({ work: buyerWork, loader: cliFixtureLoader({ app, work: buyerWork, allowedPorts: [nodePort, listenerPort], nodeCa: node.caFile }) });
+  defer(() => buyerChild.close());
+  const opened = await buyerChild.call('open', { rpcUrl: node.rpcUrl, listenerUrl: seller.url, publicOrigin: PUBLIC_ORIGIN, sellerClaim, listing, buyerSeed: BUYER_SEED,
+    attestationKey: FIXTURE_ENROLLMENT_KEY });
+  assert.deepEqual(opened, { claim: buyer.claim, address: buyer.address, discoveredSeller: sellerClaim, tamperedRefusal: 'discovery_signature_invalid',
+    sellerEntries: [entries.seller], discoveryParticipants: [sellerClaim] });
+  assert.equal(opened.sellerEntries[0].revoked, false);
+  // Before the paid write, the node's signed answer for the buyer is its one current entry.
+  assert.deepEqual(await buyerChild.call('entriesFor', { claim: buyer.claim }), [entries.buyer]);
+  assert.equal(node.chainWrites(), 0);
+
+  // The operator approves each write the seller holds for approval while the buyer purchases.
+  const { result: paid, approved } = await approvingAsks(operator, async () => {
+    // Challenge, context and proposal through the public routes; the node holds the buyer's signed Agreement CREATE after the
+    // seller's two Vet records.
+    const agreed = await buyerChild.call('agree', { jobId: PURCHASE_JOB_ID });
+    assert.deepEqual([agreed.agreement.jobId, contentHash(agreed.agreement)], [PURCHASE_JOB_ID, agreed.agreementHash]);
+    assert.deepEqual(node.holdAgreement({ agreement: agreed.agreement, signedTransaction: agreed.signedTransaction }),
+      { txHash: agreed.signedTransaction.hash, blockNumber: node.writeRecords().length + 2 });
+
+    // The commitment route writes the seller's commitment; the buyer reads that one write back from the node, so a purchase
+    // whose route wrote nothing fails here.
+    const committed = await buyerChild.call('commit', { jobId: PURCHASE_JOB_ID });
+    assert.deepEqual([committed.status, committed.body.status, committed.body.address], [200, 'committed', finalityCommitmentAddress(PURCHASE_JOB_ID)], JSON.stringify(committed.body));
+    const commitment = await readRoutedCommitment({ node, buyer: buyerChild, jobId: PURCHASE_JOB_ID });
+    assert.deepEqual([commitment.record.jobId, commitment.record.agreementHash, commitment.record.signature.signer], [PURCHASE_JOB_ID, agreed.agreementHash, sellerClaim]);
+
+    // The buyer's transfer is held in the block after the Listing, the Agreement and every seller write. Its payment request is
+    // signed, and each signing mutant is refused.
+    const transfer = await buyerChild.call('transfer', { jobId: PURCHASE_JOB_ID });
+    assert.deepEqual(node.holdTransfer({ signedTransaction: transfer }), { txHash: transfer.hash, blockNumber: node.writeRecords().length + 3 });
+    assert.deepEqual(await buyerChild.call('signingMutants', { jobId: PURCHASE_JOB_ID, commitment }), { signed: true,
+      refusals: { noPurchaseRow: 'tp1_participant_profile_mismatch', noReceiptReader: 'commitment_reader_required', otherChainReader: 'commitment_reader_chain_mismatch' } });
+    return buyerChild.call('pay', { jobId: PURCHASE_JOB_ID, commitment });
+  });
+  // The policy held the two Vet records and the commitment for this job; the operator's approvals all succeeded.
+  assert.deepEqual(approved.map(({ artifactKind, jobId, status }) => [artifactKind, jobId, status]).sort(), HELD_WRITES.map((kind) => [kind, PURCHASE_JOB_ID, 0]));
+
+  // The payment is evidenced by the seller's SettlementEvidence CREATE, sent once, and the report is delivered.
+  assert.deepEqual([paid.status, paid.body.status], [200, 'payment-evidenced'], JSON.stringify(paid.body));
+  assert.ok(DELIVERED.includes(paid.body.delivery?.status), JSON.stringify(paid.body.delivery));
+  const evidenceWrites = node.writeRecords().filter((write) => write.logicalAddress === paid.body.evidenceAddress);
+  assert.deepEqual(evidenceWrites.map(writtenKind), ['SettlementEvidence']);
+
+  const ready = await listenerGet(seller.url, '/ready');
+  assert.equal(ready.status, 200, JSON.stringify(ready.body));
+  assert.deepEqual(await buyerChild.close(), { code: 0, signal: null });
+  assert.deepEqual(await seller.stop(), { status: 0, signal: null });
 });
 
 // A payment-evidence journal at `path` holding one kept CREATE for `logicalAddress`, as the seller's wallet session writes it:
