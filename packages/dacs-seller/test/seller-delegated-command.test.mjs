@@ -14,6 +14,7 @@ import { createDelegatedCommand } from '../src/dacs/seller-delegated-command.mjs
 import { withDatabase } from './helpers/delegated-custody-fixture.mjs';
 import { BOOTSTRAP_PATH, IDENTITY_PATH, LIFETIME_MS, beginWorld, buyer, jobOf } from './helpers/delegated-session-routes-world.mjs';
 import { fetchAsHost } from './helpers/listener-host.mjs';
+import { nativePaymentWorld } from './helpers/native-payment-wire-fixture.mjs';
 import { signedBuyerClient } from './helpers/signed-buyer-driver.mjs';
 import { seller as sellerKey, testWallet } from './helpers/protocol-fixture.mjs';
 import { FIXTURE_PROFILE } from './helpers/wire-authority-fixture.mjs';
@@ -541,9 +542,31 @@ test('a host started with no delegated sessions beside a delegated one answers i
   const ordinary = await w.start({ withoutCustody: true });
   const answer = await fetch(`${ordinary.url}${COMMANDS_PATH}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: canonicalize(commandOf(s)) });
   assert.equal(answer.status, 404);
-  assert.equal((await w.fixture.proposal(ordinary, jobOf(2))).proposal.plan.agreementHash.length, 64, 'the ordinary host builds a proposal for another job');
   await ordinary.close();
   await w.start();
   const read = await send(w, commandOf(s, { payload: { transportIdentity: request.transportIdentity } }));
   assert.equal(read.status, 200, read.text);
+});
+
+test('a paid purchase through a host started with no delegated sessions is evidenced by its Base routes', async (t) => {
+  const w = await nativePaymentWorld(t);
+  const purchase = await w.purchase();
+  const paid = await purchase.send(purchase.pay(), { lapse: false });
+  assert.deepEqual([paid.status, paid.body.status], [200, 'payment-evidenced'], paid.text);
+  assert.equal(w.evidenceCreates(purchase), 1, 'the payment is settled once');
+});
+
+test('a delegated host refuses a direct Base-route request before and after a session is minted, and does no command work', async (t) => {
+  const w = await commandWorld(t);
+  const direct = async (leg) => {
+    const response = await fetch(`${w.running().url}${STATE_PATH}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: canonicalize({ jobId: jobOf(1) }) });
+    const text = await response.text();
+    assert.deepEqual([response.status, JSON.parse(text).error, response.headers.get(DACS_SELLER_HTTP_HEADER)], [403, 'seller_session_identity_required', null], `${leg}: ${text}`);
+  };
+  await direct('before a session');
+  await mint(w);
+  w.reset();
+  await direct('after identity');
+  noWork(w, 'a direct request reaches no command work');
+  assert.deepEqual(commandRows(w), []);
 });
