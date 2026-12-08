@@ -21,7 +21,6 @@ const STARTED = 'dispatch-started', UNKNOWN = 'dispatch-unknown', ACKNOWLEDGED =
 const MODES = [{ name: 'default', commitOnSignature: false }, { name: 'commit-on-signature', commitOnSignature: true }];
 const settled = (promise) => promise.then(() => 'sent', (error) => error);
 const states = (log) => log.rows.map((row) => row.state);
-const flowState = () => globalThis[Symbol.for('TEST-stored-request-flows')];
 // The stored request rows and dispatch logs, which a refusal before signing leaves byte for byte unchanged.
 const storedRows = (world) => JSON.stringify({ requests: world.row().state.protocol.sellerRequests ?? null, history: world.row().state.protocol.sellerDispatchHistory ?? null });
 

@@ -85,7 +85,7 @@ export async function retainedWorld(t, { commitOnSignature = false, configPatch 
     submit: (drive) => { if (drive) { world.drive = drive; coordinated = null; } return service.submitAgreement(s.p.get()); },
     recheck: (drive) => { if (drive) { world.drive = drive; coordinated = null; } return service.recheck(s.p.get(), {}); },
     coordinate: (changes = () => ({})) => { coordinated = changes; },
-    restart: (configPatch2 = {}) => { s.restart(); service = flow.rebuild(configPatch2); },
+    restart: () => { s.restart(); service = flow.rebuild(); },
     drain: () => { s.w.state.discoveryReady = false; },
     counts: () => ({ keyCalls: s.w.state.signs.length, posts: s.fetches.length }),
     row: () => s.p.get(),
