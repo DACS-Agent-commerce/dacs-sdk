@@ -63,7 +63,8 @@ export async function readbackPurchase({ service, accountId, operationId, token,
   const controller = new AbortController();
   let expire;
   const expired = new Promise((resolve) => { expire = resolve; });
-  const timer = end > startedAt ? clock.setTimer(() => { controller.abort(); expire(DEADLINE); }, end - startedAt) : undefined;
+  // The deadline settles before the abort, so a read that rejects on the abort still counts as not answered in time.
+  const timer = end > startedAt ? clock.setTimer(() => { expire(DEADLINE); controller.abort(); }, end - startedAt) : undefined;
   const readOnce = async (read, call, resultOf) => {
     if (controller.signal.aborted || clock.now() >= end) return { read, result: 'incomplete', causeCode: DEADLINE_CAUSE };
     try {

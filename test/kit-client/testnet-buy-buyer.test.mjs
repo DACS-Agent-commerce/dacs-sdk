@@ -30,7 +30,7 @@ const record = wire.TP1_APPROVED_IDENTITY_RECORD;
 const PROFILE = Object.freeze({ id: wire.TP1_PROFILE_ID, revision: wire.TP1_PROFILE_REVISION, base: wire.TP1_BASE_REVISION, chainIdentity: record.chainIdentity, pinVersion: record.pinVersion });
 const DOMAIN = Object.freeze({ network: 'testnet', rail: 'demos-native:DEM', mode: 'public-chain-read', chainIdentity: record.chainIdentity });
 const DIAGNOSTIC = Object.freeze({ outcome: 'readback_only', authority: 'unqualified_host' });
-const TUPLE = Object.freeze({ accountId: 'TEST-account', operationId: 'pur_TESTTESTTESTTEST', token: 'TEST-handoff-token-value' });
+const TUPLE = Object.freeze({ accountId: 'TEST-account', operationId: 'pur_TESTTESTTESTTEST', token: 'TEST'.repeat(6) });
 
 const verifiedListing = (patch = {}, publicEndpoint = ORIGIN) => ({ transactable: true, listingId: SELECTION.listingId, version: SELECTION.version, seller: SELECTION.seller,
   contentHash: LISTING_HASH, listing: { seller: { publicEndpoint } }, ...patch });
@@ -243,6 +243,14 @@ test('a readback deadline, a shorter token window or an abort maps to incomplete
   assert.equal(unanswered.reads[0][1].signal.aborted, true);
   assert.equal(clock.pending(), 0);
 
+  const stoppedOnAbort = injectedService({ verify: ({ signal }) => new Promise((_resolve, reject) => {
+    signal.addEventListener('abort', () => reject(Object.assign(new Error('TEST read stopped'), { code: 'TEST_read_stopped' })));
+  }) });
+  const abortClock = manualClock();
+  const stopping = readbackPurchase({ service: stoppedOnAbort.service, ...TUPLE, clock: abortClock });
+  abortClock.advance(READBACK_DEADLINE_MS);
+  assert.deepEqual((await stopping)[0], incomplete('verify-deal'), 'a read that rejects on the deadline abort was not answered in time');
+
   const windowClock = manualClock(), shorter = injectedService({ verify: () => new Promise(() => {}) });
   const windowed = readbackPurchase({ service: shorter.service, ...TUPLE, clock: windowClock, tokenWindowEnd: windowClock.now() + 60_000 });
   assert.deepEqual(windowClock.delays, [60_000]);
@@ -296,7 +304,7 @@ test('the readback method list equals the own function members of a real passive
 
 test('regression coverage: a wrong token, account or operation refuses before a passive read, and the original tuple reaches the injected reader', async (t) => {
   const { service, chain, tuple } = await passiveWorld(t);
-  const wrong = [{ ...tuple, token: 'TEST-another-handoff-token' }, { ...tuple, accountId: 'local:TEST-other' }, { ...tuple, operationId: 'pur_TESTOTHEROPERATN' }];
+  const wrong = [{ ...tuple, token: 'WRONG'.repeat(5) }, { ...tuple, accountId: 'local:TEST-other' }, { ...tuple, operationId: 'pur_TESTOTHEROPERATN' }];
   for (const changed of wrong) {
     const rows = await readbackPurchase({ service, ...changed, clock: manualClock() });
     assert.deepEqual(rows, [{ read: 'verify-deal', result: 'refused', code: 'not_found' }, { read: 'status', result: 'refused', code: 'not_found' }]);
