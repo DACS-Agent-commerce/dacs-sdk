@@ -94,8 +94,8 @@ function outerCarries(bytes, request) {
 }
 
 /**
- * Creates the buyer's client for a delegated seller's session routes. `endpoint` is the pinned seller origin, `endpointProof`
- * the verified endpoint proof whose `payload.seller` is the pinned seller claim, `connector` the pinned HTTPS connector,
+ * Creates the buyer's client for a delegated seller's session routes. `endpoint` is the pinned seller origin, `seller`
+ * the pinned seller claim, `connector` the pinned HTTPS connector,
  * `requestRecords` the purchase's request records, `admission` the purchase's `{binding, currentLocal}`, `assertNotStopped`
  * the records' stop check and `now` the buyer clock.
  *
@@ -115,11 +115,10 @@ function outerCarries(bytes, request) {
  * wire's envelope and response codes, tp1_local_binding_changed, the stop's refusal, the request records' codes, or the
  * connector's SellerHttpsConnectorError.
  */
-export function createSellerSessionCommandClient({ endpoint, endpointProof, connector, requestRecords, admission, assertNotStopped, now }) {
-  const seller = endpointProof?.payload?.seller;
+export function createSellerSessionCommandClient({ endpoint, seller, connector, requestRecords, admission, assertNotStopped, now }) {
   if (typeof endpoint !== 'string' || !endpoint || typeof seller !== 'string' || typeof connector?.send !== 'function' || typeof requestRecords?.start !== 'function'
     || !admission?.binding || typeof admission.currentLocal !== 'function' || typeof assertNotStopped !== 'function' || typeof now !== 'function') {
-    throw new TypeError('the session client needs an endpoint, an endpoint proof, a connector, request records, an admission, a stop check and a clock');
+    throw new TypeError('the session client needs an endpoint, a seller claim, a connector, request records, an admission, a stop check and a clock');
   }
   const localDigest = canonicalize(admission.currentLocal());
   const assertLocalUnchanged = () => {
