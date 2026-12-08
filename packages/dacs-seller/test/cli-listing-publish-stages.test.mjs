@@ -21,8 +21,9 @@ const { seller } = await import('./helpers/protocol-fixture.mjs');
 const { readListingPublication } = await import('../src/cli/listing-publication-record.mjs');
 const { runListingPublish } = await import('../src/cli/listing-publish.mjs');
 const { main } = await import('../src/cli/main.mjs');
-const { attachIdentityPresentation, attachListingSignature, logicalListingAddress } = await import('../src/dacs/listing.mjs');
+const { attachIdentityPresentation, attachListingSignature, listingSigningMessage, logicalListingAddress } = await import('../src/dacs/listing.mjs');
 const { createEffectHistory } = await import('../src/dacs/effect-history.mjs');
+const { createOperationSuspensions, suspensionState } = await import('../src/dacs/operation-suspension.mjs');
 const { authenticatedListingReceipt } = await import('../src/devnet-demo/listing.mjs');
 const { createPassiveListingReader } = await import('../src/devnet-demo/passive-listing-reader.mjs');
 const { OperationError } = await import('../src/operations.mjs');
@@ -243,7 +244,7 @@ async function stoppedAt(t, target, window, at, { retained = false } = {}) {
   return { w, outcome: child.result };
 }
 
-test('a stop while the final stop check is pending, and a stop after it resolved false and before the continuation, each refuse before the presentation, Listing and CREATE signatures with zero new inner signer calls: for the two component signatures the first carries the local hook\'s own reason host-closed after the awaited check and the second seller_stopped{listing-command-stopped} from the pass\'s currentAuthorization with no host-closed reason, and the CREATE\'s refusal reaches the publisher\'s caller as the core\'s failed publication caused by the effect gate\'s refusal; with no command stop the stop check\'s failure, timeout and non-boolean answers keep their own codes through the composed stop check', async (t) => {
+test('a stop while the final stop check is pending, and a stop after it resolved false and before the continuation, each refuse before the presentation, Listing and CREATE signatures with zero new inner signer calls: for the two component signatures the first carries the local hook\'s own reason host-closed after the awaited check and the second seller_stopped{listing-command-stopped} from the pass\'s currentAuthorization with that same host-closed reason, and the CREATE\'s refusal reaches the publisher\'s caller as the core\'s failed publication caused by the effect gate\'s refusal; with no command stop the stop check\'s failure, timeout and non-boolean answers keep their own codes through the composed stop check', async (t) => {
   const numbers = await stopCheckNumbers(t);
   const signed = { presentation: (o) => o.keySignatures.presentation, listing: (o) => o.keySignatures.listing, create: (o) => o.transactions };
   for (const target of ['presentation', 'listing', 'create']) {
@@ -256,7 +257,7 @@ test('a stop while the final stop check is pending, and a stop after it resolved
       continue;
     }
     assert.deepEqual({ code: pending.code, reason: pending.reason }, { code: 'seller_stopped', reason: 'host-closed' }, `${target} pending: ${JSON.stringify(pending)}`);
-    assert.deepEqual({ code: after.code, detail: after.detail, reason: after.reason }, { code: 'seller_stopped', detail: 'listing-command-stopped', reason: null }, `${target} after: ${JSON.stringify(after)}`);
+    assert.deepEqual({ code: after.code, detail: after.detail, reason: after.reason }, { code: 'seller_stopped', detail: 'listing-command-stopped', reason: 'host-closed' }, `${target} after: ${JSON.stringify(after)}`);
   }
   const w = await commandWorld(t);
   await storeIntent(w);
@@ -816,7 +817,7 @@ test('a crash after authenticated readback and before stage 5, and a failed stag
   assert.deepEqual(effectsOf(failed), ONE_OF_EACH, 'the rerun signed and sent nothing more');
 });
 
-test('a SIGINT at the Listing signature leaves its retained evidence and transmits nothing, and the rerun, which finds that operation suspended by the stop, signs and sends nothing and keeps every stage file; a SIGINT after the CREATE reached the node keeps that send as a possible dispatch, and the rerun only reads back and publishes; no stop deletes a stage file or lane record', async (t) => {
+test('a SIGINT at the Listing signature leaves its retained evidence, transmits nothing and suspends no operation, and the rerun reuses the stored Listing signature with no new key signature, sends the one CREATE and keeps every earlier stage file; a SIGINT after the CREATE reached the node keeps that send as a possible dispatch, and the rerun only reads back and publishes; no stop deletes a stage file or lane record', async (t) => {
   const first = await commandWorld(t);
   const atSignature = await runCommandChild('signal', first.dataDirectory, { at: 'listing' });
   assert.equal(atSignature.code, 0, atSignature.stderr);
@@ -824,11 +825,14 @@ test('a SIGINT at the Listing signature leaves its retained evidence and transmi
   assert.deepEqual({ transactions: atSignature.result.transactions, confirms: atSignature.result.confirms, broadcasts: atSignature.result.broadcasts }, { transactions: 0, confirms: 0, broadcasts: 0 });
   const kept = await commandWorld(t, { dataDirectory: first.dataDirectory });
   assert.deepEqual((await storedStages(kept)).map((stage) => stage.stage), [1, 2, 3, 4]);
-  const stageFiles = () => directorySnapshot(kept.dataDirectory).filter(([name]) => name.startsWith('listing'));
+  const listingOperation = `listing-signature-${sha256Hex(listingSigningMessage((await storedStages(kept))[2].draft))}`;
+  assert.deepEqual(await suspensionState(kept.dataDirectory), [], 'the signal suspended no operation');
+  assert.equal(await createOperationSuspensions({ dataDirectory: kept.dataDirectory, now: Date.now }).latest(listingOperation), null);
+  const stageFiles = () => directorySnapshot(kept.dataDirectory).filter(([name]) => name.startsWith('listing') && !name.endsWith('5-published.json'));
   const stored = stageFiles();
-  const suspended = await runCommand(kept);
-  assert.equal(suspended.error?.code, 'seller_stopped');
-  assert.deepEqual(effectsOf(kept), NOTHING, 'the suspended rerun signed and sent nothing');
+  const resumed = await runCommand(kept);
+  assert.equal(resumed.error, null, `${resumed.error?.code} ${resumed.error?.detail}`);
+  assert.deepEqual(effectsOf(kept), { presentation: 0, listing: 0, creates: 1, confirms: 1, broadcasts: 1 }, 'the rerun signed no component and sent one CREATE');
   assert.deepEqual(stageFiles(), stored);
 
   const second = await commandWorld(t);
