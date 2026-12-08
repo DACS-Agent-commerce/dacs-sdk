@@ -56,6 +56,8 @@ const readyOf = (bytes) => JSON.parse(Buffer.from(bytes).toString('utf8')).paylo
  * - `verifyPeer(text, peerHeader)`: resolves once `peerHeader` verifies as the seller's answer to the signed request the world
  *   received with `text`; rejects for a text the world never received with a derived header;
  * - `restart()`, `lookupWith(fn)`, `createsAt(address)`, `advance(ms)`: the native world's;
+ * - `restartOrdinary()`: `restart()` with a host that has no delegated sessions, over the same stores and with the world's `capabilities`
+ *   applied to the native world's; the next restart is delegated again;
  * - `counts`: `proofReads` (discovery reads of the endpoint proof), `discoveryReady` (the last read's `ready`), `delegatedSignatures`,
  *   `responseSignatures` (command answers signed), `contextChallenges` (Base context challenges), `baseCalls` (calls that reached each
  *   agent method of `BASE_METHODS`), `buyerTransfers` (the buyer's transfers the node holds), `evidenceSignatures` (the native world's)
@@ -73,7 +75,7 @@ const readyOf = (bytes) => JSON.parse(Buffer.from(bytes).toString('utf8')).paylo
  */
 export async function paidDelegatedHostWorld(t, { publishSignedCreates = true, listingNotAfterMs, maxReservationUnits, storeAgreement = true, vettedContext = null, sourceBinding = null,
   capabilities = (built) => built } = {}) {
-  let native = null, failing = null, pausing = null, intercepting = null, binding = null, sessionCount = 0, hostAgent = null;
+  let native = null, failing = null, pausing = null, intercepting = null, binding = null, sessionCount = 0, hostAgent = null, ordinary = false;
   const counts = { proofReads: 0, discoveryReady: null, delegatedSignatures: 0, responseSignatures: 0, contextChallenges: 0,
     baseCalls: Object.fromEntries(BASE_METHODS.map((name) => [name, 0])),
     get buyerTransfers() { return native.node.retain().transactions.filter(([, { content }]) => content.type === 'native' && content.from === native.buyerKey.address).length; },
@@ -125,7 +127,8 @@ export async function paidDelegatedHostWorld(t, { publishSignedCreates = true, l
   // Every host start is the seamed delegated host. An armed failNextStart closes the started host before it throws, since the native
   // world lists a host only once its start returned.
   const startHost = async ({ dataDirectory, buildCapabilities }) => {
-    const running = await seamed.startSellerHost({ dataDirectory, delegatedSessions: { encryptionKey: Uint8Array.from(KEY) }, buildCapabilities: delegatedCapabilities(buildCapabilities) });
+    const running = ordinary ? await seamed.startSellerHost({ dataDirectory, buildCapabilities: async (lease) => capabilities(await buildCapabilities(lease)) })
+      : await seamed.startSellerHost({ dataDirectory, delegatedSessions: { encryptionKey: Uint8Array.from(KEY) }, buildCapabilities: delegatedCapabilities(buildCapabilities) });
     if (failing === null) return running;
     const armed = failing;
     failing = null;
@@ -260,6 +263,10 @@ export async function paidDelegatedHostWorld(t, { publishSignedCreates = true, l
     return { reached, release: (error) => release(error) };
   };
   const interceptNextBaseCall = (method, replacement) => { intercepting = { method, replacement }; };
-  return { restart: () => native.restart(), session, payload, paymentTransfer, command, verifyPeer, lookupWith: native.lookupWith, createsAt: native.createsAt, counts,
+  const restartOrdinary = async () => {
+    ordinary = true;
+    try { await native.restart(); } finally { ordinary = false; }
+  };
+  return { restart: () => native.restart(), restartOrdinary, session, payload, paymentTransfer, command, verifyPeer, lookupWith: native.lookupWith, createsAt: native.createsAt, counts,
     advance: native.advance, native, failNextStart, holdAfterCompletion, interceptNextBaseCall, agent: () => hostAgent };
 }

@@ -32,15 +32,20 @@ const SETTLEMENT_CREDIT_TIMEOUT_MS = 10000;
 // The effect routes whose completed answer the agent reads again from its retained sources before it is replayed.
 const REVALIDATED_ROUTES = new Set([DACS_SELLER_HTTP_PATHS.proposals, DACS_SELLER_HTTP_PATHS.commitments]);
 const SCHEMA_ID = 'delegated-command-requests';
+// The most characters of a suspended row's canonical resume scope: the journal id, the job's Deliverable address and a transaction
+// hash, with the job id bounded by the journal's marker.
+const RESUME_SCOPE_MAX_LENGTH = 8192;
 // One row per capability digest and request ID. `envelope` is the signed internal request, stored before it is dispatched; a
 // completed row keeps the exact answer `status` and `text` with its two headers. A payment whose Deliverable CREATE was withheld
-// before any broadcast is `suspended`: it keeps its signed 503 explicit_resume_required answer the same way, and its payment is
-// not complete.
+// before any broadcast is `suspended`: it keeps its signed 503 explicit_resume_required answer the same way, with the retained
+// resume scope `{ operationId, lane, hash }` as canonical text in `resumeScope`, and its payment is not complete.
 const SCHEMA = `CREATE TABLE IF NOT EXISTS delegated_command_requests (capabilityDigest TEXT NOT NULL, requestId TEXT NOT NULL,
   jobId TEXT NOT NULL, route TEXT NOT NULL, bodyHash TEXT NOT NULL, wireBody TEXT NOT NULL, wireBodyHash TEXT NOT NULL, generation INTEGER NOT NULL,
   nonce TEXT NOT NULL, expiresAt INTEGER NOT NULL, state TEXT NOT NULL CHECK (state IN ('prepared', 'pending', 'completed', 'suspended')), envelope TEXT,
   status INTEGER, text TEXT, derivedHeader TEXT CHECK (length(derivedHeader) <= ${SELLER_DERIVED_REQUEST_HEADER_MAX_LENGTH}),
-  peerHeader TEXT CHECK (length(peerHeader) <= ${DACS_SELLER_HTTP_LIMITS.maxHeaderLength}), revision INTEGER NOT NULL CHECK (revision >= 1),
+  peerHeader TEXT CHECK (length(peerHeader) <= ${DACS_SELLER_HTTP_LIMITS.maxHeaderLength}),
+  resumeScope TEXT CHECK (resumeScope IS NULL OR (state = 'suspended' AND length(resumeScope) <= ${RESUME_SCOPE_MAX_LENGTH})),
+  revision INTEGER NOT NULL CHECK (revision >= 1),
   PRIMARY KEY (capabilityDigest, requestId))`;
 
 const badRequest = () => refuse('bad_request', 400);
@@ -179,7 +184,8 @@ const PENDING_SQL = `UPDATE delegated_command_requests SET state = 'pending', en
 const finishSql = (state) => `UPDATE delegated_command_requests SET state = '${state}', status = ?, text = ?, derivedHeader = ?, peerHeader = ?, revision = revision + 1
   WHERE capabilityDigest = ? AND requestId = ? AND state = 'pending' AND revision = ?`;
 const COMPLETE_SQL = finishSql('completed');
-const SUSPEND_SQL = finishSql('suspended');
+const SUSPEND_SQL = `UPDATE delegated_command_requests SET state = 'suspended', status = ?, text = ?, derivedHeader = ?, peerHeader = ?, resumeScope = ?, revision = revision + 1
+  WHERE capabilityDigest = ? AND requestId = ? AND state = 'pending' AND revision = ?`;
 // True for a payment answer that is the seller's signed withheld refusal (seller-effect-rows.mjs), which suspends its row.
 const suspends = (route, status, answer) => route === DACS_SELLER_HTTP_PATHS.payments && status === 503 && answer?.cause === 'explicit_resume_required';
 // The stored row of `key` ({ capabilityDigest, requestId }) read through `tx`, or null.
@@ -210,7 +216,8 @@ function updateCommand(tx, row, sql, values) {
  * - `precheck(hookCtx)`, a read that may throw a SellerTransportError before the endpoint proof, the row and the signature;
  * - `afterEffect(hookCtx, { status, text })`, which runs on the Base outcome before the row completes, on the first dispatch and
  *   on every recovery of a pending row, and resolves with the `{ status, text }` stored and answered (a throw leaves it pending);
- *   a proposal's also resolves with the `agreementHash` it bound, which the answer's request carries (null when it bound none).
+ *   a proposal's also resolves with the `agreementHash` it bound, which the answer's request carries (null when it bound none), and a
+ *   suspended payment's with the `resumeScope` it retained, which its row keeps.
  * `hookCtx` is `{ jobId, scope, generation, capabilityDigest, session, lease, payload, agreementHash, request }`: the gate's job,
  * scope and generation, the capability's digest, the live session, the host lease, the caller's payload, and, for `precheck` the
  * rebuilt and for `afterEffect` the signed Agreement hash, with `request` the signed internal request in `afterEffect` (else null).
@@ -291,8 +298,9 @@ export function createDelegatedCommand({ handle, hostLease, sessions, sessionSto
     const answer = { status: outcome.status, text: canonicalize({ request, result: { answer: withSignedCreateTexts(baseAnswer) } }),
       derivedHeader: encoded({ envelope, request }) };
     answer.peerHeader = await signCommandAnswer({ openedRequest: dispatched.openedRequest, status: answer.status, text: answer.text });
-    const finish = suspends(row.route, answer.status, baseAnswer) ? SUSPEND_SQL : COMPLETE_SQL;
-    inStore((tx) => updateCommand(tx, row, finish, [answer.status, answer.text, answer.derivedHeader, answer.peerHeader]));
+    const values = [answer.status, answer.text, answer.derivedHeader, answer.peerHeader];
+    if (suspends(row.route, answer.status, baseAnswer)) inStore((tx) => updateCommand(tx, row, SUSPEND_SQL, [...values, outcome.resumeScope === undefined ? null : canonicalize(outcome.resumeScope)]));
+    else inStore((tx) => updateCommand(tx, row, COMPLETE_SQL, values));
     return answer;
   };
 
