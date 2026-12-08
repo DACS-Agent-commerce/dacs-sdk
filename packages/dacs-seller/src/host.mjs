@@ -91,6 +91,7 @@ import { publicSignedCreatesFor } from './dacs/public-signed-creates.mjs';
 import { listingPin } from './dacs/purchase-protocol.mjs';
 import { createResumeProofLedger } from './dacs/resume-proof-ledger.mjs';
 import { admissionRecordReader, createContextAdmissionTransaction } from './dacs/seller-admission-transaction.mjs';
+import { createOperatorAbort } from './dacs/operator-abort.mjs';
 import { createSellerAgent, receiptFeeCeilingsConfig } from './dacs/seller-agent.mjs';
 import { createClosedBootstrapGate } from './dacs/closed-bootstrap-gate.mjs';
 import { DEFAULT_SELLER_MAX_JOBS } from './dacs/seller-capacity-defaults.mjs';
@@ -318,8 +319,11 @@ function admitListener(listener, listing) {
 // (host-phases.mjs). Once the host is closed every effect refuses `seller_stopped` with `reason` 'host-closed'.
 // `url` is the local listener's address (http in proxy mode, https in tls mode) and
 // `publicOrigin` the origin the Listing advertises.
-// It takes two options, `{ dataDirectory, buildCapabilities }`, and two optional ones, an AbortSignal `signal` with
-// `abortDeadlineMs` (milliseconds; each refused alone or malformed with a TypeError before the lock). When `signal` aborts, the start
+// It takes two options, `{ dataDirectory, buildCapabilities }`, and three optional ones: an AbortSignal `signal` with
+// `abortDeadlineMs` (milliseconds; each refused alone or malformed with a TypeError before the lock), and a `beforeListen`
+// function. The host awaits `beforeListen({ requestAdmissionCompensation, register })` under the lock, after its startup sweep and
+// before it listens: `requestAdmissionCompensation(jobId, { trigger: 'operator-abort' })` is the operator's abort of one job
+// (operator-abort.mjs) and `register` is the lease's. A hook that rejects fails the start with its error. When `signal` aborts, the start
 // stops at its next awaited step, the effect gate and request gate close, the host enters `closed` and closes what it opened,
 // within `abortDeadlineMs`, then rejects `host_start_aborted` (cause: the signal's reason); one already aborted rejects so before the
 // lock. Work that has not settled by then, or a closer that fails, rejects `host_start_unsettled` with the lock kept, and the caller
@@ -341,7 +345,7 @@ function admitListener(listener, listing) {
 // Rejects with KitOperationGuardError (kit_operation_guard_off) first of all,
 // before reading the options, while the kit's operation guard is off; then with
 // OperationError `runtime_unsupported` on an unsupported Node; then, before any file, with a TypeError of code
-// `host_capability_factory_required` when the options are anything but those four (a capability passed beside them
+// `host_capability_factory_required` when the options are anything but those five (a capability passed beside them
 // included), and a TypeError for a data directory that is not private. A second host on a held
 // directory is refused `seller_state_locked` and its factory never runs. A factory's error is the startup error
 // itself. After the lock and the factory, and before any state of the host's own, it refuses with a TypeError a result
@@ -382,7 +386,7 @@ function admitListener(listener, listing) {
 // signed reads, refusals and readback stay available.
 export async function startSellerHost(options) {
   assertKitOperationAdmitted('startSellerHost');
-  const { dataDirectory, buildCapabilities, signal, abortDeadlineMs } = admitStartOptions(options);
+  const { dataDirectory, buildCapabilities, signal, abortDeadlineMs, beforeListen } = admitStartOptions(options);
   // The caller's startup abort; a signal already aborted refuses here, before the lock.
   const startup = watchStartupAbort({ signal, abortDeadlineMs });
   // The process stop flag or `<dataDirectory>/KILL`, read again at every boundary that makes or admits an effect.
@@ -612,6 +616,10 @@ export async function startSellerHost(options) {
     capacity.releaseTerminalAllocations(keepPaidJobOpen);
     // Rows an earlier process left unfinished are settled or fenced before any route is mounted.
     await startup.step('sweep', admission.sweep({ startup: true }));
+    // The caller's last step before anything is served, such as delivering the operator's queued abort requests.
+    if (beforeListen !== undefined) {
+      await startup.step('beforeListen', beforeListen({ requestAdmissionCompensation: createOperatorAbort(admission), register: lease.register }));
+    }
     // The state directories and the new transport database entry are durable
     // before listen permits an answer. SQLite's FULL synchronous mode syncs the
     // database file, not the directory entry naming it, so an answer sent before

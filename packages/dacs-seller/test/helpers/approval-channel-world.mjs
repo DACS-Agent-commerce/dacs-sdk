@@ -1,12 +1,12 @@
 // Unshipped test world for the operator's approval channel: a private data directory, the channel opened over it with a wall
 // and a monotonic clock the test sets and a poll timer the test ticks, and the real policy and manual approvers over the
-// world's own ledger, composed as `start` composes them. The policy resolves purchases with sellerRecordsPurchaseResolver over the
+// world's own ledger, composed as `start` composes them; and the abort server over such a directory with a ticked timer. The policy resolves purchases with sellerRecordsPurchaseResolver over the
 // world's own session table (d5-policy-fixtures.mjs), so a commitment of an unpaid job is held for the operator.
-import { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { openApprovalChannel } from '../../src/cli/approval-channel.mjs';
-import { approvalIdOfName, approvalPaths, decisionRecord, parseAskSummary } from '../../src/cli/approval-files.mjs';
+import { openApprovalChannel, serveApprovalAborts } from '../../src/cli/approval-channel.mjs';
+import { abortRecord, approvalIdOfName, approvalPaths, decisionRecord, parseAskSummary } from '../../src/cli/approval-files.mjs';
 import { SELLER_APPROVAL_LEDGER_FILE } from '../../src/cli/config.mjs';
 import { runAheadApproval, runAheadOperation } from '../../src/devnet-demo/create-operation.mjs';
 import { publishFileExclusive } from '../../src/devnet-demo/durable-file.mjs';
@@ -60,6 +60,30 @@ export function jobOperation(endSignal, { operationId = 'TEST-operation-1', oper
   job.run = (work) => runAheadOperation({ operationId, operationClass, currentAuthorization: check }, () => runAheadApproval({ signal: endSignal }, work));
   job.close = () => { job.open = false; };
   return job;
+}
+
+/** The path of the abort request file `name` in `dataDirectory`. */
+export const abortPath = (dataDirectory, name) => join(approvalPaths(dataDirectory).aborts, name);
+
+/** Writes an abort request file `name` (the job's own name by default) holding `record` (the job's abort record by default). */
+export function requestAbort(dataDirectory, jobId, { name = `${jobId}.json`, record = abortRecord(jobId, T0) } = {}) {
+  mkdirSync(approvalPaths(dataDirectory).aborts, { recursive: true, mode: 0o700 });
+  writeFileSync(abortPath(dataDirectory, name), JSON.stringify(record));
+}
+
+/**
+ * The abort server over `dataDirectory`'s aborts/ (created here) with a poll timer the test ticks, stopped after the test. Each
+ * compensation call is counted in `calls` and answered by `answer(jobId)`. Returns `{ served, calls, tick() }`; `tick()` runs
+ * one later pass and resolves once it settled.
+ */
+export function abortServer(t, dataDirectory, answer = async () => ({ code: 'unknown_job' })) {
+  mkdirSync(approvalPaths(dataDirectory).aborts, { recursive: true, mode: 0o700 });
+  const calls = [], stopping = new AbortController(), timer = { ticks: [], every(ms, run) { this.ticks.push(run); return () => {}; } };
+  const served = serveApprovalAborts({ dataDirectory, signal: stopping.signal, timer,
+    requestCompensation: async (jobId, options) => { calls.push({ jobId, options }); return answer(jobId); } });
+  served.initial.catch(() => {});
+  t.after(() => { stopping.abort(); return served.closed; });
+  return { served, calls, tick: () => timer.ticks.at(-1)() };
 }
 
 /**
