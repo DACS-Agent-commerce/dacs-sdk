@@ -132,7 +132,8 @@ const refused = (step, answer) => new BuyerRefusal(`TEST-buyer:${step}`, `${answ
  * Opens the buyer: its wallet from `buyerSeed`, a node connection to `rpcUrl`, the verified enrollment reader pinned to
  * `attestationKey`, the held Listing read back from the node for `sellerClaim`, and the seller's discovery document served at
  * `listenerUrl` for `publicOrigin`. A copy of that document with its signature changed is refused before the buyer posts
- * anything. Resolves `{ claim, address, discoveredSeller, tamperedRefusal }`.
+ * anything. Resolves `{ claim, address, discoveredSeller, tamperedRefusal, sellerEntries, discoveryParticipants }`: the entries the
+ * node signed for the seller and the claims the discovery authority selected, both read before the endpoint proof is verified.
  */
 async function open({ rpcUrl, listenerUrl, publicOrigin, sellerClaim, listing, buyerSeed, attestationKey }) {
   const wallet = walletOf(buyerSeed), pin = listingPin(listing);
