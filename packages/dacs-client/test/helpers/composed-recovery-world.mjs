@@ -4,7 +4,8 @@
 // (a loopback SR-2 wire fixture with a block projection and native transfers), the buyer's wallet (a test signer over the test key),
 // the seller's Vet records and rail authority (the kit fixture's), the Listing verifier, and one readback: the buyer's route-caller
 // DEM delivery context reads back as present inside the continuation module only (composed-recovery-hooks.mjs).
-// The world's clock starts at the kit's NOW and moves only with `advance`. Restarts are in process: close and reopen over the same files.
+// The world's clock starts at the kit's NOW and moves only with `advance`; the wall clock (Date) is mocked to it, because the
+// purchase service also reads the wall clock. Restarts are in process: close and reopen over the same files.
 import { register } from 'node:module';
 import http from 'node:http';
 import https from 'node:https';
@@ -40,7 +41,7 @@ const { createDemosSr2Adapter: clientSr2Adapter, createInMemoryDemosSr2Journal: 
 const { createDevnetNativeCommitmentCapability } = await import('../../src/devnet-demo/commitment-consumer.mjs');
 const { createDevnetDemoDeliveryCapability: clientDeliveryCapability } = await import('../../src/devnet-demo/native-delivery.mjs');
 const { openDurableWalletJournal } = await import('../../src/wallet/durable-journal.mjs');
-const { walletLane, walletLaneKey } = await import('../../src/wallet/wallet-lane.mjs');
+const { walletLane } = await import('../../src/wallet/wallet-lane.mjs');
 const transport = await import('../../src/wallet/devnet-native-transport.mjs');
 const { contextHostFixture } = await import('../../../dacs-seller/test/helpers/host-context-client.mjs');
 const { NOW, buyer, seller, testWallet } = await import('../../../dacs-seller/test/helpers/protocol-fixture.mjs');
@@ -67,13 +68,17 @@ const kit = {
   host: await import('../../../dacs-seller/src/host.mjs'),
 };
 
-export { OFFLINE_AGREEMENT_MODE, NOW };
+const { JOB2 } = await import('../../../dacs-seller/test/helpers/context-wire-world.mjs');
+
+export { JOB2, TEST_CONNECTION, FIXTURE_ENDPOINT, kitEndpointProof };
 export const PATHS = wire.DACS_SELLER_HTTP_PATHS;
-/** The world's one chain identity, on the wire binding and on the chain the parties write to. */
-export const WORLD_CHAIN_IDENTITY = wire.TP1_APPROVED_IDENTITY_RECORD.chainIdentity;
-export const ACCOUNT_ID = 'TEST-buyer';
 /** The units one purchase allots: 17 per route, four routes, or five with commitment on signature. */
 export const allotmentUnits = (commitOnSignature) => 17 * (commitOnSignature ? 5 : 4);
+// The world's one chain identity, on the wire binding and on the chain the parties write to.
+const WORLD_CHAIN_IDENTITY = wire.TP1_APPROVED_IDENTITY_RECORD.chainIdentity;
+const ACCOUNT_ID = 'TEST-buyer';
+// The host's reservation units when none are set: its default record limit.
+const HOST_DEFAULT_UNITS = 10_000;
 const CHAIN_NETWORK = 'demos-devnet';
 const OS_PER_DEM = 1_000_000_000n;
 // The chain's fees in DEM, which every world signer stamps; the client's fee read is (1 + network + rpc) DEM.
@@ -263,14 +268,18 @@ async function startWorldChain({ clock, directory }) {
     settlementPublication: { policy: transport.DEVNET_SETTLEMENT_POLICY, artifactKind: 'SettlementEvidence', phase: 'pay-dem', railId: 'demos-native:DEM', phaseIndex: 2, authority: PUBLICATION_AUTHORITY },
     deliveryPublication: { policy: transport.DEVNET_DELIVERY_POLICY, artifactKind: 'Deliverable', phase: 'deliver-storage-program', phaseIndex: 3, authority: PUBLICATION_AUTHORITY },
     demoArtifactPublication: { policy: transport.DEVNET_DEMO_ARTIFACT_POLICY, artifactKinds: [...transport.DEVNET_DEMO_ARTIFACT_TYPES, 'SettlementEvidence'], authority: PUBLICATION_AUTHORITY } });
-  /** Sends one signed transaction to the chain as a wallet does: confirm, then broadcast the confirmation. Returns the broadcast answer. */
-  const submit = async (signed, headers = {}) => {
+  /**
+   * Sends one signed transaction to the chain as a wallet does: confirm, then broadcast the confirmation, each with the request
+   * headers `headers()` gives. Returns the broadcast answer.
+   */
+  const submit = async (signed, headers = () => ({})) => {
     const post = async (body) => (await plainFetch('/', { method: 'POST', headers: { 'content-type': 'application/json', ...headers() }, body: JSON.stringify(body) })).json();
     const confirmed = await post({ method: 'execute', params: [{ extra: 'confirmTx', data: signed }] });
     return post({ method: 'execute', params: [{ extra: 'broadcastTx', data: confirmed }] });
   };
+  const networkInfo = async () => (await nodeCall({ message: 'getNetworkInfo' }, { method: 'nodeCall', params: [{ message: 'getNetworkInfo', data: {} }] })).response;
   return {
-    url, fetchImpl: plainFetch, httpsUrl, tlsFetch, capability, owner, submit, nonceOf, networkInfo: async () => (await nodeCall({ message: 'getNetworkInfo' }, { method: 'nodeCall', params: [{ message: 'getNetworkInfo', data: {} }] })).response,
+    url, fetchImpl: plainFetch, httpsUrl, tlsFetch, capability, submit, nonceOf, networkInfo,
     included: (hash) => accepted().some((tx) => tx.hash === hash),
     /** The native transfers accepted from `from` to `to`. */
     transfers: (from, to) => transfers.filter((tx) => tx.content.from === from && tx.content.to === to).map((tx) => structuredClone(tx)),
@@ -401,12 +410,12 @@ async function sellerArtifactAnchor(world) {
   anchors.source.readRpc = async () => envelope(await chain.nonceOf(seller.address));
   anchors.source.binding = async ({ hash }) => ({ disposition: chain.included(hash) ? 'included' : 'absent' });
   anchors.source.observeBinding = async () => anchors.source.transportBinding;
-  anchors.source.recoverStorageWrite = async ({ signedTransaction, signRpc }) => { await signRpc(); await chain.submit(signedTransaction, () => ({})); };
+  anchors.source.recoverStorageWrite = async ({ signedTransaction, signRpc }) => { await signRpc(); await chain.submit(signedTransaction); };
   anchors.controls.reader = clientSr2Adapter({ rpcUrl: chain.httpsUrl, sourceCapability: chain.capability, fetchImpl: chain.tlsFetch, now: world.clock, journal: clientSr2Journal() });
   anchors.controls.request = async ({ transaction: unsigned }) => {
     const signed = await signSdkCreate(unsigned, { postFork: true, writer: seller });
     await anchors.sourceJournal.put(`source/${signed.hash}`, { stage: 'observed', hash: signed.hash, signedTransaction: signed });
-    const answer = await chain.submit(signed, () => ({}));
+    const answer = await chain.submit(signed);
     if (answer.result !== 200) return { success: false, error: { code: 'TEST-chain-refused', message: JSON.stringify(answer.response).slice(0, 200) } };
     return { success: true, data: { hash: signed.hash, writeProof: { disposition: 'included' } } };
   };
@@ -431,7 +440,7 @@ function sellerWalletJournal(world, directory) {
     },
     readAccountNonce: async () => ({ nonce: await chain.nonceOf(seller.address), blockHeight: 0 }),
     readTransactionState: async ({ txHash }) => ({ state: chain.included(txHash) ? 'applied' : 'absent', checkedThroughBlock: 0 }),
-    broadcast: async ({ signedTransaction }) => { await chain.submit(JSON.parse(signedTransaction), () => ({})); },
+    broadcast: async ({ signedTransaction }) => { await chain.submit(JSON.parse(signedTransaction)); },
     readNetworkInfo: chain.networkInfo });
 }
 
@@ -546,16 +555,16 @@ export async function composedWorld(t, { commitOnSignature }) {
   const wallet = sellerWalletJournal(world, directory);
   closers.push(() => wallet.close());
   let units = null, contextChanges = {}, host = null;
-  const startHost = async (changes = {}) => {
+  const startHost = async () => {
     host = await f.start({ ...sellerMembers(world, f, { artifactAnchor, wallet, signer }), demDeliveryContext: sellerContext(world, f, contextChanges),
-      contextSessionState: ({ jobId }) => (world.finished.has(jobId) ? 'finalised' : null), ...(units === null ? {} : { maxReservationUnits: units }), ...changes });
+      contextSessionState: ({ jobId }) => (world.finished.has(jobId) ? 'finalised' : null), ...(units === null ? {} : { maxReservationUnits: units }) });
     return host;
   };
   await startHost();
-  world.host = () => host;
-  world.context = (overrides) => sellerContext(world, f, overrides);
-  /** Closes the seller host and starts it again over the same directory; `context` replaces the DEM context callbacks it names. */
-  // A cut that reserved its journal attempt loses that attempt with the process: its file is removed while the host is down.
+  /**
+   * Closes the seller host and starts it again over the same directory; `context` replaces the DEM context callbacks it names. A cut
+   * that reserved its journal attempt loses that attempt with the process: its file is removed while the host is down.
+   */
   world.restartSeller = async ({ context } = {}) => {
     await host.close();
     for (const operationId of hooks.cutOperations.splice(0)) rmSync(join(f.dataDirectory, 'wire-journal', `o-${operationId}-0`), { force: true });
@@ -564,9 +573,10 @@ export async function composedWorld(t, { commitOnSignature }) {
   };
   /** Sets the host's reservation limit and restarts it. */
   world.setUnits = async (n) => { units = n; return world.restartSeller(); };
+  /** The host's purchase capacity, `{ report, reservations, results, retirements }`, read with the host closed; it is started again after. */
   world.sellerCapacity = async () => {
     await host.close();
-    try { return readCapacity({ dataDirectory: f.dataDirectory, now: world.clock, maxRecords: units ?? kit.host.DEFAULT_MAX_RECORDS, commitOnSignature }); }
+    try { return readCapacity({ dataDirectory: f.dataDirectory, now: world.clock, maxRecords: units ?? HOST_DEFAULT_UNITS, commitOnSignature }); }
     finally { await startHost(); }
   };
   world.journalFiles = () => readdirSync(join(f.dataDirectory, 'wire-journal'));
@@ -663,7 +673,6 @@ export async function composedWorld(t, { commitOnSignature }) {
   world.protocol = () => current.protocol;
   world.ops = () => current.ops;
   world.coordinates = () => current.coordinates;
-  world.journal = () => current.journal;
   /** A client restart: the database and the buyer's wallet journal close, and a new factory and service open over the same files. */
   world.restart = () => { closeClient(); current = open('open'); };
   /** Prepares a purchase of the host's Listing for the buyer, with its job id added to `jobs`: `{ id, token, get() }`. */
@@ -673,7 +682,6 @@ export async function composedWorld(t, { commitOnSignature }) {
     world.jobs.add(operation.terms.protocol.jobId);
     return { id: operation.id, jobId: operation.terms.protocol.jobId, token: () => current.ops.handoffTokenFor(operation.id), get: () => current.ops.get(ACCOUNT_ID, operation.id) };
   };
-  world.f = f;
   return world;
 }
 
@@ -715,6 +723,5 @@ function readCapacity({ dataDirectory, now, maxRecords, commitOnSignature }) {
   } finally { db.close(); }
 }
 
-/** The wallet's base64url signature over a wallet message. */
+/** The buyer wallet's base64url signature over a wallet message. */
 export const walletSign = (message) => buyer.signBytes(Buffer.from(message, 'utf8')).toString('base64url');
-export { walletLaneKey };
