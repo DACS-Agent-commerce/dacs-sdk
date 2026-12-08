@@ -328,8 +328,8 @@ const storedReader = (s, signedProjection) => {
 const storedChain = (s) => ({ chainIdentity: s.w.binding.profile.chainIdentity, substrate: 'demos' });
 // The stored world's seller signature over a FinalityCommitmentRecord, as the stored world signs its own record.
 const resigned = (record) => {
-  const { signature: _signature, ...unsigned } = record, seller = party(2);
-  return { ...unsigned, signature: { ...record.signature, value: seller.sign(Buffer.from(`dacs-finality-commitment:v1:${contentHash(unsigned)}`, 'utf8')).toString('base64url') } };
+  const seller = party(2);
+  return { ...record, signature: { ...record.signature, value: seller.sign(Buffer.from(`dacs-finality-commitment:v1:${contentHash(record)}`, 'utf8')).toString('base64url') } };
 };
 
 test('production committed payment and bundle requests carry the commitment, Agreement and signed Listing through the receipt reader and real signer', async (t) => {
