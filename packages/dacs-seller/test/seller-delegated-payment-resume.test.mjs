@@ -274,12 +274,13 @@ async function suspendedPayment(w) {
   assert.deepEqual([answer.status, causeOf(answer)], [503, 'explicit_resume_required'], answer.text);
   return { s, requestId, answer, body, scope: await w.scopeOf(s.jobId) };
 }
-// Runs `during()` while the next send approval waits, then lets it go on; resolves with `during`'s result.
-async function atNextSendApproval(w, during) {
+// Holds the next send approval until `release()`. `reachedBefore(work)` resolves true once the approval waits, or false when the
+// promise `work` settles first.
+function holdNextSendApproval(w) {
   let reach, release;
   const reached = new Promise((resolve) => { reach = resolve; }), released = new Promise((resolve) => { release = resolve; });
   w.wallet.record.atSendApproval = () => { w.wallet.record.atSendApproval = null; reach(); return released; };
-  return { reached, run: async () => { await reached; try { return await during(); } finally { release(); } } };
+  return { release, reachedBefore: (work) => Promise.race([reached.then(() => true), work.then(() => false, () => false)]) };
 }
 
 test('a fresh signed state read reports only a proved retained payment', async (t) => {
@@ -380,7 +381,9 @@ test('matching suspended payment resumes once while conflicting scopes make no e
   // In progress, before the suspension is saved: no row can match a pointer, and an unscoped repeat meets the live attempt, which
   // the payment row answers as the signed suspension of the kept CREATE.
   const s = await paidReady(w), requestId = `TEST-payment-${s.jobId}`, body = await w.payload(s, PAYMENTS);
-  const early = await atNextSendApproval(w, async () => {
+  const early = holdNextSendApproval(w), first = send(w, s, PAYMENTS, requestId);
+  try {
+    assert.equal(await early.reachedBefore(first), true, 'the first payment reached its send approval');
     const before = effects(w), pointed = await w.scopeOf(s.jobId);
     const scoped = await payWith(w, s, pointed, `TEST-resume-early-${s.jobId}`, body);
     assert.deepEqual([scoped.status, refusalOf(scoped)], [403, 'session_scope_refused'], scoped.text);
@@ -389,10 +392,7 @@ test('matching suspended payment resumes once while conflicting scopes make no e
     assert.deepEqual([unscoped.status, causeOf(unscoped)], [503, 'explicit_resume_required'], unscoped.text);
     assert.deepEqual([w.wallet.record.sign, w.wallet.record.broadcast, w.counts.baseCalls.submitDelegatedPayment], [before.sign, before.broadcast, before.submitDelegatedPayment],
       'the live attempt refused it before the agent ran');
-    return pointed;
-  });
-  const first = send(w, s, PAYMENTS, requestId);
-  await early.run();
+  } finally { early.release(); }
   const suspended = await first;
   assert.deepEqual([suspended.status, causeOf(suspended)], [503, 'explicit_resume_required'], suspended.text);
   const scope = await w.scopeOf(s.jobId);
@@ -413,12 +413,14 @@ test('matching suspended payment resumes once while conflicting scopes make no e
 
   // The matching resume: one executor for two identical calls, and a second resume ID meanwhile is refused.
   const resumeId = `TEST-resume-${s.jobId}`, seen = w.wallet.record.admissions.length;
-  const during = await atNextSendApproval(w, async () => {
+  const during = holdNextSendApproval(w), pair = Promise.all([payWith(w, s, scope, resumeId, body), payWith(w, s, scope, resumeId, body)]);
+  try {
+    assert.equal(await during.reachedBefore(pair), true, 'the resume reached its send approval');
     const other = await payWith(w, s, scope, `TEST-resume-second-${s.jobId}`, body);
     assert.deepEqual([other.status, refusalOf(other)], [403, 'session_scope_refused'], other.text);
     assert.equal(rowOf(w, requestId).state, 'resuming');
-  });
-  const [resumed, twin] = await Promise.all([payWith(w, s, scope, resumeId, body), payWith(w, s, scope, resumeId, body), during.run()]);
+  } finally { during.release(); }
+  const [resumed, twin] = await pair;
   assert.equal(resumed.status, 200, resumed.text);
   assert.deepEqual([twin.text, twin.peerHeader], [resumed.text, resumed.peerHeader], 'identical resumes share one result');
   await w.verifyPeer(resumed.text, resumed.peerHeader);
