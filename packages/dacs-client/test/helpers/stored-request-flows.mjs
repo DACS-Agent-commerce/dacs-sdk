@@ -26,11 +26,12 @@ const FLOW_PATHS = { agreement: PATHS.proposals, commit: PATHS.commitments, sign
  * state: it receives the service's own seller client. `rebuild()` builds the same service again, as after a clean restart.
  * Every other kind is committed: its purchase keeps the commitment a fixture node (`s.node`, also returned as `node`) serves with the
  * stored world's pins, and the service reads that node through its own buyer chain readback; `state.readCommitment` answers that
- * readback's `readCommitment`. `configOverrides.listingValidity`, when given, is the signed Listing's window.
+ * readback's `readCommitment`. `configOverrides.listingValidity`, when given, is the signed Listing's window, and
+ * `configOverrides.effectClock` the effect boundary's clock.
  */
 export async function sellerFlow(t, kind, beforeRun = () => {}, configOverrides = {}, factoryOptions = {}, termsPatch = {}) {
-  const { listingValidity, ...overrides } = typeof configOverrides === 'function' ? {} : configOverrides;
-  const s = await storedWorld(t, { paid: true, listingValidity, configureTerms(terms, listing) {
+  const { listingValidity, effectClock, ...overrides } = typeof configOverrides === 'function' ? {} : configOverrides;
+  const s = await storedWorld(t, { paid: true, listingValidity, effectClock, configureTerms(terms, listing) {
     Object.assign(terms, termsPatch);
     const unsigned = { ...listing };
     delete unsigned.signature;

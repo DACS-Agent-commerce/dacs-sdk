@@ -1,8 +1,8 @@
 // Test-only effect boundary for the session-key request path: real durable history and journal, and a
 // real actor fence over a queuing owner, bound to the wire world's binding and live connection.
 // `control.stopped` and `control.onStop(call)` steer the host's stop check; `control.acquired` counts fence acquisitions.
-// `control.clock`, when set before `reopen()`, is the rebuilt boundary's clock (the system clock otherwise).
-// `path` is the journal's database file, for a second process opening the same journal.
+// `clock` (optional) is the boundary's clock (the system clock otherwise); `control.clock`, when set before `reopen()`, is the
+// rebuilt boundary's. `path` is the journal's database file, for a second process opening the same journal.
 import { createHash } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -15,10 +15,10 @@ import { createEffectBoundary } from './effect-boundary-fixture.mjs';
 
 const digestOf = (value) => createHash('sha256').update(canonicalize(value)).digest('hex');
 
-export function requestBoundary(t, { binding, currentLocal }) {
+export function requestBoundary(t, { binding, currentLocal, clock }) {
   const directory = mkdtempSync(join(tmpdir(), 'request-boundary-'));
   const path = join(directory, 'journal.sqlite');
-  const control = { stopped: false, stopCalls: 0, onStop: null, acquired: 0, clock: undefined };
+  const control = { stopped: false, stopCalls: 0, onStop: null, acquired: 0, clock };
   const waiters = [];
   let held = false;
   const grant = () => { if (!held && waiters.length) { held = true; waiters.shift()(); } };

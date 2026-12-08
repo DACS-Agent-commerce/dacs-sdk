@@ -5,9 +5,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { sha256Hex } from '@kynesyslabs/dacs';
+import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
 import * as wire from '@kynesyslabs/dacs/wire';
-import { committedRequests, PAYMENT_RECHECK, sellerFlow } from './helpers/stored-request-flows.mjs';
+import { committedRequests, competingWrite, PAYMENT_RECHECK, sellerFlow } from './helpers/stored-request-flows.mjs';
+import { controlledClock } from './helpers/effect-boundary-fixture.mjs';
 import { PATHS, bodyFor, nonce, storedWorld } from './helpers/stored-request-fixture.mjs';
 import { request, startWorld, world, JOB, T0 } from './helpers/wire-client-fixture.mjs';
 import { answerDiscovery } from './helpers/discovery-connector-loader.mjs';
@@ -27,8 +28,8 @@ const FIXED_TEXT = Object.freeze({ kind: 'fixed-text' });
 const refusal = (expected) => (error) => [error, error?.cause].some((value) => value?.code === expected);
 
 // The Start world after Start: the delegation message is saved, so `accept(message)` signs the purchase's first seller request.
-async function started(t, { age = 0, listing } = {}) {
-  const s = await startWorld(t, { listing });
+async function started(t, { age = 0, listing, effectClock } = {}) {
+  const s = await startWorld(t, { listing, effectClock });
   s.w.state.discoveryAge = age;
   const { delegation } = await s.start();
   return { ...s, message: delegation.message, counts: () => ({ reads: s.p.discovery.reads.length, keyCalls: s.w.state.signs.length, posts: s.posts.length }) };
@@ -122,22 +123,36 @@ async function sessionOf(s) {
     binding: s.w.binding, local: s.w.local, now: () => s.w.state.time, readListingEligibility: createListingEligibilityReader({ verifier: s.p.factory.listingVerifier, service: FIXED_TEXT }) });
 }
 
+// The guard options of a signing pass over the world's unchanged connection.
+const unchangedConnection = (s) => ({ currentLocal: s.w.admission.currentLocal, localDigest: canonicalize(s.w.admission.currentLocal()) });
+
 test('two concurrent signing calls on one proof each check the Listing decision their own call recorded, and a call that recorded none is refused', async (t) => {
-  const s = await startWorld(t), session = await sessionOf(s), op = s.p.get();
+  const s = await startWorld(t), session = await sessionOf(s), op = s.p.get(), guard = { newPurchase: true, ...unchangedConnection(s) };
   const scope = { seller: op.terms.seller.claim, publicEndpoint: op.state.protocol.listing.seller.publicEndpoint, listingPin: op.terms.listing };
   const signed = [], inner = { claim: 'TEST-inner', sign: (bytes) => { signed.push(bytes); return 'TEST-signature'; } };
   let releaseFirst;
   const firstRead = new Promise((resolve) => { releaseFirst = resolve; });
   // The first call records its decision, then waits while a second call that read nothing tries to sign.
-  const first = session.runSign(async () => { await session.readListingEligibility({ ...scope, now: s.w.state.time }); await firstRead; return session.guardSigner(inner, { newPurchase: true }).sign('first'); });
-  const unread = session.runSign(async () => session.guardSigner(inner, { newPurchase: true }).sign('unread'));
+  const first = session.runSign(async () => { await session.readListingEligibility({ ...scope, now: s.w.state.time }); await firstRead; return session.guardSigner(inner, guard).sign('first'); });
+  const unread = session.runSign(async () => session.guardSigner(inner, guard).sign('unread'));
   await assert.rejects(unread, refusal('listing_unsupported'));
-  const second = session.runSign(async () => { await session.readListingEligibility({ ...scope, now: s.w.state.time }); return session.guardSigner(inner, { newPurchase: true }).sign('second'); });
+  const second = session.runSign(async () => { await session.readListingEligibility({ ...scope, now: s.w.state.time }); return session.guardSigner(inner, guard).sign('second'); });
   assert.equal(await second, 'TEST-signature');
   releaseFirst();
   assert.equal(await first, 'TEST-signature');
   assert.deepEqual(signed, ['second', 'first']);
-  assert.throws(() => session.guardSigner(inner, { newPurchase: true }).sign('outside'), refusal('listing_unsupported'), 'outside a signing pass no decision exists');
+  assert.throws(() => session.guardSigner(inner, guard).sign('outside'), refusal('listing_unsupported'), 'outside a signing pass no decision exists');
+});
+
+test('the proof guard refuses a connection it cannot read as a changed binding and keeps the read\'s error as its cause', async (t) => {
+  const s = await startWorld(t), session = await sessionOf(s);
+  let keyCalls = 0;
+  const inner = { claim: 'TEST-inner', sign: () => { keyCalls++; return 'TEST-signature'; } };
+  const unreadable = new Error('TEST the connection cannot be read');
+  const guarded = session.guardSigner(inner, { newPurchase: false, currentLocal: () => { throw unreadable; }, localDigest: unchangedConnection(s).localDigest });
+  assert.equal(guarded.claim, 'TEST-inner');
+  assert.throws(() => guarded.sign('bytes'), (error) => error.code === 'tp1_local_binding_changed' && error.cause === unreadable);
+  assert.equal(keyCalls, 0);
 });
 
 // Regression coverage: the guard and the proof selection have no public seam.
@@ -628,4 +643,187 @@ test('the reservation loser\'s second signing pass is guarded as a new purchase:
   assert.equal(s.w.state.signs.length - signsBefore, 2, 'the winner and the loser\'s first pass signed; the guarded second pass did not');
   assert.equal(s.fetches.length, 1);
   assert.equal(s.p.discovery.reads.length, 1, 'no refetch');
+});
+
+// ------------------------------------------------------------------------------------------ the connection at the key call
+
+const CHANGED_CONNECTION = 'TEST-changed-connection';
+const requestRows = (s) => JSON.stringify(s.p.get().state.protocol.sellerRequests ?? null);
+const dispatchHistory = async (s) => JSON.stringify(await s.w.requests.records());
+const stepNames = (steps) => steps.map(({ step }) => step);
+
+// Watches each signing pass that reaches the route signer inside the real effect boundary's transient signer. The boundary's clock
+// is `clock` (controlledClock: its timers never fire). Once the boundary's earlier read timers are cleared, its sign budget's timer
+// is the only live one, and under it the route signer reads the connection for its own check, then the proof guard for its final
+// one. `changeAt(n)` changes the actor connection once, on the n-th such pass from then on, at the purchase-clock read that
+// follows the route signer's check (its delegation expiry check), so after that check and before the guard's. `steps` records
+// `{step, timer, connectionId}` for each 'route-local' and 'guard-local' read and the 'changed' step; `reset()` restores the connection.
+function connectionProbe(s, clock) {
+  const { admission, local, state } = s.w, read = admission.currentLocal, original = local.connectionId;
+  const readsUnder = new Map();
+  let routeChecks = 0, target = 0, armed = false, time = state.time;
+  const probe = { steps: [], changeAt: (n) => { target = routeChecks + n; }, reset: () => { local.connectionId = original; }, original };
+  admission.currentLocal = () => {
+    const value = read();
+    if (clock.timers.size === 1) {
+      const [timer] = clock.timers.keys(), n = (readsUnder.get(timer) ?? 0) + 1;
+      readsUnder.set(timer, n);
+      if (n === 1) armed = ++routeChecks === target;
+      probe.steps.push({ step: n === 1 ? 'route-local' : 'guard-local', timer, connectionId: value.connectionId });
+    }
+    return value;
+  };
+  Object.defineProperty(state, 'time', { configurable: true, enumerable: true, set(value) { time = value; }, get() {
+    if (armed) { armed = false; local.connectionId = CHANGED_CONNECTION; probe.steps.push({ step: 'changed' }); }
+    return time;
+  } });
+  return probe;
+}
+
+// Records each refusal of the real effect boundary's transient signers.
+function signerRefusals(t, s) {
+  const boundary = s.w.options.effectBoundary, { signerFor } = boundary, refusals = [];
+  boundary.signerFor = (operation, inner, options) => {
+    const signer = signerFor(operation, inner, options);
+    return { ...signer, sign: (bytes) => signer.sign(bytes).catch((error) => { refusals.push(error); throw error; }) };
+  };
+  t.after(() => { boundary.signerFor = signerFor; });
+  return refusals;
+}
+
+// Holds the effect boundary's first authority read inside the transient signer: the first connection-only read under a live
+// boundary timer after the wire's final authority read (which names buyer and seller). `reached` resolves with that read's timer.
+function holdSignerAuthorityRead(s, clock) {
+  let reached, release, afterWire = false, done = false;
+  const held = { reached: new Promise((resolve) => { reached = resolve; }), release: () => release() };
+  s.w.state.gate = async (scope) => {
+    if (scope.participants.length === 2) { afterWire = true; return; }
+    if (!afterWire || done || scope.participants.length !== 0 || clock.timers.size !== 1) return;
+    done = true;
+    const wait = new Promise((resolve) => { release = resolve; });
+    reached([...clock.timers.keys()][0]);
+    await wait;
+  };
+  return held;
+}
+
+// A committed payment request sent once more through the stored world's real effect boundary, whose clock is controlled.
+async function committedPayment(t) {
+  const clock = controlledClock(), flow = await sellerFlow(t, 'payment', undefined, { effectClock: clock }), { s } = flow;
+  return { clock, flow, s, refusals: signerRefusals(t, s), probe: connectionProbe(s, clock), send: () => settledRequest(flow.rebuild().recheck(s.p.get(), PAYMENT_RECHECK)) };
+}
+
+test('a committed request whose local binding changes after the effect boundary gate refuses before the key and POST without changing its request record or dispatch history', async (t) => {
+  const { s, clock, refusals, probe, send } = await committedPayment(t);
+  const before = { rows: requestRows(s), history: await dispatchHistory(s), counts: committedCounts(s) };
+  assert.equal(clock.timers.size, 0);
+  const hold = holdSignerAuthorityRead(s, clock);
+  probe.changeAt(1);
+  const outcome = send();
+  // The transient signer's authority read is held and released with the connection unchanged.
+  const heldTimer = await Promise.race([hold.reached, outcome.then(() => undefined)]);
+  assert.ok(heldTimer !== undefined, 'the effect boundary\'s authority read inside the transient signer was entered');
+  probe.steps.push({ step: 'authority-held', timer: heldTimer });
+  hold.release();
+  await outcome;
+  assert.deepEqual(countsSince(s, before.counts), { reads: 1, keyCalls: 0, posts: 0 });
+  assert.deepEqual(stepNames(probe.steps), ['authority-held', 'route-local', 'changed', 'guard-local'], 'one route check, then the change, then one proof guard read');
+  const [, route, , guard] = probe.steps;
+  assert.ok(route.timer > heldTimer, 'the route signer ran under the sign budget timer set after the held read');
+  assert.equal(guard.timer, route.timer, 'the sign budget timer stays armed until the guard reads the connection');
+  assert.deepEqual([route.connectionId, guard.connectionId], [probe.original, CHANGED_CONNECTION]);
+  assert.ok(refusals.length === 1 && refusals[0].code === 'tp1_local_binding_changed', String(refusals));
+  assert.deepEqual({ rows: requestRows(s), history: await dispatchHistory(s) }, { rows: before.rows, history: before.history }, 'the request record and dispatch history are byte-identical');
+});
+
+test('a binding refusal preserves the proof expiry budget and the next committed request still uses the same stored body', async (t) => {
+  const { s, flow, refusals, probe, send } = await committedPayment(t);
+  const stored = s.record(PATHS.payments), atStart = committedCounts(s);
+  // A binding refusal takes no refetch.
+  probe.changeAt(1);
+  await send();
+  assert.ok(refusal('tp1_local_binding_changed')(refusals.at(-1)), String(refusals.at(-1)));
+  assert.equal(countsSince(s, atStart).reads, 1, 'one proof acquisition and no refetch');
+  // With the connection restored, the proof expires while the signing pass's receipt read is held; the one refetch's pass then
+  // meets the change after its route check.
+  probe.reset();
+  const before = { rows: requestRows(s), history: await dispatchHistory(s), counts: committedCounts(s) }, from = probe.steps.length;
+  s.w.state.discoveryAge = HELD_READ_AGE;
+  watchNodeReads(flow.node, expireAtBlockReads(s, [2]));
+  probe.changeAt(2);
+  await send();
+  assert.deepEqual(countsSince(s, before.counts), { reads: 2, keyCalls: 0, posts: 0 }, 'one refetch, and no key call or POST on the refreshed pass');
+  assert.ok(refusal('tp1_local_binding_changed')(refusals.at(-1)), String(refusals.at(-1)));
+  assert.deepEqual(stepNames(probe.steps.slice(from)), ['route-local', 'route-local', 'changed', 'guard-local'], 'the expired pass stopped at its guard\'s proof check; the refreshed pass met the change');
+  assert.deepEqual({ rows: requestRows(s), history: await dispatchHistory(s) }, { rows: before.rows, history: before.history });
+  // The next request signs and sends the stored body once.
+  probe.reset();
+  s.w.state.discoveryAge = 0;
+  const atRetry = committedCounts(s);
+  await send();
+  assert.deepEqual(countsSince(s, atRetry), { reads: 1, keyCalls: 1, posts: 1 });
+  const record = s.record(PATHS.payments);
+  assert.equal(s.fetches.at(-1).body, Buffer.from(record.bodyB64, 'base64url').toString('utf8'), 'the POST body is the stored body');
+  assert.equal(record.bodyB64, stored.bodyB64, 'the stored body is unchanged');
+  assert.equal(record.attempts, stored.attempts + 1, 'only the signed request wrote an attempt');
+});
+
+test('a committed request whose local binding changes during the real effect boundary authority hold makes no key call or POST', async (t) => {
+  const { s, clock, refusals, send } = await committedPayment(t);
+  const before = { rows: requestRows(s), history: await dispatchHistory(s), counts: committedCounts(s) };
+  const hold = holdSignerAuthorityRead(s, clock);
+  const outcome = send();
+  const heldTimer = await Promise.race([hold.reached, outcome.then(() => undefined)]);
+  assert.ok(heldTimer !== undefined, 'the effect boundary\'s authority read inside the transient signer was entered');
+  s.w.local.connectionId = CHANGED_CONNECTION;
+  hold.release();
+  await outcome;
+  assert.ok(refusals.length === 1 && refusal('tp1_local_binding_changed')(refusals[0]), String(refusals));
+  assert.deepEqual(countsSince(s, before.counts), { reads: 1, keyCalls: 0, posts: 0 });
+  assert.deepEqual({ rows: requestRows(s), history: await dispatchHistory(s) }, { rows: before.rows, history: before.history });
+});
+
+test('a committed reservation loser whose binding changes after its route check refuses before its re-sign key call', async (t) => {
+  const { s, refusals, probe, send } = await committedPayment(t);
+  const stored = JSON.stringify(s.record(PATHS.payments)), history = await dispatchHistory(s), before = committedCounts(s);
+  // Another route's write moves the row on during the first pass's final authority read, so that pass loses its reservation.
+  let armed = true;
+  s.w.state.gate = async (scope) => { if (armed && scope.participants.length === 2) { armed = false; competingWrite(s); } };
+  probe.changeAt(2);
+  await send();
+  const { keyCalls, posts } = countsSince(s, before);
+  assert.deepEqual({ keyCalls, posts }, { keyCalls: 1, posts: 0 }, 'only the first pass signed');
+  assert.deepEqual(stepNames(probe.steps), ['route-local', 'guard-local', 'route-local', 'changed', 'guard-local'], 'the loser\'s re-sign pass made its own route check and guard read');
+  assert.ok(refusal('tp1_local_binding_changed')(refusals.at(-1)), String(refusals.at(-1)));
+  assert.equal(JSON.stringify(s.record(PATHS.payments)), stored, 'the winner\'s stored request is unchanged');
+  assert.equal(await dispatchHistory(s), history);
+});
+
+test('a new-purchase proof session whose binding changes after the route check refuses before its key call', async (t) => {
+  // The service's own seller client of an uncommitted purchase sends its proposal. Separately, after a permitted proof refresh:
+  // the first pass's proof expires at its effect boundary's first stop check.
+  for (const refreshed of [false, true]) {
+    const clock = controlledClock(), seen = {};
+    await sellerFlow(t, 'route', (s, state) => {
+      // The probe is in place before the service builds the seller client's authentication.
+      const refusals = signerRefusals(t, s), probe = connectionProbe(s, clock);
+      s.w.state.discoveryAge = refreshed ? SHORT_LIVED_AGE : 0;
+      let expire = refreshed;
+      s.w.requests.control.onStop = () => { if (expire) { expire = false; s.w.state.time += EXPIRY_STEP; } };
+      state.exchange = async ({ seller }) => {
+        const before = { rows: requestRows(s), history: await dispatchHistory(s), counts: routeCounts(s) }, from = probe.steps.length;
+        probe.changeAt(refreshed ? 2 : 1);
+        const outcome = await settledRequest(seller.propose(bodyFor(PATHS.proposals)));
+        Object.assign(seen, { s, before, outcome, refusals, steps: stepNames(probe.steps.slice(from)), counts: routeCounts(s), rows: requestRows(s), history: await dispatchHistory(s) });
+        return { disposition: 'indeterminate', stage: 'proposal', reason: 'TEST-routes' };
+      };
+    }, { effectClock: clock });
+    const label = `refreshed: ${refreshed}`;
+    assert.deepEqual({ keyCalls: seen.counts.keyCalls - seen.before.counts.keyCalls, posts: seen.counts.posts - seen.before.counts.posts }, { keyCalls: 0, posts: 0 }, label);
+    assert.deepEqual(seen.steps, refreshed ? ['route-local', 'route-local', 'changed', 'guard-local'] : ['route-local', 'changed', 'guard-local'], `each pass made its own route check (${label})`);
+    assert.ok(seen.outcome.error, label);
+    assert.ok(refusal('tp1_local_binding_changed')(seen.refusals.at(-1)), String(seen.refusals.at(-1)));
+    assert.equal(seen.counts.reads - seen.before.counts.reads, refreshed ? 2 : 1, `one discovery read, and one refetch after the expiry (${label})`);
+    assert.deepEqual({ rows: seen.rows, history: seen.history }, { rows: seen.before.rows, history: seen.before.history }, label);
+  }
 });

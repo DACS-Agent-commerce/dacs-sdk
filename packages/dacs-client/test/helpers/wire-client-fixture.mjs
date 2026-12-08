@@ -42,8 +42,8 @@ export const challengeSeller = (w) => async (_url, init) => {
   return new Response(text, { status: 200, headers: { 'content-type': 'application/json', [wire.DACS_SELLER_HTTP_HEADER]: header } });
 };
 // pin, agreementHash, ready and readCommitmentReceipt (null: a proof without a receipt reader) let a test commit a real purchase.
-// publicEndpoint is the seller origin the discovery proof and the signed requests name.
-export async function world(t, { pin: committedPin, agreementHash = sha256Hex('agreement'), ready = true, readCommitmentReceipt = validReceipt, publicEndpoint = PUBLIC_ENDPOINT } = {}) {
+// publicEndpoint is the seller origin the discovery proof and the signed requests name; effectClock, when given, is the effect boundary's clock.
+export async function world(t, { pin: committedPin, agreementHash = sha256Hex('agreement'), ready = true, readCommitmentReceipt = validReceipt, publicEndpoint = PUBLIC_ENDPOINT, effectClock } = {}) {
   setPurchaseAdmission('testnet-tp1');
   t.after(() => setPurchaseAdmission('held'));
   const buyer = party(1), seller = party(2), session = party(3), other = party(4), local = { ...LOCAL };
@@ -63,7 +63,7 @@ export async function world(t, { pin: committedPin, agreementHash = sha256Hex('a
   });
   // The stand-in seller's own authority reads are not the buyer's: a test's hold or failure on the buyer's reads never reaches them.
   const sellerBinding = await wire.bindTp1Profile({ record: wire.TP1_APPROVED_IDENTITY_RECORD, local, readAuthority: async (scope) => authorityAnswer(scope, () => sellerBinding.profile) });
-  const requests = requestBoundary(t, { binding, currentLocal: () => ({ ...local }) });
+  const requests = requestBoundary(t, { binding, currentLocal: () => ({ ...local }), clock: effectClock });
   const admission = { binding, currentLocal: () => ({ ...local }) }, pin =committedPin ?? { listingId: 'tp1-vector-listing', version: 1, contentHash: sha256Hex('contracts-vector-listing') };
   const document = await wire.signDiscoveryDocument({
     format: 'dacs-seller-discovery/v1', profile: binding.profile, seller: seller.claim, publicEndpoint,
@@ -107,9 +107,10 @@ export const request = (w, path = wire.DACS_SELLER_HTTP_PATHS.state) => {
  * A new purchase at its Start over the real protocol service, whose chain Listing is `fixtureListing(w.seller, listing)`: `start()`
  * asks for the delegation message, and `accept(message)` has the buyer sign it and runs the delegation step, whose challenge
  * request `w`'s seller answers. `posts` are the seller POSTs received (the discovery reads are `p.discovery.reads`).
+ * `effectClock`, when given, is the effect boundary's clock.
  */
-export async function startWorld(t, { listing = {} } = {}) {
-  const w = await world(t), posts = [], answer = challengeSeller(w);
+export async function startWorld(t, { listing = {}, effectClock } = {}) {
+  const w = await world(t, { effectClock }), posts = [], answer = challengeSeller(w);
   const p = await purchase(t, w, { signedListing: fixtureListing(w.seller, { now: T0, ...listing }), seller: async (url, init) => { posts.push(init); return answer(url, init); } });
   return { w, p, posts,
     start: (operation = p.get()) => p.service.identityRequest(operation, w.buyer.address),
