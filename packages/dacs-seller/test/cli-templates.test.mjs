@@ -11,6 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { wordlist } from '@scure/bip39/wordlists/english.js';
 import { exactPattern } from '../../../scripts/ci-test-names.mjs';
 import { networkTrapLogs, networkTrapNodeOptions } from './helpers/network-trap-log.mjs';
+import { INSTALL_PLACEHOLDERS, readmeOwnedParts } from './helpers/readme-steps.mjs';
 
 const root = fileURLToPath(new URL('../../../', import.meta.url));
 const packageDirectory = fileURLToPath(new URL('../', import.meta.url));
@@ -60,6 +61,8 @@ const VALUE_PATTERNS = {
   handle: /(?<![\w.+-])@[\w-]+/g,
   hex: /\b[0-9a-f]{32,}\b/gi,
   base64: /[A-Za-z0-9+/]{40,}={0,2}/g,
+  base64url: /(?<![\w-])(?=[\w-]*[A-Z])(?=[\w-]*[a-z])[\w-]{40,}(?![\w-])/g,
+  domain: /\b(?:[a-z0-9-]+\.)+(?:com|net|org|io|dev|app)\b/gi,
   pem: /-----BEGIN [A-Z ]+-----/g,
 };
 const ALLOWED = {
@@ -134,16 +137,38 @@ test('the Caddy template terminates TLS for the placeholder domain, proxies to t
   assert.doesNotMatch(body.join('\n'), /header_up|trusted_proxies|\btls\b|:\/\//);
 });
 
+// The README parts the install documentation owns. The host API example between them stays outside the scan: its
+// `standardRevision` is a long literal that belongs there.
+const readmeScanSpans = () => readmeOwnedParts(readFileSync(join(packageDirectory, 'README.md'), 'utf8'));
+
 test('templates and README name no host, address or account and contain no key-like value', () => {
   for (const path of [UNIT, CADDYFILE]) assert.deepEqual(forbiddenValues(template(path)), [], path);
-  // The same scan finds each kind of value planted in a copy of a shipped template.
+  for (const [name, span] of Object.entries(readmeScanSpans())) assert.deepEqual(forbiddenValues(span), [], `README ${name}`);
+  // The same scan finds each kind of value planted in a copy of a shipped template and of the README install section.
   const pem = ['-----BEGIN', 'PRIVATE', 'KEY-----'].join(' ');
   const planted = { hex: 'ab'.repeat(32), url: 'https://seller.example/', ipv4: '192.0.2.10', ipv6: '2001:db8::10', address: `0x${'cd'.repeat(20)}`,
     agent: `did:demos:agent:${'ef'.repeat(4)}`, email: 'operator@example.org', handle: '@someone', base64: 'Q'.repeat(44), pem,
-    mnemonic: wordlist.slice(0, MNEMONIC_RUN).join(' ') };
+    mnemonic: wordlist.slice(0, MNEMONIC_RUN).join(' '), base64url: Buffer.from(Array.from({ length: 32 }, (_, index) => index * 7)).toString('base64url'),
+    domain: 'seller.example.org' };
+  const { install } = readmeScanSpans();
   for (const [kind, value] of Object.entries(planted)) {
-    const kinds = forbiddenValues(`${template(CADDYFILE)}# ${value}\n`).map(([found]) => found);
-    assert.ok(kinds.includes(kind), `a planted ${kind} is found: ${kinds}`);
+    for (const copy of [`${template(CADDYFILE)}# ${value}\n`, `${install}\n${value}\n`]) {
+      const kinds = forbiddenValues(copy).map(([found]) => found);
+      assert.ok(kinds.includes(kind), `a planted ${kind} is found: ${kinds}`);
+    }
+  }
+});
+
+test('the README install placeholders are the enumerated ones, the enrollment key and both receipt fee ceilings among them, and a key-like value in their place is found', () => {
+  const { install } = readmeScanSpans();
+  const used = [...new Set(install.match(/<[a-z-]+>/g))].sort();
+  assert.deepEqual(used, [...INSTALL_PLACEHOLDERS].sort());
+  for (const name of ['<enrollment-attestation-key>', '<pay-fee-ceiling-os>', '<anchor-fee-ceiling-os>']) assert.ok(used.includes(name), name);
+  const keyLike = { '<enrollment-attestation-key>': Buffer.alloc(32, 0xa5).toString('base64url'), '<pay-fee-ceiling-os>': 'ab'.repeat(32),
+    '<anchor-fee-ceiling-os>': `0x${'cd'.repeat(32)}` };
+  for (const [placeholder, value] of Object.entries(keyLike)) {
+    assert.ok(install.includes(placeholder), placeholder);
+    assert.notDeepEqual(forbiddenValues(install.replaceAll(placeholder, value)), [], `${value} in place of ${placeholder} is found`);
   }
 });
 
