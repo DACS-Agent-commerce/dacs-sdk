@@ -8,7 +8,12 @@ import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
 import { after } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { CLIENT, CORE, FIVE, GENERATOR, HOST, PLANNED, SELLER } from "./publisher-harness.mjs";
+import { packages, plannedVersion } from "../../../scripts/release-checks.mjs";
+
+// The names come from the release policy, which loads no built files, so a checkout with no dist/ can still reach the build.
+export const PLANNED = plannedVersion;
+export const FIVE = packages.map((entry) => entry.name);
+export const [CORE, HOST, CLIENT, SELLER, GENERATOR] = FIVE;
 
 export const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "../../..");
 /** The child limit of one release-set run, in milliseconds: two SBOM generations per package fit inside it. */
