@@ -27,7 +27,8 @@ function approves(row, create) {
  */
 export function pairCreatesWithApprovals(newCreates, ledgerRows) {
   const signRows = ledgerRows.filter((row) => row.signAuthorized === true);
-  const unlinked = ledgerRows.filter((row) => row.policy === true && row.decision === 'approved' && row.signAuthorized !== true);
+  // The parser adds a held row for an attempt whose hold line has no completion line yet; it stands for the hold, not an approval.
+  const unlinked = ledgerRows.filter((row) => row.policy === true && row.decision === 'approved' && row.signAuthorized !== true && row.openAttempt !== true);
   const pairs = [], unpairedCreates = [], paired = new Set();
   for (const create of newCreates) {
     const matching = signRows.filter((row) => approves(row, create));
