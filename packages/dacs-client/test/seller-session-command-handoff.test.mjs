@@ -84,7 +84,7 @@ async function world(t) {
   // Every pinned origin reaches the rig's port under the rig's certificate name, so only the client's own checks tell origins apart.
   const connector = createSellerHttpsConnector({ resolveHost: tls.resolveHost, request: (options, callback) => tls.request({ ...options, port, servername: SELLER_HOST }, callback) });
   const client = ({ records = store.records(), endpoint = FIXTURE_ENDPOINT, seller = w.seller, via = connector } = {}) => createSellerSessionCommandClient({
-    endpoint, endpointProof: { payload: { seller } }, connector: via, requestRecords: records, admission: { binding, currentLocal: () => rig.local },
+    endpoint, seller, connector: via, requestRecords: records, admission: { binding, currentLocal: () => rig.local },
     assertNotStopped: records.assertNotStopped, now: () => w.clock.time });
   const secrets = () => [...capabilities, ...rig.relayed.flatMap((answer) => [answer.headers[PROOF], answer.headers[PEER], answer.headers[DERIVED], answer.body.toString('utf8')]),
     ...tls.seen.requests.map((request) => request.body.toString('utf8'))].filter((secret) => typeof secret === 'string' && secret.length >= 16);
@@ -503,6 +503,14 @@ test('the buyer opens a delegated seller session in three wallet steps', async (
     const { request } = await p.call('agreementPlan', { signature: args.agreementIdentityAccept.presentationSignature });
     assert.equal(typeof request.agreementMessage, 'string', 'the Agreement is planned');
     assert.deepEqual([b.signerCalls(), b.signatures()], [0, 3], 'no session signer is asked and the wallet signs three messages');
+  });
+
+  await t.test('a delegated begin, bootstrap, identity and context command complete without reading the endpoint proof', async (t) => {
+    const b = await delegatedBuyerWorld(t), p = b.purchase({ agreementContext: DEM_DELIVERY_CONTEXT_SOURCE });
+    await runSteps(b, p);
+    await p.call('agreementContextAccept');
+    assert.ok(b.sent(COMMANDS).length > 0, 'a context command reached the seller');
+    assert.equal(b.endpointProofCalls(), 0, 'the throwing endpoint proof resolver is never called');
   });
 
   await t.test('with only the delegated resolver the purchase completes the bootstrap step', async (t) => {
