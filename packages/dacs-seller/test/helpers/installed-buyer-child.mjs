@@ -89,7 +89,7 @@ const authorityReaderFor = (findByJobId) => createAuthorityReader({ authority: c
 // The binding and endpoint proof of a buyer whose purchase rows are `findByJobId` and whose commitment receipt reader is
 // `readCommitmentReceipt` (none when null), over the discovery bytes the seller served.
 async function buyerSession({ findByJobId, readCommitmentReceipt }) {
-  const { owner, sellerClaim, verifiedListing, discovery, readListingEligibility } = buyer;
+  const { owner, verifiedListing, discovery, readListingEligibility } = buyer;
   const readAuthority = authorityReaderFor(findByJobId);
   const binding = await wire.bindTp1Profile({ record: RECORD, local: owner.currentLocal(), readAuthority });
   const endpointProof = await wire.verifyEndpointProof(discovery, { listing: verifiedListing, binding, local: owner.currentLocal(), now: Date.now(), readListingEligibility,
