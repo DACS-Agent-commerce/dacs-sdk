@@ -19,7 +19,7 @@ import { OperationError } from '../operations.mjs';
 import { isPrivateDirectory } from '../private-directory.mjs';
 import { SellerKeyError, loadKeyFile, parseSellerKeyRecord } from '../seller-key.mjs';
 import { runtimeSupported } from '../seller-runtime.mjs';
-import { SELLER_KEY_FILE, SellerConfigError, assertSellerConfigComplete, readBoundSellerConfig, sellerEnrollmentTrustPin,
+import { SELLER_KEY_FILE, SellerConfigError, assertSellerConfigComplete, readBoundSellerConfig, sellerApprovalFromConfig, sellerEnrollmentTrustPin,
   sellerReceiptFeeCeilings } from './config.mjs';
 import { checkPublishedListing } from './doctor-listing-check.mjs';
 import { MAX_REPORT_BYTES, MAX_REPORT_ROWS, readAdmissionCleanupReport, readSellerCapacityReport } from './doctor-reports.mjs';
@@ -70,13 +70,15 @@ const notYet = (name, reason) => result(name, 'NOT-APPLICABLE-YET', reason);
 
 // Check 1: seller.json, read with its byte bound, parsed, bound to this directory and complete. Returns { result, config, mismatch }.
 async function checkConfig(dataDirectory) {
-  let config;
+  let bound;
   try {
-    config = await readBoundSellerConfig(dataDirectory);
-    assertStartFieldsSet(config);
+    bound = await readBoundSellerConfig(dataDirectory);
+    assertStartFieldsSet(bound);
   } catch (error) {
     return { result: configFailure(error), config: null, mismatch: error?.code === 'seller_config_directory_mismatch' };
   }
+  // A null approval setting is the seller policy defaults, as in `start` and `listing publish`.
+  const config = Object.freeze({ ...bound, sellerApproval: sellerApprovalFromConfig(bound) });
   return { result: passed('config'), config, mismatch: false };
 }
 
