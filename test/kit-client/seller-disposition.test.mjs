@@ -206,18 +206,6 @@ test('Policy mode: a buyer child reaches the installed seller and the receipt ce
   assert.notEqual((await stateOf(buyer)).status, 'agreement_pending');
   assert.deepEqual([drive.paymentsRequests, drive.httpStatus], [1, 200], 'the committed payments request passed the proof check and reached the seller');
 
-  // A world with no seller access refuses the first seller request and sends nothing; one whose route serves another public
-  // origin refuses to open, creating nothing.
-  const controlDirectory = dirname(world.paths.dbPath), sent = (await buyer.call({ type: 'requests' })).requests.length;
-  const controlPaths = (name) => ({ dbPath: join(controlDirectory, `${name}.sqlite`), journalPath: join(controlDirectory, `${name}-wallet.sqlite`), buyerEventsPath: join(controlDirectory, `${name}.bin`) });
-  assert.equal((await buyer.call({ type: 'open', access: 'none', paths: controlPaths('no-access') })).sentAtOpen, 0);
-  await assert.rejects(buyer.call({ type: 'drive' }), /the buyer world has no seller signer/);
-  const otherOrigin = controlPaths('other-origin');
-  await assert.rejects(buyer.call({ type: 'open', access: 'wrong-origin', paths: otherOrigin }), /sellerAccess\.sellerRoute\.publicOrigin must match fixture\.sellerPublicEndpoint/);
-  assert.deepEqual(Object.values(otherOrigin).map(existsSync), [false, false, false]);
-  assert.equal((await buyer.call({ type: 'requests' })).requests.length, sent, 'neither control sent a seller request');
-  await buyer.call({ type: 'open', access: 'installed' });
-
   // The fee arithmetic: the node's fee fits the seller's reservation, the reservation equals the buyer's ceilings and stays under
   // the mandate cap; the ceilings the seller ran with before (4 DEM each) fail the second term.
   const { response: parameters } = await httpsJson(world.proxy.endpoint, world.node.ca, { method: 'nodeCall', params: [{ message: 'getNetworkParameters', data: {} }] });
@@ -233,10 +221,24 @@ test('Policy mode: a buyer child reaches the installed seller and the receipt ce
   assert.ok(run.approved.every(({ status }) => status === 0), 'every held write was approved');
 });
 
-test('Policy mode: without the commitment receipt reader the committed payments request fails locally and is not sent', { timeout: INSTALLED_TEST_TIMEOUT_MS }, async (t) => {
+test('Policy mode: without seller access, on another origin or without the commitment receipt reader, no seller request is sent', { timeout: INSTALLED_TEST_TIMEOUT_MS }, async (t) => {
   const closers = [];
   t.after(() => disposeInReverse(closers));
   const world = await openRejectionWorld({ close: (name, close) => closers.push({ name, close }) }), { buyer } = world;
+
+  // These worlds are opened here, not in the shared one: each open replaces the buyer's world and its session key, and the
+  // purchase's later passive reads need the key of the world that made it.
+  // A world with no seller access refuses the first seller request and sends nothing; one whose route serves another public
+  // origin refuses to open, creating nothing.
+  const controlDirectory = dirname(world.paths.dbPath), sent = (await buyer.call({ type: 'requests' })).requests.length;
+  const controlPaths = (name) => ({ dbPath: join(controlDirectory, `${name}.sqlite`), journalPath: join(controlDirectory, `${name}-wallet.sqlite`), buyerEventsPath: join(controlDirectory, `${name}.bin`) });
+  assert.equal((await buyer.call({ type: 'open', access: 'none', paths: controlPaths('no-access') })).sentAtOpen, 0);
+  await assert.rejects(buyer.call({ type: 'drive' }), /the buyer world has no seller signer/);
+  const otherOrigin = controlPaths('other-origin');
+  await assert.rejects(buyer.call({ type: 'open', access: 'wrong-origin', paths: otherOrigin }), /sellerAccess\.sellerRoute\.publicOrigin must match fixture\.sellerPublicEndpoint/);
+  assert.deepEqual(Object.values(otherOrigin).map(existsSync), [false, false, false]);
+  assert.equal((await buyer.call({ type: 'requests' })).requests.length, sent, 'neither control sent a seller request');
+
   await buyer.call({ type: 'open', access: 'no-reader' });
   const unread = await world.approving(async () => {
     const from = buyer.messages.length, driving = buyer.call({ type: 'drive' }).then(() => null, (error) => error);
@@ -345,9 +347,10 @@ test('Policy mode: same-process passive reconciliation keeps the genuine first r
   assert.deepEqual([replay.status, replay.verified, replay.receipt.messageHash], [409, true, drive.receipt.messageHash]);
   assert.deepEqual(JSON.parse(Buffer.from(replay.body, 'base64').toString('utf8')), { error: 'peer_request_replayed', message: 'peer_request_replayed' });
 
-  // The buyer's own recheck reads its stored signed answer without asking the seller, keeps the receipt and settles nothing.
+  // The buyer's own recheck, in the world that made the purchase, sends the seller one new signed payments request, keeps the
+  // receipt and settles nothing.
   const recheck = await buyer.call({ type: 'recheck' });
-  assert.equal(recheck.paymentsRequests, 0);
+  assert.equal(recheck.paymentsRequests, 1);
   assertUnsettled(recheck.state, drive);
   assert.deepEqual(recheck.state, state);
   assert.deepEqual(await stateOf(buyer), state);
@@ -394,25 +397,22 @@ test('Policy mode: a passive answer that is not the authenticated signed rejecti
   assert.deepEqual([codes.unsigned.verified, codes.resigned.verified, codes.altered.verified], [false, false, false]);
   assert.deepEqual([codes.unsigned.code, codes.resigned.code, codes.altered.code], ['peer_envelope_invalid', 'peer_signature_invalid', 'peer_response_mismatch']);
 
-  // With each copy ready to be served in place of the seller's answer, the buyer's recheck reads its stored signed answer and
-  // asks the seller nothing, so no copy reaches it; the purchase stays as it was.
+  // Each copy is served in place of the seller's answer to the new signed payments request the recheck sends, in the world that
+  // made the purchase; the purchase stays as it was.
   for (const variant of [undefined, 'unsigned', 'resigned', 'altered']) {
     const recheck = await buyer.call({ type: 'recheck', variant });
-    assert.deepEqual([recheck.paymentsRequests, recheck.unserved], [0, variant === undefined ? 0 : 1], variant ?? 'genuine');
+    assert.deepEqual([recheck.paymentsRequests, recheck.unserved], [1, 0], variant ?? 'genuine');
     assertUnsettled(recheck.state, drive);
     assert.deepEqual(recheck.state, state, variant ?? 'genuine');
   }
 
-  // A world whose seller requests end after 1000 ms, with a reply ready to be held past that deadline, ends the same way, and so
-  // does the held reply's release.
-  await buyer.call({ type: 'open', access: 'installed', sellerRequestTimeoutMs: 1000 });
+  // A reply held past the request's deadline ends the recheck the same way, and so does the held reply's later release.
   const held = await buyer.call({ type: 'recheck', variant: 'held' });
-  assert.deepEqual([held.outcome.result?.status, held.paymentsRequests, held.unserved], [state.status, 0, 1]);
+  assert.deepEqual([held.outcome.result?.status, held.paymentsRequests, held.unserved], [state.status, 1, 0]);
   assert.deepEqual(held.state, state);
   assert.deepEqual((await buyer.call({ type: 'release' })).state, state, 'the late reply changes nothing');
   assert.deepEqual(await stateOf(buyer), state);
   assert.deepEqual(run.counts(), counts);
-  await buyer.call({ type: 'open', access: 'installed' });
 });
 
 test('Policy mode: a failed conflict signing leaves no child process and no open world', { timeout: INSTALLED_TEST_TIMEOUT_MS }, async (t) => {
