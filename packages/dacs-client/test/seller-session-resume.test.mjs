@@ -3,9 +3,10 @@
 // command with a signed suspension. The buyer's command client then names that CREATE in one scope header on a new payment command,
 // sent through the real pinned connector, and the seller sends the kept CREATE once.
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import test from 'node:test';
 import { canonicalize } from '@kynesyslabs/dacs';
-import { DACS_SELLER_HTTP_PATHS, DACS_SELLER_SESSION_PATHS } from '@kynesyslabs/dacs/wire';
+import { DACS_SELLER_HTTP_LIMITS, DACS_SELLER_HTTP_PATHS, DACS_SELLER_SESSION_PATHS } from '@kynesyslabs/dacs/wire';
 
 // Seller source loads after the kit guard fixture; the buyer world installs its admission double before any client source.
 await import('../../dacs-seller/test/helpers/kit-guard-fixture.mjs');
@@ -15,10 +16,11 @@ const { startHttpsSeller } = await import('./helpers/seller-https-rig.mjs');
 const { createSellerHttpsConnector, SellerHttpsConnectorError } = await import('../src/dacs/seller-https-connector.mjs');
 const { createSellerSessionCommandClient } = await import('../src/dacs/seller-session-command-client.mjs');
 const { SELLER_ANSWER_CLASS } = await import('../src/dacs/seller-response-class.mjs');
-const { commandExpectation, delegatedCommandBody, routeEntries, savedCommandBody } = await import('../src/dacs/delegated-commands.mjs');
+const { commandExpectation, delegatedCommandBody, routeEntries, savedCommandBody, selectedEffectEntry } = await import('../src/dacs/delegated-commands.mjs');
 const { usesNativeAgreementPayment } = await import('../src/dacs/native-agreement-payment-consumer.mjs');
 const { DEM_DELIVERY_CONTEXT_SOURCE } = await import('../src/dacs/dem-delivery-context-consumer.mjs');
 const { createNativePaymentEvidenceConsumer } = await import('../../dacs-seller/src/dacs/native-payment-evidence-consumer.mjs');
+const { createDemosSr2Adapter, createInMemoryDemosSr2Journal } = await import('../src/dacs/demos-sr2-adapter.mjs');
 
 const { payments: PAYMENTS, state: STATE } = DACS_SELLER_HTTP_PATHS;
 const COMMANDS = DACS_SELLER_SESSION_PATHS.commands;
@@ -316,10 +318,56 @@ function txReads(w, hash) {
   return () => seen.length;
 }
 const sessionRecord = (w, p, requestId) => w.records(p.id).find(([key]) => key === `session:${requestId}`)?.[1];
+/** One read of `lane` through a fresh read-only SR-2 adapter over the buyer's chain source, as the resume readback builds it. */
+const laneRead = (w, lane, signedProjection) => createDemosSr2Adapter({ rpcUrl: w.chainSource.pins.endpoint, sourceCapability: w.chainSource, now: w.now,
+  signal: AbortSignal.timeout(10_000), journal: { ...createInMemoryDemosSr2Journal(), put: async () => { throw new Error('TEST the reader is read-only'); } } })
+  .read(lane, { expectedWriter: w.native.listing.seller.identity.presentedBy, ...(signedProjection ? { signedProjection } : {}) });
 /**
  * Asserts that purchase `p` was paid by its resume and is no longer suspended: its payment evidence read back from the chain. The
  * seller answers a resumed payment with its Deliverable held until its own readback, so the purchase stays payment-evidenced.
  */
+/** Holds the host's next send approval until `release()`; `reached` resolves when the host asks for it. */
+function holdApproval(w) {
+  let arrived, release;
+  const reached = new Promise((resolve) => { arrived = resolve; }), released = new Promise((resolve) => { release = resolve; });
+  w.approval.script.push(async () => { arrived(); await released; });
+  return { reached, release };
+}
+/** Resolves once `condition()` holds, checking it as the event loop turns, within ten seconds. */
+async function until(condition) {
+  for (let turns = 0; !condition(); turns++) {
+    if (turns > 500) throw new Error('TEST the condition never held');
+    await new Promise((resolve) => { setTimeout(resolve, 20); });
+  }
+}
+/** Moves the world clock past the end of purchase `p`'s seller capability: its resume window. */
+const closeWindow = (w, p) => w.advanceBoth(w.stored(p.id).state.protocol.sessionCommandCapability.expiresAt - w.now() + 1);
+const refusedWith = (code, message) => (error) => error?.code === code && (message === undefined || error.message === message);
+/** A state read command of purchase `p` under a fresh ID, in the resume's state read form, and the real request records of `p`. */
+function stateFiller(w, p) {
+  const protocol = w.stored(p.id).state.protocol;
+  return () => delegatedCommandBody(protocol, randomUUID(), STATE, { transportIdentity: protocol.agreementTransportIdentity });
+}
+/** Stores session request records on purchase `p` through its real request records until it holds `total`; returns their keys. */
+function fillRecords(w, p, total) {
+  const records = w.requestRecords(p.id), next = stateFiller(w, p), keys = [];
+  for (let count = w.records(p.id).length; count < total; count++) {
+    const body = next();
+    records.start(COMMANDS, body);
+    keys.push(`session:${body.requestId}`);
+  }
+  return keys;
+}
+/** The handoff entry that brings purchase `p`'s handoff total to `over` code units past what a first resume needs, counted as the adapter counts. */
+function handoffFiller(w, p, payload, over) {
+  const protocol = w.stored(p.id).state.protocol, reserve = DACS_SELLER_HTTP_LIMITS.maxResponseBodyBytes;
+  const length = (body) => Buffer.from(canonicalize(body)).toString('base64url').length + reserve;
+  const saved = Object.entries(protocol.delegatedCommandHandoffs).filter(([id]) => id !== 'TEST-filler')
+    .reduce((sum, [, entry]) => sum + entry.bodyB64.length + (entry.answer === undefined ? reserve : canonicalize(entry.answer).length), 0);
+  const needed = saved + 4096 + length(stateFiller(w, p)()) + length(delegatedCommandBody(protocol, randomUUID(), PAYMENTS, payload));
+  const answer = {}, bodyB64 = 'A'.repeat(64 * 1024 * 1024 - needed - canonicalize(answer).length + over);
+  return { ...protocol.delegatedCommandHandoffs, 'TEST-filler': { route: DACS_SELLER_HTTP_PATHS.contextChallenge, stage: 'answered', bodyB64, answer } };
+}
 function assertPaidResume(w, p) {
   const row = w.stored(p.id), [[, head]] = resumeEntries(w, p);
   assert.deepEqual([row.status, row.state.protocol.stage, row.state.protocol.nativeEvidence.nativeReadback, row.state.protocol.sellerSuspension], ['settled_verified', 'payment-evidenced', 'present', undefined]);
@@ -392,7 +440,14 @@ test('a saved suspended handoff requires its matching buyer act across crash and
     const suspension = suspensionOf(w, p), sends = w.commandSends(PAYMENTS).length, scope = await w.withheldScope(p.jobId);
     await act(p, 'TEST-another-suspension');
     assert.deepEqual([w.commandSends(PAYMENTS).length, suspensionOf(w, p)], [sends, suspension], 'a wrong suspension ID sends and clears nothing');
+    assert.equal((await laneRead(w, scope.lane)).status, 'absent', 'nothing is at the Deliverable lane before the resume');
     await act(p, suspension.id);
+    // The node's copy of the sent CREATE does not authenticate as it is; rebuilt with the node-filled hashes reset, it reads back.
+    const tx = (await w.chainSource.readRpc('/', { method: 'nodeCall', params: [{ message: 'getTxByHash', data: { hash: scope.hash } }] }, { signal: AbortSignal.timeout(10_000) })).response;
+    await assert.rejects(laneRead(w, scope.lane), refused('invalid'));
+    const rebuilt = { hash: tx.hash, content: { ...tx.content, gcr_edits: tx.content.gcr_edits.map((edit) => ({ ...edit, txhash: edit.txhash === scope.hash ? '' : edit.txhash })) }, signature: tx.signature };
+    const read = await laneRead(w, scope.lane, rebuilt);
+    assert.deepEqual([read.status, read.receipt.transactionRef.value], ['present', scope.hash]);
     const [[resumeId, resumed], ...more] = resumeEntries(w, p);
     assert.deepEqual(more, []);
     assert.notEqual(resumeId, requestId);
@@ -413,5 +468,352 @@ test('a saved suspended handoff requires its matching buyer act across crash and
     assert.equal(deliverablesOn(w).length, 1);
     assert.ok(w.sent(COMMANDS).length >= after);
     assert.deepEqual(resumeEntries(w, p).map(([id]) => id), [resumeId], 'no second resume ID');
+  });
+
+  await t.test('a resume refused before broadcast closes and keeps its suspension across a restart; each later act makes one new ID until one is paid', async (t) => {
+    const w = await delegatedBuyerWorld(t, { paid: true, sendControl: true }), { p, requestId, entry } = await withheldPurchase(w);
+    const { id } = suspensionOf(w, p), payload = savedCommandBody(entry).body.payload;
+    // The seller refuses resume A before broadcast; the process stops at the suspended finish's write.
+    w.approval.script.push('refuse');
+    w.failWrites((write) => write?.event === 'seller_suspended');
+    await act(p, id);
+    w.failWrites(null);
+    const [[a, refusedA]] = resumeEntries(w, p);
+    assert.deepEqual([refusedA.stage, refusedA.refusedUnsent, refusedA.refusal.cause, refusedA.retryOf, refusedA.inFlight], ['answered', true, 'explicit_resume_required', undefined, undefined]);
+    assert.deepEqual([suspensionOf(w, p).id, heldEvent(w, p).data.causeCode, deliverablesOn(w).length], [id, 'status-5xx', 0]);
+    assert.equal(selectedEffectEntry(w.stored(p.id).state.protocol, PAYMENTS, payload), requestId, 'an ordinary call takes the withheld entry, never the refused one');
+    w.restart();
+    const reads = txReads(w, refusedA.explicitResumeScope.hash), sends = w.sent(COMMANDS).length, states = w.commandSends(STATE).length;
+    await p.call('protocolRecheck');
+    assert.deepEqual([suspensionOf(w, p).id, w.sent(COMMANDS).length, reads()], [id, sends, 0], 'the same suspension stands, and an automatic recheck sends and reads nothing');
+    // Two acts at once make one new ID B, which the seller refuses the same way.
+    w.approval.script.push('refuse');
+    await Promise.all([act(p, id), act(p, id)]);
+    const [[b, refusedB]] = resumeEntries(w, p);
+    assert.deepEqual([resumeEntries(w, p).length, refusedB.retryOf, refusedB.resumeOf, refusedB.refusedUnsent, suspensionOf(w, p).id], [2, a, requestId, true, id]);
+    // The approval is given: the next act makes one new ID C, which is paid.
+    await act(p, id);
+    const [[c, paid]] = resumeEntries(w, p);
+    assert.deepEqual([resumeEntries(w, p).length, paid.retryOf, paid.explicitResumeScope], [3, b, refusedA.explicitResumeScope]);
+    assert.equal(canonicalize(savedCommandBody(paid).body), canonicalize(savedCommandBody(entry).body));
+    assert.equal(w.commandSends(STATE).length, states, 'every act after the first reused its state read');
+    assert.deepEqual([a, b, c].map((sent) => w.commandSends(PAYMENTS).filter(({ requestId: rid }) => rid === sent).length), [1, 1, 1], 'a refused ID is never sent again');
+    assert.equal(deliverablesOn(w).length, 1);
+    assertPaidResume(w, p);
+  });
+
+  await t.test('after the window a refused resume\'s act is refused locally with nothing sent', async (t) => {
+    const w = await delegatedBuyerWorld(t, { paid: true, sendControl: true }), { p } = await withheldPurchase(w), { id } = suspensionOf(w, p);
+    w.approval.script.push('refuse');
+    await act(p, id);
+    closeWindow(w, p);
+    const sends = w.sent(COMMANDS).length;
+    await assert.rejects(act(p, id), refusedWith('explicit_resume_unavailable',
+      'the resume window has closed; the seller refused the last resume before broadcasting the payment; the purchase stays suspended and nothing more is sent'));
+    assert.deepEqual([w.sent(COMMANDS).length, suspensionOf(w, p).id, resumeEntries(w, p).length], [sends, id, 1]);
+  });
+
+  await t.test('a window that closes between the state read and the resume leaves the resume unresolved and the purchase suspended', async (t) => {
+    const w = await delegatedBuyerWorld(t, { paid: true, sendControl: true }), { p } = await withheldPurchase(w), { id } = suspensionOf(w, p);
+    const held = w.holdNext(PAYMENTS), acting = act(p, id);
+    await held.reached;
+    closeWindow(w, p);
+    held.release();
+    await acting;
+    const [[, head]] = resumeEntries(w, p), { reason } = w.stored(p.id).state.protocol.attempts.at(-1);
+    assert.deepEqual([head.stage, head.answer, head.unresolved, suspensionOf(w, p).id], ['pending', undefined, true, id]);
+    assert.equal(heldEvent(w, p).data.code, 'explicit_resume_unavailable');
+    assert.match(reason, /the resume window has closed; a resume was saved for sending and its outcome is unknown/);
+    assert.doesNotMatch(reason, /nothing was sent/);
+    // The seller never broadcast: the readback finds nothing, and a repeat act is refused with nothing sent.
+    const sends = w.sent(COMMANDS).length;
+    await assert.rejects(act(p, id), refusedWith('explicit_resume_unavailable'));
+    assert.deepEqual([w.sent(COMMANDS).length, deliverablesOn(w).length, suspensionOf(w, p).id], [sends, 0, id]);
+  });
+
+  await t.test('a lost answer to a broadcast resume is read back from the chain and never sent again', async (t) => {
+    const w = await delegatedBuyerWorld(t, { paid: true, sendControl: true }), { p } = await withheldPurchase(w), { id } = suspensionOf(w, p), node = w.native.node;
+    w.gate(PAYMENTS, 'lose-answer');
+    await act(p, id);
+    const [[resumeId, head]] = resumeEntries(w, p), { hash } = head.explicitResumeScope;
+    assert.deepEqual([head.stage, head.unresolved, head.inFlight, suspensionOf(w, p).id, deliverablesOn(w).length], ['pending', true, undefined, id, 1]);
+    const executed = (await (await node.fetchImpl(node.rpcUrl, { method: 'POST', body: JSON.stringify({ params: [{ message: 'getTxByHash', data: { hash } }] }) })).json()).response;
+    assert.deepEqual(executed.content.gcr_edits.map((edit) => edit.txhash), [hash, hash, hash, hash], 'the node fills each edit\'s hash it executed');
+    const reads = txReads(w, hash), sends = w.sent(COMMANDS).length, unchanged = () => {
+      assert.deepEqual([w.sent(COMMANDS).length, deliverablesOn(w).length, suspensionOf(w, p).id, resumeEntries(w, p)[0][1].resumeReadback], [sends, 1, id, undefined]);
+    };
+    // One byte of the node's copy differs: the rebuilt CREATE does not authenticate, and nothing is saved.
+    node.script.transferRead = (read, record, message) => (read === hash && message === 'getTxByHash'
+      ? { ...record, content: { ...record.content, from: `${record.content.from.slice(0, -1)}${record.content.from.endsWith('0') ? '1' : '0'}` } } : record);
+    let revision = w.stored(p.id).state.protocol.revision;
+    await p.call('protocolRecheck');
+    assert.deepEqual([reads() > 0, w.stored(p.id).state.protocol.revision], [true, revision]);
+    unchanged();
+    // The node does not find the CREATE: unknown, and nothing is saved.
+    node.script.transferRead = (read, record, message) => (read === hash && message === 'getTxByHash' ? null : record);
+    revision = w.stored(p.id).state.protocol.revision;
+    await p.call('protocolRecheck');
+    assert.equal(w.stored(p.id).state.protocol.revision, revision);
+    unchanged();
+    // The next act reads the CREATE back, saves that it was broadcast and refuses to send it again.
+    node.script.transferRead = null;
+    const before = reads();
+    await assert.rejects(act(p, id), refusedWith('explicit_resume_unavailable',
+      'the withheld payment was broadcast, as read back from the chain, but the seller\'s answer was lost; the purchase stays suspended and nothing more is sent'));
+    assert.ok(reads() > before);
+    const [, read] = resumeEntries(w, p)[0];
+    assert.deepEqual([read.stage, read.answer, read.resumeReadback, suspensionOf(w, p)?.id, w.sent(COMMANDS).length, deliverablesOn(w).length], ['pending', undefined, 'included', id, sends, 1]);
+    // An automatic recheck reads nothing more; after the window the act is told the same, with nothing sent.
+    const after = reads();
+    await p.call('protocolRecheck');
+    assert.equal(reads(), after);
+    closeWindow(w, p);
+    await assert.rejects(act(p, id), refusedWith('explicit_resume_unavailable',
+      'the resume window has closed; the withheld payment was broadcast, as read back from the chain, but the seller\'s answer was lost; nothing more is sent'));
+    assert.deepEqual([w.sent(COMMANDS).length, w.commandSends(PAYMENTS).filter(({ requestId }) => requestId === resumeId).length], [sends, 1]);
+  });
+
+  await t.test('after a stop before the answer save, a recheck reads the broadcast resume back once its mark has passed', async (t) => {
+    const w = await delegatedBuyerWorld(t, { paid: true, sendControl: true }), { p } = await withheldPurchase(w), { id } = suspensionOf(w, p);
+    w.failWrites((write) => write?.event === 'protocol_seller_command_answered' && write.data.route === PAYMENTS);
+    await act(p, id);
+    w.failWrites(null);
+    w.restart();
+    const [[resumeId, head]] = resumeEntries(w, p);
+    assert.deepEqual([head.stage, typeof head.inFlight.until, suspensionOf(w, p), deliverablesOn(w).length], ['pending', 'number', undefined, 1], 'the stopped act left its mark and no suspension');
+    w.advanceBoth(40_001);
+    const reads = txReads(w, head.explicitResumeScope.hash), sends = w.sent(COMMANDS).length;
+    await p.call('protocolRecheck');
+    assert.ok(reads() > 0);
+    assert.deepEqual(suspensionOf(w, p), head.resumeSuspension, 'the original suspension is written back with the readback');
+    assert.equal(resumeEntries(w, p)[0][1].resumeReadback, 'included');
+    const after = reads();
+    await p.call('protocolRecheck');
+    await assert.rejects(act(p, id), refusedWith('explicit_resume_unavailable'));
+    assert.deepEqual([reads(), w.sent(COMMANDS).length, deliverablesOn(w).length], [after, sends, 1]);
+    assert.equal(w.sellerCommandRows().find((row) => row.requestId === resumeId)?.state, 'completed');
+  });
+
+  await t.test('a stalled node read of a sent resume ends at the reader\'s own deadline with nothing saved', async (t) => {
+    const w = await delegatedBuyerWorld(t, { paid: true, sendControl: true, chainReadTimeoutMs: 60_000 }), { p } = await withheldPurchase(w), { id } = suspensionOf(w, p);
+    w.gate(PAYMENTS, 'lose-answer');
+    await act(p, id);
+    const [[, head]] = resumeEntries(w, p), { hash } = head.explicitResumeScope;
+    const stalledRecheck = async () => {
+      const started = Date.now(), revision = w.stored(p.id).state.protocol.revision;
+      await p.call('protocolRecheck');
+      const elapsed = Date.now() - started;
+      assert.ok(elapsed >= 9_000 && elapsed < 20_000, `the read ended after ${elapsed} ms`);
+      assert.deepEqual([w.stored(p.id).state.protocol.revision, suspensionOf(w, p).id, resumeEntries(w, p)[0][1].resumeReadback], [revision, id, undefined]);
+    };
+    // The node answers the transaction read and then stalls the SR-2 read.
+    w.native.node.script.onRead = (read) => { if (read.message === 'getTxByHash' && read.hash === hash) w.stallNode(true); };
+    await stalledRecheck();
+    w.native.node.script.onRead = null;
+    // The node stalls from the start, so the transaction read itself waits.
+    await stalledRecheck();
+    w.stallNode(false);
+  });
+
+  await t.test('the resume\'s records are checked at the real bounds before the state read, and a race for the last slot sends nothing it cannot keep', async (t) => {
+    const w = await delegatedBuyerWorld(t, { paid: true, sendControl: true }), { p, entry } = await withheldPurchase(w), { id } = suspensionOf(w, p);
+    const payload = savedCommandBody(entry).body.payload, fillers = fillRecords(w, p, 1023), sends = w.sent(COMMANDS).length;
+    assert.equal(w.records(p.id).length, 1023);
+    const refusedUnsent = async (label) => {
+      await assert.rejects(act(p, id), refusedWith('seller_request_limit'), label);
+      const resumeReads = routeEntries(w.stored(p.id).state.protocol, STATE).filter(([, read]) => read.resumeOf === id);
+      assert.deepEqual([w.sent(COMMANDS).length, resumeReads.length, resumeEntries(w, p).length, suspensionOf(w, p).id], [sends, 0, 0, id], label);
+    };
+    await refusedUnsent('1023 records leave no room for two');
+    const kept = { ...w.stored(p.id).state.protocol.sellerRequests };
+    delete kept[fillers.at(-1)];
+    w.seedProtocol(p.id, { sellerRequests: kept });
+    // 1022 records: the request strings one code unit past 16 MiB, then the handoff total one past its bound.
+    const strings = Object.entries(kept).filter(([key]) => key.startsWith('session:')).reduce((sum, [, record]) => sum + record.bodyB64.length, 0);
+    const bodyLength = (body) => Buffer.from(canonicalize(body)).toString('base64url').length;
+    const room = 16 * 1024 * 1024 - strings - bodyLength(stateFiller(w, p)()) - bodyLength(delegatedCommandBody(w.stored(p.id).state.protocol, randomUUID(), PAYMENTS, payload));
+    w.seedProtocol(p.id, { sellerRequests: { ...kept, [fillers[0]]: { ...kept[fillers[0]], bodyB64: `${kept[fillers[0]].bodyB64}${'A'.repeat(room + 1)}` } } });
+    await refusedUnsent('the request strings would pass 16 MiB');
+    w.seedProtocol(p.id, { sellerRequests: kept, delegatedCommandHandoffs: handoffFiller(w, p, payload, 1) });
+    await refusedUnsent('the handoff total would pass 64 MiB');
+    w.seedProtocol(p.id, { delegatedCommandHandoffs: handoffFiller(w, p, payload, 0) });
+    // Exactly at the bounds both records are admitted; a competitor for the last slot then loses, and the resume is sent once.
+    const held = w.holdNext(PAYMENTS), acting = act(p, id);
+    await held.reached;
+    assert.equal(w.records(p.id).length, 1024);
+    assert.throws(() => w.requestRecords(p.id).start(COMMANDS, stateFiller(w, p)()), refusedWith('seller_request_limit'));
+    held.release();
+    await acting;
+    assert.deepEqual([w.records(p.id).length, deliverablesOn(w).length], [1024, 1]);
+    assertPaidResume(w, p);
+  });
+
+  await t.test('a competitor that takes the last slot after the state read leaves no resume, and after the window the act is refused before anything else', async (t) => {
+    const w = await delegatedBuyerWorld(t, { paid: true, sendControl: true }), { p } = await withheldPurchase(w), { id } = suspensionOf(w, p);
+    fillRecords(w, p, 1022);
+    const payments = w.commandSends(PAYMENTS).length, held = w.holdNext(STATE), acting = act(p, id);
+    await held.reached;
+    assert.equal(w.records(p.id).length, 1023, 'the state read is admitted');
+    w.requestRecords(p.id).start(COMMANDS, stateFiller(w, p)());
+    held.release();
+    await assert.rejects(acting, refusedWith('seller_request_limit'));
+    assert.deepEqual([resumeEntries(w, p).length, w.records(p.id).length, w.commandSends(PAYMENTS).length, suspensionOf(w, p).id], [0, 1024, payments, id]);
+    closeWindow(w, p);
+    const sends = w.sent(COMMANDS).length;
+    await assert.rejects(act(p, id), refusedWith('explicit_resume_unavailable', 'the resume window has closed; the withheld CREATE stays suspended and nothing was sent'));
+    assert.deepEqual([w.sent(COMMANDS).length, suspensionOf(w, p).id], [sends, id]);
+  });
+
+  await t.test('a stop after each committed write of an act leaves the suspension or a resume that stands for it, and the act then pays once', async (t) => {
+    const w = await delegatedBuyerWorld(t, { paid: true, sendControl: true }), { p } = await withheldPurchase(w), { id } = suspensionOf(w, p);
+    // The checkpoint's write commits and every store write after it fails, as a process stopped there.
+    const stopAfter = async (isCheckpoint) => {
+      const cut = {}, sent = w.sent(COMMANDS).length;
+      w.failWrites((write) => { if (cut.revision !== undefined) return true; if (isCheckpoint(write)) cut.revision = write.state.protocol.revision; return false; });
+      await act(p, id).catch((error) => { cut.error = error; });
+      w.failWrites(null);
+      assert.equal(w.stored(p.id).state.protocol.revision, cut.revision, 'nothing after the checkpoint was stored');
+      cut.sentAfter = w.sent(COMMANDS).length - sent;
+      w.restart();
+      return cut;
+    };
+    const stateEntry = () => routeEntries(w.stored(p.id).state.protocol, STATE).find(([, read]) => read.resumeOf === id)?.[1];
+    const hintPending = await stopAfter((write) => write.event === 'protocol_seller_command_saved' && write.data.route === STATE);
+    assert.deepEqual([stateEntry().stage, suspensionOf(w, p)?.id, hintPending.sentAfter], ['pending', id, 0]);
+    const hintAnswered = await stopAfter((write) => write.event === 'protocol_seller_command_answered' && write.data.route === STATE);
+    assert.deepEqual([stateEntry().stage, suspensionOf(w, p)?.id, resumeEntries(w, p).length, hintAnswered.sentAfter], ['answered', id, 0, 1]);
+    const admitted = await stopAfter((write) => write.event === 'seller_resumed');
+    const [[resumeId, head]] = resumeEntries(w, p);
+    assert.deepEqual([head.stage, typeof head.inFlight.act, suspensionOf(w, p), admitted.sentAfter], ['pending', 'string', undefined, 0]);
+    // While the stopped act's mark lasts, a recheck restores and reads nothing and a matching act ends with nothing written.
+    const reads = txReads(w, head.explicitResumeScope.hash), revision = w.stored(p.id).state.protocol.revision, sends = w.sent(COMMANDS).length;
+    await p.call('protocolRecheck');
+    await act(p, id);
+    assert.deepEqual([w.stored(p.id).state.protocol.revision, suspensionOf(w, p), reads(), w.sent(COMMANDS).length], [revision, undefined, 0, sends]);
+    // Once it has passed, a recheck restores the suspension; the act then sends the one saved resume, which is paid.
+    w.advanceBoth(40_001);
+    await p.call('protocolRecheck');
+    assert.deepEqual([suspensionOf(w, p).id, w.sent(COMMANDS).length], [id, sends]);
+    await act(p, id);
+    assert.deepEqual([resumeEntries(w, p).map(([rid]) => rid), w.commandSends(PAYMENTS).filter(({ requestId }) => requestId === resumeId).length, deliverablesOn(w).length], [[resumeId], 1, 1]);
+    assertPaidResume(w, p);
+  });
+
+  await t.test('while an act sends its resume no recheck or second act restores, reads or sends; a late paid answer still ends the suspension', async (t) => {
+    await t.test('during the send approval', async (t) => {
+      const w = await delegatedBuyerWorld(t, { paid: true, sendControl: true }), { p } = await withheldPurchase(w), { id } = suspensionOf(w, p), second = w.secondService();
+      const hold = holdApproval(w), acting = act(p, id);
+      await hold.reached;
+      const [[, head]] = resumeEntries(w, p), marked = () => [resumeEntries(w, p)[0][1].inFlight?.act, suspensionOf(w, p)];
+      assert.deepEqual(marked(), [head.inFlight.act, undefined]);
+      const reads = txReads(w, head.explicitResumeScope.hash), sends = w.sent(COMMANDS).length, revision = w.stored(p.id).state.protocol.revision;
+      await second.service.protocolRecheck({ operationId: p.id, token: p.token });
+      assert.deepEqual([second.protocolRechecks(), marked()], [1, [head.inFlight.act, undefined]], 'the second connection\'s recheck reached the protocol and stopped at the mark');
+      await act(p, id);
+      assert.deepEqual([marked(), reads(), w.sent(COMMANDS).length, w.stored(p.id).state.protocol.revision], [[head.inFlight.act, undefined], 0, sends, revision]);
+      hold.release();
+      await acting;
+      assert.equal(deliverablesOn(w).length, 1);
+      assertPaidResume(w, p);
+    });
+
+    await t.test('after the mark passed and a readback restored the suspension', async (t) => {
+      const w = await delegatedBuyerWorld(t, { paid: true, sendControl: true }), { p } = await withheldPurchase(w), { id } = suspensionOf(w, p);
+      let arrived, releaseAnswer;
+      const answerArrived = new Promise((resolve) => { arrived = resolve; }), answerHeld = new Promise((resolve) => { releaseAnswer = resolve; });
+      w.changeNext(PAYMENTS, async (answer) => { arrived(answer); await answerHeld; return answer; });
+      const hold = holdApproval(w), acting = act(p, id);
+      await hold.reached;
+      const { until } = resumeEntries(w, p)[0][1].inFlight;
+      w.advanceBoth(20_000);
+      hold.release();
+      const answer = await answerArrived;
+      w.advanceBoth(20_001);
+      assert.ok(w.now() > until);
+      const sends = w.sent(COMMANDS).length;
+      await p.call('protocolRecheck');
+      assert.deepEqual([resumeEntries(w, p)[0][1].resumeReadback, suspensionOf(w, p)?.id, w.sent(COMMANDS).length], ['included', id, sends]);
+      const signed = JSON.parse(Buffer.from(answer.headers['x-dacs-seller-peer'], 'base64url').toString('utf8')).payload;
+      assert.ok(signed.expiresAt > w.now(), 'the held answer is still inside its signed lifetime');
+      releaseAnswer();
+      await acting;
+      const [[, head]] = resumeEntries(w, p);
+      assert.deepEqual([head.stage, head.resumeReadback, head.inFlight, suspensionOf(w, p), deliverablesOn(w).length], ['answered', 'included', undefined, undefined, 1]);
+    });
+  });
+
+  await t.test('a suspended purchase with an unanswered resume is read back on the public recheck only once its mark passed, and the next act sends that resume again', async (t) => {
+    const w = await delegatedBuyerWorld(t, { paid: true, sendControl: true }), { p } = await withheldPurchase(w), { id } = suspensionOf(w, p);
+    w.gate(PAYMENTS, 'lose-request');
+    await act(p, id);
+    const [[resumeId, head]] = resumeEntries(w, p), states = w.commandSends(STATE).length;
+    assert.deepEqual([head.stage, head.unresolved, head.inFlight, suspensionOf(w, p).id, deliverablesOn(w).length], ['pending', true, undefined, id, 0]);
+    w.seedProtocol(p.id, { delegatedCommandHandoffs: { ...w.stored(p.id).state.protocol.delegatedCommandHandoffs, [resumeId]: { ...head, inFlight: { act: 'TEST-act', until: w.now() + 40_000 } } } });
+    const second = w.secondService(), reads = txReads(w, head.explicitResumeScope.hash), sends = w.sent(COMMANDS).length;
+    await second.service.protocolRecheck({ operationId: p.id, token: p.token });
+    assert.deepEqual([second.protocolRechecks(), reads(), w.sent(COMMANDS).length], [0, 0, sends], 'before the mark passes the service returns the stored row');
+    w.advanceBoth(40_001);
+    const revision = w.stored(p.id).state.protocol.revision;
+    await second.service.protocolRecheck({ operationId: p.id, token: p.token });
+    assert.deepEqual([second.protocolRechecks(), reads() > 0, w.stored(p.id).state.protocol.revision, suspensionOf(w, p).id, w.sent(COMMANDS).length], [1, true, revision, id, sends]);
+    // The outcome is unknown: the act sends the same resume ID again, with no new state read or ID, and it is paid once.
+    await act(p, id);
+    assert.deepEqual([resumeEntries(w, p).map(([rid]) => rid), w.commandSends(STATE).length, deliverablesOn(w).length], [[resumeId], states, 1]);
+    assertPaidResume(w, p);
+  });
+
+  await t.test('an unscoped payment command sent while the resume is held is suspended by the seller, and the released resume is paid once', async (t) => {
+    const w = await delegatedBuyerWorld(t, { paid: true, sendControl: true }), { p, requestId, entry } = await withheldPurchase(w), { id } = suspensionOf(w, p);
+    const { client } = await commandClient(t, w), payload = savedCommandBody(entry).body.payload, prepared = w.approval.prepared.length;
+    const held = w.holdNext(PAYMENTS), acting = act(p, id);
+    await held.reached;
+    const [[resumeId, head]] = resumeEntries(w, p), unscoped = paymentCommand(w, p, randomUUID(), payload);
+    const answered = await client.command(unscoped);
+    assert.deepEqual([answered.status, answerOf(answered.bodyBytes).error, answerOf(answered.bodyBytes).cause], [503, 'seller_stopped', 'explicit_resume_required']);
+    const rowOf = (rid) => w.sellerCommandRows().find((row) => row.requestId === rid)?.state;
+    assert.deepEqual([rowOf(unscoped.body.requestId), rowOf(requestId), deliverablesOn(w).length, w.approval.prepared.length], ['suspended', 'suspended', 0, prepared]);
+    assert.deepEqual([head.stage, head.resumeOf, typeof head.inFlight.act, suspensionOf(w, p)], ['pending', requestId, 'string', undefined]);
+    assert.equal(w.relayed(PAYMENTS).filter(({ answer }) => json(answer.body).request?.requestId === resumeId).length, 0, 'the host has had nothing under the resume ID');
+    held.release();
+    await acting;
+    assert.deepEqual([deliverablesOn(w).length, w.approval.prepared.length], [1, prepared + 1]);
+    assert.deepEqual([rowOf(requestId), rowOf(unscoped.body.requestId), rowOf(resumeId)], ['resumed', 'resumed', 'completed']);
+    assertPaidResume(w, p);
+    // Once paid, the same unscoped command is no longer held for the withheld CREATE, and nothing more is broadcast.
+    const control = await client.command(paymentCommand(w, p, randomUUID(), payload));
+    assert.notEqual(control.status === 503 ? answerOf(control.bodyBytes).cause : undefined, 'explicit_resume_required');
+    assert.equal(deliverablesOn(w).length, 1);
+  });
+
+  await t.test('a resume still waiting for its send approval ends at the 35-second deadline as unknown; its resend gets the seller\'s refusal and the next act is paid', async (t) => {
+    const w = await delegatedBuyerWorld(t, { paid: true, sendControl: true }), { p } = await withheldPurchase(w), { id } = suspensionOf(w, p);
+    let sentAt;
+    const hold = holdApproval(w);
+    // The state read's answer arms the hook, so it times the resume's own connect, just before its bytes leave.
+    w.changeNext(STATE, (answer) => { w.beforeConnect(() => { sentAt = Date.now(); }); return answer; });
+    const acting = act(p, id);
+    await hold.reached;
+    await acting;
+    const elapsed = Date.now() - sentAt, [[a, head]] = resumeEntries(w, p);
+    assert.ok(elapsed >= 35_000 && elapsed < 45_000, `the resume call ended after ${elapsed} ms`);
+    assert.deepEqual([head.stage, head.unresolved, suspensionOf(w, p).id, w.deadlines(PAYMENTS).at(-1)], ['pending', true, id, 35_000]);
+    // A saved scope that differs from the one the seller is resuming is refused unsigned and resolves nothing.
+    const wrong = { ...head.explicitResumeScope, operationId: `${head.explicitResumeScope.operationId}-TEST` };
+    w.seedProtocol(p.id, { delegatedCommandHandoffs: { ...w.stored(p.id).state.protocol.delegatedCommandHandoffs, [a]: { ...head, explicitResumeScope: wrong } } });
+    await act(p, id);
+    assert.deepEqual([resumeEntries(w, p).length, resumeEntries(w, p)[0][1].stage, resumeEntries(w, p)[0][1].answer, suspensionOf(w, p).id], [1, 'pending', undefined, id]);
+    w.seedProtocol(p.id, { delegatedCommandHandoffs: { ...w.stored(p.id).state.protocol.delegatedCommandHandoffs, [a]: { ...resumeEntries(w, p)[0][1], explicitResumeScope: head.explicitResumeScope } } });
+    // The seller's approval wait outlasts the resume's expiry, so it refuses the resume; the next act's resend gets that refusal.
+    const answered = w.relayed(PAYMENTS).length;
+    w.advanceBoth(30_001);
+    hold.release();
+    await until(() => w.relayed(PAYMENTS).length > answered);
+    await act(p, id);
+    assert.deepEqual([resumeEntries(w, p)[0][0], resumeEntries(w, p)[0][1].refusedUnsent, suspensionOf(w, p).id], [a, true, id]);
+    await act(p, id);
+    const [[b, paid]] = resumeEntries(w, p);
+    assert.deepEqual([paid.retryOf, deliverablesOn(w).length], [a, 1]);
+    assert.notEqual(b, a);
+    assertPaidResume(w, p);
   });
 });

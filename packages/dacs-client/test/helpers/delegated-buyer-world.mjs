@@ -267,14 +267,19 @@ function sendWallet(t, holder, approval, sourceBinding) {
  * - `setLocal(local)`, `setBuyerAccessClosed(on)`, `setStopped(on)`, `advanceBoth(ms)` (both clocks), `now()`, `signerCalls()`, `endpointProofCalls()`, `host`
  *   (the paid delegated host world), `admission` and `post(path, body)` (a raw POST of the canonical body to the host);
  * - `commandSends(route)`: the `{ route, requestId }` of each seller command the front received, in order, on `route` or on every route;
- * - `connector`: the buyer's pinned connector, through the front.
+ * - `connector`: the buyer's pinned connector, through the front;
+ * - `secondService()`: `{ service, protocolRechecks() }`, the purchase service of a second connection to the same store and the
+ *   number of its protocol's rechecks;
+ * - `requestRecords(id)`: the real request records of purchase `id` over its stored row, which test calls may fill.
  * The front forwards a request's explicit resume scope pointer to the host, and no other request header but `content-type`.
  * `paid: true` makes each purchase a paid native purchase on the paid host's node: its Agreement CREATE is the buyer's real signed
  * CREATE, written once the seller took the Agreement in from the stored proposal's two contributions, and the commitment, approval and
  * payment run against the real host. A paid world also returns `native` (the host's native world), `handOff(p)` (the buyer's approval,
  * which leaves the row in `payment_handoff`), `buyerPays(p)` (the wallet's transfer on the node; its hash), `coordinates(id)`,
  * `anchorCalls` and `deliveryCalls` (the refused calls of the commitment capability's anchor and of the delivery capability, which
- * the buyer never needs because it reads both from the chain) and `editBindingAfterAnchor(id, patch)`, which arms one edit of
+ * the buyer never needs because it reads both from the chain), `chainSource` (the buyer's Agreement source, which reads the node),
+ * `stallNode(on)` (while on, each node read of the buyer's sources waits unanswered until its signal aborts; `chainReadTimeoutMs`,
+ * when given, is that source's own read deadline) and `editBindingAfterAnchor(id, patch)`, which arms one edit of
  * purchase `id`'s protocol state: after its next anchored Agreement save, at the commitment step's read of the wallet journal; it
  * counts in `bindingEditFired`, with `bindingEditAt` the number of seller commands sent when it fired, and `sellerCommandRows()`, the
  * host's delegated command rows, read only.
