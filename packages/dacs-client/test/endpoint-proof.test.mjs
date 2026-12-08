@@ -6,10 +6,11 @@ import { setImmediate as turn } from 'node:timers/promises';
 import * as wire from '@kynesyslabs/dacs/wire';
 import { answer, createListingEligibilityReader, discoveryWorld, ENDPOINT, FIXED_TEXT, obtainEndpointProof, serveDiscovery, T0 } from './helpers/discovery-fixture.mjs';
 import { answerDiscovery } from './helpers/discovery-connector-loader.mjs';
-import { committedRequests, competingWrite, PAYMENT_RECHECK, recordPreparations, requestMembers, sellerFlow } from './helpers/stored-request-flows.mjs';
-import { bodyFor, nonce, PATHS } from './helpers/stored-request-fixture.mjs';
 import { JOB } from './helpers/wire-client-fixture.mjs';
 import { SellerHttpsConnectorError } from '../src/dacs/seller-https-connector.mjs';
+// Loaded once the fixture installed the admission hook: their static imports would otherwise load client modules before it.
+const { committedRequests, competingWrite, PAYMENT_RECHECK, recordPreparations, requestMembers, sellerFlow } = await import('./helpers/stored-request-flows.mjs');
+const { bodyFor, nonce, PATHS } = await import('./helpers/stored-request-fixture.mjs');
 const { createBuyerChainReadback } = await import('../src/dacs/buyer-chain-readback.mjs');
 const { createCommitmentReceiptReader } = await import('../src/dacs/commitment-receipt-reader.mjs');
 

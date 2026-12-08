@@ -43,8 +43,9 @@ export async function sellerFlow(t, kind, beforeRun = () => {}, configOverrides 
 }
 
 // The committed purchase's commitment as a fixture node serves it with the stored world's own source pins: the record the stored
-// world's seller signed, its CREATE at the job's commitment address, and the anchored tuple the node offers for it.
-async function seedCommitment(s) {
+// world's seller signed, its CREATE at the job's commitment address, and the anchored tuple the node offers for it. `retainCreate`
+// keeps that CREATE as authenticated; the replay flow leaves it out, since retaining it is what its commit answer replay does.
+async function seedCommitment(s, { retainCreate }) {
   const { w, made } = s;
   const pins = { network: 'testnet', chainIdentity: w.binding.profile.chainIdentity, pinVersion: w.binding.profile.pinVersion, endpoint: w.local.endpoint, transportAuthority: w.local.transportAuthority };
   const seller = party(2), record = made.anchored.record;
@@ -54,7 +55,7 @@ async function seedCommitment(s) {
   if (canonicalize(node.sourceCapability.transportBinding) !== canonicalize(s.p.config.walletAgreement.sourceCapability.transportBinding)) throw new TypeError('the fixture node source is not the stored world source');
   const anchored = await node.offer();
   s.node = node;
-  return { commitment: { ...made.summary, ...anchoredTupleMembers(anchored) }, chainReadback: { [finalityCommitmentAddress(JOB)]: node.projection } };
+  return { commitment: { ...made.summary, ...anchoredTupleMembers(anchored) }, ...(retainCreate ? { chainReadback: { [finalityCommitmentAddress(JOB)]: node.projection } } : {}) };
 }
 
 async function run(s, kind, beforeRun, configOverrides, factoryOptions) {
@@ -66,7 +67,7 @@ async function run(s, kind, beforeRun, configOverrides, factoryOptions) {
   const payload = { ...w.delegation.payload, expiresAt: made.agreement.terms.deadline };
   const delegation = { payload, signature: w.buyer.sign(await sellerSessionDelegationSigningBytes(payload, w.binding, w.local)).toString('base64url') };
   s.patch({ planned: { plan: { agreementHash: made.agreementHash }, draft: made.agreement, anchorAddress: address },
-    agreement, sessionDelegation: delegation, signatures: { agreement: 'TEST-retained-contribution' }, ...(committed ? await seedCommitment(s) : {}),
+    agreement, sessionDelegation: delegation, signatures: { agreement: 'TEST-retained-contribution' }, ...(committed ? await seedCommitment(s, { retainCreate: kind !== 'replay' }) : {}),
     paymentEvidence: null });
   const pendingReadback = async () => ({ status: 'indeterminate', reason: 'TEST-readback-pending' });
   const state = globalThis[Symbol.for('TEST-stored-request-flows')] = {

@@ -7,9 +7,10 @@ import { canonicalize, contentHash, decodeDemosAnchorReceiptProof, sha256Hex } f
 import { DACS_SELLER_HTTP_PATHS as PATHS } from '@kynesyslabs/dacs/wire';
 import { world, purchase, party, PUBLIC_ENDPOINT, JOB } from './helpers/wire-client-fixture.mjs';
 import { committedPurchase } from './helpers/wire-committed-purchase.mjs';
-import { committedRequests, competingWrite, PAYMENT_RECHECK, recordPreparations, requestMembers, sellerFlow } from './helpers/stored-request-flows.mjs';
-import { bodyFor, nonce } from './helpers/stored-request-fixture.mjs';
-import { anchoredTupleMembers } from '../src/dacs/continuation-evidence.mjs';
+// Loaded once the fixture installed the admission hook: their static imports would otherwise load client modules before it.
+const { committedRequests, competingWrite, PAYMENT_RECHECK, recordPreparations, requestMembers, sellerFlow } = await import('./helpers/stored-request-flows.mjs');
+const { bodyFor, nonce } = await import('./helpers/stored-request-fixture.mjs');
+const { anchoredTupleMembers } = await import('../src/dacs/continuation-evidence.mjs');
 import { BUYER, COMMITMENT_ADDRESS, FIRST_OBSERVATION_MS, INACTIVE_DOMAIN, LISTING, commitmentFixtureNode, PINS, retainedPurchase, SELLER, signedCreate, signedRecord } from './helpers/commitment-fixture-node.mjs';
 
 const { createBuyerChainReadback } = await import('../src/dacs/buyer-chain-readback.mjs');
