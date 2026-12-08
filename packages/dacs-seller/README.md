@@ -1124,8 +1124,9 @@ must send the public `Host`, or it is answered 421.
   the attempt's 5-minute lease; earlier ones get `503 seller_effect_pending`, proof unused),
   or with an `explicit_resume_refused:` message (nothing registered); `503
   operation_uncertain` after registration; `401 explicit_resume_invalid`; `409
-  explicit_resume_mismatch` on discovery, the challenge or a signed read. Other routes
-  ignore it. An `APPROVE` or policy sign line must match the signed CREATE and fees (else
+  explicit_resume_mismatch` on discovery, the challenge, a signed read or the delegated
+  command path (`/dacs/v1/sessions/commands`), whose buyer resumes with a scope pointer
+  instead (below). The other effect routes ignore it. An `APPROVE` or policy sign line must match the signed CREATE and fees (else
   `approval_bytes_mismatch`) but only names the request: the resume asks for a new approval of
   it (a new `APPROVE` or policy decision in the ledger), and without one answers `503
   seller_stopped` with cause `approval_required`, nothing registered.
@@ -1167,6 +1168,12 @@ must send the public `Host`, or it is answered 421.
   broadcast (the operator declined the send approval, for example) is kept
   withheld: only the buyer's explicit resume sends it, and the payment command
   answers a signed `503 seller_stopped` with cause `explicit_resume_required`.
+  The signed `state` answer's `resumeHint` then names that CREATE on the payments
+  route. The buyer, who holds no session key to sign a resume proof, resumes with
+  a new payment command carrying the suspended body and the unsigned
+  `x-dacs-explicit-resume-scope` pointer to that hint, while its delegated
+  capability is live; the seller compares the pointer with the CREATE it kept and
+  sends those bytes once (`docs/dacs-seller-http-v1.md`, "Resuming a delegated payment").
   `submitAuthorized` is the capability's `submitAuthorized` (and `submit`): it
   signs once, keeps the exact signed CREATE before it broadcasts it, and
   answers `{ status: "accepted", reconciliationId }`. `signCreate` is asked for

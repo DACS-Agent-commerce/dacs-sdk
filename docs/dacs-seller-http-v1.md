@@ -208,6 +208,7 @@ context requires the SDK journal before readiness.
 | Clock difference tolerated (`maxClockSkewMs`) | **new:** 30 s. A signer's 30 s lifetime inside a receiver's 60 s window passes with the signer's clock up to 30 s ahead of or behind the receiver's (less transit time); a buyer backdates a delegation's `notBefore` by 30 s; the request journal never drops a reservation, so no journal clock can release one a worker still accepts. The plugin signed 60 s answers into a 60 s window, so any seller clock lead refused every answer after the seller had acted |
 | Envelope header | at most 4,096 base64url characters |
 | Explicit-resume header (`x-dacs-seller-resume`) | at most 4,096 base64url characters, checked before decoding; its `expiresAt` is after the verifier's clock and at most 60 s ahead of it, and at most 30 s ahead of the signer's clock |
+| Explicit-resume scope pointer (`x-dacs-explicit-resume-scope`, command path only) | at most 4,096 base64url characters, one copy; see "Resuming a delegated payment" |
 | Seller session delegation | at most 24 h (`expiresAt - notBefore`) |
 | Discovery document | at most 16 KiB, valid at most 10 minutes (new) |
 
@@ -589,6 +590,49 @@ live ones. It does not survive a restart, so a proof can verify again after one 
 its `expiresAt` (at most 60 s). A host that must keep one-use across a restart
 supplies a durable ledger. The proof never starts an effect by itself: the
 request that carries it still passes `checkWireRequest` and the journal.
+
+### Resuming a delegated payment
+
+A buyer of a delegated seller host holds no session key, so it cannot sign
+this proof. Two carriers serve the two paths:
+
+- The ordinary signed effect routes take only the signed
+  `x-dacs-seller-resume` proof above.
+- `POST /dacs/v1/sessions/commands` takes only the unsigned
+  `x-dacs-explicit-resume-scope` pointer. A signed proof there is refused
+  before the command runs: `explicit_resume_mismatch` (409), or
+  `explicit_resume_invalid` (401) when it is malformed. The ordinary routes
+  ignore the pointer.
+
+When the seller's wallet withholds a delegated payment's Deliverable CREATE
+before any broadcast, the payment command answers the signed 503
+`seller_stopped` with cause `explicit_resume_required`, and its attempt ends
+with no outcome. The signed Agreement state answer then carries
+`resumeHint: {path: "/dacs/v1/payments", operationId, lane, hash}`. A job
+holding more than one withheld CREATE (on either path) gets no hint.
+
+The pointer is the base64url (no padding) of the canonical JSON
+`{operationId, lane, hash}` the hint named, at most 4,096 characters. Any
+other value is refused 400 `bad_request`, and a repeated header 400
+`duplicate_header`, before the command runs. The pointer grants nothing by
+itself: every check of the command runs again, and the seller compares it
+with the CREATE it kept before the one broadcast of those kept bytes.
+
+The resume is a new payment command with its own request ID, nonce and
+expiry, and the suspended command's payment body:
+
+- Sent before the suspension is saved, or naming another CREATE, route or
+  body, or while another resume runs, it is refused `session_scope_refused`
+  (403) with nothing dispatched.
+- It can be sent while the delegated capability is live (at most 10 minutes
+  after bootstrap). After that the capability gate refuses it
+  (`seller_session_capability_expired`) and the CREATE stays withheld.
+- A resume refused again before its broadcast (send approval, its own
+  expiry, credit or job hold) answers the same signed 503 and sends nothing.
+  A new request ID may resume again.
+- A call under a stored request ID whose pointer is absent, different or
+  newly added is refused `explicit_resume_mismatch` (409). The suspended
+  command's own ID replays its signed 503 with or without a pointer.
 
 ## Discovery document and endpoint proof (new)
 
