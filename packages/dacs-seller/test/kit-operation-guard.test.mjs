@@ -31,9 +31,9 @@ const NOT_SHIPPED = ['src/devnet-demo/operator-custody.mjs', 'src/devnet-demo/se
 // seller-effect-paths.test.mjs flips the guard off after construction and pins each refusal. The three delivery constructors guard
 // only a TP-1 token, which the off-state probe cannot make; tp1-authority.test.mjs builds each with one while the guard is off.
 // The seller Node wallet's `paymentEvidenceAdapter` exists only on a wallet built while the guard is on; seller-effect-paths.test.mjs
-// flips the guard off after construction and pins its four entries. The same holds for the wallet's `withheldReopen` and its two
+// flips the guard off after construction and pins its four entries. The same holds for the wallet's `withheldReopen` and its three
 // effect members, which seller-effect-paths.test.mjs pins the same way.
-const WITHHELD_REOPEN_ENTRIES = ['withheldReopen.register', 'withheldReopen.reopen'];
+const WITHHELD_REOPEN_ENTRIES = ['withheldReopen.register', 'withheldReopen.registerListingSignedHeld', 'withheldReopen.reopen'];
 const PROVIDER_ENTRIES = ['agreementContextProvider.resolveBuyer', 'agreementContextProvider.recoverBuyer', 'agreementContextProvider.resolveSeller', 'agreementContextProvider.resumeWithheldVet'];
 const CLIENT_METHODS = ['propose', 'agreementState', 'commit', 'commitOnSignature', 'submitPayment', 'bundleRequest', 'countersign', 'confirmBuyerCopy', 'agreementContext',
   'contextChallenge'].map((method) => `sellerAgentClient.${method}`);
@@ -47,6 +47,7 @@ const GUARD_SITES = {
   'src/host.mjs': ['startSellerHost'],
   'src/cli/listing-publish.mjs': ['runListingPublish'],
   'src/cli/main.mjs': ['runListingPublish'],
+  'src/cli/directory-hint.mjs': ['postDirectoryHint'],
   'src/cli/seller-enrollment-source.mjs': ['createSellerEnrollmentSource'],
   'src/cli/seller-composition.mjs': ['createSellerCapabilityFactory'],
   'src/cli/start.mjs': ['runStart'],
@@ -155,6 +156,7 @@ test('while the guard is off, every directly reachable effect entry under ./src/
   assert.deepEqual(Object.keys(answer.refused).sort(), [...new Set(Object.values(GUARD_SITES).flat())].filter((entry) => !SEPARATELY_PROBED_GUARD_ENTRIES.includes(entry)).sort(), 'every guarded entry was reached');
   for (const [entry, refusal] of Object.entries(answer.refused)) assert.deepEqual({ name: refusal?.name, code: refusal?.code, entry: refusal?.entry }, { name: 'KitOperationGuardError', code: GUARD_CODE, entry }, entry);
   assert.deepEqual(answer.effects, { signs: 0, sends: 0 });
+  assert.deepEqual(answer.directoryHintNetwork, { lookups: 0, connects: 0, requests: 0, socketWrites: 0 }, 'the refused Directory hint looked up, connected, requested and wrote nothing');
   assert.equal(answer.readable.anchorIntentKept, false, 'the refused durable-state anchor kept no intent');
   assert.equal(answer.refusedWithoutInput.anchor?.code, GUARD_CODE, 'the durable-state anchor refuses with no request too');
   assert.equal(answer.signsBeforeStore, 0, 'the entries refused before the store opened signed nothing');

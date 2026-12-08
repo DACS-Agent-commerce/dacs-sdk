@@ -46,10 +46,10 @@ function expandChoices(path) {
   return choice[1].split(',').flatMap((name) => expandChoices(before + name + after));
 }
 
-// The approval channel's directory. Its asks and decisions belong to one host run, so a backup never enters, requires or lists it,
-// whatever the inventory's directory rows for it say.
-const SKIPPED_ROOT = 'approvals';
-const isSkipped = (path) => path === SKIPPED_ROOT || path.startsWith(`${SKIPPED_ROOT}/`);
+// The directories a backup never enters, requires or lists, whatever the inventory's rows for them say: the approval channel, whose
+// asks and decisions belong to one host run, and the resume proof ledger, which the backup allowlist excludes.
+const SKIPPED_ROOTS = Object.freeze(['approvals', 'resume-proofs']);
+const isSkipped = (path) => SKIPPED_ROOTS.some((root) => path === root || path.startsWith(`${root}/`));
 // The directory an interrupted party Vet store creation leaves beside the store: an unpublished candidate, never a store.
 const isInterruptedPartyVetStore = (path) => path.startsWith(`${PARTY_VET_STORE_FILE}.init-`) && !path.includes('/');
 
@@ -79,7 +79,7 @@ const isTraversable = (segments) => TRAVERSABLE_PREFIXES.some((matchers) => matc
 const isEffectLane = (segments) => segments.length === 2 && segments[0] === SUSPENSIONS_ROOT[0] && segments[1] !== SUSPENSIONS_ROOT[1];
 
 // What the walk does with one entry: 'excluded' or 'unclassified' (left alone), 'directory' (entered), 'plain' or 'sqlite'
-// (copied). The approval channel and an interrupted party Vet store's directory are excluded first; then an inventory directory row is entered; otherwise a named exclusion
+// (copied). The skipped directories and an interrupted party Vet store's directory are excluded first; then an inventory directory row is entered; otherwise a named exclusion
 // wins, so an excluded directory is never entered.
 function entryDisposition(segments) {
   const path = segments.join('/');
@@ -308,6 +308,13 @@ async function writeSnapshot(run) {
   return { files: files.length, unclassified: run.unclassified };
 }
 
+// Resolves once `stdout` has taken `line`; rejects with the write's error. A stream reports a failed write to the callback and
+// then as an 'error' event, so the listener stays on to keep that event from ending the process unhandled.
+const writeLine = (stdout, line) => new Promise((resolve, reject) => {
+  stdout.once('error', reject);
+  stdout.write(line, (error) => (error ? reject(error) : resolve()));
+});
+
 /**
  * Copies the seller's allowlisted stores from the canonical `dataDirectory` into `output`, a new directory beside it, and writes
  * one JSON line to `stdout`: `{ format, manifest, files, unclassified }`. It reads seller.json bound to the directory, then
@@ -332,6 +339,6 @@ export async function runBackup({ dataDirectory, output, stdout }) {
   }
   try { lock.release(); } catch (error) { throw uncertain({ step: 'lock-release', cause: causeOf(error) }); }
   try {
-    stdout.write(`${JSON.stringify({ format: BACKUP_MANIFEST_FORMAT, manifest: BACKUP_MANIFEST_FILE, ...summary })}\n`);
+    await writeLine(stdout, `${JSON.stringify({ format: BACKUP_MANIFEST_FORMAT, manifest: BACKUP_MANIFEST_FILE, ...summary })}\n`);
   } catch (error) { throw uncertain({ step: 'response', cause: causeOf(error) }); }
 }
