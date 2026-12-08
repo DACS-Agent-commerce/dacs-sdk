@@ -39,8 +39,8 @@ export function lockWith(extra) {
   return { name: "consumer", lockfileVersion: 3, packages: { "": { name: "consumer" }, ...Object.fromEntries([...archives, ...extra.map(dependency)]) } };
 }
 
-/** A passed production record of `kind` with `bindings`, holding the members the shared validator requires for its kind. */
-export function resultRecord(kind, bindings) {
+// A passed production record of `kind` with `bindings`, holding the members the shared validator requires for its kind.
+function resultRecord(kind, bindings) {
   const record = { id: `${kind}:run-1`, kind, status: "passed", authority: "production", bindings, evidence: [], cause: null };
   if (TEST_RUN_KINDS.has(kind)) record.testRun = { suiteSha256: digest("sha256", `suite ${kind}`), reportSha256: digest("sha256", `report ${kind}`), requiredChecks: 3, passedRequired: 3 };
   if (kind === "two-process-run") Object.assign(record, { scope: "full", skipped: 0 });

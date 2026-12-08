@@ -27,7 +27,7 @@ import {
 } from "../../scripts/qualification-result-records.mjs";
 import { packages } from "../../scripts/release-checks.mjs";
 import { createEvidenceFsModel } from "./fixtures/evidence-fs-model.mjs";
-import { frozenSet, lockWith, resultRecord, strictProvenance } from "./fixtures/qualification-fixtures.mjs";
+import { frozenSet, lockWith, strictProvenance } from "./fixtures/qualification-fixtures.mjs";
 
 const run = promisify(execFile);
 const moduleUrl = pathToFileURL(join(import.meta.dirname, "../../scripts/produce-qualification-manifest.mjs")).href;
