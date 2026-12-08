@@ -124,17 +124,19 @@ test("the strict release set refuses a root whose policy file is invalid before 
 });
 
 // An `npm` first on PATH that runs the real one and, for a pack in `packageDirectory`, flips the first byte of `member`
-// inside the produced archive. It changes every pack the same way, so the two packs still agree.
+// inside the produced archive and reports the new archive's integrity, as npm would had it packed those bytes. It changes
+// every pack the same way, so the two packs still agree.
 function byteFlippingNpm(packageDirectory, member) {
   const directory = tempDirectory("dacs-npm-wrapper-");
   writeFileSync(join(directory, "npm"), `#!${process.execPath}
 const { spawnSync } = require("node:child_process"), { readFileSync, writeFileSync } = require("node:fs"), { join } = require("node:path");
-const { gunzipSync, gzipSync } = require("node:zlib");
+const { createHash } = require("node:crypto"), { gunzipSync, gzipSync } = require("node:zlib");
 const args = process.argv.slice(2), PATH = process.env.PATH.split(":").slice(1).join(":");
 const result = spawnSync("npm", args, { encoding: "utf8", env: { ...process.env, PATH } });
 process.stderr.write(result.stderr ?? "");
+let stdout = result.stdout ?? "";
 if (result.status === 0 && args[0] === "pack" && process.cwd() === ${JSON.stringify(realpathSync(packageDirectory))}) {
-  const archive = join(args[args.indexOf("--pack-destination") + 1], JSON.parse(result.stdout)[0].filename);
+  const metadata = JSON.parse(stdout), archive = join(args[args.indexOf("--pack-destination") + 1], metadata[0].filename);
   const tar = gunzipSync(readFileSync(archive));
   for (let offset = 0; offset < tar.length && tar[offset] !== 0; ) {
     const name = tar.subarray(offset, offset + 100).toString("utf8").replace(/\\0.*$/s, "");
@@ -142,9 +144,12 @@ if (result.status === 0 && args[0] === "pack" && process.cwd() === ${JSON.string
     if (name === ${JSON.stringify(`package/${member}`)}) tar[offset + 512] ^= 1;
     offset += 512 + Math.ceil(size / 512) * 512;
   }
-  writeFileSync(archive, gzipSync(tar));
+  const bytes = gzipSync(tar);
+  writeFileSync(archive, bytes);
+  metadata[0].integrity = "sha512-" + createHash("sha512").update(bytes).digest("base64");
+  stdout = JSON.stringify(metadata);
 }
-process.stdout.write(result.stdout ?? "");
+process.stdout.write(stdout);
 process.exit(result.status ?? 1);
 `, { mode: 0o755 });
   return directory;
