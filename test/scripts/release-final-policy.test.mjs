@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
@@ -8,11 +8,12 @@ import { fileURLToPath } from "node:url";
 import semver from "semver";
 import { parse } from "yaml";
 import { admitQualifiedRelease, dependencyGraphIdentity } from "../../scripts/qualification-manifest.mjs";
-import { checkGenerator, createBoundedSourceReader, loadPolicy, readBoundedFile, validateManifest } from "../../scripts/release-checks.mjs";
+import { checkGenerator, createBoundedSourceReader, loadPolicy, readBoundedFile, release, validateManifest } from "../../scripts/release-checks.mjs";
 import { admittedNativeDriver } from "../../scripts/release-consumer-commands.mjs";
 import { assertFinalInstallLock, finalInstallRecipe } from "../../scripts/release-install-recipe.mjs";
 import { validateExactExports, validatePackedContent } from "../../scripts/release-policy-rules.mjs";
 import { CORE, FIVE, PLANNED, publish, publisherFixture, registryLock } from "./fixtures/publisher-harness.mjs";
+import { nativeFixtureExecutor, sourceTree } from "./fixtures/release-source-tree.mjs";
 import { admissionFixture } from "./helpers/release-admission-fixture.mjs";
 
 const CLIENT_EXPORTS = [
@@ -122,6 +123,37 @@ test("one table-driven missing-evidence matrix runs validateManifest exports, ch
     edit(artifacts);
     await assertMissingEvidenceRefused(label, () => checkGenerator("/no-generated-consumer", artifacts, () => {}), /native dependency must use an exact version/);
   }
+  // release('check') on a source tree: a valid control passes, and each missing required item blocks the result with no
+  // receipt for the consumer phase that would have installed it.
+  const checked = async (label, edit, expected) => {
+    const root = mkdtempSync(join(tmpdir(), "dacs-final-policy-")), outputDirectory = join(root, "results");
+    try {
+      await sourceTree(root, policy.plannedVersion, true);
+      edit(root);
+      const attempt = release("check", { root, outputDirectory, log: () => {}, execute: nativeFixtureExecutor() });
+      if (!expected) {
+        assert.equal((await attempt).ready, true, `${label}: control passes`);
+        const [run] = readdirSync(outputDirectory);
+        assert.equal(JSON.parse(readFileSync(join(outputDirectory, run, "result.json"), "utf8")).status, "passed", label);
+        assert.ok(existsSync(join(outputDirectory, run, "with-native", "receipt.json")), `${label}: receipt kept`);
+        return;
+      }
+      await assert.rejects(attempt, expected, label);
+      const [run] = readdirSync(outputDirectory);
+      assert.equal(JSON.parse(readFileSync(join(outputDirectory, run, "result.json"), "utf8")).status, "blocked", label);
+      assert.equal(existsSync(join(outputDirectory, run, "with-native", "receipt.json")), false, `${label}: no passing receipt`);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  };
+  const editManifest = (definitionName, edit) => root => {
+    const path = join(root, definitionOf(definitionName).directory, "package.json"), value = JSON.parse(readFileSync(path, "utf8"));
+    edit(value);
+    writeFileSync(path, JSON.stringify(value));
+  };
+  await checked("control", () => {});
+  await checked("core export absent", editManifest("@kynesyslabs/dacs", value => { delete value.exports[requiredExport]; }), /export/);
+  await checked("core export empty", editManifest("@kynesyslabs/dacs", value => { value.exports[requiredExport] = ""; }), /export/);
+  await checked("seller pin absent", editManifest("@kynesyslabs/dacs-seller", value => { delete value.dependencies["better-sqlite3"]; }), /native dependency must use an exact version/);
+  await checked("seller pin empty", editManifest("@kynesyslabs/dacs-seller", value => { value.dependencies["better-sqlite3"] = ""; }), /native dependency must use an exact version/);
   // The final-install lock check and the graph identity, on the registry lock of the five releases.
   const receipts = Object.fromEntries(FIVE.map(name => [name, { integrity: `sha512-${Buffer.from(`TEST ${name}`).toString("base64")}` }]));
   const archives = FIVE.map(name => ({ name, version: PLANNED, integrity: receipts[name].integrity }));
