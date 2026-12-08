@@ -8,7 +8,7 @@ import { isDevnetPurchasedReport } from '../devnet-demo/deliverable.mjs';
 import { isDemosSr2Contradiction } from './demos-sr2-adapter.mjs';
 import { signedCreateFor } from './buyer-chain-readback.mjs';
 import { deliverableAccessModel } from './listing.mjs';
-import { FIXTURE_DELIVERY_SUBSTRATE, RECEIPT_LABEL_KEYS, fixtureReceiptLabels, readsFixtureReceipts } from './fixture-receipt-read-profile.mjs';
+import { FIXTURE_DELIVERY_SUBSTRATE, RECEIPT_LABEL_KEYS, fixtureReceiptLabels, readsFixtureReceipts } from './receipt-label-read-profile.mjs';
 
 const object = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 const same = (left, right) => { try { return canonicalize(left) === canonicalize(right); } catch { return false; } };
@@ -51,7 +51,7 @@ export async function readDemDeliveryReady({ anchors, nativeDemDelivery = null, 
   const report = record.artifact;
   const reportShape=isDevnetPurchasedReport(report,{jobId:agreement.jobId,agreementHash:contentHash(agreement),producer:seller}) && record.receipt?.writer===seller
     && report.settlementId===answer.settlementId && same(report.listing,listingPin(listing));
-  // A reader that test code marked (fixture-receipt-read-profile.mjs) also takes a
+  // A reader that test code marked (receipt-label-read-profile.mjs) also takes a
   // seller fixture receipt for its own live read when every other field is equal.
   const fixtureRead = readsFixtureReceipts(chain) && fixtureReceiptLabels(record.receipt, delivery.anchorReceipt)
     && sameNativeReceipt(record.receipt, delivery.anchorReceipt, RECEIPT_LABEL_KEYS);
