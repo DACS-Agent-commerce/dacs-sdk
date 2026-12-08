@@ -210,16 +210,16 @@ test('an ordinary paid route reaches the guarded Deliverable journal', async (t)
   const scope = await o.wallet.journal().readWithheldCreateScope({ logicalAddress: `dacs4:deliverable:${p.jobId}`, jobId: p.jobId, expectedJournalId: o.wallet.journal().journalId });
   assert.equal(scope, null, 'a direct CREATE keeps no delegated marker');
 
-  // A CREATE a delegated host withheld, reopened on an ordinary host with no delegated sessions: the direct payment entry, which the
-  // ordinary payment route calls, reaches the marker gate and is held for the buyer's explicit resume, with nothing signed or sent.
+  // A CREATE a delegated host withheld, reopened on an ordinary host with no delegated sessions: the buyer's signed payment request to
+  // the ordinary payment route reaches the marker gate and is held for the buyer's explicit resume, with nothing signed or sent.
   const w = await controlledDelegatedPaymentWorld(t), s = await paidReady(w);
   assert.equal((await send(w, s, PAYMENTS)).json.result.answer.cause, 'explicit_resume_required');
-  const body = await w.payload(s, PAYMENTS), withheld = await w.scopeOf(s.jobId);
+  const withheld = await w.scopeOf(s.jobId);
   w.wallet.reopen();
   await w.restartOrdinary();
   w.wallet.grant.send = 'open';
-  const entry = await w.agent().submitPayment(body);
-  assert.deepEqual([entry.delivery?.status, entry.delivery?.reason?.split(':')[0]], ['held', 'explicit_resume_required'], JSON.stringify(entry));
+  const entry = await (await w.native.purchase({ resume: s.jobId })).claimOnWire(s.txHash);
+  assert.deepEqual([entry.status, entry.body.delivery?.status, entry.body.delivery?.reason?.split(':')[0]], [200, 'held', 'explicit_resume_required'], entry.text);
   assert.deepEqual([w.wallet.record.sign, w.wallet.record.broadcast], [1, 0], 'no new signature and nothing sent');
   assert.deepEqual(w.wallet.record.admissions.at(-1), { admission: { mode: 'direct', jobId: s.jobId }, delegated: null }, 'the direct payment entered the journal under its own admission');
   assert.deepEqual(await w.scopeOf(s.jobId), withheld, 'the CREATE is still withheld');
