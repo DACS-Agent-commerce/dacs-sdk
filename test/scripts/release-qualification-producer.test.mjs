@@ -1093,6 +1093,27 @@ test("a complete set of ten results each carrying all nine graph claims fits the
   assert.ok(model.read(result.manifestPath).length <= QUALIFICATION_MANIFEST_MAX_BYTES);
 });
 
+test("a complete result set produces a manifest that the shared manifest validator admits, byte-identical on a second run", async () => {
+  const { model, set } = await modelSet();
+  const first = await produceInModel(model, set);
+  assert.equal(first.outcome, "created");
+  const bytes = model.read(first.manifestPath);
+  const manifest = publishedManifest(model, first);
+  assert.equal(canonicalize(manifest), bytes.toString("utf8"));
+  assert.deepEqual(manifest.dependencyGraphs, set.graphs);
+  assert.deepEqual(manifest.pluginRevisions, set.pluginRevisions);
+  assert.deepEqual(manifest.packages.map(({ name, version, integrity }) => ({ name, version, integrity })), admittedOf(set.archives));
+  const records = REQUIRED_QUALIFICATION_RESULTS.map((kind) => set.records[kind]).sort((one, other) => (one.id < other.id ? -1 : 1));
+  assert.deepEqual(manifest.results.map(({ record }) => record), records);
+
+  const second = await produceInModel(model, set, { invocationId: "second producer" });
+  assert.deepEqual({ ...second, outcome: "identical" }, second);
+  assert.equal(second.manifestSha256, first.manifestSha256);
+  assert.equal(second.manifestPath, first.manifestPath);
+  assert.deepEqual(model.read(second.manifestPath), bytes);
+  assert.deepEqual(finalNames(model, MANIFESTS), [`${first.manifestSha256}.json`]);
+});
+
 test("the qualification context keeps given members, passes unknown members through unchanged and defaults the rest", () => {
   const runCommand = () => {};
   const nodePorts = { read() {} };
