@@ -30,6 +30,7 @@ export function carryResumeHeader(headers) {
 export const EXPLICIT_RESUME_SCOPE_HEADER = 'x-dacs-explicit-resume-scope';
 const SCOPE_KEYS = ['hash', 'lane', 'operationId'];
 const HASH_TEXT = /^[0-9a-f]{64}$/;
+const STRICT_UTF8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 // The scope `{ operationId, lane, hash }` a pointer's text names, or null when it is not exactly that object as canonical JSON.
 function scopeOf(text) {
   let scope;
@@ -48,7 +49,9 @@ export function carryResumeScope(headers) {
   const value = headers[EXPLICIT_RESUME_SCOPE_HEADER];
   if (value === undefined) return null;
   const bytes = typeof value === 'string' && value.length <= DACS_SELLER_HTTP_LIMITS.maxHeaderLength && HEADER_TEXT.test(value) ? Buffer.from(value, 'base64url') : null;
-  const scope = bytes !== null && bytes.toString('base64url') === value ? scopeOf(bytes.toString('utf8')) : null;
+  let text = null;
+  try { if (bytes !== null && bytes.toString('base64url') === value) text = STRICT_UTF8.decode(bytes); } catch { /* not UTF-8: refused below */ }
+  const scope = text === null ? null : scopeOf(text);
   if (scope === null) throw new SellerTransportError('bad_request', 400);
   return scope;
 }

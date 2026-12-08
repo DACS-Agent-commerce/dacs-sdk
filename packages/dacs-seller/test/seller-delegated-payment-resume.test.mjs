@@ -324,6 +324,9 @@ test('a fresh signed state read reports only a proved retained payment', async (
   const kept = withDatabase(w.wallet.path, (db) => db.prepare('SELECT value FROM journal_meta WHERE key = ?').get(key).value);
   withDatabase(w.wallet.path, (db) => db.prepare('UPDATE journal_meta SET value = ? WHERE key = ?').run('{"TEST":"unreadable"}', key));
   assert.equal(Object.hasOwn((await stateRead(w, s, `TEST-state-corrupt-${s.jobId}`)).json.result.answer, 'resumeHint'), false, 'a corrupt marker');
+  const unknown = JSON.stringify({ ...JSON.parse(kept), disposition: 'sending' });
+  withDatabase(w.wallet.path, (db) => db.prepare('UPDATE journal_meta SET value = ? WHERE key = ?').run(unknown, key));
+  assert.equal(Object.hasOwn((await stateRead(w, s, `TEST-state-unknown-${s.jobId}`)).json.result.answer, 'resumeHint'), false, 'a CREATE whose send may have reached the node');
   withDatabase(w.wallet.path, (db) => db.prepare('UPDATE journal_meta SET value = ? WHERE key = ?').run(kept, key));
   assert.deepEqual((await stateRead(w, s, `TEST-state-readable-${s.jobId}`)).json.result.answer.resumeHint, { path: PAYMENTS, ...scope });
 
@@ -359,6 +362,9 @@ test('the command mount rejects invalid resume headers before dispatch', async (
   };
   const encoded = (text) => Buffer.from(text, 'utf8').toString('base64url');
   const header = (value) => ({ [EXPLICIT_RESUME_SCOPE_HEADER]: value });
+  // The canonical scope of a one-character lane, with that character replaced by a byte no UTF-8 text holds.
+  const invalidUtf8 = Buffer.from(canonicalize({ ...scope, lane: 'L' }), 'utf8');
+  invalidUtf8[invalidUtf8.indexOf('"lane":"L"') + '"lane":"'.length] = 0xff;
 
   await reachesCommand({}, null, 'absent');
   await reachesCommand(pointer(scope), scope, 'valid');
@@ -377,7 +383,7 @@ test('the command mount rejects invalid resume headers before dispatch', async (
     ['a missing member', encoded(canonicalize({ hash: scope.hash, lane: scope.lane }))], ['an extra member', encoded(canonicalize({ ...scope, extra: 'TEST' }))],
     ['an upper-case hash', scopeText({ ...scope, hash: scope.hash.toUpperCase() })], ['a short hash', scopeText({ ...scope, hash: scope.hash.slice(1) })],
     ['an empty operation', scopeText({ ...scope, operationId: '' })], ['an empty lane', scopeText({ ...scope, lane: '' })],
-    ['a number lane', encoded(canonicalize({ ...scope, lane: 7 }))], ['empty', ''],
+    ['a number lane', encoded(canonicalize({ ...scope, lane: 7 }))], ['invalid UTF-8', invalidUtf8.toString('base64url')], ['empty', ''],
   ]) await refusedBeforeCommand(header(value), BAD, label);
   await refusedBeforeCommand(header([scopeText(scope), scopeText(scope)]), [400, 'duplicate_header'], 'repeated');
   await refusedBeforeCommand({ [DACS_SELLER_RESUME_HEADER]: 'AAAA' }, [409, 'explicit_resume_mismatch'], 'a signed resume proof on the commands path');
@@ -540,10 +546,9 @@ test('a crashed payment resume stays bound to its retained CREATE and authority'
   assert.deepEqual([w.wallet.record.sign, w.wallet.record.broadcast], [1, 1]);
   assert.equal(await w.scopeOf(s.jobId), null, 'no longer resumable');
   const before = effects(w);
-  for (const [label, answer] of [
-    ['the same resume again', await payWith(w, s, scope, resumeId, body)],
-    ['a second resume ID', await payWith(w, s, scope, `TEST-resume-second-${s.jobId}`, body)],
-  ]) assert.notEqual(answer.status, 200, `${label}: ${answer.text}`);
+  assert.notEqual((await payWith(w, s, scope, resumeId, body)).status, 200, 'the same resume again');
+  const second = await payWith(w, s, scope, `TEST-resume-second-${s.jobId}`, body);
+  assert.deepEqual([second.status, refusalOf(second)], [403, 'session_scope_refused'], `a second resume ID: ${second.text}`);
   assert.deepEqual([effects(w).sign, effects(w).broadcast, effects(w).submitDelegatedPayment], [before.sign, before.broadcast, before.submitDelegatedPayment]);
 
   // A new unscoped command reconciles inside its own delegated admission with a null scope: read back, never sent again.

@@ -75,7 +75,7 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
   'src/dacs/operation-suspension.mjs': { effect: {}, pure: ['createOperationSuspensions', 'isOperationId', 'resumeHashOf', 'suspensionState'] },
   // A resume proof is verified and claimed in the proof ledger; nothing is signed or sent. The resume it runs is the anchor's
   // guarded resumeRetained, which the caller passes in.
-  'src/dacs/explicit-resume.mjs': { effect: {}, pure: ['carryResumeHeader', 'createExplicitResume', 'isResumeAction', 'isResumeAnswer', 'refuseResume', 'resumeRequired',
+  'src/dacs/explicit-resume.mjs': { effect: {}, pure: ['carryResumeHeader', 'carryResumeScope', 'createExplicitResume', 'isResumeAction', 'isResumeAnswer', 'refuseResume', 'resumeRequired',
     'resumeRouteKinds', 'resumeRouteOf', 'runExplicitResume'] },
   'src/dacs/resume-proof-ledger.mjs': { effect: {}, pure: ['createResumeProofLedger'] },
   'src/dacs/enrollment-proof.mjs': { effect: {}, pure: ['parseTrustedNodePin', 'verifyEnrollmentAnswer'] },
