@@ -18,7 +18,7 @@ permissions:
 jobs:
   release-packages:
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
@@ -80,7 +80,7 @@ jobs:
   release-candidate:
     if: github.event_name == 'workflow_dispatch' && inputs.releaseCandidate
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 40
     name: release-candidate archives (node 22.22.2)
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
