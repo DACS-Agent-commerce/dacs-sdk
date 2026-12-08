@@ -63,9 +63,10 @@ export function createEffectCommandRows({ agent, publicSignedCreates }) {
   // A payment whose job keeps a Deliverable CREATE withheld before any broadcast answers the closed seller_stopped refusal with cause
   // explicit_resume_required, whatever the Base route answered; only the buyer's explicit resume sends that CREATE.
   const paymentAnswer = async (hookCtx, outcome) => {
-    if (await agent.retainedPaymentCreate(hookCtx.jobId) === null) return pointAnswer(payments)(hookCtx, outcome);
+    const resumeScope = await agent.retainedPaymentCreate(hookCtx.jobId);
+    if (resumeScope === null) return pointAnswer(payments)(hookCtx, outcome);
     const { code, message, cause } = resumeRequired();
-    return { status: 503, text: JSON.stringify({ error: code, message, cause }) };
+    return { status: 503, text: JSON.stringify({ error: code, message, cause }), resumeScope };
   };
   return Object.freeze({
     proposal: row(proposals, proposed),

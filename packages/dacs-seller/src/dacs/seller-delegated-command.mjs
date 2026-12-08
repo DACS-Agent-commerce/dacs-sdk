@@ -32,6 +32,9 @@ const SETTLEMENT_CREDIT_TIMEOUT_MS = 10000;
 // The effect routes whose completed answer the agent reads again from its retained sources before it is replayed.
 const REVALIDATED_ROUTES = new Set([DACS_SELLER_HTTP_PATHS.proposals, DACS_SELLER_HTTP_PATHS.commitments]);
 const SCHEMA_ID = 'delegated-command-requests';
+// The most characters of a suspended row's canonical resume scope: the journal id, the job's Deliverable address and a transaction
+// hash, with the job id bounded by the journal's marker.
+const RESUME_SCOPE_MAX_LENGTH = 8192;
 // One row per capability digest and request ID. `envelope` is the signed internal request, stored before it is dispatched; a
 // completed row keeps the exact answer `status` and `text` with its two headers. A payment whose Deliverable CREATE was withheld
 // before any broadcast is `suspended`: it keeps its signed 503 explicit_resume_required answer the same way, with `scope`, the
@@ -44,7 +47,8 @@ const SCHEMA = `CREATE TABLE IF NOT EXISTS delegated_command_requests (capabilit
   nonce TEXT NOT NULL, expiresAt INTEGER NOT NULL,
   state TEXT NOT NULL CHECK (state IN ('prepared', 'pending', 'completed', 'suspended', 'resuming', 'resumed')), envelope TEXT,
   status INTEGER, text TEXT, derivedHeader TEXT CHECK (length(derivedHeader) <= ${SELLER_DERIVED_REQUEST_HEADER_MAX_LENGTH}),
-  peerHeader TEXT CHECK (length(peerHeader) <= ${DACS_SELLER_HTTP_LIMITS.maxHeaderLength}), pointer TEXT, scope TEXT, resumedBy TEXT,
+  peerHeader TEXT CHECK (length(peerHeader) <= ${DACS_SELLER_HTTP_LIMITS.maxHeaderLength}), pointer TEXT,
+  scope TEXT CHECK (scope IS NULL OR length(scope) <= ${RESUME_SCOPE_MAX_LENGTH}), resumedBy TEXT,
   revision INTEGER NOT NULL CHECK (revision >= 1), PRIMARY KEY (capabilityDigest, requestId))`;
 // The states of a row that holds a signed suspension, which a call under its own ID replays.
 const SUSPENSIONS = new Set(['suspended', 'resuming', 'resumed']);
@@ -235,7 +239,8 @@ function updateCommand(tx, row, sql, values) {
  * - `precheck(hookCtx)`, a read that may throw a SellerTransportError before the endpoint proof, the row and the signature;
  * - `afterEffect(hookCtx, { status, text })`, which runs on the Base outcome before the row completes, on the first dispatch and
  *   on every recovery of a pending row, and resolves with the `{ status, text }` stored and answered (a throw leaves it pending);
- *   a proposal's also resolves with the `agreementHash` it bound, which the answer's request carries (null when it bound none).
+ *   a proposal's also resolves with the `agreementHash` it bound, which the answer's request carries (null when it bound none), and a
+ *   suspended payment's with the `resumeScope` it retained, which its row keeps.
  * `hookCtx` is `{ jobId, scope, generation, capabilityDigest, session, lease, payload, agreementHash, request }`: the gate's job,
  * scope and generation, the capability's digest, the live session, the host lease, the caller's payload, and, for `precheck` the
  * rebuilt and for `afterEffect` the signed Agreement hash, with `request` the signed internal request in `afterEffect` (else null).
@@ -324,10 +329,11 @@ export function createDelegatedCommand({ handle, hostLease, sessions, sessionSto
     const answer = { status: outcome.status, text: canonicalize({ request, result: { answer: withSignedCreateTexts(baseAnswer) } }),
       derivedHeader: encoded({ envelope, request }) };
     answer.peerHeader = await signCommandAnswer({ openedRequest: dispatched.openedRequest, status: answer.status, text: answer.text });
-    // A suspended row keeps the scope of its withheld CREATE. A resume's own answer moves the rows it holds in the same transaction:
-    // resumed by a 200, suspended again when the resume was suspended too, and left resuming (read back only) otherwise.
+    // A suspended row keeps the scope of its withheld CREATE, as the payment row retained it. A resume's own answer moves the rows it
+    // holds in the same transaction: resumed by a 200, suspended again when the resume was suspended too, and left resuming (read
+    // back only) otherwise.
     const suspended = suspends(row.route, answer.status, baseAnswer);
-    const kept = suspended ? await agent.retainedPaymentCreate(row.jobId) : null;
+    const kept = suspended ? outcome.resumeScope ?? null : null;
     inStore((tx) => {
       updateCommand(tx, row, suspended ? SUSPEND_SQL : COMPLETE_SQL, [answer.status, answer.text, answer.derivedHeader, answer.peerHeader, kept === null ? null : canonicalize(kept)]);
       const held = row.pointer === null ? null : suspended ? RESUSPENDED_SQL : answer.status === 200 ? RESUMED_SQL : null;

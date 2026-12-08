@@ -23,7 +23,7 @@ const { deliverableAddress, listingPin, SUPPORTED_PIPELINE } = await import('../
 const { deliveryPointerDiffers, retainedAnswerProblem } = await import('../src/dacs/seller-session-lifecycle.mjs');
 const { DEVNET_PURCHASED_REPORT_KIND } = await import('../src/devnet-demo/deliverable.mjs');
 const { FIXTURE_DELIVERY_SUBSTRATE, FIXTURE_RECEIPT_LABELS, LIVE_RECEIPT_LABELS, RECEIPT_LABEL_KEYS, fixtureReceiptLabels, readsFixtureReceipts,
-  useFixtureReceiptReadProfile } = await import('../src/dacs/fixture-receipt-read-profile.mjs');
+  useFixtureReceiptReadProfile } = await import('../src/dacs/receipt-label-read-profile.mjs');
 
 const PAYMENTS = DACS_SELLER_HTTP_PATHS.payments;
 const RECEIPT_DIFFERS = 'its Deliverable receipt differs from the verified delivery';
@@ -150,11 +150,11 @@ test('the fixture read profile accepts exactly the fixture labels', async () => 
 test('no production entry point can turn on the fixture read profile', async (t) => {
   const manifest = JSON.parse(readFileSync(join(packageDir, 'package.json'), 'utf8'));
   const targets = JSON.stringify(manifest.exports);
-  assert.ok(entryPointClosure().includes('src/dacs/fixture-receipt-read-profile.mjs') && !targets.includes('fixture-receipt-read-profile'), 'the module ships only as an import');
+  assert.ok(entryPointClosure().includes('src/dacs/receipt-label-read-profile.mjs') && !targets.includes('receipt-label-read-profile'), 'the module ships only as an import');
   const sources = (dir) => readdirSync(join(packageDir, dir), { withFileTypes: true })
     .flatMap((entry) => entry.isDirectory() ? sources(join(dir, entry.name)) : entry.name.endsWith('.mjs') ? [join(dir, entry.name)] : []);
   assert.deepEqual(sources('src').filter((path) => readFileSync(join(packageDir, path), 'utf8').includes('useFixtureReceiptReadProfile')),
-    ['src/dacs/fixture-receipt-read-profile.mjs'], 'no shipped module marks a reader');
+    ['src/dacs/receipt-label-read-profile.mjs'], 'no shipped module marks a reader');
   const b = await delegatedBuyerWorld(t, { paid: true, fixtureReceipts: false });
   assert.ok(b.protocol.chainReadback && b.internalProtocol.chainReadback, 'the production composition has buyer chain readers');
   assert.deepEqual([readsFixtureReceipts(b.protocol.chainReadback), readsFixtureReceipts(b.internalProtocol.chainReadback)], [false, false], 'neither reads fixture receipts');

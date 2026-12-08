@@ -132,11 +132,15 @@ test('a withheld delegated payment gives a signed suspension', async (t) => {
     'the journal saw the delegated admission of this job on every call');
   const scope = await w.scopeOf(s.jobId), kept = await w.wallet.journal().readSignedProjection({ logicalAddress: `dacs4:deliverable:${s.jobId}` });
   assert.deepEqual(scope, { operationId: w.wallet.journal().journalId, lane: `dacs4:deliverable:${s.jobId}`, hash: kept.hash }, 'the retained CREATE is resumable');
-  assert.equal(w.rows().find((row) => row.requestId === requestId).state, 'suspended');
+  const suspended = w.rows().find((row) => row.requestId === requestId);
+  assert.deepEqual([suspended.state, suspended.scope], ['suspended', canonicalize(scope)], 'the suspended row keeps the retained resume scope');
+  const others = w.rows().filter((row) => row.requestId !== requestId);
+  assert.ok(others.length > 0 && others.every((row) => row.state === 'completed' && row.scope === null), 'a completed row keeps none');
 
   const before = effects(w);
   const again = await send(w, s, PAYMENTS, requestId);
   assert.deepEqual([again.status, again.text, again.peerHeader, again.derivedHeader], [answer.status, answer.text, answer.peerHeader, answer.derivedHeader], 'the same signed suspension');
+  assert.equal(w.rows().find((row) => row.requestId === requestId).scope, canonicalize(scope), 'a replay keeps the scope');
   assert.deepEqual(effects(w), before, 'an unscoped retry dispatches, signs and sends nothing');
 
   // The ordinary payment route of a delegated host is refused before any agent call.
@@ -205,6 +209,20 @@ test('an ordinary paid route reaches the guarded Deliverable journal', async (t)
   assert.deepEqual(admissions, admissions.map(() => ({ admission: { mode: 'direct', jobId: p.jobId }, delegated: null })));
   const scope = await o.wallet.journal().readWithheldCreateScope({ logicalAddress: `dacs4:deliverable:${p.jobId}`, jobId: p.jobId, expectedJournalId: o.wallet.journal().journalId });
   assert.equal(scope, null, 'a direct CREATE keeps no delegated marker');
+
+  // A CREATE a delegated host withheld, reopened on an ordinary host with no delegated sessions: the direct payment entry, which the
+  // ordinary payment route calls, reaches the marker gate and is held for the buyer's explicit resume, with nothing signed or sent.
+  const w = await controlledDelegatedPaymentWorld(t), s = await paidReady(w);
+  assert.equal((await send(w, s, PAYMENTS)).json.result.answer.cause, 'explicit_resume_required');
+  const body = await w.payload(s, PAYMENTS), withheld = await w.scopeOf(s.jobId);
+  w.wallet.reopen();
+  await w.restartOrdinary();
+  w.wallet.grant.send = 'open';
+  const entry = await w.agent().submitPayment(body);
+  assert.deepEqual([entry.delivery?.status, entry.delivery?.reason?.split(':')[0]], ['held', 'explicit_resume_required'], JSON.stringify(entry));
+  assert.deepEqual([w.wallet.record.sign, w.wallet.record.broadcast], [1, 0], 'no new signature and nothing sent');
+  assert.deepEqual(w.wallet.record.admissions.at(-1), { admission: { mode: 'direct', jobId: s.jobId }, delegated: null }, 'the direct payment entered the journal under its own admission');
+  assert.deepEqual(await w.scopeOf(s.jobId), withheld, 'the CREATE is still withheld');
 });
 
 test('a retained paid CREATE reaches journal recovery after a clean restart', async (t) => {
