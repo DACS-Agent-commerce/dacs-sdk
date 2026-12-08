@@ -159,8 +159,8 @@ test('a delegated payment whose reservation ended refuses before signing', async
 });
 
 test('a payment left open reconciles under the admission of its route', async (t) => {
-  // Delegated: the withheld payment leaves its attempt open; a second command for the same claim reconciles it inside its own
-  // delegated admission, and the retained CREATE is still sent only on the buyer's explicit resume.
+  // Delegated: the withheld payment's attempt ended with no outcome; a second command for the same claim reconciles it inside its
+  // own delegated admission, and the retained CREATE is still sent only on the buyer's explicit resume.
   const w = await controlledDelegatedPaymentWorld(t), s = await paidReady(w);
   const first = await send(w, s, PAYMENTS);
   assert.equal(first.json.result.answer.cause, 'explicit_resume_required', first.text);
