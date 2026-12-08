@@ -269,7 +269,8 @@ test("table-driven assessment identity checks mutate or omit each advisory id, g
     const mutated = decide([{ ...record, [key]: value }]);
     assert.equal(mutated.passed, false, `${key} mutated`);
     assert.equal(mutated.uncovered.length, 1, `${key} mutated`);
-    const { [key]: _omitted, ...omitted } = record;
+    const omitted = { ...record };
+    delete omitted[key];
     assert.throws(() => decide([omitted]), UNEVALUATED, `${key} omitted`);
   }
   assert.throws(() => decide([{ id: ADVISORY, assessment: record.assessment }]), UNEVALUATED);
