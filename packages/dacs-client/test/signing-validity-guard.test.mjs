@@ -7,7 +7,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { sha256Hex } from '@kynesyslabs/dacs';
 import * as wire from '@kynesyslabs/dacs/wire';
-import { committedRequests, PAYMENT_RECHECK, sellerFlow } from './helpers/stored-request-flows.mjs';
+import { committedRequests, PAYMENT_RECHECK, recordPreparations, requestMembers, sellerFlow } from './helpers/stored-request-flows.mjs';
 import { PATHS, bodyFor, nonce, storedWorld } from './helpers/stored-request-fixture.mjs';
 import { request, startWorld, world, JOB, T0 } from './helpers/wire-client-fixture.mjs';
 import { answerDiscovery } from './helpers/discovery-connector-loader.mjs';
@@ -387,8 +387,10 @@ function keylessCommitted(t, k, { expireFirstPass = false } = {}) {
 
 test('a continuation whose proof expires while its receipt read is held makes zero key-signer calls, refetches once, and leaves the complete stored request record (including attempts) and dispatch history unchanged on guard refusal', async (t) => {
   // The first payment request writes the route's record; the second one meets the expiry.
-  const flow = await sellerFlow(t, 'payment');
+  let flowState;
+  const flow = await sellerFlow(t, 'payment', (_s, state) => { flowState = state; });
   const { s, node } = flow;
+  const prepared = recordPreparations(flowState);
   const recordBytes = () => JSON.stringify(s.record(PATHS.payments)), history = async () => JSON.stringify(await s.w.requests.records());
   const before = { record: recordBytes(), history: await history(), counts: committedCounts(s) };
   assert.equal(s.record(PATHS.payments).attempts, 1);
@@ -402,6 +404,11 @@ test('a continuation whose proof expires while its receipt read is held makes ze
   assert.deepEqual(atRefetch.counts, { reads: 2, keyCalls: 0, posts: 0 }, 'the refused pass made no key call and no POST');
   assert.deepEqual(countsSince(s, before.counts), { reads: 2, keyCalls: 1, posts: 1 }, 'one refetch, then one signature and one POST');
   assert.equal(s.record(PATHS.payments).attempts, 2, 'only the signed pass wrote the next attempt');
+  // The call selects its route once for its own request; the refetch re-reads discovery for that same request (two reads above), and the
+  // one request that is sent names the same four members.
+  const members = { path: PATHS.payments, jobId: JOB, agreementHash: s.made.agreementHash, buyer: s.w.buyer.claim };
+  assert.deepEqual(prepared.map(({ path, expired, request }) => ({ path, expired, request: requestMembers(request) })), [{ path: PATHS.payments, expired: false, request: members }]);
+  assert.deepEqual(requestMembers(nonce(s.fetches.at(-1))), members);
 
   await t.test('a second proof expiry refuses with no further refetch, key call or POST', async (t) => {
     const again = await sellerFlow(t, 'payment');

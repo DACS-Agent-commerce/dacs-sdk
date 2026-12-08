@@ -379,8 +379,33 @@ test('each independently altered receipt time, block, native address, transactio
     'another writer': (tuple) => { tuple.anchorReceipt.writer = 'TEST-other-writer'; },
     'another chain': (tuple) => { tuple.anchorReceipt.substrate = 'TEST-other-chain'; },
   };
+  // What refuses each change: the refusal code the buyer meets, and whether the production reader had already read the node (its
+  // transaction and block lookups) when it refused. The others are refused by an earlier check, before any source read.
+  const refusals = {
+    'a receipt time before the containing block': ['commitment_unverified', true],
+    'another block hash': ['commitment_unverified', true],
+    'another native address': ['commitment_unverified', false],
+    'another transaction reference': ['commitment_unverified', false],
+    'a record hash for other bytes': ['continuation_commitment_invalid', false],
+    'another writer': ['commitment_unverified', false],
+    'another chain': ['continuation_commitment_invalid', false],
+  };
   for (const [label, change] of Object.entries(changes)) await t.test(label, async (t) => {
-    const { s } = await sellerFlow(t, 'payment', (flowWorld) => keepTuple(flowWorld, altered(keptTuple(flowWorld), change)));
+    const seen = {};
+    const { s } = await sellerFlow(t, 'commit', (flowWorld, state) => {
+      keepTuple(flowWorld, altered(keptTuple(flowWorld), change));
+      state.exchange = async ({ seller }) => {
+        const from = flowWorld.node.trace.length;
+        seen.outcome = await settled(seller.submitPayment(bodyFor(PATHS.payments)));
+        seen.reads = flowWorld.node.trace.slice(from);
+        return { disposition: 'indeterminate', stage: 'proposal', reason: 'TEST-altered-receipt' };
+      };
+    });
+    const [code, readsNode] = refusals[label];
+    const chain = [];
+    for (let at = seen.outcome.error; at instanceof Error && chain.length < 8; at = at.cause) chain.push(at);
+    assert.ok(chain.some((error) => error.code === code), `${label}: refused as ${code}`);
+    assert.equal(['getTxByHash', 'getBlockByNumber'].every((site) => seen.reads.includes(site)), readsNode, `${label}: the node's transaction and block lookups ${readsNode ? 'were' : 'were not'} reached`);
     assert.deepEqual({ keyCalls: s.w.state.signs.length, payments: sentTo(s, PATHS.payments).length, record: s.record(PATHS.payments) }, { keyCalls: 0, payments: 0, record: undefined });
   });
 
