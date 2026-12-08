@@ -36,6 +36,13 @@ const DIAGNOSTIC_CODES = new Set([
   'host_start_aborted', 'host_start_unsettled', 'drain_deadline_exceeded',
   // The revocation proof verifier's verdict on a node's storage proof of an authenticated marker (node-chain-readers.mjs).
   'revocation_proof_present', 'revocation_proof_unproven',
+  // Why a TLS connection to a public origin was refused, timed out or cancelled (cli/public-tls.mjs).
+  'public-tls-origin-invalid', 'public-tls-dns-unavailable', 'public-tls-dns-empty', 'public-tls-dns-oversized', 'public-tls-address-unsafe',
+  'public-tls-dns-timeout', 'public-tls-handshake-timeout', 'public-tls-timeout', 'public-tls-cancelled',
+  // Why doctor's Listing check and its running checks failed (cli/doctor-listing-check.mjs, cli/doctor-running.mjs).
+  'listing_publication_incomplete', 'listing_terms_differ', 'listing_records_unavailable', 'certificate_unavailable', 'certificate_wrong_host',
+  'certificate_near_expiry', 'certificate_connection_failed', 'discovery_timeout', 'discovery_body_too_large', 'discovery_body_unreadable',
+  'discovery_http_refused', 'discovery_unreachable', 'seller_not_ready',
 ]);
 const CONTEXT_VALUES = Object.freeze({
   role: ['buyer', 'seller'],
