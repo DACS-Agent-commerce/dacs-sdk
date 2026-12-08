@@ -318,7 +318,7 @@ test('regression coverage: a wrong token, account or operation refuses before a 
   assert.deepEqual(reads[1][1], [TUPLE.accountId, TUPLE.operationId, TUPLE.token]);
 });
 
-test('regression coverage: the validated purchase policy opens buy and matching readback state, and the readback database opens read-only without schema changes or account creation', async (t) => {
+test('regression coverage: the validated purchase policy opens buy and matching readback state, and the readback database opens read-only without schema changes or account creation; a buy stopped before its first purchase or its database refuses readback', async (t) => {
   const stateDir = await stateRoot(t), buyFs = recordingFs();
   const buy = await openState(t, stateDir, 'buy', { fsOps: buyFs });
   assert.deepEqual(buy.policy, POLICY_CONFIG);
@@ -336,6 +336,14 @@ test('regression coverage: the validated purchase policy opens buy and matching 
   assert.equal(readback.db.prepare('SELECT count(*) AS n FROM sqlite_master').get().n, schema);
   assert.equal(readback.db.prepare('SELECT count(*) AS n FROM accounts').get().n, accounts);
   assert.equal(accounts, 1);
+
+  // A buy that stopped before saving a purchase, or before creating its database, leaves nothing to read back.
+  const emptyDir = await stateRoot(t);
+  (await openState(t, emptyDir, 'buy')).close();
+  await assert.rejects(openState(t, emptyDir, 'readback'), withCode('retained_purchase_not_singular'));
+  await fs.rm(join(emptyDir, 'purchases.sqlite'));
+  await assert.rejects(openState(t, emptyDir, 'readback'), withCode('state_dir_invalid'));
+  await assert.rejects(fs.stat(join(emptyDir, 'purchases.sqlite')), /ENOENT/, 'readback never creates the database');
 });
 
 test('the seller endpoint refuses before verified registration and for a different seller; the proof callback refuses before proof binding; binding returns the same frozen selection and a second bind refuses', async () => {
