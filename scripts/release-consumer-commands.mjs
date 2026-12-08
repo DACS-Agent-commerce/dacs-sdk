@@ -1,6 +1,7 @@
 // The registry commands of strict consume (each consumer's npm install and the native driver's rebuild) and the package
 // sets its two consumers install. The commands run through the bounded release command with the credential-free npm
 // environment, so every registry answer passes the bounded transport.
+import { fileURLToPath } from "node:url";
 import semver from "semver";
 import { credentialFreeNpmEnvironment, runReleaseCommand } from "./release-command.mjs";
 
@@ -8,6 +9,8 @@ import { credentialFreeNpmEnvironment, runReleaseCommand } from "./release-comma
 export const CONSUMER_COMMAND_TIMEOUT_SECONDS = 300;
 /** npm's fetch timeout for the consumer registry commands: above the transport's 15 s per-request deadline, which ends a stalled answer first. */
 export const CONSUMER_NPM_FETCH_TIMEOUT_MS = 20_000;
+// Also bounds what node-gyp downloads through undici, which the credential-free environment's preload does not reach.
+const BOUNDED_UNDICI_FETCH = fileURLToPath(new URL("./bounded-undici-fetch.cjs", import.meta.url));
 const STDERR_TAIL_CHARACTERS = 2_000;
 // The two refusals the bounded transport throws inside npm; npm prints them on stderr.
 const TRANSPORT_REFUSAL = /ELIMIT npm HTTP response[^\n]*|ETIMEDOUT npm HTTP deadline/;
@@ -16,14 +19,16 @@ const NATIVE_DRIVER = "better-sqlite3";
 
 /**
  * Runs one consumer registry command in `cwd` with the credential-free npm environment of this process's environment plus
- * `extraEnv`, npm's fetch timeout and a 300 s deadline. Resolves its stdout on a clean exit. Rejects `consumer command
+ * `extraEnv`, npm's fetch timeout and a 300 s deadline. Resolves its stdout (and, for `npm publish`, stderr) on a clean exit. Rejects `consumer command
  * unavailable|timed out|killed|failed: <command> <first argument> ...` with the last stderr; the cause is the adapter's
  * cause, else the transport refusal npm printed, if any.
  */
 export async function runConsumerCommand(command, args, cwd, extraEnv = {}) {
-  const env = { ...credentialFreeNpmEnvironment({ ...process.env, ...extraEnv }), npm_config_fetch_timeout: String(CONSUMER_NPM_FETCH_TIMEOUT_MS) };
+  const bounded = credentialFreeNpmEnvironment({ ...process.env, ...extraEnv });
+  const env = { ...bounded, NODE_OPTIONS: `${bounded.NODE_OPTIONS} --require="${BOUNDED_UNDICI_FETCH}"`, npm_config_fetch_timeout: String(CONSUMER_NPM_FETCH_TIMEOUT_MS) };
   const { exitCode, signal, timedOut, stdout, stderr, cause } = await runReleaseCommand(command, args, { cwd, env, seconds: CONSUMER_COMMAND_TIMEOUT_SECONDS });
-  if (exitCode === 0 && signal === null && !timedOut && cause === undefined) return stdout;
+  // `npm publish` prints its file listing on stderr.
+  if (exitCode === 0 && signal === null && !timedOut && cause === undefined) return command === "npm" && args[0] === "publish" ? stdout + stderr : stdout;
   const id = `${command} ${args[0]}`;
   const outcome = cause !== undefined ? `unavailable: ${id}` : timedOut ? `timed out: ${id}` : signal !== null ? `killed: ${id} ${signal}` : `failed: ${id} exit ${exitCode}`;
   const transport = TRANSPORT_REFUSAL.exec(stderr)?.[0];

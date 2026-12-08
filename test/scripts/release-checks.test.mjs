@@ -1088,7 +1088,11 @@ test("table-driven generated offline and live projects pin core and dacs-node at
     }
     // A direct internal pin at another version, and the same pin as a nested override leaf.
     const pins = [`${sectionOf}[${JSON.stringify(packages[1].name)}] = '9.9.9';`];
-    if (["overrides", "resolutions"].includes(section)) pins.push(`${sectionOf}.outer = { [${JSON.stringify(core.name)}]: '9.9.9' };`);
+    if (["overrides", "resolutions"].includes(section)) pins.push(`${sectionOf}.outer = { [${JSON.stringify(core.name)}]: '9.9.9' };`,
+      // The same internal pin under a version-qualified key, as a nested leaf of one, and as the "." leaf of the package itself.
+      `${sectionOf}[${JSON.stringify(`${core.name}@^0.1.0`)}] = '9.9.9';`,
+      `${sectionOf}.outer = { [${JSON.stringify(`${packages[1].name}@0.1.0-alpha.1`)}]: '9.9.9' };`,
+      `${sectionOf}[${JSON.stringify(core.name)}] = { ".": '9.9.9' };`);
     for (const pin of pins) {
       const artifacts = await generatorConsumer(root, inMode(mode, pin));
       await assert.rejects(checkGenerator(root, artifacts, () => {}), new RegExp(`generated dependency mismatch: ${mode}`), `${mode} ${section} ${pin}`);
@@ -1282,6 +1286,11 @@ test("generated native runtime declarations reject mismatched pins", () => fixtu
       const artifacts = await generatorConsumer(root,
         `if (mode === ${JSON.stringify(mode)}) (p[${JSON.stringify(section)}] ??= {})['better-sqlite3'] = '12.6.2';`);
       await assert.doesNotReject(checkGenerator(root, artifacts, () => {}));
+    }
+    // An override of the driver under a version-qualified key or as a "." leaf is held to the same pin.
+    for (const section of ["overrides", "resolutions"]) for (const key of ["(p[S] ??= {})['better-sqlite3@^12'] = '11.8.1'", "(p[S] ??= {})['better-sqlite3'] = { '.': '11.8.1' }"]) {
+      const artifacts = await generatorConsumer(root, `if (mode === ${JSON.stringify(mode)}) ${key.replace("[S]", `[${JSON.stringify(section)}]`)};`);
+      await assert.rejects(checkGenerator(root, artifacts, () => {}), /generated native dependency mismatch/, `${mode} ${section} ${key}`);
     }
   }
 }));

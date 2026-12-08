@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { existsSync, readdirSync } from "node:fs";
 import { chmod, cp, mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from "node:fs/promises";
-import { request as httpRequest } from "node:http";
+import { createServer, request as httpRequest } from "node:http";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
@@ -12,12 +12,13 @@ import { test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { Worker } from "node:worker_threads";
 import { gzipSync } from "node:zlib";
-import { plannedVersion, prepare, release } from "../../scripts/release-checks.mjs";
+import { dryRun, plannedVersion, prepare, release } from "../../scripts/release-checks.mjs";
 import { runConsumerCommand } from "../../scripts/release-consumer-commands.mjs";
 import { fixturePolicy, sourceTree } from "./fixtures/release-source-tree.mjs";
 
 const repositoryRoot = fileURLToPath(new URL("../..", import.meta.url));
 const { NPM_HTTP_TIMEOUT_MS, NPM_METADATA_MAX_BYTES, NPM_TARBALL_MAX_UNPACKED_BYTES } = createRequire(import.meta.url)("../../scripts/bounded-npm-http.cjs");
+const { boundFetch } = createRequire(import.meta.url)("../../scripts/bounded-undici-fetch.cjs");
 const registryFixture = pathToFileURL(join(repositoryRoot, "test/scripts/fixtures/loopback-npm-registry.mjs")).href;
 const materializeScript = join(repositoryRoot, "test/scripts/fixtures/materialize-install.mjs");
 const STALL_TEST_TIMEOUT_MS = 290_000;
@@ -74,7 +75,7 @@ const { parentPort, workerData } = require("node:worker_threads");
   const answer = new Function("return " + workerData.handler)();
   const registry = await startLoopbackNpmRegistry({ responseFor: (request, response) => answer(request, response, workerData.payload) });
   parentPort.on("message", async (message) => {
-    if (message === "requests") parentPort.postMessage({ requests: registry.requests.map(({ method, path }) => ({ method, path })) });
+    if (message === "requests") parentPort.postMessage({ requests: registry.requests.map(({ method, path, headers }) => ({ method, path, headers })) });
     if (message === "close") { await registry.close(); parentPort.postMessage({ closed: true }); }
   });
   parentPort.postMessage({ url: registry.url });
@@ -303,6 +304,48 @@ test("when the prebuild host answers 404, node-gyp's fallback header download fr
     const mutated = await mutatedReleaseChecks(directory, ...REBUILD);
     const unbounded = await rebuildCase(directory, result, registry, mutated.consume);
     assert.throws(() => assertTransportCause(unbounded, "limit", "npm rebuild"));
+  });
+}));
+
+test("a fetch through the undici preload refuses an answer over the response limit, a gzip answer that expands past the limit and a stalled answer with the transport's errors, and returns an answer within the limits whole", { timeout: 60_000 }, async () => {
+  const fits = Buffer.from("within the limits");
+  const server = createServer((request, response) => {
+    if (request.url === "/declared") response.writeHead(200, { "content-length": String(NPM_METADATA_MAX_BYTES + 1) }).end();
+    else if (request.url === "/expanding") response.writeHead(200, { "content-type": "application/gzip" }).end(expandingGzip());
+    else if (request.url === "/stalled") { response.writeHead(200, { "content-type": "text/plain" }); response.flushHeaders(); }
+    else response.writeHead(200, { "content-type": "text/plain" }).end(fits);
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const url = (path) => `http://127.0.0.1:${server.address().port}${path}`;
+  const bounded = boundFetch(fetch);
+  try {
+    const answer = await bounded(url("/fits"));
+    assert.equal(answer.status, 200);
+    assert.equal(answer.url, url("/fits"));
+    assert.deepEqual(Buffer.from(await answer.arrayBuffer()), fits);
+    await assert.rejects(bounded(url("/declared")), { code: "ELIMIT", message: /^ELIMIT npm HTTP response / });
+    await assert.rejects(bounded(url("/expanding")), { code: "ELIMIT", message: /gzip expansion/ });
+    await assert.rejects(bounded(url("/stalled")), { code: "ETIMEDOUT", message: "ETIMEDOUT npm HTTP deadline" });
+    // The plain fetch returns at the headers of the same stalled answer; only the bounded one reads its body.
+    const plain = await fetch(url("/stalled"));
+    assert.equal(plain.status, 200);
+    await plain.body.cancel();
+  } finally {
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test("the default npm dry-run runs under the bounded transport: the registry request npm makes in an offline dry run asks for an identity encoding", { timeout: 120_000 }, () => withDirectory(async (directory) => {
+  const result = await preparedRelease(directory);
+  const answerEmpty = (request, response) => { response.writeHead(200, { "content-type": "application/json" }).end("{}"); return true; };
+  await withRegistry(answerEmpty, async (registry) => {
+    // CI=false and a fresh cache let npm's update check run, as it does on a developer machine.
+    await withEnvironment({ CI: "false", npm_config_registry: registry.url, npm_config_cache: join(directory, "dry-run-cache"), npm_config_update_notifier: "true" },
+      () => dryRun(result.artifacts.slice(0, 1), () => {}));
+    const encodings = (await registry.requests()).map(({ headers }) => headers["accept-encoding"]);
+    assert.ok(encodings.length > 0, "npm reached the registry in its dry run");
+    assert.deepEqual([...new Set(encodings)], ["identity"]);
   });
 }));
 

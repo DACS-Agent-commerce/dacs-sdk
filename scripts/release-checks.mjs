@@ -155,7 +155,7 @@ function run(command, args, cwd, extraEnv = {}) {
   const result = spawnSync(command, args, { cwd, env, encoding: "utf8", timeout: 300_000, maxBuffer: 8 * 1024 * 1024 });
   if (result.error) throw result.error;
   if (result.status !== 0) fail(`${command === process.execPath ? "node public-entry import" : `${command} ${args.join(" ")}`} failed (${result.status})\n${result.stdout}${result.stderr}`);
-  return result.stdout + (command === "npm" && args[0] === "publish" ? result.stderr : "");
+  return result.stdout;
 }
 
 function exportMap(value) {
@@ -671,9 +671,11 @@ export async function checkGenerator(consumer, artifacts, log = console.log, dri
     try { validateDependencies(p); }
     catch (error) { fail(`generated ${mode}: ${error.message}`); }
     for (const section of sections.filter(section => Object.hasOwn(p, section))) {
+      // An override key may carry a version range (`name@range`) or hold a nested "." leaf for the package itself.
+      const names = (path, name) => new RegExp(`/${escapePattern(name)}(@[^/]*)?(/\\.)?$`).test(path);
       for (const [path, spec] of dependencyTargets(p[section], ["overrides", "resolutions"].includes(section), section)) {
-        for (const { name } of packages) if (path.endsWith(`/${name}`) && spec !== versions[name]) fail(`generated dependency mismatch: ${mode} ${name}`);
-        if (path.endsWith(`/${driver.name}`) && spec !== driver.version) fail(`generated native dependency mismatch: ${mode} ${driver.name}`);
+        for (const { name } of packages) if (names(path, name) && spec !== versions[name]) fail(`generated dependency mismatch: ${mode} ${name}`);
+        if (names(path, driver.name) && spec !== driver.version) fail(`generated native dependency mismatch: ${mode} ${driver.name}`);
       }
     }
     if (mode === "live-demos" && p.dependencies?.[driver.name] !== driver.version) fail(`generated native dependency mismatch: ${mode} ${driver.name}`);
@@ -681,12 +683,13 @@ export async function checkGenerator(consumer, artifacts, log = console.log, dri
   }
 }
 
-export async function dryRun(artifacts, log = console.log, execute = run) {
+// npm contacts the registry even in an offline dry run (its update check), so the default runs under the bounded transport.
+export async function dryRun(artifacts, log = console.log, execute = runConsumerCommand) {
   const errors = [];
   for (const artifact of artifacts) {
     log(`${artifact.manifest.name}: npm publish --dry-run (source ${artifact.manifest.version}; planned ${plannedVersion}, not applied)`);
     try {
-      log(execute("npm", ["publish", artifact.tarball, "--dry-run", "--ignore-scripts", "--provenance=false", "--access=public", "--tag=next"],
+      log(await execute("npm", ["publish", artifact.tarball, "--dry-run", "--ignore-scripts", "--provenance=false", "--access=public", "--tag=next"],
         // Run outside the source package so its .npmrc and lifecycle hooks cannot participate.
         resolve(artifact.tarball, ".."), { npm_config_offline: "true" }));
     } catch (error) { errors.push(`${artifact.manifest.name}: ${error.message}`); }
