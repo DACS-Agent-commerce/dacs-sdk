@@ -65,14 +65,15 @@ const sessionRecords = (protocol) => Object.entries(protocol.sellerRequests ?? {
 const requestLengths = (records) => records.reduce((sum, record) => sum + storedLength(record?.bodyB64), 0);
 
 /**
- * Admits a new session request ID on a purchase whose protocol state is `protocol`: at most 1024 session records, and
- * the stored request strings plus `bodyB64` at most 16 MiB (stored answers are not counted, so they never block a new
- * ID). Throws seller_request_limit when either bound would be passed, stored_request_corrupt for a malformed record.
+ * Admits new session request IDs, one per stored request string `bodyB64s`, on a purchase whose protocol state is `protocol`:
+ * at most 1024 session records, and the stored request strings plus the new ones at most 16 MiB (stored answers are not
+ * counted, so they never block a new ID). Throws seller_request_limit when either bound would be passed, stored_request_corrupt
+ * for a malformed record.
  */
-export function admitNewSessionRequest(protocol, bodyB64) {
+export function admitNewSessionRequest(protocol, ...bodyB64s) {
   const records = sessionRecords(protocol);
-  if (records.length >= MAX_SESSION_RECORDS) throw new OperationError('seller_request_limit', 'this purchase holds the most seller session requests it may keep');
-  if (requestLengths(records) + bodyB64.length > SESSION_RECORDS_MAX_BYTES) throw new OperationError('seller_request_limit', 'this purchase holds the most seller session request bytes it may keep');
+  if (records.length + bodyB64s.length > MAX_SESSION_RECORDS) throw new OperationError('seller_request_limit', 'this purchase holds the most seller session requests it may keep');
+  if (bodyB64s.reduce((sum, bodyB64) => sum + bodyB64.length, requestLengths(records)) > SESSION_RECORDS_MAX_BYTES) throw new OperationError('seller_request_limit', 'this purchase holds the most seller session request bytes it may keep');
 }
 
 /**

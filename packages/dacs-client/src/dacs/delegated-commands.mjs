@@ -6,14 +6,18 @@ import { canonicalize, identityBundleHash, sha256Hex } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_LIMITS, DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
 import { OperationError } from '../client-errors.mjs';
 import { isRecord } from './chain.mjs';
-import { sellerFailureCause } from './seller-http.mjs';
+import { EXPLICIT_RESUME_REQUIRED, sellerFailureCause } from './seller-http.mjs';
+import { admitNewSessionRequest } from './seller-session-records.mjs';
 
 /** The most UTF-16 code units of stored strings one purchase row keeps in its handoff entries: 64 MiB. */
 const HANDOFF_STRINGS_MAX = 64 * 1024 * 1024;
 /** What an entry without an answer counts for it: the longest seller response, which the saved answer text never exceeds. */
 const ANSWER_RESERVE = DACS_SELLER_HTTP_LIMITS.maxResponseBodyBytes;
+/** What a resume entry's own members (its scope, links, mark and readback) count for it at most. */
+const RESUME_MEMBERS_RESERVE = 4096;
 
 const entryLength = (entry) => entry.bodyB64.length + (entry.answer === undefined ? ANSWER_RESERVE : canonicalize(entry.answer).length);
+const handoffLimit = () => new OperationError('seller_request_limit', 'the purchase has used up the space kept for seller command records; nothing was sent');
 
 /**
  * The command for `route` with `payload` under request ID `requestId`, from the purchase protocol state `p`: the saved
@@ -54,9 +58,22 @@ export function commandExpectation(p, body) {
 export function pendingHandoffEntry(p, body) {
   const bodyB64 = Buffer.from(canonicalize(body)).toString('base64url');
   const total = Object.values(p.delegatedCommandHandoffs ?? {}).reduce((sum, entry) => sum + entryLength(entry), entryLength({ bodyB64 }));
-  if (total > HANDOFF_STRINGS_MAX) throw new OperationError('seller_request_limit', 'the purchase has used up the space kept for seller command records; nothing was sent');
+  if (total > HANDOFF_STRINGS_MAX) throw handoffLimit();
   const { scope: { jobId, buyer, seller }, body: { route } } = body;
   return { jobId, buyer, seller, route, bodyHash: body.bodyHash, wireBodyHash: null, bodyB64, capabilityRef: sha256Hex(body.capability), stage: 'pending' };
+}
+
+/**
+ * Checks, before a buyer's explicit resume saves or sends anything on protocol state `p`, that both its commands fit: the state
+ * read `stateBody` (null when its entry is already saved) and the payment resume `resumeBody`, each a new session request record
+ * and a new handoff entry, the resume entry counting its own members at their most. Throws seller_request_limit when either the
+ * request records' bounds or the 64 MiB handoff bound would be passed.
+ */
+export function assertResumeRoom(p, stateBody, resumeBody) {
+  const added = [stateBody, resumeBody].filter(Boolean).map((body) => Buffer.from(canonicalize(body)).toString('base64url'));
+  admitNewSessionRequest(p, ...added);
+  const saved = Object.values(p.delegatedCommandHandoffs ?? {}).reduce((sum, entry) => sum + entryLength(entry), RESUME_MEMBERS_RESERVE);
+  if (added.reduce((sum, bodyB64) => sum + entryLength({ bodyB64 }), saved) > HANDOFF_STRINGS_MAX) throw handoffLimit();
 }
 
 /** The command saved on handoff entry `entry`, as sent. */
@@ -71,11 +88,13 @@ export function routeEntries(p, route) {
 
 /**
  * The request ID an effect command on `route` with `payload` takes on protocol state `p` before any ID is allocated: the latest
- * entry on the route whose saved payload is canonically equal, in any stage, or null when a new ID is needed. Throws
- * stored_request_mismatch, with nothing sent, while an entry with another payload is still pending on the route.
+ * entry on the route whose saved payload is canonically equal, in any stage, or null when a new ID is needed. A resume the
+ * seller refused before broadcast is never taken: it stays only as the record of that refusal. Throws stored_request_mismatch,
+ * with nothing sent, while an entry with another payload is still pending on the route.
  */
 export function selectedEffectEntry(p, route, payload) {
-  const entries = routeEntries(p, route), text = canonicalize(payload), same = entries.find(([, entry]) => canonicalize(savedCommandBody(entry).body.payload) === text);
+  const entries = routeEntries(p, route), text = canonicalize(payload);
+  const same = entries.find(([, entry]) => !entry.refusedUnsent && canonicalize(savedCommandBody(entry).body.payload) === text);
   if (same) return same[0];
   if (entries.some(([, entry]) => entry.stage === 'pending')) throw new OperationError('stored_request_mismatch', 'the seller request differs from the stored body for this route');
   return null;
@@ -102,20 +121,24 @@ function withSignedCreates(answer) {
 /**
  * `entry` answered: the verified derived `request` and the seller's authenticated `bodyBytes`, kept as `{request, result: {answer}}`.
  * A refusal (any `status` outside 2xx) is kept as well, with `refusal: {status, error, message}`, and must answer exactly a nonempty
- * public code and message. The seller sends each signed CREATE of an answer as its signed JSON text, which is kept as sent.
- * Throws seller_command_answer_invalid when the bytes are not a JSON object with a result answer, a refusal's answer is not that
- * closed shape, or a signed CREATE is not the JSON text of an object.
+ * public code and message. The one other refusal kept is the seller's withheld payment: a 503 on the payment route answering
+ * `seller_stopped`, a nonempty message and the cause `explicit_resume_required`, kept with `refusal.cause`. The seller sends
+ * each signed CREATE of an answer as its signed JSON text, which is kept as sent.
+ * Throws seller_command_answer_invalid when the bytes are not a JSON object with a result answer, a refusal's answer is not one
+ * of those closed shapes, or a signed CREATE is not the JSON text of an object.
  */
 export function answeredHandoffEntry(entry, request, bodyBytes, status) {
   let outer = null;
   try { outer = JSON.parse(Buffer.from(bodyBytes).toString('utf8')); } catch { /* refused below */ }
   const answer = isRecord(outer?.result) && Object.hasOwn(outer.result, 'answer') ? outer.result.answer : undefined, refused = status < 200 || status > 299;
-  const closed = isRecord(answer) && Object.keys(answer).sort().join() === 'error,message' && [answer.error, answer.message].every((text) => typeof text === 'string' && text.length > 0);
-  if (answer === undefined || (refused && !closed)) answerInvalid();
+  const members = isRecord(answer) ? Object.keys(answer).sort().join() : '', named = [answer?.error, answer?.message].every((text) => typeof text === 'string' && text.length > 0);
+  const withheld = members === 'cause,error,message' && named && entry.route === DACS_SELLER_HTTP_PATHS.payments && status === 503 && answer.error === 'seller_stopped'
+    && answer.cause === EXPLICIT_RESUME_REQUIRED;
+  if (answer === undefined || (refused && !(members === 'error,message' && named) && !withheld)) answerInvalid();
   withSignedCreates(answer);
   const kept = { ...request, listingPin: { ...request.listingPin } };
-  return { ...entry, request: kept, wireBodyHash: kept.wireBodyHash, answer: { request: outer.request, result: { answer } }, ...(refused ? { refusal: { status, error: answer.error, message: answer.message } } : {}),
-    stage: 'answered' };
+  return { ...entry, request: kept, wireBodyHash: kept.wireBodyHash, answer: { request: outer.request, result: { answer } },
+    ...(refused ? { refusal: { status, error: answer.error, message: answer.message, ...(withheld ? { cause: answer.cause } : {}) } } : {}), stage: 'answered' };
 }
 
 /**

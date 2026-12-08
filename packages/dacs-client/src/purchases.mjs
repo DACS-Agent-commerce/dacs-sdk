@@ -51,6 +51,7 @@ import { buyerFundingError } from './buyer-funding.mjs';
 import { assertPurchaseActionsAdmitted } from './dacs/action-admission.mjs';
 import { purchaseActionsAdmitted, assertWithinFeeCeiling, assertWriteWithinFeeCeiling, CREATE_STORAGE_RESERVE_OS } from './public-admission.mjs';
 import { createHostStop, hostStopSourceOf, isHostStopRefusal } from './host-stop.mjs';
+import { resumeReadbackDue } from './dacs/delegated-payment-resume.mjs';
 
 // A wrapped protocol call that refuses admission never ran its original: it is no
 // protocol outcome, so the catches below neither record nor convert it.
@@ -889,7 +890,8 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
     const operation = result.operation;
     if (!continuesProtocol(operation)) return result;
     const stored = ops.get(operation.accountId, operation.id);
-    if (stored?.state?.protocol?.sellerSuspension && !resumeSuspensionId) return { ...result, operation: stored };
+    // A suspended purchase whose sent resume has no answer goes on to the protocol, which reads that resume back from the chain.
+    if (stored?.state?.protocol?.sellerSuspension && !resumeSuspensionId && !resumeReadbackDue(stored, now())) return { ...result, operation: stored };
     try { hostStop.assert(); } catch (refusal) {
       if (resumeSuspensionId) throw refusal;
       suspendPurchase(stored, refusal);

@@ -29,7 +29,7 @@ import { isDevnetAgreementTransport, DEVNET_AGREEMENT_KIND } from '../wallet/dev
 import { NotWiredError, OperationError } from '../client-errors.mjs';
 import { verifyDemosSignature, claimForAddress, decodeSignature } from '../signatures.mjs';
 import { attachIdentityPresentation, buildUnsignedIdentityBundle, verifyComponent } from './listing.mjs';
-import { createSellerHttpsClient, EXPLICIT_RESUME_REQUIRED, OPERATION_SUSPENDED, sellerEndpointOrigin, SELLER_REQUEST_POLICY, SellerRefusedError, SellerTlsUnusableError, SellerUnavailableError, sellerFailureCause, sellerFailureAttempt } from './seller-http.mjs';
+import { createSellerHttpsClient, EXPLICIT_RESUME_REQUIRED, OPERATION_SUSPENDED, sellerEndpointOrigin, SELLER_REQUEST_POLICY, SellerRefusedError, SellerTlsUnusableError, SellerUnavailableError, sellerFailureCause, sellerFailureAttempt, withheldPaymentError } from './seller-http.mjs';
 import { createSellerHttpsConnector } from './seller-https-connector.mjs';
 import { createDemosSr2WalletBridge, DemosSr2BridgeError, PAID_WRITE_NOT_ISSUED_CODES, SR2_WALLET_KIND } from './demos-sr2-wallet-bridge.mjs';
 import { DemosSr2Error } from './demos-sr2-adapter.mjs';
@@ -50,7 +50,8 @@ import {
   protocolSupport,
 } from './purchase-protocol.mjs';
 import { AGREEMENT_CONTEXT_SOURCE, agreementChallengeScope, agreementContextConfig, captureAuthenticatedAgreementContextAnswer, resolveAgreementContext } from './agreement-context-consumer.mjs';
-import { answeredHandoffEntry, commandExpectation, commandFailures, delegatedCommandBody, pendingHandoffEntry, routeEntries, savedAnswer, savedCommandBody, selectedEffectEntry } from './delegated-commands.mjs';
+import { answeredHandoffEntry, assertResumeRoom, commandExpectation, commandFailures, delegatedCommandBody, pendingHandoffEntry, routeEntries, savedAnswer, savedCommandBody, selectedEffectEntry } from './delegated-commands.mjs';
+import { readResumeOutcome, resumeHead, sendingAt, suspensionToRestore, unanswered, withheldEntry } from './delegated-payment-resume.mjs';
 import { bootstrapEndPatch, bootstrapOutcomeOf } from './bootstrap-outcome.mjs';
 import { DEM_DELIVERY_CONTEXT_SOURCE, demDeliveryContextConfig, readBackDemDeliveryContext, releaseDemDeliveryContext, resolveDemDeliveryBuyerContext } from './dem-delivery-context-consumer.mjs';
 import { SELLER_SR2_PUBLIC_PROJECTION } from './seller-sr2-agreement-consumer.mjs';
@@ -474,12 +475,14 @@ export function createSellerRequestRecords({ db, ops, transaction, holder, now, 
     if (!stored || !sameProgress(seen, stored)) throw new StaleProtocolCheck(seen);
     return stored;
   }
-  function assertAuthorizes(row, path) {
+  // A seller command whose canonical `body` only reads the Agreement state may run while the purchase is suspended, as a direct
+  // state read may; every other durable request waits for the suspension to clear.
+  function assertAuthorizes(row, path, body) {
     assertPurchaseActionsAdmitted();
     hostStop.assert();
-    const settled = row.status === 'settled_verified';
+    const settled = row.status === 'settled_verified', stateRead = path === DACS_SELLER_SESSION_PATHS.commands && body?.body?.route === DACS_SELLER_HTTP_PATHS.state;
     if ((ENDED_STATUSES.has(row.status) && !settled) || (['agreement_pending', 'awaiting_approval'].includes(row.status) && !(Date.parse(row.expiresAt) > now()))
-      || (row.state.protocol.sellerSuspension && SELLER_REQUEST_POLICY[path]?.durable)) throw new OperationError('invalid_state', 'the purchase no longer authorizes this seller request');
+      || (row.state.protocol.sellerSuspension && SELLER_REQUEST_POLICY[path]?.durable && !stateRead)) throw new OperationError('invalid_state', 'the purchase no longer authorizes this seller request');
   }
   // Request-only writes advance the revision and keep the progress generation, so no flow's snapshot goes stale.
   function writeProtocol(row, patch, event, data) {
@@ -497,7 +500,8 @@ export function createSellerRequestRecords({ db, ops, transaction, holder, now, 
   // With an attempt id the route's unknown outcome becomes `suspended`, under the kept suspension when there is one; the attempt
   // counts are untouched, so it stays possibly dispatched.
   // A stop for an attempt that is no longer the route's unresolved one (a newer attempt replaced or answered it) records nothing.
-  function recordSuspension(cause, path, { attemptId, queuedOnly = false } = {}) {
+  // `resumePath` is the route a new suspension names for its resume, by default `path`.
+  function recordSuspension(cause, path, { attemptId, queuedOnly = false, resumePath = path } = {}) {
     const saved = transaction(db, () => {
       const seen = holder.get(), row = ops.get(seen.accountId, seen.id), protocol = row?.state.protocol;
       if (!row) throw new StaleProtocolCheck(seen);
@@ -505,7 +509,7 @@ export function createSellerRequestRecords({ db, ops, transaction, holder, now, 
       const current = prior?.attemptId === attemptId && prior?.lastClass === SELLER_ANSWER_CLASS.UNKNOWN;
       if ((ENDED_STATUSES.has(row.status) && row.status !== 'settled_verified') || (queuedOnly && !hasQueuedWork(protocol)) || (attemptId ? !current : kept)) return row;
       const outcome = attemptId ? { sellerRequests: { ...protocol.sellerRequests, [path]: { ...prior, lastClass: SELLER_ANSWER_CLASS.SUSPENDED } } } : {};
-      return writeProtocol(row, { ...outcome, sellerSuspension: kept ?? { id: randomUUID(), cause, path, at: new Date(now()).toISOString() } }, 'seller_suspended', { cause, path });
+      return writeProtocol(row, { ...outcome, sellerSuspension: kept ?? { id: randomUUID(), cause, path: resumePath, at: new Date(now()).toISOString() } }, 'seller_suspended', { cause, path });
     });
     if (sameProgress(holder.get(), saved)) holder.set(saved);
   }
@@ -545,7 +549,7 @@ export function createSellerRequestRecords({ db, ops, transaction, holder, now, 
       { path, attemptId: prior.attemptId, lastClass: prior.lastClass });
   }
   const attemptFor = (path, text, newPurchase, finish) => ({ text, stored: SELLER_REQUEST_POLICY[path].durable, continuation: false, newPurchase,
-    check: () => suspendOnHold(path, () => { const row = reload(); assertAuthorizes(row, path); holder.set(row); }), refused: (error) => noteRefusal(path, error), finish });
+    check: () => suspendOnHold(path, () => { const row = reload(); assertAuthorizes(row, path, JSON.parse(text)); holder.set(row); }), refused: (error) => noteRefusal(path, error), finish });
   // Stores an authenticated answer for the attempt that is still the record's unresolved one; a snapshot over the
   // session byte bound is not stored and leaves the request unanswered.
   function finishSession(key, path, attemptId, answerClass, snapshot) {
@@ -560,8 +564,8 @@ export function createSellerRequestRecords({ db, ops, transaction, holder, now, 
   }
   // A session request is found by its record key, not its path, and is not bound to the purchase stage: the key, the
   // path and the canonical body hash bind it. A retry sends the stored bytes; a completed ID returns its stored answer as
-  // `replay` and writes nothing.
-  function startSession(row, path, body, canonical) {
+  // `replay` and writes nothing. `resumed`, for a buyer's resume, is the protocol patch written with the new record.
+  function startSession(row, path, body, canonical, resumed) {
     const request = sessionRequest(body, canonical), { key } = request;
     const protocol = row.state.protocol, prior = protocol.sellerRequests?.[key];
     let text = request.text;
@@ -575,32 +579,47 @@ export function createSellerRequestRecords({ db, ops, transaction, holder, now, 
     const bodyB64 = Buffer.from(text).toString('base64url');
     if (!prior) admitNewSessionRequest(protocol, bodyB64);
     const { attempts = 0, clearAttempts = 0 } = prior ?? {}, attemptId = randomUUID();
-    const saved = write(row, key, { path, stage: prior?.stage ?? protocol.stage, bodyB64, bodyHash: sha256Hex(text), attemptId, attempts: attempts + 1, clearAttempts, lastClass: SELLER_ANSWER_CLASS.UNKNOWN });
+    const record = { path, stage: prior?.stage ?? protocol.stage, bodyB64, bodyHash: sha256Hex(text), attemptId, attempts: attempts + 1, clearAttempts, lastClass: SELLER_ANSWER_CLASS.UNKNOWN };
+    const saved = resumed ? writeProtocol(row, { ...resumed, sellerRequests: { ...protocol.sellerRequests, [key]: record } }, 'seller_resumed', { requestId: body.requestId })
+      : write(row, key, record);
+    // A withheld payment's suspension names the payment route for its resume; the record stays under its session key.
+    const resumePath = outcome => (outcome === EXPLICIT_RESUME_REQUIRED && body.body?.route === DACS_SELLER_HTTP_PATHS.payments ? DACS_SELLER_HTTP_PATHS.payments : key);
     const finish = (answerClass, outcome) => {
-      if (answerClass === SELLER_ANSWER_CLASS.SUSPENDED) return recordSuspension(outcome ?? answerClass, key, { attemptId });
+      if (answerClass === SELLER_ANSWER_CLASS.SUSPENDED) return recordSuspension(outcome ?? answerClass, key, { attemptId, resumePath: resumePath(outcome) });
       if (answerClass === SELLER_ANSWER_CLASS.UNKNOWN || UNSTARTED_CLASSES.has(answerClass)) return finishAttempt(key, attemptId, answerClass);
       return finishSession(key, path, attemptId, answerClass, outcome);
     };
     return { row: saved, attempt: { ...attemptFor(path, text, false, finish), replay: null } };
   }
   return {
-    /** Clears the suspension named `id` and nothing newer; throws StaleProtocolCheck when the row moved on or holds another id. */
-    resume(id) {
+    /**
+     * Clears the suspension named `id` and nothing newer; throws StaleProtocolCheck when the row moved on or holds another id.
+     * A buyer's resume of a withheld delegated payment passes either `{mark: {requestId, inFlight}}`, written on that saved handoff
+     * entry with the clear, or `{path, body, entry}`: the new session request `body` on `path` is admitted as `start` admits one
+     * (on the row without that suspension) and written with the clear and its handoff entry `entry(row)`, in one write. Any
+     * refusal writes nothing.
+     */
+    resume(id, { mark, path, body, entry } = {}) {
       const saved = transaction(db, () => {
-        const row = reload();
-        if (!id || row.state.protocol.sellerSuspension?.id !== id) throw new StaleProtocolCheck(row);
-        return writeProtocol(row, { sellerSuspension: undefined }, 'seller_resumed', { id });
+        const row = reload(), protocol = row.state.protocol, handoffs = protocol.delegatedCommandHandoffs;
+        if (!id || protocol.sellerSuspension?.id !== id) throw new StaleProtocolCheck(row);
+        if (mark) return writeProtocol(row, { sellerSuspension: undefined, delegatedCommandHandoffs: { ...handoffs, [mark.requestId]: { ...handoffs[mark.requestId], inFlight: mark.inFlight } } }, 'seller_resumed', { id });
+        if (!body) return writeProtocol(row, { sellerSuspension: undefined }, 'seller_resumed', { id });
+        const cleared = { ...row, state: { ...row.state, protocol: { ...protocol, sellerSuspension: undefined } } };
+        assertAuthorizes(cleared, path, body);
+        const added = { ...entry(cleared), revision: (protocol.revision ?? 0) + 1 };
+        return startSession(cleared, path, body, canonicalize(body), { sellerSuspension: undefined, delegatedCommandHandoffs: { ...handoffs, [body.requestId]: added } }).row;
       });
       holder.set(saved);
     },
-    /** Records the purchase's suspension with `cause` on the latest row, whether or not work is queued, and keeps one already there; throws StaleProtocolCheck when the row is gone. */
-    suspend: (cause) => recordSuspension(cause, null),
+    /** Records the purchase's suspension with `cause` (naming `path`) on the latest row, whether or not work is queued, and keeps one already there; throws StaleProtocolCheck when the row is gone. */
+    suspend: (cause, path = null) => recordSuspension(cause, path),
     /** Reads the host stop for the wire signer and records a suspension when it refuses; throws the stop's OperationError. */
     assertNotStopped: (path) => suspendOnHold(path, () => hostStop.assert()),
     start(path, body) {
       const result = suspendOnHold(path, () => transaction(db, () => {
         const row = reload();
-        assertAuthorizes(row, path);
+        assertAuthorizes(row, path, body);
         const policy = SELLER_REQUEST_POLICY[path];
         if (!policy) throw new OperationError('seller_request_unknown_route', 'unknown seller route');
         let proposed;
@@ -640,6 +659,23 @@ const DELIVERY_READY = new Set(['delivery-ready', 'delivered']);
 const TRANSPORT_IDENTITY_NAMES = ['agreementHash', 'buyer', 'jobId', 'planHash', 'proposalHash', 'seller'];
 const RESUME_HINT_NAMES = ['hash', 'lane', 'operationId', 'path'];
 const withheldResumeRefusal = (reason) => new OperationError('explicit_resume_unavailable', `${reason}; the withheld CREATE stays suspended and nothing was sent`);
+// A resume's deadline: the resume command's own 30 000 ms expiry and 5 000 ms, so a seller refusal made when its send approval
+// outlasts that expiry reaches the buyer on the same call.
+const RESUME_TIMEOUT_MS = 35000;
+// How long a buyer act's in-flight mark on the resume it sends lasts: the resume deadline and 5 000 ms for the answer save.
+const RESUME_IN_FLIGHT_MS = RESUME_TIMEOUT_MS + 5000;
+// The seller's signed refusals that end a resume; any other refusal of a resume leaves its outcome unknown.
+const TERMINAL_RESUME_REFUSALS = new Set(['session_scope_refused', 'seller_session_request_conflict']);
+const SUSPENDED_FINISH = Object.freeze({ answerClass: SELLER_ANSWER_CLASS.SUSPENDED, cause: EXPLICIT_RESUME_REQUIRED });
+const LOST_PAID_ANSWER = 'the withheld payment was broadcast, as read back from the chain, but the seller\'s answer was lost';
+// The refusal of a buyer act after the resume window closed, told by the state of the resume chain's head `head`.
+function closedResumeWindow(head) {
+  if (!head) return withheldResumeRefusal('the resume window has closed');
+  const told = head.refusedUnsent ? 'the seller refused the last resume before broadcasting the payment; the purchase stays suspended and nothing more is sent'
+    : head.resumeReadback === 'included' ? `${LOST_PAID_ANSWER}; nothing more is sent`
+      : 'a resume was saved for sending and its outcome is unknown; the purchase stays suspended, the chain is read again on each recheck, and nothing more is sent';
+  return new OperationError('explicit_resume_unavailable', `the resume window has closed; ${told}`);
+}
 // D11: `store` is the host's PurchaseStore; `buyerAccess` is the host's
 // already-resolved operator capability (null when it has none, so the paths
 // that need one refuse with buyer_access_closed).
@@ -751,14 +787,16 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
   function delegatedCommands(holder) {
     const operation = holder.get(), { endpoint } = checkedDelegatedEndpoint(operation), p = operation.state.protocol;
     if (!p.sessionCommandCapability || !p.sessionDelegation?.signature) throw new OperationError('invalid_state', 'this purchase has no saved seller capability; nothing was sent');
+    if (restoreResumeSuspension(holder)) throw withheldPaymentError();
     const { client, requestRecords } = delegatedClientOf(holder, endpoint), pipe = { holder, client, requestRecords, failures: commandFailures() };
     const send = (route) => contextCommand(pipe, route), effect = (route, payload) => effectCommand(pipe, route, payload);
     const { commitments, payments, bundleRequest, bundleCountersignature, bundleBuyerCopy } = DACS_SELLER_HTTP_PATHS;
     return { origin: new URL(endpoint).origin, contextChallenge: () => send(DACS_SELLER_HTTP_PATHS.contextChallenge), request: send,
       propose: (body) => proposalCommand(pipe, body),
-      agreementState: async (transportIdentity) => {
+      agreementState: async (transportIdentity, { resumeSuspensionId, room } = {}) => {
         await settleProposal(pipe);
-        return runCommand(pipe, admitCommand(pipe, DACS_SELLER_HTTP_PATHS.state, { transportIdentity }));
+        return resumeSuspensionId ? resumeStateRead(pipe, transportIdentity, resumeSuspensionId, room)
+          : runCommand(pipe, admitCommand(pipe, DACS_SELLER_HTTP_PATHS.state, { transportIdentity }));
       },
       commit: (jobId, { signedProjection } = {}) => effect(commitments, { jobId, ...(signedProjection === undefined ? {} : { signedProjection }) }),
       submitPayment: (body) => effect(payments, body),
@@ -821,12 +859,23 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     catch (error) { if (error?.code !== 'seller_command_answer_invalid' || body.scope.agreementHash !== null) throw error; }
     return runCommand(pipe, admitCommand(pipe, body.body.route, body.body.payload, { agreementHash: pipe.holder.get().state.protocol.planned.plan.agreementHash }));
   }
+  // The signed Agreement state read of a buyer's resume of suspension `resumeSuspensionId`: the one entry saved for it is reused, so
+  // an ordinary state answer never stands for it; else, once `room(body)` admits the new body, one is admitted carrying that ID.
+  // `room(null)` checks a reused entry.
+  async function resumeStateRead(pipe, transportIdentity, resumeSuspensionId, room) {
+    const payload = canonicalize({ transportIdentity }), [saved] = routeEntries(pipe.holder.get().state.protocol, DACS_SELLER_HTTP_PATHS.state)
+      .find(([, entry]) => entry.resumeOf === resumeSuspensionId && canonicalize(savedCommandBody(entry).body.payload) === payload) ?? [];
+    if (saved) pipe.failures.unsent(() => room(null));
+    return runCommand(pipe, saved ?? admitCommand(pipe, DACS_SELLER_HTTP_PATHS.state, { transportIdentity }, { room, members: { resumeOf: resumeSuspensionId } }));
+  }
   // Admits a new command on `route` with `payload` under a fresh request ID, with `agreementHash` in its scope (by default the saved
-  // binding's): the row's handoff total and the request records admit it, then its 'pending' entry is saved with `patch`. Nothing is sent.
-  function admitCommand({ holder, requestRecords, failures }, route, payload, { patch = () => ({}), agreementHash } = {}) {
+  // binding's): `room(body)`, the row's handoff total and the request records admit it, then its 'pending' entry, with `members`
+  // added, is saved with `patch`. Nothing is sent.
+  function admitCommand({ holder, requestRecords, failures }, route, payload, { patch = () => ({}), agreementHash, room = () => {}, members = {} } = {}) {
     return failures.unsent(() => {
       const requestId = randomUUID(), body = delegatedCommandBody(holder.get().state.protocol, requestId, route, payload, agreementHash);
-      const entry = pendingHandoffEntry(holder.get().state.protocol, body);
+      room(body);
+      const entry = { ...pendingHandoffEntry(holder.get().state.protocol, body), ...members };
       requestRecords.start(DACS_SELLER_SESSION_PATHS.commands, body);
       holder.set(saveHandoffEntry(holder.get(), requestId, entry, patch(requestId, body), 'protocol_seller_command_saved'));
       return requestId;
@@ -834,23 +883,69 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
   }
   // Sends the command saved on handoff entry `requestId`, or answers from the entry with nothing sent once an answer is saved there.
   // A verified answer, or a signed refusal, is saved on the entry (with a proposal's Agreement binding after it) before the request
-  // records store the answer; a saved refusal is thrown as OperationError with the seller's code, message and status.
+  // records store the answer; a saved refusal is thrown as OperationError with the seller's code, message and status. The seller's
+  // withheld payment suspends the purchase and is thrown as that suspension, also when it is answered from the entry.
   async function runCommand({ holder, client, requestRecords, failures }, requestId, timeoutMs) {
     const p = holder.get().state.protocol, entry = p.delegatedCommandHandoffs[requestId];
+    if (entry.answer && entry.refusal?.cause === EXPLICIT_RESUME_REQUIRED) { requestRecords.suspend(EXPLICIT_RESUME_REQUIRED, DACS_SELLER_HTTP_PATHS.payments); throw withheldPaymentError(); }
     if (entry.answer) return savedAnswer(entry);
+    if (entry.resumeOf && entry.route === DACS_SELLER_HTTP_PATHS.payments) return sendResume({ holder, client, requestRecords, failures }, requestId, entry);
     const body = savedCommandBody(entry);
     const sent = await failures.send(() => client.command({ body, expected: commandExpectation(p, body), ...(timeoutMs === undefined ? {} : { timeoutMs }) }));
-    const saved = saveAnswer(holder, requestId, answeredHandoffEntry(entry, sent.request, sent.bodyBytes, sent.status));
+    const answered = answeredHandoffEntry(entry, sent.request, sent.bodyBytes, sent.status), saved = saveAnswer(holder, requestId, () => ({ entry: answered, patch: {} }));
     keepBinding(holder, saved);
-    try { sent.finish(); } catch (error) { requestRecords.failure(error); }
+    return finishAnswer(sent, requestRecords, saved);
+  }
+  // Lets the request records store the answer of `sent`, saved on entry `saved`; a withheld payment is stored as the suspension
+  // that only the buyer's explicit resume clears, and thrown as it.
+  function finishAnswer(sent, requestRecords, saved) {
+    const withheld = saved.refusal?.cause === EXPLICIT_RESUME_REQUIRED;
+    try { sent.finish(withheld ? SUSPENDED_FINISH : undefined); } catch (error) { requestRecords.failure(error); }
+    if (withheld) throw withheldPaymentError();
     return savedAnswer(saved);
   }
-  // Saves answered entry `entry` by revision. When another call saved this entry's answer first, that answer stands: the same one is
-  // used and a different one is refused.
-  function saveAnswer(holder, requestId, entry) {
-    try { holder.set(saveHandoffEntry(holder.get(), requestId, entry, {}, 'protocol_seller_command_answered')); return entry; }
+  // Sends resume entry `requestId` for the buyer act that admitted or marked it, which alone holds the call's resume scope; any
+  // other call is answered with the suspension and sends nothing. One save ends the act and removes its in-flight mark: a paid or
+  // terminal answer clears the suspension the entry stands for; the seller's signed refusal before broadcast closes the entry
+  // (`refusedUnsent`) and restores it; any other outcome (a closed window, a lost, unauthenticated or retryable answer) marks the
+  // entry `unresolved`, restores it and throws the closed-window refusal or the error itself.
+  async function sendResume({ holder, client, requestRecords, failures }, requestId, entry) {
+    const act = explicitResumeScope.getStore()?.act, ending = (change, restore) => (row) => resumeEnding(row, requestId, act, change, restore);
+    if (!explicitResumeTaker()?.(DACS_SELLER_HTTP_PATHS.payments)) throw withheldPaymentError();
+    const unresolved = (error) => {
+      saveAnswer(holder, requestId, ending({ unresolved: true }, true), 'protocol_seller_resume_unresolved');
+      throw resumeWindowClosed(holder.get()) ? closedResumeWindow(entry) : error;
+    };
+    if (resumeWindowClosed(holder.get())) unresolved();
+    const body = savedCommandBody(entry), p = holder.get().state.protocol;
+    let sent, answered;
+    try {
+      sent = await failures.send(() => client.command({ body, expected: commandExpectation(p, body), timeoutMs: RESUME_TIMEOUT_MS, explicitResumeScope: entry.explicitResumeScope }));
+      answered = answeredHandoffEntry(entry, sent.request, sent.bodyBytes, sent.status);
+    } catch (error) { return unresolved(error); }
+    const { request, wireBodyHash, answer, refusal } = answered, withheld = refusal?.cause === EXPLICIT_RESUME_REQUIRED;
+    if (refusal && !withheld && !TERMINAL_RESUME_REFUSALS.has(refusal.error)) return unresolved(new OperationError(refusal.error, refusal.message, { status: refusal.status }));
+    const change = { request, wireBodyHash, answer, ...(refusal ? { refusal } : {}), ...(withheld ? { refusedUnsent: true } : {}), stage: 'answered' };
+    return finishAnswer(sent, requestRecords, saveAnswer(holder, requestId, ending(change, withheld)));
+  }
+  // The entry and protocol patch that end act `act` on resume entry `requestId` of `row` with `change`: the act's own in-flight mark
+  // is removed, and the suspension the entry stands for is written back when `restore` and none is stored, or else cleared when stored.
+  function resumeEnding(row, requestId, act, change, restore) {
+    const p = row.state.protocol, entry = { ...p.delegatedCommandHandoffs[requestId], ...change }, { id } = entry.resumeSuspension;
+    if (entry.inFlight?.act === act) delete entry.inFlight;
+    return { entry, patch: { sellerSuspension: restore ? p.sellerSuspension ?? entry.resumeSuspension : p.sellerSuspension?.id === id ? undefined : p.sellerSuspension } };
+  }
+  // Saves `ending(row).entry` on entry `requestId` by revision, with `ending(row).patch`. When another call saved this entry's answer
+  // first, that answer stands: the same one is used and a different one is refused. A resume entry whose save lost to a write that
+  // moved the row while the status stayed and the entry stayed unanswered (a restore or a chain readback) is saved once more over
+  // the reloaded row.
+  function saveAnswer(holder, requestId, ending, event = 'protocol_seller_command_answered') {
+    const write = (row) => { const { entry, patch } = ending(row); holder.set(saveHandoffEntry(row, requestId, entry, patch, event)); return entry; };
+    try { return write(holder.get()); }
     catch (error) {
-      const operation = holder.get(), saved = error instanceof StaleProtocolCheck ? ops.get(operation.accountId, operation.id)?.state.protocol.delegatedCommandHandoffs?.[requestId] : undefined;
+      const operation = holder.get(), stored = error instanceof StaleProtocolCheck ? ops.get(operation.accountId, operation.id) : undefined;
+      const saved = stored?.state.protocol.delegatedCommandHandoffs?.[requestId], { entry } = ending(operation);
+      if (saved?.resumeSuspension && unanswered(saved) && stored.status === operation.status) return write(stored);
       if (saved?.answer === undefined) throw error;
       if (canonicalize([saved.answer, saved.refusal ?? null]) !== canonicalize([entry.answer, entry.refusal ?? null])) throw new OperationError('invalid_state', 'this command already has a different saved answer');
       return saved;
@@ -2225,17 +2320,59 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
   // the proposal identity kept on the `stored` row, whose authenticated `resumeHint` must be exactly `{path, operationId, lane, hash}`
   // for that route. The hint only names what the seller retained; the buyer's explicit action is what asks for the resume. Refuses
   // with explicit_resume_unavailable, or the state read's own error (StaleProtocolCheck when `holder`'s row is not the stored one),
-  // before the suspension is cleared, so nothing is cleared or sent.
-  async function withheldResumeScope(holder, stored, path) {
+  // before the suspension is cleared, so nothing is cleared or sent. A delegated purchase's read passes `stateRead`, the adapter's
+  // `{resumeSuspensionId, room}`.
+  async function withheldResumeScope(holder, stored, path, stateRead) {
     const plan = stored.state.protocol.planned?.plan, identity = stored.state.protocol.agreementTransportIdentity;
     const expected = { jobId: stored.terms.protocol.jobId, planHash: plan?.planHash, agreementHash: plan?.agreementHash, buyer: buyerClaim(stored), seller: stored.terms.seller.claim };
     if (!hasExactly(identity, TRANSPORT_IDENTITY_NAMES) || !AGREEMENT_HASH_TEXT.test(identity.proposalHash) || Object.entries(expected).some(([name, value]) => identity[name] !== value)) {
       throw withheldResumeRefusal('the purchase holds no Agreement proposal identity of its own');
     }
-    const hint = (await sellerFor(holder).agreementState(identity)).resumeHint;
+    const hint = (await sellerFor(holder).agreementState(identity, stateRead)).resumeHint;
     if (!hasExactly(hint, RESUME_HINT_NAMES) || hint.path !== path || !EFFECT_ROUTE_PATHS.has(path) || typeof hint.operationId !== 'string' || !hint.operationId
       || typeof hint.lane !== 'string' || !hint.lane || !AGREEMENT_HASH_TEXT.test(hint.hash)) throw withheldResumeRefusal('the seller reports no retained CREATE for this route');
     return Object.freeze({ operationId: hint.operationId, lane: hint.lane, hash: hint.hash });
+  }
+
+  // The resume window of a delegated payment the seller withheld: the life of the seller capability saved on `row`.
+  const resumeWindowClosed = (row) => !(row.state.protocol.sessionCommandCapability?.expiresAt > now());
+  // With no suspension stored, writes back the one a resume chain head stands for when no act is sending it; true when it did.
+  function restoreResumeSuspension(holder) {
+    const suspension = suspensionToRestore(holder.get(), now());
+    if (suspension) holder.set(save(holder.get(), { sellerSuspension: suspension }, { event: 'protocol_seller_resume_restored', data: { id: suspension.id } }));
+    return suspension !== null;
+  }
+  // Reads an unanswered resume chain head that no act is sending back from the chain; when it was broadcast, one save records
+  // `resumeReadback: 'included'` on it and writes its suspension back if none is stored. It is never read again after that.
+  async function readBackResume(holder) {
+    const [requestId, head] = resumeHead(holder.get().state.protocol) ?? [];
+    if (!head || !unanswered(head) || head.resumeReadback || sendingAt(head, now()) || await readResumeOutcome({ sourceCapability, now }, holder.get(), head) !== 'included') return;
+    const p = holder.get().state.protocol;
+    holder.set(saveHandoffEntry(holder.get(), requestId, { ...p.delegatedCommandHandoffs[requestId], resumeReadback: 'included' }, { sellerSuspension: p.sellerSuspension ?? head.resumeSuspension },
+      'protocol_seller_resume_included'));
+  }
+  // A buyer act naming the suspension of a delegated payment the seller withheld. A saved unanswered resume is read back from the
+  // chain first, and one read back as broadcast is never sent again. Inside the capability's window, an unanswered resume is sent
+  // again under the act's in-flight mark; otherwise the act reads the seller's retained-CREATE scope and admits one new resume
+  // entry, in one write with the suspension's clear and the mark. Refuses before anything is cleared or sent: with
+  // explicit_resume_unavailable once the window closed or after a broadcast whose answer was lost, and with seller_request_limit
+  // when the state read and the resume do not both fit.
+  async function resumeWithheldPayment(holder, suspension, resume) {
+    await readBackResume(holder);
+    const p = holder.get().state.protocol, [headId, head] = resumeHead(p) ?? [], records = createSellerRequestRecords({ db, ops, transaction, holder, now, hostStop });
+    if (resumeWindowClosed(holder.get())) throw closedResumeWindow(head);
+    if (head?.resumeReadback === 'included') throw new OperationError('explicit_resume_unavailable', `${LOST_PAID_ANSWER}; the purchase stays suspended and nothing more is sent`);
+    const act = randomUUID(), inFlight = { act, until: now() + RESUME_IN_FLIGHT_MS };
+    if (head && unanswered(head)) {
+      records.resume(suspension.id, { mark: { requestId: headId, inFlight } });
+      return Object.assign(resume, { path: DACS_SELLER_HTTP_PATHS.payments, scope: head.explicitResumeScope, act });
+    }
+    const [withheldId, withheld] = withheldEntry(p), body = delegatedCommandBody(p, randomUUID(), DACS_SELLER_HTTP_PATHS.payments, savedCommandBody(withheld).body.payload);
+    const scope = await withheldResumeScope(holder, holder.get(), suspension.path,
+      { resumeSuspensionId: suspension.id, room: (stateBody) => assertResumeRoom(holder.get().state.protocol, stateBody, body) });
+    records.resume(suspension.id, { path: DACS_SELLER_SESSION_PATHS.commands, body, entry: (row) => ({ ...pendingHandoffEntry(row.state.protocol, body), resumeOf: withheldId,
+      explicitResumeScope: scope, resumeSuspension: suspension, ...(head ? { retryOf: headId } : {}), inFlight }) });
+    Object.assign(resume, { path: DACS_SELLER_HTTP_PATHS.payments, scope, act });
   }
 
   // A suspended purchase continues only on an explicit request naming its suspension, after admission and buyer access are checked again.
@@ -2253,20 +2390,29 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
       }
       throw error;
     }
+    // A sent resume of a withheld delegated payment is read back before a recheck that names no suspension, and the suspension it
+    // stands for is written back before anything else runs.
+    const holder = { get: () => operation, set: (row) => { operation = row; } };
+    if (!resumeSuspensionId) await readBackResume(holder);
+    restoreResumeSuspension(holder);
     if (resumeSuspensionId) {
-      const holder = { get: () => operation, set: (row) => { operation = row; } };
       const stored = ops.get(operation.accountId, operation.id), suspension = stored?.state?.protocol?.sellerSuspension;
       // A keyless seller transport signs no resume proof: its held route is replayed with the stored bytes and no proof.
       const proofSigned = !isKeylessBoundary(sellerTransport?.effectBoundary);
       // Only a withheld CREATE or an operation the seller holds suspended needs the seller's retained scope, read and frozen before
       // the suspension is cleared; a bare seller_stopped resumes with the stored request and no proof.
       const withheld = proofSigned && suspension?.id === resumeSuspensionId && [EXPLICIT_RESUME_REQUIRED, OPERATION_SUSPENDED].includes(suspension.cause);
-      const scope = withheld ? await withheldResumeScope(holder, stored, suspension.path) : null;
-      createSellerRequestRecords({ db, ops, transaction, holder, now, hostStop }).resume(resumeSuspensionId);
-      if (scope) Object.assign(resume, { path: suspension.path, scope });
+      // A delegated payment the seller withheld resumes as a new payment command, admitted with the suspension's clear.
+      if (withheld && isDelegated(stored) && suspension.path === DACS_SELLER_HTTP_PATHS.payments && withheldEntry(stored.state.protocol)) await resumeWithheldPayment(holder, suspension, resume);
+      else {
+        const scope = withheld ? await withheldResumeScope(holder, stored, suspension.path) : null;
+        createSellerRequestRecords({ db, ops, transaction, holder, now, hostStop }).resume(resumeSuspensionId);
+        if (scope) Object.assign(resume, { path: suspension.path, scope });
+      }
     } else {
-      const stored = ops.get(operation.accountId, operation.id);
-      if (stored?.state?.protocol?.sellerSuspension) return stored;
+      // While an act is sending a resume no other recheck acts on the purchase.
+      const stored = ops.get(operation.accountId, operation.id), [, head] = resumeHead(stored?.state?.protocol) ?? [];
+      if (stored?.state?.protocol?.sellerSuspension || (head && sendingAt(head, now()))) return stored;
     }
     if (!available) return operation;
     const stage = operation.state?.protocol?.stage;

@@ -118,6 +118,8 @@ const { RESULT, PROGRESS, DEFINITE, FAILED_BOOTSTRAP, SUSPENDED } = SELLER_ANSWE
 const statusCause = (status) => (status >= 500 && status <= 599 ? 'status-5xx' : status >= 400 && status < 500 ? 'status-4xx' : 'other');
 /** The suspension cause of a seller CREATE the seller withheld: only an explicit resume with a scoped proof continues it. */
 export const EXPLICIT_RESUME_REQUIRED = 'explicit_resume_required';
+/** The error of a delegated payment the seller withheld with its signed 503 `seller_stopped`, classified as `answerOrError` classifies it. */
+export const withheldPaymentError = () => new SellerUnavailableError(UNAVAILABLE_ANSWER_MESSAGE, 'status-5xx', { answerClass: SUSPENDED, code: 'seller_stopped' });
 /** The suspension cause of an operation the seller holds suspended after it observed a stop: like a withheld CREATE, only an explicit resume with a scoped proof continues it. */
 export const OPERATION_SUSPENDED = 'operation_suspended';
 // The causes a purchase keeps from a verified `seller_stopped` answer whose own `cause` member names one; any other keeps the code.
