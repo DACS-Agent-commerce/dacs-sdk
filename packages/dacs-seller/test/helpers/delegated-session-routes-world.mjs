@@ -1,7 +1,9 @@
-// Test world for the delegated begin route: a real host with delegated custody (delegatedHostWorld) reached over real HTTP under
-// the Listing's Host, its real session store and custody seen through recorders, and a seller signer whose session-answer role
-// is counted and can be made to fail. Faults run before or after a recorded call; nothing is replaced but what a test names.
-import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
+// Test world for the delegated session routes: a real host with delegated custody (delegatedHostWorld) reached over real HTTP under
+// the Listing's Host, its real session and capability stores, custody, context challenge and delegation verifier seen through
+// recorders, and a seller signer whose session-answer role is counted and can be made to fail. Faults run before or after a
+// recorded call; nothing is replaced but what a test names.
+import { canonicalize, identityBundleHash, sha256Hex } from '@kynesyslabs/dacs';
+import { DACS_SELLER_HTTP_DOMAINS } from '@kynesyslabs/dacs/wire';
 import { AGREEMENT_CONTEXT_SOURCE } from '../../src/dacs/agreement-context-consumer.mjs';
 import { addressForClaim } from '../../src/dacs/demos-claims.mjs';
 import { DEM_RAIL, purchaseSupport, verifyComponent } from '../../src/dacs/listing.mjs';
@@ -9,9 +11,12 @@ import { listingPin } from '../../src/dacs/purchase-protocol.mjs';
 import { sellerContextScopeHash } from '../../src/dacs/seller-transport-auth.mjs';
 import { LIFETIME_MS, buyer, delegatedHostWorld, jobOf, withDatabase } from './delegated-custody-fixture.mjs';
 import { fetchAsHost } from './listener-host.mjs';
+import { FIXTURE_PROFILE } from './wire-authority-fixture.mjs';
 
 export { LIFETIME_MS, buyer, jobOf };
 export const BEGIN_PATH = '/dacs/v1/sessions/begin';
+export const BOOTSTRAP_PATH = '/dacs/v1/sessions/bootstrap';
+export const IDENTITY_PATH = '/dacs/v1/sessions/identity';
 export const PROOF_DOMAIN = 'dacs-session-begin:v1:';
 const ANSWER_DOMAIN = 'dacs-session-answer:v1:';
 const ANSWER_HEADER = 'x-dacs-session-answer';
@@ -25,10 +30,13 @@ const answerRows = (path, sql, ...values) => withDatabase(path, (db) => (db.prep
 const contextHashOf = (challenge) => { try { return sellerContextScopeHash(challenge); } catch { return sha256Hex(canonicalize(challenge)); } };
 
 /**
- * A begin world. `start()` starts the host (again, over the same files, after a close). `calls` lists every recorded
- * `{ name, input }`: the session store's members, `sessions.begin` and `signer` (a session-answer signature). `faults.before[name]`
- * and `faults.after[name]` run around a recorded call and may throw. `stores` holds each start's unwrapped session store, and
- * `running()` the started host.
+ * A session routes world. `start()` starts the host (again, over the same files, after a close). `calls` lists every recorded
+ * `{ name, input }`: the session and capability stores' members, `sessions.begin`, `signer` (a session-answer signature),
+ * `signDelegatedRequest`, `enter` (a bootstrap scope), and with all their arguments as `input`, `challengeOnWire` and `verify`
+ * (the routes' delegation verifier). `faults.before[name]` and `faults.after[name]` run around a recorded call and may throw; a
+ * value `faults.after[name]` returns replaces the result, and for the last two, `faults.before[name]` may return a promise the
+ * call waits for. `stores` holds each start's unwrapped session
+ * store, and `running()` the started host.
  */
 export async function beginWorld(t) {
   const calls = [], faults = { before: {}, after: {} }, stores = [];
@@ -36,15 +44,26 @@ export async function beginWorld(t) {
     calls.push({ name, input });
     faults.before[name]?.(input);
     const result = run(input);
-    faults.after[name]?.(input, result);
+    return faults.after[name]?.(input, result) ?? result;
+  };
+  // `run` recorded with all its arguments as `input`; `faults.before[name]` may return a promise the call waits for.
+  const recordedAsync = (name, run) => async (...args) => {
+    calls.push({ name, input: args });
+    await faults.before[name]?.(...args);
+    const result = await run(...args);
+    faults.after[name]?.(...args, result);
     return result;
   };
+  const recordedMembers = (store) => Object.freeze(Object.fromEntries(Object.entries(store).map(([name, member]) => [name, typeof member === 'function' ? recorded(name, member) : member])));
   const wrap = {
     custody: (custody) => ({ ...custody, sessions: Object.freeze({ ...custody.sessions, begin: recorded('sessions.begin', custody.sessions.begin) }) }),
-    store: (store) => {
-      stores.push(store);
-      return Object.freeze(Object.fromEntries(Object.entries(store).map(([name, member]) => [name, typeof member === 'function' ? recorded(name, member) : member])));
-    },
+    store: (store) => { stores.push(store); return recordedMembers(store); },
+    capabilities: recordedMembers,
+    routeOptions: (options) => ({ ...options,
+      internals: Object.freeze({ ...options.internals, signDelegatedRequest: recorded('signDelegatedRequest', options.internals.signDelegatedRequest) }),
+      context: { ...options.context, challengeOnWire: recordedAsync('challengeOnWire', options.context.challengeOnWire) },
+      wire: Object.freeze({ ...options.wire, bootstrap: Object.freeze({ ...options.wire.bootstrap, enter: recorded('enter', options.wire.bootstrap.enter) }) }) }),
+    verify: (verify, ...args) => recordedAsync('verify', verify)(...args),
   };
   const host = await delegatedHostWorld(t, wrap);
   const base = host.options.signer;
@@ -59,14 +78,14 @@ export async function beginWorld(t) {
   return {
     ...host, calls, faults, stores, listing, seller, start, lease, count, running: () => running,
     clear: () => { calls.length = 0; },
-    /** POSTs `text` (the canonical body by default) to the begin path; `{ status, bytes, json, header }`. */
-    post: async (body, { text = canonicalize(body), path = BEGIN_PATH } = {}) => {
-      const response = await fetch(`${running.url}${path}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: text });
+    /** POSTs `text` (the canonical body by default) to `path` (begin by default) with `headers` added; `{ status, bytes, json, header }`. */
+    post: async (body, { text = canonicalize(body), path = BEGIN_PATH, headers = {} } = {}) => {
+      const response = await fetch(`${running.url}${path}`, { method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: text });
       const bytes = Buffer.from(await response.arrayBuffer());
       return { status: response.status, bytes, json: JSON.parse(bytes.toString('utf8')), header: response.headers.get(ANSWER_HEADER) };
     },
-    /** Runs the started host's begin handler directly with `signal`, as the HTTP handler does. */
-    handle: (body, signal) => host.routes.at(-1).handlers[BEGIN_PATH]({ rawBody: Buffer.from(canonicalize(body), 'utf8'), body, signal }),
+    /** Runs the started host's handler of `path` (begin by default) directly with `signal`, as the HTTP handler does. */
+    handle: (body, signal, path = BEGIN_PATH) => host.routes.at(-1).handlers[path]({ rawBody: Buffer.from(canonicalize(body), 'utf8'), body, signal }),
     /** The stored answer row of `requestId`, read through a separate connection, with its request parsed; null when there is none. */
     row: (requestId) => answerRows(host.path, `SELECT ${ROW_COLUMNS} FROM seller_delegated_answers WHERE requestId = ?`, requestId)
       .map((row) => ({ ...row, request: row.request === null ? null : JSON.parse(row.request) }))[0] ?? null,
@@ -87,11 +106,26 @@ export async function beginWorld(t) {
       const signature = signWith.signBytes(Buffer.from(PROOF_DOMAIN + canonicalize(proofPayload), 'utf8')).toString('base64url');
       return { requestId, scope: pre, challengeScope: challenge, buyerProof: { payload: proofPayload, signature } };
     },
-    /** True when `answer`'s header is the seller's signature over its status and exact body for `body`'s exact bytes. */
-    signedFor: (body, answer) => {
+    /**
+     * The wallet delegation `actor` signs (with `signWith`) to session `claim` for job `jobId`, valid from a second ago for
+     * `lifetimeMs`; `payload` replaces the members it names.
+     */
+    delegation: ({ claim, jobId = jobOf(1), actor = buyer, lifetimeMs = LIFETIME_MS, payload = {}, signWith = actor }) => {
+      const signed = edited({ version: '1', kind: 'seller-session-delegation', buyer: actor.claim, sessionPublicKey: claim.split(':').at(-1), seller,
+        listingPin: listingPin(listing), jobId, notBefore: host.clock.time - 1000, expiresAt: host.clock.time + lifetimeMs, profile: FIXTURE_PROFILE }, payload);
+      return { payload: signed, signature: signWith.signBytes(Buffer.from(DACS_SELLER_HTTP_DOMAINS.delegation + canonicalize(signed), 'utf8')).toString('base64url') };
+    },
+    /** The identity bundle `actor` presents for `sessionNonce`, signed by `signWith`; `change` replaces unsigned members. */
+    bundle: ({ sessionNonce, actor = buyer, signWith = actor, change = {} }) => {
+      const unsigned = { bundleVersion: '1', presentedBy: actor.claim, presentedAt: host.clock.time, sessionNonce, claims: [{ ref: actor.claim }], ...change };
+      const signature = signWith.signBytes(Buffer.from(`dacs-bundle-presentation:v1:${identityBundleHash(unsigned)}`, 'utf8')).toString('base64url');
+      return { ...unsigned, presentation: { kind: 'per-claim', signatures: [{ ref: actor.claim, signature }] } };
+    },
+    /** True when `answer`'s header is the seller's signature over its status and exact body for `body`'s exact bytes sent to `path`. */
+    signedFor: (body, answer, path = BEGIN_PATH) => {
       const { signature, ...signed } = JSON.parse(answer.header);
       return signed.requestHash === sha256Hex(canonicalize(body)) && signed.bodyHash === sha256Hex(answer.bytes) && signed.status === answer.status
-        && signed.path === BEGIN_PATH && verifyComponent({ signedBytes: Buffer.from(ANSWER_DOMAIN + canonicalize(signed), 'utf8'),
+        && signed.path === path && verifyComponent({ signedBytes: Buffer.from(ANSWER_DOMAIN + canonicalize(signed), 'utf8'),
           signature: { algorithm: 'ed25519', signer: seller, value: signature } });
     },
   };
