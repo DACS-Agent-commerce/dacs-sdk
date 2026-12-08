@@ -161,6 +161,21 @@ test('a decision arriving after stop, after cancellation or after compensation o
   }
 });
 
+test('a seller stop or the manual approver\'s own stop during an open ask, with the channel and the approver on one stop signal as start builds them, ends the ask operator_closing with detail stopped in manual and in policy mode', async (t) => {
+  const endings = [['a seller stop', (world) => world.lifecycle.abort()], ['the approver stopped', (world) => world.manual.stop()]];
+  for (const [mode, request] of [['manual', () => requestFor({ artifactKind: 'Deliverable' })], ['policy', commitment]]) {
+    for (const [ending, end] of endings) {
+      const world = await channelWorld(t), job = jobOperation(world.channel.endSignal), known = world.pendingIds();
+      const answer = watched(job.run(() => world.composed(mode)(request())));
+      await world.nextAsk(known);
+      await end(world);
+      await answer.done;
+      assert.deepEqual([answer.error?.code, answer.error?.detail], [OPERATOR_CLOSING, 'stopped'], `${mode}, ${ending}: ${answer.error?.message}`);
+      assert.deepEqual([signLines(world).length, answersOf(world, 'approved').length], [0, 0], `${mode}, ${ending}: nothing was granted or recorded`);
+    }
+  }
+});
+
 test('a crash during decision or abort publication leaves only an unpublished temporary never read as authority; a crash after synchronous acceptance but before signature never replays that approval; an abort call repeated before removal remains idempotent', async (t) => {
   const world = await channelWorld(t);
   const ask = await heldAsk(world), record = decisionRecord({ approvalId: ask.approvalId, approvalHash: ask.summary.approvalHash, decision: 'approve', decidedAt: world.clock.wallMs });
@@ -493,7 +508,8 @@ test('an ahead operation with no approvalRef remains open while its job authoriz
 });
 
 // A Listing CREATE withheld at its first broadcast over the real wallet session, dispatch history and node (seller-withheld-world.mjs),
-// whose resumes ask the operator through a real approval channel (a channelWorld in its own directory). `stop.on` is the seller's
+// whose resumes ask the operator through a real approval channel (a channelWorld in its own directory). The manual approval and the
+// channel share one stop signal (the channel world's current lifecycle), as `start` builds them. `stop.on` is the seller's
 // stop check, and `cw.afterAnswer`, when set, runs once the channel answered and before the wallet takes the answer. `settlements`
 // lists each settlement the wallet makes of an approval it holds ('released', 'spent' or 'unknown') and `releases` each release
 // of the recorded request's unsent sign lines. `resume(check, extra)` resumes with `check` as the current authorization,
@@ -506,7 +522,7 @@ async function channelResumeWorld(t) {
     await cw.afterAnswer?.(answer, ask);
     return answer;
   };
-  const w = await listingResumeWorld(t, { stopped: () => stop.on, operator });
+  const w = await listingResumeWorld(t, { stopped: () => stop.on, operator, signal: () => cw.lifecycle.signal });
   const retained = await assertWithheld(w, await w.withhold());
   route.toChannel = true;
   const approve = w.world.options.approve, { settle, releaseUnsent } = approve, settlements = [], releases = [];
