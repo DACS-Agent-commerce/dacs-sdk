@@ -81,16 +81,17 @@ export function builtinCalls(t, name) {
 
 /**
  * The custody the host opens, alone: a real state lock and a store with the key tables over `dataDirectory`, the protocol fixture's
- * seller and PIN, and a clock the test moves. `close()` closes the host side (store, then lock); `stop(value)` sets the stop check.
+ * seller, `listingPin` (PIN unless given), and a clock the test moves. `close()` closes the host side (store, then lock); `stop(value)`
+ * sets the stop check.
  */
-export async function custodyWorld(t, { key = KEY, dataDirectory = privateDirectory(t) } = {}) {
+export async function custodyWorld(t, { key = KEY, dataDirectory = privateDirectory(t), listingPin = PIN } = {}) {
   const clock = { time: NOW }, flags = { closing: false, stopped: false };
   const lock = await acquireSellerStateLock(dataDirectory);
   mkdirSync(join(dataDirectory, 'transport'), { recursive: true, mode: 0o700 });
   const path = transportPath(dataDirectory);
   const store = createSellerTransportStore({ path, now: () => clock.time, delegatedKeys: true });
   const custody = openDelegatedCustody({ store, lockHeld: lock.held, stopped: () => flags.stopped, closing: () => flags.closing, now: () => clock.time,
-    encryptionKey: Uint8Array.from(key), seller: seller.claim, listingPin: PIN });
+    encryptionKey: Uint8Array.from(key), seller: seller.claim, listingPin });
   const close = () => { if (flags.closing) return; flags.closing = true; store.close(); lock.release(); };
   t.after(close);
   return { dataDirectory, path, store, lock, custody, clock, close, stop: (value) => { flags.stopped = value; } };

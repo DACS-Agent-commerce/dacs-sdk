@@ -1,9 +1,11 @@
 // The delegated session store over a real custody, transport store, challenge ledger and state lock: answer rows and the begin
-// hold, the bootstrap callback inside the ledger's issue transaction, the challenge-use rows, and the refusal rows with their bounds.
+// hold, the bootstrap callback inside the ledger's issue transaction, the challenge-use rows, the refusal rows with their bounds,
+// and the capability store: mint, the command gate, the identity presentation, the Agreement bind and the bootstrap delegation.
 // A restart closes the host side and opens the same files again with a new lease.
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
+import { DELEGATED_COMMAND_ROUTES, sellerCapabilityStore } from '../src/dacs/seller-delegated-capabilities.mjs';
 import { openDelegatedCustody, sellerSessionStore } from '../src/dacs/seller-delegated-keys.mjs';
 import { sellerContextScopeHash } from '../src/dacs/seller-transport-auth.mjs';
 import { CHALLENGE_PATH, JOB as ROUTE_JOB, challengeWorld } from './helpers/challenge-route-fixture.mjs';
@@ -23,11 +25,14 @@ const hashOf = (text) => sha256Hex(`TEST ${text}`);
 const changedValue = (value) => (value === null ? 'TEST-changed' : typeof value === 'number' ? value + 1 : typeof value === 'object' ? { ...value, version: 2 } : `${value}x`);
 const without = (input, key) => Object.fromEntries(Object.entries(input).filter(([name]) => name !== key));
 
-/** A custody world with the session store over its handle; `restart()` closes the host side and opens the same files anew. */
-async function storeWorld(t, dataDirectory) {
-  const w = await custodyWorld(t, dataDirectory === undefined ? {} : { dataDirectory });
-  return { ...w, answers: sellerSessionStore(w.custody.internals), lease: w.custody.hostLease,
-    restart: async () => { w.close(); const next = await storeWorld(t, w.dataDirectory); next.clock.time = w.clock.time; return next; } };
+/**
+ * A custody world (over `listingPin`, PIN unless given) with the session and capability stores over its handle; `restart()` closes
+ * the host side and opens the same files anew.
+ */
+async function storeWorld(t, { dataDirectory, listingPin } = {}) {
+  const w = await custodyWorld(t, { ...(dataDirectory === undefined ? {} : { dataDirectory }), ...(listingPin === undefined ? {} : { listingPin }) });
+  return { ...w, answers: sellerSessionStore(w.custody.internals), capabilities: sellerCapabilityStore(w.custody.internals), lease: w.custody.hostLease,
+    restart: async () => { w.close(); const next = await storeWorld(t, { dataDirectory: w.dataDirectory, listingPin }); next.clock.time = w.clock.time; return next; } };
 }
 
 const fixtureScope = (jobId, generatedAt) => ({ source: 'TEST-source', wallet: 'TEST-wallet', jobId, buyer: buyer.claim, seller: seller.claim, listingPin: PIN,
@@ -75,7 +80,8 @@ const tables = (w) => withDatabase(w.path, (db) => ({
   answers: db.prepare('SELECT * FROM seller_delegated_answers ORDER BY requestId').all(),
   uses: db.prepare('SELECT * FROM seller_delegated_challenge_use ORDER BY nonce').all(),
   challenges: db.prepare('SELECT * FROM kit_challenges ORDER BY nonce').all(),
-  sessions: db.prepare('SELECT * FROM seller_delegated_keys ORDER BY jobId').all() }));
+  sessions: db.prepare('SELECT * FROM seller_delegated_keys ORDER BY jobId').all(),
+  capabilities: db.prepare('SELECT * FROM seller_delegated_capabilities ORDER BY capabilityDigest').all() }));
 const answerColumns = (w, requestId) => withDatabase(w.path, (db) => db.prepare('SELECT * FROM seller_delegated_answers WHERE requestId = ?').get(requestId));
 const writeSql = (w, sql, ...args) => withDatabase(w.path, (db) => db.prepare(sql).run(...args));
 /** Asserts `work` throws `expected` and leaves every table as it was. */
@@ -792,4 +798,378 @@ test('the release pass deletes reserved rows of every route older than the reten
   assert.equal(w.answers.reservePreCapability(identity).state, 'reserved', 'the same request ID reserves again');
   assert.deepEqual(tables(w).answers.map((row) => [row.requestId, row.state, row.reserved_at]), [['TEST-begin-1', 'answer-pending', NOW],
     ['TEST-begin-2', 'completed', NOW], ['TEST-bootstrap-1', 'reserved', NOW + 1], ['TEST-identity-1', 'reserved', NOW + RETENTION_MS]]);
+});
+
+const ENDPOINT = 'https://seller.example.invalid/TEST', LONG_DELEGATION = NOW + 86_400_000;
+const EXPIRED = { code: 'seller_session_capability_expired' }, PRESENTATION = { code: 'seller_session_presentation_invalid' };
+const CAPABILITY_MEMBERS = ['bindDelegatedAgreement', 'mintCapability', 'readBootstrapDelegation', 'readIdentityPresentation', 'requireDelegatedCapability'];
+const NINE_ROUTES = ['/dacs/v1/agreements/proposals', '/dacs/v1/agreements/state', '/dacs/v1/commitments', '/dacs/v1/payments', '/dacs/v1/bundles/request',
+  '/dacs/v1/bundles/countersignature', '/dacs/v1/bundles/buyer-copy', '/dacs/v1/agreements/context/challenge', '/dacs/v1/agreements/context'];
+
+/** The wallet delegation of `job` to the session key of `claim`, expiring at `expiresAt`, with the fixed test signature. */
+const delegationFor = (job, claim, expiresAt) => ({ payload: { version: '1', kind: 'seller-session-delegation', buyer: job.buyer, sessionPublicKey: claim.split(':').at(-1),
+  seller: job.seller, listingPin: job.listingPin, jobId: job.jobId, notBefore: NOW, expiresAt, profile: 'TEST-profile' }, signature: SIGNATURE.toString('base64url') });
+/** Canonical identity presentation bytes naming `nonce`, with `change` applied. */
+const presentationOf = (nonce, change = {}) => Buffer.from(canonicalize({ kind: 'TEST-identity', sessionNonce: nonce, ...change }), 'utf8');
+const withHash = (presentationBytes) => ({ presentationBytes, presentationHash: sha256Hex(presentationBytes) });
+/** Begins `job` as number `n`, bootstraps it under a delegation expiring at `delegationExpiresAt`, and completes the bootstrap answer. */
+function bootstrapped(w, job, n = 1, delegationExpiresAt = LONG_DELEGATION) {
+  const { claim } = begin(w, job, `TEST-begin-${n}`), delegation = delegationFor(job, claim, delegationExpiresAt), delegationHash = w.answers.delegationDigest(delegation);
+  const input = { ...reservation(w, job, `TEST-bootstrap-${n}`, BOOTSTRAP), delegationHash };
+  w.answers.reservePreCapability(input);
+  const answer = issue(w, job, w.answers.bootstrapAnswerOnIssue(callbackInput(w, job, input, { delegationExpiresAt })));
+  w.custody.internals.transaction((tx) => w.answers.completeAnswerRow({ tx, seller: seller.claim, requestId: input.requestId, expectedRevision: 2, proofHeader: 'TEST-proof-1',
+    lease: w.lease }));
+  return { claim, delegation, delegationHash, delegationExpiresAt, nonce: answer.sessionNonce, nonceExpiresAt: answer.expiresAt };
+}
+/** Reserves identity `requestId` for the bootstrapped `job` and returns its mint input. */
+function identityFor(w, job, boot, requestId) {
+  const input = { ...reservation(w, job, requestId, IDENTITY), delegationHash: boot.delegationHash };
+  w.answers.reservePreCapability(input);
+  return { store: w.answers, jobId: job.jobId, nonce: boot.nonce, ...withHash(presentationOf(boot.nonce)), scope: { buyer: job.buyer, seller: job.seller, jobId: job.jobId,
+    listingPin: job.listingPin, contextScopeHash: job.challengeHash, allowedRoutes: [...NINE_ROUTES], expiresAt: job.expiresAt }, verifiedEndpoint: ENDPOINT, requestId,
+  request: projection(job, input, { nonce: boot.nonce, expiresAt: boot.delegationExpiresAt }), expectedRevision: 1, lease: w.lease };
+}
+/** Job `n` (its session 20 minutes long unless `jobOptions` says otherwise), bootstrapped, with identity `TEST-identity-<n>` reserved. */
+function identityJob(w, n = 1, { jobOptions = {}, delegationExpiresAt } = {}) {
+  const job = jobFor(n, { expiresAt: NOW + 2 * LIFETIME_MS, ...jobOptions }), boot = bootstrapped(w, job, n, delegationExpiresAt);
+  return { job, boot, input: identityFor(w, job, boot, `TEST-identity-${n}`) };
+}
+const mint = (w, input) => w.capabilities.mintCapability(input);
+const mintedJob = (w, n, options) => { const prepared = identityJob(w, n, options); return { ...prepared, minted: mint(w, prepared.input) }; };
+const digestOf = (w, minted) => w.answers.delegatedDigest(Buffer.from(minted.capability, 'utf8'));
+const gateInput = (w, minted, boot, change = {}) => ({ capability: minted.capability, delegation: boot.delegation, requestId: 'TEST-command-1', route: NINE_ROUTES[0],
+  bodyHash: hashOf('TEST-command-1'), now: w.clock.time, lease: w.lease, ...change });
+const bindInput = (w, job, minted, change = {}) => ({ jobId: job.jobId, capabilityDigest: digestOf(w, minted), agreementHash: hashOf('agreement'),
+  expectedGeneration: minted.generation, lease: w.lease, ...change });
+const completeIdentity = (w, expectedRevision = 2) => w.custody.internals.transaction((tx) => w.answers.completeAnswerRow({ tx, seller: seller.claim,
+  requestId: 'TEST-identity-1', expectedRevision, proofHeader: 'TEST-proof-2', lease: w.lease }));
+/** Makes every `event` on `table` throw `TEST cut`; the returned function removes the cut. */
+const cutOn = (w, table, event) => {
+  writeSql(w, `CREATE TRIGGER test_cut BEFORE ${event} ON ${table} BEGIN SELECT RAISE(ABORT, 'TEST cut'); END`);
+  return () => writeSql(w, 'DROP TRIGGER test_cut');
+};
+
+test('the capability store has exactly five members, sees no rows of another handle, and each member refuses a stale lease', async (t) => {
+  const first = await storeWorld(t), { job, boot, minted } = mintedJob(first);
+  assert.ok(Object.isFrozen(first.capabilities));
+  assert.deepEqual(Object.keys(first.capabilities).sort(), CAPABILITY_MEMBERS);
+  assert.ok(Object.values(first.capabilities).every((member) => typeof member === 'function'), 'no handle, database or key store member');
+  const other = await storeWorld(t);
+  assert.throws(() => other.capabilities.requireDelegatedCapability(gateInput(other, minted, boot)), CONFLICT, 'another handle does not know the capability');
+  const w = await first.restart(), stale = first.lease, next = identityJob(w, 2);
+  for (const work of [() => mint(w, { ...next.input, lease: stale }), () => w.capabilities.requireDelegatedCapability(gateInput(w, minted, boot, { lease: stale })),
+    () => w.capabilities.readIdentityPresentation({ jobId: job.jobId, capabilityDigest: digestOf(w, minted), lease: stale }),
+    () => w.capabilities.bindDelegatedAgreement(bindInput(w, job, minted, { lease: stale })),
+    () => w.capabilities.readBootstrapDelegation({ jobId: job.jobId, nonce: boot.nonce, lease: stale })]) unchanged(w, work, STOPPED);
+  assert.equal(w.capabilities.requireDelegatedCapability(gateInput(w, minted, boot)).jobId, job.jobId, 'the current lease is accepted');
+});
+
+test('a mint consumes the nonce, stores the capability, stages the sealed answer and advances the generation in one commit, and replays it after a restart', async (t) => {
+  let w = await storeWorld(t);
+  const { job, boot, input, minted } = mintedJob(w);
+  assert.match(minted.capability, /^[A-Za-z0-9_-]{43}$/, 'the bearer is 32 random bytes as unpadded base64url');
+  assert.deepEqual([minted.generation, minted.expiresAt, minted.status], [1, boot.nonceExpiresAt, 200]);
+  const request = { ...input.request, expiresAt: boot.nonceExpiresAt, generation: 1 };
+  const scope = { buyer: job.buyer, seller: job.seller, jobId: job.jobId, listingPin: job.listingPin, contextScopeHash: job.challengeHash, agreementHash: null,
+    allowedRoutes: NINE_ROUTES, expiresAt: boot.nonceExpiresAt, generation: 1, delegationHash: boot.delegationHash, identityPresentationHash: input.presentationHash };
+  assert.deepEqual(minted.bodyBytes, Buffer.from(canonicalize({ capability: minted.capability, scope, generation: 1, expiresAt: boot.nonceExpiresAt, request }), 'utf8'));
+  w = await w.restart();
+  const stored = tables(w);
+  assert.deepEqual(stored.uses.map((use) => [use.state, use.consumedBy, use.revision]), [['consumed', 'TEST-identity-1', 2]]);
+  assert.deepEqual(stored.sessions.map((session) => [session.generation, session.revision]), [[1, 2]]);
+  assert.deepEqual(stored.capabilities.map((row) => [row.capabilityDigest, row.jobId, row.nonce, row.generation, row.expiresAt, row.endpoint, row.agreementHash,
+    row.delegationHash, row.delegation_expires_at, row.revision]), [[digestOf(w, minted), job.jobId, boot.nonce, 1, boot.nonceExpiresAt, ENDPOINT, null,
+    boot.delegationHash, LONG_DELEGATION, 1]]);
+  assert.deepEqual(stored.capabilities[0].presentationBytes, input.presentationBytes);
+  assert.equal(answerColumns(w, 'TEST-identity-1').bodyBytes, null, 'the identity answer row keeps no body of its own');
+  const row = readRow(w, 'TEST-identity-1');
+  assert.deepEqual([row.state, row.status, row.bodyBytes, row.request], ['answer-pending', 200, minted.bodyBytes, request]);
+  assert.deepEqual(completeIdentity(w, row.revision), { status: 200, bodyBytes: minted.bodyBytes, proofHeader: 'TEST-proof-2' });
+  const before = tables(w), retry = { ...input, store: w.answers, lease: w.lease };
+  assert.deepEqual(mint(w, retry), minted, 'a retry returns the committed answer without minting again');
+  assert.deepEqual(tables(w), before);
+  for (const changed of [{ generation: 1 }, { bodyHash: hashOf('other body') }]) unchanged(w, () => mint(w, { ...retry, request: { ...input.request, ...changed } }), CONFLICT);
+});
+
+test('no table holds the bearer or the identity answer in plaintext, and an answer altered at rest is refused by both readers', async (t) => {
+  let w = await storeWorld(t);
+  const { minted } = mintedJob(w);
+  w = await w.restart();
+  const bearer = Buffer.from(minted.capability, 'utf8');
+  for (const value of Object.values(tables(w)).flat().flatMap((row) => Object.values(row))) {
+    const bytes = typeof value === 'string' ? Buffer.from(value, 'utf8') : value instanceof Uint8Array ? Buffer.from(value) : null;
+    assert.ok(bytes === null || (!bytes.includes(bearer) && !bytes.includes(minted.bodyBytes)));
+  }
+  const sealed = tables(w).capabilities[0].sealedCiphertext;
+  writeSql(w, 'UPDATE seller_delegated_capabilities SET sealedCiphertext = ?', sealed.map((byte, index) => (index === 0 ? byte ^ 1 : byte)));
+  for (const read of [() => readRow(w, 'TEST-identity-1'), () => completeIdentity(w)]) unchanged(w, read, ROW_INVALID);
+  writeSql(w, 'UPDATE seller_delegated_capabilities SET sealedCiphertext = ?', sealed);
+  const request = JSON.parse(answerColumns(w, 'TEST-identity-1').request);
+  writeSql(w, 'UPDATE seller_delegated_answers SET request = ? WHERE requestId = ?', canonicalize({ ...request, generation: 2 }), 'TEST-identity-1');
+  for (const read of [() => readRow(w, 'TEST-identity-1'), () => completeIdentity(w)]) unchanged(w, read, ROW_INVALID);
+});
+
+test('an identity request with one changed, extra or missing member, or with a generation, is refused and writes nothing', async (t) => {
+  const w = await storeWorld(t), { input } = identityJob(w), { request } = input;
+  const cases = [...Object.keys(request).filter((key) => key !== 'expiresAt').map((key) => ({ ...request, [key]: changedValue(request[key]) })),
+    { ...request, extra: null }, without(request, 'generation')];
+  assert.equal(cases.length, 16);
+  for (const changed of cases) unchanged(w, () => mint(w, { ...input, request: changed }), CONFLICT);
+  assert.equal(mint(w, input).generation, 1);
+});
+
+test('a mint whose request expiry is missing, null or not the stored delegation expiry is refused, and its answer keeps the earliest of the four expiries', async (t) => {
+  const w = await storeWorld(t), { input, boot } = identityJob(w);
+  for (const request of [without(input.request, 'expiresAt'), { ...input.request, expiresAt: null }, { ...input.request, expiresAt: LONG_DELEGATION - 1 },
+    { ...input.request, expiresAt: boot.nonceExpiresAt }]) unchanged(w, () => mint(w, { ...input, request }), INVALID);
+  assert.equal(mint(w, input).expiresAt, boot.nonceExpiresAt, 'the nonce expiry, not the delegation expiry the route passed');
+  assert.equal(mint(w, identityJob(w, 2, { delegationExpiresAt: NOW + 60_000 }).input).expiresAt, NOW + 60_000, 'the delegation expiry');
+  w.clock.time = NOW + 1_000;
+  assert.equal(mint(w, identityJob(w, 3, { jobOptions: { expiresAt: NOW + LIFETIME_MS } }).input).expiresAt, NOW + LIFETIME_MS, 'the session and scope expiry');
+  assert.equal(readRow(w, 'TEST-identity-3').request.expiresAt, NOW + LIFETIME_MS);
+});
+
+test('a mint naming a stale or malformed identity row revision is refused before any write', async (t) => {
+  const w = await storeWorld(t), { input } = identityJob(w);
+  for (const expectedRevision of [0, 2]) unchanged(w, () => mint(w, { ...input, expectedRevision }), CONFLICT);
+  for (const expectedRevision of [-1, 1.5, '1', null]) unchanged(w, () => mint(w, { ...input, expectedRevision }), INVALID);
+  unchanged(w, () => mint(w, without(input, 'expectedRevision')), INVALID);
+  assert.equal(mint(w, input).generation, 1);
+});
+
+test('a mint scope with a member removed, null, malformed or changed, an extra member or an endpoint is refused before any write', async (t) => {
+  const w = await storeWorld(t), { input } = identityJob(w), { scope } = input;
+  const malformed = { buyer: 'TEST-not-a-claim', seller: 'TEST-not-a-claim', jobId: 'TEST-not-a-job', listingPin: 'TEST-pin', contextScopeHash: 'TEST-hash',
+    allowedRoutes: [...NINE_ROUTES, '/dacs/v1/commitments/signature'], expiresAt: 'TEST' };
+  for (const key of Object.keys(scope)) {
+    for (const bad of [without(scope, key), { ...scope, [key]: null }, { ...scope, [key]: malformed[key] }]) unchanged(w, () => mint(w, { ...input, scope: bad }), INVALID);
+  }
+  const changed = { buyer: seller.claim, seller: buyer.claim, jobId: jobOf(2), listingPin: { ...PIN, version: 2 }, contextScopeHash: hashOf('other context'),
+    expiresAt: scope.expiresAt + 1 };
+  for (const [key, value] of Object.entries(changed)) unchanged(w, () => mint(w, { ...input, scope: { ...scope, [key]: value } }), CONFLICT);
+  for (const extra of [{ endpoint: ENDPOINT }, { extra: null }, { allowedRoutes: NINE_ROUTES.slice(1) }]) {
+    unchanged(w, () => mint(w, { ...input, scope: { ...scope, ...extra } }), INVALID);
+  }
+  assert.equal(mint(w, input).generation, 1);
+});
+
+test('a capability takes its endpoint from the verified Listing endpoint and its routes from the nine delegated command routes', async (t) => {
+  assert.ok(Object.isFrozen(DELEGATED_COMMAND_ROUTES));
+  assert.deepEqual(DELEGATED_COMMAND_ROUTES, NINE_ROUTES, 'the commitment signature route is not delegated');
+  const w = await storeWorld(t), { input } = identityJob(w);
+  for (const verifiedEndpoint of ['TEST not an endpoint', '', 7, null]) unchanged(w, () => mint(w, { ...input, verifiedEndpoint }), INVALID);
+  const minted = mint(w, { ...input, verifiedEndpoint: `${ENDPOINT}/verified` });
+  assert.equal(tables(w).capabilities[0].endpoint, `${ENDPOINT}/verified`);
+  assert.deepEqual(JSON.parse(minted.bodyBytes).scope.allowedRoutes, NINE_ROUTES);
+});
+
+test('the command gate returns the eight-member scope of the capability, read again after an Agreement binds', async (t) => {
+  const w = await storeWorld(t), { job, boot, input, minted } = mintedJob(w);
+  const expected = { buyer: job.buyer, seller: job.seller, listingPin: job.listingPin, contextScopeHash: job.challengeHash, agreementHash: null, allowedRoutes: NINE_ROUTES,
+    identityPresentationHash: input.presentationHash, endpoint: ENDPOINT };
+  const first = w.capabilities.requireDelegatedCapability(gateInput(w, minted, boot));
+  assert.deepEqual(first, { jobId: job.jobId, scope: expected, generation: 1 });
+  assert.ok(Object.isFrozen(first.scope));
+  w.capabilities.bindDelegatedAgreement(bindInput(w, job, minted));
+  assert.deepEqual(w.capabilities.requireDelegatedCapability(gateInput(w, minted, boot)).scope, { ...expected, agreementHash: hashOf('agreement') });
+});
+
+test('the command gate refuses a wrong route, request ID, body hash, bearer, delegation, generation or session key with its own code, and writes and signs nothing', async (t) => {
+  const w = await storeWorld(t), { boot, minted } = mintedJob(w), { delegation } = boot, { payload } = delegation;
+  const gate = sellerCapabilityStore({ ...w.custody.internals, signDelegatedRequest: () => assert.fail('TEST the gate signs nothing') }).requireDelegatedCapability;
+  const call = (change = {}) => gate(gateInput(w, minted, boot, change));
+  assert.equal(call({ delegation: { ...delegation, signature: SIGNATURE.toString('hex') } }).generation, 1, 'a hex signature hashes as its base64url form');
+  const cases = [[{ route: IDENTITY }, CONFLICT], [{ route: '/dacs/v1/commitments/signature' }, CONFLICT], [{ requestId: 7 }, INVALID],
+    [{ requestId: 'TEST id with spaces' }, INVALID], [{ bodyHash: hashOf('body').toUpperCase() }, INVALID], [{ capability: Buffer.alloc(32, 1).toString('base64url') }, CONFLICT],
+    [{ capability: 'TEST-bearer' }, INVALID], [{ delegation: undefined }, INVALID], [{ delegation: { ...delegation, payload: 'TEST' } }, INVALID],
+    [{ delegation: { ...delegation, signature: 'TEST-not-a-signature' } }, INVALID], [{ delegation: { ...delegation, payload: { ...payload, notBefore: Number.NaN } } }, INVALID],
+    [{ delegation: { ...delegation, signature: Buffer.alloc(64, 8).toString('base64url') } }, CONFLICT],
+    [{ delegation: { ...delegation, payload: { ...payload, expiresAt: payload.expiresAt - 1 } } }, CONFLICT],
+    // Another session key changes the delegation's hash, which refuses it before the session key is compared.
+    [{ delegation: { ...delegation, payload: { ...payload, sessionPublicKey: '0'.repeat(64) } } }, CONFLICT]];
+  for (const [change, expected] of cases) unchanged(w, () => call(change), expected);
+  const [capability] = tables(w).capabilities, [session] = tables(w).sessions;
+  for (const [sql, value, restore, expected] of [
+    ['UPDATE seller_delegated_capabilities SET delegation_expires_at = ?', LONG_DELEGATION + 1, LONG_DELEGATION, CONFLICT],
+    ['UPDATE seller_delegated_capabilities SET presentationBytes = ?', presentationOf(boot.nonce, { kind: 'TEST-altered' }), capability.presentationBytes, ROW_INVALID],
+    ['UPDATE seller_delegated_keys SET generation = ?', 2, session.generation, CONFLICT], ['UPDATE seller_delegated_keys SET claim = ?', buyer.claim, session.claim, CONFLICT]]) {
+    writeSql(w, sql, value);
+    unchanged(w, call, expected);
+    writeSql(w, sql, restore);
+  }
+  assert.equal(call().generation, 1);
+});
+
+test('the command gate and the Agreement bind refuse a capability once its own or its delegation expiry passes by the handle clock, whatever now the caller passes', async (t) => {
+  const w = await storeWorld(t), long = mintedJob(w), short = mintedJob(w, 2, { delegationExpiresAt: NOW + 60_000 });
+  const refused = ({ job, boot, minted }) => {
+    unchanged(w, () => w.capabilities.requireDelegatedCapability(gateInput(w, minted, boot, { now: NOW })), EXPIRED);
+    unchanged(w, () => w.capabilities.bindDelegatedAgreement(bindInput(w, job, minted)), EXPIRED);
+  };
+  w.clock.time = NOW + 60_001;
+  refused(short);
+  assert.equal(w.capabilities.requireDelegatedCapability(gateInput(w, long.minted, long.boot)).generation, 1, 'a capability with a live delegation still answers');
+  w.clock.time = long.minted.expiresAt + 1;
+  refused(long);
+});
+
+test('an Agreement binds a capability once, a same-hash repeat returns the stored pair before and after a restart, and every other bind is refused', async (t) => {
+  let w = await storeWorld(t);
+  const { job, minted } = mintedJob(w), other = mintedJob(w, 2), stale = w.lease, pair = { agreementHash: hashOf('agreement'), generation: 1 };
+  const bind = (change) => w.capabilities.bindDelegatedAgreement(bindInput(w, job, minted, change));
+  assert.deepEqual(bind(), pair);
+  assert.deepEqual(tables(w).capabilities.filter((row) => row.jobId === job.jobId).map((row) => [row.agreementHash, row.revision]), [[pair.agreementHash, 2]]);
+  for (const restart of [false, true]) {
+    if (restart) w = await w.restart();
+    const before = tables(w);
+    assert.deepEqual(bind(), pair, 'a same-hash repeat returns the stored pair');
+    assert.deepEqual(tables(w), before);
+  }
+  for (const [change, expected] of [[{ agreementHash: hashOf('other agreement') }, CONFLICT], [{ expectedGeneration: 0 }, CONFLICT], [{ expectedGeneration: 2 }, CONFLICT],
+    [{ lease: stale }, STOPPED], [{ capabilityDigest: hashOf('unknown') }, CONFLICT], [{ capabilityDigest: digestOf(w, other.minted) }, CONFLICT],
+    [{ jobId: 'TEST-not-a-job' }, INVALID], [{ capabilityDigest: 'TEST' }, INVALID], [{ agreementHash: 'TEST' }, INVALID], [{ expectedGeneration: -1 }, INVALID],
+    [{ extra: null }, INVALID]]) unchanged(w, () => bind(change), expected);
+  assert.deepEqual(tables(w).sessions.map((session) => session.generation), [1, 1], 'binding never advances a generation');
+});
+
+test('the identity presentation reads back byte for byte with its hash, nonce and expiry after a restart, and is refused for any other capability or a lost lease', async (t) => {
+  let w = await storeWorld(t);
+  const { job, boot, input, minted } = mintedJob(w), other = mintedJob(w, 2), stale = w.lease;
+  w = await w.restart();
+  const read = (change = {}) => w.capabilities.readIdentityPresentation({ jobId: job.jobId, capabilityDigest: digestOf(w, minted), lease: w.lease, ...change });
+  const before = tables(w);
+  assert.deepEqual(read(), { presentationBytes: input.presentationBytes, presentationHash: input.presentationHash, nonce: boot.nonce, expiresAt: minted.expiresAt });
+  assert.deepEqual(tables(w), before);
+  for (const [change, expected] of [[{ capabilityDigest: digestOf(w, other.minted) }, PRESENTATION], [{ capabilityDigest: hashOf('unknown') }, PRESENTATION],
+    [{ capabilityDigest: 'TEST' }, PRESENTATION], [{ lease: stale }, STOPPED]]) unchanged(w, () => read(change), expected);
+  for (const [sql, value, restore] of [['UPDATE seller_delegated_capabilities SET presentationBytes = ? WHERE jobId = ?', presentationOf(boot.nonce, { kind: 'TEST-altered' }),
+    input.presentationBytes], ['UPDATE seller_delegated_keys SET generation = ? WHERE jobId = ?', 2, 1]]) {
+    writeSql(w, sql, value, job.jobId);
+    unchanged(w, read, PRESENTATION);
+    writeSql(w, sql, restore, job.jobId);
+  }
+  w.clock.time = minted.expiresAt;
+  unchanged(w, read, PRESENTATION);
+});
+
+test('a mint whose presentation bytes changed, were reserialized, name another nonce, pass 32 KiB or are not UTF-8 is refused and writes nothing', async (t) => {
+  const w = await storeWorld(t), { input, boot } = identityJob(w), presented = { kind: 'TEST-identity', sessionNonce: boot.nonce };
+  const padded = (nonce, size) => presentationOf(nonce, { pad: 'x'.repeat(size - presentationOf(nonce, { pad: '' }).byteLength) });
+  const cases = [{ presentationBytes: Buffer.from(input.presentationBytes.toString('utf8').replace('TEST-identity', 'TEST-identitx'), 'utf8') },
+    withHash(Buffer.from(JSON.stringify(presented, null, 1), 'utf8')), withHash(presentationOf(hashOf('other nonce'))), withHash(padded(boot.nonce, 32 * 1024 + 1)),
+    withHash(Buffer.from([0x7b, 0xff, 0x7d])), withHash(Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), input.presentationBytes])), { presentationBytes: 'TEST-presentation' }];
+  for (const change of cases) unchanged(w, () => mint(w, { ...input, ...change }), PRESENTATION);
+  const largest = identityJob(w, 2);
+  assert.equal(mint(w, { ...largest.input, ...withHash(padded(largest.boot.nonce, 32 * 1024)) }).generation, 1, 'exactly 32 KiB is kept');
+});
+
+test('a mint is refused for a nonce with no challenge use, another job, buyer, claim or scope hash, or an expired nonce, and a consumed nonce mints once', async (t) => {
+  const w = await storeWorld(t), { job, boot, input } = identityJob(w), second = identityJob(w, 2);
+  // Job 3's nonce comes from the ledger with no bootstrap callback, so no challenge use names it.
+  const third = jobFor(3);
+  begin(w, third, 'TEST-begin-3');
+  const direct = issue(w, third).sessionNonce;
+  const unused = identityFor(w, third, { delegationHash: hashOf('delegation'), nonce: direct, delegationExpiresAt: LONG_DELEGATION }, 'TEST-identity-3');
+  unchanged(w, () => mint(w, unused), CONFLICT);
+  const foreign = second.boot.nonce;
+  unchanged(w, () => mint(w, { ...input, nonce: foreign, ...withHash(presentationOf(foreign)), request: { ...input.request, nonce: foreign } }), CONFLICT);
+  const [use] = tables(w).uses.filter((row) => row.jobId === job.jobId);
+  for (const [column, value] of [['buyer', seller.claim], ['claim', buyer.claim], ['contextScopeHash', hashOf('other context')]]) {
+    writeSql(w, `UPDATE seller_delegated_challenge_use SET ${column} = ? WHERE jobId = ?`, value, job.jobId);
+    unchanged(w, () => mint(w, input), CONFLICT);
+    writeSql(w, `UPDATE seller_delegated_challenge_use SET ${column} = ? WHERE jobId = ?`, use[column], job.jobId);
+  }
+  w.clock.time = boot.nonceExpiresAt;
+  unchanged(w, () => mint(w, input), CONFLICT);
+  w.clock.time = NOW;
+  const minted = mint(w, input), again = identityFor(w, job, boot, 'TEST-identity-9');
+  unchanged(w, () => mint(w, again), CONFLICT);
+  assert.deepEqual(mint(w, input), minted, 'the first request ID replays its answer');
+});
+
+test('a mint whose capability insert or generation advance throws rolls back the challenge use, capability, answer and generation together', async (t) => {
+  const w = await storeWorld(t), { input } = identityJob(w);
+  for (const [table, event] of [['seller_delegated_capabilities', 'INSERT'], ['seller_delegated_keys', 'UPDATE']]) {
+    const heal = cutOn(w, table, event);
+    unchanged(w, () => mint(w, input), /TEST cut/);
+    heal();
+  }
+  assert.equal(mint(w, input).generation, 1, 'the same identity mints once the cut is gone');
+});
+
+test('a mint that fails at its seal or at a row write after it leaves its plaintext answer zeroed, and a successful mint returns intact bytes', async (t) => {
+  const w = await storeWorld(t), { input } = identityJob(w), { internals } = w.custody, held = [];
+  const sealing = (fail) => sellerCapabilityStore({ ...internals, seal: (bytes, meta) => {
+    held.push(bytes);
+    if (fail) throw new Error('TEST seal');
+    return internals.seal(bytes, meta);
+  } });
+  unchanged(w, () => sealing(true).mintCapability(input), /TEST seal/);
+  const heal = cutOn(w, 'seller_delegated_capabilities', 'INSERT');
+  unchanged(w, () => sealing(false).mintCapability(input), /TEST cut/);
+  heal();
+  const minted = sealing(false).mintCapability(input);
+  assert.equal(held.length, 3);
+  for (const bytes of held) assert.ok(bytes.every((byte) => byte === 0), 'the plaintext answer was zeroed');
+  assert.equal(JSON.parse(minted.bodyBytes).capability, minted.capability, 'the returned answer is a copy made before the zeroing');
+});
+
+test('a mint consumes its challenge use through the session store it is given, with exactly the seven consume members', async (t) => {
+  const w = await storeWorld(t), { input } = identityJob(w), seen = [];
+  for (const store of [{}, null, w.capabilities]) unchanged(w, () => mint(w, { ...input, store }), INVALID);
+  const store = { ...w.answers, consumeChallengeUse: (args) => { seen.push(Object.keys(args).sort()); return w.answers.consumeChallengeUse(args); } };
+  mint(w, { ...input, store });
+  assert.deepEqual(seen, [['buyer', 'consumedBy', 'contextScopeHash', 'jobId', 'nonce', 'seller', 'tx']]);
+});
+
+test('after an admitted identity refusal for the job, a new identity request ID still mints', async (t) => {
+  const w = await storeWorld(t), { job, input } = identityJob(w), refused = unreserved('TEST-identity-0', IDENTITY);
+  refuse(w, job, refused, { request: refusalRequest(refused, heldIdentity(job)) });
+  assert.equal(readRow(w, 'TEST-identity-0').outcome, 'refusal');
+  assert.equal(mint(w, input).generation, 1);
+});
+
+test('the bootstrap delegation reads back with its hash, expiry and nonce use, and is refused for an unknown nonce, another job, a changed claim or a stale lease', async (t) => {
+  let w = await storeWorld(t);
+  const { job, boot, input } = identityJob(w), other = identityJob(w, 2), stale = w.lease;
+  const read = (change = {}) => w.capabilities.readBootstrapDelegation({ jobId: job.jobId, nonce: boot.nonce, lease: w.lease, ...change });
+  const binding = { delegationHash: boot.delegationHash, delegationExpiresAt: LONG_DELEGATION, consumed: false };
+  assert.deepEqual(read(), binding);
+  w = await w.restart();
+  const before = tables(w);
+  assert.deepEqual(read(), binding, 'the same binding after a restart');
+  assert.deepEqual(tables(w), before);
+  for (const [change, expected] of [[{ nonce: hashOf('unknown') }, CONFLICT], [{ nonce: other.boot.nonce }, CONFLICT], [{ lease: stale }, STOPPED],
+    [{ nonce: 'TEST' }, INVALID]]) unchanged(w, () => read(change), expected);
+  writeSql(w, 'UPDATE seller_delegated_keys SET claim = ? WHERE jobId = ?', buyer.claim, job.jobId);
+  unchanged(w, read, CONFLICT);
+  writeSql(w, 'UPDATE seller_delegated_keys SET claim = ? WHERE jobId = ?', boot.claim, job.jobId);
+  mint(w, { ...input, store: w.answers, lease: w.lease });
+  assert.deepEqual(read(), { ...binding, consumed: true });
+});
+
+test('a challenge use naming a missing, pending, refused or altered bootstrap answer is refused by the delegation read with every row unchanged', async (t) => {
+  const w = await storeWorld(t), { job, boot } = identityJob(w), pending = jobFor(2), refused = unreserved('TEST-bootstrap-9');
+  begin(w, pending, 'TEST-begin-2');
+  bootstrap(w, pending, 'TEST-bootstrap-2');
+  refuse(w, job, refused, { request: refusalRequest(refused, heldIdentity(job)) });
+  const read = () => w.capabilities.readBootstrapDelegation({ jobId: job.jobId, nonce: boot.nonce, lease: w.lease });
+  const point = (requestId) => writeSql(w, 'UPDATE seller_delegated_challenge_use SET bootstrapRequestId = ? WHERE jobId = ?', requestId, job.jobId);
+  for (const [requestId, expected] of [['TEST-none', CONFLICT], ['TEST-bootstrap-2', CONFLICT], ['TEST-bootstrap-9', ROW_INVALID]]) {
+    point(requestId);
+    unchanged(w, read, expected);
+  }
+  point('TEST-bootstrap-1');
+  writeSql(w, 'UPDATE seller_delegated_answers SET delegation_expires_at = ? WHERE requestId = ?', NOW + 1, 'TEST-bootstrap-1');
+  unchanged(w, read, ROW_INVALID);
+});
+
+test('the sealed identity answer for the largest Listing pin and request ID stays within the sealed value bound', async (t) => {
+  const pin = { listingId: `TEST-${'L'.repeat(123)}`, version: Number.MAX_SAFE_INTEGER, contentHash: hashOf('largest pin') }, requestId = `TEST-${'I'.repeat(123)}`;
+  const w = await storeWorld(t, { listingPin: pin });
+  const job = jobFor(1, { expiresAt: NOW + 2 * LIFETIME_MS, challengeScope: { ...fixtureScope(jobOf(1), NOW), listingPin: pin } });
+  const minted = mint(w, identityFor(w, job, bootstrapped(w, job), requestId));
+  assert.ok(minted.bodyBytes.byteLength <= 8192, `${minted.bodyBytes.byteLength} bytes`);
+  assert.deepEqual(readRow(w, requestId).bodyBytes, minted.bodyBytes);
 });
