@@ -737,7 +737,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
   }
   function delegatedClientOf(holder, endpoint) {
     const requestRecords = createSellerRequestRecords({ db, ops, transaction, holder, now, hostStop });
-    return { requestRecords, client: createSellerSessionCommandClient({ endpoint, endpointProof: sellerTransport.endpointProofFor(holder.get()), connector: sellerConnector, requestRecords,
+    return { requestRecords, client: createSellerSessionCommandClient({ endpoint, seller: holder.get().terms.seller.claim, connector: sellerConnector, requestRecords,
       admission, assertNotStopped: requestRecords.assertNotStopped, now }) };
   }
   // The command adapter of a delegated purchase, for a flow that already checked the seller declaration: the pinned endpoint and

@@ -68,7 +68,7 @@ const SIGNER_CLAIM = `did:demos:agent:${'d'.repeat(64)}`;
  *   stopped at that write; `events(id)` lists the purchase's stored events;
  * - `beforeConnect(hook)`: `hook()` runs once inside the connector's address lookup, after the request is reserved and before it is sent;
  * - `setEndpoint(resolve)`: `delegatedCommandsFor` answers `resolve(operation)` from now on;
- * - `setLocal(local)`, `setBuyerAccessClosed(on)`, `setStopped(on)`, `advanceBoth(ms)` (both clocks), `now()`, `signerCalls()`, `host`
+ * - `setLocal(local)`, `setBuyerAccessClosed(on)`, `setStopped(on)`, `advanceBoth(ms)` (both clocks), `now()`, `signerCalls()`, `endpointProofCalls()`, `host`
  *   (the paid delegated host world), `admission` and `post(path, body)` (a raw POST of the canonical body to the host).
  */
 export async function delegatedBuyerWorld(t, { resolvers = 'both', operatorContext } = {}) {
@@ -78,7 +78,7 @@ export async function delegatedBuyerWorld(t, { resolvers = 'both', operatorConte
   const host = await paidDelegatedHostWorld(t, { vettedContext: operatorContext ? 'independent' : 'seller' }), { native } = host, { listing, buyerKey } = native;
   const endpoint = listing.seller.publicEndpoint, sellerHost = new URL(endpoint).hostname, seller = listing.seller.identity.presentedBy;
   const binding = await bindTp1Profile({ record: TP1_APPROVED_IDENTITY_RECORD, local: { ...TEST_CONNECTION }, readAuthority: authorityReader() });
-  let local = { ...TEST_CONNECTION }, closed = false, stopped = false, signed = 0, signerCalls = 0, jobs = FIRST_JOB;
+  let local = { ...TEST_CONNECTION }, closed = false, stopped = false, signed = 0, signerCalls = 0, proofCalls = 0, jobs = FIRST_JOB;
   const admission = { binding, currentLocal: () => ({ ...local }) };
   const now = () => native.clock();
 
@@ -118,7 +118,7 @@ export async function delegatedBuyerWorld(t, { resolvers = 'both', operatorConte
   const delegatedCommandsFor = (operation) => resolveEndpoint(operation);
   const optional = { both: { sessionSignerFor, delegatedCommandsFor }, 'delegated-only': { delegatedCommandsFor }, none: {} }[resolvers];
   const transport = createSourceDemoSellerTransport({ authority: 'TEST-delegated-buyer', ...optional, sessionPolicyFor: () => ({ expiresAt: now() + SESSION_LIFETIME_MS }),
-    endpointProofFor: () => ({ payload: { seller } }), effectBoundary: requestBoundary(t, admission).boundary });
+    endpointProofFor: () => { proofCalls++; throw new OperationError('endpoint_proof_unavailable', 'TEST a delegated purchase never reads the endpoint proof'); }, effectBoundary: requestBoundary(t, admission).boundary });
   const source = passiveNativeWorld();
   // The buyer wallet's Agreement CREATE: a stand-in that reads each CREATE back at once under a made-up finalized receipt and verifies
   // only a receipt it made. Nothing reaches the node, so the seller never reads the buyer's Agreement from it.
@@ -197,6 +197,7 @@ export async function delegatedBuyerWorld(t, { resolvers = 'both', operatorConte
     sent: (path) => tls.seen.requests.filter((request) => request.path === path),
     signatures: () => signed,
     signerCalls: () => signerCalls,
+    endpointProofCalls: () => proofCalls,
     walletSign: (message) => { signed++; return buyerKey.signBytes(Buffer.from(message, 'utf8')).toString('base64url'); },
     gate: (path, kind) => gates.set(path, kind),
     changeNext: (route, change) => changes.set(route, change),
