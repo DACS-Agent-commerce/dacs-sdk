@@ -10,7 +10,6 @@ import { canonicalize } from '@kynesyslabs/dacs';
 import { DACS_SELLER_DISCOVERY_PATH, DACS_SELLER_HTTP_HEADER, DACS_SELLER_HTTP_PATHS, TP1_CAPABILITIES, TP1_COMMIT_PHASE, verifyEndpointProof, verifyWireResponse,
   wireEnvelopeSigningBytes } from '@kynesyslabs/dacs/wire';
 import { agreementTerms } from '../../packages/dacs-client/src/dacs/purchase-protocol.mjs';
-import { SellerHttpsConnectorError } from '../../packages/dacs-client/src/dacs/seller-https-connector.mjs';
 import { bindFixture } from '../../packages/dacs-client/test/fixtures/tp1-authority-reader.mjs';
 import { createEphemeralWallet } from '../../packages/dacs-client/test/fixtures/wallet.mjs';
 import { fetchAsHost } from '../../packages/dacs-seller/test/helpers/listener-host.mjs';
@@ -59,26 +58,11 @@ async function verifyAnswer(world, payload, { header, status, body }) {
   } catch (error) { return { verified: false, code: error?.code ?? null }; }
 }
 
-// A promise that rejects with `signal`'s reason once it aborts, and otherwise never settles.
-const abortOf = (signal) => new Promise((resolve, reject) => {
-  if (signal?.aborted) reject(signal.reason);
-  else signal?.addEventListener('abort', () => reject(signal.reason), { once: true });
-});
-
-// Keeps a seller's reply until `held` resolves. The wait ends with the caller's abort and, as the real connector's does, with its
-// timeout error once `deadlineMs` has passed: the stand-in connector the buyer's service sends through enforces no deadline of its own.
-async function holdReply(held, signal, deadlineMs) {
-  let timer;
-  const expired = new Promise((resolve, reject) => {
-    timer = setTimeout(() => reject(new SellerHttpsConnectorError('response', 'timeout', 'seller https deadline expired')), deadlineMs);
-  });
-  try { await Promise.race([held, abortOf(signal), expired]); } finally { clearTimeout(timer); }
-}
-
 // A `fetchAsHost` that records each request in `recorded` as `{ path, port, host, request: { headers, header, body }, response:
 // { status, header, body }, verified }`, `verified` being `control.verified(entry)` for a signed request as the answer arrives
 // (null for an unsigned one). `control.next(path)` may give, for that request, `{ reply }` (answer these bytes instead of the
-// seller's) or `{ held, deadlineMs }` (keep the seller's own reply until the `held` promise resolves; the caller's abort or `deadlineMs` ends the wait).
+// seller's) or `{ held }` (keep the seller's own reply until the `held` promise resolves; the connector the buyer sends through ends
+// its wait at the buyer's own request deadline).
 function recordingFetchAsHost(recorded, control) {
   return ({ authority }) => {
     const send = fetchAsHost({ authority });
@@ -91,7 +75,7 @@ function recordingFetchAsHost(recorded, control) {
       entry.response = { status: response.status, header: response.headers.get(DACS_SELLER_HTTP_HEADER), body: new Uint8Array(await response.arrayBuffer()) };
       entry.verified = entry.request.header === null ? null : await control.verified(entry);
       const change = control.next(entry.path);
-      if (change?.held) await holdReply(change.held, init.signal, change.deadlineMs);
+      if (change?.held) await change.held;
       const reply = change?.reply ?? entry.response;
       return new Response(reply.body, { status: reply.status, headers: { 'content-type': 'application/json', ...(reply.header === null ? {} : { [DACS_SELLER_HTTP_HEADER]: reply.header }) } });
     };
@@ -166,8 +150,8 @@ async function outcomeOf(call) {
  * UTF-8), then one command per line; each gets one JSON answer line on `output`, `{ type: <command>, ... }` or `{ type: 'failed',
  * error }`. Commands: `open { paths?, access, sellerRequestTimeoutMs? }` (access 'installed', 'none', 'wrong-origin' or 'no-reader');
  * `drive` (driveRejectedPurchase, reporting `{ type: 'identifiers', ... }` at its seed point and waiting for `seeded` or `stop`);
- * `replay` (the first answer's request sent again as captured); `variants`; `recheck { variant?, deadlineMs? }` (variant 'unsigned', 'resigned',
- * 'altered' or 'held', a held reply ending after `deadlineMs`); `release`; `state`; `requests`; `complete`; `resume { operationId, token }`; `close`. Resolves 0 after
+ * `replay` (the first answer's request sent again as captured); `variants`; `recheck { variant? }` (variant 'unsigned', 'resigned',
+ * 'altered' or 'held', a held reply lasting until the buyer's request deadline or `release`); `release`; `state`; `requests`; `complete`; `resume { operationId, token }`; `close`. Resolves 0 after
  * `close` or the end of input, with every world closed and the phrase zero-filled.
  */
 export async function runDispositionChild(input, output) {
@@ -221,8 +205,8 @@ export async function runDispositionChild(input, output) {
       codes.flippedHeader = await verifyAnswer(world, drive.wire.payload, flippedHeader);
       return { codes };
     },
-    async recheck({ variant, deadlineMs }) {
-      if (variant === 'held') changes.push({ held: new Promise((resolve) => { releaseHeld = resolve; }), deadlineMs });
+    async recheck({ variant }) {
+      if (variant === 'held') changes.push({ held: new Promise((resolve) => { releaseHeld = resolve; }) });
       else if (variant !== undefined) changes.push({ reply: answerVariants(drive.wire)[variant] });
       const from = recorded.length, { operationId, token } = drive;
       const outcome = await outcomeOf(async () => { const result = await world.service.protocolRecheck({ operationId, token }); return { status: result.operation.status, attempt: result.operation.state.protocol.attempts?.at(-1) ?? null }; });
