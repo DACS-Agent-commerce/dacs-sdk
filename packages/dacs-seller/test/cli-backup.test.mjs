@@ -409,6 +409,26 @@ test('backup refuses a source directory replaced or whose stored entries change 
   }
 });
 
+test('a Listing or lane directory named like a temporary or a SQLite side file is entered and its records are copied', async (t) => {
+  const seller = await initSeller(t);
+  const names = ['shop', 'shop.1.a.tmp', 'shop.sqlite-wal', 'shop.sqlite-shm', 'shop.sqlite-journal'];
+  for (const name of names) {
+    mkdirSync(join(seller.dataDirectory, 'listing', name), { recursive: true });
+    writeFileSync(join(seller.dataDirectory, 'listing', name, '1-intent.json'), `{"id":"${name}"}`);
+    mkdirSync(join(seller.dataDirectory, 'effects', name), { recursive: true });
+    writeFileSync(join(seller.dataDirectory, 'effects', name, '00000001.json'), `{"lane":"${name}"}`);
+  }
+  const run = await backup(seller.dataDirectory, seller.output);
+  assert.equal(run.status, 0, run.stderr);
+  const manifest = readSnapshot(seller.output, seller.dataDirectory);
+  const copied = manifest.files.map(({ path }) => path);
+  for (const name of names) {
+    assert.ok(copied.includes(`listing/${name}/1-intent.json`), `listing/${name}`);
+    assert.ok(copied.includes(`effects/${name}/00000001.json`), `effects/${name}`);
+  }
+  assert.equal(manifest.unclassified, 0);
+});
+
 test('backup copies an effect lane of 1024 published records beside a crash-left temporary and refuses a lane of 1025', async (t) => {
   const seller = await storesSeller(t);
   const lane = join(seller.dataDirectory, 'effects', LANE);
