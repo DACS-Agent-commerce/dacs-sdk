@@ -710,3 +710,18 @@ for (const [label, cut, broadcasts] of [['while its dispatch still runs', RESUME
     assert.deepEqual([rowOf(w, resumeId).state, rowOf(w, requestId).state], ['pending', 'resuming'], 'the rows are unchanged');
   });
 }
+
+test('a first payment cut by a crash at its send approval is refused as expired once its request expired', async (t) => {
+  const w = await controlledDelegatedPaymentWorld(t), s = await paidReady(w), requestId = `TEST-payment-${s.jobId}`;
+  let back = null;
+  w.wallet.record.atSendApproval = () => { w.wallet.record.atSendApproval = null; back = crashHere(w); throw declined(); };
+  try { await send(w, s, PAYMENTS, requestId); } finally { back?.(); }
+  w.wallet.reopen();
+  await w.restart();
+  assert.equal(rowOf(w, requestId).state, 'pending', 'the crash left the payment unanswered');
+  w.advance(30_001);
+  const expired = await send(w, s, PAYMENTS, requestId);
+  assert.deepEqual([expired.status, refusalOf(expired)], [408, 'peer_expired'], expired.text);
+  assert.deepEqual(wired(w), { sign: 1, broadcast: 0, submitPayment: 0 }, 'nothing was sent');
+  assert.equal(rowOf(w, requestId).state, 'pending', 'the row is unchanged');
+});
