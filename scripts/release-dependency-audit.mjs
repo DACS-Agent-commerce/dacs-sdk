@@ -45,9 +45,9 @@ const INTEGRITY = /^sha512-[A-Za-z0-9+/]{86}==$/;
 const HEX64 = /^[0-9a-f]{64}$/;
 // The dependency fields a package installs from, in the order npm loads them, each marked optional when npm may
 // leave its edge uninstalled. A name in several fields takes the type of the last; the root also loads its dev edges,
-// before its dependencies, so a name in both dependencies and devDependencies stays required.
+// after all the others, so a name in devDependencies and another field is a dev edge.
 const PACKAGE_EDGE_FIELDS = [["peerDependencies", false], ["dependencies", false], ["optionalDependencies", true]];
-const ROOT_EDGE_FIELDS = [["peerDependencies", false], ["devDependencies", true], ["dependencies", false], ["optionalDependencies", true]];
+const ROOT_EDGE_FIELDS = [...PACKAGE_EDGE_FIELDS, ["devDependencies", false]];
 // The edge types a graph's omission leaves out, by the field that declares them.
 const OMITTED_EDGE_TYPES = { devDependencies: "dev", optionalDependencies: "optional" };
 

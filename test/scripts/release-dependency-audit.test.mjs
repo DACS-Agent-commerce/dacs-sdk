@@ -746,7 +746,7 @@ test("preparation audits the available SBOM consumers, warns on an npm failure o
 
 // The dependency edges a graph's omission leaves out are not the consumer root's direct dependencies, even when another
 // package installs the same name as a required one.
-test("a consumer root's dev edge, and its optional edge in a graph that omits optional, are not direct; an optional edge in a graph that keeps optional is, and a name also in dependencies stays direct", () => {
+test("a consumer root's dev edge, and its optional edge in a graph that omits optional, are not direct; an optional edge in a graph that keeps optional is; a name in several root fields takes the type npm loads last", () => {
   const entries = {
     "node_modules/lib-a": { version: "1.0.0", dependencies: { x: "^1.0.0", y: "^1.0.0" } },
     "node_modules/x": { version: "1.0.0" },
@@ -768,8 +768,16 @@ test("a consumer root's dev edge, and its optional edge in a graph that omits op
   const keepsOptional = decide(HOST, optionalAndDev);
   assert.deepEqual(keepsOptional.directAdvisories, [{ releasePackage: HOST, id: ADVISORY }]);
   assert.equal(keepsOptional.passed, false);
-  const alsoRequired = decide(CORE, { dependencies: { y: "^1.0.0" }, other: { devDependencies: { y: "^1.0.0" } } });
-  assert.deepEqual(alsoRequired.directAdvisories, [{ releasePackage: CORE, id: OTHER_ADVISORY }]);
+  // A name in several root fields takes the type of the field npm loads last: peers, dependencies, optional, dev.
+  const alsoDev = decide(CORE, { dependencies: { y: "^1.0.0" }, other: { devDependencies: { y: "^1.0.0" } } });
+  assert.deepEqual(alsoDev.directAdvisories, []);
+  assert.equal(alsoDev.passed, true);
+  const optionalAndAlsoDev = decide(HOST, { dependencies: {}, other: { optionalDependencies: { x: "^1.0.0" }, devDependencies: { x: "^1.0.0" } } });
+  assert.deepEqual(optionalAndAlsoDev.directAdvisories, []);
+  const alsoOptional = decide(CORE, { dependencies: { y: "^1.0.0" }, other: { optionalDependencies: { y: "^1.0.0" } } });
+  assert.deepEqual(alsoOptional.directAdvisories, []);
+  const requiredInKeptOptional = decide(HOST, { dependencies: { y: "^1.0.0" }, other: { optionalDependencies: { y: "^1.0.0" } } });
+  assert.deepEqual(requiredInKeptOptional.directAdvisories, [{ releasePackage: HOST, id: OTHER_ADVISORY }]);
 });
 
 test("the lock-root direct-version map is exported for callers that audit a project as its own root", () => {
