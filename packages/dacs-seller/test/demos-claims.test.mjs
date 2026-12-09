@@ -225,7 +225,8 @@ test('CI runs every seller Node regression file with VM isolation and serial exe
   assert.equal(invoked[0],process.execPath);
   const args=Array.from(invoked[1]);
   for(const flag of ['--experimental-vm-modules','--test','--test-concurrency=1'])assert.ok(args.includes(flag),flag);
-  const files=readdirSync(new URL('./',import.meta.url)).filter(name=>name.endsWith('.test.mjs')).sort().map(name=>'packages/dacs-seller/test/'+name);
+  // node20-root-import.test.mjs runs on its own, under seller:node20-root-import.
+  const files=readdirSync(new URL('./',import.meta.url)).filter(name=>name.endsWith('.test.mjs')&&name!=='node20-root-import.test.mjs').sort().map(name=>'packages/dacs-seller/test/'+name);
   assert.deepEqual(args.filter(arg=>arg.endsWith('.test.mjs')),files);
   assert.equal(invoked[2].cwd,fileURLToPath(new URL('../../../',import.meta.url)));
   // Every test process gets the unshipped guard fixture loader, appended to any NODE_OPTIONS already set.
