@@ -31,7 +31,7 @@ const SEPARATELY_PROBED = ['complete', 'terminalSession', 'sellerWalletSession.f
   'createDevnetDemoDeliveryCapability', 'agreementContextProvider.resolveBuyer', 'agreementContextProvider.recoverBuyer', 'agreementContextProvider.resolveSeller',
   ...CLIENT_METHODS.map((method) => `sellerAgentClient.${method}`),
   ...PAYMENT_EFFECTS.map((member) => `paymentEvidenceAdapter.${member}`),
-  'agreementContextProvider.resumeWithheldVet', 'withheldReopen.register', 'withheldReopen.reopen', 'approveAhead'];
+  'agreementContextProvider.resumeWithheldVet', 'withheldReopen.register', 'withheldReopen.registerListingSignedHeld', 'withheldReopen.reopen', 'approveAhead'];
 const PAYMENT_GROUPS = ['payment-pass', 'payment-adapter'];
 const GROUPS = ['host', 'admission', 'state', 'journal', 'evidence', 'agreement', 'boundary', 'anchor', 'wallet', 'key', 'context-provider', 'agent-client', 'authority',
   'listing-publish', ...PAYMENT_GROUPS];
