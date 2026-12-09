@@ -1,8 +1,9 @@
 // The command path of a delegated seller host: what `POST /dacs/v1/sessions/commands` (seller-delegated-commands.mjs) runs for one
 // admitted command, and the handlers of the two read routes a command may reach, the Agreement state and the buyer copy. A command
-// names one mapped Base path. The seller checks the body's form, the buyer's capability and the scope the buyer supplies, keeps one
-// durable row per capability and request ID, derives the internal request's nonce and expiry once, signs that request once with the
-// job's session key, stores the signed request, dispatches it to the Base route, and stores the signed answer before it is sent.
+// names one mapped Base path. The seller checks the body's form, the buyer's capability and the scope the buyer supplies, reads its
+// own endpoint proof, keeps one durable row per capability and request ID, derives the internal request's nonce and expiry once,
+// signs that request once with the job's session key under that proof (seller-endpoint-proof.mjs), stores the signed request,
+// dispatches it to the Base route, and stores the signed answer before it is sent.
 // A retry with the same body reuses the stored row and never signs a second time; another body under the same request ID is refused.
 // A completed answer is sent again only after its route's replay checks pass on the current agent.
 import { canonicalize, contentHash, sha256Hex } from '@kynesyslabs/dacs';
@@ -18,6 +19,9 @@ const { refuse, isPlainObject, exactKeys } = delegatedSessionRows;
 const COMMAND_KEYS = ['capability', 'requestId', 'bodyHash', 'scope', 'delegation', 'body'];
 const SCOPE_KEYS = ['buyer', 'seller', 'jobId', 'listingPin', 'contextScopeHash', 'agreementHash', 'route', 'expiresAt'];
 const BODY_KEYS = ['route', 'jobId', 'payload'];
+// The members of a buyer's session delegation and of its payload, as the wire's delegation has them.
+const DELEGATION_KEYS = ['payload', 'signature'];
+const DELEGATION_PAYLOAD_KEYS = ['version', 'kind', 'buyer', 'sessionPublicKey', 'seller', 'listingPin', 'jobId', 'notBefore', 'expiresAt', 'profile'];
 const NONCE_DOMAIN = 'dacs-delegated-command-nonce:v1:';
 // The header bounds are checked before signing with a stand-in for the signature, which is always 86 base64url characters, and
 // for an Agreement hash not yet known.
@@ -57,16 +61,17 @@ const runBaseRead = ({ run }) => run();
 // The rebuild of each Base path this module has a row for, keyed by that path, which is also the command's `body.route`.
 const REBUILDS = Object.freeze({ [DACS_SELLER_HTTP_PATHS.state]: rebuildRead, [DACS_SELLER_HTTP_PATHS.bundleBuyerCopy]: rebuildRead });
 
-// Refuses bad_request unless `body` is the closed command, sent as its own canonical bytes, whose `bodyHash` is the hash of the
-// canonical body without that member.
+// Refuses bad_request unless `body` is the closed command, with a closed delegation, sent as its own canonical bytes, whose
+// `bodyHash` is the hash of the canonical body without that member.
 function admitCommandForm(rawBody, body) {
   if (!exactKeys(body, COMMAND_KEYS)) badRequest();
   let canonical = null;
   try { canonical = canonicalize(body); } catch { badRequest(); }
   if (Buffer.compare(Buffer.from(rawBody), Buffer.from(canonical, 'utf8')) !== 0) badRequest();
-  const { scope, body: inner } = body;
+  const { scope, delegation, body: inner } = body;
   if (!exactKeys(scope, SCOPE_KEYS) || !exactKeys(inner, BODY_KEYS) || typeof inner.route !== 'string' || typeof inner.jobId !== 'string'
     || !isPlainObject(inner.payload)) badRequest();
+  if (!exactKeys(delegation, DELEGATION_KEYS) || typeof delegation.signature !== 'string' || !exactKeys(delegation.payload, DELEGATION_PAYLOAD_KEYS)) badRequest();
   const unhashed = { ...body };
   delete unhashed.bodyHash;
   if (body.bodyHash !== sha256Hex(canonicalize(unhashed))) badRequest();
@@ -160,9 +165,10 @@ function updateCommand(tx, row, sql, values) {
 }
 
 /**
- * Builds a delegated host's command path over the host's custody: `handle` is its internals handle (`transaction`, `registerSchema`,
- * `signDelegatedRequest`), `hostLease` the lease token, `sessions` its `{ state(jobId) }`, `sessionStore` the host's session store
- * (its `delegatedDigest`), `capabilities` the host's capability store (its `requireDelegatedCapability`) and `now()` the host clock.
+ * Builds a delegated host's command path over the host's custody: `handle` is its internals handle (`transaction`,
+ * `registerSchema`), `hostLease` the lease token, `sessions` its `{ state(jobId) }`, `sessionStore` the host's session store (its
+ * `delegatedDigest`), `capabilities` the host's capability store (its `requireDelegatedCapability`), `listing` the host's admitted
+ * Listing, `now()` the host clock and `endpointProof` the host's createSellerEndpointProof, the only signer of an internal request.
  * Returns `{ command, handlers }` for createSellerHttpHandler's `delegatedCommands`:
  * - `command(ctx)`, with the mount's frozen `{ rawBody, body, wire, agent, dispatchSellerCommand, signCommandAnswer }`, resolves with
  *   `{ status, text, derivedHeader, peerHeader }`: `text` is the canonical `{ request, result: { answer } }`, `request` the command's
@@ -170,9 +176,11 @@ function updateCommand(tx, row, sql, values) {
  *   `{ envelope: { payload, signature, delegation }, request }`; `peerHeader` is the seller's signature of the Base answer. The
  *   replay of a completed proposal answer that carries the Agreement co-signature resolves with `answerPass` too, whose
  *   `send({ recheck, write })` runs the credit check and the agent's co-signature pass around the mount's write.
- *   It rejects with a SellerTransportError: bad_request (400) for a body that is not the closed canonical command or whose headers would
+ *   It rejects with a SellerTransportError: bad_request (400) for a body that is not the closed canonical command (its delegation closed too) or whose headers would
  *   pass their limits, the capability gate's own refusals, session_scope_refused (403) for a supplied scope member that is not the
- *   capability's or a route with no row here, seller_session_request_conflict (409) for another body under a stored request ID,
+ *   capability's, a capability endpoint that is not the Listing's or a route with no row here, seller_endpoint_proof_unavailable
+ *   (503) before any row when the seller's endpoint proof cannot be read or verified, and the wire's or the custody handle's own
+ *   refusal of the signature, seller_session_request_conflict (409) for another body under a stored request ID,
  *   peer_unknown_job (404) while the job has no Agreement (the row stays prepared), seller_command_store_unavailable (503) when the
  *   command row cannot be read or written (or the host stopped before the answer's completion write), and, on the replay of a stored 200,
  *   the agent's own refusal when it reads the answer's sources again (seller_source_unavailable (503) or closed buyer access),
@@ -181,7 +189,9 @@ function updateCommand(tx, row, sql, values) {
  *   for the next retry.
  * - `handlers`, keyed by Base path: the state and buyer-copy handlers, each running its Base route once.
  */
-export function createDelegatedCommand({ handle, hostLease, sessions, sessionStore, capabilities, now }) {
+export function createDelegatedCommand({ handle, hostLease, sessions, sessionStore, capabilities, listing, now, endpointProof }) {
+  if (typeof listing?.seller?.publicEndpoint !== 'string') throw new TypeError('the delegated command needs the host\'s Listing');
+  if (typeof endpointProof?.current !== 'function' || typeof endpointProof.signEnvelope !== 'function') throw new TypeError('the delegated command needs the endpoint proof');
   // Answers in progress, by capability digest and request ID: an identical request made meanwhile waits for the same answer.
   const inFlight = new Map();
   const inStore = (fn) => {
@@ -227,6 +237,8 @@ export function createDelegatedCommand({ handle, hostLease, sessions, sessionSto
   const prepareAndSign = async (ctx, { key, stored, gate, session, rebuild, live }) => {
     const { bodyHash, delegation, body: { route, jobId, payload } } = ctx.body;
     const { wireBody, agreementHash } = await rebuild({ wire: ctx.wire, agent: ctx.agent, jobId, payload });
+    // The seller's endpoint proof is read before any row is written.
+    await endpointProof.current({ path: route, jobId, agreementHash, buyer: gate.scope.buyer });
     const wireText = canonicalize(wireBody);
     const fresh = { ...key, jobId, route, bodyHash, wireBody: wireText, wireBodyHash: sha256Hex(wireText), generation: gate.generation,
       nonce: stored?.nonce ?? Buffer.from(sha256Hex(NONCE_DOMAIN + canonicalize({ ...key, bodyHash, generation: gate.generation })), 'hex').toString('base64url'),
@@ -240,12 +252,12 @@ export function createDelegatedCommand({ handle, hostLease, sessions, sessionSto
     // A row another run already took past prepared is never signed again.
     if (row.state !== 'prepared') return row.state === 'pending' ? dispatchStored(ctx, row, gate.scope) : replayCompleted(ctx.agent, row, live);
     if (agreementHash === null) refuse('peer_unknown_job', 404);
-    // The last checks before the signature run in the same synchronous turn as it.
-    liveSession(jobId, gate.generation);
+    // The handle repeats the live, generation, lease and expiry checks in the same synchronous turn as its signature.
+    const liveNow = liveSession(jobId, gate.generation);
     if (row.expiresAt <= now()) refuse('peer_expired', 408);
-    const payloadToSign = internalRequest(row, gate.scope, agreementHash, ctx.wire.binding.profile);
-    const { signature } = handle.signDelegatedRequest({ jobId, request: payloadToSign, generation: row.generation, lease: hostLease });
-    const envelope = canonicalize({ payload: payloadToSign, signature, delegation });
+    const request = internalRequest(row, gate.scope, agreementHash, ctx.wire.binding.profile);
+    const signed = await endpointProof.signEnvelope({ request, delegation, session: liveNow, retry: stored !== null });
+    const envelope = canonicalize(signed.envelope);
     const pending = inStore((tx) => { tx.assertLease(hostLease); return updateCommand(tx, row, PENDING_SQL, [envelope]); });
     return dispatchStored(ctx, pending, gate.scope);
   };
@@ -256,6 +268,7 @@ export function createDelegatedCommand({ handle, hostLease, sessions, sessionSto
     const requireCapability = () => capabilities.requireDelegatedCapability({ capability, delegation, requestId, route: body.route, bodyHash, now: now(), lease: hostLease });
     const gate = requireCapability();
     assertSuppliedScope(ctx.body, gate);
+    if (gate.scope.endpoint !== listing.seller.publicEndpoint) scopeRefused();
     const session = liveSession(gate.jobId, gate.generation);
     if (scope.expiresAt !== Math.min(session.expiresAt, delegation.payload.expiresAt)) scopeRefused();
     handle.registerSchema(SCHEMA_ID, SCHEMA);
