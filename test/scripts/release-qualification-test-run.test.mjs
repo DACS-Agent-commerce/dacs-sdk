@@ -109,7 +109,8 @@ test("the suite format admits exactly kind, runner, files, required and optional
   assertSuiteRefused(jsonBytes(suiteWith({ schema: "dacs-qualification-suite/v1" })), "unknown-key");
   assertSuiteRefused(jsonBytes(suiteWith({ environment: {} })), "unknown-key");
   assertSuiteRefused(jsonBytes(suiteWith({ required: [{ file: "test/a.test.mjs", test: "checks one", outcome: "passed" }] })), "unknown-key");
-  const { required: _required, ...withoutRequired } = BASE_SUITE;
+  const withoutRequired = suiteWith({});
+  delete withoutRequired.required;
   assertSuiteRefused(jsonBytes(withoutRequired), "missing-key");
   assertSuiteRefused(jsonBytes(suiteWith({ required: [{ file: "test/a.test.mjs" }] })), "missing-key");
   assertSuiteRefused(jsonBytes(suiteWith({ files: "test/a.test.mjs" })), "wrong-type");

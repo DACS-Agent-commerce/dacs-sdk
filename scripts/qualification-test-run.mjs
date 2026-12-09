@@ -102,10 +102,11 @@ function assertSuiteShape(suite) {
 
 function assertRequiredChecks(files, required) {
   if (required.length === 0) throw suiteInvalid("empty", "required is empty");
+  const listed = new Set(files);
   const seen = new Set();
   for (const { file, test } of required) {
     if (!isRelativePath(file)) throw suiteInvalid("path-invalid", `a required check names the path ${JSON.stringify(file)}`);
-    if (!files.includes(file)) throw suiteInvalid("required-file-unlisted", `the required file ${file} is not in files`);
+    if (!listed.has(file)) throw suiteInvalid("required-file-unlisted", `the required file ${file} is not in files`);
     if (seen.has(checkKey(file, test))) throw suiteInvalid("required-duplicated", `the check ${test} in ${file} is listed twice`);
     seen.add(checkKey(file, test));
   }
@@ -187,8 +188,10 @@ export function parseTestReport(bytes) {
 
 function assertFilesExited(suite, report) {
   const listed = new Set(suite.files);
+  const fileLines = new Map();
+  for (const { file } of report.files) fileLines.set(file, (fileLines.get(file) ?? 0) + 1);
   for (const file of suite.files) {
-    const lines = report.files.filter((line) => line.file === file).length;
+    const lines = fileLines.get(file) ?? 0;
     if (lines !== 1) throw runIncomplete("file-not-reported", `${file} has ${lines} file lines, not 1`);
   }
   const unclean = report.files.find((line) => listed.has(line.file) && (line.exitCode !== 0 || line.signal !== null));
