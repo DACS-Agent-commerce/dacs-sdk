@@ -518,6 +518,17 @@ test('packed and installed outside the checkout, the kit contains src/dacs/autho
     'the installed host read the buyer\'s enrollment, and refuses its signed request once that enrollment is withdrawn');
 });
 
+test('the installed seller entry owns delegated keys without exposing seed bytes', { timeout: INSTALLED_TEST_TIMEOUT_MS }, () => {
+  const { refused, out } = packedHostRun();
+  assert.deepEqual(refused.guardOff.start, { name: 'KitOperationGuardError', code: 'kit_operation_guard_off', entry: 'startSellerHost' }, 'with the guard off the installed entry still refuses');
+  assert.equal(out.hostError, undefined, JSON.stringify(out.hostError));
+  assert.deepEqual(out.delegated, {
+    resultKeys: ['close', 'drain', 'idle', 'listingPin', 'phase', 'publicOrigin', 'seller', 'sessions', 'timeouts', 'url'],
+    sessionKeys: ['begin', 'reports', 'state', 'sweep'],
+    claim: true, sameClaim: true, sweep: { scanned: 1, reported: 1 }, codes: ['seller_session_retirement_proof_unavailable'], keyPrinted: false,
+  });
+});
+
 test('the packed seller ships capability-authority.mjs, connection-authority.mjs, doctor-node.mjs, createNodeAuthorityReader, openDoctorNode, readSellerBalance and SELLER_TRANSPORT_AUTHORITY; its installed consumer gets the frozen node authority reader and the real held composition with TP1 publication declarations through the documented test seam, and the archive holds no seam', { timeout: INSTALLED_TEST_TIMEOUT_MS }, (t) => {
   const packed = sellerPackFiles();
   for (const file of ['src/dacs/capability-authority.mjs', 'src/devnet-demo/connection-authority.mjs', 'src/devnet-demo/doctor-node.mjs']) assert.ok(packed.includes(file), `${file} ships`);
