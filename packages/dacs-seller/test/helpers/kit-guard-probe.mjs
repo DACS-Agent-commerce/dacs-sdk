@@ -1,7 +1,6 @@
-// Child process for kit-operation-guard.test.mjs: runs one named case against
-// the real modules and prints its answer as one line of JSON. The parent
-// decides whether the guard fixture loader is present (it removes it for the
-// off-state cases).
+// Child process for kit-operation-guard.test.mjs and kit-operation-switch.test.mjs: runs one named case against
+// the real modules and prints its answer as one line of JSON. The parent starts it through runProbe
+// (kit-guard-sites.mjs), which picks the held, admitted or no guard preload.
 import fs from 'node:fs';
 import https from 'node:https';
 import tls from 'node:tls';
@@ -288,5 +287,26 @@ async function effectEntries() {
     directoryHintNetwork };
 }
 
-const CASES = { startWithHostileOptions, concurrentStarts, namedGuardInputs, guardValues, fixtureAdmits, artifactReadRecovery, effectEntries };
+// One group of kit-guard-admitted-worlds.mjs, admitted or held as the preload registered the guard: the mode is read from the
+// loaded guard module, never from an argument. `clientStates` is the client's purchase admission seen before each target. The
+// answer is serialised before the group's cleanups run, in reverse order, whether or not a target failed.
+async function admittedGroup([name]) {
+  const guard = await import('../../src/kit-operation-guard.mjs');
+  const mode = guard.kitOperationAdmitted() ? 'admitted' : 'held';
+  const clientState = await import('../../../dacs-client/src/dacs/purchase-admission-state.mjs');
+  const { purchaseActionsAdmitted } = await import('../../../dacs-client/src/public-admission.mjs');
+  const { ADMITTED_GROUPS } = await import('./kit-guard-admitted-worlds.mjs');
+  const cleanups = [], controls = {}, clientStates = new Set();
+  const after = (cleanup) => cleanups.push(cleanup);
+  // The context stands in for a node:test context in the fixtures a group copies: `after` and `mock.method` collect their cleanups here.
+  const mock = { method: (object, name, implementation) => { const original = object[name]; object[name] = implementation; after(() => { object[name] = original; }); } };
+  const context = { guard: mode, setGuard: guard.setKitOperationGuardForTest, after, mock, controls,
+    noteClient: () => clientStates.add(`${clientState.PURCHASE_ADMISSION}:${purchaseActionsAdmitted()}`) };
+  try {
+    const entries = await ADMITTED_GROUPS[name].run(context);
+    return JSON.parse(JSON.stringify({ group: name, guard: mode, clientStates: [...clientStates], controls, entries }));
+  } finally { for (const cleanup of cleanups.reverse()) await cleanup(); }
+}
+
+const CASES = { startWithHostileOptions, concurrentStarts, namedGuardInputs, guardValues, fixtureAdmits, artifactReadRecovery, effectEntries, admittedGroup };
 process.stdout.write(JSON.stringify(await CASES[caseName](caseArguments)) + '\n');
