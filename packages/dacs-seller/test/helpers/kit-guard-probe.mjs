@@ -2,6 +2,8 @@
 // the real modules and prints its answer as one line of JSON. The parent starts it through runProbe
 // (kit-guard-sites.mjs), which picks the held, admitted or no guard preload.
 import fs from 'node:fs';
+import https from 'node:https';
+import tls from 'node:tls';
 import { mkdtempSync, readdirSync, realpathSync, writeFileSync } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -132,6 +134,17 @@ async function effectEntries() {
   await attempt('startSellerHost', () => startSellerHost({}));
   const { runListingPublish } = await import('../../src/cli/listing-publish.mjs');
   await attempt('runListingPublish', () => runListingPublish({ dataDirectory: directory, stdout: { write: () => { effects.sends++; } } }));
+  const { postDirectoryHint } = await import('../../src/cli/directory-hint.mjs');
+  const directoryHintNetwork = { lookups: 0, connects: 0, requests: 0, socketWrites: 0 };
+  const request = https.request;
+  https.request = (...args) => { directoryHintNetwork.requests++; return Reflect.apply(request, https, args); };
+  const socketWrite = tls.TLSSocket.prototype.write;
+  tls.TLSSocket.prototype.write = function countedWrite(...args) { directoryHintNetwork.socketWrites++; return Reflect.apply(socketWrite, this, args); };
+  await attempt('postDirectoryHint', () => postDirectoryHint({ directoryOrigin: 'https://directory.example.invalid',
+    hint: { primaryClaim: seller.claim, displayName: 'TEST probe', listingAnchors: [`stor-${'c'.repeat(40)}`] } },
+  { resolveHost: () => { directoryHintNetwork.lookups++; return ['1.2.3.4']; }, connectTls: () => { directoryHintNetwork.connects++; throw new Error('TEST no connection'); } }));
+  https.request = request;
+  tls.TLSSocket.prototype.write = socketWrite;
   const { createSellerEnrollmentSource } = await import('../../src/cli/seller-enrollment-source.mjs');
   await attempt('createSellerEnrollmentSource', () => createSellerEnrollmentSource({ endpoint: 'https://rpc.example.invalid/', transportAuthority: 'TEST-probe',
     fetchImpl: () => { effects.sends++; }, claim: seller.claim, listingPin: { listingId: 'TEST-probe', version: 1, contentHash: 'b'.repeat(64) },
@@ -255,7 +268,8 @@ async function effectEntries() {
   await attempt('resumeRetained', () => anchors.open().resumeRetained({ logicalAddress: 'dacs4:probe', artifactKind: 'Listing', explicit: LISTING_RESUME_ACTION,
     currentAuthorization: () => { effects.sends++; return true; } }));
   readable.anchorRead = (await anchors.open().read({ logicalAddress: 'dacs4:probe', artifactKind: 'FinalityCommitmentRecord', artifact: {} }).catch((error) => ({ error: error.code ?? error.name }))).error ?? 'answered';
-  return { refused, refusedWithoutInput, signsBeforeStore, storeSignaturesAtOpen, storeSignaturesAfterWrite, readable, effects, keySignatures, walletRequests: anchors.captured.length, anchorJournalRows: anchors.journal.rows.size };
+  return { refused, refusedWithoutInput, signsBeforeStore, storeSignaturesAtOpen, storeSignaturesAfterWrite, readable, effects, keySignatures, walletRequests: anchors.captured.length, anchorJournalRows: anchors.journal.rows.size,
+    directoryHintNetwork };
 }
 
 // One group of kit-guard-admitted-worlds.mjs, admitted or held as the preload registered the guard: the mode is read from the
