@@ -134,16 +134,32 @@ export function recordBindings(identities, graphs) {
   };
 }
 
-// Refuses a result that is not a passed production result bound to all nine graphs and to `expected`.
-function admitResult({ kind, record }, expected) {
-  if (record.authority !== "production") throw refusal("result_authority_refused", `the ${kind} result is not of production authority`);
-  if (record.status !== "passed") throw refusal("result_not_passed", `the ${kind} result did not pass`);
-  if (kind === "two-process-run" && (record.scope !== "full" || record.skipped !== 0)) throw refusal("result_scope_incomplete", "the two-process run was not full or skipped a test");
-  const claimed = isPlainObject(record.bindings) ? record.bindings.graphs : undefined;
-  if (!isPlainObject(claimed) || canonicalize(claimed) !== canonicalize(expected.graphs)) {
-    throw refusal("result_graph_incomplete", `the ${kind} result does not claim exactly the nine recorded graph identities`);
-  }
-  if (canonicalize(record.bindings) !== canonicalize(expected)) throw refusal("result_binding_mismatch", `the ${kind} result is bound to other frozen identities`);
+// Each check refuses one way for a single result. They run in this order, each over every result before the next one
+// starts, so a result of fixture authority is refused on authority whatever else is wrong with another result.
+const RESULT_CHECKS = [
+  ({ kind, record }) => {
+    if (record.authority !== "production") throw refusal("result_authority_refused", `the ${kind} result is not of production authority`);
+  },
+  ({ kind, record }) => {
+    if (record.status !== "passed") throw refusal("result_not_passed", `the ${kind} result did not pass`);
+  },
+  ({ kind, record }) => {
+    if (kind === "two-process-run" && (record.scope !== "full" || record.skipped !== 0)) throw refusal("result_scope_incomplete", "the two-process run was not full or skipped a test");
+  },
+  ({ kind, record }, expected) => {
+    const claimed = isPlainObject(record.bindings) ? record.bindings.graphs : undefined;
+    if (!isPlainObject(claimed) || canonicalize(claimed) !== canonicalize(expected.graphs)) {
+      throw refusal("result_graph_incomplete", `the ${kind} result does not claim exactly the nine recorded graph identities`);
+    }
+  },
+  ({ kind, record }, expected) => {
+    if (canonicalize(record.bindings) !== canonicalize(expected)) throw refusal("result_binding_mismatch", `the ${kind} result is bound to other frozen identities`);
+  },
+];
+
+// Refuses unless every result is a passed production result bound to all nine graphs and to `expected`.
+function admitResults(results, expected) {
+  for (const check of RESULT_CHECKS) for (const result of results) check(result, expected);
 }
 
 const byRecordId = (one, other) => (one.record.id < other.record.id ? -1 : one.record.id > other.record.id ? 1 : 0);
@@ -155,7 +171,7 @@ async function admittedManifest(inputs, fs) {
   const graphs = await qualificationGraphIdentities({ provenance: identities.provenance, receiptsDirectory, evidenceDirectory }, fs);
   const expected = recordBindings(identities, graphs);
   const results = await readResultRecords(evidenceDirectory, fs);
-  for (const result of results) admitResult(result, expected);
+  admitResults(results, expected);
   const bytes = Buffer.from(canonicalize({
     schema: QUALIFICATION_MANIFEST_SCHEMA, source: identities.source, toolchain: identities.toolchain,
     packages: identities.archives.map((archive) => ({ ...archive, sbomSha256: identities.sbom[archive.name].sbomSha256 })),
