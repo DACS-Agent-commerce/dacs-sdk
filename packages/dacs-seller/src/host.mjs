@@ -202,12 +202,10 @@ function sweepDelegatedKeysAtStartup(sessions, isStopped) {
   }
 }
 
-// The delegated command rows by label: each row of `contextRows` joined with the row of `effectRows` of the same label. A gate whose
-// route has no row on this host (the signature commitment's, unless the host commits on signature) is not mounted. A member that
-// both rows of one label have is refused with a TypeError.
+// The delegated command rows by label: each row of `contextRows` joined with the row of `effectRows` of the same label, for each label
+// whose route has a row on this host (no signature commitment gate without that row). A member both rows have is a TypeError.
 function mergedCommandRows(contextRows, effectRows) {
-  const mounted = Object.keys({ ...contextRows, ...effectRows }).filter((label) => typeof (effectRows[label] ?? contextRows[label]).path === 'string');
-  return Object.fromEntries(mounted.map((label) => {
+  return Object.fromEntries(Object.keys({ ...contextRows, ...effectRows }).filter((label) => typeof (effectRows[label] ?? contextRows[label]).path === 'string').map((label) => {
     const gates = contextRows[label] ?? {}, effect = effectRows[label] ?? {};
     if (Object.keys(gates).some((member) => Object.hasOwn(effect, member))) throw new TypeError(`the delegated command row ${label} has a member twice`);
     return [label, Object.freeze({ ...gates, ...effect })];
