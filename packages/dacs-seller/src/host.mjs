@@ -201,8 +201,7 @@ function sweepDelegatedKeysAtStartup(sessions, isStopped) {
   }
 }
 
-// The delegated command rows by label: each row of `contextRows` joined with the row of `effectRows` of the same label. A member
-// that both rows of one label have is refused with a TypeError.
+// The delegated command rows by label: each `contextRows` row joined with the `effectRows` row of its label; a member both have is a TypeError.
 function mergedCommandRows(contextRows, effectRows) {
   return Object.fromEntries(Object.keys({ ...contextRows, ...effectRows }).map((label) => {
     const gates = contextRows[label] ?? {}, effect = effectRows[label] ?? {};
