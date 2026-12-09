@@ -36,8 +36,9 @@ export async function publishTestRunFile(publisher, evidenceDirectory, bytes, ex
   await publisher.ensureDirectories(evidenceDirectory);
   await publisher.ensureDirectory(directory);
   const sha256 = sha256Of(bytes);
-  const path = join(directory, `${sha256}${extension}`);
-  const { outcome } = await publisher.publishExclusive(directory, `${sha256}${extension}`, bytes);
+  const name = `${sha256}${extension}`;
+  const path = join(directory, name);
+  const { outcome } = await publisher.publishExclusive(directory, name, bytes);
   if (outcome === "different") throw new QualificationEvidenceError("evidence_write_failed", `${path} holds bytes that do not hash to its name; they are left as they are`);
   return { sha256, path, outcome };
 }
