@@ -11,9 +11,9 @@ import { nonSynchronous } from '../util/sqlite-purchase-admission.mjs';
 
 // Byte limits count UTF-8 bytes; a frame limit includes the frame's closing LF. The request content limit matches the
 // wallet's paid-write approval content limit, and the request frame limit leaves room for the envelope with any id.
-export const APPROVAL_CONTENT_MAX_BYTES = 262144;
+const APPROVAL_CONTENT_MAX_BYTES = 262144;
+const APPROVAL_ANSWER_MAX_BYTES = 4096;
 export const APPROVAL_REQUEST_MAX_BYTES = APPROVAL_CONTENT_MAX_BYTES + 64;
-export const APPROVAL_ANSWER_MAX_BYTES = 4096;
 
 const isSocket = fd => { try { return fstatSync(fd).isSocket(); } catch { return false; } };
 
@@ -26,7 +26,6 @@ export function parseFrame(line) {
 export function approvalContent(request) {
   let content;
   try { content = canonicalize(request); } catch (cause) { throw new OperationError('approval_request_invalid', 'the approval request is not JSON', undefined, { cause }); }
-  if (typeof content !== 'string') throw new OperationError('approval_request_invalid', 'the approval request is not JSON');
   if (Buffer.byteLength(content) > APPROVAL_CONTENT_MAX_BYTES) throw new OperationError('approval_request_too_large', 'the approval request is over 256 KiB');
   return content;
 }

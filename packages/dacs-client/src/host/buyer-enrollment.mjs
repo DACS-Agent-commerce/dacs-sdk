@@ -1,7 +1,7 @@
 // The buyer host's enrollment source: the verified enrollment reader over the buyer host's own node connection label.
+// The reader module loads the Node wallet's transport, so it is imported on first use and the package root stays free of it.
 import { OperationError } from '../client-errors.mjs';
 import { BUYER_HOST_TRANSPORT_AUTHORITY } from './buyer-host-inputs.mjs';
-import { openVerifiedEnrollmentReader } from './verified-enrollment-reader.mjs';
 
 /**
  * openBuyerEnrollment({endpoint, transportAuthority, claim, listingPin, trustedNode}) resolves the verified enrollment reader's frozen
@@ -14,5 +14,6 @@ export async function openBuyerEnrollment({ endpoint, transportAuthority, claim,
   if (typeof endpoint !== 'string' || !endpoint.startsWith('https://') || transportAuthority !== BUYER_HOST_TRANSPORT_AUTHORITY) {
     throw new OperationError('transport_mismatch', 'the buyer enrollment reads an https node with the buyer host label');
   }
+  const { openVerifiedEnrollmentReader } = await import('./verified-enrollment-reader.mjs');
   return openVerifiedEnrollmentReader({ endpoint, transportAuthority, claim, listingPin, trustedNode });
 }
