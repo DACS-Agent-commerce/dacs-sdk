@@ -10,7 +10,7 @@ import { basename, join } from "node:path";
 import { after, test } from "node:test";
 import { gzipSync } from "node:zlib";
 import { dependencyGraphIdentity } from "../../scripts/qualification-manifest.mjs";
-import { auditAdvisories } from "../../scripts/registry-container-disposition.mjs";
+import * as disposition from "../../scripts/registry-container-disposition.mjs";
 import { assertSevenGraphResults, auditQualifiedGraphs, evaluateReleaseGraph, readAssessmentRecords } from "../../scripts/release-dependency-audit.mjs";
 import {
   affectedTuple, auditReport, auditWorld, consumerName, everyVulnTuple, NAMES, PHASE_RELEASES, recordingNpm, reportReply, SEVEN,
@@ -660,7 +660,7 @@ test("an audited lock whose graph identity differs from the manifest's refuses b
 });
 
 test("table-driven audit reports for a one-package high finding that an assessment covers: missing, null, string and number isDirect refuse before classification; boolean isDirect is classified and false cannot hide a direct high finding", async () => {
-  assert.throws(() => auditAdvisories({ ...auditReport([VULN_HIGH]), vulnerabilities: { vuln: { ...auditReport([VULN_HIGH]).vulnerabilities.vuln, isDirect: undefined } } }),
+  assert.throws(() => disposition.auditAdvisories({ ...auditReport([VULN_HIGH]), vulnerabilities: { vuln: { ...auditReport([VULN_HIGH]).vulnerabilities.vuln, isDirect: undefined } } }),
     { message: "npm audit directness must be an explicit boolean" });
   const malformed = [["missing", (entry) => { delete entry.isDirect; }], ["null", (entry) => { entry.isDirect = null; }],
     ["the string true", (entry) => { entry.isDirect = "true"; }], ["the number 1", (entry) => { entry.isDirect = 1; }]];
@@ -742,4 +742,38 @@ test("preparation audits the available SBOM consumers, warns on an npm failure o
   const refused = prepare(broken);
   assert.equal(refused.status, 1);
   assert.match(refused.stderr, /^dependency audit refused: audit_evidence_unreadable/m);
+});
+
+// The dependency edges a graph's omission leaves out are not the consumer root's direct dependencies, even when another
+// package installs the same name as a required one.
+test("a consumer root's dev edge, and its optional edge in a graph that omits optional, are not direct; an optional edge in a graph that keeps optional is, and a name also in dependencies stays direct", () => {
+  const entries = {
+    "node_modules/lib-a": { version: "1.0.0", dependencies: { x: "^1.0.0", y: "^1.0.0" } },
+    "node_modules/x": { version: "1.0.0" },
+    "node_modules/y": { version: "1.0.0" },
+  };
+  const audit = auditOf([{ name: "x", id: ADVISORY, severity: "high", range: "<2.0.0" }, { name: "y", id: OTHER_ADVISORY, severity: "high", range: "<2.0.0" }]);
+  const decide = (owner, rootFields) => {
+    const set = releaseSet({ [owner]: { dependencies: { "lib-a": "^1.0.0" } } });
+    const graph = `sbom:${owner}`;
+    const root = { dependencies: { [owner]: `file:${basename(owner)}.tgz`, ...rootFields.dependencies }, ...rootFields.other };
+    const lock = lockOf(set, { root, releases: [owner], entries });
+    const affected = ["x", "y"].flatMap((name, index) => tuple(graph, owner, `node_modules/${name}`, "1.0.0", [ADVISORY, OTHER_ADVISORY][index]));
+    return evaluateReleaseGraph(graphInput({ set, graph, lock, audit, releases: [owner], assessments: assessed(affected) }));
+  };
+  const optionalAndDev = { dependencies: {}, other: { optionalDependencies: { x: "^1.0.0" }, devDependencies: { y: "^1.0.0" } } };
+  const omitsOptional = decide(CORE, optionalAndDev);
+  assert.deepEqual(omitsOptional.directAdvisories, []);
+  assert.equal(omitsOptional.passed, true);
+  const keepsOptional = decide(HOST, optionalAndDev);
+  assert.deepEqual(keepsOptional.directAdvisories, [{ releasePackage: HOST, id: ADVISORY }]);
+  assert.equal(keepsOptional.passed, false);
+  const alsoRequired = decide(CORE, { dependencies: { y: "^1.0.0" }, other: { devDependencies: { y: "^1.0.0" } } });
+  assert.deepEqual(alsoRequired.directAdvisories, [{ releasePackage: CORE, id: OTHER_ADVISORY }]);
+});
+
+test("the lock-root direct-version map is exported for callers that audit a project as its own root", () => {
+  const lock = { packages: { "": { dependencies: { x: "^1.0.0" } }, "node_modules/x": { version: "1.0.0" } } };
+  assert.equal(typeof disposition.directVersions, "function");
+  assert.deepEqual(disposition.directVersions(lock), new Map([["x", ["1.0.0"]]]));
 });

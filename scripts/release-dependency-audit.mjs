@@ -44,9 +44,12 @@ const ADVISORY_URL_PREFIX = "https://github.com/advisories/";
 const INTEGRITY = /^sha512-[A-Za-z0-9+/]{86}==$/;
 const HEX64 = /^[0-9a-f]{64}$/;
 // The dependency fields a package installs from, in the order npm loads them, each marked optional when npm may
-// leave its edge uninstalled. A name in several fields takes the type of the last; the root also loads its dev edges.
+// leave its edge uninstalled. A name in several fields takes the type of the last; the root also loads its dev edges,
+// before its dependencies, so a name in both dependencies and devDependencies stays required.
 const PACKAGE_EDGE_FIELDS = [["peerDependencies", false], ["dependencies", false], ["optionalDependencies", true]];
-const ROOT_EDGE_FIELDS = [...PACKAGE_EDGE_FIELDS, ["devDependencies", true]];
+const ROOT_EDGE_FIELDS = [["peerDependencies", false], ["devDependencies", true], ["dependencies", false], ["optionalDependencies", true]];
+// The edge types a graph's omission leaves out, by the field that declares them.
+const OMITTED_EDGE_TYPES = { devDependencies: "dev", optionalDependencies: "optional" };
 
 const UNEVALUATED = "advisory applicability unevaluated: ";
 const unevaluated = (reason, cause) => new Error(UNEVALUATED + reason, cause === undefined ? undefined : { cause });
@@ -129,25 +132,26 @@ function admittedManifest(release, archive, location, entry) {
   return manifest;
 }
 
-// The dependency keys `fields` (a manifest or lock entry) declares, each mapped to whether its edge is optional: by the
-// last of `edgeFields` that names it, or a peer that peerDependenciesMeta marks optional.
+// The dependency keys `fields` (a manifest or lock entry) declares, each mapped to the last of `edgeFields` that names
+// it and to whether that edge is optional: by that field, or a peer that peerDependenciesMeta marks optional.
 function declaredEdges(fields, label, edgeFields) {
   const meta = fields.peerDependenciesMeta ?? {};
   if (!isRecord(meta)) throw unevaluated(`${label} has a malformed peerDependenciesMeta`);
   const edges = new Map();
   for (const [field, optional] of edgeFields) {
     if (fields[field] !== undefined && !isRecord(fields[field])) throw unevaluated(`${label} has a malformed ${field}`);
-    for (const key of Object.keys(fields[field] ?? {})) edges.set(key, optional || (field === "peerDependencies" && meta[key]?.optional === true));
+    for (const key of Object.keys(fields[field] ?? {})) edges.set(key, { field, optional: optional || (field === "peerDependencies" && meta[key]?.optional === true) });
   }
   return edges;
 }
 
 // The installed locations of the edges `fields` declares, each resolved by its key from `location` upward as Node
 // does, past entries this graph omits. An optional edge with no installed candidate is absent; a required one, or a
-// link, refuses.
-function installedEdges(lock, location, fields, edgeFields, omit) {
+// link, refuses. With `dropOmittedTypes`, an edge whose effective type this graph omits is not an edge at all.
+function installedEdges(lock, location, fields, edgeFields, omit, dropOmittedTypes = false) {
   const locations = [];
-  for (const [key, optional] of declaredEdges(fields, location || "the lock root", edgeFields)) {
+  for (const [key, { field, optional }] of declaredEdges(fields, location || "the lock root", edgeFields)) {
+    if (dropOmittedTypes && omit.has(OMITTED_EDGE_TYPES[field])) continue;
     const [found] = directDependencyEntries(lock.packages, location, { dependencies: { [key]: "*" } }, omit,
       { skipOmitted: true, allowMissing: optional, includeLinks: true });
     if (found === undefined) continue;
@@ -212,7 +216,7 @@ function decide(input) {
   if (!isRecord(lock.packages[""])) throw unevaluated("the lock has no root package");
   const semver = npmModule("semver");
   const advisories = readAdvisories(audit, semver);
-  const rootDirect = installedEdges(lock, "", lock.packages[""], ROOT_EDGE_FIELDS, omit);
+  const rootDirect = installedEdges(lock, "", lock.packages[""], ROOT_EDGE_FIELDS, omit, true);
   const affected = new Map();
   const directAdvisories = [];
   for (const release of releases) {
