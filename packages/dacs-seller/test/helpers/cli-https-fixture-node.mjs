@@ -38,7 +38,8 @@ const CLAIM_PREFIX = 'did:demos:agent:';
 const BLOCK_ONE_HASH = sha256Hex('TEST https fixture block one');
 // Enrollment proofs are signed at block one, the block the fixture answers with BLOCK_ONE_HASH.
 const ENROLLMENT_BLOCK = Object.freeze({ height: 1, blockHash: BLOCK_ONE_HASH });
-const ENROLLMENT_REQUEST_FIELDS = ['version', 'sellerClaim', 'participantClaim', 'listingPin', 'nonce'];
+const isNonEmptyString = (value) => typeof value === 'string' && value.length > 0;
+const ENROLLMENT_REQUEST_FIELDS =['version', 'sellerClaim', 'participantClaim', 'listingPin', 'nonce'];
 const ENROLLMENT_ENTRY_FIELDS = ['claim', 'profile', 'modules', 'evidence', 'revoked'];
 // The reads a purchase node answers from its one ledger: each signer's nonce, transactions, their status and blocks after genesis.
 const PURCHASE_LEDGER_READS = new Set(['getAddressNonce', 'getTxByHash', 'getTransactionStatus', 'getBlockByNumber']);
@@ -193,7 +194,8 @@ export async function startHttpsCliFixtureNode({ directory, stateFile, genesisHa
   };
   // The signed answer to one enrollment request, after checking it is exactly a request for the held Listing.
   const signFixtureEnrollmentAnswer = (data) => {
-    if (!hasExactFields(data, ENROLLMENT_REQUEST_FIELDS) || data.version !== 1 || !/^[0-9a-f]{64}$/.test(data.nonce)) return enrollmentRefused('malformed');
+    if (!hasExactFields(data, ENROLLMENT_REQUEST_FIELDS) || data.version !== 1 || !isNonEmptyString(data.sellerClaim) || !isNonEmptyString(data.participantClaim)
+      || typeof data.nonce !== 'string' || !/^[0-9a-f]{64}$/.test(data.nonce)) return enrollmentRefused('malformed');
     const held = heldListingPin();
     if (held === null || data.sellerClaim !== held.sellerClaim || canonicalize(data.listingPin) !== canonicalize(held.listingPin)) return enrollmentRefused('not-the-held-listing');
     const { sellerClaim, participantClaim, listingPin: pin, nonce } = data;
@@ -324,6 +326,7 @@ export async function startHttpsCliFixtureNode({ directory, stateFile, genesisHa
     cutOnBroadcast(action) { cut = action; },
     seedFixtureEnrollment({ participantClaim, entries }) {
       if (heldListingPin() === null) throw new Error('TEST-enrollment-seed:held-listing');
+      if (!isNonEmptyString(participantClaim)) throw new Error('TEST-enrollment-seed:participantClaim');
       if (!Array.isArray(entries) || !entries.every((entry) => hasExactFields(entry, ENROLLMENT_ENTRY_FIELDS))) throw new Error('TEST-enrollment-seed:entries');
       enrollments.set(participantClaim, structuredClone(entries));
       return structuredClone(entries);

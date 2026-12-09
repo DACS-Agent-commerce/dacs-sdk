@@ -3,6 +3,8 @@
 // decides whether the guard fixture loader is present (it removes it for the
 // off-state cases).
 import fs from 'node:fs';
+import https from 'node:https';
+import tls from 'node:tls';
 import { mkdtempSync, readdirSync, realpathSync, writeFileSync } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -133,6 +135,17 @@ async function effectEntries() {
   await attempt('startSellerHost', () => startSellerHost({}));
   const { runListingPublish } = await import('../../src/cli/listing-publish.mjs');
   await attempt('runListingPublish', () => runListingPublish({ dataDirectory: directory, stdout: { write: () => { effects.sends++; } } }));
+  const { postDirectoryHint } = await import('../../src/cli/directory-hint.mjs');
+  const directoryHintNetwork = { lookups: 0, connects: 0, requests: 0, socketWrites: 0 };
+  const request = https.request;
+  https.request = (...args) => { directoryHintNetwork.requests++; return Reflect.apply(request, https, args); };
+  const socketWrite = tls.TLSSocket.prototype.write;
+  tls.TLSSocket.prototype.write = function countedWrite(...args) { directoryHintNetwork.socketWrites++; return Reflect.apply(socketWrite, this, args); };
+  await attempt('postDirectoryHint', () => postDirectoryHint({ directoryOrigin: 'https://directory.example.invalid',
+    hint: { primaryClaim: seller.claim, displayName: 'TEST probe', listingAnchors: [`stor-${'c'.repeat(40)}`] } },
+  { resolveHost: () => { directoryHintNetwork.lookups++; return ['1.2.3.4']; }, connectTls: () => { directoryHintNetwork.connects++; throw new Error('TEST no connection'); } }));
+  https.request = request;
+  tls.TLSSocket.prototype.write = socketWrite;
   const { createSellerEnrollmentSource } = await import('../../src/cli/seller-enrollment-source.mjs');
   await attempt('createSellerEnrollmentSource', () => createSellerEnrollmentSource({ endpoint: 'https://rpc.example.invalid/', transportAuthority: 'TEST-probe',
     fetchImpl: () => { effects.sends++; }, claim: seller.claim, listingPin: { listingId: 'TEST-probe', version: 1, contentHash: 'b'.repeat(64) },
@@ -250,13 +263,29 @@ async function effectEntries() {
   readable.readyFalseSigned = cryptoCalls.signs - keySignaturesBefore - keySignatures;
   sellerKey.close();
 
+  // Making a delegated key is not an effect and works while off; signing with it refuses before any row is read.
+  const { openDelegatedCustody } = await import('../../src/dacs/seller-delegated-keys.mjs');
+  const { createSellerTransportStore } = await import('../../src/dacs/seller-transport-auth.mjs');
+  const { buyer: probeBuyer } = await import('./protocol-fixture.mjs');
+  const { sha256Hex } = await import('@kynesyslabs/dacs');
+  const custodyStore = createSellerTransportStore({ path: join(directory, 'delegated-keys.sqlite'), delegatedKeys: true });
+  const listingPin = { listingId: 'TEST-guard-probe', version: 1, contentHash: sha256Hex('TEST guard probe') };
+  const custody = openDelegatedCustody({ store: custodyStore, lockHeld: () => true, stopped: () => false, closing: () => false, now: () => 1,
+    encryptionKey: new Uint8Array(32).fill(9), seller: seller.claim, listingPin });
+  custody.sessions.begin({ jobId: ARTIFACT_JOB, buyer: probeBuyer.claim, listingPin, expiresAt: 2 });
+  const delegatedSignaturesBefore = cryptoCalls.signs;
+  await attempt('sellerDelegatedKey.sign', () => custody.internals.signDelegatedRequest({ jobId: ARTIFACT_JOB, request: {}, generation: 0, lease: custody.hostLease }));
+  const delegatedKeySignatures = cryptoCalls.signs - delegatedSignaturesBefore;
+  custodyStore.close();
+
   const anchors = await anchorFixture();
   await attempt('publish', () => anchors.publish(anchors.open(), ARTIFACT_JOB));
   const { LISTING_RESUME_ACTION } = await import('../../src/devnet-demo/artifact-anchor.mjs');
   await attempt('resumeRetained', () => anchors.open().resumeRetained({ logicalAddress: 'dacs4:probe', artifactKind: 'Listing', explicit: LISTING_RESUME_ACTION,
     currentAuthorization: () => { effects.sends++; return true; } }));
   readable.anchorRead = (await anchors.open().read({ logicalAddress: 'dacs4:probe', artifactKind: 'FinalityCommitmentRecord', artifact: {} }).catch((error) => ({ error: error.code ?? error.name }))).error ?? 'answered';
-  return { refused, refusedWithoutInput, signsBeforeStore, storeSignaturesAtOpen, storeSignaturesAfterWrite, readable, effects, keySignatures, walletRequests: anchors.captured.length, anchorJournalRows: anchors.journal.rows.size };
+  return { refused, refusedWithoutInput, signsBeforeStore, storeSignaturesAtOpen, storeSignaturesAfterWrite, readable, effects, keySignatures, delegatedKeySignatures, walletRequests: anchors.captured.length, anchorJournalRows: anchors.journal.rows.size,
+    directoryHintNetwork };
 }
 
 const CASES = { startWithHostileOptions, concurrentStarts, namedGuardInputs, guardValues, fixtureAdmits, artifactReadRecovery, effectEntries };
