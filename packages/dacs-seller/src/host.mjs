@@ -104,6 +104,7 @@ import { sellerCapabilityStore } from './dacs/seller-delegated-capabilities.mjs'
 import { createDelegatedCommand } from './dacs/seller-delegated-command.mjs';
 import { copyDelegatedKey, openDelegatedCustody, sellerSessionStore } from './dacs/seller-delegated-keys.mjs';
 import { createDelegatedSessionRoutes } from './dacs/seller-delegated-sessions.mjs';
+import { createSellerEndpointProof } from './dacs/seller-endpoint-proof.mjs';
 import { SellerTransportError, createSellerTransportStore, pinValid, sellerStoreInternals } from './dacs/seller-transport-auth.mjs';
 import { createWireContext } from './dacs/seller-wire-requests.mjs';
 import { operatorBuyerAccessConfig } from './devnet-demo/buyer-access.mjs';
@@ -695,9 +696,12 @@ export async function startSellerHost(options) {
     // The commit answer's signed CREATE comes only from the seller's own anchor journal, never from the caller.
     const publicSignedCreates = publishSignedCreates ? publicSignedCreatesFor(artifact.anchor) : null;
     // A delegated host refuses direct Base requests and mounts the command route over its command path, which dispatches to the
-    // state and buyer-copy routes.
+    // state and buyer-copy routes. Its internal requests are signed only under its own endpoint proof: the discovery document it
+    // serves, verified against its Listing, with the same custody handle and lease the command path holds.
+    const endpointProof = custody === null ? null : createSellerEndpointProof({ wire, listing, publicEndpoint: listing.seller.publicEndpoint,
+      readDiscovery: () => discovery.serve(), handle: custody.internals, hostLease: custody.hostLease });
     const delegatedCommands = custody === null ? null : createDelegatedCommand({ handle: custody.internals, hostLease: custody.hostLease,
-      sessions: custody.sessions, sessionStore, capabilities: capabilityStore, now });
+      sessions: custody.sessions, sessionStore, capabilities: capabilityStore, listing, now, endpointProof });
     const handler = createSellerHttpHandler(agent, { wire, context, listener: { mode: listenerPolicy.mode, expectedHost: listenerPolicy.expectedHost }, commitOnSignature, publicSignedCreates, now, explicitResume, sessionRoutes,
       delegatedCommands, publicRoutes: createPublicRoutes({ readiness, discovery, listingPin: agent.listingPin }) });
     // close()'s serving window, while it is open: called each time dispatched work settles or an owed response is handed off.

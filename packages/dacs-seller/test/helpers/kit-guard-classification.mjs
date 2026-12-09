@@ -127,8 +127,10 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
   'src/dacs/seller-delegated-sessions.mjs': { effect: {}, pure: ['createDelegatedSessionRoutes'] },
   // The command mount is built inside the guarded HTTP handler, from the handler's own wire, agent and routes.
   'src/dacs/seller-delegated-commands.mjs': { effect: {}, pure: ['createDelegatedCommands'] },
-  // The command signs its internal request only through the custody handle's guarded signer; its Base route runs in the mount.
+  // Building the delegated command reads and signs nothing; it runs inside the guarded HTTP handler.
   'src/dacs/seller-delegated-command.mjs': { effect: {}, pure: ['createDelegatedCommand'] },
+  // Building the proof signs nothing; its returned signer reaches the custody handle's guarded signature.
+  'src/dacs/seller-endpoint-proof.mjs': { effect: {}, pure: ['createSellerEndpointProof'] },
   'src/dacs/seller-context-attempt.mjs': { effect: {  }, pure: ['createContextAttempt'] },
   'src/dacs/seller-context-continuation.mjs': { effect: {  }, pure: ['createAcceptedContinuation', 'createContextOutcomeRevalidation', 'createContinuationCheck'] },
   'src/dacs/seller-context-recovery.mjs': { effect: {  }, pure: ['resumeContext'] },
@@ -357,9 +359,15 @@ export const RETURNED_CLASSIFICATION = Object.freeze({
     'readIdentityPresentation', 'requireDelegatedCapability'] },
   // The command mount runs a dispatched command on the handler's own Base routes, which reach the same guarded entries as the handler.
   'src/dacs/seller-delegated-commands.mjs#createDelegatedCommands': { role: [], effect: { serve: ['effectBoundary', 'issue', 'reserveCoordinated'] }, pure: ['admitDelegatedBasePath'] },
-  // `command` signs the stored request once through the custody handle's guarded signer; each handler only runs the Base route the mount hands it.
-  'src/dacs/seller-delegated-command.mjs#createDelegatedCommand': { role: [], effect: { command: ['sellerDelegatedKey.sign'] },
-    pure: ['handlers./dacs/v1/agreements/state', 'handlers./dacs/v1/bundles/buyer-copy'] },
+  // `command` signs the internal request through the endpoint proof's guarded signer, then dispatches it to its Base route; each read
+  // handler runs its Base route once through the mount's runner, which reaches the guarded entries a direct request reaches.
+  'src/dacs/seller-delegated-command.mjs#createDelegatedCommand': { role: [],
+    effect: { command: ['sellerDelegatedKey.sign', 'effectBoundary', 'reserveCoordinated'],
+      'handlers./dacs/v1/agreements/state': ['effectBoundary', 'reserveCoordinated'], 'handlers./dacs/v1/bundles/buyer-copy': ['effectBoundary', 'reserveCoordinated'] },
+    pure: [] },
+  // `current` reads the host's discovery document, which the seller key's closed discovery role signs; `signEnvelope` signs through
+  // the custody handle's guarded signer.
+  'src/dacs/seller-endpoint-proof.mjs#createSellerEndpointProof': { role: ['current'], effect: { signEnvelope: ['sellerDelegatedKey.sign'] }, pure: [] },
   'src/dacs/closed-bootstrap-gate.mjs#createClosedBootstrapGate': { role: [], effect: {}, pure: ['()'] },
   'src/dacs/bootstrap-scope.mjs#createBootstrapScopes': { role: [], effect: {}, pure: ['current', 'enter'] },
   'src/dacs/abandoned-purchase.mjs#createAbandonedPurchaseState': { role: [], effect: {}, pure: ['()'] },
