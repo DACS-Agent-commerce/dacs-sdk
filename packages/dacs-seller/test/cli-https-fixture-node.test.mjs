@@ -19,9 +19,10 @@ import { isAbsolute, join, relative } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { startHttpsCliFixtureNode } from './helpers/cli-https-fixture-node.mjs';
 import { cliFixtureLoader, installedGuardUrl } from './helpers/cli-fixture-loader.mjs';
+import { admittedPurchaseHoldSource } from './helpers/cli-fixture-loader-hook.mjs';
 import { makeFixtureDeploymentRecord } from './helpers/fixture-deployment-record.mjs';
 import { FIXTURE_ENROLLMENT_KEY, FIXTURE_START_CEILINGS, childEnvironment, closeInReverse, configureSellerStart, installedBin, launchUnitStart, prepareInstalledSeller,
-  preparePrepublicationSeller, prepareStartWorld, rewriteSellerStartConfig, runInstalledBin, runSellerUserChild, sellerChildMode, startFromUnit } from './helpers/installed-cli-world.mjs';
+  preparePrepublicationSeller, prepareStartWorld, rewriteSellerStartConfig, runChild, runInstalledBin, runSellerUserChild, sellerChildMode, startFromUnit } from './helpers/installed-cli-world.mjs';
 import { staleSetupReason } from '../../../scripts/prepare-seller-consumer.mjs';
 
 const { canonicalize, contentHash, createPayDemSellerObserver, finalityCommitmentAddress, fixedPriceAgreementLogicalAddress, logicalToStorageProgramName,
@@ -81,6 +82,15 @@ const trustingFetch = (ca) => (url, init = {}) => new Promise((resolve, reject) 
 const post = (node, body) => trustingFetch(node.ca)(node.rpcUrl, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
 const portOf = (node) => Number(new URL(node.rpcUrl).port);
 const readNames = (reads) => reads.map((read) => (read.startsWith('GET /storage-program/') ? 'GET /storage-program/' : read));
+
+test('a child run through runChild reads the HTTPS fixture node that lives in this process', async (t) => {
+  const { node } = await fixtureNode(t, privateDirectory(t), 'child-read');
+  const read = `const status = await fetch(process.argv[1]).then((reply) => reply.status, (error) => error.cause?.code ?? error.message);
+process.stdout.write(JSON.stringify({ status }));`;
+  const child = await runChild([process.execPath, '--input-type=module', '-e', read, node.rpcUrl], { env: { PATH: process.env.PATH, NODE_EXTRA_CA_CERTS: node.caFile } });
+  const { status } = JSON.parse(child.stdout);
+  assert.deepEqual([child.status, typeof status], [0, 'number'], `${child.stdout}${child.stderr}`);
+});
 
 // A fixture node in its own private directory under `work`, closed after the test.
 async function fixtureNode(t, work, label, options = {}) {
@@ -811,6 +821,16 @@ test('`rewriteSellerStartConfig` through the seller child sets the enrollment ke
   const shared = readFileSync(configPath);
   await assert.rejects(rewrite({}), { code: 'fixture_start_config_unavailable', field: 'seller.json' });
   unchanged('non-private', shared, 0o644);
+});
+
+test('the installed purchase hold is served admitted over either shipped declaration and refused for any other text', () => {
+  const admitted = "export const PURCHASE_ADMISSION = 'testnet-tp1';";
+  for (const declaration of ["export const PURCHASE_ADMISSION = 'held';", admitted]) {
+    assert.equal(admittedPurchaseHoldSource(`// fixture\n${declaration}\n`), `// fixture\n${admitted}\n`);
+  }
+  for (const source of ['', "// fixture\nexport const PURCHASE_ADMISSION = 'on';\n", `// fixture\n${admitted}\n${admitted}\n`, `// fixture\n${admitted}\nexport const PURCHASE_ADMISSION = 'held';\n`]) {
+    assert.throws(() => admittedPurchaseHoldSource(source), /TEST-cli-fixture-loader:purchase-hold-source:declaration/);
+  }
 });
 
 test('closeInReverse runs every closer once after the test, last added first, and reports a failed close instead of losing it', async () => {

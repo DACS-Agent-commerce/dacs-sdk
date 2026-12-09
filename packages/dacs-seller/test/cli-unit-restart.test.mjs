@@ -174,6 +174,8 @@ const PURCHASE_JOB_ID = '01J8N4YV7YVYQ4DB7M8T000001';
 const DELIVERED = ['delivered', 'delivery-ready'];
 // The writes the seller's policy holds for the operator in one purchase, sorted: its Vet record of each party, then its commitment.
 const HELD_WRITES = ['CompositeVerificationRecord', 'CompositeVerificationRecord', 'FinalityCommitmentRecord'];
+// The name, in the start directory, of the loader seller clock file every seller child of a purchase world runs on.
+const SELLER_CLOCK_FILE = 'seller-clock';
 
 // The artifact kind of the storage CREATE a write record's transaction text carries.
 const writtenKind = (write) => JSON.parse(write.signedTransaction).content.data[1].metadata.artifactKind;
@@ -181,13 +183,13 @@ const writtenKind = (write) => JSON.parse(write.signedTransaction).content.data[
 /**
  * A seller started from the packed unit's start line on a fresh fixture world with both parties' enrollments seeded, and the buyer
  * in its own child, reaching only the node and the seller's listener: it read the held Listing back from the node, refused the
- * served discovery document with its signature changed, and verified the document as served. With `sellerClockFile` (a name in
- * the start directory), every seller child runs on that loader seller clock. Resolves `{ node, dataDirectory, sellerClaim, loader,
- * launch, seller, buyerChild, operator, modesBefore, qualificationUrl }`: `launch()` readies seller.json and starts the unit's line
- * again, `modesBefore` is the data directory's files before the first start, and `qualificationUrl` is the qualification module
- * every start child is served pinned to the fixture record (checked here: the record's files, endpoint and substitutions).
+ * served discovery document with its signature changed, and verified the document as served. Every seller child runs on the loader
+ * seller clock (SELLER_CLOCK_FILE in the start directory), so a test can move it forward. Resolves `{ node, dataDirectory, sellerClaim, loader, launch, seller, buyerChild, operator, modesBefore,
+ * qualificationUrl }`: `launch()` readies seller.json and starts the unit's line again, `modesBefore` is the data directory's
+ * files before the first start, and `qualificationUrl` is the qualification module every start child is served pinned to the
+ * fixture record (checked here: the record's files, endpoint and substitutions).
  */
-async function startPurchaseWorld(t, { sellerClockFile } = {}) {
+async function startPurchaseWorld(t) {
   const app = preparedConsumer(), work = privateDirectory(t), defer = closeInReverse(t);
   const { node, world, listenerPort, fixtureRecord } = await prepareStartWorld({ app, directory: join(work, 'world'), defer, publicOrigin: PUBLIC_ORIGIN });
   const qualificationUrl = checkFixtureRecord({ app, fixtureRecord, node });
@@ -198,8 +200,7 @@ async function startPurchaseWorld(t, { sellerClockFile } = {}) {
   // The seller starts from the packed unit's start line.
   const startWork = join(work, 'world', 'start');
   mkdirSync(startWork, { mode: PRIVATE_DIRECTORY_MODE });
-  const loader = cliFixtureLoader({ app, work: startWork, allowedPorts: [nodePort], nodeCa: node.caFile, fixtureRecord,
-    ...(sellerClockFile === undefined ? {} : { sellerClockFile: join(startWork, sellerClockFile) }) });
+  const loader = cliFixtureLoader({ app, work: startWork, allowedPorts: [nodePort], nodeCa: node.caFile, fixtureRecord, sellerClockFile: join(startWork, SELLER_CLOCK_FILE) });
   const launch = async () => {
     await rewriteBeforeStart({ dataDirectory, loader });
     const started = await launchUnitStart({ app, work: startWork, dataDirectory, loader });
@@ -261,6 +262,8 @@ async function purchase({ node, buyerChild, operator, sellerClaim }, payStep) {
 
 test('the installed seller started from the unit\'s start line completes one paid purchase for a buyer that verified its served discovery, and refuses a tampered discovery signature and the three signing mutants', { timeout: INSTALLED_TEST_TIMEOUT_MS }, async (t) => {
   const world = await startPurchaseWorld(t), { node, seller, buyerChild, loader, qualificationUrl } = world;
+  // The seller runs on the loader seller clock, still at offset 0.
+  assert.equal(readFileSync(join(world.operator.work, SELLER_CLOCK_FILE), 'utf8'), '0');
   const paid = await purchase(world, ({ commitment }) => buyerChild.call('pay', { jobId: PURCHASE_JOB_ID, commitment }));
 
   // The payment is evidenced by the seller's SettlementEvidence CREATE, sent once, and the report is delivered.
@@ -279,14 +282,13 @@ test('the installed seller started from the unit\'s start line completes one pai
 // The seller's wire journal lease (host.mjs): a dead holder's payment stays pending this long on the seller's clock.
 const WIRE_LEASE_MS = 300_000;
 const PAST_LEASE_MS = WIRE_LEASE_MS + 1;
-const SELLER_CLOCK_FILE = 'seller-clock';
 // A payment answer the seller could only read back, with its evidence held: not a recovered payment.
 const HELD_READBACK_ONLY = 'held-readback-only';
 
 // The unit's start line relaunched after the seller was killed at its payment evidence broadcast refuses the replayed and a new
 // payment request during the dead holder's lease, then answers the payment from the kept signed CREATE with no second broadcast.
 test('shipped_unit_execstart_relaunch_preserves_recovery_state', { timeout: INSTALLED_TEST_TIMEOUT_MS }, async (t) => {
-  const world = await startPurchaseWorld(t, { sellerClockFile: SELLER_CLOCK_FILE });
+  const world = await startPurchaseWorld(t);
   const { node, dataDirectory, sellerClaim, loader, launch, seller: holder, buyerChild, operator, modesBefore, qualificationUrl } = world;
   const clockOffset = () => readFileSync(join(operator.work, SELLER_CLOCK_FILE), 'utf8');
   assert.equal(clockOffset(), '0');

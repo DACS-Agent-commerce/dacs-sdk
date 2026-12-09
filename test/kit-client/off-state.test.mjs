@@ -135,9 +135,17 @@ test('preload drift fails closed and child processes retain real public admissio
   const admittedIn = (env) => JSON.parse(spawnNode(['test/kit-client/admission-probe.mjs'], env).stdout).admitted;
   assert.equal(admittedIn({ NODE_OPTIONS: LOADER_OPTION }), true, 'a child with the preload runs the real wrapper admitted');
   assert.equal(admittedIn({ NODE_OPTIONS: '' }), false, 'a child without the preload stays held: the shipped source is unchanged');
-  const held = readFileSync(CLIENT_ADMISSION_STATE, 'utf8');
-  assert.equal(admitPurchases(held, 'checkout').includes(ADMITTED_DECLARATION), true);
-  for (const drifted of [held.replace(HELD_DECLARATION, "export const PURCHASE_ADMISSION = 'held' ;"), '', held + held.slice(held.indexOf(HELD_DECLARATION))]) {
-    assert.throws(() => admitPurchases(drifted, 'drifted'), /cannot find the one hold declaration in drifted/);
+  assert.equal(admitPurchases(readFileSync(CLIENT_ADMISSION_STATE, 'utf8'), 'checkout').includes(ADMITTED_DECLARATION), true, 'the checkout is served admitted');
+});
+
+// The inputs are literal text, so this test holds whichever declaration the checkout ships.
+const stateWith = (declaration) => `// admission state fixture\n${declaration}\nexport const OTHER = 1;\n`;
+test('the harness loader serves the admitted declaration over either shipped declaration and refuses any other text', () => {
+  for (const declaration of [HELD_DECLARATION, ADMITTED_DECLARATION]) {
+    assert.equal(admitPurchases(stateWith(declaration), 'fixture'), stateWith(ADMITTED_DECLARATION), `${declaration} is served admitted`);
   }
+  const malformed = [stateWith("export const PURCHASE_ADMISSION = 'held' ;"), stateWith("export const PURCHASE_ADMISSION = 'on';"), stateWith(''), '',
+    `${stateWith(HELD_DECLARATION)}${HELD_DECLARATION}\n`, `${stateWith(ADMITTED_DECLARATION)}${HELD_DECLARATION}\n`,
+    `${stateWith(HELD_DECLARATION)}${ADMITTED_DECLARATION}\n`, `${stateWith(ADMITTED_DECLARATION)}${ADMITTED_DECLARATION}\n`];
+  for (const source of malformed) assert.throws(() => admitPurchases(source, 'drifted'), /cannot find the one hold declaration in drifted/);
 });

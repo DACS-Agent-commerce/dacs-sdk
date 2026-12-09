@@ -6,16 +6,17 @@
 // is removed after its run, and the checkout's own src/ and bin/ are unchanged afterwards.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { PACKAGE_PARTS, PACKAGE_UNDER_TEST_ENV, UNDER_TEST_EVIDENCE } from './helpers/package-under-test.mjs';
+import { heldNodeOptions } from './helpers/kit-guard-fixture-register.mjs';
 
 const PACKAGE_DIRECTORY = fileURLToPath(new URL('..', import.meta.url));
 const REPOSITORY_ROOT = fileURLToPath(new URL('../../..', import.meta.url));
-const PRELOAD = new URL('./helpers/package-under-test.mjs', import.meta.url).href;
+const PRELOADS = ['package-under-test.mjs', 'package-under-test-guard.mjs'].map((file) => `--import=${new URL(`./helpers/${file}`, import.meta.url).href}`);
 // A child run's bound: above the longest mapped test's own timeout (900 s), so that test reports its own failure first.
 const CHILD_BOUND_MS = 1_000_000;
 const BIN = '/bin/dacs-seller.mjs';
@@ -96,7 +97,7 @@ const escapeRegExp = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 function runMapped(copy, mapped) {
   const args = ['--experimental-vm-modules', '--test', '--test-concurrency=1', '--test-reporter=tap', `--test-name-pattern=^${escapeRegExp(mapped.title)}$`,
     join(PACKAGE_DIRECTORY, 'test', mapped.file)];
-  const env = { ...process.env, [PACKAGE_UNDER_TEST_ENV]: copy, NODE_OPTIONS: [process.env.NODE_OPTIONS, `--import=${PRELOAD}`].filter(Boolean).join(' ') };
+  const env = { ...process.env, [PACKAGE_UNDER_TEST_ENV]: copy, NODE_OPTIONS: [process.env.NODE_OPTIONS, ...PRELOADS].filter(Boolean).join(' ') };
   // Without the parent runner's context, the child runs its file as a test run of its own.
   delete env.NODE_TEST_CONTEXT;
   const child = spawn(process.execPath, args, { cwd: REPOSITORY_ROOT, env, stdio: ['ignore', 'pipe', 'pipe'] });
@@ -164,3 +165,18 @@ async function assertMutantsCaught(t, mutants) {
 test('seller write mutants are caught for the switch and every required SDK verifier', (t) => assertMutantsCaught(t, WRITE_MUTANTS));
 
 test('exact seller decision bytes and hash mutants are caught', (t) => assertMutantsCaught(t, DECISION_MUTANTS));
+
+test('a held child under a package copy keeps the copy and serves its guard off, with every admitted preload left out', (t) => {
+  const copy = packageCopy(null), runnerOptions = process.env.NODE_OPTIONS;
+  t.after(() => {
+    rmSync(copy, { recursive: true, force: true });
+    if (runnerOptions === undefined) delete process.env.NODE_OPTIONS; else process.env.NODE_OPTIONS = runnerOptions;
+  });
+  process.env.NODE_OPTIONS = [runnerOptions, ...PRELOADS].filter(Boolean).join(' ');
+  const guardUrl = pathToFileURL(join(copy, 'src', 'kit-operation-guard.mjs')).href;
+  const child = spawnSync(process.execPath, ['--input-type=module', '-e', `const guard = await import(${JSON.stringify(guardUrl)}); process.stdout.write(JSON.stringify({ guard: guard.KIT_OPERATION_GUARD }));`],
+    { cwd: REPOSITORY_ROOT, encoding: 'utf8', env: { ...process.env, [PACKAGE_UNDER_TEST_ENV]: copy, NODE_OPTIONS: heldNodeOptions([guardUrl]) } });
+  assert.equal(child.status, 0, child.stderr);
+  assert.deepEqual(JSON.parse(child.stdout), { guard: 'off' });
+  assert.ok(evidenceOf(copy).some((entry) => 'entry' in entry), 'the copy\'s preload ran in the held child');
+});
