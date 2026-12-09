@@ -24,7 +24,7 @@ const CLIENT_METHODS = ['propose', 'agreementState', 'commit', 'commitOnSignatur
 // The Vet provider's and the kit client's methods, the three TP-1 token constructors and the listing publish command, pinned the same way.
 const CAPABILITY_AND_COMMAND_GUARD_ENTRIES = ['agreementContextProvider.resolveBuyer', 'agreementContextProvider.recoverBuyer', 'agreementContextProvider.resolveSeller',
   ...CLIENT_METHODS.map((method) => `sellerAgentClient.${method}`), 'createDemDeliveryContext', 'createNativeDemDeliveryCapability', 'createDevnetDemoDeliveryCapability',
-  'runListingPublish'];
+  'runListingPublish', 'postDirectoryHint'];
 const PAYMENT_EFFECTS = ['approveAhead', 'signCreate', 'approveSendAhead', 'broadcast'];
 const PAYMENT_OWNERS = ['paymentEvidence', 'paymentEvidenceAdapter'];
 // The payment-evidence pass's and the wallet adapter's effect members and the issued wallet's own approveAhead, pinned the same way.
@@ -34,7 +34,8 @@ const START_ENTRIES = ['createSellerCapabilityFactory', 'createSellerEnrollmentS
 const START_AND_RESUME_GUARD_ENTRIES = [...START_ENTRIES, 'resumeRetained', 'resumeDevnetDemoListingPublication'];
 const RECORDED_APPROVAL_ENTRIES = ['approveRecorded', 'releaseRecordedUnsent'];
 // The Vet provider's resume of a withheld Vet, the withheld-broadcast reopen and the issued wallet's recorded approval, pinned the same way.
-const WITHHELD_AND_RECORDED_GUARD_ENTRIES = ['agreementContextProvider.resumeWithheldVet', 'withheldReopen.register', 'withheldReopen.reopen', ...RECORDED_APPROVAL_ENTRIES];
+const WITHHELD_AND_RECORDED_GUARD_ENTRIES = ['agreementContextProvider.resumeWithheldVet', 'withheldReopen.register', 'withheldReopen.registerListingSignedHeld', 'withheldReopen.reopen',
+  ...RECORDED_APPROVAL_ENTRIES];
 // The entries the off-state probe cannot reach, in order: the capability-only and token entries, then the Vet provider's, the kit
 // client's and the wallet adapter's, then the Vet resume, the withheld-reopen members and the issued wallet's own approveAhead,
 // approveRecorded and releaseRecordedUnsent.
@@ -110,6 +111,7 @@ const ADMITTED = {
   createNativeDemDeliveryCapability: { outcome: { labelled: true }, signs: 0, sends: 0 },
   createDevnetDemoDeliveryCapability: { outcome: { labelled: true, submits: true }, signs: 0, sends: 0 },
   runListingPublish: { outcome: { reported: true, origin: 'adopted', listingVersion: 1 }, signs: 0, sends: 1 },
+  postDirectoryHint: { outcome: { outcome: 'registered', status: 200 }, signs: 0, sends: 1 },
   ...Object.fromEntries(PAYMENT_OWNERS.flatMap((owner) => PAYMENT_EFFECTS.map((member) => [`${owner}.${member}`, PAYMENT_ADMITTED[member]]))),
   approveAhead: PAYMENT_ADMITTED.approveAhead,
   createSellerCapabilityFactory: { outcome: { phase: 'running', members: FACTORY_MEMBERS }, signs: 0, sends: 0 },
@@ -120,6 +122,7 @@ const ADMITTED = {
   resumeDevnetDemoListingPublication: { outcome: { stored: true, retainedTx: true, retainedSent: true }, signs: 0, sends: 1 },
   'agreementContextProvider.resumeWithheldVet': { outcome: { status: 'present', retainedSent: true }, signs: 0, sends: 1 },
   'withheldReopen.register': { outcome: { frozenCapability: true, eligibility: 'never-transmitted' }, signs: 0, sends: 0 },
+  'withheldReopen.registerListingSignedHeld': { outcome: { frozenCapability: true, eligibility: 'never-transmitted' }, signs: 0, sends: 0 },
   'withheldReopen.reopen': { outcome: { disposition: 'included', retainedSent: true }, signs: 0, sends: 1 },
   // On a withheld commitment CREATE whose attempt left an open unsent sign line in the policy ledger: a new approval of the recorded
   // request ends that line and opens one new line for the exact request, and the release alone ends the one open line.
