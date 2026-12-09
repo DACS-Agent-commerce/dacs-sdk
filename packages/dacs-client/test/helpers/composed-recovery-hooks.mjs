@@ -10,6 +10,7 @@ const STATE = "globalThis[Symbol.for('TEST-composed-recovery')]";
 const CONTINUATION = '/src/dacs/retained-seller-continuation.mjs';
 const RIG = '/test/helpers/seller-https-rig.mjs';
 const HOST = '/dacs-seller/src/host.mjs';
+const CONTINUATION_IMPORTS = [['retainedPurchaseContinuation', '@kynesyslabs/dacs/wire'], ['readBackDemDeliveryContext', './dem-delivery-context-consumer.mjs']];
 const SELLER_HTTP = '/dacs-seller/src/dacs/seller-http.mjs';
 const COORDINATOR_CALL = 'createReservationCoordinator({ accounting: store.reservationAccounting';
 const STATE_HANDLER = "'/dacs/v1/agreements/state': async (agent, { transportIdentity }) => {";
@@ -72,8 +73,15 @@ function replaceOnce(source, text, replacement, where) {
 export async function load(url, context, nextLoad) {
   const loaded = await nextLoad(url, context);
   const path = url.split('?')[0];
-  if (!path.endsWith(HOST) && !path.endsWith(SELLER_HTTP)) return loaded;
+  if (!path.endsWith(HOST) && !path.endsWith(SELLER_HTTP) && !path.endsWith(CONTINUATION)) return loaded;
   let source = typeof loaded.source === 'string' ? loaded.source : new TextDecoder().decode(loaded.source);
+  if (path.endsWith(CONTINUATION)) {
+    // The resolve hook serves these two imports; without them it would serve nothing and the stand-ins would never run.
+    for (const [name, from] of CONTINUATION_IMPORTS) {
+      if (!new RegExp(`import\\s*\\{[^}]*\\b${name}\\b[^}]*\\}\\s*from\\s*'${from}'`).test(source)) throw new Error(`TEST the continuation module no longer imports ${name} from ${from}`);
+    }
+    return loaded;
+  }
   if (path.endsWith(HOST)) {
     source = replaceOnce(source, COORDINATOR_CALL, `(${STATE}?.wrapCoordinator ?? ((factory) => factory))(createReservationCoordinator)({ accounting: store.reservationAccounting`, 'the seller host');
   } else {

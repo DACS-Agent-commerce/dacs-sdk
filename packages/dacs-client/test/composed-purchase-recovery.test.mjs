@@ -3,6 +3,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { FIXTURE_ENDPOINT, JOB2, PATHS, TEST_CONNECTION, allotmentUnits, composedWorld, deliveryEvidenceAddress, kitEndpointProof, walletSign } from './helpers/composed-recovery-world.mjs';
+import { load } from './helpers/composed-recovery-hooks.mjs';
 import { canonicalize, createFixedPriceAgreementSignatureContribution, paymentEvidenceAddress, sha256Hex } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_HEADER, signSellerSessionDelegation, signWireRequest } from '@kynesyslabs/dacs/wire';
 
@@ -151,6 +152,17 @@ async function purchaseAtTheLimit(world, { beforePlan = () => {} } = {}) {
   return a;
 }
 
+test('the continuation module is refused at load when it stops importing the wire or DEM delivery context name a stand-in serves', async () => {
+  const url = 'file:///packages/dacs-client/src/dacs/retained-seller-continuation.mjs';
+  const wire = "import { retainedPurchaseContinuation } from '@kynesyslabs/dacs/wire';";
+  const context = "import { DEM_DELIVERY_CONTEXT_SOURCE, readBackDemDeliveryContext } from './dem-delivery-context-consumer.mjs';";
+  const served = (source) => load(url, {}, async () => ({ format: 'module', source }));
+  await assert.rejects(served(wire), /no longer imports readBackDemDeliveryContext/);
+  await assert.rejects(served(context), /no longer imports retainedPurchaseContinuation/);
+  await assert.rejects(served(`${wire}\nimport { readBackDemDeliveryContext } from './elsewhere.mjs';`), /no longer imports readBackDemDeliveryContext/);
+  assert.equal((await served(`${wire}\n${context}`)).source, `${wire}\n${context}`);
+});
+
 for (const commitOnSignature of MODES) {
   test(`an undisturbed purchase through the composed client and seller kit reaches verified delivery in both commitment modes (${modeName(commitOnSignature)})`, { timeout: TEST_TIMEOUT_MS }, async (t) => {
     const world = await composedWorld(t, { commitOnSignature });
@@ -165,7 +177,10 @@ for (const commitOnSignature of MODES) {
     assert.equal(world.chain.creates({ writer: world.seller, artifactKind: 'FinalityCommitmentRecord' }).length, 1, 'one commitment CREATE by the seller');
     assert.equal(world.chain.transfers(world.buyer.address, world.payee).length, 1, 'one native transfer to the payee');
     assert.equal(world.chain.creates({ writer: world.seller, artifactKind: 'Deliverable' }).length, 1, 'the seller wrote the Deliverable');
-    assert.deepEqual(world.kinds, [], 'a ready seller needs no continuation capability');
+    // A request under a ready proof carries the capability its records grant: here only next-stage ones, never a retry.
+    const nextStagePaths = [PATHS.proposals, ...(commitOnSignature ? [PATHS.commitmentSignature] : []), PATHS.commitments];
+    assert.deepEqual(world.kinds.map(({ kind, path }) => ({ kind, path })), nextStagePaths.map((path) => ({ kind: 'next-stage', path })),
+      'an undisturbed purchase grants a next-stage capability to each later route only, and no retry capability');
   });
 
   test(`a capacity-boundary purchase with lost answers and route restarts completes through verified delivery in both commitment modes (${modeName(commitOnSignature)})`, { timeout: TEST_TIMEOUT_MS }, async (t) => {
