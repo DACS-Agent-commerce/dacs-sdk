@@ -48,7 +48,7 @@ const refusal = (code, cause) => (error) => {
 const planStepRead = (sendContextBody, config = agreementContextConfig(resolver())) => resolveAgreementContext(config, { operation, listing: null, buyerBundle,
   generatedAt: GENERATED_AT, ...(sendContextBody ? { sendContextBody } : {}) });
 
-test('a present answer comes back with the full request scope and the seller\'s input unchanged', async () => {
+test("a present answer comes back with the full request scope and the seller's input unchanged", async () => {
   const answer = present(), seller = answering(answer);
   const result = await resolveOver(seller);
   assert.deepEqual(result, { disposition: 'present', value: { input: answer.value.input, scope } });
@@ -182,7 +182,7 @@ test('the resolver value is exactly authority and resolve, frozen, and construct
     { name: 'TypeError', message: 'agreement context resolver option is not accepted: sellerEndpoint' });
 });
 
-test('the plan step\'s provider read ends held, not present, when the resolver refuses', async () => {
+test("the plan step's provider read ends held, not present, when the resolver refuses", async () => {
   const bodies = [];
   const answers = {
     unauthenticated: () => { throw new SellerUnavailableError('TEST unsigned', 'response-auth'); },
@@ -199,7 +199,7 @@ test('the plan step\'s provider read ends held, not present, when the resolver r
   for (const body of bodies) assert.deepEqual(body, { scope: contextWireScope(scope), buyerIdentityBundle: buyerBundle });
 });
 
-test('the plan step\'s provider read rethrows a route refusal and holds only the resolver\'s own refusals', async () => {
+test("the plan step's provider read rethrows a route refusal and holds only the resolver's own refusals", async () => {
   const routeRefusals = [new OperationError('session_gone_reapprove', 'TEST approve again'), new OperationError('writes_stopped', 'TEST stopped'), new StaleProtocolCheck(operation)];
   for (const error of routeRefusals) await assert.rejects(planStepRead(async () => { throw error; }), (thrown) => thrown === error, error.code);
   const held = [[new SellerUnavailableError('TEST no answer in time', 'timeout'), 'agreement_context_late'], [new TypeError('TEST a plain failure'), 'agreement_context_unavailable']];

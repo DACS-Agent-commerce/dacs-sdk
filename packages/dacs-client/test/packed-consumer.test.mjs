@@ -131,7 +131,7 @@ test('a binding made through the consumer\'s own @kynesyslabs/dacs/wire import i
   run(process.execPath, ['identity.mjs'], app);
 });
 
-test('the packed client root exports createAgreementContextResolver and its value is accepted as the protocol\'s Agreement context', t => {
+test("the packed client root exports createAgreementContextResolver and its value is accepted as the protocol's Agreement context", t => {
   const { app, run } = installPackedPair(t);
   writeFileSync(join(app, 'agreement-context.mjs'), `
     import assert from 'node:assert/strict';

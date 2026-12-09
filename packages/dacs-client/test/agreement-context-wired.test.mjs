@@ -104,7 +104,7 @@ function assertNothingPlanned(purchase, label) {
   assert.equal(purchase.get().status, 'agreement_pending', `${label}: the purchase is still pending`);
 }
 
-test('the installed resolver asks the seller\'s context route over the signed wire and the plan step saves the plan from its authenticated answer', async (t) => {
+test("the installed resolver asks the seller's context route over the signed wire and the plan step saves the plan from its authenticated answer", async (t) => {
   const world = await resolverWorld(t);
   const flow = await world.start();
   const signs = world.signs.length;
@@ -290,7 +290,7 @@ test('the public protocol reports either configured Agreement context without I/
   }
 });
 
-test('an operator-written Agreement context provider is called with the request alone and cannot send on the seller\'s context route', async (t) => {
+test("an operator-written Agreement context provider is called with the request alone and cannot send on the seller's context route", async (t) => {
   const calls = [];
   const provider = { authority: 'operator:test-provider', resolve(...args) { calls.push(args.length); return { disposition: 'absent', reason: 'TEST no context' }; } };
   const world = await resolverWorld(t, { agreementContext: provider });

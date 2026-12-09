@@ -119,7 +119,7 @@ test('session_gone_reapprove from a plan step\'s DEM context route after a resta
   assert.deepEqual(p.ops.history(p.op.id).slice(before).map((event) => event.type).filter((type) => SESSION_EVENTS.includes(type)), []);
 });
 
-test('session_gone_reapprove from a plan step\'s Agreement context route after a restart is rethrown unchanged and records no note, attempt or seller request', async (t) => {
+test("session_gone_reapprove from a plan step's Agreement context route after a restart is rethrown unchanged and records no note, attempt or seller request", async (t) => {
   const { createAgreementContextResolver, AGREEMENT_CONTEXT_SOURCE } = await import('../src/index.mjs');
   const w = await sellerWorld(t), session = { keys: createSellerSessionKeys() };
   const p = await purchase(t, w, { seller: challengeSeller(w), sessionSignerFor: (operation) => session.keys.signerFor(operation),
