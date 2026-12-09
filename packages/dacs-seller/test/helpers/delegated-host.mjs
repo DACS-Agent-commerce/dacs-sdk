@@ -58,11 +58,14 @@ const readyOf = (bytes) => JSON.parse(Buffer.from(bytes).toString('utf8')).paylo
  *   agent method of `BASE_METHODS`), `buyerTransfers` (the buyer's transfers the node holds), `evidenceSignatures` (the native world's)
  *   and `journalRows` (wire-journal attempts);
  * - `failNextStart()`: the next host start starts the host, closes it and throws; returns `{ host }`, a promise of that closed host;
+ * - `holdAfterCompletion()`: the next command that resolves waits after its command path returned (its row completed) and before the
+ *   route writes its answer; returns `{ reached, release(error?) }`: `reached` settles once it waits, `release()` lets the answer go
+ *   out, and `release(error)` makes the command throw `error`, so the route answers an unsigned refusal instead;
  * - `native`: the native payment world.
  * A session of another world is refused with a `TEST` error.
  */
 export async function paidDelegatedHostWorld(t, { publishSignedCreates = true, listingNotAfterMs, maxReservationUnits, storeAgreement = true } = {}) {
-  let native = null, failing = null, binding = null, sessionCount = 0;
+  let native = null, failing = null, pausing = null, binding = null, sessionCount = 0;
   const counts = { proofReads: 0, discoveryReady: null, delegatedSignatures: 0, responseSignatures: 0, contextChallenges: 0,
     baseCalls: Object.fromEntries(BASE_METHODS.map((name) => [name, 0])),
     get buyerTransfers() { return native.node.retain().transactions.filter(([, { content }]) => content.type === 'native' && content.from === native.buyerKey.address).length; },
@@ -74,8 +77,17 @@ export async function paidDelegatedHostWorld(t, { publishSignedCreates = true, l
       handle: { ...options.handle, signDelegatedRequest: (input) => { const signed = options.handle.signDelegatedRequest(input); counts.delegatedSignatures++; return signed; } } }),
     delegatedCommand: (create, options) => {
       const made = create(options);
-      return { handlers: made.handlers, command: (ctx) => made.command({ ...ctx,
-        signCommandAnswer: async (input) => { const header = await ctx.signCommandAnswer(input); counts.responseSignatures++; return header; } }) };
+      return { handlers: made.handlers, command: async (ctx) => {
+        const answer = await made.command({ ...ctx,
+          signCommandAnswer: async (input) => { const header = await ctx.signCommandAnswer(input); counts.responseSignatures++; return header; } });
+        if (pausing === null) return answer;
+        const held = pausing;
+        pausing = null;
+        held.reach();
+        const error = await held.released;
+        if (error !== undefined) throw error;
+        return answer;
+      } };
     },
     handlerOptions: (agent, options) => {
       for (const name of BASE_METHODS) {
@@ -226,6 +238,12 @@ export async function paidDelegatedHostWorld(t, { publishSignedCreates = true, l
     failing = { resolve };
     return { host };
   };
+  const holdAfterCompletion = () => {
+    let reach, release;
+    const reached = new Promise((resolve) => { reach = resolve; });
+    pausing = { reach, released: new Promise((resolve) => { release = resolve; }) };
+    return { reached, release: (error) => release(error) };
+  };
   return { restart: () => native.restart(), session, payload, paymentTransfer, command, verifyPeer, lookupWith: native.lookupWith, createsAt: native.createsAt, counts,
-    advance: native.advance, native, failNextStart };
+    advance: native.advance, native, failNextStart, holdAfterCompletion };
 }
