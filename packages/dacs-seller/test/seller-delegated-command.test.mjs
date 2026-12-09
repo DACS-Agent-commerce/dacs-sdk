@@ -403,14 +403,15 @@ test('a command built from the largest accepted values passes both header bounds
   const db = new Database(':memory:');
   t.after(() => db.close());
   const jobId = jobOf(1), pin = { listingId: 'L'.repeat(128), version: Number.MAX_SAFE_INTEGER, contentHash: 'f'.repeat(64) };
-  const gate = { jobId, generation: 1, scope: { buyer: buyer.claim, seller: sellerKey.claim, listingPin: pin, contextScopeHash: 'e'.repeat(64), agreementHash: null, allowedRoutes: [STATE_PATH] } };
+  const gate = { jobId, generation: 1, scope: { buyer: buyer.claim, seller: sellerKey.claim, listingPin: pin, contextScopeHash: 'e'.repeat(64), agreementHash: null, allowedRoutes: [STATE_PATH], endpoint: 'https://seller.example' } };
   const session = { status: 'live', generation: 1, expiresAt: 4_000_000_000_000 };
   const handle = { transaction: (fn) => fn({ db, assertLease() {}, readSession: () => session }), registerSchema: (_id, ddl) => db.exec(ddl),
     signDelegatedRequest: () => assert.fail('TEST the command is not signed while the job has no Agreement') };
   const { command } = createDelegatedCommand({ handle, hostLease: { assertCurrent() {} }, sessions: { state: () => session }, sessionStore: { delegatedDigest: (bytes) => sha256Hex(bytes) },
-    capabilities: { requireDelegatedCapability: () => gate }, now: () => 1_000 });
+    capabilities: { requireDelegatedCapability: () => gate }, listing: { seller: { publicEndpoint: 'https://seller.example' } }, now: () => 1_000,
+    endpointProof: { current: async () => ({}), signEnvelope: () => assert.fail('TEST the command is not signed while the job has no Agreement') } });
   const delegation = (signature) => ({ payload: { version: '1', kind: 'seller-session-delegation', buyer: buyer.claim, seller: sellerKey.claim, sessionPublicKey: 'a'.repeat(64), listingPin: pin, jobId,
-    expiresAt: 3_000_000_000_000 }, signature });
+    notBefore: 0, expiresAt: 3_000_000_000_000, profile: { ...FIXTURE_PROFILE } }, signature });
   const commandOver = (requestId, signature) => {
     const unhashed = { capability: 'C'.repeat(43), requestId, scope: { buyer: buyer.claim, seller: sellerKey.claim, jobId, listingPin: pin, contextScopeHash: 'e'.repeat(64), agreementHash: null,
       route: STATE_PATH, expiresAt: 3_000_000_000_000 }, delegation: delegation(signature), body: { route: STATE_PATH, jobId, payload: { transportIdentity: { jobId } } } };

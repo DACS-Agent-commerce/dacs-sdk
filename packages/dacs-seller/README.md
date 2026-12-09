@@ -2038,7 +2038,12 @@ read; discovery, `/health`, `/ready` and `/status` are served as usual. Commands
 (`src/dacs/seller-delegated-command.mjs`). A command is the canonical JSON `{ capability, requestId, bodyHash, scope, delegation,
 body: { route, jobId, payload } }`, where `bodyHash` is the SHA-256 of the canonical body without that member and `scope` is
 `{ buyer, seller, jobId, listingPin, contextScopeHash, agreementHash, route, expiresAt }`. Its capability is checked first, then
-each scope member against the capability (the expiry against the earlier of the session's and the delegation's). Today a command
+each scope member against the capability (the expiry against the earlier of the session's and the delegation's), and the
+capability's endpoint must be the Listing's `seller.publicEndpoint`; any mismatch is refused 403 `session_scope_refused`. Before
+any row is written the host verifies its own discovery document, the bytes it serves, as its endpoint proof, and it signs a command's
+internal request only under that proof. A document it cannot read within 10 seconds, or one the wire refuses, refuses the command
+503 `seller_endpoint_proof_unavailable`. After the Listing's `notAfter` only the payment, bundle and buyer-copy routes of a job
+with a finalized commitment still get a proof; every other command is refused that way. Today a command
 reaches only the state and buyer-copy routes; any other route is refused 403 `session_scope_refused`. The host keeps one row per
 capability and request ID, derives the internal request's nonce and expiry once, signs that request once with the job's session
 key and stores the signed answer before sending it. A retry with the same body reuses the row, while another body under that ID
