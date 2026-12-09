@@ -149,9 +149,8 @@ test('a payment-evidence approval withdrawn at the ledger while the signature pa
   // gate's last synchronous run can see a release made while this read is held.
   await world.ledger.settle(world.ledger.bindingOf(line.ledgerId), 'released', 'TEST-operator');
   read.release();
-  const answered = await claim;
+  assert.equal((await claim).status, 'held');
   assert.equal(innerSignatures, signedBefore, 'no inner signature');
-  assert.equal(answered.status, 'held');
   assert.deepEqual(world.counts(job.jobId), { transactionSignatures: 0, rpcSignatures: 0, rpcUncarried: 0, confirms: 0, broadcasts: 0, resends: 0, evidenceRows: 0 });
   assert.equal(world.deliveries(job.jobId), 0);
   assert.equal((await world.work(job)).anchorError.code, 'write-fee-cap', 'the kit tail, the first check of the last synchronous run');

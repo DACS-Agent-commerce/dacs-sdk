@@ -25,7 +25,6 @@ const WALLET_SESSION = "packages/dacs-client/src/wallet/node-wallet-session.mjs"
 const SELLER_BOUNDARY = "packages/dacs-seller/src/dacs/effect-boundary.mjs";
 const SELLER_TESTS = "packages/dacs-seller/test/";
 const SELLER_EFFECT_PATHS = `${SELLER_TESTS}seller-effect-paths.test.mjs`;
-const SELLER_HOST = `${SELLER_TESTS}seller-payment-evidence-host.test.mjs`;
 const SELLER_AUTHORITY = `${SELLER_TESTS}seller-payment-evidence-authority.test.mjs`;
 
 /** The map's declarations, read beside this file. */
@@ -49,10 +48,10 @@ const lastRun: Edit = { source: WALLET_SESSION, before: "      admitSynchronousl
  * The guard-revert probes, by mapped declaration. A checked path needs a probe for every recorded row and no probe for any
  * other row of its keys, so a declaration with no probe here keeps its path Blocked. None exists for the client signature-path
  * declaration: its refusals happen at the awaited authority read, which no single revert leaves unchecked.
- * The seller probes remove the gate's last synchronous run, which alone sees a change made while the final authority read is
- * held; the first seller probe removes the binding read, which refuses the unapproved records. Each probe fails at the counter
- * it names. The other seller broadcast declarations assert signature or confirmation counts, never a transmission count, so they
- * have no probe and the seller path stays Blocked until their tests count transmissions.
+ * The first seller probe removes the binding read, which refuses the unapproved records; the second removes the gate's last
+ * synchronous run, which alone sees a change made while the final authority read is held. Each probe fails at the counter it
+ * names. The other seller declarations assert a status, or signature or confirmation counts, before any transmission count, so
+ * they have no probe and the seller path stays Blocked until their tests count transmissions.
  */
 export const PROBES: readonly Probe[] = [
   { ...mapped("client-node:signature-refusal", NATIVE, NATIVE_START),
@@ -74,8 +73,6 @@ export const PROBES: readonly Probe[] = [
   { ...mapped("seller-node:signature-refusal", SELLER_EFFECT_PATHS, "zero signatures and transmissions on every seller inventory path"), counter: "0",
     edits: [{ source: SELLER_BOUNDARY, before: "() => assertTp1Binding(binding, readLocal())", after: "() => undefined" }],
     assertion: "assert.deepEqual([row.signatures(), row.transmissions()], [0, 0], `${condition}, ${row.label}: zero signatures and transmissions`);" },
-  { ...mapped("seller-node:signature-refusal", SELLER_HOST, "a payment-evidence approval withdrawn at the ledger"), edits: [lastRun],
-    assertion: "assert.equal(innerSignatures, signedBefore, 'no inner signature');" },
   { ...mapped("seller-node:broadcast-refusal", SELLER_AUTHORITY, "withdrawn authority prevents the next wallet signature or broadcast"), edits: [lastRun], counter: "broadcasts",
     assertion: "assert.deepEqual(world.counts(job.jobId), { ...atHold, confirms: 1, broadcasts: 0, resends: 0 }, 'no signature of either kind after the hold, and nothing sent');" },
 ];
