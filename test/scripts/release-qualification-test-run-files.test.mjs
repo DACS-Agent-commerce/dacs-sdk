@@ -298,6 +298,11 @@ const PUBLICATION_CUTS = [
     rerunOutcome: { restart: "created", powerLoss: "created" },
   },
   {
+    point: "after the file is staged and before it is linked",
+    cutAt: (state, operation, path) => operation === "link" && path.startsWith(`${RETAINED}/`),
+    rerunOutcome: { restart: "created", powerLoss: "created" },
+  },
+  {
     point: "after the file is linked and before its directory is synchronized",
     cutAt: (state, operation, path) => {
       if (operation === "link" && path.startsWith(`${RETAINED}/`)) state.reached = true;
