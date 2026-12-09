@@ -2,7 +2,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { TESTNET_PROFILE_TP1, TP1_PROFILE_REVISIONS } from "../../src/wire/index.js";
 import { declares, declarationTitles, PROBES, probeProblem, runCheckedPathGate, type EvidenceRow, type Probe } from "./tp1-path-gate.js";
 import * as wording from "./tp1-wording.mjs";
@@ -428,7 +428,9 @@ describe("TP-1 Node-path wording selected from the recorded results", () => {
   });
 });
 
-describe("the checked-path gate", () => {
+// Every case below runs the gate in a disposable checkout and spawns git and node child processes (the test file runs up to three
+// times per probe), so each test gets a limit that a loaded host does not cross; the two fixture repositories are built once.
+describe("the checked-path gate", { timeout: 60_000 }, () => {
   const GUARD = "  if (connection.changed) throw new Error('TEST-changed');\n";
   const AUDIT = "  if (connection.changed) throw new Error('TEST-audit');\n";
   const TITLE = "a changed connection transmits nothing";
@@ -439,9 +441,10 @@ describe("the checked-path gate", () => {
   const COUNTS_ASSERTION = "assert.deepEqual({ confirms: 1, sent, resent }, { confirms: 1, sent: 0, resent: 0 }, 'counts after the change');";
   // A one-package repository whose tests count transmissions past two connection guards, one in each of two source files, and
   // name the outcome of a changed connection. A seller layout adds the kit guard fixture a seller test file needs preloaded.
+  const fixtureRoots: string[] = [];
   function fixtureRepository(base = "packages/demo"): { root: string; commit: string } {
     const root = mkdtempSync(join(tmpdir(), "tp1-path-gate-fixture-"));
-    temporary.push(root);
+    fixtureRoots.push(root);
     const seller = base === "packages/dacs-seller";
     const files: Record<string, string> = {
       "package.json": '{ "name": "fixture", "private": true, "type": "module" }\n',
@@ -476,57 +479,89 @@ describe("the checked-path gate", () => {
   };
   const { file: TEST_FILE, source: SOURCE, row, outcomeRow, edit, auditEdit, probe, outcomeProbe, gate } = demo("packages/demo");
 
-  it("passes a declaration whose guard revert fails it at its counter, and refuses an insensitive probe, a missing probe, a changed source and an unknown commit", () => {
-    const { root, commit } = fixtureRepository();
+  // The repositories are built once and only read by the gate (it works in a checkout of the commit); a case that edits one restores it.
+  let plain = { root: "", commit: "" }, sellerFixture = { root: "", commit: "" };
+  beforeAll(() => { plain = fixtureRepository(); sellerFixture = fixtureRepository("packages/dacs-seller"); });
+  afterAll(() => { for (const directory of fixtureRoots.splice(0)) rmSync(directory, { recursive: true, force: true }); });
+  afterEach(() => {
+    for (const { root } of [plain, sellerFixture]) expect(spawnSync("git", ["-C", root, "worktree", "list"], { encoding: "utf8" }).stdout.trim().split("\n")).toHaveLength(1);
+  });
+
+  it("passes a declaration whose guard revert fails it at its counter", () => {
+    const { root, commit } = plain;
     expect(declarationTitles(readFileSync(join(root, TEST_FILE), "utf8"))).toEqual([TITLE, OUTCOME_TITLE, COUNTS_TITLE]);
     expect(() => gate(root, commit)).not.toThrow();
-    expect(() => gate(root, commit, [{ ...probe, edits: [{ source: SOURCE, before: "  transmit();\n", after: "  transmit();\n  void 0;\n" }] }])).toThrow(/does not fail/);
-    expect(() => gate(root, commit, [])).toThrow(/no probe for demo:send-refusal/);
-    expect(() => gate(root, "f".repeat(40))).toThrow(/does not exist/);
-    writeFileSync(join(root, SOURCE), readFileSync(join(root, SOURCE), "utf8").replace(GUARD, ""));
-    expect(() => gate(root, commit)).toThrow(/the source changed since/);
-    expect(spawnSync("git", ["-C", root, "worktree", "list"], { encoding: "utf8" }).stdout.trim().split("\n")).toHaveLength(1);
   });
 
-  it("applies every edit of a probe together: reverting one of two guards fails nothing, reverting both fails the declaration at its counter", () => {
-    const { root, commit } = fixtureRepository();
-    expect(() => gate(root, commit, [{ ...probe, edits: [edit] }])).toThrow(/does not fail/);
-    expect(() => gate(root, commit, [{ ...probe, edits: [auditEdit] }])).toThrow(/does not fail/);
-    expect(() => gate(root, commit, [probe])).not.toThrow();
-    expect(() => gate(root, commit, [{ ...probe, edits: [edit, { ...auditEdit, source: "packages/demo/src/missing.mjs" }] }])).toThrow(/does not stand exactly once/);
-    expect(() => gate(root, commit, [{ ...probe, edits: [] }])).toThrow(/edits nothing/);
+  it("refuses an insensitive probe", () => {
+    expect(() => gate(plain.root, plain.commit, [{ ...probe, edits: [{ source: SOURCE, before: "  transmit();\n", after: "  transmit();\n  void 0;\n" }] }])).toThrow(/does not fail/);
   });
 
-  it("accepts a failure at a result instead of a count only from a probe marked as an outcome, and only in the probed declaration", () => {
-    const { root, commit } = fixtureRepository();
-    const rows = [row, outcomeRow];
-    expect(() => gate(root, commit, [probe, outcomeProbe], rows)).toThrow(/does not fail .* at its counter/);
-    expect(() => gate(root, commit, [probe, { ...outcomeProbe, outcome: true }], rows)).not.toThrow();
+  it("refuses a missing probe and an unknown commit", () => {
+    expect(() => gate(plain.root, plain.commit, [])).toThrow(/no probe for demo:send-refusal/);
+    expect(() => gate(plain.root, "f".repeat(40))).toThrow(/does not exist/);
+  });
+
+  it("refuses a changed source", () => {
+    const { root, commit } = plain, file = join(root, SOURCE), original = readFileSync(file, "utf8");
+    writeFileSync(file, original.replace(GUARD, ""));
+    try {
+      expect(() => gate(root, commit)).toThrow(/the source changed since/);
+    } finally {
+      writeFileSync(file, original);
+    }
+  });
+
+  it("reverting only the first of a probe's two guards fails nothing", () => {
+    expect(() => gate(plain.root, plain.commit, [{ ...probe, edits: [edit] }])).toThrow(/does not fail/);
+  });
+
+  it("reverting only the second of a probe's two guards fails nothing", () => {
+    expect(() => gate(plain.root, plain.commit, [{ ...probe, edits: [auditEdit] }])).toThrow(/does not fail/);
+  });
+
+  it("applies every edit of a probe together: reverting both guards fails the declaration at its counter", () => {
+    expect(() => gate(plain.root, plain.commit, [probe])).not.toThrow();
+  });
+
+  it("refuses a probe whose edit does not stand exactly once, and a probe that edits nothing", () => {
+    expect(() => gate(plain.root, plain.commit, [{ ...probe, edits: [edit, { ...auditEdit, source: "packages/demo/src/missing.mjs" }] }])).toThrow(/does not stand exactly once/);
+    expect(() => gate(plain.root, plain.commit, [{ ...probe, edits: [] }])).toThrow(/edits nothing/);
+  });
+
+  it("refuses a failure at a result instead of a count from a probe not marked as an outcome", () => {
+    expect(() => gate(plain.root, plain.commit, [probe, outcomeProbe], [row, outcomeRow])).toThrow(/does not fail .* at its counter/);
+  });
+
+  it("accepts a failure at a result from a probe marked as an outcome", () => {
+    expect(() => gate(plain.root, plain.commit, [probe, { ...outcomeProbe, outcome: true }], [row, outcomeRow])).not.toThrow();
+  });
+
+  it("accepts a failure at a result only in the probed declaration", () => {
     // The first declaration fails at its own counter, never at the other declaration's assertion.
-    expect(() => gate(root, commit, [{ ...probe, assertion: OUTCOME_ASSERTION, outcome: true }], [row])).toThrow(/does not fail/);
+    expect(() => gate(plain.root, plain.commit, [{ ...probe, assertion: OUTCOME_ASSERTION, outcome: true }], [row])).toThrow(/does not fail/);
   });
 
-  it("requires the probe's own counter to be nonzero in the failure, not another number beside it", () => {
-    const { root, commit } = fixtureRepository();
+  describe("the probe's own counter must be nonzero in the failure, not another number beside it", () => {
     const countsRow = { ...row, title: COUNTS_TITLE }, countsProbe = { ...countsRow, edits: [edit, auditEdit], assertion: COUNTS_ASSERTION };
-    const run = (extra: Partial<Probe>) => gate(root, commit, [{ ...countsProbe, ...extra }], [countsRow]);
+    const run = (extra: Partial<Probe>) => gate(plain.root, plain.commit, [{ ...countsProbe, ...extra }], [countsRow]);
     // The revert makes `resent` nonzero and leaves `sent` at zero, while `confirms` is nonzero throughout.
-    expect(() => run({ counter: "resent" })).not.toThrow();
-    expect(() => run({ counter: "sent" })).toThrow(/does not fail .* at its counter/);
-    expect(() => run({})).toThrow(/does not fail .* at its counter/);
-    expect(() => run({ counter: "missing" })).toThrow(/does not fail .* at its counter/);
-    expect(() => run({ counter: "resent", outcome: true })).not.toThrow();
+    it("passes at the counter that the revert makes nonzero", () => { expect(() => run({ counter: "resent" })).not.toThrow(); });
+    it("refuses a counter the revert leaves at zero", () => { expect(() => run({ counter: "sent" })).toThrow(/does not fail .* at its counter/); });
+    it("refuses a probe that names no counter", () => { expect(() => run({})).toThrow(/does not fail .* at its counter/); });
+    it("refuses a counter the failure does not hold", () => { expect(() => run({ counter: "missing" })).toThrow(/does not fail .* at its counter/); });
+    it("passes an outcome probe at the counter too", () => { expect(() => run({ counter: "resent", outcome: true })).not.toThrow(); });
   });
 
   it("requires the probes of a path's keys to name exactly its recorded rows", () => {
-    const { root, commit } = fixtureRepository();
+    const { root, commit } = plain;
     expect(() => gate(root, commit, [probe, outcomeProbe])).toThrow(/a probe for demo:send-refusal .* has no recorded row/);
     expect(() => gate(root, commit, [probe], [row, outcomeRow])).toThrow(/no probe for demo:send-refusal .*refused/);
     expect(() => gate(root, commit, [probe, { ...outcomeProbe, key: "demo:other" }])).not.toThrow();
   });
 
   it("runs a seller test file from the repository root with the kit guard fixture preloaded", () => {
-    const seller = demo("packages/dacs-seller"), { root, commit } = fixtureRepository("packages/dacs-seller");
+    const seller = demo("packages/dacs-seller"), { root, commit } = sellerFixture;
     const control = { key: "demo:seller-runner", file: seller.file, title: "the seller runner is used" };
     const guard = { source: "packages/dacs-seller/test/helpers/kit-guard-fixture.mjs", before: "globalThis.KIT_GUARD_PRELOADED = true;", after: "" };
     const rows = [seller.row, control];
