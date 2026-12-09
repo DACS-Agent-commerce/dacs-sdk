@@ -13,6 +13,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { installStatusReadSpy, snapshotTree, writesWith } from './helpers/status-read-spy.mjs';
 import { importSellerKey, loaderSpy } from './helpers/seller-key-fixture.mjs';
+import { heldNodeOptions } from './helpers/kit-guard-fixture-register.mjs';
 
 // The key module loads first, with its secret loader served by the spy; then the start harness registers its redirects.
 await importSellerKey();
@@ -43,7 +44,6 @@ const pendingAsks = (dataDirectory) => join(dataDirectory, 'approvals', 'pending
 const suspensionsRoot = (dataDirectory) => join(dataDirectory, 'effects', 'suspensions');
 const suspend = (dataDirectory, operationId) => createOperationSuspensions({ dataDirectory, now: Date.now }).suspend({ operationId, cause: 'seller_stopped', boundary: 'EB2' });
 const suspensionRow = (operationId) => `  ${operationId} suspended cause=seller_stopped boundary=EB2 acknowledged=yes`;
-const withoutGuardFixture = () => (process.env.NODE_OPTIONS ?? '').split(' ').filter((option) => option !== '' && !option.includes('kit-guard-fixture.mjs')).join(' ');
 
 /** Runs `dacs-seller status` through main in this process: `{ status, stdout, stderr, lines }`. */
 async function status(dataDirectory) {
@@ -137,7 +137,7 @@ test('status opens every store read-only and creates no file, before init too', 
 
   const unguarded = snapshotTree(parent);
   const child = spawnSync(process.execPath, [binPath, 'status', '--data-dir', dataDirectory],
-    { cwd: packageDirectory, encoding: 'utf8', timeout: CHILD_TIMEOUT_MS, env: { ...process.env, NODE_OPTIONS: withoutGuardFixture() } });
+    { cwd: packageDirectory, encoding: 'utf8', timeout: CHILD_TIMEOUT_MS, env: { ...process.env, NODE_OPTIONS: heldNodeOptions() } });
   assert.equal(child.status, 0, child.stderr);
   assert.equal(child.stdout.split('\n')[0], 'guard: off');
   assert.deepEqual(snapshotTree(parent), unguarded);

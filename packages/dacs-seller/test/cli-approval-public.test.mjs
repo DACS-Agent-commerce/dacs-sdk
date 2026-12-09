@@ -4,7 +4,7 @@
 // The paid path and the testnet Listing admission run in this process through the shipped capability factory and host
 // (cli-start-purchase-world.mjs), whose buyer drives a job through payment.
 // The world's scripted node and wallet are the ones seller-node-wallet-world.mjs builds, so that file is imported first.
-import { ENDPOINT } from './helpers/seller-node-wallet-world.mjs';
+import { ENDPOINT, T0 } from './helpers/seller-node-wallet-world.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -13,9 +13,11 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
 import { open } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { canonicalize, encodeAddressSegment, logicalToStorageProgramName } from '@kynesyslabs/dacs';
 import { approverCalls, installFactoryStandIns, sessionBuilds, walletSessionCalls } from './helpers/cli-start-factory-stand-ins.mjs';
+import { heldNodeOptions } from './helpers/kit-guard-fixture-register.mjs';
 
 // Registered before the composition module is first imported, as cli-start-factory.test.mjs does.
 installFactoryStandIns();
@@ -30,6 +32,7 @@ const { SELLER_POLICY_DEFAULTS } = await import('../src/devnet-demo/operator-app
 const { purchaseWorld } = await import('./helpers/cli-start-purchase-world.mjs');
 const { listingPin } = await import('../src/dacs/purchase-protocol.mjs');
 const { buyer: fixtureBuyer } = await import('./helpers/protocol-fixture.mjs');
+const { hostBuyer } = await import('./helpers/host-context-client.mjs');
 const { DEMOS_SR2_FIXTURE_CHAIN_IDENTITY } = await import('../src/dacs/demos-sr2-adapter.mjs');
 const { START_SOURCE_STORE_INVENTORY } = await import('../src/cli/start-source-stores.mjs');
 const { TESTNET_ADMISSION_LOG_FILE, TESTNET_ADMISSION_LOG_MAX_BYTES, createTestnetListingAdmissionLog, readTestnetListingAdmission } =
@@ -179,8 +182,8 @@ test('a switched-off public write has no line and a non-waivable policy refusal 
   // Each seller write here debits 3 DEM; seller.json sets the policy's per-write ceiling one OS below that.
   const world = await startChildWorld(t, { config: (config) => ({ ...config, sellerApproval: { mode: 'policy', maxWriteTotalOs: '2999999999' } }) });
   const ledgerBefore = existsSync(ledgerPath(world)) ? readFileSync(ledgerPath(world), 'utf8') : null;
-  // The bin with no guard loader: refused before the ledger, the approval files or the key.
-  const nodeOptions = (process.env.NODE_OPTIONS ?? '').split(' ').filter((option) => option !== '' && !option.includes('kit-guard-fixture.mjs')).join(' ');
+  // The bin re-held by the held preload, which serves the copy's guard starting off: refused before the ledger, the approval files or the key.
+  const nodeOptions = heldNodeOptions([pathToFileURL(join(world.kit, 'src', 'kit-operation-guard.mjs')).href]);
   const off = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', join(world.kit, 'bin', 'dacs-seller.mjs'), 'start', '--data-dir', world.dataDirectory],
     { cwd: world.kit, encoding: 'utf8', timeout: CHILD_TIMEOUT_MS, env: { ...process.env, NODE_OPTIONS: nodeOptions } });
   assert.deepEqual({ status: off.status, stderr: off.stderr }, { status: 1, stderr: '{"code":"kit_operation_guard_off"}\n' });
@@ -402,8 +405,9 @@ test('two overlapping testnet Listing admissions for one job and pin produce one
   held.release();
   await agreed;
   // The winner: one sign line, its three admission records and one broadcast.
-  const [winner] = prePaymentSigns(world);
-  assert.deepEqual([requestKind(winner), phasesOf(world, winner), sentAt(world, winner).length], ['CompositeVerificationRecord', ADMISSION_PHASES, 1]);
+  const afterOverlap = prePaymentSigns(world), [winner] = afterOverlap;
+  assert.deepEqual(afterOverlap.map(requestKind), ['CompositeVerificationRecord', 'CompositeVerificationRecord'], 'the job\'s two Vet writes, and no sign line for the refused request');
+  assert.deepEqual([requestKind(winner), phasesOf(world, winner), sentAt(world, winner).length, world.node.broadcasts.length], ['CompositeVerificationRecord', ADMISSION_PHASES, 1, afterOverlap.length], 'one broadcast per sign line');
   // A later request of the same job, its commitment, is no overlap: it is admitted on its own reads with its own sign line.
   assert.equal((await started.buyer.commit(jobId)).status, 200);
   const signs = prePaymentSigns(world), commitment = signs.find((line) => requestKind(line) === 'FinalityCommitmentRecord');
@@ -456,6 +460,8 @@ test('testnet pre-payment approval requires an admitted Listing and exact named 
   // The admission's revocation marker read, after its Listing read, fails other than by missing the name index.
   await assertHeldWithoutAdmission(await admittedWorld(t), 'an unreadable marker', (world) => answerNth(world, markerSearch(world), 1,
     () => new Response(JSON.stringify({ result: 200, response: 'TEST not a page' })), { after: listingRead(world) }));
+  // The admission's Listing read finds no program at the Listing's native address.
+  await assertHeldWithoutAdmission(await admittedWorld(t), 'a native-address miss', (world) => answerNth(world, listingRead(world), 1, () => new Response('TEST not found', { status: 404 })));
   // An admission log that cannot be opened.
   const unlogged = await admittedWorld(t);
   mkdirSync(admissionPath(unlogged));
@@ -513,6 +519,22 @@ test('an in-flight buyer enrollment read stops for its caller and admits nothing
   caller.abort(reason);
   // The caller is answered while the node's reply is still held.
   await assert.rejects(read, (error) => error.code === 'enrollment_unavailable' && error.cause === reason);
+  held.release();
+  await delay(WAIT_STEP_MS);
+  assert.deepEqual([admissionRecords(world).length, ledgerLines(world).length, world.node.broadcasts.length], [0, 0, 0], 'the late reply admits nothing');
+});
+
+test('a buyer that abandons its context request while the enrollment read is held is answered at once, and the late reply admits nothing', { timeout: PAID_TIMEOUT_MS }, async (t) => {
+  const world = await admittedWorld(t), started = await world.start(), jobId = started.buyer.newJobId();
+  const buyer = await hostBuyer(started.host, world.listing, { buyer: fixtureBuyer, seller: world.signer, clock: () => T0 }), issued = await buyer.challenge(jobId);
+  assert.equal(issued.status, 200);
+  const held = holdNext(world, (row) => row.body?.params?.[0]?.message === 'getParticipantEnrollmentProof');
+  const caller = new AbortController(), reason = new Error('TEST the buyer left');
+  const request = buyer.context(jobId, issued.body.sessionNonce, { signal: caller.signal });
+  request.catch(() => {});
+  await held.reached;
+  caller.abort(reason);
+  await assert.rejects(request, (error) => error === reason || error.cause === reason || error.name === 'AbortError', 'the buyer is answered while the node reply is held');
   held.release();
   await delay(WAIT_STEP_MS);
   assert.deepEqual([admissionRecords(world).length, ledgerLines(world).length, world.node.broadcasts.length], [0, 0, 0], 'the late reply admits nothing');

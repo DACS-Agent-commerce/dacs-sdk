@@ -95,7 +95,7 @@ process.on('exit', () => {
  * (replacing the file atomically, so a running child reads the old or the new offset, never part of one) and returns the new
  * offset; it throws `TEST-seller-clock:advance` for any other `ms`. Throws `TEST-cli-fixture-loader:unrecognized-layout` for an
  * `app` that is not a prepared consumer, and `TEST-cli-fixture-loader:qualification-source:<what>` or
- * `...:purchase-hold-source:held` when an installed module cannot take its substitution.
+ * `...:purchase-hold-source:declaration` when an installed module cannot take its substitution.
  */
 export function cliFixtureLoader({ app, work, allowedPorts, nodeCa, fixtureRecord, sellerClockFile }) {
   const guardUrl = installedGuardUrl(app);

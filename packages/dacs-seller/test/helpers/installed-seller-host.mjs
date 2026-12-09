@@ -517,6 +517,24 @@ const repeatAfterRestart = await restarted.propose({ proposal, transportIdentity
 out.restart = { stateSameContribution: core.canonicalize(afterRestart.contribution) === core.canonicalize(first.contribution),
   repeatSameContribution: core.canonicalize(repeatAfterRestart.contribution) === core.canonicalize(first.contribution) };
 await host.close();
+
+// With delegatedSessions the installed host owns the delegated session keys: a key's claim survives a restart on the same key, and
+// neither the result nor anything printed carries the key.
+const delegatedDirectory = realpathSync(mkdtempSync(join(tmpdir(), 'dacs-seller-delegated-')));
+const sessionKey = randomBytes(32);
+const startDelegated = async () => activeHost = await seller.startSellerHost({ dataDirectory: delegatedDirectory, delegatedSessions: { encryptionKey: Uint8Array.from(sessionKey) },
+  buildCapabilities: async (lease) => members(lease) });
+const delegatedScope = { jobId: freshJob(), buyer: buyerKey.claim, listingPin: pin, expiresAt: now + 600000 };
+let delegatedHost = await startDelegated();
+const firstClaim = delegatedHost.sessions.begin(delegatedScope).claim;
+await delegatedHost.close();
+delegatedHost = await startDelegated();
+out.delegated = { resultKeys: Object.keys(delegatedHost).sort(), sessionKeys: Object.keys(delegatedHost.sessions).sort(),
+  claim: /^did:demos:agent:[0-9a-f]{64}$/.test(firstClaim), sameClaim: delegatedHost.sessions.begin(delegatedScope).claim === firstClaim,
+  sweep: delegatedHost.sessions.sweep(), codes: delegatedHost.sessions.reports().items.map((item) => item.code) };
+await delegatedHost.close();
+out.delegated.keyPrinted = [sessionKey.toString('hex'), sessionKey.toString('base64'), sessionKey.toString('base64url')].some((text) => JSON.stringify(out).includes(text));
+rmSync(delegatedDirectory, { recursive: true, force: true });
 } catch (error) {
   out.hostError = { name: error.name, code: error.code ?? null, message: String(error.message).slice(0, 300) };
   process.exitCode = 1;
