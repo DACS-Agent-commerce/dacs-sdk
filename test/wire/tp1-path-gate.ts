@@ -1,6 +1,6 @@
 // The checked-path gate of the TP-1 Node wording: a path may read checked only when every mapped declaration passes at the
-// recorded source commit and each guard-revert probe makes its declaration fail at its own assertion: at a count that is no
-// longer zero, or, for a probe marked `outcome`, at an assertion that names a result instead of a count.
+// recorded source commit and each guard-revert probe makes its declaration fail at its own assertion, with the probe's own
+// counter no longer zero. Only a probe that shows a route is reachable may fail at an assertion that names a result.
 import { spawnSync, type SpawnSyncReturns } from "node:child_process";
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -10,10 +10,12 @@ import { pathToFileURL } from "node:url";
 /** One guard revert: `before` is replaced by `after`, once, in `source`. */
 export interface Edit { source: string; before: string; after: string }
 /**
- * One probe: every edit is applied together, and the declaration must then fail at `assertion`. A count must be nonzero in the
- * failure's actual value; an `outcome` assertion names a result (a status, an error code), so failing there is enough.
+ * One probe: every edit is applied together, and the declaration must then fail at `assertion`. A count probe needs the count
+ * nonzero in the failure's actual value: at its `counter` (a key of an object, an index of a list), or the actual value itself
+ * when `counter` is omitted. Only a probe that shows a route is reachable may be marked `outcome`: it names a result, so failing
+ * there is enough. A signature or transmission probe is never an `outcome`.
  */
-export interface Probe { key: string; file: string; title: string; edits: readonly Edit[]; assertion: string; outcome?: true }
+export interface Probe { key: string; file: string; title: string; edits: readonly Edit[]; assertion: string; counter?: string; outcome?: true }
 /** One recorded row of a path's evidence. */
 export interface EvidenceRow { key: string; file: string; title: string }
 
@@ -23,9 +25,7 @@ const WALLET_SESSION = "packages/dacs-client/src/wallet/node-wallet-session.mjs"
 const SELLER_BOUNDARY = "packages/dacs-seller/src/dacs/effect-boundary.mjs";
 const SELLER_TESTS = "packages/dacs-seller/test/";
 const SELLER_EFFECT_PATHS = `${SELLER_TESTS}seller-effect-paths.test.mjs`;
-const SELLER_HOST = `${SELLER_TESTS}seller-payment-evidence-host.test.mjs`;
 const SELLER_AUTHORITY = `${SELLER_TESTS}seller-payment-evidence-authority.test.mjs`;
-const SELLER_FINAL_CHECKS = `${SELLER_TESTS}seller-payment-evidence-final-checks.test.mjs`;
 
 /** The map's declarations, read beside this file. */
 const MAP: Readonly<Record<string, ReadonlyArray<{ file: string; title: string }>>> =
@@ -48,9 +48,10 @@ const lastRun: Edit = { source: WALLET_SESSION, before: "      admitSynchronousl
  * The guard-revert probes, by mapped declaration. A checked path needs a probe for every recorded row and no probe for any
  * other row of its keys, so a declaration with no probe here keeps its path Blocked. None exists for the client signature-path
  * declaration: its refusals happen at the awaited authority read, which no single revert leaves unchecked.
- * The seller probes remove the gate's last synchronous run, which alone sees a change made while the final authority read is
- * held; the first seller probe removes the binding read, which refuses the unapproved records. Those declarations have no other
- * single check whose removal leaves them red, because each refusal is made by more than one check.
+ * The first seller probe removes the binding read, which refuses the unapproved records; the second removes the gate's last
+ * synchronous run, which alone sees a change made while the final authority read is held. Each probe fails at the counter it
+ * names. The other seller declarations assert a status, or signature or confirmation counts, before any transmission count, so
+ * they have no probe and the seller path stays Blocked until their tests count transmissions.
  */
 export const PROBES: readonly Probe[] = [
   { ...mapped("client-node:signature-refusal", NATIVE, NATIVE_START),
@@ -60,28 +61,20 @@ export const PROBES: readonly Probe[] = [
     edits: [connectionCheck("        await checkStop(read);\n        gate(frame, checked);\n        check();", "        await checkStop(read);\n        check();")],
     assertion: "assert.equal(refused.sent, 0, `${name}: transmissions after the connection changed at the final check`);" },
   // The last send check alone leaves the fetch gate's run, which withholds the broadcast too, so both go.
-  { ...mapped("client-node:broadcast-refusal", NATIVE, REOPEN_START), outcome: true,
+  { ...mapped("client-node:broadcast-refusal", NATIVE, REOPEN_START),
     edits: [connectionCheck("        await checkStop(read);\n        gate(frame, checked);\n        check();", "        await checkStop(read);\n        check();"), lastRun],
-    assertion: "assert.equal(refused.error?.code, 'tp1_local_binding_changed', 'the reopen was invoked and refused at its final check');" },
+    assertion: "assert.equal(w.next.node.calls.filter(row => row.body?.params?.[0]?.extra === 'broadcastTx').length, 0, 'transmissions after the live connection changed at the final check');" },
   // The control sends through the reopen route, so a route that refuses at once fails it.
   { ...mapped("client-node:broadcast-refusal", NATIVE, REOPEN_START), outcome: true,
     edits: [{ source: "packages/dacs-client/src/wallet/devnet-native-transport.mjs",
       before: "    const tx=await requireNeverTransmitted(scope,'the retained native broadcast cannot be reopened'), address=tx.content.from;",
       after: "    throw new Error('the reopen route is closed');\n    const tx=await requireNeverTransmitted(scope,'the retained native broadcast cannot be reopened'), address=tx.content.from;" }],
     assertion: "assert.equal(sent.error, undefined, 'the unchanged control is sent');" },
-  { ...mapped("seller-node:signature-refusal", SELLER_EFFECT_PATHS, "zero signatures and transmissions on every seller inventory path"),
+  { ...mapped("seller-node:signature-refusal", SELLER_EFFECT_PATHS, "zero signatures and transmissions on every seller inventory path"), counter: "0",
     edits: [{ source: SELLER_BOUNDARY, before: "() => assertTp1Binding(binding, readLocal())", after: "() => undefined" }],
     assertion: "assert.deepEqual([row.signatures(), row.transmissions()], [0, 0], `${condition}, ${row.label}: zero signatures and transmissions`);" },
-  { ...mapped("seller-node:signature-refusal", SELLER_HOST, "a payment-evidence approval withdrawn at the ledger"), edits: [lastRun], outcome: true,
-    assertion: "assert.equal((await claim).status, 'held');" },
-  { ...mapped("seller-node:broadcast-refusal", SELLER_AUTHORITY, "withdrawn authority prevents the next wallet signature or broadcast"), edits: [lastRun],
+  { ...mapped("seller-node:broadcast-refusal", SELLER_AUTHORITY, "withdrawn authority prevents the next wallet signature or broadcast"), edits: [lastRun], counter: "broadcasts",
     assertion: "assert.deepEqual(world.counts(job.jobId), { ...atHold, confirms: 1, broadcasts: 0, resends: 0 }, 'no signature of either kind after the hold, and nothing sent');" },
-  { ...mapped("seller-node:broadcast-refusal", SELLER_AUTHORITY, "a closed payment authority cannot authorize a later wallet effect"), edits: [lastRun],
-    assertion: "assert.equal(world.counts(one.jobId).transactionSignatures, 0);" },
-  { ...mapped("seller-node:broadcast-refusal", SELLER_FINAL_CHECKS, "the payment-evidence signature refuses a collision"), edits: [lastRun],
-    assertion: "assert.deepEqual([world.counts(one.jobId).transactionSignatures, world.counts(one.jobId).confirms], [0, 0]);" },
-  { ...mapped("seller-node:broadcast-refusal", SELLER_EFFECT_PATHS, "run the final pause-and-resume subcases"), edits: [lastRun],
-    assertion: "assert.equal(world.counts(job.jobId).transactionSignatures, 0);" },
 ];
 
 /** The source trees, map and probe table a recorded commit must still match for its evidence to stand. */
@@ -216,19 +209,29 @@ function declarationReport(output: string, title: string): string | null {
   return lines.slice(start, end + 1).join("\n");
 }
 
-// True when a failure in `report` has its first stack frame in `file` at one of `lines` and, for a count, a nonzero number in its actual value.
-function failsAt(report: string, file: string, lines: readonly number[], count: boolean): boolean {
+// The number a failure's actual value holds at `counter` (a key of an object, an index of a list), or the actual value itself when
+// `counter` is undefined; null when it holds no whole number there.
+function actualCount(block: string, counter: string | undefined): number | null {
+  const actual = /^(\s*)actual:(.*)$/m.exec(block);
+  if (!actual) return null;
+  const indent = actual[1]!.length, rest = block.slice(actual.index + actual[0].length).split("\n").slice(1);
+  const end = rest.findIndex(text => text.trim() !== "" && text.search(/\S/) <= indent);
+  const value = counter === undefined ? actual[2]!.trim()
+    : rest.slice(0, end === -1 ? rest.length : end).map(text => text.trim().split(/:\s+/)).find(([key]) => key === counter)?.[1]?.trim();
+  return value !== undefined && /^-?\d+$/.test(value) ? Number(value) : null;
+}
+
+// True when a failure in `report` has its first stack frame in `file` at one of `lines` and, for a count, a nonzero number at the
+// probe's own counter in its actual value (never another number that happens to sit beside it).
+function failsAt(report: string, file: string, lines: readonly number[], count: { counter?: string } | null): boolean {
   const frame = new RegExp(`${basename(file).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}:(\\d+):\\d+`);
   const blocks = report.split(/^\s*not ok \d+ - /m).slice(1).map(block => block.split(/^\s*\.\.\.\s*$/m)[0] ?? "");
   return blocks.some(block => {
     const stack = block.indexOf("stack:");
     if (stack === -1 || !lines.includes(Number(frame.exec(block.slice(stack))?.[1]))) return false;
-    if (!count) return true;
-    const actual = /^(\s*)actual:(.*)$/m.exec(block);
-    if (!actual) return false;
-    const indent = actual[1]!.length, rest = block.slice(actual.index + actual[0].length).split("\n").slice(1);
-    const end = rest.findIndex(text => text.trim() !== "" && text.search(/\S/) <= indent);
-    return [actual[2]!, ...rest.slice(0, end === -1 ? rest.length : end)].join("\n").match(/-?\d+/g)?.some(value => Number(value) !== 0) ?? false;
+    if (count === null) return true;
+    const value = actualCount(block, count.counter);
+    return value !== null && value !== 0;
   });
 }
 
@@ -268,7 +271,7 @@ export function runCheckedPathGate({ root, commit, rows, probes, watched = GATE_
           for (const [source, text] of originals) writeFileSync(join(checkout, source), text);
         }
         const report = reverted.status === 0 ? null : declarationReport(reverted.stdout, probe.title);
-        if (report === null || !failsAt(report, file, lines, probe.outcome !== true)) {
+        if (report === null || !failsAt(report, file, lines, probe.outcome === true ? null : { counter: probe.counter })) {
           fail(`reverting ${probe.edits.map(edit => edit.source).join(" and ")} does not fail "${probe.title}" at its ${probe.outcome ? "assertion" : "counter"} (${file}:${lines.join(",")})`);
         }
         for (const title of titles) requirePass(runFile(checkout, file, timeoutMs), file, title, "after the probe is restored");
