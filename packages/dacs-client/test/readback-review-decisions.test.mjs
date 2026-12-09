@@ -35,7 +35,7 @@ const CHAIN='f'.repeat(64),BUYER='0x'+'e'.repeat(64),SELLER=sellerKeys.claim,JOB
 const journal={get:async()=>null,put:async()=>{throw Error('not used');},entries:async()=>[],withWalletLock:(_k,work)=>work()};
 const sourceCapability=createDevnetSettlementTransport({ boundary: readOnlyBoundary,settlementPublication:{policy:DEVNET_SETTLEMENT_POLICY,artifactKind:'SettlementEvidence',phase:'pay-dem',railId:'demos-native:DEM',phaseIndex:2,authority:'TEST-review'},expected:{network:'testnet',chainIdentity:CHAIN,pinVersion:'TEST-1',endpoint:'https://rpc.invalid/',transportAuthority:'TEST-owner'},transportOwner:{getContext(){throw Error('offline');},acquireConnectionFence(){throw Error('offline');}},journal});
 const authority='TEST-RUN-review0000';
-const commitment=createDevnetNativeCommitmentCapability({authority,anchor:{authority,readRetained(){throw Error('not used');},verifyReceipt(){throw Error('not used');}}});
+const commitment=createDevnetNativeCommitmentCapability({authority});
 const listing={listingId:'TEST',listingVersion:1,seller:{identity:{presentedBy:SELLER}},offering:{title:'TEST'}};
 const pin={listingId:'TEST',version:1,contentHash:contentHash(listing)};
 const agreement={jobId:JOB,parties:[{role:'buyer',primaryClaim:'did:demos:agent:'+'e'.repeat(64)},{role:'seller',primaryClaim:SELLER}],listingRef:pin,

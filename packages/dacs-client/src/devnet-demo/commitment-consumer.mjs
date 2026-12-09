@@ -4,12 +4,14 @@ import { SELLER_SR2_PUBLIC_PROJECTION } from '../dacs/seller-sr2-agreement-consu
 import { authorityLabel } from '../dacs/tp1-authority-token.mjs';
 
 export const DEVNET_NATIVE_COMMITMENT_MARKER='dacs-chatgpt-plugin/devnet-native-seller-commitment/v1';
-const capabilities=new WeakMap();
+const capabilities=new WeakSet();
 const isFixtureLabel=(value)=>typeof value==='string'&&/^TEST-RUN-[A-Za-z0-9._-]{8,80}$/.test(value);
+// A buyer builds this from its own authority and binding. The buyer reads the seller commitment from the chain,
+// not through a seller reader, so the capability takes no seller artifact anchor and refuses one.
 export function createDevnetNativeCommitmentCapability({authority,binding,anchor}) {
   const label=authorityLabel(authority,binding,isFixtureLabel,'native commitment requires a TEST-RUN- authority or an authority token');
-  if(anchor?.authority!==label||typeof anchor.readRetained!=='function'||typeof anchor.verifyReceipt!=='function') throw new TypeError('native commitment requires the exact run-scoped seller artifact reader');
-  const value=Object.freeze({source:DEVNET_NATIVE_COMMITMENT_MARKER,authority:label,publicProjection:SELLER_SR2_PUBLIC_PROJECTION});capabilities.set(value,anchor);return value;
+  if(anchor!==undefined) throw new TypeError('native commitment takes no seller artifact anchor');
+  const value=Object.freeze({source:DEVNET_NATIVE_COMMITMENT_MARKER,authority:label,publicProjection:SELLER_SR2_PUBLIC_PROJECTION});capabilities.add(value);return value;
 }
 export function devnetNativeCommitmentConfig(value){if(value==null)return null;if(!capabilities.has(value))throw new TypeError('native seller commitment requires a constructed capability');return value;}
 

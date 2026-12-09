@@ -199,6 +199,30 @@ test('the approval entry rechecks the chain identity and the handoff rechecks th
   });
 });
 
+test('a new purchase over a native commitment capability built with no seller artifact anchor reads the seller commitment from the chain', async (t) => {
+  const { node, world } = await completedWorld(t, { created: captureServers(t) });
+  const { parts, built } = sellerAuthorityOf(world);
+  assert.equal(Object.hasOwn(parts, 'anchor'), false, 'the world gives the capability no seller artifact anchor');
+  assert.deepEqual(Object.keys(built.commitment).sort(), ['authority', 'publicProjection', 'source']);
+  // Prepared and submitted through the public protocol factory: the capability was accepted and the prepare was not refused.
+  const purchase = await beginCompletedPurchase(world);
+  await submitCompletedAgreement(world, purchase);
+  const commitmentCreate = savedOperation(world, purchase.operationId).state.protocol.chainReadback[finalityCommitmentAddress(purchase.jobId)]?.hash;
+  assert.equal(typeof commitmentCreate, 'string', 'the saved readback holds the seller commitment CREATE');
+  const request = { operationId: purchase.operationId, token: purchase.token };
+  const challenge = await world.service.issueApprovalChallenge({ ...request, address: world.wallet.getPublicAccount().address });
+  let commitmentReads = 0;
+  node.reply = async (row) => {
+    if (nodeCallOf(row)?.message === 'getTxByHash' && nodeCallOf(row).data?.hash === commitmentCreate) commitmentReads++;
+    return undefined;
+  };
+  const handoff = await world.service.approve({ ...request, challengeId: challenge.challengeId, signature: signAsBuyer(world, challenge.message) });
+  node.reply = null;
+  assert.equal(handoff.refused, undefined);
+  assert.notEqual(handoff.payload, null);
+  assert.ok(commitmentReads >= 1, 'the buyer read the seller commitment CREATE from the node');
+});
+
 test('one approved handoff saves exact coordinates before the wallet sees the payload', async (t) => {
   const { fixture, world } = await completedWorld(t);
   const purchase = await beginCompletedPurchase(world);

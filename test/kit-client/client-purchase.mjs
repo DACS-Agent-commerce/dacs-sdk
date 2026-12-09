@@ -78,8 +78,7 @@ export async function purchaseWorld(t, { host, listing }) {
   const coordinates = createCoordinateStore({ db, now });
   db.prepare('INSERT INTO accounts (id,auth_issuer,auth_subject,created_at) VALUES (?,?,?,?)').run(ACCOUNT_ID, 'TEST', ACCOUNT_ID, new Date(NOW).toISOString());
   const native = passiveNativeWorld();
-  const commitment = createDevnetNativeCommitmentCapability({ authority: COMMITMENT_AUTHORITY,
-    anchor: { authority: COMMITMENT_AUTHORITY, readRetained() { throw new Error('TEST not used'); }, verifyReceipt() { throw new Error('TEST not used'); } } });
+  const commitment = createDevnetNativeCommitmentCapability({ authority: COMMITMENT_AUTHORITY });
   const chain = { network: 'testnet', pinnedIdentity: IDENTITY, networkIdentity: async () => ({ identity: IDENTITY, mode: 'public-chain-read' }),
     getAddressBalance: async () => 10n ** 20n, getTransactionFees: async () => 1n, getAddressNonce: async () => 0, broadcasts: 0,
     observePassiveTransfer: async () => ({ status: 'not-found' }), broadcastTransaction: async () => { chain.broadcasts++; } };
@@ -351,12 +350,12 @@ async function resolveSellerAuthority({ sellerAuthority, binding, currentLocal }
 }
 
 /**
- * The buyer's three seller capabilities, each built with its own entry of `authorities` and `parts.binding`: the commitment capability
- * over `parts.anchor`, the seller transport over `parts.seller` and the settlement transport (the payment evidence source). Throws the
+ * The buyer's three seller capabilities, each built with its own entry of `authorities` and `parts.binding`: the commitment capability,
+ * the seller transport over `parts.seller` and the settlement transport (the payment evidence source). Throws the
  * factory's refusal (authority_unbound for a TP-1 label string or a token of another binding) with no capability left open.
  */
-export function sellerCapabilities(authorities, { binding, owner, journal, now, anchor, seller }) {
-  const commitment = createDevnetNativeCommitmentCapability({ authority: authorities.commitment, binding, anchor });
+export function sellerCapabilities(authorities, { binding, owner, journal, now, seller }) {
+  const commitment = createDevnetNativeCommitmentCapability({ authority: authorities.commitment, binding });
   const transport = createSourceDemoSellerTransport({ authority: authorities.transport, binding, ...seller });
   const settlement = createDevnetSettlementTransport({ expected: { network: TP1_APPROVED_IDENTITY_RECORD.network, chainIdentity: binding.profile.chainIdentity,
     pinVersion: binding.profile.pinVersion, endpoint: owner.local.endpoint, transportAuthority: owner.local.transportAuthority }, transportOwner: owner, journal,
@@ -494,12 +493,6 @@ function createApprover(addressOf) {
   return { approver: { approve, seen, contents }, expect: (matches) => { expected.push(matches); } };
 }
 
-// The seller side as the buyer sees it: the port's anchor, read when called, or a pair that refuses for a world with no seller journal.
-function sellerAnchor(node, label) {
-  if (!node) return { authority: label, readRetained: refuse('the buyer world has no seller journal'), verifyReceipt: refuse('the buyer world has no seller journal') };
-  return { authority: label, readRetained: (...args) => node.sellerPort.artifactAnchor.readRetained(...args), verifyReceipt: (...args) => node.sellerPort.artifactAnchor.verifyReceipt(...args) };
-}
-
 // Sends each seller request through `reach`, recording it and its answer; with a node, the first request naming a job joins that job to the buyer.
 function recordingSeller({ reach, node, address, requests }) {
   return async (url, init) => {
@@ -574,8 +567,7 @@ export async function openCompletedBuyerWorld(options) {
         receipts.keep(operation);
         return proof;
       }, effectBoundary: composition.effectBoundary };
-    const anchorLabel = typeof authority === 'string' ? authority : authority.label;
-    const parts = { binding, owner, journal, now, anchor: sellerAnchor(node, anchorLabel), seller };
+    const parts = { binding, owner, journal, now, seller };
     const built = sellerCapabilities({ settlement: authority, transport: authority, commitment: authority }, parts);
     evidenceSource = built.settlement;
     const nativePaymentEvidence = createNativePaymentEvidenceConsumer({ rpcUrl: owner.local.endpoint, sourceCapability: built.settlement, fetchImpl: owner.fetchImpl, now });

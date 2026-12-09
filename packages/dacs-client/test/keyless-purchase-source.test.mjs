@@ -82,8 +82,7 @@ const purchaseOf = (source, address) => ({ id: 'TEST-purchase', status: 'paying'
 
 // The protocol over `source`, with the seller and signing sides left as stand-ins the callbacks below never reach.
 function protocolOver(w, source) {
-  const commitment = createDevnetNativeCommitmentCapability({ authority: 'TEST-RUN-keyless-source',
-    anchor: { authority: 'TEST-RUN-keyless-source', readRetained() { throw new Error('TEST-not-used'); }, verifyReceipt() { throw new Error('TEST-not-used'); } } });
+  const commitment = createDevnetNativeCommitmentCapability({ authority: 'TEST-RUN-keyless-source' });
   return createProtocolPurchases({ store: createSqlitePurchaseStore(), receiptFeeCeilings: { payFeeCeilingOs: '1000', anchorFeeCeilingOs: '2000' }, buyerMandateCapOs: '100000000000', coordinates: { unresolvedForSender: () => [] }, fetchImpl: w.node.fetch, now: () => T0,
     dacsProtocol: { walletAgreement: { sourceCapability: source, network: source.pins.network, rpcUrl: source.pins.endpoint, journal: w.journal(), bridgeFor: () => ({}) },
       nativeSellerCommitment: commitment, nativeAgreementPayment: source, sellerEndpoint: () => 'https://seller.example.invalid' } });

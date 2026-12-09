@@ -145,15 +145,7 @@ export async function purchase(t, w, { policy = () => ({ expiresAt: T0 + 1800000
       }, journal
     });
     const authority = 'TEST-RUN-wire000000';
-    config.nativeSellerCommitment = createDevnetNativeCommitmentCapability({
-      authority, anchor: {
-        authority, readRetained() {
-          throw Error('unexpected commitment read');
-        }, verifyReceipt() {
-          throw Error('unexpected receipt');
-        }
-      }
-    });
+    config.nativeSellerCommitment = createDevnetNativeCommitmentCapability({ authority });
     config.walletAgreement = { sourceCapability, rpcUrl: w.local.endpoint, journal, bridgeFor: () => ({}), network: 'testnet' };
     config.nativeAgreementPayment = sourceCapability;
     config.nativePaymentEvidence = createNativePaymentEvidenceConsumer({ rpcUrl: w.local.endpoint, sourceCapability });

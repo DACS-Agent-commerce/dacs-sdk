@@ -101,8 +101,7 @@ export async function compositionWorld(t, { sellerEndpoint = () => SELLER_ENDPOI
   const accountId = shippedAdapters ? adapters.accounts.accountId : ACCOUNT_ID;
   const purposes = { APPROVE_PURCHASE: shippedAdapters ? APPROVAL_PURPOSE : 'TEST-approve' };
   const coordinates = createCoordinateStore({ db, now: () => NOW });
-  const commitment = createDevnetNativeCommitmentCapability({ authority: AUTHORITY,
-    anchor: { authority: AUTHORITY, readRetained() { throw new Error('not used'); }, verifyReceipt() { throw new Error('not used'); } } });
+  const commitment = createDevnetNativeCommitmentCapability({ authority: AUTHORITY });
   // `observation` answers the passive transfer read; broadcast and signer counts stay at 0 in held tests.
   const chain = { network: 'testnet', pinnedIdentity: IDENTITY, networkIdentity: async () => ({ identity: IDENTITY, mode: 'public-chain-read' }),
     getAddressBalance: async () => 10n ** 20n, getTransactionFees: async () => 1n, getAddressNonce: async () => HANDOFF_NONCE_FENCE, broadcasts: 0,
