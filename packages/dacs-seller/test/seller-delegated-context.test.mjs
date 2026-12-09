@@ -633,7 +633,8 @@ test('a delegated proposal binds the retained Agreement once and releases the co
     assert.deepEqual([requestOf(answer).agreementHash, projected.agreementHash, envelope.payload.agreementHash], [null, null, proposed.transportIdentity.agreementHash], leg);
     assert.notEqual(envelope.payload.agreementHash, projected.contextScopeHash, leg);
     await peerVerifies(w, answer);
-    assert.deepEqual([w.count('bindDelegatedAgreement'), boundHashOf(w, other.jobId), rowOf(w, `TEST-proposal-${n}`).state], [0, null, 'completed'], leg);
+    // A Base failure (a 5xx answer) leaves the row pending; any other answer completes it.
+    assert.deepEqual([w.count('bindDelegatedAgreement'), boundHashOf(w, other.jobId), rowOf(w, `TEST-proposal-${n}`).state], [0, null, status < 500 ? 'completed' : 'pending'], leg);
     w.reset();
     refused(await send(w, commitment(other, `TEST-commit-${n}`, null)), 409, 'session_agreement_unbound', leg);
     assert.deepEqual(effectsOf(w), NO_EFFECTS, leg);
@@ -842,14 +843,24 @@ test('a retried delegated commitment, or a payment cut before dispatch, never re
   const paidOnce = await retried(payment(s, 'TEST-payment-3', h), 'a payment');
   assert.deepEqual([paidOnce.status, baseAnswerOf(paidOnce).error, w.spy.dispatches, baseCalls(w, 'payment')], [409, 'native_evidence_required', 1, 1]);
 
-  // An Agreement read the Base cannot settle answers operation_uncertain, and its retry makes no new effect.
+  // An Agreement read the Base cannot settle answers operation_uncertain and leaves its row pending; the same request ID again is the
+  // Base's signed peer_request_replayed, and neither makes a new effect.
   const unread = await mint(w, 4), { h: unreadHash } = await proposeAndAnchor(w, unread), read = w.fixture.controls.read;
   w.fixture.controls.read = () => { throw new Error('TEST the Agreement anchor cannot be read'); };
   const uncertain = await send(w, commitment(unread, 'TEST-commit-4', unreadHash));
   w.fixture.controls.read = read;
   assert.deepEqual([uncertain.status, baseAnswerOf(uncertain).error], [503, 'operation_uncertain'], uncertain.text);
+  assert.deepEqual([rowOf(w, 'TEST-commit-4').state, rowOf(w, 'TEST-commit-4').status], ['pending', null]);
+  await peerVerifies(w, uncertain);
   w.reset();
-  assert.deepEqual(sentAnswer(await send(w, commitment(unread, 'TEST-commit-4', unreadHash))), sentAnswer(uncertain));
+  const replayedAgain = await send(w, commitment(unread, 'TEST-commit-4', unreadHash));
+  assert.deepEqual([replayedAgain.status, baseAnswerOf(replayedAgain).error], [409, 'peer_request_replayed'], replayedAgain.text);
+  await peerVerifies(w, replayedAgain);
+  assert.deepEqual([rowOf(w, 'TEST-commit-4').state, rowOf(w, 'TEST-commit-4').status], ['completed', 409]);
+  assert.deepEqual([w.spy.signer.length, baseCalls(w, 'commit'), baseCalls(w, 'payment')], [0, 0, 0]);
+  // The stored 409 is what any later retry of the request ID gets.
+  w.reset();
+  assert.deepEqual(sentAnswer(await send(w, commitment(unread, 'TEST-commit-4', unreadHash))), sentAnswer(replayedAgain));
   assert.deepEqual(effectsOf(w), NO_EFFECTS);
 });
 
@@ -934,12 +945,25 @@ test('a delegated commitment reaches its Base route with a decorated signed answ
   const unpaid = await mint(w, 3), { h: unpaidHash } = await proposeAndAnchor(w, unpaid);
   const uncredited = await committed(unpaid, unpaidHash, 'TEST-commit-3', 'canned', () => { throw new Error('TEST the credit check refuses'); });
   assert.deepEqual([uncredited.answer.status, baseAnswerOf(uncredited.answer).error, w.spy.answerSigns, baseCalls(w, 'commit')], [503, 'operation_uncertain', 1, 1]);
-  assert.deepEqual([uncredited.row.state, uncredited.row.status], ['completed', 503]);
+  assert.deepEqual([uncredited.row.state, uncredited.row.status], ['pending', null]);
   await peerVerifies(w, uncredited.answer);
   const rows = commandRows(w);
+  // The same request ID again is the Base's signed peer_request_replayed with no second commit or signature; a new request ID is
+  // answered by the Base's own pending effect, again with no second commit.
   w.reset();
-  assert.deepEqual(sentAnswer(await send(w, commitment(unpaid, 'TEST-commit-3', unpaidHash))), sentAnswer(uncredited.answer));
-  assert.deepEqual([effectsOf(w), commandRows(w)], [NO_EFFECTS, rows]);
+  const sameId = await send(w, commitment(unpaid, 'TEST-commit-3', unpaidHash));
+  assert.deepEqual([sameId.status, baseAnswerOf(sameId).error, w.spy.signer.length, baseCalls(w, 'commit')], [409, 'peer_request_replayed', 0, 0], sameId.text);
+  await peerVerifies(w, sameId);
+  assert.deepEqual([rowOf(w, 'TEST-commit-3').state, rowOf(w, 'TEST-commit-3').status], ['completed', 409]);
+  assert.deepEqual(commandRows(w).filter((row) => row.requestId !== 'TEST-commit-3'), rows.filter((row) => row.requestId !== 'TEST-commit-3'));
+  w.reset();
+  assert.deepEqual(sentAnswer(await send(w, commitment(unpaid, 'TEST-commit-3', unpaidHash))), sentAnswer(sameId));
+  assert.deepEqual(effectsOf(w), NO_EFFECTS);
+  w.reset();
+  const commits = w.base.commits.length;
+  const newId = await send(w, commitment(unpaid, 'TEST-commit-3-new', unpaidHash));
+  assert.deepEqual([newId.status, baseAnswerOf(newId).error, w.spy.signer.length, baseCalls(w, 'commit'), w.base.commits.length - commits], [503, 'seller_effect_pending', 1, 0, 0], newId.text);
+  await peerVerifies(w, newId);
 });
 
 test('a delegated host installs all nine command handlers and connects the commands path', async (t) => {
