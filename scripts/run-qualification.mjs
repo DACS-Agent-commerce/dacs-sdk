@@ -1,14 +1,15 @@
 // The release qualification commands, behind one dispatcher: `main` parses a command's options, runs it, and turns a
 // refusal into one JSON line on standard error and an exit code.
 //
-// Only Node built-ins and the publication layer are imported here, so the command list and usage errors need no built
-// SDK. A command imports the modules that read the built SDK when it runs.
+// Only Node built-ins, the publication layer and command modules that import nothing else are imported here, so the
+// command list and usage errors need no built SDK. A command imports the modules that read the built SDK when it runs.
 import { existsSync, realpathSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   createEvidencePublisher, PLUGIN_NAMES, PLUGIN_PACKAGE_MAX_BYTES, QualificationEvidenceError, resolveQualificationContext,
 } from "./produce-qualification-manifest.mjs";
+import { recordTestRunCommand } from "./qualification-record-test-run.mjs";
 
 export { PLUGIN_NAMES, PLUGIN_PACKAGE_MAX_BYTES };
 
@@ -137,6 +138,7 @@ export const QUALIFICATION_COMMANDS = {
     options: { required: ["evidence", "provenance", "receipts", "node-record", "plugin-revision"], optional: [], repeatable: ["plugin-revision"] },
     run: produceManifest,
   },
+  "record-test-run": recordTestRunCommand,
 };
 
 const writeRefusal = (context, code, message) => context.stderr.write(`${JSON.stringify({ code, message })}\n`);
