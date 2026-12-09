@@ -2347,12 +2347,17 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
   async function readBackResume(holder) {
     const [requestId, head] = resumeHead(holder.get().state.protocol) ?? [];
     if (!head || !unanswered(head) || head.resumeReadback || sendingAt(head, now()) || await readResumeOutcome({ sourceCapability, now }, holder.get(), head) !== 'included') return;
-    // The read awaited: another call may have saved this first, and then its row stands and nothing is written.
-    const stored = ops.get(holder.get().accountId, holder.get().id);
-    if (stored?.state.protocol.delegatedCommandHandoffs?.[requestId]?.resumeReadback === 'included') return void holder.set(stored);
-    const p = holder.get().state.protocol;
-    holder.set(saveHandoffEntry(holder.get(), requestId, { ...p.delegatedCommandHandoffs[requestId], resumeReadback: 'included' }, { sellerSuspension: p.sellerSuspension ?? head.resumeSuspension },
-      'protocol_seller_resume_included'));
+    // The read awaited: another call or process may have saved this first, and then its row stands and nothing is written. A row that
+    // moved on without that (a restore, say) while the entry stays unanswered and unsent is saved over, once more if that save loses its race too.
+    for (let tries = 0; ; tries++) {
+      const stored = ops.get(holder.get().accountId, holder.get().id), entry = stored?.state.protocol.delegatedCommandHandoffs?.[requestId];
+      if (entry?.resumeReadback === 'included') return void holder.set(stored);
+      if (!entry || stored.status !== holder.get().status || !unanswered(entry) || entry.resumeReadback || sendingAt(entry, now())) throw new StaleProtocolCheck(holder.get());
+      try {
+        const p = stored.state.protocol;
+        return void holder.set(saveHandoffEntry(stored, requestId, { ...entry, resumeReadback: 'included' }, { sellerSuspension: p.sellerSuspension ?? entry.resumeSuspension }, 'protocol_seller_resume_included'));
+      } catch (error) { if (!(error instanceof StaleProtocolCheck) || tries) throw error; }
+    }
   }
   // A buyer act naming the suspension of a delegated payment the seller withheld. A saved unanswered resume is read back from the
   // chain first, and one read back as broadcast is never sent again. Inside the capability's window, an unanswered resume is sent

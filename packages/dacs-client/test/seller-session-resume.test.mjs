@@ -944,6 +944,32 @@ test('a saved suspended handoff requires its matching buyer act across crash and
     assert.equal(w.stored(p.id).state.protocol.delegatedCommandHandoffs[resumeId].explicitResumeScope.hash, head.explicitResumeScope.hash);
   });
 
+  await t.test('a readback whose row moves while the chain is read is saved over the stored row, not left unsaved; the matching act is then refused', async (t) => {
+    const w = await delegatedBuyerWorld(t, { paid: true, sendControl: true }), { p } = await withheldPurchase(w), { id } = suspensionOf(w, p);
+    w.failWrites((write) => write?.event === 'protocol_seller_command_answered' && write.data.route === PAYMENTS);
+    await act(p, id);
+    w.failWrites(null);
+    w.restart();
+    const [[, head]] = resumeEntries(w, p);
+    w.advanceBoth(40_001);
+    const sends = w.sent(COMMANDS).length, missed = () => w.events(p.id).filter(({ type }) => type === 'protocol_check_not_saved').length, before = missed();
+    // Another call restores the suspension while the automatic recheck's chain read is out: the row it read is no longer the stored one.
+    let moved = false;
+    const prior = w.native.node.script.onRead;
+    w.native.node.script.onRead = (read) => {
+      prior?.(read);
+      if (moved || read.message !== 'getTxByHash' || read.hash !== head.explicitResumeScope.hash) return;
+      moved = true;
+      const { protocol } = w.stored(p.id).state;
+      w.seedProtocol(p.id, { sellerSuspension: head.resumeSuspension, progressGeneration: (protocol.progressGeneration ?? protocol.revision) + 1 });
+    };
+    await p.call('protocolRecheck');
+    assert.ok(moved, 'the row moved during the chain read');
+    assert.deepEqual([resumeEntries(w, p)[0][1].resumeReadback, suspensionOf(w, p).id, missed() - before, w.sent(COMMANDS).length], ['included', id, 0, sends]);
+    await assert.rejects(act(p, id), refusedWith('explicit_resume_unavailable'));
+    assert.deepEqual([w.sent(COMMANDS).length, deliverablesOn(w).length], [sends, 1]);
+  });
+
   await t.test('a window that closes while the resume\'s state read is in flight is refused as closed, with the suspension kept and nothing sent', async (t) => {
     const w = await delegatedBuyerWorld(t, { paid: true, sendControl: true }), { p } = await withheldPurchase(w), { id } = suspensionOf(w, p);
     const sends = w.commandSends(PAYMENTS).length, held = w.holdNext(STATE), acting = act(p, id);
