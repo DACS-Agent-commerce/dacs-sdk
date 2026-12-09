@@ -25,9 +25,11 @@ import {
 import {
   kindOfResultFile, parseResultRecord, readNoFollowEvidence, readResultRecords, resultFileName,
 } from "../../scripts/qualification-result-records.mjs";
+import { publishTestRunFile } from "../../scripts/qualification-test-run-files.mjs";
 import { packages } from "../../scripts/release-checks.mjs";
+import { main } from "../../scripts/run-qualification.mjs";
 import { createEvidenceFsModel } from "./fixtures/evidence-fs-model.mjs";
-import { frozenSet, lockWith, strictProvenance } from "./fixtures/qualification-fixtures.mjs";
+import { frozenSet, lockWith, REQUIRED_TEST_RUN_CHECK, strictProvenance, testRunReport, testRunSuite } from "./fixtures/qualification-fixtures.mjs";
 
 const run = promisify(execFile);
 const moduleUrl = pathToFileURL(join(import.meta.dirname, "../../scripts/produce-qualification-manifest.mjs")).href;
@@ -956,7 +958,8 @@ test("the test-only producer entry needs an injected file system, defaults its o
   }
   assert.deepEqual(model.operations, []);
   for (const options of [{ fs: model.fs }, { fs: model.fs, recheckTestRun: undefined }]) {
-    await refusedWith(produceQualificationManifestForTests(set, options), "result_test_run_incomplete");
+    const error = await refusedWith(produceQualificationManifestForTests(set, options), "test_run_incomplete");
+    assert.equal(error.reason, "retained-file-missing");
   }
   assert.deepEqual(writesOf(model), []);
   assert.equal(Object.hasOwn(publisherModule, "produceQualificationManifestForTests"), false);
@@ -1131,4 +1134,91 @@ test("the qualification context keeps given members, passes unknown members thro
   assert.ok(Number.isSafeInteger(context.now()));
   assert.equal(resolveQualificationContext({ now: () => 42 }).now(), 42);
   assert.equal(resolveQualificationContext().stdout, process.stdout);
+});
+
+const RETAINED = `${EVIDENCE}/test-runs`;
+const RECHECK_OPTIONS = [["omitted", {}], ["undefined", { recheckTestRun: undefined }]];
+const retainedReads = (model) => model.operations.filter(({ operation, path }) => operation === "readFile" && path.startsWith(`${RETAINED}/`));
+const testRunKindsInManifestOrder = (set) =>
+  TEST_RUN_KINDS.map((kind) => set.records[kind]).sort((one, other) => (one.id < other.id ? -1 : 1)).map(({ kind }) => kind);
+
+// Retains a complete one-file suite and report (each kind's report its own bytes) for every test-run kind through the
+// publisher, and points each staged result at them. Resolves the retained files by kind; the operation log is cleared.
+async function retainCompleteRuns(model, set) {
+  const publisher = createEvidencePublisher(model.fs, "retain");
+  const retained = {};
+  for (const kind of TEST_RUN_KINDS) {
+    const tests = [{ ...REQUIRED_TEST_RUN_CHECK, outcome: "passed" }, { file: REQUIRED_TEST_RUN_CHECK.file, test: `not required in ${kind}`, outcome: "skipped" }];
+    const suite = await publishTestRunFile(publisher, EVIDENCE, testRunSuite(kind), ".json");
+    const report = await publishTestRunFile(publisher, EVIDENCE, testRunReport(tests), ".jsonl");
+    set.records[kind] = { ...set.records[kind], testRun: { suiteSha256: suite.sha256, reportSha256: report.sha256, requiredChecks: 1, passedRequired: 1 } };
+    set.writeResult(set.records[kind]);
+    retained[kind] = { suite, report };
+  }
+  model.operations.length = 0;
+  return retained;
+}
+
+const DEFAULT_RECHECK_FAULTS = [
+  ["report changed after the record", async (model, set, retained) => model.seedFile(retained.r1.report.path, testRunReport()), "retained-file-digest-mismatch"],
+  ["suite file that was removed", async (model, set, retained) => model.fs.unlink(retained.r1.suite.path), "retained-file-missing"],
+  ["record whose counts were changed", async (model, set) => set.writeResult({ ...set.records.r1, testRun: { ...set.records.r1.testRun, requiredChecks: 2, passedRequired: 2 } }),
+    "counts-mismatch"],
+];
+
+for (const [fault, change, reason] of DEFAULT_RECHECK_FAULTS) {
+  for (const [how, option] of RECHECK_OPTIONS) {
+    test(`the producer's default re-check refuses a ${fault} when the re-check option is ${how}, before any directory or index write`, async () => {
+      const { model, set } = await modelSet();
+      const retained = await retainCompleteRuns(model, set);
+      await change(model, set, retained);
+      model.operations.length = 0;
+      const error = await refusedWith(produceQualificationManifestForTests(set, { fs: { ...model.fs }, invocationId: "producer", ...option }), "test_run_incomplete");
+      assert.equal(error.reason, reason);
+      assert.ok(retainedReads(model).length > 0, "the retained files were read through the given file system");
+      assert.deepEqual(writesOf(model), []);
+    });
+  }
+}
+
+test("the producer's default re-check reads the retained files through the file system the producer was given", async () => {
+  const { model, set } = await modelSet();
+  const retained = await retainCompleteRuns(model, set);
+  const [first, second] = testRunKindsInManifestOrder(set);
+  model.seedFile(retained[second].report.path, testRunReport());
+  const reads = [];
+  const fs = { ...model.fs, readFile: (path, limit) => { reads.push(path); return model.fs.readFile(path, limit); } };
+  const error = await refusedWith(produceQualificationManifestForTests(set, { fs, invocationId: "producer" }), "test_run_incomplete");
+  assert.equal(error.reason, "retained-file-digest-mismatch");
+  assert.deepEqual(reads.filter((path) => path.startsWith(`${RETAINED}/`)),
+    [retained[first].suite.path, retained[first].report.path, retained[second].suite.path, retained[second].report.path]);
+});
+
+for (const [how, option] of RECHECK_OPTIONS) {
+  test(`the shipped producer still refuses a production test-run record with production_proof_required when the re-check option is ${how}`, async () => {
+    const { model, set } = await modelSet();
+    await retainCompleteRuns(model, set);
+    await refusedWith(produceQualificationManifest(set, { fs: model.fs, ...option }), "production_proof_required");
+    assert.deepEqual(retainedReads(model), []);
+    assert.deepEqual(writesOf(model), []);
+  });
+}
+
+test("the shipped manifest command still refuses a production test-run record once the default re-check is installed", async () => {
+  const { model, set } = await modelSet();
+  await retainCompleteRuns(model, set);
+  const stdout = [];
+  const stderr = [];
+  const revisions = PLUGIN_NAMES.flatMap((plugin) => ["--plugin-revision", `${plugin}=${set.pluginRevisions[plugin]}`]);
+  const code = await main(["produce-manifest", "--evidence", set.evidenceDirectory, "--provenance", set.provenancePath, "--receipts", set.receiptsDirectory,
+    "--node-record", set.nodeRecordPath, ...revisions], { fs: model.fs, stdout: { write: (text) => stdout.push(text) }, stderr: { write: (text) => stderr.push(text) } });
+  assert.equal(code, 1);
+  assert.deepEqual(stdout, []);
+  assert.equal(stderr.length, 1);
+  assert.match(stderr[0], /^[^\n]*\n$/);
+  const refused = JSON.parse(stderr[0]);
+  assert.deepEqual(Object.keys(refused), ["code", "message"]);
+  assert.equal(refused.code, "production_proof_required");
+  assert.deepEqual(retainedReads(model), []);
+  assert.deepEqual(writesOf(model), []);
 });

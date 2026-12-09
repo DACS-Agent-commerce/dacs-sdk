@@ -45,6 +45,7 @@
 /scripts/qualification-producer.mjs @randomblocker
 /scripts/run-qualification.mjs @randomblocker
 /scripts/produce-qualification-manifest.mjs @randomblocker
+/scripts/qualification-test-run-files.mjs @randomblocker
 /scripts/verify-package-lifecycle.mjs @randomblocker
 /scripts/verify-package.mjs @randomblocker
 /scripts/check-npm-advisories.mjs @randomblocker
