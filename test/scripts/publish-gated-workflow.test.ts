@@ -2,7 +2,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   appendFileSync, constants, copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, renameSync,
-  rmSync, symlinkSync, unlinkSync, writeFileSync,
+  rmSync, statSync, symlinkSync, unlinkSync, writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
@@ -653,11 +653,14 @@ function withOtherArchiveBinding(text: string) {
 }
 
 const SBOM_IDENTITY_EDITS: [string, (sbom: Sbom) => void][] = [
-  ["another root name", (sbom) => { sbom.metadata.component.name = "sbom-other"; }],
-  ["another root version", (sbom) => { sbom.metadata.component.version = "0.0.1"; }],
-  ["another name on its own component", (sbom) => { required(sbom.components[0], "own component").name = "@kynesyslabs/dacs-other"; }],
-  ["another version on its own component", (sbom) => { required(sbom.components[0], "own component").version = "0.0.1"; }],
-  ["its own component removed", (sbom) => { sbom.components = []; }],
+  ["another subject name", (sbom) => { sbom.metadata.component.name = "@kynesyslabs/dacs-other"; }],
+  ["another subject version", (sbom) => { sbom.metadata.component.version = "0.0.1"; }],
+  ["another subject SHA-512", (sbom) => { sbom.metadata.component.hashes = [{ alg: "SHA-512", content: "ab".repeat(64) }]; }],
+  ["no subject SHA-512", (sbom) => { delete sbom.metadata.component.hashes; }],
+  ["npm's synthetic consumer as its root", (sbom) => {
+    sbom.components.push(sbom.metadata.component);
+    sbom.metadata.component = { "bom-ref": "dacs-core-sbom-root@0.0.1", type: "library", name: "sbom-core", version: sbom.metadata.component.version };
+  }],
 ];
 const NODE_REFUSALS = ["qualification_node_unverified", "qualification_node_unavailable", "qualification_node_timeout", "qualification_node_fixture"];
 
@@ -1174,4 +1177,18 @@ describe("release admission in the gated publish workflow", () => {
       } finally { await world.close(); }
     } finally { rmSync(directory, { recursive: true, force: true }); }
   }, CONSUME_INTEGRATION_TIMEOUT_MS);
+
+  it("dispatch admits a normalized SBOM of exactly 8 MiB and refuses one byte more", () => {
+    // A subject description of n ASCII bytes adds `"description":"…",` to the canonical subject: n + 17 bytes.
+    const padding = EVIDENCE_LIMIT - statSync(join(reviewed.releaseSet, "core.cdx.json")).size - 17;
+    const padded = (length: number) => buildWorld({ set: { editSbom: onCoreSbom((sbom) => { sbom.metadata.component.description = "a".repeat(length); }) } });
+    const atLimit = padded(padding);
+    expect(statSync(join(atLimit.releaseSet, "core.cdx.json")).size).toBe(EVIDENCE_LIMIT);
+    expectAdmitted(runPublishJob(atLimit), atLimit, "an SBOM of exactly 8 MiB");
+    const over = padded(padding + 1);
+    expect(statSync(join(over.releaseSet, "core.cdx.json")).size).toBe(EVIDENCE_LIMIT + 1);
+    const run = runPublishJob(over);
+    expectRefusedBeforeUpload(run, EVIDENCE_UNREADABLE, "an SBOM one byte over 8 MiB");
+    expect(phaseCounts(run)).toEqual(NO_CALLS);
+  }, RUN_TIMEOUT_MS);
 });

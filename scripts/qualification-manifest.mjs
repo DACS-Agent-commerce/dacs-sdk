@@ -505,16 +505,16 @@ function sbomProblem(entry, bytes, record) {
   }
   let sbom;
   try { sbom = JSON.parse(Buffer.from(bytes).toString("utf8")); } catch (cause) { return problem("is not JSON", cause); }
-  const root = sbom?.metadata?.component;
-  if (root?.name !== `sbom-${label}`) return problem("root is not named for its label");
-  if (root.version !== entry.version) return problem("root is not at the release version");
-  const own = Array.isArray(sbom.components) ? sbom.components.find((component) => component?.name === entry.name) : undefined;
-  if (own === undefined) return problem("lists no component for its own package");
-  if (own.version !== entry.version) return problem("own component is not at the release version");
-  const [hash, ...others] = Array.isArray(own.hashes) ? own.hashes.filter((item) => item?.alg === "SHA-512") : [];
+  // The release set roots each SBOM at its own archive; npm's synthetic consumer root is never the subject.
+  const subject = sbom?.metadata?.component;
+  if (subject?.name === `sbom-${label}`) return problem("root is npm's synthetic consumer, not the archive");
+  if (subject?.name !== entry.name) return problem("subject is not its own package");
+  if (subject.version !== entry.version) return problem("subject is not at the release version");
+  const [hash, ...others] = Array.isArray(subject.hashes) ? subject.hashes.filter((item) => item?.alg === "SHA-512") : [];
   const integrity = Buffer.from(entry.integrity.slice("sha512-".length), "base64");
-  if (others.length > 0 || typeof hash?.content !== "string" || !HEX_SHA512.test(hash.content) || !Buffer.from(hash.content, "hex").equals(integrity)) {
-    return problem("own component does not carry one SHA-512 equal to the archive integrity");
+  if (others.length > 0 || typeof hash?.content !== "string" || !HEX_SHA512.test(hash.content) || !Buffer.from(hash.content, "hex").equals(integrity)
+    || hash.content !== record?.sbomSubjectSha512) {
+    return problem("subject does not carry one SHA-512 equal to the archive integrity and its recorded subject digest");
   }
   return undefined;
 }
