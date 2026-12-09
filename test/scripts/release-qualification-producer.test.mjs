@@ -514,6 +514,33 @@ test("a result recorded under fixture authority cannot enter the manifest", asyn
   assert.deepEqual(rechecked, []);
 });
 
+test("each result check refuses across every result before the next check starts", async () => {
+  const { model, set } = await modelSet();
+  const last = REQUIRED_QUALIFICATION_RESULTS.at(-1);
+  const otherCommit = createHash("sha1").update("other commit").digest("hex");
+  // In check order. `kind` pins the result a defect can be put on; without one, the first result or the last is used.
+  const checks = [
+    { code: "result_authority_refused", defect: (record) => ({ ...record, authority: "fixture" }) },
+    { code: "result_not_passed", defect: (record) => ({ ...record, status: "failed", cause: "a failed run" }) },
+    { code: "result_scope_incomplete", kind: "two-process-run", defect: (record) => ({ ...record, skipped: 1 }) },
+    { code: "result_graph_incomplete", defect: (record) => withGraphs(record, without(set.graphs, "consume:with-native")) },
+    { code: "result_binding_mismatch", defect: (record) => ({ ...record, bindings: { ...record.bindings, sourceCommit: otherCommit } }) },
+  ];
+  for (const [earlier, first] of checks.entries()) {
+    for (const second of checks.slice(earlier + 1)) {
+      // The later check's defect sits on an earlier result than the earlier check's defect, which must still be found first.
+      const laterKind = second.kind ?? "r1";
+      const earlierKind = first.kind ?? last;
+      set.writeResult(second.defect(set.records[laterKind]));
+      set.writeResult(first.defect(set.records[earlierKind]));
+      await producerRefuses(model, set, first.code, `${first.code} before ${second.code}`);
+      set.writeResult(set.records[laterKind]);
+      set.writeResult(set.records[earlierKind]);
+    }
+  }
+  assert.equal((await produceInModel(model, set)).outcome, "created");
+});
+
 test("the producer refuses a manifest above the size limit", async () => {
   const { model, set } = await modelSet();
   const evidence = Array.from({ length: 16 }, (_, index) => ({ name: `${String(index).padStart(2, "0")}-${"e".repeat(120)}`, sha256: sha256(`evidence ${index}`) }));
