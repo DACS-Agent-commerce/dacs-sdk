@@ -25,8 +25,15 @@ const DID = /^did:demos:agent:[0-9a-f]{64}$/;
 const HEX64 = /^[0-9a-f]{64}$/;
 const INPUT_KEYS = ['buyer', 'generatedAt', 'jobId', 'payoutBindings', 'selectedRail', 'seller', 'verifiedListing'];
 const isPlain = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
-const exactKeys = (v, keys) => isPlain(v) && canonicalize(Object.keys(v).sort()) === canonicalize([...keys].sort());
-const same = (a, b) => { try { return canonicalize(a) === canonicalize(b); } catch { return false; } };
+/** True when `v` is a plain object whose own keys are exactly `keys`. */
+export const exactKeys = (v, keys) => isPlain(v) && canonicalize(Object.keys(v).sort()) === canonicalize([...keys].sort());
+/** True when both values have the same canonical JSON; false when either has none. */
+export const same = (a, b) => { try { return canonicalize(a) === canonicalize(b); } catch { return false; } };
+// The purchase scope the seller's context route takes and echoes: the local scope less its account and operation ids.
+export const WIRE_SCOPE_KEYS = Object.freeze(['source', 'wallet', 'jobId', 'buyer', 'buyerBundleHash', 'seller', 'listingPin', 'rail', 'payee', 'price', 'generatedAt']);
+// The refusals of the installed resolver (agreement-context-resolver.mjs): the provider read holds these and rethrows any other
+// error of a provider it gave the seller route.
+const contextRefusals = new WeakSet();
 const HELD = ['absent', 'rejected', 'indeterminate'];
 // Total: whatever disposition it is given, a held result is never `present`.
 const held = (disposition, reason) => ({ disposition: HELD.includes(disposition) ? disposition : 'indeterminate', reason: String(reason).slice(0, 240) });
@@ -75,6 +82,18 @@ export function agreementContextScope({ operation, buyerBundle, generatedAt }) {
     buyerBundleHash: identityBundleHash(buyerBundle) };
 }
 
+/** The context scope as the seller's route takes it: without the local account and operation ids. Throws TypeError when either is not text. */
+export function contextWireScope(scope) {
+  if (typeof scope?.account !== 'string' || typeof scope.operation !== 'string') throw new TypeError('the context scope has no local account and operation ids');
+  return Object.fromEntries(WIRE_SCOPE_KEYS.map((key) => [key, scope[key]]));
+}
+
+/** Marks `error` as the installed resolver's own refusal, which the provider read holds, and returns it. */
+export function markContextRefusal(error) {
+  contextRefusals.add(error);
+  return error;
+}
+
 function vetRefProblem(ref, jobId, party, role) {
   if (!exactKeys(ref, ['anchor', 'contentHash', 'signer']) || !exactKeys(ref.anchor, ['kind', 'locator'])) return `${role} Vet ref is not an exact signed record ref`;
   if (ref.anchor.kind !== 'storage-program' || ref.anchor.locator !== compositeVerificationAddress(jobId, party)) return `${role} Vet ref is not at the canonical composite address for this job and party`;
@@ -104,15 +123,22 @@ function inputProblem(input, { scope, listing, buyerBundle }) {
 }
 
 // One provider read. `present` carries a plain clone of the bound input.
-export async function resolveAgreementContext(config, { operation, listing, buyerBundle, generatedAt }) {
+// sendContextBody (optional): the purchase's authenticated seller context request (`body -> answer`). The provider is then given
+// `{ sendContext }`, which sends exactly this read's wire scope and buyer bundle; a refusal it raises that is not the resolver's
+// own (a host stop, a session key to approve again) reaches the caller unchanged.
+export async function resolveAgreementContext(config, { operation, listing, buyerBundle, generatedAt, sendContextBody }) {
   // No provider was invoked, so nothing was written (ops health trusts this mark, not the text).
   if (!config) return { ...held('indeterminate', 'CONTEXT_PROVIDER_UNAVAILABLE: no operator Agreement context provider is configured'), written: false };
   if (buyerBundle?.presentedBy !== claimForAddress(operation.terms.buyer.wallet)) return held('rejected', 'CONTEXT_SCOPE_MISMATCH: buyer bundle is not the purchase wallet identity');
   const scope = agreementContextScope({ operation, buyerBundle, generatedAt });
+  const request = structuredClone({ scope, buyerIdentityBundle: buyerBundle });
   let answer;
   try {
-    answer = await config.resolve(structuredClone({ scope, buyerIdentityBundle: buyerBundle }));
+    answer = await (sendContextBody
+      ? config.resolve(request, { sendContext: () => sendContextBody({ scope: contextWireScope(scope), buyerIdentityBundle: buyerBundle }) })
+      : config.resolve(request));
   } catch (error) {
+    if (sendContextBody && !contextRefusals.has(error)) throw error;
     return held('indeterminate', `CONTEXT_PROVIDER_FAILED: ${failureText(error)}`);
   }
   try {

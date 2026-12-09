@@ -74,7 +74,7 @@ The stop option: `createProtocolPurchases` and `createPurchaseService` take an o
 
 The read-only option: `passiveOnly: true` on `createProtocolPurchases` and `createPurchaseService` builds a composition that can only read.
 - `admission` is still required, and the construction checks run in this order: admission, the Node floor, `stopped`, then `passiveOnly`. Any value other than `true` or absent throws `TypeError('passive_only_invalid')` before the factory runs.
-- The object carries the thirteen passive readers and the non-function members (`available`, `actionsAdmitted`, `nativePaymentReadbackAvailable` and, with a source capability, `chainReadback`). Every active name is absent, so calling one throws `TypeError` before any read or write.
+- The object carries the thirteen passive readers and the non-function members (`available`, `actionsAdmitted`, `nativePaymentReadbackAvailable`, `agreementContextConfigured`, `agreementContextCapabilityAvailable` and, with a source capability, `chainReadback`). Every active name is absent, so calling one throws `TypeError` before any read or write. `agreementContextConfigured` is true when `dacsProtocol.agreementContext` is configured. `agreementContextCapabilityAvailable` is true when either Agreement context kind is configured; it does not say the protocol can prepare an Agreement purchase.
 - The service's `status`, `portalOperation`, `portalEvidence` and `verifyDeal` return the diagnostic projection on every call, also after the hold lifts: `portalOperation` reports an elapsed approval as `expired` without saving it, `status` and `portalEvidence` give no approval link, and `verifyDeal` returns diagnostic readback without attaching a hash, settling or continuing the purchase. `nativePaymentLaneRead` has no projection and returns its retained lane readback record, and `verifyDealPassive` answers `unavailable`.
 - `stopped` stays optional, and no reader calls it in this mode. The protocol's source readers and `chainReadback` change no journal record and send only read-only node calls. Each node read takes and releases the source journal's `devnet/source-read/<bindingId>` lock, which advances the journal's lock fence and leaves no lock row.
 
@@ -158,6 +158,24 @@ Passive: none
 Active: `propose`, `agreementState`, `commit`, `submitPayment`, `bundleRequest`, `countersign`, `confirmBuyerCopy`, and `commitOnSignature` when that option is true
 
 Passive: `origin` (a string)
+
+### createAgreementContextResolver
+
+`createAgreementContextResolver({ authority })` returns the frozen `{ authority, resolve }` that `createProtocolPurchases` takes as `dacsProtocol.agreementContext`. `authority` is the operator's label: one lowercase line of at most 120 characters, with no default. Any other authority throws `TypeError('agreement_context_authority_invalid')`, and any other option throws `TypeError`. Building it reads, writes and sends nothing.
+
+```javascript
+const agreementContext = createAgreementContextResolver({ authority: 'operator:seller-route' });
+const purchases = createProtocolPurchases({ ...options, dacsProtocol: { sellerTransport, sellerEndpoint, agreementContext } });
+const service = createPurchaseService({ ...serviceOptions, protocol: purchases });
+```
+
+A purchase's plan step then asks the seller's context route for the Agreement input, through the purchase's own authenticated seller session and stored request. It adds no client, signer or deadline of its own, and it never signs a wallet message.
+- Each plan call sends one request and never sends it again within the call. A request whose answer was lost is sent again, unchanged, only by the next plan call.
+- The seller's signed answer must be present, echo exactly the scope sent (without the local account and operation ids) and the purchase's job, and name the purchase's seller. The plan step's own checks of the Agreement input then run as for any provider.
+- A refusal from the seller's answer is held: the plan step rejects `OperationError('agreement_context_held')`, no Agreement is planned and the purchase stays pending. The held reason names one of `agreement_context_request_invalid`, `agreement_context_unauthenticated`, `agreement_context_seller_mismatch`, `agreement_context_request_mismatch`, `agreement_context_oversized`, `agreement_context_late`, `agreement_context_unavailable` or `agreement_context_invalid`. A seller's Vet refusal or definite refusal of the request is held the same way.
+- A refusal of the purchase's own, such as a host stop (`writes_stopped`) or a session key that must be approved again (`session_gone_reapprove`), reaches the caller of the plan step as that refusal. It is not turned into `agreement_context_held`.
+- Only a value this factory built is given the seller route. Any other `{ authority, resolve }` provider is called with the request alone.
+- The plan step refuses a Vet record ref signed by the party it names. The packaged seller host signs the seller's Vet ref with the seller's own wallet, so no Agreement is planned against it with this resolver; `createDemDeliveryContextRouteCaller` accepts that signer.
 
 ### createPurchaseEvidenceRecorder
 
