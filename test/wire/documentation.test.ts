@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { TESTNET_PROFILE_TP1, TP1_PROFILE_REVISIONS } from "../../src/wire/index.js";
-import { declares, declarationTitles, PROBES, runCheckedPathGate, type EvidenceRow } from "./tp1-path-gate.js";
+import { declares, declarationTitles, PROBES, probeProblem, runCheckedPathGate, type EvidenceRow, type Probe } from "./tp1-path-gate.js";
 import * as wording from "./tp1-wording.mjs";
 
 const docs = resolve("docs");
@@ -430,38 +430,100 @@ describe("TP-1 Node-path wording selected from the recorded results", () => {
 
 describe("the checked-path gate", () => {
   const GUARD = "  if (connection.changed) throw new Error('TEST-changed');\n";
+  const AUDIT = "  if (connection.changed) throw new Error('TEST-audit');\n";
   const TITLE = "a changed connection transmits nothing";
+  const OUTCOME_TITLE = "a changed connection is refused";
   const ASSERTION = "assert.equal(sent, 0, 'transmissions after the change');";
-  const TEST_FILE = "packages/demo/test/send.test.mjs", SOURCE = "packages/demo/src/send.mjs";
-  // A one-package repository whose test counts transmissions past a connection guard.
-  function fixtureRepository(): { root: string; commit: string } {
+  const OUTCOME_ASSERTION = "assert.equal(result, 'refused', 'the change is refused');";
+  // A one-package repository whose tests count transmissions past two connection guards, one in each of two source files, and
+  // name the outcome of a changed connection. A seller layout adds the kit guard fixture a seller test file needs preloaded.
+  function fixtureRepository(base = "packages/demo"): { root: string; commit: string } {
     const root = mkdtempSync(join(tmpdir(), "tp1-path-gate-fixture-"));
     temporary.push(root);
+    const seller = base === "packages/dacs-seller";
     const files: Record<string, string> = {
       "package.json": '{ "name": "fixture", "private": true, "type": "module" }\n',
-      "packages/demo/package.json": '{ "name": "demo", "private": true, "type": "module" }\n',
-      [SOURCE]: `export function send(connection, transmit) {\n${GUARD}  transmit();\n}\n`,
-      [TEST_FILE]: `import assert from 'node:assert/strict';\nimport { test } from 'node:test';\nimport { send } from '../src/send.mjs';\n\ntest('${TITLE}', () => {\n  let sent = 0;\n  try { send({ changed: true }, () => { sent++; }); } catch { /* refused */ }\n  ${ASSERTION}\n});\n`,
+      [`${base}/package.json`]: '{ "name": "demo", "private": true, "type": "module" }\n',
+      [`${base}/src/audit.mjs`]: `export function audit(connection) {\n${AUDIT}}\n`,
+      [`${base}/src/send.mjs`]: `import { audit } from './audit.mjs';\n\nexport function send(connection, transmit) {\n${GUARD}  audit(connection);\n  transmit();\n}\n`,
+      [`${base}/test/send.test.mjs`]: [
+        "import assert from 'node:assert/strict';", "import { basename } from 'node:path';", "import { test } from 'node:test';", "import { send } from '../src/send.mjs';", "",
+        ...(seller ? ["test('the seller runner is used', () => {", "  assert.equal(globalThis.KIT_GUARD_PRELOADED, true, 'the fixture is preloaded');",
+          "  assert.equal(basename(process.cwd()), 'checkout', 'the run starts at the repository root');", "  assert.ok(process.execArgv.includes('--experimental-vm-modules'));", "});", ""] : []),
+        `test('${TITLE}', () => {`, "  let sent = 0;", "  try { send({ changed: true }, () => { sent++; }); } catch { /* refused */ }", `  ${ASSERTION}`, "});", "",
+        `test('${OUTCOME_TITLE}', () => {`, "  let result = 'refused';", "  try { send({ changed: true }, () => {}); result = 'sent'; } catch { /* refused */ }", `  ${OUTCOME_ASSERTION}`, "});", "",
+      ].join("\n"),
+      ...(seller ? { [`${base}/test/helpers/kit-guard-fixture.mjs`]: "globalThis.KIT_GUARD_PRELOADED = true;\n" } : {}),
     };
     for (const [file, text] of Object.entries(files)) { mkdirSync(dirname(join(root, file)), { recursive: true }); writeFileSync(join(root, file), text); }
     const git = (...args: string[]) => spawnSync("git", ["-C", root, "-c", "user.name=TEST", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", ...args], { encoding: "utf8" });
     git("init", "-q"); git("add", "."); git("commit", "-q", "-m", "fixture");
     return { root, commit: git("rev-parse", "HEAD").stdout.trim() };
   }
-  const rows: EvidenceRow[] = [{ key: "demo:send-refusal", file: TEST_FILE, title: TITLE }];
-  const probe = { key: "demo:send-refusal", file: TEST_FILE, title: TITLE, source: SOURCE, before: GUARD, after: "", assertion: ASSERTION };
-  const gate = (root: string, commit: string, probes = [probe]) =>
-    runCheckedPathGate({ root, commit, rows, probes, watched: ["packages/demo"], wordingOnly: [], timeoutMs: 60_000 });
+  const demo = (base: string) => {
+    const file = `${base}/test/send.test.mjs`, source = `${base}/src/send.mjs`, auditSource = `${base}/src/audit.mjs`;
+    const row = { key: "demo:send-refusal", file, title: TITLE }, outcomeRow = { key: "demo:send-refusal", file, title: OUTCOME_TITLE };
+    const edit = { source, before: GUARD, after: "" }, auditEdit = { source: auditSource, before: AUDIT, after: "" };
+    const probe = { ...row, edits: [edit, auditEdit], assertion: ASSERTION };
+    const outcomeProbe = { ...outcomeRow, edits: [edit, auditEdit], assertion: OUTCOME_ASSERTION };
+    const gate = (root: string, commit: string, probes: readonly Probe[] = [probe], rows: readonly EvidenceRow[] = [row]) =>
+      runCheckedPathGate({ root, commit, rows, probes, watched: [base], wordingOnly: [], timeoutMs: 60_000 });
+    return { file, source, row, outcomeRow, edit, auditEdit, probe, outcomeProbe, gate };
+  };
+  const { file: TEST_FILE, source: SOURCE, row, outcomeRow, edit, auditEdit, probe, outcomeProbe, gate } = demo("packages/demo");
 
   it("passes a declaration whose guard revert fails it at its counter, and refuses an insensitive probe, a missing probe, a changed source and an unknown commit", () => {
     const { root, commit } = fixtureRepository();
-    expect(declarationTitles(readFileSync(join(root, TEST_FILE), "utf8"))).toEqual([TITLE]);
+    expect(declarationTitles(readFileSync(join(root, TEST_FILE), "utf8"))).toEqual([TITLE, OUTCOME_TITLE]);
     expect(() => gate(root, commit)).not.toThrow();
-    expect(() => gate(root, commit, [{ ...probe, before: "  transmit();\n", after: "  transmit();\n  void 0;\n" }])).toThrow(/does not fail/);
+    expect(() => gate(root, commit, [{ ...probe, edits: [{ source: SOURCE, before: "  transmit();\n", after: "  transmit();\n  void 0;\n" }] }])).toThrow(/does not fail/);
     expect(() => gate(root, commit, [])).toThrow(/no probe for demo:send-refusal/);
     expect(() => gate(root, "f".repeat(40))).toThrow(/does not exist/);
     writeFileSync(join(root, SOURCE), readFileSync(join(root, SOURCE), "utf8").replace(GUARD, ""));
     expect(() => gate(root, commit)).toThrow(/the source changed since/);
     expect(spawnSync("git", ["-C", root, "worktree", "list"], { encoding: "utf8" }).stdout.trim().split("\n")).toHaveLength(1);
+  });
+
+  it("applies every edit of a probe together: reverting one of two guards fails nothing, reverting both fails the declaration at its counter", () => {
+    const { root, commit } = fixtureRepository();
+    expect(() => gate(root, commit, [{ ...probe, edits: [edit] }])).toThrow(/does not fail/);
+    expect(() => gate(root, commit, [{ ...probe, edits: [auditEdit] }])).toThrow(/does not fail/);
+    expect(() => gate(root, commit, [probe])).not.toThrow();
+    expect(() => gate(root, commit, [{ ...probe, edits: [edit, { ...auditEdit, source: "packages/demo/src/missing.mjs" }] }])).toThrow(/does not stand exactly once/);
+    expect(() => gate(root, commit, [{ ...probe, edits: [] }])).toThrow(/edits nothing/);
+  });
+
+  it("accepts a failure at a result instead of a count only from a probe marked as an outcome, and only in the probed declaration", () => {
+    const { root, commit } = fixtureRepository();
+    const rows = [row, outcomeRow];
+    expect(() => gate(root, commit, [probe, outcomeProbe], rows)).toThrow(/does not fail .* at its counter/);
+    expect(() => gate(root, commit, [probe, { ...outcomeProbe, outcome: true }], rows)).not.toThrow();
+    // The first declaration fails at its own counter, never at the other declaration's assertion.
+    expect(() => gate(root, commit, [{ ...probe, assertion: OUTCOME_ASSERTION, outcome: true }], [row])).toThrow(/does not fail/);
+  });
+
+  it("requires the probes of a path's keys to name exactly its recorded rows", () => {
+    const { root, commit } = fixtureRepository();
+    expect(() => gate(root, commit, [probe, outcomeProbe])).toThrow(/a probe for demo:send-refusal .* has no recorded row/);
+    expect(() => gate(root, commit, [probe], [row, outcomeRow])).toThrow(/no probe for demo:send-refusal .*refused/);
+    expect(() => gate(root, commit, [probe, { ...outcomeProbe, key: "demo:other" }])).not.toThrow();
+  });
+
+  it("runs a seller test file from the repository root with the kit guard fixture preloaded", () => {
+    const seller = demo("packages/dacs-seller"), { root, commit } = fixtureRepository("packages/dacs-seller");
+    const control = { key: "demo:seller-runner", file: seller.file, title: "the seller runner is used" };
+    const guard = { source: "packages/dacs-seller/test/helpers/kit-guard-fixture.mjs", before: "globalThis.KIT_GUARD_PRELOADED = true;", after: "" };
+    const rows = [seller.row, control];
+    expect(() => seller.gate(root, commit, [seller.probe, { ...control, edits: [guard], assertion: "assert.equal(globalThis.KIT_GUARD_PRELOADED, true, 'the fixture is preloaded');", outcome: true }], rows)).not.toThrow();
+  });
+
+  it("names only mapped declarations in its probes, each standing in the current source, and gives every seller row a probe", () => {
+    const rowsOf = Object.entries(inputs.map).flatMap(([key, entries]) => entries.map(({ file, title }) => ({ key, file, title })));
+    const same = (a: EvidenceRow, b: EvidenceRow) => a.key === b.key && a.file === b.file && a.title === b.title;
+    for (const probe of PROBES) {
+      expect(rowsOf.some(entry => same(entry, probe)), `${probe.key}: ${probe.title}`).toBe(true);
+      expect(probeProblem(".", probe), `${probe.key}: ${probe.title}`).toBeNull();
+    }
+    for (const entry of rowsOf.filter(({ key }) => key.startsWith("seller-node:"))) expect(PROBES.some(probe => same(entry, probe)), entry.title).toBe(true);
   });
 });

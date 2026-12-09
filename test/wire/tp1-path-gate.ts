@@ -1,32 +1,87 @@
 // The checked-path gate of the TP-1 Node wording: a path may read checked only when every mapped declaration passes at the
-// recorded source commit and each guard-revert probe makes its declaration fail at its own counter with a nonzero count.
+// recorded source commit and each guard-revert probe makes its declaration fail at its own assertion: at a count that is no
+// longer zero, or, for a probe marked `outcome`, at an assertion that names a result instead of a count.
 import { spawnSync, type SpawnSyncReturns } from "node:child_process";
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 
-/** One guard revert: `before` is replaced by `after` once in `source`; the declaration must then fail at `assertion`. */
-export interface Probe { key: string; file: string; title: string; source: string; before: string; after: string; assertion: string }
+/** One guard revert: `before` is replaced by `after`, once, in `source`. */
+export interface Edit { source: string; before: string; after: string }
+/**
+ * One probe: every edit is applied together, and the declaration must then fail at `assertion`. A count must be nonzero in the
+ * failure's actual value; an `outcome` assertion names a result (a status, an error code), so failing there is enough.
+ */
+export interface Probe { key: string; file: string; title: string; edits: readonly Edit[]; assertion: string; outcome?: true }
 /** One recorded row of a path's evidence. */
 export interface EvidenceRow { key: string; file: string; title: string }
 
 const NATIVE = "packages/dacs-client/test/native-effect-paths.test.mjs";
-const NATIVE_TITLE = "native payment, storage CREATE, confirmation, broadcast and recovery sign and transmit zero times for a mainnet-labelled, self-approved or refused record";
 const CLIENT_BOUNDARY = "packages/dacs-client/src/wallet/effect-boundary.mjs";
+const WALLET_SESSION = "packages/dacs-client/src/wallet/node-wallet-session.mjs";
+const SELLER_BOUNDARY = "packages/dacs-seller/src/dacs/effect-boundary.mjs";
+const SELLER_TESTS = "packages/dacs-seller/test/";
+const SELLER_EFFECT_PATHS = `${SELLER_TESTS}seller-effect-paths.test.mjs`;
+const SELLER_HOST = `${SELLER_TESTS}seller-payment-evidence-host.test.mjs`;
+const SELLER_AUTHORITY = `${SELLER_TESTS}seller-payment-evidence-authority.test.mjs`;
+const SELLER_FINAL_CHECKS = `${SELLER_TESTS}seller-payment-evidence-final-checks.test.mjs`;
+
+/** The map's declarations, read beside this file. */
+const MAP: Readonly<Record<string, ReadonlyArray<{ file: string; title: string }>>> =
+  JSON.parse(readFileSync(new URL("./tp1-path-checks.json", import.meta.url), "utf8"));
+
+// The mapped row of `key` in `file` whose title starts with `start`; it must be the only one.
+function mapped(key: string, file: string, start: string): EvidenceRow {
+  const found = (MAP[key] ?? []).filter(row => row.file === file && row.title.startsWith(start));
+  if (found.length !== 1) throw new Error(`checked-path gate: ${found.length} mapped rows of ${key} in ${file} start "${start}"`);
+  return { key, file, title: found[0]!.title };
+}
+
+const NATIVE_START = "native payment, storage CREATE, confirmation, broadcast and recovery";
+const REOPEN_START = "the explicit withheld reopen refuses a changed live connection";
+const connectionCheck = (before: string, after: string): Edit => ({ source: CLIENT_BOUNDARY, before, after });
+// The gate's last synchronous run: the binding, the pass's synchronous checks, its authorization and the host's local admission.
+const lastRun: Edit = { source: WALLET_SESSION, before: "      admitSynchronously(current, generation, request);\n", after: "" };
 
 /**
- * The guard-revert probes, by mapped declaration. A checked path needs a probe for every recorded row, so a declaration with
- * no probe here keeps its path Blocked. None exists yet for the seller's rows, for the client signature-path declaration (its
- * refusals happen at the awaited authority read, not at the final synchronous check), or for the explicit-reopen declaration
- * (reverting the final send check alone leaves another check that withholds its broadcast).
+ * The guard-revert probes, by mapped declaration. A checked path needs a probe for every recorded row and no probe for any
+ * other row of its keys, so a declaration with no probe here keeps its path Blocked. None exists for the client signature-path
+ * declaration: its refusals happen at the awaited authority read, which no single revert leaves unchecked.
+ * The seller probes remove the gate's last synchronous run, which alone sees a change made while the final authority read is
+ * held; the first seller probe removes the binding read, which refuses the unapproved records. Those declarations have no other
+ * single check whose removal leaves them red, because each refusal is made by more than one check.
  */
 export const PROBES: readonly Probe[] = [
-  { key: "client-node:signature-refusal", file: NATIVE, title: NATIVE_TITLE, source: CLIENT_BOUNDARY,
-    before: "      await refresh(read, checked);\n      gate(frame, checked);\n      const bytes", after: "      await refresh(read, checked);\n      const bytes",
+  { ...mapped("client-node:signature-refusal", NATIVE, NATIVE_START),
+    edits: [connectionCheck("      await refresh(read, checked);\n      gate(frame, checked);\n      const bytes", "      await refresh(read, checked);\n      const bytes")],
     assertion: "assert.equal(changed.counts.signatures, 0, 'inner signatures after the connection changed at the final check');" },
-  { key: "client-node:broadcast-refusal", file: NATIVE, title: NATIVE_TITLE, source: CLIENT_BOUNDARY,
-    before: "        await checkStop(read);\n        gate(frame, checked);\n        check();", after: "        await checkStop(read);\n        check();",
+  { ...mapped("client-node:broadcast-refusal", NATIVE, NATIVE_START),
+    edits: [connectionCheck("        await checkStop(read);\n        gate(frame, checked);\n        check();", "        await checkStop(read);\n        check();")],
     assertion: "assert.equal(refused.sent, 0, `${name}: transmissions after the connection changed at the final check`);" },
+  // The last send check alone leaves the fetch gate's run, which withholds the broadcast too, so both go.
+  { ...mapped("client-node:broadcast-refusal", NATIVE, REOPEN_START), outcome: true,
+    edits: [connectionCheck("        await checkStop(read);\n        gate(frame, checked);\n        check();", "        await checkStop(read);\n        check();"), lastRun],
+    assertion: "assert.equal(refused.error?.code, 'tp1_local_binding_changed', 'the reopen was invoked and refused at its final check');" },
+  // The control sends through the reopen route, so a route that refuses at once fails it.
+  { ...mapped("client-node:broadcast-refusal", NATIVE, REOPEN_START), outcome: true,
+    edits: [{ source: "packages/dacs-client/src/wallet/devnet-native-transport.mjs",
+      before: "    const tx=await requireNeverTransmitted(scope,'the retained native broadcast cannot be reopened'), address=tx.content.from;",
+      after: "    throw new Error('the reopen route is closed');\n    const tx=await requireNeverTransmitted(scope,'the retained native broadcast cannot be reopened'), address=tx.content.from;" }],
+    assertion: "assert.equal(sent.error, undefined, 'the unchanged control is sent');" },
+  { ...mapped("seller-node:signature-refusal", SELLER_EFFECT_PATHS, "zero signatures and transmissions on every seller inventory path"),
+    edits: [{ source: SELLER_BOUNDARY, before: "() => assertTp1Binding(binding, readLocal())", after: "() => undefined" }],
+    assertion: "assert.deepEqual([row.signatures(), row.transmissions()], [0, 0], `${condition}, ${row.label}: zero signatures and transmissions`);" },
+  { ...mapped("seller-node:signature-refusal", SELLER_HOST, "a payment-evidence approval withdrawn at the ledger"), edits: [lastRun], outcome: true,
+    assertion: "assert.equal((await claim).status, 'held');" },
+  { ...mapped("seller-node:broadcast-refusal", SELLER_AUTHORITY, "withdrawn authority prevents the next wallet signature or broadcast"), edits: [lastRun],
+    assertion: "assert.deepEqual(world.counts(job.jobId), { ...atHold, confirms: 1, broadcasts: 0, resends: 0 }, 'no signature of either kind after the hold, and nothing sent');" },
+  { ...mapped("seller-node:broadcast-refusal", SELLER_AUTHORITY, "a closed payment authority cannot authorize a later wallet effect"), edits: [lastRun],
+    assertion: "assert.equal(world.counts(one.jobId).transactionSignatures, 0);" },
+  { ...mapped("seller-node:broadcast-refusal", SELLER_FINAL_CHECKS, "the payment-evidence signature refuses a collision"), edits: [lastRun],
+    assertion: "assert.deepEqual([world.counts(one.jobId).transactionSignatures, world.counts(one.jobId).confirms], [0, 0]);" },
+  { ...mapped("seller-node:broadcast-refusal", SELLER_EFFECT_PATHS, "run the final pause-and-resume subcases"), edits: [lastRun],
+    assertion: "assert.equal(world.counts(job.jobId).transactionSignatures, 0);" },
 ];
 
 /** The source trees, map and probe table a recorded commit must still match for its evidence to stand. */
@@ -104,9 +159,13 @@ function packageOf(checkout: string, file: string): string {
 
 const tapTitle = (title: string): string => title.replace(/\\/g, "\\\\").replace(/#/g, "\\#");
 
+// A seller test file runs as the seller's own runner runs it: from the repository root, with the kit guard fixture preloaded.
 function runFile(checkout: string, file: string, timeoutMs: number): SpawnSyncReturns<string> {
-  return spawnSync(process.execPath, ["--test", "--test-concurrency=1", "--test-reporter=tap", join(checkout, file)],
-    { cwd: packageOf(checkout, file), encoding: "utf8", timeout: timeoutMs, killSignal: "SIGKILL", maxBuffer: 256 * 1024 * 1024 });
+  const seller = file.startsWith(SELLER_TESTS);
+  const fixture = pathToFileURL(join(checkout, SELLER_TESTS, "helpers/kit-guard-fixture.mjs")).href;
+  const nodeOptions = [process.env.NODE_OPTIONS, seller ? `--import=${fixture}` : undefined].filter(Boolean).join(" ");
+  return spawnSync(process.execPath, [...(seller ? ["--experimental-vm-modules"] : []), "--test", "--test-concurrency=1", "--test-reporter=tap", join(checkout, file)],
+    { cwd: seller ? checkout : packageOf(checkout, file), env: { ...process.env, NODE_OPTIONS: nodeOptions }, encoding: "utf8", timeout: timeoutMs, killSignal: "SIGKILL", maxBuffer: 256 * 1024 * 1024 });
 }
 
 function requirePass(run: SpawnSyncReturns<string>, file: string, title: string, when: string): void {
@@ -116,41 +175,74 @@ function requirePass(run: SpawnSyncReturns<string>, file: string, title: string,
   if (lines.some(line => /^\s*ok \d+ - .*# (?:SKIP|TODO)\b/i.test(line))) fail(`${file} ${when} skips a case`);
 }
 
-// The 1-based line of `assertion` in `file`, which must stand once, inside the body of the declaration `title`.
-function assertionLine(source: string, title: string, assertion: string, file: string): number {
-  const lines = source.split("\n");
-  const at = lines.flatMap((line, index) => (line.includes(assertion) ? [index] : []));
-  if (at.length !== 1) fail(`${file}: the probe assertion stands ${at.length} times; expected once`);
-  const start = lines.findIndex(line => /^test\(/.test(line) && declarationTitles(line).includes(title));
-  const end = lines.findIndex((line, index) => index > start && /^test\(/.test(line));
-  if (start === -1 || at[0]! <= start || (end !== -1 && at[0]! >= end)) fail(`${file}: the probe assertion is not inside "${title}"`);
-  return at[0]! + 1;
+// The 1-based lines of `source` that hold `assertion`.
+const assertionLines = (source: string, assertion: string): number[] => source.split("\n").flatMap((line, index) => (line.includes(assertion) ? [index + 1] : []));
+
+// The texts of `texts` with every edit applied in order, or the first edit whose `before` does not stand exactly once.
+function applyEdits(texts: ReadonlyMap<string, string>, edits: readonly Edit[]): { texts: Map<string, string> } | { missing: Edit } {
+  const next = new Map(texts);
+  for (const edit of edits) {
+    const text = next.get(edit.source);
+    if (text === undefined || text.split(edit.before).length !== 2) return { missing: edit };
+    next.set(edit.source, text.replace(edit.before, () => edit.after));
+  }
+  return { texts: next };
 }
 
-// True when a failure the TAP output reports stands at `file:line` with a nonzero number in its actual value.
-function failsAtCounter(output: string, file: string, line: number): boolean {
-  const blocks = output.split(/^\s*not ok \d+ - /m).slice(1).map(block => block.split(/^\s*\.\.\.\s*$/m)[0] ?? "");
+/**
+ * The first reason `probe` does not stand in the tree at `root`: it edits nothing, its test file does not declare its title or
+ * hold its assertion, or one of its edits does not stand exactly once. Null when it stands.
+ */
+export function probeProblem(root: string, probe: Probe): string | null {
+  if (probe.edits.length === 0) return `the probe for "${probe.title}" edits nothing`;
+  if (!declares(root, probe.file, probe.title)) return `${probe.file} does not declare "${probe.title}"`;
+  if (assertionLines(readFileSync(join(root, probe.file), "utf8"), probe.assertion).length === 0) return `${probe.file} does not hold the probe assertion for "${probe.title}"`;
+  const present = probe.edits.filter(edit => existsSync(join(root, edit.source)));
+  const applied = applyEdits(new Map(present.map(edit => [edit.source, readFileSync(join(root, edit.source), "utf8")] as const)), probe.edits);
+  return "missing" in applied ? `${applied.missing.source}: the probe hunk for "${probe.title}" does not stand exactly once` : null;
+}
+
+// The TAP lines a top-level declaration reports: its subtests' results, which come before its own result line, and its own
+// diagnostic, which ends at a line of two spaces and three dots. Null unless it failed.
+function declarationReport(output: string, title: string): string | null {
+  const lines = output.split("\n"), result = /^(?:not )?ok \d+ - /, diagnosticEnd = "  ...";
+  const own = lines.findIndex(line => result.test(line) && line.replace(result, "") === tapTitle(title));
+  if (own === -1 || !lines[own]!.startsWith("not ok")) return null;
+  let start = own, end = own;
+  while (start > 0 && lines[start - 1] !== diagnosticEnd && !result.test(lines[start - 1]!)) start--;
+  while (end < lines.length - 1 && lines[end] !== diagnosticEnd) end++;
+  return lines.slice(start, end + 1).join("\n");
+}
+
+// True when a failure in `report` has its first stack frame in `file` at one of `lines` and, for a count, a nonzero number in its actual value.
+function failsAt(report: string, file: string, lines: readonly number[], count: boolean): boolean {
+  const frame = new RegExp(`${basename(file).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}:(\\d+):\\d+`);
+  const blocks = report.split(/^\s*not ok \d+ - /m).slice(1).map(block => block.split(/^\s*\.\.\.\s*$/m)[0] ?? "");
   return blocks.some(block => {
-    if (!block.includes(`${basename(file)}:${line}:`)) return false;
+    const stack = block.indexOf("stack:");
+    if (stack === -1 || !lines.includes(Number(frame.exec(block.slice(stack))?.[1]))) return false;
+    if (!count) return true;
     const actual = /^(\s*)actual:(.*)$/m.exec(block);
     if (!actual) return false;
     const indent = actual[1]!.length, rest = block.slice(actual.index + actual[0].length).split("\n").slice(1);
-    const nested = rest.slice(0, Math.max(0, rest.findIndex(text => text.trim() !== "" && text.search(/\S/) <= indent)));
-    return [actual[2]!, ...nested].join("\n").match(/-?\d+/g)?.some(value => Number(value) !== 0) ?? false;
+    const end = rest.findIndex(text => text.trim() !== "" && text.search(/\S/) <= indent);
+    return [actual[2]!, ...rest.slice(0, end === -1 ? rest.length : end)].join("\n").match(/-?\d+/g)?.some(value => Number(value) !== 0) ?? false;
   });
 }
 
 /**
  * Runs the gate for one checked path: the recorded `commit` must be an ancestor of HEAD with no change since under `watched`
- * (except `wordingOnly`) and no untracked file there; then, in a disposable checkout of `commit`, every mapped file passes, and
- * each probe, applied alone, makes its declaration fail at its assertion with a nonzero count, and the restored file passes again.
+ * (except `wordingOnly`) and no untracked file there. The probes of the rows' keys must name exactly the recorded rows. Then, in
+ * a disposable checkout of `commit`, every mapped file passes, and each probe, applied alone with all its edits together, makes
+ * its declaration fail at its assertion, and the restored files pass again.
  * Throws an Error naming the first failure. The checkout is removed on success and on failure.
  */
 export function runCheckedPathGate({ root, commit, rows, probes, watched = GATE_WATCHED, wordingOnly = GATE_WORDING_ONLY, timeoutMs = GATE_RUN_TIMEOUT_MS }:
   { root: string; commit: string; rows: readonly EvidenceRow[]; probes: readonly Probe[]; watched?: readonly string[]; wordingOnly?: readonly string[]; timeoutMs?: number }): void {
   const rowKey = (row: EvidenceRow) => JSON.stringify([row.key, row.file, row.title]);
-  const mine = probes.filter(probe => rows.some(row => rowKey(row) === rowKey(probe)));
+  const keys = new Set(rows.map(row => row.key)), mine = probes.filter(probe => keys.has(probe.key));
   for (const row of rows) if (!mine.some(probe => rowKey(probe) === rowKey(row))) fail(`no probe for ${row.key} "${row.title}"`);
+  for (const probe of mine) if (!rows.some(row => rowKey(row) === rowKey(probe))) fail(`a probe for ${probe.key} "${probe.title}" has no recorded row`);
   checkSource(root, commit, watched, wordingOnly);
   const directory = mkdtempSync(join(tmpdir(), "tp1-path-gate-")), checkout = join(directory, "checkout");
   try {
@@ -160,13 +252,23 @@ export function runCheckedPathGate({ root, commit, rows, probes, watched = GATE_
       const baseline = runFile(checkout, file, timeoutMs);
       for (const title of titles) requirePass(baseline, file, title, "at the recorded commit");
       for (const probe of mine.filter(entry => entry.file === file)) {
-        const sourcePath = join(checkout, probe.source), original = readFileSync(sourcePath, "utf8");
-        if (original.split(probe.before).length !== 2) fail(`${probe.source}: the probe hunk for "${probe.title}" does not stand exactly once`);
-        const line = assertionLine(readFileSync(join(checkout, file), "utf8"), probe.title, probe.assertion, file);
-        writeFileSync(sourcePath, original.replace(probe.before, () => probe.after));
+        const problem = probeProblem(checkout, probe);
+        if (problem !== null) fail(problem);
+        const originals = new Map(probe.edits.map(edit => [edit.source, readFileSync(join(checkout, edit.source), "utf8")] as const));
+        const applied = applyEdits(originals, probe.edits);
+        if (!("texts" in applied)) return fail(`${probe.title}: the probe hunks do not apply`);
+        const lines = assertionLines(readFileSync(join(checkout, file), "utf8"), probe.assertion);
         let reverted: SpawnSyncReturns<string>;
-        try { reverted = runFile(checkout, file, timeoutMs); } finally { writeFileSync(sourcePath, original); }
-        if (reverted.status === 0 || !failsAtCounter(reverted.stdout, file, line)) fail(`reverting ${probe.source} does not fail "${probe.title}" at its counter (${file}:${line})`);
+        try {
+          for (const [source, text] of applied.texts) writeFileSync(join(checkout, source), text);
+          reverted = runFile(checkout, file, timeoutMs);
+        } finally {
+          for (const [source, text] of originals) writeFileSync(join(checkout, source), text);
+        }
+        const report = reverted.status === 0 ? null : declarationReport(reverted.stdout, probe.title);
+        if (report === null || !failsAt(report, file, lines, probe.outcome !== true)) {
+          fail(`reverting ${probe.edits.map(edit => edit.source).join(" and ")} does not fail "${probe.title}" at its ${probe.outcome ? "assertion" : "counter"} (${file}:${lines.join(",")})`);
+        }
         for (const title of titles) requirePass(runFile(checkout, file, timeoutMs), file, title, "after the probe is restored");
       }
     }
