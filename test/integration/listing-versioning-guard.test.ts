@@ -53,6 +53,7 @@ it.each(["content", "metadata"] as const)("guards the live listing %s overwrite 
   vi.spyOn(adapter, "getChainIdentityDetails").mockResolvedValue({
     chainId: null, genesisHash: "test-chain", genesisDataHash: null, source: "genesis-read",
   });
+  await adapter.initialize();
   vi.spyOn(adapter.raw, "connect").mockResolvedValue(true);
   vi.spyOn(adapter.raw, "getAddress").mockReturnValue(wallet);
   const sign = vi.spyOn(adapter.raw.storagePrograms, "sign").mockRejectedValue(new Error("unexpected signing"));

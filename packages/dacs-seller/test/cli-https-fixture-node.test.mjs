@@ -351,6 +351,45 @@ test('the HTTPS fixture node answers a paid purchase\'s Agreement CREATE, transf
   assert.equal(world.listing.offering.deliverable.expectedSizeBytes, Buffer.byteLength(canonicalize(report)));
 });
 
+test('the fixture node signs an enrollment answer only for a request whose every member is valid for the held Listing, and answers HTTP 400 for a missing or non-string participant claim, a bad version or nonce, another seller or pin, and any extra or absent member', { timeout: INSTALLED_TEST_TIMEOUT_MS }, async (t) => {
+  const app = preparedConsumer(), work = privateDirectory(t);
+  const { node, directory } = await fixtureNode(t, work, 'enrollment-request');
+  const loader = cliFixtureLoader({ app, work: directory, allowedPorts: [portOf(node)], nodeCa: node.caFile });
+  const world = await preparePrepublicationSeller({ app, work: directory, fixtureNode: node, loader, publicOrigin: PUBLIC_ORIGIN });
+  t.after(() => world.close());
+  const sellerClaim = world.listing.seller.identity.presentedBy, pin = listingPin(world.listing);
+  const valid = { version: 1, sellerClaim, participantClaim: sellerClaim, listingPin: pin, nonce: 'a'.repeat(64) };
+  const ask = async (request) => {
+    const response = await post(node, { method: 'nodeCall', params: [{ message: 'getParticipantEnrollmentProof', data: request }] });
+    return { status: response.status, body: await response.text() };
+  };
+  assert.equal((await ask(valid)).status, 200);
+  const withoutParticipant = { ...valid };
+  delete withoutParticipant.participantClaim;
+  const refused = [
+    ['null participant claim', { ...valid, participantClaim: null }],
+    ['empty participant claim', { ...valid, participantClaim: '' }],
+    ['numeric participant claim', { ...valid, participantClaim: 7 }],
+    ['object participant claim', { ...valid, participantClaim: {} }],
+    ['absent participant claim', withoutParticipant],
+    ['other version', { ...valid, version: 2 }],
+    ['short nonce', { ...valid, nonce: 'a'.repeat(63) }],
+    ['nonce in an array', { ...valid, nonce: ['a'.repeat(64)] }],
+    ['numeric nonce', { ...valid, nonce: 7 }],    ['other seller', { ...valid, sellerClaim: `${sellerClaim}x` }],
+    ['other pin', { ...valid, listingPin: { ...pin, version: pin.version + 1 } }],
+    ['extra member', { ...valid, extra: true }],
+    ['no request', null],
+  ];
+  for (const [label, request] of refused) {
+    const answer = await ask(request);
+    assert.equal(answer.status, 400, `${label}: ${answer.body}`);
+    assert.match(answer.body, /^TEST-enrollment-request-refused:/, label);
+  }
+  assert.throws(() => node.seedFixtureEnrollment({ participantClaim: null, entries: [] }), { message: 'TEST-enrollment-seed:participantClaim' });
+  assert.throws(() => node.seedFixtureEnrollment({ participantClaim: '', entries: [] }), { message: 'TEST-enrollment-seed:participantClaim' });
+  assert.equal(node.chainWrites(), 0);
+});
+
 test('arm `cutOnBroadcast` on a synthetic test-only broadcast and prove its one callback sees persisted application before the HTTP answer; removing the cut fails, and the adoption\'s write count remains zero', async (t) => {
   const directory = privateDirectory(t), stateFile = join(directory, 'chain.json');
   const node = await startHttpsCliFixtureNode({ directory, stateFile });
@@ -374,6 +413,29 @@ test('arm `cutOnBroadcast` on a synthetic test-only broadcast and prove its one 
   assert.equal(seen.length, 1, 'the cut runs for the next broadcast only');
   assert.equal(node.chainWrites(), 2);
   assert.deepEqual(node.reads(), [], 'a broadcast is a write, not a read');
+});
+
+test('a broadcast transaction closes its block at the first whole second at or after its timestamp and is answered only then; one stamped on a whole second closes at it', async (t) => {
+  const directory = privateDirectory(t);
+  const node = await startHttpsCliFixtureNode({ directory, stateFile: join(directory, 'chain.json') });
+  t.after(() => node.close());
+  const wholeSecond = Math.floor(Date.now() / 1000) + 10;
+  const broadcastAt = async (label, nonce, timestamp) => {
+    const transaction = { hash: sha256Hex(label), content: { nonce, timestamp } }, started = Date.now();
+    const reply = await post(node, { method: 'execute', params: [{ extra: 'broadcastTx', data: { response: { data: { transaction } } } }] });
+    return { status: reply.status, answeredAfterMs: Date.now() - started };
+  };
+  const blockTime = async (blockNumber) => (await nodeCall(node, 'getBlockByNumber', { blockNumber })).response.content.timestamp;
+
+  const part = await broadcastAt('TEST part of a second', 1, wholeSecond * 1000 + 250);
+  assert.equal(part.status, 200);
+  assert.ok(part.answeredAfterMs >= 700, `answered after ${part.answeredAfterMs} ms, before the block's second`);
+  assert.equal(await blockTime(1), wholeSecond + 1);
+
+  const exact = await broadcastAt('TEST whole second', 2, (wholeSecond + 5) * 1000);
+  assert.equal(exact.status, 200);
+  assert.ok(exact.answeredAfterMs < 700, `answered after ${exact.answeredAfterMs} ms, though its timestamp is a whole second`);
+  assert.equal(await blockTime(2), wholeSecond + 5);
 });
 
 test('call `getNetworkInfo` through the fixture and assert `nodeVersion.version` equals the reviewed node build entry, with wrong or missing version failing', async (t) => {

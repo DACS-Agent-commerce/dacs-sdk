@@ -73,8 +73,8 @@ import { createSellerTransportStore, sellerStoreInternals } from '../../src/dacs
 import { sellerCapabilityStore } from '../../src/dacs/seller-delegated-capabilities.mjs';
 import { copyDelegatedKey, openDelegatedCustody, sellerDelegatedKeyInternals, sellerDelegatedKeyProbe, sellerSessionStore } from '../../src/dacs/seller-delegated-keys.mjs';
 import { createDelegatedSessionRoutes } from '../../src/dacs/seller-delegated-sessions.mjs';
-import { createDelegatedCommands } from '../../src/dacs/seller-delegated-commands.mjs';
 import { createDelegatedCommand } from '../../src/dacs/seller-delegated-command.mjs';
+import { createDelegatedCommands } from '../../src/dacs/seller-delegated-commands.mjs';
 import { createSellerEndpointProof } from '../../src/dacs/seller-endpoint-proof.mjs';
 import { createContextCommandRows } from '../../src/dacs/seller-delegated-context.mjs';
 import { createEffectCommandRows } from '../../src/dacs/seller-effect-rows.mjs';

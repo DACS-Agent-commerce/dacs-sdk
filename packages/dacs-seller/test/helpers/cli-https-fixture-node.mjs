@@ -13,6 +13,7 @@ import { createPublicKey, verify } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { createServer } from 'node:https';
 import { join } from 'node:path';
+import { setTimeout } from 'node:timers/promises';
 import { canonicalize, contentHash, fixedPriceAgreementLogicalAddress, logicalToStorageProgramName, sha256Hex } from '@kynesyslabs/dacs';
 import { TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/wire';
 import { signResponse, successEnvelope, testOnlyNodeKey, unsignedResponse } from './enrollment-signing.mjs';
@@ -37,7 +38,8 @@ const CLAIM_PREFIX = 'did:demos:agent:';
 const BLOCK_ONE_HASH = sha256Hex('TEST https fixture block one');
 // Enrollment proofs are signed at block one, the block the fixture answers with BLOCK_ONE_HASH.
 const ENROLLMENT_BLOCK = Object.freeze({ height: 1, blockHash: BLOCK_ONE_HASH });
-const ENROLLMENT_REQUEST_FIELDS = ['version', 'sellerClaim', 'participantClaim', 'listingPin', 'nonce'];
+const isNonEmptyString = (value) => typeof value === 'string' && value.length > 0;
+const ENROLLMENT_REQUEST_FIELDS =['version', 'sellerClaim', 'participantClaim', 'listingPin', 'nonce'];
 const ENROLLMENT_ENTRY_FIELDS = ['claim', 'profile', 'modules', 'evidence', 'revoked'];
 const ENROLLMENT_KEY = testOnlyNodeKey();
 const PUBLISHED_ENROLLMENT_KEY = JSON.parse(readFileSync(new URL('../vectors/enrollment/test-public-key.json', import.meta.url), 'utf8'));
@@ -165,7 +167,8 @@ export async function startHttpsCliFixtureNode({ directory, stateFile, genesisHa
   };
   // The signed answer to one enrollment request, after checking it is exactly a request for the held Listing.
   const signFixtureEnrollmentAnswer = (data) => {
-    if (!hasExactFields(data, ENROLLMENT_REQUEST_FIELDS) || data.version !== 1 || !/^[0-9a-f]{64}$/.test(data.nonce)) return enrollmentRefused('malformed');
+    if (!hasExactFields(data, ENROLLMENT_REQUEST_FIELDS) || data.version !== 1 || !isNonEmptyString(data.sellerClaim) || !isNonEmptyString(data.participantClaim)
+      || typeof data.nonce !== 'string' || !/^[0-9a-f]{64}$/.test(data.nonce)) return enrollmentRefused('malformed');
     const held = heldListingPin();
     if (held === null || data.sellerClaim !== held.sellerClaim || canonicalize(data.listingPin) !== canonicalize(held.listingPin)) return enrollmentRefused('not-the-held-listing');
     const { sellerClaim, participantClaim, listingPin: pin, nonce } = data;
@@ -176,13 +179,19 @@ export async function startHttpsCliFixtureNode({ directory, stateFile, genesisHa
   // The block of an applied transaction is its place in the order the node applied them, from one; 0 when it is not applied.
   const blockNumberOf = (hash) => [...node.applied.keys()].indexOf(hash) + 1;
   const blockHash = (number) => (number === 1 ? BLOCK_ONE_HASH : sha256Hex(`TEST https fixture block ${number}`));
+  // The whole second a transaction's block is stamped with. A held transaction's is the second its timestamp falls in. A broadcast
+  // transaction's block closes at the first whole second at or after its timestamp, and the node answers the broadcast only then
+  // (answer), so a block time never precedes a reading its own transaction's timestamp came from, and no clock that signed the
+  // transaction and has run since the answer reads a time before it.
+  const closedSecond = new Map();
+  const secondOf = (tx) => closedSecond.get(tx.hash) ?? Math.floor(tx.content.timestamp / 1000);
   // Block `number` holds the transaction applied in that place (block one, on a chain with none, holds nothing). Its time is the
   // latest of its own and every earlier transaction's, so block times never go back.
   const block = (number) => {
     const included = [...node.applied.values()].slice(0, number);
-    const latest = Math.max(T0, ...included.map((tx) => tx.content.timestamp));
+    const latest = Math.max(Math.floor(T0 / 1000), ...included.map(secondOf));
     return { number, status: 'confirmed', hash: blockHash(number),
-      content: { previousHash: number === 1 ? APPROVED_CHAIN : blockHash(number - 1), timestamp: Math.floor(latest / 1000),
+      content: { previousHash: number === 1 ? APPROVED_CHAIN : blockHash(number - 1), timestamp: latest,
         ordered_transactions: included.slice(number - 1).map((tx) => tx.hash) },
       validation_data: { chainIdentity: APPROVED_CHAIN } };
   };
@@ -239,6 +248,11 @@ export async function startHttpsCliFixtureNode({ directory, stateFile, genesisHa
     writeRecords.push({ txHash: transaction?.hash ?? null, logicalAddress: transaction?.content?.data?.[1]?.metadata?.logicalAddress ?? null,
       signedTransaction: JSON.stringify(transaction) });
     const applied = await scripted();
+    if (node.applied.has(transaction?.hash) && Number.isSafeInteger(transaction.content?.timestamp)) {
+      const stamp = transaction.content.timestamp, second = Math.ceil(stamp / 1000);
+      closedSecond.set(transaction.hash, second);
+      await setTimeout(second * 1000 - stamp);
+    }
     const action = cut;
     cut = null;
     await action?.();
@@ -279,6 +293,7 @@ export async function startHttpsCliFixtureNode({ directory, stateFile, genesisHa
     cutOnBroadcast(action) { cut = action; },
     seedFixtureEnrollment({ participantClaim, entries }) {
       if (heldListingPin() === null) throw new Error('TEST-enrollment-seed:held-listing');
+      if (!isNonEmptyString(participantClaim)) throw new Error('TEST-enrollment-seed:participantClaim');
       if (!Array.isArray(entries) || !entries.every((entry) => hasExactFields(entry, ENROLLMENT_ENTRY_FIELDS))) throw new Error('TEST-enrollment-seed:entries');
       enrollments.set(participantClaim, structuredClone(entries));
       return structuredClone(entries);
