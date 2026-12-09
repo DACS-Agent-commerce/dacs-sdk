@@ -978,6 +978,7 @@ test('the explicit withheld reopen refuses a changed live connection after resta
 
   // The live connection is replaced at the last stop read before the broadcast, after the session was built over the approved record.
   const w = await retainedReopenWorld(t, control.reads.beforeBroadcast), refused = await w.reopen();
+  assert.equal(w.next.node.calls.filter(row => row.body?.params?.[0]?.extra === 'broadcastTx').length, 0, 'transmissions after the live connection changed at the final check');
   assert.equal(refused.error?.code, 'tp1_local_binding_changed', 'the reopen was invoked and refused at its final check');
   assert.equal(w.reads.count >= control.reads.beforeBroadcast, true, 'the replacement happened at the last send check');
   assert.equal(w.next.node.confirms.length, w.confirms, 'the reopen asked the node for no confirmation');
@@ -985,6 +986,5 @@ test('the explicit withheld reopen refuses a changed live connection after resta
   assert.equal(records.find(record => record.state === 'signed' && record.bytes).bytes, w.signed.bytes, 'the retained signed bytes are unchanged');
   assert.ok(records.some(record => record.state === 'dispatch-started'), 'the reopen started its dispatch');
   assert.ok(records.some(record => record.state === 'dispatch-withheld'), 'the dispatch is recorded withheld');
-  assert.equal(w.next.node.calls.filter(row => row.body?.params?.[0]?.extra === 'broadcastTx').length, 0, 'transmissions after the live connection changed at the final check');
   assert.deepEqual(w.next.node.broadcasts, []);
 });
