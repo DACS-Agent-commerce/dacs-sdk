@@ -483,6 +483,10 @@ test('matching suspended payment resumes once while conflicting scopes make no e
     const other = await payWith(w, s, scope, `TEST-resume-second-${s.jobId}`, body);
     assert.deepEqual([other.status, refusalOf(other)], [403, 'session_scope_refused'], other.text);
     assert.equal(rowOf(w, requestId).state, 'resuming');
+    // An unscoped command meanwhile meets the running resume's attempt while the CREATE still reads as withheld: a plain refusal.
+    const meanwhile = await payWith(w, s, null, `TEST-payment-during-${s.jobId}`, body);
+    assert.deepEqual([meanwhile.status, refusalOf(meanwhile)], [503, 'seller_effect_pending'], meanwhile.text);
+    assert.deepEqual([rowOf(w, `TEST-payment-during-${s.jobId}`).state, rowOf(w, requestId).state], ['completed', 'resuming'], 'no suspension was saved, and the held row stays held');
   } finally { during.release(); }
   const [resumed, twin] = await pair;
   assert.equal(resumed.status, 200, resumed.text);
