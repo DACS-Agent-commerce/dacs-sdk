@@ -2347,6 +2347,9 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
   async function readBackResume(holder) {
     const [requestId, head] = resumeHead(holder.get().state.protocol) ?? [];
     if (!head || !unanswered(head) || head.resumeReadback || sendingAt(head, now()) || await readResumeOutcome({ sourceCapability, now }, holder.get(), head) !== 'included') return;
+    // The read awaited: another call may have saved this first, and then its row stands and nothing is written.
+    const stored = ops.get(holder.get().accountId, holder.get().id);
+    if (stored?.state.protocol.delegatedCommandHandoffs?.[requestId]?.resumeReadback === 'included') return void holder.set(stored);
     const p = holder.get().state.protocol;
     holder.set(saveHandoffEntry(holder.get(), requestId, { ...p.delegatedCommandHandoffs[requestId], resumeReadback: 'included' }, { sellerSuspension: p.sellerSuspension ?? head.resumeSuspension },
       'protocol_seller_resume_included'));
@@ -2368,8 +2371,15 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
       return Object.assign(resume, { path: DACS_SELLER_HTTP_PATHS.payments, scope: head.explicitResumeScope, act });
     }
     const [withheldId, withheld] = withheldEntry(p), body = delegatedCommandBody(p, randomUUID(), DACS_SELLER_HTTP_PATHS.payments, savedCommandBody(withheld).body.payload);
-    const scope = await withheldResumeScope(holder, holder.get(), suspension.path,
-      { resumeSuspensionId: suspension.id, room: (stateBody) => assertResumeRoom(holder.get().state.protocol, stateBody, body) });
+    let scope;
+    try {
+      scope = await withheldResumeScope(holder, holder.get(), suspension.path,
+        { resumeSuspensionId: suspension.id, room: (stateBody) => assertResumeRoom(holder.get().state.protocol, stateBody, body) });
+    } catch (error) {
+      // The window can close while the state read is in flight, and the seller then refuses it unsigned: the buyer is told the window closed.
+      if (!(error instanceof StaleProtocolCheck) && resumeWindowClosed(holder.get())) throw closedResumeWindow(head);
+      throw error;
+    }
     records.resume(suspension.id, { path: DACS_SELLER_SESSION_PATHS.commands, body, entry: (row) => ({ ...pendingHandoffEntry(row.state.protocol, body), resumeOf: withheldId,
       explicitResumeScope: scope, resumeSuspension: suspension, ...(head ? { retryOf: headId } : {}), inFlight }) });
     Object.assign(resume, { path: DACS_SELLER_HTTP_PATHS.payments, scope, act });
