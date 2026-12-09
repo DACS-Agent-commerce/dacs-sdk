@@ -20,13 +20,14 @@ const CLIENT_METHODS = ['propose', 'agreementState', 'commit', 'commitOnSignatur
 const TOKEN_CONSTRUCTORS = ['createDemDeliveryContext', 'createNativeDemDeliveryCapability', 'createDevnetDemoDeliveryCapability'];
 const EVIDENCE_EFFECTS = ['approveAhead', 'signCreate', 'approveSendAhead', 'broadcast'];
 const WALLET_ADAPTER_ENTRIES = EVIDENCE_EFFECTS.map((member) => `paymentEvidenceAdapter.${member}`);
-const WITHHELD_REOPEN_ENTRIES = ['withheldReopen.register', 'withheldReopen.reopen'];
+const WITHHELD_REOPEN_ENTRIES = ['withheldReopen.register', 'withheldReopen.registerListingSignedHeld', 'withheldReopen.reopen'];
 
 /** The entries each module guards, named as the guard error's `entry`. */
 export const GUARD_SITES = {
   'src/host.mjs': ['startSellerHost'],
   'src/cli/listing-publish.mjs': ['runListingPublish'],
   'src/cli/main.mjs': ['runListingPublish'],
+  'src/cli/directory-hint.mjs': ['postDirectoryHint'],
   'src/cli/seller-enrollment-source.mjs': ['createSellerEnrollmentSource'],
   'src/cli/seller-composition.mjs': ['createSellerCapabilityFactory'],
   'src/cli/start.mjs': ['runStart'],
