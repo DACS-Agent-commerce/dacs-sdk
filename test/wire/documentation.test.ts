@@ -435,6 +435,8 @@ describe("the checked-path gate", () => {
   const OUTCOME_TITLE = "a changed connection is refused";
   const ASSERTION = "assert.equal(sent, 0, 'transmissions after the change');";
   const OUTCOME_ASSERTION = "assert.equal(result, 'refused', 'the change is refused');";
+  const COUNTS_TITLE = "a changed connection leaves every count alone";
+  const COUNTS_ASSERTION = "assert.deepEqual({ confirms: 1, sent, resent }, { confirms: 1, sent: 0, resent: 0 }, 'counts after the change');";
   // A one-package repository whose tests count transmissions past two connection guards, one in each of two source files, and
   // name the outcome of a changed connection. A seller layout adds the kit guard fixture a seller test file needs preloaded.
   function fixtureRepository(base = "packages/demo"): { root: string; commit: string } {
@@ -453,6 +455,7 @@ describe("the checked-path gate", () => {
           "  assert.ok(existsSync('packages/dacs-seller/node_modules/marker/package.json'), 'the package\\'s own installed packages are linked');", "});", ""] : []),
         `test('${TITLE}', () => {`, "  let sent = 0;", "  try { send({ changed: true }, () => { sent++; }); } catch { /* refused */ }", `  ${ASSERTION}`, "});", "",
         `test('${OUTCOME_TITLE}', () => {`, "  let result = 'refused';", "  try { send({ changed: true }, () => {}); result = 'sent'; } catch { /* refused */ }", `  ${OUTCOME_ASSERTION}`, "});", "",
+        `test('${COUNTS_TITLE}', () => {`, "  let sent = 0, resent = 0;", "  try { send({ changed: true }, () => { resent++; }); } catch { /* refused */ }", `  ${COUNTS_ASSERTION}`, "});", "",
       ].join("\n"),
       ...(seller ? { [`${base}/test/helpers/kit-guard-fixture.mjs`]: "globalThis.KIT_GUARD_PRELOADED = true;\n", ".gitignore": "node_modules\n", [`${base}/node_modules/marker/package.json`]: "{}\n" } : {}),
     };
@@ -475,7 +478,7 @@ describe("the checked-path gate", () => {
 
   it("passes a declaration whose guard revert fails it at its counter, and refuses an insensitive probe, a missing probe, a changed source and an unknown commit", () => {
     const { root, commit } = fixtureRepository();
-    expect(declarationTitles(readFileSync(join(root, TEST_FILE), "utf8"))).toEqual([TITLE, OUTCOME_TITLE]);
+    expect(declarationTitles(readFileSync(join(root, TEST_FILE), "utf8"))).toEqual([TITLE, OUTCOME_TITLE, COUNTS_TITLE]);
     expect(() => gate(root, commit)).not.toThrow();
     expect(() => gate(root, commit, [{ ...probe, edits: [{ source: SOURCE, before: "  transmit();\n", after: "  transmit();\n  void 0;\n" }] }])).toThrow(/does not fail/);
     expect(() => gate(root, commit, [])).toThrow(/no probe for demo:send-refusal/);
@@ -503,6 +506,18 @@ describe("the checked-path gate", () => {
     expect(() => gate(root, commit, [{ ...probe, assertion: OUTCOME_ASSERTION, outcome: true }], [row])).toThrow(/does not fail/);
   });
 
+  it("requires the probe's own counter to be nonzero in the failure, not another number beside it", () => {
+    const { root, commit } = fixtureRepository();
+    const countsRow = { ...row, title: COUNTS_TITLE }, countsProbe = { ...countsRow, edits: [edit, auditEdit], assertion: COUNTS_ASSERTION };
+    const run = (extra: Partial<Probe>) => gate(root, commit, [{ ...countsProbe, ...extra }], [countsRow]);
+    // The revert makes `resent` nonzero and leaves `sent` at zero, while `confirms` is nonzero throughout.
+    expect(() => run({ counter: "resent" })).not.toThrow();
+    expect(() => run({ counter: "sent" })).toThrow(/does not fail .* at its counter/);
+    expect(() => run({})).toThrow(/does not fail .* at its counter/);
+    expect(() => run({ counter: "missing" })).toThrow(/does not fail .* at its counter/);
+    expect(() => run({ counter: "resent", outcome: true })).not.toThrow();
+  });
+
   it("requires the probes of a path's keys to name exactly its recorded rows", () => {
     const { root, commit } = fixtureRepository();
     expect(() => gate(root, commit, [probe, outcomeProbe])).toThrow(/a probe for demo:send-refusal .* has no recorded row/);
@@ -518,13 +533,14 @@ describe("the checked-path gate", () => {
     expect(() => seller.gate(root, commit, [seller.probe, { ...control, edits: [guard], assertion: "assert.equal(globalThis.KIT_GUARD_PRELOADED, true, 'the fixture is preloaded');", outcome: true }], rows)).not.toThrow();
   });
 
-  it("names only mapped declarations in its probes, each standing in the current source, and gives every seller row a probe", () => {
+  it("names only mapped declarations in its probes, each standing in the current source, and marks only a route-reachability probe as an outcome", () => {
     const rowsOf = Object.entries(inputs.map).flatMap(([key, entries]) => entries.map(({ file, title }) => ({ key, file, title })));
     const same = (a: EvidenceRow, b: EvidenceRow) => a.key === b.key && a.file === b.file && a.title === b.title;
     for (const probe of PROBES) {
       expect(rowsOf.some(entry => same(entry, probe)), `${probe.key}: ${probe.title}`).toBe(true);
       expect(probeProblem(".", probe), `${probe.key}: ${probe.title}`).toBeNull();
     }
-    for (const entry of rowsOf.filter(({ key }) => key.startsWith("seller-node:"))) expect(PROBES.some(probe => same(entry, probe)), entry.title).toBe(true);
+    const outcomes = PROBES.filter(probe => probe.outcome === true);
+    expect(outcomes.map(probe => probe.assertion)).toEqual(["assert.equal(sent.error, undefined, 'the unchanged control is sent');"]);
   });
 });
