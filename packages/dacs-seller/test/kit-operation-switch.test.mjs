@@ -22,7 +22,8 @@ const SEPARATELY_PROBED = ['complete', 'terminalSession', 'sellerWalletSession.f
   ...['propose', 'agreementState', 'commit', 'commitOnSignature', 'submitPayment', 'bundleRequest', 'countersign', 'confirmBuyerCopy', 'agreementContext', 'contextChallenge']
     .map((method) => `sellerAgentClient.${method}`),
   ...['approveAhead', 'signCreate', 'approveSendAhead', 'broadcast'].map((member) => `paymentEvidenceAdapter.${member}`),
-  'agreementContextProvider.resumeWithheldVet', 'withheldReopen.register', 'withheldReopen.reopen'];
+  'agreementContextProvider.resumeWithheldVet', 'withheldReopen.register', 'withheldReopen.registerListingSignedHeld',
+  'withheldReopen.reopen'];
 const GROUPS = ['host', 'admission', 'state', 'journal', 'evidence', 'agreement', 'boundary', 'anchor', 'wallet', 'key'];
 // Every group's children start with the client admitted, so a world that crosses the client's purchase gate (the evidence and
 // wallet worlds compose the node wallet) is never measured under the client's hold, and a new world cannot be left out.
