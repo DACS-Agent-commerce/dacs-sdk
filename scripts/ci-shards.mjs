@@ -261,6 +261,7 @@ export const WEIGHTS = {
     "seller-composition.test.mjs": 2.2,
     "seller-create-pass.test.mjs": 2.8,
     "seller-delegated-command.test.mjs": 60,
+    "seller-delegated-context.test.mjs": 53.2,
     "seller-delegated-keys.test.mjs": 1.9,
     "seller-delegated-replay.test.mjs": 20,
     "seller-deliverable-pointer.test.mjs": 15.2,
