@@ -5,7 +5,7 @@ import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
 import { cpSync, mkdirSync, symlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { installPackedPair, packageDir, switchedCopy } from './helpers/packed-install.mjs';
+import { copyWithAdmission, installPackedPair, packageDir } from './helpers/packed-install.mjs';
 
 // The node RPC endpoint tests share one app with the packed client as it ships, plus the URL cases they judge.
 const rpcEndpointCleanups = [];
@@ -24,7 +24,7 @@ const COMPOSITION_FILES = ['test/public-composition.test.mjs', 'test/helpers/pub
   'test/helpers/purchase-integrity-database.mjs', 'test/helpers/passive-native-world.mjs', 'test/helpers/read-only-boundary.mjs', 'test/fixtures/listings.mjs', 'test/fixtures/wallet.mjs', 'test/fixtures/tp1-authority-reader.mjs'];
 
 test('tests 24-29\'s composition passes from the packed client and core archives installed in an empty directory (switched-copy archive, DC-CW11)', t => {
-  const { app, run } = installPackedPair(t, { clientDir: switchedCopy(t) });
+  const { app, run } = installPackedPair(t, { clientDir: copyWithAdmission(t, 'testnet-tp1') });
   for (const path of COMPOSITION_FILES) {
     mkdirSync(dirname(join(app, path)), { recursive: true });
     cpSync(join(packageDir, path), join(app, path));
@@ -37,7 +37,7 @@ test('tests 24-29\'s composition passes from the packed client and core archives
 });
 
 test('the installed ./substrate/demos entry exports one testnet-pinned reader that both public factories use unchanged, and no reader internals or source paths (switched-copy archive)', t => {
-  const { app, run } = installPackedPair(t, { clientDir: switchedCopy(t) });
+  const { app, run } = installPackedPair(t, { clientDir: copyWithAdmission(t, 'testnet-tp1') });
   writeFileSync(join(app, 'demos-reader.mjs'), `
     import assert from 'node:assert/strict';
     import { DatabaseSync } from 'node:sqlite';
@@ -112,7 +112,7 @@ test('the installed root exports the Agreement CREATE storage reserve as a posit
 });
 
 test('a binding made through the consumer\'s own @kynesyslabs/dacs/wire import is accepted by the packed client (switched-copy archive)', t => {
-  const { app, run } = installPackedPair(t, { clientDir: switchedCopy(t) });
+  const { app, run } = installPackedPair(t, { clientDir: copyWithAdmission(t, 'testnet-tp1') });
   writeFileSync(join(app, 'identity.mjs'), `
     import assert from 'node:assert/strict';
     import { bindTp1Profile, TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/wire';
