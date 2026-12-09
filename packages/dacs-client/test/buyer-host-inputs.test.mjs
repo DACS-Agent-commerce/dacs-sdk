@@ -222,7 +222,7 @@ test('the factory is exported from the package root and from no subpath', async 
   await assert.rejects(import('@kynesyslabs/dacs-client/host/buyer-host-inputs'), { code: 'ERR_PACKAGE_PATH_NOT_EXPORTED' });
 });
 
-test('construction refuses each malformed input before touching the database or any caller function', async t => {
+test('construction refuses each malformed input before touching the database or any caller function', () => {
   const calls = [], spy = name => () => { calls.push(name); };
   const base = { db: { prepare: spy('prepare') }, ops: { get: spy('get') }, selection: { listingId: 'a'.repeat(128) }, publicOrigin: ORIGIN, feeCeilingOs: '18000000000',
     stopped: spy('stopped'), approval: spy('approval'), enrollment: { entriesFor: spy('entriesFor') } };
