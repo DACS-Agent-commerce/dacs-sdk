@@ -261,7 +261,10 @@ function updateCommand(tx, row, sql, values) {
  *   CREATE: it holds the suspended rows (resuming), then runs inside `agent.withPaymentResume({ jobId, scope })`, whose journal
  *   sends the kept CREATE once. A pointer is refused session_scope_refused (403) on another route, and before any dispatch when no
  *   suspended row of the job has that scope and body (also while another resume holds it); a stored ID called with a pointer other
- *   than the one it was first sent with is refused explicit_resume_mismatch (409), writing nothing.
+ *   than the one it was first sent with is refused explicit_resume_mismatch (409), writing nothing. A stored payment row left pending
+ *   (its host stopped before it answered) is dispatched again as the same signed request, without the agent's early scope
+ *   comparison, so the wire answers it as a replay (peer_request_replayed 409); after the request's expiry it is refused
+ *   peer_expired (408) with nothing dispatched.
  *   It rejects with a SellerTransportError: bad_request (400) for a body that is not the closed canonical command (its delegation
  *   closed too) or whose headers would pass their limits, a row's own `shape`, `rebuild` and `precheck` refusals, the capability
  *   gate's own refusals, session_scope_refused (403) for a supplied scope member that is not the capability's, a capability
@@ -311,14 +314,17 @@ export function createDelegatedCommand({ handle, hostLease, sessions, sessionSto
 
   // Dispatches `row`'s stored signed request, runs its row's `afterEffect` on the outcome, then signs and stores the answer before
   // returning it.
-  const dispatchStored = async ({ wire, agent, dispatchSellerCommand, signCommandAnswer }, row, hookCtx) => {
+  const dispatchStored = async ({ wire, agent, dispatchSellerCommand, signCommandAnswer }, row, hookCtx, resent = false) => {
+    // A stored payment request is answered after its own expiry only by refusing it: a withheld CREATE would otherwise answer a
+    // signature the buyer cannot verify against the expired request.
+    if (resent && row.route === DACS_SELLER_HTTP_PATHS.payments && row.expiresAt <= now()) refuse('peer_expired', 408);
     const envelope = JSON.parse(row.envelope);
     const dispatch = () => dispatchSellerCommand({ path: row.route, jobId: row.jobId, requestId: row.requestId, body: JSON.parse(row.wireBody), wire, agent,
       request: envelope });
     // A payment runs inside the delegated admission of its job, which its Deliverable CREATE needs (seller-payment-resume.mjs), with the
     // scope its pointer names when it is the buyer's explicit resume.
     const resumed = row.pointer === null ? null : JSON.parse(row.pointer);
-    const dispatched = row.route === DACS_SELLER_HTTP_PATHS.payments ? await agent.withPaymentResume({ jobId: row.jobId, scope: resumed }, dispatch) : await dispatch();
+    const dispatched = row.route === DACS_SELLER_HTTP_PATHS.payments ? await agent.withPaymentResume({ jobId: row.jobId, scope: resumed, resent }, dispatch) : await dispatch();
     if (dispatched.openedRequest === null) throw unopenedRefusal(dispatched);
     const afterEffect = hookRowOf(row.route)?.afterEffect, signed = envelope.payload;
     const outcome = afterEffect === undefined ? dispatched
@@ -401,7 +407,7 @@ export function createDelegatedCommand({ handle, hostLease, sessions, sessionSto
     const rebuild = rebuildOf(body.route, hookCtx) ?? scopeRefused();
     const flight = `${key.capabilityDigest}:${requestId}`, joined = inFlight.get(flight);
     if (joined?.bodyHash === bodyHash && joined.pointer === pointer) return joined.answer;
-    const answer = stored?.state === 'pending' ? dispatchStored(ctx, stored, hookCtx) : prepareAndSign(ctx, { key, stored, gate, session, rebuild, hookCtx });
+    const answer = stored?.state === 'pending' ? dispatchStored(ctx, stored, hookCtx, true) : prepareAndSign(ctx, { key, stored, gate, session, rebuild, hookCtx });
     inFlight.set(flight, { bodyHash, pointer, answer });
     try { return await answer; } finally { if (inFlight.get(flight)?.answer === answer) inFlight.delete(flight); }
   };
