@@ -1,10 +1,11 @@
 import { execFileSync, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
-  appendFileSync, copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync,
-  statSync, symlinkSync, unlinkSync, writeFileSync,
+  appendFileSync, constants, copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, renameSync,
+  rmSync, statSync, symlinkSync, unlinkSync, writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { delimiter, dirname, join, resolve } from "node:path";
 import { gzipSync } from "node:zlib";
 import { parse } from "yaml";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
@@ -13,7 +14,7 @@ import {
   buildQualificationManifest, buildReleaseSet, type ManifestOptions, type NodeFields, type PackageManifest, type Provenance,
   type QualificationManifest, type ReleaseSetOptions, type ReleaseSource, type ResultRecord, type Sbom,
 } from "./helpers/release-admission-fixture.js";
-import { runBash, shellQuote, stubBin, workflowStepScript } from "./helpers/workflow.js";
+import { endProcessGroups, runBash, runBashBounded, shellQuote, stubBin, workflowStepScript } from "./helpers/workflow.js";
 import { tarArchive } from "./npm-archive-fixtures.js";
 
 const repoRoot = resolve(import.meta.dirname, "../..");
@@ -403,6 +404,11 @@ const NODE_READ_LIMIT_MS = 10_000;
 // Each run is one cold child process; the refusal table makes about a hundred runs.
 const RUN_TIMEOUT_MS = 60_000;
 const TABLE_TIMEOUT_MS = 300_000;
+// Real preparation, two real strict consumes (one building the driver from headers) and a refused run.
+const CONSUME_INTEGRATION_TIMEOUT_MS = 1_500_000;
+const COMMAND_RUN_SECONDS = 600;
+const BOUNDED_RUN_TEST_TIMEOUT_MS = 30_000;
+const WITHOUT_NATIVE_PACKAGES = ["@kynesyslabs/dacs", "@kynesyslabs/dacs-node", "@kynesyslabs/dacs-client"];
 const CORE = POLICY_PACKAGES[0]?.name ?? "";
 const NO_CALLS = [0, 0, 0];
 const NODE_READ_ONLY = [1, 0, 0];
@@ -417,12 +423,34 @@ type HookEntry = {
   phase: string; deadlineMs?: number; outputDirectory?: string; receiptsDirectory?: string; archives?: ConsumedArchive[]; sourceRoot?: string;
   policyOfSetCheck?: boolean;
 };
+// `checkout`, `npmBin` (placed after the hook stubs on PATH, in place of the npm stub) and `environment` (merged last; it may
+// not hold PATH) let a job run the command of another checkout with a real npm.
 type JobOptions = {
   hook?: HookPlan | false; inputs?: Record<string, string>; vars?: Record<string, string | undefined>;
   runner?: Record<string, string | undefined>; npmVersion?: string; npmFails?: boolean; prepare?: (releaseSet: string) => void;
+  checkout?: Checkout; npmBin?: string; environment?: Record<string, string>;
 };
 type JobRun = {
   status: number | null; stderr: string; codes: string[]; admitted: string[]; recorded: string[]; hook: HookEntry[]; scratchLeft: string[]; npmCalls: number;
+};
+type BoundedJobRun = JobRun & { timedOut: boolean; cause?: Error };
+type JobSetup = { root: string; runnerTemp: string; log: string; npmLog: string; env: Record<string, string> };
+type Archive = { name: string; version: string; integrity: string };
+type LockEntry = { resolved?: string; optional?: boolean; inBundle?: boolean };
+type Lock = { packages: Record<string, LockEntry> };
+type ConsumeIntegrationWorld = {
+  root: string; head: string; source: ReleaseSource; toolchain: { node: string; npm: string }; archives: (Archive & { bytes: Buffer })[];
+  admitted: Archive[]; environment: Record<string, string>; npmBin: string; npmCli: string; preparationNpmCalls: { npm: string; args: string[] }[];
+  consume(scratch: string, outputDirectory: string): Promise<void>;
+  receiptGraphs(outputDirectory: string): Promise<{ graphs: Record<string, string>; lockBytes: Record<string, Buffer> }>;
+  serveBuiltDriver(consumer: string): Promise<void>;
+  takeNpmCalls(): string[][]; npmGroups(): number[]; takeRequests(): Promise<{ method: string; path: string }[]>; failures(): Promise<string[]>;
+  close(): Promise<void>;
+};
+type ConsumeIntegrationModule = {
+  createConsumeIntegrationWorld(directory: string): Promise<ConsumeIntegrationWorld>;
+  installedEntries(lock: Lock, admitted: Archive[]): [string, LockEntry][];
+  assertEnvironmentFits(variables: Record<string, string>): void;
 };
 type World = { releaseSet: string; manifest: QualificationManifest; archives: { name: string; filename: string }[] };
 type Checkout = { root: string; head: string; source: ReleaseSource };
@@ -440,7 +468,9 @@ type RefusalRow = {
 const admissionModulePath = "../../scripts/admit-qualified-release.mjs";
 const qualificationModulePath = "../../scripts/qualification-manifest.mjs";
 const nodeFixturePath = "../helpers/release-node-fixture.mjs";
+const consumeIntegrationPath = "./fixtures/release-consume-integration.mjs";
 const loadAdmission = async (): Promise<AdmissionModule> => import(admissionModulePath);
+const loadConsumeIntegration = async (): Promise<ConsumeIntegrationModule> => import(consumeIntegrationPath);
 
 let admissionRoot: string;
 let checkout: Checkout;
@@ -482,7 +512,7 @@ function buildWorld(options: { set?: Partial<ReleaseSetOptions>; mutate?: Manife
   return { releaseSet: set.directory, manifest, archives: set.archives.map(({ name, filename }) => ({ name, filename })) };
 }
 
-const releaseSetCopy = () => join(checkout.root, "package-artifacts/release-set");
+const releaseSetCopy = (root = checkout.root) => join(root, "package-artifacts/release-set");
 const admissionStep = () => required(publishSteps.find((step) => step.name === QUALIFIED_ADMISSION_STEP), "admission step");
 const coreArchive = (world: World) => required(world.archives[0], "core archive").filename;
 const manifestEnvironment = ({ manifest }: World) => ({ DACS_QUALIFICATION_MANIFEST: manifest.text,
@@ -505,38 +535,63 @@ function stepEnvironment(step: Step, inputs: Record<string, string>, vars: Recor
 // The steps that run after a passing admission step; none has a condition (checked below), so a failing one runs none.
 const stepsAfterAdmission = () => publishSteps.slice(publishSteps.indexOf(admissionStep()) + 1).map((step) => step.name ?? "");
 
-function runPublishJob(world: World, options: JobOptions = {}): JobRun {
+// A fresh copy of the release set in the job's checkout, the hook plan, the stubs and the step's environment.
+function setUpPublishJob(world: World, options: JobOptions): JobSetup {
   const run = realpathSync(mkdtempSync(join(tmpdir(), "dacs-admission-run-")));
   scratch.push(run);
-  rmSync(join(checkout.root, "package-artifacts"), { recursive: true, force: true });
-  cpSync(world.releaseSet, releaseSetCopy(), { recursive: true });
-  options.prepare?.(releaseSetCopy());
+  const jobCheckout = options.checkout ?? checkout;
+  rmSync(join(jobCheckout.root, "package-artifacts"), { recursive: true, force: true });
+  cpSync(world.releaseSet, releaseSetCopy(jobCheckout.root), { recursive: true });
+  options.prepare?.(releaseSetCopy(jobCheckout.root));
   const runnerTemp = join(run, "runner-temp"), log = join(run, "hook.log"), plan = join(run, "plan.json");
   mkdirSync(runnerTemp);
   writeFileSync(log, "");
   writeFileSync(plan, JSON.stringify({ node: "fixture", consume: "write-receipts", graphs: "real", receipts: world.manifest.receiptLocks, log,
     ...(options.hook || {}) }));
   const npmLog = join(run, "npm.log");
-  const stubs: Record<string, string> = { npm: `echo call >> ${shellQuote(npmLog)}\n${options.npmFails ? "exit 1" : `echo ${options.npmVersion ?? PINNED_NPM}`}` };
+  const stubs: Record<string, string> = options.npmBin !== undefined ? {}
+    : { npm: `echo call >> ${shellQuote(npmLog)}\n${options.npmFails ? "exit 1" : `echo ${options.npmVersion ?? PINNED_NPM}`}` };
   if (options.hook !== false) stubs.node = `exec ${shellQuote(process.execPath)} --import ${shellQuote(HOOK_REGISTER)} "$@"`;
+  // The stubs (the hook's node) come first; a real npm directory goes right after them.
+  const [stubDirectory = "", ...restOfPath] = stubBin(run, stubs).split(delimiter);
+  const path = options.npmBin === undefined ? [stubDirectory, ...restOfPath] : [stubDirectory, options.npmBin, ...restOfPath];
+  if (options.environment !== undefined && Object.hasOwn(options.environment, "PATH")) throw new Error("a job environment may not set PATH");
   const dispatch = dispatchOf(world.manifest.text, world.manifest.sha256);
   const environment = {
     ...stepEnvironment(admissionStep(), { ...dispatch.inputs, ...options.inputs }, { ...dispatch.vars, ...options.vars }),
-    PATH: stubBin(run, stubs), GITHUB_SHA: checkout.head, RUNNER_TEMP: runnerTemp,
-    DACS_PUBLISH_JOB_STARTED_AT: startedRecently(), DACS_ADMISSION_HOOK_PLAN: plan, ...options.runner,
+    PATH: path.join(delimiter), GITHUB_SHA: jobCheckout.head, RUNNER_TEMP: runnerTemp,
+    DACS_PUBLISH_JOB_STARTED_AT: startedRecently(), DACS_ADMISSION_HOOK_PLAN: plan, ...options.runner, ...options.environment,
   };
   const env = Object.fromEntries(Object.entries(environment).filter((entry): entry is [string, string] => entry[1] !== undefined));
-  const result = runBash(["-e", "-c", workflowStepScript(QUALIFIED_ADMISSION_STEP, gatedPath)], { cwd: checkout.root, env });
+  return { root: jobCheckout.root, runnerTemp, log, npmLog, env };
+}
+
+function publishJobResult(setup: JobSetup, result: { status: number | null; stdout: string; stderr: string }): JobRun {
   const lines = (text: string, prefix: string) => text.split("\n").filter((line) => line.startsWith(prefix));
   return {
     status: result.status, stderr: result.stderr,
     codes: lines(result.stderr, "qualification refused: ").map((line) => line.split(" ")[2] ?? ""),
     admitted: lines(result.stdout, "qualification admitted: "),
     recorded: result.status === 0 ? stepsAfterAdmission() : [],
-    hook: readFileSync(log, "utf8").split("\n").filter((line) => line !== "").map((line): HookEntry => JSON.parse(line)),
-    scratchLeft: readdirSync(runnerTemp),
-    npmCalls: existsSync(npmLog) ? readFileSync(npmLog, "utf8").split("\n").filter((line) => line !== "").length : 0,
+    hook: readFileSync(setup.log, "utf8").split("\n").filter((line) => line !== "").map((line): HookEntry => JSON.parse(line)),
+    scratchLeft: readdirSync(setup.runnerTemp),
+    npmCalls: existsSync(setup.npmLog) ? readFileSync(setup.npmLog, "utf8").split("\n").filter((line) => line !== "").length : 0,
   };
+}
+
+const admissionStepArguments = () => ["-e", "-c", workflowStepScript(QUALIFIED_ADMISSION_STEP, gatedPath)];
+
+function runPublishJob(world: World, options: JobOptions = {}): JobRun {
+  const setup = setUpPublishJob(world, options);
+  return publishJobResult(setup, runBash(admissionStepArguments(), { cwd: setup.root, env: setup.env }));
+}
+
+// The same job with the step in a process group of its own, ended at `seconds`; the environment's size is checked first.
+async function runPublishJobBounded(world: World, options: JobOptions, seconds: number): Promise<BoundedJobRun> {
+  const setup = setUpPublishJob(world, options);
+  (await loadConsumeIntegration()).assertEnvironmentFits({ HOME: setup.root, ...setup.env });
+  const result = await runBashBounded(admissionStepArguments(), { cwd: setup.root, env: setup.env, seconds });
+  return { ...publishJobResult(setup, result), timedOut: result.timedOut, cause: result.cause };
 }
 
 const phaseCounts = (run: JobRun) => ["node", "consume", "graphs"].map((phase) => run.hook.filter((entry) => entry.phase === phase).length);
@@ -562,6 +617,20 @@ function expectRefusedBeforeUpload(run: JobRun, code: string, label: string) {
   expect(run.admitted, label).toEqual([]);
   expect(run.recorded, label).toEqual([]);
   expect(run.scratchLeft, label).toEqual([]);
+}
+
+// The error code an action throws, or undefined when it does not throw.
+function thrownCode(action: () => unknown) {
+  try { action(); } catch (error) { return error instanceof Error && "code" in error ? error.code : "an error without a code"; }
+  return undefined;
+}
+
+const requestPath = (path: string) => decodeURIComponent(new URL(path, "http://127.0.0.1/").pathname);
+const sha512Hex = (path: string) => createHash("sha512").update(readFileSync(path)).digest("hex");
+
+// The receipt the real strict consume wrote for `phase`.
+function consumeReceipt(receipts: string, phase: string): { artifacts: { name: string; version: string; sha512: string }[] } {
+  return JSON.parse(readFileSync(join(receipts, phase, "receipt.json"), "utf8"));
 }
 
 const packedFiles = (tarball: string) => execFileSync("tar", ["-tzf", tarball], { encoding: "utf8" }).trim().split("\n")
@@ -991,4 +1060,135 @@ describe("release admission in the gated publish workflow", () => {
     expectRefusedBeforeUpload(run, EVIDENCE_UNREADABLE, "an SBOM one byte over 8 MiB");
     expect(phaseCounts(run)).toEqual(NO_CALLS);
   }, RUN_TIMEOUT_MS);
+
+  it("a bounded workflow command that runs past its deadline leaves no process of its groups to write afterwards", async () => {
+    const directory = realpathSync(mkdtempSync(join(tmpdir(), "dacs-bounded-run-")));
+    try {
+      const gate = join(directory, "gate"), late = join(directory, "late"), pidFile = join(directory, "inner.pid");
+      execFileSync("mkfifo", [gate]);
+      // The background job leads a process group of its own, as consume's npm commands do, and writes only once the FIFO
+      // opens. It and the outer shell ignore SIGTERM, so only the runner's SIGKILL ends the outer group.
+      const script = `set -m; ( trap '' TERM; read -r _ < "$1"; echo late > "$2" ) >/dev/null 2>&1 &\necho $! > "$3"; trap '' TERM; sleep 600`;
+      const result = await runBashBounded(["-c", script, "_", gate, late, pidFile], { cwd: directory, env: { PATH: process.env.PATH ?? "" }, seconds: 1 });
+      expect(result.timedOut).toBe(true);
+      expect(result.status).toBe(124);
+      const inner = Number(readFileSync(pidFile, "utf8"));
+      expect(thrownCode(() => process.kill(-inner, 0)), "the nested group outlives the outer group's kill").toBeUndefined();
+      await endProcessGroups([inner]);
+      expect(thrownCode(() => process.kill(-inner, 0))).toBe("ESRCH");
+      expect(thrownCode(() => openSync(gate, constants.O_WRONLY | constants.O_NONBLOCK)), "no process holds the FIFO open to read").toBe("ENXIO");
+      expect(existsSync(late)).toBe(false);
+    } finally { rmSync(directory, { recursive: true, force: true }); }
+  }, BOUNDED_RUN_TEST_TIMEOUT_MS);
+
+  it("the workflow admission command runs strict consume with the admitted root to two checked receipts; dropping that root refuses before installation", async () => {
+    const integration = await loadConsumeIntegration();
+    const directory = realpathSync(mkdtempSync(join(tmpdir(), "dacs-consume-integration-")));
+    try {
+      const world = await integration.createConsumeIntegrationWorld(directory);
+      try {
+        // The pinned npm, through the wrapper prepare's own spawn reached on PATH, made the archives.
+        const wrapper = join(world.npmBin, "npm");
+        expect(world.preparationNpmCalls.filter(({ args }) => args.slice(0, 4).join(" ") === "pack --ignore-scripts --json --pack-destination")).toHaveLength(5);
+        expect(world.preparationNpmCalls.map(({ npm }) => npm)).toEqual(world.preparationNpmCalls.map(() => wrapper));
+        expect(world.preparationNpmCalls[0]?.args).toEqual(["--version"]);
+        expect(world.toolchain.npm).toBe(PINNED_NPM);
+        expect(JSON.parse(readFileSync(join(dirname(dirname(world.npmCli)), "package.json"), "utf8")).version).toBe(PINNED_NPM);
+        const driver = `better-sqlite3@${JSON.parse(readFileSync(join(world.root, "packages/dacs-seller/package.json"), "utf8")).dependencies["better-sqlite3"]}`;
+        const isPrebuildPath = (path: string) => path.includes(`${driver.replace("@", "-v")}-node-v`) && path.endsWith(".tar.gz");
+        const headersPath = `/${process.version}/node-${process.version}-headers.tar.gz`;
+
+        // The manifest's graph identities come from an independent real consume, which builds the driver from the headers.
+        const preparationScratch = join(directory, "preparation-scratch");
+        await world.consume(preparationScratch, join(directory, "preparation-receipts"));
+        const { graphs } = await world.receiptGraphs(join(directory, "preparation-receipts"));
+        expect(graphs["consume:without-native"]).not.toBe(graphs["consume:with-native"]);
+        await world.serveBuiltDriver(join(preparationScratch, "consumer-with-native"));
+        world.takeNpmCalls();
+        const preparationRequests = (await world.takeRequests()).map(({ path }) => requestPath(path));
+        expect(preparationRequests).toContain(headersPath);
+        expect(preparationRequests).toContain(`/${process.version}/SHASUMS256.txt`);
+        expect(preparationRequests.some(isPrebuildPath), "the prebuild was asked for while the binary host answered 404").toBe(true);
+
+        const set = buildReleaseSet(join(directory, "release-set"), { source: world.source, toolchain: world.toolchain,
+          archives: Object.fromEntries(world.archives.map(({ name, bytes }) => [name, bytes])) });
+        const manifest = buildQualificationManifest(set, { node: expectedNode, source: world.source, toolchain: world.toolchain, mutate: (draft, records) => {
+          draft.dependencyGraphs = Object.assign({}, draft.dependencyGraphs, graphs);
+          for (const record of records) Object.assign(record.bindings.graphs, graphs);
+        } });
+        const reviewedReal: World = { releaseSet: set.directory, manifest, archives: set.archives.map(({ name, filename }) => ({ name, filename })) };
+        expect(() => integration.assertEnvironmentFits({ DACS_QUALIFICATION_MANIFEST: "x".repeat(32_769) }))
+          .toThrow("DACS_QUALIFICATION_MANIFEST is 32769 bytes, over 32768");
+        integration.assertEnvironmentFits({ DACS_QUALIFICATION_MANIFEST: reviewedReal.manifest.text });
+
+        const options: JobOptions = { checkout: { root: world.root, head: world.head, source: world.source },
+          hook: { node: "fixture", consume: "real", graphs: "real" }, npmBin: world.npmBin, environment: world.environment };
+        const runJob = async () => {
+          try { return await runPublishJobBounded(reviewedReal, options, COMMAND_RUN_SECONDS); } finally { await endProcessGroups(world.npmGroups()); }
+        };
+        const copy = releaseSetCopy(world.root), receipts = join(copy, "consumer-receipts");
+        const filenameOf = (name: string) => required(reviewedReal.archives.find((archive) => archive.name === name), name).filename;
+
+        const run = await runJob();
+        expect(run.timedOut).toBe(false);
+        expect(run.cause).toBeUndefined();
+        expectAdmitted(run, reviewedReal, "the command with the real strict consume");
+        // Only the hook writes this log, so the command's node was the hook stub; the recording consume never ran.
+        expect(run.hook.map((entry) => entry.phase)).toEqual(["node", "graphs"]);
+        for (const phase of ["without-native", "with-native"]) {
+          const names = POLICY_PACKAGES.map(({ name }) => name).filter((name) => phase === "with-native" || WITHOUT_NATIVE_PACKAGES.includes(name));
+          expect(consumeReceipt(receipts, phase).artifacts).toEqual(names.map((name) => ({ name, version: VERSION, sha512: sha512Hex(join(copy, filenameOf(name))) })));
+        }
+        const commandReceipts = await world.receiptGraphs(receipts);
+        expect(commandReceipts.graphs).toEqual(graphs);
+        const receiptLocks: Lock[] = Object.values(commandReceipts.lockBytes).map((bytes) => JSON.parse(bytes.toString("utf8")));
+        for (const lock of receiptLocks) {
+          for (const [location, { resolved }] of integration.installedEntries(lock, world.admitted)) expect(resolved, location).toMatch(/^https:\/\/registry\.npmjs\.org\//u);
+          for (const { name } of world.admitted) {
+            const entry = lock.packages[`node_modules/${name}`];
+            if (entry !== undefined) expect(entry.resolved, name).toMatch(/^file:/u);
+          }
+        }
+
+        // The npm wrapper ran every npm command of the command and of consume: the measurement, then two installs and the rebuild.
+        const calls = world.takeNpmCalls();
+        expect(calls[0]).toEqual(["--version"]);
+        const archivePath = (name: string) => join(copy, filenameOf(name));
+        const [plain, native, rebuild, ...extra] = calls.filter((args) => args[0] !== "--version");
+        expect(extra).toEqual([]);
+        expect(plain?.slice(0, 1)).toEqual(["install"]);
+        expect(plain).toContain("--omit=optional");
+        expect(plain?.[(plain?.indexOf("--cache") ?? -2) + 1]).toMatch(/\/npm-cache-without-native$/u);
+        expect(plain?.filter((arg) => arg.endsWith(".tgz"))).toEqual(WITHOUT_NATIVE_PACKAGES.map(archivePath));
+        expect(native?.slice(0, 1)).toEqual(["install"]);
+        expect(native?.[(native?.indexOf("--cache") ?? -2) + 1]).toMatch(/\/npm-cache-with-native$/u);
+        expect(native?.filter((arg) => arg.endsWith(".tgz"))).toEqual(POLICY_PACKAGES.map(({ name }) => archivePath(name)));
+        expect(rebuild).toEqual(["rebuild", driver, "--ignore-scripts=false", "--foreground-scripts", "--no-audit", "--no-fund"]);
+        // Only the redirect sends npm's requests to the loopback registry: the prebuild came from it, no header was needed.
+        const requested = (await world.takeRequests()).map(({ path }) => requestPath(path));
+        expect(requested.some(isPrebuildPath)).toBe(true);
+        expect(requested).not.toContain(headersPath);
+        for (const lock of receiptLocks) {
+          for (const [location, { resolved = "" }] of integration.installedEntries(lock, world.admitted)) expect(requested, location).toContain(requestPath(resolved));
+        }
+        expect(await world.failures()).toEqual([]);
+
+        // The same world and job with only the consume call's source root removed from the working copy of the command.
+        const commandPath = join(world.root, "scripts/admit-qualified-release.mjs"), command = readFileSync(commandPath, "utf8");
+        const needle = "{ policy, sourceRoot, outputDirectory: receiptsDirectory }";
+        expect(command.split(needle)).toHaveLength(2);
+        writeFileSync(commandPath, command.replace(needle, "{ policy, outputDirectory: receiptsDirectory }"));
+        try {
+          const refused = await runJob();
+          expect(refused.timedOut).toBe(false);
+          expectRefusedBeforeUpload(refused, "qualification_consume_failed", "a consume call without the admitted root");
+          expect(refused.stderr.split("\n")).toContain("qualification refused: qualification_consume_failed cause=Error");
+          expect(refused.hook.map((entry) => entry.phase)).toEqual(["node"]);
+          expect(readdirSync(receipts)).toEqual([]);
+          expect(world.takeNpmCalls()).toEqual([["--version"]]);
+          expect(await world.takeRequests()).toEqual([]);
+        } finally { writeFileSync(commandPath, command); }
+      } finally { await world.close(); }
+    } finally { rmSync(directory, { recursive: true, force: true }); }
+  }, CONSUME_INTEGRATION_TIMEOUT_MS);
 });

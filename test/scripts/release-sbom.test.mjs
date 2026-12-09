@@ -14,9 +14,8 @@ import { pathToFileURL } from "node:url";
 import { PINNED_ACCEPTANCE_NPM_VERSION } from "../../scripts/publish-exact-local-registry.mjs";
 import { CONSUMER_COMMAND_TIMEOUT_SECONDS } from "../../scripts/release-consumer-commands.mjs";
 import { RELEASE_PACKAGE_LABELS } from "../../scripts/release-checks.mjs";
-import { CORE, FIVE, HOST, PLANNED } from "./fixtures/publisher-harness.mjs";
 import {
-  RELEASE_SET_TEST_TIMEOUT_MS, assertStagedQualificationModuleLoads, releaseFixture, releaseSet, releaseSetAgainstRegistry, repoRoot,
+  CORE, FIVE, HOST, PLANNED, RELEASE_SET_TEST_TIMEOUT_MS, assertStagedQualificationModuleLoads, releaseFixture, releaseSet, releaseSetAgainstRegistry, repoRoot,
   tempDirectory,
 } from "./fixtures/release-set-harness.mjs";
 
