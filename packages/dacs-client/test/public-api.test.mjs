@@ -50,12 +50,14 @@ const ROOT = {
     'createDemDeliveryContext', 'createDemDeliveryContextRouteCaller', 'createNativeDemDeliveryCapability', 'createNativePaymentEvidenceConsumer', 'createSourceDemoSellerTransport', 'createSellerSessionKeys',
     'createDevnetNativeCommitmentCapability', 'isOfflineWalletAgreement', 'deriveStorageAddress', 'createDemosNetworkBinder', 'assertNodeRpcEndpoint', 'createAuthorityReader', 'createPublicSellerClient',
     'createPurchaseOperations', 'isPurchaseOperationId', 'createPurchaseChallenges', 'purchaseApprovalChallengeText', 'createLocalPurchaseAccount', 'readAnchorReservedWriteId',
-    'verifyDealPassive', 'withCheckedOperationHistory', 'createKeylessSignedRelayTransport'],
+    'verifyDealPassive', 'withCheckedOperationHistory', 'createKeylessSignedRelayTransport',
+    'createBuyerHostInputs', 'openChildApprovalStep', 'openHostApprovalChannel', 'createPaidSendAuthorizer', 'openBuyerEnrollment'],
   classes: ['NotConfiguredError', 'OutboundError', 'OperationError', 'NotWiredError', 'StaleProtocolCheck',
     'SellerRefusedError', 'SellerUnavailableError', 'SellerTlsUnusableError', 'DemosSr2BridgeError', 'DemosSr2Error', 'NetworkBindingError', 'BuyerChainReadbackUnsupported', 'WalletFormatError'],
   values: ['PURCHASE_STATE_SCHEMA', 'PURCHASE_STATUS_HELP', 'DEM_DECIMAL', 'OS_INTEGER', 'vetNotPerformedRef', 'AGREEMENT_CONTEXT_SOURCE', 'DEM_DELIVERY_CONTEXT_SOURCE',
     'SR2_WALLET_KIND', 'DEVNET_AGREEMENT_KIND', 'DEVNET_AGREEMENT_PROFILE', 'DEVNET_NATIVE_BINDING_PATH', 'DEVNET_NATIVE_RPC_PATH', 'SDK_PROVENANCE',
-    'OFFLINE_AGREEMENT_MODE', 'DEVNET_NATIVE_COMMITMENT_MARKER', 'PAID_WRITE_FEE_CEILING_OS', 'CREATE_STORAGE_RESERVE_OS', 'PURCHASE_CREATE_CHECKPOINTS'],
+    'OFFLINE_AGREEMENT_MODE', 'DEVNET_NATIVE_COMMITMENT_MARKER', 'PAID_WRITE_FEE_CEILING_OS', 'CREATE_STORAGE_RESERVE_OS', 'PURCHASE_CREATE_CHECKPOINTS',
+    'BUYER_HOST_TRANSPORT_AUTHORITY'],
 };
 const GUIDANCE_NAMES = ['purchaseNext', 'PURCHASE_STATUS_HELP', 'protocolView'];
 const modules = {
@@ -96,6 +98,11 @@ const modules = {
   "util/ids.mjs": "isPurchaseOperationId",
   "host/purchase-challenges.mjs": "createPurchaseChallenges purchaseApprovalChallengeText",
   "host/local-account.mjs": "createLocalPurchaseAccount",
+  "host/buyer-host-inputs.mjs": "createBuyerHostInputs BUYER_HOST_TRANSPORT_AUTHORITY",
+  "host/child-approval-step.mjs": "openChildApprovalStep",
+  "host/approval-channel.mjs": "openHostApprovalChannel",
+  "host/paid-send-authorizer.mjs": "createPaidSendAuthorizer",
+  "host/buyer-enrollment.mjs": "openBuyerEnrollment",
   "wallet/keyless-signed-relay.mjs": "createKeylessSignedRelayTransport",
   "wallet/effect-history.mjs": "withCheckedOperationHistory",
   "dacs/purchase-completion.mjs": "PURCHASE_CREATE_CHECKPOINTS",

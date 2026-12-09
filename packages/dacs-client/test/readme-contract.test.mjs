@@ -368,6 +368,131 @@ probe('README required schema table exactly matches the exported schema', [], t 
   assert.deepEqual(documented, expected);
   for (const [, name] of expected) covered.add(name);
 });
+probe('README buyer host inputs: option refusals in order, approve, the local readers, the session policy and the fixed values',
+  ['createBuyerHostInputs({db, ops, selection: {listingId}, publicOrigin, feeCeilingOs, stopped, approval, enrollment})', 'approve(request)', 'approval(request)', 'approval',
+    'stopped()', 'true', 'sign', 'listings.isRegistered(sellerClaim)', 'purchases.findByJobId(jobId)', 'ops.get', 'participantImplementations.entriesFor(claim)', 'enrollment',
+    '[]', '/', 'sessionPolicyFor(operation)', '{expiresAt}', 'listing_not_selected', 'endpointProofFor', 'endpoint_proof_unavailable', 'transportAuthority',
+    'BUYER_HOST_TRANSPORT_AUTHORITY', 'dacs-client-buyer-host', 'config', "{demAmountEncoding: 'os-string', publicOrigin}", 'purposes',
+    "{APPROVE_PURCHASE: 'approve-purchase'}", 'feeCeilingOs', 'TypeError', 'buyer_host_inputs_options_invalid', 'db_required', 'ops_required', 'selection_invalid',
+    'createDirectoryClient', 'public_origin_invalid', 'https', 'fee_ceiling_required', 'stop_seam_invalid', 'approval_required', 'enrollment_required'], async t => {
+  const { db } = database(t), now = () => NOW, SELLER = 'did:demos:agent:' + '5'.repeat(64);
+  db.prepare('INSERT INTO accounts(id,auth_issuer,auth_subject,created_at) VALUES (?,?,?,?)').run('TEST-buyer', 'TEST', 'TEST-buyer', new Date(NOW).toISOString());
+  const ops = client.createPurchaseOperations({ db, store: client.createSqlitePurchaseStore(), handoffSecret: 'TEST-'.repeat(8), handoffTtlMs: 60_000, now });
+  const asked = [], claims = [], stop = { value: false }, entries = { value: [{ id: 1 }] };
+  const options = { db, ops, selection: { listingId: 'TEST_listing' }, publicOrigin: 'https://buyer.test', feeCeilingOs: '50000000000', stopped: () => stop.value,
+    approval: request => { asked.push(request); return asked.length === 2 ? 'true' : true; }, enrollment: { entriesFor: claim => { claims.push(claim); return entries.value; } } };
+  const refuses = (change, code) => assert.throws(() => client.createBuyerHostInputs({ ...options, ...change }), { name: 'TypeError', message: code });
+  refuses({ extra: 1 }, 'buyer_host_inputs_options_invalid');
+  refuses({ db: {} }, 'db_required');
+  refuses({ ops: {} }, 'ops_required');
+  refuses({ selection: { listingId: 'a/b' } }, 'selection_invalid');
+  refuses({ publicOrigin: 'http://buyer.test' }, 'public_origin_invalid');
+  refuses({ feeCeilingOs: undefined }, 'fee_ceiling_required');
+  refuses({ stopped: undefined }, 'stop_seam_invalid');
+  refuses({ approval: undefined }, 'approval_required');
+  refuses({ enrollment: {} }, 'enrollment_required');
+  assert.deepEqual(asked, []);
+  const host = client.createBuyerHostInputs(options);
+  assert.equal(await host.approve({ n: 1 }), true);
+  assert.equal(await host.approve({ n: 2 }), false, 'only the answer true approves');
+  stop.value = true;
+  assert.equal(await host.approve({ n: 3 }), false);
+  assert.equal(asked.length, 2, 'a stopped host is not asked');
+  stop.value = false;
+  await assert.rejects(client.createBuyerHostInputs({ ...options, approval: () => { throw new Error('TEST-ask-failed'); } }).approve({}), /TEST-ask-failed/);
+  const terms = { operation: 'purchase', seller: { claim: SELLER }, listing: { listingId: 'TEST_listing', version: 1, contentHash: IDENTITY },
+    approvalExpiresAt: new Date(NOW + 420_000).toISOString() };
+  assert.equal(host.listings.isRegistered(SELLER), false, 'false before the first purchase');
+  assert.equal(host.purchases.findByJobId('TEST-job'), null);
+  const { operation } = ops.createIdempotent({ accountId: 'TEST-buyer', kind: 'purchase', idempotencyKey: 'TEST', request: {}, status: 'agreement_pending',
+    subjectId: `${SELLER}/TEST_listing/v1`, terms, termsHash: IDENTITY, expiresAt: terms.approvalExpiresAt, jobId: 'TEST-job' });
+  assert.equal(host.listings.isRegistered(SELLER), true);
+  assert.equal(host.listings.isRegistered('did:demos:agent:' + '6'.repeat(64)), false);
+  assert.deepEqual(host.purchases.findByJobId('TEST-job'), ops.get('TEST-buyer', operation.id));
+  assert.equal(host.purchases.findByJobId('TEST-job/x'), null);
+  assert.deepEqual(await host.participantImplementations.entriesFor('TEST-claim'), [{ id: 1 }]);
+  entries.value = 'not a list';
+  assert.deepEqual(await host.participantImplementations.entriesFor('TEST-claim'), []);
+  const reads = claims.length;
+  for (const key of ['', 'a/b', 'a'.repeat(257)]) assert.deepEqual(await host.participantImplementations.entriesFor(key), []);
+  assert.equal(claims.length, reads, 'a key that cannot name a claim reads nothing');
+  assert.deepEqual({ ...host.sessionPolicyFor(operation) }, { expiresAt: Date.parse(terms.approvalExpiresAt) });
+  const other = { ...operation, terms: { ...operation.terms, listing: { ...terms.listing, listingId: 'TEST_other' } } };
+  assert.throws(() => host.sessionPolicyFor(other), { code: 'listing_not_selected' });
+  assert.throws(() => host.endpointProofFor(operation), { code: 'endpoint_proof_unavailable' });
+  assert.equal(host.transportAuthority, client.BUYER_HOST_TRANSPORT_AUTHORITY);
+  assert.equal(host.transportAuthority, 'dacs-client-buyer-host');
+  assert.deepEqual(host.config, { demAmountEncoding: 'os-string', publicOrigin: 'https://buyer.test' });
+  assert.deepEqual(host.purposes, { APPROVE_PURCHASE: 'approve-purchase' });
+  assert.equal(host.feeCeilingOs, '50000000000');
+});
+probe('README buyer enrollment and paid-send authorizer: the opener refuses before any read, and one answer makes one permit',
+  ['openBuyerEnrollment({endpoint, transportAuthority, claim, listingPin, trustedNode})', 'transport_mismatch', 'createPaidSendAuthorizer({approval, stopped})',
+    'authorizePaidSend(wallet, request, {feeCeilingOs})', 'preparePaidWrite', 'approval(preview.content)', 'authorizePaidWrite', 'writes_stopped', 'paid_send_declined',
+    'TypeError(paid_send_input_invalid)'], async () => {
+  const label = client.BUYER_HOST_TRANSPORT_AUTHORITY;
+  await assert.rejects(client.openBuyerEnrollment({ endpoint: 'http://node.test', transportAuthority: label }), { code: 'transport_mismatch' });
+  await assert.rejects(client.openBuyerEnrollment({ endpoint: 'https://node.test', transportAuthority: 'other-label' }), { code: 'transport_mismatch' });
+  await assert.rejects(client.openBuyerEnrollment({ endpoint: 'https://node.test', transportAuthority: label, claim: '', listingPin: {}, trustedNode: undefined }), { code: 'enrollment_invalid' });
+  const calls = [], asks = [], stop = { value: false }, answer = { value: true };
+  const wallet = { preparePaidWrite: async (request, preview) => { calls.push(['prepare', request, preview]); return { prepared: 'PREPARED', content: { content: 1 } }; },
+    authorizePaidWrite: (prepared, content) => { calls.push(['authorize', prepared, content]); return 'PERMIT'; } };
+  const fee = { feeCeilingOs: '50000000000' }, request = { method: 'TEST' };
+  const authorizePaidSend = client.createPaidSendAuthorizer({ approval: content => { asks.push(content); return answer.value; }, stopped: () => stop.value });
+  assert.equal(await authorizePaidSend(wallet, request, fee), 'PERMIT');
+  assert.deepEqual(calls, [['prepare', request, fee], ['authorize', 'PREPARED', { content: 1 }]]);
+  assert.deepEqual(asks, [{ content: 1 }]);
+  assert.equal(await authorizePaidSend(wallet, request, fee), 'PERMIT');
+  assert.equal(asks.length, 2, 'a second paid send asks again');
+  answer.value = 'true';
+  await assert.rejects(authorizePaidSend(wallet, request, fee), { code: 'paid_send_declined' });
+  const failed = client.createPaidSendAuthorizer({ approval: () => { throw new Error('TEST-ask-failed'); }, stopped: () => false });
+  await assert.rejects(failed(wallet, request, fee), { code: 'paid_send_declined' });
+  const used = calls.length;
+  for (const bad of [[{}, fee], [wallet, { feeCeilingOs: '0' }]]) await assert.rejects(authorizePaidSend(bad[0], request, bad[1]), { name: 'TypeError', message: 'paid_send_input_invalid' });
+  stop.value = true;
+  await assert.rejects(authorizePaidSend(wallet, request, fee), { code: 'writes_stopped' });
+  assert.equal(calls.length, used, 'a stopped host makes no preview');
+  stop.value = false;
+  const stopsAfterAnswer = client.createPaidSendAuthorizer({ approval: () => { stop.value = true; return true; }, stopped: () => stop.value });
+  await assert.rejects(stopsAfterAnswer(wallet, request, fee), { code: 'writes_stopped' });
+  assert.equal(calls.filter(call => call[0] === 'authorize').length, 2, 'a stop after the answer makes no permit');
+});
+probe('README approval channel: one child at a time, only the answer true approves, the child step refuses what it cannot send, and a closed or stopped channel refuses',
+  ['openHostApprovalChannel({stopped, answer})', '{attach(start), close()}', 'attach(start)', '(file, args, options)', 'start', 'options.stdio', 'answer(request)', 'answer',
+    'attach', 'approval_child_attached', 'close()', 'approval_channel_closed', 'openChildApprovalStep({fd, stopped})', 'approval_request_too_large', 'approval_request_invalid'], async () => {
+  const { spawn } = await import('node:child_process');
+  const source = `import { openChildApprovalStep } from '@kynesyslabs/dacs-client';
+    const step = openChildApprovalStep({ fd: 4, stopped: () => false }), out = [], cyclic = {};
+    cyclic.self = cyclic;
+    out.push(await step.approval({ n: 1 }), await step.approval({ n: 2 }));
+    for (const request of [cyclic, 'x'.repeat(262145)]) { try { await step.approval(request); } catch (error) { out.push(error.code); } }
+    step.close();
+    console.log(JSON.stringify(out));`;
+  const stop = { value: false }, asked = [], answers = [true, 'true'];
+  const channel = await client.openHostApprovalChannel({ stopped: () => stop.value, answer: request => { asked.push(request); return answers.shift(); } });
+  const run = launch => new Promise((resolve, reject) => {
+    const child = launch(process.execPath, ['--input-type=module', '-e', source], { stdio: ['ignore', 'pipe', 'inherit', 'ignore'], cwd: new URL('..', import.meta.url) });
+    let out = '';
+    child.stdout.on('data', chunk => { out += chunk; });
+    child.on('error', reject);
+    child.on('close', () => resolve(out));
+  });
+  const launch = channel.attach(spawn), first = run(launch);
+  assert.throws(() => channel.attach(spawn), { code: 'approval_child_attached' });
+  assert.deepEqual(JSON.parse(await first), [true, false, 'approval_request_invalid', 'approval_request_too_large']);
+  assert.deepEqual(asked, [{ n: 1 }, { n: 2 }]);
+  assert.throws(() => launch(process.execPath, [], { stdio: ['ignore', 'pipe', 'inherit', 'ignore'] }), { code: 'approval_child_attached' }, 'a launcher is used once');
+  assert.deepEqual(JSON.parse(await run(channel.attach(spawn))).slice(0, 2), [false, false], 'the next child attaches after the first exits and has its own socket');
+  stop.value = true;
+  assert.throws(() => channel.attach(spawn), { code: 'writes_stopped' });
+  stop.value = false;
+  await channel.close();
+  assert.throws(() => channel.attach(spawn), { code: 'approval_channel_closed' });
+  const refusing = await client.openHostApprovalChannel({ stopped: () => false });
+  assert.deepEqual(JSON.parse(await run(refusing.attach(spawn))).slice(0, 2), [false, false], 'without answer every request is refused');
+  await refusing.close();
+});
 test('README public contract has no private or coverage claims and closes every inline identifier', () => {
   // The word, not a method name that contains it (readRetainedNativePaymentLane).
   assert.doesNotMatch(contract, /\bretained\b|SIGKILL|\bCI\b|test.coverage|tests cover|tests also|fixture records/i);

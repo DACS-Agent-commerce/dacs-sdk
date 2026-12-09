@@ -34,7 +34,9 @@ test('npm pack ships every package entry point, their reviewed import closure an
     assert.ok(!files.includes(path), `${path} stays outside the buyer closure`);
   }
   for (const path of ['src/dacs/purchase-admission-state.mjs', 'src/public-admission.mjs', 'src/host-stop.mjs',
-    'src/host/purchase-ops.mjs', 'src/host/purchase-challenges.mjs', 'src/host/local-account.mjs']) assert.ok(files.includes(path), `${path} ships`);
+    'src/host/purchase-ops.mjs', 'src/host/purchase-challenges.mjs', 'src/host/local-account.mjs', 'src/host/buyer-host-inputs.mjs', 'src/host/child-approval-step.mjs',
+    'src/host/approval-channel.mjs', 'src/host/paid-send-authorizer.mjs', 'src/host/buyer-enrollment.mjs']) assert.ok(files.includes(path), `${path} ships`);
+  assert.ok(!files.some(path => path.endsWith('scripted-approval-channel.mjs')), 'the scripted approval channel stays in the checkout');
 });
 
 test('the packed client ships the purchase wallet bridge entry and its reviewed closure', () => {
