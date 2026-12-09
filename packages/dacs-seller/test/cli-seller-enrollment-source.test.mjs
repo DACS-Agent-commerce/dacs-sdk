@@ -7,7 +7,7 @@ import { recordCalls } from './helpers/cli-start-hooks.mjs';
 const readerCalls = recordCalls({ from: '/src/cli/seller-enrollment-source.mjs', target: '/src/devnet-demo/seller-enrollment-reader.mjs', name: 'openVerifiedEnrollmentReader' });
 const { createSellerEnrollmentSource } = await import('../src/cli/seller-enrollment-source.mjs');
 const { currentEnrollment } = await import('../src/dacs/authority-reader.mjs');
-const { OperationError } = await import('../src/operations.mjs');
+const { OperationError } = await import('@kynesyslabs/dacs-client');
 const { startCliFixtureNode } = await import('./helpers/cli-fixture-node.mjs');
 const { TEST_ENROLLMENT_KEY, answerEnrollmentProofs, signedEnrollmentAnswer } = await import('./helpers/cli-start-world.mjs');
 const { enrollmentScenario, entryFor, testOnlyNodeKey } = await import('./helpers/enrollment-signing.mjs');
