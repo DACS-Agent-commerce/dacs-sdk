@@ -782,10 +782,11 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
   }
   async function acquireCommittedProof(operation, path, request) {
     const p = operation.state.protocol, jobId = operation.terms.protocol.jobId;
-    const readCommitmentReceipt = createCommitmentReceiptReader({ chainReadback, sourceCapability, now, purchase: { agreement: p.agreement?.artifact, listing: p.listing,
-      seller: operation.terms.seller.claim, jobId, signedProjection: signedCreateFor(finalityCommitmentAddress(jobId), { retained: p.chainReadback }) } });
-    // Every route outside the new-purchase list, and the state read, carries the commitment evidence the wire checks.
+    // Every route outside the new-purchase list, and the state read, carries the commitment evidence the wire checks. Only those routes
+    // are given the receipt reader: a stage route replayed to recover the commitment's signed CREATE has no receipt to authenticate.
     const evidence = !NEW_PURCHASE_PATHS.has(path) || path === DACS_SELLER_HTTP_PATHS.state ? await continuationEvidence(operation) : undefined;
+    const readCommitmentReceipt = evidence && createCommitmentReceiptReader({ chainReadback, sourceCapability, now, purchase: { agreement: p.agreement?.artifact, listing: p.listing,
+      seller: operation.terms.seller.claim, jobId, signedProjection: signedCreateFor(finalityCommitmentAddress(jobId), { retained: p.chainReadback }) } });
     return obtainEndpointProof({ listing: proofScope(operation), binding: admission.binding, local: admission.currentLocal(), now, readListingEligibility, readCommitmentReceipt, request, ...evidence });
   }
   // holder: the calling flow's `{get(), set(next)}` over its own `current`, so the request records advance the flow's row.
@@ -819,12 +820,18 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
       job: { jobId: operation.terms.protocol.jobId, listingPin: listingPinFor(operation), profile: operation.terms.protocol.wireProfile,
         ...(agreement ? { agreementHash: p.agreement?.hash ?? p.planned.plan.agreementHash, deadline: agreement.terms.deadline } : {}) } });
     // A retained route's pass over `preview`: the capability the stored row grants, and a fresh preview right before the key call.
+    // Under a ready proof a request needs no capability, so a purchase the records grant none refuses nothing there.
     const retainedRequest = (path, body, preview) => ({
-      decide: ({ binding, endpoint }) => {
+      decide: async ({ binding, endpoint, ready }) => {
         const row = holder.get();
-        return retainedSellerContinuation({ operation: row, path, text: preview.text, endpoint, binding, demDeliveryContext,
-          readHistory: async () => readSellerWireDispatch({ operation: row, path, storedRequest: row.state.protocol.sellerRequests?.[path] }),
-          savedResultValid: async () => Boolean((await revalidateProposalResult({ row, storedProposalText: storedProposalTextOf(row) })).result) });
+        try {
+          return await retainedSellerContinuation({ operation: row, path, text: preview.text, endpoint, binding, demDeliveryContext,
+            readHistory: async () => readSellerWireDispatch({ operation: row, path, storedRequest: row.state.protocol.sellerRequests?.[path] }),
+            savedResultValid: async () => Boolean((await revalidateProposalResult({ row, storedProposalText: storedProposalTextOf(row) })).result) });
+        } catch (error) {
+          if (ready && error instanceof OperationError) return null;
+          throw error;
+        }
       },
       authorizeCurrent: () => {
         const current = requestRecords.preview(path, body);
@@ -1549,8 +1556,8 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
   // Runs before the Agreement coordinator. When the seller holds the proposal, the coordinator reads it from the seller's state and
   // never sees a complete answer again, so a lost one would leave no result to anchor on. A stored proposal with no saved result
   // that verifies is therefore sent again with its stored bytes when its dispatch log shows it may have reached the seller, or
-  // when the log was full and so holds no row for the current attempt (sent again as an ordinary request, which a draining
-  // seller refuses before signing). Its verified complete answer is saved by compare-and-set. Resolves `{pending: reason}` when
+  // when the log was full and so holds no row for the current attempt (sent again as an ordinary request that asks for no
+  // capability, which a draining seller refuses seller_not_ready before signing). Its verified complete answer is saved by compare-and-set. Resolves `{pending: reason}` when
   // the call ends here, or `{}` when the exchange goes on: after the save, with nothing to send again, or after a definite
   // refusal or a rejected answer, whose outcome the coordinator's own state reads decide.
   async function replayStoredProposal({ holder, seller, proposalResultGate }) {
@@ -1562,7 +1569,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
       const history = readSellerWireDispatch({ operation: row, path, storedRequest: record });
       const unregistered = history.full && !history.rows.some((entry) => entry.attemptId === record.attemptId);
       if (history.classification.status !== 'earlier-possible' && !unregistered) return {};
-      const answer = await seller.propose(JSON.parse(text));
+      const answer = await seller.propose(JSON.parse(text), { ordinaryOnly: unregistered });
       if (answer.disposition === 'rejected') return {};
       if (answer.disposition !== 'complete') return { pending: `the seller answered ${answer.disposition}` };
       const verified = await proposalResultGate.verify({ answer });
