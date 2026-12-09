@@ -55,6 +55,7 @@ const GUARD_SITES = {
   'src/dacs/seller-agent.mjs': ['createSellerAgent'],
   'src/dacs/seller-admission-transaction.mjs': ['begin', 'runningCheck', 'reserveContext', 'complete', 'compensate'],
   'src/dacs/seller-challenge-ledger.mjs': ['issue'],
+  'src/dacs/seller-delegated-keys.mjs': ['sellerDelegatedKey.sign'],
   'src/dacs/seller-http.mjs': ['createSellerHttpHandler', 'createSellerAgentClient', ...CLIENT_METHODS],
   'src/dacs/seller-transport-auth.mjs': ['terminalSession'],
   'src/dacs/seller-reservation-accounting.mjs': ['reserveAccounted', 'reserveCoordinated'],
@@ -163,6 +164,7 @@ test('while the guard is off, every directly reachable effect entry under ./src/
   assert.ok(answer.storeSignaturesAtOpen.length >= 1 && answer.storeSignaturesAfterWrite.length > answer.storeSignaturesAtOpen.length, 'the store keeps signing its own local records while off: when it creates a new store and when it updates an authenticated record');
   assert.ok(answer.storeSignaturesAfterWrite.every(Boolean), 'every store signature carries the local-record domain prefix');
   assert.equal(answer.keySignatures, 0, 'the refused seller key sign made no cryptographic signer call');
+  assert.equal(answer.delegatedKeySignatures, 0, 'the refused delegated key sign made no cryptographic signer call');
   assert.equal(answer.readable.readyFalseSigned, 1, 'a read-only role still signs ready:false discovery while off');
   assert.equal(answer.walletRequests, 0);
   assert.equal(answer.anchorJournalRows, 0, 'the refused publish stored no intent');
