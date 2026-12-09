@@ -5,7 +5,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { canonicalize } from '@kynesyslabs/dacs';
-import { DACS_SELLER_HTTP_PATHS, DACS_SELLER_SESSION_PATHS } from '@kynesyslabs/dacs/wire';
+import { DACS_SELLER_HTTP_PATHS, DACS_SELLER_SESSION_PATHS, signWireResponse } from '@kynesyslabs/dacs/wire';
 
 // Seller source loads after the kit guard fixture; the buyer world installs its admission double before any client source.
 await import('../../dacs-seller/test/helpers/kit-guard-fixture.mjs');
@@ -36,6 +36,14 @@ const json = (bytes) => JSON.parse(Buffer.from(bytes).toString('utf8'));
 const answerOf = (relayedOrBytes) => json(relayedOrBytes.body ?? relayedOrBytes).result.answer;
 const refused = (code) => (error) => error?.code === code;
 const typeRefusal = (error) => error instanceof TypeError && error.message === SUSPENDED_FINISH_REFUSED;
+/** The change of the host's next answer that replaces its answer with `refusal` under status 503, signed again with the seller's own key. */
+const resignedRefusal = (w, refusal) => async (answer) => {
+  const derived = JSON.parse(Buffer.from(answer.headers['x-dacs-derived-request'], 'base64url').toString('utf8')), { binding } = w.admission, { sellerKey } = w.native;
+  const text = canonicalize({ ...json(answer.body), result: { answer: refusal } });
+  const peer = await signWireResponse(derived.envelope.payload, 503, text, { signer: { claim: sellerKey.claim, sign: (bytes) => sellerKey.sign(bytes) }, binding,
+    local: w.admission.currentLocal(), purchaseProfile: binding.profile, now: w.now() });
+  return { status: 503, headers: { ...answer.headers, 'x-dacs-seller-peer': peer }, body: Buffer.from(text) };
+};
 
 /** A paid purchase run through the public service up to its submitted Agreement: the row then waits for the buyer's approval. */
 async function agreedPurchase(w) {
@@ -277,6 +285,15 @@ test('a command resume carries one canonical scope without changing its stored b
     assert.equal(recordOf('TEST-resume-paid').lastClass, SELLER_ANSWER_CLASS.UNKNOWN);
     resumed.finish();
     assert.equal(recordOf('TEST-resume-paid').lastClass, SELLER_ANSWER_CLASS.RESULT, 'the ordinary finish still stores the paid answer');
+    // Another signed refusal of the same route and status, signed with the seller's own key: it names another cause, so it suspends no
+    // withheld CREATE, and the ordinary finish keeps its snapshot.
+    w.changeNext(PAYMENTS, resignedRefusal(w, { error: 'seller_stopped', message: 'TEST the operation is suspended', cause: 'operation_suspended' }));
+    const other = await client.command(paymentCommand(w, p, 'TEST-payment-other', payload));
+    assert.deepEqual([other.status, answerOf(other.bodyBytes).cause], [503, 'operation_suspended'], 'a signed refusal with another cause');
+    assert.throws(() => other.finish(SUSPENDED_MODE), typeRefusal);
+    assert.equal(recordOf('TEST-payment-other').lastClass, SELLER_ANSWER_CLASS.UNKNOWN, 'a refused mode records nothing');
+    other.finish();
+    assert.deepEqual([recordOf('TEST-payment-other').lastClass, recordOf('TEST-payment-other').answer.status], [SELLER_ANSWER_CLASS.RESULT, 503], 'the ordinary finish keeps the refusal');
   });
 
   await t.test('the connector admits the scope header only on the commands path and only up to 4096 characters', async (t) => {
