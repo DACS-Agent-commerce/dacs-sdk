@@ -16,8 +16,8 @@ import { RELEASE_PACKAGE_LABELS, packages as policyPackages, validateArtifactSet
 import { validateReleaseIdentity } from "./release-identity.mjs";
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-// Compiled-package file checks per policy package. Client and kit have
-// no compiled output; their packed files are checked against the policy's allow-list.
+// Policy allow-list validation runs on every packed package; compiled packages
+// also verify that their required output files are present.
 const packageDetails = Object.freeze({
   "@kynesyslabs/dacs": { requiredFiles: ["dist/index.js", "dist/index.d.ts", "LICENSE"] },
   "@kynesyslabs/dacs-node": {
@@ -117,9 +117,7 @@ async function inspectPackedManifest(definition, artifact, scratch) {
   const packageRoot = join(extracted, "package");
   const manifest = JSON.parse(await readFile(join(packageRoot, "package.json"), "utf8"));
   validateReleaseIdentity(manifest, definition.name);
-  if (definition.requiredFiles === undefined) {
-    validateFiles(definition.policy, manifest, artifact.metadata.files.map((file) => file.path));
-  }
+  validateFiles(definition.policy, manifest, artifact.metadata.files.map((file) => file.path));
   for (const file of definition.requiredFiles ?? []) {
     try {
       const observed = await stat(join(packageRoot, file));

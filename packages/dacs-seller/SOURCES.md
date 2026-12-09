@@ -10,5 +10,6 @@
 - `templates/Caddyfile`: written for this package.
 - `templates/dacs-seller.service`: written for this package.
 - README section "Install a testnet seller": written for this package.
+- Public TLS connection: `src/cli/public-tls.mjs` admits a DNS answer with the rule of `createDacsPublicHttpsFetchV1` in `packages/dacs-node/src/publicFetch.ts` at `4e9fece` (lines 237–252): one lookup, every address public, one connection to the first. Delta: it opens a TLS socket and holds it open for a callback under one deadline, instead of making a GET request.
 
 The move-and-delta record is kept privately and is available on request.
