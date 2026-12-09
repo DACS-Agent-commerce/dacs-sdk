@@ -21,6 +21,8 @@ const TOKEN_CONSTRUCTORS = ['createDemDeliveryContext', 'createNativeDemDelivery
 const EVIDENCE_EFFECTS = ['approveAhead', 'signCreate', 'approveSendAhead', 'broadcast'];
 const WALLET_ADAPTER_ENTRIES = EVIDENCE_EFFECTS.map((member) => `paymentEvidenceAdapter.${member}`);
 const WITHHELD_REOPEN_ENTRIES = ['withheldReopen.register', 'withheldReopen.registerListingSignedHeld', 'withheldReopen.reopen'];
+// The issued seller Node wallet's own approveAhead, apart from the two qualified payment-evidence approveAhead entries.
+const WALLET_APPROVE_AHEAD = 'approveAhead';
 
 /** The entries each module guards, named as the guard error's `entry`. */
 export const GUARD_SITES = {
@@ -53,7 +55,7 @@ export const GUARD_SITES = {
   'src/devnet-demo/retained-resume.mjs': ['resumeRetained'],
   'src/devnet-demo/listing.mjs': ['createDevnetDemoListingPublisher', 'resumeDevnetDemoListingPublication'],
   'src/devnet-demo/native-delivery.mjs': ['createDevnetDemoDeliveryCapability', 'createDevnetDemoDeliveryCapability.submit'],
-  'src/devnet-demo/seller-node-wallet.mjs': ['createSellerNodeWallet', ...WALLET_ADAPTER_ENTRIES, ...WITHHELD_REOPEN_ENTRIES],
+  'src/devnet-demo/seller-node-wallet.mjs': ['createSellerNodeWallet', ...WALLET_ADAPTER_ENTRIES, ...WITHHELD_REOPEN_ENTRIES, WALLET_APPROVE_AHEAD],
   'src/devnet-demo/seller-wallet-session.mjs': ['createSellerWalletSession', 'sellerWalletSession.finalize'],
   'src/devnet-demo/storage-write-recovery.mjs': ['storageWriteRpcSigner'],
   'src/seller-key.mjs': ['sellerKey.sign', 'sellerKey.readOnlyAnswerSigner'],
@@ -66,10 +68,10 @@ export const GUARD_SITES = {
  * port's `finalize` exists only on a port built while the guard is on (seller-wallet-session.test.mjs). The three delivery
  * constructors guard only a TP-1 token, which the off-state probe cannot make (tp1-authority.test.mjs). The Vet provider's
  * entries, the kit client's methods, the seller Node wallet's `paymentEvidenceAdapter` and its `withheldReopen` members exist
- * only on a capability built while the guard is on (seller-effect-paths.test.mjs).
+ * only on a capability built while the guard is on (seller-effect-paths.test.mjs), and so does the wallet's own `approveAhead`.
  */
 export const SEPARATELY_PROBED_GUARD_ENTRIES = ['complete', 'terminalSession', 'sellerWalletSession.finalize', ...TOKEN_CONSTRUCTORS, ...PROVIDER_ENTRIES, ...CLIENT_METHODS,
-  ...WALLET_ADAPTER_ENTRIES, VET_RESUME_ENTRY, ...WITHHELD_REOPEN_ENTRIES];
+  ...WALLET_ADAPTER_ENTRIES, VET_RESUME_ENTRY, ...WITHHELD_REOPEN_ENTRIES, WALLET_APPROVE_AHEAD];
 
 /**
  * A probe child's NODE_OPTIONS: whatever the runner passed, minus both guard fixture preloads, plus the one `guard` selects:
