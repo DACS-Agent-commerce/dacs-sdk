@@ -6,16 +6,17 @@
 // is removed after its run, and the checkout's own src/ and bin/ are unchanged afterwards.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { PACKAGE_PARTS, PACKAGE_UNDER_TEST_ENV, UNDER_TEST_EVIDENCE } from './helpers/package-under-test.mjs';
+import { heldNodeOptions } from './helpers/kit-guard-fixture-register.mjs';
 
 const PACKAGE_DIRECTORY = fileURLToPath(new URL('..', import.meta.url));
 const REPOSITORY_ROOT = fileURLToPath(new URL('../../..', import.meta.url));
-const PRELOAD = new URL('./helpers/package-under-test.mjs', import.meta.url).href;
+const PRELOADS = ['package-under-test.mjs', 'package-under-test-guard.mjs'].map((file) => `--import=${new URL(`./helpers/${file}`, import.meta.url).href}`);
 // A child run's bound: above the longest mapped test's own timeout (900 s), so that test reports its own failure first.
 const CHILD_BOUND_MS = 1_000_000;
 const BIN = '/bin/dacs-seller.mjs';
@@ -29,13 +30,15 @@ const CONFIRMATION_FIELDS = { file: 'seller-policy-delivery-evidence.test.mjs', 
 const EFFECT_FENCE = { file: 'helpers/mutant-effect-fence.mjs', title: 'seller effect boundary refuses with operation guard off before any effect callback' };
 const OVERLAP = { file: PUBLIC, title: 'two overlapping testnet Listing admissions for one job and pin produce one admission and one sign authority' };
 const DELIVERY_READY = { file: PUBLIC, title: 'default seller policy reaches delivery-ready with seven accepted transactions and no delivery evidence CREATE' };
+// The same paid job, then a restart over the same data directory: the fenced approval's members must serve the job after payment.
+const PAID_THEN_RESTART = { file: PUBLIC, title: 'seller shutdown and startup retain the exact policy ledger and public listener' };
 // The fixture node's broadcast answers carry no inclusion proof, so the wallet settles a sent write 'unknown', which writes no
 // ledger line; a dropped settle shows only where a write is released unsent.
 const UNSENT_RELEASED = { file: PUBLIC, title: 'testnet pre-payment approval requires an admitted Listing and exact named kinds' };
 const POLICY_BYTES = { file: PUBLIC, title: 'seller.json null approval starts in policy mode and records exact bytes and hash for every write' };
 const MANUAL_BYTES = { file: 'terminal-approval.test.mjs', title: 'manual public start displays the exact request and one APPROVE hash authorizes only that write', bin: true };
 
-// Each mutant: its name, the package file it changes, the exact text it replaces once, and the mapped test that must catch it.
+// Each mutant: its name, the package file it changes, the exact text it replaces once, and the mapped test (or tests) that must catch it.
 const APPROVAL = 'src/devnet-demo/operator-approval.mjs', APPROVERS = 'src/cli/seller-approvers.mjs';
 const WRITE_MUTANTS = [
   { name: 'the operation guard admits while off', file: 'src/kit-operation-guard.mjs', from: 'if (!kitOperationAdmitted()) throw new KitOperationGuardError(entry);',
@@ -49,9 +52,10 @@ const WRITE_MUTANTS = [
     to: 'const assertAdmitted = () => {};', caughtBy: EFFECT_FENCE },
   { name: 'a fenced request answers a truthy refusal', file: APPROVERS, from: 'process.stderr.write(IN_FLIGHT_LINE);\n      return false;',
     to: 'process.stderr.write(IN_FLIGHT_LINE);\n      return { refused: \'testnet-admission-in-flight\' };', caughtBy: OVERLAP },
-  { name: 'the fenced approval drops confirm', file: APPROVERS, from: 'confirm: gated(composed.confirm), ', to: '', caughtBy: DELIVERY_READY },
+  { name: 'the fenced approval drops confirm', file: APPROVERS, from: 'confirm: gated(composed.confirm), ', to: '', caughtBy: [DELIVERY_READY, PAID_THEN_RESTART] },
   { name: 'the fenced approval drops settle', file: APPROVERS, from: 'settle: gated(composed.settle), ', to: '', caughtBy: UNSENT_RELEASED },
-  { name: 'the fenced approval drops its retained members', file: APPROVERS, from: 'retained: Object.freeze({', to: 'droppedRetained: Object.freeze({', caughtBy: DELIVERY_READY },
+  { name: 'the fenced approval drops its retained members', file: APPROVERS, from: 'retained: Object.freeze({', to: 'droppedRetained: Object.freeze({',
+    caughtBy: [DELIVERY_READY, PAID_THEN_RESTART] },
 ];
 const DECISION_MUTANTS = [
   { name: 'a policy sign line records other request bytes', file: APPROVAL, from: 'requestBytes:record.bytes,totalOs:JSON.parse(record.bytes)',
@@ -93,7 +97,7 @@ const escapeRegExp = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 function runMapped(copy, mapped) {
   const args = ['--experimental-vm-modules', '--test', '--test-concurrency=1', '--test-reporter=tap', `--test-name-pattern=^${escapeRegExp(mapped.title)}$`,
     join(PACKAGE_DIRECTORY, 'test', mapped.file)];
-  const env = { ...process.env, [PACKAGE_UNDER_TEST_ENV]: copy, NODE_OPTIONS: [process.env.NODE_OPTIONS, `--import=${PRELOAD}`].filter(Boolean).join(' ') };
+  const env = { ...process.env, [PACKAGE_UNDER_TEST_ENV]: copy, NODE_OPTIONS: [process.env.NODE_OPTIONS, ...PRELOADS].filter(Boolean).join(' ') };
   // Without the parent runner's context, the child runs its file as a test run of its own.
   delete env.NODE_TEST_CONTEXT;
   const child = spawn(process.execPath, args, { cwd: REPOSITORY_ROOT, env, stdio: ['ignore', 'pipe', 'pipe'] });
@@ -133,12 +137,15 @@ async function assertCleanPass(mapped, files) {
   }
 }
 
-// Runs `mutant`'s mapped test against a copy holding that mutant: the test must fail.
-async function assertCaught(mutant) {
+// The mapped tests that must each catch `mutant`: its `caughtBy` is one test or a list of them.
+const catchersOf = (mutant) => [mutant.caughtBy].flat();
+
+// Runs the mapped test `mapped` against a copy holding `mutant`: the test must fail.
+async function assertCaught(mutant, mapped) {
   const copy = packageCopy(mutant);
   try {
-    const verdict = await runMapped(copy, mutant.caughtBy);
-    assert.deepEqual([verdict.ran, verdict.failed], [['not ok'], 1], `${mutant.name}: "${mutant.caughtBy.title}" fails against it\n${verdict.output}`);
+    const verdict = await runMapped(copy, mapped);
+    assert.deepEqual([verdict.ran, verdict.failed], [['not ok'], 1], `${mutant.name}: "${mapped.title}" fails against it\n${verdict.output}`);
   } finally {
     rmSync(copy, { recursive: true, force: true });
   }
@@ -147,10 +154,10 @@ async function assertCaught(mutant) {
 // For each mapped test of `mutants`, in order: its clean pass, then each of its mutants caught; the checkout is unchanged after.
 async function assertMutantsCaught(t, mutants) {
   const before = checkoutDigest();
-  for (const mapped of new Set(mutants.map((mutant) => mutant.caughtBy))) {
-    const mine = mutants.filter((mutant) => mutant.caughtBy === mapped);
+  for (const mapped of new Set(mutants.flatMap(catchersOf))) {
+    const mine = mutants.filter((mutant) => catchersOf(mutant).includes(mapped));
     await t.test(`clean: ${mapped.title}`, () => assertCleanPass(mapped, [...new Set(mine.map((mutant) => mutant.file))]));
-    for (const mutant of mine) await t.test(`mutant: ${mutant.name}`, () => assertCaught(mutant));
+    for (const mutant of mine) await t.test(`mutant: ${mutant.name} (${mapped.title})`, () => assertCaught(mutant, mapped));
   }
   assert.deepEqual(checkoutDigest(), before, 'the checkout\'s src/ and bin/ are unchanged');
 }
@@ -158,3 +165,18 @@ async function assertMutantsCaught(t, mutants) {
 test('seller write mutants are caught for the switch and every required SDK verifier', (t) => assertMutantsCaught(t, WRITE_MUTANTS));
 
 test('exact seller decision bytes and hash mutants are caught', (t) => assertMutantsCaught(t, DECISION_MUTANTS));
+
+test('a held child under a package copy keeps the copy and serves its guard off, with every admitted preload left out', (t) => {
+  const copy = packageCopy(null), runnerOptions = process.env.NODE_OPTIONS;
+  t.after(() => {
+    rmSync(copy, { recursive: true, force: true });
+    if (runnerOptions === undefined) delete process.env.NODE_OPTIONS; else process.env.NODE_OPTIONS = runnerOptions;
+  });
+  process.env.NODE_OPTIONS = [runnerOptions, ...PRELOADS].filter(Boolean).join(' ');
+  const guardUrl = pathToFileURL(join(copy, 'src', 'kit-operation-guard.mjs')).href;
+  const child = spawnSync(process.execPath, ['--input-type=module', '-e', `const guard = await import(${JSON.stringify(guardUrl)}); process.stdout.write(JSON.stringify({ guard: guard.KIT_OPERATION_GUARD }));`],
+    { cwd: REPOSITORY_ROOT, encoding: 'utf8', env: { ...process.env, [PACKAGE_UNDER_TEST_ENV]: copy, NODE_OPTIONS: heldNodeOptions([guardUrl]) } });
+  assert.equal(child.status, 0, child.stderr);
+  assert.deepEqual(JSON.parse(child.stdout), { guard: 'off' });
+  assert.ok(evidenceOf(copy).some((entry) => 'entry' in entry), 'the copy\'s preload ran in the held child');
+});
