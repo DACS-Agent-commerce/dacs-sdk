@@ -27,7 +27,7 @@ const SEPARATELY_PROBED = ['complete', 'terminalSession', 'sellerWalletSession.f
   'createDevnetDemoDeliveryCapability', 'agreementContextProvider.resolveBuyer', 'agreementContextProvider.recoverBuyer', 'agreementContextProvider.resolveSeller',
   ...CLIENT_METHODS.map((method) => `sellerAgentClient.${method}`),
   ...['approveAhead', 'signCreate', 'approveSendAhead', 'broadcast'].map((member) => `paymentEvidenceAdapter.${member}`),
-  'agreementContextProvider.resumeWithheldVet', 'withheldReopen.register', 'withheldReopen.reopen', 'approveAhead'];
+  'agreementContextProvider.resumeWithheldVet', 'withheldReopen.register', 'withheldReopen.registerListingSignedHeld', 'withheldReopen.reopen', 'approveAhead'];
 const GROUPS = ['host', 'admission', 'state', 'journal', 'evidence', 'agreement', 'boundary', 'anchor', 'wallet', 'key', 'context-provider', 'agent-client', 'authority',
   'listing-publish'];
 // Every group's children start with the client admitted, so a world that crosses the client's purchase gate (the evidence and
