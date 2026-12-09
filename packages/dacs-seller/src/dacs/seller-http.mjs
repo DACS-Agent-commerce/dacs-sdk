@@ -26,6 +26,8 @@ import { createSellerEffectRoutes } from './seller-effect-routes.mjs';
 import { COSIGNATURE_ANSWER } from './cosignature-answer.mjs';
 import { carryResumeHeader, carryResumeScope, EXPLICIT_RESUME_SCOPE_HEADER, resumeRouteKinds } from './explicit-resume.mjs';
 import { createDelegatedCommands, DELEGATED_COMMANDS_PATH } from './seller-delegated-commands.mjs';
+import { delegatedCommandRoutes } from './seller-delegated-capabilities.mjs';
+import { signedProjectionOfText } from './commit-on-signature.mjs';
 export { SELLER_DERIVED_REQUEST_HEADER_MAX_LENGTH } from './seller-delegated-commands.mjs';
 
 const MAX_BODY = 64 * 1024;
@@ -136,8 +138,17 @@ const ROUTES = {
 // without waiting); its commitment pointer comes with the ordinary commit answer
 // that follows its own Agreement readback, so the early route is not pointed.
 const POINTED_ROUTES = new Set(['/dacs/v1/commitments', '/dacs/v1/payments']);
+// The signature route's body as the agent takes it. A body with `signedProjectionText` (the buyer's signed CREATE as the JSON text
+// its wallet built, as a delegated command carries it) has the text parsed into `signedProjection` with its key order kept; any
+// other body is returned unchanged. Refuses bad_request (400) for a body with both members or a text that is not a plain object's.
+function signatureCommitmentBody(body) {
+  if (body === null || typeof body !== 'object' || !Object.hasOwn(body, 'signedProjectionText')) return body;
+  const { signedProjectionText, ...rest } = body, signedProjection = signedProjectionOfText(signedProjectionText);
+  if (Object.hasOwn(rest, 'signedProjection') || signedProjection === undefined) throw new SellerTransportError('bad_request', 400);
+  return { ...rest, signedProjection };
+}
 // Registered only with DACS_COMMIT_ON_SIGNATURE=on; off keeps main's route table.
-const SIGNATURE_ROUTES = { ...ROUTES, '/dacs/v1/commitments/signature': (agent, body, options) => agent.commitOnSignature(body, options) };
+const SIGNATURE_ROUTES = { ...ROUTES, '/dacs/v1/commitments/signature': (agent, body, options) => agent.commitOnSignature(signatureCommitmentBody(body), options) };
 
 // The ordinary completion port. A port is made for one journal and store; a receipt is issued by that port for one coordinator-issued
 // effect. Both are known only by these maps, so a copy or a look-alike object is not accepted.
@@ -507,6 +518,8 @@ export function createSellerHttpHandler(agent, { authentication, bodyTimeoutMs =
       if (stop.stopped) throw new SellerTransportError('seller_stopped', 503, stop.cause === null ? undefined : { cause: stop.cause });
       // Payment evidence is taken only on an assembled settlement profile.
       if (path === PAYMENT_PATH) agent.assertAuthenticatedPayment?.();
+      // A signature commitment whose projection text cannot be read is refused before anything is reserved.
+      if (path === COMMITMENT_SIGNATURE_PATH) signatureCommitmentBody(body);
       reservation = await auth.store.reserve(request);
       const readbackOnly = opened.readbackOnly();
       if (reservation.disposition === 'cached') {
@@ -538,8 +551,9 @@ export function createSellerHttpHandler(agent, { authentication, bodyTimeoutMs =
           },
         });
         if (typeof agent.reconcileTransport === 'function') {
-          const row = rowOfRoute(), resume = readOnly ? {} : admitResume();
-          await (row === undefined ? agent.reconcileTransport({ request, body, rawBody, readOnly, transport, ...resume }) : row.recover({ agent, request, body, rawBody, transport, ...resume }));
+          // The stored request keeps its body as received; the agent takes a signature commitment's projection text parsed.
+          const row = rowOfRoute(), resume = readOnly ? {} : admitResume(), agentBody = path === COMMITMENT_SIGNATURE_PATH ? signatureCommitmentBody(body) : body;
+          await (row === undefined ? agent.reconcileTransport({ request, body: agentBody, rawBody, readOnly, transport, ...resume }) : row.recover({ agent, request, body: agentBody, rawBody, transport, ...resume }));
         }
         if (delivered) return await transmitted();
         return await send(res, 503, { error: 'operation_uncertain', message: 'A retained operation needs authenticated reconciliation; its outcome is not established.' }, request);
@@ -588,7 +602,7 @@ export function createSellerHttpHandler(agent, { authentication, bodyTimeoutMs =
     return answer;
   };
   const delegated = delegatedCommands === null ? null
-    : createDelegatedCommands({ delegatedCommands, wire, agent, auth, runBaseRoute, assertAnswerable, write, refuseUnsigned });
+    : createDelegatedCommands({ delegatedCommands, wire, agent, auth, runBaseRoute, assertAnswerable, write, refuseUnsigned, routes: delegatedCommandRoutes(commitOnSignature) });
   return async (req, res) => {
     let counted = false, bodyRead = false;
     try {

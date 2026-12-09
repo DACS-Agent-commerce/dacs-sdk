@@ -4,11 +4,13 @@
 // refusal below is a real seller answer changed in one way. A refused call returns nothing and leaves no answer snapshot.
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { canonicalize, identityBundleHash, sha256Hex } from '@kynesyslabs/dacs';
+import { canonicalize, contentHash, identityBundleHash, sha256Hex } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_PATHS, DACS_SELLER_SESSION_PATHS, TP1_APPROVED_IDENTITY_RECORD, bindTp1Profile, signWireResponse } from '@kynesyslabs/dacs/wire';
 
-// Seller source loads after the kit guard fixture; the purchase fixture installs its admission double before any client source.
+// Seller source loads after the kit guard fixture; the purchase fixture installs its admission double before any client source,
+// and the adapter capture its resolve hook.
 await import('../../dacs-seller/test/helpers/kit-guard-fixture.mjs');
+const { captureDelegatedAdapters } = await import('./helpers/delegated-adapter-capture.mjs');
 const { storedWorld } = await import('./helpers/stored-request-fixture.mjs');
 const { commandWorld, commandOf, openContext, proposalOf, send: sendToHost } = await import('../../dacs-seller/test/helpers/delegated-command-world.mjs');
 const { buyer, jobOf } = await import('../../dacs-seller/test/helpers/delegated-session-routes-world.mjs');
@@ -1706,4 +1708,148 @@ test('a delegated commitment is read back from each signed CREATE as its signed 
   assert.deepEqual([lastAttempt(b, parsed, 'commit-request').reason, handoffsOn(b, parsed, COMMITMENTS)[0][1].stage],
     ['the seller command answer does not match the saved command', 'pending'], 'a CREATE that is not its signed text is refused and not saved');
   assert.equal(protocolOf(b, parsed).stage, 'agreement-anchored');
+});
+
+// ---- The early commitment of a delegated purchase that commits on signature ----
+const { commitmentSignature: SIGNATURE } = DACS_SELLER_HTTP_PATHS;
+/** Five event-loop turns: enough for the wallet's detached callback to run its gate, send and saves. */
+const drain = async () => { for (let turn = 0; turn < 5; turn++) await new Promise((resolve) => setImmediate(resolve)); };
+const failedCodes = (b, p) => b.events(p.id).filter(({ type }) => type === 'seller_request_failed').map(({ data }) => data.code);
+/** What an early commitment that is refused before it is admitted must leave as it was. */
+const signatureEffects = (b, p) => ({ sends: b.commandSends(SIGNATURE).length, connections: b.deadlines(SIGNATURE).length, records: b.records(p.id).length,
+  entries: Object.keys(protocolOf(b, p).delegatedCommandHandoffs).length, commitments: b.host.counts.signatureCommitments });
+const plannedWith = (b, p, agreementHash) => { const { planned } = protocolOf(b, p); return { ...planned, plan: { ...planned.plan, agreementHash } }; };
+
+/**
+ * A paid world whose host and buyer commit on signature. The wallet's `onCreateAuthorized(id, notify)` keeps the last `notify` of each
+ * purchase in `notifies`, and `adapters` receives each seller adapter an Agreement exchange wraps.
+ */
+async function signatureWorld(t) {
+  const notifies = new Map(), adapters = captureDelegatedAdapters(t);
+  const b = await delegatedBuyerWorld(t, { paid: true, paidHost: { commitOnSignature: true },
+    configure: (d) => ({ ...d, commitOnSignature: true, walletAgreement: { ...d.walletAgreement, onCreateAuthorized: (id, notify) => notifies.set(id, notify) } }) });
+  return { b, notifies, adapters };
+}
+/**
+ * Runs `run({ p, agreement, projection, notify })` on a planned purchase whose Agreement submission waits in its Agreement write,
+ * after the wallet's callback was handed its `notify` and the seller took the Agreement in, and before the node write: `agreement` is
+ * the Agreement it anchors and `projection` the buyer's signed CREATE of it as the scripted node builds it (keys unsorted). Then the
+ * write fails and the submission settles, whatever `run` did.
+ */
+async function whilePaused({ b, notifies }, run) {
+  const { p, signature } = await planned(b), hold = b.holdAgreementWrite();
+  const drive = p.call('agreementSubmit', signature).then(() => null, () => null);
+  try {
+    const { artifact: agreement, logicalAddress } = await hold.reached;
+    const projection = b.native.node.create(b.native.buyerKey, { logicalAddress, artifact: agreement, artifactKind: 'Agreement' });
+    return await run({ p, agreement, projection, notify: notifies.get(p.id) });
+  } finally {
+    hold.release(new Error('TEST the leg ends the Agreement write'));
+    await drive;
+  }
+}
+/** Notifies `signedProjection` and waits for the saved answer of the early commitment's entry. */
+async function answeredSignature(b, notify, signedProjection) {
+  const saved = b.whenWritten(({ kind, event }) => kind === 'transition' && event === 'protocol_seller_command_answered');
+  notify(signedProjection);
+  await saved;
+  await drain();
+}
+
+/** The gate's refusals through the wallet's callback and through the adapter's entry, then the valid early commitment. */
+async function signatureGateLegs({ b, adapters }, { p, agreement, projection, notify }) {
+  const stored = protocolOf(b, p), { agreementBinding: binding } = stored, h = stored.planned.plan.agreementHash;
+  assert.equal(typeof notify, 'function', 'the wallet\'s callback was handed its notify for this purchase');
+  assert.deepEqual([contentHash(agreement), binding.agreementHash], [h, h], 'the anchored Agreement is the planned and bound one');
+  const createKeys = Object.keys(projection.content);
+  assert.equal(projection.content.from, b.native.buyerKey.address, 'the buyer signed the CREATE');
+  assert.notEqual(createKeys.join(), [...createKeys].sort().join(), 'the CREATE keeps its unsorted key order');
+  const [adapter] = adapters;
+  assert.equal(typeof adapter?.commitOnSignature, 'function', 'the delegated adapter has the early commitment entry');
+
+  // Through the wallet's callback: each edit leaves the genuine CREATE, so only the gate can stop the send.
+  const callbackLegs = [['a missing binding', { agreementBinding: undefined }], ['another binding', { agreementBinding: { ...binding, agreementHash: OTHER_HASH } }],
+    ['another planned hash', { planned: plannedWith(b, p, OTHER_HASH) }],
+    ['another Agreement', { agreementBinding: { ...binding, agreementHash: OTHER_HASH }, planned: plannedWith(b, p, OTHER_HASH) }],
+    ['a binding that is not an object', { agreementBinding: 'TEST-binding' }], ['a binding hash that is not a string', { agreementBinding: { ...binding, agreementHash: 7 } }],
+    ['no planned hash', { planned: plannedWith(b, p, undefined) }]];
+  for (const [leg, edit] of callbackLegs) {
+    b.seedProtocol(p.id, edit);
+    const before = signatureEffects(b, p), failed = failedCodes(b, p), edited = canonicalize(protocolOf(b, p));
+    notify(projection);
+    await drain();
+    assert.deepEqual(failedCodes(b, p), [...failed, 'invalid_state'], `${leg}: the callback ran and the gate refused`);
+    assert.deepEqual(signatureEffects(b, p), before, `${leg}: nothing was admitted, recorded or sent`);
+    assert.equal(canonicalize(protocolOf(b, p)), edited, `${leg}: the stored protocol state is as the edit left it`);
+    b.seedProtocol(p.id, { agreementBinding: binding, planned: stored.planned });
+  }
+
+  // The adapter's entry itself, with what the callback never passes.
+  const unhashable = { ...agreement, terms: { ...agreement.terms, amount: 1n } }, moveRow = (accountId) => b.writeStore('UPDATE operations SET account_id = ? WHERE id = ?', accountId, p.id);
+  b.writeStore('INSERT INTO accounts (id,auth_issuer,auth_subject,created_at) VALUES (?,?,?,?)', 'TEST-other-account', 'TEST', 'TEST-other-account', new Date(b.now()).toISOString());
+  const directLegs = [['no stored row', agreement, () => moveRow('TEST-other-account'), () => moveRow('TEST-buyer')],
+  ['a malformed Agreement', 'TEST-agreement'], ['an Agreement list', [agreement]], ['an Agreement whose hash throws', unhashable],
+  ['nothing to compare', unhashable, () => b.seedProtocol(p.id, { agreementBinding: { generation: binding.generation }, planned: plannedWith(b, p, undefined) }),
+    () => b.seedProtocol(p.id, { agreementBinding: binding, planned: stored.planned })]];
+  for (const [leg, given, edit = () => {}, restore = () => {}] of directLegs) {
+    const before = signatureEffects(b, p);
+    edit();
+    try { await assert.rejects(adapter.commitOnSignature(p.jobId, given, projection), { code: 'invalid_state' }, leg); } finally { restore(); }
+    assert.deepEqual(signatureEffects(b, p), before, `${leg}: nothing was admitted, recorded or sent`);
+  }
+
+  // The valid early commitment.
+  const before = signatureEffects(b, p), failed = failedCodes(b, p);
+  await answeredSignature(b, notify, projection);
+  const [sent] = commandsTo(b, SIGNATURE), body = bodyOf(sent);
+  assert.equal(b.commandSends(SIGNATURE).length - before.sends, 1, 'one early commitment command');
+  assert.deepEqual(body.body.payload, { jobId: p.jobId, agreement, signedProjectionText: JSON.stringify(projection) });
+  assert.equal(body.body.payload.signedProjectionText, JSON.stringify(projection), 'the CREATE goes as the text the wallet signed, byte for byte');
+  assert.equal(body.scope.agreementHash, binding.agreementHash, 'under the stored binding');
+  const [[, entry]] = handoffsOn(b, p, SIGNATURE);
+  assert.deepEqual([entry.stage, entry.refusal, entry.answer.result.answer.status], ['answered', undefined, 'commitment-held']);
+  assert.deepEqual([b.host.counts.signatureCommitments - before.commitments, b.records(p.id).length - before.records, failedCodes(b, p)], [1, 1, failed],
+    'the seller committed once, one request was recorded and nothing failed');
+}
+
+test('a signature commitment is sent only when the saved binding equals the signed Agreement and the planned hash', async (t) => {
+  const w = await signatureWorld(t), unhandled = [];
+  const onUnhandled = (reason) => unhandled.push(reason);
+  process.on('unhandledRejection', onUnhandled);
+  t.after(() => process.off('unhandledRejection', onUnhandled));
+  await whilePaused(w, (paused) => signatureGateLegs(w, paused));
+  assert.deepEqual(unhandled, [], 'no unhandled rejection');
+});
+
+// Each leg has its own world: the seller holds one early commitment per buyer until that purchase's commitment ends.
+test('a repeated signature commitment answers from its saved entry, and one with another projection is refused while the first is unanswered', async (t) => {
+  await t.test('answered', async (t) => { const w = await signatureWorld(t), { b } = w; await whilePaused(w, async ({ p, projection, notify }) => {
+    await answeredSignature(b, notify, projection);
+    assert.equal(handoffsOn(b, p, SIGNATURE)[0][1].answer.result.answer.status, 'commitment-held', 'the first answer is the commitment');
+    const before = signatureEffects(b, p), failed = failedCodes(b, p);
+    notify(projection);
+    await drain();
+    assert.deepEqual([signatureEffects(b, p), failedCodes(b, p)], [before, failed], 'nothing more was admitted, recorded or sent');
+  }); });
+
+  await t.test('pending', async (t) => { const w = await signatureWorld(t), { b } = w; await whilePaused(w, async ({ p, projection, notify }) => {
+    const commitments = b.host.counts.signatureCommitments;
+    const lost = b.whenWritten(({ kind, event }) => kind === 'record' && event === 'seller_request_failed');
+    b.gate(SIGNATURE, 'lose-request');
+    notify(projection);
+    await lost;
+    const [[requestId, pending]] = handoffsOn(b, p, SIGNATURE);
+    assert.deepEqual([pending.stage, b.host.counts.signatureCommitments - commitments], ['pending', 0], 'the entry waits and the seller saw nothing');
+    const before = signatureEffects(b, p), refused = b.whenWritten(({ kind, event, data }) => kind === 'record' && event === 'seller_request_failed' && data.code === 'stored_request_mismatch');
+    notify({ ...projection, hash: OTHER_HASH });
+    await refused;
+    await drain();
+    assert.deepEqual(signatureEffects(b, p), before, 'another projection is refused with nothing sent');
+    await answeredSignature(b, notify, projection);
+    const sent = commandsTo(b, SIGNATURE).filter((request) => bodyOf(request).body.jobId === p.jobId);
+    assert.deepEqual(sent.map((request) => bodyOf(request).requestId), [requestId, requestId], 'the lost command and its resend, under one request ID');
+    assert.equal(sent[1].body.toString('utf8'), sent[0].body.toString('utf8'), 'with the same body bytes');
+    const [[, answered]] = handoffsOn(b, p, SIGNATURE);
+    assert.deepEqual([answered.stage, answered.answer.result.answer.status, b.host.counts.signatureCommitments - commitments], ['answered', 'commitment-held', 1]);
+  }); });
 });

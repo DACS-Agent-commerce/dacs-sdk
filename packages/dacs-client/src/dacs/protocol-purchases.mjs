@@ -653,6 +653,8 @@ const EFFECT_ROUTE_PATHS = new Set(DACS_SELLER_HTTP_ROUTES.filter(route => route
 const CONTEXT_COMMAND_FIELDS = Object.freeze({ [DACS_SELLER_HTTP_PATHS.contextChallenge]: 'contextChallenge', [DACS_SELLER_HTTP_PATHS.context]: 'contextAcceptance' });
 // The delegated commands sent only once the seller has bound the purchase's Agreement: the commitment and the payment.
 const BINDING_GATED_ROUTES = new Set([DACS_SELLER_HTTP_PATHS.commitments, DACS_SELLER_HTTP_PATHS.payments]);
+// The refusal of a commitment or payment command whose Agreement binding the stored row does not confirm.
+const unconfirmedBinding = () => new OperationError('invalid_state', 'the seller has not confirmed the Agreement binding; nothing was sent');
 // The delivery states in which a payment answer points at the Deliverable.
 const DELIVERY_READY = new Set(['delivery-ready', 'delivered']);
 // The Agreement coordinator's proposal identity and a signed state answer's `resumeHint`, each with exactly these members (sorted).
@@ -783,7 +785,8 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
   // The command adapter of a delegated purchase, for a flow that already checked the seller declaration: the pinned endpoint and
   // the saved capability and wallet delegation are checked before anything is built. It holds no key and signs nothing. Its
   // failure members are the seller client's, for the Agreement exchange's notes. Its commitment, payment and bundle methods take the
-  // Base seller client's arguments and answer its unwrapped answers.
+  // Base seller client's arguments and answer its unwrapped answers; so does `commitOnSignature`, present when the purchase commits
+  // on signature.
   function delegatedCommands(holder) {
     const operation = holder.get(), { endpoint } = checkedDelegatedEndpoint(operation), p = operation.state.protocol;
     if (!p.sessionCommandCapability || !p.sessionDelegation?.signature) throw new OperationError('invalid_state', 'this purchase has no saved seller capability; nothing was sent');
@@ -803,6 +806,8 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
       bundleRequest: (jobId) => effect(bundleRequest, { jobId }),
       countersign: (jobId, buyerSignature) => effect(bundleCountersignature, { jobId, buyerSignature }),
       confirmBuyerCopy: async (jobId) => runCommand(pipe, admitCommand(pipe, bundleBuyerCopy, { jobId })),
+      // Its own failure record, so a detached early commitment never changes the cause the Agreement exchange reads.
+      ...(commitOnSignature ? { commitOnSignature: (jobId, agreement, signedProjection) => signatureCommitment({ ...pipe, failures: commandFailures() }, jobId, agreement, signedProjection) } : {}),
       recordFailure: (error) => requestRecords.failure(error),
       get failureCause() { return pipe.failures.cause; },
       get failureDispatched() { return pipe.failures.dispatched; } };
@@ -836,7 +841,27 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
   // read, not the caller's copy, so a binding removed or changed since that copy was taken is seen.
   function assertStoredBinding(operation) {
     const p = ops.get(operation.accountId, operation.id)?.state.protocol, bound = p?.agreementBinding?.agreementHash;
-    if (typeof bound !== 'string' || bound !== p.agreement?.hash) throw new OperationError('invalid_state', 'the seller has not confirmed the Agreement binding; nothing was sent');
+    if (typeof bound !== 'string' || bound !== p.agreement?.hash) throw unconfirmedBinding();
+  }
+  // The early commitment of a purchase that commits on signature, sent through the same command path. The wallet's callback is
+  // detached, so the gate reads the stored row: the seller's saved binding, the hash of the Agreement the callback names and the
+  // planned Agreement hash must be one string, or it refuses invalid_state with nothing admitted, saved or sent. Only then is a
+  // saved entry with the same payload answered or sent again; otherwise a new one is admitted under the checked hash. The payload
+  // carries the signed CREATE as its JSON text, because the CREATE's hash covers its key order and the command bytes are canonical.
+  async function signatureCommitment(pipe, jobId, agreement, signedProjection) {
+    const agreementHash = signatureBinding(pipe.holder.get(), agreement), route = DACS_SELLER_HTTP_PATHS.commitmentSignature;
+    const payload = { jobId, agreement, signedProjectionText: JSON.stringify(signedProjection) };
+    const selected = selectedEffectEntry(pipe.holder.get().state.protocol, route, payload);
+    return runCommand(pipe, selected ?? admitCommand(pipe, route, payload, { agreementHash }));
+  }
+  // The stored binding's Agreement hash when it equals the hash of `agreement` and the planned hash; else unconfirmedBinding. An
+  // `agreement` that cannot be hashed is refused; one that is not an Agreement cannot have the planned hash.
+  function signatureBinding(operation, agreement) {
+    const p = ops.get(operation.accountId, operation.id)?.state.protocol, bound = p?.agreementBinding?.agreementHash;
+    let signed;
+    try { signed = contentHash(agreement); } catch { /* refused below */ }
+    if (typeof bound !== 'string' || bound !== signed || bound !== p.planned?.plan?.agreementHash) throw unconfirmedBinding();
+    return bound;
   }
   // The answered payment entry that points at a ready delivery and carries the payment evidence's signed projection: the purchase
   // reads it back from the chain before it relies on it, and while it is kept answered no other payment is sent.

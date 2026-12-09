@@ -240,6 +240,7 @@ export const WEIGHTS = {
     "seller-delegated-paid.test.mjs": 169,
     "seller-delegated-payment-resume.test.mjs": 62,
     "seller-delegated-pointer.test.mjs": 46,
+    "seller-delegated-signature-commitment.test.mjs": 49,
     "seller-deliverable-pointer.test.mjs": 15.2,
     "seller-delivery-resume.test.mjs": 616.2,
     "seller-durable-signatures.test.mjs": 2.5,
