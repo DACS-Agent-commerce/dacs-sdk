@@ -439,6 +439,7 @@ test("an assessed high advisory on a released archive installed directly at the 
 // The seven-graph audit. Each world is written to disk and audited by the real runner, with a recording npm answering
 // fixture reports; the assessment files are read from the working directory, as from the checkout in the workflow.
 const AUDIT_SCRIPT = new URL("../../scripts/release-dependency-audit.mjs", import.meta.url).pathname;
+const HOOK_REGISTER = new URL("./helpers/audit-admission-hook-register.mjs", import.meta.url).pathname;
 const ASSESSMENTS_FILE = "scripts/release-advisory-assessments.json";
 const DOCUMENT_FILE = "docs/release-advisory-assessments.md";
 const ASSESSMENT_SCHEMA = "dacs-release-advisory-assessments/v1";
@@ -488,6 +489,13 @@ const audits = ({ npm }) => npm.calls().filter(({ args }) => args[0] === "audit"
 const rewriteJson = (path, edit) => { const value = JSON.parse(readFileSync(path, "utf8")); edit(value); writeFileSync(path, JSON.stringify(value)); };
 const replaceWithLink = (path) => { renameSync(path, `${path}.target`); symlinkSync(`${path}.target`, path); };
 const assessedVuln = everyVulnTuple(ADVISORY);
+// Audit outputs that are not an npm endpoint error and not a report either: the evaluator refuses each.
+const MALFORMED_REPORTS = [
+  ["a message beside report fields", { auditReportVersion: 2, vulnerabilities: {}, message: "not an endpoint error" }],
+  ["a message beside a vulnerabilities map", { vulnerabilities: {}, message: "x" }],
+  ["a non-integer status", { message: "oops", statusCode: "bad", extra: 1 }],
+  ["JSON null", null], ["a JSON array", []], ["a JSON string", "text"],
+];
 const vulnReply = (vulnerability = {}) => {
   const report = auditReport([VULN_HIGH]);
   Object.assign(report.vulnerabilities.vuln, vulnerability);
@@ -542,6 +550,14 @@ test("malformed audit JSON, or an audit that cannot evaluate a range, refuses wi
   await assert.rejects(audit(counts), UNEVALUATED);
   const endpoint = setUp({ replies: { default: { stdout: JSON.stringify({ message: "audit endpoint returned an error", statusCode: 503 }), exitCode: 1 } } });
   await assert.rejects(audit(endpoint), (error) => error.code === "audit_command_failed" && /503/.test(error.message) && /audit endpoint returned an error/.test(error.message));
+  // npm's endpoint error is a string message, an integer status when the registry answered and none of a report's fields;
+  // other fields (the request it made) may be present. Any other output with a message is a malformed report.
+  const answered = (body) => setUp({ replies: { default: { stdout: JSON.stringify(body), exitCode: 1 } } });
+  const request = { method: "POST", uri: "https://registry.npmjs.org/-/npm/v1/security/advisories/bulk", headers: {}, body: {} };
+  for (const body of [{ message: "audit endpoint returned an error", statusCode: 503, ...request }, { message: "network down" }]) {
+    await assert.rejects(audit(answered(body)), { code: "audit_command_failed" }, JSON.stringify(body));
+  }
+  for (const [label, body] of MALFORMED_REPORTS) await assert.rejects(audit(answered(body)), UNEVALUATED, label);
 });
 
 test("audit exit 1 with an assessed transitive finding is classified, not refused; an exit code other than 0 or 1, or one that differs from expectedAuditExitCode, refuses", async () => {
@@ -558,6 +574,8 @@ test("audit exit 1 with an assessed transitive finding is classified, not refuse
   for (const [label, reply, code] of rows) {
     await assert.rejects(audit(setUp({ replies: { default: reply }, assessed: assessedVuln })), { code }, label);
   }
+  const noisy = setUp({ replies: { default: { ...CLEAN, exitCode: 1, stderr: "npm error REAL_CAUSE" } } });
+  await assert.rejects(audit(noisy), (error) => error.code === "audit_exit_mismatch" && /exited 1, not 0/.test(error.message) && /REAL_CAUSE/.test(error.message));
 });
 
 test("SBOM and audit commands run in their own consumer directory; a spawn failure keeps its original cause; oversized output refuses", async () => {
@@ -659,6 +677,50 @@ test("an audited lock whose graph identity differs from the manifest's refuses b
   assert.equal(passed.stdout, "dependency audit passed: 7 graphs\n");
 });
 
+// The strict command run with the audit admission hook's `plan`. Returns its result, the hook's events (with the number of npm
+// calls made when each happened) and the hook's own log of them.
+function hooked(run, plan) {
+  const log = join(run.world.root, "hook.log"), planPath = join(run.world.root, "hook-plan.json");
+  writeFileSync(log, "");
+  writeFileSync(planPath, JSON.stringify({ manifest: "real", graphs: "real", ...plan, log, npmLog: join(run.world.root, "npm-calls.jsonl") }));
+  const result = cli(run, strictArgs(run), { ...run.env, NODE_OPTIONS: `--import ${HOOK_REGISTER}`, DACS_AUDIT_HOOK_PLAN: planPath });
+  return { ...result, events: readFileSync(log, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line)) };
+}
+const eventsOf = (list) => list.map(({ phase, event, npmCalls }) => `${phase} ${event} after ${npmCalls} npm calls`);
+
+test("consumed-graph admission that never settles or answers another identity stops the audit before any npm command, and the evaluator is given the awaited identity", () => {
+  const delayed = setUp();
+  const late = hooked(delayed, { manifest: { delay: 300 }, graphs: { delay: 300 } });
+  assert.equal(late.status, 0, late.stderr);
+  assert.deepEqual(eventsOf(late.events), ["manifest start after 0 npm calls", "manifest resolved after 0 npm calls", "graphs start after 0 npm calls", "graphs resolved after 0 npm calls"]);
+  assert.equal(audits(delayed).length, 7);
+
+  const unresolved = setUp();
+  const stuck = hooked(unresolved, { graphs: "unresolved" });
+  assert.notEqual(stuck.status, 0);
+  assert.doesNotMatch(stuck.stdout, /passed/);
+  assert.deepEqual(eventsOf(stuck.events), ["manifest start after 0 npm calls", "manifest resolved after 0 npm calls", "graphs start after 0 npm calls"]);
+  assert.equal(audits(unresolved).length, 0);
+
+  for (const graph of ["consume:without-native", "consume:with-native"]) {
+    const other = setUp();
+    const refused = hooked(other, { graphs: { other: graph } });
+    assert.equal(refused.status, 1, graph);
+    assert.match(refused.stderr, new RegExp(`^dependency audit refused: audit_graph_mismatch: ${graph} was admitted as another graph`, "m"), graph);
+    assert.equal(audits(other).length, 0, graph);
+  }
+
+  // Admission that answers the manifest's identity without reading the lock: the runner still compares it with the lock's own.
+  const changed = setUp();
+  const native = changed.world.retained("consume:with-native");
+  rewriteJson(join(native, "package-lock.json"), (lock) => { lock.packages["node_modules/extra"] = { version: "1.0.0" }; });
+  rewriteJson(join(native, "receipt.json"), (receipt) => { receipt.resolved["node_modules/extra"] = { version: "1.0.0" }; });
+  const trusting = hooked(changed, { graphs: "manifest" });
+  assert.equal(trusting.status, 1, trusting.stderr);
+  assert.match(trusting.stderr, /^dependency audit refused: audit_graph_mismatch: the consume:with-native lock is not the admitted graph/m);
+  assert.equal(audits(changed).length, 0);
+});
+
 test("table-driven audit reports for a one-package high finding that an assessment covers: missing, null, string and number isDirect refuse before classification; boolean isDirect is classified and false cannot hide a direct high finding", async () => {
   assert.throws(() => disposition.auditAdvisories({ ...auditReport([VULN_HIGH]), vulnerabilities: { vuln: { ...auditReport([VULN_HIGH]).vulnerabilities.vuln, isDirect: undefined } } }),
     { message: "npm audit directness must be an explicit boolean" });
@@ -742,6 +804,31 @@ test("preparation audits the available SBOM consumers, warns on an npm failure o
   const refused = prepare(broken);
   assert.equal(refused.status, 1);
   assert.match(refused.stderr, /^dependency audit refused: audit_evidence_unreadable/m);
+  const endpoint = prepare(setUp({ replies: { default: { stdout: JSON.stringify({ message: "audit endpoint returned an error", statusCode: 503 }), exitCode: 1 } }, assessed: false }));
+  assert.equal(endpoint.status, 0, endpoint.stderr);
+  assert.match(endpoint.stderr, /^warning: sbom:@kynesyslabs\/dacs: .*503/m);
+  for (const [label, body] of MALFORMED_REPORTS) {
+    const malformedReport = prepare(setUp({ replies: { default: { stdout: JSON.stringify(body), exitCode: 1 } }, assessed: false }));
+    assert.equal(malformedReport.status, 1, label);
+    assert.match(malformedReport.stderr, /^dependency audit refused: unevaluated: advisory applicability unevaluated/m, label);
+  }
+  const provenanceRows = [
+    ["an empty object", () => ({})], ["an array", () => []], ["null", () => null],
+    ["no package records", () => ({ schema: "dacs-release-set/v1", packages: null })],
+    ["an empty package map", () => ({ schema: "dacs-release-set/v1", packages: {} })],
+    ["another schema", (value) => ({ ...value, schema: "dacs-release-set/v2" })],
+  ];
+  for (const [label, change] of provenanceRows) {
+    for (const mode of ["preparation", "strict"]) {
+      const run = setUp({ assessed: mode === "strict" ? [] : false });
+      const path = join(run.world.releaseSet, "release-provenance.json");
+      writeFileSync(path, JSON.stringify(change(JSON.parse(readFileSync(path, "utf8")))));
+      const result = mode === "strict" ? cli(run, strictArgs(run)) : prepare(run);
+      assert.equal(result.status, 1, `${label} in ${mode}`);
+      assert.match(result.stderr, /^dependency audit refused: audit_evidence_mismatch/m, `${label} in ${mode}`);
+      assert.equal(audits(run).length, 0, `${label} in ${mode} ran npm`);
+    }
+  }
 });
 
 // The dependency edges a graph's omission leaves out are not the consumer root's direct dependencies, even when another

@@ -24,7 +24,7 @@ import {
   QualificationManifestError, readAdmittedManifestFromEnvironment,
 } from "./qualification-manifest.mjs";
 import {
-  advisoryId, advisoryUrlId, auditAdvisories, directAdvisoryIds, expectedAuditExitCode, NPM_ADVISORY_SEMVER, npmModule,
+  advisoryId, advisoryUrlId, AUDIT_REPORT_FIELDS, auditAdvisories, directAdvisoryIds, expectedAuditExitCode, NPM_ADVISORY_SEMVER, npmModule,
 } from "./registry-container-disposition.mjs";
 import { packages, RELEASE_PACKAGE_LABELS, SBOM_OMITS_OPTIONAL } from "./release-checks.mjs";
 import { credentialFreeNpmEnvironment, runReleaseCommand } from "./release-command.mjs";
@@ -305,6 +305,7 @@ const refuse = (code, message, options) => { throw new QualificationManifestErro
 const sha256 = (bytes) => createHash("sha256").update(bytes).digest("hex");
 const byTuple = (left, right) => byCodeUnit(tupleKey(left), tupleKey(right));
 const tallies = (list) => list.reduce((counts, item) => counts.set(item, (counts.get(item) ?? 0) + 1), new Map());
+const stderrTail = ({ stderr }) => (stderr.trim() ? `: ${stderr.trim().slice(-300)}` : "");
 
 // The bytes of the regular file at `path`, at most `maxBytes`; a missing, linked, non-regular or larger file refuses.
 async function readEvidence(path, maxBytes) {
@@ -374,7 +375,9 @@ export function assertSevenGraphResults(results) {
 
 // The five archives of the release set in `directory`, each bound to the provenance and, when given, the admitted manifest.
 async function readReleaseArchives(directory, provenance, manifest) {
-  const names = manifest === undefined ? POLICY_NAMES.filter((name) => Object.hasOwn(provenance?.packages ?? {}, name)) : POLICY_NAMES;
+  const held = provenance?.schema === "dacs-release-set/v1" && isRecord(provenance.packages) ? POLICY_NAMES.filter((name) => Object.hasOwn(provenance.packages, name)) : [];
+  if (held.length === 0) refuse(MISMATCH, "the provenance is not a release set that holds release archives");
+  const names = manifest === undefined ? held : POLICY_NAMES;
   const archives = [];
   for (const name of names) {
     const record = provenance?.packages?.[name], entry = manifest?.packages.find((item) => item.name === name);
@@ -455,11 +458,10 @@ async function runAudit({ graph, manifestBytes, lockBytes }, { registry, env, de
   } finally { await rm(directory, { recursive: true, force: true }); }
 }
 
-// The parsed report of a finished audit; a command that did not finish, an endpoint error or another exit code refuses
-// as a command failure with its cause, and output that is not JSON as a malformed report.
+// The parsed report of a finished audit; an unfinished command, an endpoint error (a string message, an integer status if any,
+// none of a report's fields) or another exit code refuses as a command failure, output that is not JSON as a malformed report.
 function auditReportOf(graph, result) {
-  const failed = (problem, cause) => refuse(COMMAND_FAILED, `npm audit of ${graph} ${problem}${result.stderr.trim() ? `: ${result.stderr.trim().slice(-300)}` : ""}`,
-    cause === undefined ? undefined : { cause });
+  const failed = (problem, cause) => refuse(COMMAND_FAILED, `npm audit of ${graph} ${problem}${stderrTail(result)}`, cause === undefined ? undefined : { cause });
   if (result.cause !== undefined) failed("did not complete", result.cause);
   if (result.timedOut) failed("timed out", Object.assign(new Error("ETIMEDOUT command deadline"), { code: "ETIMEDOUT" }));
   if (result.signal !== null) failed(`ended on ${result.signal}`);
@@ -468,7 +470,8 @@ function auditReportOf(graph, result) {
     if (result.exitCode !== 0 && result.exitCode !== 1) failed(`exited ${result.exitCode} without a report`);
     refuse("audit_report_malformed", `npm audit of ${graph} wrote no JSON report: ${cause.message}`, { cause });
   }
-  if (isRecord(report) && typeof report.message === "string" && !Object.hasOwn(report, "metadata")) {
+  if (isRecord(report) && typeof report.message === "string" && !AUDIT_REPORT_FIELDS.some((field) => Object.hasOwn(report, field))
+      && (report.statusCode === undefined || Number.isInteger(report.statusCode))) {
     failed(`reached an audit endpoint error (status ${report.statusCode ?? "none"}): ${report.message.slice(0, 300)}`);
   }
   if (result.exitCode !== 0 && result.exitCode !== 1) failed(`exited ${result.exitCode}`);
@@ -487,7 +490,7 @@ async function auditAndEvaluate(admitted, context) {
   const decision = evaluateReleaseGraph({ graph, lock, audit: report, admittedArchives: context.admittedArchives, releases,
     assessments: context.assessments, mode: context.mode, expectedGraphIdentity });
   const expected = expectedAuditExitCode(report.metadata.vulnerabilities);
-  if (result.exitCode !== expected) refuse("audit_exit_mismatch", `npm audit of ${graph} exited ${result.exitCode}, not ${expected} for its report`);
+  if (result.exitCode !== expected) refuse("audit_exit_mismatch", `npm audit of ${graph} exited ${result.exitCode}, not ${expected} for its report${stderrTail(result)}`);
   return decision;
 }
 
@@ -557,12 +560,11 @@ async function auditPreparation(releaseSetDirectory, run) {
  * Audits the qualified SDK dependency graphs of the release set in `releaseSetDirectory` with `npm audit` against
  * `registry` (the public registry, or a loopback one), npm getting `env` without its credentials.
  * - `strict`: awaits the admitted manifest in `env` and consumed-graph admission of `receiptsDirectory`, binds all seven
- *   retained graphs before any audit, and resolves `{graphs, affected, passed: true, warnings: []}` only when every
- *   graph passes and the assessment records match the affected combinations exactly.
+ *   retained graphs before any audit, and resolves `{graphs, affected, passed: true, warnings: []}` only when every graph
+ *   passes and the assessment records match the affected combinations exactly.
  * - `observation`: the same graphs without assessments; resolves the sorted affected combinations with `passed: false`.
  * - `preparation`: the release set's SBOM consumers against its provenance; npm failures become `warnings`; never passes.
- * Rejects QualificationManifestError (`audit_*`, the manifest and graph admission codes) or the evaluator's
- * "advisory applicability unevaluated" error, each with its cause.
+ * Rejects QualificationManifestError (`audit_*`, the admission codes) or the evaluator's "advisory applicability unevaluated" error.
  */
 export async function auditQualifiedGraphs({ mode, releaseSetDirectory, receiptsDirectory, registry = DEFAULT_REGISTRY, env }) {
   if (!MODES.includes(mode)) refuse(INPUT_INVALID, `unknown mode ${JSON.stringify(mode)}`);

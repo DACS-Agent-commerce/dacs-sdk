@@ -1197,6 +1197,101 @@ describe("release admission in the gated publish workflow", () => {
       } finally { await world.close(); }
     } finally { rmSync(directory, { recursive: true, force: true }); }
   }, CONSUME_INTEGRATION_TIMEOUT_MS);
+
+  // The admission step runs for real: its dispatch checks, its consumed-graph admission and the real retention of each phase's
+  // manifest, lock and receipt (only the package installs are not run). The audit step then runs in a copy of the job's
+  // `package-artifacts`, so it finds the receipts only where the admission step left them.
+  it("the strict audit step reads the receipts and SBOM consumers that the real admission step leaves, at the path it is given; a delayed manifest starts nothing early", async () => {
+    const qualification = await import(qualificationModulePath) as { dependencyGraphIdentity(lock: unknown, archives: Archive[]): string };
+    const { recordingNpm, auditReport, reportReply }: AuditWorldModule = await import(auditWorldPath);
+    const names = POLICY_PACKAGES.map(({ name }) => name);
+    const graphs: Record<string, string> = {}, sbomConsumers: Record<string, { manifest: unknown; lock: unknown }> = {};
+    const set = buildReleaseSet(join(admissionRoot, "audit-chain-release-set"), { source: checkout.source, toolchain: MEASURED_TOOLCHAIN, editProvenance: (provenance) => {
+      const admitted = names.map((name) => ({ name, version: provenance.version, integrity: required(provenance.packages[name], name).integrity }));
+      for (const name of names) {
+        // An SBOM consumer installs its subject, and the core package too for the node package, which peers on it.
+        const installed = name === POLICY_PACKAGES[1]?.name ? [CORE, name] : [name];
+        const dependencies = Object.fromEntries(installed.map((release) => [release, `file:../${required(provenance.packages[release], release).filename}`]));
+        const lock = { name: "sbom-consumer", version: "1.0.0", lockfileVersion: 3, requires: true, packages: {
+          "": { name: "sbom-consumer", version: "1.0.0", dependencies },
+          ...Object.fromEntries(installed.map((release) => [`node_modules/${release}`,
+            { version: provenance.version, resolved: dependencies[release], integrity: required(provenance.packages[release], release).integrity }])),
+        } };
+        sbomConsumers[name] = { manifest: { name: "sbom-consumer", version: "1.0.0", dependencies }, lock };
+        graphs[`sbom:${name}`] = required(provenance.packages[name], name).sbomGraph = qualification.dependencyGraphIdentity(lock, admitted);
+      }
+    } });
+    for (const name of names) {
+      const directory = join(set.directory, "sbom-consumers", required(set.provenance.packages[name], name).sbom.replace(".cdx.json", ""));
+      mkdirSync(directory, { recursive: true });
+      writeFileSync(join(directory, "package.json"), JSON.stringify(required(sbomConsumers[name], name).manifest));
+      writeFileSync(join(directory, "package-lock.json"), JSON.stringify(required(sbomConsumers[name], name).lock));
+    }
+    // The consume locks hold what each phase installs: the first three archives, or all five and the native driver.
+    const admittedArchives = set.archives.map(({ name, version, integrity }) => ({ name, version, integrity }));
+    const consumeLocks = Object.fromEntries(["without-native", "with-native"].map((phase) => [phase, { name: "dacs-release-consumer", version: "1.0.0",
+      lockfileVersion: 3, requires: true, packages: {
+        "": { name: "dacs-release-consumer", version: "1.0.0" },
+        ...Object.fromEntries(set.archives.filter(({ name }) => phase === "with-native" || WITHOUT_NATIVE_PACKAGES.includes(name))
+          .map(({ name, version, integrity, filename }) => [`node_modules/${name}`, { version, resolved: `file:../${filename}`, integrity }])),
+        ...(phase === "with-native" ? { "node_modules/better-sqlite3": { version: "12.4.1", resolved: "https://registry.npmjs.org/better-sqlite3/-/better-sqlite3-12.4.1.tgz",
+          integrity: `sha512-${createHash("sha512").update("TEST better-sqlite3 archive").digest("base64")}` } } : {}),
+      } }]));
+    for (const [phase, lock] of Object.entries(consumeLocks)) graphs[`consume:${phase}`] = qualification.dependencyGraphIdentity(lock, admittedArchives);
+    const manifest = buildQualificationManifest(set, { node: expectedNode, source: checkout.source, toolchain: MEASURED_TOOLCHAIN, mutate: (draft, records) => {
+      Object.assign(draft.dependencyGraphs as Record<string, string>, graphs);
+      for (const { bindings } of records) {
+        for (const graph of Object.keys(bindings.graphs)) bindings.graphs[graph] = graphs[graph] ?? bindings.graphs[graph] ?? "";
+      }
+    } });
+    const world: World = { releaseSet: set.directory, manifest, archives: set.archives.map(({ name, filename }) => ({ name, filename })) };
+
+    const admission = runPublishJob(world, { hook: { consume: "retain-receipts", receipts: consumeLocks } });
+    expectAdmitted(admission, world, "the real admission step with retained receipts");
+    // The roots the real admission step gave strict consume, and where it left the receipts: the audit step's own argument.
+    expectPolicyForwarded(admission);
+    expect(admission.hook.find((entry) => entry.phase === "consume")?.outputDirectory).toBe(join(checkout.root, AUDIT_COMMAND.split(" --receipts ")[1] ?? ""));
+
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "dacs-gated-audit-chain-")));
+    scratch.push(root);
+    cpSync(join(checkout.root, "package-artifacts"), join(root, "package-artifacts"), { recursive: true });
+    mkdirSync(join(root, "scripts"));
+    mkdirSync(join(root, "docs"));
+    symlinkSync(join(repoRoot, "scripts/release-dependency-audit.mjs"), join(root, "scripts/release-dependency-audit.mjs"));
+    writeFileSync(join(root, "scripts/release-advisory-assessments.json"), JSON.stringify({ schema: "dacs-release-advisory-assessments/v1", assessments: [] }));
+    writeFileSync(join(root, "docs/release-advisory-assessments.md"), "# Release advisory assessments\n");
+    const npm = recordingNpm(root, { default: reportReply(auditReport([])) });
+    const audits = () => npm.calls().filter(({ args }) => args[0] === "audit").length;
+    const step = required(publishSteps.find((candidate) => candidate.name === AUDIT_STEP), "audit step");
+    const dispatch = dispatchOf(manifest.text, manifest.sha256);
+    const runStep = (extra: Record<string, string> = {}) => runBash(["-e", "-c", workflowStepScript(AUDIT_STEP, gatedPath)],
+      { cwd: root, env: { ...stepEnvironment(step, dispatch.inputs, dispatch.vars), PATH: npm.PATH, TMPDIR: tmpdir(), ...extra } });
+
+    // Receipts left anywhere but the audit step's path are not found: it refuses before any npm command.
+    const receipts = join(root, "package-artifacts/release-set/consumer-receipts");
+    renameSync(receipts, `${receipts}-elsewhere`);
+    const misplaced = runStep();
+    expect(misplaced.status).not.toBe(0);
+    expect(misplaced.stderr).toMatch(/^dependency audit refused: graph_receipt_unreadable/m);
+    expect(audits()).toBe(0);
+    renameSync(`${receipts}-elsewhere`, receipts);
+
+    // A manifest and a consumed-graph admission that resolve late: nothing is admitted or audited before the manifest resolves.
+    const plan = join(root, "audit-hook-plan.json"), log = join(root, "audit-hook.log");
+    writeFileSync(plan, JSON.stringify({ manifest: { delay: 400 }, graphs: "real", log, npmLog: join(root, "npm-calls.jsonl") }));
+    writeFileSync(log, "");
+    const delayed = runStep({ NODE_OPTIONS: `--import ${join(repoRoot, "test/scripts/helpers/audit-admission-hook-register.mjs")}`, DACS_AUDIT_HOOK_PLAN: plan });
+    expect(delayed.status, delayed.stderr).toBe(0);
+    const events = readFileSync(log, "utf8").split("\n").filter((line) => line !== "").map((line): { phase: string; event: string; npmCalls: number } => JSON.parse(line));
+    expect(events.map(({ phase, event, npmCalls }) => `${phase} ${event} after ${npmCalls} npm calls`))
+      .toEqual(["manifest start after 0 npm calls", "manifest resolved after 0 npm calls", "graphs start after 0 npm calls", "graphs resolved after 0 npm calls"]);
+    expect(audits()).toBe(7);
+
+    const passed = runStep();
+    expect(passed.status, passed.stderr).toBe(0);
+    expect(passed.stdout).toBe("dependency audit passed: 7 graphs\n");
+    expect(audits()).toBe(14);
+  }, RUN_TIMEOUT_MS);
 });
 
 // The strict dependency audit in the publish job. Its parsed step runs the real command in a checkout whose release set
