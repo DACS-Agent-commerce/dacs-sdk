@@ -633,7 +633,7 @@ const MEMBER_TABLE = {
       'nativeIntentsSupersededBy', 'nativePaymentClaimed', 'nativePaymentFailed', 'nativePaymentRefused', 'nativePaymentSuperseded', 'nativePaymentTermsCancelled',
       'planFlightsRunning', 'planRequest', 'planRunning', 'prepareTerms', 'readIssuedPaymentForHandoff', 'readNativePaymentLane', 'recheck', 'recheckCommitment', 'runningPlan', 'sessionRenewal',
       'sessionRenewalAccept', 'signRequest', 'submitAgreement', 'withNativePaymentLane'],
-    value: ['actionsAdmitted', 'available', 'chainReadback', 'nativePaymentReadbackAvailable'],
+    value: ['actionsAdmitted', 'agreementContextCapabilityAvailable', 'agreementContextConfigured', 'available', 'chainReadback', 'nativePaymentReadbackAvailable'],
   },
   service: {
     passive: ['nativePaymentLaneRead', 'planRunning', 'portalEvidence', 'portalOperation', 'status', 'verifyDeal', 'verifyDealPassive'],

@@ -131,6 +131,35 @@ test('a binding made through the consumer\'s own @kynesyslabs/dacs/wire import i
   run(process.execPath, ['identity.mjs'], app);
 });
 
+test("the packed client root exports createAgreementContextResolver and its value is accepted as the protocol's Agreement context", t => {
+  const { app, run } = installPackedPair(t);
+  writeFileSync(join(app, 'agreement-context.mjs'), `
+    import assert from 'node:assert/strict';
+    import { DatabaseSync } from 'node:sqlite';
+    import { bindTp1Profile, TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/wire';
+    import { createAgreementContextResolver, createCoordinateStore, createProtocolPurchases, createPurchaseService, createSqlitePurchaseStore, PURCHASE_STATE_SCHEMA } from '@kynesyslabs/dacs-client';
+    const local = { endpoint: 'https://rpc.example.invalid/', transportAuthority: 'vector-authority', connectionId: 'vector-conn-1' };
+    const binding = await bindTp1Profile({ record: TP1_APPROVED_IDENTITY_RECORD, local, readAuthority: async scope => ({ local: { ...scope.local },
+      chainIdentity: TP1_APPROVED_IDENTITY_RECORD.chainIdentity, provenance: 'TEST-authority', sessionId: scope.sessionId, participants: [] }) });
+    const admission = { binding, currentLocal: () => ({ ...local }) };
+    const agreementContext = createAgreementContextResolver({ authority: 'operator:testnet-seller-route' });
+    assert.deepEqual(Object.keys(agreementContext).sort(), ['authority', 'resolve']);
+    assert.ok(Object.isFrozen(agreementContext));
+    const store = createSqlitePurchaseStore(), chain = { getTransactionFees: async () => 1n }, feeCeilingOs = '50000000000';
+    const protocol = createProtocolPurchases({ store, chain, feeCeilingOs, admission, dacsProtocol: { agreementContext } });
+    assert.equal(protocol.agreementContextConfigured, true);
+    assert.equal(createProtocolPurchases({ store, chain, feeCeilingOs, admission }).agreementContextConfigured, false);
+    const db = new DatabaseSync(':memory:');
+    try {
+      db.exec(PURCHASE_STATE_SCHEMA);
+      const service = createPurchaseService({ db, coordinates: createCoordinateStore({ db }), config: {}, ops: { get: () => null }, accounts: {}, verifier: {}, chain, challenges: {}, store,
+        purposes: { APPROVE_PURCHASE: 'purchase-approval' }, feeCeilingOs, admission, protocol });
+      assert.equal(service.actionsAdmitted, true, 'the service takes that protocol');
+    } finally { db.close(); }
+  `);
+  run(process.execPath, ['agreement-context.mjs'], app);
+});
+
 test('the installed ./node-wallet entry exports the keyless purchase source, and its result passes the Agreement transport check', t => {
   const { app, run } = installPackedPair(t);
   writeFileSync(join(app, 'keyless-source.mjs'), `

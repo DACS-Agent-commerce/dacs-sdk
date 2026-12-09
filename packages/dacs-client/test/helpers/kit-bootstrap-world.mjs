@@ -38,9 +38,9 @@ const SESSION_KEY_TAG = 99;
  * Starts the kit host and returns the world: `purchase(jobId)` seeds a prepared purchase, `sent(path)` the requests the client sent on
  * that path, `answers` the challenge answers it received (`{ text, header }`), `signs` the session key's signatures, and `clock.time` the client clock.
  * `intercept(path, init, forward)`, when set, answers a request instead of the host (`forward()` sends it on).
- * `demDeliveryContext`, when given, is the DEM delivery context capability every service is built with, and `stopped` the host stop check.
+ * `demDeliveryContext` or `agreementContext`, when given, is the Agreement context capability every service is built with, and `stopped` the host stop check.
  */
-export async function bootstrapWorld(t, { ready = true, delegationLifetimeMs = DELEGATION_LIFETIME_MS, demDeliveryContext = null, startHost, stopped } = {}) {
+export async function bootstrapWorld(t, { ready = true, delegationLifetimeMs = DELEGATION_LIFETIME_MS, demDeliveryContext = null, agreementContext = null, startHost, stopped } = {}) {
   setPurchaseAdmission('testnet-tp1');
   t.after(() => setPurchaseAdmission('held'));
   const f = await contextHostFixture(t, { startHost });
@@ -72,27 +72,28 @@ export async function bootstrapWorld(t, { ready = true, delegationLifetimeMs = D
     connections.push(db);
     const ops = createOperationStore({ db, handoffSecret: 'TEST-wire-bootstrap-'.repeat(3), now: () => world.clock.time });
     const service = withSeller(fetchImpl, () => createProtocolPurchases({ db, ops, admission, now: () => world.clock.time, store: createSqlitePurchaseStore(),
-      coordinates: { unresolvedForSender: () => [] }, buyerAccess: { assertWallet() {} }, dacsProtocol: { sellerTransport: transport, sellerEndpoint: () => FIXTURE_ENDPOINT, sellerRequestTimeoutMs: SELLER_DEADLINE_MS, demDeliveryContext },
+      coordinates: { unresolvedForSender: () => [] }, buyerAccess: { assertWallet() {} }, dacsProtocol: { sellerTransport: transport, sellerEndpoint: () => FIXTURE_ENDPOINT, sellerRequestTimeoutMs: SELLER_DEADLINE_MS, demDeliveryContext, agreementContext },
       feeCeilingOs: '50000000000', chain: { getTransactionFees: async () => 1n }, ...(stopped ? { stopped } : {}) }));
     return { db, ops, service };
   };
-  let current = open();
+  // Registered before the first service opens, so a construction that throws leaves nothing behind.
   t.after(() => {
     for (const db of connections) try { db.close(); } catch { /* already closed by a restart */ }
     rmSync(dir, { recursive: true, force: true });
   });
+  let current = open();
   current.db.prepare('INSERT INTO accounts (id,auth_issuer,auth_subject,created_at) VALUES (?,?,?,?)').run('TEST-buyer', 'TEST', 'TEST-buyer', new Date(NOW).toISOString());
 
   /**
    * Seeds a prepared purchase for `jobId` (with `declared: false`, one whose terms name no seller transport; with `agreementContext`,
-   * one whose terms bind that Agreement context source).
+   * one whose terms bind that Agreement context source; `windowMs` is its approval window from the kit's NOW).
    */
-  world.purchase = (jobId = JOB, { declared = true, agreementContext = null } = {}) => {
+  world.purchase = (jobId = JOB, { declared = true, agreementContext = null, windowMs = PURCHASE_WINDOW_MS } = {}) => {
     const terms = { buyer: { wallet: buyer.address }, seller: { claim: seller.claim, payee: support.payee }, listing: { ...host.listingPin }, price: { ...support.price }, rail: 'demos-native:DEM',
       protocol: { jobId, profile: 'dacs-chatgpt-plugin/sr2-wallet-agreement/v1', sellerAgent: FIXTURE_ENDPOINT, wireProfile: binding.profile, ...(declared ? { sellerTransport: transport.declaration } : {}),
         ...(agreementContext ? { agreementContext } : {}) } };
     const { operation } = current.ops.createIdempotent({ accountId: 'TEST-buyer', kind: 'purchase', idempotencyKey: `TEST-${jobId}`, request: {}, status: 'agreement_pending', terms, termsHash: contentHash(terms),
-      state: { protocol: { stage: 'identity', listing: f.config.listing, attempts: [] } }, expiresAt: new Date(NOW + PURCHASE_WINDOW_MS).toISOString() });
+      state: { protocol: { stage: 'identity', listing: f.config.listing, attempts: [] } }, expiresAt: new Date(NOW + windowMs).toISOString() });
     return { id: operation.id, get: () => current.ops.get('TEST-buyer', operation.id) };
   };
   world.service = () => current.service;
