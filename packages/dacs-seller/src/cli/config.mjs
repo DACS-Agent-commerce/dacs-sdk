@@ -17,7 +17,8 @@ export const SELLER_KEY_FILE = 'seller-key.json';
 export const SELLER_CONFIG_FILE = 'seller.json';
 export const SELLER_APPROVAL_LEDGER_FILE = 'seller-approvals.jsonl';
 const CONFIG_READ_FLAGS = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
-const NULL_IS_A_CHOICE_FIELD = 'directoryOrigin';
+// The fields whose null is a real choice: no Directory hint, and the seller policy default for approval.
+const NULL_IS_A_CHOICE_FIELDS = new Set(['directoryOrigin', 'sellerApproval']);
 const SERVICE_TEXT_MAX_BYTES = 16_384;
 const MAX_TAGS = 16, MAX_TAG_LENGTH = 32, MAX_SHORT_TEXT = 200, MAX_DESCRIPTION = 2000;
 const MAX_PRICE_SIGNIFICANT_DIGITS = 15, MAX_PORT = 65535;
@@ -261,18 +262,27 @@ export function sellerReceiptFeeCeilings(config) {
 function unsetFields(value, prefix) {
   return Object.entries(value).flatMap(([key, child]) => {
     const field = pathOf(prefix, key);
-    if (child === null) return field === NULL_IS_A_CHOICE_FIELD ? [] : [field];
+    if (child === null) return NULL_IS_A_CHOICE_FIELDS.has(field) ? [] : [field];
     return typeof child === 'object' && !Array.isArray(child) ? unsetFields(child, field) : [];
   });
 }
 
 /**
  * Checks that a parsed config has every operator field set. Throws seller_config_incomplete whose `field` lists
- * each unset path, comma-separated. A null `directoryOrigin` is the choice to skip the Directory hint, not an unset field.
+ * each unset path, comma-separated. A null `directoryOrigin` is the choice to skip the Directory hint, and a null
+ * `sellerApproval` the choice of the seller policy defaults; neither is an unset field.
  */
 export function assertSellerConfigComplete(config) {
   const unset = unsetFields(config, '');
   if (unset.length > 0) fail(unset.join(','), undefined, 'seller_config_incomplete');
+}
+
+/**
+ * The approval setting of a parsed config: for a null `sellerApproval` the frozen seller policy defaults
+ * (sellerApprovalSettings(undefined)), otherwise the parser's validated setting unchanged.
+ */
+export function sellerApprovalFromConfig(config) {
+  return config.sellerApproval === null ? sellerApprovalSettings(undefined) : config.sellerApproval;
 }
 
 /** Returns canonical-comparable Listing terms from a complete config and seller claim; throws on an invalid price. */

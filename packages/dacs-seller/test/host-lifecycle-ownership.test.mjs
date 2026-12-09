@@ -1674,8 +1674,8 @@ test('during drain a committed continuation completes, a new purchase is refused
   const retained = await h.admittedProposal(retainedJob);
   const ledger = join(h.f.dataDirectory, 'TEST-manual-ledger');
   let asked = 0;
-  const manual = createExactOperatorApproval({ maxTotalOs: '10000000000', evidencePath: ledger, now: () => T0, signal: lease.manualApprovalSignal,
-    authorize: () => { asked += 1; return new Promise(() => {}); } });
+  const manual = createExactOperatorApproval({ maxTotalOs: '10000000000', evidencePath: ledger, now: () => T0, sellerApproval: { mode: 'manual' },
+    signal: lease.manualApprovalSignal, authorize: () => { asked += 1; return new Promise(() => {}); } });
   t.after(() => manual.stop());
   const ask = failureOf(manual(requestFor()));
   await until(() => asked === 1);

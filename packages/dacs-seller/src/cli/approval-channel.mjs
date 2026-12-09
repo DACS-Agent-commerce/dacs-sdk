@@ -10,12 +10,9 @@ import { operatorClosingError } from '../devnet-demo/operator-approval.mjs';
 import { OperationError } from '../operations.mjs';
 import { createPrivateDirectory } from '../private-directory.mjs';
 import { sellerDiagnostic } from '../seller-diagnostics.mjs';
-import { APPROVAL_ASK_MAX_LIFETIME_MS, APPROVAL_POLL_INTERVAL_MS, approvalIdOfName, approvalPaths, askSummary, jobIdOfAbortName, parseAbort, parseDecision } from './approval-files.mjs';
+import { APPROVAL_ASK_MAX_LIFETIME_MS, APPROVAL_POLL_INTERVAL_MS, SYSTEM_CLOCK, UNREF_TIMER, approvalIdOfName, approvalPaths, askSummary, jobIdOfAbortName, parseAbort,
+  parseDecision } from './approval-files.mjs';
 import { APPROVAL_SUMMARY_MAX_BYTES, readBoundedDirectory, readBoundedFile } from './report-limits.mjs';
-
-const SYSTEM_CLOCK = Object.freeze({ wall: () => Date.now(), monotonic: () => performance.now() });
-// An unref'd interval, so a start that fails never stays alive for it.
-const UNREF_TIMER = Object.freeze({ every(ms, run) { const handle = setInterval(run, ms); handle.unref(); return () => clearInterval(handle); } });
 
 const report = (code) => { process.stderr.write(`seller-approvals: ${JSON.stringify(sellerDiagnostic(code))}\n`); };
 const fileOf = (directory, approvalId) => join(directory, `${approvalId}.json`);

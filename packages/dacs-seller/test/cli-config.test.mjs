@@ -262,11 +262,14 @@ test('init\'s output parses, and every use refuses it with seller_config_incompl
   const dataDirectory = join(root, 'seller');
   await runInit({ dataDirectory, identity: identityDouble(), stdout: { write() {} } });
   const initial = parseSellerConfig(readFileSync(join(dataDirectory, 'seller.json')));
-  const unset = ['rpcUrl', 'publicOrigin', 'listener', 'listing', 'service', 'sellerApproval'];
+  // init's null sellerApproval is the seller policy default, a complete choice like a null directoryOrigin.
+  const unset = ['rpcUrl', 'publicOrigin', 'listener', 'listing', 'service'];
+  assert.equal(initial.sellerApproval, null);
   assert.throws(() => assertSellerConfigComplete(initial), fieldError(unset.join(','), 'seller_config_incomplete'));
   const complete = parseSellerConfig(bytes(config()));
   assert.equal(complete.directoryOrigin, null);
   assert.doesNotThrow(() => assertSellerConfigComplete(complete));
+  assert.doesNotThrow(() => assertSellerConfigComplete(parseSellerConfig(bytes({ ...config(), sellerApproval: null }))));
   assert.throws(() => assertSellerConfigComplete(parseSellerConfig(bytes(set(config(), 'listing.title', null)))), fieldError('listing.title', 'seller_config_incomplete'));
 });
 
