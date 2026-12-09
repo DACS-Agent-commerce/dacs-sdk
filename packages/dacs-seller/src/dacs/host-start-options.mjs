@@ -30,8 +30,9 @@ const hookNames = (productionPort) => (productionPort ? PRODUCTION_SESSION_CAPAB
 
 /**
  * Admits startSellerHost's own options before any file is touched, and returns `{ dataDirectory, buildCapabilities, signal,
- * abortDeadlineMs, beforeListen, delegatedSessions }`, `signal` and `abortDeadlineMs` undefined when absent and not checked here
- * (watchStartupAbort checks them), `delegatedSessions` likewise (the host's key copy checks it), and `beforeListen` undefined when absent.
+ * abortDeadlineMs, beforeListen }`, `signal` and `abortDeadlineMs` undefined when absent and not checked here (watchStartupAbort
+ * checks them), and `beforeListen` undefined when absent. It admits the name `delegatedSessions` but never reads or returns its value:
+ * that holds the seller's key, and startSellerHost takes it from its own options.
  * Throws OperationError `runtime_unsupported` on a Node version the seller does not support; then a TypeError with code
  * `host_capability_factory_required` when `options` is not an object holding only `dataDirectory`, a `buildCapabilities`
  * function and the optional `signal`, `abortDeadlineMs`, `beforeListen` function and `delegatedSessions` (a capability passed beside them, as the
@@ -45,10 +46,10 @@ export function admitStartOptions(options) {
   if (extra.length) throw factoryRequired(`the capabilities come from buildCapabilities, not beside it: ${extra.join(', ')}`);
   if (typeof options.buildCapabilities !== 'function') throw factoryRequired('buildCapabilities must be a function');
   if (options.beforeListen !== undefined && typeof options.beforeListen !== 'function') throw factoryRequired('beforeListen must be a function');
-  const { dataDirectory, buildCapabilities, signal, abortDeadlineMs, beforeListen, delegatedSessions } = options;
+  const { dataDirectory, buildCapabilities, signal, abortDeadlineMs, beforeListen } = options;
   if (typeof dataDirectory !== 'string' || !isAbsolute(dataDirectory)) throw new TypeError('dataDirectory must be an absolute path');
   if (!isPrivateDirectory(dataDirectory)) throw new TypeError('dataDirectory must be an existing private (mode 0700) directory owned by this user, given as its absolute real path');
-  return { dataDirectory, buildCapabilities, signal, abortDeadlineMs, beforeListen, delegatedSessions };
+  return { dataDirectory, buildCapabilities, signal, abortDeadlineMs, beforeListen };
 }
 
 /**
