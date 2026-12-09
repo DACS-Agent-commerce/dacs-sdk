@@ -31,6 +31,11 @@ export function createHostStop(stopped) {
   } });
 }
 
+/** Returns true when the gate refuses (its check answers true, throws or answers a non-boolean) and false when writes may go on. */
+export function stopRefuses(gate) {
+  try { gate.assert(); return false; } catch { return true; }
+}
+
 /** Records the stop check a factory built `object` with, so a service can compare it with its protocol's. Returns `object`. */
 export function bindHostStop(object, stopped) {
   sourcesByObject.set(object, stopped);

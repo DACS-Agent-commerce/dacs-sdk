@@ -1,0 +1,18 @@
+// The buyer host's enrollment source: the verified enrollment reader over the buyer host's own node connection label.
+import { OperationError } from '../client-errors.mjs';
+import { BUYER_HOST_TRANSPORT_AUTHORITY } from './buyer-host-inputs.mjs';
+import { openVerifiedEnrollmentReader } from './verified-enrollment-reader.mjs';
+
+/**
+ * openBuyerEnrollment({endpoint, transportAuthority, claim, listingPin, trustedNode}) resolves the verified enrollment reader's frozen
+ * {entriesFor(participantClaim, {sessionId, signal}), close()} for the seller `claim` and its full Listing pin, read from the node at the
+ * https `endpoint` and checked against the operator's `trustedNode` pin. The caller closes it. It rejects OperationError(transport_mismatch)
+ * for an endpoint that is not https or a label other than BUYER_HOST_TRANSPORT_AUTHORITY, and otherwise with the reader's own refusals
+ * (enrollment_invalid for a missing or malformed pin, claim or Listing pin, enrollment_unverified for a pin of another chain), all before any read.
+ */
+export async function openBuyerEnrollment({ endpoint, transportAuthority, claim, listingPin, trustedNode } = {}) {
+  if (typeof endpoint !== 'string' || !endpoint.startsWith('https://') || transportAuthority !== BUYER_HOST_TRANSPORT_AUTHORITY) {
+    throw new OperationError('transport_mismatch', 'the buyer enrollment reads an https node with the buyer host label');
+  }
+  return openVerifiedEnrollmentReader({ endpoint, transportAuthority, claim, listingPin, trustedNode });
+}
