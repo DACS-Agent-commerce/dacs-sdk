@@ -543,4 +543,16 @@ describe("the checked-path gate", () => {
     const outcomes = PROBES.filter(probe => probe.outcome === true);
     expect(outcomes.map(probe => probe.assertion)).toEqual(["assert.equal(sent.error, undefined, 'the unchanged control is sent');"]);
   });
+
+  it("has no probe for a seller declaration that asserts a status before its signature count", () => {
+    expect(PROBES.map(probe => `${probe.key} ${probe.file.split("/").pop()}`)).toEqual([
+      "client-node:signature-refusal native-effect-paths.test.mjs",
+      "client-node:broadcast-refusal native-effect-paths.test.mjs",
+      "client-node:broadcast-refusal native-effect-paths.test.mjs",
+      "client-node:broadcast-refusal native-effect-paths.test.mjs",
+      "seller-node:signature-refusal seller-effect-paths.test.mjs",
+      "seller-node:broadcast-refusal seller-payment-evidence-authority.test.mjs",
+    ]);
+    expect(PROBES.some(probe => probe.file.endsWith("seller-payment-evidence-host.test.mjs"))).toBe(false);
+  });
 });
