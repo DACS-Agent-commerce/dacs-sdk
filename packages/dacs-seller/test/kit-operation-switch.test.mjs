@@ -21,15 +21,27 @@ const CLIENT_METHODS = ['propose', 'agreementState', 'commit', 'commitOnSignatur
 const CAPABILITY_AND_COMMAND_GUARD_ENTRIES = ['agreementContextProvider.resolveBuyer', 'agreementContextProvider.recoverBuyer', 'agreementContextProvider.resolveSeller',
   ...CLIENT_METHODS.map((method) => `sellerAgentClient.${method}`), 'createDemDeliveryContext', 'createNativeDemDeliveryCapability', 'createDevnetDemoDeliveryCapability',
   'runListingPublish'];
+const PAYMENT_EFFECTS = ['approveAhead', 'signCreate', 'approveSendAhead', 'broadcast'];
+const PAYMENT_OWNERS = ['paymentEvidence', 'paymentEvidenceAdapter'];
+// The payment-evidence pass's and the wallet adapter's effect members and the issued wallet's own approveAhead, pinned the same way.
+const PAYMENT_GUARD_ENTRIES = [...PAYMENT_OWNERS.flatMap((owner) => PAYMENT_EFFECTS.map((member) => `${owner}.${member}`)), 'approveAhead'];
 // The entries the off-state probe cannot reach, in order: the capability-only and token entries, then the Vet provider's, the kit
 // client's and the wallet adapter's, then the Vet resume, the withheld-reopen members and the issued wallet's own approveAhead.
 const SEPARATELY_PROBED = ['complete', 'terminalSession', 'sellerWalletSession.finalize', 'createDemDeliveryContext', 'createNativeDemDeliveryCapability',
   'createDevnetDemoDeliveryCapability', 'agreementContextProvider.resolveBuyer', 'agreementContextProvider.recoverBuyer', 'agreementContextProvider.resolveSeller',
   ...CLIENT_METHODS.map((method) => `sellerAgentClient.${method}`),
-  ...['approveAhead', 'signCreate', 'approveSendAhead', 'broadcast'].map((member) => `paymentEvidenceAdapter.${member}`),
+  ...PAYMENT_EFFECTS.map((member) => `paymentEvidenceAdapter.${member}`),
   'agreementContextProvider.resumeWithheldVet', 'withheldReopen.register', 'withheldReopen.registerListingSignedHeld', 'withheldReopen.reopen', 'approveAhead'];
+const PAYMENT_GROUPS = ['payment-pass', 'payment-adapter'];
 const GROUPS = ['host', 'admission', 'state', 'journal', 'evidence', 'agreement', 'boundary', 'anchor', 'wallet', 'key', 'context-provider', 'agent-client', 'authority',
-  'listing-publish'];
+  'listing-publish', ...PAYMENT_GROUPS];
+// The payment answers: an approval taken ahead is a hold on the exact request the ledger recorded, which is the fixture's own request, and
+// the approval of a send also names the signed CREATE's bytes; a signature is that recorded CREATE at the account's next nonce; a send is
+// accepted and applied on the node under the signed hash.
+const APPROVAL_HOLD = { answers: ['approval'], hold: true, text: true, names: true };
+const PAYMENT_ADMITTED = { approveAhead: { outcome: APPROVAL_HOLD, signs: 0, sends: 0 },
+  signCreate: { outcome: { answers: ['nonce', 'signedTransaction', 'txHash'], sameHash: true, nonce: 1, recordedCreate: true }, signs: 1, sends: 0 },
+  approveSendAhead: { outcome: { ...APPROVAL_HOLD, createBytes: true }, signs: 0, sends: 0 }, broadcast: { outcome: { status: 'accepted', sameHash: true, applied: true }, signs: 0, sends: 1 } };
 // Every group's children start with the client admitted, so a world that crosses the client's purchase gate (the evidence and
 // wallet worlds compose the node wallet) is never measured under the client's hold, and a new world cannot be left out.
 const ADMITTED_CLIENT = 'testnet-tp1:true';
@@ -77,7 +89,12 @@ const ADMITTED = {
   createNativeDemDeliveryCapability: { outcome: { labelled: true }, signs: 0, sends: 0 },
   createDevnetDemoDeliveryCapability: { outcome: { labelled: true, submits: true }, signs: 0, sends: 0 },
   runListingPublish: { outcome: { reported: true, origin: 'adopted', listingVersion: 1 }, signs: 0, sends: 1 },
+  ...Object.fromEntries(PAYMENT_OWNERS.flatMap((owner) => PAYMENT_EFFECTS.map((member) => [`${owner}.${member}`, PAYMENT_ADMITTED[member]]))),
+  approveAhead: PAYMENT_ADMITTED.approveAhead,
 };
+// The approval asks of each payment call: each approval taken ahead of a CREATE asks once (the send's reopens the CREATE's), and
+// a call the guard refuses asks nothing.
+const paymentAsks = (entries, admitted) => Object.fromEntries(entries.map((entry) => [entry, admitted && entry.endsWith('approveAhead') ? 1 : 0]));
 // A structured copy of the approved binding, which bindTp1Profile never made: the boundary and the key's read-only role refuse it,
 // and a token-bearing constructor refuses it as another binding than the token's.
 const COPIED_BINDING = { boundary: { name: 'WireError', code: 'tp1_binding_required' }, key: { name: 'SellerKeyError', code: 'seller_key_role_refused' },
@@ -88,7 +105,7 @@ const groupChild = (group, guard, clientAdmission = true) => runProbe('admittedG
 test('with the guard on, each seller inventory path proceeds under the approved binding', () => {
   const inventory = Object.values(GUARD_SITES).flat();
   assert.deepEqual(Object.keys(ADMITTED_GROUPS), GROUPS);
-  const owned = GROUPS.flatMap((group) => ADMITTED_GROUPS[group].entries), pinned = [...BASE_GUARD_ENTRIES, ...CAPABILITY_AND_COMMAND_GUARD_ENTRIES];
+  const owned = GROUPS.flatMap((group) => ADMITTED_GROUPS[group].entries), pinned = [...BASE_GUARD_ENTRIES, ...CAPABILITY_AND_COMMAND_GUARD_ENTRIES, ...PAYMENT_GUARD_ENTRIES];
   for (const entry of pinned) {
     assert.ok(inventory.includes(entry), `${entry} is a guarded entry`);
     assert.equal(owned.filter((name) => name === entry).length, 1, `${entry} has exactly one world`);
@@ -112,6 +129,15 @@ test('with the guard on, each seller inventory path proceeds under the approved 
     }
     if (Object.hasOwn(COPIED_BINDING, group)) {
       assert.deepEqual(admitted.controls.copiedBinding, { refusal: COPIED_BINDING[group], outcome: null, signs: 0, sends: 0 }, `${group}: a copied binding refuses`);
+    }
+    if (PAYMENT_GROUPS.includes(group)) {
+      assert.deepEqual([admitted.controls.asked, held.controls.asked], [paymentAsks(entries, true), paymentAsks(entries, false)],
+        `${group}: each approval taken ahead asks once, and the guard refuses before any ask`);
+    }
+    if (group === 'payment-pass') {
+      // Asked ahead again for an input whose CREATE it already signed, the pass answers those stored bytes instead of a new approval.
+      assert.deepEqual(admitted.controls.storedBytes, { refusal: null, outcome: { sameBytes: true, nonce: 1 }, signs: 0, sends: 0 },
+        'payment-pass: approveAhead on a signed input answers its stored CREATE');
     }
   }
 
