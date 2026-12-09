@@ -253,10 +253,10 @@ export function createDelegatedCommand({ handle, hostLease, sessions, sessionSto
     if (row.state !== 'prepared') return row.state === 'pending' ? dispatchStored(ctx, row, gate.scope) : replayCompleted(ctx.agent, row, live);
     if (agreementHash === null) refuse('peer_unknown_job', 404);
     // The handle repeats the live, generation, lease and expiry checks in the same synchronous turn as its signature.
-    const live = liveSession(jobId, gate.generation);
+    const liveNow = liveSession(jobId, gate.generation);
     if (row.expiresAt <= now()) refuse('peer_expired', 408);
     const request = internalRequest(row, gate.scope, agreementHash, ctx.wire.binding.profile);
-    const signed = await endpointProof.signEnvelope({ request, delegation, session: live, retry: stored !== null });
+    const signed = await endpointProof.signEnvelope({ request, delegation, session: liveNow, retry: stored !== null });
     const envelope = canonicalize(signed.envelope);
     const pending = inStore((tx) => { tx.assertLease(hostLease); return updateCommand(tx, row, PENDING_SQL, [envelope]); });
     return dispatchStored(ctx, pending, gate.scope);
