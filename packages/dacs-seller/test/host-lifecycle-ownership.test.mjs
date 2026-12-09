@@ -222,16 +222,71 @@ test('a failure at each startup stage closes everything opened before it in reve
   }
 });
 
-/** The process's active handles of the kinds a host leaves behind when it does not clean up: servers, sockets and timers. */
-const hostHandles = () => process.getActiveResourcesInfo().filter((kind) => ['TCPServerWrap', 'TCPSocketWrap', 'Timeout'].includes(kind)).sort();
+/** The kinds of active handle a host leaves behind when it does not clean up: servers, sockets and timers. */
+const HOST_HANDLE_KINDS = ['TCPServerWrap', 'TCPSocketWrap', 'Timeout'];
+/** Counts the process's active handles of each of those kinds. */
+const hostHandles = () => {
+  const counts = Object.fromEntries(HOST_HANDLE_KINDS.map((kind) => [kind, 0]));
+  for (const kind of process.getActiveResourcesInfo()) if (kind in counts) counts[kind]++;
+  return counts;
+};
+
+/** Asserts that `after` holds no more handles of any kind than `before`. A handle that ended in between, such as a timer of an earlier test, is not a leak. */
+function assertNoHandleLeft(before, after, message) {
+  const leaked = Object.fromEntries(HOST_HANDLE_KINDS.map((kind) => [kind, after[kind] - before[kind]]).filter(([, extra]) => extra > 0));
+  assert.deepEqual(leaked, {}, `${message} (handles above the count before, by kind: ${JSON.stringify(leaked)})`);
+}
+
+const UNRELATED_TIMER_MS = 60_000;
+/** Starts a timer no host owns and returns a function that ends it, as a timer of an earlier test ends while a later one runs. */
+function startUnrelatedTimer(t) {
+  const timer = setTimeout(() => {}, UNRELATED_TIMER_MS);
+  t.after(() => clearTimeout(timer));
+  return () => clearTimeout(timer);
+}
+
+const leakedHandleOpeners = {
+  TCPServerWrap: async (t) => {
+    const server = createServer();
+    t.after(() => server.close());
+    server.listen({ host: '127.0.0.1', port: 0 });
+    await once(server, 'listening');
+  },
+  TCPSocketWrap: async (t) => {
+    const server = createServer();
+    server.listen({ host: '127.0.0.1', port: 0 });
+    await once(server, 'listening');
+    const socket = connect({ host: '127.0.0.1', port: server.address().port });
+    t.after(() => { socket.destroy(); server.close(); });
+    await once(socket, 'connect');
+  },
+  Timeout: async (t) => { startUnrelatedTimer(t); },
+};
+for (const [kind, open] of Object.entries(leakedHandleOpeners)) {
+  test(`a ${kind} left open fails the host handle check`, async (t) => {
+    const before = hostHandles();
+    await open(t);
+    assert.throws(() => assertNoHandleLeft(before, hostHandles(), 'a stage left a handle'), (error) => error.message.includes(kind));
+  });
+}
+
+test('a leaked server is not hidden by a timer that ended', async (t) => {
+  const endTimer = startUnrelatedTimer(t), before = hostHandles();
+  await leakedHandleOpeners.TCPServerWrap(t);
+  endTimer();
+  assert.throws(() => assertNoHandleLeft(before, hostHandles(), 'a stage left a handle'), (error) => error.message.includes('TCPServerWrap'));
+});
+
+test('a timer that ended is not a left-over handle', (t) => {
+  const endTimer = startUnrelatedTimer(t), before = hostHandles();
+  endTimer();
+  assertNoHandleLeft(before, hostHandles(), 'nothing was left');
+});
 
 /** The handles of those kinds active now beyond the `before` snapshot, each kind counted: what a host left behind, not what else in the process closed meanwhile. */
 function handlesSince(before) {
-  const unmatched = [...before], extra = [];
-  for (const kind of hostHandles()) {
-    const at = unmatched.indexOf(kind);
-    if (at < 0) extra.push(kind); else unmatched.splice(at, 1);
-  }
+  const now = hostHandles(), extra = [];
+  for (const kind of HOST_HANDLE_KINDS) for (let count = before[kind]; count < now[kind]; count++) extra.push(kind);
   return extra;
 }
 
@@ -2180,8 +2235,11 @@ test('each inbound state a startup abort can meet on a late listener ends or is 
 
 test('startSellerHost admits signal with abortDeadlineMs, and refuses either one alone or malformed with a TypeError before the lock', async (t) => {
   const f = await spiedHostFixture(t), options = f.optionsFor(), signal = new AbortController().signal, locksBefore = records.locks.length;
-  assert.deepEqual(admitStartOptions({ ...options, signal, abortDeadlineMs: 1000 }), { ...options, signal, abortDeadlineMs: 1000, beforeListen: undefined, delegatedSessions: undefined });
-  assert.deepEqual(admitStartOptions(options), { ...options, signal: undefined, abortDeadlineMs: undefined, beforeListen: undefined, delegatedSessions: undefined }, 'both are optional');
+  assert.deepEqual(admitStartOptions({ ...options, signal, abortDeadlineMs: 1000 }), { ...options, signal, abortDeadlineMs: 1000, beforeListen: undefined });
+  assert.deepEqual(admitStartOptions(options), { ...options, signal: undefined, abortDeadlineMs: undefined, beforeListen: undefined }, 'both are optional');
+  const keyOption = { encryptionKey: new Uint8Array(32).fill(7) };
+  const admittedWithKey = admitStartOptions({ ...options, delegatedSessions: keyOption });
+  assert.deepEqual([Object.hasOwn(admittedWithKey, 'delegatedSessions'), Object.values(admittedWithKey).includes(keyOption)], [false, false], 'the admission result never carries the key option');
   const deadlineInvalid = { name: 'TypeError', message: 'abortDeadlineMs must be a positive integer number of milliseconds' };
   const refusals = [
     ['a signal alone', { signal }, deadlineInvalid],

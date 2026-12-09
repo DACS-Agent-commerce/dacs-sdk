@@ -20,6 +20,7 @@ import { commandOf, commandRows, commandWorld, contextCommand, contextWorld, der
 import { custodyWorld, jobOf, privateDirectory, requestFor, withDatabase } from './helpers/delegated-custody-fixture.mjs';
 import { EXPORT_CLASSIFICATION, RETURNED_CLASSIFICATION } from './helpers/kit-guard-classification.mjs';
 import { NOW, buyer, seller } from './helpers/protocol-fixture.mjs';
+import { authorityReader } from './helpers/wire-authority-fixture.mjs';
 import { wireContinuationFixture, wireRouteFixture } from './helpers/wire-continuation-fixture.mjs';
 
 const { state: STATE, proposals: PROPOSALS, commitments: COMMITMENTS, payments: PAYMENTS, bundleRequest: BUNDLE_REQUEST,
@@ -169,6 +170,21 @@ test('a delegated request is signed only under the seller\'s own current endpoin
     t.mock.timers.tick(READ_TIMEOUT_MS);
     await assert.rejects(timedOut, (error) => error.code === UNAVAILABLE && error.cause?.name === 'TimeoutError');
     assert.deepEqual([w.reads.count, w.calls.length], [1, 0]);
+  });
+
+  await t.test('real wire: a request changed after the wire copied it is refused before the handle signs anything', async (t) => {
+    const w = await wireWorld(t);
+    const request = w.request(STATE), reader = authorityReader();
+    let armed = false;
+    Object.assign(w, await w.wireWith({ readAuthority: (scope) => {
+      if (armed && scope.sessionId === w.jobId) { armed = false; request.nonce = 'TVVUQVRFRF9OT05DRV8xNg'; }
+      return reader(scope);
+    } }));
+    const maker = w.proof();
+    armed = true;
+    await assert.rejects(createdSign(w, STATE, { maker, request }), { name: 'TypeError' });
+    assert.equal(request.nonce, 'TVVUQVRFRF9OT05DRV8xNg', 'the request was changed while the wire held it');
+    assert.deepEqual([w.calls.length, w.signatures], [0, 0]);
   });
 
   await t.test('construction refuses a missing input, a bad handle or lease and an unsupported Listing, before any read or signature', async (t) => {

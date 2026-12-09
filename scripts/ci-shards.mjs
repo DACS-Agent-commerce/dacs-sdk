@@ -32,7 +32,7 @@ import { listTests } from "./ci-test-names.mjs";
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
 
 export const NODE_LEGS = ["22", "24"];
-export const SHARDS = { seller: 4, client: 4, unit: 2, "kit-client": 1 };
+export const SHARDS = { seller: 5, client: 4, unit: 2, "kit-client": 1 };
 export const DEFAULT_WEIGHT = 30;
 // unit: most root Vitest files take well under a second, so a file with no weight counts as the mean of those that do.
 export const DEFAULT_WEIGHTS = { unit: 0.2 };
@@ -84,9 +84,21 @@ export const WEIGHTS = {
     "capacity-reconciliation.test.mjs": 17.3,
     "challenge-ledger.test.mjs": 6.5,
     "challenge-route-wire.test.mjs": 14.7,
+    "cli-approvals-command-host.test.mjs": 15.1,
+    "cli-approvals-command.test.mjs": 0.7,
+    "cli-approvals-host.test.mjs": 41.9,
+    "cli-approvals.test.mjs": 3.9,
+    "cli-backup-allowlist.test.mjs": 0.5,
+    "cli-backup.test.mjs": 63.9,
     "cli-config-producers.test.mjs": 1.1,
     "cli-config.test.mjs": 1.2,
+    "cli-directory-hint-publication.test.mjs": 10.5,
+    "cli-directory-hint.test.mjs": 0.7,
+    "cli-doctor-running.test.mjs": 1.1,
+    "cli-doctor.test.mjs": 35.5,
+    "cli-https-fixture-node.test.mjs": 6.9,
     "cli-init.test.mjs": 4.1,
+    "cli-listing-publish-operator-stop.test.mjs": 39,
     "cli-listing-publish-stages.test.mjs": 11.9,
     "cli-listing-publish.test.mjs": 4.9,
     "cli-main.test.mjs": 1.6,
@@ -97,6 +109,9 @@ export const WEIGHTS = {
     "cli-start-factory.test.mjs": 3.7,
     "cli-start-recovery.test.mjs": 80.6,
     "cli-start.test.mjs": 72.8,
+    "cli-status.test.mjs": 8,
+    "cli-templates.test.mjs": 3.1,
+    "cli-unit-restart.test.mjs": 9.5,
     "closed-job-capacity-rows.test.mjs": 2.9,
     "commit-after-deadline.test.mjs": 3.2,
     "commitment-receipt-budget.test.mjs": 3.8,
@@ -119,7 +134,9 @@ export const WEIGHTS = {
     "d5-limits-before-effects.test.mjs": 0.6,
     "d5-recovery.test.mjs": 0.6,
     "d5-vet-decisions.test.mjs": 0.9,
+    "delegated-commands.test.mjs": 11.3,
     "delegated-key-lifecycle.test.mjs": 19.7,
+    "delegated-session-routes.test.mjs": 5.9,
     "deliverable-restart-resend.test.mjs": 0.6,
     "deliverable-wallet-journal.test.mjs": 2,
     "delivery-capabilities.test.mjs": 1.4,
@@ -238,8 +255,11 @@ export const WEIGHTS = {
     "seller-commitment-resume.test.mjs": 240,
     "seller-composition.test.mjs": 2.2,
     "seller-create-pass.test.mjs": 2.8,
+    "seller-delegated-command.test.mjs": 60,
     "seller-delegated-context.test.mjs": 53.2,
     "seller-delegated-effects.test.mjs": 30,
+    "seller-delegated-keys.test.mjs": 1.9,
+    "seller-delegated-replay.test.mjs": 20,
     "seller-deliverable-pointer.test.mjs": 15.2,
     "seller-delivery-resume.test.mjs": 616.2,
     "seller-durable-signatures.test.mjs": 2.5,
@@ -250,6 +270,7 @@ export const WEIGHTS = {
     "seller-key-diagnostics.test.mjs": 1.6,
     "seller-key-revoked-binding.test.mjs": 0.9,
     "seller-key-roles.test.mjs": 0.6,
+    "seller-key-session-answer.test.mjs": 0.5,
     "seller-key.test.mjs": 1.1,
     "seller-kill-boundaries.test.mjs": 52,
     "seller-lifecycle-gates.test.mjs": 44.3,
@@ -283,6 +304,7 @@ export const WEIGHTS = {
     "seller-vet-signatures.test.mjs": 1,
     "seller-wallet-session.test.mjs": 3.4,
     "seller-wire-client-auth.test.mjs": 3.8,
+    "session-answer-completion.test.mjs": 1.6,
     "session-challenge-restore.test.mjs": 9.1,
     "settlement-collisions.test.mjs": 12.9,
     "signature-domain.test.mjs": 0.9,

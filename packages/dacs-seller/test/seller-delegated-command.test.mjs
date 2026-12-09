@@ -5,14 +5,22 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import Database from 'better-sqlite3';
 import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
-import { DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
+import { DACS_SELLER_HTTP_HEADER, DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
 import { DELEGATED_COMMAND_ROUTES } from '../src/dacs/seller-delegated-capabilities.mjs';
+import { createDelegatedCommand } from '../src/dacs/seller-delegated-command.mjs';
 import { commandOf, commandRows, commandWorld, holdThroughOrdinaryHost, mint, refused, restart, send } from './helpers/delegated-command-world.mjs';
+import { withDatabase } from './helpers/delegated-custody-fixture.mjs';
 import { LIFETIME_MS, beginWorld, buyer, jobOf } from './helpers/delegated-session-routes-world.mjs';
-import { seller as sellerKey } from './helpers/protocol-fixture.mjs';
+import { fetchAsHost } from './helpers/listener-host.mjs';
+import { nativePaymentWorld } from './helpers/native-payment-wire-fixture.mjs';
+import { seller as sellerKey, testWallet } from './helpers/protocol-fixture.mjs';
+import { FIXTURE_PROFILE } from './helpers/wire-authority-fixture.mjs';
 
+const COMMANDS_PATH = '/dacs/v1/sessions/commands';
 const { state: STATE_PATH, proposals: PROPOSALS_PATH, bundleBuyerCopy: BUYER_COPY_PATH, contextChallenge: CHALLENGE_PATH, context: CONTEXT_PATH } = DACS_SELLER_HTTP_PATHS;
+const fetch = fetchAsHost();
 const SIGNED_LIFETIME_MS = 30_000;
 const BARRIER = Symbol.for('TEST-command-barrier');
 
@@ -300,4 +308,168 @@ test('the mounted delegated route reaches this card\'s command path', async (t) 
     assert.deepEqual([w.spy.gate.length, w.spy.signer.length], [1, 1], answer.text);
     assert.ok([...w.spy.gate, ...w.spy.signer].every((lease) => lease === hostLease));
   });
+});
+
+test('a retry after the session generation changed or with another buyer\'s delegation is refused by the gate with no row read', async (t) => {
+  const w = await commandWorld(t);
+  const s = await mint(w);
+  unknownJob(await send(w, commandOf(s)));
+  const [prepared] = commandRows(w);
+  const advance = () => withDatabase(w.path, (db) => db.prepare('UPDATE seller_delegated_keys SET generation = generation + 1, revision = revision + 1 WHERE jobId = ?').run(s.jobId));
+  const foreign = { ...s, delegation: w.delegation({ claim: w.running().sessions.state(s.jobId).claim, jobId: s.jobId, actor: testWallet(13) }) };
+  for (const [leg, session] of [['another buyer\'s delegation', foreign], ['a changed generation', s]]) {
+    if (session === s) advance();
+    for (const requestId of ['TEST-command-1', 'TEST-command-fresh']) {
+      w.reset();
+      refused(await send(w, commandOf(session, { requestId })), 409, 'seller_session_request_conflict', `${leg} ${requestId}`);
+      assert.deepEqual(work(w).slice(1), [0, 0, 0, 0], `${leg} ${requestId}: no row read, signature, dispatch or Agreement read`);
+    }
+    assert.deepEqual(commandRows(w), [prepared], leg);
+  }
+});
+
+test('a prepared row whose stored expiry has passed is refused peer_expired and never signed', async (t) => {
+  const w = await commandWorld(t);
+  const s = await mint(w);
+  const { request } = await holdThroughOrdinaryHost(w, s);
+  w.faults.sign = () => { throw new Error('TEST the process stops before signing'); };
+  const body = commandOf(s, { payload: { transportIdentity: request.transportIdentity } });
+  refused(await send(w, body), 503, 'operation_uncertain', 'the signature fails');
+  const [prepared] = commandRows(w);
+  w.clock.time = prepared.expiresAt + 1;
+  w.reset();
+  refused(await send(w, body), 408, 'peer_expired', 'the retry');
+  assert.deepEqual([w.spy.signer.length, w.spy.dispatches], [0, 0]);
+  assert.deepEqual(commandRows(w), [prepared]);
+});
+
+test('a Base refusal of a stored request is answered signed and leaves the row pending, with no second signature', async (t) => {
+  const w = await commandWorld(t);
+  const s = await mint(w);
+  const { request } = await holdThroughOrdinaryHost(w, s);
+  const body = commandOf(s, { payload: { transportIdentity: request.transportIdentity } });
+  w.reset();
+  w.faults.transaction = (n) => { if (n === 4) throw new Error('TEST the store fails'); };
+  refused(await send(w, body), 503, 'seller_command_store_unavailable', 'the answer is not stored');
+  w.faults.transaction = null;
+  const [pending] = commandRows(w);
+  assert.equal(pending.state, 'pending');
+  w.clock.time = pending.expiresAt + 1;
+  for (const attempt of [1, 2]) {
+    const answer = await send(w, body);
+    assert.deepEqual([answer.status, typeof answer.peer, typeof answer.derived], [408, 'string', 'string'], `attempt ${attempt}: ${answer.text}`);
+    assert.deepEqual(commandRows(w), [pending], `attempt ${attempt}: the row stays pending`);
+    assert.equal(w.spy.signer.length, 1, `attempt ${attempt}: the request is not signed again`);
+  }
+});
+
+test('a host that stopped before the answer is stored withholds it and leaves the row pending', async (t) => {
+  const w = await commandWorld(t);
+  const s = await mint(w);
+  const { request } = await holdThroughOrdinaryHost(w, s);
+  const body = commandOf(s, { payload: { transportIdentity: request.transportIdentity } });
+  w.reset();
+  w.faults.transaction = (n) => { if (n === 4) writeFileSync(join(w.dataDirectory, 'KILL'), ''); };
+  try {
+    refused(await send(w, body), 503, 'seller_command_store_unavailable', 'the stop');
+  } finally { rmSync(join(w.dataDirectory, 'KILL'), { force: true }); }
+  assert.equal(commandRows(w)[0].state, 'pending');
+});
+
+test('a request that finds its row past prepared never signs again', async (t) => {
+  const w = await commandWorld(t, { barrier: true });
+  const s = await mint(w);
+  const { request } = await holdThroughOrdinaryHost(w, s);
+  const body = commandOf(s, { payload: { transportIdentity: request.transportIdentity } });
+  t.after(() => { delete globalThis[BARRIER]; });
+  // A request that read the row before it existed finishes after another run completed it.
+  let release, reached, first = true;
+  const gate = new Promise((resolve) => { release = resolve; }), arrived = new Promise((resolve) => { reached = resolve; });
+  globalThis[BARRIER] = () => { if (!first) return undefined; first = false; reached(); return gate; };
+  w.reset();
+  const late = send(w, body);
+  await arrived;
+  const winner = await send(w, body);
+  assert.equal(winner.status, 200);
+  release();
+  const replayed = await late;
+  assert.deepEqual([replayed.status, replayed.text, replayed.peer], [200, winner.text, winner.peer], 'the late request gets the stored answer');
+  assert.deepEqual([w.spy.signer.length, w.spy.dispatches], [1, 1], 'one signature and one dispatch in all');
+});
+
+test('the run in progress under a request ID is not replaced by a conflicting body, so an identical request still joins it', async (t) => {
+  const w = await commandWorld(t, { barrier: true });
+  const s = await mint(w);
+  let waiting = 0, open;
+  const wait = new Promise((resolve) => { open = resolve; });
+  globalThis[BARRIER] = () => { if (++waiting === 3) open(); return wait; };
+  t.after(() => { delete globalThis[BARRIER]; });
+  const a = commandOf(s), b = commandOf(s, { payload: { transportIdentity: { jobId: s.jobId, other: 1 } } });
+  w.reset();
+  const answers = (await Promise.all([send(w, a), send(w, b), send(w, a)])).map((answer) => answer.json?.error);
+  assert.equal(w.spy.sources, 1, 'one Agreement read for the identical pair');
+  const [granted, conflicting] = ['peer_unknown_job', 'seller_session_request_conflict'];
+  assert.ok([[granted, conflicting, granted], [conflicting, granted, conflicting]].some((expected) => expected.every((code, index) => code === answers[index])), answers.join());
+});
+
+test('a command built from the largest accepted values passes both header bounds and prepares its row, and one over them is refused', async (t) => {
+  const db = new Database(':memory:');
+  t.after(() => db.close());
+  const jobId = jobOf(1), pin = { listingId: 'L'.repeat(128), version: Number.MAX_SAFE_INTEGER, contentHash: 'f'.repeat(64) };
+  const gate = { jobId, generation: 1, scope: { buyer: buyer.claim, seller: sellerKey.claim, listingPin: pin, contextScopeHash: 'e'.repeat(64), agreementHash: null, allowedRoutes: [STATE_PATH], endpoint: 'https://seller.example' } };
+  const session = { status: 'live', generation: 1, expiresAt: 4_000_000_000_000 };
+  const handle = { transaction: (fn) => fn({ db, assertLease() {}, readSession: () => session }), registerSchema: (_id, ddl) => db.exec(ddl),
+    signDelegatedRequest: () => assert.fail('TEST the command is not signed while the job has no Agreement') };
+  const { command } = createDelegatedCommand({ handle, hostLease: { assertCurrent() {} }, sessions: { state: () => session }, sessionStore: { delegatedDigest: (bytes) => sha256Hex(bytes) },
+    capabilities: { requireDelegatedCapability: () => gate }, listing: { seller: { publicEndpoint: 'https://seller.example' } }, now: () => 1_000,
+    endpointProof: { current: async () => ({}), signEnvelope: () => assert.fail('TEST the command is not signed while the job has no Agreement') }, rows: {} });
+  const delegation = (signature) => ({ payload: { version: '1', kind: 'seller-session-delegation', buyer: buyer.claim, seller: sellerKey.claim, sessionPublicKey: 'a'.repeat(64), listingPin: pin, jobId,
+    notBefore: 0, expiresAt: 3_000_000_000_000, profile: { ...FIXTURE_PROFILE } }, signature });
+  const commandOver = (requestId, signature) => {
+    const unhashed = { capability: 'C'.repeat(43), requestId, scope: { buyer: buyer.claim, seller: sellerKey.claim, jobId, listingPin: pin, contextScopeHash: 'e'.repeat(64), agreementHash: null,
+      route: STATE_PATH, expiresAt: 3_000_000_000_000 }, delegation: delegation(signature), body: { route: STATE_PATH, jobId, payload: { transportIdentity: { jobId } } } };
+    const body = { ...unhashed, bodyHash: sha256Hex(canonicalize(unhashed)) };
+    return { rawBody: Buffer.from(canonicalize(body), 'utf8'), body, wire: { binding: { profile: { ...FIXTURE_PROFILE } }, plannedAgreementOf: async () => null }, agent: { transportAgreementOf: () => null } };
+  };
+  await assert.rejects(command(commandOver('R'.repeat(128), 'f'.repeat(128))), { code: 'peer_unknown_job', status: 404 });
+  assert.deepEqual(db.prepare('SELECT state, requestId FROM delegated_command_requests').all(), [{ state: 'prepared', requestId: 'R'.repeat(128) }]);
+  await assert.rejects(command(commandOver('R'.repeat(127), 'f'.repeat(4096))), { code: 'bad_request', status: 400 });
+  assert.equal(db.prepare('SELECT count(*) AS n FROM delegated_command_requests').get().n, 1, 'the refused command wrote no row');
+});
+
+test('a host started with no delegated sessions beside a delegated one answers its Base routes and has no command route', async (t) => {
+  const w = await commandWorld(t);
+  const s = await mint(w);
+  const { request } = await holdThroughOrdinaryHost(w, s);
+  await w.running().close();
+  const ordinary = await w.start({ withoutCustody: true });
+  const answer = await fetch(`${ordinary.url}${COMMANDS_PATH}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: canonicalize(commandOf(s)) });
+  assert.equal(answer.status, 404);
+  await ordinary.close();
+  await w.start();
+  const read = await send(w, commandOf(s, { payload: { transportIdentity: request.transportIdentity } }));
+  assert.equal(read.status, 200, read.text);
+});
+
+test('a paid purchase through a host started with no delegated sessions is evidenced by its Base routes', async (t) => {
+  const w = await nativePaymentWorld(t);
+  const purchase = await w.purchase();
+  const paid = await purchase.send(purchase.pay(), { lapse: false });
+  assert.deepEqual([paid.status, paid.body.status], [200, 'payment-evidenced'], paid.text);
+  assert.equal(w.evidenceCreates(purchase), 1, 'the payment is settled once');
+});
+
+test('a delegated host refuses a direct Base-route request before and after a session is minted, and does no command work', async (t) => {
+  const w = await commandWorld(t);
+  const direct = async (leg) => {
+    const response = await fetch(`${w.running().url}${STATE_PATH}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: canonicalize({ jobId: jobOf(1) }) });
+    const text = await response.text();
+    assert.deepEqual([response.status, JSON.parse(text).error, response.headers.get(DACS_SELLER_HTTP_HEADER)], [403, 'seller_session_identity_required', null], `${leg}: ${text}`);
+  };
+  await direct('before a session');
+  await mint(w);
+  w.reset();
+  await direct('after identity');
+  noWork(w, 'a direct request reaches no command work');
+  assert.deepEqual(commandRows(w), []);
 });
