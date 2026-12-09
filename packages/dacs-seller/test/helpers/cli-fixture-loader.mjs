@@ -4,7 +4,7 @@
 // and every lookup of a name refused. The child's refused and admitted connections are written to the same transcript as it exits.
 // With a fixture deployment record, for `start` children, it also serves the installed node-qualification module pinned to that
 // record and the installed client's purchase hold admitted (cli-fixture-loader-hook.mjs). With a seller clock file, each child's
-// `Date.now` is the real time plus the offset the file holds, in whole seconds and read again on every call, so a test can move a
+// `Date.now` is the real time plus the offset the file holds, read again on every call, so a test can move a
 // running seller's clock forward.
 import { existsSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
@@ -49,9 +49,7 @@ function startSubstitution(app, { digest, publicKeyHex, paths }) {
 }
 
 // The register file's lines for a seller clock file: `Date.now` replaced, before the child's own entry loads, by the real time
-// plus the file's offset, read on every call, in whole seconds. Whole seconds are the resolution of the fixture node's block
-// times, which it takes from the transactions it holds: at a finer resolution a seller that validates a delivery and writes it in
-// the same second would read back a block time before its own validation. The offset is a whole number of milliseconds, never
+// plus the file's offset, read on every call and never rounded. The offset is a whole number of milliseconds, never
 // negative and never smaller than one already read; a missing or malformed file or a decreasing offset throws
 // TEST-seller-clock:<what> from the call, and the first call is made here, so a child whose file is wrong at start does not start.
 const sellerClockSource = (sellerClockFile) => `import { readFileSync as readSellerClockFile } from 'node:fs';
@@ -66,7 +64,7 @@ const readSellerClockOffset = () => {
   return sellerClockOffset;
 };
 readSellerClockOffset();
-Date.now = () => Math.floor((realNow() + readSellerClockOffset()) / 1000) * 1000;
+Date.now = () => realNow() + readSellerClockOffset();
 `;
 
 // The register file's text: the seller clock when there is one, guard admission, the start children's hook when there is a fixture
@@ -93,7 +91,7 @@ process.on('exit', () => {
  * that record's digest, key and files, and the installed client's purchase hold admitted. `transcript()` returns
  * `{ moduleSubstitutions, connections }`, each a list of `{ pid, ... }` records in order. With `sellerClockFile` (a path that does
  * not exist yet), the loader makes that file private holding offset 0, every child's `Date.now` runs that many milliseconds ahead
- * in whole seconds (sellerClockSource), and the result also has `advanceSellerClockBy(ms)`, which moves the offset forward by a positive whole `ms`
+ * (sellerClockSource), and the result also has `advanceSellerClockBy(ms)`, which moves the offset forward by a positive whole `ms`
  * (replacing the file atomically, so a running child reads the old or the new offset, never part of one) and returns the new
  * offset; it throws `TEST-seller-clock:advance` for any other `ms`. Throws `TEST-cli-fixture-loader:unrecognized-layout` for an
  * `app` that is not a prepared consumer, and `TEST-cli-fixture-loader:qualification-source:<what>` or

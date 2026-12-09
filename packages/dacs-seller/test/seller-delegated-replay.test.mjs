@@ -113,8 +113,11 @@ test('a completed command is replayed after a clean restart only through the cur
   const { request, answer, state } = await completedState(w, s);
   assert.equal(typeof answer.contribution.signature.value, 'string', 'the proposal answer carries the co-signature');
   const proposal = completedRow(s, state.row, { requestId: 'TEST-proposal', route: PROPOSALS_PATH, payload: request, answer });
+  // The first character is chosen to differ from the signature's own, so the stored contribution always changes.
+  const signature = answer.contribution.signature.value, other = signature[0] === 'A' ? 'B' : 'A', changedSignature = `${other}${signature.slice(1)}`;
+  assert.notEqual(changedSignature, signature, 'the changed contribution differs from the original');
   const changed = completedRow(s, state.row, { requestId: 'TEST-proposal-changed', route: PROPOSALS_PATH, payload: request,
-    answer: { ...answer, contribution: { ...answer.contribution, signature: { ...answer.contribution.signature, value: `${answer.contribution.signature.value.slice(0, -1)}A` } } } });
+    answer: { ...answer, contribution: { ...answer.contribution, signature: { ...answer.contribution.signature, value: changedSignature } } } });
   const missing = completedRow(s, state.row, { requestId: 'TEST-state-404', route: STATE_PATH, payload: { transportIdentity: request.transportIdentity },
     answer: { error: 'peer_unknown_job' }, status: 404 });
   const payment = completedRow(s, state.row, { requestId: 'TEST-payment', route: PAYMENTS_PATH, payload: { jobId: s.jobId }, answer: { status: 'paid' } });
