@@ -150,6 +150,15 @@ test("the buyer root smoke step and the floor job pack and install the candidate
   assert.equal(syntax.status, 0, syntax.stderr);
 });
 
+// The release test files run one at a time and include real npm installs, stalled-registry cases and the five-archive SBOM runs, which
+// together take about twenty minutes on a hosted runner; a limit below this ends the job in the middle of the last files.
+const RELEASE_TEST_MIN_TIMEOUT_MINUTES = 30;
+test("the job that runs the release test files has a time limit that leaves room for all of them", () => {
+  const job = workflow.jobs["release-packages"];
+  assert.ok(job.steps.some((step) => step.run === "npm run release:test"), "release-packages runs release:test");
+  assert.ok(job["timeout-minutes"] >= RELEASE_TEST_MIN_TIMEOUT_MINUTES, `release-packages timeout-minutes is ${job["timeout-minutes"]}`);
+});
+
 // A hung step must end the job instead of holding a runner for GitHub's default 360 minutes.
 const MAX_JOB_TIMEOUT_MINUTES = 60;
 test("every job of the CI, package-artifact and secret-scan workflows sets a timeout of at most an hour", () => {
