@@ -623,7 +623,10 @@ expiry, and the suspended command's payment body:
 
 - Sent before the suspension is saved, or naming another CREATE, route or
   body, or while another resume runs, it is refused `session_scope_refused`
-  (403) with nothing dispatched.
+  (403) with nothing dispatched. An unscoped payment command sent while the
+  first one still runs is refused `seller_effect_pending` (503) as any
+  request is while an earlier attempt is open; it is a plain answer, never a
+  suspension, and no later resume can name it.
 - It can be sent while the delegated capability is live (at most 10 minutes
   after bootstrap). After that the capability gate refuses it
   (`seller_session_capability_expired`) and the CREATE stays withheld.
@@ -633,6 +636,13 @@ expiry, and the suspended command's payment body:
 - A call under a stored request ID whose pointer is absent, different or
   newly added is refused `explicit_resume_mismatch` (409). The suspended
   command's own ID replays its signed 503 with or without a pointer.
+- A resume whose host stopped before it answered is sent again under the same
+  request ID as the same signed request: the wire refuses it as a replay
+  (`peer_request_replayed`, 409) once the CREATE may have been sent, and as
+  expired (`peer_expired`, 408) after its request expired. When the journal
+  proves the CREATE was never sent, it answers the signed 503
+  `explicit_resume_required` again and the CREATE can be resumed under a
+  new request ID. Nothing is signed or sent a second time.
 
 ## Discovery document and endpoint proof (new)
 
