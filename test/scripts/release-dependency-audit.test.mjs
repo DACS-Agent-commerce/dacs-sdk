@@ -9,6 +9,7 @@ import { basename, join } from "node:path";
 import { after, test } from "node:test";
 import { gzipSync } from "node:zlib";
 import { dependencyGraphIdentity } from "../../scripts/qualification-manifest.mjs";
+import * as disposition from "../../scripts/registry-container-disposition.mjs";
 import { evaluateReleaseGraph } from "../../scripts/release-dependency-audit.mjs";
 
 const VERSION = "0.1.0-alpha.1";
@@ -429,4 +430,38 @@ test("an assessed high advisory on a released archive installed directly at the 
   const transitive = decide(hostOnly);
   assert.deepEqual(transitive.directAdvisories, []);
   assert.equal(transitive.passed, true);
+});
+
+// The dependency edges a graph's omission leaves out are not the consumer root's direct dependencies, even when another
+// package installs the same name as a required one.
+test("a consumer root's dev edge, and its optional edge in a graph that omits optional, are not direct; an optional edge in a graph that keeps optional is, and a name also in dependencies stays direct", () => {
+  const entries = {
+    "node_modules/lib-a": { version: "1.0.0", dependencies: { x: "^1.0.0", y: "^1.0.0" } },
+    "node_modules/x": { version: "1.0.0" },
+    "node_modules/y": { version: "1.0.0" },
+  };
+  const audit = auditOf([{ name: "x", id: ADVISORY, severity: "high", range: "<2.0.0" }, { name: "y", id: OTHER_ADVISORY, severity: "high", range: "<2.0.0" }]);
+  const decide = (owner, rootFields) => {
+    const set = releaseSet({ [owner]: { dependencies: { "lib-a": "^1.0.0" } } });
+    const graph = `sbom:${owner}`;
+    const root = { dependencies: { [owner]: `file:${basename(owner)}.tgz`, ...rootFields.dependencies }, ...rootFields.other };
+    const lock = lockOf(set, { root, releases: [owner], entries });
+    const affected = ["x", "y"].flatMap((name, index) => tuple(graph, owner, `node_modules/${name}`, "1.0.0", [ADVISORY, OTHER_ADVISORY][index]));
+    return evaluateReleaseGraph(graphInput({ set, graph, lock, audit, releases: [owner], assessments: assessed(affected) }));
+  };
+  const optionalAndDev = { dependencies: {}, other: { optionalDependencies: { x: "^1.0.0" }, devDependencies: { y: "^1.0.0" } } };
+  const omitsOptional = decide(CORE, optionalAndDev);
+  assert.deepEqual(omitsOptional.directAdvisories, []);
+  assert.equal(omitsOptional.passed, true);
+  const keepsOptional = decide(HOST, optionalAndDev);
+  assert.deepEqual(keepsOptional.directAdvisories, [{ releasePackage: HOST, id: ADVISORY }]);
+  assert.equal(keepsOptional.passed, false);
+  const alsoRequired = decide(CORE, { dependencies: { y: "^1.0.0" }, other: { devDependencies: { y: "^1.0.0" } } });
+  assert.deepEqual(alsoRequired.directAdvisories, [{ releasePackage: CORE, id: OTHER_ADVISORY }]);
+});
+
+test("the lock-root direct-version map is exported for callers that audit a project as its own root", () => {
+  const lock = { packages: { "": { dependencies: { x: "^1.0.0" } }, "node_modules/x": { version: "1.0.0" } } };
+  assert.equal(typeof disposition.directVersions, "function");
+  assert.deepEqual(disposition.directVersions(lock), new Map([["x", ["1.0.0"]]]));
 });

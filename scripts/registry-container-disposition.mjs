@@ -145,12 +145,13 @@ export function auditAdvisories(audit) {
 
 const unevaluated = reason => new Error("advisory applicability unevaluated: " + reason);
 
-// The exact versions each package name is installed at as a direct dependency
-// of the lock root, aliases resolved to the installed name, as the CI audit
-// gate collects them. Every root field npm can audit counts, except an
-// optional or optional-peer name npm left uninstalled. Only a single registry
-// project is read: workspaces and links have other direct copies.
-function directVersions(lock) {
+/** The exact versions each package name is installed at as a direct dependency
+ * of the lock root, aliases resolved to the installed name, as the CI audit
+ * gate collects them. Every root field npm can audit counts, except an
+ * optional or optional-peer name npm left uninstalled. Only a single registry
+ * project is read: workspaces and links have other direct copies. Throws
+ * "advisory applicability unevaluated" for a lock it cannot read. */
+export function directVersions(lock) {
   const root = lock?.packages?.[""];
   if (!isPlainObject(root)) throw unevaluated("the lock has no root package");
   const nonRegistry = Object.entries(lock.packages).filter(([location, entry]) => location !== "" &&
