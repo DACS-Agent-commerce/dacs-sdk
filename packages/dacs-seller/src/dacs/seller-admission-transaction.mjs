@@ -31,6 +31,12 @@ const PARTY_VET_NON_PASS = 'party_vet_non_pass';
 const OPEN_CLEANUP = `json_extract(record, '$.cleanup.releasePending') = 1 OR json_extract(record, '$.cleanup.holdCall') = 'pending'
   OR json_extract(record, '$.cleanup.cause') IS NOT NULL`;
 
+/**
+ * The SQL condition over `kit_context_admissions` that selects rows with cleanup still open: a compensating row, a pending release, a
+ * pending policy call or a recorded cause. The live check also leaves out the intents its own running begins hold.
+ */
+export const admissionCleanupRead = () => `state = 'compensating' OR ${OPEN_CLEANUP}`;
+
 // Per transaction instance: the live-begin reader below, kept off the frozen API so that nothing outside the module can take it for authority.
 const instanceReaders = new WeakMap();
 const instanceLeaseChecks = new WeakMap();
@@ -656,14 +662,14 @@ export function createContextAdmissionTransaction({ store, policy, capacity, eff
   }
   // A begin that is running is not unfinished cleanup; every other open compensation, release, policy call or cause is.
   function cleanupPending() {
-    return db.prepare(`SELECT jobId, state, rev FROM kit_context_admissions WHERE state = 'compensating' OR ${OPEN_CLEANUP}`).all()
+    return db.prepare(`SELECT jobId, state, rev FROM kit_context_admissions WHERE ${admissionCleanupRead()}`).all()
       .some((row) => !ownedByLiveBegin(row));
   }
   // The host's readiness reads this instead: a running step under its held job lease is not unfinished cleanup for its cause alone
   // (the sweep's lease wait records one), while a pending release or policy call on it, or the cause once the lease ends, still is.
   function readinessCleanupPending() {
     return db.prepare(`SELECT jobId, state, rev, json_extract(record, '$.cleanup.releasePending') AS releasePending, json_extract(record, '$.cleanup.holdCall') AS holdCall
-      FROM kit_context_admissions WHERE state = 'compensating' OR ${OPEN_CLEANUP}`).all()
+      FROM kit_context_admissions WHERE ${admissionCleanupRead()}`).all()
       .some((row) => !ownedByLiveBegin(row) && !(row.state === 'running' && heldJobs.has(row.jobId) && row.releasePending !== 1 && row.holdCall !== 'pending'));
   }
   // Whether a new purchase's whole allotment fits now. When it does not as the store stands, and no transaction is open, the slot
