@@ -530,15 +530,15 @@ test('through the packaged evidence loader, start hands the wallet session a ver
 // Where a stop finds a context request's first seller Vet write, which the child's hook then holds for good (`haltAt`), and what
 // the node has seen by then: the confirm and broadcast steps that reached it and the broadcasts it took.
 const WRITE_CUTS = [
-  // Approved and authorized, as the signing pass enters its wallet lane: nothing is signed.
-  { haltAt: 'signature', steps: [], broadcasts: 0 },
+  // Approved and authorized, as the key is asked to sign: the key signs nothing.
+  { haltAt: 'signature', steps: [], broadcasts: 0, signatures: 0 },
   // The first signature is persisted in the transport journal.
-  { haltAt: 'signed', steps: [], broadcasts: 0 },
+  { haltAt: 'signed', steps: [], broadcasts: 0, signatures: 1 },
   // The dispatch intent is persisted: from here the write may have been sent.
-  { haltAt: 'dispatch-started', steps: ['confirmTx'], broadcasts: 0 },
+  { haltAt: 'dispatch-started', steps: ['confirmTx'], broadcasts: 0, signatures: 1 },
   // The node took the broadcast and its reply was lost; the client recorded the send as unknown. The next start finds the write
   // included on chain and records it as spent, without sending it again.
-  { haltAt: 'dispatch-unknown', steps: ['confirmTx', 'broadcastTx'], broadcasts: 1, lostReply: true, recovered: ['spent:undefined'] },
+  { haltAt: 'dispatch-unknown', steps: ['confirmTx', 'broadcastTx'], broadcasts: 1, signatures: 1, lostReply: true, recovered: ['spent:undefined'] },
 ];
 // A stop that does not settle by START_DRAIN_DEADLINE_MS: start's exit and its last printed line.
 const DEADLINE_EXIT = { code: 1, signal: null, line: '{"code":"drain_deadline_exceeded"}' };
@@ -552,7 +552,7 @@ const processGone = (pid) => { try { process.kill(pid, 0); return false; } catch
 const commitmentWrites = (world, jobId) => world.node.broadcasts.filter((tx) => tx.content?.data?.[1]?.metadata?.logicalAddress === finalityCommitmentAddress(jobId)).length;
 
 // A stop while a context request's first seller Vet write is held at `haltAt`, then the next start on the same directory.
-async function stopAtWriteCut(t, { haltAt, steps, broadcasts, lostReply = false, recovered = [] }) {
+async function stopAtWriteCut(t, { haltAt, steps, broadcasts, signatures, lostReply = false, recovered = [] }) {
   const world = await startChildWorld(t);
   if (lostReply) world.https.hold(({ message }) => message === 'broadcastTx', { answered: true });
   const child = runStartChild(world, { haltAt });
@@ -565,6 +565,7 @@ async function stopAtWriteCut(t, { haltAt, steps, broadcasts, lostReply = false,
   assert.equal(await told, 'ended', `${haltAt}: the buyer was told no outcome of the write`);
   assert.deepEqual(signingRequests(world).map(({ message }) => message), steps, `${haltAt}: what reached the node`);
   assert.equal(world.node.broadcasts.length, broadcasts);
+  assert.equal(child.recordsOf('transactionSigned').length, signatures, `${haltAt}: the transactions the key signed`);
   const ledgerAtStop = ledgerSteps(world);
   assert.deepEqual(ledgerAtStop.filter((step) => step.startsWith('released:')), [], `${haltAt}: no attempt is recorded as released unsent`);
   assert.ok(processGone(child.pid), `${haltAt}: the old process is gone, so it changes no store and sends nothing`);
