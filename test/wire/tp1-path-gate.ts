@@ -143,6 +143,8 @@ function prepareCheckout(root: string, commit: string, checkout: string): void {
   if (added.status !== 0) fail(`no checkout of ${commit}: ${added.stderr.trim()}`);
   linkDependencies(join(root, "node_modules"), join(checkout, "node_modules"), root, checkout);
   const packages = existsSync(join(checkout, "packages")) ? readdirSync(join(checkout, "packages")) : [];
+  // A package may hold installed packages of its own beside the root's, such as its own copy of the wallet SDK.
+  for (const name of packages) linkDependencies(join(root, "packages", name, "node_modules"), join(checkout, "packages", name, "node_modules"), root, checkout);
   const configs = ["tsconfig.build.json", ...packages.map(name => join("packages", name, "tsconfig.build.json"))];
   const compiler = join(root, "node_modules/typescript/bin/tsc");
   for (const config of configs.filter(path => existsSync(join(checkout, path)))) {
