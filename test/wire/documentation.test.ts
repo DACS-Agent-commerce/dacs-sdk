@@ -447,13 +447,14 @@ describe("the checked-path gate", () => {
       [`${base}/src/audit.mjs`]: `export function audit(connection) {\n${AUDIT}}\n`,
       [`${base}/src/send.mjs`]: `import { audit } from './audit.mjs';\n\nexport function send(connection, transmit) {\n${GUARD}  audit(connection);\n  transmit();\n}\n`,
       [`${base}/test/send.test.mjs`]: [
-        "import assert from 'node:assert/strict';", "import { basename } from 'node:path';", "import { test } from 'node:test';", "import { send } from '../src/send.mjs';", "",
+        "import assert from 'node:assert/strict';", "import { existsSync } from 'node:fs';", "import { basename } from 'node:path';", "import { test } from 'node:test';", "import { send } from '../src/send.mjs';", "",
         ...(seller ? ["test('the seller runner is used', () => {", "  assert.equal(globalThis.KIT_GUARD_PRELOADED, true, 'the fixture is preloaded');",
-          "  assert.equal(basename(process.cwd()), 'checkout', 'the run starts at the repository root');", "  assert.ok(process.execArgv.includes('--experimental-vm-modules'));", "});", ""] : []),
+          "  assert.equal(basename(process.cwd()), 'checkout', 'the run starts at the repository root');", "  assert.ok(process.execArgv.includes('--experimental-vm-modules'));",
+          "  assert.ok(existsSync('packages/dacs-seller/node_modules/marker/package.json'), 'the package\\'s own installed packages are linked');", "});", ""] : []),
         `test('${TITLE}', () => {`, "  let sent = 0;", "  try { send({ changed: true }, () => { sent++; }); } catch { /* refused */ }", `  ${ASSERTION}`, "});", "",
         `test('${OUTCOME_TITLE}', () => {`, "  let result = 'refused';", "  try { send({ changed: true }, () => {}); result = 'sent'; } catch { /* refused */ }", `  ${OUTCOME_ASSERTION}`, "});", "",
       ].join("\n"),
-      ...(seller ? { [`${base}/test/helpers/kit-guard-fixture.mjs`]: "globalThis.KIT_GUARD_PRELOADED = true;\n" } : {}),
+      ...(seller ? { [`${base}/test/helpers/kit-guard-fixture.mjs`]: "globalThis.KIT_GUARD_PRELOADED = true;\n", ".gitignore": "node_modules\n", [`${base}/node_modules/marker/package.json`]: "{}\n" } : {}),
     };
     for (const [file, text] of Object.entries(files)) { mkdirSync(dirname(join(root, file)), { recursive: true }); writeFileSync(join(root, file), text); }
     const git = (...args: string[]) => spawnSync("git", ["-C", root, "-c", "user.name=TEST", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", ...args], { encoding: "utf8" });
