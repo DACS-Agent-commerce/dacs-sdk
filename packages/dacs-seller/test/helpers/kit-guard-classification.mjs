@@ -174,6 +174,9 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
   'src/devnet-demo/stop-request.mjs': { effect: {  }, pure: ['requestStop', 'stopRequested'] },
   // The terminal prompt only shows an ask and reads its answer; the approver that asked records it, and signs nothing.
   'src/devnet-demo/terminal-approval-prompt.mjs': { effect: {  }, pure: ['askTerminalApproval', 'terminalApprovalAvailable'] },
+  // The testnet Listing admission reads the node and appends to its own log; it signs and sends nothing, and its answer is no
+  // authority until the policy that asked appends its own sign line.
+  'src/devnet-demo/testnet-listing-admission.mjs': { effect: {  }, pure: ['createTestnetListingAdmission', 'createTestnetListingAdmissionLog', 'readTestnetListingAdmission'] },
   'src/devnet-demo/storage-write-recovery.mjs': { effect: { storageWriteRpcSigner: ['storageWriteRpcSigner'] }, pure: ['classifyStorageWriteSubmission', 'rpcEnvelope', 'storageWriteAbsent', 'storageWriteAccountNonce', 'storageWriteConfirmationMatches', 'storageWriteIdentityMatches'] },
   'src/devnet-demo/wallet-signature-pass.mjs': { effect: { signInPass: ['effectBoundary'], signRetainedInPass: ['effectBoundary'] }, pure: [] },
   'src/devnet-demo/write-exclusion.mjs': { effect: {  }, pure: ['createWriteExclusionRule'] },
@@ -381,7 +384,9 @@ export const RETURNED_CLASSIFICATION = Object.freeze({
   'src/cli/seller-enrollment-source.mjs#createSellerEnrollmentSource': { role: [], effect: {}, pure: ['close', 'entriesFor'] },
   // The factory's build opens the guarded wallet-session port; nothing it builds signs or sends by itself.
   'src/cli/seller-composition.mjs#createSellerCapabilityFactory': { role: [], effect: { '()': ['createSellerWalletSession'] }, pure: [] },
-  'src/cli/seller-approvers.mjs#createSellerApprovers': { role: [], effect: {}, pure: ['approve', 'bindSourceBinding', 'stop'] },
+  'src/cli/seller-approvers.mjs#createSellerApprovers': { role: [], effect: {}, pure: ['approve', 'bindFinalizedAdmission', 'bindSourceBinding', 'stop'] },
+  'src/devnet-demo/testnet-listing-admission.mjs#createTestnetListingAdmissionLog': { role: [], effect: {}, pure: ['append'] },
+  'src/devnet-demo/testnet-listing-admission.mjs#createTestnetListingAdmission': { role: [], effect: {}, pure: ['()'] },
   'src/cli/service-producer.mjs#loadServiceProducer': { role: [], effect: {}, pure: ['()'] },
   'src/devnet-demo/seller-purchase-source.mjs#sellerRecordsPurchaseResolver': { role: [], effect: {}, pure: ['()'] },
   'src/devnet-demo/seller-state-lock.mjs#acquireSellerStateLock': { role: [], effect: {}, pure: ['held', 'release'] },

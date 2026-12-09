@@ -540,7 +540,11 @@ const stoppedClosingError=()=>operatorClosingError('stopped');
  * Manual mode: approve(request, undefined, {attemptId}) asks authorize (or, without it, the interactive terminal through
  * askTerminalApproval) and records the answer; an ask that `signal` (the seller's stop signal, or a function returning it)
  * or stop() ends rejects operator_closing with detail `stopped`.
- * Policy mode: decide(request) resolves {outcome:'approved'|'held'|'refused', reason, attemptId} (a hold also carries
+ * Policy mode: an optional policy.testnetListingAdmission({jobId,listingPin,requestBytes,approvalHash,phase,signal}), read
+ * at each decision, lifts the two pre-payment holds of a Vet record or finality commitment only when it answers
+ * {disposition:'admitted'} for exactly that request, at phase 'sign-refusal' and 'sign-reread' before the sign line and
+ * 'confirmation' before the confirmation line; its error keeps the hold before signing and rejects the confirmation.
+ * decide(request) resolves {outcome:'approved'|'held'|'refused', reason, attemptId} (a hold also carries
  * requestBytes, the exact bytes its attempt and any sign line keep), and rejects with
  * code seller_approval_pending while the same request's held attempt waits for its manual answer, or while a sign
  * line it could not retain is not yet released; prepare(request) resolves its approval as a boolean and opens no
@@ -636,6 +640,20 @@ export function createExactOperatorApproval({maxTotalOs,evidencePath,authorize,s
     if(openHolder(snapshot.rows,c))return 'sign-authorization-open';
     return (waiver!=='write-fee-cap'&&total>BigInt(settings.maxWriteTotalOs)?'write-fee-cap':budgetRefusal({jobId:c.jobId,totalOs:total,at:clock(),limits:settings,writes:1,snapshot,converting:c,waived:waiver}))??reason;
   };
+  // The pinned testnet's exception to the two pre-payment holds: with policy.testnetListingAdmission set, a Vet record or
+  // finality commitment the policy holds only for 'seller-record-missing' or 'cancellation-unknown' is not held when the
+  // admission for exactly these bytes, this job and the policy's Listing pin answers 'admitted'. Any other answer keeps the
+  // reason. An admission error keeps it at the sign phases and rejects at 'confirmation', so nothing is broadcast.
+  const testnetWaiver=async(copy,bytes,reason,phase)=>{
+    const admission=policyMode?policy.testnetListingAdmission:undefined;
+    if(!HOLD_REASONS.has(reason)||typeof admission!=='function'||!BEFORE_PAYMENT.has(copy?.content?.artifactKind))return reason;
+    const jobId=copy.content.jobId,listingPin=policy.listingPin(),approvalHash=sha(bytes);
+    let answer;
+    try{answer=await admission({jobId,listingPin,requestBytes:bytes,approvalHash,phase,signal:halt.signal});}
+    catch(error){if(phase==='confirmation')throw error;return reason;}
+    live();
+    return answer?.disposition==='admitted'&&answer.jobId===jobId&&answer.approvalHash===approvalHash&&same(answer.listingPin,listingPin)?null:reason;
+  };
   // Ledger lines need a nonnegative integer time; a clock without one decides nothing.
   const clock=()=>{const at=now();if(!Number.isSafeInteger(at)||at<0)throw new RangeError('seller approval time must be a nonnegative safe integer');return at;};
   // The end of the sign gate: purchase authority reread after the last ledger await, and the request still the
@@ -686,7 +704,8 @@ export function createExactOperatorApproval({maxTotalOs,evidencePath,authorize,s
     if(previous&&!previous.reservation&&(previous.attemptId||previous.signIds))throw pendingError();
     const bytes=JSON.stringify(request),copy=JSON.parse(bytes),snapshot=await readableLedger(copy);
     const record={bytes,attemptId:null,reason:null,reservation:null};
-    const reason=await signRefusal(copy,snapshot)??await reread(request,record);
+    const reason=await testnetWaiver(copy,bytes,await signRefusal(copy,snapshot),'sign-refusal')
+      ??await testnetWaiver(copy,bytes,await reread(request,record),'sign-reread');
     if(reason===null){await appendSign(request,record);return{outcome:'approved'};}
     const attemptId=attempt&&manualReason(copy?.content?.artifactKind,reason)?randomUUID():null;
     appendRefusal(bytes,copy,reason,attemptId);
@@ -715,6 +734,7 @@ export function createExactOperatorApproval({maxTotalOs,evidencePath,authorize,s
     if(!ids)return false;
     const copy=JSON.parse(record.bytes),row=await openSignLine(record);
     const checks=await confirmationChecks(copy,validity,HOLD_REASONS.has(record.reason));
+    checks.reason=await testnetWaiver(copy,record.bytes,checks.reason,'confirmation');
     // A line already appended for this request: its file sync may have failed, so a repeat syncs it again and
     // appends nothing. A repeat the checks refuse, or one whose executed transaction is not the recorded one, is
     // false and leaves the line and the reservation as they are. A node answer without a hash is recorded and

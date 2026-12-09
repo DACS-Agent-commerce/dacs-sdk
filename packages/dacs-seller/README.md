@@ -1965,6 +1965,24 @@ Run it in the foreground: the shell stops a background process that reads the te
 Otherwise the operator answers with `dacs-seller approvals`. A stop leaves a waiting write
 undecided, with nothing signed, and the next start asks again.
 
+### Testnet Listing admission
+
+Before payment the policy holds a job's Vet records and its finality commitment for the
+operator, because no node can yet prove that the Listing is still unrevoked. On the approved
+testnet only, the policy approves those two kinds itself when a fresh read of the seller's own
+Listing from the start's node returns the published Listing byte for byte, at its recorded
+CREATE, and the Listing's revocation marker is not found in the node's name index. The read is
+repeated before the sign line, just before signing and before the confirmation; a failed read
+leaves the write with the operator before signing, and stops it unsent at confirmation.
+
+Each admitted read appends one line to `testnet-listing-admissions.jsonl` in the data directory
+and syncs it before the write goes on: the job, the Listing pin, the request's hash, the node
+endpoint and connection, the block height read and the Listing's exact canonical bytes with their
+SHA-256 hash. The file is capped at 64 MiB, which holds about 2,000 lines for a Listing at the
+16 KiB storage limit. A full file stops automatic approval of these writes; to clear it, stop the
+seller, move the file out of the data directory and keep it, then start again. Manual mode, a
+Listing write and every other chain keep their exact manual approval.
+
 ### Seller key custody
 
 `dacs-seller init` writes the key to `seller-key.json` in the private data

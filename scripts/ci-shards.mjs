@@ -313,6 +313,7 @@ export const WEIGHTS = {
     "sr2-receipt-verification.test.mjs": 1.1,
     "terminal-approval.test.mjs": 22.4,
     "terminal-session-payment.test.mjs": 11.3,
+    "testnet-admission-binder.test.mjs": 0.5,
     "tp1-authority.test.mjs": 0.8,
     "transaction-signature.test.mjs": 0.9,
     "transport-readback.test.mjs": 8.7,
