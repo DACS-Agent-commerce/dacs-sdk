@@ -15,7 +15,8 @@
     "./dacs/sr2-receipts": "./src/dacs/sr2-receipts.mjs",
     "./listing/read-only": "./src/listing/read-only-verifier.mjs",
     "./effect-boundary": "./src/wallet/keyless-effect-boundary.mjs",
-    "./effect-sources": "./src/wallet/keyless-effect-sources.mjs"
+    "./effect-sources": "./src/wallet/keyless-effect-sources.mjs",
+    "./host/verified-enrollment-reader": "./src/host/verified-enrollment-reader.mjs"
   },
   "scripts": {
     "test": "node scripts/test.mjs"
@@ -24,6 +25,7 @@
   "files": [
     "src/buyer-funding.mjs", "src/client-errors.mjs", "src/host-stop.mjs",
     "src/host/local-account.mjs", "src/host/purchase-challenges.mjs", "src/host/purchase-ops.mjs",
+    "src/host/enrollment-proof.mjs", "src/host/verified-enrollment-reader.mjs",
     "src/dacs/action-admission.mjs", "src/dacs/agreement-context-consumer.mjs", "src/dacs/agreement-context-resolver.mjs", "src/dacs/approval-answer.mjs",
     "src/dacs/bootstrap-outcome.mjs", "src/dacs/artifact-reference.mjs", "src/dacs/buyer-chain-readback.mjs",
     "src/dacs/chain.mjs", "src/dacs/commit-on-signature.mjs", "src/dacs/continuation-evidence.mjs",

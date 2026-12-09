@@ -6,7 +6,7 @@ import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/wire';
 import { parseTrustedNodePin, verifyEnrollmentAnswer } from '../src/dacs/enrollment-proof.mjs';
-import { OperationError } from '../src/operations.mjs';
+import { OperationError } from '@kynesyslabs/dacs-client';
 import { BAD_KEYS } from './helpers/ed25519-edge-cases.mjs';
 import { TEST_ONLY_SEED_LABEL, enrollmentScenario, enrollmentVectors, entryFor, signResponse, signingInputFor, successEnvelope,
   testOnlyNodeKey, trustedNodeFor, unsignedResponse } from './helpers/enrollment-signing.mjs';

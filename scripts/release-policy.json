@@ -32,7 +32,7 @@
       "name": "@kynesyslabs/dacs-client", "directory": "packages/dacs-client",
       "requiredExports": [".", "./wallet/durable-journal", "./node-wallet", "./substrate/demos", "./purchase/evidence-recorder", "./rpc-endpoint",
         "./purchase/wallet-bridge", "./wallet/effect-history", "./wallet/devnet-delivery-transport", "./dacs/sr2-receipts", "./listing/read-only",
-        "./effect-boundary", "./effect-sources"],
+        "./effect-boundary", "./effect-sources", "./host/verified-enrollment-reader"],
       "exactExports": true,
       "node20ImportRejections": ["./wallet/durable-journal"],
       "allow": ["package.json", "README.md", "LICENSE", "src/**/*.mjs"]

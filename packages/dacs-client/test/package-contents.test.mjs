@@ -53,7 +53,8 @@ test('the packed source reader and delivery options are recorded by the client r
   const manifest = JSON.parse(readFileSync(join(packageDir, 'package.json'), 'utf8'));
   const policy = JSON.parse(readFileSync(join(packageDir, '../../scripts/release-policy.json'), 'utf8'));
   const client = policy.packages.find(entry => entry.name === manifest.name);
-  for (const [entry, target] of [['./dacs/sr2-receipts', './src/dacs/sr2-receipts.mjs'], ['./wallet/devnet-delivery-transport', './src/wallet/devnet-delivery-transport.mjs']]) {
+  for (const [entry, target] of [['./dacs/sr2-receipts', './src/dacs/sr2-receipts.mjs'], ['./wallet/devnet-delivery-transport', './src/wallet/devnet-delivery-transport.mjs'],
+    ['./host/verified-enrollment-reader', './src/host/verified-enrollment-reader.mjs']]) {
     assert.equal(manifest.exports[entry], target);
     assert.ok(manifest.files.includes(target.slice(2)), `${target} ships`);
     assert.ok(client.requiredExports.includes(entry), `${entry} is a required release export`);
