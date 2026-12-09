@@ -131,7 +131,8 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
   'src/dacs/seller-delegated-command.mjs': { effect: {}, pure: ['createDelegatedCommand'] },
   // Building the proof signs nothing; its returned signer reaches the custody handle's guarded signature.
   'src/dacs/seller-endpoint-proof.mjs': { effect: {}, pure: ['createSellerEndpointProof'] },
-  'src/dacs/seller-context-attempt.mjs': { effect: {  }, pure: ['createContextAttempt'] },
+  // Building the context command rows reads nothing; their handlers run the Base context routes through the command mount.
+  'src/dacs/seller-delegated-context.mjs': { effect: {}, pure: ['createContextCommandRows'] },  'src/dacs/seller-context-attempt.mjs': { effect: {  }, pure: ['createContextAttempt'] },
   'src/dacs/seller-context-continuation.mjs': { effect: {  }, pure: ['createAcceptedContinuation', 'createContextOutcomeRevalidation', 'createContinuationCheck'] },
   'src/dacs/seller-context-recovery.mjs': { effect: {  }, pure: ['resumeContext'] },
   'src/dacs/seller-context-route.mjs': { effect: {  }, pure: ['bundleAuthentic', 'completedContextOutcome', 'contextOperationView', 'createSellerContextRecords', 'createSellerContextRoute',
@@ -368,6 +369,11 @@ export const RETURNED_CLASSIFICATION = Object.freeze({
   // `current` reads the host's discovery document, which the seller key's closed discovery role signs; `signEnvelope` signs through
   // the custody handle's guarded signer.
   'src/dacs/seller-endpoint-proof.mjs#createSellerEndpointProof': { role: ['current'], effect: { signEnvelope: ['sellerDelegatedKey.sign'] }, pure: [] },
+  // Each context handler runs its Base context route once through the mount's runner, which reaches that route's guarded entries;
+  // the other members read the stores and the agent, or bind the Agreement through the capability store, and sign nothing.
+  'src/dacs/seller-delegated-context.mjs#createContextCommandRows': { role: [], effect: { 'contextChallenge.handler': ['issue'], 'context.handler': PROVIDER_CALLS },
+    pure: ['commitment.precheck', 'context.rebuild', 'context.shape', 'contextChallenge.afterEffect', 'contextChallenge.rebuild', 'contextChallenge.shape',
+      'payment.precheck', 'proposal.afterEffect', 'proposal.precheck'] },
   'src/dacs/closed-bootstrap-gate.mjs#createClosedBootstrapGate': { role: [], effect: {}, pure: ['()'] },
   'src/dacs/bootstrap-scope.mjs#createBootstrapScopes': { role: [], effect: {}, pure: ['current', 'enter'] },
   'src/dacs/abandoned-purchase.mjs#createAbandonedPurchaseState': { role: [], effect: {}, pure: ['()'] },

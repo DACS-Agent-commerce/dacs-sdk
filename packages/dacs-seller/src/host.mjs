@@ -101,6 +101,7 @@ import { createPurchaseCapacity } from './dacs/seller-purchase-capacity.mjs';
 import { createLiveAttemptGate, createReservationCoordinator } from './dacs/seller-reservation-accounting.mjs';
 import { sellerCapabilityStore } from './dacs/seller-delegated-capabilities.mjs';
 import { createDelegatedCommand } from './dacs/seller-delegated-command.mjs';
+import { createContextCommandRows } from './dacs/seller-delegated-context.mjs';
 import { copyDelegatedKey, openDelegatedCustody, sellerSessionStore } from './dacs/seller-delegated-keys.mjs';
 import { createDelegatedSessionRoutes } from './dacs/seller-delegated-sessions.mjs';
 import { createSellerEndpointProof } from './dacs/seller-endpoint-proof.mjs';
@@ -348,7 +349,8 @@ function admitListener(listener, listing) {
 // control of its wallet gets one session claim in an answer signed with the seller key's read-only role. Without it that path is
 // not found. Such a host also refuses every direct request to a Base route other than the public ones with 403
 // seller_session_identity_required, and serves `POST /dacs/v1/sessions/commands` (seller-delegated-commands.mjs) over its command
-// path (seller-delegated-command.mjs), which reaches the state and buyer-copy routes and refuses every other route.
+// path (seller-delegated-command.mjs), which reaches the state and buyer-copy routes and the two context routes
+// (seller-delegated-context.mjs) and refuses every other route.
 // `url` is the local listener's address (http in proxy mode, https in tls mode) and
 // `publicOrigin` the origin the Listing advertises.
 // It takes two options, `{ dataDirectory, buildCapabilities }`, and four optional ones: an AbortSignal `signal` with
@@ -684,12 +686,19 @@ export async function startSellerHost(options) {
     // The commit answer's signed CREATE comes only from the seller's own anchor journal, never from the caller.
     const publicSignedCreates = publishSignedCreates ? publicSignedCreatesFor(artifact.anchor) : null;
     // A delegated host refuses direct Base requests and mounts the command route over its command path, which dispatches to the
-    // state and buyer-copy routes. Its internal requests are signed only under its own endpoint proof: the discovery document it
+    // state, buyer-copy and context routes. Its internal requests are signed only under its own endpoint proof: the discovery document it
     // serves, verified against its Listing, with the same custody handle and lease the command path holds.
     const endpointProof = custody === null ? null : createSellerEndpointProof({ wire, listing, publicEndpoint: listing.seller.publicEndpoint,
       readDiscovery: () => discovery.serve(), handle: custody.internals, hostLease: custody.hostLease });
-    const delegatedCommands = custody === null ? null : createDelegatedCommand({ handle: custody.internals, hostLease: custody.hostLease,
-      sessions: custody.sessions, sessionStore, capabilities: capabilityStore, listing, now, endpointProof });
+    // The context challenge and the context step join the command path as rows, and their handlers join its handler table.
+    let delegatedCommands = null;
+    if (custody !== null) {
+      const { contextChallenge, context: contextStep } = createContextCommandRows({ context, wire, agent, listing, sessionStore, capabilityStore, lease: custody.hostLease,
+        admissionRecord: (jobId) => admissionRecord(jobId), endpointProof });
+      const { command, handlers } = createDelegatedCommand({ handle: custody.internals, hostLease: custody.hostLease,
+        sessions: custody.sessions, sessionStore, capabilities: capabilityStore, listing, now, endpointProof, rows: { contextChallenge, context: contextStep } });
+      delegatedCommands = { command, handlers: { ...handlers, [contextChallenge.path]: contextChallenge.handler, [contextStep.path]: contextStep.handler } };
+    }
     const handler = createSellerHttpHandler(agent, { wire, context, listener: { mode: listenerPolicy.mode, expectedHost: listenerPolicy.expectedHost }, publicSignedCreates, now, explicitResume, sessionRoutes,
       delegatedCommands, publicRoutes: createPublicRoutes({ readiness, discovery, listingPin: agent.listingPin }) });
     // close()'s serving window, while it is open: called each time dispatched work settles or an owed response is handed off.
