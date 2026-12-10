@@ -45,6 +45,7 @@ const READY_TIMEOUT_MS = 60_000;
 const READY_POLL_MS = 250;
 const MAX_REPLY_BYTES = 1024 * 1024;
 const KIT_LOADER_OPTION = `--import=${new URL('./test-loader.mjs', import.meta.url).href}`;
+const DELEGATED_START_PRELOAD = fileURLToPath(new URL('./delegated-seller-start.mjs', import.meta.url));
 const BUYER_ENTRY = `import { runDispositionChild } from ${JSON.stringify(new URL('./seller-disposition-child.mjs', import.meta.url).href)};
 process.exit(await runDispositionChild(process.stdin, process.stdout));`;
 const SIGNER_ENTRY = `import { runSignerChild } from ${JSON.stringify(new URL('./disposition-conflict-signer.mjs', import.meta.url).href)};
@@ -103,13 +104,15 @@ const listenerGet = (url, path) => new Promise((resolve, reject) => {
 
 /**
  * Starts the packed unit's start line (startFromUnit) for `dataDirectory` under `loader`, with `faultPreload` (an absolute path)
- * added to the child's `--import`s and, with it, `faultReportPath` in its TEST_FAULT_REPORT_PATH. Resolves once the seller wrote
- * its `listening:` line: `{ pid, stdout, signal(name), exited, argv, close() }` (`stdout` the output so far; `close()` stops a
- * running child with SIGTERM and resolves its exit). Throws when the executable is not the installed seller package's or the
- * child exits before it listens.
+ * added to the child's `--import`s and, with it, `faultReportPath` in its TEST_FAULT_REPORT_PATH; `delegatedPreload` (an absolute
+ * path) is added the same way, and gives the installed seller the delegated sessions a buyer's command path needs. Resolves once
+ * the seller wrote its `listening:` line: `{ pid, stdout, signal(name), exited, argv, close() }` (`stdout` the output so far;
+ * `close()` stops a running child with SIGTERM and resolves its exit). Throws when the executable is not the installed seller
+ * package's or the child exits before it listens.
  */
-export async function startDispositionChild({ unitText, app, work, dataDirectory, loader, faultPreload, faultReportPath }) {
-  const env = faultPreload === undefined ? loader.env : { ...loader.env, NODE_OPTIONS: `${loader.env.NODE_OPTIONS} --import=${pathToFileURL(faultPreload).href}`,
+export async function startDispositionChild({ unitText, app, work, dataDirectory, loader, faultPreload, faultReportPath, delegatedPreload }) {
+  const preloads = [faultPreload, delegatedPreload].filter((path) => path !== undefined).map((path) => ` --import=${pathToFileURL(path).href}`).join('');
+  const env = preloads === '' ? loader.env : { ...loader.env, NODE_OPTIONS: `${loader.env.NODE_OPTIONS}${preloads}`,
     ...(faultReportPath === undefined ? {} : { [FAULT_REPORT_VARIABLE]: faultReportPath }) };
   const running = await startFromUnit({ unitText, app, work, dataDirectory, loader: { ...loader, env } });
   const close = async () => { if (running.child.exitCode === null && running.child.signalCode === null) running.signal('SIGTERM'); return running.exited; };
@@ -298,7 +301,8 @@ export async function openRejectionWorld({ close }) {
   preparePaidPurchase({ node, sellerClaim, buyerClaim: buyerIdentity.claim });
   const startWork = privateDirectory(directory, 'start');
   const startLoader = cliFixtureLoader({ app, work: startWork, allowedPorts: [nodePort], nodeCa: node.caFile, fixtureRecord });
-  const seller = await startDispositionChild({ unitText: installedUnitText(app), app, work: startWork, dataDirectory, loader: startLoader });
+  const seller = await startDispositionChild({ unitText: installedUnitText(app), app, work: startWork, dataDirectory, loader: startLoader,
+    delegatedPreload: DELEGATED_START_PRELOAD });
   close('seller', () => seller.close());
   const route = { url: `http://${startConfig.config.listener.host}:${startConfig.config.listener.port}`, publicOrigin: startConfig.config.publicOrigin };
   const ready = await readyAnswer(route.url);

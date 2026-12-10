@@ -61,9 +61,6 @@ const HANDOFF_SECRET = 'TEST-'.repeat(8);
 const IDEMPOTENCY_KEY = 'TEST-idempotency';
 /** The buyer's mandate cap, in OS: the native composition needs one, and the stand-in world's purchase stops before any payment gate. */
 export const MANDATE_CAP_OS = '100000000000';
-// A seller request on a connection of its own. The delegated command client does not retry a transport failure within a call, so
-// a kept-alive socket the host is closing would reset a command; a fresh connection per request leaves no such race.
-const onOwnConnection = (init) => ({ ...init, headers: { ...init?.headers, connection: 'close' } });
 // The header in which the seller signs a session answer.
 const SESSION_ANSWER_HEADER = 'x-dacs-session-answer';
 // The name of each seller session path, and the path a delegated command is posted to.
@@ -137,7 +134,7 @@ export async function purchaseWorld(t, { host, listing }) {
   const reachHost = async (url, init) => {
     const path = new URL(url).pathname;
     sellerRequests.push({ path, init });
-    const response = await fetchAsHost()(url.replace(FIXTURE_ENDPOINT, host.url), onOwnConnection(init));
+    const response = await fetchAsHost()(url.replace(FIXTURE_ENDPOINT, host.url), init);
     const [route] = sellerRoutesOf([{ path, init }]);
     if (route === 'bootstrap') challengeAnswers.push(await rawAnswer(response));
     if (route === DACS_SELLER_HTTP_PATHS.context) contextAnswers.push(await rawAnswer(response));
@@ -339,7 +336,7 @@ export function reachSellerHost({ node, sellerAccess, fixture }) {
     const route = (node ? node.sellerRoute : sellerAccess?.sellerRoute) ?? null;
     if (route === null) throw new TypeError('the buyer world has no seller host');
     if (route.publicOrigin !== fixture.sellerPublicEndpoint) throw new TypeError('the seller host serves another public origin');
-    return fixture.fetchAsHost({ authority })(route.url + target.pathname + target.search, onOwnConnection(init));
+    return fixture.fetchAsHost({ authority })(route.url + target.pathname + target.search, init);
   };
 }
 
