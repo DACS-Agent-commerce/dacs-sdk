@@ -245,6 +245,23 @@ test('seller shutdown cancels the retirement sweep before releasing its lock', a
   assert.equal(sellerDelegatedKeyProbe(delegatedSessions).keyCopyZeroed(), true);
 });
 
+test('the private handle refuses a stale lease before it touches the store', async (t) => {
+  const ddl = 'CREATE TABLE IF NOT EXISTS stale_lease_rows (id TEXT PRIMARY KEY)';
+  const stale = (internals) => [() => internals.transaction(() => undefined), () => internals.registerSchema('stale-lease-rows', ddl)];
+  // After close the store is shut: the lease error comes first, not a database error.
+  const closedWorld = await delegatedHostWorld(t);
+  const host = await closedWorld.start({ delegatedSessions: { encryptionKey: Uint8Array.from(KEY) } });
+  const closedInternals = closedWorld.captured.at(-1).internals;
+  await host.close();
+  for (const call of stale(closedInternals)) assert.throws(call, stoppedRefusal);
+  // With the store open and the state lock gone, no transaction is begun.
+  const world = await custodyWorld(t), { internals } = world.custody;
+  const exec = t.mock.method(internals.db, 'exec');
+  withoutLockFile(world.dataDirectory, () => { for (const call of stale(internals)) assert.throws(call, stoppedRefusal); });
+  assert.deepEqual(exec.mock.calls.map((call) => call.arguments[0]), [], 'no statement ran');
+  assert.equal(internals.db.inTransaction, false);
+});
+
 test('the host key copy is private and zeroed on close and on a failed start', async (t) => {
   const world = await delegatedHostWorld(t), pin = listingPin(world.options.listing);
   const running = { encryptionKey: Uint8Array.from(KEY) };

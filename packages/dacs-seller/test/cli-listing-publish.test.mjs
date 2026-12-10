@@ -13,6 +13,7 @@ import { dirname, join } from 'node:path';
 import { setImmediate as nextTurn } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { registerListingConfirmationTraps, trappedCalls } from './helpers/listing-confirmation-trap.mjs';
+import { heldNodeOptions } from './helpers/kit-guard-fixture-register.mjs';
 
 registerListingConfirmationTraps();
 const { contentHash, listingAddress, logicalToStorageProgramName, sha256Hex } = await import('@kynesyslabs/dacs');
@@ -135,7 +136,6 @@ function runBin(dataDirectory, nodeOptions, extraImports = []) {
     { cwd: packageDirectory, encoding: 'utf8', timeout: CHILD_TIMEOUT_MS, env: { ...process.env, NODE_OPTIONS: nodeOptions } });
   return { status: child.status, stdout: child.stdout, stderr: child.stderr };
 }
-const withoutGuardFixture = () => (process.env.NODE_OPTIONS ?? '').split(' ').filter((option) => option !== '' && !option.includes('kit-guard-fixture.mjs')).join(' ');
 
 /** A private temporary directory standing in for a data directory, for the stage record tests. */
 function recordDirectory(t) {
@@ -149,7 +149,7 @@ test('listing publish refuses with the guard off before any file opens or signer
   const w = await publishWorld(t);
   await storeAdopted(w);
   const before = directorySnapshot(w.dataDirectory);
-  const bin = runBin(w.dataDirectory, withoutGuardFixture());
+  const bin = runBin(w.dataDirectory, heldNodeOptions());
   assert.equal(bin.status, 1, bin.stderr);
   assert.deepEqual(reportLine(bin.stderr), { code: 'kit_operation_guard_off' });
   assert.equal(bin.stdout, '');

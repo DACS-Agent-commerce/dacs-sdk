@@ -882,20 +882,27 @@ test('admitted bootstrap and identity refusals are stored before they are signed
 
 test('a bootstrap refusal whose begin hold was released after the frozen begin was read stages nothing and signs nothing', async (t) => {
   const w = await started(t);
-  const s = await session(w, 1, { scope: { expiresAt: w.clock.time + 5000 }, lifetimeMs: HOUR_MS });
+  // The begin scope outlasts the 30 s internal request, so signing it succeeds and the bootstrap reaches its challenge.
+  const s = await session(w, 1, { scope: { expiresAt: w.clock.time + 60_000 }, lifetimeMs: HOUR_MS });
+  let hookRan = false;
   // While the bootstrap waits in its challenge, the clock passes the begin scope's expiry and a second begin for the job, under a new
   // ID, releases the hold.
   w.faults.before.challengeOnWire = once(async () => {
+    hookRan = true;
     w.clock.time = s.begin.scope.expiresAt;
     const second = w.body({ requestId: 'TEST-begin-1b', jobId: s.jobId });
     assert.equal((await w.post(second)).status, 409);
     assert.equal(w.rows().find((row) => row.requestId === 'TEST-begin-1').job_hold, 0, 'the second begin released the hold');
+    w.clear(); // the second begin's own refusal is not counted below
     throw new SellerTransportError('peer_context_mismatch', 409);
   });
   const body = bootstrapBody(s);
   w.clear();
   // The refusal is not staged: the held begin it names is gone, so the buyer gets an unsigned answer and the row stays reserved.
-  assertUnsigned(await postBootstrap(w, body), 408, 'seller_session_expired');
+  assertUnsigned(await postBootstrap(w, body), 503, 'seller_session_unavailable');
+  assert.ok(hookRan, 'the bootstrap reached its challenge');
+  assert.equal(w.rows().find((row) => row.requestId === 'TEST-begin-1').job_hold, 0, 'the hold is released');
+  assert.equal(w.count('stageRefusalAnswer'), 1, 'the refusal was offered to the writer, which refused it');
   assert.equal(w.row(body.requestId).state, 'reserved', 'the bootstrap row was left reserved');
   assert.deepEqual(counts(w, 'completeAnswerRow', 'signer'), [0, 0], 'nothing was completed or signed');
   assert.deepEqual(nonces(w), [], 'no nonce was issued');

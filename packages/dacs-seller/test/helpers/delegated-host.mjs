@@ -37,8 +37,9 @@ const readyOf = (bytes) => JSON.parse(Buffer.from(bytes).toString('utf8')).paylo
 /**
  * A paid delegated host world. Options: `publishSignedCreates` (default true) as the native world takes it; `listingNotAfterMs`, the
  * Listing's validity after the clock's start (none by default); `maxReservationUnits`, the host's capacity capability (the host's
- * default when absent); `storeAgreement` (default true), false to leave the finalized Agreement out of the native world; and
- * `vettedContext` and `sourceBinding` (none by default) as the native world takes them; and `capabilities(built)` (none by default),
+ * default when absent); `storeAgreement` (default true), false to leave the finalized Agreement out of the native world;
+ * `vettedContext` and `sourceBinding` (none by default) as the native world takes them; `onAgent(agent)`, called with the agent
+ * of every host start before its routes are built, so a test may wrap its methods; and `capabilities(built)` (none by default),
  * which returns the capabilities each host start takes in place of the world's own `built` ones.
  *
  * Returns:
@@ -74,7 +75,7 @@ const readyOf = (bytes) => JSON.parse(Buffer.from(bytes).toString('utf8')).paylo
  * A session of another world is refused with a `TEST` error.
  */
 export async function paidDelegatedHostWorld(t, { publishSignedCreates = true, listingNotAfterMs, maxReservationUnits, storeAgreement = true, vettedContext = null, sourceBinding = null,
-  capabilities = (built) => built } = {}) {
+  onAgent, capabilities = (built) => built } = {}) {
   let native = null, failing = null, pausing = null, intercepting = null, binding = null, sessionCount = 0, hostAgent = null, ordinary = false;
   const counts = { proofReads: 0, discoveryReady: null, delegatedSignatures: 0, responseSignatures: 0, contextChallenges: 0,
     baseCalls: Object.fromEntries(BASE_METHODS.map((name) => [name, 0])),
@@ -111,6 +112,7 @@ export async function paidDelegatedHostWorld(t, { publishSignedCreates = true, l
           return replacement(...args);
         };
       }
+      onAgent?.(agent);
       const { challengeOnWire } = options.context;
       return { ...options, context: { ...options.context, challengeOnWire: (...args) => { counts.contextChallenges++; return challengeOnWire(...args); } } };
     },
