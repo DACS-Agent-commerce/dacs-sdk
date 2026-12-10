@@ -240,7 +240,8 @@ async function admitWireRoute(wire, agent, limits, { header, method, path, rawBo
       throw new SellerTransportError('tp1_purchase_profile_mismatch', 500, { cause: 'missing' });
     }
   }
-  validateBody(request, checked.body);
+  const retainedCommitmentWork = request.path === DACS_SELLER_HTTP_PATHS.commitmentSignature && agent.retainsCommitmentWork?.(request.jobId) === true;
+  validateBody(request, checked.body, { retainedCommitmentWork });
   limits.set(request, { request: request.expiresAt, delegation: opened.delegation?.payload.expiresAt ?? Infinity });
   return { checked, body: structuredClone(checked.body), readbackOnly: checked.readbackOnly, recheck: () => authorizeWireRequest(opened, check()), retainedWork: retained.allocated === true,
     delegation: opened.delegation?.payload ?? null };
