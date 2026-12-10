@@ -73,8 +73,8 @@ import { createSellerTransportStore, sellerStoreInternals } from '../../src/dacs
 import { sellerCapabilityStore } from '../../src/dacs/seller-delegated-capabilities.mjs';
 import { copyDelegatedKey, openDelegatedCustody, sellerDelegatedKeyInternals, sellerDelegatedKeyProbe, sellerSessionStore } from '../../src/dacs/seller-delegated-keys.mjs';
 import { createDelegatedSessionRoutes } from '../../src/dacs/seller-delegated-sessions.mjs';
-import { createDelegatedCommands } from '../../src/dacs/seller-delegated-commands.mjs';
 import { createDelegatedCommand } from '../../src/dacs/seller-delegated-command.mjs';
+import { createDelegatedCommands } from '../../src/dacs/seller-delegated-commands.mjs';
 import { createSellerEndpointProof } from '../../src/dacs/seller-endpoint-proof.mjs';
 import { createContextCommandRows } from '../../src/dacs/seller-delegated-context.mjs';
 import { createEffectCommandRows } from '../../src/dacs/seller-effect-rows.mjs';
@@ -101,6 +101,7 @@ import { openVerifiedEnrollmentReader } from '../../src/devnet-demo/seller-enrol
 import { createSellerEnrollmentSource } from '../../src/cli/seller-enrollment-source.mjs';
 import { parseSellerConfig } from '../../src/cli/config.mjs';
 import { createSellerApprovers } from '../../src/cli/seller-approvers.mjs';
+import { createTestnetListingAdmission, createTestnetListingAdmissionLog } from '../../src/devnet-demo/testnet-listing-admission.mjs';
 import { openApprovalChannel } from '../../src/cli/approval-channel.mjs';
 import { currentCreateOperation, runCreateOperation } from '../../src/devnet-demo/create-operation.mjs';
 import { createSellerCapabilityFactory } from '../../src/cli/seller-composition.mjs';
@@ -355,6 +356,9 @@ export function capabilityBuilders(t) {
       t.after(() => approvers.stop());
       return approvers;
     }],
+    ['src/devnet-demo/testnet-listing-admission.mjs#createTestnetListingAdmissionLog', () => createTestnetListingAdmissionLog({ dataDirectory: directory() })],
+    ['src/devnet-demo/testnet-listing-admission.mjs#createTestnetListingAdmission', () => createTestnetListingAdmission({ stage5: null, session: null, binding: null,
+      observeIdentity: never('observeIdentity'), admissionLog: null })],
     ['src/cli/approval-channel.mjs#openApprovalChannel', async () => {
       const channel = await openApprovalChannel({ dataDirectory: directory(), signal: new AbortController().signal });
       t.after(() => channel.close());
