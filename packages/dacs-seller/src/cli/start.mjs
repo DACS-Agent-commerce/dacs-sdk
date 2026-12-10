@@ -3,7 +3,7 @@
 // period, then closes it within one deadline. A stop that does not settle in time keeps the lock and every journal for the next
 // start and ends the process.
 import { listingRefusal, readListingPublication } from './listing-publication-record.mjs';
-import { assertSellerConfigComplete, readBoundSellerConfig } from './config.mjs';
+import { assertSellerConfigComplete, readBoundSellerConfig, sellerApprovalFromConfig } from './config.mjs';
 import { createSellerCapabilityFactory, readPackagedListingEvidence, sellerNodeConnection } from './seller-composition.mjs';
 import { createSellerEnrollmentSource } from './seller-enrollment-source.mjs';
 import { createTestnetAdmission } from './testnet-admission.mjs';
@@ -48,8 +48,10 @@ async function stopHost(host) {
 
 /**
  * Runs the seller in `dataDirectory` until SIGTERM or SIGINT. In order: the kit's operation guard, the Node runtime, seller.json
- * (read bounded, parsed, bound to `dataDirectory` and complete), the SIGTERM and SIGINT handlers, the package's rail and deployment
- * evidence, the capability factory, then startSellerHost, which locks the directory and runs the factory. Before the host listens
+ * (read bounded, parsed, bound to `dataDirectory` and complete; a null `sellerApproval` resolved to the seller policy
+ * defaults), the SIGTERM and SIGINT handlers, the package's rail and deployment
+ * evidence, the capability factory, then startSellerHost, which locks the directory and runs the factory. The host always runs
+ * with `publishSignedCreates: true`. Before the host listens
  * it delivers the operator's queued abort requests (serveApprovalAborts), and serves new ones until the stop begins; a queue it
  * cannot read whole, or an abort it cannot deliver, refuses the start with OperationError `report_limit_exceeded` or
  * `operator_abort_pending` (the cause kept). Once listening it
@@ -63,8 +65,10 @@ async function stopHost(host) {
 export async function runStart({ dataDirectory, identity, stdout }) {
   assertKitOperationAdmitted('runStart');
   if (!runtimeSupported(process.version)) throw new OperationError('runtime_unsupported', 'this Node runtime is not supported');
-  const config = await readBoundSellerConfig(dataDirectory);
-  assertSellerConfigComplete(config);
+  const bound = await readBoundSellerConfig(dataDirectory);
+  assertSellerConfigComplete(bound);
+  // A null approval is the seller policy default, resolved before any handler, lock or key, so every reader sees one mode.
+  const config = Object.freeze({ ...bound, sellerApproval: sellerApprovalFromConfig(bound) });
   if (identity === undefined) throw listingRefusal('seller_identity_unavailable');
   const startup = new AbortController();
   let requestStop;
@@ -79,9 +83,11 @@ export async function runStart({ dataDirectory, identity, stdout }) {
     const { railAuthority, readDeploymentEvidence } = await readPackagedListingEvidence({ signal: startup.signal });
     const factory = createSellerCapabilityFactory(config, { identity, now: Date.now, railAuthority, readDeploymentEvidence,
       enrollmentSourceFactory: createSellerEnrollmentSource });
+    // The host puts the seller's own signed CREATEs in its answers (the commitment in the commit answer, the Deliverable in a
+    // delivery-ready payments answer), so a buyer can authenticate them on chain without a node of its own.
     const buildCapabilities = async (lease) => {
       const capabilities = await factory(lease);
-      return { ...capabilities, afterFinalize: async (hook) => {
+      return { ...capabilities, publishSignedCreates: true, afterFinalize: async (hook) => {
         const members = await capabilities.afterFinalize(hook);
         return { ...members, sessionAdmission: await testnetAdmissionFor(members.sessionAdmission, hook, config, stdout) };
       } };

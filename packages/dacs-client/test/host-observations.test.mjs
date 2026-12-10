@@ -1,17 +1,22 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
-import { createPublicPurchaseService } from '../src/purchases.mjs';
-import { createDeliveryDeadlineWatch } from '../src/dacs/delivery-deadline-watch.mjs';
-import { PURCHASE_STATE_SCHEMA } from '../src/purchase-state-schema.mjs';
-import { createCoordinateStore } from '../src/dacs/wallet-transactions.mjs';
-import { createProtocolPurchases } from '../src/dacs/protocol-purchases.mjs';
-import { createSqlitePurchaseStore } from '../src/seams/purchase-store-not-wired.mjs';
 import { createPayDemSellerObserver } from '@kynesyslabs/dacs/seller';
-import { createDemosChainReader, OS_INTEGER } from '../src/dacs/chain.mjs';
-import { createPurchaseService, BLOCKS_PURCHASE } from '../src/purchases.mjs';
-import { openDatabase } from './helpers/purchase-integrity-database.mjs';
-import { createOperationStore } from './helpers/purchase-integrity-operations.mjs';
+import { installPurchaseAdmissionHook, loadAdmissionDouble } from './helpers/purchase-admission-hook.mjs';
+
+// These cases run with purchase actions held, set through the test seam, whatever the shipped constant says.
+installPurchaseAdmissionHook();
+(await loadAdmissionDouble()).setPurchaseAdmission('held');
+const { createPublicPurchaseService } = await import('../src/purchases.mjs');
+const { createDeliveryDeadlineWatch } = await import('../src/dacs/delivery-deadline-watch.mjs');
+const { PURCHASE_STATE_SCHEMA } = await import('../src/purchase-state-schema.mjs');
+const { createCoordinateStore } = await import('../src/dacs/wallet-transactions.mjs');
+const { createProtocolPurchases } = await import('../src/dacs/protocol-purchases.mjs');
+const { createSqlitePurchaseStore } = await import('../src/seams/purchase-store-not-wired.mjs');
+const { createDemosChainReader, OS_INTEGER } = await import('../src/dacs/chain.mjs');
+const { createPurchaseService, BLOCKS_PURCHASE } = await import('../src/purchases.mjs');
+const { openDatabase } = await import('./helpers/purchase-integrity-database.mjs');
+const { createOperationStore } = await import('./helpers/purchase-integrity-operations.mjs');
 
 const HASH = '1'.repeat(64), CHAIN = 'f'.repeat(64), WALLET = '0x' + 'a'.repeat(64), PAYEE = '0x' + '7'.repeat(64);
 const INCLUDED = { status: 'included', txHash: HASH, payer: WALLET, payee: PAYEE, amountOs: '2500000000', blockNumber: 10 };

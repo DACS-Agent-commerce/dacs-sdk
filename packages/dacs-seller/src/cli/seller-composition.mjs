@@ -6,11 +6,13 @@
 import { existsSync } from 'node:fs';
 import { readdir } from 'node:fs/promises';
 import { join } from 'node:path';
-import { admitRawJson, canonicalize, sha256Hex } from '@kynesyslabs/dacs';
+import { admitRawJson, canonicalize, listingAddress, sha256Hex } from '@kynesyslabs/dacs';
 import { canonicalNodeEndpoint, TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/wire';
 import { DEVNET_DELIVERY_POLICY, DEVNET_DEMO_ARTIFACT_KIND, DEVNET_DEMO_ARTIFACT_POLICY, DEVNET_DEMO_ARTIFACT_TYPES, DEVNET_SETTLEMENT_POLICY,
   tp1AuthorityLabel } from '@kynesyslabs/dacs-client/node-wallet';
 import { createEffectHistoryReader } from '@kynesyslabs/dacs-client/wallet/effect-history';
+import { createEffectHistory } from '../dacs/effect-history.mjs';
+import { attachIdentityPresentation, attachListingSignature, listingSigningMessage } from '../dacs/listing.mjs';
 import { listingPin } from '../dacs/purchase-protocol.mjs';
 import { railAuthorityConfig } from '../dacs/rail-authority.mjs';
 import { SELLER_WALLET_LANE } from '../devnet-demo/artifact-anchor.mjs';
@@ -58,6 +60,10 @@ const PEM_FILE_MAX_BYTES = 65_536;
 const isPlainRecord = (value) => value !== null && typeof value === 'object' && Object.getPrototypeOf(value) === Object.prototype;
 const hasExactKeys = (value, keys) => isPlainRecord(value) && canonicalize(Object.keys(value).sort()) === canonicalize([...keys].sort());
 const historyUnavailable = (cause) => listingRefusal('listing_publication_unresolved', { detail: 'history-unavailable', cause });
+const retainedSignature = (cause) => listingRefusal('listing_publication_held', { detail: 'retained-signature', cause });
+
+/** The kit effect-history lane of a Listing's identity presentation signature, under operation `listing-presentation-<bundleHash>`. */
+export const LISTING_PRESENTATION_LANE = 'seller-listing';
 const evidenceInvalid = (message, cause) => listingRefusal('listing_evidence_invalid', { cause: cause ?? new Error(message) });
 
 /**
@@ -289,6 +295,50 @@ export async function readListingCreateHistory({ transport, address, logicalAddr
   return Object.freeze({ signed: Object.freeze({ tx, lane, artifactHash, operationId: records[0].operationId }), records, submission });
 }
 
+// The records of the kit effect-history `lane`; an unreadable lane refuses retained-signature with its read error as the cause.
+async function kitLaneRecords(read, lane) {
+  try { return await read(lane); } catch (cause) { throw retainedSignature(cause); }
+}
+
+// The signature a `signed-held` record among a kit lane's `records` holds back, as the kit retained it (the wallet's string form),
+// or null when nothing is held. A held record with no retained signature before it refuses retained-signature.
+function heldSignature(records) {
+  if (!records.some((record) => record.state === 'signed-held')) return null;
+  const retained = records.findLast((record) => record.state === 'signed');
+  if (typeof retained?.bytes !== 'string') throw retainedSignature();
+  return Buffer.from(retained.bytes, 'base64').toString('utf8');
+}
+
+// Whether `attach(value)` (attachIdentityPresentation or attachListingSignature) accepts the signature `value`.
+function verifies(attach, value) {
+  try { attach(value); return true; } catch { return false; }
+}
+
+/**
+ * Checks, before a Listing rerun signs or sends anything, whether a signature the kit held back after making it may be reused:
+ * on lane `seller-listing`, a `signed-held` record of operation `listing-presentation-<bundleHash>`; when stage 3 is stored, any
+ * `signed-held` record on the Listing signature's lane `listing-signature-<sha256 of the draft's signing bytes>`. `stages` are the
+ * stored stage records (stage 1 required). A held signature is reused (its kit pass returns the retained bytes, so the key signs
+ * nothing again) only when the Listing CREATE history `readCreateHistory(logicalAddress)` resolves for stage 1's address is empty
+ * (no signed CREATE, no record, no answer), and the signature equals its stored stage-2 or stage-4 value and verifies for stage 1's
+ * bundle or stage 3's draft. Resolves undefined; appends and opens nothing. Rejects listing_publication_held{retained-signature}
+ * otherwise and for a lane that cannot be read (its error as cause), and as readCreateHistory does
+ * (listing_publication_unresolved{history-unavailable}).
+ */
+export async function assertRetainedKitSignaturesReusable({ dataDirectory, stages, readCreateHistory }) {
+  const stage = (number) => stages.find((record) => record.stage === number);
+  const intent = stage(1), draft = stage(3)?.draft, { read } = createEffectHistory({ dataDirectory });
+  const operation = `listing-presentation-${intent.bundleHash}`;
+  const presentation = heldSignature((await kitLaneRecords(read, LISTING_PRESENTATION_LANE)).filter((record) => record.operationId === operation));
+  const listing = draft === undefined ? null : heldSignature(await kitLaneRecords(read, `listing-signature-${sha256Hex(listingSigningMessage(draft))}`));
+  if (presentation === null && listing === null) return;
+  const history = await readCreateHistory(listingAddress(intent.unsignedIdentityBundle.presentedBy, intent.terms.listingId, intent.listingVersion));
+  if (history.signed !== null || history.records.length > 0 || history.submission !== null) throw retainedSignature();
+  const bundle = { bundle: intent.unsignedIdentityBundle, bundleHash: intent.bundleHash };
+  if (presentation !== null && (presentation !== stage(2)?.presentationSignature || !verifies((value) => attachIdentityPresentation(bundle, value), presentation))) throw retainedSignature();
+  if (listing !== null && (listing !== stage(4)?.signature.value || !verifies((value) => attachListingSignature(draft, value), listing))) throw retainedSignature();
+}
+
 // An OS amount as signed: a canonical decimal OS string, or a whole-DEM safe integer; null for anything else.
 const signedOs = (value) => (typeof value === 'string' && OS_DECIMAL.test(value) ? BigInt(value)
   : Number.isSafeInteger(value) && value >= 0 ? BigInt(value) * OS_PER_DEM : null);
@@ -330,10 +380,12 @@ function retainedListingApproval(tx, totalOs) {
  * in which the client's one-use reopen is registered for the operation and sends the bytes: it reads their whole history again,
  * refuses outcome_unknown unless nothing can have been sent, then asks the node once to confirm the bytes, even when it
  * acknowledged an earlier confirmation, and broadcasts only that new answer. No transaction is signed; `signer` signs only RPC
- * authentication. Resolves the broadcast answer. Throws TypeError for a session no port finalized. Rejects listing_publication_unresolved{history-unavailable} for no retained CREATE or an unreadable debit,
+ * authentication. With `signedHeldListingCreate`, the one-use reopen registered is the client's grant for the first send of a
+ * Listing CREATE it held right after its signature, which the client admits only when that held pass is the whole history and
+ * no row names the bytes. Resolves the broadcast answer. Throws TypeError for a session no port finalized. Rejects listing_publication_unresolved{history-unavailable} for no retained CREATE or an unreadable debit,
  * not-authorized for any other approval answer (nothing registered or sent), or the pass's or reopen's first refusal.
  */
-export async function dispatchRetainedListingCreate({ session, runCreate, history, approve, signer, currentAuthorization }) {
+export async function dispatchRetainedListingCreate({ session, runCreate, history, approve, signer, currentAuthorization, signedHeldListingCreate = false }) {
   const withheldReopen = sellerWithheldReopen(session);
   if (withheldReopen === null) throw new TypeError('the retained dispatch needs a session a seller wallet-session port finalized');
   if (history?.signed == null) throw historyUnavailable(new TypeError('no retained Listing CREATE was found'));
@@ -343,7 +395,8 @@ export async function dispatchRetainedListingCreate({ session, runCreate, histor
   return session.transport.withWalletNonceLock({ owner: tx.content.from, network, chainIdentity }, () => runCreate(
     { operationId, lane: SELLER_WALLET_LANE, operationClass: 'job-create', currentAuthorization, debitOs: totalOs },
     ({ guardedSigner }) => {
-      const capability = withheldReopen.register({ operationId, lane, hash: tx.hash, operationClass: 'job-create', currentAuthorization });
+      const scope = { operationId, lane, hash: tx.hash, operationClass: 'job-create', currentAuthorization };
+      const capability = signedHeldListingCreate ? withheldReopen.registerListingSignedHeld(scope) : withheldReopen.register(scope);
       return withheldReopen.reopen({ capability, signRpc: guardedSigner(storageWriteRpcSigner(signer, signer.claim)) });
     }));
 }
@@ -388,9 +441,9 @@ export async function listenerOptions(config) {
   return { ...listener, tls: { cert, key } };
 }
 
-// The stage-5 Listing of seller.json's Listing, confirmed: stored, validly signed by its seller, described by seller.json and read
+// The stage-5 record of seller.json's Listing, confirmed: stored, validly signed by its seller, described by seller.json and read
 // back from chain through a passive reader against its stored reference and signed projection. Writes nothing and recovers nothing.
-async function confirmPublishedListing(dataDirectory, config, connection) {
+async function confirmPublishedStage(dataDirectory, config, connection) {
   const published = (await readListingPublication(dataDirectory, config.listing.listingId)).find((record) => record.stage === PUBLISHED_STAGE);
   if (published === undefined) throw listingRefusal('seller_listing_unpublished');
   const { listing } = published;
@@ -401,7 +454,7 @@ async function confirmPublishedListing(dataDirectory, config, connection) {
     await authenticatedListingReadback({ reader, logicalAddress: published.logicalAddress, listing, expectedReference: published.reference,
       signedProjection: published.signedProjection });
   } finally { await reader.close(); }
-  return listing;
+  return published;
 }
 
 // The seller key at seller.json's keyPath, opened for the Listing's seller with `identity`'s derivation.
@@ -426,8 +479,9 @@ async function keyRecordBytes(keyPath) {
 }
 
 /**
- * Returns the capability factory `buildCapabilities(lease)` startSellerHost runs for the parsed, complete `config`. Before
- * returning it checks the kit guard, `now` and `enrollmentSourceFactory` (functions), the enrollment trust pin, the receipt fee
+ * Returns the capability factory `buildCapabilities(lease)` startSellerHost runs for the parsed, complete `config`, whose
+ * `sellerApproval` is resolved (sellerApprovalFromConfig). Before returning it checks the kit guard, `now` and
+ * `enrollmentSourceFactory` (functions), a resolved `sellerApproval`, the enrollment trust pin, the receipt fee
  * ceilings and the node connection (`fetchImpl`). The factory runs under the host's state lock and, in order:
  * 1. Confirms the Listing: stage 5 must be stored (seller_listing_unpublished), its signature valid for its seller
  *    (seller_listing_signature_invalid), seller.json must describe it (seller_config_listing_mismatch), and a passive reader must
@@ -443,7 +497,8 @@ async function keyRecordBytes(keyPath) {
  * Everything opened is registered with the lease, which closes it on a failed start. The result holds the port, its artifact
  * anchor, the key as signer, the Listing, the listener, buyer access, producer, a delivery schema verifier for the Listing's schema
  * (valid only for the seller's own purchased report), enrollment source, maxJobs, maxRecords, `now`, the receipt fee ceilings and
- * an `afterFinalize` hook. The hook binds the approvers to the finalized session's transport binding,
+ * an `afterFinalize` hook. The hook binds the approvers to the finalized session's transport binding, then binds their testnet
+ * Listing admission to that session and the confirmed stage-5 record (bindFinalizedAdmission),
  * then resolves the six session capabilities of buildSessionCapabilities (with `railAuthority`), each in its capabilityStep.
  * Throws KitOperationGuardError, TypeError, SellerConfigError seller_config_incomplete or seller_config_invalid, or
  * transport_mismatch, before anything opens.
@@ -452,11 +507,13 @@ export function createSellerCapabilityFactory(config, { identity, now, railAutho
   fetchImpl = globalThis.fetch }) {
   assertKitOperationAdmitted('createSellerCapabilityFactory');
   if (typeof now !== 'function' || typeof enrollmentSourceFactory !== 'function') throw new TypeError('now and enrollmentSourceFactory must be functions');
+  // The approvers and the wallet session both read this one mode.
+  if (config.sellerApproval === null) throw new TypeError('sellerApproval must be resolved with sellerApprovalFromConfig before the factory');
   const trustedNode = sellerEnrollmentTrustPin(config), receiptFeeCeilings = sellerReceiptFeeCeilings(config);
   const connection = sellerNodeConnection(config, { fetchImpl });
   return async (lease) => {
     const { dataDirectory } = lease;
-    const listing = await confirmPublishedListing(dataDirectory, config, connection);
+    const stage5 = await confirmPublishedStage(dataDirectory, config, connection), { listing } = stage5;
     const key = await openConfiguredKey(dataDirectory, config, identity, listing.seller.identity.presentedBy);
     lease.register(() => key.close());
     const listener = await capabilityStep('listener', () => listenerOptions(config));
@@ -483,6 +540,7 @@ export function createSellerCapabilityFactory(config, { identity, now, railAutho
       sessionOf: lease.sellerSessions.durableSessionOf, readDeploymentEvidence }));
     const afterFinalize = async ({ session, binding, observeIdentity, lease: hookLease }) => {
       approvers.bindSourceBinding(session.transport.transportBinding);
+      approvers.bindFinalizedAdmission({ stage5, session, binding, observeIdentity });
       return buildSessionCapabilities({ session, binding, observeIdentity, lease: hookLease, walletSession: port, key, listing, buyerAccess, now, railAuthority },
         { step: capabilityStep });
     };
