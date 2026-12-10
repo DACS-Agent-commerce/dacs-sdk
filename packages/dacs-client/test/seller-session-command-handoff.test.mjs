@@ -24,6 +24,7 @@ const { SELLER_ANSWER_CLASS } = await import('../src/dacs/seller-response-class.
 const { createSellerSessionCommandClient } = await import('../src/dacs/seller-session-command-client.mjs');
 const { startHttpsSeller } = await import('./helpers/seller-https-rig.mjs');
 const { delegatedBuyerWorld } = await import('./helpers/delegated-buyer-world.mjs');
+const { resignedAnswer } = await import('./helpers/resigned-answer.mjs');
 const { DEM_DELIVERY_CONTEXT_SOURCE } = await import('../src/dacs/dem-delivery-context-consumer.mjs');
 const { createSourceDemoSellerTransport } = await import('../src/dacs/source-demo-seller-transport.mjs');
 const { attachIdentityPresentation } = await import('../src/dacs/listing.mjs');
@@ -845,17 +846,6 @@ async function identified(b, source = DEM_DELIVERY_CONTEXT_SOURCE) {
   const p = b.purchase({ agreementContext: source }), { args } = await runSteps(b, p);
   return { p, args };
 }
-/**
- * The front change that keeps the host's answer to a command and its derived request, replaces the result answer with
- * `replace(answer)` and signs the outer response again with the seller's own key under `status`, so the answer authenticates.
- */
-const resigned = (b, replace, status = 200) => async (answer) => {
-  const derived = decode(answer.headers[DERIVED]), outer = json(answer.body), { binding } = b.admission, { sellerKey } = b.host.native;
-  const text = canonicalize({ ...outer, result: { answer: replace(outer.result.answer) } });
-  const peer = await signWireResponse(derived.envelope.payload, status, text, { signer: { claim: sellerKey.claim, sign: (bytes) => sellerKey.sign(bytes) }, binding,
-    local: b.admission.currentLocal(), purchaseProfile: binding.profile, now: b.now() });
-  return { status, headers: { ...answer.headers, [PEER]: peer }, body: Buffer.from(text) };
-};
 const CLOSED_JOB = () => ({ error: 'context_job_closed', message: 'TEST the context job is closed' });
 
 test('the buyer accepts a delegated seller context through two commands', async (t) => {
@@ -984,7 +974,7 @@ test('the buyer accepts a delegated seller context through two commands', async 
     const b = await delegatedBuyerWorld(t), p = b.purchase({ agreementContext: AGREEMENT_CONTEXT_SOURCE }), { out } = await runSteps(b, p, 'agreementDelegation');
     const signed = STEP_ARGS.agreementIdentityAccept(b, out), saved = () => protocolOf(b, p);
     const otherNonce = (answer) => ({ ...answer, sessionNonce: answer.sessionNonce.startsWith('a') ? 'b'.repeat(64) : 'a'.repeat(64) });
-    b.changeNext(CHALLENGE, resigned(b, otherNonce));
+    b.changeNext(CHALLENGE, resignedAnswer(b, otherNonce));
     const message = 'the seller\'s context challenge differs from the saved challenge; no context was accepted';
     for (const leg of ['the first answer', 'an immediate repeat', 'a repeat after a restart']) {
       if (leg === 'a repeat after a restart') b.restart();
@@ -1004,7 +994,7 @@ test('the buyer accepts a delegated seller context through two commands', async 
   await t.test('an expired context challenge is refused and holds the step', async (t) => {
     const b = await delegatedBuyerWorld(t), held = async (shift) => {
       const p = b.purchase({ agreementContext: AGREEMENT_CONTEXT_SOURCE }), { out } = await runSteps(b, p, 'agreementDelegation');
-      b.changeNext(CHALLENGE, resigned(b, (answer) => ({ ...answer, expiresAt: b.now() + shift })));
+      b.changeNext(CHALLENGE, resignedAnswer(b, (answer) => ({ ...answer, expiresAt: b.now() + shift })));
       return { p, signed: STEP_ARGS.agreementIdentityAccept(b, out) };
     };
     const { p, signed } = await held(0), message = 'the seller challenge answer is not a 64-hex nonce with an expiry ahead; nothing was signed';
@@ -1083,7 +1073,7 @@ test('the buyer accepts a delegated seller context through two commands', async 
     const b = await delegatedBuyerWorld(t);
     for (const source of [AGREEMENT_CONTEXT_SOURCE, DEM_DELIVERY_CONTEXT_SOURCE]) {
       const { p } = await identified(b, source), sends = () => commandsTo(b, CONTEXT, protocolOf(b, p).contextAcceptance.requestId).length;
-      b.changeNext(CONTEXT, resigned(b, CLOSED_JOB, 409));
+      b.changeNext(CONTEXT, resignedAnswer(b, CLOSED_JOB, 409));
       for (const leg of [`${source}: the first send`, `${source}: an immediate repeat`, `${source}: a repeat after a restart`]) {
         if (leg.endsWith('a restart')) b.restart();
         const error = await refusal(p.call('agreementContextAccept'), CLOSED_JOB().error, leg);
@@ -1113,7 +1103,7 @@ test('the buyer accepts a delegated seller context through two commands', async 
     await runSteps(b, early, 'agreementDelegation');
     refusals.push(await refusal(early.call('agreementContextAccept'), 'invalid_state', 'before the identity step'));
     const { p: q } = await identified(b);
-    b.changeNext(CONTEXT, resigned(b, CLOSED_JOB, 409));
+    b.changeNext(CONTEXT, resignedAnswer(b, CLOSED_JOB, 409));
     refusals.push(await refusal(q.call('agreementContextAccept'), CLOSED_JOB().error, 'a signed refusal'));
     search(p, 'after the refusals');
     search(q, 'the refused purchase');
@@ -1731,7 +1721,7 @@ test('a delegated commitment is read back from each signed CREATE as its signed 
   const b = await delegatedBuyerWorld(t, { paid: true });
   const rewritten = async (rewrite) => {
     const { p, signature } = await planned(b);
-    b.changeNext(COMMITMENTS, resigned(b, (answer) => ({ ...answer, publicSignedCreates: Object.fromEntries(Object.entries(answer.publicSignedCreates).map(([address, text]) => [address, rewrite(text)])) })));
+    b.changeNext(COMMITMENTS, resignedAnswer(b, (answer) => ({ ...answer, publicSignedCreates: Object.fromEntries(Object.entries(answer.publicSignedCreates).map(([address, text]) => [address, rewrite(text)])) })));
     await p.call('agreementSubmit', signature);
     return p;
   };

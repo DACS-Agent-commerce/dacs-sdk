@@ -280,6 +280,7 @@ function sendWallet(t, holder, approval, sourceBinding) {
  * - `relayed(route)` (each `{ host, answer }` the front relayed) and `deadlines(route)` (the deadline of each send the connector made);
  * - `failWrites(match)`: until `failWrites(null)`, a store transition whose `{ state, event, data }` matches throws, as a process
  *   stopped at that write; `events(id)` lists the purchase's stored events;
+ * - `holdAuthority(answered = 0)`: the next `answered` authority reads of the binding answer, and every later one never does;
  * - `beforeConnect(hook)`: `hook()` runs once inside the connector's address lookup, after the request is reserved and before it is sent;
  * - `setEndpoint(resolve)`: `delegatedCommandsFor` answers `resolve(operation)` from now on;
  * - `setLocal(local)`, `setBuyerAccessClosed(on)`, `setStopped(on)`, `advanceBoth(ms)` (both clocks), `now()`, `signerCalls()`, `endpointProofCalls()`, `host`
@@ -316,10 +317,11 @@ function sendWallet(t, holder, approval, sourceBinding) {
  * buyer's own read carries live ones. `fixtureReceipts: false` is the production composition, which rejects those receipts.
  * `paidHost` is spread into the paid host world's options (`{ commitOnSignature: true }` composes its host with commitment on
  * signature). `configure(dacsProtocol)` is called once with the composed `dacsProtocol`, and its result is the one both protocols get
- * at every open, restarts included.
+ * at every open, restarts included. `sessionLifetimeMs` (default `SESSION_LIFETIME_MS`) is how long after the buyer's clock the
+ * expiry policy puts each begin scope's expiry.
  */
 export async function delegatedBuyerWorld(t, { resolvers = 'both', operatorContext, paid = false, fixtureReceipts = paid, sendControl, chainReadTimeoutMs, paidHost = {},
-  configure = (composed) => composed } = {}) {
+  configure = (composed) => composed, sessionLifetimeMs = SESSION_LIFETIME_MS } = {}) {
   if (sendControl && !paid) throw new TypeError('TEST the send control needs the paid world');
   setPurchaseAdmission('testnet-tp1');
   t.after(() => setPurchaseAdmission('held'));
@@ -337,7 +339,11 @@ export async function delegatedBuyerWorld(t, { resolvers = 'both', operatorConte
   native = host.native;
   const { listing, buyerKey } = native;
   const endpoint = listing.seller.publicEndpoint, sellerHost = new URL(endpoint).hostname, seller = listing.seller.identity.presentedBy;
-  const binding = await bindTp1Profile({ record: TP1_APPROVED_IDENTITY_RECORD, local: { ...TEST_CONNECTION }, readAuthority: authorityReader() });
+  // While `answeredReads` is set, that many more authority reads answer and every later one waits unanswered.
+  const readAuthority = authorityReader();
+  let answeredReads = null;
+  const binding = await bindTp1Profile({ record: TP1_APPROVED_IDENTITY_RECORD, local: { ...TEST_CONNECTION },
+    readAuthority: (scope) => (answeredReads !== null && answeredReads-- <= 0 ? new Promise(() => {}) : readAuthority(scope)) });
   let local = { ...TEST_CONNECTION }, closed = false, stopped = false, signed = 0, signerCalls = 0, proofCalls = 0, jobs = FIRST_JOB;
   const admission = { binding, currentLocal: () => ({ ...local }) };
 
@@ -379,7 +385,7 @@ export async function delegatedBuyerWorld(t, { resolvers = 'both', operatorConte
   const sessionSignerFor = () => { signerCalls++; return { claim: SIGNER_CLAIM, sign() { throw new Error('TEST the session signer double never signs'); } }; };
   const delegatedCommandsFor = (operation) => resolveEndpoint(operation);
   const optional = { both: { sessionSignerFor, delegatedCommandsFor }, 'delegated-only': { delegatedCommandsFor }, none: {} }[resolvers];
-  const transport = createSourceDemoSellerTransport({ authority: 'TEST-delegated-buyer', ...optional, sessionPolicyFor: () => ({ expiresAt: now() + SESSION_LIFETIME_MS }),
+  const transport = createSourceDemoSellerTransport({ authority: 'TEST-delegated-buyer', ...optional, sessionPolicyFor: () => ({ expiresAt: now() + sessionLifetimeMs }),
     endpointProofFor: () => { proofCalls++; throw new OperationError('endpoint_proof_unavailable', 'TEST a delegated purchase never reads the endpoint proof'); }, effectBoundary: requestBoundary(t, admission).boundary });
   const source = passiveNativeWorld();
   // The buyer wallet's Agreement CREATE: a stand-in that reads each CREATE back at once under a made-up finalized receipt and verifies
@@ -519,6 +525,7 @@ export async function delegatedBuyerWorld(t, { resolvers = 'both', operatorConte
       return { reached, release };
     },
     failWrites: (match) => { writeFault = match; },
+    holdAuthority: (answered = 0) => { answeredReads = answered; },
     events: (id) => current.raw.history(id),
     relayed: (route) => relayed.filter((entry) => entry.route === route),
     deadlines: (route) => deadlines.filter((entry) => entry.route === route).map((entry) => entry.deadlineMs),
