@@ -473,6 +473,7 @@ type RefusalRow = {
 // The scripts are plain JavaScript, which the strict TypeScript project loads by path rather than by a static import.
 const admissionModulePath = "../../scripts/admit-qualified-release.mjs";
 const qualificationModulePath = "../../scripts/qualification-manifest.mjs";
+const releaseChecksModulePath = "../../scripts/release-checks.mjs";
 const nodeFixturePath = "../helpers/release-node-fixture.mjs";
 const consumeIntegrationPath = "./fixtures/release-consume-integration.mjs";
 const loadAdmission = async (): Promise<AdmissionModule> => import(admissionModulePath);
@@ -1116,15 +1117,30 @@ describe("release admission in the gated publish workflow", () => {
         expect(preparationRequests).toContain(`/${process.version}/SHASUMS256.txt`);
         expect(preparationRequests.some(isPrebuildPath), "the prebuild was asked for while the binary host answered 404").toBe(true);
 
-        // Each SBOM consumer here is the with-native consumer the independent consume left: the audit step reads its retained pair.
-        const sbomGraphs = Object.fromEntries(POLICY_PACKAGES.map(({ name }) => [`sbom:${name}`, graphs["consume:with-native"] ?? ""]));
+        // Each SBOM consumer here is the with-native consumer the independent consume left, kept under its own omit policy: the
+        // consumers of the packages in SBOM_OMITS_OPTIONAL were installed without optional packages, so the lock stays as it is;
+        // the others were installed with them, so the lock holds no entry that only an optional edge reaches (the loopback
+        // registry cannot resolve those, and the audit refuses a required edge it cannot resolve).
+        const checks = await import(releaseChecksModulePath) as { SBOM_OMITS_OPTIONAL: Set<string>; RELEASE_PACKAGE_LABELS: Record<string, string> };
+        const qualification = await import(qualificationModulePath) as { dependencyGraphIdentity(lock: unknown, archives: Archive[]): string };
+        const withNativeBytes = readFileSync(join(directory, "preparation-receipts/with-native/package-lock.json"), "utf8");
+        const sbomLocks = Object.fromEntries(POLICY_PACKAGES.map(({ name }) => {
+          const lock = JSON.parse(withNativeBytes) as Lock;
+          if (!checks.SBOM_OMITS_OPTIONAL.has(required(checks.RELEASE_PACKAGE_LABELS[name], name))) {
+            lock.packages = Object.fromEntries(Object.entries(lock.packages).filter(([, entry]) => entry.optional !== true));
+          }
+          return [name, `${JSON.stringify(lock, null, 2)}\n`];
+        }));
+        const sbomGraphs = Object.fromEntries(POLICY_PACKAGES.map(({ name }) => [`sbom:${name}`,
+          qualification.dependencyGraphIdentity(JSON.parse(required(sbomLocks[name], name)), world.admitted)]));
         const set = buildReleaseSet(join(directory, "release-set"), { source: world.source, toolchain: world.toolchain,
           archives: Object.fromEntries(world.archives.map(({ name, bytes }) => [name, bytes])),
           editProvenance: (provenance) => { for (const { name } of POLICY_PACKAGES) required(provenance.packages[name], name).sbomGraph = sbomGraphs[`sbom:${name}`]; } });
         for (const { name } of POLICY_PACKAGES) {
           const retained = join(set.directory, "sbom-consumers", required(set.provenance.packages[name], name).sbom.replace(".cdx.json", ""));
           mkdirSync(retained, { recursive: true });
-          for (const file of ["package.json", "package-lock.json"]) copyFileSync(join(directory, "preparation-receipts/with-native", file), join(retained, file));
+          copyFileSync(join(directory, "preparation-receipts/with-native/package.json"), join(retained, "package.json"));
+          writeFileSync(join(retained, "package-lock.json"), required(sbomLocks[name], name));
         }
         const manifest = buildQualificationManifest(set, { node: expectedNode, source: world.source, toolchain: world.toolchain, mutate: (draft, records) => {
           draft.dependencyGraphs = Object.assign({}, draft.dependencyGraphs, graphs, sbomGraphs);
