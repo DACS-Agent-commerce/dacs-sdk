@@ -25,6 +25,9 @@ const PAYMENT_EFFECTS = ['approveAhead', 'signCreate', 'approveSendAhead', 'broa
 const PAYMENT_OWNERS = ['paymentEvidence', 'paymentEvidenceAdapter'];
 // The payment-evidence pass's and the wallet adapter's effect members and the issued wallet's own approveAhead, pinned the same way.
 const PAYMENT_GUARD_ENTRIES = [...PAYMENT_OWNERS.flatMap((owner) => PAYMENT_EFFECTS.map((member) => `${owner}.${member}`)), 'approveAhead'];
+const START_ENTRIES = ['createSellerCapabilityFactory', 'createSellerEnrollmentSource', 'runStart', 'createTestnetAdmission'];
+// The start command's entries and the two explicit resumes of a withheld CREATE, pinned the same way.
+const START_AND_RESUME_GUARD_ENTRIES = [...START_ENTRIES, 'resumeRetained', 'resumeDevnetDemoListingPublication'];
 // The entries the off-state probe cannot reach, in order: the capability-only and token entries, then the Vet provider's, the kit
 // client's and the wallet adapter's, then the Vet resume, the withheld-reopen members and the issued wallet's own approveAhead.
 const SEPARATELY_PROBED = ['complete', 'terminalSession', 'sellerWalletSession.finalize', 'createDemDeliveryContext', 'createNativeDemDeliveryCapability',
@@ -33,8 +36,16 @@ const SEPARATELY_PROBED = ['complete', 'terminalSession', 'sellerWalletSession.f
   ...PAYMENT_EFFECTS.map((member) => `paymentEvidenceAdapter.${member}`),
   'agreementContextProvider.resumeWithheldVet', 'withheldReopen.register', 'withheldReopen.registerListingSignedHeld', 'withheldReopen.reopen', 'approveAhead'];
 const PAYMENT_GROUPS = ['payment-pass', 'payment-adapter'];
+const START_AND_RESUME_GROUPS = ['cli-factory', 'resume'];
 const GROUPS = ['host', 'admission', 'state', 'journal', 'evidence', 'agreement', 'boundary', 'anchor', 'wallet', 'key', 'context-provider', 'agent-client', 'authority',
-  'listing-publish', ...PAYMENT_GROUPS];
+  'listing-publish', ...PAYMENT_GROUPS, ...START_AND_RESUME_GROUPS];
+// The members the start command's capability factory hands the host.
+const FACTORY_MEMBERS = ['afterFinalize', 'artifactAnchor', 'buyerAccess', 'deliverableProducer', 'deliverySchemaVerifier', 'listener', 'listing', 'maxJobs', 'maxRecords', 'now',
+  'participantImplementations', 'receiptFeeCeilings', 'signer', 'walletSession'];
+// The held start child: the bin exits 1 with the closed projection of the guard's refusal, before it listens, reads the node,
+// reads the packaged evidence or seller.json, or signs.
+const HELD_START_CHILD = { exit: { code: 1, signal: null }, listened: false, stderr: '{"code":"kit_operation_guard_off"}\n',
+  effects: { packagedEvidenceReads: 0, configReads: 0, signatures: 0 } };
 // The payment answers: an approval taken ahead is a hold on the exact request the ledger recorded, which is the fixture's own request, and
 // the approval of a send also names the signed CREATE's bytes; a signature is that recorded CREATE at the account's next nonce; a send is
 // accepted and applied on the node under the signed hash.
@@ -91,6 +102,12 @@ const ADMITTED = {
   runListingPublish: { outcome: { reported: true, origin: 'adopted', listingVersion: 1 }, signs: 0, sends: 1 },
   ...Object.fromEntries(PAYMENT_OWNERS.flatMap((owner) => PAYMENT_EFFECTS.map((member) => [`${owner}.${member}`, PAYMENT_ADMITTED[member]]))),
   approveAhead: PAYMENT_ADMITTED.approveAhead,
+  createSellerCapabilityFactory: { outcome: { phase: 'running', members: FACTORY_MEMBERS }, signs: 0, sends: 0 },
+  createSellerEnrollmentSource: { outcome: { frozen: true, signedSet: true }, signs: 0, sends: 0 },
+  runStart: { outcome: { ready: 200, exit: { code: 0, signal: null } }, signs: 0, sends: 0 },
+  createTestnetAdmission: { outcome: { frozen: true, passedThrough: true, readStatus: 'ok', records: 1 }, signs: 0, sends: 0 },
+  resumeRetained: { outcome: { status: 'present', artifact: true, receipt: true, retainedSent: true }, signs: 0, sends: 1 },
+  resumeDevnetDemoListingPublication: { outcome: { stored: true, retainedTx: true, retainedSent: true }, signs: 0, sends: 1 },
 };
 // The approval asks of each payment call: each approval taken ahead of a CREATE asks once (the send's reopens the CREATE's), and
 // a call the guard refuses asks nothing.
@@ -105,7 +122,8 @@ const groupChild = (group, guard, clientAdmission = true) => runProbe('admittedG
 test('with the guard on, each seller inventory path proceeds under the approved binding', () => {
   const inventory = Object.values(GUARD_SITES).flat();
   assert.deepEqual(Object.keys(ADMITTED_GROUPS), GROUPS);
-  const owned = GROUPS.flatMap((group) => ADMITTED_GROUPS[group].entries), pinned = [...BASE_GUARD_ENTRIES, ...CAPABILITY_AND_COMMAND_GUARD_ENTRIES, ...PAYMENT_GUARD_ENTRIES];
+  const owned = GROUPS.flatMap((group) => ADMITTED_GROUPS[group].entries);
+  const pinned = [...BASE_GUARD_ENTRIES, ...CAPABILITY_AND_COMMAND_GUARD_ENTRIES, ...PAYMENT_GUARD_ENTRIES, ...START_AND_RESUME_GUARD_ENTRIES];
   for (const entry of pinned) {
     assert.ok(inventory.includes(entry), `${entry} is a guarded entry`);
     assert.equal(owned.filter((name) => name === entry).length, 1, `${entry} has exactly one world`);
@@ -138,6 +156,14 @@ test('with the guard on, each seller inventory path proceeds under the approved 
       // Asked ahead again for an input whose CREATE it already signed, the pass answers those stored bytes instead of a new approval.
       assert.deepEqual(admitted.controls.storedBytes, { refusal: null, outcome: { sameBytes: true, nonce: 1 }, signs: 0, sends: 0 },
         'payment-pass: approveAhead on a signed input answers its stored CREATE');
+    }
+    if (group === 'cli-factory') {
+      const reads = (read) => Object.fromEntries(START_ENTRIES.map((entry) => [entry, read]));
+      assert.deepEqual([admitted.controls.read, held.controls.read], [reads(true), reads(false)], 'cli-factory: each call reads the node, and the guard refuses before any read');
+      assert.deepEqual(held.controls.startChild, HELD_START_CHILD, 'cli-factory: the held start child refuses before it listens, reads or signs');
+      // The counters are wired: the admitted child, which runs the same code, reads the packaged evidence and seller.json.
+      const { effects } = admitted.controls.startChild;
+      assert.ok(effects.packagedEvidenceReads > 0 && effects.configReads > 0, `cli-factory: the admitted start child is counted reading: ${JSON.stringify(effects)}`);
     }
   }
 
