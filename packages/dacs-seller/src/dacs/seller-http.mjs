@@ -575,8 +575,7 @@ export function createSellerHttpHandler(agent, { authentication, bodyTimeoutMs =
       bootstrapScope?.end();
     }
   };
-  // The Base routes a dispatched command runs: a payment enters the agent's delegated payment entry, which runs only inside the
-  // delegated admission its command made; the ordinary route keeps the direct entry.
+  // The Base routes a dispatched command runs: a payment enters the agent's delegated payment entry; the ordinary route keeps the direct one.
   const commandRoutes = Object.freeze({ ...routes, [PAYMENT_PATH]: (agent, body, options) => agent.submitDelegatedPayment(body, options) });
   // A dispatched command's Base route: run as a direct request runs it, and its unsigned answer returned (seller-delegated-commands.mjs).
   const runBaseRoute = async ({ path, header, rawBody, body, onOpened }) => {

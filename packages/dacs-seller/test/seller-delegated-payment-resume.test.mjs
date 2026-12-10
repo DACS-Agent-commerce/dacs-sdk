@@ -146,6 +146,31 @@ test('a withheld delegated payment gives a signed suspension', async (t) => {
   assert.deepEqual([w.counts.baseCalls.submitPayment, w.counts.baseCalls.submitDelegatedPayment], [0, 1]);
 });
 
+test('a payment claim the route refuses keeps its refusal, not the withheld suspension', async (t) => {
+  const w = await controlledDelegatedPaymentWorld(t), s = await paidReady(w);
+  // The job's first claim reaches the journal as a delegated payment and keeps its Deliverable CREATE withheld before any broadcast.
+  const payload = await w.payload(s, PAYMENTS);
+  const first = await withDelegatedPaymentCreate({ jobId: s.jobId, explicitResumeScope: null }, () => w.agent().submitDelegatedPayment(payload))
+    .then((answer) => ({ answer }), (error) => ({ error }));
+  const withheld = await w.scopeOf(s.jobId);
+  assert.notEqual(withheld, null, `the first claim's CREATE is withheld: ${first.error?.code ?? 'no refusal'}`);
+  // A delegated command for the same job naming another transaction is refused 409 by the Base route and keeps that answer.
+  const requestId = `TEST-payment-conflict-${s.jobId}`, body = { ...(await w.payload(s, PAYMENTS)), txHash: 'ab'.repeat(32) };
+  const command = () => w.command(s, { route: PAYMENTS, requestId, payload: body });
+  const refusal = await command();
+  assert.deepEqual([refusal.status, refusal.json.result.answer.error], [409, 'seller_native_evidence_conflict'], refusal.text);
+  assert.equal(refusal.json.result.answer.cause, undefined, 'the conflict keeps its own answer');
+  await w.verifyPeer(refusal.text, refusal.peerHeader);
+  const row = w.rows().find((candidate) => candidate.requestId === requestId);
+  assert.deepEqual([row.state, row.resumeScope], ['completed', null], 'the conflict is stored as a completed answer');
+  assert.equal(JSON.parse(row.text).result.answer.error, 'seller_native_evidence_conflict', 'the stored answer is the conflict');
+  const before = effects(w);
+  const again = await command();
+  assert.deepEqual([again.status, again.text, again.peerHeader, again.derivedHeader], [refusal.status, refusal.text, refusal.peerHeader, refusal.derivedHeader], 'the same conflict on repeat');
+  assert.deepEqual(effects(w), before, 'a repeat dispatches, signs and sends nothing');
+  assert.deepEqual(await w.scopeOf(s.jobId), withheld, 'the first claim\'s CREATE stays withheld');
+});
+
 test('a delegated payment whose reservation ended refuses before signing', async (t) => {
   const w = await controlledDelegatedPaymentWorld(t), s = await paidReady(w);
   // The attempt's lease ends while the signature approval is asked, after the command was admitted.

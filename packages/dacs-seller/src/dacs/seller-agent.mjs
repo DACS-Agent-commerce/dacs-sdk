@@ -1804,7 +1804,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
           return allowed;
         };
         // Only the journal recorded for this order (runSdkDeliveryReady) signs it, and the journal refuses any other id too. The
-        // admission is the seller's own, of the payment call running now, set after the delivery input so nothing in it can name one.
+        // admission is the seller's own, of the call running now, set after the delivery input so nothing in it can name one.
         try{answer=await submitNativeDemDelivery(nativeDelivery,{...input,report,receiptContentHash:sha256Hex(canonicalize(report)),deliveryBinding:binding,writer:claim,
           ...(deliverableJournal?{expectedJournalId:session.deliveryWalletJournal,paymentCreateAdmission:readPaymentCreateAdmission()?.mode}:{})},authorize);}
         finally{release?.();}
@@ -2440,8 +2440,8 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     const query = retainedCreateQuery(jobId);
     return query === null ? null : deliverableJournal.readWithheldCreateScope(query);
   }
-  // Runs `work()` as the delegated payment of `jobId`: fresh with a null `scope`, else as the buyer's explicit resume of the retained
-  // CREATE `scope` names, which is compared with the journal first (session_scope_refused when it is not that CREATE).
+  // Runs `work()` as the delegated payment of `jobId`: fresh with a null `scope`, else as the buyer's explicit resume of the
+  // retained CREATE `scope` names, compared with the journal first (session_scope_refused when it is not that CREATE).
   async function withPaymentResume({ jobId, scope }, work) {
     if (scope !== null) {
       const query = retainedCreateQuery(jobId);
@@ -2469,9 +2469,8 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     // transport hands in its store capabilities: claim, inside the job fence
     // before anything is restored or run, and settle, before the fence is
     // released. A trusted direct caller without them only gets the outcome.
-    // The recovery runs under the payment admission it was called in: a call with none (the ordinary route's retry) is direct, a
-    // delegated command's stays delegated, and one of another job is held session_scope_refused before anything is restored or run.
-    // Its inner payment calls take no second job fence.
+    // The recovery runs under the payment admission it was called in: none (the ordinary route's retry) is direct, a delegated
+    // command's stays delegated, and one of another job is held session_scope_refused. Its inner payment calls take no second fence.
     reconcileTransport: durable ? ({ transport, admitResume, ...input } = {}) => durable.withJob(input.request?.jobId, (session) => {
       const admitted = readPaymentCreateAdmission();
       const reconcile = async () => {

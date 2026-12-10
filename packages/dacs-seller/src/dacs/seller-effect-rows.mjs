@@ -40,8 +40,8 @@ const runBase = ({ run }) => run();
  * `commitment` and `payment` also have `afterEffect`, which adds the job's signed CREATEs to a 200 answer through
  * `publicSignedCreates`. The answer stays as the Base wrote it when there is no callback, the callback adds nothing, or the
  * decorated answer would make the command answer too large to send. A callback that throws refuses signed_create_unavailable (503).
- * The payment's `afterEffect` first asks `agent.retainedPaymentCreate(jobId)`: while the job keeps a Deliverable CREATE withheld
- * before any broadcast, it answers 503 `{ error: 'seller_stopped', message, cause: 'explicit_resume_required' }` instead.
+ * The payment's `afterEffect` asks `agent.retainedPaymentCreate(jobId)` only for the job's own retained payment claim, and then
+ * answers the closed 503 `{ error: 'seller_stopped', message, cause: 'explicit_resume_required' }` with the retained resume scope.
  */
 export function createEffectCommandRows({ agent, publicSignedCreates }) {
   const retainedHash = (jobId) => { const retained = agent.transportAgreementOf(jobId); return retained === null ? null : contentHash(retained); };
@@ -60,10 +60,10 @@ export function createEffectCommandRows({ agent, publicSignedCreates }) {
   };
   const row = (path, rebuild, extra = {}) => Object.freeze({ path, rebuild, handler: runBase, ...extra });
   const { proposals, commitments, payments, bundleRequest, bundleCountersignature } = DACS_SELLER_HTTP_PATHS;
-  // A payment whose job keeps a Deliverable CREATE withheld before any broadcast answers the closed seller_stopped refusal with cause
-  // explicit_resume_required, whatever the Base route answered; only the buyer's explicit resume sends that CREATE.
+  // A command for the job's own retained payment claim answers the closed seller_stopped refusal with cause explicit_resume_required
+  // and the retained resume scope; another claim's answer is stored and replayed as the Base route wrote it.
   const paymentAnswer = async (hookCtx, outcome) => {
-    const resumeScope = await agent.retainedPaymentCreate(hookCtx.jobId);
+    const resumeScope = agent.retainsPaymentClaim(hookCtx.jobId, hookCtx.payload) ? await agent.retainedPaymentCreate(hookCtx.jobId) : null;
     if (resumeScope === null) return pointAnswer(payments)(hookCtx, outcome);
     const { code, message, cause } = resumeRequired();
     return { status: 503, text: JSON.stringify({ error: code, message, cause }), resumeScope };
