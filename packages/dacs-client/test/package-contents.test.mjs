@@ -4,7 +4,7 @@ import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } f
 import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
-import { installPackedPair } from './helpers/packed-install.mjs';
+import { copyWithAdmission, installPackedPair } from './helpers/packed-install.mjs';
 import { LOADING_MODULES, entryPointClosure, packageDir } from './helpers/entry-point-closure.mjs';
 import { validateFiles } from '../../../scripts/release-checks.mjs';
 
@@ -182,9 +182,9 @@ test('packed client contains the wallet history entry and its reachable closure'
   run(process.execPath, ['history.mjs'], app);
 });
 
-test('the packed archive offers no admission bypass and every packed module sees PURCHASE_ADMISSION held', t => {
+test('the packed archive offers no admission switch and every packed module sees PURCHASE_ADMISSION testnet-tp1', t => {
   const { app, run } = installPackedPair(t);
-  writeFileSync(join(app, 'held.mjs'), `
+  writeFileSync(join(app, 'shipped.mjs'), `
     import assert from 'node:assert/strict';
     import { readdirSync, readFileSync } from 'node:fs';
     const root = new URL('./node_modules/@kynesyslabs/dacs-client/src/', import.meta.url);
@@ -193,13 +193,13 @@ test('the packed archive offers no admission bypass and every packed module sees
     assert.deepEqual(definers, ['dacs/purchase-admission-state.mjs'], 'only the state module sets the constant');
     for (const path of modules) assert.doesNotMatch(readFileSync(new URL(path, root), 'utf8'), /registerHooks|setPurchaseAdmission|DACS_PURCHASE_ADMISSION/, path);
     const state = await import(new URL('dacs/purchase-admission-state.mjs', root));
-    assert.deepEqual(Object.entries(state), [['PURCHASE_ADMISSION', 'held']]);
+    assert.deepEqual(Object.entries(state), [['PURCHASE_ADMISSION', 'testnet-tp1']]);
     const { purchaseActionsAdmitted } = await import(new URL('public-admission.mjs', root));
     const { assertPurchaseActionsAdmitted } = await import(new URL('dacs/action-admission.mjs', root));
-    assert.equal(purchaseActionsAdmitted(), false);
-    assert.throws(() => assertPurchaseActionsAdmitted(), { code: 'profile_not_admitted' });
+    assert.equal(purchaseActionsAdmitted(), true);
+    assert.doesNotThrow(() => assertPurchaseActionsAdmitted());
   `);
-  run(process.execPath, ['held.mjs'], app, { DACS_PURCHASE_ADMISSION: 'testnet-tp1' });
+  run(process.execPath, ['shipped.mjs'], app, { DACS_PURCHASE_ADMISSION: 'held' });
 });
 
 test('the packed client includes the incarnation module, ships no lease fixture, and its installed ./wallet/durable-journal entry reclaims a dead holder outside the checkout', t => {
@@ -237,7 +237,8 @@ test('the packed client includes the incarnation module, ships no lease fixture,
 });
 
 test('paired packed artifacts with dacs-node supply the schema needed by every buyer factory, and dacs-node resolves to its packed archive', async t => {
-  const { app, run, nodeArchive } = installPackedPair(t);
+  // The held factories are those of the packed client re-held: a copy whose purchase hold constant is 'held'.
+  const { app, run, nodeArchive } = installPackedPair(t, { clientDir: copyWithAdmission(t, 'held') });
   await t.test('installed dacs-node is the candidate archive and exports the demos loader', () => {
     const listing = JSON.parse(run('npm', ['ls', '--json', '--all', '@kynesyslabs/dacs-node'], app));
     assert.equal(listing.dependencies['@kynesyslabs/dacs-node'].resolved, nodeArchive);

@@ -11,7 +11,7 @@ import { agreementRequest, ok, scriptedNode, setPurchaseAdmission, T0 } from './
 import { finalizedWorld } from './helpers/finalized-node-world.mjs';
 import { buildCountingSigns, inPlainPass, keystoreDir, keystoreWorld } from './helpers/keystore-world.mjs';
 const { loadNodeDemos } = await import('../src/wallet/node-demos-loading.mjs');
-import { createWorld, queuingFenceOwner } from './helpers/native-create-world.mjs';
+const { createWorld, queuingFenceOwner } = await import('./helpers/native-create-world.mjs');
 const { openDurableWalletJournal } = await import('../src/wallet/durable-journal.mjs');
 const { buildNativeTransferPayload } = await import('../src/dacs/wallet-transactions.mjs');
 const { nativeWalletLaneKey } = await import('../src/wallet/devnet-native-transport.mjs');

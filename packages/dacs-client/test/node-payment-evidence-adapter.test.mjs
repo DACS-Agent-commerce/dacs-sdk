@@ -6,17 +6,19 @@ import { join } from 'node:path';
 import { canonicalize } from '@kynesyslabs/dacs';
 import { TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/wire';
 import { agreementRequest, api, mnemonicBytes, ok, setPurchaseAdmission, T0 } from './helpers/tp1-node-fixture.mjs';
-import { buildNativeTransferPayload } from '../src/dacs/wallet-transactions.mjs';
-import { inPass, openPass, sellerPublications } from './helpers/effect-gate-world.mjs';
-import { adapterWorld, assertNothingSent, evidenceInput, RECORD_KEY_PREFIX, recordOf, releasedIds, replayWorld, responseOf, signerOf, successfulConfirmation } from './helpers/payment-evidence-adapter-world.mjs';
-import { confirmThroughFacade, sha, signedTransaction, signingWallet } from './helpers/seller-facade-confirm.mjs';
-import { causeChain } from './helpers/node-wallet-signing-spy.mjs';
-import { recordingApproval } from './helpers/payment-evidence-approval-double.mjs';
-import { installNoEgress } from './helpers/no-egress.mjs';
-import { rpcEnvelope, storageWriteConfirmationMatches } from '../src/devnet-demo/storage-write-recovery.mjs';
-import { nativeWalletLaneKey } from '../src/wallet/devnet-native-transport.mjs';
-import { createSignerReservations, signerReservationKey } from '../src/wallet/signer-reservation.mjs';
-import { spawnJournalChild } from './helpers/journal-child-process.mjs';
+
+// Loaded after the admission hook, so everything under test sees the admission double.
+const { buildNativeTransferPayload } = await import('../src/dacs/wallet-transactions.mjs');
+const { inPass, openPass, sellerPublications } = await import('./helpers/effect-gate-world.mjs');
+const { adapterWorld, assertNothingSent, evidenceInput, RECORD_KEY_PREFIX, recordOf, releasedIds, replayWorld, responseOf, signerOf, successfulConfirmation } = await import('./helpers/payment-evidence-adapter-world.mjs');
+const { confirmThroughFacade, sha, signedTransaction, signingWallet } = await import('./helpers/seller-facade-confirm.mjs');
+const { causeChain } = await import('./helpers/node-wallet-signing-spy.mjs');
+const { recordingApproval } = await import('./helpers/payment-evidence-approval-double.mjs');
+const { installNoEgress } = await import('./helpers/no-egress.mjs');
+const { rpcEnvelope, storageWriteConfirmationMatches } = await import('../src/devnet-demo/storage-write-recovery.mjs');
+const { nativeWalletLaneKey } = await import('../src/wallet/devnet-native-transport.mjs');
+const { createSignerReservations, signerReservationKey } = await import('../src/wallet/signer-reservation.mjs');
+const { spawnJournalChild } = await import('./helpers/journal-child-process.mjs');
 
 // The kit journal refuses every send while the kit's operation guard is off. This test-only loader hook admits it in this process, so it is
 // registered before the journal module is loaded.

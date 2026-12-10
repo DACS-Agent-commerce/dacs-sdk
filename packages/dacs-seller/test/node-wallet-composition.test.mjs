@@ -1,4 +1,4 @@
-// The seller's Node wallet, built through the client's held Node composition: the kit guard and the state lock come first,
+// The seller's Node wallet, built through the client's Node composition: the kit guard and the state lock come first,
 // the key copy and every derived copy are zeroed, the custody claim must match, the client's lock recovery runs on the
 // journals the wallet opens, and the kit builders that need the devnet source accept only the client's own capability.
 import test from 'node:test';
