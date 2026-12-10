@@ -101,6 +101,17 @@ function seedRows(w, rows) {
   });
 }
 
+/** `value` with its first character replaced by another one, so the result always differs (the last character of a 64-byte base64url signature can only be A, Q, g or w). */
+const withFirstCharacterChanged = (value) => `${value[0] === 'A' ? 'B' : 'A'}${value.slice(1)}`;
+
+test('a changed co-signature differs from the real one whatever its last character is', () => {
+  for (const real of ['A', 'Q', 'g', 'w'].map((last) => `abcdefg${last}`)) {
+    assert.notEqual(withFirstCharacterChanged(real), real, real);
+    assert.equal(withFirstCharacterChanged(real).length, real.length, real);
+  }
+  assert.notEqual(withFirstCharacterChanged('Abc'), 'Abc');
+});
+
 /** Asserts that `answer` is exactly the stored `row`: its status, text, derived header and peer header. */
 const storedAnswer = (answer, row, leg) => assert.deepEqual([answer.status, answer.text, answer.derived, answer.peer], [row.status, row.text, row.derivedHeader, row.peerHeader], leg);
 // Nothing was signed, dispatched or answer-signed again.
@@ -113,11 +124,8 @@ test('a completed command is replayed after a clean restart only through the cur
   const { request, answer, state } = await completedState(w, s);
   assert.equal(typeof answer.contribution.signature.value, 'string', 'the proposal answer carries the co-signature');
   const proposal = completedRow(s, state.row, { requestId: 'TEST-proposal', route: PROPOSALS_PATH, payload: request, answer });
-  // The first character is chosen to differ from the signature's own, so the stored contribution always changes.
-  const signature = answer.contribution.signature.value, other = signature[0] === 'A' ? 'B' : 'A', changedSignature = `${other}${signature.slice(1)}`;
-  assert.notEqual(changedSignature, signature, 'the changed contribution differs from the original');
   const changed = completedRow(s, state.row, { requestId: 'TEST-proposal-changed', route: PROPOSALS_PATH, payload: request,
-    answer: { ...answer, contribution: { ...answer.contribution, signature: { ...answer.contribution.signature, value: changedSignature } } } });
+    answer: { ...answer, contribution: { ...answer.contribution, signature: { ...answer.contribution.signature, value: withFirstCharacterChanged(answer.contribution.signature.value) } } } });
   const missing = completedRow(s, state.row, { requestId: 'TEST-state-404', route: STATE_PATH, payload: { transportIdentity: request.transportIdentity },
     answer: { error: 'peer_unknown_job' }, status: 404 });
   const payment = completedRow(s, state.row, { requestId: 'TEST-payment', route: PAYMENTS_PATH, payload: { jobId: s.jobId }, answer: { status: 'paid' } });
@@ -243,10 +251,10 @@ test('a completed command is replayed after a clean restart only through the cur
     unchanged('pass refuses');
   });
 
-  await t.test('a stored payment 200 is withheld with operation_uncertain and reaches no agent check', async () => {
+  await t.test('a stored payment 200 whose payment the agent does not retain is withheld with seller_source_unavailable before the credit check', async () => {
     await w.fresh();
-    refused(await send(w, payment.command), 503, 'operation_uncertain');
-    assert.deepEqual(w.calls, []);
+    refused(await send(w, payment.command), 503, 'seller_source_unavailable');
+    assert.deepEqual(w.calls, [['revalidate', PAYMENTS_PATH]]);
     nothingSigned(w);
     unchanged('payment');
   });

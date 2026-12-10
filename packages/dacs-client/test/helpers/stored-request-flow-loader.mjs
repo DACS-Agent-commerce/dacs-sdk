@@ -11,7 +11,7 @@ export function resolve(specifier, context, next) {
   if (context.parentURL === source('protocol-purchases') && specifier.endsWith('/seller-https-connector.mjs')) return fake(`export * from ${JSON.stringify(source('seller-https-connector'))};
     import { createSellerHttpsConnector as actual } from ${JSON.stringify(source('seller-https-connector'))};
     import { connectorFromFetch } from ${JSON.stringify(new URL('./seller-https-rig.mjs', import.meta.url).href)};
-    export const createSellerHttpsConnector = (...args) => { const seller = globalThis[Symbol.for('TEST-seller-stand-in')]; return seller ? connectorFromFetch(seller) : actual(...args); };`);
+    export const createSellerHttpsConnector = (...args) => { const seller = globalThis[Symbol.for('TEST-seller-stand-in')]; return typeof seller?.send === 'function' ? seller : seller ? connectorFromFetch(seller) : actual(...args); };`);
   if (context.parentURL !== parent) return next(specifier, context);
   for (const [name, replacement] of [
     ['purchase-protocol', `export const exchangeAgreement = input => ${state}.exchange(input);`],

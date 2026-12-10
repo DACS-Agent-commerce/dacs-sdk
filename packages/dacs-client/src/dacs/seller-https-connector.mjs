@@ -112,6 +112,8 @@ function checkCall(options) {
   const route = findDacsSellerHttpRoute(method, path);
   if (route === null) throw invalidRequest('method and path are not a seller route');
   if (route.method === 'GET' ? body !== undefined : !(body instanceof Uint8Array)) throw invalidRequest('request body does not fit the route');
+  // Only the session routes carry their own body cap; the signed routes are bounded by their callers.
+  if (route.maxRequestBodyBytes !== undefined && body.byteLength > route.maxRequestBodyBytes) throw invalidRequest('request body exceeds the route limit');
   if (!Number.isFinite(deadlineMs) || deadlineMs <= 0 || deadlineMs > MAX_DEADLINE_MS) throw invalidRequest('deadlineMs is not a usable timer');
   if (![maxResponseBytes, maxResponseHeaderBytes].every((bound) => Number.isSafeInteger(bound) && bound > 0)) throw invalidRequest('response bounds must be positive integers');
   return { url: new URL(origin), path, method, headers: requestHeaders(headers), body, deadlineMs, maxResponseBytes, maxResponseHeaderBytes, prepareTransmit, beforeTransmit };

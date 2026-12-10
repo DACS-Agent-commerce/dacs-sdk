@@ -397,8 +397,8 @@ function admitListener(listener, listing) {
 // mode is refused with a TypeError (code `vet_mode_mismatch`) before any state of the host's own.
 // `publishSignedCreates: true` (default false) puts the seller's own retained signed
 // CREATEs, read from `artifactAnchor.retainedSignedCreate`, in its answers: the job's
-// commitment in the commit answer, and the job's Deliverable in a payments answer
-// that reports its delivery ready. A value that is not a boolean, and `true` over an anchor without
+// commitment in the commit answer, and the job's Deliverable and delivery evidence in a
+// payments answer that reports its delivery ready. A value that is not a boolean, and `true` over an anchor without
 // `retainedSignedCreate`, are refused with a TypeError before any state of the host's own.
 // `commitOnSignature: true` (default false) mounts the early commitment route, `commitments/signature`, and allots each purchase
 // a slot for it. A value that is not a boolean is refused with a TypeError of code `commit_on_signature_invalid`, after the lock and

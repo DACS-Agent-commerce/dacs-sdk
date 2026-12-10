@@ -209,7 +209,7 @@ test("a guard value other than exactly testnet-tp1 refuses: empty, upper case, '
 test('the guard module imports nothing and reads no environment, file or option', () => {
   const code = withoutComments(sourceOf('src/kit-operation-guard.mjs'));
   assert.doesNotMatch(code, /\bimport\b|\brequire\b|\bprocess\b|\benv\b|\bargv\b|\bfs\b|\breadFile|\bglobalThis\b|\bfetch\b|\beval\b|\bFunction\(/);
-  assert.match(code, /export const KIT_OPERATION_GUARD = 'off';/);
+  assert.match(code, /export const KIT_OPERATION_GUARD = 'testnet-tp1';/);
   assert.deepEqual([...code.matchAll(/^export (?:const|class|function) (\w+)/gm)].map((match) => match[1]).sort(), GUARD_EXPORTS);
 });
 
@@ -240,7 +240,7 @@ test('under the unshipped fixture loader the guard admits, and the loader lives 
   const answer = runProbe('fixtureAdmits', { guard: 'admitted' });
   assert.deepEqual({ guard: answer.guard, admitted: answer.admitted, startRefusal: answer.startRefusal }, { guard: 'testnet-tp1', admitted: true, startRefusal: 'host_capability_factory_required' });
   assert.deepEqual(answer.exports, [...GUARD_EXPORTS, LOADER_SETTER].sort(), 'only the loader adds the test setter');
-  assert.equal(runProbe('namedGuardInputs', { guard: 'shipped' }).admitted, false, 'without the loader the same checkout is off');
+  assert.equal(runProbe('namedGuardInputs', { guard: 'shipped' }).admitted, true, 'without the loader the checkout admits');
   const manifest = JSON.parse(sourceOf('package.json'));
   for (const helper of ['kit-guard-fixture.mjs', 'kit-guard-fixture-hook.mjs', 'kit-guard-fixture-register.mjs', 'kit-guard-fixture-held.mjs', 'kit-guard-sites.mjs',
     'kit-guard-admitted-worlds.mjs', 'kit-guard-admitted-worlds-capabilities.mjs', 'kit-guard-admitted-worlds-payments.mjs', 'kit-guard-admitted-worlds-start-resume.mjs', 'kit-guard-world-target.mjs',

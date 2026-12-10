@@ -21,14 +21,14 @@
 // args [to, amount]), so the commitment below is bound only in the
 // wallet-signed approval. Nothing here triggers service fulfillment.
 //
-// DACS protocol purchases (terms.protocol, offline fixture builds only) wrap
+// DACS protocol purchases (terms.protocol) wrap
 // the same payment in src/dacs/protocol-purchases.mjs: they start in
 // agreement_pending, reach awaiting_approval only after the seller's
 // finalized commitment is read back, re-read it before approval and before
 // handoff, and continue after settled_verified with the seller's payment
 // claim, DACS-4 evidence, delivery and DACS-5 copies (operation.state.protocol).
 // All approval and payment handoffs, including legacy purchases without
-// terms.protocol, remain held by the package's purchase-action admission.
+// terms.protocol, are held while the package's purchase-action admission is held.
 import { createPortalCapability } from './portal-capability.mjs';
 import { canonicalize, contentHash } from './dacs/listing.mjs';
 import { isLocalPurchaseAccount } from './host/local-account.mjs';
@@ -435,7 +435,7 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
       return { operation, created: false, approvalUrl: linkable(operation) ? portalUrl(operation, ops.handoffTokenFor(operation.id)) : null, verification: null };
     }
     if (mode !== undefined && ![OFFLINE_AGREEMENT_MODE].includes(mode)) throw new OperationError('invalid_protocol', `unknown purchase protocol ${mode}`);
-    if (mode && !protocol?.supportsMode(mode)) throw new OperationError('dacs_protocol_unavailable', 'DACS protocol purchases are not configured on this server (offline fixture builds only); nothing was prepared');
+    if (mode && !protocol?.supportsMode(mode)) throw new OperationError('dacs_protocol_unavailable', 'DACS protocol purchases are not configured on this server; nothing was prepared');
     assertNoUnresolved(wallet);
     assertPurchaseLimits(accountId, wallet, '', true);
     const verification = await verifier.verify({ listingId, version, seller });
@@ -1646,6 +1646,24 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
     return protocol.agreementDelegation(await admitProtocolStart(operationId, token), delegationSignature);
   }
 
+  /** On a delegated purchase, returns the begin message the buyer's wallet signs first; the message is saved before it is returned. */
+  async function agreementBeginRequest({ operationId, token, address }) {
+    assertPurchaseOpen();
+    return protocol.sessionBeginRequest(await admitProtocolStart(operationId, token), address);
+  }
+
+  /** Accepts the wallet's signature over the begin message, sends the begin request to the seller and saves the seller's session claim. */
+  async function agreementBeginAccept({ operationId, token, buyerProofSignature }) {
+    assertPurchaseOpen();
+    return protocol.sessionBeginAccept(await admitProtocolStart(operationId, token), buyerProofSignature);
+  }
+
+  /** Accepts the wallet's signature over the identity message, sends the identity request and saves the seller's session capability. */
+  async function agreementIdentityAccept({ operationId, token, presentationSignature }) {
+    assertPurchaseOpen();
+    return protocol.sessionIdentityAccept(await admitProtocolStart(operationId, token), presentationSignature);
+  }
+
   async function admitProtocolStart(operationId, token) {
     const operation = protocolOperation(operationId, token);
     protocol.assertBuyerAccess?.(operation.terms.buyer.wallet);
@@ -1905,7 +1923,8 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
 
   const service = {
     prepare, status, issueApprovalChallenge, approve, prepareHandoff, nativePaymentLane, nativePaymentLaneRead, reportWalletResult, verifyDeal, verifyDealPassive, cancel, portalOperation, portalEvidence,
-    agreementIdentity, agreementDelegation, sessionRenewal, sessionRenewalAccept, agreementPlan, planRunning, agreementSubmit, completionRequest, completionCountersign, protocolRecheck,
+    agreementBeginRequest, agreementBeginAccept, agreementIdentity, agreementDelegation, agreementIdentityAccept, sessionRenewal, sessionRenewalAccept, agreementPlan, planRunning,
+    agreementSubmit, completionRequest, completionCountersign, protocolRecheck,
   };
   stopRefusalRecorders.set(service, suspendOnStopRefusal);
   return service;
@@ -1913,7 +1932,7 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
 
 // The service actions that authenticate their request with the purchase's handoff token.
 const TOKEN_ACTIONS = new Set(['issueApprovalChallenge', 'approve', 'prepareHandoff', 'nativePaymentLane', 'reportWalletResult',
-  'agreementIdentity', 'agreementDelegation', 'sessionRenewal', 'sessionRenewalAccept', 'agreementPlan', 'agreementSubmit', 'completionRequest', 'completionCountersign', 'protocolRecheck']);
+  'agreementBeginRequest', 'agreementBeginAccept', 'agreementIdentity', 'agreementDelegation', 'agreementIdentityAccept', 'sessionRenewal', 'sessionRenewalAccept', 'agreementPlan', 'agreementSubmit', 'completionRequest', 'completionCountersign', 'protocolRecheck']);
 
 // Each service's recorder for host stop refusals of its actions. Module-private.
 const stopRefusalRecorders = new WeakMap();
