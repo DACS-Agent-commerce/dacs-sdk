@@ -4,13 +4,15 @@ import { rmSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { inspect } from 'node:util';
 import { assertTp1Binding } from '@kynesyslabs/dacs/wire';
-import { OperationError } from '../src/client-errors.mjs';
-import { loadNodeDemos } from '../src/wallet/node-demos-loading.mjs';
 import { agreementRequest, api, finalization, mnemonicBytes, ok, setPurchaseAdmission, T0 } from './helpers/tp1-node-fixture.mjs';
-import { causeChain } from './helpers/node-wallet-signing-spy.mjs';
-import { assertFenceFree, defaultContext, FEE_CEILING_OS, gateWorld, microtaskMarker, openPass, sellerPublications } from './helpers/effect-gate-world.mjs';
-import { confirmThroughFacade, listingCreate, retainAcceptedCreate, signedTransaction, signingWallet } from './helpers/seller-facade-confirm.mjs';
-import { buildNativeTransferPayload } from '../src/dacs/wallet-transactions.mjs';
+
+// Loaded after the admission hook, so everything under test sees the admission double.
+const { OperationError } = await import('../src/client-errors.mjs');
+const { loadNodeDemos } = await import('../src/wallet/node-demos-loading.mjs');
+const { causeChain } = await import('./helpers/node-wallet-signing-spy.mjs');
+const { assertFenceFree, defaultContext, FEE_CEILING_OS, gateWorld, microtaskMarker, openPass, sellerPublications } = await import('./helpers/effect-gate-world.mjs');
+const { confirmThroughFacade, listingCreate, retainAcceptedCreate, signedTransaction, signingWallet } = await import('./helpers/seller-facade-confirm.mjs');
+const { buildNativeTransferPayload } = await import('../src/dacs/wallet-transactions.mjs');
 
 const PHASES = ['sign', 'confirmTx', 'broadcastTx'];
 const SENTINEL_CODE = 'TEST_SENTINEL';
