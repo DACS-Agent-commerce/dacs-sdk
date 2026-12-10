@@ -33,14 +33,15 @@ const BASE_GUARD_ENTRIES = ['startSellerHost', 'createSellerAgent', 'createSelle
   'complete', 'compensate', 'reserveAccounted', 'reserveCoordinated', 'terminalSession', 'signOnce', 'anchor', 'anchorEvidence', 'reconcilePaymentEvidence', 'ensureEvidence',
   'guardedCreate', 'createNativePaymentEvidenceConsumer', 'submitNativeDemDelivery', 'createDevnetDemoDeliveryCapability.submit', 'signatureCommitmentAnchor', 'signAnchorWrite',
   'createDevnetDemoAgreementContextProvider', 'createDevnetDemoListingPublisher', 'effectBoundary', 'publish', 'storageWriteRpcSigner', 'createSellerNodeWallet',
-  'createSellerWalletSession', 'sellerWalletSession.finalize', 'sellerKey.sign', 'sellerKey.readOnlyAnswerSigner'];
+  'createSellerWalletSession', 'sellerWalletSession.finalize', 'sellerKey.sign', 'sellerKey.readOnlyAnswerSigner',
+  'sellerDelegatedKey.sign'];
 const REMOVED_GUARD_ENTRIES = ['createSellerWireClientAuth'];
 const CLIENT_METHODS = ['propose', 'agreementState', 'commit', 'commitOnSignature', 'submitPayment', 'bundleRequest', 'countersign', 'confirmBuyerCopy', 'agreementContext',
   'contextChallenge'];
 // The Vet provider's and the kit client's methods, the three TP-1 token constructors and the listing publish command, pinned the same way.
 const CAPABILITY_AND_COMMAND_GUARD_ENTRIES = ['agreementContextProvider.resolveBuyer', 'agreementContextProvider.recoverBuyer', 'agreementContextProvider.resolveSeller',
   ...CLIENT_METHODS.map((method) => `sellerAgentClient.${method}`), 'createDemDeliveryContext', 'createNativeDemDeliveryCapability', 'createDevnetDemoDeliveryCapability',
-  'runListingPublish'];
+  'runListingPublish', 'postDirectoryHint'];
 const PAYMENT_EFFECTS = ['approveAhead', 'signCreate', 'approveSendAhead', 'broadcast'];
 const PAYMENT_OWNERS = ['paymentEvidence', 'paymentEvidenceAdapter'];
 // The payment-evidence pass's and the wallet adapter's effect members and the issued wallet's own approveAhead, pinned the same way.
@@ -50,7 +51,8 @@ const START_ENTRIES = ['createSellerCapabilityFactory', 'createSellerEnrollmentS
 const START_AND_RESUME_GUARD_ENTRIES = [...START_ENTRIES, 'resumeRetained', 'resumeDevnetDemoListingPublication'];
 const RECORDED_APPROVAL_ENTRIES = ['approveRecorded', 'releaseRecordedUnsent'];
 // The Vet provider's resume of a withheld Vet, the withheld-broadcast reopen and the issued wallet's recorded approval, pinned the same way.
-const WITHHELD_AND_RECORDED_GUARD_ENTRIES = ['agreementContextProvider.resumeWithheldVet', 'withheldReopen.register', 'withheldReopen.reopen', ...RECORDED_APPROVAL_ENTRIES];
+const WITHHELD_AND_RECORDED_GUARD_ENTRIES = ['agreementContextProvider.resumeWithheldVet', 'withheldReopen.register', 'withheldReopen.registerListingSignedHeld', 'withheldReopen.reopen',
+  ...RECORDED_APPROVAL_ENTRIES];
 // The entries the off-state probe cannot reach, in order: the capability-only and token entries, then the Vet provider's, the kit
 // client's and the wallet adapter's, then the Vet resume, the withheld-reopen members and the issued wallet's own approveAhead,
 // approveRecorded and releaseRecordedUnsent.
@@ -58,11 +60,12 @@ const SEPARATELY_PROBED = ['complete', 'terminalSession', 'sellerWalletSession.f
   'createDevnetDemoDeliveryCapability', 'agreementContextProvider.resolveBuyer', 'agreementContextProvider.recoverBuyer', 'agreementContextProvider.resolveSeller',
   ...CLIENT_METHODS.map((method) => `sellerAgentClient.${method}`),
   ...PAYMENT_EFFECTS.map((member) => `paymentEvidenceAdapter.${member}`),
-  'agreementContextProvider.resumeWithheldVet', 'withheldReopen.register', 'withheldReopen.reopen', 'approveAhead', ...RECORDED_APPROVAL_ENTRIES];
+  'agreementContextProvider.resumeWithheldVet', 'withheldReopen.register', 'withheldReopen.registerListingSignedHeld', 'withheldReopen.reopen', 'approveAhead',
+  ...RECORDED_APPROVAL_ENTRIES];
 const PAYMENT_GROUPS = ['payment-pass', 'payment-adapter'];
 const START_AND_RESUME_GROUPS = ['cli-factory', 'resume'];
 const WITHHELD_AND_RECORDED_GROUPS = ['vet-resume', 'withheld-reopen', 'recorded-approval'];
-const GROUPS = ['host', 'admission', 'state', 'journal', 'evidence', 'agreement', 'boundary', 'anchor', 'wallet', 'key', 'context-provider', 'agent-client', 'authority',
+const GROUPS = ['host', 'admission', 'state', 'journal', 'evidence', 'agreement', 'boundary', 'anchor', 'wallet', 'key', 'delegated-key', 'context-provider', 'agent-client', 'authority',
   'listing-publish', ...PAYMENT_GROUPS, ...START_AND_RESUME_GROUPS, ...WITHHELD_AND_RECORDED_GROUPS];
 // The members the start command's capability factory hands the host.
 const FACTORY_MEMBERS = ['afterFinalize', 'artifactAnchor', 'buyerAccess', 'deliverableProducer', 'deliverySchemaVerifier', 'listener', 'listing', 'maxJobs', 'maxRecords', 'now',
@@ -123,6 +126,7 @@ const ADMITTED = {
   'sellerWalletSession.finalize': { outcome: { finalized: true }, signs: 0, sends: 0 },
   'sellerKey.sign': { outcome: { signatureBytes: 64 }, signs: 1, sends: 0 },
   'sellerKey.readOnlyAnswerSigner': { outcome: { readyTrueSignatureBytes: 64 }, signs: 1, sends: 0 },
+  'sellerDelegatedKey.sign': { outcome: { signatureBytes: 64 }, signs: 1, sends: 0 },
   'agreementContextProvider.resolveBuyer': { outcome: { disposition: 'present', sameScope: true }, signs: 2, sends: 2 },
   'agreementContextProvider.recoverBuyer': { outcome: { disposition: 'present', sameContext: true }, signs: 0, sends: 0 },
   'agreementContextProvider.resolveSeller': { outcome: { disposition: 'present', sameContext: true }, signs: 0, sends: 0 },
@@ -131,6 +135,7 @@ const ADMITTED = {
   createNativeDemDeliveryCapability: { outcome: { labelled: true }, signs: 0, sends: 0 },
   createDevnetDemoDeliveryCapability: { outcome: { labelled: true, submits: true }, signs: 0, sends: 0 },
   runListingPublish: { outcome: { reported: true, origin: 'adopted', listingVersion: 1 }, signs: 0, sends: 1 },
+  postDirectoryHint: { outcome: { outcome: 'registered', status: 200 }, signs: 0, sends: 1 },
   ...Object.fromEntries(PAYMENT_OWNERS.flatMap((owner) => PAYMENT_EFFECTS.map((member) => [`${owner}.${member}`, PAYMENT_ADMITTED[member]]))),
   approveAhead: PAYMENT_ADMITTED.approveAhead,
   createSellerCapabilityFactory: { outcome: { phase: 'running', members: FACTORY_MEMBERS }, signs: 0, sends: 0 },
@@ -141,6 +146,7 @@ const ADMITTED = {
   resumeDevnetDemoListingPublication: { outcome: { stored: true, retainedTx: true, retainedSent: true }, signs: 0, sends: 1 },
   'agreementContextProvider.resumeWithheldVet': { outcome: { status: 'present', retainedSent: true }, signs: 0, sends: 1 },
   'withheldReopen.register': { outcome: { frozenCapability: true, eligibility: 'never-transmitted' }, signs: 0, sends: 0 },
+  'withheldReopen.registerListingSignedHeld': { outcome: { frozenCapability: true, eligibility: 'never-transmitted' }, signs: 0, sends: 0 },
   'withheldReopen.reopen': { outcome: { disposition: 'included', retainedSent: true }, signs: 0, sends: 1 },
   // On a withheld commitment CREATE whose attempt left an open unsent sign line in the policy ledger: a new approval of the recorded
   // request ends that line and opens one new line for the exact request, and the release alone ends the one open line.
@@ -409,4 +415,21 @@ test('guard off with queued work, then on again: the work stays suspended until 
     assert.deepEqual([answer.status, answer.body?.error], [503, 'operation_uncertain'], `${label}: ${JSON.stringify(answer.body)}`);
     await unchanged(label);
   }
+});
+
+test('a held publish that leaves an anchor-journal row is reported, not passed as the guard\'s refusal', async (t) => {
+  const { anchorFixture } = await import('./helpers/anchor-isolated-fixture.mjs');
+  const cleanups = [];
+  const context = { guard: 'held', setGuard: () => {}, after: (cleanup) => cleanups.push(cleanup), mock: {}, controls: {}, noteClient: () => {} };
+  t.after(async () => { for (const cleanup of cleanups.reverse()) await cleanup(); });
+  const writesThenRefuses = async () => {
+    const world = await anchorFixture();
+    return { ...world, publish: async () => {
+      world.journal.rows.set('TEST-intent', { stage: 'unsigned' });
+      const { KitOperationGuardError } = await import('../src/kit-operation-guard.mjs');
+      throw new KitOperationGuardError('publish');
+    } };
+  };
+  const entries = await ADMITTED_GROUPS.anchor.run(context, { fixture: writesThenRefuses });
+  assert.deepEqual(entries.publish, { refusal: { name: 'Error', code: 'publish_left_journal_row', entry: undefined }, outcome: null, signs: 0, sends: 0 });
 });

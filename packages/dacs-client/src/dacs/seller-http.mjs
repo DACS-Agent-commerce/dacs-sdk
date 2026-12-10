@@ -9,7 +9,7 @@
 // SellerRefusedError; unsigned, malformed, interrupted, ambiguous, held, suspended or
 // readback-only answers are unavailable, with their class and cause kept.
 import { isIP } from 'node:net';
-import { DACS_SELLER_HTTP_HEADER, DACS_SELLER_HTTP_LIMITS, DACS_SELLER_HTTP_PATHS, DACS_SELLER_RESUME_HEADER, isPublicEndpoint } from '@kynesyslabs/dacs/wire';
+import { DACS_SELLER_HTTP_HEADER, DACS_SELLER_HTTP_LIMITS, DACS_SELLER_HTTP_PATHS, DACS_SELLER_RESUME_HEADER, DACS_SELLER_SESSION_PATHS, isPublicEndpoint } from '@kynesyslabs/dacs/wire';
 import { settleOnAbort } from '../util/http.mjs';
 import { isDacsPublicAddressV1, RawJsonAdmissionError } from '@kynesyslabs/dacs';
 import { classifySellerAnswer, SELLER_ANSWER_CLASS, SELLER_EFFECT_UNRESOLVED } from './seller-response-class.mjs';
@@ -82,8 +82,14 @@ export class SellerRefusedError extends Error {
 }
 
 // Closed route policy: durable effects, bootstrap provenance, retained replay and default time budget.
-/** Policy for the ten admitted seller routes; unknown routes have no durable identity. */
-export const SELLER_REQUEST_POLICY = Object.freeze(Object.fromEntries([
+// A session request is stored by its request ID before it is sent; its row also names the route's method and body limit.
+const SESSION_REQUEST_ROW = Object.freeze({ durable: true, bootstrap: false, retained: false, timeoutMs: 15000, session: true, method: 'POST', maxRequestBodyBytes: DACS_SELLER_HTTP_LIMITS.maxRequestBodyBytes });
+/**
+ * Policy for the admitted seller routes, keyed by exact path: the ten signed routes, and the four session routes
+ * (`POST`, durable, one request body limit). The table has no prototype, so only its own rows are found; unknown
+ * routes have no durable identity.
+ */
+export const SELLER_REQUEST_POLICY = Object.freeze(Object.assign(Object.create(null), Object.fromEntries([
   [DACS_SELLER_HTTP_PATHS.context, true, true, false, 240000],
   [DACS_SELLER_HTTP_PATHS.contextChallenge, true, true, false, 15000],
   [DACS_SELLER_HTTP_PATHS.proposals, true, false, false, 15000],
@@ -94,7 +100,8 @@ export const SELLER_REQUEST_POLICY = Object.freeze(Object.fromEntries([
   [DACS_SELLER_HTTP_PATHS.bundleCountersignature, true, false, true, 15000],
   [DACS_SELLER_HTTP_PATHS.state, false, false, false, 15000],
   [DACS_SELLER_HTTP_PATHS.bundleBuyerCopy, false, false, false, 15000],
-].map(([path, durable, bootstrap, retained, timeoutMs]) => [path, Object.freeze({ durable, bootstrap, retained, timeoutMs })])));
+].map(([path, durable, bootstrap, retained, timeoutMs]) => [path, Object.freeze({ durable, bootstrap, retained, timeoutMs })])),
+Object.fromEntries(Object.values(DACS_SELLER_SESSION_PATHS).map((path) => [path, SESSION_REQUEST_ROW]))));
 const SELLER_MAX_TIMEOUT_MS = 300000;
 const SELLER_CLOCK = Object.freeze({ now: () => performance.now() });
 // A refusal raised by the request records (stale row, purchase no longer authorizing): not a seller answer.
