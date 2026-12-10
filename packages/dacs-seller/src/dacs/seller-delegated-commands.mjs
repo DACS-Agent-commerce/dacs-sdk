@@ -98,21 +98,25 @@ export function createDelegatedCommands({ delegatedCommands, wire, agent, auth, 
       Object.assign(opened, { status, creditOk });
     };
   };
-  // The canonical base64url of the signed request envelope, as the wire reads it from its header.
+  // The canonical base64url of the signed request envelope, as the wire reads it from its header, and the request that header holds;
+  // an envelope that is not canonical JSON, or is over the header limit, is refused.
   const encodeEnvelope = (request) => {
-    const header = Buffer.from(canonicalize(request), 'utf8').toString('base64url');
-    if (header.length > DACS_SELLER_HTTP_LIMITS.maxHeaderLength) refuse('peer_envelope_too_large', 500);
-    return header;
+    let header;
+    try { header = Buffer.from(canonicalize(request), 'utf8').toString('base64url'); } catch { identityRequired(); }
+    if (header.length > DACS_SELLER_HTTP_LIMITS.maxHeaderLength) identityRequired();
+    return { header, checked: JSON.parse(Buffer.from(header, 'base64url').toString('utf8')) };
   };
 
   // One request's dispatch: at most once, and only after its grant is spent; the handler's `run()` reaches the Base route once.
   const dispatchSellerCommand = async (state, boundRequestId, { path, jobId, requestId, body, wire: commandWire, agent: commandAgent, request }) => {
     if (state.dispatched) identityRequired();
     state.dispatched = true;
-    const record = spendGrant({ grant: openCommandDispatch({ path, jobId, requestId }), path, jobId, requestId, boundRequestId, request });
+    // The request is read once: the grant is checked against the encoded copy that the Base route then receives.
+    const { header, checked } = encodeEnvelope(request);
+    const record = spendGrant({ grant: openCommandDispatch({ path, jobId, requestId }), path, jobId, requestId, boundRequestId, request: checked });
     admitDelegatedBasePath({ path, dispatch: record });
     const handler = handlers[path] ?? identityRequired();
-    const header = encodeEnvelope(request), rawBody = Buffer.from(canonicalize(body), 'utf8');
+    const rawBody = Buffer.from(canonicalize(body), 'utf8');
     let ran = false;
     const run = async () => {
       if (ran) identityRequired();
