@@ -1652,8 +1652,9 @@ test('a lost answer to a payment re-ask is asked again under a new command ID wi
   // The recheck asks again; the seller runs the re-ask and its answer is lost.
   b.gate(PAYMENTS, 'lose-answer');
   await p.call('protocolRecheck');
-  const [, [lostId, lost], ...more] = payments();
-  assert.deepEqual([more, lost.stage, lost.reaskOf, payloadOf(lost)], [[], 'pending', firstId, payloadOf(first)], 'the re-ask names the first command and carries its payload');
+  assert.equal(payments().length, 2, 'the recheck asked again');
+  const [, [lostId, lost]] = payments();
+  assert.deepEqual([lost.stage, lost.reaskOf, payloadOf(lost)], ['pending', firstId, payloadOf(first)], 'the re-ask names the first command and carries its payload');
 
   // Once the evidence reads again, the lost re-ask is asked again under a new ID and the purchase reaches its Deliverable.
   script.programRead = null;
