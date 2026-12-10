@@ -205,6 +205,38 @@ test('a repeated in-process Start rechecks current Listing eligibility against a
   assert.deepEqual({ reads: s.p.discovery.reads.length, listingReads: s.p.factory.listingVerifier.queries.length }, { reads: 1, listingReads: 2 }, 'a fresh Listing read, no second GET');
 });
 
+test('a repeat Start whose fresh Listing read outlives the retained proof reads discovery again once and still returns the delegation message', async (t) => {
+  const s = await startWorld(t);
+  const first = await s.start();
+  assert.ok(first.delegation.message);
+  // The retained proof has 1 ms left when the repeat Start begins; the fresh Listing read finishes 2 ms later.
+  s.w.state.time = T0 + PROOF_LIFETIME_MS - 1;
+  const verify = s.p.factory.listingVerifier.verify.bind(s.p.factory.listingVerifier);
+  s.p.factory.listingVerifier.verify = async (query) => {
+    const result = await verify(query);
+    s.w.state.time += 2;
+    return result;
+  };
+  const again = await s.start();
+  assert.ok(again.delegation.message);
+  assert.deepEqual({ reads: s.p.discovery.reads.length, listingReads: s.p.factory.listingVerifier.queries.length }, { reads: 2, listingReads: 3 }, 'one fresh discovery GET after the proof expired during the Listing read');
+});
+
+test('a repeat acceptance whose fresh Listing read outlives the retained proof reads discovery again once before the challenge request', async (t) => {
+  const s = await startWorld(t);
+  const { delegation } = await s.start();
+  // The retained proof has 1 ms left when the acceptance begins; the fresh Listing read finishes 2 ms later.
+  s.w.state.time = T0 + PROOF_LIFETIME_MS - 1;
+  const verify = s.p.factory.listingVerifier.verify.bind(s.p.factory.listingVerifier);
+  s.p.factory.listingVerifier.verify = async (query) => {
+    const result = await verify(query);
+    s.w.state.time += 2;
+    return result;
+  };
+  await s.accept(delegation.message);
+  assert.deepEqual({ reads: s.p.discovery.reads.length, posts: s.posts.length }, { reads: 2, posts: 1 }, 'one fresh discovery GET before the challenge request');
+});
+
 test('a delayed first signature rechecks proof validity and eligibility and refetches once on expiry before prompting', async (t) => {
   const s = await startWorld(t);
   await s.start();

@@ -84,13 +84,17 @@ const toSeller = (method, path, { text, header } = {}) => new Promise((resolve, 
   sent.end(text);
 });
 
+// The buyer's authority reader over its node connection, the seller as the one registered Listing and the verified enrollment
+// reader as its source of each participant's enrollment, for a buyer whose purchase rows are `findByJobId`.
+const authorityReaderFor = (findByJobId) => createAuthorityReader({ authority: createNodeAuthorityReader({ owner: buyer.owner, claim: () => buyer.wallet.claim }).authority,
+  identityRecord: RECORD, claim: () => buyer.wallet.claim, listings: { isRegistered: (claim) => claim === buyer.sellerClaim }, purchases: { findByJobId },
+  participantImplementations: { entriesFor: (claim) => buyer.enrollment.entriesFor(claim) } });
+
 // The binding and endpoint proof of a buyer whose purchase rows are `findByJobId` and whose commitment receipt reader is
 // `readCommitmentReceipt` (none when null), over the discovery bytes the seller served.
 async function buyerSession({ findByJobId, readCommitmentReceipt }) {
-  const { owner, enrollment, sellerClaim, verifiedListing, discovery, readListingEligibility } = buyer;
-  const readAuthority = createAuthorityReader({ authority: createNodeAuthorityReader({ owner, claim: () => buyer.wallet.claim }).authority, identityRecord: RECORD,
-    claim: () => buyer.wallet.claim, listings: { isRegistered: (claim) => claim === sellerClaim }, purchases: { findByJobId },
-    participantImplementations: { entriesFor: (claim) => enrollment.entriesFor(claim) } });
+  const { owner, verifiedListing, discovery, readListingEligibility } = buyer;
+  const readAuthority = authorityReaderFor(findByJobId);
   const binding = await wire.bindTp1Profile({ record: RECORD, local: owner.currentLocal(), readAuthority });
   const endpointProof = await wire.verifyEndpointProof(discovery, { listing: verifiedListing, binding, local: owner.currentLocal(), now: now(), readListingEligibility,
     ...(readCommitmentReceipt === null ? {} : { readCommitmentReceipt }) });
@@ -136,7 +140,8 @@ const refused = (step, answer) => new BuyerRefusal(`TEST-buyer:${step}`, `${answ
  * Opens the buyer: its wallet from `buyerSeed`, a node connection to `rpcUrl`, the verified enrollment reader pinned to
  * `attestationKey`, the held Listing read back from the node for `sellerClaim`, and the seller's discovery document served at
  * `listenerUrl` for `publicOrigin`. A copy of that document with its signature changed is refused before the buyer posts
- * anything. Resolves `{ claim, address, discoveredSeller, tamperedRefusal }`.
+ * anything. Resolves `{ claim, address, discoveredSeller, tamperedRefusal, sellerEntries, discoveryParticipants }`: the entries the
+ * node signed for the seller and the claims the discovery authority selected, both read before the endpoint proof is verified.
  */
 async function open({ rpcUrl, listenerUrl, publicOrigin, sellerClaim, listing, buyerSeed, attestationKey }) {
   const wallet = walletOf(buyerSeed), pin = listingPin(listing);
@@ -149,7 +154,7 @@ async function open({ rpcUrl, listenerUrl, publicOrigin, sellerClaim, listing, b
   const observer = createNodeObserver({ owner: readOwner, reviewedNodeReplies: true });
   const chain = createDemosSr2Adapter({ rpcUrl, journal: createInMemoryDemosSr2Journal(), fetchImpl: readOwner.fetchImpl, identityRecord: RECORD,
     observeIdentity: async ({ signal }) => (await observer.observe({ signal })).chainIdentity });
-  const enrollment = openVerifiedEnrollmentReader({ endpoint: rpcUrl, transportAuthority: SELLER_TRANSPORT_AUTHORITY, fetchImpl: globalThis.fetch, claim: sellerClaim,
+  const enrollment = openVerifiedEnrollmentReader({ endpoint: rpcUrl, transportAuthority: SELLER_TRANSPORT_AUTHORITY, fetchImpl: owner.fetchImpl, claim: sellerClaim,
     listingPin: pin, trustedNode: { chainIdentity: RECORD.chainIdentity, publicKey: attestationKey }, clock: { now } });
   buyer = { wallet, owner, readOwner, chain, enrollment, sellerClaim, rpcUrl, listenerUrl, publicHost: new URL(publicOrigin).host, jobs: new Map(), clockOffsetMs: 0 };
   // The Listing's eligibility comes from the signed Listing the node holds, authenticated by its finality readback.
@@ -161,14 +166,21 @@ async function open({ rpcUrl, listenerUrl, publicOrigin, sellerClaim, listing, b
     notBefore: signedListing.validity.notBefore, expiresAt: signedListing.validity.notAfter });
   const served = await servedDiscovery();
   Object.assign(buyer, { signedListing, verifiedListing, readListingEligibility, support: purchaseSupport(signedListing) });
+  // Before the endpoint proof is verified: the entries the node signed for the seller, and the discovery authority's participants.
+  const sellerEntries = await enrollment.entriesFor(sellerClaim);
+  const discoveryAuthority = await authorityReaderFor(ownPurchase)({ local: owner.currentLocal(), sessionId: wire.DACS_SELLER_DISCOVERY_FORMAT, participants: [sellerClaim] });
   const tampered = JSON.parse(served.toString('utf8'));
   tampered.signature = `${tampered.signature.startsWith('A') ? 'B' : 'A'}${tampered.signature.slice(1)}`;
   buyer.discovery = Buffer.from(core.canonicalize(tampered));
   const tamperedRefusal = await ownSession().then(() => null, (error) => error.code ?? error.message);
   buyer.discovery = served;
   buyer.session = await ownSession();
-  return { claim: wallet.claim, address: wallet.address, discoveredSeller: buyer.session.endpointProof.payload.seller, tamperedRefusal };
+  return { claim: wallet.claim, address: wallet.address, discoveredSeller: buyer.session.endpointProof.payload.seller, tamperedRefusal, sellerEntries,
+    discoveryParticipants: discoveryAuthority.participants.map(({ claim }) => claim) };
 }
+
+/** The entries the node signed for `claim`, read through the verified enrollment reader. */
+const entriesFor = ({ claim }) => buyer.enrollment.entriesFor(claim);
 
 // The discovery document the seller's listener serves now, as its exact bytes.
 async function servedDiscovery() {
@@ -320,7 +332,7 @@ async function close() {
   return { closed: true };
 }
 
-const OPERATIONS = Object.freeze({ open, agree, commit, readCommitment, transfer, signingMutants, pay, replayPayment, advanceClock, close });
+const OPERATIONS = Object.freeze({ open, entriesFor, agree, commit, readCommitment, transfer, signingMutants, pay, replayPayment, advanceClock, close });
 
 process.on('message', async ({ id, operation, input }) => {
   try {
