@@ -39,6 +39,7 @@ export const GUARD_SITES = {
   'src/dacs/seller-agent.mjs': ['createSellerAgent'],
   'src/dacs/seller-admission-transaction.mjs': ['begin', 'runningCheck', 'reserveContext', 'complete', 'compensate'],
   'src/dacs/seller-challenge-ledger.mjs': ['issue'],
+  'src/dacs/seller-delegated-keys.mjs': ['sellerDelegatedKey.sign'],
   'src/dacs/seller-http.mjs': ['createSellerHttpHandler', 'createSellerAgentClient', ...CLIENT_METHODS],
   'src/dacs/seller-transport-auth.mjs': ['terminalSession'],
   'src/dacs/seller-reservation-accounting.mjs': ['reserveAccounted', 'reserveCoordinated'],
