@@ -77,6 +77,7 @@ import { createDelegatedCommand } from '../../src/dacs/seller-delegated-command.
 import { createDelegatedCommands } from '../../src/dacs/seller-delegated-commands.mjs';
 import { createSellerEndpointProof } from '../../src/dacs/seller-endpoint-proof.mjs';
 import { createContextCommandRows } from '../../src/dacs/seller-delegated-context.mjs';
+import { createEffectCommandRows } from '../../src/dacs/seller-effect-rows.mjs';
 import { openWireRequest, wireAuthenticator } from '../../src/dacs/seller-wire-requests.mjs';
 import { createOperatorBuyerAccess } from '../../src/devnet-demo/buyer-access.mjs';
 import { currentAuthorizationFor, lateSellerCreatePass } from '../../src/devnet-demo/create-pass.mjs';
@@ -248,6 +249,7 @@ export function capabilityBuilders(t) {
         agent: { transportAgreementOf: () => null }, listing: w.context.listing, sessionStore: sellerSessionStore(custody.internals),
         capabilityStore: sellerCapabilityStore(custody.internals), lease: custody.hostLease, admissionRecord: () => null, endpointProof: {} });
     }],
+    ['src/dacs/seller-effect-rows.mjs#createEffectCommandRows', () => createEffectCommandRows({ agent: { transportAgreementOf: () => null }, publicSignedCreates: null })],
     ['src/dacs/seller-delegated-command.mjs#createDelegatedCommand', (w) => {
       const custody = delegatedCustody();
       const endpointProof = createSellerEndpointProof({ wire: w.context.wire, listing: w.context.listing, publicEndpoint: w.context.listing.seller.publicEndpoint,

@@ -102,6 +102,7 @@ import { createLiveAttemptGate, createReservationCoordinator } from './dacs/sell
 import { sellerCapabilityStore } from './dacs/seller-delegated-capabilities.mjs';
 import { createDelegatedCommand } from './dacs/seller-delegated-command.mjs';
 import { createContextCommandRows } from './dacs/seller-delegated-context.mjs';
+import { createEffectCommandRows } from './dacs/seller-effect-rows.mjs';
 import { copyDelegatedKey, openDelegatedCustody, sellerSessionStore } from './dacs/seller-delegated-keys.mjs';
 import { createDelegatedSessionRoutes } from './dacs/seller-delegated-sessions.mjs';
 import { createSellerEndpointProof } from './dacs/seller-endpoint-proof.mjs';
@@ -198,6 +199,15 @@ function sweepDelegatedKeysAtStartup(sessions, isStopped) {
   try { sessions.sweep(); } catch (error) {
     if (!(error instanceof SellerTransportError && error.code === 'seller_stopped' && isStopped())) throw error;
   }
+}
+
+// The delegated command rows by label: each `contextRows` row joined with the `effectRows` row of its label; a member both have is a TypeError.
+function mergedCommandRows(contextRows, effectRows) {
+  return Object.fromEntries(Object.keys({ ...contextRows, ...effectRows }).map((label) => {
+    const gates = contextRows[label] ?? {}, effect = effectRows[label] ?? {};
+    if (Object.keys(gates).some((member) => Object.hasOwn(effect, member))) throw new TypeError(`the delegated command row ${label} has a member twice`);
+    return [label, Object.freeze({ ...gates, ...effect })];
+  }));
 }
 
 // A native artifact readback is an operator capability. Every accepted read
@@ -349,8 +359,8 @@ function admitListener(listener, listing) {
 // control of its wallet gets one session claim in an answer signed with the seller key's read-only role. Without it that path is
 // not found. Such a host also refuses every direct request to a Base route other than the public ones with 403
 // seller_session_identity_required, and serves `POST /dacs/v1/sessions/commands` (seller-delegated-commands.mjs) over its command
-// path (seller-delegated-command.mjs), which reaches the state and buyer-copy routes and the two context routes
-// (seller-delegated-context.mjs) and refuses every other route.
+// path (seller-delegated-command.mjs), which reaches the state and buyer-copy routes, the two context routes
+// (seller-delegated-context.mjs) and the proposal, commitment, payment and bundle routes (seller-effect-rows.mjs).
 // `url` is the local listener's address (http in proxy mode, https in tls mode) and
 // `publicOrigin` the origin the Listing advertises.
 // It takes two options, `{ dataDirectory, buildCapabilities }`, and four optional ones: an AbortSignal `signal` with
@@ -690,14 +700,14 @@ export async function startSellerHost(options) {
     // serves, verified against its Listing, with the same custody handle and lease the command path holds.
     const endpointProof = custody === null ? null : createSellerEndpointProof({ wire, listing, publicEndpoint: listing.seller.publicEndpoint,
       readDiscovery: () => discovery.serve(), handle: custody.internals, hostLease: custody.hostLease });
-    // The context challenge and the context step join the command path as rows, and their handlers join its handler table.
+    // The context and effect rows, each effect row joined with the Agreement gates of its label, join the command path and its handlers.
     let delegatedCommands = null;
     if (custody !== null) {
-      const { contextChallenge, context: contextStep } = createContextCommandRows({ context, wire, agent, listing, sessionStore, capabilityStore, lease: custody.hostLease,
-        admissionRecord: (jobId) => admissionRecord(jobId), endpointProof });
+      const rows = mergedCommandRows(createContextCommandRows({ context, wire, agent, listing, sessionStore, capabilityStore, lease: custody.hostLease,
+        admissionRecord: (jobId) => admissionRecord(jobId), endpointProof }), createEffectCommandRows({ agent, publicSignedCreates }));
       const { command, handlers } = createDelegatedCommand({ handle: custody.internals, hostLease: custody.hostLease,
-        sessions: custody.sessions, sessionStore, capabilities: capabilityStore, listing, now, endpointProof, rows: { contextChallenge, context: contextStep } });
-      delegatedCommands = { command, handlers: { ...handlers, [contextChallenge.path]: contextChallenge.handler, [contextStep.path]: contextStep.handler } };
+        sessions: custody.sessions, sessionStore, capabilities: capabilityStore, listing, now, endpointProof, rows });
+      delegatedCommands = { command, handlers: { ...handlers, ...Object.fromEntries(Object.values(rows).map((row) => [row.path, row.handler])) } };
     }
     const handler = createSellerHttpHandler(agent, { wire, context, listener: { mode: listenerPolicy.mode, expectedHost: listenerPolicy.expectedHost }, publicSignedCreates, now, explicitResume, sessionRoutes,
       delegatedCommands, publicRoutes: createPublicRoutes({ readiness, discovery, listingPin: agent.listingPin }) });

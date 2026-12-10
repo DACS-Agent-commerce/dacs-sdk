@@ -19,7 +19,7 @@ import { seller as sellerKey, testWallet } from './helpers/protocol-fixture.mjs'
 import { FIXTURE_PROFILE } from './helpers/wire-authority-fixture.mjs';
 
 const COMMANDS_PATH = '/dacs/v1/sessions/commands';
-const { state: STATE_PATH, proposals: PROPOSALS_PATH, bundleBuyerCopy: BUYER_COPY_PATH, contextChallenge: CHALLENGE_PATH, context: CONTEXT_PATH } = DACS_SELLER_HTTP_PATHS;
+const { state: STATE_PATH, proposals: PROPOSALS_PATH, bundleBuyerCopy: BUYER_COPY_PATH } = DACS_SELLER_HTTP_PATHS;
 const fetch = fetchAsHost();
 const SIGNED_LIFETIME_MS = 30_000;
 const BARRIER = Symbol.for('TEST-command-barrier');
@@ -119,7 +119,7 @@ test('seller custody refuses a foreign expired or unleased delegation before sig
     refused(await send(w, commandOf(s, { requestId: 'TEST-identity-expiry', scope: { expiresAt: s.minted.expiresAt } })), 403, 'session_scope_refused', 'the identity answer expiry');
   });
 
-  await t.test('another body under a stored request ID is a conflict, even when only the route changed, and a fresh ID with that route is out of scope', async () => {
+  await t.test('another body under a stored request ID is a conflict, even when only the route changed, and a fresh ID with that route gets that route\'s own refusal', async () => {
     unknownJob(await send(w, commandOf(s, { requestId: 'TEST-route' })));
     const before = commandRows(w).find((row) => row.requestId === 'TEST-route');
     for (const [leg, change] of [['changed payload', { payload: { transportIdentity: { jobId: s.jobId, other: 2 } } }], ['changed route', { route: PROPOSALS_PATH }]]) {
@@ -129,8 +129,9 @@ test('seller custody refuses a foreign expired or unleased delegation before sig
       assert.deepEqual(commandRows(w).find((row) => row.requestId === 'TEST-route'), before, leg);
     }
     w.reset();
-    refused(await send(w, commandOf(s, { requestId: 'TEST-route-fresh', route: PROPOSALS_PATH })), 403, 'session_scope_refused', 'fresh ID');
-    assert.deepEqual([commandRows(w).some((row) => row.requestId === 'TEST-route-fresh'), w.spy.signer.length, w.spy.sources], [false, 0, 0]);
+    // A state payload is no proposal: the proposal row refuses it before any row or signature.
+    refused(await send(w, commandOf(s, { requestId: 'TEST-route-fresh', route: PROPOSALS_PATH })), 422, 'peer_proposal_invalid', 'fresh ID');
+    assert.deepEqual([commandRows(w).some((row) => row.requestId === 'TEST-route-fresh'), w.spy.signer.length, w.spy.dispatches], [false, 0, 0]);
     refused(await send(w, commandOf(s, { requestId: 'TEST-route', scope: { route: PROPOSALS_PATH } })), 403, 'session_scope_refused', 'only scope.route changed');
   });
 
@@ -244,7 +245,7 @@ test('seller prepared command keeps one nonce and expiry across restart', async 
 });
 
 test('the mounted delegated route reaches this card\'s command path', async (t) => {
-  await t.test('the host installs the factory\'s command and its two Base-path handlers unchanged, beside the two context handlers', async (t) => {
+  await t.test('the host installs the factory\'s command and its two Base-path handlers unchanged, beside the handlers of its seven rows', async (t) => {
     const w = await commandWorld(t);
     const s = await mint(w);
     unknownJob(await send(w, commandOf(s)));
@@ -255,11 +256,11 @@ test('the mounted delegated route reaches this card\'s command path', async (t) 
     assert.equal(typeof option, 'object');
     assert.equal(option.command, w.seen.returned.command);
     assert.equal(typeof w.seen.made.command, 'function');
-    assert.deepEqual(Object.keys(rows).sort(), ['context', 'contextChallenge']);
-    assert.deepEqual(option.handlers, { ...w.seen.returned.handlers, [CHALLENGE_PATH]: rows.contextChallenge.handler, [CONTEXT_PATH]: rows.context.handler });
-    assert.deepEqual(Object.keys(w.seen.returned.handlers).sort(), [STATE_PATH, BUYER_COPY_PATH].sort());
+    assert.deepEqual(Object.keys(rows).sort(), ['bundleRequest', 'commitment', 'context', 'contextChallenge', 'countersignature', 'payment', 'proposal']);
+    assert.deepEqual(option.handlers, { ...w.seen.returned.handlers, ...Object.fromEntries(Object.values(rows).map((row) => [row.path, row.handler])) });
+    assert.deepEqual([Object.keys(w.seen.returned.handlers).sort(), Object.keys(option.handlers).length], [[STATE_PATH, BUYER_COPY_PATH].sort(), 9]);
     for (const [path, handler] of Object.entries(option.handlers)) assert.ok(DELEGATED_COMMAND_ROUTES.includes(path) && typeof handler === 'function', path);
-    assert.equal(['state', 'buyerCopy', 'contextChallenge', 'context'].some((label) => Object.hasOwn(option.handlers, label)), false);
+    assert.equal(['state', 'buyerCopy', ...Object.keys(rows)].some((label) => Object.hasOwn(option.handlers, label)), false);
   });
 
   await t.test('a host whose command factory returns only its command function fails to start', async (t) => {
@@ -274,15 +275,9 @@ test('the mounted delegated route reaches this card\'s command path', async (t) 
     }
   });
 
-  await t.test('every route with no row here is out of scope, and a route outside the capability is refused, with no row or signature', async (t) => {
+  await t.test('a route outside the capability is refused, with no row or signature', async (t) => {
     const w = await commandWorld(t);
     const s = await mint(w);
-    const { proposals, commitments, payments, bundleRequest, bundleCountersignature } = DACS_SELLER_HTTP_PATHS;
-    for (const route of [proposals, commitments, payments, bundleRequest, bundleCountersignature]) {
-      w.reset();
-      refused(await send(w, commandOf(s, { requestId: `TEST-${route.split('/').pop()}`, route })), 403, 'session_scope_refused', route);
-      assert.deepEqual([w.spy.signer.length, w.spy.dispatches, w.spy.sources], [0, 0, 0], route);
-    }
     for (const route of ['/dacs/v1/unknown', DACS_SELLER_HTTP_PATHS.commitmentSignature]) {
       const answer = await send(w, commandOf(s, { requestId: 'TEST-unmapped', route }));
       assert.deepEqual([answer.status, answer.json?.error, answer.peer], [409, 'seller_session_request_conflict', null], route);
