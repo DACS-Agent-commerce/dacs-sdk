@@ -2056,8 +2056,19 @@ capability's endpoint must be the Listing's `seller.publicEndpoint`; any mismatc
 any row is written the host verifies its own discovery document, the bytes it serves, as its endpoint proof, and it signs a command's
 internal request only under that proof. A document it cannot read within 10 seconds, or one the wire refuses, refuses the command
 503 `seller_endpoint_proof_unavailable`. After the Listing's `notAfter` only the payment, bundle and buyer-copy routes of a job
-with a finalized commitment still get a proof; every other command is refused that way. Today a command
-reaches only the state and buyer-copy routes; any other route is refused 403 `session_scope_refused`. The host keeps one row per
+with a finalized commitment still get a proof; every other command is refused that way. A command reaches the nine purchase
+routes: state, buyer copy, context challenge, context, proposal, commitment, payment, bundle request and bundle countersignature
+(`src/dacs/seller-effect-rows.mjs` forwards the last five payloads as sent); any other route is refused 403 `session_scope_refused`.
+A proposal is refused 409 `session_context_required` until the context is accepted. Once the seller has retained the proposed
+Agreement, it binds that Agreement's hash to the capability, and the proposal answer's `request.agreementHash` carries it (null
+while nothing is bound). After the binding every command's scope must carry that hash, so a proposal resent unchanged is refused
+403 `session_scope_refused`; a new request ID whose scope carries it gets the seller's recorded proposal answer with the hash
+again, and no second effect. A commitment or payment is refused 409 `session_agreement_unbound` until then, and
+`session_agreement_mismatch` when the seller retains another Agreement. A commitment or payment answer carries the seller's
+`publicSignedCreates` as a direct answer does, stored and signed with it; a lookup that fails refuses 503 `signed_create_unavailable`.
+A delegated session asks the seller to open the Agreement context with these two context commands, the challenge first, and the
+seller sends the challenge scope frozen at begin and the identity it stored at the identity step. Their payload must be `{}`, so
+they take no scope or identity from the caller: anything else is refused 400 `bad_request` before the capability is read. The host keeps one row per
 capability and request ID, derives the internal request's nonce and expiry once, signs that request once with the job's session
 key and stores the signed answer before sending it. A retry with the same body reuses the row, while another body under that ID
 is refused 409 `seller_session_request_conflict`. A command for a job with no Agreement is refused 404 `peer_unknown_job`

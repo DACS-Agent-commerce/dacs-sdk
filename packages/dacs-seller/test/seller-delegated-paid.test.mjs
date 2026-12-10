@@ -1,0 +1,297 @@
+// Paid delegated commands through the installed `POST /dacs/v1/sessions/commands` route of a real delegated host over native
+// payments: readiness and the Listing window, a crash at either side of a payment's completion, the decorated payment answer, the
+// bundle routes and the buyer copy. Every effect is counted where it happens: the delegated key's signatures, the answer
+// signatures, the calls that reach the agent's Base methods, the node's transfers and CREATEs, and the command rows.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { canonicalize, paymentEvidenceAddress, sha256Hex } from '@kynesyslabs/dacs';
+import { DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
+import { commandOf, commandRows, derivedOf } from './helpers/delegated-command-world.mjs';
+import { transportPath } from './helpers/delegated-custody-fixture.mjs';
+import { paidDelegatedHostWorld } from './helpers/delegated-host.mjs';
+
+const { contextChallenge: CHALLENGE, proposals: PROPOSALS, commitments: COMMITMENTS, payments: PAYMENTS, bundleRequest: BUNDLE_REQUEST,
+  bundleCountersignature: COUNTERSIGNATURE, bundleBuyerCopy: BUYER_COPY } = DACS_SELLER_HTTP_PATHS;
+// The host capacity in which one purchase's allotment fits and a second does not.
+const ONE_PURCHASE_UNITS = 100;
+// The Listing's validity after the world's start, and how far the clock moves to stand past it.
+const LISTING_WINDOW_MS = 120_000;
+const PAST_WINDOW_MS = 150_000;
+// A delivered native payment signs two settlement-evidence artifacts: the payment's evidence and the delivery's.
+const PAYMENT_EVIDENCE_SIGNATURES = 2;
+// The fifteen members of a command's request, as its answer and derived header carry them.
+const REQUEST_KEYS = ['agreementHash', 'bodyHash', 'buyer', 'contextScopeHash', 'expiresAt', 'generation', 'jobId', 'listingPin', 'method', 'nonce', 'path',
+  'requestId', 'route', 'seller', 'wireBodyHash'];
+// No change in any counted effect.
+const NONE = Object.freeze({ proofReads: 0, delegatedSignatures: 0, responseSignatures: 0, contextChallenges: 0, journalRows: 0, buyerTransfers: 0,
+  evidenceSignatures: 0, rows: 0, baseCalls: { receiveProposal: 0, commit: 0, submitPayment: 0, bundleRequest: 0, countersign: 0, confirmBuyerCopy: 0 } });
+const only = (moves, baseCalls = {}) => ({ ...NONE, ...moves, baseCalls: { ...NONE.baseCalls, ...baseCalls } });
+
+const rowsOf = (w) => commandRows({ path: transportPath(w.native.dataDirectory) });
+const rowOf = (w, requestId) => rowsOf(w).find((row) => row.requestId === requestId);
+// Every counted effect of the world now; `moved(before, after)` is the change between two of these.
+const tally = (w) => ({ proofReads: w.counts.proofReads, delegatedSignatures: w.counts.delegatedSignatures, responseSignatures: w.counts.responseSignatures,
+  contextChallenges: w.counts.contextChallenges, journalRows: w.counts.journalRows, buyerTransfers: w.counts.buyerTransfers,
+  evidenceSignatures: w.counts.evidenceSignatures, rows: rowsOf(w).length, baseCalls: { ...w.counts.baseCalls } });
+const moved = (before, after) => Object.fromEntries(Object.entries(after).map(([key, value]) => [key, typeof value === 'number' ? value - before[key] : moved(before[key], value)]));
+// The payment's effects on the node: its payment-evidence and delivery-evidence CREATEs and the buyer's transfers.
+const paymentOnNode = (w, s) => {
+  const { railId, phaseIndex } = w.native.agreementOf(s.jobId).terms.payoutBindings[0];
+  return { paymentEvidence: w.createsAt(paymentEvidenceAddress(s.jobId, railId, phaseIndex)), deliveryEvidence: w.createsAt(`dacs4:evidence:${s.jobId}`),
+    buyerTransfers: w.counts.buyerTransfers };
+};
+// The node's effects of exactly one Base payment.
+const ONE_PAYMENT = Object.freeze({ paymentEvidence: 1, deliveryEvidence: 1, buyerTransfers: 1 });
+// Asserts an unsigned refusal: HTTP `status`, error `code`, and neither the peer nor the derived header.
+const unsigned = (answer, status, code, leg) => assert.deepEqual([answer.status, answer.json.error, answer.peerHeader, answer.derivedHeader], [status, code, null, null], leg);
+// Sends the world's body of `route` for session `s` and requires a 200.
+const step = async (w, s, route) => {
+  const answer = await w.command(s, { route, requestId: `TEST-${route.split('/').pop()}-${s.jobId}`, payload: await w.payload(s, route) });
+  assert.equal(answer.status, 200, `${route}: ${answer.text}`);
+  return answer;
+};
+// A session whose proposal and commitment were answered 200, and whose buyer made the transfer.
+const paidReady = async (w) => {
+  const s = await w.session();
+  await step(w, s, PROPOSALS);
+  await step(w, s, COMMITMENTS);
+  w.paymentTransfer(s);
+  return s;
+};
+// Asserts a signed answer: the seller's peer header verifies, and the derived header carries the answer's own request.
+const assertSigned = async (w, answer) => {
+  assert.ok(answer.peerHeader !== null && answer.derivedHeader !== null, `a signed answer: ${answer.text}`);
+  await w.verifyPeer(answer.text, answer.peerHeader);
+  assert.deepEqual(derivedOf({ derived: answer.derivedHeader }).request, answer.json.request);
+};
+// Asserts the fifteen request members of a signed answer to the command `sent` of session `s`, against its stored row.
+const assertRequest = (w, s, sent, answer) => {
+  const { request } = answer.json, row = rowOf(w, sent.requestId);
+  const { bodyHash } = commandOf(s, { ...sent, scope: { agreementHash: s.agreementHash } });
+  assert.deepEqual(Object.keys(request).sort(), REQUEST_KEYS);
+  assert.deepEqual(request, { requestId: sent.requestId, method: 'POST', path: sent.route, route: sent.route, bodyHash, wireBodyHash: sha256Hex(canonicalize(sent.payload)),
+    jobId: s.jobId, buyer: w.native.buyerKey.claim, seller: s.scope.seller, listingPin: s.scope.listingPin, contextScopeHash: s.scope.contextScopeHash,
+    agreementHash: s.agreementHash, nonce: row.nonce, expiresAt: row.expiresAt, generation: row.generation });
+};
+const HELD_WAIT_MS = 10_000;
+// Resolves once the command `answer` is held at `held`; rejects, naming `what`, when the command answers first or when
+// neither happens within `waitMs`.
+const heldBefore = async (held, answer, what, waitMs = HELD_WAIT_MS) => {
+  let timer;
+  const stalled = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(`TEST timed out after ${waitMs} ms waiting for ${what}`)), waitMs); });
+  try {
+    return await Promise.race([held.reached, answer.then(() => { throw new Error(`TEST the command answered before ${what}`); }), stalled]);
+  } finally { clearTimeout(timer); }
+};
+// Retries the payment `sent` of session `s`, whose row is `pending` after its Base payment. The same request ID sends the stored signed
+// request again, which the wire journal refuses as a replay before any Base method runs: the signed 409 completes the row. A new
+// request ID is signed afresh and gets the payment's kept outcome from the wire journal. Neither pays again. `proofReads` is the
+// endpoint-proof reads the new request makes.
+const retryPendingPayment = async (w, s, sent, pending, { proofReads }) => {
+  const before = tally(w);
+  const replayed = await w.command(s, sent);
+  assert.deepEqual([replayed.status, replayed.json.result.answer.error], [409, 'peer_request_replayed'], replayed.text);
+  await assertSigned(w, replayed);
+  assert.equal(canonicalize(derivedOf({ derived: replayed.derivedHeader }).envelope), pending.envelope, 'the stored signed request was sent again');
+  const { state, status } = rowOf(w, sent.requestId);
+  assert.deepEqual([state, status], ['completed', 409]);
+  assert.deepEqual(moved(before, tally(w)), only({ responseSignatures: 1 }), 'the stored request was not signed again and reached no Base method');
+
+  const fresh = { ...sent, requestId: `${sent.requestId}-again` }, renewing = tally(w);
+  const renewed = await w.command(s, fresh);
+  assert.equal(renewed.status, 200, renewed.text);
+  await assertSigned(w, renewed);
+  assertRequest(w, s, fresh, renewed);
+  const { delivery, publicSignedCreates } = renewed.json.result.answer;
+  assert.deepEqual([delivery.status, Object.keys(publicSignedCreates)], ['delivered', [`dacs4:deliverable:${s.jobId}`]]);
+  assert.deepEqual(moved(renewing, tally(w)), only({ proofReads, delegatedSignatures: 1, responseSignatures: 1, rows: 1 }), 'the kept outcome, with no Base call');
+  assert.deepEqual(paymentOnNode(w, s), ONE_PAYMENT, 'still one Base payment');
+};
+
+test('a not-ready seller refuses a new purchase and lets an admitted one continue', async (t) => {
+  const w = await paidDelegatedHostWorld(t, { maxReservationUnits: ONE_PURCHASE_UNITS });
+  // Both sessions begin while the seller has room: a bootstrap runs the Base context challenge, which a full seller refuses.
+  const admitted = await w.session(), second = await w.session();
+  await step(w, admitted, PROPOSALS);
+
+  const before = tally(w);
+  const refused = await w.command(second, { route: CHALLENGE, requestId: 'TEST-challenge-b', payload: {} });
+  unsigned(refused, 503, 'seller_not_ready', 'a new purchase is refused while the admitted one holds the capacity');
+  assert.deepEqual(moved(before, tally(w)), only({ rows: 1 }), 'nothing was signed, dispatched or journaled for the refused purchase');
+  const { state, envelope } = rowOf(w, 'TEST-challenge-b');
+  assert.deepEqual([state, envelope], ['prepared', null]);
+
+  const committing = tally(w);
+  const committed = await step(w, admitted, COMMITMENTS);
+  assert.equal(committed.json.result.answer.status, 'committed');
+  await assertSigned(w, committed);
+  assert.deepEqual(moved(committing, tally(w)), only({ delegatedSignatures: 1, responseSignatures: 1, journalRows: 1, rows: 1 }, { commit: 1 }));
+  assert.equal(w.createsAt(`dacs3:commit:${admitted.jobId}`), 1);
+});
+
+test('a paid continuation keeps its endpoint proof after the Listing window ends, a retried payment is withheld, and a new order is refused', async (t) => {
+  const w = await paidDelegatedHostWorld(t, { listingNotAfterMs: LISTING_WINDOW_MS });
+  const s = await paidReady(w);
+  const second = await w.session();
+  w.advance(PAST_WINDOW_MS);
+  assert.ok(w.native.clock() > w.native.listing.validity.notAfter, 'the Listing window has ended');
+
+  const sent = { route: PAYMENTS, requestId: 'TEST-payment-after-window', payload: await w.payload(s, PAYMENTS) };
+  const before = tally(w);
+  const paid = await w.command(s, sent);
+  assert.equal(paid.status, 200, paid.text);
+  await assertSigned(w, paid);
+  assertRequest(w, s, sent, paid);
+  // Past the window nothing is kept: the proof is read before the row and again for the signature.
+  assert.deepEqual(moved(before, tally(w)), only({ proofReads: 2, delegatedSignatures: 1, responseSignatures: 1, journalRows: 1, evidenceSignatures: PAYMENT_EVIDENCE_SIGNATURES, rows: 1 },
+    { submitPayment: 1 }));
+
+  const stored = rowOf(w, sent.requestId);
+  await w.restart();
+  const restarted = tally(w);
+  const retried = await w.command(s, sent);
+  unsigned(retried, 503, 'operation_uncertain', 'a completed payment is never answered again');
+  assert.deepEqual(moved(restarted, tally(w)), NONE, 'the retry read, signed, wrote, transferred and dispatched nothing');
+  assert.deepEqual(rowOf(w, sent.requestId), stored, 'the stored row keeps its nonce, expiry and bytes');
+  assert.equal(w.counts.baseCalls.submitPayment, 1, 'one Base payment over the whole run');
+
+  const ordering = tally(w);
+  const refused = await w.command(second, { route: CHALLENGE, requestId: 'TEST-challenge-after-window', payload: {} });
+  unsigned(refused, 503, 'seller_endpoint_proof_unavailable', 'a new order after the window has no endpoint proof');
+  assert.deepEqual(moved(ordering, tally(w)), only({ proofReads: 1 }), 'the new order read the proof afresh and nothing else');
+});
+
+test('a retried delegated payment after a crash never repeats the effect', async (t) => {
+  await t.test('a payment cut after its Base effect and before its answer is signed is never paid again, and a new request gets its delivered answer', async (st) => {
+    const w = await paidDelegatedHostWorld(st);
+    const s = await paidReady(w);
+    const sent = { route: PAYMENTS, requestId: 'TEST-payment-cut-before-completion', payload: await w.payload(s, PAYMENTS) };
+    const before = tally(w);
+    w.native.faults.responseSignature = 1;
+    const cut = await w.command(s, sent);
+    unsigned(cut, 503, 'operation_uncertain', 'the answer signature failed');
+    assert.equal(w.native.faults.responseSignature, 0, 'the payment\'s answer signature took the fault');
+    const pending = rowOf(w, sent.requestId);
+    assert.deepEqual([pending.state, typeof pending.envelope, pending.status], ['pending', 'string', null]);
+    assert.deepEqual(paymentOnNode(w, s), ONE_PAYMENT, 'the Base payment happened once');
+    assert.deepEqual(moved(before, tally(w)), only({ delegatedSignatures: 1, journalRows: 1, evidenceSignatures: PAYMENT_EVIDENCE_SIGNATURES, rows: 1 }, { submitPayment: 1 }));
+
+    // The restarted host keeps no endpoint proof, so the new request reads it once.
+    await w.restart();
+    await retryPendingPayment(w, s, sent, pending, { proofReads: 1 });
+  });
+
+  await t.test('a payment whose answer is lost after its row completed is withheld on retry with no further effect', async (st) => {
+    const w = await paidDelegatedHostWorld(st);
+    const s = await paidReady(w);
+    const sent = { route: PAYMENTS, requestId: 'TEST-payment-cut-after-completion', payload: await w.payload(s, PAYMENTS) };
+    const held = w.holdAfterCompletion();
+    let settled = false;
+    const answer = w.command(s, sent);
+    answer.then(() => { settled = true; }, () => { settled = true; });
+    try {
+      await heldBefore(held, answer, 'it was held after completion');
+      const row = rowOf(w, sent.requestId);
+      assert.deepEqual([row.state, row.status, ...['text', 'derivedHeader', 'peerHeader'].map((member) => typeof row[member])],
+        ['completed', 200, 'string', 'string', 'string']);
+      assert.equal(settled, false, 'the answer has not reached the buyer');
+    } finally { held.release(new Error('TEST answer cut')); }
+    unsigned(await answer, 503, 'operation_uncertain', 'the signed answer never left the host');
+    const stored = rowOf(w, sent.requestId);
+
+    await w.restart();
+    const restarted = tally(w);
+    const retried = await w.command(s, sent);
+    unsigned(retried, 503, 'operation_uncertain', 'a completed payment is never answered again');
+    assert.deepEqual(moved(restarted, tally(w)), NONE);
+    assert.deepEqual(rowOf(w, sent.requestId), stored);
+    assert.deepEqual(paymentOnNode(w, s), ONE_PAYMENT);
+    assert.equal(w.counts.baseCalls.submitPayment, 1);
+  });
+});
+
+test('delegated payment reaches its Base route with a decorated signed answer, and the world proves its own contract', async (t) => {
+  await t.test('a delivered payment is signed once with its full request and the Deliverable pointer, and the bundle routes reach the Base once each', async (st) => {
+    const w = await paidDelegatedHostWorld(st, { publishSignedCreates: true });
+    const s = await paidReady(w);
+    const deliverable = `dacs4:deliverable:${s.jobId}`, lookups = [];
+    w.lookupWith((input) => { lookups.push(input); return w.native.artifactAnchor.retainedSignedCreate(input); });
+    const sent = { route: PAYMENTS, requestId: 'TEST-payment', payload: await w.payload(s, PAYMENTS) };
+    const before = tally(w), answerSignatures = w.native.counts.responseSignatures;
+    const paid = await w.command(s, sent);
+    w.lookupWith(null);
+    assert.equal(paid.status, 200, paid.text);
+    await assertSigned(w, paid);
+    assertRequest(w, s, sent, paid);
+    // The real agent's settlement credit passed, so the 200 was signed, once.
+    assert.equal(w.native.counts.responseSignatures - answerSignatures, 1);
+    assert.deepEqual(moved(before, tally(w)), only({ delegatedSignatures: 1, responseSignatures: 1, journalRows: 1, evidenceSignatures: PAYMENT_EVIDENCE_SIGNATURES, rows: 1 }, { submitPayment: 1 }));
+    const { delivery, publicSignedCreates } = paid.json.result.answer;
+    assert.deepEqual([delivery.status, delivery.logicalAddress], ['delivered', deliverable]);
+    assert.deepEqual(lookups, [{ logicalAddress: deliverable, artifactKind: 'Deliverable' }], 'the answer looked up the Deliverable\'s signed CREATE once');
+    assert.deepEqual(Object.keys(publicSignedCreates), [deliverable]);
+    assert.equal(publicSignedCreates[deliverable].content.data[1].metadata.logicalAddress, deliverable);
+    assert.equal(w.createsAt(deliverable), 1);
+
+    // The agent refuses bundle finalization: a native payment records no bundle payment, and no finalizer is wired.
+    const agreement = w.native.agreementOf(s.jobId);
+    for (const [route, status, code, method] of [[BUNDLE_REQUEST, 422, 'not_delivered', 'bundleRequest'], [COUNTERSIGNATURE, 503, 'bundle_finalization_unavailable', 'countersign']]) {
+      const bundleSent = { route, requestId: `TEST-${method}`, payload: await w.payload(s, route) };
+      const bundleBefore = tally(w);
+      const refused = await w.command(s, bundleSent);
+      assert.deepEqual([refused.status, refused.json.result.answer.error], [status, code], refused.text);
+      await assertSigned(w, refused);
+      assertRequest(w, s, bundleSent, refused);
+      assert.deepEqual(moved(bundleBefore, tally(w)), only({ delegatedSignatures: 1, responseSignatures: 1, journalRows: 1, rows: 1 }, { [method]: 1 }), route);
+    }
+    assert.deepEqual(paymentOnNode(w, s), ONE_PAYMENT);
+    assert.deepEqual(w.native.agreementOf(s.jobId), agreement, 'the stored Agreement is unchanged');
+  });
+
+  await t.test('a pointer lookup that throws after the payment leaves the row pending, no retry pays again, and a new request gets the pointer', async (st) => {
+    const w = await paidDelegatedHostWorld(st);
+    const s = await paidReady(w);
+    const sent = { route: PAYMENTS, requestId: 'TEST-payment-lookup-failed', payload: await w.payload(s, PAYMENTS) };
+    const before = tally(w);
+    w.lookupWith(() => { throw new Error('TEST lookup failed'); });
+    const refused = await w.command(s, sent);
+    unsigned(refused, 503, 'signed_create_unavailable', 'the answer cannot carry its pointer');
+    const pending = rowOf(w, sent.requestId);
+    assert.deepEqual([pending.state, typeof pending.envelope], ['pending', 'string']);
+    assert.deepEqual(paymentOnNode(w, s), ONE_PAYMENT, 'the Base payment happened once');
+    assert.deepEqual(moved(before, tally(w)), only({ delegatedSignatures: 1, journalRows: 1, evidenceSignatures: PAYMENT_EVIDENCE_SIGNATURES, rows: 1 }, { submitPayment: 1 }),
+      'no answer was signed');
+
+    // The running host still keeps its endpoint proof, so the new request reads none.
+    w.lookupWith(null);
+    await retryPendingPayment(w, s, sent, pending, { proofReads: 0 });
+  });
+});
+
+test('the mounted delegated `buyerCopy` command reaches its Base route after delivery', async (t) => {
+  const w = await paidDelegatedHostWorld(t);
+  const s = await paidReady(w);
+  await step(w, s, PAYMENTS);
+  const payload = await w.payload(s, BUYER_COPY), answers = [];
+  for (const requestId of ['TEST-buyer-copy-1', 'TEST-buyer-copy-2']) {
+    const sent = { route: BUYER_COPY, requestId, payload }, before = tally(w);
+    const answer = await w.command(s, sent);
+    // No seller copy is anchored for a native payment, so the agent refuses the buyer copy with no effect. A read route keeps no
+    // wire-journal attempt.
+    assert.deepEqual([answer.status, answer.json.result.answer.error], [422, 'no_seller_copy'], answer.text);
+    await assertSigned(w, answer);
+    assertRequest(w, s, sent, answer);
+    assert.deepEqual(moved(before, tally(w)), only({ delegatedSignatures: 1, responseSignatures: 1, rows: 1 }, { confirmBuyerCopy: 1 }));
+    answers.push(answer.json.request);
+  }
+  const [first, second] = answers;
+  assert.notEqual(first.bodyHash, second.bodyHash, 'the request ID is part of the command body');
+  assert.equal(first.wireBodyHash, second.wireBodyHash, 'the Base body is the same payload');
+  assert.deepEqual(paymentOnNode(w, s), ONE_PAYMENT);
+});
+
+test('a command that is neither held nor answered fails the wait with a named message', async () => {
+  await assert.rejects(heldBefore({ reached: new Promise(() => {}) }, new Promise(() => {}), 'it was held', 20), /timed out after 20 ms waiting for it was held/);
+  await assert.rejects(heldBefore({ reached: new Promise(() => {}) }, Promise.resolve(), 'it was held', 20), /answered before it was held/);
+  assert.equal(await heldBefore({ reached: Promise.resolve('held') }, new Promise(() => {}), 'it was held', 20), 'held');
+});

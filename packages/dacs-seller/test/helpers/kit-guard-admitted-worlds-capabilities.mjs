@@ -99,7 +99,7 @@ async function authorityGroup(context) {
   return entries;
 }
 
-// listing publish over helpers/listing-publish-world.mjs: a data directory with no stage files and a scripted node whose history
+// listing publish and its Directory hint. listing publish runs over helpers/listing-publish-world.mjs: a data directory with no stage files and a scripted node whose history
 // holds the seller's signed version-1 Listing CREATE, so the command adopts it and writes stage 5. `signs` counts signature
 // stage files that appear and `sends` counts node calls that are not reads plus the stage-5 file.
 async function listingPublishGroup(context) {
@@ -120,7 +120,25 @@ async function listingPublishGroup(context) {
     const published = (await readListingPublication(w.dataDirectory, world.LISTING_ID)).at(-1);
     return { reported: stdout.text === `listing: ${published.logicalAddress}\nversion: 1\n`, origin: published.origin, listingVersion: published.listingVersion };
   } });
-  return { runListingPublish: runListingPublishEntry };
+  return { runListingPublish: runListingPublishEntry, postDirectoryHint: await directoryHintEntry(context) };
+}
+
+// The Directory hint's one POST over a loopback HTTPS harness the Directory's test host reaches through the harness TLS pair.
+// `signs` is always 0 (the hint is unsigned) and `sends` counts the requests the harness received.
+async function directoryHintEntry(context) {
+  const { DIRECTORY_ORIGIN, createHarnessTlsDependencies, startHttpsHarness } = await import('./public-tls-harness.mjs');
+  const { postDirectoryHint } = await import('../../src/cli/directory-hint.mjs');
+  let harness = null;
+  const counts = { signs: 0, get sends() { return harness?.requests().length ?? 0; } };
+  const hint = { primaryClaim: `did:demos:agent:${'a1'.repeat(32)}`, displayName: 'TEST seller', listingAnchors: [`stor-${'b2'.repeat(20)}`] };
+  return target(context, counts, {
+    prepare: async () => {
+      harness = await startHttpsHarness();
+      context.after(() => harness.close());
+      return createHarnessTlsDependencies(harness);
+    },
+    call: (dependencies) => postDirectoryHint({ directoryOrigin: DIRECTORY_ORIGIN, hint }, dependencies),
+  });
 }
 
 /** The Vet provider, kit client, TP-1 token and listing publish worlds, each `{ entries, run }` as in ADMITTED_GROUPS. */
@@ -130,5 +148,5 @@ export const CAPABILITY_AND_COMMAND_GROUPS = Object.freeze({
   'agent-client': { entries: ['propose', 'agreementState', 'commit', 'commitOnSignature', 'submitPayment', 'bundleRequest', 'countersign', 'confirmBuyerCopy', 'agreementContext',
     'contextChallenge'].map((method) => `sellerAgentClient.${method}`), run: agentClientGroup },
   authority: { entries: ['createDemDeliveryContext', 'createNativeDemDeliveryCapability', 'createDevnetDemoDeliveryCapability'], run: authorityGroup },
-  'listing-publish': { entries: ['runListingPublish'], run: listingPublishGroup },
+  'listing-publish': { entries: ['runListingPublish', 'postDirectoryHint'], run: listingPublishGroup },
 });
