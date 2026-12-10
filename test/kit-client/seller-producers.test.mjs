@@ -139,7 +139,8 @@ test('a retried context request for the same job replays the stored outcome afte
   // Each retry is the same context command for the same job under a request ID of its own, so it reaches the seller's context route.
   let retries = 0;
   const retry = async () => {
-    const { bodyHash: _sent, ...sent } = JSON.parse(context.init.body), unhashed = { ...sent, requestId: `00000000-0000-4000-8000-${String(++retries).padStart(12, '0')}` };
+    const { capability, scope, delegation, body } = JSON.parse(context.init.body);
+    const unhashed = { capability, requestId: `00000000-0000-4000-8000-${String(++retries).padStart(12, '0')}`, scope, delegation, body };
     const answer = await reach(context.url, { ...context.init, body: canonicalize({ ...unhashed, bodyHash: sha256Hex(canonicalize(unhashed)) }) });
     return { status: answer.status, signed: answer.headers.has(DACS_SELLER_HTTP_HEADER), answer: JSON.parse(await answer.text()).result.answer };
   };
