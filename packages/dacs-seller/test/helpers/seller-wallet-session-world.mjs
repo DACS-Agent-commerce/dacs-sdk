@@ -104,7 +104,7 @@ export async function portOptions(node, loadKeyRecord, overrides = {}) {
  * the signer's `sign` (`trace.wrapSigner`, so `world.signer.sign` is the wrapped one) and the stop check `finalize` passes
  * (`trace.wrapStop`), and opens the stages over `trace.delegate` of the counting delegate.
  * With `manualOperator`, the port's approval is the kit's manual approval (manualApprovalFor) in `directory`, on the port's clock,
- * in approvalMode 'manual'; `world.manual` is its ledger approval and `world.ledgerLines()` reads the ledger.
+ * in approvalMode 'manual', with `manualSignal` as its stop signal; `world.manual` is its ledger approval and `world.ledgerLines()` reads the ledger.
  * `restart()` closes the stages (and the port), releases the lock, takes a new lock on the same directory, builds a fresh port
  * over the same node with `journalMode: 'open'`, opens the stages over it as above (the trace's connection is the port's own
  * again) and resolves `finalize()`'s `{ effectBoundary, session }`; it replaces `port`, `stages`, `lock` and `stateLock`, and
@@ -113,11 +113,11 @@ export async function portOptions(node, loadKeyRecord, overrides = {}) {
  */
 export async function walletSessionWorld(t, { directory = privateDataDirectory(t), node = replayNode(), keyBytes = () => keyRecordBytes(), gateKeyLoad = false,
   closeInsideWalletBuild = false, nodeScript = null, options = {}, createPort = createSellerWalletSession, countAuthority = false, stopped = () => false,
-  approve = undefined, trace = false, manualOperator = null, hostGate = null } = {}) {
+  approve = undefined, trace = false, manualOperator = null, manualSignal = null, hostGate = null } = {}) {
   setPurchaseAdmission('testnet-tp1');
   const world = { node, directory, returnedKeys: [], keyLoads: 0, stopped, trace: null, ledgerLines: () => approvalLedgerLines(directory) };
   if (manualOperator !== null) {
-    const manual = manualApprovalFor({ t, directory, operator: manualOperator, now: () => (options.clock ?? { now: () => T0 }).now() });
+    const manual = manualApprovalFor({ t, directory, operator: manualOperator, signal: manualSignal, now: () => (options.clock ?? { now: () => T0 }).now() });
     world.manual = manual.exact;
     options = { approvalMode: 'manual', approve: manual.approve, ...options };
   }
