@@ -41,7 +41,7 @@ const WITHHELD_ANSWER_MEMBERS = ['error', 'message', 'cause'];
 const isSuspendedMode = (mode) => sameNames(mode, ['answerClass', 'cause']) && mode.answerClass === SELLER_ANSWER_CLASS.SUSPENDED && mode.cause === EXPLICIT_RESUME_REQUIRED;
 
 const commandRefused = () => new OperationError('seller_command_answer_invalid', 'the seller command answer does not match the saved command');
-const sameNames = (value, names) => isRecord(value) && Object.keys(value).sort().join() === [...names].sort().join();
+const sameNames = (value, names) => isRecord(value) && Object.keys(value).length === names.length && names.every((name) => Object.hasOwn(value, name));
 const same = (a, b) => canonicalize(a) === canonicalize(b);
 // The hash a command's `bodyHash` names: the canonical JSON of the whole command without its top-level `bodyHash`.
 const outerHash = (body) => sha256Hex(canonicalize(Object.fromEntries(Object.entries(body).filter(([name]) => name !== 'bodyHash'))));

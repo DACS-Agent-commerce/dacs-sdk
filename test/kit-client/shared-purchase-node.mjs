@@ -42,6 +42,24 @@ const REPORT_TEXT = 'A report bought through the completed buyer world.';
 const SAMPLE_JOB = '0'.repeat(26), SAMPLE_SETTLEMENT = `demos:${'0'.repeat(64)}`;
 const reply = (value, status = 200) => new Response(JSON.stringify(value), { status, headers: { 'content-type': 'application/json' } });
 const addressOf = (value) => String(value).replace(/^did:demos:agent:/, '0x').toLowerCase();
+const STATE_MEMBERS = 'applied,hashes,nonces';
+
+// Each signer's last applied nonce, as `[address, nonce]` entries sorted by the canonical (lower-case) address.
+function laneEntries(applied) {
+  const lanes = new Map();
+  for (const tx of applied) lanes.set(addressOf(tx.content.from), Math.max(lanes.get(addressOf(tx.content.from)) ?? 0, tx.content.nonce));
+  return [...lanes].sort(([a], [b]) => (a < b ? -1 : 1));
+}
+
+// The applied transactions of a state `exportState()` wrote, after checking its ordered hashes and nonce lanes are those transactions'.
+function appliedOf(state) {
+  const applied = state?.applied;
+  const valid = state !== null && typeof state === 'object' && Object.keys(state).sort().join() === STATE_MEMBERS && Array.isArray(applied)
+    && applied.every((tx) => typeof tx?.hash === 'string' && Number.isSafeInteger(tx.content?.nonce) && typeof tx.content.from === 'string')
+    && canonicalize(state.hashes) === canonicalize(applied.map((tx) => tx.hash)) && canonicalize(state.nonces) === canonicalize(laneEntries(applied));
+  if (!valid) throw new TypeError('initialState is not a state exportState wrote');
+  return applied;
+}
 
 /** The seller's Agreement reader over the buyer CREATEs applied on `node`: present only for the writer's own verified CREATE. */
 export function agreementAnchorOver(node) {
@@ -84,26 +102,32 @@ function publicationsOf(authority) {
  * `fetch`, `applied`, `mode`, `calls`, `broadcasts`, `reads` and `reply` (the one test hook); `endpoint`; `sellerAuthority`;
  * `buyerJobs` (job id to buyer address, which the seller's job access reads); `buyerEnrollment` (the host's enrollment source);
  * the read-only slots `sellerPort`, `sellerProducer`, `sellerEndpointProof` and `sellerRoute` of the latest start;
- * `startSellerHost(t, changes?)`; `serve({ key, cert })`; `snapshot()`; `holdInclusion(hash)` and `releaseInclusion(hash)`, which
- * make the status and by-hash reads of `hash` answer as for a transaction never applied and lift that; `close()`, which revokes
- * everything the node gave out.
- * Throws a TypeError for any other `sellerAuthority`.
+ * `startSellerHost(t, changes?)`; `serve({ key, cert })`; `snapshot()`; `nextNonce(address)`, the nonce that signer's next write
+ * must carry; `holdInclusion(hash)` and `releaseInclusion(hash)`, which
+ * make the status and by-hash reads of `hash` answer as for a transaction never applied and lift that; `exportState()`, the ledger
+ * as `{ nonces, applied, hashes }` (each signer's last nonce by canonical address, the applied signed transactions and their hashes
+ * in order); `close()`, which revokes everything the node gave out. `initialState`, a state `exportState()` returned, is applied
+ * first.
+ * Throws a TypeError for any other `sellerAuthority`, or an `initialState` whose hashes or nonces are not its transactions'.
  */
-export function sharedPurchaseNode({ clock = { now: () => NOW }, sellerAuthority = DEFAULT_SELLER_AUTHORITY } = {}) {
+export function sharedPurchaseNode({ clock = { now: () => NOW }, sellerAuthority = DEFAULT_SELLER_AUTHORITY, initialState } = {}) {
   if (!(typeof sellerAuthority === 'string' && TEST_RUN_LABEL.test(sellerAuthority)) && sellerAuthority !== APPROVED_TP1_SELLER_LABEL) {
     throw new TypeError('sellerAuthority must be a TEST-RUN- label or the approved TP-1 label');
   }
+  const loaded = initialState === undefined ? [] : appliedOf(initialState);
   const node = replayNode();
+  for (const tx of loaded) node.applied.set(tx.hash, structuredClone(tx));
   const buyerJobs = new Map(), buyerEnrollment = enrollment([]), ports = [], heldInclusions = new Set();
   let testReply = null, closed = false, closing = null, port = null, producer = null, endpointProof = null, route = null;
   const nonceOf = (address) => Math.max(0, ...[...node.applied.values()].filter((tx) => addressOf(tx.content.from) === addressOf(address)).map((tx) => tx.content.nonce));
 
-  // A broadcast that does not carry its signer's next nonce is refused; only an accepted one advances that signer's lane.
+  // The nonce `address`'s next transaction must carry. A write that does not carry it is refused; only an accepted one advances the lane.
+  const nextNonce = (address) => nonceOf(address) + 1;
   const laneRefusal = (row) => {
     const call = row.body?.params[0];
     if (call?.extra !== 'broadcastTx') return undefined;
     const tx = call.data.response.data.transaction;
-    return tx.content.nonce === nonceOf(tx.content.from) + 1 ? undefined : reply({ result: 400, response: 'TEST-nonce-not-next' });
+    return tx.content.nonce === nextNonce(tx.content.from) ? undefined : reply({ result: 400, response: 'TEST-nonce-not-next' });
   };
   Object.defineProperty(node, 'reply', { enumerable: true, get: () => async (row) => (await testReply?.(row)) ?? laneRefusal(row), set: (value) => { testReply = value; } });
 
@@ -214,15 +238,21 @@ export function sharedPurchaseNode({ clock = { now: () => NOW }, sellerAuthority
   }
 
   /**
-   * The ledger now: `{ hashes, creates }`, the hashes of the applied transactions in order and, for each applied storage CREATE,
-   * `{ hash, from, nonce, artifactKind, logicalAddress }` read from the CREATE's own metadata.
+   * The ledger now: `{ hashes, creates, payments }`, the hashes of the applied transactions in order; for each applied storage CREATE,
+   * `{ hash, from, nonce, artifactKind, logicalAddress }` read from the CREATE's own metadata; and the hashes of the applied native
+   * transfers.
    */
   function snapshot() {
     const applied = [...node.applied.values()];
     const creates = applied.filter((tx) => tx.content.data?.[0] === 'storageProgram' && tx.content.data[1]?.operation === 'CREATE_STORAGE_PROGRAM')
       .map((tx) => ({ hash: tx.hash, from: tx.content.from, nonce: tx.content.nonce, artifactKind: tx.content.data[1].metadata?.artifactKind ?? null,
         logicalAddress: tx.content.data[1].metadata?.logicalAddress ?? null }));
-    return { hashes: applied.map((tx) => tx.hash), creates };
+    return { hashes: applied.map((tx) => tx.hash), creates, payments: applied.filter((tx) => tx.content.type === 'native').map((tx) => tx.hash) };
+  }
+
+  function exportState() {
+    const applied = [...node.applied.values()];
+    return { nonces: laneEntries(applied), applied: structuredClone(applied), hashes: applied.map((tx) => tx.hash) };
   }
 
   const close = () => closing ??= (async () => {
@@ -241,5 +271,6 @@ export function sharedPurchaseNode({ clock = { now: () => NOW }, sellerAuthority
   // A held hash reads as not yet included, whether it is applied before or after the hold; a release lifts it.
   const holdInclusion = (hash) => { heldInclusions.add(hash); };
   const releaseInclusion = (hash) => { heldInclusions.delete(hash); };
-  return Object.assign(node, { endpoint: ENDPOINT, sellerAuthority, buyerJobs, buyerEnrollment, startSellerHost, serve, snapshot, holdInclusion, releaseInclusion, close });
+  return Object.assign(node, { endpoint: ENDPOINT, sellerAuthority, buyerJobs, buyerEnrollment, startSellerHost, serve, snapshot, exportState, nextNonce, holdInclusion, releaseInclusion,
+    close });
 }

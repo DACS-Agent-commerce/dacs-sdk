@@ -26,6 +26,11 @@ function proposedDraft(payload) {
     throw new SellerTransportError('peer_proposal_invalid', 422, { cause });
   }
 }
+// True for the Base route's live-attempt refusal, seller_effect_pending (503).
+function isPendingRefusal({ status, text }) {
+  if (status !== 503) return false;
+  try { return JSON.parse(text)?.error === 'seller_effect_pending'; } catch { return false; }
+}
 // A row's handler: the Base route, run once.
 const runBase = ({ run }) => run();
 
@@ -41,8 +46,10 @@ const runBase = ({ run }) => run();
  * `commitment` and `payment` also have `afterEffect`, which adds the job's signed CREATEs to a 200 answer through
  * `publicSignedCreates`. The answer stays as the Base wrote it when there is no callback, the callback adds nothing, or the
  * decorated answer would make the command answer too large to send. A callback that throws refuses signed_create_unavailable (503).
- * The payment's `afterEffect` first asks `agent.retainedPaymentCreate(jobId)`: while the job keeps a Deliverable CREATE withheld
- * before any broadcast, it answers 503 `{ error: 'seller_stopped', message, cause: 'explicit_resume_required' }` instead.
+ * The payment's `afterEffect` asks `agent.paymentWithheldNeverInvoked(jobId)`: while the job keeps a Deliverable CREATE withheld
+ * before any broadcast, it asks `agent.retainedPaymentCreate(jobId)` and answers 503
+ * `{ error: 'seller_stopped', message, cause: 'explicit_resume_required' }` instead, except for the Base route's own refusal
+ * seller_effect_pending (503), which it leaves as it is.
  * With `commitOnSignature` true there is a sixth row, `commitmentSignature`, for the commitment signature route, with no
  * `afterEffect`. Its payload carries the buyer's signed CREATE only as `signedProjectionText`, which the row forwards as text so the
  * command's canonical bytes never reorder the CREATE's keys; its `rebuild` refuses bad_request (400) for a payload with a
@@ -71,8 +78,11 @@ export function createEffectCommandRows({ agent, publicSignedCreates, commitOnSi
   const row = (path, rebuild, extra = {}) => Object.freeze({ path, rebuild, handler: runBase, ...extra });
   const { proposals, commitments, commitmentSignature, payments, bundleRequest, bundleCountersignature } = DACS_SELLER_HTTP_PATHS;
   // A payment whose job keeps a Deliverable CREATE withheld before any broadcast answers the closed seller_stopped refusal with cause
-  // explicit_resume_required, whatever the Base route answered; only the buyer's explicit resume sends that CREATE.
+  // explicit_resume_required, whatever the Base route answered; only the buyer's explicit resume sends that CREATE. A payment sent while
+  // another attempt of the job is still running is refused seller_effect_pending by the Base route and keeps that answer: the CREATE is
+  // not withheld yet, or is being resumed, and a suspension saved now would be resumed against that running attempt.
   const paymentAnswer = async (hookCtx, outcome) => {
+    if (isPendingRefusal(outcome) || agent.paymentWithheldNeverInvoked?.(hookCtx.jobId) !== true) return pointAnswer(payments)(hookCtx, outcome);
     const resumeScope = await agent.retainedPaymentCreate(hookCtx.jobId);
     if (resumeScope === null) return pointAnswer(payments)(hookCtx, outcome);
     const { code, message, cause } = resumeRequired();

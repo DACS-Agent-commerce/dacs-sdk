@@ -115,7 +115,7 @@ test('the buyer\'s payment transfer is made once per session, also across a rest
   assert.equal(w.counts.buyerTransfers - before, 1, 'the payment made no transfer of its own');
 });
 
-test('a paid delegated payment delivers once, and its retry after a restart is withheld with no further effect', async (t) => {
+test('a paid delegated payment delivers once, and its retry after a restart gets the stored answer again with no further effect', async (t) => {
   const w = await paidDelegatedHostWorld(t);
   const s = await paidReady(w);
   const body = await w.payload(s, PAYMENTS);
@@ -131,7 +131,7 @@ test('a paid delegated payment delivers once, and its retry after a restart is w
   assert.deepEqual(after.creates, [1, 1]);
   await w.restart();
   const retried = await w.command(s, { route: PAYMENTS, requestId: 'TEST-payment', payload: body });
-  assert.deepEqual([retried.status, retried.json.error, retried.peerHeader, retried.derivedHeader], [503, 'operation_uncertain', null, null]);
+  assert.deepEqual([retried.status, retried.text, retried.derivedHeader, retried.peerHeader], [paid.status, paid.text, paid.derivedHeader, paid.peerHeader]);
   assert.deepEqual(paymentEffects(w, s), after);
 });
 
