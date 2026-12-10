@@ -40,7 +40,8 @@ async function bootstrapped(w, p) {
 
 /** The front change that replaces the seller's bootstrap answer with `replace(answer)` and signs the session answer proof again with the seller key. */
 const resignedSession = (w, replace) => async (answer) => {
-  const body = Buffer.from(JSON.stringify(replace(json(answer.body)))), { signature: _old, ...proof } = JSON.parse(answer.headers[SESSION_ANSWER_PROOF]);
+  const body = Buffer.from(JSON.stringify(replace(json(answer.body)))), proof = JSON.parse(answer.headers[SESSION_ANSWER_PROOF]);
+  delete proof.signature;
   const signed = { ...proof, bodyHash: sha256Hex(body) }, { sellerKey } = w.host.native;
   const signature = sellerKey.signBytes(Buffer.from(SESSION_ANSWER_DOMAIN + canonicalize(signed), 'utf8')).toString('base64url');
   return { ...answer, headers: { ...answer.headers, [SESSION_ANSWER_PROOF]: canonicalize({ ...signed, signature }) }, body };
