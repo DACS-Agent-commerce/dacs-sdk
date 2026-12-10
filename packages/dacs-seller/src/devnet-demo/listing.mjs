@@ -75,21 +75,23 @@ export async function authenticatedListingReceipt({anchor,logicalAddress,listing
  * publishing the same draft again, also after a restart, reuses the retained signature without calling `sign`. With `reader` (a
  * passive Listing reader) the readback goes through it against the write's reference and signed projection, and the publication
  * resolves with its `readback` (`{ reference, receipt, signedProjection }`); without it, through `anchor.read`.
- * `currentAuthorization` (optional) replaces the operator stop check before the signature and in both passes. Throws a TypeError
- * for a missing option or a runCreate the kit did not issue.
+ * `currentAuthorization` (optional) replaces the operator stop check before the signature and in both passes. `earlyCheck`
+ * (optional) replaces it at the checks made outside a pass's synchronous tail: at the start, around the signer call and before
+ * the CREATE. Throws a TypeError for a missing option or a runCreate the kit did not issue.
  */
-export function createDevnetDemoListingPublisher({anchor,sign,scanOwnListings,loadRailResolution,runCreate,reader=null,currentAuthorization:running=null}) {
+export function createDevnetDemoListingPublisher({anchor,sign,scanOwnListings,loadRailResolution,runCreate,reader=null,currentAuthorization:running=null,earlyCheck=null}) {
   const readMethod=reader===null?typeof anchor?.read:typeof reader.readPublishedListing;
   if(typeof sign!=='function' || typeof scanOwnListings!=='function' || typeof loadRailResolution!=='function' || readMethod!=='function' ||
       !['publish','verifyReceipt'].every(method=>typeof anchor?.[method]==='function')) throw new TypeError('listing publication requires signer, history, rail authority, a Listing reader and authenticated native anchor operations');
   if(running!==null && typeof running!=='function') throw new TypeError('currentAuthorization must be a function');
+  if(earlyCheck!==null && typeof earlyCheck!=='function') throw new TypeError('earlyCheck must be a function');
   if(!isSellerCreatePass(runCreate)) throw new TypeError('runCreate must be a pass that createSellerCreatePass or the wallet-session port issued');
   return async(draft)=>{
     assertKitOperationAdmitted('createDevnetDemoListingPublisher');
     // This one publication's check: the signature's pass and the CREATE's pass ask it last before the signature and each
     // transmission, so a stop requested meanwhile signs and sends nothing more. A Listing has no job; its pass class is job-create.
     const currentAuthorization=running ?? runningAuthorization();
-    const checkRunning=running ?? assertRunning;
+    const checkRunning=earlyCheck ?? running ?? assertRunning;
     checkRunning();
     const seller=draft.seller.identity.presentedBy;
     let signedListing=null, readback=null;

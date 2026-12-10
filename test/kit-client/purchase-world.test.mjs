@@ -15,9 +15,10 @@ import { captureServers } from '../../packages/dacs-seller/test/helpers/listener
 import { integrityRoleOf, readOnlyRoleOf } from '../../packages/dacs-seller/test/helpers/agent-signing.mjs';
 import { FIXTURE_ENDPOINT } from '../../packages/dacs-seller/test/helpers/wire-buyer.mjs';
 import { fixtureListing } from '../../packages/dacs-seller/test/fixtures/listings.mjs';
+import { createProtocolPurchases } from '../../packages/dacs-client/src/index.mjs';
 import { MAX_EVENT_FRAME_BYTES, NOW, assertSourcePins, beginCompletedPurchase, completedWorld, completedWorldBuyer, completedWorldFixture, disposeInReverse,
-  driveCompletedPurchase, openCompletedBuyerWorld, payCompletedPurchase, protocolStatus, reachSellerHost, readBuyerEvents, recordHostRequests, savedOperation,
-  sellerAuthorityOf, sellerCapabilities, signAsBuyer, submitCompletedAgreement, worldPaths } from './client-purchase.mjs';
+  driveCompletedPurchase, fetchThroughNode, openCompletedBuyerWorld, payCompletedPurchase, protocolStatus, reachSellerHost, readBuyerEvents, recordHostRequests,
+  savedOperation, sellerAuthorityOf, sellerCapabilities, signAsBuyer, submitCompletedAgreement, worldPaths, worldWireContext } from './client-purchase.mjs';
 import { APPROVED_TP1_SELLER_LABEL, sharedPurchaseNode } from './shared-purchase-node.mjs';
 
 const ALL_FOUR = ['wallet', 'host', 'journal', 'database'];
@@ -133,6 +134,20 @@ test('malformed world inputs are refused before anything is opened', async (t) =
   const valid = { ...paths, fixture, now: () => NOW, node };
   const endpointCases = ['https://seller.example.invalid/x', 'https://seller.example.invalid/', 'http://seller.example.invalid', 42]
     .map((sellerPublicEndpoint) => [{ fixture: { ...fixture, sellerPublicEndpoint } }, 'fixture.sellerPublicEndpoint must be a public origin']);
+  let proofs = 0;
+  const route = node.sellerRoute, routeWith = (changes) => Object.freeze({ ...route, ...changes });
+  const access = { sellerEndpointProof: (input) => { proofs++; return node.sellerEndpointProof(input); }, sellerRoute: route };
+  const noNode = (sellerAccess) => ({ node: undefined, buyerRpcEndpoint: 'https://127.0.0.1:1/', sellerAuthority: node.sellerAuthority, sellerAccess });
+  const accessCases = [
+    [{ sellerAccess: access }, 'sellerAccess is for a world without node'],
+    ...[null, 'access', [], { sellerEndpointProof: access.sellerEndpointProof }, { ...access, extra: true }]
+      .map((sellerAccess) => [noNode(sellerAccess), 'sellerAccess must have sellerEndpointProof and sellerRoute']),
+    [noNode({ ...access, sellerEndpointProof: 'proof' }), 'sellerAccess.sellerEndpointProof must be a function'],
+    ...[null, route.url, { ...route }, routeWith({ url: 'TEST not a url' }), routeWith({ url: route.url.replace('http:', 'https:') }), routeWith({ url: 'http://localhost:1/' }),
+      routeWith({ url: 'http://127.0.0.1/' }), routeWith({ url: route.url.replace('http://', 'http://user:pw@') }), routeWith({ extra: true })]
+      .map((sellerRoute) => [noNode({ ...access, sellerRoute }), 'sellerAccess.sellerRoute must be a loopback route']),
+    [noNode({ ...access, sellerRoute: routeWith({ publicOrigin: 'https://other.example.invalid' }) }), 'sellerAccess.sellerRoute.publicOrigin must match fixture.sellerPublicEndpoint'],
+  ];
   const cases = [
     [{ dbPath: 'purchases.sqlite' }, 'dbPath must be an absolute path'],
     [{ journalPath: missing }, 'journalPath has no parent directory'],
@@ -152,6 +167,7 @@ test('malformed world inputs are refused before anything is opened', async (t) =
     [{ sellerAuthority: 'TEST-RUN-another-seller' }, 'sellerAuthority differs from node.sellerAuthority'],
     [{ sellerAuthority: APPROVED_TP1_SELLER_LABEL }, 'sellerAuthority differs from node.sellerAuthority'],
     [{ sellerAuthority: OTHER_TP1_LABEL }, 'sellerAuthority names another TP-1 binding'],
+    ...accessCases,
   ];
   for (const [changes, message] of cases) {
     const onClose = [], calls = node.calls.length;
@@ -160,6 +176,7 @@ test('malformed world inputs are refused before anything is opened', async (t) =
     assert.ok(![paths.dbPath, paths.journalPath, paths.buyerEventsPath].some((path) => existsSync(path)), `${message}: no file was created`);
     assert.equal(node.calls.length, calls, `${message}: the node got no request`);
   }
+  assert.equal(proofs, 0, 'no endpoint proof was made by a refused open');
 });
 
 test('the event file holds one guard frame per issued guard with rising seq and a torn final frame is ignored', async (t) => {
@@ -308,7 +325,16 @@ test('a seller request for the public address reaches the started host with the 
   assert.deepEqual(seen, [{ method: 'POST', path: '/TEST-no-route', host: authority }]);
   assert.equal((await reach(`${fixture.sellerPublicEndpoint}/TEST-no-route?x=1`, init)).status, 404);
   assert.deepEqual(seen.at(-1), { method: 'POST', path: '/TEST-no-route', host: authority });
+  const access = { sellerEndpointProof: node.sellerEndpointProof, sellerRoute: node.sellerRoute };
+  const viaAccess = reachSellerHost({ sellerAccess: access, fixture });
+  assert.equal((await viaAccess(`${fixture.sellerPublicEndpoint}/TEST-access-route`, init)).status, 404);
+  assert.deepEqual(seen.at(-1), { method: 'POST', path: '/TEST-access-route', host: authority }, 'the access route reaches the same host with the Listing\'s Host');
+  const otherOrigin = { ...access, sellerRoute: Object.freeze({ ...access.sellerRoute, publicOrigin: 'https://other.example.invalid' }) };
   const refusals = [
+    [() => viaAccess('https://other.example.invalid/TEST-no-route', init), 'seller request is not for the seller public endpoint'],
+    [() => viaAccess(`${fixture.sellerPublicEndpoint}/TEST-no-route`, { ...init, headers: { host: '127.0.0.1' } }), 'seller request must not set Host'],
+    [() => reachSellerHost({ sellerAccess: otherOrigin, fixture })(`${fixture.sellerPublicEndpoint}/TEST-no-route`, init), 'the seller host serves another public origin'],
+    [() => reachSellerHost({ sellerAccess: { ...access, sellerRoute: null }, fixture })(`${fixture.sellerPublicEndpoint}/TEST-no-route`, init), 'the buyer world has no seller host'],
     [() => reach('https://other.example.invalid/TEST-no-route', init), 'seller request is not for the seller public endpoint'],
     [() => reach(`http://${authority}/TEST-no-route`, init), 'seller request is not for the seller public endpoint'],
     [() => reach(`https://user:pw@${authority}/TEST-no-route`, init), 'seller request is not for the seller public endpoint'],
@@ -502,4 +528,57 @@ test('a malformed endpoint, request timeout or chain reader is refused after the
     const world = await openCompletedBuyerWorld({ ...worldPaths(t), fixture, now: () => NOW, node, sellerRequestTimeoutMs });
     await world.close();
   }
+  fetchThroughNode(t, node);
+  const paths = worldPaths(t), onClose = [], failure = new Error('TEST endpoint proof refused'), proofs = [];
+  const sellerAccess = { sellerEndpointProof: async (input) => { proofs.push(input); throw failure; }, sellerRoute: node.sellerRoute };
+  await assert.rejects(openCompletedBuyerWorld({ ...paths, fixture, now: () => NOW, buyerRpcEndpoint: node.endpoint, sellerAuthority: node.sellerAuthority, sellerAccess, onClose }),
+    (error) => error === failure);
+  assert.equal(proofs.length, 1, 'the world without node asked its own proof once');
+  assert.deepEqual(onClose, ALL_FOUR, 'a rejected proof closes what was opened, last to first');
+  assert.deepEqual(openFiles(paths.dbPath, paths.journalPath), []);
+  assert.deepEqual(sidecars(paths.dbPath, paths.journalPath), []);
+});
+
+test('the wire oracle uses the completed world\'s admission and live clock', async (t) => {
+  const { node, fixture } = await startedFixture(t);
+  const closedWorld = { name: 'TypeError', message: 'the world is closed' };
+  let time = NOW;
+  const now = () => time, forwarded = [], built = [];
+  const protocolFor = (options) => { forwarded.push(options); built.push(createProtocolPurchases(options)); return built.at(-1); };
+  const world = await openCompletedBuyerWorld({ ...worldPaths(t), fixture, now, node, protocolFor });
+  t.after(() => world.close());
+  const context = worldWireContext(world);
+  assert.equal(forwarded.length, 1, 'the protocol was built once, through the given factory');
+  assert.equal(world.protocol, built[0], 'the world serves the protocol the real public factory built');
+  assert.equal(context.admission, forwarded[0].admission, 'the same admission object the factory got');
+  assert.equal(context.now, forwarded[0].now, 'the same clock function the factory got');
+  assert.equal(context.now, now, 'the clock is the one the world was given');
+  assert.equal(context.admission.binding, sellerAuthorityOf(world).binding);
+  assert.equal(worldWireContext(world), context, 'each call returns the same wrapper');
+  assert.ok(Object.isFrozen(context), 'the wrapper is frozen');
+  assert.deepEqual(Object.keys(context).sort(), ['admission', 'now']);
+  time = NOW + 60_000;
+  assert.equal(context.now(), NOW + 60_000, 'the clock is read live, not cached at open');
+
+  const other = await openCompletedBuyerWorld({ ...worldPaths(t), fixture, now: () => NOW, node });
+  const otherContext = worldWireContext(other);
+  assert.notEqual(otherContext, context);
+  assert.notEqual(otherContext.admission, context.admission, 'each world has its own admission');
+  assert.notEqual(otherContext.now, context.now, 'and its own clock');
+  for (const value of [undefined, null, {}, world.service, context]) assert.throws(() => worldWireContext(value), closedWorld);
+  await other.close();
+  assert.throws(() => worldWireContext(other), closedWorld, 'a closed world gives no context');
+  assert.equal(worldWireContext(world), context, 'closing one world leaves the other');
+
+  const malformedPaths = worldPaths(t), malformedClosed = [], calls = node.calls.length;
+  await assert.rejects(openCompletedBuyerWorld({ ...malformedPaths, fixture, now, node, protocolFor: 'factory', onClose: malformedClosed }),
+    { name: 'TypeError', message: 'protocolFor must be a function' });
+  assert.deepEqual(malformedClosed, [], 'a malformed factory opens nothing');
+  assert.equal(existsSync(malformedPaths.dbPath), false);
+  assert.equal(node.calls.length, calls, 'and makes no node request');
+
+  const throwingPaths = worldPaths(t), throwingClosed = [], failure = new Error('TEST protocol factory failed');
+  await assert.rejects(openCompletedBuyerWorld({ ...throwingPaths, fixture, now, node, onClose: throwingClosed, protocolFor: () => { throw failure; } }), (error) => error === failure);
+  assert.deepEqual(throwingClosed, ALL_FOUR, 'a throwing factory closes what was opened, last to first');
+  assert.deepEqual(openFiles(throwingPaths.dbPath, throwingPaths.journalPath), []);
 });

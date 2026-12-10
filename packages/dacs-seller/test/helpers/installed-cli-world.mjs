@@ -59,9 +59,12 @@ export function sellerChildMode(env = process.env) {
   return succeeds('sudo', ['-n', 'true']) && existsSync('/run/systemd/system') && succeeds('id', ['-u', SELLER_ACCOUNT]) ? 'seller-user' : 'same-user';
 }
 
-// Runs `argv` with exactly `env` and `input` on stdin; resolves `{ pid, status, signal, stdout, stderr }`. Rejects when the child
-// cannot start or writes more than MAX_CHILD_OUTPUT_BYTES; a child still running at CHILD_TIMEOUT_MS is killed.
-function runChild(argv, { env, input = '', cwd }) {
+/**
+ * Runs `argv` with exactly `env` and `input` on stdin, without blocking this process's event loop, so a fixture node served from
+ * this process can answer the child. Resolves `{ pid, status, signal, stdout, stderr }`. Rejects when the child cannot start or
+ * writes more than MAX_CHILD_OUTPUT_BYTES; a child still running at CHILD_TIMEOUT_MS is killed.
+ */
+export function runChild(argv, { env, input = '', cwd }) {
   return new Promise((resolve, reject) => {
     const child = spawn(argv[0], argv.slice(1), { env, cwd, stdio: ['pipe', 'pipe', 'pipe'], timeout: CHILD_TIMEOUT_MS, killSignal: 'SIGKILL' });
     const output = { stdout: [], stderr: [] };
@@ -90,10 +93,15 @@ export function runInstalledBin({ app, work, loader, args }) {
   return runChild([process.execPath, installedBin(app), ...args], { env: childEnvironment(work, loader), cwd: work });
 }
 
-// The child entry the seller account runs: a copy in a 0755 directory under RUNNER_TEMP, made unless `dryRun`.
-function stagedChildPath(dryRun) {
+/** The 0755 directory under RUNNER_TEMP that holds the staged seller-user child; the caller removes it. Throws `TEST-seller-child:runner-temp` without RUNNER_TEMP. */
+export function stagedChildDirectory() {
   if (!process.env.RUNNER_TEMP) throw new Error('TEST-seller-child:runner-temp');
-  const directory = join(process.env.RUNNER_TEMP, 'dacs-seller-user-child'), path = join(directory, 'seller-user-child.mjs');
+  return join(process.env.RUNNER_TEMP, 'dacs-seller-user-child');
+}
+
+// The child entry the seller account runs: a copy in `stagedChildDirectory()`, made unless `dryRun`.
+function stagedChildPath(dryRun) {
+  const directory = stagedChildDirectory(), path = join(directory, 'seller-user-child.mjs');
   if (!dryRun) {
     mkdirSync(directory, { recursive: true, mode: 0o755 });
     chmodSync(directory, 0o755);
