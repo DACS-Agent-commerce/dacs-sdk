@@ -266,6 +266,7 @@ export const WEIGHTS = {
     "seller-delegated-keys.test.mjs": 1.9,
     "seller-delegated-paid-world.test.mjs": 45.4,
     "seller-delegated-paid.test.mjs": 169,
+    "seller-delegated-pointer.test.mjs": 46,
     "seller-delegated-replay.test.mjs": 20,
     "seller-deliverable-pointer.test.mjs": 15.2,
     "seller-delivery-resume.test.mjs": 616.2,
