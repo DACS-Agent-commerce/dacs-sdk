@@ -420,6 +420,9 @@ test('the command mount rejects invalid resume headers before dispatch', async (
     ['an upper-case hash', scopeText({ ...scope, hash: scope.hash.toUpperCase() })], ['a short hash', scopeText({ ...scope, hash: scope.hash.slice(1) })],
     ['an empty operation', scopeText({ ...scope, operationId: '' })], ['an empty lane', scopeText({ ...scope, lane: '' })],
     ['a number lane', encoded(canonicalize({ ...scope, lane: 7 }))], ['invalid UTF-8', invalidUtf8.toString('base64url')], ['empty', ''],
+    // A JSON escape of a lone surrogate is valid UTF-8 text that no canonical form can carry.
+    ['a lone surrogate lane', encoded(`{"hash":"${scope.hash}","lane":"\\ud800","operationId":"${scope.operationId}"}`)],
+    ['a lone surrogate operation', encoded(`{"hash":"${scope.hash}","lane":"L","operationId":"\\udc00"}`)],
   ]) await refusedBeforeCommand(header(value), BAD, label);
   await refusedBeforeCommand(header([scopeText(scope), scopeText(scope)]), [400, 'duplicate_header'], 'repeated');
   await refusedBeforeCommand({ [DACS_SELLER_RESUME_HEADER]: 'AAAA' }, [409, 'explicit_resume_mismatch'], 'a signed resume proof on the commands path');
@@ -453,7 +456,7 @@ test('matching suspended payment resumes once while conflicting scopes make no e
     assert.deepEqual([w.wallet.record.sign, w.wallet.record.broadcast, w.counts.baseCalls.submitDelegatedPayment], [before.sign, before.broadcast, before.submitDelegatedPayment],
       'the live attempt refused it before the agent ran');
     assert.deepEqual(w.rows().filter((row) => row.state === 'suspended'), [], 'nothing is suspended while the first payment runs');
-    assert.deepEqual([rowOf(w, `TEST-payment-early-${s.jobId}`).state, rowOf(w, `TEST-payment-early-${s.jobId}`).scope], ['completed', null], 'the refusal is a plain answer');
+    assert.deepEqual([rowOf(w, `TEST-payment-early-${s.jobId}`).state, rowOf(w, `TEST-payment-early-${s.jobId}`).scope], ['pending', null], 'the refusal suspends nothing and settles nothing');
     assert.deepEqual(wireAttempts(w, s.jobId), [null], 'the first attempt is still open');
   } finally { early.release(); }
   const suspended = await first;
@@ -486,7 +489,7 @@ test('matching suspended payment resumes once while conflicting scopes make no e
     // An unscoped command meanwhile meets the running resume's attempt while the CREATE still reads as withheld: a plain refusal.
     const meanwhile = await payWith(w, s, null, `TEST-payment-during-${s.jobId}`, body);
     assert.deepEqual([meanwhile.status, refusalOf(meanwhile)], [503, 'seller_effect_pending'], meanwhile.text);
-    assert.deepEqual([rowOf(w, `TEST-payment-during-${s.jobId}`).state, rowOf(w, requestId).state], ['completed', 'resuming'], 'no suspension was saved, and the held row stays held');
+    assert.deepEqual([rowOf(w, `TEST-payment-during-${s.jobId}`).state, rowOf(w, requestId).state], ['pending', 'resuming'], 'no suspension was saved, and the held row stays held');
   } finally { during.release(); }
   const [resumed, twin] = await pair;
   assert.equal(resumed.status, 200, resumed.text);
@@ -498,8 +501,8 @@ test('matching suspended payment resumes once while conflicting scopes make no e
   assert.ok(reached.length > 0);
   assert.deepEqual(reached, reached.map(() => ({ admission: { mode: 'delegated', jobId: s.jobId }, delegated: { jobId: s.jobId, explicitResumeScope: scope } })));
   assert.deepEqual([w.counts.baseCalls.submitDelegatedPayment, w.counts.baseCalls.submitPayment], [conflicts.submitDelegatedPayment, 0], 'the resume reconciled; no payment entry was called');
-  assert.deepEqual([rowOf(w, requestId).state, rowOf(w, `TEST-payment-early-${s.jobId}`).state, rowOf(w, resumeId).state], ['resumed', 'completed', 'completed'],
-    'the suspended row of the CREATE is resumed; the refused early command stays a plain answer');
+  assert.deepEqual([rowOf(w, requestId).state, rowOf(w, `TEST-payment-early-${s.jobId}`).state, rowOf(w, resumeId).state], ['resumed', 'pending', 'completed'],
+    'the suspended row of the CREATE is resumed; the refused early command stays pending, as every 5xx answer does');
   // A later unscoped command reads the sent CREATE back; it sends nothing.
   const later = await payWith(w, s, null, `TEST-payment-later-${s.jobId}`, body);
   assert.notEqual(causeOf(later), 'explicit_resume_required', later.text);
@@ -594,7 +597,7 @@ test('a crashed payment resume stays bound to its retained CREATE and authority'
   assert.equal(await w.scopeOf(s.jobId), null, 'no longer resumable');
   const before = effects(w);
   const replayed = await payWith(w, s, scope, resumeId, body);
-  assert.deepEqual([replayed.status, refusalOf(replayed)], [503, 'operation_uncertain'], 'the same resume again: a completed payment answer is not given twice');
+  assert.deepEqual([replayed.status, refusalOf(replayed)], [503, 'seller_source_unavailable'], 'the same resume again: its stored 200 is read again from the payment sources, which cannot confirm it yet');
   const second = await payWith(w, s, scope, `TEST-resume-second-${s.jobId}`, body);
   assert.deepEqual([second.status, refusalOf(second)], [403, 'session_scope_refused'], `a second resume ID: ${second.text}`);
   assert.deepEqual([effects(w).sign, effects(w).broadcast, effects(w).submitDelegatedPayment], [before.sign, before.broadcast, before.submitDelegatedPayment]);
