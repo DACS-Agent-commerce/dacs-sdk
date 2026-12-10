@@ -120,11 +120,23 @@ export async function delegatedBuyerWorld(t, { resolvers = 'both', operatorConte
   const transport = createSourceDemoSellerTransport({ authority: 'TEST-delegated-buyer', ...optional, sessionPolicyFor: () => ({ expiresAt: now() + SESSION_LIFETIME_MS }),
     endpointProofFor: () => { proofCalls++; throw new OperationError('endpoint_proof_unavailable', 'TEST a delegated purchase never reads the endpoint proof'); }, effectBoundary: requestBoundary(t, admission).boundary });
   const source = passiveNativeWorld();
-  const chain = { network: 'testnet', pinnedIdentity: IDENTITY, networkIdentity: async () => ({ identity: IDENTITY, mode: 'public-chain-read' }),
+  // The buyer wallet's Agreement CREATE: a stand-in that reads each CREATE back at once under a made-up finalized receipt and verifies
+  // only a receipt it made. Nothing reaches the node, so the seller never reads the buyer's Agreement from it.
+  const anchored = new Map();
+  const anchorVisible = async ({ logicalAddress, artifact, writer, receiptContentHash }) => {
+    const at = now(), receipt = { receiptVersion: '1', substrate: 'demos', finalityProfile: 'demos-bft-final', logicalAddress, nativeAddress: 'TEST-agreement', contentHash: receiptContentHash,
+      transactionRef: { kind: 'demos', value: 'TEST agreement write' }, writer, nonce: '1', state: 'finalized', observationDisposition: 'established', observedAt: at,
+      blockRef: { id: 'TEST-block', height: '1', timestamp: at }, evidence: { kind: 'demos', value: 'TEST agreement finality' } };
+    if (!anchored.has(logicalAddress)) anchored.set(logicalAddress, receipt);
+    return { status: 'native-read-visible', artifact, receipt: anchored.get(logicalAddress) };
+  };
+  const agreementWallet = { anchor: anchorVisible, resume: anchorVisible,
+    verifyReceipt: async ({ receipt, logicalAddress }) => (JSON.stringify(anchored.get(logicalAddress)) === JSON.stringify(receipt) ? 'valid' : 'invalid') };
+  const chain ={ network: 'testnet', pinnedIdentity: IDENTITY, networkIdentity: async () => ({ identity: IDENTITY, mode: 'public-chain-read' }),
     getAddressBalance: async () => 10n ** 20n, getTransactionFees: async () => 1n, getAddressNonce: async () => 0 };
   const buyerAccess = { assertWallet() { if (closed) throw new OperationError('buyer_access_closed', 'TEST buyer access is closed'); } };
   const context = operatorContext ? { agreementContext: operatorContext } : { demDeliveryContext: createDemDeliveryContextRouteCaller({ authority: 'TEST-delegated-buyer-context' }) };
-  const dacsProtocol = { walletAgreement: { sourceCapability: source.source, network: 'testnet', rpcUrl: source.source.pins.endpoint, journal: source.journal, bridgeFor: () => ({}) },
+  const dacsProtocol = { walletAgreement: { sourceCapability: source.source, network: 'testnet', rpcUrl: source.source.pins.endpoint, journal: source.journal, bridgeFor: () => agreementWallet },
     sellerTransport: transport, sellerEndpoint: () => endpoint, ...context };
   const isStopped = () => stopped;
 
