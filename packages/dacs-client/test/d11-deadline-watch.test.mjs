@@ -178,6 +178,7 @@ test('public deadline guidance says verify_deal records the payment and then ans
   const result = deliveryDeadlineView(operation, { now: () => 1000, enabled: true });
   assert.match(result.message, /verify_deal records the payment transfer/);
   assert.match(result.message, /answers profile_not_admitted; get_purchase_status shows the saved result/);
-  assert.match(result.message, /Delivery checking remains held/);
+  assert.match(result.message, /Delivery checking is held while purchase actions are held\./);
+  assert.doesNotMatch(result.message, /remains held/);
   assert.doesNotMatch(result.message, /verify_deal checks the chain again|payment transfer only/);
 });
