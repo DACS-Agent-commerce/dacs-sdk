@@ -238,6 +238,8 @@ export function capabilityBuilders(t) {
     }],
     ['src/dacs/seller-delegated-commands.mjs#createDelegatedCommands', (w) => createDelegatedCommands({ delegatedCommands: { command: null, handlers: {} }, wire: w.context.wire,
       agent: {}, auth: {}, runBaseRoute: async () => null, assertAnswerable: () => () => {}, write: () => {}, refuseUnsigned: async () => {} })],
+    ['src/dacs/seller-delegated-command.mjs#createDelegatedCommand', (w) => createDelegatedCommand({ handle: {}, hostLease: {}, sessions: {}, sessionStore: {}, capabilities: {},
+      listing: w.context.listing, now: () => 0, endpointProof: { current: never('current'), signEnvelope: never('signEnvelope') }, rows: {} })],
     ['src/dacs/seller-endpoint-proof.mjs#createSellerEndpointProof', (w) => {
       const custody = delegatedCustody();
       return createSellerEndpointProof({ wire: w.context.wire, listing: w.context.listing, publicEndpoint: w.context.listing.seller.publicEndpoint,

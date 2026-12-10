@@ -36,7 +36,7 @@
     "src/dacs/protocol-purchases.mjs", "src/dacs/purchase-admission-state.mjs", "src/dacs/purchase-completion.mjs", "src/dacs/purchase-protocol.mjs", "src/dacs/read-only-address.mjs",
     "src/dacs/retained-native-lane-proof.mjs",
     "src/dacs/seller-http.mjs", "src/dacs/seller-https-connector.mjs", "src/dacs/seller-response-class.mjs",
-    "src/dacs/seller-session-keys.mjs", "src/dacs/seller-session-lifecycle.mjs", "src/dacs/session-answer-proof.mjs", "src/dacs/session-delegation-revision.mjs",
+    "src/dacs/seller-session-keys.mjs", "src/dacs/seller-session-lifecycle.mjs", "src/dacs/seller-session-records.mjs", "src/dacs/session-answer-proof.mjs", "src/dacs/session-delegation-revision.mjs",
     "src/dacs/seller-sr2-agreement-consumer.mjs", "src/dacs/seller-wire-authentication.mjs",
     "src/dacs/source-demo-seller-transport.mjs", "src/dacs/sr2-receipts.mjs", "src/dacs/tp1-authority-label.mjs", "src/dacs/tp1-authority-token.mjs", "src/dacs/transaction-signature-domain.mjs", "src/dacs/verification.mjs",
     "src/dacs/wallet-transactions.mjs", "src/devnet-demo/commitment-consumer.mjs",
