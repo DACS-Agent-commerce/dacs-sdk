@@ -379,7 +379,7 @@ export const RETURNED_CLASSIFICATION = Object.freeze({
   // Each context handler runs its Base context route once through the mount's runner, which reaches that route's guarded entries;
   // the other members read the stores and the agent, or bind the Agreement through the capability store, and sign nothing.
   'src/dacs/seller-delegated-context.mjs#createContextCommandRows': { role: [], effect: { 'contextChallenge.handler': ['issue'], 'context.handler': PROVIDER_CALLS },
-    pure: ['commitment.precheck', 'context.rebuild', 'context.shape', 'contextChallenge.afterEffect', 'contextChallenge.rebuild', 'contextChallenge.shape',
+    pure: ['commitment.precheck', 'commitmentSignature.precheck', 'context.rebuild', 'context.shape', 'contextChallenge.afterEffect', 'contextChallenge.rebuild', 'contextChallenge.shape',
       'payment.precheck', 'proposal.afterEffect', 'proposal.precheck'] },
   // Each effect handler runs its Base effect route once through the mount's runner, which reaches the guarded entries a direct
   // request of that route reaches; the rebuilds read the agent and the signed CREATE additions read the seller's own anchor.
