@@ -12,7 +12,8 @@ import { world as walletWorld } from '../../packages/dacs-client/test/helpers/tp
 import { FIRST_CLAIM_STOP_CODE, beginCompletedPurchase, completedWorld, crashCut, driveCompletedPurchase, payCompletedPurchase, protocolStatus, readBuyerEvents,
   resumeCompletedPurchase, savedOperation, sellerAuthorityOf, sellerRequestsOf, sellerRoutesOf, submitCompletedAgreement } from './client-purchase.mjs';
 
-const CRASH_TIMEOUT_MS = 60_000;
+// A crash test drives the delegated session start, the cut and a restart, and a recovered payment's seller delivery follows it.
+const CRASH_TIMEOUT_MS = 120_000;
 const CUTS = Object.freeze({
   beforeApprover: { hold: { method: 'getNetworkInfo', phase: 'request' } },
   beforeConfirm: { hold: { method: 'confirmTx', phase: 'request' } },
@@ -74,9 +75,11 @@ async function restart(run) {
   return world;
 }
 
-// What every restart keeps: no native send after the cut, no question to the reopened world's approver and one guard and one attempt.
+// What every restart keeps: nothing the buyer signed reaches the node after the cut, no question to the reopened world's approver
+// and one guard and one attempt. The seller's own CREATEs for a payment the restart recovered may follow.
 function assertNothingSentAgain(run, world) {
-  assert.equal(run.node.broadcasts.length, run.broadcastsAtCut, 'nothing reached the node after the cut');
+  const buyer = world.wallet.getPublicAccount().address;
+  assert.deepEqual(run.node.broadcasts.slice(run.broadcastsAtCut).filter((tx) => tx.content.from === buyer), [], 'nothing the buyer signed reached the node after the cut');
   assert.deepEqual(world.approver.seen, [], 'the reopened wallet was never asked');
   const frames = kinds(run.paths.buyerEventsPath);
   assert.equal(frames.filter((kind) => kind === 'guard-issue').length, 1, 'one guard');

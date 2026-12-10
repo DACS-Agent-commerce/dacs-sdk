@@ -2,7 +2,7 @@
 // Agreement reader over the shared node's applied CREATE, a context retry through the host, and what closing the node revokes.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { contentHash, finalityCommitmentAddress, fixedPriceAgreementLogicalAddress, identityBundleHash } from '@kynesyslabs/dacs';
+import { canonicalize, contentHash, finalityCommitmentAddress, fixedPriceAgreementLogicalAddress, identityBundleHash, sha256Hex } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_HEADER, DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
 import { createDemDeliveryContext, demDeliveryContextHost } from '../../packages/dacs-seller/src/dacs/dem-delivery-context-consumer.mjs';
 import { KIT_TP1_VET_MODE } from '../../packages/dacs-seller/src/host.mjs';
@@ -10,13 +10,18 @@ import { JOB, NOW, buyer as walletA, testWallet } from '../../packages/dacs-sell
 import { captureServers } from '../../packages/dacs-seller/test/helpers/listener-host.mjs';
 import { mnemonicSigner } from '../../packages/dacs-seller/test/helpers/seller-wallet-session-world.mjs';
 import { fixtureIdentityBundle, fixtureListing } from '../../packages/dacs-seller/test/fixtures/listings.mjs';
-import { beginCompletedPurchase, completedWorld, driveCompletedPurchase, reachSellerHost, recordHostRequests, savedOperation, sellerRequestsOf, submitCompletedAgreement } from './client-purchase.mjs';
+import { beginCompletedPurchase, completedWorld, driveCompletedPurchase, reachSellerHost, recordHostRequests, savedOperation, sellerRequestsOf, sellerRoutesOf,
+  submitCompletedAgreement } from './client-purchase.mjs';
 import { HELD_CONTEXT, sellerContextProducer } from './seller-context-producer.mjs';
 import { agreementAnchorOver } from './shared-purchase-node.mjs';
 
 const walletB = testWallet(13);
-const posts = (world, name) => sellerRequestsOf(world).filter((entry) => entry.path === DACS_SELLER_HTTP_PATHS[name]);
-const hostPosts = (seen, name) => seen.filter((entry) => entry.method === 'POST' && entry.path === DACS_SELLER_HTTP_PATHS[name]);
+// The requests on the route `name`, a delegated command counted by the route its body carries.
+const onRoute = (entries, name) => { const routes = sellerRoutesOf(entries); return entries.filter((_entry, index) => routes[index] === DACS_SELLER_HTTP_PATHS[name]); };
+const posts = (world, name) => onRoute(sellerRequestsOf(world), name);
+const hostPosts = (seen, name) => onRoute(seen, name).filter((entry) => entry.method === 'POST');
+// The seller's answer inside a command's answer body.
+const answerOf = (entry) => JSON.parse(entry.text).result.answer;
 const paymentQuestions = (world) => world.approver.contents.filter((content) => content?.action === 'native DEM transfer');
 const nativeTransfers = (node) => node.broadcasts.filter((tx) => tx.content.type === 'native');
 const hostOptions = () => ({ writable: () => true, signal: new AbortController().signal });
@@ -30,8 +35,9 @@ test('the seller host admits the completed world\'s buyer through its own test p
     assert.equal(proposal.status, 200);
     assert.ok(commitment, 'then the commitment request');
     assert.equal(posts(world, 'context')[0].status, 200);
-    const arrived = seen.filter((entry) => [DACS_SELLER_HTTP_PATHS.proposals, DACS_SELLER_HTTP_PATHS.commitments].includes(entry.path));
-    assert.deepEqual(arrived.slice(0, 2).map((entry) => entry.path), [DACS_SELLER_HTTP_PATHS.proposals, DACS_SELLER_HTTP_PATHS.commitments], 'the host saw the proposal, then the commitment');
+    const routes = sellerRoutesOf(seen), named = [DACS_SELLER_HTTP_PATHS.proposals, DACS_SELLER_HTTP_PATHS.commitments];
+    const arrived = seen.filter((_entry, index) => named.includes(routes[index]));
+    assert.deepEqual(routes.filter((route) => named.includes(route)).slice(0, 2), named, 'the host saw the proposal, then the commitment');
     assert.ok(arrived.every((entry) => entry.host === new URL(fixture.sellerPublicEndpoint).host));
   });
   await t.test('the producer removed', async (run) => {
@@ -43,7 +49,7 @@ test('the seller host admits the completed world\'s buyer through its own test p
     await assert.rejects(driveCompletedPurchase(world));
     assert.equal(posts(world, 'context')[0].status, 200, 'the buyer\'s own context step still passes');
     const proposal = posts(world, 'proposals').at(-1);
-    assert.deepEqual({ disposition: JSON.parse(proposal.text).disposition, reason: JSON.parse(proposal.text).reason }, HELD_CONTEXT, 'the proposal is held for want of a seller context');
+    assert.deepEqual({ disposition: answerOf(proposal).disposition, reason: answerOf(proposal).reason }, HELD_CONTEXT, 'the proposal is held for want of a seller context');
     assert.deepEqual(posts(world, 'commitments'), []);
     assert.ok(hostPosts(seen, 'proposals').length >= 1);
     assert.deepEqual(hostPosts(seen, 'commitments'), []);
@@ -90,7 +96,7 @@ test('the seller commitment passes the Agreement read for the completed world\'s
       await assert.rejects(submitCompletedAgreement(world, purchase).then(() => driveRest(world, purchase)));
       const commit = posts(world, 'commitments').at(-1);
       assert.equal(commit.status, 422);
-      assert.equal(JSON.parse(commit.text).error, 'agreement_not_anchored', 'refused at the Agreement read, after the job access passed');
+      assert.equal(answerOf(commit).error, 'agreement_not_anchored', 'refused at the Agreement read, after the job access passed');
       assert.equal(node.buyerJobs.get(purchase.jobId), world.wallet.getPublicAccount().address);
       assert.notEqual(savedOperation(world, purchase.operationId).state.protocol.stage, 'seller-committed');
       assert.deepEqual(paymentQuestions(world), []);
@@ -129,11 +135,17 @@ test('a retried context request for the same job replays the stored outcome afte
   const reach = reachSellerHost({ node, fixture }), p = node.sellerProducer, authority = new URL(fixture.sellerPublicEndpoint).host;
   await beginCompletedPurchase(world);
   const [context] = posts(world, 'context');
-  const before = p.retained(), ref = JSON.parse(context.text).value.input.buyer.vetRecordRef;
-  const retry = async () => { const answer = await reach(context.url, context.init); return { status: answer.status, signed: answer.headers.has(DACS_SELLER_HTTP_HEADER), text: await answer.text() }; };
+  const before = p.retained(), ref = answerOf(context).value.input.buyer.vetRecordRef;
+  // Each retry is the same context command for the same job under a request ID of its own, so it reaches the seller's context route.
+  let retries = 0;
+  const retry = async () => {
+    const { bodyHash: _sent, ...sent } = JSON.parse(context.init.body), unhashed = { ...sent, requestId: `00000000-0000-4000-8000-${String(++retries).padStart(12, '0')}` };
+    const answer = await reach(context.url, { ...context.init, body: canonicalize({ ...unhashed, bodyHash: sha256Hex(canonicalize(unhashed)) }) });
+    return { status: answer.status, signed: answer.headers.has(DACS_SELLER_HTTP_HEADER), answer: JSON.parse(await answer.text()).result.answer };
+  };
 
   const first = await retry();
-  assert.deepEqual(first, { status: context.status, signed: true, text: context.text }, 'the retry replays the stored answer');
+  assert.deepEqual(first, { status: context.status, signed: true, answer: answerOf(context) }, 'the retry replays the stored answer');
   assert.deepEqual(p.retained(), before, 'no Vet record was added');
   assert.deepEqual(hostPosts(seen, 'context').map((entry) => entry.host), [authority, authority], 'the first request and the retry reached the host');
 
@@ -151,7 +163,7 @@ test('a retried context request for the same job replays the stored outcome afte
   p.forgetVetRecord(ref);
   const refused = await retry();
   assert.equal(refused.status, 503);
-  assert.equal(JSON.parse(refused.text).error, 'seller_source_unavailable');
+  assert.equal(refused.answer.error, 'seller_source_unavailable');
   assert.deepEqual(p.retained(), before, 'nothing was written');
 
   await again.host.close();
@@ -164,7 +176,7 @@ test('closing the shared node revokes every capability it gave out', async (t) =
   await beginCompletedPurchase(world);
   const proof = node.sellerEndpointProof, producer = node.sellerProducer, port = node.sellerPort, reach = reachSellerHost({ node, fixture });
   const view = demDeliveryContextHost(producer.capability), [context] = posts(world, 'context');
-  const ref = JSON.parse(context.text).value.input.buyer.vetRecordRef, body = JSON.parse(context.init.body);
+  const ref = answerOf(context).value.input.buyer.vetRecordRef, body = JSON.parse(context.init.body).body.payload;
   const retained = producer.retained(), broadcasts = node.broadcasts.length, calls = node.calls.length, arrived = seen.length;
   await node.close();
   await node.close();
