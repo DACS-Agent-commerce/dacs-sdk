@@ -69,7 +69,7 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
   'src/dacs/bootstrap-scope.mjs': { effect: {}, pure: ['createBootstrapScopes'] },
   'src/dacs/bounded-call.mjs': { effect: {  }, pure: ['boundedCall', 'isBoundedCallTimeout'] },
   'src/dacs/bounded-reads.mjs': { effect: {  }, pure: ['readFailureCode', 'readRetainedBounded'] },
-  'src/dacs/commit-on-signature.mjs': { effect: { signatureCommitmentAnchor: ['signatureCommitmentAnchor'] }, pure: ['commitOnSignatureConfig', 'verifyAgreementCreateAuthorization', 'verifySignatureAgreement'] },
+  'src/dacs/commit-on-signature.mjs': { effect: { signatureCommitmentAnchor: ['signatureCommitmentAnchor'] }, pure: ['admitCommitOnSignature', 'commitOnSignatureConfig', 'verifyAgreementCreateAuthorization', 'verifySignatureAgreement'] },
   'src/dacs/closed-bootstrap-gate.mjs': { effect: {  }, pure: ['createClosedBootstrapGate'] },
   'src/dacs/compensation-proof.mjs': { effect: {  }, pure: ['classifyAddress', 'compensationProof', 'createContextEffectEvidence'] },
   'src/dacs/context-work-registry.mjs': { effect: {  }, pure: ['createContextWorkRegistry'] },
@@ -128,7 +128,7 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
   // The command mount is built inside the guarded HTTP handler, from the handler's own wire, agent and routes.
   'src/dacs/seller-delegated-commands.mjs': { effect: {}, pure: ['createDelegatedCommands'] },
   // Building the delegated command reads and signs nothing; it runs inside the guarded HTTP handler.
-  'src/dacs/seller-delegated-command.mjs': { effect: {}, pure: ['createDelegatedCommand'] },
+  'src/dacs/seller-delegated-command.mjs': { effect: {}, pure: ['createDelegatedCommand', 'mergedCommandRows'] },
   // Building the proof signs nothing; its returned signer reaches the custody handle's guarded signature.
   'src/dacs/seller-endpoint-proof.mjs': { effect: {}, pure: ['createSellerEndpointProof'] },
   // Building the context command rows reads nothing; their handlers run the Base context routes through the command mount.
