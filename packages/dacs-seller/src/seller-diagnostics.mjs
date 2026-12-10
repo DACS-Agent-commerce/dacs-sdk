@@ -32,12 +32,21 @@ const DIAGNOSTIC_CODES = new Set([
   // The operator's approval files and abort requests (cli/approval-channel.mjs), and a write whose approval no longer holds.
   'approval_not_open', 'approval_ambiguous', 'approval_already_decided', 'approval_host_not_running', 'approval_abort_already_requested',
   'approval_ask_cleanup_failed', 'operator_abort_pending', 'report_limit_exceeded', 'approval_request_changed', 'approval_ask_expired',
+  // The terminal's ask source closed: its input ended, failed or closed (devnet-demo/terminal-approval-prompt.mjs).
+  'approval_terminal_closed',
   // A start stopped during startup, a startup or stop that did not settle in time (cli/start.mjs).
   'host_start_aborted', 'host_start_unsettled', 'drain_deadline_exceeded',
   // The revocation proof verifier's verdict on a node's storage proof of an authenticated marker (node-chain-readers.mjs).
   'revocation_proof_present', 'revocation_proof_unproven',
   // A backup's refused output, a failure before its manifest was published, and one after (cli/backup.mjs).
   'backup_output_invalid', 'backup_failed', 'backup_durability_uncertain',
+  // Why a TLS connection to a public origin was refused, timed out or cancelled (cli/public-tls.mjs).
+  'public-tls-origin-invalid', 'public-tls-dns-unavailable', 'public-tls-dns-empty', 'public-tls-dns-oversized', 'public-tls-address-unsafe',
+  'public-tls-dns-timeout', 'public-tls-handshake-timeout', 'public-tls-timeout', 'public-tls-cancelled',
+  // Why doctor's Listing check and its running checks failed (cli/doctor-listing-check.mjs, cli/doctor-running.mjs).
+  'listing_publication_incomplete', 'listing_terms_differ', 'listing_records_unavailable', 'certificate_unavailable', 'certificate_wrong_host',
+  'certificate_near_expiry', 'certificate_connection_failed', 'discovery_timeout', 'discovery_body_too_large', 'discovery_body_unreadable',
+  'discovery_http_refused', 'discovery_unreachable', 'seller_not_ready',
 ]);
 const CONTEXT_VALUES = Object.freeze({
   role: ['buyer', 'seller'],
@@ -46,7 +55,9 @@ const CONTEXT_VALUES = Object.freeze({
     // Why a Listing publication is held, unresolved or stopped, and which node build check refused the deployment evidence.
     'confirmation-unknown', 'confirmation-not-usable', 'broadcast-not-accepted', 'listing-command-stopped', 'not-authorized', 'outcome_unknown',
     'native_confirmation_required', 'seller_stopped', 'write-fee-cap', 'confirm_not_acknowledged', 'node_build_unverified', 'node_build_drift',
-    'node_build_unavailable', 'node_build_timeout', 'node_build_fixture'],
+    'node_build_unavailable', 'node_build_timeout', 'node_build_fixture',
+    // A Listing rerun held before any send because the kit kept a signature back that it may not reuse.
+    'retained-signature'],
   operation: ['release', 'deletion'],
   category: ['transient', 'permanent', 'counterparty', 'substrate'],
   writerCause: ['conflict', 'binding-changed', 'denied', 'rejected', 'indeterminate', 'invalid', 'closed', 'not-pending', 'capacity', 'busy', 'failed'],

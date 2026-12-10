@@ -18,6 +18,7 @@ import { createReservationCoordinator } from '../src/dacs/seller-reservation-acc
 import { createCompletedOutcomeReader, createOrdinaryCompletionPort, createSellerHttpHandler, endWireAttempt } from '../src/dacs/seller-http.mjs';
 import { SellerTransportError, sellerStoreInternals } from '../src/dacs/seller-transport-auth.mjs';
 import { BUYER, JOB, JOB2, PIN, SELLER, T0, accountingFixture, nonceKey } from './helpers/reservation-accounting-fixture.mjs';
+import { heldNodeOptions } from './helpers/kit-guard-fixture-register.mjs';
 
 // The ordinary completion port runs on the real reservation coordinator, purchase capacity, SQL store and wire journal: no route
 // calls it here, so each test issues a request through the coordinator, captures its receipt and ends it directly.
@@ -854,10 +855,9 @@ test('a completed proposal and commitment return only their own slot; an open at
 
 test('with the guard off, a directly composed handler answers kit_operation_guard_off on every effect route with no journal file and no accounting row', async () => {
   const handlerUrl = new URL('../src/dacs/seller-http.mjs', import.meta.url).href;
-  const options = (process.env.NODE_OPTIONS ?? '').split(' ').filter((option) => !option.includes('kit-guard-fixture'));
   const probe = `import { createSellerHttpHandler } from ${JSON.stringify(handlerUrl)};
     try { createSellerHttpHandler({}); console.log('constructed'); } catch (error) { console.log(error.code); }`;
-  const child = spawnSync(process.execPath, ['--input-type=module', '-e', probe], { env: { ...process.env, NODE_OPTIONS: options.join(' ') }, encoding: 'utf8' });
+  const child = spawnSync(process.execPath, ['--input-type=module', '-e', probe], { env: { ...process.env, NODE_OPTIONS: heldNodeOptions() }, encoding: 'utf8' });
   assert.equal(child.stdout.trim(), 'kit_operation_guard_off', child.stderr);
 });
 
