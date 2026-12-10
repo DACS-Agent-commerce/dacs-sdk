@@ -15,6 +15,7 @@ import { SELLER_STATE_SIGNING_DOMAIN } from './dacs/seller-durable-state.mjs';
 import { assertKitOperationAdmitted } from './kit-operation-guard.mjs';
 import { OperationError } from './operations.mjs';
 import { isPrivateDirectory } from './private-directory.mjs';
+import { runtimeSupported } from './seller-runtime.mjs';
 
 export const SELLER_KEY_FORMAT = 'dacs-seller-key/v1';
 export const SELLER_KEY_ALGORITHM = 'ed25519';
@@ -71,11 +72,7 @@ function refusing(refusal, run) {
   }
 }
 
-/** True when `version` (a `process.version` string) is in the package's engines range, Node ^22.22.2 || ^24.15.0; false for any other text. */
-export function runtimeSupported(version) {
-  const [major, minor, patch] = /^v(\d+)\.(\d+)\.(\d+)/.exec(version)?.slice(1).map(Number) ?? [];
-  return (major === 22 && (minor > 22 || (minor === 22 && patch >= 2))) || (major === 24 && minor >= 15);
-}
+export { runtimeSupported };
 
 function assertKeyLocation(filePath, dataDirectory) {
   if (typeof filePath !== 'string' || typeof dataDirectory !== 'string' || !isAbsolute(filePath) || dirname(filePath) !== dataDirectory || !isPrivateDirectory(dataDirectory)) {
