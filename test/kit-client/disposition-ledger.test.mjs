@@ -216,7 +216,9 @@ test('a held Listing, Agreement or transfer follows the ledger\'s next-nonce rul
   const agreementCreate = (nonce) => storageCreate(buyer, nonce, 'Agreement', { artifact: agreement, logicalAddress: fixedPriceAgreementLogicalAddress(agreement.jobId) });
   assert.throws(() => node.holdAgreement({ agreement, signedTransaction: agreementCreate(3) }), refused('agreement'));
   const heldAgreement = agreementCreate(1);
-  assert.equal(node.holdAgreement({ agreement, signedTransaction: heldAgreement }).blockNumber, 1);
+  const heldAgreementBlock = node.holdAgreement({ agreement, signedTransaction: heldAgreement }).blockNumber;
+  assert.equal(heldAgreementBlock, 2, 'the held Listing is the ledger\'s first block, so the Agreement is its second');
+  assert.equal((await nodeCall(node, 'getTxByHash', { hash: heldAgreement.hash })).response.blockNumber, heldAgreementBlock, 'the held block is the block it reads in');
 
   assert.throws(() => node.holdTransfer({ signedTransaction: nativePayment(buyer, seller, 4) }), refused('transfer'));
   const transfer = nativePayment(buyer, seller, 2), { blockNumber } = node.holdTransfer({ signedTransaction: transfer });

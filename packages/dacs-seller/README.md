@@ -700,7 +700,8 @@ commitment in the commit answer, under `publicSignedCreates[logicalAddress]`.
 A payments answer that reports its delivery `delivery-ready` or `delivered`
 carries the job's Deliverable CREATE the same way.
 The buyer authenticates those bytes on chain itself and can then confirm the
-commitment, and read the Deliverable, without asking the seller again. Without
+commitment, and read the Deliverable, without asking the seller again.
+`dacs-seller start` always runs its host with this option. Without
 the option no answer carries an entry, and a buyer can neither confirm the
 commitment nor read the Deliverable through that host.
 When the anchor holds no such record the entry is left out. When the lookup
