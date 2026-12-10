@@ -1678,8 +1678,8 @@ must send the public `Host`, or it is answered 421.
   Node wallet's own source capability.
   The host checks `agreementAnchor` and `artifactAnchor` only by shape, and
   the wallet journal's `broadcast` is the operator's own callback, so those
-  can still reach a real node; keep them on the fixture too (see the start of
-  this file).
+  can still reach a real node; take them only from the reviewed, pinned TP-1
+  testnet composition (see the start of this file).
 - It signs no completed DACS-5 bundle (`bundle_finalization_unavailable`
   from both the bundle request and the countersignature, after the delivery
   check): the ST-11 finalizer, which needs finalized and independently
