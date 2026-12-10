@@ -38,7 +38,8 @@ function scopeOf(text) {
   if (scope === null || typeof scope !== 'object' || Array.isArray(scope) || JSON.stringify(Object.keys(scope).sort()) !== JSON.stringify(SCOPE_KEYS)) return null;
   const { operationId, lane, hash } = scope;
   if (typeof operationId !== 'string' || operationId === '' || typeof lane !== 'string' || lane === '' || typeof hash !== 'string' || !HASH_TEXT.test(hash)) return null;
-  return canonicalize({ operationId, lane, hash }) === text ? Object.freeze({ operationId, lane, hash }) : null;
+  // A lone surrogate is valid JSON text but has no canonical form: canonicalize throws for it.
+  try { return canonicalize({ operationId, lane, hash }) === text ? Object.freeze({ operationId, lane, hash }) : null; } catch { return null; }
 }
 /**
  * Node `headers`' explicit resume scope pointer as the frozen `{ operationId, lane, hash }` it names, or null without one. The value
