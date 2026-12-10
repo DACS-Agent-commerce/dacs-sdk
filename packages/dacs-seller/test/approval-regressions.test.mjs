@@ -18,7 +18,7 @@ const policyInputs=(resolvePurchase,change={})=>({address,seller,sourceBinding,a
 async function fixture(t,resolvePurchase=()=>null,{limits={},ledgerRetryMs}={}){
  const dir=await mkdtemp(join(tmpdir(),'TEST-approval-regression-'));t.after(()=>rm(dir,{recursive:true,force:true}));
  const evidencePath=join(dir,'ledger');
- const settings={maxTotalOs:'10000000000',evidencePath,now:()=>T0};
+ const settings={maxTotalOs:'10000000000',evidencePath,now:()=>T0,sellerApproval:{mode:'manual'}};
  const policyFor=(resolve=resolvePurchase)=>createExactOperatorApproval({...settings,sellerApproval:{mode:'policy',...limits},policy:policyInputs(resolve),...(ledgerRetryMs?{ledgerRetryMs}:{})});
  return {p:policyFor(),policyFor,evidencePath,settings,read:async()=>parsePolicyLedger(await readFile(evidencePath,'utf8'))};
 }
@@ -73,13 +73,13 @@ test('C-2 real seller projection reaches manual approval and confirms an unpaid 
 test('a manual approval whose ledger is two missing directories deep is refused when it is created, before any prompt',async t=>{
  const dir=await mkdtemp(join(tmpdir(),'TEST-approval-ledger-depth-'));t.after(()=>rm(dir,{recursive:true,force:true}));
  let prompts=0;
- assert.throws(()=>createExactOperatorApproval({maxTotalOs:'10000000000',evidencePath:join(dir,'missing','leaf','ledger'),authorize:()=>{prompts++;return true;}}),/approval ledger directory .*cannot be created/);
+ assert.throws(()=>createExactOperatorApproval({maxTotalOs:'10000000000',evidencePath:join(dir,'missing','leaf','ledger'),sellerApproval:{mode:'manual'},authorize:()=>{prompts++;return true;}}),/approval ledger directory .*cannot be created/);
  assert.equal(prompts,0);assert.equal(existsSync(join(dir,'missing')),false);
 });
 
 test('a manual approval whose ledger directory is missing but whose parent exists is created without creating the directory',async t=>{
  const dir=await mkdtemp(join(tmpdir(),'TEST-approval-ledger-leaf-'));t.after(()=>rm(dir,{recursive:true,force:true}));
- createExactOperatorApproval({maxTotalOs:'10000000000',evidencePath:join(dir,'leaf','ledger'),authorize:()=>true});
+ createExactOperatorApproval({maxTotalOs:'10000000000',evidencePath:join(dir,'leaf','ledger'),sellerApproval:{mode:'manual'},authorize:()=>true});
  assert.equal(existsSync(join(dir,'leaf')),false);
 });
 
