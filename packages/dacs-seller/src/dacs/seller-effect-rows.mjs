@@ -46,10 +46,9 @@ const runBase = ({ run }) => run();
  * `commitment` and `payment` also have `afterEffect`, which adds the job's signed CREATEs to a 200 answer through
  * `publicSignedCreates`. The answer stays as the Base wrote it when there is no callback, the callback adds nothing, or the
  * decorated answer would make the command answer too large to send. A callback that throws refuses signed_create_unavailable (503).
- * The payment's `afterEffect` asks `agent.paymentWithheldNeverInvoked(jobId)`: while the job keeps a Deliverable CREATE withheld
- * before any broadcast, it asks `agent.retainedPaymentCreate(jobId)` and answers 503
- * `{ error: 'seller_stopped', message, cause: 'explicit_resume_required' }` instead, except for the Base route's own refusal
- * seller_effect_pending (503), which it leaves as it is.
+ * The payment's `afterEffect` answers a command for the job's own retained payment claim, while `agent.paymentWithheldNeverInvoked(jobId)`
+ * reports a Deliverable CREATE withheld before any broadcast, with 503 `{ error: 'seller_stopped', message,
+ * cause: 'explicit_resume_required' }` and the retained resume scope; the Base route's own refusal seller_effect_pending (503) is left as it is.
  * With `commitOnSignature` true there is a sixth row, `commitmentSignature`, for the commitment signature route, with no
  * `afterEffect`. Its payload carries the buyer's signed CREATE only as `signedProjectionText`, which the row forwards as text so the
  * command's canonical bytes never reorder the CREATE's keys; its `rebuild` refuses bad_request (400) for a payload with a
@@ -77,12 +76,13 @@ export function createEffectCommandRows({ agent, publicSignedCreates, commitOnSi
   };
   const row = (path, rebuild, extra = {}) => Object.freeze({ path, rebuild, handler: runBase, ...extra });
   const { proposals, commitments, commitmentSignature, payments, bundleRequest, bundleCountersignature } = DACS_SELLER_HTTP_PATHS;
-  // A payment whose job keeps a Deliverable CREATE withheld before any broadcast answers the closed seller_stopped refusal with cause
-  // explicit_resume_required, whatever the Base route answered; only the buyer's explicit resume sends that CREATE. A payment sent while
-  // another attempt of the job is still running is refused seller_effect_pending by the Base route and keeps that answer: the CREATE is
-  // not withheld yet, or is being resumed, and a suspension saved now would be resumed against that running attempt.
+  // A payment for the job's own retained claim answers the closed seller_stopped refusal with cause explicit_resume_required and the
+  // retained resume scope, while its Deliverable CREATE is withheld before any broadcast; another claim's answer is stored and replayed
+  // as the Base route wrote it. A payment sent while another attempt of the job runs is refused seller_effect_pending and keeps that
+  // answer: the CREATE is not withheld yet, or is being resumed, and a suspension saved now would be resumed against that attempt.
   const paymentAnswer = async (hookCtx, outcome) => {
-    if (isPendingRefusal(outcome) || agent.paymentWithheldNeverInvoked?.(hookCtx.jobId) !== true) return pointAnswer(payments)(hookCtx, outcome);
+    if (isPendingRefusal(outcome) || agent.paymentWithheldNeverInvoked?.(hookCtx.jobId) !== true
+        || !agent.retainsPaymentClaim(hookCtx.jobId, hookCtx.payload)) return pointAnswer(payments)(hookCtx, outcome);
     const resumeScope = await agent.retainedPaymentCreate(hookCtx.jobId);
     if (resumeScope === null) return pointAnswer(payments)(hookCtx, outcome);
     const { code, message, cause } = resumeRequired();
