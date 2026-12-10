@@ -5,12 +5,14 @@ import { mkdtempSync, realpathSync, rmSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { heldNodeOptions } from './helpers/kit-guard-fixture-register.mjs';
 
 const CHILD_TIMEOUT_MS = 10000;
 const packageDirectory = fileURLToPath(new URL('..', import.meta.url));
-// Runs an ES module script in a clean child that resolves packages from the seller package.
-const runModuleScript = (script, env = process.env) => spawnSync(process.execPath, ['--input-type=module', '-e', script],
-  { cwd: packageDirectory, encoding: 'utf8', timeout: CHILD_TIMEOUT_MS, env: { ...env, NODE_OPTIONS: '' } });
+// Runs an ES module script in a clean child that resolves packages from the seller package. A script that checks
+// the held guard passes `heldNodeOptions()`, so it does not depend on the shipped switch value.
+const runModuleScript = (script, env = process.env, nodeOptions = '') => spawnSync(process.execPath, ['--input-type=module', '-e', script],
+  { cwd: packageDirectory, encoding: 'utf8', timeout: CHILD_TIMEOUT_MS, env: { ...env, NODE_OPTIONS: nodeOptions } });
 const load = () => import('../src/cli/main.mjs');
 const captured = () => {
   const output = { stdout: '', stderr: '' };
@@ -124,7 +126,7 @@ test('no argument, environment variable or seller.json key selects a network, an
     const { KIT_OPERATION_GUARD } = await import(${JSON.stringify(new URL('../src/kit-operation-guard.mjs', import.meta.url).href)});
     assert.equal(KIT_OPERATION_GUARD, 'off');
     assert.equal(await main(['start'], {stdout:{write(){}},stderr:{write(){}}}), 2);
-  `, { ...process.env, DACS_KIT_GUARD: 'testnet-tp1', DACS_DATA_DIR: '/TEST-seller', DACS_NETWORK: 'testnet', DACS_IDENTITY: 'TEST-identity' });
+  `, { ...process.env, DACS_KIT_GUARD: 'testnet-tp1', DACS_DATA_DIR: '/TEST-seller', DACS_NETWORK: 'testnet', DACS_IDENTITY: 'TEST-identity' }, heldNodeOptions());
   assert.equal(child.status, 0, child.stderr);
   const { parseSellerConfig } = await import('../src/cli/config.mjs');
   for (const key of ['network', 'chain', 'identity', 'guard', 'DACS_KIT_GUARD']) {
