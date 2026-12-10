@@ -32,8 +32,7 @@ const SETTLEMENT_CREDIT_TIMEOUT_MS = 10000;
 // The effect routes whose completed answer the agent reads again from its retained sources before it is replayed.
 const REVALIDATED_ROUTES = new Set([DACS_SELLER_HTTP_PATHS.proposals, DACS_SELLER_HTTP_PATHS.commitments, DACS_SELLER_HTTP_PATHS.payments]);
 const SCHEMA_ID = 'delegated-command-requests';
-// The most characters of a suspended row's canonical resume scope: the journal id, the job's Deliverable address and a transaction
-// hash, with the job id bounded by the journal's marker.
+// The most characters of a suspended row's canonical resume scope: the journal id, the job's Deliverable address and a transaction hash.
 const RESUME_SCOPE_MAX_LENGTH = 8192;
 // One row per capability digest and request ID. `envelope` is the signed internal request, stored before it is dispatched; a
 // completed row keeps the exact answer `status` and `text` with its two headers. A payment whose Deliverable CREATE was withheld
@@ -284,7 +283,7 @@ function updateCommand(tx, row, sql, values) {
  *   cosignature_answer_unavailable (409) when the agent names no co-signature pass for it, operation_uncertain (503) when the credit
  *   check or the pass lookup fails, and, for a payment's, payment_already_recorded (409) when the agent retains another claim's
  *   payment work for the job and the agent's own refusal on a host not assembled for authenticated payment. A Base answer of 408 or
- *   5xx is returned signed and leaves the row pending for the next retry.
+ *   5xx other than the payment's withheld refusal is returned signed and leaves the row pending for the next retry.
  * - `handlers`, keyed by Base path: the state and buyer-copy handlers, each running its Base route once. The host adds the
  *   handlers of its other rows beside them.
  */
