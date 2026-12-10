@@ -3,12 +3,14 @@
 // request or a hook; the parent reopens the world over the same files and rechecks. No restart sends, approves or guards again.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { canonicalize } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
+import { routeEntries, savedAnswer, savedCommandBody } from '../../packages/dacs-client/src/dacs/delegated-commands.mjs';
 import { captureServers } from '../../packages/dacs-seller/test/helpers/listener-host.mjs';
 import { walletLane } from '../../packages/dacs-client/src/wallet/wallet-lane.mjs';
 import { world as walletWorld } from '../../packages/dacs-client/test/helpers/tp1-node-fixture.mjs';
 import { FIRST_CLAIM_STOP_CODE, beginCompletedPurchase, completedWorld, crashCut, driveCompletedPurchase, payCompletedPurchase, protocolStatus, readBuyerEvents,
-  resumeCompletedPurchase, savedOperation, sellerAuthorityOf, sellerRequestsOf, submitCompletedAgreement } from './client-purchase.mjs';
+  resumeCompletedPurchase, savedOperation, sellerAuthorityOf, sellerRequestsOf, sellerRoutesOf, submitCompletedAgreement } from './client-purchase.mjs';
 
 const CRASH_TIMEOUT_MS = 60_000;
 const CUTS = Object.freeze({
@@ -25,11 +27,27 @@ const heldHash = (run) => run.held.body.params[0].data.response.data.transaction
 const kinds = (path) => readBuyerEvents(path).map((frame) => frame.kind);
 const requestOf = ({ operationId, token }) => ({ operationId, token });
 const intentRow = (world, hash) => world.journal.get(`devnet/native-transfer/${hash}`);
-const isPaymentClaim = (request) => request.method === 'POST' && request.path === DACS_SELLER_HTTP_PATHS.payments;
+// The payments commands among the requests a host saw.
+const paymentClaims = (seen) => sellerRoutesOf(seen).filter((route, index) => seen[index].method === 'POST' && route === DACS_SELLER_HTTP_PATHS.payments);
 
 /** Throws unless exactly one native transfer reached the node. */
 function assertOneNativeSend(broadcasts) {
   assert.equal(nativeSends(broadcasts).length, 1, 'one native transfer reached the node');
+}
+
+/**
+ * Throws unless the saved purchase `operationId` asked the seller again for its payment: every payments command after the first
+ * names the first command's ID as `reaskOf` and carries its payload byte for byte, and the newest answer has a ready delivery.
+ */
+function assertReasked(world, operationId) {
+  const entries = routeEntries(savedOperation(world, operationId).state.protocol, DACS_SELLER_HTTP_PATHS.payments).reverse();
+  const [[firstId, first], ...reasks] = entries, payload = canonicalize(savedCommandBody(first).body.payload);
+  assert.ok(reasks.length >= 1, 'the payment was asked again');
+  assert.equal(first.reaskOf, undefined, 'the first payments command is no re-ask');
+  for (const [requestId, entry] of reasks) {
+    assert.deepEqual([entry.reaskOf, canonicalize(savedCommandBody(entry).body.payload)], [firstId, payload], `${requestId}: a re-ask of the first command with its payload`);
+  }
+  assert.ok(['delivery-ready', 'delivered'].includes(savedAnswer(entries.at(-1)[1]).delivery?.status), 'the newest answer has a ready delivery');
 }
 
 function laneOf(world) {
@@ -246,6 +264,7 @@ test('a held seller evidence read keeps the verified payment without a second tr
   const finished = await world.service.protocolRecheck(request);
   assert.ok(deliveredVerified(finished.operation), 'a recheck after the release finishes');
   assertOneNativeSend(node.broadcasts);
+  assertReasked(world, request.operationId);
 });
 
 test('reversing journal and broadcast order fails the crash cut assertion', async (t) => {
@@ -332,7 +351,7 @@ test('the driver stops after its first seller claim answer without a verified De
   // A world over a started host whose requests are recorded; `fault` holds the seller's payment evidence read.
   const claimWorld = async (t, { fault = true } = {}) => {
     const opened = await completedWorld(t, { created: captureServers(t) });
-    return { ...opened, evidence: fault ? holdSellerEvidence(opened.node) : null, claims: () => opened.seen.filter(isPaymentClaim).length };
+    return { ...opened, evidence: fault ? holdSellerEvidence(opened.node) : null, claims: () => paymentClaims(opened.seen).length };
   };
   const stopped = { code: FIRST_CLAIM_STOP_CODE };
   const assertOnePayment = ({ node, world, paths }) => {
@@ -354,6 +373,8 @@ test('the driver stops after its first seller claim answer without a verified De
     const after = await counted.real.protocolRecheck({ operationId, token: opened.world.ops.handoffTokenFor(operationId) });
     assert.ok(deliveredVerified(after.operation), 'control: the held evidence read was the cause');
     assert.equal(opened.claims(), 2);
+    assertReasked(opened.world, operationId);
+    assertOneNativeSend(opened.node.broadcasts);
   });
 
   await t.test('a verified answer keeps the ordinary result', async (t) => {

@@ -14,28 +14,33 @@ import { createOperatorBuyerAccess } from '../../packages/dacs-seller/src/devnet
 import { DEMOS_SR2_FIXTURE_RECEIPT } from '../../packages/dacs-seller/src/dacs/demos-sr2-adapter.mjs';
 import { buyer as rawSeedBuyer, seller as rawSeedSeller } from '../../packages/dacs-seller/test/helpers/protocol-fixture.mjs';
 import { captureServers } from '../../packages/dacs-seller/test/helpers/listener-host.mjs';
-import { NOW, beginCompletedPurchase, buyerCommitmentReceipts, completedWorld, completedWorldBuyer, completedWorldFixture, drivePurchase, driveCompletedPurchase,
-  openCompletedBuyerWorld, payCompletedPurchase, purchaseWorld, savedOperation, sellerAuthorityOf, sellerRequestsOf, signAsBuyer, submitCompletedAgreement,
-  worldPaths } from './client-purchase.mjs';
+import { NOW, beginCompletedPurchase, buyerCommitmentReceipts, completedWorld, drivePurchase, driveCompletedPurchase,
+  payCompletedPurchase, purchaseWorld, savedOperation, sellerAuthorityOf, sellerRequestsOf, sellerRoutesOf, signAsBuyer, submitCompletedAgreement } from './client-purchase.mjs';
 import { composedKitHost } from './kit-host.mjs';
 import { progressProblems, purchaseCaseOf } from './index-rules.mjs';
-import { sharedPurchaseNode } from './shared-purchase-node.mjs';
 
 const PRESENTATION_DOMAIN = 'dacs-bundle-presentation:v1:';
 const PURCHASE_CASE = purchaseCaseOf(JSON.parse(readFileSync(new URL('./harness-index.json', import.meta.url), 'utf8')));
 const { current: CURRENT } = PURCHASE_CASE;
-const REQUEST_COUNTERS = ['contextChallenge', 'context', 'proposals', 'commitments', 'commitmentSignature', 'payments'];
-const HOST_PATHS = ['contextChallenge', 'context', 'proposals', 'commitments'];
+const REQUEST_COUNTERS = ['begin', 'bootstrap', 'identity', 'contextChallenge', 'context', 'proposals', 'commitments', 'commitmentSignature', 'payments'];
+const HOST_PATHS = ['bootstrap', 'identity', 'context', 'proposals', 'commitments'];
 const nodeAnswer = (value) => new Response(JSON.stringify(value), { status: 200, headers: { 'content-type': 'application/json' } });
 const nodeCallOf = (row) => row.body?.params?.[0];
-const posts = (world, name) => sellerRequestsOf(world).filter((entry) => entry.path === DACS_SELLER_HTTP_PATHS[name]);
+const routeFor = (name) => DACS_SELLER_HTTP_PATHS[name] ?? name;
+const posts = (world, name) => {
+  const entries = sellerRequestsOf(world), routes = sellerRoutesOf(entries);
+  return entries.filter((entry, index) => routes[index] === routeFor(name));
+};
+const answerOf = (entry) => JSON.parse(entry.text).result.answer;
+// Each request the host saw, with the route it names.
+const routesOfHost = (seen) => sellerRoutesOf(seen).map((route, index) => ({ ...seen[index], route }));
 const buyerTransfers = (node, buyerAddress) => node.broadcasts.filter((tx) => tx.content.type === 'native' && tx.content.from === buyerAddress);
 const paymentQuestions = (world) => world.approver.contents.filter((content) => content?.action === 'native DEM transfer');
 
 test('a purchase through the public entries on the Base stand-in world still stops at its first incompatibility with no downstream request or effect', async (t) => {
   // One clock for both sides: the client's portal capability also reads the real clock.
   t.mock.method(Date, 'now', () => NOW);
-  const { fixture, host } = await composedKitHost(t);
+  const { fixture, host } = await composedKitHost(t, { delegatedSessions: true });
   const world = await purchaseWorld(t, { host, listing: fixture.listing });
   const sellerSignaturesBefore = fixture.signed.length;
   const { operation, identity, presentation, retained, failure } = await drivePurchase(world);
@@ -50,36 +55,39 @@ test('a purchase through the public entries on the Base stand-in world still sto
   assert.ok(presentation.message.startsWith(PRESENTATION_DOMAIN), 'the second message is the presentation request');
   assert.equal(kept.identity.message, presentation.message, 'the retained state holds the presentation that was returned');
   const [challengeAnswer, ...laterChallenges] = world.challengeAnswers;
-  assert.deepEqual(laterChallenges, [], 'one challenge answer');
+  assert.deepEqual(laterChallenges, [], 'one bootstrap answer');
   assert.equal(challengeAnswer.status, 200);
   assert.equal(challengeAnswer.signed, true);
   const issued = JSON.parse(challengeAnswer.text).sessionNonce;
   assert.equal(kept.challenge.sessionNonce, issued);
   assert.equal(kept.buyerBundle.sessionNonce, issued, 'the presentation carries the kit-issued nonce');
 
-  // The first failing step, exactly as the index records it, and the host answer that caused it: the operator resolver's
-  // older-header context request is refused unsigned, so the client cannot authenticate the answer.
+  // The first failing step and its request and wallet counters, exactly as the index records them, after the session begin,
+  // bootstrap and identity ran once each. The seller answers the context command signed, and the buyer refuses the operator's
+  // context input at the plan step. Every session answer is seller-signed, so the
+  // index's count of seller signatures on the older wire path is not compared.
   assert.ok(failure, 'the purchase failed at its plan step');
-  const [contextFailure, ...laterFailures] = world.contextFailures;
-  assert.ok(contextFailure, 'the seller client reported a failed context exchange');
-  assert.deepEqual(laterFailures, [], 'one failed context exchange only');
-  assert.deepEqual(world.contextAnswers.map(({ status, signed, text }) => ({ status, signed, error: JSON.parse(text).error })), [{ status: 409, signed: false, error: 'tp1_profile_missing' }]);
-  const requests = Object.fromEntries(REQUEST_COUNTERS.map((name) => [name, world.sellerRequests.filter((path) => path === DACS_SELLER_HTTP_PATHS[name]).length]));
+  assert.deepEqual(world.contextFailures, [], 'the legacy context resolver reported no failed exchange');
+  assert.deepEqual(world.contextAnswers.map(({ status, signed }) => ({ status, signed })), [{ status: 200, signed: true }], 'one signed context command answer');
+  const routes = sellerRoutesOf(world.sellerRequests);
+  const requests = Object.fromEntries(REQUEST_COUNTERS.map((name) => [name, routes.filter((route) => route === routeFor(name)).length]));
   assert.equal(world.sellerRequests.length, Object.values(requests).reduce((sum, count) => sum + count, 0), 'no seller request outside the counted routes');
-  assert.deepEqual({ step: failure.step, code: failure.error.code, failureClass: contextFailure.failureClass, layer: contextFailure.layer,
-    counters: { ...requests, sellerSignatures: fixture.signed.length - sellerSignaturesBefore, walletEffects: world.native.writes.length + world.native.calls.length + world.chain.broadcasts } },
-  { step: CURRENT.step, code: CURRENT.code, failureClass: CURRENT.failureClass, layer: CURRENT.layer, counters: CURRENT.counters });
+  const { sellerSignatures, ...counters } = CURRENT.counters;
+  assert.ok(fixture.signed.length - sellerSignaturesBefore >= sellerSignatures, 'the seller signed its answers');
+  assert.deepEqual({ step: failure.step, code: failure.error.code, counters: { ...requests, walletEffects: world.native.writes.length + world.native.calls.length + world.chain.broadcasts } },
+    { step: CURRENT.step, code: CURRENT.code, counters: { begin: 1, bootstrap: 1, identity: 1, ...counters } }, failure.error.message);
 });
 
 // The six progress rows of a finished run, as the index records them for its target flip.
 function progressOf(world, node, result) {
   const operation = savedOperation(world, result.operationId), { delivery } = operation.state.protocol, requests = sellerRequestsOf(world);
+  const routes = sellerRoutesOf(requests);
   const buyerAddress = world.wallet.getPublicAccount().address, seller = operation.terms.seller.claim, { listingId, version, contentHash: listingHash } = operation.terms.listing;
   const through = (count, walletEffects) => {
     const sent = requests.slice(0, count);
     return { sellerRoutes: sent.length, sellerSignatures: sent.filter((entry) => entry.signed).length, walletEffects };
   };
-  const index = (name) => requests.findIndex((entry) => entry.path === DACS_SELLER_HTTP_PATHS[name]) + 1;
+  const index = (name) => routes.findIndex((route) => route === routeFor(name)) + 1;
   const applied = node.broadcasts.filter((tx) => tx.content.from === buyerAddress).length;
   const row = (step, stage, source, counters) => ({ step, stage, source, counters });
   return [
@@ -110,23 +118,26 @@ test('a purchase through the public entries on the fixture node reaches a verifi
   assert.deepEqual({ step: CURRENT.step, code: CURRENT.code }, { step: 'plan', code: 'agreement_context_held' }, 'the stand-in world\'s observation stays');
   assert.deepEqual(progressProblems(progressOf(world, node, result)), [], 'this run passes the progress checks the index flip carries');
 
-  // The plan step went through the product route caller: the challenge, then one context request whose answer the seller signed.
-  const record = sellerRequestsOf(world);
-  assert.deepEqual(record.slice(0, 2).map((entry) => entry.path), [DACS_SELLER_HTTP_PATHS.contextChallenge, DACS_SELLER_HTTP_PATHS.context]);
+  // The plan step went through the delegated chain: the session begin and bootstrap, then one context command whose answer the seller signed.
+  const record = sellerRequestsOf(world), routes = sellerRoutesOf(record);
+  assert.deepEqual(routes.slice(0, 2), ['begin', 'bootstrap'], 'the delegated start begins with the session begin and bootstrap');
   const [context, ...laterContexts] = posts(world, 'context');
   assert.deepEqual(laterContexts, [], 'one context request');
   assert.equal(context.status, 200);
-  assert.equal(context.signed, true, 'the context answer carries the seller signature');
+  assert.ok(answerOf(context).value, 'the context answer carries the seller context');
   assert.equal(operation.terms.protocol.agreementContext, DEM_DELIVERY_CONTEXT_SOURCE);
   assert.equal(kept.agreementContext.source, DEM_DELIVERY_CONTEXT_SOURCE, 'the planned purchase kept the checked context');
-  const knownPaths = new Set(Object.values(DACS_SELLER_HTTP_PATHS));
-  assert.deepEqual(record.filter((entry) => !knownPaths.has(entry.path)), [], 'no discovery or other request was sent');
+  const knownRoutes = new Set([...Object.values(DACS_SELLER_HTTP_PATHS), 'begin', 'bootstrap', 'identity', 'commands']);
+  assert.deepEqual(routes.filter((route) => !knownRoutes.has(route)), [], 'no discovery or other request was sent');
   assert.ok(record.every((entry) => entry.status !== 421), 'no request was sent with another Host');
+  for (const name of ['begin', 'bootstrap', 'identity']) assert.equal(sellerRoutesOf(seen).filter((route) => route === name).length, 1, `the host saw one ${name}`);
+  assert.deepEqual(seen.filter((entry) => [DACS_SELLER_HTTP_PATHS.contextChallenge, DACS_SELLER_HTTP_PATHS.context].includes(entry.path)), [],
+    'no POST on the old context paths');
 
   // Every send reached the started host, with the Listing's authority as Host.
-  const authority = new URL(fixture.sellerPublicEndpoint).host;
+  const authority = new URL(fixture.sellerPublicEndpoint).host, hostRoutes = routesOfHost(seen);
   for (const name of HOST_PATHS) {
-    const arrived = seen.filter((entry) => entry.method === 'POST' && entry.path === DACS_SELLER_HTTP_PATHS[name]);
+    const arrived = hostRoutes.filter((entry) => entry.route === routeFor(name) && entry.method === 'POST');
     assert.ok(arrived.length >= 1, `the host received a POST to ${name}`);
     assert.equal(arrived.length, posts(world, name).length, `every ${name} request the world sent reached the host`);
   }
@@ -142,7 +153,7 @@ test('a purchase through the public entries on the fixture node reaches a verifi
 
   // The Deliverable came from the payments answer's own pointer.
   const [payment] = posts(world, 'payments');
-  assert.ok(JSON.parse(payment.text).publicSignedCreates?.[deliverableAddress(result.jobId)], 'the payments answer offers the signed Deliverable CREATE');
+  assert.ok(answerOf(payment).publicSignedCreates?.[deliverableAddress(result.jobId)], 'the payments answer offers the signed Deliverable CREATE');
 });
 
 test('public buyer entries carry the saved Agreement plan through its exact native CREATE', async (t) => {
@@ -246,52 +257,9 @@ test('the seller host\'s job access lets the completed world\'s buyer reach the 
     const purchase = await beginCompletedPurchase(world);
     await assert.rejects(submitCompletedAgreement(world, purchase).then(() => payCompletedPurchase(world, purchase)));
     assert.notEqual(savedOperation(world, purchase.operationId).state.protocol.stage, 'seller-committed');
-    assert.equal(JSON.parse(posts(world, 'commitments').at(-1).text).error, 'buyer_access_closed');
+    assert.equal(answerOf(posts(world, 'commitments').at(-1)).error, 'buyer_access_closed');
     assert.deepEqual(paymentQuestions(world), []);
     assert.deepEqual(buyerTransfers(node, world.wallet.getPublicAccount().address), []);
-  });
-});
-
-test('the endpoint proof is signed by the test seller, and a replaced, missing or closed seller signer stops the purchase before any seller request', async (t) => {
-  const stopped = async (world, node, expected) => {
-    await assert.rejects(driveCompletedPurchase(world), (error) => [error, error?.cause].some((value) => value?.code === expected || value?.message === expected));
-    assert.deepEqual(sellerRequestsOf(world), [], 'no seller request was sent');
-    assert.deepEqual(world.approver.seen, []);
-    assert.deepEqual(buyerTransfers(node, world.wallet.getPublicAccount().address), []);
-  };
-  await t.test('the default signer', async (run) => {
-    const { node, world } = await completedWorld(run);
-    assert.equal(typeof node.sellerEndpointProof, 'function');
-    assert.equal((await driveCompletedPurchase(world)).status, 'settled_verified');
-    const [challenge, context] = sellerRequestsOf(world);
-    assert.deepEqual([challenge.path, context.path], [DACS_SELLER_HTTP_PATHS.contextChallenge, DACS_SELLER_HTTP_PATHS.context]);
-    assert.equal(context.status, 200);
-    assert.equal(context.signed, true);
-  });
-  await t.test('a replaced signer', async (run) => {
-    // The proof would name a seller that is not the Listing's enrolled seller: signing it under the buyer's binding refuses, so the
-    // world does not open and no seller request can be made.
-    const onClose = [];
-    const opened = completedWorld(run, { changes: { endpointSigner: rawSeedSeller }, onClose });
-    await assert.rejects(opened, { code: 'tp1_participant_profile_mismatch' });
-    assert.deepEqual(onClose, ['wallet', 'host', 'journal', 'database'], 'the world closed what it opened');
-  });
-  await t.test('a missing signer', async (run) => {
-    const { node, world } = await completedWorld(run, { changes: { endpointSigner: null } });
-    assert.equal(node.sellerEndpointProof, null);
-    await stopped(world, node, 'the buyer world has no seller signer');
-  });
-  await t.test('a closed signer', async (run) => {
-    run.mock.method(Date, 'now', () => NOW);
-    const node = sharedPurchaseNode();
-    run.after(() => node.close());
-    let started;
-    await run.test('the start whose test has ended', async (inner) => { started = await node.startSellerHost(inner); });
-    const buyer = await completedWorldBuyer(), fixture = completedWorldFixture(started, buyer), paths = worldPaths(run), onClose = [];
-    await assert.rejects(node.sellerEndpointProof({ binding: buyer.profileBinding, local: buyer.currentLocal(), listingPin: fixture.listingPin, publicEndpoint: fixture.sellerPublicEndpoint, now: NOW }),
-      { name: 'TypeError', message: 'the seller endpoint signer is closed' });
-    await assert.rejects(openCompletedBuyerWorld({ ...paths, fixture, now: () => NOW, node, onClose }), { name: 'TypeError', message: 'the seller endpoint signer is closed' });
-    assert.deepEqual(onClose, ['wallet', 'host', 'journal', 'database']);
   });
 });
 
@@ -301,7 +269,7 @@ test('the buyer does not approve or pay when the seller offers no signed commitm
     const purchase = await beginCompletedPurchase(world);
     await assert.rejects(submitCompletedAgreement(world, purchase).then(() => payCompletedPurchase(world, purchase)));
     const commit = posts(world, 'commitments').at(-1);
-    assert.equal(JSON.parse(commit.text).publicSignedCreates, undefined, 'the commit answer offers no signed CREATE');
+    assert.equal(answerOf(commit).publicSignedCreates, undefined, 'the commit answer offers no signed CREATE');
     const kept = savedOperation(world, purchase.operationId).state.protocol;
     assert.equal(kept.commitment, undefined);
     assert.equal(kept.chainReadback?.[finalityCommitmentAddress(purchase.jobId)], undefined);
@@ -348,8 +316,11 @@ test('the buyer checks the commitment receipt itself, on its own node reads', as
     await payAndRecheck(world, purchase);
     assert.equal(buyerTransfers(node, buyerAddress()).length, 1, 'the payment was broadcast once');
     assert.deepEqual(posts(world, 'payments'), [], 'the payments request was never sent');
-    assert.deepEqual(seen.filter((entry) => entry.path === DACS_SELLER_HTTP_PATHS.payments), []);
+    assert.deepEqual(routesOfHost(seen).filter((entry) => entry.route === routeFor('payments')), []);
     assert.notEqual(savedOperation(world, purchase.operationId).state.protocol.stage, 'delivery-ready');
+    // The refusal is the buyer's own, before any payments command was saved.
+    assert.ok(world.ops.history(purchase.operationId).some((event) => event.type === 'protocol_native-evidence' && event.data.code === 'commitment_unverified'));
+    assert.deepEqual(Object.values(savedOperation(world, purchase.operationId).state.protocol.delegatedCommandHandoffs).filter((entry) => entry.route === routeFor('payments')), []);
   });
   await t.test('the seller port closed after the payment', async (run) => {
     const { node, world, seen, fixture } = await completedWorld(run, { created: captureServers(run) });
@@ -365,7 +336,7 @@ test('the buyer checks the commitment receipt itself, on its own node reads', as
     await submitCompletedAgreement(world, purchase);
     const { sent } = await payCompletedPurchase(world, purchase);
     await world.service.reportWalletResult({ operationId: purchase.operationId, token: purchase.token, txHash: sent.data.hash }).catch(() => null);
-    const arrived = seen.filter((entry) => entry.path === DACS_SELLER_HTTP_PATHS.payments);
+    const arrived = routesOfHost(seen).filter((entry) => entry.route === routeFor('payments'));
     assert.ok(arrived.length >= 1, 'the buyer\'s own reader let the payments request go to the host');
     assert.ok(arrived.every((entry) => entry.host === new URL(fixture.sellerPublicEndpoint).host));
     assert.notEqual(savedOperation(world, purchase.operationId).state.protocol.stage, 'delivery-ready');

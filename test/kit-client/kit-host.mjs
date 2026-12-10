@@ -12,10 +12,14 @@ import { fetchAsHost, proxyListener } from '../../packages/dacs-seller/test/help
 import { createSellerTransportClientAuth } from '../../packages/dacs-client/test/helpers/legacy-seller-client-auth.mjs';
 import { SELLER_TRANSPORT_HEADER } from '../../packages/dacs-client/test/helpers/old-seller-transport.mjs';
 
+// The kit host's delegated-session key: a fixed 32-byte TEST value, so a restart on the same directory reopens the same sessions.
+const TEST_KEY = Buffer.from('TEST'.repeat(8));
+
 /**
  * Starts the kit's composed host over the kit's fixture capabilities in the factory form: a `dataDirectory` in `changes` replaces the
  * top-level one, every other member of `changes` replaces a member of the factory's result, and the factory opens the wallet-session port
  * and the payment-evidence journal under the host's lease. Both are released when the test ends, whether it passes or fails.
+ * `changes.delegatedSessions` (`true`, or `{ encryptionKey }`) opts the host into delegated sessions; absent, it is the Base host.
  */
 export async function composedKitHost(t, changes = {}) {
   const fixture = await commitmentFixture(t, { vetMode: KIT_TP1_VET_MODE, publicEndpoint: FIXTURE_ENDPOINT });
@@ -24,9 +28,17 @@ export async function composedKitHost(t, changes = {}) {
   const config = { ...fixture.config };
   const { nativeArtifactAnchor } = config;
   for (const key of ['durableDirectory', 'commitOnSignature', 'nativeArtifactAnchor', 'challengeLedger', 'vetMode']) delete config[key];
-  const { dataDirectory: directory = dataDirectory, ...members } = changes;
-  const host = await startSellerHost({ dataDirectory: directory, buildCapabilities: async (lease) => ({ ...withoutPaymentEvidence(config), ...paymentEvidenceFor(lease),
-    artifactAnchor: nativeArtifactAnchor, ...hostAuthority(), listener: proxyListener(), ...members }) });
+  const { dataDirectory: directory = dataDirectory, delegatedSessions, ...members } = changes;
+  const delegated = delegatedSessions === true ? { encryptionKey: Uint8Array.from(TEST_KEY) } : delegatedSessions && typeof delegatedSessions === 'object' ? delegatedSessions : undefined;
+  const builtCapabilities = async (lease) => ({ ...withoutPaymentEvidence(config), ...paymentEvidenceFor(lease),
+    artifactAnchor: nativeArtifactAnchor, ...hostAuthority(), listener: proxyListener(), ...members });
+  // The seller key signs the session answers itself, as the delegated test world does: the fixture's read-only role does not serve that purpose.
+  const buildCapabilities = delegated === undefined ? builtCapabilities : async (lease) => {
+    const built = await builtCapabilities(lease), { signer } = built;
+    const readOnlyAnswerSigner = async (request) => (request.purpose === 'session-answer' ? Object.freeze({ claim: signer.claim, sign: (bytes) => signer.sign(bytes) }) : signer.readOnlyAnswerSigner(request));
+    return { ...built, signer: { ...signer, readOnlyAnswerSigner } };
+  };
+  const host = await startSellerHost({ dataDirectory: directory, ...(delegated === undefined ? {} : { delegatedSessions: delegated }), buildCapabilities });
   t.after(async () => { await host.close(); await rm(dataDirectory, { recursive: true, force: true }); });
   return { fixture, host, dataDirectory };
 }
