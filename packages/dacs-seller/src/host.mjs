@@ -201,8 +201,7 @@ function sweepDelegatedKeysAtStartup(sessions, isStopped) {
   }
 }
 
-// The delegated command rows by label: each `contextRows` row joined with the `effectRows` row of its label, for each label
-// whose route has a row on this host (no signature commitment gate without that row); a member both have is a TypeError.
+// The delegated command rows by label, for each label whose route has a row on this host: `contextRows` joined with `effectRows`; a member both have is a TypeError.
 function mergedCommandRows(contextRows, effectRows) {
   return Object.fromEntries(Object.keys({ ...contextRows, ...effectRows }).filter((label) => typeof (effectRows[label] ?? contextRows[label]).path === 'string').map((label) => {
     const gates = contextRows[label] ?? {}, effect = effectRows[label] ?? {};
