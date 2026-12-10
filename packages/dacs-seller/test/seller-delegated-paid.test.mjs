@@ -76,8 +76,16 @@ const assertRequest = (w, s, sent, answer) => {
     jobId: s.jobId, buyer: w.native.buyerKey.claim, seller: s.scope.seller, listingPin: s.scope.listingPin, contextScopeHash: s.scope.contextScopeHash,
     agreementHash: s.agreementHash, nonce: row.nonce, expiresAt: row.expiresAt, generation: row.generation });
 };
-// Resolves once the command `answer` is held at `held`; rejects, naming `what`, when the command answers first.
-const heldBefore = (held, answer, what) => Promise.race([held.reached, answer.then(() => { throw new Error(`TEST the command answered before ${what}`); })]);
+const HELD_WAIT_MS = 10_000;
+// Resolves once the command `answer` is held at `held`; rejects, naming `what`, when the command answers first or when
+// neither happens within `waitMs`.
+const heldBefore = async (held, answer, what, waitMs = HELD_WAIT_MS) => {
+  let timer;
+  const stalled = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(`TEST timed out after ${waitMs} ms waiting for ${what}`)), waitMs); });
+  try {
+    return await Promise.race([held.reached, answer.then(() => { throw new Error(`TEST the command answered before ${what}`); }), stalled]);
+  } finally { clearTimeout(timer); }
+};
 // Retries the payment `sent` of session `s`, whose row is `pending` after its Base payment. The same request ID sends the stored signed
 // request again, which the wire journal refuses as a replay before any Base method runs: the signed 409 completes the row. A new
 // request ID is signed afresh and gets the payment's kept outcome from the wire journal. Neither pays again. `proofReads` is the
@@ -284,4 +292,10 @@ test('the mounted delegated `buyerCopy` command reaches its Base route after del
   assert.notEqual(first.bodyHash, second.bodyHash, 'the request ID is part of the command body');
   assert.equal(first.wireBodyHash, second.wireBodyHash, 'the Base body is the same payload');
   assert.deepEqual(paymentOnNode(w, s), ONE_PAYMENT);
+});
+
+test('a command that is neither held nor answered fails the wait with a named message', async () => {
+  await assert.rejects(heldBefore({ reached: new Promise(() => {}) }, new Promise(() => {}), 'it was held', 20), /timed out after 20 ms waiting for it was held/);
+  await assert.rejects(heldBefore({ reached: new Promise(() => {}) }, Promise.resolve(), 'it was held', 20), /answered before it was held/);
+  assert.equal(await heldBefore({ reached: Promise.resolve('held') }, new Promise(() => {}), 'it was held', 20), 'held');
 });

@@ -2,12 +2,17 @@
 // Public actions must refuse before approvals or native payloads can be produced.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createPurchaseService } from '../src/purchases.mjs';
-import { createCoordinateStore } from '../src/dacs/wallet-transactions.mjs';
-import { openDatabase, transaction, isUniqueViolation } from './helpers/purchase-integrity-database.mjs';
-import { OFFLINE_AGREEMENT_MODE, createProtocolPurchases } from '../src/dacs/protocol-purchases.mjs';
-import { deliveryDeadlineView } from '../src/dacs/delivery-deadline-watch.mjs';
-import { createOperationStore } from './helpers/purchase-integrity-operations.mjs';
+import { installPurchaseAdmissionHook, loadAdmissionDouble } from './helpers/purchase-admission-hook.mjs';
+
+// These cases run with purchase actions held, set through the test seam, whatever the shipped constant says.
+installPurchaseAdmissionHook();
+(await loadAdmissionDouble()).setPurchaseAdmission('held');
+const { createPurchaseService } = await import('../src/purchases.mjs');
+const { createCoordinateStore } = await import('../src/dacs/wallet-transactions.mjs');
+const { openDatabase, transaction, isUniqueViolation } = await import('./helpers/purchase-integrity-database.mjs');
+const { OFFLINE_AGREEMENT_MODE, createProtocolPurchases } = await import('../src/dacs/protocol-purchases.mjs');
+const { deliveryDeadlineView } = await import('../src/dacs/delivery-deadline-watch.mjs');
+const { createOperationStore } = await import('./helpers/purchase-integrity-operations.mjs');
 
 // Every public service action is classified. Held actions refuse first; open
 // actions only read, record observations or reach protocol steps through the

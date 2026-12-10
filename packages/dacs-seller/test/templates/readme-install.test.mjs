@@ -8,10 +8,11 @@
 // These tests run only through npm run seller:templates-test.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { accessSync, chmodSync, constants, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync,
   writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
 import { request as httpsRequest } from 'node:https';
 import { tmpdir, userInfo } from 'node:os';
 import { basename, dirname, isAbsolute, join } from 'node:path';
@@ -24,7 +25,7 @@ import { cliFixtureLoader, installedGuardUrl } from '../helpers/cli-fixture-load
 import { startHttpsCliFixtureNode } from '../helpers/cli-https-fixture-node.mjs';
 import { makeFixtureDeploymentRecord } from '../helpers/fixture-deployment-record.mjs';
 import { FIXTURE_ENROLLMENT_KEY, FIXTURE_START_CEILINGS, closeInReverse, preparePrepublicationSeller, rewriteSellerStartConfig, runInstalledBin, runSellerUserChild,
-  sellerChildMode } from '../helpers/installed-cli-world.mjs';
+  sellerChildMode, stagedChildDirectory } from '../helpers/installed-cli-world.mjs';
 import { caddyTestLines, readmeInstallSteps } from '../helpers/readme-steps.mjs';
 
 const { SELLER_CONFIG_FILE, SELLER_CONFIG_FORMAT, SELLER_KEY_FILE, assertConfigBindsDirectory, parseSellerConfig } = await import('../../src/cli/config.mjs');
@@ -346,8 +347,35 @@ function run(argv, { env = SYSTEM_ENV, cwd, allowFailure = false } = {}) {
   return result;
 }
 const output = (argv, options) => run(argv, options).stdout;
+
+/**
+ * Runs `argv` like `run` but without blocking this process: the fixture node serves from this process's event loop, so a child
+ * that reads it must run through here. Resolves `{ status, stdout, stderr }`; fails the test on a non-zero exit unless
+ * `allowFailure`, and rejects when the child cannot start or writes more than `maxBytes`; a child still running at COMMAND_TIMEOUT_MS is killed.
+ */
+function runAsync(argv, { env = SYSTEM_ENV, cwd, allowFailure = false, maxBytes = COMMAND_OUTPUT_BYTES } = {}) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(argv[0], argv.slice(1), { env, cwd, stdio: ['ignore', 'pipe', 'pipe'], timeout: COMMAND_TIMEOUT_MS, killSignal: 'SIGKILL' });
+    const chunks = { stdout: [], stderr: [] };
+    let size = 0;
+    for (const name of ['stdout', 'stderr']) {
+      child[name].on('data', (chunk) => {
+        size += chunk.length;
+        if (size > maxBytes) { child.kill('SIGKILL'); reject(new Error(`TEST-command-output-too-large: ${argv.join(' ')}`)); } else chunks[name].push(chunk);
+      });
+    }
+    child.on('error', reject);
+    child.on('close', (status, signal) => {
+      const result = { status, stdout: Buffer.concat(chunks.stdout).toString('utf8'), stderr: Buffer.concat(chunks.stderr).toString('utf8') };
+      if (!allowFailure && status !== 0) reject(new assert.AssertionError({ message: `${argv.join(' ')}: ${signal ?? `exit ${status}`}\n${result.stderr}` }));
+      else resolve(result);
+    });
+  });
+}
+const outputAsync = async (argv, options) => (await runAsync(argv, options)).stdout;
 const succeeds = (argv) => run(argv, { allowFailure: true }).status === 0;
 const sudo = (...argv) => output(['sudo', '-n', ...argv]);
+const sudoAsync = (...argv) => outputAsync(['sudo', '-n', ...argv]);
 const asSeller = (...argv) => output(['sudo', '-n', '-u', SELLER, ...argv]);
 
 /**
@@ -394,6 +422,36 @@ function runReadmeLine(readme, text, { values = {}, env, cwd, detail = Object.ke
   return output(argv, { env, cwd });
 }
 
+/** `runReadmeLine` for a line whose command reads the fixture node or the seller, which this process serves or waits on: it leaves the event loop free. */
+async function runReadmeLineAsync(readme, text, { values = {}, env, cwd, detail = Object.keys(values).length === 0 ? null : values } = {}) {
+  const argv = readmeArgv(text, values);
+  readme.handle(text, detail);
+  return outputAsync(argv, { env, cwd });
+}
+
+/**
+ * The directories that `directories` and everything above them pass through and that others cannot search (no `o+x`), each with its
+ * mode, outermost first. A runner's home directory is often closed to other accounts, which then cannot reach files below it.
+ */
+function closedAncestors(directories) {
+  const closed = new Map();
+  for (const start of directories) {
+    for (let directory = start; directory !== dirname(directory); directory = dirname(directory)) {
+      const mode = statSync(directory).mode & 0o7777;
+      if ((mode & 0o001) === 0) closed.set(directory, mode);
+    }
+  }
+  return [...closed].map(([directory, mode]) => ({ directory, mode })).sort((a, b) => a.directory.length - b.directory.length);
+}
+
+/** Lets other accounts search every directory in `closedAncestors(directories)`; resolves the function that puts the original modes back. */
+function openSearchForSeller(directories) {
+  const closed = closedAncestors(directories);
+  const octal = (mode) => mode.toString(8).padStart(4, '0');
+  const restore = () => { for (const { directory, mode } of closed.toReversed()) sudo('chmod', octal(mode), directory); };
+  return { closed, restore, open: () => { for (const { directory, mode } of closed) sudo('chmod', octal(mode | 0o001), directory); } };
+}
+
 // Writes `bytes` to a private copy in `privateDirectory`, then installs it as `path`, owned by `owner`, with `mode`.
 function installFile(privateDirectory, path, bytes, mode, owner = 'root') {
   const source = join(privateDirectory, basename(path));
@@ -408,6 +466,13 @@ function removeUnit(name, extra = []) {
   sudo('rm', '-rf', path, `${path}.d`, ...extra);
   sudo('systemctl', 'daemon-reload');
   run(['sudo', '-n', 'systemctl', 'reset-failed', name], { allowFailure: true });
+}
+
+// Ends a start that exited non-zero: clears the unit's failed state and start count while it is still loaded (stopping a failed
+// unit unloads it, and `reset-failed` then fails with "not loaded"), then stops it, which also cancels a pending restart.
+async function endRefusedStart(name, { reset = sudo, stop = sudoAsync } = {}) {
+  await reset('systemctl', 'reset-failed', name);
+  await stop('systemctl', 'stop', name);
 }
 
 // The named properties of systemd unit `name`, as `{ property: value }`.
@@ -454,12 +519,22 @@ function filledCaddyfile(template, { globalBlock, tlsLine }, values) {
   return `${globalBlock}\n\n${lines.join('\n')}`;
 }
 
-// Run by the seller account under the loader: one HTTPS read of the fixture node, a connection to another loopback address and
-// to another port, and a name lookup. Prints its pid and the read's status, or the read's error code.
-const TRAP_PROBE_SOURCE = `import net from 'node:net';
+// One HTTPS read of the URL in `process.argv[1]`, as `read`: `{ status }` when a reply came, or `{ failure }` with the error's code
+// (or message). It uses `https.request` with a 60 s socket limit rather than `fetch`, whose connect limit is a fixed 10 s.
+const READ_PROBE_SOURCE = `import { request } from 'node:https';
+const read = await new Promise((resolve) => {
+  const call = request(process.argv[1], { agent: false, timeout: 60_000 }, (reply) => { reply.resume(); resolve({ status: reply.statusCode }); });
+  call.on('timeout', () => call.destroy(new Error('read timed out')));
+  call.on('error', (error) => resolve({ failure: error.code ?? error.message }));
+  call.end();
+});`;
+
+// Run by the seller account under the loader: the read above, a connection to another loopback address and to another port, and a
+// name lookup. Prints its pid and the read's result.
+const TRAP_PROBE_SOURCE = `${READ_PROBE_SOURCE}
+import net from 'node:net';
 import { promises as dns } from 'node:dns';
 const [rpcUrl, port, otherPort] = process.argv.slice(1);
-const status = await fetch(rpcUrl).then((reply) => reply.status, (error) => error.cause?.code ?? error.message);
 const attempt = (host, to) => new Promise((resolve) => {
   const socket = net.connect({ host, port: Number(to) });
   socket.on('error', resolve);
@@ -468,7 +543,47 @@ const attempt = (host, to) => new Promise((resolve) => {
 await attempt('127.0.0.2', port);
 await attempt('127.0.0.1', otherPort);
 await dns.lookup('seller.example.invalid').catch(() => null);
-process.stdout.write(JSON.stringify({ pid: process.pid, status }));`;
+process.stdout.write(JSON.stringify({ pid: process.pid, ...read }));`;
+
+test('the seller account is given search access to exactly the closed directories above its staged files, and the staged child directory sits under RUNNER_TEMP', (t) => {
+  const work = privateWork(t), inner = join(work, 'open', 'closed');
+  mkdirSync(inner, { recursive: true });
+  chmodSync(join(work, 'open'), 0o755);
+  chmodSync(inner, 0o750);
+  const inWork = (list) => list.filter(({ directory }) => directory.startsWith(work));
+  assert.deepEqual(inWork(closedAncestors([inner])), [{ directory: work, mode: 0o700 }, { directory: inner, mode: 0o750 }]);
+  assert.deepEqual(inWork(closedAncestors([inner, inner, work])), [{ directory: work, mode: 0o700 }, { directory: inner, mode: 0o750 }]);
+  assert.deepEqual(inWork(closedAncestors([join(work, 'open')])), [{ directory: work, mode: 0o700 }]);
+  const runnerTemp = process.env.RUNNER_TEMP;
+  t.after(() => { if (runnerTemp === undefined) delete process.env.RUNNER_TEMP; else process.env.RUNNER_TEMP = runnerTemp; });
+  process.env.RUNNER_TEMP = work;
+  assert.equal(stagedChildDirectory(), join(work, 'dacs-seller-user-child'));
+  delete process.env.RUNNER_TEMP;
+  assert.throws(() => stagedChildDirectory(), { message: 'TEST-seller-child:runner-temp' });
+});
+
+test('a command that reads a server of this process completes through the async runner, which still fails a non-zero exit and output over its bound, and the probe read reports a failure as a failure', async (t) => {
+  const server = createServer((request, reply) => reply.end('served'));
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => server.close());
+  const read = 'fetch(process.argv[1]).then((reply) => reply.text()).then((text) => process.stdout.write(text))';
+  assert.equal(await outputAsync([process.execPath, '-e', read, `http://127.0.0.1:${server.address().port}/`]), 'served');
+  await assert.rejects(runAsync([process.execPath, '-e', 'process.exit(3)']), /exit 3/);
+  assert.equal((await runAsync([process.execPath, '-e', 'process.exit(3)'], { allowFailure: true })).status, 3);
+  await assert.rejects(runAsync([process.execPath, '-e', "process.stdout.write('x'.repeat(100))"], { maxBytes: 10 }), /TEST-command-output-too-large/);
+  // The probe's HTTPS read: a status from the fixture node when its certificate is trusted; otherwise the failure's code, never a status.
+  const directory = join(privateWork(t), 'node');
+  mkdirSync(directory);
+  const node = await startHttpsCliFixtureNode({ directory, stateFile: join(directory, 'chain.json') });
+  t.after(() => node.close());
+  const readOf = async (url, env) => JSON.parse(await outputAsync([process.execPath, '--input-type=module', '-e', `${READ_PROBE_SOURCE}\nprocess.stdout.write(JSON.stringify(read));`, url],
+    { env: { PATH: process.env.PATH, ...env } }));
+  const served = await readOf(node.rpcUrl, { NODE_EXTRA_CA_CERTS: node.caFile });
+  assert.deepEqual(Object.keys(served), ['status']);
+  assert.equal(typeof served.status, 'number');
+  assert.deepEqual(await readOf(node.rpcUrl, {}), { failure: 'DEPTH_ZERO_SELF_SIGNED_CERT' });
+  assert.deepEqual(await readOf(`https://127.0.0.1:${await freePort()}/`, {}), { failure: 'ECONNREFUSED' });
+});
 
 test('the README adoption path runs from an empty directory with recorded fixture seeding of the externally held Listing prerequisite, through init, listing publish and start on the fixture node; publishing a Listing for a fresh key is outside this test', { timeout: ADOPTION_TEST_TIMEOUT_MS }, async (t) => {
   // Everywhere: the README reader against this plan, a removed privileged step or dropped sudo refused, the command mapping
@@ -482,6 +597,13 @@ test('the README adoption path runs from an empty directory with recorded fixtur
     assert.throws(() => sudoersDropIn({ runner: 'runner', nodeDir: '/opt/node/bin', securePath: '/usr/bin', ...unsafe }), { message: 'sudoers_node_dir_unsafe' });
   }
   assert.throws(() => sudoersDropIn({ runner: 'runner', nodeDir: '/opt/node/bin', securePath: '' }), { message: 'disposable_runner_required' });
+  // A refused start is ended by resetting its failed state first and stopping second; a reset that fails stops nothing.
+  const calls = [], record = (label) => async (...argv) => { calls.push(`${label} ${argv.join(' ')}`); };
+  await endRefusedStart('unit-name', { reset: record('reset'), stop: record('stop') });
+  assert.deepEqual(calls, ['reset systemctl reset-failed unit-name', 'stop systemctl stop unit-name']);
+  calls.length = 0;
+  await assert.rejects(endRefusedStart('unit-name', { reset: async () => { throw new Error('not loaded'); }, stop: record('stop') }), { message: 'not loaded' });
+  assert.deepEqual(calls, []);
   const gaps = disposableRunnerGaps();
   if (gaps.length > 0) throw Object.assign(new Error(`disposable_runner_required: ${gaps.join(', ')}`), { code: 'disposable_runner_required' });
 
@@ -528,6 +650,14 @@ test('the README adoption path runs from an empty directory with recorded fixtur
   const staging = realpathSync(mkdtempSync(join(process.env.RUNNER_TEMP, 'dacs-seller-readme-')));
   defer(() => rmSync(staging, { recursive: true, force: true }));
   chmodSync(staging, 0o755);
+  // The seller account reads the staging directory, the staged child and the checkout's loader hooks: it must search every directory above them.
+  const search = openSearchForSeller([staging, realpathSync(CHECKOUT)]);
+  defer(search.restore);
+  search.open();
+  defer(() => {
+    rmSync(stagedChildDirectory(), { recursive: true, force: true });
+    assert.equal(existsSync(stagedChildDirectory()), false, 'the staged seller-user child is removed');
+  });
   const nodeDirectory = join(staging, 'node');
   mkdirSync(nodeDirectory, { mode: 0o755 });
   const node = await startHttpsCliFixtureNode({ directory: nodeDirectory, stateFile: join(nodeDirectory, 'chain.json') });
@@ -565,9 +695,10 @@ test('the README adoption path runs from an empty directory with recorded fixtur
     [[0, loader.env.NODE_OPTIONS], [0, loader.env.NODE_EXTRA_CA_CERTS], [1, ''], [1, '']]);
   // The trap in a seller process: the HTTPS fixture read admitted with the loader's CA; another address, another port and a name lookup refused.
   const sellerEnv = { PATH: process.env.PATH, ...loader.env }, otherPort = await freePort();
-  const probe = JSON.parse(output(['sudo', '-n', '-u', SELLER, 'node', '--input-type=module', '-e', TRAP_PROBE_SOURCE, node.rpcUrl, String(nodePort), String(otherPort)], { env: sellerEnv }));
+  const probe = JSON.parse(await outputAsync(['sudo', '-n', '-u', SELLER, 'node', '--input-type=module', '-e', TRAP_PROBE_SOURCE, node.rpcUrl, String(nodePort), String(otherPort)], { env: sellerEnv }));
   const probed = loader.transcript().connections.filter((record) => record.pid === probe.pid);
-  assert.equal(typeof probe.status, 'number', String(probe.status));
+  assert.equal(probe.failure, undefined, `the fixture read failed: ${probe.failure}`);
+  assert.equal(typeof probe.status, 'number');
   assert.ok(probed.some((record) => record.admitted && record.call === 'net.Socket.connect' && record.port === nodePort), JSON.stringify(probed));
   assert.deepEqual(probed.filter((record) => !record.admitted), [{ pid: probe.pid, call: 'net.Socket.connect', admitted: false, host: '127.0.0.2', port: nodePort },
     { pid: probe.pid, call: 'net.Socket.connect', admitted: false, host: '127.0.0.1', port: otherPort },
@@ -578,7 +709,7 @@ test('the README adoption path runs from an empty directory with recorded fixtur
   readme.handle(LINE.placeKey, 'a fresh key, staged as the seller by the seller-user child (stageAdoptedKey)');
   const staged = await child('stageAdoptedKey', { dataDirectory: DATA_DIRECTORY });
   assert.deepEqual([Object.keys(staged).sort(), staged.keyStat], [['address', 'claim', 'keyStat'], sellerStat(0o600)]);
-  assert.equal(runReadmeLine(readme, LINE.init, { env: sellerEnv }), `claim: ${staged.claim}\naddress: ${staged.address}\n`);
+  assert.equal(await runReadmeLineAsync(readme, LINE.init, { env: sellerEnv }), `claim: ${staged.claim}\naddress: ${staged.address}\n`);
 
   // Step 7: seller.json is init's three fields and the README's JSON block, filled.
   const listenerPort = await freePort(), caddyPorts = { http: await freePort(), https: await freePort() }, domain = `localhost:${caddyPorts.https}`;
@@ -604,7 +735,7 @@ test('the README adoption path runs from an empty directory with recorded fixtur
 
   // Step 8: `listing publish` under the guard admitted by the loader adopts the held Listing with no chain write.
   const readsBefore = node.reads().length, substitutionsBefore = loader.transcript().moduleSubstitutions.length;
-  runReadmeLine(readme, LINE.publish, { env: sellerEnv });
+  await runReadmeLineAsync(readme, LINE.publish, { env: sellerEnv });
   assert.ok(loader.transcript().moduleSubstitutions.slice(substitutionsBefore).some((record) => record.url === installedGuardUrl(APP)), 'the installed guard was substituted');
   assert.deepEqual(node.reads().slice(readsBefore).map((read) => (read.startsWith('GET /storage-program/') ? 'GET /storage-program/' : read)), ADOPTION_READS);
   const state = await child('inspectSellerState', { dataDirectory: DATA_DIRECTORY, listingId: config.listing.listingId });
@@ -660,21 +791,20 @@ test('the README adoption path runs from an empty directory with recorded fixtur
   // A start that cannot read one installed record file fails its node qualification before /ready answers 200, with no chain write.
   sudo('chmod', '0200', installedPaths.digest);
   const cursor = journalCursor();
-  sudo('systemctl', 'start', 'dacs-seller');
+  await sudoAsync('systemctl', 'start', 'dacs-seller');
   const refusalLine = await waitFor('refused start', () => journalSince(cursor).findLast((line) => line.startsWith('{')), (line) => line !== undefined);
   await waitFor('refused start exit', () => unitProperties('dacs-seller', ['ExecMainCode']).ExecMainCode, (code) => code !== '0');
   assert.equal(JSON.parse(refusalLine).code, 'deployment_unqualified');
   assert.notEqual((await readyNow()).status, 200);
   assert.equal(node.chainWrites(), 0);
-  sudo('systemctl', 'stop', 'dacs-seller');
-  sudo('systemctl', 'reset-failed', 'dacs-seller');
+  await endRefusedStart('dacs-seller');
   sudo('chmod', '0600', installedPaths.digest);
 
   // Steps 10 and 11: the seller starts under systemd as its own user and is ready through Caddy.
   runReadmeLine(readme, LINE.enable);
-  runReadmeLine(readme, LINE.start, { detail: dropIn });
+  await runReadmeLineAsync(readme, LINE.start, { detail: dropIn });
   await waitFor('seller ready', readyNow, (reply) => reply.status === 200);
-  const ready = runReadmeLine(readme, LINE.ready, { values: { '<your-domain>': domain }, env: { ...SYSTEM_ENV, CURL_CA_BUNDLE: tls.cert } });
+  const ready = await runReadmeLineAsync(readme, LINE.ready, { values: { '<your-domain>': domain }, env: { ...SYSTEM_ENV, CURL_CA_BUNDLE: tls.cert } });
   assert.deepEqual(JSON.parse(ready), { ready: true, causes: [] });
   const sellerPid = mainPid('dacs-seller');
   assert.equal(output(['ps', '-o', 'uid=', '-p', String(sellerPid)]).trim(), String(seller.uid));
@@ -683,7 +813,7 @@ test('the README adoption path runs from an empty directory with recorded fixtur
     installedModule('dacs-seller', 'src', 'devnet-demo', 'deployment-qualification.mjs'), installedModule('dacs-client', 'src', 'dacs', 'purchase-admission-state.mjs')].sort());
 
   // Stopped, the seller wrote its connections: each one admitted, to the fixture node.
-  sudo('systemctl', 'stop', 'dacs-seller');
+  await sudoAsync('systemctl', 'stop', 'dacs-seller');
   const connections = loader.transcript().connections.filter((record) => record.pid === sellerPid);
   assert.ok(connections.length > 0 && connections.every((record) => record.admitted && (record.call !== 'net.Socket.connect' || record.port === nodePort)),
     JSON.stringify(connections));

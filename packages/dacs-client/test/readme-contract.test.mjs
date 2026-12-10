@@ -5,10 +5,15 @@ import { readFileSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
-import * as client from '@kynesyslabs/dacs-client';
-import { createOperationStore } from './helpers/purchase-integrity-operations.mjs';
-import { bindFixture } from './fixtures/tp1-authority-reader.mjs';
-import { createEphemeralWallet } from './fixtures/wallet.mjs';
+import { installPurchaseAdmissionHook, loadAdmissionDouble } from './helpers/purchase-admission-hook.mjs';
+
+// These cases run with purchase actions held, set through the test seam, whatever the shipped constant says.
+installPurchaseAdmissionHook();
+(await loadAdmissionDouble()).setPurchaseAdmission('held');
+const client = await import('@kynesyslabs/dacs-client');
+const { createOperationStore } = await import('./helpers/purchase-integrity-operations.mjs');
+const { bindFixture } = await import('./fixtures/tp1-authority-reader.mjs');
+const { createEphemeralWallet } = await import('./fixtures/wallet.mjs');
 
 const { binding, currentLocal } = await bindFixture();
 const admission = { binding, currentLocal };
