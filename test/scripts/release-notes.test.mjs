@@ -90,7 +90,9 @@ function pinned(name, version) {
   if (POLICY_NAMES.includes(name)) return version === undefined || version === policy.plannedVersion;
   const locked = Object.entries(lock.packages).filter(([path]) => path.endsWith(`node_modules/${name}`)).map(([, entry]) => entry.version);
   if (version === undefined ? locked.length > 0 : locked.includes(version)) return true;
-  return version !== undefined && workflowText.includes(`${name}@${version}`);
+  if (version === undefined) return false;
+  const escape = text => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`(?<![A-Za-z0-9._/@-])${escape(name)}@${escape(version)}(?![A-Za-z0-9.-])`).test(workflowText);
 }
 
 /**
@@ -229,6 +231,12 @@ test("a package name in any of the five reference forms must be pinned, and the 
   assert.deepEqual([...referenceFindings(notesSource + control), ...outsideGrammarFindings(notesSource + control)], []);
   assert.equal(pinned("left-pad"), false);
   assert.deepEqual(referenceFindings(`${notesSource}\n\nIt uses the \`left-pad\` package.\n`), ["unpinned package: left-pad"]);
+  const npmPin = `npm@${/(?<![A-Za-z0-9._/@-])npm@(\d+\.\d+\.\d+)/.exec(workflowText)?.[1]}`;
+  assert.equal(pinned("npm", npmPin.slice(4)), true);
+  for (const [name, version] of [["pm", npmPin.slice(4)], ["m", npmPin.slice(4)], ["npm", `${npmPin.slice(4)}0`]]) {
+    assert.equal(pinned(name, version), false, `${name}@${version}`);
+    assert.deepEqual(referenceFindings(`${notesSource}\n\nRun \`${name}@${version}\`.\n`), [`unpinned package: ${name}@${version}`]);
+  }
   for (const written of ["with `left-pad` absent", "with left-pad absent", "the leftpad package"]) {
     assert.notDeepEqual(outsideGrammarFindings(`${notesSource}\n\nIt works ${written}.\n`), [], written);
   }
