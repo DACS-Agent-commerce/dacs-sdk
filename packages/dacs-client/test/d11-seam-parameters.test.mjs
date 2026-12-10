@@ -5,16 +5,21 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
-import { createPurchaseService } from '../src/purchases.mjs';
-import { createProtocolPurchases } from '../src/dacs/protocol-purchases.mjs';
-import { createDeliveryDeadlineWatch, deliveryDeadlineView } from '../src/dacs/delivery-deadline-watch.mjs';
 import { DatabaseSync } from 'node:sqlite';
-import { openDatabase } from './helpers/purchase-integrity-database.mjs';
-import { purchaseStore, createSqlitePurchaseStore } from '../src/seams/purchase-store-not-wired.mjs';
-import { walletPurposes } from '../src/seams/wallet-actions-not-wired.mjs';
-import { DEVNET_NATIVE_COMMITMENT_MARKER } from '../src/devnet-demo/commitment-consumer.mjs';
-import * as wallet from '../src/public/portal/embedded-wallet/sdk-provider.mjs';
-import * as transport from '../src/wallet/devnet-native-transport.mjs';
+import { installPurchaseAdmissionHook, loadAdmissionDouble } from './helpers/purchase-admission-hook.mjs';
+
+// These cases run with purchase actions held, set through the test seam, whatever the shipped constant says.
+installPurchaseAdmissionHook();
+(await loadAdmissionDouble()).setPurchaseAdmission('held');
+const { createPurchaseService } = await import('../src/purchases.mjs');
+const { createProtocolPurchases } = await import('../src/dacs/protocol-purchases.mjs');
+const { createDeliveryDeadlineWatch, deliveryDeadlineView } = await import('../src/dacs/delivery-deadline-watch.mjs');
+const { openDatabase } = await import('./helpers/purchase-integrity-database.mjs');
+const { purchaseStore, createSqlitePurchaseStore } = await import('../src/seams/purchase-store-not-wired.mjs');
+const { walletPurposes } = await import('../src/seams/wallet-actions-not-wired.mjs');
+const { DEVNET_NATIVE_COMMITMENT_MARKER } = await import('../src/devnet-demo/commitment-consumer.mjs');
+const wallet = await import('../src/public/portal/embedded-wallet/sdk-provider.mjs');
+const transport = await import('../src/wallet/devnet-native-transport.mjs');
 
 const notWired = (seam) => (error) => error.name === 'NotWiredError' && error.code === 'client_not_wired' && error.seam === seam;
 // Any use of these throws: a factory that refuses first never touches them.
