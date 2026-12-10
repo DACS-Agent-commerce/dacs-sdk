@@ -14,10 +14,13 @@ import { createOperatorBuyerAccess } from '../../packages/dacs-seller/src/devnet
 import { DEMOS_SR2_FIXTURE_RECEIPT } from '../../packages/dacs-seller/src/dacs/demos-sr2-adapter.mjs';
 import { buyer as rawSeedBuyer, seller as rawSeedSeller } from '../../packages/dacs-seller/test/helpers/protocol-fixture.mjs';
 import { captureServers } from '../../packages/dacs-seller/test/helpers/listener-host.mjs';
-import { NOW, beginCompletedPurchase, buyerCommitmentReceipts, completedWorld, drivePurchase, driveCompletedPurchase,
-  payCompletedPurchase, purchaseWorld, savedOperation, sellerAuthorityOf, sellerRequestsOf, sellerRoutesOf, signAsBuyer, submitCompletedAgreement } from './client-purchase.mjs';
+import { enrolled } from '../../packages/dacs-seller/test/helpers/kit-wallet-session.mjs';
+import { NOW, beginCompletedPurchase, buyerCommitmentReceipts, completedWorld, completedWorldBuyer, completedWorldFixture, drivePurchase, driveCompletedPurchase,
+  fetchThroughNode, openCompletedBuyerWorld, payCompletedPurchase, purchaseWorld, savedOperation, sellerAuthorityOf, sellerRequestsOf, sellerRoutesOf, signAsBuyer,
+  submitCompletedAgreement, worldPaths } from './client-purchase.mjs';
 import { composedKitHost } from './kit-host.mjs';
 import { progressProblems, purchaseCaseOf } from './index-rules.mjs';
+import { sharedPurchaseNode } from './shared-purchase-node.mjs';
 
 const PRESENTATION_DOMAIN = 'dacs-bundle-presentation:v1:';
 const PURCHASE_CASE = purchaseCaseOf(JSON.parse(readFileSync(new URL('./harness-index.json', import.meta.url), 'utf8')));
@@ -261,6 +264,32 @@ test('the seller host\'s job access lets the completed world\'s buyer reach the 
     assert.deepEqual(paymentQuestions(world), []);
     assert.deepEqual(buyerTransfers(node, world.wallet.getPublicAccount().address), []);
   });
+});
+
+test('a world without node makes its supplied proof once, at open', async (run) => {
+  run.mock.method(Date, 'now', () => NOW);
+  const node = sharedPurchaseNode();
+  run.after(() => node.close());
+  const started = await node.startSellerHost(run), buyer = await completedWorldBuyer(), fixture = completedWorldFixture(started, buyer);
+  fetchThroughNode(run, node);
+  const proofs = [], sellerEndpointProof = (input) => { proofs.push(input); return node.sellerEndpointProof(input); };
+  const world = await openCompletedBuyerWorld({ ...worldPaths(run), fixture, now: () => NOW, buyerRpcEndpoint: node.endpoint, sellerAuthority: node.sellerAuthority,
+    sellerAccess: { sellerEndpointProof, sellerRoute: node.sellerRoute } });
+  run.after(() => world.close());
+  const { binding, parts } = sellerAuthorityOf(world), [input] = proofs;
+  assert.equal(proofs.length, 1, 'the proof was made at open');
+  assert.equal(input.binding, binding, 'under the composition binding');
+  assert.deepEqual(input.local, parts.owner.currentLocal(), 'and its current local state');
+  assert.deepEqual({ listingPin: input.listingPin, publicEndpoint: input.publicEndpoint, now: input.now }, { listingPin: fixture.listingPin, publicEndpoint: fixture.sellerPublicEndpoint, now: NOW });
+  assert.equal(typeof input.readCommitmentReceipt, 'function', 'with the buyer\'s commitment receipt reader');
+  // The seller side admits this buyer and its job, as a world with node does on its own.
+  node.buyerEnrollment.entries.set(buyer.buyerClaim, [enrolled(buyer.buyerClaim)]);
+  const address = world.wallet.getPublicAccount().address;
+  await beginCompletedPurchase(world, { onPrepared: ({ operationId }) => node.buyerJobs.set(savedOperation(world, operationId).terms.protocol.jobId, address) });
+  const [context] = posts(world, 'context');
+  assert.equal(context?.status, 200, 'the plan reached the seller through the supplied route');
+  assert.ok(answerOf(context).value, 'the seller answered the context command');
+  assert.equal(proofs.length, 1, 'later seller requests make no second proof');
 });
 
 test('the buyer does not approve or pay when the seller offers no signed commitment', async (t) => {
