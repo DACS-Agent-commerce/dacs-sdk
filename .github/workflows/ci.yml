@@ -155,9 +155,18 @@ jobs:
           DACS_UNIT_TEST_SHARD: ${{ matrix.shard }}
         run: node scripts/run-unit-tests.mjs
 
+      # The harness's installed-seller tests start the seller from this prepared consumer.
+      - name: Prepare locked seller consumer for the kit-client harness
+        if: matrix.suite == 'kit-client'
+        env:
+          DACS_SELLER_SMOKE_DIR: ${{ runner.temp }}/dacs-seller-consumer
+        run: npm run seller:prepare -- "$DACS_SELLER_SMOKE_DIR"
+
       # One job on node 22, every harness file; it is not split.
       - name: Test the kit-client contract harness
         if: matrix.suite == 'kit-client'
+        env:
+          DACS_SELLER_SMOKE_DIR: ${{ runner.temp }}/dacs-seller-consumer
         run: npm run kit-client:test
 
   # build-test is split into jobs that run side by side; the required checks "build-test (node 22)" and

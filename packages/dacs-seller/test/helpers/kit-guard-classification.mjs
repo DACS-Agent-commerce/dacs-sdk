@@ -118,10 +118,27 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
   'src/dacs/seller-admission-transaction.mjs': { effect: { createContextAdmissionTransaction: ['begin', 'runningCheck', 'reserveContext', 'complete', 'compensate'] }, pure: ['admissionCleanupRead', 'admissionRecordReader', 'admissionTransactionInternals', 'assertAdmissionJobLease', 'evidenceProof', 'storedCause'] },
   'src/dacs/seller-challenge-ledger.mjs': { effect: { createSellerChallengeLedger: ['issue'] }, pure: ['deepFreeze'] },
   'src/dacs/seller-completion-records.mjs': { effect: {  }, pure: ['createCompletionRecords'] },
-  'src/dacs/seller-context-attempt.mjs': { effect: {  }, pure: ['createContextAttempt'] },
+  // The custody signs only through its returned handle's guarded signer.
+  'src/dacs/seller-delegated-keys.mjs': { effect: {}, pure: ['copyDelegatedKey', 'openDelegatedCustody', 'sellerDelegatedKeyInternals', 'sellerDelegatedKeyProbe', 'sellerSessionStore', 'validateDelegatedSessions'] },
+  'src/dacs/seller-delegated-capabilities.mjs': { effect: {}, pure: ['sellerCapabilityStore'] },
+  // A session answer is signed only by the read-only role of the wire its caller passes in.
+  'src/dacs/seller-session-answer.mjs': { effect: {}, pure: ['completeSessionAnswer', 'signSessionAnswer'] },
+  // The session routes write only the session store's rows and sign only through completeSessionAnswer's read-only role.
+  'src/dacs/seller-delegated-sessions.mjs': { effect: {}, pure: ['createDelegatedSessionRoutes'] },
+  // The command mount is built inside the guarded HTTP handler, from the handler's own wire, agent and routes.
+  'src/dacs/seller-delegated-commands.mjs': { effect: {}, pure: ['createDelegatedCommands'] },
+  // Building the delegated command reads and signs nothing; it runs inside the guarded HTTP handler.
+  'src/dacs/seller-delegated-command.mjs': { effect: {}, pure: ['createDelegatedCommand'] },
+  // Building the proof signs nothing; its returned signer reaches the custody handle's guarded signature.
+  'src/dacs/seller-endpoint-proof.mjs': { effect: {}, pure: ['createSellerEndpointProof'] },
+  // Building the context command rows reads nothing; their handlers run the Base context routes through the command mount.
+  'src/dacs/seller-delegated-context.mjs': { effect: {}, pure: ['createContextCommandRows'] },
+  // Building the effect command rows reads nothing; their handlers run the Base effect routes through the command mount.
+  'src/dacs/seller-effect-rows.mjs': { effect: {}, pure: ['createEffectCommandRows'] },  'src/dacs/seller-context-attempt.mjs': { effect: {  }, pure: ['createContextAttempt'] },
   'src/dacs/seller-context-continuation.mjs': { effect: {  }, pure: ['createAcceptedContinuation', 'createContextOutcomeRevalidation', 'createContinuationCheck'] },
   'src/dacs/seller-context-recovery.mjs': { effect: {  }, pure: ['resumeContext'] },
-  'src/dacs/seller-context-route.mjs': { effect: {  }, pure: ['completedContextOutcome', 'contextOperationView', 'createSellerContextRecords', 'createSellerContextRoute', 'createWireSellerContextRoute'] },
+  'src/dacs/seller-context-route.mjs': { effect: {  }, pure: ['bundleAuthentic', 'completedContextOutcome', 'contextOperationView', 'createSellerContextRecords', 'createSellerContextRoute',
+    'createWireSellerContextRoute', 'scopeTermsProblem'] },
   'src/dacs/seller-durable-state.mjs': { effect: { createSellerDurableState: ['signOnce', 'anchor'] }, pure: ['SellerRecoveryError'] },
   'src/dacs/seller-effect-routes.mjs': { effect: {  }, pure: ['createSellerEffectRoutes'] },
   'src/dacs/seller-http.mjs': { effect: { createSellerHttpHandler: ['createSellerHttpHandler'], createSellerAgentClient: ['createSellerAgentClient'] }, pure: ['SellerRefusedError', 'SellerTlsUnusableError', 'SellerUnavailableError', 'createCompletedOutcomeReader', 'createOrdinaryCompletionPort', 'endWireAttempt', 'loopbackSocket', 'refusalMessage', 'sellerFailureAttempt', 'sellerFailureCause'] },
@@ -326,6 +343,44 @@ export const RETURNED_CLASSIFICATION = Object.freeze({
   'src/dacs/seller-completion-records.mjs#createCompletionRecords': { role: [], effect: {}, pure: ['complete', 'reservationRow'] },
   'src/dacs/accounting-reconciliation.mjs#createAccountingReconciler': { role: [], effect: {}, pure: ['reconcileStartup'] },
   'src/dacs/seller-challenge-ledger.mjs#createSellerChallengeLedger': { role: [], effect: { issue: ['issue'] }, pure: LEDGER_LOCAL },
+  'src/dacs/seller-delegated-keys.mjs#openDelegatedCustody': { role: [], effect: { 'internals.signDelegatedRequest': ['sellerDelegatedKey.sign'] },
+    pure: ['hostLease.assertCurrent', ...prefixed('internals', ['assertLease', 'now', 'open', 'readSession', 'registerSchema', 'reportRetirement', 'seal', 'transaction']),
+      ...prefixed('sessions', ['begin', 'reports', 'state', 'sweep'])] },
+  'src/dacs/seller-delegated-keys.mjs#sellerDelegatedKeyInternals': { role: [], effect: { signDelegatedRequest: ['sellerDelegatedKey.sign'] },
+    pure: ['assertLease', 'now', 'open', 'readSession', 'registerSchema', 'reportRetirement', 'seal', 'transaction'] },
+  'src/dacs/seller-delegated-keys.mjs#copyDelegatedKey': { role: [], effect: {}, pure: ['zero'] },
+  'src/dacs/seller-delegated-keys.mjs#sellerDelegatedKeyProbe': { role: [], effect: {}, pure: ['keyCopyZeroed'] },
+  // The session store writes only its own rows; the challenge ledger's guarded issue runs its bootstrap callback.
+  'src/dacs/seller-delegated-keys.mjs#sellerSessionStore': { role: [], effect: {}, pure: ['bootstrapAnswerOnIssue', 'completeAnswerRow', 'consumeChallengeUse',
+    'delegatedDigest', 'delegationDigest', 'readAnswerRow', 'readFrozenBegin', 'reservePreCapability', 'stageBeginAnswer', 'stageRefusalAnswer'] },
+  // Each session route signs its staged answer only through the read-only role (completeSessionAnswer); bootstrap also signs its
+  // internal challenge through the custody's guarded signer.
+  'src/dacs/seller-delegated-sessions.mjs#createDelegatedSessionRoutes': { role: ['handlers./dacs/v1/sessions/begin', 'handlers./dacs/v1/sessions/bootstrap',
+    'handlers./dacs/v1/sessions/identity'], effect: {}, pure: [] },
+  // The capability store writes only its own rows and the session generation; it signs nothing.
+  'src/dacs/seller-delegated-capabilities.mjs#sellerCapabilityStore': { role: [], effect: {}, pure: ['bindDelegatedAgreement', 'mintCapability', 'readBootstrapDelegation',
+    'readIdentityPresentation', 'requireDelegatedCapability'] },
+  // The command mount runs a dispatched command on the handler's own Base routes, which reach the same guarded entries as the handler.
+  'src/dacs/seller-delegated-commands.mjs#createDelegatedCommands': { role: [], effect: { serve: ['effectBoundary', 'issue', 'reserveCoordinated'] }, pure: ['admitDelegatedBasePath'] },
+  // `command` signs the internal request through the endpoint proof's guarded signer, then dispatches it to its Base route; each read
+  // handler runs its Base route once through the mount's runner, which reaches the guarded entries a direct request reaches.
+  'src/dacs/seller-delegated-command.mjs#createDelegatedCommand': { role: [],
+    effect: { command: ['sellerDelegatedKey.sign', 'effectBoundary', 'reserveCoordinated'],
+      'handlers./dacs/v1/agreements/state': ['effectBoundary', 'reserveCoordinated'], 'handlers./dacs/v1/bundles/buyer-copy': ['effectBoundary', 'reserveCoordinated'] },
+    pure: [] },
+  // `current` reads the host's discovery document, which the seller key's closed discovery role signs; `signEnvelope` signs through
+  // the custody handle's guarded signer.
+  'src/dacs/seller-endpoint-proof.mjs#createSellerEndpointProof': { role: ['current'], effect: { signEnvelope: ['sellerDelegatedKey.sign'] }, pure: [] },
+  // Each context handler runs its Base context route once through the mount's runner, which reaches that route's guarded entries;
+  // the other members read the stores and the agent, or bind the Agreement through the capability store, and sign nothing.
+  'src/dacs/seller-delegated-context.mjs#createContextCommandRows': { role: [], effect: { 'contextChallenge.handler': ['issue'], 'context.handler': PROVIDER_CALLS },
+    pure: ['commitment.precheck', 'context.rebuild', 'context.shape', 'contextChallenge.afterEffect', 'contextChallenge.rebuild', 'contextChallenge.shape',
+      'payment.precheck', 'proposal.afterEffect', 'proposal.precheck'] },
+  // Each effect handler runs its Base effect route once through the mount's runner, which reaches the guarded entries a direct
+  // request of that route reaches; the rebuilds read the agent and the signed CREATE additions read the seller's own anchor.
+  'src/dacs/seller-effect-rows.mjs#createEffectCommandRows': { role: [],
+    effect: Object.fromEntries(['proposal', 'commitment', 'payment', 'bundleRequest', 'countersignature'].map((row) => [`${row}.handler`, ['effectBoundary', 'reserveCoordinated']])),
+    pure: ['bundleRequest.rebuild', 'commitment.afterEffect', 'commitment.rebuild', 'countersignature.rebuild', 'payment.afterEffect', 'payment.rebuild', 'proposal.rebuild'] },
   'src/dacs/closed-bootstrap-gate.mjs#createClosedBootstrapGate': { role: [], effect: {}, pure: ['()'] },
   'src/dacs/bootstrap-scope.mjs#createBootstrapScopes': { role: [], effect: {}, pure: ['current', 'enter'] },
   'src/dacs/abandoned-purchase.mjs#createAbandonedPurchaseState': { role: [], effect: {}, pure: ['()'] },
@@ -467,4 +522,5 @@ export const NO_CAPABILITY = Object.freeze({
 export const ALSO_CONSTRUCTORS = Object.freeze(['resumeContext', 'demDeliveryContextHost', 'wireAuthenticator', 'commitmentReader', 'currentAuthorizationFor',
   'sellerRecordsPurchaseResolver', 'signatureCommitmentAnchor', 'storageWriteRpcSigner', 'startSellerHost', 'contextOperationView', 'completedContextOutcome',
   'sellerStoreInternals', 'admissionTransactionInternals', 'admissionRecordReader', 'loadKeyFile', 'deliverableJournalFor', 'paymentEvidenceWalletJournalOf', 'acquireSellerStateLock', 'wireJournalState',
-  'buildSessionCapabilities', 'loadServiceProducer', 'currentCreateOperation']);
+  'buildSessionCapabilities', 'loadServiceProducer', 'currentCreateOperation', 'copyDelegatedKey', 'sellerDelegatedKeyInternals', 'sellerDelegatedKeyProbe',
+  'sellerSessionStore', 'sellerCapabilityStore']);
