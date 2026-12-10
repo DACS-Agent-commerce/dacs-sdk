@@ -15,7 +15,7 @@ import { listingPin } from '../src/dacs/purchase-protocol.mjs';
 import { DELEGATED_COMMAND_ROUTES, sellerCapabilityStore } from '../src/dacs/seller-delegated-capabilities.mjs';
 import { createDelegatedCommand } from '../src/dacs/seller-delegated-command.mjs';
 import { createSellerEndpointProof } from '../src/dacs/seller-endpoint-proof.mjs';
-import { sellerContextScopeHash } from '../src/dacs/seller-transport-auth.mjs';
+import { sellerContextScopeHash, sellerStoreInternals } from '../src/dacs/seller-transport-auth.mjs';
 import { KIT_TP1_VET_MODE } from '../src/host.mjs';
 import { createSellerTransportStore } from './helpers/bound-transport-store.mjs';
 import { anchorAgreement, commandOf, commandRows, commandWorld, contextCommand, contextWorld, derivedOf, effectCommand, holdThroughOrdinaryHost, mint, openContext,
@@ -24,6 +24,8 @@ import { custodyWorld, jobOf, privateDirectory, requestFor, withDatabase } from 
 import { HOST_CONTEXT_CALLBACKS } from './helpers/host-context-callbacks.mjs';
 import { EXPORT_CLASSIFICATION, RETURNED_CLASSIFICATION } from './helpers/kit-guard-classification.mjs';
 import { NOW, buyer, seller } from './helpers/protocol-fixture.mjs';
+import { privateModule } from './helpers/private-module.mjs';
+import { authorityReader } from './helpers/wire-authority-fixture.mjs';
 import { receiptReader, wireContinuationFixture, wireRouteFixture } from './helpers/wire-continuation-fixture.mjs';
 
 const { state: STATE, proposals: PROPOSALS, commitments: COMMITMENTS, payments: PAYMENTS, bundleRequest: BUNDLE_REQUEST,
@@ -57,7 +59,8 @@ const refusedProof = (promise, causeCode, leg) => assert.rejects(promise, (error
  * with a custody session for that job. `reads` counts the proof's discovery reads (`fault`, while set, answers in place of the seller's
  * own document; `first` keeps the first bytes read; `served` reads the document the wire fixture signed for the Listing's endpoint,
  * `buyerWire.document`, instead of one signed here), `calls` records each `signDelegatedRequest` input and `signatures` counts those
- * that signed. `proof()` builds a maker over the current wire; `restart()` reopens the agent and builds a new wire.
+ * that signed. `proof()` builds a maker over the current wire; `restart()` reopens the agent and builds a new wire. `store` is the
+ * seller's transport store the wire reads.
  */
 async function wireWorld(t, { notAfter, served = false } = {}) {
   const retained = await wireContinuationFixture(t, { notAfter });
@@ -89,7 +92,7 @@ async function wireWorld(t, { notAfter, served = false } = {}) {
   const delegation = { payload, signature: buyer.signBytes(Buffer.from(DACS_SELLER_HTTP_DOMAINS.delegation + canonicalize(payload), 'utf8')).toString('base64url') };
   const agreementHash = contentHash(retained.agent().transportAgreementOf(jobId));
   return Object.assign(w, {
-    wireWith: makeWire, delegation, agreementHash, hostLease: custody.custody.hostLease, session: () => custody.custody.sessions.state(jobId),
+    wireWith: makeWire, store, delegation, agreementHash, hostLease: custody.custody.hostLease, session: () => custody.custody.sessions.state(jobId),
     proofOptions: () => ({ wire: w.wire, listing, publicEndpoint: own.publicEndpoint, readDiscovery, handle, hostLease: custody.custody.hostLease }),
     proof: () => createSellerEndpointProof(w.proofOptions()),
     restart: async () => { await retained.reopen(); Object.assign(w, await makeWire()); },
@@ -173,6 +176,21 @@ test('a delegated request is signed only under the seller\'s own current endpoin
     t.mock.timers.tick(READ_TIMEOUT_MS);
     await assert.rejects(timedOut, (error) => error.code === UNAVAILABLE && error.cause?.name === 'TimeoutError');
     assert.deepEqual([w.reads.count, w.calls.length], [1, 0]);
+  });
+
+  await t.test('real wire: a request changed after the wire copied it is refused before the handle signs anything', async (t) => {
+    const w = await wireWorld(t);
+    const request = w.request(STATE), reader = authorityReader();
+    let armed = false;
+    Object.assign(w, await w.wireWith({ readAuthority: (scope) => {
+      if (armed && scope.sessionId === w.jobId) { armed = false; request.nonce = 'TVVUQVRFRF9OT05DRV8xNg'; }
+      return reader(scope);
+    } }));
+    const maker = w.proof();
+    armed = true;
+    await assert.rejects(createdSign(w, STATE, { maker, request }), { name: 'TypeError' });
+    assert.equal(request.nonce, 'TVVUQVRFRF9OT05DRV8xNg', 'the request was changed while the wire held it');
+    assert.deepEqual([w.calls.length, w.signatures], [0, 0]);
   });
 
   await t.test('construction refuses a missing input, a bad handle or lease and an unsupported Listing, before any read or signature', async (t) => {
@@ -406,6 +424,41 @@ test('a paid continuation keeps its endpoint proof after the Listing window ends
   await refusedProof(maker.current(w.call(PAYMENTS, { jobId: otherJob })), 'continuation_commitment_invalid', 'a payment with no retained commitment');
 });
 
+// The endpoint proof module with each signing context it hands the wire kept in `signingContexts`; the real wire still signs.
+// The continuation capability's kind is visible only there: the wire carries it neither in the envelope nor in its checks.
+const { createSellerEndpointProof: recordingEndpointProof, signingContexts } = await privateModule(new URL('../src/dacs/seller-endpoint-proof.mjs', import.meta.url),
+  ['signingContexts'], (source) => {
+    const replaced = source.replace('await signWireEnvelope(request, {', 'await recordedSignature(request, {');
+    if (!replaced.includes('recordedSignature(')) throw new Error('TEST the signing seam no longer matches seller-endpoint-proof.mjs');
+    return `const signingContexts = [];
+const recordedSignature = (request, context, delegation) => { signingContexts.push(context); return signWireEnvelope(request, context, delegation); };\n${replaced}`;
+  });
+
+test('a not-ready proof signs a first stage request with a next-stage continuation and a retried prepared row with a retry continuation', async (t) => {
+  const w = await wireWorld(t);
+  const maker = recordingEndpointProof(w.proofOptions());
+  // Signs `path`'s request with `retry`, checks the wire opens it, and returns the continuation kind the wire was given.
+  const continuationKind = async (path, retry) => {
+    const before = signingContexts.length;
+    const { header } = await maker.signEnvelope({ request: w.request(path), delegation: w.delegation, session: w.session(), retry });
+    await opened(w, header);
+    assert.equal(signingContexts.length, before + 1, path);
+    return signingContexts.at(-1).continuation?.kind ?? 'none';
+  };
+  // The tuple the seller keeps when it admits the job: the wire mints a continuation only for a job it holds one for.
+  const internals = sellerStoreInternals(w.store);
+  internals.transaction(() => internals.keepPurchaseProfileWithin(w.jobId, w.wire.binding.profile, w.now()));
+  assert.deepEqual(w.wire.tuple(w.jobId), w.wire.binding.profile);
+  w.reads.fault = () => documentFor(w.wire, w.own, { ready: false });
+  for (const path of [PROPOSALS, COMMITMENTS]) {
+    assert.equal(await continuationKind(path, false), 'next-stage', `${path}: the first attempt`);
+    assert.equal(await continuationKind(path, true), 'retry', `${path}: a retried prepared row`);
+  }
+  assert.equal(await continuationKind(STATE, false), 'none', 'a state read needs no continuation');
+  w.reads.fault = null;
+  assert.equal(await continuationKind(PROPOSALS, false), 'none', 'a ready proof needs no continuation');
+});
+
 test('the wire fixture signs the seller\'s discovery document for the endpoint it is given, the Listing\'s own by default', async (t) => {
   const w = await wireWorld(t);
   assert.equal(w.buyerWire.endpointProof.payload.publicEndpoint, w.own.publicEndpoint);
@@ -617,7 +670,8 @@ test('a delegated proposal binds the retained Agreement once and releases the co
     assert.deepEqual([requestOf(answer).agreementHash, projected.agreementHash, envelope.payload.agreementHash], [null, null, proposed.transportIdentity.agreementHash], leg);
     assert.notEqual(envelope.payload.agreementHash, projected.contextScopeHash, leg);
     await peerVerifies(w, answer);
-    assert.deepEqual([w.count('bindDelegatedAgreement'), boundHashOf(w, other.jobId), rowOf(w, `TEST-proposal-${n}`).state], [0, null, 'completed'], leg);
+    // A Base failure (a 5xx answer) leaves the row pending; any other answer completes it.
+    assert.deepEqual([w.count('bindDelegatedAgreement'), boundHashOf(w, other.jobId), rowOf(w, `TEST-proposal-${n}`).state], [0, null, status < 500 ? 'completed' : 'pending'], leg);
     w.reset();
     refused(await send(w, commitment(other, `TEST-commit-${n}`, null)), 409, 'session_agreement_unbound', leg);
     assert.deepEqual(effectsOf(w), NO_EFFECTS, leg);
@@ -826,14 +880,24 @@ test('a retried delegated commitment, or a payment cut before dispatch, never re
   const paidOnce = await retried(payment(s, 'TEST-payment-3', h), 'a payment');
   assert.deepEqual([paidOnce.status, baseAnswerOf(paidOnce).error, w.spy.dispatches, baseCalls(w, 'payment')], [409, 'native_evidence_required', 1, 1]);
 
-  // An Agreement read the Base cannot settle answers operation_uncertain, and its retry makes no new effect.
+  // An Agreement read the Base cannot settle answers operation_uncertain and leaves its row pending; the same request ID again is the
+  // Base's signed peer_request_replayed, and neither makes a new effect.
   const unread = await mint(w, 4), { h: unreadHash } = await proposeAndAnchor(w, unread), read = w.fixture.controls.read;
   w.fixture.controls.read = () => { throw new Error('TEST the Agreement anchor cannot be read'); };
   const uncertain = await send(w, commitment(unread, 'TEST-commit-4', unreadHash));
   w.fixture.controls.read = read;
   assert.deepEqual([uncertain.status, baseAnswerOf(uncertain).error], [503, 'operation_uncertain'], uncertain.text);
+  assert.deepEqual([rowOf(w, 'TEST-commit-4').state, rowOf(w, 'TEST-commit-4').status], ['pending', null]);
+  await peerVerifies(w, uncertain);
   w.reset();
-  assert.deepEqual(sentAnswer(await send(w, commitment(unread, 'TEST-commit-4', unreadHash))), sentAnswer(uncertain));
+  const replayedAgain = await send(w, commitment(unread, 'TEST-commit-4', unreadHash));
+  assert.deepEqual([replayedAgain.status, baseAnswerOf(replayedAgain).error], [409, 'peer_request_replayed'], replayedAgain.text);
+  await peerVerifies(w, replayedAgain);
+  assert.deepEqual([rowOf(w, 'TEST-commit-4').state, rowOf(w, 'TEST-commit-4').status], ['completed', 409]);
+  assert.deepEqual([w.spy.signer.length, baseCalls(w, 'commit'), baseCalls(w, 'payment')], [0, 0, 0]);
+  // The stored 409 is what any later retry of the request ID gets.
+  w.reset();
+  assert.deepEqual(sentAnswer(await send(w, commitment(unread, 'TEST-commit-4', unreadHash))), sentAnswer(replayedAgain));
   assert.deepEqual(effectsOf(w), NO_EFFECTS);
 });
 
@@ -918,12 +982,25 @@ test('a delegated commitment reaches its Base route with a decorated signed answ
   const unpaid = await mint(w, 3), { h: unpaidHash } = await proposeAndAnchor(w, unpaid);
   const uncredited = await committed(unpaid, unpaidHash, 'TEST-commit-3', 'canned', () => { throw new Error('TEST the credit check refuses'); });
   assert.deepEqual([uncredited.answer.status, baseAnswerOf(uncredited.answer).error, w.spy.answerSigns, baseCalls(w, 'commit')], [503, 'operation_uncertain', 1, 1]);
-  assert.deepEqual([uncredited.row.state, uncredited.row.status], ['completed', 503]);
+  assert.deepEqual([uncredited.row.state, uncredited.row.status], ['pending', null]);
   await peerVerifies(w, uncredited.answer);
   const rows = commandRows(w);
+  // The same request ID again is the Base's signed peer_request_replayed with no second commit or signature; a new request ID is
+  // answered by the Base's own pending effect, again with no second commit.
   w.reset();
-  assert.deepEqual(sentAnswer(await send(w, commitment(unpaid, 'TEST-commit-3', unpaidHash))), sentAnswer(uncredited.answer));
-  assert.deepEqual([effectsOf(w), commandRows(w)], [NO_EFFECTS, rows]);
+  const sameId = await send(w, commitment(unpaid, 'TEST-commit-3', unpaidHash));
+  assert.deepEqual([sameId.status, baseAnswerOf(sameId).error, w.spy.signer.length, baseCalls(w, 'commit')], [409, 'peer_request_replayed', 0, 0], sameId.text);
+  await peerVerifies(w, sameId);
+  assert.deepEqual([rowOf(w, 'TEST-commit-3').state, rowOf(w, 'TEST-commit-3').status], ['completed', 409]);
+  assert.deepEqual(commandRows(w).filter((row) => row.requestId !== 'TEST-commit-3'), rows.filter((row) => row.requestId !== 'TEST-commit-3'));
+  w.reset();
+  assert.deepEqual(sentAnswer(await send(w, commitment(unpaid, 'TEST-commit-3', unpaidHash))), sentAnswer(sameId));
+  assert.deepEqual(effectsOf(w), NO_EFFECTS);
+  w.reset();
+  const commits = w.base.commits.length;
+  const newId = await send(w, commitment(unpaid, 'TEST-commit-3-new', unpaidHash));
+  assert.deepEqual([newId.status, baseAnswerOf(newId).error, w.spy.signer.length, baseCalls(w, 'commit'), w.base.commits.length - commits], [503, 'seller_effect_pending', 1, 0, 0], newId.text);
+  await peerVerifies(w, newId);
 });
 
 test('a delegated host installs all nine command handlers and connects the commands path', async (t) => {
