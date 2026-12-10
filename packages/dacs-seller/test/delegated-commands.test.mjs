@@ -16,11 +16,15 @@ import { SELLER_DERIVED_REQUEST_HEADER_MAX_LENGTH } from '../src/dacs/seller-htt
 import { sellerContextScopeHash, SellerTransportError } from '../src/dacs/seller-transport-auth.mjs';
 import { commandRows, effectCommand, mint, openContext, proposalOf, purchaseWorld, refused, send } from './helpers/delegated-command-world.mjs';
 import { BOOTSTRAP_PATH, IDENTITY_PATH, beginWorld, buyer, jobOf } from './helpers/delegated-session-routes-world.mjs';
+import { withDatabase } from './helpers/delegated-custody-fixture.mjs';
 import { fetchAsHost } from './helpers/listener-host.mjs';
+import { testWallet } from './helpers/protocol-fixture.mjs';
 import { wireBuyer } from './helpers/wire-buyer.mjs';
 import { FIXTURE_PROFILE } from './helpers/wire-authority-fixture.mjs';
 
 const COMMANDS_PATH = '/dacs/v1/sessions/commands';
+// The endpoint the host verifies and stores for a capability, not one a buyer names.
+const PUBLIC_ENDPOINT = 'https://seller.example.invalid';
 const DERIVED_HEADER = 'x-dacs-derived-request';
 const IDENTITY_REQUIRED = 'seller_session_identity_required';
 const { contextChallenge: CHALLENGE_PATH, context: CONTEXT_PATH, state: STATE_PATH, bundleBuyerCopy: BUYER_COPY_PATH, proposals: PROPOSALS_PATH } = DACS_SELLER_HTTP_PATHS;
@@ -446,6 +450,98 @@ test('a path outside the nine, a mismatched request ID or a mismatched envelope 
       assert.deepEqual([...w.baseCalls(), w.counts.handlers.length], [0, 0, 0, 0, 0], `${path}: ${leg}`);
     }
   }
+});
+
+test('an envelope that is over the header limit or not canonical JSON is refused 403 before the grant is spent, with no Base work', async (t) => {
+  const w = await commandWorld(t);
+  const s = await session(w);
+  const legs = [
+    ['over the header limit', () => ({ padding: 'x'.repeat(DACS_SELLER_HTTP_LIMITS.maxHeaderLength) })],
+    ['a member that is not JSON', () => ({ junk: () => 1 })],
+  ];
+  for (const path of PATHS) {
+    for (const [leg, extra] of legs) {
+      w.reset();
+      let refusal = null;
+      const command = dispatching(w, s, path, { call: ({ request }) => ({ request: { ...request, ...extra() } }) });
+      w.hooks.command = async (ctx) => { try { return await command(ctx); } catch (error) { refusal = error; throw error; } };
+      refusedIdentity(await post(w, commandBody()), `${path}: ${leg}`);
+      assert.deepEqual([refusal?.code, refusal?.status], [IDENTITY_REQUIRED, 403], `${path}: ${leg}`);
+      assert.deepEqual([...w.baseCalls(), w.counts.handlers.length, w.count('signDelegatedRequest')], [0, 0, 0, 0, 0, 0], `${path}: ${leg}`);
+    }
+  }
+});
+
+test('a request changed after its dispatch starts changes nothing: the route gets the envelope as the dispatch read it', async (t) => {
+  const w = await commandWorld(t);
+  const s = await session(w);
+  for (const path of PATHS) {
+    w.reset();
+    let seen = null;
+    w.hooks.handler[path] = (ctx) => { seen = ctx.header; return ctx.run(); };
+    w.hooks.command = async (ctx) => {
+      const env = envelope(w, s, path), original = structuredClone(env);
+      const pending = ctx.dispatchSellerCommand({ path, jobId: s.jobId, requestId: ctx.body.requestId, body: env.body, wire: ctx.wire, agent: ctx.agent, request: env.request });
+      Object.assign(env.request.payload, { path: otherPath(path), jobId: jobOf(9), buyer: testWallet(13).claim });
+      const dispatched = await pending;
+      const answer = commandAnswer(dispatched.status, JSON.parse(dispatched.text), original, 'pending');
+      answer.peerHeader = await ctx.signCommandAnswer({ openedRequest: dispatched.openedRequest, status: dispatched.status, text: answer.text });
+      seen = [seen, headerOf(original.request), dispatched.openedRequest.path, dispatched.openedRequest.jobId];
+      return answer;
+    };
+    assert.equal(typeof (await post(w, commandBody())).peer, 'string', path);
+    assert.deepEqual(seen, [seen[1], seen[1], path, s.jobId], path);
+    assert.deepEqual([w.counts.handlers.length, w.signatures()], [1, 1], path);
+    delete w.hooks.handler[path];
+  }
+});
+
+test('a command whose outer request names another buyer in the peer header still acts for the verified delegation\'s buyer', async (t) => {
+  const w = await commandWorld(t);
+  const s = await session(w);
+  const result = {};
+  w.hooks.command = dispatching(w, s, STATE_PATH, { result });
+  const own = envelope(w, s, STATE_PATH).request;
+  const naming = headerOf({ ...own, payload: { ...own.payload, buyer: testWallet(13).claim } });
+  const answer = await post(w, commandBody(), { headers: { [DACS_SELLER_HTTP_HEADER]: naming } });
+  assert.equal(answer.peer, result.answer.peerHeader);
+  assert.deepEqual([result.dispatched.openedRequest.buyer, result.dispatched.openedRequest.jobId], [buyer.claim, s.jobId]);
+  assert.deepEqual([w.counts.handlers.length, w.signatures()], [1, 1]);
+});
+
+test('an ordinary host does not close the connection on a refusal sent before the body is read', async (t) => {
+  const w = await commandWorld(t, { withoutCustody: true });
+  for (const path of [STATE_PATH, BUYER_COPY_PATH]) {
+    const refused = await post(w, { jobId: jobOf(1) }, { path, headers: { 'x-dacs-seller-resume': '!' } });
+    assert.deepEqual([refused.status, refused.json?.error], [401, 'explicit_resume_invalid'], path);
+    assert.notEqual(refused.connection, 'close', path);
+  }
+});
+
+test('the identity route refuses an endpoint or route list from the buyer and stores the verified endpoint and the nine routes', async (t) => {
+  const w = await commandWorld(t);
+  const s = await session(w, 1, { identity: false });
+  const bootstrap = await w.post({ requestId: 'TEST-bootstrap-1', scope: s.begin.scope, claim: s.claim, delegation: s.delegation }, { path: BOOTSTRAP_PATH });
+  const { sessionNonce } = bootstrap.json;
+  const identity = (change = {}) => ({ requestId: 'TEST-identity-1', scope: s.begin.scope, claim: s.claim, sessionNonce, delegation: s.delegation,
+    buyerIdentityBundle: w.bundle({ sessionNonce }), ...change });
+  const stored = () => withDatabase(w.path, (db) => db.prepare('SELECT endpoint, scope FROM seller_delegated_capabilities').all());
+  const legs = [
+    ['a top-level endpoint', identity({ endpoint: 'https://other.example' })],
+    ['a top-level route list', identity({ allowedRoutes: [STATE_PATH] })],
+    ['an endpoint in the scope', identity({ scope: { ...s.begin.scope, endpoint: 'https://other.example' } })],
+    ['a route list in the scope', identity({ scope: { ...s.begin.scope, allowedRoutes: [STATE_PATH] } })],
+  ];
+  for (const [leg, body] of legs) {
+    const before = w.rows();
+    const refused = await w.post(body, { path: IDENTITY_PATH });
+    assert.ok(refused.status >= 400, `${leg}: ${refused.status}`);
+    assert.deepEqual([stored().length, w.rows()], [0, before], `${leg} writes nothing`);
+  }
+  assert.equal((await w.post(identity(), { path: IDENTITY_PATH })).status, 200);
+  const [capability] = stored();
+  assert.equal(stored().length, 1);
+  assert.deepEqual([capability.endpoint, JSON.parse(capability.scope).allowedRoutes], [PUBLIC_ENDPOINT, [...PATHS]]);
 });
 
 test('a second run or a second dispatch in one command is refused with no further Base work', async (t) => {

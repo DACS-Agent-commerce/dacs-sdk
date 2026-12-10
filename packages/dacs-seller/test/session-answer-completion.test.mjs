@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
 import { withDatabase } from './helpers/delegated-custody-fixture.mjs';
 import { walletFor, verifiesUnder } from './helpers/seller-key-fixture.mjs';
-import { ENDPOINT, NOW, PATHS, pendingIdentity, requestBytesOf, reservedBegin, seller, sessionAnswerWorld } from './helpers/session-answer-world.mjs';
+import { ENDPOINT, NOW, PATHS, buyer, pendingIdentity, requestBytesOf, reservedBegin, seller, sessionAnswerWorld, signSessionAnswer } from './helpers/session-answer-world.mjs';
 
 const { SESSION_ANSWER_DOMAIN } = await import('../src/seller-key.mjs');
 
@@ -53,7 +53,7 @@ test('session answer completion signs one pending row and stores its header thro
   assert.ok(verifiesUnder(SELLER_WALLET, Buffer.from(SESSION_ANSWER_DOMAIN + canonicalize(signed)), Buffer.from(signature, 'base64url')));
 });
 
-test('session answer completion refuses a changed request byte, path or request ID with a conflict before signing', async (t) => {
+test('session answer completion refuses a changed request byte or path with a conflict before signing', async (t) => {
   const w = await sessionAnswerWorld(t);
   const id = await pendingIdentity(w);
   const before = rawRow(w, id.requestId), signs = w.roles.counts.readOnly;
@@ -106,17 +106,21 @@ test('a completed session answer replays status body and header across restart w
 test('session answer completion returns the winner when another completion lands during signing', async (t) => {
   const w = await sessionAnswerWorld(t);
   const id = await pendingIdentity(w);
-  const { revision } = readRow(w, id.requestId);
+  const { revision, status, bodyBytes } = readRow(w, id.requestId);
+  // The winner's proof is a real signature, made a millisecond later than the loser's will be, so the two headers differ.
+  const winnerHeader = await signSessionAnswer({ wire: w.wire, publicEndpoint: ENDPOINT, path: PATHS.identity, requestId: id.requestId, requestBytes: id.requestBytes,
+    status, bodyBytes, jobId: id.jobId, buyer: buyer.claim, now: () => NOW + 1 });
   const hold = holdAuthority(w, id.jobId);
   const completing = completeIdentity(w, id);
   await hold.entered;
   const winner = w.custody.internals.transaction((tx) => w.answers.completeAnswerRow({ tx, seller: seller.claim, requestId: id.requestId, expectedRevision: revision,
-    proofHeader: 'TEST-winner-proof', lease: w.lease }));
+    proofHeader: winnerHeader, lease: w.lease }));
   hold.release();
   const answer = await completing;
-  assert.equal(answer.proofHeader, 'TEST-winner-proof');
+  assert.equal(answer.proofHeader, winnerHeader);
+  assert.equal(JSON.parse(answer.proofHeader).issuedAt, NOW + 1, 'the loser returns the winner\'s proof, not its own');
   assert.deepEqual(Buffer.from(answer.bodyBytes), Buffer.from(winner.bodyBytes));
-  assert.deepEqual(rawRow(w, id.requestId), { state: 'completed', revision: revision + 1, proofHeader: 'TEST-winner-proof' });
+  assert.deepEqual(rawRow(w, id.requestId), { state: 'completed', revision: revision + 1, proofHeader: winnerHeader });
 });
 
 test('a failed signature or lost lease leaves the session answer pending and returns no success', async (t) => {

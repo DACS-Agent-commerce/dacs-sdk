@@ -185,6 +185,13 @@ test("this checkout: every seller file has a recorded weight, and no seller shar
   assert.deepEqual(checkWeights("seller", files, assignUnits("seller", files, split)), []);
 });
 
+test("this checkout: no seller shard is expected above the time budget", () => {
+  const files = sellerFiles();
+  const split = splitTests("seller", files, sellerDir);
+  const overBudget = checkWeights("seller", files, assignUnits("seller", files, split)).filter((line) => line.includes("minute budget"));
+  assert.deepEqual(overBudget, []);
+});
+
 test("this checkout: no client or unit shard is expected above the time budget", async () => {
   const client = await clientFiles();
   assert.deepEqual(checkWeights("client", client, assignUnits("client", client)), []);

@@ -604,7 +604,7 @@ export function createSellerHttpHandler(agent, { authentication, bodyTimeoutMs =
   const delegated = delegatedCommands === null ? null
     : createDelegatedCommands({ delegatedCommands, wire, agent, auth, runBaseRoute, assertAnswerable, write, refuseUnsigned, routes: delegatedCommandRoutes(commitOnSignature) });
   return async (req, res) => {
-    let counted = false, bodyRead = false;
+    let counted = false;
     try {
       if (listener?.mode !== 'tls' && (!loopbackSocket(req.socket.remoteAddress) || !loopbackSocket(req.socket.localAddress))) return await send(res, 403, { error: 'loopback_only' }, null, { close: true });
       if (now() - windowStart >= rateWindowMs) { windowStart = now(); requests = 0; }
@@ -621,8 +621,10 @@ export function createSellerHttpHandler(agent, { authentication, bodyTimeoutMs =
       const commandRoute = delegated !== null && req.url === DELEGATED_COMMANDS_PATH;
       if (!route && !contextChallenge && !contextStep && sessionHandler === null && !commandRoute) return await send(res, 404, { error: 'not_found' }, null, { close: true });
       if (req.method !== 'POST') return await send(res, 405, { error: 'method_not_allowed' }, null, { close: true });
-      // A delegated host serves a Base route only to a dispatched command, never to a direct request.
-      if (delegated !== null && sessionHandler === null && !commandRoute) delegated.admitDelegatedBasePath({ path: req.url, dispatch: null });
+      // A delegated host serves a Base route only to a dispatched command, never to a direct request; the refusal leaves the body unread.
+      if (delegated !== null && sessionHandler === null && !commandRoute) {
+        try { delegated.admitDelegatedBasePath({ path: req.url, dispatch: null }); } catch (error) { return await refuseUnsigned(res, error, { close: true }); }
+      }
       // A command's buyer holds no session key to sign a resume proof, so the command path refuses one and reads only the unsigned
       // scope pointer, before the command is admitted.
       let explicitResumeScope = null;
@@ -631,7 +633,6 @@ export function createSellerHttpHandler(agent, { authentication, bodyTimeoutMs =
       if (req.headers['content-encoding'] && req.headers['content-encoding'] !== 'identity') return await send(res, 415, { error: 'encoded_body_unsupported' }, null, { close: true });
       if (req.headers['content-length'] && Number(req.headers['content-length']) > MAX_BODY) return await send(res, 413, { error: 'body_too_large' }, null, { close: true });
       const rawBody = await readRequest(req, bodyTimeoutMs);
-      bodyRead = true;
       let body;
       try { body = admitRawJson(rawBody); } catch { return await send(res, 400, { error: 'bad_json' }, null); }
       if (!body || typeof body !== 'object' || Array.isArray(body)) return await send(res, 400, { error: 'bad_request' }, null);
@@ -640,9 +641,8 @@ export function createSellerHttpHandler(agent, { authentication, bodyTimeoutMs =
       if (commandRoute) return await delegated.serve(res, rawBody, body, explicitResumeScope);
       return await runRoute(res, { path: req.url, method: req.method, header: req.headers[DACS_SELLER_HTTP_HEADER], rawBody, body, resumeHeader, onOpened: () => {} });
     } catch (error) {
-      // A request refused before its route ran was never opened: its refusal goes out unsigned, and closes the connection while the
-      // request's body is unread.
-      try { await refuseUnsigned(res, error, { close: !bodyRead || error?.status === 408 || error?.status === 413 }); } catch { writeUncertain(res); }
+      // A request refused before its route ran was never opened: its refusal goes out unsigned.
+      try { await refuseUnsigned(res, error, { close: error?.status === 408 || error?.status === 413 }); } catch { writeUncertain(res); }
     } finally {
       if (counted) active--;
     }

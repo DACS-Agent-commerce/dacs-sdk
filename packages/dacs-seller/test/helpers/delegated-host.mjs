@@ -38,8 +38,9 @@ const readyOf = (bytes) => JSON.parse(Buffer.from(bytes).toString('utf8')).paylo
 /**
  * A paid delegated host world. Options: `publishSignedCreates` (default true) as the native world takes it; `listingNotAfterMs`, the
  * Listing's validity after the clock's start (none by default); `maxReservationUnits`, the host's capacity capability (the host's
- * default when absent); `storeAgreement` (default true), false to leave the finalized Agreement out of the native world; and
- * `vettedContext` and `sourceBinding` (none by default) as the native world takes them; `capabilities(built)` (none by default),
+ * default when absent); `storeAgreement` (default true), false to leave the finalized Agreement out of the native world;
+ * `vettedContext` and `sourceBinding` (none by default) as the native world takes them; `onAgent(agent)`, called with the agent
+ * of every host start before its routes are built, so a test may wrap its methods; `capabilities(built)` (none by default),
  * which returns the capabilities each host start takes in place of the world's own `built` ones; and `commitOnSignature` (default
  * false), true to compose every start of the host with commitment on signature, so its capabilities and command path offer the
  * signature commitment route.
@@ -80,7 +81,7 @@ const readyOf = (bytes) => JSON.parse(Buffer.from(bytes).toString('utf8')).paylo
  * A session of another world is refused with a `TEST` error.
  */
 export async function paidDelegatedHostWorld(t, { publishSignedCreates = true, listingNotAfterMs, maxReservationUnits, storeAgreement = true, vettedContext = null, sourceBinding = null,
-  capabilities = (built) => built, commitOnSignature = false } = {}) {
+  onAgent, capabilities = (built) => built, commitOnSignature = false } = {}) {
   if (typeof commitOnSignature !== 'boolean') throw new TypeError('TEST commitOnSignature is a boolean');
   if (commitOnSignature) withCommitmentOnSignature(t);
   let native = null, failing = null, pausing = null, intercepting = null, binding = null, sessionCount = 0, hostAgent = null, ordinary = false;
@@ -121,6 +122,7 @@ export async function paidDelegatedHostWorld(t, { publishSignedCreates = true, l
           return replacement(...args);
         };
       }
+      onAgent?.(agent);
       const commitOnSignatureRun = agent.commitOnSignature;
       agent.commitOnSignature = (...args) => { counts.signatureCommitments++; return commitOnSignatureRun.apply(agent, args); };
       const { challengeOnWire } = options.context;

@@ -4,7 +4,7 @@
 // shared; past the window each call reads and verifies afresh with its own retained commitment evidence, so a paid purchase
 // continues and a new order gets the wire's window refusal. Nothing is persisted: a restart starts with no proof.
 import { canonicalize } from '@kynesyslabs/dacs';
-import { DACS_SELLER_HTTP_PATHS, TP1_CAPABILITIES, TP1_COMMIT_PHASE, retainedPurchaseContinuation, signWireEnvelope, verifyEndpointProof } from '@kynesyslabs/dacs/wire';
+import { DACS_SELLER_HTTP_PATHS, TP1_CAPABILITIES, TP1_COMMIT_PHASE, retainedPurchaseContinuation, signWireEnvelope, verifyEndpointProof, wireEnvelopeSigningBytes } from '@kynesyslabs/dacs/wire';
 import { boundedCall } from './bounded-call.mjs';
 import { purchaseSupport } from './listing.mjs';
 import { listingPin } from './purchase-protocol.mjs';
@@ -32,7 +32,8 @@ const unavailable = (cause) => Object.assign(new SellerTransportError('seller_en
  *   window it is the kept proof while it has 30 seconds left and the wire's readiness is unchanged, else one shared refresh.
  *   Past the window nothing is kept or shared: the call's own read is verified with its retained commitment evidence.
  * - `signEnvelope({ request, delegation, session, retry })` signs `request` through `signWireEnvelope` under the proof
- *   `current` gives for it, with the job's session key (`handle.signDelegatedRequest` under `hostLease`), and resolves with
+ *   `current` gives for it, with the job's session key (`handle.signDelegatedRequest` under `hostLease`, called only for the
+ *   request's own signing bytes; any other bytes throw TypeError before the handle is reached), and resolves with
  *   `{ header, envelope }`, `envelope` being the decoded `{ payload, signature, delegation }`. `retry` names a request whose
  *   command row was already prepared. The host's authority reader names the job's buyer only inside a bootstrap scope, so the
  *   signature runs inside the one `delegation` opens: it opens only when the buyer's wallet signed `delegation` for this seller
@@ -94,9 +95,12 @@ export function createSellerEndpointProof({ wire, listing, publicEndpoint, readD
     // one for this signature alone, as it does for the dispatch.
     const scope = wire.bootstrap?.enter(Buffer.from(canonicalize({ delegation }), 'utf8').toString('base64url'));
     try {
-      // The handle signs the request's own signing bytes; the wire then verifies that signature over the bytes it checked.
-      const signer = { claim: session.claim,
-        sign: () => handle.signDelegatedRequest({ jobId: session.scope.jobId, request, generation: session.generation, lease: hostLease }).signature };
+      // The handle signs the request's own signing bytes, so it is called only for the bytes the wire checked; the wire then
+      // verifies the signature over those bytes.
+      const signer = { claim: session.claim, sign: (bytes) => {
+        if (!(bytes instanceof Uint8Array) || Buffer.compare(bytes, wireEnvelopeSigningBytes(request)) !== 0) throw new TypeError('the session key signs only the request\'s own signing bytes');
+        return handle.signDelegatedRequest({ jobId: session.scope.jobId, request, generation: session.generation, lease: hostLease }).signature;
+      } };
       const header = await signWireEnvelope(request, { signer, binding: wire.binding, local: wire.local(), purchaseProfile: wire.binding.profile, endpointProof,
         publicEndpoint, now: wire.now(), ...evidenceFor(call), ...continuationOf(endpointProof, request, retry) }, delegation);
       return { header, envelope: JSON.parse(Buffer.from(header, 'base64url').toString('utf8')) };

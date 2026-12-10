@@ -2460,9 +2460,11 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     return paymentWithheldNeverInvoked(jobId) ? { error: resumeRequired() } : result;
   }
   // Runs `work()` as the delegated payment of `jobId`: fresh with a null `scope`, else as the buyer's explicit resume of the retained
-  // CREATE `scope` names, which is compared with the journal first (session_scope_refused when it is not that CREATE).
-  async function withPaymentResume({ jobId, scope }, work) {
-    if (scope !== null) {
+  // CREATE `scope` names, which is compared with the journal first (session_scope_refused when it is not that CREATE). `resent` is for
+  // the stored signed request of an earlier call, which the wire answers as a replay (peer_request_replayed, peer_expired) when that
+  // call reached it: the comparison is then left to the journal, which makes it again before any send.
+  async function withPaymentResume({ jobId, scope, resent = false }, work) {
+    if (scope !== null && !resent) {
       const query = retainedCreateQuery(jobId);
       if (query === null) throw new SellerAgentError('session_scope_refused', 'the job keeps no Deliverable CREATE to resume', 403);
       await deliverableJournal.requireWithheldCreateScope({ ...query, scope });
