@@ -17,6 +17,7 @@ import { createSellerHttpHandler } from '../src/dacs/seller-http.mjs';
 import { contextHostFixture } from './helpers/host-context-client.mjs';
 import { LISTING_AUTHORITY, captureServers, fetchAsHost, proxyListener, rawExchange, requestText, tlsListener } from './helpers/listener-host.mjs';
 import { FIXTURE_ENDPOINT } from './helpers/wire-buyer.mjs';
+import { heldNodeOptions } from './helpers/kit-guard-fixture-register.mjs';
 
 const HEADER_DEADLINE_MS = 10_000;
 const REQUEST_DEADLINE_MS = 15_000;
@@ -301,8 +302,7 @@ test('with the operation guard off each listener mode refuses kit_operation_guar
     const codes = [];
     for (const listener of listeners) { try { await startSellerHost({ dataDirectory: ${JSON.stringify(directory)}, listener }); codes.push(null); } catch (error) { codes.push(error.code); } }
     console.log(JSON.stringify({ codes, entries: readdirSync(${JSON.stringify(directory)}), servers: process.getActiveResourcesInfo().filter((name) => name === 'TCPServerWrap') }));`;
-  const options = (process.env.NODE_OPTIONS ?? '').split(' ').filter((option) => option !== '' && !option.includes('kit-guard-fixture.mjs')).join(' ');
-  const child = spawnSync(process.execPath, ['--experimental-vm-modules', '--input-type=module', '-e', script], { encoding: 'utf8', env: { ...process.env, NODE_OPTIONS: options } });
+  const child = spawnSync(process.execPath, ['--experimental-vm-modules', '--input-type=module', '-e', script], { encoding: 'utf8', env: { ...process.env, NODE_OPTIONS: heldNodeOptions() } });
   assert.equal(child.status, 0, `${child.stdout}\n${child.stderr}`);
   assert.deepEqual(JSON.parse(child.stdout.trim().split('\n').at(-1)), { codes: ['kit_operation_guard_off', 'kit_operation_guard_off'], entries: [], servers: [] });
 });

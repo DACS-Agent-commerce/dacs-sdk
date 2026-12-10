@@ -172,11 +172,16 @@ test('seller.json validates RPC URLs, listeners and capacity defaults', async ()
   const parsed = parseSellerConfig(bytes(config()));
   assert.equal(parsed.maxRecords, 10000); assert.equal(parsed.maxJobs, 10000);
   // seller.json pins no chain identity, so a plain-http RPC URL is refused even on a root; and the URL is a node root, with no path.
-  for (const url of ['http://rpc.invalid', 'http://rpc.invalid/', 'http://203.0.113.7:53550/', 'https://user@rpc.invalid', 'https://rpc.invalid/?x', 'https://rpc.invalid/#', 'https:rpc.invalid',
-    'https://rpc.invalid/rpc', 'https://rpc.invalid']) {
+  for (const url of ['http://rpc.invalid', 'http://rpc.invalid/', 'http://203.0.113.7:53550/', 'ftp://rpc.invalid/', 7, ['https://rpc.invalid']]) {
     assert.throws(() => parseSellerConfig(bytes(set(config(), 'rpcUrl', url))), fieldError('rpcUrl'));
   }
+  for (const url of ['https://user@rpc.invalid', 'https://rpc.invalid/?x', 'https://rpc.invalid/#', 'https:rpc.invalid', 'https://rpc.invalid/rpc', 'https://rpc.invalid//']) {
+    assert.throws(() => parseSellerConfig(bytes(set(config(), 'rpcUrl', url))), fieldError('rpcUrl', 'rpc_url_not_canonical_root'));
+  }
   assert.equal(parseSellerConfig(bytes(set(config(), 'rpcUrl', 'https://203.0.113.7:53550/'))).rpcUrl, 'https://203.0.113.7:53550/');
+  // A root without its closing slash is the same root.
+  assert.equal(parseSellerConfig(bytes(set(config(), 'rpcUrl', 'https://203.0.113.7:53550'))).rpcUrl, 'https://203.0.113.7:53550/');
+  assert.equal(parseSellerConfig(bytes(set(config(), 'rpcUrl', 'https://rpc.invalid'))).rpcUrl, 'https://rpc.invalid/');
   for (const [field, replacement] of [['listener.host', '0.0.0.0'], ['listener.port', 0], ['listener.port', 65536],
     ['listener.port', 1.5], ['listener.mode', 'http'], ['maxRecords', 0], ['maxJobs', 1.5], ['maxRecords', Number.MAX_SAFE_INTEGER + 1]]) {
     assert.throws(() => parseSellerConfig(bytes(set(config(), field, replacement))), fieldError(field));
@@ -257,11 +262,14 @@ test('init\'s output parses, and every use refuses it with seller_config_incompl
   const dataDirectory = join(root, 'seller');
   await runInit({ dataDirectory, identity: identityDouble(), stdout: { write() {} } });
   const initial = parseSellerConfig(readFileSync(join(dataDirectory, 'seller.json')));
-  const unset = ['rpcUrl', 'publicOrigin', 'listener', 'listing', 'service', 'sellerApproval'];
+  // init's null sellerApproval is the seller policy default, a complete choice like a null directoryOrigin.
+  const unset = ['rpcUrl', 'publicOrigin', 'listener', 'listing', 'service'];
+  assert.equal(initial.sellerApproval, null);
   assert.throws(() => assertSellerConfigComplete(initial), fieldError(unset.join(','), 'seller_config_incomplete'));
   const complete = parseSellerConfig(bytes(config()));
   assert.equal(complete.directoryOrigin, null);
   assert.doesNotThrow(() => assertSellerConfigComplete(complete));
+  assert.doesNotThrow(() => assertSellerConfigComplete(parseSellerConfig(bytes({ ...config(), sellerApproval: null }))));
   assert.throws(() => assertSellerConfigComplete(parseSellerConfig(bytes(set(config(), 'listing.title', null)))), fieldError('listing.title', 'seller_config_incomplete'));
 });
 

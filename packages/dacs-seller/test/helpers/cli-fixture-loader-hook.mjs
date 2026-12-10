@@ -11,7 +11,7 @@ let substitution = null;
 
 const PINS = Object.freeze({ digest: 'PINNED_DEPLOYMENT_SHA256', publicKeyHex: 'PINNED_DEPLOYER_PUBLIC_KEY' });
 const RECORD_FILES = Object.freeze({ record: 'deployment-record.json', digest: 'deployment.sha256', key: 'deployer-public-key.json' });
-const HELD_PURCHASES = /^export const PURCHASE_ADMISSION = 'held';$/m;
+const SHIPPED_PURCHASES = /^export const PURCHASE_ADMISSION = '(?:held|testnet-tp1)';$/m;
 const ADMITTED_PURCHASES = "export const PURCHASE_ADMISSION = 'testnet-tp1';";
 
 // `source` with the one match of `pattern` replaced by `replacement`; throws TEST-cli-fixture-loader:<module>-source:<what>
@@ -41,10 +41,11 @@ export function substitutedQualificationSource(source, { digest, publicKeyHex, p
 }
 
 /**
- * The installed client's purchase hold `source` with its one `PURCHASE_ADMISSION = 'held'` line set to the TP-1 admission. Throws
- * `TEST-cli-fixture-loader:purchase-hold-source:held` when that line does not occur exactly once.
+ * The installed client's purchase hold `source` with its one `PURCHASE_ADMISSION` line, whether it declares 'held' or the TP-1
+ * admission, set to the TP-1 admission. Throws `TEST-cli-fixture-loader:purchase-hold-source:declaration` when that line does not
+ * occur exactly once.
  */
-export const admittedPurchaseHoldSource = (source) => replaceOnce(source, HELD_PURCHASES, ADMITTED_PURCHASES, 'purchase-hold-source:held');
+export const admittedPurchaseHoldSource = (source) => replaceOnce(source, SHIPPED_PURCHASES, ADMITTED_PURCHASES, 'purchase-hold-source:declaration');
 
 /** Receives `{ qualificationUrl, purchaseHoldUrl, fixtureRecord }` from the register call: the two installed modules' file URLs and the record. */
 export async function initialize(data) {
