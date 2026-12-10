@@ -830,8 +830,16 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     const signal = AbortSignal.timeout(sellerRequestTimeoutMs);
     try {
       const retained = retainedSession(operation);
-      if (retained?.proof.ready) await settleOnAbort(retained.assertCurrent(), signal);
-      const session = retained?.proof.ready ? retained : await proofSessionFor(operation, { signal, expired: retained ?? undefined });
+      let session = retained?.proof.ready ? retained : await proofSessionFor(operation, { signal, expired: retained ?? undefined });
+      if (session === retained) {
+        try {
+          await settleOnAbort(retained.assertCurrent(), signal);
+        } catch (error) {
+          // The proof can expire during the fresh Listing read this check makes; one fresh discovery read then replaces it.
+          if (error?.code !== 'discovery_expired') throw error;
+          session = await proofSessionFor(operation, { signal, expired: retained });
+        }
+      }
       if (!session.proof.ready) throw new OperationError('seller_not_ready', 'the seller is not ready; nothing was signed');
     } catch (error) {
       throw signal.aborted && error === signal.reason ? sellerAuthorityTimeout(error) : error;
