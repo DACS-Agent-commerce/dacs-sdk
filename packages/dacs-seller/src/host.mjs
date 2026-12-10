@@ -74,7 +74,7 @@ import { SELLER_FULFILMENT_VET_MODES, canonicalize, sameCanonicalClaimIdentity }
 import { DACS_SELLER_HTTP_PATHS, admitWireArtifact, isPublicEndpoint, completeWireEffect, inspectWireOperation, openWireRequestJournal } from '@kynesyslabs/dacs/wire';
 import { createAbandonedPurchaseState } from './dacs/abandoned-purchase.mjs';
 import { createAccountingReconciler } from './dacs/accounting-reconciliation.mjs';
-import { admitCommitOnSignature } from './dacs/commit-on-signature.mjs';
+import { commitOnSignatureConfig } from './dacs/commit-on-signature.mjs';
 import { createDiscoveryPublisher } from './discovery-document.mjs';
 import { createContextWorkRegistry } from './dacs/context-work-registry.mjs';
 import { deliverableJournalFor } from './dacs/deliverable-wallet-journal.mjs';
@@ -201,6 +201,9 @@ function sweepDelegatedKeysAtStartup(sessions, isStopped) {
     if (!(error instanceof SellerTransportError && error.code === 'seller_stopped' && isStopped())) throw error;
   }
 }
+
+// The early commitment setting: false when absent, else exactly true or false; any other value is refused with `commit_on_signature_invalid`.
+const admitCommitOnSignature = (value) => { try { return commitOnSignatureConfig(value); } catch (cause) { throw Object.assign(new TypeError(cause.message, { cause }), { code: 'commit_on_signature_invalid' }); } };
 
 // A native artifact readback is an operator capability. Every accepted read
 // gets the host's shutdown signal and the request deadline, and answers with an
