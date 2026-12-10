@@ -244,7 +244,7 @@ test('under the unshipped fixture loader the guard admits, and the loader lives 
   const manifest = JSON.parse(sourceOf('package.json'));
   for (const helper of ['kit-guard-fixture.mjs', 'kit-guard-fixture-hook.mjs', 'kit-guard-fixture-register.mjs', 'kit-guard-fixture-held.mjs', 'kit-guard-sites.mjs',
     'kit-guard-admitted-worlds.mjs', 'kit-guard-admitted-worlds-capabilities.mjs', 'kit-guard-admitted-worlds-payments.mjs', 'kit-guard-admitted-worlds-start-resume.mjs', 'kit-guard-world-target.mjs',
-    'kit-guard-client-admitted.mjs']) {
+    'kit-guard-admitted-worlds-withheld-recorded.mjs', 'kit-guard-client-admitted.mjs']) {
     assert.ok(!sourceFiles().some((file) => file.endsWith(helper)), `${helper} is not under src`);
     assert.ok(!manifest.files.some((entry) => entry.includes(helper) || /(?:^|\/)test(?:\/|$)/.test(entry)), `${helper} is outside files`);
   }
