@@ -15,7 +15,7 @@ import { listingPin } from '../src/dacs/purchase-protocol.mjs';
 import { DELEGATED_COMMAND_ROUTES, sellerCapabilityStore } from '../src/dacs/seller-delegated-capabilities.mjs';
 import { createDelegatedCommand } from '../src/dacs/seller-delegated-command.mjs';
 import { createSellerEndpointProof } from '../src/dacs/seller-endpoint-proof.mjs';
-import { sellerContextScopeHash } from '../src/dacs/seller-transport-auth.mjs';
+import { sellerContextScopeHash, sellerStoreInternals } from '../src/dacs/seller-transport-auth.mjs';
 import { KIT_TP1_VET_MODE } from '../src/host.mjs';
 import { createSellerTransportStore } from './helpers/bound-transport-store.mjs';
 import { anchorAgreement, commandOf, commandRows, commandWorld, contextCommand, contextWorld, derivedOf, effectCommand, holdThroughOrdinaryHost, mint, openContext,
@@ -24,6 +24,7 @@ import { custodyWorld, jobOf, privateDirectory, requestFor, withDatabase } from 
 import { HOST_CONTEXT_CALLBACKS } from './helpers/host-context-callbacks.mjs';
 import { EXPORT_CLASSIFICATION, RETURNED_CLASSIFICATION } from './helpers/kit-guard-classification.mjs';
 import { NOW, buyer, seller } from './helpers/protocol-fixture.mjs';
+import { privateModule } from './helpers/private-module.mjs';
 import { authorityReader } from './helpers/wire-authority-fixture.mjs';
 import { receiptReader, wireContinuationFixture, wireRouteFixture } from './helpers/wire-continuation-fixture.mjs';
 
@@ -58,7 +59,8 @@ const refusedProof = (promise, causeCode, leg) => assert.rejects(promise, (error
  * with a custody session for that job. `reads` counts the proof's discovery reads (`fault`, while set, answers in place of the seller's
  * own document; `first` keeps the first bytes read; `served` reads the document the wire fixture signed for the Listing's endpoint,
  * `buyerWire.document`, instead of one signed here), `calls` records each `signDelegatedRequest` input and `signatures` counts those
- * that signed. `proof()` builds a maker over the current wire; `restart()` reopens the agent and builds a new wire.
+ * that signed. `proof()` builds a maker over the current wire; `restart()` reopens the agent and builds a new wire. `store` is the
+ * seller's transport store the wire reads.
  */
 async function wireWorld(t, { notAfter, served = false } = {}) {
   const retained = await wireContinuationFixture(t, { notAfter });
@@ -90,7 +92,7 @@ async function wireWorld(t, { notAfter, served = false } = {}) {
   const delegation = { payload, signature: buyer.signBytes(Buffer.from(DACS_SELLER_HTTP_DOMAINS.delegation + canonicalize(payload), 'utf8')).toString('base64url') };
   const agreementHash = contentHash(retained.agent().transportAgreementOf(jobId));
   return Object.assign(w, {
-    wireWith: makeWire, delegation, agreementHash, hostLease: custody.custody.hostLease, session: () => custody.custody.sessions.state(jobId),
+    wireWith: makeWire, store, delegation, agreementHash, hostLease: custody.custody.hostLease, session: () => custody.custody.sessions.state(jobId),
     proofOptions: () => ({ wire: w.wire, listing, publicEndpoint: own.publicEndpoint, readDiscovery, handle, hostLease: custody.custody.hostLease }),
     proof: () => createSellerEndpointProof(w.proofOptions()),
     restart: async () => { await retained.reopen(); Object.assign(w, await makeWire()); },
@@ -420,6 +422,41 @@ test('a paid continuation keeps its endpoint proof after the Listing window ends
   assert.deepEqual([w.calls.length, w.signatures], [2, 2]);
   // A payment for a job whose agent retains no commitment gets the wire's own refusal, not a proof.
   await refusedProof(maker.current(w.call(PAYMENTS, { jobId: otherJob })), 'continuation_commitment_invalid', 'a payment with no retained commitment');
+});
+
+// The endpoint proof module with each signing context it hands the wire kept in `signingContexts`; the real wire still signs.
+// The continuation capability's kind is visible only there: the wire carries it neither in the envelope nor in its checks.
+const { createSellerEndpointProof: recordingEndpointProof, signingContexts } = await privateModule(new URL('../src/dacs/seller-endpoint-proof.mjs', import.meta.url),
+  ['signingContexts'], (source) => {
+    const replaced = source.replace('await signWireEnvelope(request, {', 'await recordedSignature(request, {');
+    if (!replaced.includes('recordedSignature(')) throw new Error('TEST the signing seam no longer matches seller-endpoint-proof.mjs');
+    return `const signingContexts = [];
+const recordedSignature = (request, context, delegation) => { signingContexts.push(context); return signWireEnvelope(request, context, delegation); };\n${replaced}`;
+  });
+
+test('a not-ready proof signs a first stage request with a next-stage continuation and a retried prepared row with a retry continuation', async (t) => {
+  const w = await wireWorld(t);
+  const maker = recordingEndpointProof(w.proofOptions());
+  // Signs `path`'s request with `retry`, checks the wire opens it, and returns the continuation kind the wire was given.
+  const continuationKind = async (path, retry) => {
+    const before = signingContexts.length;
+    const { header } = await maker.signEnvelope({ request: w.request(path), delegation: w.delegation, session: w.session(), retry });
+    await opened(w, header);
+    assert.equal(signingContexts.length, before + 1, path);
+    return signingContexts.at(-1).continuation?.kind ?? 'none';
+  };
+  // The tuple the seller keeps when it admits the job: the wire mints a continuation only for a job it holds one for.
+  const internals = sellerStoreInternals(w.store);
+  internals.transaction(() => internals.keepPurchaseProfileWithin(w.jobId, w.wire.binding.profile, w.now()));
+  assert.deepEqual(w.wire.tuple(w.jobId), w.wire.binding.profile);
+  w.reads.fault = () => documentFor(w.wire, w.own, { ready: false });
+  for (const path of [PROPOSALS, COMMITMENTS]) {
+    assert.equal(await continuationKind(path, false), 'next-stage', `${path}: the first attempt`);
+    assert.equal(await continuationKind(path, true), 'retry', `${path}: a retried prepared row`);
+  }
+  assert.equal(await continuationKind(STATE, false), 'none', 'a state read needs no continuation');
+  w.reads.fault = null;
+  assert.equal(await continuationKind(PROPOSALS, false), 'none', 'a ready proof needs no continuation');
 });
 
 test('the wire fixture signs the seller\'s discovery document for the endpoint it is given, the Listing\'s own by default', async (t) => {
