@@ -534,6 +534,8 @@ test("an unreferenced assessment heading or a record without its heading is refu
     ["a record whose heading is missing", { document: valid.document.replace(`## Assessment of ${ADVISORY}\n`, "") }],
     ["a heading written twice", { document: `${valid.document}\n## Assessment of ${ADVISORY}\n` }],
     ["an unreferenced heading", { document: `${valid.document}\n## Assessment of nothing recorded\n` }],
+    ["an unreferenced tab-separated heading", { document: `${valid.document}\n##\tAssessment of nothing recorded\n` }],
+    ["a section with surrounding spaces", { json: edited((json) => { first(json).section = `  Assessment of ${ADVISORY}  `; }) }],
   ];
   for (const [label, change] of rows) assert.throws(() => read(change), { code: "audit_assessments_malformed" }, label);
   assert.throws(() => readAssessmentRecords(Buffer.alloc(256 * 1024 + 1, " "), Buffer.from(valid.document)), { code: "audit_assessments_malformed" });
@@ -615,6 +617,7 @@ test("an audited lock whose graph identity differs from the manifest's refuses b
   const provenance = (world) => join(world.releaseSet, "release-provenance.json");
   const archive = (world, name = CORE) => join(world.releaseSet, world.provenance.packages[name].filename);
   const onProvenance = (name, edit) => (world) => rewriteJson(provenance(world), (value) => edit(value.packages[name]));
+  const onReleaseSet = (edit) => (world) => rewriteJson(provenance(world), edit);
   const onReceipt = (edit) => (world) => rewriteJson(join(nativeDirectory(world), "receipt.json"), edit);
   const otherGraph = (graph) => ({ manifest: (pieces) => { pieces.manifest.dependencyGraphs[graph] = OTHER_IDENTITY; } });
   const rows = [
@@ -638,6 +641,11 @@ test("an audited lock whose graph identity differs from the manifest's refuses b
     ["another SBOM digest in the provenance", onProvenance(CORE, (entry) => { entry.sbomSha256 = OTHER_IDENTITY; }), "audit_evidence_mismatch"],
     ["another SBOM subject digest", onProvenance(CORE, (entry) => { entry.sbomSubjectSha512 = "ab".repeat(64); }), "audit_evidence_mismatch"],
     ["another SBOM graph in the provenance", onProvenance(CORE, (entry) => { entry.sbomGraph = OTHER_IDENTITY; }), "audit_evidence_mismatch"],
+    ["another source commit in the provenance", onReleaseSet((value) => { value.source.commit = "f".repeat(40); }), "audit_evidence_mismatch"],
+    ["another source tree in the provenance", onReleaseSet((value) => { value.source.tree = "e".repeat(40); }), "audit_evidence_mismatch"],
+    ["another lockfile SHA-256 in the provenance", onReleaseSet((value) => { value.source.lockfileSha256 = OTHER_IDENTITY; }), "audit_evidence_mismatch"],
+    ["another node version in the provenance", onReleaseSet((value) => { value.toolchain.node = "v0.0.1"; }), "audit_evidence_mismatch"],
+    ["another npm version in the provenance", onReleaseSet((value) => { value.toolchain.npm = "0.0.1"; }), "audit_evidence_mismatch"],
     ["a changed SBOM file", (world) => writeFileSync(join(world.releaseSet, "core.cdx.json"), "{}\n"), "audit_evidence_mismatch"],
     ...NAMES.map((name) => [`another manifest SBOM digest for ${name}`, { manifest: (pieces) => { pieces.sboms[name].specVersion = "1.6"; } }, "audit_evidence_mismatch"]),
     ["a receipt resolving another graph", onReceipt((receipt) => { receipt.resolved["node_modules/extra"] = { version: "1.0.0" }; }), "audit_evidence_mismatch"],

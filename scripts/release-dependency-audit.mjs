@@ -2,11 +2,9 @@
 // The dependency audit of the seven qualified SDK graphs: the five SBOM consumers and both strict-consume installs.
 // Each graph's retained manifest and lock are bound to the admitted qualification manifest, the release set and its
 // receipts, copied into a fresh directory and audited there with `npm audit --package-lock-only`, which must leave the
-// lock unchanged. Per graph, `evaluateReleaseGraph` decides which advisories apply to each released package: its
-// installed closure, the versions direct to it, every affected lock combination and whether an assessment covers it.
+// lock unchanged. Per graph, `evaluateReleaseGraph` decides which advisories apply to each released package.
 // Usage: release-dependency-audit.mjs --mode strict|observation|preparation --release-set <dir> [--receipts <dir>]
-//   [--registry <url>]. Strict prints `dependency audit passed: 7 graphs`; any refusal prints
-//   `dependency audit refused: <code>: <reason>` and exits 1.
+//   [--registry <url>]. Strict prints `dependency audit passed: 7 graphs`; a refusal prints `dependency audit refused: <code>: <reason>` and exits 1.
 import { createHash } from "node:crypto";
 import { existsSync, realpathSync } from "node:fs";
 import { lstat, mkdtemp, rm, writeFile } from "node:fs/promises";
@@ -355,8 +353,8 @@ export function readAssessmentRecords(jsonBytes, documentBytes) {
   }
   const lines = Buffer.from(documentBytes).toString("utf8").split("\n");
   if (lines.length > DOCUMENT_MAX_LINES) malformed(`document is over ${DOCUMENT_MAX_LINES} lines`);
-  const headings = tallies(lines.filter((line) => line.startsWith("## ")).map((line) => line.slice(3).trim()));
-  const sections = tallies(json.assessments.map(({ section }) => section.trim()));
+  const headings = tallies(lines.flatMap((line) => { const match = /^ {0,3}##(?:[ \t](.*))?$/.exec(line); return match === null ? [] : [match[1] ?? ""]; }));
+  const sections = tallies(json.assessments.map(({ section }) => section));
   if ([...sections.keys()].some((section) => headings.get(section) !== 1) || [...headings].some(([heading, count]) => count !== 1 || sections.get(heading) !== 1)) {
     malformed("document must hold exactly one `## <section>` heading per record and no other");
   }
@@ -376,7 +374,9 @@ export function assertSevenGraphResults(results) {
 // The five archives of the release set in `directory`, each bound to the provenance and, when given, the admitted manifest.
 async function readReleaseArchives(directory, provenance, manifest) {
   const held = provenance?.schema === "dacs-release-set/v1" && isRecord(provenance.packages) ? POLICY_NAMES.filter((name) => Object.hasOwn(provenance.packages, name)) : [];
-  if (held.length === 0) refuse(MISMATCH, "the provenance is not a release set that holds release archives");
+  const bound = manifest === undefined || (["commit", "tree", "lockfileSha256"].every((key) => provenance?.source?.[key] === manifest.source[key])
+    && ["node", "npm"].every((key) => provenance?.toolchain?.[key] === manifest.toolchain[key]));
+  if (held.length === 0 || !bound) refuse(MISMATCH, "the provenance is not the admitted release set that holds its archives");
   const names = manifest === undefined ? held : POLICY_NAMES;
   const archives = [];
   for (const name of names) {
