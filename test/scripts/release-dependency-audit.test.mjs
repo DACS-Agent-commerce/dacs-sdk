@@ -535,6 +535,9 @@ test("an unreferenced assessment heading or a record without its heading is refu
     ["a heading written twice", { document: `${valid.document}\n## Assessment of ${ADVISORY}\n` }],
     ["an unreferenced heading", { document: `${valid.document}\n## Assessment of nothing recorded\n` }],
     ["an unreferenced tab-separated heading", { document: `${valid.document}\n##\tAssessment of nothing recorded\n` }],
+    ["an unreferenced indented heading", { document: `${valid.document}\n   ## Assessment of nothing recorded\n` }],
+    ["an unreferenced bare heading", { document: `${valid.document}\n##\n` }],
+    ["a heading with trailing spaces", { document: valid.document.replace(`## Assessment of ${ADVISORY}\n`, `## Assessment of ${ADVISORY} \n`) }],
     ["a section with surrounding spaces", { json: edited((json) => { first(json).section = `  Assessment of ${ADVISORY}  `; }) }],
   ];
   for (const [label, change] of rows) assert.throws(() => read(change), { code: "audit_assessments_malformed" }, label);
@@ -669,6 +672,10 @@ test("an audited lock whose graph identity differs from the manifest's refuses b
     const run = setUp({ replies: { [consumerName("consume:with-native")]: reply, default: CLEAN } });
     await assert.rejects(audit(run), { code: "audit_graph_resolved_again" }, label);
   }
+  const observed = setUp();
+  rewriteJson(provenance(observed.world), (value) => { value.source.commit = "f".repeat(40); });
+  await assert.rejects(audit(observed, { mode: "observation" }), { code: "audit_evidence_mismatch" }, "observation");
+  assert.equal(audits(observed).length, 0, "observation ran npm");
   const unreadable = setUp();
   unlinkSync(join(unreadable.world.retained("consume:without-native"), "package-lock.json"));
   const refused = cli(unreadable, strictArgs(unreadable));
