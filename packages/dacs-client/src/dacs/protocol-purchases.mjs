@@ -52,7 +52,7 @@ import {
   protocolSupport,
 } from './purchase-protocol.mjs';
 import { AGREEMENT_CONTEXT_SOURCE, agreementChallengeScope, agreementContextConfig, captureAuthenticatedAgreementContextAnswer, resolveAgreementContext } from './agreement-context-consumer.mjs';
-import { answeredHandoffEntry, commandExpectation, delegatedCommandBody, pendingHandoffEntry } from './delegated-commands.mjs';
+import { answeredHandoffEntry, commandExpectation, commandFailures, delegatedCommandBody, pendingHandoffEntry, routeEntries, savedAnswer, savedCommandBody, selectedEffectEntry } from './delegated-commands.mjs';
 import { bootstrapEndPatch, bootstrapOutcomeOf } from './bootstrap-outcome.mjs';
 import { DEM_DELIVERY_CONTEXT_SOURCE, demDeliveryContextConfig, readBackDemDeliveryContext, releaseDemDeliveryContext, resolveDemDeliveryBuyerContext } from './dem-delivery-context-consumer.mjs';
 import { SELLER_SR2_PUBLIC_PROJECTION } from './seller-sr2-agreement-consumer.mjs';
@@ -781,36 +781,100 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
       admission, assertNotStopped: requestRecords.assertNotStopped, now }) };
   }
   // The command adapter of a delegated purchase, for a flow that already checked the seller declaration: the pinned endpoint and
-  // the saved capability and wallet delegation are checked before anything is built. It holds no key and signs nothing.
+  // the saved capability and wallet delegation are checked before anything is built. It holds no key and signs nothing. Its
+  // failure members are the seller client's, for the Agreement exchange's notes.
   function delegatedCommands(holder) {
     const operation = holder.get(), { endpoint } = checkedDelegatedEndpoint(operation), p = operation.state.protocol;
     if (!p.sessionCommandCapability || !p.sessionDelegation?.signature) throw new OperationError('invalid_state', 'this purchase has no saved seller capability; nothing was sent');
-    const { client, requestRecords } = delegatedClientOf(holder, endpoint), send = (route) => contextCommand(holder, client, requestRecords, route);
-    return { origin: new URL(endpoint).origin, contextChallenge: () => send(DACS_SELLER_HTTP_PATHS.contextChallenge), request: send };
+    const { client, requestRecords } = delegatedClientOf(holder, endpoint), pipe = { holder, client, requestRecords, failures: commandFailures() };
+    const send = (route) => contextCommand(pipe, route);
+    return { origin: new URL(endpoint).origin, contextChallenge: () => send(DACS_SELLER_HTTP_PATHS.contextChallenge), request: send,
+      propose: (body) => proposalCommand(pipe, body),
+      agreementState: async (transportIdentity) => {
+        await settleProposal(pipe);
+        return runCommand(pipe, admitCommand(pipe, DACS_SELLER_HTTP_PATHS.state, { transportIdentity }));
+      },
+      recordFailure: (error) => requestRecords.failure(error),
+      get failureCause() { return pipe.failures.cause; },
+      get failureDispatched() { return pipe.failures.dispatched; } };
   }
-  // One context command on `route`. Its request ID and body are saved once, with a 'pending' handoff entry, after the row's handoff
-  // total and the request records admit it; a restart sends the same ID and bytes. An entry with a saved answer returns it and sends
-  // nothing. A verified success is saved on the entry before the request records store the answer; a signed refusal is thrown and
-  // nothing is kept, so the next call sends the same ID again.
-  async function contextCommand(holder, client, requestRecords, route) {
+  // One context command on `route`. Its request ID and body are saved once, with a 'pending' handoff entry; a restart sends the same
+  // ID and bytes, and a saved answer or signed refusal answers with nothing sent.
+  async function contextCommand(pipe, route) {
     const field = CONTEXT_COMMAND_FIELDS[route];
-    if (!holder.get().state.protocol[field]) admitContextCommand(holder, requestRecords, field, route);
-    const p = holder.get().state.protocol, { requestId, body } = p[field], entry = p.delegatedCommandHandoffs[requestId];
-    if (entry.answer) return entry.answer.result.answer;
-    const timeout = route === DACS_SELLER_HTTP_PATHS.context ? { timeoutMs: SELLER_REQUEST_POLICY[route].timeoutMs } : {};
-    const sent = await client.command({ body, expected: commandExpectation(p, body), ...timeout });
-    if (sent.status < 200 || sent.status > 299) throw new SellerRefusedError(`http_${sent.status}`, 'the seller refused this command', sent.status);
-    const answered = answeredHandoffEntry(entry, sent.request, sent.bodyBytes);
-    holder.set(saveHandoffEntry(holder.get(), requestId, answered, {}, 'protocol_seller_command_answered'));
+    if (!pipe.holder.get().state.protocol[field]) admitCommand(pipe, route, {}, { patch: (requestId, body) => ({ [field]: { requestId, body } }) });
+    return runCommand(pipe, pipe.holder.get().state.protocol[field].requestId, route === DACS_SELLER_HTTP_PATHS.context ? SELLER_REQUEST_POLICY[route].timeoutMs : undefined);
+  }
+  // The proposal: the latest entry with the same payload answers or is sent again, and only without one is a new ID admitted. Before
+  // the seller bound an Agreement it carries no Agreement hash and accepts an answer that bound the planned Agreement or none.
+  async function proposalCommand(pipe, payload) {
+    const route = DACS_SELLER_HTTP_PATHS.proposals;
+    keepSavedBinding(pipe.holder);
+    const selected = selectedEffectEntry(pipe.holder.get().state.protocol, route, payload);
+    if (selected && pipe.holder.get().state.protocol.delegatedCommandHandoffs[selected].stage === 'pending') return resendProposal(pipe, selected);
+    return runCommand(pipe, selected ?? admitCommand(pipe, route, payload));
+  }
+  // Before any other Agreement command: a saved bound proposal answer whose binding was not saved yet saves it, and the latest
+  // proposal, when its answer was never saved, is sent again.
+  async function settleProposal(pipe) {
+    keepSavedBinding(pipe.holder);
+    const [latest] = routeEntries(pipe.holder.get().state.protocol, DACS_SELLER_HTTP_PATHS.proposals);
+    if (latest?.[1].stage === 'pending') await resendProposal(pipe, latest[0]);
+  }
+  // A proposal whose answer was never saved is sent again under its own ID and bytes. Once the seller has bound the Agreement it
+  // refuses that unbound scope unsigned, which the session client reports as seller_command_answer_invalid; the same payload then
+  // goes once under a new ID whose scope carries the planned Agreement hash, and the seller answers it from its recorded proposal.
+  // The old entry stays pending and is never sent again: the new one is saved later, so it is the latest.
+  async function resendProposal(pipe, requestId) {
+    const body = savedCommandBody(pipe.holder.get().state.protocol.delegatedCommandHandoffs[requestId]);
+    try { return await runCommand(pipe, requestId); }
+    catch (error) { if (error?.code !== 'seller_command_answer_invalid' || body.scope.agreementHash !== null) throw error; }
+    return runCommand(pipe, admitCommand(pipe, body.body.route, body.body.payload, { agreementHash: pipe.holder.get().state.protocol.planned.plan.agreementHash }));
+  }
+  // Admits a new command on `route` with `payload` under a fresh request ID, with `agreementHash` in its scope (by default the saved
+  // binding's): the row's handoff total and the request records admit it, then its 'pending' entry is saved with `patch`. Nothing is sent.
+  function admitCommand({ holder, requestRecords, failures }, route, payload, { patch = () => ({}), agreementHash } = {}) {
+    return failures.unsent(() => {
+      const requestId = randomUUID(), body = delegatedCommandBody(holder.get().state.protocol, requestId, route, payload, agreementHash);
+      const entry = pendingHandoffEntry(holder.get().state.protocol, body);
+      requestRecords.start(DACS_SELLER_SESSION_PATHS.commands, body);
+      holder.set(saveHandoffEntry(holder.get(), requestId, entry, patch(requestId, body), 'protocol_seller_command_saved'));
+      return requestId;
+    });
+  }
+  // Sends the command saved on handoff entry `requestId`, or answers from the entry with nothing sent once an answer is saved there.
+  // A verified answer, or a signed refusal, is saved on the entry (with a proposal's Agreement binding after it) before the request
+  // records store the answer; a saved refusal is thrown as OperationError with the seller's code, message and status.
+  async function runCommand({ holder, client, requestRecords, failures }, requestId, timeoutMs) {
+    const p = holder.get().state.protocol, entry = p.delegatedCommandHandoffs[requestId];
+    if (entry.answer) return savedAnswer(entry);
+    const body = savedCommandBody(entry);
+    const sent = await failures.send(() => client.command({ body, expected: commandExpectation(p, body), ...(timeoutMs === undefined ? {} : { timeoutMs }) }));
+    const saved = saveAnswer(holder, requestId, answeredHandoffEntry(entry, sent.request, sent.bodyBytes, sent.status));
+    keepBinding(holder, saved);
     try { sent.finish(); } catch (error) { requestRecords.failure(error); }
-    return answered.answer.result.answer;
+    return savedAnswer(saved);
   }
-  function admitContextCommand(holder, requestRecords, field, route) {
-    const requestId = randomUUID(), body = delegatedCommandBody(holder.get().state.protocol, requestId, route, {});
-    const entry = pendingHandoffEntry(holder.get().state.protocol, body);
-    requestRecords.start(DACS_SELLER_SESSION_PATHS.commands, body);
-    holder.set(saveHandoffEntry(holder.get(), requestId, entry, { [field]: { requestId, body } }, 'protocol_seller_command_saved'));
+  // Saves answered entry `entry` by revision. When another call saved this entry's answer first, that answer stands: the same one is
+  // used and a different one is refused.
+  function saveAnswer(holder, requestId, entry) {
+    try { holder.set(saveHandoffEntry(holder.get(), requestId, entry, {}, 'protocol_seller_command_answered')); return entry; }
+    catch (error) {
+      const operation = holder.get(), saved = error instanceof StaleProtocolCheck ? ops.get(operation.accountId, operation.id)?.state.protocol.delegatedCommandHandoffs?.[requestId] : undefined;
+      if (saved?.answer === undefined) throw error;
+      if (canonicalize([saved.answer, saved.refusal ?? null]) !== canonicalize([entry.answer, entry.refusal ?? null])) throw new OperationError('invalid_state', 'this command already has a different saved answer');
+      return saved;
+    }
   }
+  // Saves the Agreement binding a saved proposal answer carries, once: the seller bound the planned Agreement's hash, under the
+  // capability generation the answer names. An answer that bound nothing, or a refusal, saves nothing.
+  function keepBinding(holder, entry) {
+    const p = holder.get().state.protocol, agreementHash = p.planned?.plan.agreementHash;
+    if (p.agreementBinding || entry.route !== DACS_SELLER_HTTP_PATHS.proposals || entry.refusal || entry.request?.agreementHash !== agreementHash || !agreementHash) return;
+    holder.set(save(holder.get(), { agreementBinding: { agreementHash, generation: entry.request.generation } }, { event: 'protocol_seller_agreement_bound', data: { agreementHash } }));
+  }
+  // A bound proposal answer saved before its binding was (the process stopped between the two saves) gives the binding, with nothing sent.
+  const keepSavedBinding = (holder) => routeEntries(holder.get().state.protocol, DACS_SELLER_HTTP_PATHS.proposals).forEach(([, entry]) => { if (entry.answer) keepBinding(holder, entry); });
   // One revision-checked save of handoff entry `requestId` with `patch`; the entry keeps the revision it was saved at.
   const saveHandoffEntry = (operation, requestId, entry, patch, event) => save(operation, { ...patch,
     delegatedCommandHandoffs: { ...operation.state.protocol.delegatedCommandHandoffs, [requestId]: { ...entry, revision: revisionOf(operation) + 1 } } },
