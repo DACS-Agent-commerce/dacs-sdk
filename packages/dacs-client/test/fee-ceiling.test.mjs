@@ -4,6 +4,7 @@
 import test, { beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { fixedPriceAgreementLogicalAddress } from '@kynesyslabs/dacs';
+import { DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
 import { setPurchaseAdmission, T0 } from './helpers/wire-client-fixture.mjs';
 import { bindFixture } from './fixtures/tp1-authority-reader.mjs';
 
@@ -19,6 +20,7 @@ const { claimForAddress } = await import('../src/signatures.mjs');
 // The composed price is 2.5 DEM, the cancel release is 1 DEM and the chain double's fee is 1 OS. A tiny ceiling is below both amounts, so a
 // write that passes it shows the check ignores the amount; the fee decides alone.
 const TINY_CEILING_OS = '2';
+const PROPOSALS = DACS_SELLER_HTTP_PATHS.proposals;
 const SLOT_HASH = 'e'.repeat(64);
 const OTHER_PAYEE = '0x' + '5'.repeat(64);
 const MALFORMED_CEILINGS = [undefined, null, '', '0', '-1', '1.5', '01', ' 1', '1e9', 50_000_000_000, 50_000_000_000n, {}];
@@ -219,14 +221,17 @@ test('the buyer balance check still refuses a protocol start whose price and fee
   assert.equal(world.ops.get(ACCOUNT_ID, operation.id).state.protocol.planned, undefined, 'no Agreement plan');
 });
 
-// The buyer's Agreement submission through the real protocol factory; the seller proposal is the first request the exchange sends.
+// The buyer's delegated Agreement submission through the real protocol factory; the seller proposal is the first command the
+// exchange sends.
 async function agreementSubmission(t, factoryOptions, { arrange = () => {}, configOverrides } = {}) {
   let flow, service;
-  const outcome = sellerFlow(t, 'agreement', (s, state, built) => { flow = s; service = built; return arrange(s, state); }, configOverrides, factoryOptions)
+  const outcome = sellerFlow(t, 'agreement', (s, state, built) => { flow = s; service = built; return arrange(s, state); }, configOverrides, factoryOptions, {}, { delegated: true })
     .then(({ result }) => ({ result }), (error) => ({ error }));
   const settled = await outcome;
   return { ...settled, flow, service };
 }
+// The seller commands the purchase saved before sending them.
+const sellerCommands = (flow) => Object.values(flow.p.get().state.protocol.delegatedCommandHandoffs ?? {});
 const eventCount = (flow) => flow.p.db.prepare('SELECT count(*) AS n FROM operation_events').get().n;
 const failingFees = { getTransactionFees: async () => { throw new Error('TEST-fee-unavailable'); } };
 
@@ -241,17 +246,17 @@ test('a buyer Agreement write whose network fee is over the ceiling refuses befo
     assert.deepEqual({ row: JSON.stringify(flow.p.get()), events: eventCount(flow) }, before, `${label}: nothing saved`);
     assert.equal(flow.p.get().state.protocol.signatures.agreement, 'TEST-retained-contribution', label);
     assert.equal(flow.p.get().state.protocol.walletAnchor, undefined, label);
-    assert.deepEqual([flow.fetches.length, flow.w.state.signs.length], [0, 0], `${label}: no seller request`);
+    assert.deepEqual([sellerCommands(flow).length, flow.w.state.signs.length], [0, 0], `${label}: no seller request`);
   }
   const { error, flow } = await agreementSubmission(t, { feeCeilingOs: TINY_CEILING_OS, chain: { getTransactionFees: async () => 2n } });
   assert.equal(error, undefined);
-  assert.equal(flow.fetches.length, 1, 'the seller proposal is sent');
+  assert.deepEqual(sellerCommands(flow).map(({ route, stage }) => [route, stage]), [[PROPOSALS, 'answered']], 'the seller proposal is sent');
 });
 
 test('an Agreement write ceiling at the CREATE network fee but far below the 3 DEM storage reserve proceeds', async (t) => {
   const { error, flow } = await agreementSubmission(t, { feeCeilingOs: '1', chain: { getTransactionFees: async () => 1n } });
   assert.equal(error, undefined);
-  assert.equal(flow.fetches.length, 1, 'the seller proposal is sent');
+  assert.deepEqual(sellerCommands(flow).map(({ route, stage }) => [route, stage]), [[PROPOSALS, 'answered']], 'the seller proposal is sent');
 });
 
 // The retained intent `anchorAgreement` expects for this purchase's Agreement.
@@ -322,5 +327,5 @@ test('an internal purchase factory given no ceiling refuses each paid write with
   assert.equal(world.rows(), before);
   const { error, flow } = await agreementSubmission(t, { feeCeilingOs: undefined });
   assert.ok(refusesWriteFee(error), 'Agreement CREATE');
-  assert.equal(flow.fetches.length, 0);
+  assert.deepEqual(sellerCommands(flow), []);
 });

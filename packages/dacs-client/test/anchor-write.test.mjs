@@ -83,7 +83,7 @@ test('the anchor write record is unchanged when the wallet bridge is asked for t
       await anchorAdapter.anchorAgreement({ artifact: s.made.agreement, agreementHash: s.made.agreementHash, logicalAddress: fixedPriceAgreementLogicalAddress(terms.protocol.jobId) });
       return { disposition: 'indeterminate', stage: 'agreement-anchor', reason: 'TEST-anchor-asked' };
     };
-  }, { walletAgreement: { bridgeFor: () => bridge } }, {}, { network: 'testnet' }).then(() => ({}), (error) => ({ error }));
+  }, { walletAgreement: { bridgeFor: () => bridge } }, {}, { network: 'testnet' }, { delegated: true }).then(() => ({}), (error) => ({ error }));
   assert.equal(outcome.error, undefined);
   assert.deepEqual(bridgeCalls.map(({ call }) => call), ['anchor'], 'the first CREATE is asked through anchor, once');
   const expected = { id: saved.reservedWriteId, bytes: canonicalize(saved) };

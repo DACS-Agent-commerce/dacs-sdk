@@ -4,6 +4,7 @@
 // payment payloads, wallet guards and wallet signatures.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
 import { receiptWorld, osText, EXACT_SUM_OS, PRICE_OS, PAY_FEE_OS, ANCHOR_FEE_OS, NETWORK_FEE_OS } from './helpers/seller-receipt-reservation-world.mjs';
 import { FIXTURE_RECEIPT_LIMITS } from './helpers/wire-client-fixture.mjs';
 const { OperationError, createProtocolPurchases, createSqlitePurchaseStore } = await import('../src/index.mjs');
@@ -13,6 +14,9 @@ const refused = (code = REFUSED) => (error) => error instanceof OperationError &
 const NO_PAYMENT = { payloads: 0, guards: 0, signatures: 0 };
 const paymentEffects = ({ effects: { payloads, guards, signatures } }) => ({ payloads, guards, signatures });
 const protocolOf = (world) => world.get().state.protocol;
+// The purchase's commit command handoff entries, `[requestId, entry]`, as the delegated adapter saved them.
+const commitHandoffs = (world) => Object.entries(protocolOf(world).delegatedCommandHandoffs ?? {})
+  .filter(([, entry]) => entry.route === DACS_SELLER_HTTP_PATHS.commitments);
 
 // The purchase committed, approved and refused at handoff: it stays approved with no coordinates, and no guard can be read.
 async function assertHandoffRefused(world, label) {
@@ -38,6 +42,7 @@ test('an authenticated seller receipt at price plus Pay and anchor ceilings open
   // The receipt is saved by the same write that records the verified commitment, and by no other.
   const saved = world.get(), history = world.events();
   assert.deepEqual(saved.state.protocol.sellerReceipt, signed);
+  assert.deepEqual(commitHandoffs(world).map(([, entry]) => entry.stage), ['answered'], 'the commitment answer came from the commit command');
   assert.equal(saved.state.protocol.stage, 'seller-committed');
   assert.equal(saved.state.protocol.attempts.at(-1).step, 'commitment');
   assert.equal(saved.state.protocol.attempts.at(-1).outcome, 'verified');
@@ -141,15 +146,15 @@ test('a missing, malformed or differently bound seller receipt refuses before an
     // Only a shape-valid receipt bound to this Agreement is kept; canonical zero is kept and then fails equality.
     assert.equal(Object.hasOwn(protocolOf(world), 'sellerReceipt'), kept, label);
   }
-  // A replay signed for another job fails the wire check before the receipt is read.
+  // An answer the command client refuses as not matching the saved command is never read for its receipt.
   const otherJob = await receiptWorld(t);
-  otherJob.seller.signFor = (payload) => ({ ...payload, jobId: `${payload.jobId.slice(0, -1)}0` });
+  otherJob.seller.refuse = new OperationError('seller_command_answer_invalid', 'TEST the answer names another job');
   const pending = await otherJob.commit();
   assert.equal(pending.status, 'agreement_pending');
   assert.equal(pending.state.protocol.stage, 'agreement-anchored');
   assert.equal(Object.hasOwn(pending.state.protocol, 'sellerReceipt'), false);
   assert.ok(otherJob.effects.commitRequests > 0);
-  assert.ok(pending.state.protocol.attempts.some((attempt) => attempt.step === 'commit-request' && attempt.causeCode === 'response-auth'));
+  assert.ok(pending.state.protocol.attempts.some((attempt) => attempt.step === 'commit-request' && attempt.reason === otherJob.seller.refuse.message));
   await assert.rejects(otherJob.prepareHandoff(), refused('invalid_state'));
   assert.deepEqual(paymentEffects(otherJob), NO_PAYMENT);
 });
@@ -192,24 +197,23 @@ test('a lost ordinary commitment answer holds at agreement anchored until the re
   assert.deepEqual(paymentEffects(pointerOnly), NO_PAYMENT);
 });
 
-test('a forward Agreement submit after a lost commit answer sends nothing, reads no chain and saves no receipt-less commitment; recheck replays the commit request and opens exactly one payment', async (t) => {
+test('a forward Agreement submit after a lost commit answer sends the same commit command again and saves the commitment only with the seller receipt; exactly one payment opens', async (t) => {
   const world = await receiptWorld(t);
   world.seller.drop = true;
   await world.commit();
-  assert.equal(protocolOf(world).sellerRequests['/dacs/v1/commitments'].lastClass, 'unknown');
-  // A chain that would verify the commitment by itself must not be asked: that would save it without the seller receipt.
+  const [[lostId, lost], ...others] = commitHandoffs(world);
+  assert.deepEqual([lost.stage, others], ['pending', []], 'the lost commit command stays pending');
+  assert.equal(Object.hasOwn(protocolOf(world), 'sellerReceipt'), false);
+  // A chain that would verify the commitment by itself does not save it: only the seller's answer, with its receipt, does.
   world.seller.drop = false;
   world.readback.verifiesWithoutAnswer = true;
-  const [requests, reads] = [world.effects.commitRequests, world.readback.reads];
-  const refused = await world.commit();
-  assert.deepEqual([world.effects.commitRequests, world.readback.reads], [requests, reads]);
-  assert.equal(refused.state.protocol.stage, 'agreement-anchored');
-  assert.equal(refused.state.protocol.attempts.at(-1).step, 'commit-request');
-  assert.equal(Object.hasOwn(protocolOf(world), 'sellerReceipt'), false);
-  const recovered = await world.retry();
-  assert.equal(world.effects.commitRequests, requests + 1);
-  assert.equal(recovered.state.protocol.stage, 'seller-committed');
-  assert.deepEqual(recovered.state.protocol.sellerReceipt, world.receiptFor(osText(EXACT_SUM_OS)));
+  const requests = world.effects.commitRequests;
+  const committed = await world.commit();
+  assert.equal(world.effects.commitRequests, requests + 1, 'the forward submit sends the pending commit command once more');
+  assert.deepEqual(commitHandoffs(world).map(([requestId, entry]) => [requestId, entry.stage]), [[lostId, 'answered']], 'under its own request ID');
+  assert.equal(committed.state.protocol.stage, 'seller-committed');
+  assert.deepEqual(committed.state.protocol.sellerReceipt, world.receiptFor(osText(EXACT_SUM_OS)));
+  assert.equal(world.effects.creates, 1);
   assert.ok((await world.approve()).payload);
   await world.pay();
   assert.deepEqual(paymentEffects(world), { payloads: 1, guards: 1, signatures: 1 });

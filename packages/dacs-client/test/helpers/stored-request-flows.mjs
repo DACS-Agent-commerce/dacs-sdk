@@ -19,10 +19,12 @@ const FLOW_PATHS = { agreement: PATHS.proposals, commit: PATHS.commitments, sign
  * supplied at their existing seams. `configOverrides` adds to or replaces the protocol config; it may be an async function of
  * the stored world that returns them. `factoryOptions` adds to or replaces the protocol factory's options: `stopped`, and the
  * per-write fee ceiling (50 DEM) and fee-reading chain (a 1 OS fee) it is given by default. `termsPatch` adds members to the
- * purchase's saved terms, such as the `network` a prepared purchase saves.
+ * purchase's saved terms, such as the `network` a prepared purchase saves. With `delegated`, the purchase sends its seller
+ * commands through the delegated adapter, keeps its saved Agreement binding, and the seller answers each command `complete`
+ * through the command-client stand-in unless the test sets the flow's `answer(route, payload)`.
  */
-export async function sellerFlow(t, kind, beforeRun = () => {}, configOverrides = {}, factoryOptions = {}, termsPatch = {}) {
-  const s = await storedWorld(t, { paid: true, configureTerms(terms, listing) {
+export async function sellerFlow(t, kind, beforeRun = () => {}, configOverrides = {}, factoryOptions = {}, termsPatch = {}, { delegated = false } = {}) {
+  const s = await storedWorld(t, { paid: true, delegated, configureTerms(terms, listing) {
     Object.assign(terms, termsPatch);
     const unsigned = { ...listing };
     delete unsigned.signature;
@@ -31,10 +33,10 @@ export async function sellerFlow(t, kind, beforeRun = () => {}, configOverrides 
     terms.seller.payee = terms.seller.claim.slice('did:demos:agent:'.length);
     if (kind === 'commit') delete terms.protocol.sellerAgreementProjection;
   } });
-  return run(s, kind, beforeRun, configOverrides, factoryOptions);
+  return run(s, kind, beforeRun, configOverrides, factoryOptions, delegated);
 }
 
-async function run(s, kind, beforeRun, configOverrides, factoryOptions) {
+async function run(s, kind, beforeRun, configOverrides, factoryOptions, delegated) {
   const { p, w, made } = s, jobId = w.job.jobId, address = fixedPriceAgreementLogicalAddress(jobId);
   const agreement = { artifact: made.agreement, hash: made.agreementHash,
     ref: { anchor: { kind: 'storage-program', locator: address }, contentHash: made.agreementHash },
@@ -44,9 +46,10 @@ async function run(s, kind, beforeRun, configOverrides, factoryOptions) {
   const delegation = { payload, signature: w.buyer.sign(await sellerSessionDelegationSigningBytes(payload, w.binding, w.local)).toString('base64url') };
   s.patch({ planned: { plan: { agreementHash: made.agreementHash }, draft: made.agreement, anchorAddress: address },
     agreement, sessionDelegation: delegation, signatures: { agreement: 'TEST-retained-contribution' }, commitment: made.summaryWithBytes,
-    paymentEvidence: null });
+    paymentEvidence: null, ...(delegated ? { agreementBinding: { agreementHash: made.agreementHash } } : {}) });
   const state = globalThis[Symbol.for('TEST-stored-request-flows')] = {
     signature: null,
+    ...(delegated ? { answer: async () => ({ status: 'complete' }) } : {}),
     payment: { unresolved() {}, withWorkflow: (_op, work) => work(), verifyAgreement: async () => {} },
     evidence: { rpcOrigin: new URL(p.config.walletAgreement.rpcUrl).origin, readEvidence: async () => ({ disposition: 'indeterminate', reason: 'TEST-readback-pending' }) },
     chain: { readCommitment: async () => ({ status: 'indeterminate', reason: 'TEST-readback-pending' }) },

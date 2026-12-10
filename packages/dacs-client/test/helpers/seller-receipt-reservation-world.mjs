@@ -1,7 +1,7 @@
 // One native purchase from the seller's commit answer to the wallet guard, through the real protocol factory and the real
-// purchase service on one SQLite file. The seller answers through the real seller HTTPS client and wire verifier: its
-// callback adds `sellerReceipt` to the commit answer before the wire signs the status and body. The chain readback, the
-// Agreement exchange and the native payment lane are stand-ins at the stored-flow seams; nothing reaches a network.
+// purchase service on one SQLite file. The purchase is delegated: its commit command goes through the real adapter and
+// handoff entries to the command-client stand-in, whose answer carries `sellerReceipt`. The chain readback, the Agreement
+// exchange and the native payment lane are stand-ins at the stored-flow seams; nothing reaches a network.
 import { canonicalize, demosSignedTransactionProofHash, finalityCommitmentAddress, fixedPriceAgreementLogicalAddress, logicalToStorageProgramName, sha256Hex } from '@kynesyslabs/dacs';
 import * as wire from '@kynesyslabs/dacs/wire';
 import { world as wireWorld, purchase, JOB, PUBLIC_ENDPOINT, T0, validReceipt } from './wire-client-fixture.mjs';
@@ -49,14 +49,18 @@ export async function receiptWorld(t, { priceOs = PRICE_OS, payFeeOs = PAY_FEE_O
   const payload = { ...w.delegation.payload, expiresAt: made.agreement.terms.deadline };
   const sessionDelegation = { payload, signature: w.buyer.sign(await wire.sellerSessionDelegationSigningBytes(payload, w.binding, w.local)).toString('base64url') };
   const anchorAddress = fixedPriceAgreementLogicalAddress(JOB);
-  const p = await purchase(t, w, { paid: true, signedListing: made.listing, configureTerms(terms) {
+  const p = await purchase(t, w, { paid: true, signedListing: made.listing, delegatedCommandsFor: () => ({ endpoint: w.publicEndpoint }), configureTerms(terms) {
     terms.listing = { listingId: made.pin.listingId, version: made.pin.version, contentHash: made.pin.contentHash };
     terms.price = { amount: demText(priceOs), currency: 'DEM', amountOs: osText(priceOs) };
     terms.seller.payee = agreementTerms(made.agreement).payee;
     terms.network = 'testnet';
     terms.domain = { network: 'testnet', rail: 'demos-native:DEM', mode: 'public-chain-read', chainIdentity: IDENTITY };
   }, protocolPatch: { stage: 'agreement-signing', planned: { plan: { agreementHash: made.agreementHash }, draft: made.agreement, anchorAddress },
-    sessionDelegation, signatures: { agreement: 'TEST-retained-contribution' }, paymentEvidence: null } });
+    sessionDelegation, sessionCommandCapability: { token: 'TEST-session-capability', scope: {}, generation: 1, expiresAt: T0 + 1_800_000 },
+    sessionBegin: { scope: { jobId: JOB, buyer: w.buyer.claim, seller: w.seller.claim, listingPin: w.pin, contextScopeHash: 'c'.repeat(64),
+      agreementHash: null, route: '/dacs/v1/sessions/begin', expiresAt: T0 + 1_800_000 } },
+    agreementBinding: { agreementHash: made.agreementHash },
+    signatures: { agreement: 'TEST-retained-contribution' }, paymentEvidence: null } });
   // The approval window and the handoff link are also checked against the wall clock, so both outlive any test run.
   p.db.prepare('UPDATE operations SET expires_at = ?, handoff_expires_at = ? WHERE id = ?').run(WALL_CLOCK_EXPIRY, WALL_CLOCK_EXPIRY, p.op.id);
 
@@ -73,14 +77,13 @@ export async function receiptWorld(t, { priceOs = PRICE_OS, payFeeOs = PAY_FEE_O
   const dacsProtocol = { ...p.config, walletAgreement: { ...p.config.walletAgreement, journal } };
 
   const effects = { payloads: 0, guards: 0, signatures: 0, creates: 0, commitRequests: 0 };
-  // The seller: the first commit request creates the commitment, every later one replays the stored answer. `drop`
-  // loses each answer after the seller acted; `signFor` changes the request payload the answer is signed over.
-  const seller = { drop: false, signFor: (signed) => signed };
+  // The seller: the first commit command creates the commitment, every later one replays the stored answer. `drop`
+  // loses each answer after the seller acted; `refuse`, when set, is the error the command client throws in place of the
+  // answer after the seller acted.
+  const seller = { drop: false, refuse: null };
   // The chain readback stand-in: `reads` counts its reads, and `verifiesWithoutAnswer` lets it verify the commitment
   // with no signed CREATE from a seller answer.
   const readback = { reads: 0, verifiesWithoutAnswer: false };
-  // The seller client's own deadline clock; it stands still.
-  const clock = { now: () => 0 };
   const ordinaryAnswer = () => {
     const member = receipt(made.agreementHash);
     return { status: 'committed', address: `dacs3:commit:${JOB}`, resumed: effects.creates > 0,
@@ -97,18 +100,16 @@ export async function receiptWorld(t, { priceOs = PRICE_OS, payFeeOs = PAY_FEE_O
       : { status: 'verified', ...made.summary, anchored: made.anchored, chainSignedCreate: signedProjection }) },
     exchange: async () => ({ disposition: 'anchored', result: { agreement: made.agreement, agreementHash: made.agreementHash,
       agreementRef: { anchor: { kind: 'storage-program', locator: anchorAddress }, contentHash: made.agreementHash }, anchorReceipt } }),
-    clock,
-    async fetch(url, init) {
-      if (new URL(url).pathname !== COMMIT_PATH) throw new TypeError(`TEST unexpected seller route ${url}`);
+    // The seller's answer to one commit command, counted once per command.
+    async answer(route) {
+      if (route !== COMMIT_PATH) throw new TypeError(`TEST unexpected seller route ${route}`);
       effects.commitRequests++;
       const body = ordinaryAnswer();
       if (effects.creates === 0) effects.creates++;
       if (seller.drop) throw new TypeError('TEST the seller answer was lost after the seller acted');
-      const { payload: signedOver } = JSON.parse(Buffer.from(init.headers[wire.DACS_SELLER_HTTP_HEADER], 'base64url'));
-      const text = JSON.stringify(body);
+      if (seller.refuse) throw seller.refuse;
       signedResponses.push(body);
-      const header = await wire.signWireResponse(seller.signFor(signedOver), 200, text, { signer: w.seller, binding: w.binding, local: w.local, purchaseProfile: w.binding.profile, now: w.state.time });
-      return new Response(text, { status: 200, headers: { 'content-type': 'application/json', [wire.DACS_SELLER_HTTP_HEADER]: header } });
+      return body;
     },
   };
   // `networkFee` answers the chain's fee read: the OS a Pay debits beyond its price (gas and node fees).

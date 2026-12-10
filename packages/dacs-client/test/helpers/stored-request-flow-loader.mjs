@@ -1,6 +1,7 @@
 // Replace unrelated coordinator/source boundaries only for the isolated protocol entry. The seller client
 // reaches the flow's `connector` when one is set, and otherwise a stand-in that answers from the flow's `fetch`;
-// a flow's `clock`, when set, times its retries.
+// a flow's `clock`, when set, times its retries. A delegated purchase's seller command client is the command-client
+// stand-in over the flow's `answer(route, payload)` when one is set, and the actual client otherwise.
 // The real protocol entry keeps every module except its seller connector, and only for a service built inside withSeller.
 const source = name => new URL('../../src/dacs/' + name + '.mjs', import.meta.url).href;
 const parent = source('protocol-purchases') + '?stored-flow';
@@ -18,6 +19,9 @@ export function resolve(specifier, context, next) {
     ['buyer-chain-readback', `export const createBuyerChainReadback = () => ${state}.chain;`],
     ['native-agreement-payment-consumer', `export const nativeAgreementPaymentConfig = () => ${state}.payment;`],
     ['native-payment-evidence-consumer', `export const nativePaymentEvidenceConfig = () => ${state}.evidence;`],
+    ['seller-session-command-client', `import { createSellerSessionCommandClient as actual } from ${JSON.stringify(source('seller-session-command-client'))};
+      import { commandClientStandIn } from ${JSON.stringify(new URL('./command-client-stand-in.mjs', import.meta.url).href)};
+      export const createSellerSessionCommandClient = (...args) => ${state}.answer ? commandClientStandIn({ answer: ${state}.answer }) : actual(...args);`],
     ['seller-http', `import { createSellerHttpsClient as actual } from ${JSON.stringify(source('seller-http'))};
       import { connectorFromFetch } from ${JSON.stringify(new URL('./seller-https-rig.mjs', import.meta.url).href)};
       export const createSellerHttpsClient = options => {
