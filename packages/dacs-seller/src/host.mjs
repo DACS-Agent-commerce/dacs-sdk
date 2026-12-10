@@ -74,7 +74,7 @@ import { SELLER_FULFILMENT_VET_MODES, canonicalize, sameCanonicalClaimIdentity }
 import { DACS_SELLER_HTTP_PATHS, admitWireArtifact, isPublicEndpoint, completeWireEffect, inspectWireOperation, openWireRequestJournal } from '@kynesyslabs/dacs/wire';
 import { createAbandonedPurchaseState } from './dacs/abandoned-purchase.mjs';
 import { createAccountingReconciler } from './dacs/accounting-reconciliation.mjs';
-import { commitOnSignatureConfig } from './dacs/commit-on-signature.mjs';
+import { admitCommitOnSignature } from './dacs/commit-on-signature.mjs';
 import { createDiscoveryPublisher } from './discovery-document.mjs';
 import { createContextWorkRegistry } from './dacs/context-work-registry.mjs';
 import { deliverableJournalFor } from './dacs/deliverable-wallet-journal.mjs';
@@ -101,7 +101,7 @@ import { SELLER_HTTP_MAX_CONCURRENT, createOrdinaryCompletionPort, createSellerH
 import { createPurchaseCapacity } from './dacs/seller-purchase-capacity.mjs';
 import { createLiveAttemptGate, createReservationCoordinator } from './dacs/seller-reservation-accounting.mjs';
 import { sellerCapabilityStore } from './dacs/seller-delegated-capabilities.mjs';
-import { createDelegatedCommand } from './dacs/seller-delegated-command.mjs';
+import { createDelegatedCommand, mergedCommandRows } from './dacs/seller-delegated-command.mjs';
 import { createContextCommandRows } from './dacs/seller-delegated-context.mjs';
 import { createEffectCommandRows } from './dacs/seller-effect-rows.mjs';
 import { copyDelegatedKey, openDelegatedCustody, sellerSessionStore } from './dacs/seller-delegated-keys.mjs';
@@ -200,15 +200,6 @@ function sweepDelegatedKeysAtStartup(sessions, isStopped) {
   try { sessions.sweep(); } catch (error) {
     if (!(error instanceof SellerTransportError && error.code === 'seller_stopped' && isStopped())) throw error;
   }
-}
-
-// The delegated command rows by label: each `contextRows` row joined with the `effectRows` row of its label; a member both have is a TypeError.
-function mergedCommandRows(contextRows, effectRows) {
-  return Object.fromEntries(Object.keys({ ...contextRows, ...effectRows }).map((label) => {
-    const gates = contextRows[label] ?? {}, effect = effectRows[label] ?? {};
-    if (Object.keys(gates).some((member) => Object.hasOwn(effect, member))) throw new TypeError(`the delegated command row ${label} has a member twice`);
-    return [label, Object.freeze({ ...gates, ...effect })];
-  }));
 }
 
 // A native artifact readback is an operator capability. Every accepted read
@@ -346,12 +337,6 @@ function admitListener(listener, listing) {
   if (!hasExactKeys(listener.tls, TLS_KEYS) || !TLS_KEYS.every((key) => pem(listener.tls[key]))) throw listenerInvalid('a tls listener needs tls: { cert, key }');
   try { createSecureContext(listener.tls); } catch (cause) { throw listenerInvalid('the certificate and key are not a usable pair', cause); }
   return { ...admitted, tls: { cert: listener.tls.cert, key: listener.tls.key } };
-}
-
-// The early commitment setting: false when absent, otherwise exactly true or false. commitOnSignatureConfig is the one rule; its
-// TypeError is raised again with the code `commit_on_signature_invalid` and the same message.
-function admitCommitOnSignature(value) {
-  try { return commitOnSignatureConfig(value); } catch (cause) { throw Object.assign(new TypeError(cause.message, { cause }), { code: 'commit_on_signature_invalid' }); }
 }
 
 // Resolves once the host listens: { url, publicOrigin, listingPin, seller, timeouts, drain(), close(options), idle({ deadlineMs }), phase() }

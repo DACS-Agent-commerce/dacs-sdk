@@ -10,6 +10,12 @@ export function commitOnSignatureConfig(value = false) {
   return value;
 }
 
+// The host's early commitment setting: false when absent, otherwise exactly true or false. commitOnSignatureConfig is the one
+// rule; its TypeError is raised again with the code `commit_on_signature_invalid` and the same message.
+export function admitCommitOnSignature(value) {
+  try { return commitOnSignatureConfig(value); } catch (cause) { throw Object.assign(new TypeError(cause.message, { cause }), { code: 'commit_on_signature_invalid' }); }
+}
+
 // Rebuilds the Agreement from the retained plan contributions and returns its
 // plain JSON; throws when the signed bytes differ from the retained parties,
 // terms, job or Listing.
