@@ -12,7 +12,7 @@ import { DELEGATED_COMMAND_ROUTES } from '../src/dacs/seller-delegated-capabilit
 import { createDelegatedCommand } from '../src/dacs/seller-delegated-command.mjs';
 import { commandOf, commandRows, commandWorld, holdThroughOrdinaryHost, mint, refused, restart, send } from './helpers/delegated-command-world.mjs';
 import { withDatabase } from './helpers/delegated-custody-fixture.mjs';
-import { LIFETIME_MS, buyer, jobOf } from './helpers/delegated-session-routes-world.mjs';
+import { LIFETIME_MS, beginWorld, buyer, jobOf } from './helpers/delegated-session-routes-world.mjs';
 import { fetchAsHost } from './helpers/listener-host.mjs';
 import { nativePaymentWorld } from './helpers/native-payment-wire-fixture.mjs';
 import { seller as sellerKey, testWallet } from './helpers/protocol-fixture.mjs';
@@ -119,7 +119,7 @@ test('seller custody refuses a foreign expired or unleased delegation before sig
     refused(await send(w, commandOf(s, { requestId: 'TEST-identity-expiry', scope: { expiresAt: s.minted.expiresAt } })), 403, 'session_scope_refused', 'the identity answer expiry');
   });
 
-  await t.test('another body under a stored request ID is a conflict, even when only the route changed, and a fresh ID with that route is out of scope', async () => {
+  await t.test('another body under a stored request ID is a conflict, even when only the route changed, and a fresh ID with that route gets that route\'s own refusal', async () => {
     unknownJob(await send(w, commandOf(s, { requestId: 'TEST-route' })));
     const before = commandRows(w).find((row) => row.requestId === 'TEST-route');
     for (const [leg, change] of [['changed payload', { payload: { transportIdentity: { jobId: s.jobId, other: 2 } } }], ['changed route', { route: PROPOSALS_PATH }]]) {
@@ -129,8 +129,9 @@ test('seller custody refuses a foreign expired or unleased delegation before sig
       assert.deepEqual(commandRows(w).find((row) => row.requestId === 'TEST-route'), before, leg);
     }
     w.reset();
-    refused(await send(w, commandOf(s, { requestId: 'TEST-route-fresh', route: PROPOSALS_PATH })), 403, 'session_scope_refused', 'fresh ID');
-    assert.deepEqual([commandRows(w).some((row) => row.requestId === 'TEST-route-fresh'), w.spy.signer.length, w.spy.sources], [false, 0, 0]);
+    // A state payload is no proposal: the proposal row refuses it before any row or signature.
+    refused(await send(w, commandOf(s, { requestId: 'TEST-route-fresh', route: PROPOSALS_PATH })), 422, 'peer_proposal_invalid', 'fresh ID');
+    assert.deepEqual([commandRows(w).some((row) => row.requestId === 'TEST-route-fresh'), w.spy.signer.length, w.spy.dispatches], [false, 0, 0]);
     refused(await send(w, commandOf(s, { requestId: 'TEST-route', scope: { route: PROPOSALS_PATH } })), 403, 'session_scope_refused', 'only scope.route changed');
   });
 
@@ -244,32 +245,39 @@ test('seller prepared command keeps one nonce and expiry across restart', async 
 });
 
 test('the mounted delegated route reaches this card\'s command path', async (t) => {
-  await t.test('the host installs the factory\'s command and its two Base-path handlers unchanged', async (t) => {
+  await t.test('the host installs the factory\'s command and its two Base-path handlers unchanged, beside the handlers of its seven rows', async (t) => {
     const w = await commandWorld(t);
     const s = await mint(w);
     unknownJob(await send(w, commandOf(s)));
     assert.equal(commandRows(w).length, 1);
-    const option = w.seen.option;
+    const option = w.seen.option, { rows } = w.seen.options;
     assert.deepEqual(Object.keys(w.seen.returned).sort(), ['command', 'handlers']);
     assert.deepEqual(Object.keys(option).sort(), ['command', 'handlers']);
     assert.equal(typeof option, 'object');
     assert.equal(option.command, w.seen.returned.command);
-    assert.equal(option.handlers, w.seen.returned.handlers);
     assert.equal(typeof w.seen.made.command, 'function');
-    assert.deepEqual(Object.keys(option.handlers).sort(), [STATE_PATH, BUYER_COPY_PATH].sort());
+    assert.deepEqual(Object.keys(rows).sort(), ['bundleRequest', 'commitment', 'context', 'contextChallenge', 'countersignature', 'payment', 'proposal']);
+    assert.deepEqual(option.handlers, { ...w.seen.returned.handlers, ...Object.fromEntries(Object.values(rows).map((row) => [row.path, row.handler])) });
+    assert.deepEqual([Object.keys(w.seen.returned.handlers).sort(), Object.keys(option.handlers).length], [[STATE_PATH, BUYER_COPY_PATH].sort(), 9]);
     for (const [path, handler] of Object.entries(option.handlers)) assert.ok(DELEGATED_COMMAND_ROUTES.includes(path) && typeof handler === 'function', path);
-    assert.equal(['state', 'buyerCopy'].some((label) => Object.hasOwn(option.handlers, label)), false);
+    assert.equal(['state', 'buyerCopy', ...Object.keys(rows)].some((label) => Object.hasOwn(option.handlers, label)), false);
   });
 
-  await t.test('every route with no row here is out of scope, and a route outside the capability is refused, with no row or signature', async (t) => {
+  await t.test('a host whose command factory returns only its command function fails to start', async (t) => {
+    const w = await beginWorld(t, { delegatedCommand: (create, options) => create(options).command });
+    await assert.rejects(w.start(), (error) => error instanceof TypeError && /delegatedCommands is \{ command, handlers \}/.test(error.message));
+  });
+
+  await t.test('the command factory refuses a row that takes the label or the path of its own state or buyer-copy rows', async (t) => {
+    const leg = (rows) => beginWorld(t, { delegatedCommand: (create, options) => create({ ...options, rows: { ...options.rows, ...rows } }) });
+    for (const rows of [{ state: { path: '/dacs/v1/TEST' } }, { bundleBuyerCopy: {} }, { other: { path: STATE_PATH } }]) {
+      await assert.rejects((await leg(rows)).start(), (error) => error instanceof TypeError && /rows is a plain record/.test(error.message), JSON.stringify(rows));
+    }
+  });
+
+  await t.test('a route outside the capability is refused, with no row or signature', async (t) => {
     const w = await commandWorld(t);
     const s = await mint(w);
-    const { proposals, commitments, payments, bundleRequest, bundleCountersignature } = DACS_SELLER_HTTP_PATHS;
-    for (const route of [proposals, commitments, payments, bundleRequest, bundleCountersignature]) {
-      w.reset();
-      refused(await send(w, commandOf(s, { requestId: `TEST-${route.split('/').pop()}`, route })), 403, 'session_scope_refused', route);
-      assert.deepEqual([w.spy.signer.length, w.spy.dispatches, w.spy.sources], [0, 0, 0], route);
-    }
     for (const route of ['/dacs/v1/unknown', DACS_SELLER_HTTP_PATHS.commitmentSignature]) {
       const answer = await send(w, commandOf(s, { requestId: 'TEST-unmapped', route }));
       assert.deepEqual([answer.status, answer.json?.error, answer.peer], [409, 'seller_session_request_conflict', null], route);
@@ -409,7 +417,7 @@ test('a command built from the largest accepted values passes both header bounds
     signDelegatedRequest: () => assert.fail('TEST the command is not signed while the job has no Agreement') };
   const { command } = createDelegatedCommand({ handle, hostLease: { assertCurrent() {} }, sessions: { state: () => session }, sessionStore: { delegatedDigest: (bytes) => sha256Hex(bytes) },
     capabilities: { requireDelegatedCapability: () => gate }, listing: { seller: { publicEndpoint: 'https://seller.example' } }, now: () => 1_000,
-    endpointProof: { current: async () => ({}), signEnvelope: () => assert.fail('TEST the command is not signed while the job has no Agreement') } });
+    endpointProof: { current: async () => ({}), signEnvelope: () => assert.fail('TEST the command is not signed while the job has no Agreement') }, rows: {} });
   const delegation = (signature) => ({ payload: { version: '1', kind: 'seller-session-delegation', buyer: buyer.claim, seller: sellerKey.claim, sessionPublicKey: 'a'.repeat(64), listingPin: pin, jobId,
     notBefore: 0, expiresAt: 3_000_000_000_000, profile: { ...FIXTURE_PROFILE } }, signature });
   const commandOver = (requestId, signature) => {
