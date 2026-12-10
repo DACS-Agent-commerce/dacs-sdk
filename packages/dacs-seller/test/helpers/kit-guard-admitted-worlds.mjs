@@ -134,6 +134,7 @@ async function journalGroup(context) {
   const { readInactiveForkNetworkInfo } = await import('./network-info.mjs');
   const { createPaymentEvidenceWalletJournal } = await import('../../src/dacs/payment-evidence-wallet-journal.mjs');
   const { createDeliverableWalletJournal } = await import('../../src/dacs/deliverable-wallet-journal.mjs');
+  const { withDirectPaymentCreate } = await import('../../src/dacs/seller-payment-resume.mjs');
   const directory = privateDirectory(context), node = walletChain(), counts = { signs: 0, sends: 0 };
   const options = (name) => ({ path: join(directory, name), readTimeoutMs: 200, readNetworkInfo: readInactiveForkNetworkInfo,
     signCreate: async (asked) => { counts.signs++; return node.signCreate(asked); },
@@ -151,7 +152,9 @@ async function journalGroup(context) {
     ensureEvidence: await target(context, counts, { issued: true, prepare: anchored,
       call: () => statusOf(evidence.ensureEvidence({ ...input, expectedJournalId: evidence.journalId })) }),
     guardedCreate: await target(context, counts, {
-      call: () => statusOf(deliverable.submitAuthorized({ ...deliverableInput(node.claim), expectedJournalId: deliverable.journalId }, () => true)) }),
+      call: () => { const created = deliverableInput(node.claim);
+        return statusOf(withDirectPaymentCreate({ jobId: created.jobId }, () => deliverable.submitAuthorized(
+          { ...created, paymentCreateAdmission: 'direct', expectedJournalId: deliverable.journalId }, () => true))); } }),
   };
 }
 
