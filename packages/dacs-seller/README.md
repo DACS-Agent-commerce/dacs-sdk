@@ -7,8 +7,8 @@ of loopback, or its own TLS; see "Listener modes"). Its modules implement
 negotiation (DACS-3), the finalized commitment, `pay-dem` payment intake and
 delivery through the core SDK (`@kynesyslabs/dacs`), with the operator's Vet
 context, native payment evidence and native DEM delivery capabilities, which the
-host requires. The `dacs-seller` command line has six commands: `init`,
-`listing publish`, `start`, `status`, `approvals` and `backup`. The package also
+host requires. The `dacs-seller` command line has seven commands: `init`,
+`doctor`, `listing publish`, `start`, `status`, `approvals` and `backup`. The package also
 ships a Caddyfile and a systemd unit in `templates/`; "Install a testnet seller"
 below uses both. The kit is ported from the plugin seller kit (see
 [SOURCES.md](SOURCES.md)). It builds its Node wallet through the client's held
@@ -702,8 +702,9 @@ carries the job's Deliverable CREATE and the job's delivery evidence CREATE
 (`dacs4:evidence:<job>`) the same way.
 The buyer authenticates those bytes on chain itself and can then confirm the
 commitment, and read the Deliverable and its evidence, without asking the seller
-again. Without the option no answer carries an entry, and a buyer can neither
-confirm the commitment nor read the Deliverable through that host.
+again. `dacs-seller start` always runs its host with this option. Without
+the option no answer carries an entry, and a buyer can neither confirm the
+commitment nor read the Deliverable through that host.
 When the anchor holds no such record the entry is left out. When a lookup
 throws, the commit or payments answer is refused with
 `503 signed_create_unavailable` and nothing is stored; the buyer sends the
@@ -1923,17 +1924,26 @@ authenticated finalized readback of the signed Listing, the published record.
 It asks for manual approval of the Listing CREATE on the TTY, also when
 `sellerApproval.mode` is `policy`. It reports `listing` and `version` only once
 the Listing reads back. SIGINT or SIGTERM stops it before its next signature or
-send (`seller_stopped`, detail `listing-command-stopped`); run it again to resume
-from the stored steps. A stop that lands after the CREATE was sent is reported
-the same way. A stop that lands in the last check before the CREATE's
-confirmation or its send is recorded as an unknown outcome, because that check
-cannot show that nothing was sent: a rerun sends nothing and refuses, as
-described below, and the Listing needs a new `listingId`. A rerun never signs or
-sends a second CREATE: when a send may have
+send (`seller_stopped`, detail `listing-command-stopped`; while the wallet checks
+the stop it may be `stop_check_failed` with that refusal as its cause). Such a stop
+suspends no operation: run the command again in a new process to resume from the
+stored steps, except that a stop that lands in the wallet's last check before the
+CREATE's confirmation or its send is recorded as an unknown outcome, because that
+check cannot show that nothing was sent: a rerun sends nothing and refuses, as
+described below, and the Listing needs a new `listingId`. A `KILL` entry is
+different: it is recorded as the operation's suspension, which stays after `KILL`
+is removed and follows the suspension rules above. A stop that lands after the
+CREATE was sent is reported the same way. A rerun never signs or sends a second
+CREATE: when a send may have
 reached the node it only reads the Listing back. When nothing may have reached
 the node, or the node confirmed the stored CREATE and it was never sent, a rerun
 asks for approval of it again and asks the node to confirm those same bytes once
-more before it sends them; an earlier confirmation is not reused.
+more before it sends them; an earlier confirmation is not reused. The same holds
+for a CREATE the wallet signed and held back right after signing it, when
+nothing else happened to it: the client checks its whole record again before
+each node call and sends those bytes at most once. A presentation or Listing
+signature held back right after it was made is reused, with no new signature,
+only while no CREATE is stored for the Listing.
 
 It refuses, among others: `listing_terms_differ_from_attempt` (seller.json changed
 during an unfinished attempt), `listing_pin_capacity` (32 published Listings),
@@ -1945,11 +1955,47 @@ CREATE, or one held with `outcome_unknown`, may still have reached the node:
 investigate it, then publish with a new `listingId`. A `confirmation-unknown` or
 `confirmation-not-usable` CREATE was never broadcast, but its confirmation may
 have reached the node without a usable answer, so a rerun sends nothing for it;
-publish with a new `listingId`. A new Listing is published with the testnet records the
+publish with a new `listingId`. Detail `retained-signature` is a presentation or
+Listing signature that was held back after it was made while a CREATE is already
+stored, one that no longer matches its stored step, or a signature record that
+cannot be read: the outcome is unknown, so do not publish again; read the Listing
+back first. A new Listing is published with the testnet records the
 package carries in `vectors/testnet-records/`: the DEM rail record signed by the testnet
 steward and the deployment record. Each must match its digest file and the release's pins.
 Once the deployment record is more than 30 days old, publishing a new Listing refuses
 `deployment_unqualified` until a release carries a newer record.
+
+### Seller approval
+
+`init` writes `"sellerApproval": null` to `seller.json`. Null is a complete choice: the
+seller policy decides each write, at most 50 DEM per write, 24 writes and 1,200 DEM per
+hour. Set `{ "mode": "policy", ... }` to change those limits, or `{ "mode": "manual" }` to
+approve every write by hand. Every decision is one line in `seller-approvals.jsonl` with
+the exact request bytes and their SHA-256 hash. A write the policy holds, and every write in
+manual mode, waits for the operator. When `dacs-seller start` runs with stdin and stderr on
+a terminal, it shows each such write there, one at a time, and only the line
+`APPROVE <hash>` typed after that write is shown approves it; any other line declines it.
+Run it in the foreground: the shell stops a background process that reads the terminal.
+Otherwise the operator answers with `dacs-seller approvals`. A stop leaves a waiting write
+undecided, with nothing signed, and the next start asks again.
+
+### Testnet Listing admission
+
+Before payment the policy holds a job's Vet records and its finality commitment for the
+operator, because no node can yet prove that the Listing is still unrevoked. On the approved
+testnet only, the policy approves those two kinds itself when a fresh read of the seller's own
+Listing from the start's node returns the published Listing byte for byte, at its recorded
+CREATE, and the Listing's revocation marker is not found in the node's name index. The read is
+repeated before the sign line, just before signing and before the confirmation; a failed read
+leaves the write with the operator before signing, and stops it unsent at confirmation.
+
+Each admitted read appends one line to `testnet-listing-admissions.jsonl` in the data directory
+and syncs it before the write goes on: the job, the Listing pin, the request's hash, the node
+endpoint and connection, the block height read and the Listing's exact canonical bytes with their
+SHA-256 hash. The file is capped at 64 MiB, which holds about 2,000 lines for a Listing at the
+16 KiB storage limit. A full file stops automatic approval of these writes; to clear it, stop the
+seller, move the file out of the data directory and keep it, then start again. Manual mode, a
+Listing write and every other chain keep their exact manual approval.
 
 ### Seller key custody
 
@@ -2029,11 +2075,13 @@ capability and request ID, derives the internal request's nonce and expiry once,
 key and stores the signed answer before sending it. A retry with the same body reuses the row, while another body under that ID
 is refused 409 `seller_session_request_conflict`. A command for a job with no Agreement is refused 404 `peer_unknown_job`
 before anything is signed. A stored 200 is sent again only after the current agent checks it, and nothing is signed again. A
-proposal or commitment answer is first read again from the seller's retained sources; a change there refuses 503
+payment answer is first checked as the payments route checks a cached one: a host not assembled for authenticated payment
+refuses it, and payment work the seller retains for another transaction or payer refuses 409 `payment_already_recorded`. A
+proposal, commitment or payment answer is then read again from the seller's retained sources; a change there refuses 503
 `seller_source_unavailable`. Every replayed 200 then waits for the agent's credit check, and a failure or a wait over 10
 seconds refuses 503 `operation_uncertain`. A proposal answer that carries the Agreement co-signature is written only inside the
-agent's co-signature pass, which refuses 409 `cosignature_answer_unavailable` when the agent no longer names it. A stored
-payment 200 is withheld with 503 `operation_uncertain`.
+agent's co-signature pass, which refuses 409 `cosignature_answer_unavailable` when the agent no longer names it. A replayed
+answer keeps its stored status, text and both headers byte for byte, the seller's `publicSignedCreates` included.
 
 `completeSessionAnswer` (`src/dacs/seller-session-answer.mjs`) signs the stored answer of a session request (begin, bootstrap
 or identity) and returns it with its `x-dacs-session-answer` proof. The proof is canonical JSON of `version`, `seller`,
