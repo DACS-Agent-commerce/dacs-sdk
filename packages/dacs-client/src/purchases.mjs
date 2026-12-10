@@ -21,14 +21,14 @@
 // args [to, amount]), so the commitment below is bound only in the
 // wallet-signed approval. Nothing here triggers service fulfillment.
 //
-// DACS protocol purchases (terms.protocol, offline fixture builds only) wrap
+// DACS protocol purchases (terms.protocol) wrap
 // the same payment in src/dacs/protocol-purchases.mjs: they start in
 // agreement_pending, reach awaiting_approval only after the seller's
 // finalized commitment is read back, re-read it before approval and before
 // handoff, and continue after settled_verified with the seller's payment
 // claim, DACS-4 evidence, delivery and DACS-5 copies (operation.state.protocol).
 // All approval and payment handoffs, including legacy purchases without
-// terms.protocol, remain held by the package's purchase-action admission.
+// terms.protocol, are held while the package's purchase-action admission is held.
 import { createPortalCapability } from './portal-capability.mjs';
 import { canonicalize, contentHash } from './dacs/listing.mjs';
 import { isLocalPurchaseAccount } from './host/local-account.mjs';
@@ -435,7 +435,7 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
       return { operation, created: false, approvalUrl: linkable(operation) ? portalUrl(operation, ops.handoffTokenFor(operation.id)) : null, verification: null };
     }
     if (mode !== undefined && ![OFFLINE_AGREEMENT_MODE].includes(mode)) throw new OperationError('invalid_protocol', `unknown purchase protocol ${mode}`);
-    if (mode && !protocol?.supportsMode(mode)) throw new OperationError('dacs_protocol_unavailable', 'DACS protocol purchases are not configured on this server (offline fixture builds only); nothing was prepared');
+    if (mode && !protocol?.supportsMode(mode)) throw new OperationError('dacs_protocol_unavailable', 'DACS protocol purchases are not configured on this server; nothing was prepared');
     assertNoUnresolved(wallet);
     assertPurchaseLimits(accountId, wallet, '', true);
     const verification = await verifier.verify({ listingId, version, seller });
