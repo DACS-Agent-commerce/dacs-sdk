@@ -93,7 +93,7 @@ Protocol purchases need the wallet bridge plus two top-level options: `listingVe
 
 The seller is reached only at the verified chain Listing's `publicEndpoint`. `prepare` refuses `OperationError('seller_agent_unavailable')` for a Listing without a public https origin there, and contacts no seller. At Start (`identityRequest`) and again before the buyer's delegation signature is accepted (`agreementDelegation`), the client reads the seller's signed discovery document at that endpoint and verifies it, with a fresh Listing eligibility read. A seller that is not ready is refused `OperationError('seller_not_ready')` before any wallet message is returned or saved. The proof is kept only in this process, for that purchase, and a restart reads it again. Every request a purchase signs before its commitment uses that proof. Right before each key call the client checks that the proof and the Listing window are still current; an expired proof is read again once.
 
-Active: `holdChainReadback`, `prepareTerms`, `sessionBeginRequest`, `sessionBeginAccept`, `identityRequest`, `agreementDelegation`, `sessionIdentityAccept`, `sessionRenewal`, `sessionRenewalAccept`, `planRequest`, `runningPlan`, `planRunning`, `planFlightsRunning`, `signRequest`, `submitAgreement`, `recheckCommitment`, `nativePaymentClaimed`, `nativePaymentTermsCancelled`, `nativePaymentRefused`, `cancelNativePayment`, `nativePaymentFailed`, `nativePaymentSuperseded`, `nativeIntentsSupersededBy`, `withNativePaymentLane`, `readNativePaymentLane`, `readIssuedPaymentForHandoff`, `checkDelivery`, `recheck`, `countersignRequest`, `countersign`
+Active: `holdChainReadback`, `prepareTerms`, `sessionBeginRequest`, `sessionBeginAccept`, `identityRequest`, `agreementDelegation`, `sessionIdentityAccept`, `sessionContextAccept`, `sessionRenewal`, `sessionRenewalAccept`, `planRequest`, `runningPlan`, `planRunning`, `planFlightsRunning`, `signRequest`, `submitAgreement`, `recheckCommitment`, `nativePaymentClaimed`, `nativePaymentTermsCancelled`, `nativePaymentRefused`, `cancelNativePayment`, `nativePaymentFailed`, `nativePaymentSuperseded`, `nativeIntentsSupersededBy`, `withNativePaymentLane`, `readNativePaymentLane`, `readIssuedPaymentForHandoff`, `checkDelivery`, `recheck`, `countersignRequest`, `countersign`
 
 `prepareTerms` does not return `terms.jobId`; the create path adds it.
 
@@ -102,9 +102,10 @@ The Agreement starts in three wallet steps, each message saved before it is retu
 A purchase for which the transport's `delegatedCommandsFor(operation)` returns `{ endpoint }` is delegated: the seller holds its session key and the buyer holds none. Its seller session also takes three wallet signatures, each over a message saved before it is returned, and no step asks for a session signer:
 - `sessionBeginRequest` returns the begin proof message. `sessionBeginAccept` accepts its signature, sends the begin request and saves the seller's session claim.
 - `identityRequest` returns the delegation message for that claim. `agreementDelegation` accepts its signature, sends the bootstrap request and returns the identity presentation message over the seller's nonce.
-- `sessionIdentityAccept` accepts the presentation, sends the identity request and saves the seller's session capability in the purchase row.
+- `sessionIdentityAccept` accepts the presentation, sends the identity request and saves the seller's session capability in the purchase row. It then sends the context challenge command under that capability and saves the answer, which must carry the nonce the presentation signed; another nonce or an expired answer is refused `seller_challenge_invalid`.
+- `sessionContextAccept` sends the context command and saves the seller's authenticated context answer with its checked result. `planRequest` plans from that saved result and asks no context provider.
 
-Each request is saved before it is sent, and a repeat or restart sends the saved bytes again under the same request ID. A seller refusal the buyer authenticated is saved; the call and every repeat reject with the seller's code and `details.status`, and nothing more is sent. The seller commands after identity, and the two session renewal methods, refuse a delegated purchase.
+Each request is saved before it is sent, and a repeat or restart sends the saved bytes again under the same request ID. A seller refusal the buyer authenticated at begin, bootstrap or identity is saved; the call and every repeat reject with the seller's code and `details.status`, and nothing more is sent. A context command the seller refuses is not saved: the call rejects `SellerRefusedError` with code `http_<status>`, and the next call sends the same request again. `submitAgreement` sends no proposal for a delegated purchase and records its outcome as indeterminate. The two session renewal methods refuse a delegated purchase.
 
 Passive: `assertBuyerAccess`, `supportsMode`, `readIssued`, `readIssuedPayment`, `observeReportedPayment`, `assertSellerReceiptReservation`, `readRetainedNativePaymentLane`
 
@@ -123,7 +124,7 @@ The ceilings are the buyer's own limits. They need not equal the seller's, but a
 
 ### createPurchaseService
 
-Active: `prepare`, `issueApprovalChallenge`, `approve`, `prepareHandoff`, `nativePaymentLane`, `reportWalletResult`, `cancel`, `agreementBeginRequest`, `agreementBeginAccept`, `agreementIdentity`, `agreementDelegation`, `agreementIdentityAccept`, `sessionRenewal`, `sessionRenewalAccept`, `agreementPlan`, `agreementSubmit`, `completionRequest`, `completionCountersign`, `protocolRecheck`
+Active: `prepare`, `issueApprovalChallenge`, `approve`, `prepareHandoff`, `nativePaymentLane`, `reportWalletResult`, `cancel`, `agreementBeginRequest`, `agreementBeginAccept`, `agreementIdentity`, `agreementDelegation`, `agreementIdentityAccept`, `agreementContextAccept`, `sessionRenewal`, `sessionRenewalAccept`, `agreementPlan`, `agreementSubmit`, `completionRequest`, `completionCountersign`, `protocolRecheck`
 
 Passive: `status`, `portalOperation`, `portalEvidence`, `verifyDeal`, `planRunning` (synchronous), `nativePaymentLaneRead`, `verifyDealPassive`
 
