@@ -6,21 +6,23 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { contentHash } from '@kynesyslabs/dacs';
 import { assertTp1Authority, assertTp1Binding, bindTp1Profile, signSellerSessionDelegation, TESTNET_PROFILE_TP1, TP1_BASE_REVISION, TP1_PROFILE_ID, TP1_PROFILE_REVISION } from '@kynesyslabs/dacs/wire';
-import { createDemosSr2Adapter, createInMemoryDemosSr2Journal } from '../src/dacs/demos-sr2-adapter.mjs';
-import { createDevnetAgreementTransport } from '../src/wallet/devnet-native-transport.mjs';
-import { createAuthorityReader } from '../src/wallet/authority-reader.mjs';
-import { createEffectFence } from '../src/wallet/effect-fence.mjs';
-import { openDurableWalletJournal } from '../src/wallet/durable-journal.mjs';
-import { buildNativeTransferPayload } from '../src/dacs/wallet-transactions.mjs';
-import { AUTHORITY_READ_DEADLINE_MS } from '../src/public-admission.mjs';
-import { addressForClaim } from '../src/signatures.mjs';
-import { fixtureListing } from './fixtures/listings.mjs';
-import { createEphemeralWallet } from './fixtures/wallet.mjs';
-import { createAuthorityFixture } from './fixtures/tp1-authority-reader.mjs';
-import { record, ownLocal, shared } from './helpers/chain-identity-fixture.mjs';
-import { queuedOwner } from './helpers/queued-owner.mjs';
-import { deferred, jsonResponse, MIB, ok, sizedReply } from './helpers/source-read-world.mjs';
-import { readOnlyBoundary } from './helpers/read-only-boundary.mjs';
+
+// Loaded after the admission hook, so everything under test sees the admission double.
+const { createDemosSr2Adapter, createInMemoryDemosSr2Journal } = await import('../src/dacs/demos-sr2-adapter.mjs');
+const { createDevnetAgreementTransport } = await import('../src/wallet/devnet-native-transport.mjs');
+const { createAuthorityReader } = await import('../src/wallet/authority-reader.mjs');
+const { createEffectFence } = await import('../src/wallet/effect-fence.mjs');
+const { openDurableWalletJournal } = await import('../src/wallet/durable-journal.mjs');
+const { buildNativeTransferPayload } = await import('../src/dacs/wallet-transactions.mjs');
+const { AUTHORITY_READ_DEADLINE_MS } = await import('../src/public-admission.mjs');
+const { addressForClaim } = await import('../src/signatures.mjs');
+const { fixtureListing } = await import('./fixtures/listings.mjs');
+const { createEphemeralWallet } = await import('./fixtures/wallet.mjs');
+const { createAuthorityFixture } = await import('./fixtures/tp1-authority-reader.mjs');
+const { record, ownLocal, shared } = await import('./helpers/chain-identity-fixture.mjs');
+const { queuedOwner } = await import('./helpers/queued-owner.mjs');
+const { deferred, jsonResponse, MIB, ok, sizedReply } = await import('./helpers/source-read-world.mjs');
+const { readOnlyBoundary } = await import('./helpers/read-only-boundary.mjs');
 
 // Reuse the retained, signed public CREATE unchanged. The counterparty's
 // endpoint is in its signed metadata; each reader owns a different endpoint.

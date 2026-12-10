@@ -11,7 +11,7 @@ import { installPurchaseAdmissionHook, loadAdmissionDouble } from './helpers/pur
 installPurchaseAdmissionHook();
 (await loadAdmissionDouble()).setPurchaseAdmission('held');
 const { bindFixture } = await import('./fixtures/tp1-authority-reader.mjs');
-const { installPackedPair } = await import('./helpers/packed-install.mjs');
+const { copyWithAdmission, installPackedPair } = await import('./helpers/packed-install.mjs');
 const { runFreshChild } = await import('./helpers/fresh-node-child.mjs');
 const { openDatabase } = await import('./helpers/purchase-integrity-database.mjs');
 const { createOperationStore } = await import('./helpers/purchase-integrity-operations.mjs');
@@ -510,7 +510,8 @@ test('createPublicSellerClient refuses a timeoutMs outside 1000 through 300000 a
 test('an archive installed outside the checkout exports createPublicSellerClient, constructs the held client and loads without SQLite, with no checkout-relative import', (t) => {
   // This file also runs on the Node 24 leg, whose npm checks the app lock against the app manifest: the lock is
   // recomputed for this app, as the other packed test on that leg does, rather than copied from the workspace.
-  const { app, run } = installPackedPair(t, { installedDependencyGraph: true });
+  // The held client is the packed client re-held: a copy whose purchase hold constant is 'held'.
+  const { app, run } = installPackedPair(t, { clientDir: copyWithAdmission(t, 'held'), installedDependencyGraph: true });
   writeFileSync(join(app, 'seller-client.mjs'), `
     import assert from 'node:assert/strict';
     import { existsSync } from 'node:fs';

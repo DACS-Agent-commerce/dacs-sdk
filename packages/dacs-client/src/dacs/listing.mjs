@@ -16,6 +16,7 @@ import {
 import { addressForClaim, claimForAddress, decodeSignature } from '../signatures.mjs';
 import { OS_INTEGER, OS_VERIFIABLE_MAX } from './chain.mjs';
 import { DEM_RAIL, verifyComponent } from './listing-read-only.mjs';
+import { purchaseActionsAdmitted } from '../public-admission.mjs';
 
 export { DEM_RAIL, verifyComponent, validateListing } from './listing-read-only.mjs';
 
@@ -164,9 +165,10 @@ export function deliverableAccessProblem(listing) {
 }
 
 // v0.1 transacts only fixed-price native DEM listings. Anything else stays
-// discoverable but is reported as unsupported for purchase.
+// discoverable but is reported as unsupported for purchase. While purchase
+// actions are held, every listing carries the hold reason first.
 export function purchaseSupport(listing) {
-  const reasons = ['rail availability is not authenticated; purchase actions are held'];
+  const reasons = purchaseActionsAdmitted() ? [] : ['rail availability is not authenticated; purchase actions are held'];
   const access = deliverableAccessProblem(listing);
   if (access) reasons.push(access);
   if (listing?.pricing?.kind !== 'fixed') reasons.push('pricing is not fixed-price');
