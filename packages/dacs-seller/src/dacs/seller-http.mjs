@@ -125,8 +125,9 @@ const ROUTES = {
 };
 // The routes whose successful answers may carry publicSignedCreates. The buyer
 // takes pointers only from these answers. The host's callback adds the
-// commitment's signed CREATE to the commit answer, and the Deliverable's to a
-// payments answer that reports its delivery ready (public-signed-creates.mjs).
+// commitment's signed CREATE to the commit answer, and the Deliverable's and the
+// delivery evidence's to a payments answer that reports its delivery ready
+// (public-signed-creates.mjs).
 // The buyer never reads the
 // answer to /dacs/v1/commitments/signature (DACS_COMMIT_ON_SIGNATURE=on sends it
 // without waiting); its commitment pointer comes with the ordinary commit answer
