@@ -122,12 +122,31 @@ describe('through publish over the real seller session: the boundary\'s failure 
   test('a pass without the private check is withheld', async (t) => {
     // The control's calibrated tail shows the kit's own check runs before the gate's: either one alone would refuse here.
     await authorizedControl(t);
-    for (const [name, check] of [['an answer of false', () => false], ['a promise of true', () => Promise.resolve(true)]]) {
+    for (const [name, answer] of [['an answer of false', () => false], ['a promise of true', () => Promise.resolve(true)]]) {
       const { world, listing } = await listingWorld(t);
       const since = world.trace.baseline();
+      // The anchor asks the check before it opens the pass, where no kit read has run yet, and is answered true: the pass's own check
+      // is the one that must withhold.
+      const check = () => (countOf(world.trace.events().slice(since), 'kit-read') === 0 ? true : answer());
       const outcome = await outcomeOf(publishListing(world, listing, check));
       assertOwnRefusal(outcome, 'context_authorization_refused', { trace: world.trace, since });
       assertSignPhaseRefusal(world, since, name);
+    }
+  });
+
+  test('a check that does not answer true after the approval is refused under its own code before any pass opens, with nothing signed and the intent askable', async (t) => {
+    for (const [name, answer, code] of [['an answer of false', () => false, 'not-authorized'], ['a promise of true', () => Promise.resolve(true), 'not-authorized'],
+      ['a throw with its own code', () => { throw Object.assign(new Error('TEST-check-failed'), { code: 'TEST-check-failed' }); }, 'TEST-check-failed']]) {
+      const { world, session, listing } = await listingWorld(t);
+      const since = world.trace.baseline();
+      // The ask ahead of the approval answers true; the anchor's ask after it, before the pass, does not.
+      const check = () => (countOf(world.trace.events().slice(since), 'approve') === 0 ? true : answer());
+      const outcome = await outcomeOf(publishListing(world, listing, check));
+      assertOwnRefusal(outcome, code, { trace: world.trace, since });
+      const events = world.trace.events().slice(since);
+      assert.deepEqual({ approvals: countOf(events, 'approve'), signs: countOf(events, 'sign'), kitReads: countOf(events, 'kit-read') }, { approvals: 1, signs: 0, kitReads: 0 },
+        `${name}: the approval was asked once, nothing was signed and no pass opened`);
+      assert.equal((await intentOf(session, listing))?.stage, 'intent', `${name}: the intent stays askable`);
     }
   });
 

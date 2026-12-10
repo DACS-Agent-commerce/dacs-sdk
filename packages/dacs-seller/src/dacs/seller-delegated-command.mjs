@@ -30,7 +30,7 @@ const STAND_IN_HASH = '0'.repeat(64);
 // How long a replayed 200 waits for the agent's credit check, as a Base route waits before it sends a 200.
 const SETTLEMENT_CREDIT_TIMEOUT_MS = 10000;
 // The effect routes whose completed answer the agent reads again from its retained sources before it is replayed.
-const REVALIDATED_ROUTES = new Set([DACS_SELLER_HTTP_PATHS.proposals, DACS_SELLER_HTTP_PATHS.commitments]);
+const REVALIDATED_ROUTES = new Set([DACS_SELLER_HTTP_PATHS.proposals, DACS_SELLER_HTTP_PATHS.commitments, DACS_SELLER_HTTP_PATHS.payments]);
 const SCHEMA_ID = 'delegated-command-requests';
 // One row per capability digest and request ID. `envelope` is the signed internal request, stored before it is dispatched; a
 // completed row keeps the exact answer `status` and `text` with its two headers.
@@ -136,14 +136,21 @@ const answerPassFor = (agent, row, pass, live) => Object.freeze({
     await pass.send({ recheck: ({ readback }) => { if (!readback) live(); recheck({ readback }); }, write });
   },
 });
+// Refuses a stored payment 200 as the Base payment route refuses a cached one: on a host not assembled for authenticated payment
+// (the agent's own refusal), and with payment_already_recorded (409) while the payment work the agent retains for the job is not
+// this row's claim, its transaction and payer.
+function assertPaymentClaim(agent, row) {
+  agent.assertAuthenticatedPayment?.();
+  if (agent.retainsPaymentWork(row.jobId) && !agent.retainsPaymentClaim(row.jobId, JSON.parse(row.wireBody))) refuse('payment_already_recorded', 409);
+}
 // The stored answer of a completed row, replayed only after its route's checks run on the current agent. None of the checks
-// writes, signs or dispatches anything. A stored 200 of a proposal or commitment is read again from the agent's retained sources
-// (their typed refusals pass through); a proposal answer that carries the co-signature then goes out through `answerPass`, and
-// every other 200 only after the current credit check. A stored payment 200 is withheld with operation_uncertain.
+// writes, signs or dispatches anything. A stored payment 200 first passes the payment claim check. A stored 200 of a proposal,
+// commitment or payment is read again from the agent's retained sources (their typed refusals pass through); a proposal answer
+// that carries the co-signature then goes out through `answerPass`, and every other 200 only after the current credit check.
 async function replayCompleted(agent, row, live) {
   const answer = { status: row.status, text: row.text, derivedHeader: row.derivedHeader, peerHeader: row.peerHeader };
   if (row.status !== 200) return answer;
-  if (row.route === DACS_SELLER_HTTP_PATHS.payments) uncertain();
+  if (row.route === DACS_SELLER_HTTP_PATHS.payments) assertPaymentClaim(agent, row);
   const stored = JSON.parse(row.text).result.answer;
   if (REVALIDATED_ROUTES.has(row.route)) {
     await agent.revalidateCompletedAnswer({ path: row.route, jobId: row.jobId, outcome: { status: row.status, text: canonicalize(stored) } });
@@ -208,10 +215,12 @@ function updateCommand(tx, row, sql, values) {
  *   (503) before any row when the seller's endpoint proof cannot be read or verified, and the wire's or the custody handle's own
  *   refusal of the signature, seller_session_request_conflict (409) for another body under a stored request ID,
  *   peer_unknown_job (404) while the job has no Agreement (the row stays prepared), seller_command_store_unavailable (503) when the
- *   command row cannot be read or written, and, on the replay of a stored 200, the agent's own refusal when it reads the answer's
- *   sources again (seller_source_unavailable (503) or closed buyer access), cosignature_answer_unavailable (409) when the agent names
- *   no co-signature pass for it, and operation_uncertain (503) when the credit check or the pass lookup fails or the row is a
- *   payment's.
+ *   command row cannot be read or written (or the host stopped before the answer's completion write), and, on the replay of a stored 200,
+ *   the agent's own refusal when it reads the answer's sources again (seller_source_unavailable (503) or closed buyer access),
+ *   cosignature_answer_unavailable (409) when the agent names no co-signature pass for it, operation_uncertain (503) when the credit
+ *   check or the pass lookup fails, and, for a payment's, payment_already_recorded (409) when the agent retains another claim's
+ *   payment work for the job and the agent's own refusal on a host not assembled for authenticated payment. A Base answer of 408 or
+ *   5xx is returned signed and leaves the row pending for the next retry.
  * - `handlers`, keyed by Base path: the state and buyer-copy handlers, each running its Base route once. The host adds the
  *   handlers of its other rows beside them.
  */
@@ -264,12 +273,22 @@ export function createDelegatedCommand({ handle, hostLease, sessions, sessionSto
     const answer = { status: outcome.status, text: canonicalize({ request, result: { answer: JSON.parse(outcome.text) } }),
       derivedHeader: encoded({ envelope, request }) };
     answer.peerHeader = await signCommandAnswer({ openedRequest: dispatched.openedRequest, status: answer.status, text: answer.text });
-    inStore((tx) => updateCommand(tx, row, COMPLETE_SQL, [answer.status, answer.text, answer.derivedHeader, answer.peerHeader]));
+    // A refusal that does not settle the request (an expired request, an unresolved outcome or a Base failure) is answered, signed, and
+    // leaves the row pending for the next retry.
+    if (answer.status !== 408 && answer.status < 500) completeCommand(row, answer);
     return answer;
+  };
+  // Stores the answer as the row's completion. A host that stopped before the write withholds the answer and leaves the row pending.
+  const completeCommand = (row, answer) => {
+    try {
+      inStore((tx) => { tx.assertLease(hostLease); return updateCommand(tx, row, COMPLETE_SQL, [answer.status, answer.text, answer.derivedHeader, answer.peerHeader]); });
+    } catch (error) {
+      throw error?.code === 'seller_stopped' ? new SellerTransportError('seller_command_store_unavailable', 503, { cause: error }) : error;
+    }
   };
 
   // Prepares the row (or reuses `stored`), then, once the job has an Agreement, signs its internal request once and dispatches it.
-  const prepareAndSign = async (ctx, { key, stored, gate, session, rebuild, hookCtx }) => {
+  const prepareAndSign = async (ctx, { key, stored, gate, session, rebuild, hookCtx, live }) => {
     const { bodyHash, delegation, body: { route, jobId, payload } } = ctx.body;
     const { wireBody, agreementHash } = await rebuild({ wire: ctx.wire, agent: ctx.agent, jobId, payload });
     // The row's read-only gates run before the endpoint proof, the row and the signature.
@@ -286,12 +305,14 @@ export function createDelegatedCommand({ handle, hostLease, sessions, sessionSto
       if (tx.readSession(jobId)?.generation !== gate.generation) refuse('seller_session_stale', 409);
       return insertCommand(tx, fresh);
     });
+    // A row another run already took past prepared is never signed again.
+    if (row.state !== 'prepared') return row.state === 'pending' ? dispatchStored(ctx, row, hookCtx) : replayCompleted(ctx.agent, row, live);
     if (agreementHash === null) refuse('peer_unknown_job', 404);
     // The handle repeats the live, generation, lease and expiry checks in the same synchronous turn as its signature.
-    const live = liveSession(jobId, gate.generation);
+    const liveNow = liveSession(jobId, gate.generation);
     if (row.expiresAt <= now()) refuse('peer_expired', 408);
     const request = internalRequest(row, gate.scope, agreementHash, ctx.wire.binding.profile);
-    const signed = await endpointProof.signEnvelope({ request, delegation, session: live, retry: stored !== null });
+    const signed = await endpointProof.signEnvelope({ request, delegation, session: liveNow, retry: stored !== null });
     const envelope = canonicalize(signed.envelope);
     const pending = inStore((tx) => { tx.assertLease(hostLease); return updateCommand(tx, row, PENDING_SQL, [envelope]); });
     return dispatchStored(ctx, pending, hookCtx);
@@ -314,13 +335,15 @@ export function createDelegatedCommand({ handle, hostLease, sessions, sessionSto
     if (stored !== null && stored.bodyHash !== bodyHash) conflict();
     // The live check of a replayed co-signature answer whose signature was not yet acknowledged: the capability and its session
     // must still be current when it is written.
-    if (stored?.state === 'completed') return replayCompleted(ctx.agent, stored, () => { const current = requireCapability(); liveSession(current.jobId, current.generation); });
+    const live = () => { const current = requireCapability(); liveSession(current.jobId, current.generation); };
+    if (stored?.state === 'completed') return replayCompleted(ctx.agent, stored, live);
     const hookCtx = Object.freeze({ jobId: gate.jobId, scope: gate.scope, generation: gate.generation, capabilityDigest: key.capabilityDigest, session,
       lease: hostLease, payload: body.payload, agreementHash: null, request: null });
     const rebuild = rebuildOf(body.route, hookCtx) ?? scopeRefused();
     const flight = `${key.capabilityDigest}:${requestId}`, joined = inFlight.get(flight);
-    if (joined?.bodyHash === bodyHash) return joined.answer;
-    const answer = stored?.state === 'pending' ? dispatchStored(ctx, stored, hookCtx) : prepareAndSign(ctx, { key, stored, gate, session, rebuild, hookCtx });
+    // The run in progress is never replaced: an identical request joins it and another body under the ID is a conflict.
+    if (joined !== undefined) return joined.bodyHash === bodyHash ? joined.answer : conflict();
+    const answer = stored?.state === 'pending' ? dispatchStored(ctx, stored, hookCtx) : prepareAndSign(ctx, { key, stored, gate, session, rebuild, hookCtx, live });
     inFlight.set(flight, { bodyHash, answer });
     try { return await answer; } finally { if (inFlight.get(flight)?.answer === answer) inFlight.delete(flight); }
   };

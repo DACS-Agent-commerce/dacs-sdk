@@ -46,6 +46,8 @@ if (!guard.kitOperationAdmitted()) {
 const second = process.argv[2] === '--second' ? process.argv[3] : null;
 // `--readme`: run the packed README's host example against doubles instead of the negotiation run.
 const readmeMode = process.argv[2] === '--readme';
+// `--early-route-probe`: ask a started host for the early commitment route and the ordinary commitment route instead of the negotiation run.
+const earlyRouteProbe = process.argv[2] === '--early-route-probe';
 
 // Every installed module, each imported by itself.
 if (second === null) {
@@ -406,16 +408,20 @@ const clientFor = (url, listingPin = pin, agreementHash = plan.agreementHash) =>
     return wire.verifyWireResponse(request, { header, status, body: responseBytes, now, binding, local: buyerNetwork.connection() });
   },
 } });
-// The buyer's own signed request to a context route, with no delegation: `answer` is the status and parsed body the host sent.
+// The buyer's own signed POST of `body` to `path` for `jobId`, naming `agreementHash`, with no delegation: `{ payload, response }`.
+const signedPost = async (url, path, jobId, body, agreementHash) => {
+  const { binding, endpointProof } = await (wireBuyerReady ??= wireBuyerSession());
+  const text = JSON.stringify(body);
+  const { payload, header } = await wire.signWireRequest({ signer: { claim: buyerKey.claim, sign: buyerKey.sign }, binding, local: buyerNetwork.connection(), endpointProof, publicEndpoint: wireEndpoint, path,
+    jobId, text, seller: sellerKey.claim, job: { listingPin: pin, agreementHash, profile: binding.profile }, delegation: null, now, lifetimeMs: 30_000 });
+  return { payload, response: await hostFetch(url + path, { method: 'POST', headers: { 'content-type': 'application/json', [wire.DACS_SELLER_HTTP_HEADER]: header }, body: text }) };
+};
+// The buyer's own signed request to a context route: `answer` is the status and parsed body the host sent.
 const support = purchaseSupport(listing);
 const contextScopeFor = (jobId) => ({ source: AGREEMENT_CONTEXT_SOURCE, wallet: buyerKey.address, jobId, buyer: buyerKey.claim, seller: sellerKey.claim, listingPin: pin,
   rail: { railId: 'demos-native:DEM', railVersion: 1 }, payee: support.payee, price: support.price, generatedAt: now });
 const postContextRoute = async (url, path, jobId, body) => {
-  const { binding, endpointProof } = await (wireBuyerReady ??= wireBuyerSession());
-  const text = JSON.stringify(body);
-  const signed = await wire.signWireRequest({ signer: { claim: buyerKey.claim, sign: buyerKey.sign }, binding, local: buyerNetwork.connection(), endpointProof, publicEndpoint: wireEndpoint, path,
-    jobId, text, seller: sellerKey.claim, job: { listingPin: pin, agreementHash: core.sha256Hex(core.canonicalize(body.scope)), profile: binding.profile }, delegation: null, now, lifetimeMs: 30_000 });
-  const response = await hostFetch(url + path, { method: 'POST', headers: { 'content-type': 'application/json', [wire.DACS_SELLER_HTTP_HEADER]: signed.header }, body: text });
+  const { response } = await signedPost(url, path, jobId, body, core.sha256Hex(core.canonicalize(body.scope)));
   return { status: response.status, body: await response.json() };
 };
 const requestChallenge = (url, jobId) => postContextRoute(url, wire.DACS_SELLER_HTTP_PATHS.contextChallenge, jobId, { scope: contextScopeFor(jobId) });
@@ -428,6 +434,27 @@ const independentVerifier = ({ party, algorithm, value, signedBytes }) => {
   return verify(null, Buffer.from(signedBytes), publicKey, Buffer.from(value, 'base64url')) ? 'valid' : 'invalid';
 };
 const refusedCode = async (work) => { try { await work(); return null; } catch (error) { return { name: error.name, code: error.code, status: error.status ?? null }; } };
+
+// The probe sends one signed request to each commitment route for a job the host was never offered. The buyer verifies the ordinary
+// route's signed answer over its exact bytes here, before anything is reported; the early route's answer carries no signature.
+if (earlyRouteProbe) {
+  const host = await start(), probeJobId = freshJob(), agreementHash = core.sha256Hex('installed early-route probe');
+  const answerOf = async (path, body) => {
+    const { payload, response } = await signedPost(host.url, path, probeJobId, body, agreementHash);
+    const bytes = Buffer.from(await response.arrayBuffer());
+    return { payload, status: response.status, header: response.headers.get(wire.DACS_SELLER_HTTP_HEADER), bytes, body: JSON.parse(bytes.toString('utf8')) };
+  };
+  const signature = await answerOf(wire.DACS_SELLER_HTTP_PATHS.commitmentSignature, { jobId: probeJobId, agreement: {}, signedProjection: {} });
+  const commitment = await answerOf(wire.DACS_SELLER_HTTP_PATHS.commitments, { jobId: probeJobId });
+  const commitmentVerified = await wire.verifyWireResponse(commitment.payload, { header: commitment.header, status: commitment.status, body: commitment.bytes, now,
+    binding: (await wireBuyerReady).binding, local: buyerNetwork.connection() }).then(() => true, (error) => error.code ?? String(error.message));
+  await host.close();
+  rmSync(dataDirectory, { recursive: true, force: true });
+  rmSync(journalDirectory, { recursive: true, force: true });
+  process.stdout.write(`${JSON.stringify({ started: true, signatureStatus: signature.status, signatureBody: signature.body, signatureSigned: signature.header !== null,
+    commitmentStatus: commitment.status, commitmentBody: commitment.body, commitmentVerified })}\n`);
+  process.exit(0);
+}
 
 // Whatever stops the run is reported with everything observed before it.
 try {

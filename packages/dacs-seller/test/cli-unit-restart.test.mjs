@@ -9,7 +9,8 @@
 // opening anything for writing.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { request } from 'node:http';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join, relative } from 'node:path';
@@ -22,7 +23,7 @@ import { FIXTURE_ENROLLMENT_KEY, FIXTURE_START_CEILINGS, approvingAsks, closeInR
 import { testWallet } from './helpers/protocol-fixture.mjs';
 import { staleSetupReason } from '../../../scripts/prepare-seller-consumer.mjs';
 
-const { contentHash, paymentEvidenceAddress } = await import('@kynesyslabs/dacs');
+const { contentHash, finalityCommitmentAddress, paymentEvidenceAddress } = await import('@kynesyslabs/dacs');
 const { DACS_SELLER_DISCOVERY_PATH, DACS_SELLER_HTTP_LIMITS } = await import('@kynesyslabs/dacs/wire');
 const { SELLER_CONFIG_FILE, parseSellerConfig, sellerReceiptFeeCeilings } = await import('../src/cli/config.mjs');
 const { createPaymentEvidenceWalletJournal } = await import('../src/dacs/payment-evidence-wallet-journal.mjs');
@@ -95,21 +96,32 @@ async function rewriteBeforeStart({ dataDirectory, loader }) {
 // The modules the loader served substituted to the child `pid`, by URL.
 const substitutionsOf = (loader, pid) => loader.transcript().moduleSubstitutions.filter((record) => record.pid === pid).map((record) => record.url);
 
-test('the shipped unit\'s start line takes over a killed holder\'s directory with no chain write and only private files', { timeout: INSTALLED_TEST_TIMEOUT_MS }, async (t) => {
-  const app = preparedConsumer(), work = privateDirectory(t), defer = closeInReverse(t);
-  const { node, world, fixtureRecord } = await prepareStartWorld({ app, directory: join(work, 'world'), defer, publicOrigin: PUBLIC_ORIGIN });
-  const { dataDirectory } = world;
-
-  // The fixture record's three private files hold its exact bytes, and the start children's qualification module takes its two
-  // pins and three file URLs, each in exactly one place.
+// The fixture record's three private files hold its exact bytes, the record names the fixture node's endpoint, and the start
+// children's qualification module takes its two pins and three file URLs, each in exactly one place. Returns that module's URL.
+function checkFixtureRecord({ app, fixtureRecord, node }) {
   assert.deepEqual([readFileSync(fixtureRecord.paths.record), readFileSync(fixtureRecord.paths.digest, 'utf8'), readFileSync(fixtureRecord.paths.key, 'utf8')],
     [Buffer.from(fixtureRecord.recordBytes), fixtureRecord.digest, JSON.stringify(fixtureRecord.publicKeyHex)]);
+  assert.equal(JSON.parse(Buffer.from(fixtureRecord.recordBytes).toString('utf8')).payload.endpoint, node.rpcUrl);
   for (const path of Object.values(fixtureRecord.paths)) assert.equal(lstatSync(path).mode & 0o777, 0o600, path);
   const qualificationPath = realpathSync(join(app, ...QUALIFICATION_MODULE)), qualificationUrl = pathToFileURL(qualificationPath).href;
   const served = substitutedQualificationSource(readFileSync(qualificationPath, 'utf8'), fixtureRecord);
   for (const value of [fixtureRecord.digest, fixtureRecord.publicKeyHex, ...Object.values(fixtureRecord.paths).map((path) => pathToFileURL(path).href)]) {
     assert.equal(served.split(value).length, 2, value);
   }
+  return qualificationUrl;
+}
+
+// Each start child `pid` was served the qualification module pinned to the fixture record once, never twice.
+const assertQualifiedOnce = (loader, qualificationUrl, pids) => {
+  for (const pid of pids) assert.deepEqual(substitutionsOf(loader, pid).filter((url) => url === qualificationUrl), [qualificationUrl], `child ${pid}`);
+};
+
+test('the shipped unit\'s start line takes over a killed holder\'s directory with no chain write and only private files', { timeout: INSTALLED_TEST_TIMEOUT_MS }, async (t) => {
+  const app = preparedConsumer(), work = privateDirectory(t), defer = closeInReverse(t);
+  const { node, world, fixtureRecord } = await prepareStartWorld({ app, directory: join(work, 'world'), defer, publicOrigin: PUBLIC_ORIGIN });
+  const { dataDirectory } = world;
+
+  const qualificationUrl = checkFixtureRecord({ app, fixtureRecord, node });
   const startWork = join(work, 'world', 'start');
   mkdirSync(startWork, { mode: PRIVATE_DIRECTORY_MODE });
   const loader = cliFixtureLoader({ app, work: startWork, allowedPorts: [Number(new URL(node.rpcUrl).port)], nodeCa: node.caFile, fixtureRecord });
@@ -152,7 +164,7 @@ test('the shipped unit\'s start line takes over a killed holder\'s directory wit
 
   assert.deepEqual(await takeover.stop(), { status: 0, signal: null });
   // Each of the three start children was served the qualification module pinned to the fixture record, once.
-  for (const pid of [holder.pid, second.pid, takeover.pid]) assert.deepEqual(substitutionsOf(loader, pid).filter((url) => url === qualificationUrl), [qualificationUrl], `child ${pid}`);
+  assertQualifiedOnce(loader, qualificationUrl, [holder.pid, second.pid, takeover.pid]);
 });
 
 // The buyer's key: the seed byte of the test wallet the buyer child derives it from.
@@ -160,6 +172,9 @@ const BUYER_SEED_BYTE = 12;
 const BUYER_SEED = Buffer.alloc(32, BUYER_SEED_BYTE).toString('hex');
 const PURCHASE_JOB_ID = '01J8N4YV7YVYQ4DB7M8T000001';
 const DELIVERED = ['delivered', 'delivery-ready'];
+// The seller clock file's name in the start directory. The fixture node stamps each block in whole seconds, as a chain does, and the
+// seller holds a delivery whose block time is before the preparation it follows, so a seller that is to deliver runs on whole seconds.
+const SELLER_CLOCK_FILE = 'seller-clock';
 // The writes the seller's policy holds for the operator in one purchase, sorted: its Vet record of each party, then its commitment.
 const HELD_WRITES = ['CompositeVerificationRecord', 'CompositeVerificationRecord', 'FinalityCommitmentRecord'];
 
@@ -169,14 +184,16 @@ const writtenKind = (write) => JSON.parse(write.signedTransaction).content.data[
 /**
  * A seller started from the packed unit's start line on a fresh fixture world with both parties' enrollments seeded, and the buyer
  * in its own child, reaching only the node and the seller's listener: it read the held Listing back from the node, refused the
- * served discovery document with its signature changed, and verified the document as served. With `sellerClockFile` (a name in
- * the start directory), every seller child runs on that loader seller clock. Resolves `{ node, dataDirectory, sellerClaim, loader,
- * launch, seller, buyerChild, operator, modesBefore }`: `launch()` readies seller.json and starts the unit's line again, and
- * `modesBefore` is the data directory's files before the first start.
+ * served discovery document with its signature changed, and verified the document as served. Every seller child runs on the loader
+ * seller clock (SELLER_CLOCK_FILE in the start directory), so a test can move it forward. Resolves `{ node, dataDirectory, sellerClaim, loader, launch, seller, buyerChild, operator, modesBefore,
+ * qualificationUrl }`: `launch()` readies seller.json and starts the unit's line again, `modesBefore` is the data directory's
+ * files before the first start, and `qualificationUrl` is the qualification module every start child is served pinned to the
+ * fixture record (checked here: the record's files, endpoint and substitutions).
  */
-async function startPurchaseWorld(t, { sellerClockFile } = {}) {
+async function startPurchaseWorld(t) {
   const app = preparedConsumer(), work = privateDirectory(t), defer = closeInReverse(t);
   const { node, world, listenerPort, fixtureRecord } = await prepareStartWorld({ app, directory: join(work, 'world'), defer, publicOrigin: PUBLIC_ORIGIN });
+  const qualificationUrl = checkFixtureRecord({ app, fixtureRecord, node });
   const { dataDirectory, listing } = world, sellerClaim = listing.seller.identity.presentedBy, buyer = testWallet(BUYER_SEED_BYTE), nodePort = Number(new URL(node.rpcUrl).port);
   const entries = preparePaidPurchase({ node, sellerClaim, buyerClaim: buyer.claim });
   assert.deepEqual([entries.buyer.claim, entries.seller.claim, entries.buyer.revoked], [buyer.claim, sellerClaim, false]);
@@ -184,8 +201,7 @@ async function startPurchaseWorld(t, { sellerClockFile } = {}) {
   // The seller starts from the packed unit's start line.
   const startWork = join(work, 'world', 'start');
   mkdirSync(startWork, { mode: PRIVATE_DIRECTORY_MODE });
-  const loader = cliFixtureLoader({ app, work: startWork, allowedPorts: [nodePort], nodeCa: node.caFile, fixtureRecord,
-    ...(sellerClockFile === undefined ? {} : { sellerClockFile: join(startWork, sellerClockFile) }) });
+  const loader = cliFixtureLoader({ app, work: startWork, allowedPorts: [nodePort], nodeCa: node.caFile, fixtureRecord, sellerClockFile: join(startWork, SELLER_CLOCK_FILE) });
   const launch = async () => {
     await rewriteBeforeStart({ dataDirectory, loader });
     const started = await launchUnitStart({ app, work: startWork, dataDirectory, loader });
@@ -201,9 +217,13 @@ async function startPurchaseWorld(t, { sellerClockFile } = {}) {
   defer(() => buyerChild.close());
   const opened = await buyerChild.call('open', { rpcUrl: node.rpcUrl, listenerUrl: seller.url, publicOrigin: PUBLIC_ORIGIN, sellerClaim, listing, buyerSeed: BUYER_SEED,
     attestationKey: FIXTURE_ENROLLMENT_KEY });
-  assert.deepEqual(opened, { claim: buyer.claim, address: buyer.address, discoveredSeller: sellerClaim, tamperedRefusal: 'discovery_signature_invalid' });
+  assert.deepEqual(opened, { claim: buyer.claim, address: buyer.address, discoveredSeller: sellerClaim, tamperedRefusal: 'discovery_signature_invalid',
+    sellerEntries: [entries.seller], discoveryParticipants: [sellerClaim] });
+  assert.equal(opened.sellerEntries[0].revoked, false);
+  // Before the paid write, the node's signed answer for the buyer is its one current entry.
+  assert.deepEqual(await buyerChild.call('entriesFor', { claim: buyer.claim }), [entries.buyer]);
   assert.equal(node.chainWrites(), 0);
-  return { node, dataDirectory, sellerClaim, loader, launch, seller, buyerChild, operator: { app, work: startWork, loader, dataDirectory }, modesBefore };
+  return { node, dataDirectory, sellerClaim, loader, launch, seller, buyerChild, operator: { app, work: startWork, loader, dataDirectory }, modesBefore, qualificationUrl };
 }
 
 /**
@@ -224,7 +244,7 @@ async function purchase({ node, buyerChild, operator, sellerClaim }, payStep) {
     // The commitment route writes the seller's commitment; the buyer reads that one write back from the node, so a purchase
     // whose route wrote nothing fails here.
     const committed = await buyerChild.call('commit', { jobId: PURCHASE_JOB_ID });
-    assert.deepEqual([committed.status, committed.body.status], [200, 'committed'], JSON.stringify(committed.body));
+    assert.deepEqual([committed.status, committed.body.status, committed.body.address], [200, 'committed', finalityCommitmentAddress(PURCHASE_JOB_ID)], JSON.stringify(committed.body));
     const commitment = await readRoutedCommitment({ node, buyer: buyerChild, jobId: PURCHASE_JOB_ID });
     assert.deepEqual([commitment.record.jobId, commitment.record.agreementHash, commitment.record.signature.signer], [PURCHASE_JOB_ID, agreed.agreementHash, sellerClaim]);
 
@@ -242,7 +262,9 @@ async function purchase({ node, buyerChild, operator, sellerClaim }, payStep) {
 }
 
 test('the installed seller started from the unit\'s start line completes one paid purchase for a buyer that verified its served discovery, and refuses a tampered discovery signature and the three signing mutants', { timeout: INSTALLED_TEST_TIMEOUT_MS }, async (t) => {
-  const world = await startPurchaseWorld(t), { node, seller, buyerChild } = world;
+  const world = await startPurchaseWorld(t), { node, seller, buyerChild, loader, qualificationUrl } = world;
+  // The seller runs on the loader seller clock, still at offset 0.
+  assert.equal(readFileSync(join(world.operator.work, SELLER_CLOCK_FILE), 'utf8'), '0');
   const paid = await purchase(world, ({ commitment }) => buyerChild.call('pay', { jobId: PURCHASE_JOB_ID, commitment }));
 
   // The payment is evidenced by the seller's SettlementEvidence CREATE, sent once, and the report is delivered.
@@ -250,23 +272,26 @@ test('the installed seller started from the unit\'s start line completes one pai
   assert.ok(DELIVERED.includes(paid.body.delivery?.status), JSON.stringify(paid.body.delivery));
   const evidenceWrites = node.writeRecords().filter((write) => write.logicalAddress === paid.body.evidenceAddress);
   assert.deepEqual(evidenceWrites.map(writtenKind), ['SettlementEvidence']);
+  assert.deepEqual(evidenceWrites.map((write) => JSON.parse(write.signedTransaction).content.timestamp % 1000), [0]);
 
   const ready = await listenerGet(seller.url, '/ready');
   assert.equal(ready.status, 200, JSON.stringify(ready.body));
   assert.deepEqual(await buyerChild.close(), { code: 0, signal: null });
   assert.deepEqual(await seller.stop(), { status: 0, signal: null });
+  assertQualifiedOnce(loader, qualificationUrl, [seller.pid]);
 });
 
 // The seller's wire journal lease (host.mjs): a dead holder's payment stays pending this long on the seller's clock.
 const WIRE_LEASE_MS = 300_000;
 const PAST_LEASE_MS = WIRE_LEASE_MS + 1;
-const SELLER_CLOCK_FILE = 'seller-clock';
 // A payment answer the seller could only read back, with its evidence held: not a recovered payment.
 const HELD_READBACK_ONLY = 'held-readback-only';
 
-test("the unit's start line relaunched after the seller was killed at its payment evidence broadcast refuses the replayed and a new payment request during the dead holder's lease, then answers the payment from the kept signed CREATE with no second broadcast", { timeout: INSTALLED_TEST_TIMEOUT_MS }, async (t) => {
-  const world = await startPurchaseWorld(t, { sellerClockFile: SELLER_CLOCK_FILE });
-  const { node, dataDirectory, sellerClaim, loader, launch, seller: holder, buyerChild, operator, modesBefore } = world;
+// The unit's start line relaunched after the seller was killed at its payment evidence broadcast refuses the replayed and a new
+// payment request during the dead holder's lease, then answers the payment from the kept signed CREATE with no second broadcast.
+test('shipped_unit_execstart_relaunch_preserves_recovery_state', { timeout: INSTALLED_TEST_TIMEOUT_MS }, async (t) => {
+  const world = await startPurchaseWorld(t);
+  const { node, dataDirectory, sellerClaim, loader, launch, seller: holder, buyerChild, operator, modesBefore, qualificationUrl } = world;
   const clockOffset = () => readFileSync(join(operator.work, SELLER_CLOCK_FILE), 'utf8');
   assert.equal(clockOffset(), '0');
   const readKept = (logicalAddress) => runSellerUserChild({ operation: 'readPaymentEvidenceProjection', input: { dataDirectory, logicalAddress }, env: loader.env,
@@ -331,6 +356,8 @@ test("the unit's start line relaunched after the seller was killed at its paymen
   assert.equal(ready.status, 200, JSON.stringify(ready.body));
   assert.deepEqual(await buyerChild.close(), { code: 0, signal: null });
   assert.deepEqual(await relaunched.stop(), { status: 0, signal: null });
+  // A and B were each served the qualification module pinned to the fixture record once.
+  assertQualifiedOnce(loader, qualificationUrl, [holder.pid, relaunched.pid]);
 
   // After B exits, the journal still keeps X's exact bytes; every file A or B made is private, and the directory is still 0700.
   assert.deepEqual(await readKept(evidenceAddress), kept);
@@ -338,6 +365,59 @@ test("the unit's start line relaunched after the seller was killed at its paymen
   assert.ok(made.includes(PAYMENT_EVIDENCE_JOURNAL), made.join());
   for (const path of made) assert.equal(after.get(path) & GROUP_OTHER_BITS, 0, path);
   assert.equal(lstatSync(dataDirectory).mode & 0o777, PRIVATE_DIRECTORY_MODE);
+});
+
+// A child run under the loader's seller clock: it reads `Date.now()` thirty times a few milliseconds apart, then writes
+// PROBE_LOWERED to the clock file and reads once more. Prints `{ reads, afterLowering }`, the last being the error's message if that
+// read threw.
+const CLOCK_PROBE = `import { writeFileSync } from 'node:fs';
+const reads = [], pause = () => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 3);
+for (let i = 0; i < 30; i += 1) { reads.push(Date.now()); pause(); }
+writeFileSync(process.env.PROBE_CLOCK_FILE, process.env.PROBE_LOWERED);
+let afterLowering;
+try { afterLowering = Date.now(); } catch (error) { afterLowering = error.message; }
+console.log(JSON.stringify({ reads, afterLowering }));
+`;
+
+test("the loader's seller clock is the real time plus the file's offset to the millisecond, refuses a missing, malformed or lowered offset, and moves forward while a child runs", { timeout: INSTALLED_TEST_TIMEOUT_MS }, (t) => {
+  const app = preparedConsumer(), work = privateDirectory(t), clockFile = join(work, SELLER_CLOCK_FILE), probeFile = join(work, 'probe.mjs');
+  const loader = cliFixtureLoader({ app, work, allowedPorts: [], sellerClockFile: clockFile });
+  writeFileSync(probeFile, CLOCK_PROBE);
+  const probe = (lowered) => {
+    const before = Date.now();
+    const child = spawnSync(process.execPath, [probeFile], { env: { ...process.env, ...loader.env, PROBE_CLOCK_FILE: clockFile, PROBE_LOWERED: lowered }, encoding: 'utf8' });
+    return { before, after: Date.now(), child, ...(child.status === 0 ? JSON.parse(child.stdout) : {}) };
+  };
+  const assertOn = ({ before, after, reads }, offset) => {
+    assert.ok(reads.every((read) => read >= before + offset && read <= after + offset), `${reads[0]} is not within [${before}, ${after}] + ${offset}`);
+    // A clock that rounded to whole seconds would end every read in 000.
+    assert.ok(reads.some((read) => read % 1000 !== 0), reads.join());
+  };
+
+  // At offset 0 the child's clock is the real one, unrounded.
+  const atZero = probe('0');
+  assert.equal(atZero.child.status, 0, atZero.child.stderr);
+  assertOn(atZero, 0);
+  assert.equal(typeof atZero.afterLowering, 'number', 'writing the same offset again is no decrease');
+
+  // After the clock is moved forward, every read is that many milliseconds ahead of the real time; lowering it is refused.
+  assert.equal(loader.advanceSellerClockBy(PAST_LEASE_MS), PAST_LEASE_MS);
+  const advanced = probe('1');
+  assert.equal(advanced.child.status, 0, advanced.child.stderr);
+  assertOn(advanced, PAST_LEASE_MS);
+  assert.equal(advanced.afterLowering, 'TEST-seller-clock:decreasing');
+
+  // A missing or malformed file stops a child before its entry loads.
+  for (const [text, code] of [['not a number', 'malformed'], ['-1', 'malformed'], ['01', 'malformed'], ['', 'malformed']]) {
+    writeFileSync(clockFile, text);
+    const refused = probe('0');
+    assert.notEqual(refused.child.status, 0, text);
+    assert.match(refused.child.stderr, new RegExp(`TEST-seller-clock:${code}`), text);
+  }
+  rmSync(clockFile);
+  const missing = probe('0');
+  assert.notEqual(missing.child.status, 0);
+  assert.match(missing.child.stderr, /TEST-seller-clock:missing/);
 });
 
 // A payment-evidence journal at `path` holding one kept CREATE for `logicalAddress`, as the seller's wallet session writes it:

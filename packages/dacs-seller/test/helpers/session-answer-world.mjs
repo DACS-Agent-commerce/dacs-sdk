@@ -101,7 +101,7 @@ export async function pendingIdentity(w, n = 1) {
     lease: w.lease });
   const boot = reserve(w, job, `TEST-bootstrap-${n}`, PATHS.bootstrap, w.answers.delegationDigest(delegationFor(job, claim)));
   const requestBase = Object.fromEntries(Object.entries(projection(job, boot.input, {})).filter(([key]) => key !== 'nonce' && key !== 'expiresAt'));
-  const { sessionNonce: nonce } = w.store.challenges.issue({ jobId: job.jobId, buyer: buyer.claim }, job.scope.contextScopeHash, undefined,
+  const { sessionNonce: nonce } = w.store.challenges.issue({ jobId: job.jobId, buyer: buyer.claim }, job.scope.contextScopeHash, { assertStillLive() {} },
     w.answers.bootstrapAnswerOnIssue({ seller: seller.claim, requestId: boot.input.requestId, requestBase, delegationExpiresAt: DELEGATION_EXPIRES_AT,
       expectedRevision: 1, lease: w.lease }));
   await w.complete(PATHS.bootstrap, boot.input.requestId, boot.requestBytes);
