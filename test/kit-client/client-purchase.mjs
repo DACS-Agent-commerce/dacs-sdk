@@ -49,6 +49,7 @@ import { signedBuyerClient } from '../../packages/dacs-seller/test/helpers/signe
 import { clientAuthFor } from './kit-host.mjs';
 import { FIXTURE_ENDPOINT } from '../../packages/dacs-seller/test/helpers/wire-buyer.mjs';
 import { fetchAsHost } from '../../packages/dacs-seller/test/helpers/listener-host.mjs';
+import { hasExactFields } from '../../packages/dacs-seller/test/helpers/seller-user-child.mjs';
 import { createLoopbackTestCa } from '../../packages/dacs-client/test/helpers/loopback-test-ca.mjs';
 import { startBuyerRpcProxy } from './buyer-rpc-proxy.mjs';
 
@@ -60,8 +61,8 @@ const COMMITMENT_AUTHORITY = 'TEST-RUN-kitclient0';
 const CONTEXT_AUTHORITY = 'test:kit-client-operator';
 const HANDOFF_SECRET = 'TEST-'.repeat(8);
 const IDEMPOTENCY_KEY = 'TEST-idempotency';
-// The buyer's mandate cap: the native composition needs one, and this purchase stops before any payment gate.
-const MANDATE_CAP_OS = '100000000000';
+/** The buyer's mandate cap, in OS: the native composition needs one, and the stand-in world's purchase stops before any payment gate. */
+export const MANDATE_CAP_OS = '100000000000';
 
 /** The purchase world: the public service, the stores it writes and a count of everything it sends or does. */
 export async function purchaseWorld(t, { host, listing }) {
@@ -177,7 +178,8 @@ const CORRUPT_EVENTS = 'buyerEventsPath holds a corrupt event frame';
 const TEST_RUN_LABEL = /^TEST-RUN-[A-Za-z0-9._-]{8,80}$/;
 const FIXTURE_MEMBERS = Object.freeze(['listing', 'listingPin', 'sellerClaim', 'sellerPublicEndpoint', 'buyerClaim', 'buyerFixtureIdentity', 'profileBinding', 'currentLocal', 'fetchAsHost']);
 const PKCS8_ED25519_PREFIX = Buffer.from('302e020100300506032b657004220420', 'hex');
-// The world's private record: its buyer signer, approver expectations, seller requests and seller authority, dropped by close().
+const SELLER_ACCESS_MEMBERS = ['sellerEndpointProof', 'sellerRoute'], SELLER_ROUTE_MEMBERS = ['url', 'publicOrigin'];
+// The world's private record: its buyer signer, approver expectations, seller requests, seller authority and wire context, dropped by close().
 const worlds = new WeakMap();
 const refuse = (message) => () => { throw new TypeError(message); };
 
@@ -281,11 +283,12 @@ export function recordHostRequests(created, started) {
 }
 
 /**
- * The world's one way to the seller: `(url, init) => Response` for a URL under `fixture.sellerPublicEndpoint`, sent to the loopback host
- * `node` started last with the Listing's public `Host`. Throws a TypeError before any connection for another target, a caller `Host`
- * header, no started host or a host serving another public origin; the host's answer and any transport error return unchanged.
+ * The world's one way to the seller: `(url, init) => Response` for a URL under `fixture.sellerPublicEndpoint`, sent with the Listing's
+ * public `Host` to the loopback host `node` started last or, for a world without `node`, to `sellerAccess.sellerRoute`. Throws a
+ * TypeError before any connection for another target, a caller `Host` header, no route or a route serving another public origin; the
+ * host's answer and any transport error return unchanged.
  */
-export function reachSellerHost({ node, fixture }) {
+export function reachSellerHost({ node, sellerAccess, fixture }) {
   const publicOrigin = new URL(fixture.sellerPublicEndpoint).origin, authority = new URL(fixture.sellerPublicEndpoint).host;
   return async (url, init) => {
     let target;
@@ -294,7 +297,7 @@ export function reachSellerHost({ node, fixture }) {
       throw new TypeError('seller request is not for the seller public endpoint');
     }
     if (new Headers(init?.headers).has('host')) throw new TypeError('seller request must not set Host');
-    const route = node?.sellerRoute ?? null;
+    const route = (node ? node.sellerRoute : sellerAccess?.sellerRoute) ?? null;
     if (route === null) throw new TypeError('the buyer world has no seller host');
     if (route.publicOrigin !== fixture.sellerPublicEndpoint) throw new TypeError('the seller host serves another public origin');
     return fixture.fetchAsHost({ authority })(route.url + target.pathname + target.search, init);
@@ -372,6 +375,22 @@ export function sellerAuthorityOf(world) {
   return { authority, binding, parts, built };
 }
 
+/**
+ * The frozen `{ admission, now }` the world gave its protocol factory: the same wrapper on each call, holding that exact admission
+ * object and clock function, for checking a seller answer's wire signature as the buyer does. Throws `TypeError('the world is closed')`
+ * for a closed world or any other value.
+ */
+export const worldWireContext = (world) => privateOf(world).wireContext;
+
+/** Sends this process's own fetch to `node.fetch` for `node.endpoint` until the test ends, so a world opened without `node` reads it. */
+export function fetchThroughNode(t, node) {
+  const origin = new URL(node.endpoint).origin;
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    if (new URL(url).origin !== origin) throw new TypeError('TEST fetch outside the fixture node');
+    return node.fetch(url, init);
+  });
+}
+
 /** Every seller request the world sent, in order: `{ path, url, init }`, with `status`, `signed` and `text` once answered. */
 export const sellerRequestsOf = (world) => privateOf(world).sellerRequests;
 
@@ -427,7 +446,22 @@ function checkSellerAuthority(given, node) {
   return value;
 }
 
-function checkWorldInputs({ dbPath, journalPath, buyerEventsPath, fixture, now, node, buyerRpcEndpoint, sellerAuthority, onClose }) {
+// The seller access of a world without node: a proof function and a frozen `{ url, publicOrigin }` loopback HTTP route serving the
+// Listing's public origin. Nothing is called or fetched here.
+function checkSellerAccess(sellerAccess, node, fixture) {
+  if (sellerAccess === undefined) return;
+  if (node) throw new TypeError('sellerAccess is for a world without node');
+  if (!hasExactFields(sellerAccess, SELLER_ACCESS_MEMBERS)) throw new TypeError('sellerAccess must have sellerEndpointProof and sellerRoute');
+  if (typeof sellerAccess.sellerEndpointProof !== 'function') throw new TypeError('sellerAccess.sellerEndpointProof must be a function');
+  const route = sellerAccess.sellerRoute;
+  let url = null;
+  try { url = new URL(route.url); } catch { /* refused below */ }
+  if (!hasExactFields(route, SELLER_ROUTE_MEMBERS) || !Object.isFrozen(route) || typeof route.url !== 'string' || url?.protocol !== 'http:' || url.hostname !== '127.0.0.1'
+    || url.port === '' || url.username !== '' || url.password !== '') throw new TypeError('sellerAccess.sellerRoute must be a loopback route');
+  if (route.publicOrigin !== fixture.sellerPublicEndpoint) throw new TypeError('sellerAccess.sellerRoute.publicOrigin must match fixture.sellerPublicEndpoint');
+}
+
+function checkWorldInputs({ dbPath, journalPath, buyerEventsPath, fixture, now, node, buyerRpcEndpoint, sellerAuthority, onClose, sellerAccess, protocolFor }) {
   const paths = { dbPath, journalPath, buyerEventsPath };
   for (const [name, path] of Object.entries(paths)) {
     if (typeof path !== 'string' || !isAbsolute(path)) throw new TypeError(`${name} must be an absolute path`);
@@ -444,7 +478,10 @@ function checkWorldInputs({ dbPath, journalPath, buyerEventsPath, fixture, now, 
   if (onClose !== undefined && !Array.isArray(onClose)) throw new TypeError('onClose must be an array');
   if (typeof now !== 'function' || !Number.isSafeInteger(now())) throw new TypeError('now must return an integer');
   checkFixture(fixture);
-  return checkSellerAuthority(sellerAuthority, node);
+  checkSellerAccess(sellerAccess, node, fixture);
+  const label = checkSellerAuthority(sellerAuthority, node);
+  if (typeof protocolFor !== 'function') throw new TypeError('protocolFor must be a function');
+  return label;
 }
 
 // The approver of the wallet's questions: it grants a sendTransaction for the buyer's address whose content one registered
@@ -489,14 +526,18 @@ function recordingSeller({ reach, node, address, requests }) {
  * wallet journal, the buyer's node transport owner (over `node.fetch`, or the process's own fetch for `buyerRpcEndpoint`, an https root)
  * and the buyer's Node wallet composition from `fixture.buyerFixtureIdentity`, then the public protocol and purchase services over them.
  * `node` is a `sharedPurchaseNode()`; `sellerAuthority` is its seller's TEST-RUN- or approved TP-1 label; `onClose` (an array) receives
- * each object's name once its close ran; `chainFor(composition)` replaces the chain reader. Resolves `{ service, protocol, ops, coordinates,
- * wallet, journal, node, approver, events, close() }`. Malformed inputs throw a TypeError before anything opens; a later failure closes
- * what was opened, last to first, and rethrows its own error.
+ * each object's name once its close ran; `chainFor(composition)` replaces the chain reader. A world without `node` reaches its seller
+ * through `sellerAccess = { sellerEndpointProof, sellerRoute }`: the proof is made once at open, and seller requests go to the route.
+ * `sessionWallet` is the seller session key (a new ephemeral wallet by default); a world reopened over the same files passes the
+ * first world's key so the purchases it saved still name the session key it holds.
+ * `protocolFor` (the public `createProtocolPurchases` by default) builds the protocol service from its options. Resolves `{ service,
+ * protocol, ops, coordinates, wallet, journal, node, approver, events, close() }`. Malformed inputs throw a TypeError before anything
+ * opens; a later failure closes what was opened, last to first, and rethrows its own error.
  */
 export async function openCompletedBuyerWorld(options) {
-  const { dbPath, journalPath, buyerEventsPath, fixture, now, node = null, buyerRpcEndpoint, sellerRequestTimeoutMs, onClose,
-    chainFor = (composition) => composition.transport.chainReader() } = options;
-  const label = checkWorldInputs({ ...options, node });
+  const { dbPath, journalPath, buyerEventsPath, fixture, now, node = null, buyerRpcEndpoint, sellerRequestTimeoutMs, onClose, sellerAccess,
+    sessionWallet = createEphemeralWallet(), chainFor = (composition) => composition.transport.chainReader(), protocolFor = createProtocolPurchases } = options;
+  const label = checkWorldInputs({ ...options, node, protocolFor });
   const opened = [], sellerRequests = [];
   const register = (name, close) => opened.push({ name, close: async () => { try { await close(); } finally { onClose?.push(name); } } });
   let address = null;
@@ -525,12 +566,14 @@ export async function openCompletedBuyerWorld(options) {
     assertSourcePins(composition.transport, journal);
     const authority = await resolveSellerAuthority({ sellerAuthority: label, binding: composition.binding, currentLocal: owner.currentLocal });
     const { binding } = composition, admission = { binding, currentLocal: owner.currentLocal };
+    const wireContext = Object.freeze({ admission, now });
     const chain = chainFor(composition);
     if (typeof chain?.getTransactionFees !== 'function') throw new TypeError('chainFor must return a chain reader');
     const receipts = buyerCommitmentReceipts({ sourceCapability: composition.transport, now, sellerClaim: fixture.sellerClaim, chainIdentity: binding.profile.chainIdentity });
-    const proof = typeof node?.sellerEndpointProof === 'function' ? await node.sellerEndpointProof({ binding, local: owner.currentLocal(), listingPin: fixture.listingPin,
+    const endpointProof = sellerAccess ? sellerAccess.sellerEndpointProof : node?.sellerEndpointProof;
+    const proof = typeof endpointProof === 'function' ? await endpointProof({ binding, local: owner.currentLocal(), listingPin: fixture.listingPin,
       publicEndpoint: fixture.sellerPublicEndpoint, now: now(), readCommitmentReceipt: receipts.reader }) : null;
-    const session = createEphemeralWallet();
+    const session = sessionWallet;
     const seller = { sessionSignerFor: () => ({ claim: session.claim, sign: (bytes) => session.signBytes(bytes) }), sessionPolicyFor: () => ({ expiresAt: now() + SESSION_LIFETIME_MS }),
       endpointProofFor: (operation) => {
         if (proof === null) throw new TypeError('the buyer world has no seller signer');
@@ -546,12 +589,12 @@ export async function openCompletedBuyerWorld(options) {
     const walletAgreement = { sourceCapability: composition.transport, network: composition.transport.pins.network, rpcUrl: owner.local.endpoint, journal,
       bridgeFor: () => createPurchaseWalletBridge({ walletFactory: () => ({ rpcUrl: owner.local.endpoint, network: composition.transport.pins.network, journal,
         sourceCapability: composition.transport, requestWallet: (walletOptions) => composition.walletFactory(walletOptions) }) }) };
-    const fetchSeller = recordingSeller({ reach: reachSellerHost({ node, fixture }), node, address: () => address, requests: sellerRequests });
+    const fetchSeller = recordingSeller({ reach: reachSellerHost({ node, sellerAccess, fixture }), node, address: () => address, requests: sellerRequests });
     // Discovery reads at the fixture Listing's endpoint reach the seller host's own signed discovery route. The stand-in is taken
     // down with the world, but it is not one of the world's opened objects, so `onClose` does not name it.
-    forwardDiscovery({ after: (close) => opened.push({ name: 'discovery', close }) }, reachSellerHost({ node, fixture }));
+    forwardDiscovery({ after: (close) => opened.push({ name: 'discovery', close }) }, reachSellerHost({ node, sellerAccess, fixture }));
     const feeCeilingOs = PAID_WRITE_FEE_CEILING_OS, verifier = completedWorldVerifier(fixture);
-    const protocol = withSeller(fetchSeller, () => createProtocolPurchases({ db, ops, coordinates, store, admission, chain, feeCeilingOs, now, buyerAccess: { assertWallet() {} },
+    const protocol = withSeller(fetchSeller, () => protocolFor({ db, ops, coordinates, store, admission, chain, feeCeilingOs, now, buyerAccess: { assertWallet() {} },
       receiptFeeCeilings: WORLD_RECEIPT_FEE_CEILINGS, buyerMandateCapOs: MANDATE_CAP_OS, listingVerifier: verifier, service: { kind: 'fixed-text' },
       dacsProtocol: { walletAgreement, nativeSellerCommitment: built.commitment, nativeAgreementPayment: composition.transport, sellerTransport: built.transport, nativePaymentEvidence,
         demDeliveryContext: createDemDeliveryContextRouteCaller({ authority: ROUTE_CONTEXT_AUTHORITY, binding }),
@@ -569,7 +612,7 @@ export async function openCompletedBuyerWorld(options) {
       receipts.clear();
       await disposeInReverse(opened);
     };
-    worlds.set(world, { signer, address, accountId: account.accountId, fixture, expect, sellerRequests, authority, binding, parts, built,
+    worlds.set(world, { signer, address, accountId: account.accountId, fixture, expect, sellerRequests, authority, binding, parts, built, wireContext,
       lane: walletLane({ network: composition.transport.pins.network, chainIdentity: composition.transport.pins.chainIdentity, address }) });
     return world;
   } catch (error) {

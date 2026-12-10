@@ -160,3 +160,12 @@ test("every job of the CI, package-artifact and secret-scan workflows sets a tim
     }
   }
 });
+
+test("the seller-templates job checks out and sets up Node with the same pinned actions as the build-test job", () => {
+  const pinned = (job, action) => {
+    const uses = ci.jobs[job].steps.filter(step => step.uses?.startsWith(`${action}@`)).map(step => step.uses);
+    assert.equal(uses.length, 1, `expected one ${action} step in ${job}`);
+    return uses[0];
+  };
+  for (const action of ["actions/checkout", "actions/setup-node"]) assert.equal(pinned("seller-templates", action), pinned("build-test", action));
+});
