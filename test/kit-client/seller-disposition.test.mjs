@@ -16,7 +16,6 @@ import { addressForClaim } from '../../packages/dacs-seller/src/dacs/demos-claim
 import { claimPublicKeyRaw } from '../../packages/dacs-seller/src/dacs/purchase-protocol.mjs';
 import { parsePolicyLedger } from '../../packages/dacs-seller/src/devnet-demo/operator-approval.mjs';
 import { cliFixtureLoader } from '../../packages/dacs-seller/test/helpers/cli-fixture-loader.mjs';
-import { heldNodeOptions } from '../../packages/dacs-seller/test/helpers/kit-guard-fixture-register.mjs';
 import { FIXTURE_ENROLLMENT_KEY } from '../../packages/dacs-seller/test/helpers/installed-cli-world.mjs';
 import { disposeInReverse, MANDATE_CAP_OS, readBuyerEvents } from './client-purchase.mjs';
 import { dispositionCounts } from './disposition-counts.mjs';
@@ -25,6 +24,8 @@ import { checkSeedSignature, flippedSignatureValue, httpsJson, nodeRead, openRej
 import { WORLD_RECEIPT_FEE_CEILINGS } from './shared-purchase-node.mjs';
 
 const INSTALLED_TEST_TIMEOUT_MS = 900_000;
+// The preload of a re-held kit. The kit-client runner's own loader serves the admitted guard, and the two cannot be loaded together.
+const HELD_KIT_PRELOAD_URL = new URL('../../packages/dacs-seller/test/helpers/kit-guard-fixture-held.mjs', import.meta.url).href;
 const PAYMENTS_PATH = DACS_SELLER_HTTP_PATHS.payments;
 const REJECTION = Object.freeze({ status: 'rejected', reason: 'native-payment-evidence-scope-mismatch' });
 // Members that would carry the seller's private error text or code into a public answer.
@@ -213,7 +214,7 @@ test('Policy mode: the first payments answer comes from the seller for the exact
   // The signer under a held kit (its guard served at 'off') is refused by the kit's operation guard before it signs.
   const input = { dataDirectory: world.install.dataDirectory, rpcUrl: node.rpcUrl, caFile: node.caFile, sellerClaim, jobId: ids.jobId, railId: ids.railId, phaseIndex: ids.phaseIndex,
     terms: ids.terms, otherTransferHash: transfer.hash, otherBlockNumber: transfer.blockNumber, nowMs: Date.now() };
-  const heldEnv = { PATH: process.env.PATH, TMPDIR: world.signerWork, NODE_OPTIONS: heldNodeOptions() };
+  const heldEnv = { PATH: process.env.PATH, TMPDIR: world.signerWork, NODE_OPTIONS: `--import=${HELD_KIT_PRELOAD_URL}` };
   await assert.rejects(runConflictSigner({ env: heldEnv, input }, () => assert.fail('nothing is handed off')),
     { code: 'kit_operation_guard_off' });
 });
