@@ -162,9 +162,9 @@ export async function purchaseWorld(t, { host, listing }) {
 }
 
 /**
- * Drives one purchase through the public service until a step fails: prepare, then the start's wallet steps (the seller session
- * delegation; its acceptance with the seller's challenge, which returns the identity presentation; the Agreement plan over that
- * presentation). An earlier step that fails throws. Returns each step's answer, the retained state and the plan's failure, or null.
+ * Drives one purchase through the public service until a step fails: prepare, then the delegated start (the session begin and its
+ * wallet-signed proof, which bootstraps the seller's challenge; the wallet-signed delegation; the identity presentation's acceptance;
+ * the context commands) and the Agreement plan over that presentation. An earlier step that fails throws. Returns each step's answer, the retained state and the plan's failure, or null.
  * A change that moves the first failure later adds the next step here, with its counters, in the same change (K12, OP-11).
  */
 export async function drivePurchase(world) {
@@ -298,7 +298,10 @@ export const completedWorldFixture = (started, buyer) => ({ listing: started.sel
   sellerPublicEndpoint: started.seller.listing.seller.publicEndpoint, fetchAsHost, buyerClaim: buyer.buyerClaim, buyerFixtureIdentity: buyer.buyerFixtureIdentity,
   profileBinding: buyer.profileBinding, currentLocal: buyer.currentLocal });
 
-/** The `{ method, path, host }` of every request the host `started` receives from now on, read from the servers `captureServers` filled. Its non-enumerable `body` is the exact request bytes, collected beside the host's own reader. */
+/**
+ * The `{ method, path, host }` of every request the host `started` receives from now on, read from the servers `captureServers` filled.
+ * Each record's non-enumerable `body` is the exact request bytes, collected beside the host's own reader.
+ */
 export function recordHostRequests(created, started) {
   const port = Number(new URL(started.host.url).port), seen = [];
   created.find(({ server }) => server.address()?.port === port).server.on('request', (request) => {
@@ -628,8 +631,8 @@ function paymentFacts(world, accountId, operationId) {
 export const signAsBuyer = (world, text) => signedText(privateOf(world).signer, text);
 
 /**
- * The first purchase steps through the public entries: prepare, the seller session delegation, and the plan through the seller's
- * context route. `onPrepared({ operationId, token })`, when given, is called right after prepare. Resolves `{ operationId, token,
+ * The first purchase steps through the public entries: prepare, the delegated session start (begin, delegation, identity and the
+ * context commands), and the plan. `onPrepared({ operationId, token })`, when given, is called right after prepare. Resolves `{ operationId, token,
  * accountId, jobId, agreementHash, planned }`; throws the first step's refusal.
  */
 export async function beginCompletedPurchase(world, { onPrepared } = {}) {
