@@ -33,7 +33,8 @@ const BASE_GUARD_ENTRIES = ['startSellerHost', 'createSellerAgent', 'createSelle
   'complete', 'compensate', 'reserveAccounted', 'reserveCoordinated', 'terminalSession', 'signOnce', 'anchor', 'anchorEvidence', 'reconcilePaymentEvidence', 'ensureEvidence',
   'guardedCreate', 'createNativePaymentEvidenceConsumer', 'submitNativeDemDelivery', 'createDevnetDemoDeliveryCapability.submit', 'signatureCommitmentAnchor', 'signAnchorWrite',
   'createDevnetDemoAgreementContextProvider', 'createDevnetDemoListingPublisher', 'effectBoundary', 'publish', 'storageWriteRpcSigner', 'createSellerNodeWallet',
-  'createSellerWalletSession', 'sellerWalletSession.finalize', 'sellerKey.sign', 'sellerKey.readOnlyAnswerSigner'];
+  'createSellerWalletSession', 'sellerWalletSession.finalize', 'sellerKey.sign', 'sellerKey.readOnlyAnswerSigner',
+  'sellerDelegatedKey.sign'];
 const REMOVED_GUARD_ENTRIES = ['createSellerWireClientAuth'];
 const CLIENT_METHODS = ['propose', 'agreementState', 'commit', 'commitOnSignature', 'submitPayment', 'bundleRequest', 'countersign', 'confirmBuyerCopy', 'agreementContext',
   'contextChallenge'];
@@ -64,7 +65,7 @@ const SEPARATELY_PROBED = ['complete', 'terminalSession', 'sellerWalletSession.f
 const PAYMENT_GROUPS = ['payment-pass', 'payment-adapter'];
 const START_AND_RESUME_GROUPS = ['cli-factory', 'resume'];
 const WITHHELD_AND_RECORDED_GROUPS = ['vet-resume', 'withheld-reopen', 'recorded-approval'];
-const GROUPS = ['host', 'admission', 'state', 'journal', 'evidence', 'agreement', 'boundary', 'anchor', 'wallet', 'key', 'context-provider', 'agent-client', 'authority',
+const GROUPS = ['host', 'admission', 'state', 'journal', 'evidence', 'agreement', 'boundary', 'anchor', 'wallet', 'key', 'delegated-key', 'context-provider', 'agent-client', 'authority',
   'listing-publish', ...PAYMENT_GROUPS, ...START_AND_RESUME_GROUPS, ...WITHHELD_AND_RECORDED_GROUPS];
 // The members the start command's capability factory hands the host.
 const FACTORY_MEMBERS = ['afterFinalize', 'artifactAnchor', 'buyerAccess', 'deliverableProducer', 'deliverySchemaVerifier', 'listener', 'listing', 'maxJobs', 'maxRecords', 'now',
@@ -125,6 +126,7 @@ const ADMITTED = {
   'sellerWalletSession.finalize': { outcome: { finalized: true }, signs: 0, sends: 0 },
   'sellerKey.sign': { outcome: { signatureBytes: 64 }, signs: 1, sends: 0 },
   'sellerKey.readOnlyAnswerSigner': { outcome: { readyTrueSignatureBytes: 64 }, signs: 1, sends: 0 },
+  'sellerDelegatedKey.sign': { outcome: { signatureBytes: 64 }, signs: 1, sends: 0 },
   'agreementContextProvider.resolveBuyer': { outcome: { disposition: 'present', sameScope: true }, signs: 2, sends: 2 },
   'agreementContextProvider.recoverBuyer': { outcome: { disposition: 'present', sameContext: true }, signs: 0, sends: 0 },
   'agreementContextProvider.resolveSeller': { outcome: { disposition: 'present', sameContext: true }, signs: 0, sends: 0 },
