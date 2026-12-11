@@ -1,0 +1,1443 @@
+// The buyer's private session client against the real delegated seller host. The host answers behind a loopback TLS rig on
+// the Listing's endpoint, reached through the real pinned connector, and the buyer keeps its requests in a durable purchase
+// row through the real request records. The rig forwards each request to the host and may change the answer first, so each
+// refusal below is a real seller answer changed in one way. A refused call returns nothing and leaves no answer snapshot.
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { canonicalize, identityBundleHash, sha256Hex } from '@kynesyslabs/dacs';
+import { DACS_SELLER_HTTP_PATHS, DACS_SELLER_SESSION_PATHS, TP1_APPROVED_IDENTITY_RECORD, bindTp1Profile, signWireResponse } from '@kynesyslabs/dacs/wire';
+
+// Seller source loads after the kit guard fixture; the purchase fixture installs its admission double before any client source.
+await import('../../dacs-seller/test/helpers/kit-guard-fixture.mjs');
+const { storedWorld } = await import('./helpers/stored-request-fixture.mjs');
+const { commandWorld, commandOf, openContext, proposalOf, send: sendToHost } = await import('../../dacs-seller/test/helpers/delegated-command-world.mjs');
+const { buyer, jobOf } = await import('../../dacs-seller/test/helpers/delegated-session-routes-world.mjs');
+const { fetchAsHost } = await import('../../dacs-seller/test/helpers/listener-host.mjs');
+const { seller: sellerKey, testWallet } = await import('../../dacs-seller/test/helpers/protocol-fixture.mjs');
+const { TEST_CONNECTION, authorityReader } = await import('../../dacs-seller/test/helpers/wire-authority-fixture.mjs');
+const { FIXTURE_ENDPOINT } = await import('../../dacs-seller/test/helpers/wire-buyer.mjs');
+const { createHostStop } = await import('../src/host-stop.mjs');
+const { createSellerHttpsConnector } = await import('../src/dacs/seller-https-connector.mjs');
+const { SELLER_ANSWER_CLASS } = await import('../src/dacs/seller-response-class.mjs');
+const { createSellerSessionCommandClient } = await import('../src/dacs/seller-session-command-client.mjs');
+const { startHttpsSeller } = await import('./helpers/seller-https-rig.mjs');
+const { delegatedBuyerWorld } = await import('./helpers/delegated-buyer-world.mjs');
+const { DEM_DELIVERY_CONTEXT_SOURCE } = await import('../src/dacs/dem-delivery-context-consumer.mjs');
+const { createSourceDemoSellerTransport } = await import('../src/dacs/source-demo-seller-transport.mjs');
+const { attachIdentityPresentation } = await import('../src/dacs/listing.mjs');
+const { setPurchaseAdmission } = await import('./helpers/wire-client-fixture.mjs');
+const { AGREEMENT_CONTEXT_SOURCE } = await import('../src/dacs/agreement-context-consumer.mjs');
+const { diagnosticProtocolView, protocolView } = await import('../src/dacs/protocol-purchases.mjs');
+
+const { begin: BEGIN, bootstrap: BOOTSTRAP, identity: IDENTITY, commands: COMMANDS } = DACS_SELLER_SESSION_PATHS;
+const { contextChallenge: CHALLENGE, context: CONTEXT, proposals: PROPOSALS, state: STATE } = DACS_SELLER_HTTP_PATHS;
+const METHOD_OF = { [BEGIN]: 'begin', [BOOTSTRAP]: 'bootstrap', [IDENTITY]: 'identity' };
+const SELLER_HOST = new URL(FIXTURE_ENDPOINT).hostname;
+const PROOF = 'x-dacs-session-answer', PEER = 'x-dacs-seller-peer', DERIVED = 'x-dacs-derived-request';
+const RELAYED_HEADERS = ['content-type', PROOF, PEER, DERIVED];
+// The fifteen members of a command's derived request, written out as the oracle.
+const REQUEST_MEMBERS = ['requestId', 'method', 'path', 'route', 'bodyHash', 'wireBodyHash', 'jobId', 'buyer', 'seller', 'listingPin', 'contextScopeHash',
+  'agreementHash', 'nonce', 'expiresAt', 'generation'];
+const OTHER_LOCAL = Object.freeze({ ...TEST_CONNECTION, sessionId: 'TEST-other-connection' });
+const OTHER_HASH = 'f'.repeat(64);
+const BASE64URL_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+const CLOSE = Symbol('close the connection unanswered');
+const { NOT_SENT, UNKNOWN, RESULT } = SELLER_ANSWER_CLASS;
+/** The answer a seller's Base proposal run gives while its responder still works: the seller binds nothing. */
+const WAITING = Object.freeze({ disposition: 'waiting', stage: 'lease', reason: 'TEST the responder is still working' });
+
+const json = (bytes) => JSON.parse(Buffer.from(bytes).toString('utf8'));
+const encode = (value) => Buffer.from(canonicalize(value)).toString('base64url');
+const decode = (header) => JSON.parse(Buffer.from(header, 'base64url').toString('utf8'));
+const without = (value, name) => Object.fromEntries(Object.entries(value).filter(([key]) => key !== name));
+const changedChar = (text, at) => `${text.slice(0, at)}${text[at] === 'A' ? 'B' : 'A'}${text.slice(at + 1)}`;
+const changed = (value) => (value === null ? OTHER_HASH : typeof value === 'number' ? value + 1 : typeof value === 'string' ? changedChar(value, value.length - 1)
+  : { ...value, version: value.version + 1 });
+const challengeOf = (s, requestId = 'TEST-challenge-1') => commandOf(s, { requestId, route: CHALLENGE, payload: {} });
+
+/**
+ * One delegated seller host behind the rig and one buyer purchase row. `rig.gate(record)` runs before a request is forwarded and
+ * may return CLOSE, or an answer the rig writes in place of the host's; `rig.change(answer, record)` may return a changed `{status, headers, body}`; `rig.local` is the buyer's
+ * connection; `rig.relayed` lists the host's answers as forwarded. `client(options)` makes a session client over the purchase's
+ * request records, `sent(path)` lists the requests the rig received on `path`, and `secrets()` the capabilities, header values and
+ * bodies no refusal may name. `options` are the command world's.
+ */
+async function world(t, options) {
+  const w = await commandWorld(t, options), store = await storedWorld(t);
+  const binding = await bindTp1Profile({ record: TP1_APPROVED_IDENTITY_RECORD, local: TEST_CONNECTION, readAuthority: authorityReader() });
+  const rig = { gate: null, change: null, local: TEST_CONNECTION, relayed: [] }, capabilities = [], forward = fetchAsHost();
+  const hostAnswer = async (record) => {
+    const reply = await forward(`${w.running().url}${record.path}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: record.body });
+    const answer = { status: reply.status, headers: Object.fromEntries(RELAYED_HEADERS.filter((name) => reply.headers.has(name)).map((name) => [name, reply.headers.get(name)])),
+      body: Buffer.from(await reply.arrayBuffer()) };
+    rig.relayed.push(answer);
+    return (await rig.change?.(answer, record)) ?? answer;
+  };
+  const relay = async (res, record) => {
+    const gated = await rig.gate?.(record);
+    if (gated === CLOSE) { res.socket.destroy(); return; }
+    const sent = gated ?? await hostAnswer(record);
+    res.writeHead(sent.status, sent.headers);
+    res.end(sent.body);
+  };
+  const tls = await startHttpsSeller(t, (_req, res, record) => { relay(res, record).catch(() => res.destroy()); }, { host: SELLER_HOST });
+  const port = Number(new URL(tls.origin).port);
+  // Every pinned origin reaches the rig's port under the rig's certificate name, so only the client's own checks tell origins apart.
+  const connector = createSellerHttpsConnector({ resolveHost: tls.resolveHost, request: (options, callback) => tls.request({ ...options, port, servername: SELLER_HOST }, callback) });
+  const client = ({ records = store.records(), endpoint = FIXTURE_ENDPOINT, seller = w.seller, via = connector } = {}) => createSellerSessionCommandClient({
+    endpoint, seller, connector: via, requestRecords: records, admission: { binding, currentLocal: () => rig.local },
+    assertNotStopped: records.assertNotStopped, now: () => w.clock.time });
+  const secrets = () => [...capabilities, ...rig.relayed.flatMap((answer) => [answer.headers[PROOF], answer.headers[PEER], answer.headers[DERIVED], answer.body.toString('utf8')]),
+    ...tls.seen.requests.map((request) => request.body.toString('utf8'))].filter((secret) => typeof secret === 'string' && secret.length >= 16);
+  return { w, store, binding, rig, tls, connector, client, capabilities, secrets, sent: (path) => tls.seen.requests.filter((request) => request.path === path) };
+}
+
+/**
+ * Begins, bootstraps and identifies job `n` through client `c`, checking that each step returns the relayed status and bytes and
+ * finishing it. `before(path, body)`, when given, runs before each step's own call. Returns the session a command is built from.
+ */
+async function openSession(x, c, n, before) {
+  const { w } = x, jobId = jobOf(n);
+  const step = async (path, body) => {
+    await before?.(path, body);
+    const answer = await c[METHOD_OF[path]]({ body }), relayed = x.rig.relayed.at(-1);
+    assert.deepEqual([answer.status, Buffer.from(answer.bodyBytes), answer.replayed], [relayed.status, relayed.body, false], `${path} returns the authenticated answer`);
+    answer.finish();
+    return json(answer.bodyBytes);
+  };
+  const begin = w.body({ requestId: `TEST-begin-${n}`, jobId });
+  const { claim } = await step(BEGIN, begin);
+  const delegation = w.delegation({ claim, jobId });
+  const { sessionNonce } = await step(BOOTSTRAP, { requestId: `TEST-bootstrap-${n}`, scope: begin.scope, claim, delegation });
+  const bundle = w.bundle({ sessionNonce });
+  const minted = await step(IDENTITY, { requestId: `TEST-identity-${n}`, scope: begin.scope, claim, sessionNonce, delegation, buyerIdentityBundle: bundle });
+  x.capabilities.push(minted.capability);
+  const scope = { buyer: buyer.claim, seller: w.seller, jobId, listingPin: begin.scope.listingPin, contextScopeHash: begin.scope.contextScopeHash, agreementHash: null,
+    route: DACS_SELLER_HTTP_PATHS.state, expiresAt: Math.min(begin.scope.expiresAt, delegation.payload.expiresAt) };
+  return { jobId, capability: minted.capability, generation: minted.generation, delegation, scope, bundle, challengeScope: begin.challengeScope };
+}
+
+/** What the buyer expects of command `body`'s derived request: the seller-derived members null unless `saved` gives them. */
+const expectedOf = (x, s, body, saved = {}) => ({ delegation: s.delegation, contextAgreementHash: contextHashOf(s), request: { requestId: body.requestId, method: 'POST', path: body.body.route, route: body.body.route,
+  bodyHash: body.bodyHash, wireBodyHash: null, jobId: s.jobId, buyer: buyer.claim, seller: x.w.seller, listingPin: s.scope.listingPin, contextScopeHash: s.scope.contextScopeHash,
+  agreementHash: body.scope.agreementHash, nonce: null, expiresAt: null, generation: s.generation, ...saved } });
+/** The Agreement hash the context step signs: the accepted challenge scope with the buyer's identity bundle hash added. */
+const contextHashOf = (s) => sha256Hex(canonicalize({ ...s.challengeScope, buyerBundleHash: identityBundleHash(s.bundle) }));
+const savedOf = ({ request }) => ({ wireBodyHash: request.wireBodyHash, nonce: request.nonce, expiresAt: request.expiresAt });
+
+/**
+ * Awaits the refusal of `call` with `code` (any code when null) and checks that its message and cause name no capability,
+ * header value or body the rig relayed or received. Returns the error.
+ */
+async function refuses(x, call, code, leg) {
+  const error = await call.then(() => assert.fail(`${leg}: the answer was returned`), (refusal) => refusal);
+  if (code !== null) assert.equal(error.code, code, `${leg}: ${error.message}`);
+  const text = `${error.message} ${error.cause?.message ?? ''}`;
+  for (const secret of x.secrets()) assert.ok(!text.includes(secret), `${leg}: the refusal names request or answer material`);
+  return error;
+}
+/** Asserts the stored request `requestId` has no answer snapshot and, when given, its last class. */
+function assertUnanswered(x, requestId, lastClass) {
+  const record = x.store.record(`session:${requestId}`);
+  assert.equal(record.answer, undefined, `${requestId} keeps no answer`);
+  if (lastClass) assert.equal(record.lastClass, lastClass);
+}
+/** The rig's answer change that replaces the derived header with `header(original)`. */
+const derivedAs = (header) => (answer) => ({ ...answer, headers: { ...answer.headers, [DERIVED]: header(answer.headers[DERIVED]) } });
+/** The derived header with its envelope signature padded so the header is exactly `length` characters. */
+function paddedTo(header, length) {
+  const value = decode(header), padded = (pad) => encode({ ...value, envelope: { ...value.envelope, signature: `${value.envelope.signature}${'A'.repeat(pad)}` } });
+  let pad = Math.max(1, Math.floor((length * 3) / 4) - Buffer.byteLength(canonicalize(value)) - 2);
+  while (padded(pad).length < length) pad++;
+  const text = padded(pad);
+  assert.equal(text.length, length, 'the padded header length is reachable');
+  return text;
+}
+/** The same bytes in a noncanonical encoding: unused low bits set in the last character, or a dangling character. */
+function noncanonical(header) {
+  if (header.length % 4 === 0) return `${header}A`;
+  return `${header.slice(0, -1)}${BASE64URL_ALPHABET[BASE64URL_ALPHABET.indexOf(header.at(-1)) ^ 1]}`;
+}
+/** The derived header with one bit of the decoded envelope signature flipped, re-encoded canonically. */
+function flippedSignature(header) {
+  const value = decode(header), signature = Buffer.from(value.envelope.signature, 'base64url');
+  signature[0] ^= 1;
+  return encode({ ...value, envelope: { ...value.envelope, signature: signature.toString('base64url') } });
+}
+
+test('the buyer refuses a foreign or changed command answer before transcript retention', async (t) => {
+  await t.test('each of the four routes returns the authenticated status and exact bytes', async (t) => {
+    const x = await world(t), c = x.client(), s = await openSession(x, c, 1);
+    const body = challengeOf(s), answer = await c.command({ body, expected: expectedOf(x, s, body) }), relayed = x.rig.relayed.at(-1);
+    assert.deepEqual([answer.status, Buffer.from(answer.bodyBytes), answer.replayed], [relayed.status, relayed.body, false]);
+    assert.deepEqual(answer.request, decode(relayed.headers[DERIVED]).request);
+    assert.deepEqual({ ...answer.request, wireBodyHash: null, nonce: null, expiresAt: null }, expectedOf(x, s, body).request);
+    assert.ok(Object.isFrozen(answer.request) && Object.isFrozen(answer.request.listingPin));
+    assert.ok(relayed.headers[DERIVED].length <= 8192);
+  });
+
+  await t.test('derived headers within 8192 bytes reach the envelope check and malformed ones are refused', async (t) => {
+    const x = await world(t), c = x.client(), s = await openSession(x, c, 1), body = challengeOf(s), expected = expectedOf(x, s, body);
+    const call = (change) => { x.rig.change = change; return c.command({ body, expected }); };
+    await call(null);
+    const cases = [
+      ['exactly 8192 bytes', derivedAs((h) => paddedTo(h, 8192)), 'peer_envelope_invalid'],
+      ['8193 bytes', derivedAs((h) => `${paddedTo(h, 8192)}A`), 'seller_command_answer_invalid'],
+      ['8194 bytes', derivedAs((h) => paddedTo(h, 8194)), 'seller_command_answer_invalid'],
+      ['a character outside base64url', derivedAs((h) => `+${h.slice(1)}`), 'seller_command_answer_invalid'],
+      ['a noncanonical encoding', derivedAs(noncanonical), 'seller_command_answer_invalid'],
+      ['an extra header member', derivedAs((h) => encode({ ...decode(h), extra: 1 })), 'seller_command_answer_invalid'],
+      ['a missing header member', derivedAs((h) => encode(without(decode(h), 'request'))), 'seller_command_answer_invalid'],
+      ['an extra envelope member', derivedAs((h) => encode({ ...decode(h), envelope: { ...decode(h).envelope, extra: 1 } })), 'seller_command_answer_invalid'],
+      ['a missing envelope member', derivedAs((h) => encode({ ...decode(h), envelope: without(decode(h).envelope, 'delegation') })), 'seller_command_answer_invalid'],
+      ['an extra request member', derivedAs((h) => encode({ ...decode(h), request: { ...decode(h).request, extra: 1 } })), 'seller_command_answer_invalid'],
+      ['a missing request member', derivedAs((h) => encode({ ...decode(h), request: without(decode(h).request, 'generation') })), 'seller_command_answer_invalid'],
+      ['two request members joined into one name', derivedAs((h) => encode({ ...decode(h), request: { ...without(without(decode(h).request, 'generation'), 'jobId'), 'generation,jobId': 1 } })), 'seller_command_answer_invalid'],
+      ['two envelope members joined into one name', derivedAs((h) => encode({ ...decode(h), envelope: { 'delegation,payload': 1, signature: decode(h).envelope.signature } })), 'seller_command_answer_invalid'],
+      ['two header members joined into one name', derivedAs(() => encode({ 'envelope,request': 1 })), 'seller_command_answer_invalid'],
+      ['no peer header', (answer) => ({ ...answer, headers: without(answer.headers, PEER) }), 'seller_command_answer_invalid'],
+    ];
+    for (const [leg, change, code] of cases) await refuses(x, call(change), code, leg);
+    assertUnanswered(x, body.requestId, UNKNOWN);
+  });
+
+  await t.test('a buyer connection changed before the send or before the return is refused', async (t) => {
+    const x = await world(t), records = x.store.records();
+    const switching = { ...records, start: (path, body) => { const attempt = records.start(path, body); x.rig.local = OTHER_LOCAL; return attempt; } };
+    const body = x.w.body({ requestId: 'TEST-begin-1', jobId: jobOf(1) });
+    await refuses(x, x.client({ records: switching }).begin({ body }), 'tp1_local_binding_changed', 'changed before the send');
+    assert.equal(x.sent(BEGIN).length, 0);
+    assertUnanswered(x, body.requestId, NOT_SENT);
+    x.rig.local = TEST_CONNECTION;
+    const c = x.client();
+    x.rig.change = (answer) => { x.rig.local = OTHER_LOCAL; return answer; };
+    await refuses(x, c.begin({ body }), 'tp1_local_binding_changed', 'changed before the return');
+    assert.equal(x.sent(BEGIN).length, 1);
+    assertUnanswered(x, body.requestId, UNKNOWN);
+  });
+
+  await t.test('changed expectations and changed or foreign command answers are refused', async (t) => {
+    const x = await world(t), c = x.client(), s = await openSession(x, c, 1), body = challengeOf(s);
+    const saved = savedOf(await c.command({ body, expected: expectedOf(x, s, body) })), retry = expectedOf(x, s, body, saved);
+    assert.equal((await c.command({ body, expected: retry })).status, 200, 'a retry carrying the saved values is accepted');
+    for (const name of REQUEST_MEMBERS) {
+      const expected = { ...retry, request: { ...retry.request, [name]: changed(retry.request[name]) } };
+      // The buyer named in the expectation is the signer the derived envelope must have.
+      await refuses(x, c.command({ body, expected }), name === 'buyer' ? 'peer_signer_wrong' : 'seller_command_answer_invalid', `changed ${name}`);
+    }
+    const otherDelegation = { ...s.delegation, signature: changedChar(s.delegation.signature, 0) };
+    await refuses(x, c.command({ body, expected: { ...retry, delegation: otherDelegation } }), 'seller_command_answer_invalid', 'changed delegation');
+    await refuses(x, c.command({ body, expected: { ...retry, request: { ...retry.request, agreementHash: [null, OTHER_HASH] } } }), 'seller_command_answer_invalid',
+      'an Agreement hash pair on a command that is not a proposal');
+    const s2 = await openSession(x, c, 2), foreign = await sendToHost(x.w, challengeOf(s2));
+    const answers = [
+      ['an answer to another command with this request ID', () => ({ status: foreign.status, headers: { [PEER]: foreign.peer, [DERIVED]: foreign.derived }, body: Buffer.from(foreign.text) }),
+        'seller_command_answer_invalid'],
+      ['one changed derived header character', derivedAs((h) => changedChar(h, Math.floor(h.length / 2))), null],
+      ['a changed status', (answer) => ({ ...answer, status: 202 }), 'peer_response_mismatch'],
+      ['an envelope signature with one bit flipped', derivedAs(flippedSignature), 'peer_signature_invalid'],
+    ];
+    for (const [leg, change, code] of answers) {
+      x.rig.change = change;
+      await refuses(x, c.command({ body, expected: retry }), code, leg);
+    }
+    // The derived request and the outer body name another nonce, and the seller key signs the outer response again: only the
+    // comparison with the signed internal request can tell, since a first call expects any nonce.
+    x.rig.change = async (answer) => {
+      const derived = decode(answer.headers[DERIVED]), request = { ...derived.request, nonce: `${derived.request.nonce}x` };
+      const text = canonicalize({ ...json(answer.body), request });
+      const peer = await signWireResponse(derived.envelope.payload, answer.status, text, { signer: { claim: sellerKey.claim, sign: sellerKey.signBytes }, binding: x.binding,
+        local: TEST_CONNECTION, purchaseProfile: x.binding.profile, now: x.w.clock.time });
+      return { status: answer.status, headers: { [PEER]: peer, [DERIVED]: encode({ ...derived, request }) }, body: Buffer.from(text) };
+    };
+    await refuses(x, c.command({ body, expected: expectedOf(x, s, body) }), 'seller_command_answer_invalid', 'a derived request that differs from its signed request');
+    assertUnanswered(x, body.requestId, UNKNOWN);
+  });
+
+  await t.test('a proposal may expect its Agreement hash as either member of the pair', async (t) => {
+    const x = await world(t), c = x.client(), s = await openSession(x, c, 1);
+    await openContext(x.w, s);
+    const proposal = await proposalOf(x.w, s), h = proposal.transportIdentity.agreementHash;
+    const body = commandOf(s, { requestId: 'TEST-proposal-1', route: PROPOSALS, payload: proposal }), expected = expectedOf(x, s, body);
+    const accepted = await c.command({ body, expected: { ...expected, request: { ...expected.request, agreementHash: [null, h] } } });
+    assert.equal(accepted.request.agreementHash, h);
+    // The seller binds the Agreement on that answer and refuses the same proposal again, so the rig repeats its first answer.
+    const retry = expectedOf(x, s, body, savedOf(accepted)), proposalAnswer = x.rig.relayed.at(-1);
+    x.rig.gate = () => proposalAnswer;
+    assert.equal((await c.command({ body, expected: { ...retry, request: { ...retry.request, agreementHash: h } } })).status, 200);
+    for (const third of [OTHER_HASH, [null, OTHER_HASH], [h, null], [null, h, OTHER_HASH]]) {
+      await refuses(x, c.command({ body, expected: { ...retry, request: { ...retry.request, agreementHash: third } } }), 'seller_command_answer_invalid', `Agreement hash ${third}`);
+    }
+  });
+
+  await t.test('a proposal answer is accepted only when the seller signed the planned Agreement hash', async (t) => {
+    // The first proposal run of a job answers that the responder still works, so the seller binds nothing; a later proposal of the
+    // same job continues the seller's own run, which binds the Agreement.
+    let waiting = false;
+    const x = await world(t, { onAgent: (agent) => {
+      const run = agent.receiveProposal;
+      agent.receiveProposal = (...args) => { if (!waiting) return run.apply(agent, args); waiting = false; return WAITING; };
+    } });
+    const c = x.client();
+    // A session of job `n` with its context accepted; `propose(requestId, agreementHash, expectedHash)` sends its proposal with
+    // `agreementHash` in the scope and expects `expectedHash`.
+    const proposing = async (n) => {
+      const s = await openSession(x, c, n);
+      await openContext(x.w, s);
+      const proposal = await proposalOf(x.w, s);
+      return { s, h: proposal.transportIdentity.agreementHash, propose: (requestId, agreementHash, expectedHash) => {
+        const body = commandOf(s, { requestId, route: PROPOSALS, payload: proposal, scope: { agreementHash } }), expected = expectedOf(x, s, body);
+        return c.command({ body, expected: { ...expected, request: { ...expected.request, agreementHash: expectedHash } } });
+      } };
+    };
+    const first = await proposing(1), { h } = first;
+    waiting = true;
+    assert.equal((await first.propose('TEST-proposal-1', null, [null, h])).request.agreementHash, null, 'an answer that bound nothing is accepted under the pair');
+    assert.equal((await first.propose('TEST-proposal-2', null, [null, h])).request.agreementHash, h, 'an answer that bound the Agreement is accepted under the pair');
+    assert.equal((await first.propose('TEST-proposal-3', h, h)).request.agreementHash, h, 'a bound answer to a new request ID is accepted under the bound hash');
+
+    // Another job's answer that bound nothing, its signed request carrying the context scope hash, signed again with the seller's session key.
+    const second = await proposing(2), { s } = second;
+    waiting = true;
+    x.rig.change = async (answer) => {
+      const derived = decode(answer.headers[DERIVED]), payload = { ...derived.envelope.payload, agreementHash: s.scope.contextScopeHash };
+      const { signature } = x.w.seen.proofOptions.handle.signDelegatedRequest({ jobId: s.jobId, request: payload, generation: s.generation, lease: x.w.spy.signer.at(-1) });
+      const peer = await signWireResponse(payload, answer.status, answer.body.toString('utf8'), { signer: { claim: sellerKey.claim, sign: sellerKey.signBytes }, binding: x.binding,
+        local: TEST_CONNECTION, purchaseProfile: x.binding.profile, now: x.w.clock.time });
+      return { status: answer.status, headers: { [PEER]: peer, [DERIVED]: encode({ ...derived, envelope: { ...derived.envelope, payload, signature } }) }, body: answer.body };
+    };
+    await refuses(x, second.propose('TEST-proposal-4', null, [null, second.h]), 'seller_command_answer_invalid', 'an answer signed with the context scope hash');
+    assertUnanswered(x, 'TEST-proposal-4', UNKNOWN);
+    x.rig.change = null;
+    // The seller's own answer that bound nothing, repeated to the same request, is refused by a caller expecting the bound hash.
+    const unbound = x.rig.relayed.at(-1);
+    assert.deepEqual([decode(unbound.headers[DERIVED]).request.agreementHash, decode(unbound.headers[DERIVED]).envelope.payload.agreementHash], [null, second.h]);
+    x.rig.gate = () => unbound;
+    await refuses(x, second.propose('TEST-proposal-4', null, second.h), 'seller_command_answer_invalid', 'an answer that bound nothing under the bound hash');
+    assertUnanswered(x, 'TEST-proposal-4', UNKNOWN);
+  });
+
+  await t.test('the context command is accepted only for the exact signed context hash the caller expects', async (t) => {
+    const x = await world(t), c = x.client(), s = await openSession(x, c, 1);
+    const challenge = await sendToHost(x.w, challengeOf(s)), context = commandOf(s, { requestId: 'TEST-context-1', route: CONTEXT, payload: {} });
+    assert.equal(challenge.status, 200, challenge.text);
+    const answer = await sendToHost(x.w, context);
+    assert.equal(answer.status, 200, answer.text);
+    // The seller answers the context once; the rig repeats that answer for each attempt.
+    const canned = { status: answer.status, headers: { [PEER]: answer.peer, [DERIVED]: answer.derived }, body: Buffer.from(answer.text) };
+    x.rig.gate = () => canned;
+    const expected = expectedOf(x, s, context), exact = contextHashOf(s);
+    assert.equal(decode(answer.derived).envelope.payload.agreementHash, exact, 'the seller signs the scope hash with the bundle hash added');
+    const legs = [['no expected hash', without(expected, 'contextAgreementHash')], ['a null hash', { ...expected, contextAgreementHash: null }], ['another hash', { ...expected, contextAgreementHash: OTHER_HASH }],
+      ['the challenge scope hash without the bundle hash', { ...expected, contextAgreementHash: sha256Hex(canonicalize(s.challengeScope)) }],
+      ['the context scope hash of another buyer bundle', { ...expected, contextAgreementHash: sha256Hex(canonicalize({ ...s.challengeScope, buyerBundleHash: OTHER_HASH })) }],
+      ['the hash in upper case', { ...expected, contextAgreementHash: exact.toUpperCase() }]];
+    for (const [leg, wrong] of legs) {
+      await refuses(x, c.command({ body: context, expected: wrong }), 'seller_command_answer_invalid', leg);
+      assertUnanswered(x, context.requestId, UNKNOWN);
+    }
+    assert.equal((await c.command({ body: context, expected })).status, 200, 'the exact hash is accepted');
+  });
+
+  await t.test('a per-call deadline holds the context command open past the default deadline', async (t) => {
+    const x = await world(t), c0 = x.client(), s = await openSession(x, c0, 1);
+    const challenge = challengeOf(s), context = commandOf(s, { requestId: 'TEST-context-1', route: CONTEXT, payload: {} });
+    const canned = new Map();
+    for (const body of [challenge, context]) {
+      const answer = await sendToHost(x.w, body);
+      assert.equal(answer.status, 200, answer.text);
+      canned.set(body.requestId, { status: answer.status, headers: { [PEER]: answer.peer, [DERIVED]: answer.derived }, body: Buffer.from(answer.text) });
+    }
+    const deadlines = [], via = { send: (options) => { deadlines.push(options.deadlineMs); return x.connector.send(options); } }, c = x.client({ via });
+    for (const timeoutMs of [999, 300001, 1500.5, '240000']) {
+      await assert.rejects(c.command({ body: context, expected: expectedOf(x, s, context), timeoutMs }), TypeError);
+    }
+    assert.deepEqual([deadlines.length, x.store.record('session:TEST-context-1')], [0, undefined], 'an invalid deadline reserves and sends nothing');
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    // The rig answers with the host's own answer once the test releases it, twenty seconds after the call.
+    const heldAnswer = async (body, timeoutMs) => {
+      let release, arrived;
+      const reached = new Promise((resolve) => { arrived = resolve; }), released = new Promise((resolve) => { release = resolve; });
+      x.rig.gate = () => { arrived(); return released.then(() => canned.get(body.requestId)); };
+      const call = c.command({ body, expected: expectedOf(x, s, body), timeoutMs });
+      call.catch(() => {});
+      await reached;
+      t.mock.timers.tick(20000);
+      release();
+      return call;
+    };
+    const answered = await heldAnswer(context, 240000);
+    assert.deepEqual([answered.status, answered.request.route, deadlines.at(-1)], [200, CONTEXT, 240000]);
+    const late = await refuses(x, heldAnswer(challenge, undefined), 'seller_https_failed', 'the default deadline');
+    assert.deepEqual([late.causeCode, deadlines.at(-1)], ['timeout', 15000]);
+  });
+
+  await t.test('changed session-answer proofs are refused on begin, bootstrap and identity', async (t) => {
+    const x = await world(t), c = x.client(), first = {};
+    await openSession(x, c, 1, (path) => { x.rig.change = (answer) => { first[path] = answer; return answer; }; });
+    x.rig.change = null;
+    const otherSeller = x.client({ seller: testWallet(18).claim }), otherEndpoint = x.client({ endpoint: 'https://other.example.invalid' });
+    const otherRoute = { [BEGIN]: IDENTITY, [BOOTSTRAP]: BEGIN, [IDENTITY]: BOOTSTRAP };
+    const withProof = (proof) => (answer) => ({ ...answer, headers: { ...answer.headers, [PROOF]: proof } });
+    const mutations = (path) => [
+      ['no proof header', (answer) => ({ ...answer, headers: without(answer.headers, PROOF) }), c],
+      ['a changed status', (answer) => ({ ...answer, status: 201 }), c],
+      ['one changed body byte', (answer) => ({ ...answer, body: Buffer.from(changedChar(answer.body.toString('utf8'), 2)) }), c],
+      ['the proof of another request', withProof(first[path].headers[PROOF]), c],
+      ['the proof of another route', withProof(first[otherRoute[path]].headers[PROOF]), c],
+      ['a client pinned to another seller', null, otherSeller],
+      ['a client pinned to another endpoint', null, otherEndpoint],
+    ];
+    await openSession(x, c, 2, async (path, body) => {
+      for (const [leg, change, client] of mutations(path)) {
+        x.rig.change = change;
+        await refuses(x, client[METHOD_OF[path]]({ body }), 'seller_session_answer_invalid', `${path}: ${leg}`);
+        assertUnanswered(x, body.requestId, UNKNOWN);
+      }
+      x.rig.change = null;
+    });
+  });
+
+  await t.test('finished answers replay without a send and unfinished ones resend the same bytes', async (t) => {
+    const x = await world(t), c = x.client(), s = await openSession(x, c, 1), body = challengeOf(s), expected = expectedOf(x, s, body);
+    const first = await c.command({ body, expected });
+    x.store.restart();
+    const resent = await x.client().command({ body, expected });
+    const [one, two] = x.sent(COMMANDS);
+    assert.ok(one.body.equals(two.body), 'an unfinished ID resends the stored bytes');
+    assert.equal(x.w.spy.dispatches, 1, 'the seller makes one effect');
+    assert.deepEqual(Buffer.from(resent.bodyBytes), Buffer.from(first.bodyBytes));
+    resent.finish();
+    x.store.restart();
+    const replayed = await x.client().command({ body, expected });
+    assert.deepEqual([replayed.replayed, Buffer.from(replayed.bodyBytes), x.sent(COMMANDS).length], [true, Buffer.from(first.bodyBytes), 2]);
+    replayed.finish();
+    // A replay is verified again with the current clock: past its signed lifetime it is refused with nothing sent.
+    const time = x.w.clock.time;
+    x.w.clock.time += 3_600_000;
+    await refuses(x, x.client().command({ body, expected }), 'peer_response_mismatch', 'an expired replay');
+    x.w.clock.time = time;
+    assert.equal(x.sent(COMMANDS).length, 2);
+    // A changed character in a stored proof header is a corrupt record: refused with nothing sent.
+    const key = `session:${body.requestId}`, record = structuredClone(x.store.record(key));
+    record.answer.headers[PEER] = changedChar(record.answer.headers[PEER], 10);
+    x.store.patch({ sellerRequests: { ...x.store.p.get().state.protocol.sellerRequests, [key]: record } });
+    x.store.restart();
+    await refuses(x, x.client().command({ body, expected }), 'stored_request_corrupt', 'a changed stored header');
+    assert.equal(x.sent(COMMANDS).length, 2);
+  });
+
+  await t.test('two overlapping calls with one ID share the answer and only the latest finish stores it', async (t) => {
+    const x = await world(t), c = x.client(), s = await openSession(x, c, 1), body = challengeOf(s), expected = expectedOf(x, s, body);
+    let arrivals = 0, secondArrived, firstRelayed;
+    const second = new Promise((resolve) => { secondArrived = resolve; }), relayedFirst = new Promise((resolve) => { firstRelayed = resolve; });
+    x.rig.gate = async () => { if (++arrivals === 1) await second; else { secondArrived(); await relayedFirst; } };
+    x.rig.change = (answer) => { firstRelayed(); return answer; };
+    const [older, newer] = await Promise.all([c.command({ body, expected }), c.command({ body, expected })]);
+    const [one, two] = x.sent(COMMANDS);
+    assert.ok(one.body.equals(two.body));
+    assert.deepEqual(Buffer.from(older.bodyBytes), Buffer.from(newer.bodyBytes));
+    assert.equal(x.w.spy.dispatches, 1);
+    older.finish();
+    assertUnanswered(x, body.requestId, UNKNOWN);
+    newer.finish();
+    assert.equal(x.store.record(`session:${body.requestId}`).lastClass, RESULT);
+  });
+
+  await t.test('a stop, a closed connection and an oversized stored request are refused', async (t) => {
+    const x = await world(t);
+    let stopped = false;
+    const records = x.store.records(undefined, undefined, createHostStop(() => stopped));
+    const stopping = { ...records, start: (path, body) => { const attempt = records.start(path, body); stopped = true; return attempt; } };
+    const body = x.w.body({ requestId: 'TEST-begin-1', jobId: jobOf(1) });
+    await refuses(x, x.client({ records: stopping }).begin({ body }), 'writes_stopped', 'a stop before the send');
+    assert.equal(x.sent(BEGIN).length, 0);
+    assertUnanswered(x, body.requestId, NOT_SENT);
+
+    const y = await world(t), c = y.client(), again = y.w.body({ requestId: 'TEST-begin-1', jobId: jobOf(1) });
+    y.rig.gate = () => CLOSE;
+    const closed = await refuses(y, c.begin({ body: again }), 'seller_https_failed', 'a connection closed after the request');
+    assert.equal(closed.dispatched, 'unknown');
+    assertUnanswered(y, again.requestId, UNKNOWN);
+    y.rig.gate = null;
+    assert.equal((await c.begin({ body: again })).status, 200);
+    const [one, two] = y.sent(BEGIN);
+    assert.ok(one.body.equals(two.body), 'the retry sends the stored bytes');
+
+    const finished = [], oversized = { assertNotStopped: () => {}, start: () => ({ replay: null, text: JSON.stringify({ requestId: 'TEST-big', pad: 'x'.repeat(65536) }),
+      check() {}, finish: (answerClass) => finished.push(answerClass) }) };
+    await refuses(y, y.client({ records: oversized }).begin({ body: again }), 'seller_request_invalid', 'an oversized stored request');
+    assert.deepEqual([finished, y.sent(BEGIN).length], [[NOT_SENT], 2]);
+  });
+});
+
+// ---- The buyer's delegated seller session through the public purchase service ----
+const STEPS = ['agreementBeginRequest', 'agreementBeginAccept', 'agreementIdentity', 'agreementDelegation', 'agreementIdentityAccept'];
+// What each public step is called with, from the answers of the steps before it; each signature is the buyer wallet's.
+const STEP_ARGS = {
+  agreementBeginRequest: (b) => ({ address: b.address }),
+  agreementBeginAccept: (b, out) => ({ buyerProofSignature: b.walletSign(out.agreementBeginRequest.message) }),
+  agreementIdentity: (b) => ({ address: b.address }),
+  agreementDelegation: (b, out) => ({ delegationSignature: b.walletSign(out.agreementIdentity.delegation.message) }),
+  agreementIdentityAccept: (b, out) => ({ presentationSignature: b.walletSign(out.agreementDelegation.message) }),
+};
+/** Runs purchase `p` through the public steps up to `until`, running `before[step]` ahead of a step; returns each step's answer and arguments. */
+async function runSteps(b, p, until = 'agreementIdentityAccept', before = {}) {
+  const out = {}, args = {};
+  for (const step of STEPS.slice(0, STEPS.indexOf(until) + 1)) {
+    await before[step]?.();
+    args[step] = STEP_ARGS[step](b, out);
+    out[step] = await p.call(step, args[step]);
+  }
+  return { out, args };
+}
+const bodyOf = (request) => JSON.parse(request.body.toString('utf8'));
+const rowBytes = (b, p) => canonicalize(b.stored(p.id));
+const protocolOf = (b, p) => b.stored(p.id).state.protocol;
+/** The counts a refused call must leave as they were: the store's reads and writes, the front's sends, the records and the signatures. */
+const effectCounts = (b, p) => ({ ...b.storeCalls(), sent: [BEGIN, BOOTSTRAP, IDENTITY, COMMANDS].map((path) => b.sent(path).length), records: b.records(p.id).length,
+  signatures: b.signatures() });
+const frontCounts = (b) => [BEGIN, BOOTSTRAP, IDENTITY, COMMANDS].map((path) => b.sent(path).length);
+/** Awaits `call`'s refusal with `code` and returns it. */
+const refusal = async (call, code, leg) => {
+  const error = await call.then(() => assert.fail(`${leg}: the call was not refused`), (thrown) => thrown);
+  assert.equal(error.code, code, `${leg}: ${error.message}`);
+  return error;
+};
+
+test('the buyer opens a delegated seller session in three wallet steps', async (t) => {
+  await t.test('the begin, bootstrap and identity requests carry the saved scope and a malformed begin is never sent', async (t) => {
+    const b = await delegatedBuyerWorld(t), p = b.purchase(), beganAt = b.now();
+    const { out } = await runSteps(b, p, 'agreementIdentityAccept', {
+      agreementBeginAccept: () => {
+        const p1 = protocolOf(b, p);
+        assert.equal(canonicalize(p1.challengeScope), canonicalize(p1.sessionBegin.challengeScope), 'the begin save keeps the row-level challenge scope');
+        assert.equal(p1.challengeScope.generatedAt, beganAt);
+      },
+      agreementDelegation: () => b.advanceBoth(60_000),
+    });
+    const [begin] = b.sent(BEGIN).map(bodyOf), [bootstrap] = b.sent(BOOTSTRAP).map(bodyOf), [identity] = b.sent(IDENTITY).map(bodyOf);
+    assert.deepEqual(Object.keys(begin).sort(), ['buyerProof', 'challengeScope', 'requestId', 'scope']);
+    assert.deepEqual(Object.keys(begin.buyerProof).sort(), ['payload', 'signature']);
+    assert.deepEqual(Object.keys(bootstrap).sort(), ['claim', 'delegation', 'requestId', 'scope']);
+    assert.deepEqual(Object.keys(identity).sort(), ['buyerIdentityBundle', 'claim', 'delegation', 'requestId', 'scope', 'sessionNonce']);
+    assert.equal(begin.scope.route, BEGIN);
+    assert.equal(canonicalize(bootstrap.scope), canonicalize(begin.scope));
+    assert.equal(canonicalize(identity.scope), canonicalize(begin.scope));
+    assert.equal(sha256Hex(canonicalize(begin.challengeScope)), begin.scope.contextScopeHash);
+    assert.deepEqual([bootstrap.requestId, identity.requestId], [`${begin.requestId}-bootstrap`, `${begin.requestId}-identity`]);
+    const saved = protocolOf(b, p);
+    assert.equal(saved.sessionBegin.claim, out.agreementBeginAccept.claim);
+    assert.equal(saved.challenge.sessionNonce, identity.sessionNonce);
+    assert.equal(typeof saved.sessionCommandCapability.token, 'string');
+    assert.equal(saved.sessionCommandCapability.scope.contextScopeHash, begin.scope.contextScopeHash);
+    for (const [after, row] of [['the delegation', out.agreementDelegation.operation.state.protocol], ['the identity', saved]]) {
+      assert.equal(canonicalize(row.challengeScope), canonicalize(begin.challengeScope), `after ${after} the row-level challenge scope is the begin body's`);
+      assert.equal(row.challengeScope.generatedAt, beganAt, `after ${after} the challenge time is the begin time`);
+    }
+
+    for (const [leg, change] of [['no challenge scope', (begin) => without(begin, 'challengeScope')], ['another job', (begin) => ({ ...begin, challengeScope: { ...begin.challengeScope, jobId: jobOf(99) } })],
+      ['another buyer', (begin) => ({ ...begin, scope: { ...begin.scope, buyer: sellerKey.claim } })], ['another seller', (begin) => ({ ...begin, scope: { ...begin.scope, seller: b.host.native.buyerKey.claim } })],
+      ['another pin', (begin) => ({ ...begin, challengeScope: { ...begin.challengeScope, listingPin: { ...begin.challengeScope.listingPin, version: 99 } } })]]) {
+      const q = b.purchase(), sent = frontCounts(b);
+      const { message } = await q.call('agreementBeginRequest', { address: b.address });
+      b.seedProtocol(q.id, { sessionBegin: change(protocolOf(b, q).sessionBegin) });
+      await refusal(q.call('agreementBeginAccept', { buyerProofSignature: b.walletSign(message) }), 'invalid_state', leg);
+      assert.deepEqual(frontCounts(b), sent, `${leg}: nothing is sent`);
+    }
+  });
+
+  await t.test('a delegated purchase never asks for a session signer', async (t) => {
+    const b = await delegatedBuyerWorld(t), p = b.purchase({ agreementContext: DEM_DELIVERY_CONTEXT_SOURCE });
+    const { args } = await runSteps(b, p);
+    await p.call('agreementContextAccept');
+    const { request } = await p.call('agreementPlan', { signature: args.agreementIdentityAccept.presentationSignature });
+    assert.equal(typeof request.agreementMessage, 'string', 'the Agreement is planned');
+    assert.deepEqual([b.signerCalls(), b.signatures()], [0, 3], 'no session signer is asked and the wallet signs three messages');
+  });
+
+  await t.test('a delegated begin, bootstrap, identity and context command complete without reading the endpoint proof', async (t) => {
+    const b = await delegatedBuyerWorld(t), p = b.purchase({ agreementContext: DEM_DELIVERY_CONTEXT_SOURCE });
+    await runSteps(b, p);
+    await p.call('agreementContextAccept');
+    assert.ok(b.sent(COMMANDS).length > 0, 'a context command reached the seller');
+    assert.equal(b.endpointProofCalls(), 0, 'the throwing endpoint proof resolver is never called');
+  });
+
+  await t.test('with only the delegated resolver the purchase completes the bootstrap step', async (t) => {
+    const b = await delegatedBuyerWorld(t, { resolvers: 'delegated-only' }), p = b.purchase();
+    const { out } = await runSteps(b, p, 'agreementDelegation');
+    assert.equal(out.agreementDelegation.message, protocolOf(b, p).identity.message);
+    assert.deepEqual(frontCounts(b), [1, 1, 0, 0]);
+  });
+
+  await t.test('a transport with neither resolver is built and a purchase through it fails before any signature, record or send', async (t) => {
+    const b = await delegatedBuyerWorld(t, { resolvers: 'none' }), p = b.purchase(), row = rowBytes(b, p);
+    const error = await refusal(p.call('agreementBeginRequest', { address: b.address }), 'seller_agent_unavailable', 'the begin request');
+    assert.equal(error.message, 'this purchase has no delegated seller channel; nothing was sent');
+    await assert.rejects(p.call('agreementIdentity', { address: b.address }), TypeError);
+    assert.deepEqual([rowBytes(b, p), b.signatures(), b.records(p.id).length, frontCounts(b)], [row, 0, 0, [0, 0, 0, 0]]);
+  });
+
+  await t.test('a resolver that is not a function is a TypeError', () => {
+    const options = { authority: 'TEST-resolver-check', sessionPolicyFor: () => ({}), endpointProofFor: () => ({}), effectBoundary: { signerFor() {} } };
+    assert.doesNotThrow(() => createSourceDemoSellerTransport(options));
+    for (const name of ['delegatedCommandsFor', 'sessionSignerFor']) assert.throws(() => createSourceDemoSellerTransport({ ...options, [name]: { endpoint: 'TEST' } }), TypeError, name);
+    for (const name of ['sessionPolicyFor', 'endpointProofFor']) {
+      assert.throws(() => createSourceDemoSellerTransport(without(options, name)), { name: 'TypeError', message: 'seller transport requires policy and endpoint proof resolvers' });
+    }
+  });
+
+  await t.test('an endpoint of another origin or an unusable endpoint is refused before anything is saved or sent', async (t) => {
+    const b = await delegatedBuyerWorld(t), listed = b.host.native.listing.seller.publicEndpoint;
+    const switched = async (p, step, args, resolve, code, message) => {
+      const row = rowBytes(b, p), sent = frontCounts(b), records = b.records(p.id).length;
+      b.setEndpoint(resolve);
+      const error = await refusal(p.call(step, args), code, step);
+      assert.equal(error.message, message);
+      assert.deepEqual([rowBytes(b, p), frontCounts(b), b.records(p.id).length], [row, sent, records], `${step}: nothing saved or sent`);
+      b.setEndpoint(() => ({ endpoint: listed }));
+    };
+    const changed = 'the seller agent endpoint changed since this purchase was prepared; nothing was signed or paid';
+    const otherOrigin = () => ({ endpoint: 'https://other-seller.invalid/dacs' });
+    const p = b.purchase(), { out } = await runSteps(b, p, 'agreementBeginRequest');
+    await switched(p, 'agreementBeginAccept', STEP_ARGS.agreementBeginAccept(b, out), otherOrigin, 'seller_agent_changed', changed);
+    assert.equal(protocolOf(b, p).sessionBegin.body, undefined, 'no begin body is saved');
+    const q = b.purchase(), earlier = await runSteps(b, q, 'agreementIdentity');
+    await switched(q, 'agreementDelegation', STEP_ARGS.agreementDelegation(b, earlier.out), otherOrigin, 'seller_agent_changed', changed);
+    assert.equal(protocolOf(b, q).sessionDelegation.signature, undefined, 'no delegation signature is saved');
+    const r = b.purchase(), bootstrapped = await runSteps(b, r, 'agreementDelegation');
+    await switched(r, 'agreementIdentityAccept', STEP_ARGS.agreementIdentityAccept(b, bootstrapped.out), otherOrigin, 'seller_agent_changed', changed);
+    assert.equal(protocolOf(b, r).buyerBundle, undefined, 'no presentation is saved');
+    const s = b.purchase(), unusable = await runSteps(b, s, 'agreementBeginRequest');
+    await switched(s, 'agreementBeginAccept', STEP_ARGS.agreementBeginAccept(b, unusable.out), () => ({ endpoint: 'not a url' }), 'seller_agent_unavailable',
+      'no seller agent endpoint is known for this seller; nothing was signed or paid');
+  });
+
+  await t.test('a begin request for another wallet address is refused', async (t) => {
+    const b = await delegatedBuyerWorld(t), p = b.purchase(), row = rowBytes(b, p);
+    await refusal(p.call('agreementBeginRequest', { address: testWallet(41).address }), 'wrong_wallet', 'another wallet');
+    assert.deepEqual([rowBytes(b, p), frontCounts(b)], [row, [0, 0, 0, 0]]);
+  });
+
+  await t.test('begin-accept and identity-accept refuse when buyer access is closed', async (t) => {
+    const b = await delegatedBuyerWorld(t), p = b.purchase(), { out } = await runSteps(b, p, 'agreementBeginRequest');
+    b.setBuyerAccessClosed(true);
+    await refusal(p.call('agreementBeginAccept', STEP_ARGS.agreementBeginAccept(b, out)), 'buyer_access_closed', 'begin-accept');
+    b.setBuyerAccessClosed(false);
+    const q = b.purchase(), bootstrapped = await runSteps(b, q, 'agreementDelegation'), sent = frontCounts(b);
+    b.setBuyerAccessClosed(true);
+    await refusal(q.call('agreementIdentityAccept', STEP_ARGS.agreementIdentityAccept(b, bootstrapped.out)), 'buyer_access_closed', 'identity-accept');
+    assert.deepEqual([frontCounts(b), sent[0]], [sent, 1], 'only the second purchase sent its begin and bootstrap');
+  });
+
+  // Each new protocol step of `target()` on its stored row, under each `[open, close, code]` gate: closed, it refuses `code` before any
+  // read, write, record, send or signature; open again, the same call completes.
+  const directLegs = async (b, target, gates) => {
+    const p = b.purchase();
+    const gated = async (method, arg) => {
+      for (const [open, close, code] of gates) {
+        const row = rowBytes(b, p), counts = effectCounts(b, p);
+        close();
+        await refusal(target()[method](b.stored(p.id), arg), code, `${method} (${code})`);
+        open();
+        assert.equal(rowBytes(b, p), row, `${method} (${code}): the row is unchanged`);
+        assert.deepEqual(effectCounts(b, p), counts, `${method} (${code}): nothing was read, written, recorded, sent or signed`);
+      }
+      return target()[method](b.stored(p.id), arg);
+    };
+    const { message } = await gated('sessionBeginRequest', b.address);
+    await gated('sessionBeginAccept', b.walletSign(message));
+    const { delegation } = await p.call('agreementIdentity', { address: b.address });
+    const presentation = await p.call('agreementDelegation', { delegationSignature: b.walletSign(delegation.message) });
+    await gated('sessionIdentityAccept', b.walletSign(presentation.message));
+    assert.equal(typeof protocolOf(b, p).sessionCommandCapability.token, 'string', 'every control call completed');
+    return p;
+  };
+
+  await t.test('each new protocol step refuses closed buyer access before any read, write or send', async (t) => {
+    const b = await delegatedBuyerWorld(t);
+    await directLegs(b, () => b.protocol, [[() => b.setBuyerAccessClosed(false), () => b.setBuyerAccessClosed(true), 'buyer_access_closed']]);
+  });
+
+  await t.test('the three steps refuse a missing predecessor and a bad signature before any send', async (t) => {
+    const b = await delegatedBuyerWorld(t), other = testWallet(41);
+    const unchanged = async (p, step, args, code, leg) => {
+      const row = rowBytes(b, p), sent = frontCounts(b);
+      await refusal(p.call(step, args), code, leg);
+      assert.deepEqual([rowBytes(b, p), frontCounts(b)], [row, sent], `${leg}: nothing saved or sent`);
+    };
+    const p = b.purchase();
+    await unchanged(p, 'agreementBeginAccept', { buyerProofSignature: b.walletSign('TEST no begin message') }, 'invalid_state', 'begin-accept before the begin request');
+    const begun = await runSteps(b, p, 'agreementBeginRequest');
+    await unchanged(p, 'agreementIdentity', { address: b.address }, 'invalid_state', 'the delegation message before the begin claim');
+    const { message } = begun.out.agreementBeginRequest;
+    await unchanged(p, 'agreementBeginAccept', { buyerProofSignature: 'TEST-not-a-signature' }, 'bad_signature', 'a malformed begin signature');
+    await unchanged(p, 'agreementBeginAccept', { buyerProofSignature: other.signBytes(Buffer.from(message, 'utf8')).toString('base64url') }, 'bad_signature', 'a begin signature of another key');
+    const q = b.purchase(), identified = await runSteps(b, q, 'agreementIdentity');
+    await unchanged(q, 'agreementIdentityAccept', { presentationSignature: b.walletSign('TEST no identity message') }, 'invalid_state', 'identity-accept before the bootstrap');
+    const bootstrapped = await q.call('agreementDelegation', STEP_ARGS.agreementDelegation(b, identified.out));
+    await unchanged(q, 'agreementIdentityAccept', { presentationSignature: 'TEST-not-a-signature' }, 'bad_signature', 'a malformed presentation signature');
+    await unchanged(q, 'agreementIdentityAccept', { presentationSignature: other.signBytes(Buffer.from(bootstrapped.message, 'utf8')).toString('base64url') }, 'bad_signature',
+      'a presentation signature of another key');
+  });
+
+  await t.test('the three steps refuse a wrong token, a held admission and a stopped host', async (t) => {
+    const b = await delegatedBuyerWorld(t), token = `TEST-wrong-token-${'x'.repeat(24)}`;
+    const wrongTokenCode = (await b.service.agreementDelegation({ operationId: b.purchase().id, token }).catch((error) => error)).code;
+    for (const [step, prior] of [['agreementBeginRequest', null], ['agreementBeginAccept', 'agreementBeginRequest'], ['agreementIdentityAccept', 'agreementDelegation']]) {
+      const p = b.purchase(), { out } = prior ? await runSteps(b, p, prior) : { out: {} }, args = STEP_ARGS[step](b, out), wrong = { ...args, operationId: p.id, token };
+      const row = rowBytes(b, p), sent = frontCounts(b), records = b.records(p.id).length;
+      await refusal(b.service[step](wrong), wrongTokenCode, `${step}: a wrong token`);
+      setPurchaseAdmission('held');
+      await refusal(p.call(step, args), 'profile_not_admitted', `${step}: a held admission`).finally(() => setPurchaseAdmission('testnet-tp1'));
+      b.setStopped(true);
+      await refusal(b.service[step](wrong), 'writes_stopped', `${step}: a stopped host and a wrong token`);
+      assert.equal(rowBytes(b, p), row, `${step}: a wrong token, a held admission or a stopped unauthenticated call changes nothing`);
+      // The revision counters move with any write; everything else must stay.
+      const settled = (protocol) => Object.fromEntries(Object.entries(protocol).filter(([key]) => !['revision', 'progressGeneration', 'sellerSuspension'].includes(key)));
+      const before = settled(protocolOf(b, p));
+      await refusal(p.call(step, args), 'writes_stopped', `${step}: a stopped host`).finally(() => b.setStopped(false));
+      assert.ok(protocolOf(b, p).sellerSuspension, `${step}: the stopped call records the purchase's seller suspension`);
+      assert.equal(canonicalize(settled(protocolOf(b, p))), canonicalize(before), `${step}: the suspension is the only change`);
+      assert.deepEqual([frontCounts(b), b.records(p.id).length], [sent, records], `${step}: nothing is recorded or sent`);
+    }
+  });
+
+  await t.test('each new protocol step refuses a held admission and a stopped host before any read, write or send', async (t) => {
+    const b = await delegatedBuyerWorld(t);
+    const p = await directLegs(b, () => b.internalProtocol, [[() => setPurchaseAdmission('testnet-tp1'), () => setPurchaseAdmission('held'), 'profile_not_admitted'],
+      [() => b.setStopped(false), () => b.setStopped(true), 'writes_stopped']]);
+    assert.equal(protocolOf(b, p).sellerSuspension, undefined, 'the protocol records no seller suspension');
+  });
+
+  await t.test('each session path is sent once and a repeat or a restart returns the saved result with zero sends', async (t) => {
+    const b = await delegatedBuyerWorld(t), p = b.purchase(), { out, args } = await runSteps(b, p);
+    // The identity step ends with the context challenge command.
+    assert.deepEqual(frontCounts(b), [1, 1, 1, 1]);
+    const resultOf = { agreementBeginRequest: (r) => r.message, agreementBeginAccept: (r) => r.claim, agreementIdentity: (r) => r.delegation.message,
+      agreementDelegation: (r) => r.message, agreementIdentityAccept: (r) => canonicalize(r.operation.state.protocol.sessionCommandCapability) };
+    const repeatAll = async (leg) => {
+      for (const step of STEPS) assert.equal(resultOf[step](await p.call(step, args[step])), resultOf[step](out[step]), `${leg}: ${step} returns its saved result`);
+      assert.deepEqual(frontCounts(b), [1, 1, 1, 1], `${leg}: nothing is sent again`);
+    };
+    await repeatAll('an immediate repeat');
+    b.restart();
+    await repeatAll('a repeat after a restart');
+
+    // The host handles each request and its answer never reaches the buyer; after a restart the same bytes go once more and the
+    // seller's recorded answer is saved, with no new wallet signature.
+    const saved = { [BEGIN]: (row) => row.sessionBegin.claim, [BOOTSTRAP]: (row) => row.challenge, [IDENTITY]: (row) => row.sessionCommandCapability };
+    for (const [path, step, prior] of [[BEGIN, 'agreementBeginAccept', 'agreementBeginRequest'], [BOOTSTRAP, 'agreementDelegation', 'agreementIdentity'],
+      [IDENTITY, 'agreementIdentityAccept', 'agreementDelegation']]) {
+      const q = b.purchase(), earlier = await runSteps(b, q, prior), args = STEP_ARGS[step](b, earlier.out), signatures = b.signatures();
+      const sends = () => b.sent(path).filter((request) => bodyOf(request).requestId.startsWith(protocolOf(b, q).sessionBegin.requestId));
+      b.gate(path, 'lose-answer');
+      await assert.rejects(q.call(step, args), `${path}: an answer that never arrives is refused`);
+      assert.equal(saved[path](protocolOf(b, q)), undefined, `${path}: nothing is saved from a lost answer`);
+      b.restart();
+      await q.call(step, args);
+      assert.ok(saved[path](protocolOf(b, q)), `${path}: the resend saves the seller's answer`);
+      const [lost, resent] = sends();
+      assert.ok(resent && lost.body.equals(resent.body), `${path}: the restart resends the same request bytes`);
+      await q.call(step, args);
+      assert.deepEqual([sends().length, b.signatures()], [2, signatures], `${path}: a repeat sends nothing and no wallet signs again`);
+    }
+  });
+
+  await t.test('the buyer keeps an admitted signed begin refusal and a rival cannot take the first claim', async (t) => {
+    const b = await delegatedBuyerWorld(t), p = b.purchase(), { out } = await runSteps(b, p, 'agreementBeginRequest'), signed = STEP_ARGS.agreementBeginAccept(b, out);
+    b.advanceBoth(600_001);
+    // The refusal's first answer is lost; after a restart the same request goes again and the seller answers the same refusal.
+    b.gate(BEGIN, 'lose-answer');
+    await assert.rejects(p.call('agreementBeginAccept', signed), 'a refusal whose answer never arrives is refused');
+    assert.equal(protocolOf(b, p).sessionBegin.refusal, undefined);
+    b.restart();
+    const error = await refusal(p.call('agreementBeginAccept', signed), 'context_generated_at', 'a stale challenge time');
+    assert.equal(error.details.status, 409);
+    const [lost, resent] = b.sent(BEGIN);
+    assert.ok(resent && lost.body.equals(resent.body), 'the restart resends the same begin bytes');
+    const begin = protocolOf(b, p).sessionBegin, sent = frontCounts(b);
+    assert.deepEqual([begin.refusal, begin.claim], [{ status: 409, error: 'context_generated_at', message: error.message }, undefined]);
+    await refusal(p.call('agreementBeginAccept', signed), 'context_generated_at', 'an immediate repeat');
+    b.restart();
+    assert.equal((await refusal(p.call('agreementBeginAccept', signed), 'context_generated_at', 'a repeat after a restart')).details.status, 409);
+    assert.deepEqual(frontCounts(b), sent, 'the saved refusal is thrown again with nothing sent');
+
+    const first = b.purchase();
+    await runSteps(b, first, 'agreementBeginAccept');
+    const claimed = protocolOf(b, first).sessionBegin, firstRow = rowBytes(b, first), rival = b.purchase(), requestId = 'TEST-rival-begin';
+    const proofPayload = { ...claimed.proofPayload, requestId }, buyerProofMessage = `dacs-session-begin:v1:${canonicalize(proofPayload)}`;
+    b.seedProtocol(rival.id, { sessionBegin: { requestId, scope: claimed.scope, challengeScope: claimed.challengeScope, proofPayload, buyerProofMessage } });
+    await refusal(rival.call('agreementBeginAccept', { buyerProofSignature: b.walletSign(buyerProofMessage) }), 'seller_session_answer_invalid', 'the rival');
+    const kept = protocolOf(b, rival).sessionBegin;
+    assert.deepEqual([kept.claim, kept.refusal, b.records(rival.id).map(([, record]) => record.answer)], [undefined, undefined, [undefined]], 'the rival keeps no answer');
+    assert.equal(rowBytes(b, first), firstRow, 'the first claim is unchanged');
+  });
+
+  await t.test('signed seller refusals at bootstrap and identity are saved and replayed without a new send', async (t) => {
+    const b = await delegatedBuyerWorld(t);
+    const replayed = async (p, step, args, code, saved) => {
+      const sent = frontCounts(b);
+      await refusal(p.call(step, args), code, `${step}: an immediate repeat`);
+      b.restart();
+      assert.equal((await refusal(p.call(step, args), code, `${step}: a repeat after a restart`)).details.status, 409);
+      assert.deepEqual(frontCounts(b), sent, `${step}: the saved refusal is thrown again with nothing sent`);
+      assert.equal(saved().status, 409);
+    };
+    const p = b.purchase(), identified = await runSteps(b, p, 'agreementIdentity'), delegation = STEP_ARGS.agreementDelegation(b, identified.out);
+    b.advanceBoth(600_001);
+    const stale = await refusal(p.call('agreementDelegation', delegation), 'context_generated_at', 'a bootstrap past the challenge window');
+    assert.equal(stale.details.status, 409);
+    assert.deepEqual([protocolOf(b, p).sessionDelegation.bootstrapRefusal, protocolOf(b, p).challenge], [{ status: 409, error: stale.code, message: stale.message }, undefined]);
+    await replayed(p, 'agreementDelegation', delegation, 'context_generated_at', () => protocolOf(b, p).sessionDelegation.bootstrapRefusal);
+
+    const q = b.purchase(), bootstrapped = await runSteps(b, q, 'agreementDelegation'), row = protocolOf(b, q);
+    const { sessionBegin: begin, sessionDelegation: { payload, signature }, challenge, identity } = row;
+    const rivalBody = { requestId: `${begin.requestId}-rival`, scope: begin.scope, claim: begin.claim, sessionNonce: challenge.sessionNonce, delegation: { payload, signature },
+      buyerIdentityBundle: attachIdentityPresentation(identity, b.walletSign(identity.message)) };
+    assert.equal((await b.post(IDENTITY, canonicalize(rivalBody))).status, 200, 'another identity request takes the bootstrap nonce');
+    const used = await refusal(q.call('agreementIdentityAccept', STEP_ARGS.agreementIdentityAccept(b, bootstrapped.out)), 'seller_session_request_conflict', 'a used nonce');
+    assert.equal(used.details.status, 409);
+    assert.deepEqual([protocolOf(b, q).sessionDelegation.identityRefusal, protocolOf(b, q).sessionCommandCapability], [{ status: 409, error: used.code, message: used.message }, undefined]);
+    await replayed(q, 'agreementIdentityAccept', STEP_ARGS.agreementIdentityAccept(b, bootstrapped.out), 'seller_session_request_conflict',
+      () => protocolOf(b, q).sessionDelegation.identityRefusal);
+
+    const r = b.purchase(), ready = await runSteps(b, r, 'agreementDelegation'), presentation = STEP_ARGS.agreementIdentityAccept(b, ready.out), sent = b.sent(IDENTITY).length;
+    b.gate(IDENTITY, 'unsigned-refusal');
+    await refusal(r.call('agreementIdentityAccept', presentation), 'seller_session_answer_invalid', 'an unsigned refusal');
+    assert.deepEqual([protocolOf(b, r).sessionDelegation.identityRefusal, protocolOf(b, r).sessionCommandCapability], [undefined, undefined], 'an unsigned refusal is not kept');
+    const done = await r.call('agreementIdentityAccept', presentation);
+    assert.equal(typeof done.operation.state.protocol.sessionCommandCapability.token, 'string', 'the same request sent again returns the capability');
+    assert.equal(b.sent(IDENTITY).length, sent + 2);
+  });
+
+  await t.test('a changed local binding is refused before the begin step saves a claim', async (t) => {
+    const b = await delegatedBuyerWorld(t), p = b.purchase(), { out } = await runSteps(b, p, 'agreementBeginRequest');
+    b.beforeConnect(() => b.setLocal(OTHER_LOCAL));
+    await refusal(p.call('agreementBeginAccept', STEP_ARGS.agreementBeginAccept(b, out)), 'tp1_local_binding_changed', 'a changed binding');
+    const begin = protocolOf(b, p).sessionBegin;
+    assert.deepEqual([frontCounts(b), begin.claim, begin.refusal], [[0, 0, 0, 0], undefined, undefined]);
+  });
+
+  await t.test('a delegated purchase refuses both renewal methods without asking for a session signer', async (t) => {
+    const b = await delegatedBuyerWorld(t), p = b.purchase();
+    await runSteps(b, p, 'agreementDelegation');
+    const message = 'this purchase uses a session key held by the seller, so there is no client session key to renew; nothing was signed or sent';
+    const counts = () => [b.signerCalls(), b.signatures(), b.records(p.id).length, frontCounts(b)];
+    const before = counts(), row = rowBytes(b, p);
+    assert.equal((await refusal(p.call('sessionRenewal'), 'invalid_state', 'a renewal request')).message, message);
+    assert.deepEqual([counts(), rowBytes(b, p)], [before, row]);
+    const { payload } = protocolOf(b, p).sessionDelegation;
+    b.seedProtocol(p.id, { pendingSessionDelegation: { payload: { ...payload, sessionPublicKey: 'e'.repeat(64) } } });
+    const seeded = rowBytes(b, p), delegationSignature = b.walletSign('TEST renewed delegation'), pending = counts();
+    assert.equal((await refusal(p.call('sessionRenewalAccept', { delegationSignature }), 'invalid_state', 'a renewal acceptance')).message, message);
+    assert.deepEqual([counts(), rowBytes(b, p), b.signerCalls()], [pending, seeded, 0]);
+  });
+});
+
+// ---- The context steps of a delegated purchase ----
+/** The commands the front received for Base route `route`, optionally only those under request ID `requestId`. */
+const commandsTo = (b, route, requestId) => b.sent(COMMANDS).filter((request) => bodyOf(request).body.route === route && (requestId === undefined || bodyOf(request).requestId === requestId));
+const entryOf = (b, p, field) => { const saved = protocolOf(b, p); return saved.delegatedCommandHandoffs[saved[field].requestId]; };
+const recordOf = (b, p, field) => b.records(p.id).find(([key]) => key === `session:${protocolOf(b, p)[field].requestId}`)[1];
+/** A purchase of `source` (the world's default DEM delivery context) taken through the identity step; returns it and the steps' arguments. */
+async function identified(b, source = DEM_DELIVERY_CONTEXT_SOURCE) {
+  const p = b.purchase({ agreementContext: source }), { args } = await runSteps(b, p);
+  return { p, args };
+}
+/**
+ * The front change that keeps the host's answer to a command and its derived request, replaces the result answer with
+ * `replace(answer)` and signs the outer response again with the seller's own key under `status`, so the answer authenticates.
+ */
+const resigned = (b, replace, status = 200) => async (answer) => {
+  const derived = decode(answer.headers[DERIVED]), outer = json(answer.body), { binding } = b.admission, { sellerKey } = b.host.native;
+  const text = canonicalize({ ...outer, result: { answer: replace(outer.result.answer) } });
+  const peer = await signWireResponse(derived.envelope.payload, status, text, { signer: { claim: sellerKey.claim, sign: (bytes) => sellerKey.sign(bytes) }, binding,
+    local: b.admission.currentLocal(), purchaseProfile: binding.profile, now: b.now() });
+  return { status, headers: { ...answer.headers, [PEER]: peer }, body: Buffer.from(text) };
+};
+const CLOSED_JOB = () => ({ error: 'context_job_closed', message: 'TEST the context job is closed' });
+
+test('the buyer accepts a delegated seller context through two commands', async (t) => {
+  await t.test('the context step takes no signature and sends two closed commands', async (t) => {
+    const b = await delegatedBuyerWorld(t), { p } = await identified(b), signatures = b.signatures();
+    await p.call('agreementContextAccept');
+    assert.equal(b.signatures(), signatures, 'the context step takes no wallet signature');
+    const sent = b.sent(COMMANDS).map(bodyOf), saved = protocolOf(b, p);
+    assert.deepEqual(sent.map((body) => body.body.route), [CHALLENGE, CONTEXT]);
+    assert.deepEqual(sent.map((body) => body.requestId), [saved.contextChallenge.requestId, saved.contextAcceptance.requestId]);
+    assert.ok(saved.sessionCommandCapability.expiresAt < saved.sessionBegin.scope.expiresAt, 'the identity answer names a shorter expiry');
+    for (const body of sent) {
+      assert.deepEqual(Object.keys(body).sort(), ['body', 'bodyHash', 'capability', 'delegation', 'requestId', 'scope']);
+      assert.deepEqual(body.body, { route: body.body.route, jobId: saved.sessionBegin.scope.jobId, payload: {} });
+      assert.deepEqual(body.scope, { ...saved.sessionBegin.scope, route: body.body.route });
+      assert.deepEqual([body.scope.agreementHash, body.scope.expiresAt], [null, saved.sessionBegin.scope.expiresAt]);
+      assert.equal(body.bodyHash, sha256Hex(canonicalize(without(body, 'bodyHash'))));
+      assert.deepEqual([body.capability, body.delegation], [saved.sessionCommandCapability.token, { payload: saved.sessionDelegation.payload, signature: saved.sessionDelegation.signature }]);
+    }
+  });
+
+  await t.test('the context answer is accepted without the buyer\'s own provider', async (t) => {
+    let providerCalls = 0;
+    const operatorContext = { authority: 'test-operator-context', resolve: async () => { providerCalls++; return { disposition: 'absent', reason: 'TEST never asked' }; } };
+    const b = await delegatedBuyerWorld(t, { operatorContext }), p = b.purchase({ agreementContext: AGREEMENT_CONTEXT_SOURCE }), beganAt = b.now();
+    const { args } = await runSteps(b, p, 'agreementIdentityAccept', { agreementDelegation: () => b.advanceBoth(60_000) });
+    await p.call('agreementContextAccept');
+    const saved = protocolOf(b, p), { resolved } = saved.contextAcceptance;
+    assert.equal(resolved.disposition, 'present', resolved.reason);
+    assert.deepEqual(resolved.input.buyer.identityBundle, saved.buyerBundle, 'the presentation the seller stored is the accepted one');
+    assert.deepEqual(Object.keys(resolved.scope).sort(), ['buyer', 'buyerBundleHash', 'generatedAt', 'jobId', 'listingPin', 'payee', 'price', 'rail', 'seller', 'source', 'wallet']);
+    assert.deepEqual([resolved.scope.buyerBundleHash, resolved.scope.generatedAt, saved.challengeScope.generatedAt], [identityBundleHash(saved.buyerBundle), beganAt, beganAt]);
+    await p.call('agreementPlan', { signature: args.agreementIdentityAccept.presentationSignature });
+    const planned = protocolOf(b, p);
+    assert.deepEqual([providerCalls, planned.stage, planned.agreementContext.authority], [0, 'agreement-signing', b.host.native.sellerKey.claim]);
+  });
+
+  await t.test('a changed seller endpoint or a missing capability stops the context commands before anything is sent', async (t) => {
+    const b = await delegatedBuyerWorld(t), listed = b.host.native.listing.seller.publicEndpoint;
+    const unchanged = async (p, call, code, leg) => {
+      const row = rowBytes(b, p), sent = frontCounts(b), records = b.records(p.id).length;
+      const error = await refusal(call(), code, leg);
+      assert.deepEqual([rowBytes(b, p), frontCounts(b), b.records(p.id).length], [row, sent, records], `${leg}: nothing is recorded, saved or sent`);
+      return error;
+    };
+    const p = (await identified(b)).p;
+    b.setEndpoint(() => ({ endpoint: 'https://other-seller.invalid/dacs' }));
+    await unchanged(p, () => p.call('agreementContextAccept'), 'seller_agent_changed', 'an endpoint changed after identity');
+    assert.equal(protocolOf(b, p).contextAcceptance, undefined);
+    b.setEndpoint(() => ({ endpoint: listed }));
+
+    // The process stops after the request records admit the challenge command and before its ID is saved; the endpoint then changes.
+    const q = b.purchase({ agreementContext: AGREEMENT_CONTEXT_SOURCE }), earlier = await runSteps(b, q, 'agreementDelegation'), signed = STEP_ARGS.agreementIdentityAccept(b, earlier.out);
+    b.failWrites(({ event }) => event === 'protocol_seller_command_saved');
+    await assert.rejects(q.call('agreementIdentityAccept', signed), /TEST the process stops/);
+    b.failWrites(null);
+    b.restart();
+    b.setEndpoint(() => ({ endpoint: 'https://other-seller.invalid/dacs' }));
+    await unchanged(q, () => q.call('agreementIdentityAccept', signed), 'seller_agent_changed', 'a restart after the capability with a changed endpoint');
+    assert.deepEqual([typeof protocolOf(b, q).sessionCommandCapability.token, protocolOf(b, q).contextChallenge], ['string', undefined]);
+    b.setEndpoint(() => ({ endpoint: listed }));
+    // The admitted request was never sent: the step completes with one challenge under a new ID.
+    const challenges = commandsTo(b, CHALLENGE).length;
+    await q.call('agreementIdentityAccept', signed);
+    assert.deepEqual([commandsTo(b, CHALLENGE).length - challenges, typeof protocolOf(b, q).contextChallenge.answer], [1, 'object']);
+
+    const r = b.purchase({ agreementContext: AGREEMENT_CONTEXT_SOURCE }), bootstrapped = await runSteps(b, r, 'agreementDelegation'), { identity, challenge } = protocolOf(b, r);
+    b.seedProtocol(r.id, { buyerBundle: attachIdentityPresentation(identity, b.walletSign(bootstrapped.out.agreementDelegation.message)), contextChallenge: { answer: challenge } });
+    const error = await unchanged(r, () => r.call('agreementContextAccept'), 'invalid_state', 'a row with no capability');
+    assert.equal(error.message, 'this purchase has no saved seller capability; nothing was sent');
+  });
+
+  await t.test('the context step refuses when buyer access is closed', async (t) => {
+    const b = await delegatedBuyerWorld(t), { p } = await identified(b), row = rowBytes(b, p), sent = frontCounts(b);
+    b.setBuyerAccessClosed(true);
+    await refusal(p.call('agreementContextAccept'), 'buyer_access_closed', 'closed buyer access');
+    assert.deepEqual([rowBytes(b, p), frontCounts(b)], [row, sent]);
+  });
+
+  // On purchase `p`'s stored row, the unwrapped step refuses `code` under `close()` before any read, write, record or send, and leaves
+  // no suspension; under `open()` the same call with the same argument completes with one context send.
+  const directGuard = async (b, p, [close, open], code, leg) => {
+    const argument = b.stored(p.id), row = rowBytes(b, p), counts = effectCounts(b, p), contexts = commandsTo(b, CONTEXT).length;
+    close();
+    await refusal(b.internalProtocol.sessionContextAccept(argument), code, leg).finally(open);
+    assert.deepEqual([rowBytes(b, p), effectCounts(b, p), protocolOf(b, p).sellerSuspension], [row, counts, undefined], `${leg}: nothing was read, written, recorded or sent`);
+    await b.internalProtocol.sessionContextAccept(argument);
+    assert.deepEqual([commandsTo(b, CONTEXT).length, protocolOf(b, p).contextAcceptance.resolved.disposition], [contexts + 1, 'present'], `${leg}: the open control completes`);
+  };
+
+  await t.test('the context step\'s own buyer-access check refuses a buyer closed after the purchase started', async (t) => {
+    const b = await delegatedBuyerWorld(t), { p } = await identified(b);
+    await directGuard(b, p, [() => b.setBuyerAccessClosed(true), () => b.setBuyerAccessClosed(false)], 'buyer_access_closed', 'closed buyer access');
+  });
+
+  await t.test('the context step\'s own open check refuses a held admission and a stopped host before any read, write or send', async (t) => {
+    const b = await delegatedBuyerWorld(t);
+    await directGuard(b, (await identified(b)).p, [() => setPurchaseAdmission('held'), () => setPurchaseAdmission('testnet-tp1')], 'profile_not_admitted', 'a held admission');
+    await directGuard(b, (await identified(b)).p, [() => b.setStopped(true), () => b.setStopped(false)], 'writes_stopped', 'a stopped host');
+  });
+
+  await t.test('the context step refuses before its predecessors and accepts a DEM-delivery purchase', async (t) => {
+    const b = await delegatedBuyerWorld(t), early = b.purchase({ agreementContext: AGREEMENT_CONTEXT_SOURCE });
+    await runSteps(b, early, 'agreementDelegation');
+    const row = rowBytes(b, early), sent = frontCounts(b);
+    const before = await refusal(early.call('agreementContextAccept'), 'invalid_state', 'before the identity step');
+    assert.deepEqual([before.message, rowBytes(b, early), frontCounts(b)], ['accept the identity presentation first; nothing was sent', row, sent]);
+
+    const { p, args } = await identified(b, DEM_DELIVERY_CONTEXT_SOURCE), contexts = commandsTo(b, CONTEXT).length;
+    await p.call('agreementContextAccept');
+    const accepted = commandsTo(b, CONTEXT).slice(contexts), { resolved } = protocolOf(b, p).contextAcceptance;
+    assert.deepEqual([accepted.length, bodyOf(accepted[0]).body.payload], [1, {}]);
+    assert.equal(resolved.disposition, 'present', resolved.reason);
+    assert.deepEqual(resolved.input.buyer.identityBundle, protocolOf(b, p).buyerBundle);
+    await p.call('agreementPlan', { signature: args.agreementIdentityAccept.presentationSignature });
+    const { source, authority } = protocolOf(b, p).agreementContext;
+    assert.deepEqual([source, authority, commandsTo(b, CONTEXT).length, b.signerCalls()], [DEM_DELIVERY_CONTEXT_SOURCE, 'TEST-delegated-buyer-context', contexts + 1, 0]);
+
+    const plain = b.purchase();
+    await runSteps(b, plain);
+    const other = await refusal(plain.call('agreementContextAccept'), 'invalid_state', 'a purchase with no context profile');
+    assert.deepEqual([other.message, commandsTo(b, CONTEXT).length], ['this purchase has no seller context step; nothing was sent', contexts + 1]);
+  });
+
+  await t.test('a context challenge with another nonce is refused and holds the step', async (t) => {
+    const b = await delegatedBuyerWorld(t), p = b.purchase({ agreementContext: AGREEMENT_CONTEXT_SOURCE }), { out } = await runSteps(b, p, 'agreementDelegation');
+    const signed = STEP_ARGS.agreementIdentityAccept(b, out), saved = () => protocolOf(b, p);
+    const otherNonce = (answer) => ({ ...answer, sessionNonce: answer.sessionNonce.startsWith('a') ? 'b'.repeat(64) : 'a'.repeat(64) });
+    b.changeNext(CHALLENGE, resigned(b, otherNonce));
+    const message = 'the seller\'s context challenge differs from the saved challenge; no context was accepted';
+    for (const leg of ['the first answer', 'an immediate repeat', 'a repeat after a restart']) {
+      if (leg === 'a repeat after a restart') b.restart();
+      assert.equal((await refusal(p.call('agreementIdentityAccept', signed), 'seller_challenge_invalid', leg)).message, message);
+      assert.deepEqual([commandsTo(b, CHALLENGE).length, saved().contextChallenge.answer], [1, undefined], `${leg}: one send and no saved challenge`);
+    }
+    const [{ host }] = b.relayed(CHALLENGE), entry = entryOf(b, p, 'contextChallenge');
+    assert.equal(json(host.body).result.answer.sessionNonce, saved().challenge.sessionNonce, 'the host answered the saved nonce');
+    assert.deepEqual([entry.stage, entry.answer.result.answer], ['answered', otherNonce(json(host.body).result.answer)]);
+    const contexts = commandsTo(b, CONTEXT).length, records = b.records(p.id).length;
+    assert.equal((await refusal(p.call('agreementContextAccept'), 'invalid_state', 'the held context step')).message, 'accept the identity presentation first; nothing was sent');
+    assert.deepEqual([commandsTo(b, CONTEXT).length, b.records(p.id).length, saved().contextAcceptance], [contexts, records, undefined]);
+    const control = (await identified(b)).p;
+    assert.equal(protocolOf(b, control).contextChallenge.answer.sessionNonce, protocolOf(b, control).challenge.sessionNonce, 'an unchanged answer is saved');
+  });
+
+  await t.test('an expired context challenge is refused and holds the step', async (t) => {
+    const b = await delegatedBuyerWorld(t), held = async (shift) => {
+      const p = b.purchase({ agreementContext: AGREEMENT_CONTEXT_SOURCE }), { out } = await runSteps(b, p, 'agreementDelegation');
+      b.changeNext(CHALLENGE, resigned(b, (answer) => ({ ...answer, expiresAt: b.now() + shift })));
+      return { p, signed: STEP_ARGS.agreementIdentityAccept(b, out) };
+    };
+    const { p, signed } = await held(0), message = 'the seller challenge answer is not a 64-hex nonce with an expiry ahead; nothing was signed';
+    assert.equal((await refusal(p.call('agreementIdentityAccept', signed), 'seller_challenge_invalid', 'an expired answer')).message, message);
+    assert.deepEqual([protocolOf(b, p).contextChallenge.answer, entryOf(b, p, 'contextChallenge').stage], [undefined, 'answered']);
+    const sends = commandsTo(b, CHALLENGE).length;
+    b.restart();
+    assert.equal((await refusal(p.call('agreementIdentityAccept', signed), 'seller_challenge_invalid', 'a repeat after a restart')).message, message);
+    assert.equal(commandsTo(b, CHALLENGE).length, sends, 'the repeat replays the saved answer');
+    await refusal(p.call('agreementContextAccept'), 'invalid_state', 'the held context step');
+    assert.equal(commandsTo(b, CONTEXT).length, 0);
+    const boundary = await held(1);
+    await boundary.p.call('agreementIdentityAccept', boundary.signed);
+    assert.equal(protocolOf(b, boundary.p).contextChallenge.answer.expiresAt, b.now() + 1, 'an expiry one millisecond ahead is accepted');
+  });
+
+  await t.test('the context step refuses a purchase that has moved past the identity step', async (t) => {
+    const b = await delegatedBuyerWorld(t), { p, args } = await identified(b);
+    await p.call('agreementContextAccept');
+    const effects = () => [b.storeCalls().writes, b.sent(COMMANDS).length, b.records(p.id).length], accepted = effects();
+    assert.equal((await b.internalProtocol.sessionContextAccept(b.stored(p.id))).operation.id, p.id);
+    assert.deepEqual(effects(), accepted, 'the control repeat returns the saved step with nothing written or sent');
+    await p.call('agreementPlan', { signature: args.agreementIdentityAccept.presentationSignature });
+    assert.deepEqual([b.stored(p.id).status, protocolOf(b, p).stage], ['agreement_pending', 'agreement-signing']);
+    const row = rowBytes(b, p), planned = effects();
+    const error = await refusal(b.internalProtocol.sessionContextAccept(b.stored(p.id)), 'invalid_state', 'after planning');
+    assert.deepEqual([error.message, rowBytes(b, p), effects()], ['DACS purchase step is agreement-signing', row, planned]);
+  });
+
+  await t.test('the context step refuses a wrong token, held admission and a stopped host', async (t) => {
+    const b = await delegatedBuyerWorld(t), { p } = await identified(b), wrong = { operationId: p.id, token: `TEST-wrong-token-${'x'.repeat(24)}` };
+    const row = rowBytes(b, p), sent = frontCounts(b), records = b.records(p.id).length;
+    await assert.rejects(b.service.agreementContextAccept(wrong), 'a wrong token is refused');
+    b.setStopped(true);
+    await refusal(b.service.agreementContextAccept(wrong), 'writes_stopped', 'a stopped host and a wrong token').finally(() => b.setStopped(false));
+    const reads = b.storeCalls().reads;
+    setPurchaseAdmission('held');
+    await refusal(p.call('agreementContextAccept'), 'profile_not_admitted', 'a held admission').finally(() => setPurchaseAdmission('testnet-tp1'));
+    assert.deepEqual([rowBytes(b, p), b.storeCalls().reads], [row, reads], 'a wrong token or a held admission reads and changes nothing');
+    const kept = () => canonicalize(['contextChallenge', 'contextAcceptance', 'delegatedCommandHandoffs', 'buyerBundle', 'sessionCommandCapability', 'sessionDelegation'].map((name) => protocolOf(b, p)[name] ?? null));
+    const before = kept(), suspended = () => b.events(p.id).filter((event) => event.type === 'seller_suspended');
+    b.setStopped(true);
+    await refusal(p.call('agreementContextAccept'), 'writes_stopped', 'a stopped host');
+    const suspension = protocolOf(b, p).sellerSuspension;
+    assert.deepEqual([suspension.cause, suspension.path, suspended().length], ['writes_stopped', null, 1]);
+    await refusal(p.call('agreementContextAccept'), 'writes_stopped', 'a second stopped call').finally(() => b.setStopped(false));
+    assert.deepEqual([protocolOf(b, p).sellerSuspension.id, suspended().length, kept()], [suspension.id, 1, before], 'the suspension is the only change');
+    assert.deepEqual([frontCounts(b), b.records(p.id).length], [sent, records], 'nothing is recorded or sent');
+  });
+
+  await t.test('the context commands are sent once and replayed after a restart', async (t) => {
+    const b = await delegatedBuyerWorld(t), { p, args } = await identified(b);
+    await p.call('agreementContextAccept');
+    const results = async () => [canonicalize((await p.call('agreementIdentityAccept', args.agreementIdentityAccept)).operation.state.protocol.contextChallenge),
+      canonicalize((await p.call('agreementContextAccept')).operation.state.protocol.contextAcceptance)];
+    const first = await results();
+    b.restart();
+    assert.deepEqual(await results(), first, 'a repeat after a restart returns the saved results');
+    assert.deepEqual([commandsTo(b, CHALLENGE).length, commandsTo(b, CONTEXT).length], [1, 1], 'each command was sent once');
+    const header = b.relayed(CONTEXT)[0].answer.headers[DERIVED];
+    assert.ok(Buffer.byteLength(header) <= 8192, 'the derived request header is within its bound');
+    assert.equal(recordOf(b, p, 'contextAcceptance').answer.headers[DERIVED], header, 'the stored answer keeps the whole header');
+
+    const q = b.purchase({ agreementContext: AGREEMENT_CONTEXT_SOURCE }), earlier = await runSteps(b, q, 'agreementDelegation'), signed = STEP_ARGS.agreementIdentityAccept(b, earlier.out);
+    b.gate(CHALLENGE, 'lose-answer');
+    await assert.rejects(q.call('agreementIdentityAccept', signed), 'a challenge answer that never arrives is refused');
+    assert.equal(protocolOf(b, q).contextChallenge.answer, undefined);
+    b.restart();
+    await q.call('agreementIdentityAccept', signed);
+    const [lost, resent, more] = commandsTo(b, CHALLENGE, protocolOf(b, q).contextChallenge.requestId);
+    assert.ok(resent && !more && lost.body.equals(resent.body), 'the restart resends the saved challenge once');
+    assert.equal(protocolOf(b, q).contextChallenge.answer.sessionNonce, protocolOf(b, q).challenge.sessionNonce);
+  });
+
+  await t.test('a signed seller refusal of a context command is saved and replayed without a second send', async (t) => {
+    const b = await delegatedBuyerWorld(t);
+    for (const source of [AGREEMENT_CONTEXT_SOURCE, DEM_DELIVERY_CONTEXT_SOURCE]) {
+      const { p } = await identified(b, source), sends = () => commandsTo(b, CONTEXT, protocolOf(b, p).contextAcceptance.requestId).length;
+      b.changeNext(CONTEXT, resigned(b, CLOSED_JOB, 409));
+      for (const leg of [`${source}: the first send`, `${source}: an immediate repeat`, `${source}: a repeat after a restart`]) {
+        if (leg.endsWith('a restart')) b.restart();
+        const error = await refusal(p.call('agreementContextAccept'), CLOSED_JOB().error, leg);
+        assert.deepEqual([error.name, error.message, error.details], ['OperationError', CLOSED_JOB().message, { status: 409 }], `${leg}: the seller's signed refusal is thrown`);
+        const entry = entryOf(b, p, 'contextAcceptance');
+        assert.deepEqual([entry.stage, entry.refusal, entry.answer.result.answer, protocolOf(b, p).contextAcceptance.resolved, sends()], ['answered', { status: 409, ...CLOSED_JOB() }, CLOSED_JOB(), undefined, 1],
+          `${leg}: the refusal is saved on the entry and the command was sent once`);
+      }
+      assert.equal(typeof recordOf(b, p, 'contextAcceptance').answer, 'object', `${source}: the request records keep the refused answer`);
+    }
+  });
+
+  await t.test('the capability token appears in no view, event or refusal', async (t) => {
+    const b = await delegatedBuyerWorld(t), { p, args } = await identified(b), refusals = [];
+    const search = (q, leg) => {
+      const row = b.stored(q.id), token = row.state.protocol.sessionCommandCapability.token;
+      const shown = JSON.stringify([protocolView(row), diagnosticProtocolView(row), b.events(q.id), refusals.map((error) => [error.message, String(error.cause?.message ?? '')])]);
+      for (const form of [token, Buffer.from(token).toString('base64url')]) assert.ok(!shown.includes(form), `${leg}: no view, event or refusal names the token`);
+      for (const entry of Object.values(row.state.protocol.delegatedCommandHandoffs)) assert.equal(entry.capabilityRef, sha256Hex(token), `${leg}: the entry names the token by its hash`);
+    };
+    search(p, 'after the identity step');
+    await p.call('agreementContextAccept');
+    search(p, 'after the context step');
+    await p.call('agreementPlan', { signature: args.agreementIdentityAccept.presentationSignature });
+    search(p, 'after planning');
+    const early = b.purchase({ agreementContext: AGREEMENT_CONTEXT_SOURCE });
+    await runSteps(b, early, 'agreementDelegation');
+    refusals.push(await refusal(early.call('agreementContextAccept'), 'invalid_state', 'before the identity step'));
+    const { p: q } = await identified(b);
+    b.changeNext(CONTEXT, resigned(b, CLOSED_JOB, 409));
+    refusals.push(await refusal(q.call('agreementContextAccept'), CLOSED_JOB().error, 'a signed refusal'));
+    search(p, 'after the refusals');
+    search(q, 'the refused purchase');
+  });
+
+  await t.test('a slow context answer is accepted', async (t) => {
+    const b = await delegatedBuyerWorld(t), { p } = await identified(b);
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const held = b.holdNext(CONTEXT), call = p.call('agreementContextAccept');
+    call.catch(() => {});
+    await held.reached;
+    t.mock.timers.tick(20000);
+    held.release();
+    await call;
+    assert.equal(protocolOf(b, p).contextAcceptance.resolved.disposition, 'present');
+    assert.deepEqual([b.deadlines(CHALLENGE), b.deadlines(CONTEXT)], [[15000], [240000]]);
+  });
+
+  await t.test('a changed signed answer is refused before it is kept', async (t) => {
+    const b = await delegatedBuyerWorld(t), { p } = await identified(b);
+    b.changeNext(CONTEXT, derivedAs(flippedSignature));
+    await refusal(p.call('agreementContextAccept'), 'peer_signature_invalid', 'a flipped envelope signature');
+    const entry = entryOf(b, p, 'contextAcceptance');
+    assert.deepEqual([entry.stage, entry.answer, protocolOf(b, p).contextAcceptance.resolved, recordOf(b, p, 'contextAcceptance').answer], ['pending', undefined, undefined, undefined]);
+    await p.call('agreementContextAccept');
+    assert.deepEqual([commandsTo(b, CONTEXT, protocolOf(b, p).contextAcceptance.requestId).length, entryOf(b, p, 'contextAcceptance').stage], [2, 'answered'], 'the same request is sent again');
+  });
+});
+
+test('a delegated command survives a crash on either side of its answer save', async (t) => {
+  const answeredEvents = (b, p) => b.events(p.id).filter((event) => event.type === 'protocol_seller_command_answered' && event.data.route === CONTEXT);
+
+  await t.test('cut A: a verified answer lost before its save is fetched again', async (t) => {
+    const b = await delegatedBuyerWorld(t), { p } = await identified(b);
+    b.failWrites((change) => change.event === 'protocol_seller_command_answered' && change.data.route === CONTEXT);
+    await assert.rejects(p.call('agreementContextAccept'), /TEST the process stops/);
+    b.failWrites(null);
+    b.restart();
+    assert.deepEqual([entryOf(b, p, 'contextAcceptance').stage, recordOf(b, p, 'contextAcceptance').answer], ['pending', undefined], 'nothing is saved and no answer is stored');
+    await p.call('agreementContextAccept');
+    const [lost, resent] = commandsTo(b, CONTEXT, protocolOf(b, p).contextAcceptance.requestId);
+    assert.ok(resent && lost.body.equals(resent.body), 'the restart sends the same bytes again');
+    assert.deepEqual([answeredEvents(b, p).length, typeof recordOf(b, p, 'contextAcceptance').answer], [1, 'object'], 'one save and one stored answer');
+  });
+
+  await t.test('cut B: a saved answer is replayed without a send', async (t) => {
+    const b = await delegatedBuyerWorld(t), { p } = await identified(b);
+    // The request records' answer store fails, then the process stops before the context result is saved.
+    b.failWrites(({ state: { protocol }, event }) => event === 'protocol_seller_context_accepted'
+      || protocol.sellerRequests?.[`session:${protocol.contextAcceptance?.requestId}`]?.answer !== undefined);
+    await assert.rejects(p.call('agreementContextAccept'), /TEST the process stops/);
+    b.failWrites(null);
+    b.restart();
+    const { attempts } = recordOf(b, p, 'contextAcceptance');
+    assert.deepEqual([entryOf(b, p, 'contextAcceptance').stage, recordOf(b, p, 'contextAcceptance').answer], ['answered', undefined]);
+    await p.call('agreementContextAccept');
+    assert.deepEqual([commandsTo(b, CONTEXT).length, recordOf(b, p, 'contextAcceptance').attempts, answeredEvents(b, p).length], [1, attempts, 1], 'no send and no new attempt');
+    assert.equal(protocolOf(b, p).contextAcceptance.resolved.disposition, 'present');
+  });
+
+  await t.test('two callers with one context ID leave one entry and one answer', async (t) => {
+    const b = await delegatedBuyerWorld(t), { p } = await identified(b), held = b.holdNext(CONTEXT);
+    const first = p.call('agreementContextAccept');
+    await held.reached;
+    await p.call('agreementContextAccept');
+    held.release();
+    await first;
+    const entries = Object.values(protocolOf(b, p).delegatedCommandHandoffs).filter((entry) => entry.route === CONTEXT), [one, two] = commandsTo(b, CONTEXT);
+    assert.deepEqual([entries.length, entries[0].stage, answeredEvents(b, p).length], [1, 'answered', 1], 'one entry and one saved answer');
+    assert.ok(two && one.body.equals(two.body), 'both callers sent the same stored bytes');
+  });
+});
+
+test('a handoff row exactly at its 64 MiB total is stored and read back whole after a restart and one more code unit is refused', async (t) => {
+  const b = await delegatedBuyerWorld(t), TOTAL = 64 * 1024 * 1024, ANSWER_RESERVE = 524288, FILLER_BODY = 'A'.repeat(1024);
+  const shell = canonicalize({ request: null, result: { answer: '' } }).length;
+  // A purchase whose handoff entries, with the context command's reserve, total `TOTAL + over` code units once it is admitted.
+  const filled = async (over) => {
+    const { p } = await identified(b), saved = protocolOf(b, p), entries = saved.delegatedCommandHandoffs;
+    const counted = Object.values(entries).reduce((sum, entry) => sum + entry.bodyB64.length + canonicalize(entry.answer).length, 0);
+    // The context command is the challenge command with the other route in its scope and its body.
+    const contextText = canonicalize(saved.contextChallenge.body).length + 2 * (CONTEXT.length - CHALLENGE.length), reserve = Math.ceil((contextText * 4) / 3) + ANSWER_RESERVE;
+    const answer = 'B'.repeat(TOTAL - counted - reserve - FILLER_BODY.length - shell + over);
+    b.seedProtocol(p.id, { delegatedCommandHandoffs: { ...entries, 'TEST-filler': { route: CHALLENGE, stage: 'answered', bodyB64: FILLER_BODY, answer: { request: null, result: { answer } } } } });
+    return p;
+  };
+  const p = await filled(0);
+  await p.call('agreementContextAccept');
+  const { requestId } = protocolOf(b, p).contextAcceptance, written = canonicalize(protocolOf(b, p).delegatedCommandHandoffs);
+  assert.ok(b.events(p.id).some((event) => event.type === 'protocol_seller_command_saved' && event.data.requestId === requestId), 'the entry was saved pending');
+  assert.deepEqual([commandsTo(b, CONTEXT, requestId).length, entryOf(b, p, 'contextAcceptance').stage], [1, 'answered']);
+  b.restart();
+  assert.equal(canonicalize(protocolOf(b, p).delegatedCommandHandoffs), written, 'every entry reads back as written');
+  await p.call('agreementContextAccept');
+  assert.equal(commandsTo(b, CONTEXT, requestId).length, 1, 'a repeat sends nothing');
+
+  const q = await filled(1), row = rowBytes(b, q), records = b.records(q.id).length, sent = b.sent(COMMANDS).length;
+  await refusal(q.call('agreementContextAccept'), 'seller_request_limit', 'one code unit over the total');
+  assert.deepEqual([rowBytes(b, q), b.records(q.id).length, b.sent(COMMANDS).length], [row, records, sent], 'nothing is recorded, saved or sent');
+});
+
+// ---- The Agreement exchange of a delegated purchase ----
+/** A purchase taken through its context and plan; returns it, the planned Agreement hash and the Agreement signature `agreementSubmit` takes. */
+async function planned(b) {
+  const { p, args } = await identified(b);
+  await p.call('agreementContextAccept');
+  const { request } = await p.call('agreementPlan', { signature: args.agreementIdentityAccept.presentationSignature });
+  return { p, h: request.agreementHash, signature: { agreementSignature: b.walletSign(request.agreementMessage) } };
+}
+/** The `[route, requestId]` of each seller command the front received, from the `from`th on. */
+const commandLog = (b, from = 0) => b.sent(COMMANDS).slice(from).map(bodyOf).map((body) => [body.body.route, body.requestId]);
+const routeIds = (b, route, from = 0) => commandLog(b, from).filter(([sent]) => sent === route).map(([, requestId]) => requestId);
+const handoffsOn = (b, p, route) => Object.entries(protocolOf(b, p).delegatedCommandHandoffs).filter(([, entry]) => entry.route === route);
+const savedBody = (entry) => JSON.parse(Buffer.from(entry.bodyB64, 'base64url').toString('utf8'));
+const agreementAttempt = (b, p) => protocolOf(b, p).attempts.filter((attempt) => attempt.step === 'agreement').at(-1);
+/** The seller's command answer and delegated request signatures so far. */
+const sellerSignatures = (b) => [b.host.counts.responseSignatures, b.host.counts.delegatedSignatures];
+const grownBy = (now, before) => now.map((count, at) => count - before[at]);
+/** The request IDs of the purchase's request records that carry a command on `route`. */
+const recordIds = (b, p, route) => b.records(p.id).filter(([, record]) => savedBody(record).body?.route === route).map(([key]) => key.slice('session:'.length));
+/** Arms the seller's next Base proposal run to answer `answer()` in place of running; returns how many times it ran. */
+function replaceNextProposal(b, answer) {
+  const replaced = { runs: 0 };
+  b.host.interceptNextBaseCall('receiveProposal', () => { replaced.runs++; return answer(); });
+  return replaced;
+}
+
+test('the buyer proposes the planned Agreement to a delegated seller', async (t) => {
+  await t.test('a delegated proposal is sent once after a buyer crash before or after its entry is saved', async (t) => {
+    const b = await delegatedBuyerWorld(t), { counts } = b.host;
+    // The process stops after the request records admit the proposal and before its entry is saved.
+    const first = await planned(b), from = b.sent(COMMANDS).length;
+    b.failWrites(({ event, data }) => event === 'protocol_seller_command_saved' && data.route === PROPOSALS);
+    await first.p.call('agreementSubmit', first.signature);
+    b.failWrites(null);
+    const [orphan] = recordIds(b, first.p, PROPOSALS);
+    assert.deepEqual([routeIds(b, PROPOSALS, from), handoffsOn(b, first.p, PROPOSALS).length, typeof orphan], [[], 0, 'string'], 'the admitted proposal was neither saved nor sent');
+    b.restart();
+    await first.p.call('agreementSubmit');
+    const [sent, more] = routeIds(b, PROPOSALS, from);
+    assert.ok(sent && !more && sent !== orphan, 'the restart sends one proposal under a new request ID');
+    assert.deepEqual([protocolOf(b, first.p).stage, counts.baseCalls.receiveProposal], ['agreement-anchored', 1]);
+
+    // The process stops after the proposal's entry is saved pending and before its first byte is sent.
+    const second = await planned(b), signatures = b.signatures(), at = b.sent(COMMANDS).length, reconcile = b.holdNext(STATE);
+    const run = second.p.call('agreementSubmit', second.signature);
+    await reconcile.reached;
+    b.beforeConnect(() => { throw new Error('TEST the process stops before the proposal is sent'); });
+    reconcile.release();
+    await run;
+    const [[saved, entry]] = handoffsOn(b, second.p, PROPOSALS);
+    assert.deepEqual([routeIds(b, PROPOSALS, at), entry.stage], [[], 'pending'], 'the saved proposal was not sent');
+    b.restart();
+    await second.p.call('agreementSubmit');
+    assert.deepEqual(routeIds(b, PROPOSALS, at), [saved], 'the restart sends the saved request ID once');
+    assert.equal(commandsTo(b, PROPOSALS, saved)[0].body.toString('base64url'), entry.bodyB64, 'with the saved bytes');
+    assert.deepEqual([protocolOf(b, second.p).stage, counts.baseCalls.receiveProposal, b.signatures() - signatures], ['agreement-anchored', 2, 0], 'one seller proposal run and no new wallet signature');
+  });
+
+  await t.test('a delegated proposal whose answer was lost is recovered under a new request ID that carries the Agreement hash', async (t) => {
+    const b = await delegatedBuyerWorld(t), { p, h, signature } = await planned(b), { counts } = b.host;
+    const c0 = { log: b.sent(COMMANDS).length, runs: counts.baseCalls.receiveProposal, signatures: sellerSignatures(b) };
+    // The seller's hold is armed only once the proposal reaches the front, after the state read before it was answered.
+    const front = b.holdNext(PROPOSALS), run = p.call('agreementSubmit', signature);
+    await front.reached;
+    const lost = b.host.holdAfterCompletion();
+    front.release();
+    await lost.reached;
+    const [[x, held]] = handoffsOn(b, p, PROPOSALS), log = commandLog(b, c0.log);
+    assert.deepEqual(log.map(([route]) => route), [STATE, PROPOSALS], 'one state read, then the held proposal');
+    assert.deepEqual([log[1][1], held.stage], [x, 'pending']);
+    assert.deepEqual([counts.baseCalls.receiveProposal - c0.runs, ...grownBy(sellerSignatures(b), c0.signatures)], [1, 2, 2], 'the proposal ran and its answer was signed before the hold');
+    lost.release(new Error('TEST the proposal answer was lost'));
+    await run;
+    assert.deepEqual([b.stored(p.id).status, agreementAttempt(b, p).outcome, handoffsOn(b, p, PROPOSALS).length, protocolOf(b, p).agreementBinding], ['agreement_pending', 'indeterminate', 1, undefined]);
+    assert.equal(protocolOf(b, p).delegatedCommandHandoffs[x].stage, 'pending');
+
+    await b.host.restart();
+    b.restart();
+    const c1 = { log: b.sent(COMMANDS).length, signatures: sellerSignatures(b) };
+    await p.call('agreementSubmit');
+    const [resent, y, more] = routeIds(b, PROPOSALS, c1.log), states = routeIds(b, STATE, c1.log).length, after = protocolOf(b, p);
+    assert.deepEqual([resent, typeof y, more], [x, 'string', undefined], 'the old ID is sent once more, then one new ID');
+    assert.deepEqual([bodyOf(commandsTo(b, PROPOSALS, x).at(-1)).scope.agreementHash, bodyOf(commandsTo(b, PROPOSALS, y)[0]).scope.agreementHash], [null, h]);
+    assert.deepEqual(savedBody(after.delegatedCommandHandoffs[y]).body.payload, savedBody(after.delegatedCommandHandoffs[x]).body.payload, 'the new ID carries the same proposal');
+    assert.deepEqual(grownBy(sellerSignatures(b), c1.signatures), [states + 1, states + 1], 'the refused resend signs nothing');
+    assert.deepEqual([after.agreementBinding.agreementHash, after.delegatedCommandHandoffs[y].request.agreementHash, after.delegatedCommandHandoffs[x].stage, after.stage],
+      [h, h, 'pending', 'agreement-anchored']);
+    const [, ...bound] = commandLog(b, c1.log).filter(([route]) => route === STATE);
+    assert.ok(bound.length > 0 && bound.every(([, requestId]) => after.delegatedCommandHandoffs[requestId].request.agreementHash === h), 'the state reads after the binding carry the Agreement hash');
+    assert.deepEqual([counts.baseCalls.commit, counts.baseCalls.submitPayment, counts.buyerTransfers], [0, 0, 0], 'nothing is committed or paid');
+
+    await b.host.restart();
+    b.restart();
+    await p.call('agreementSubmit');
+    assert.deepEqual(routeIds(b, PROPOSALS, c1.log), [x, y], 'the old entry is never sent again once the new one exists');
+  });
+
+  await t.test('an answered delegated proposal is replayed under its original ID after a crash before the purchase stage advances', async (t) => {
+    const b = await delegatedBuyerWorld(t), { p, signature } = await planned(b), from = b.sent(COMMANDS).length, replaced = replaceNextProposal(b, () => WAITING);
+    // The answer is saved; the process stops at the purchase's own note of the attempt.
+    b.failWrites(({ event }) => event === 'protocol_agreement');
+    await assert.rejects(p.call('agreementSubmit', signature), /TEST the process stops/);
+    b.failWrites(null);
+    const [[x, entry]] = handoffsOn(b, p, PROPOSALS), cut = b.sent(COMMANDS).length;
+    assert.deepEqual([routeIds(b, PROPOSALS, from), entry.stage, entry.request.agreementHash], [[x], 'answered', null]);
+    b.restart();
+    await p.call('agreementSubmit');
+    assert.deepEqual(commandLog(b, cut).map(([route]) => route), [STATE], 'only the state read is sent after the restart');
+    assert.deepEqual([handoffsOn(b, p, PROPOSALS).map(([requestId]) => requestId), replaced.runs, b.host.counts.baseCalls.receiveProposal], [[x], 1, 1], 'no seller effect');
+    assert.deepEqual([agreementAttempt(b, p).outcome, agreementAttempt(b, p).reason, protocolOf(b, p).agreementBinding], ['indeterminate', `proposal-publication: ${WAITING.reason}`, undefined],
+      'the saved answer was replayed');
+  });
+
+  await t.test('a saved proposal answer yields the Agreement binding after a crash before the binding is saved', async (t) => {
+    const b = await delegatedBuyerWorld(t), { p, h, signature } = await planned(b), from = b.sent(COMMANDS).length;
+    b.failWrites(({ event }) => event === 'protocol_seller_agreement_bound');
+    await p.call('agreementSubmit', signature);
+    b.failWrites(null);
+    const [[x, entry]] = handoffsOn(b, p, PROPOSALS);
+    assert.deepEqual([entry.stage, entry.request.agreementHash, protocolOf(b, p).agreementBinding], ['answered', h, undefined], 'the bound answer is saved without its binding');
+    b.restart();
+    const restarted = b.sent(COMMANDS).length;
+    await p.call('agreementSubmit');
+    assert.deepEqual(protocolOf(b, p).agreementBinding, { agreementHash: h, generation: entry.request.generation });
+    assert.deepEqual(routeIds(b, PROPOSALS, from), [x], 'no proposal is sent again');
+    const reads = commandsTo(b, STATE).slice(-routeIds(b, STATE, restarted).length).map(bodyOf);
+    assert.ok(reads.length > 0 && reads.every((body) => body.scope.agreementHash === h), 'every state read after the restart carries the Agreement hash');
+    assert.equal(protocolOf(b, p).stage, 'agreement-anchored');
+  });
+
+  await t.test('a proposal answer that bound nothing is returned and saves no Agreement binding', async (t) => {
+    const b = await delegatedBuyerWorld(t), { p, h, signature } = await planned(b), from = b.sent(COMMANDS).length, replaced = replaceNextProposal(b, () => WAITING);
+    await p.call('agreementSubmit', signature);
+    const [[x, entry]] = handoffsOn(b, p, PROPOSALS), answer = json(b.relayed(PROPOSALS)[0].host.body);
+    assert.deepEqual([replaced.runs, entry.stage, entry.request.agreementHash, entry.answer.result.answer, protocolOf(b, p).agreementBinding], [1, 'answered', null, WAITING, undefined]);
+    assert.equal(decode(b.relayed(PROPOSALS)[0].host.headers[DERIVED]).envelope.payload.agreementHash, h, 'the seller signed the planned Agreement hash');
+    assert.deepEqual([answer.request.agreementHash, routeIds(b, PROPOSALS, from)], [null, [x]]);
+    const next = b.sent(COMMANDS).length;
+    await p.call('agreementSubmit');
+    const [read] = routeIds(b, STATE, next);
+    assert.deepEqual([bodyOf(commandsTo(b, STATE, read)[0]).scope.agreementHash, protocolOf(b, p).delegatedCommandHandoffs[read].stage], [null, 'answered'], 'the next state read carries no Agreement hash and is answered');
+    b.restart();
+    await p.call('agreementSubmit');
+    assert.deepEqual([routeIds(b, PROPOSALS, from), protocolOf(b, p).agreementBinding], [[x], undefined], 'a restart sends no proposal and saves no binding');
+  });
+
+  await t.test('a repeated proposal with an equal payload returns the saved answer under the same ID without a send', async (t) => {
+    const b = await delegatedBuyerWorld(t), { p, signature } = await planned(b), from = b.sent(COMMANDS).length, replaced = replaceNextProposal(b, () => WAITING);
+    await p.call('agreementSubmit', signature);
+    const [[x, entry]] = handoffsOn(b, p, PROPOSALS);
+    for (const repeat of ['the first repeat', 'the second repeat']) {
+      const before = b.sent(COMMANDS).length;
+      await p.call('agreementSubmit');
+      assert.deepEqual(commandLog(b, before).map(([route]) => route), [STATE], `${repeat}: only a state read is sent`);
+      assert.equal(agreementAttempt(b, p).reason, `proposal-publication: ${WAITING.reason}`, `${repeat}: the saved answer was replayed`);
+    }
+    assert.deepEqual([routeIds(b, PROPOSALS, from), canonicalize(handoffsOn(b, p, PROPOSALS)), replaced.runs, b.host.counts.baseCalls.receiveProposal], [[x], canonicalize([[x, entry]]), 1, 1]);
+  });
+
+  await t.test('a send the recorder refuses leaves every handoff entry equal to a recorder record', async (t) => {
+    const b = await delegatedBuyerWorld(t), { p, signature } = await planned(b), reconcile = b.holdNext(STATE);
+    const matched = () => Object.entries(protocolOf(b, p).delegatedCommandHandoffs).every(([requestId, entry]) => b.records(p.id).some(([key, record]) => key === `session:${requestId}` && record.bodyB64 === entry.bodyB64));
+    const run = p.call('agreementSubmit', signature);
+    await reconcile.reached;
+    b.setStopped(true);
+    reconcile.release();
+    await run;
+    b.setStopped(false);
+    const saved = Object.keys(protocolOf(b, p).delegatedCommandHandoffs);
+    assert.deepEqual([agreementAttempt(b, p).outcome, routeIds(b, PROPOSALS)], ['indeterminate', []], 'the stopped host refused the exchange and no proposal was sent');
+    assert.ok(matched(), 'each entry has the request record of its exact command');
+    await p.call('agreementSubmit');
+    assert.ok(matched() && saved.every((requestId) => Object.hasOwn(protocolOf(b, p).delegatedCommandHandoffs, requestId)), 'a later exchange removes no entry');
+  });
+
+  await t.test('two Agreement state reads get distinct request IDs', async (t) => {
+    const b = await delegatedBuyerWorld(t), { p, signature } = await planned(b), from = b.sent(COMMANDS).length;
+    replaceNextProposal(b, () => WAITING);
+    await p.call('agreementSubmit', signature);
+    await p.call('agreementSubmit');
+    const reads = routeIds(b, STATE, from), saved = protocolOf(b, p).delegatedCommandHandoffs;
+    assert.deepEqual([reads.length, new Set(reads).size], [2, 2], 'each read before the binding takes its own request ID');
+    assert.ok(reads.every((requestId) => saved[requestId].stage === 'answered' && saved[requestId].answer.result.answer.proposal === null), 'and is answered');
+  });
+
+  await t.test('the anchored Agreement carries the identity bundle the buyer presented, byte for byte', async (t) => {
+    const b = await delegatedBuyerWorld(t), { p, signature } = await planned(b);
+    await p.call('agreementSubmit', signature);
+    const saved = protocolOf(b, p), [[, proposal]] = handoffsOn(b, p, PROPOSALS), presented = b.sent(IDENTITY).map(bodyOf);
+    const agrees = (bundle, agreement) => {
+      const reference = canonicalize(bundle), hash = identityBundleHash(bundle);
+      return presented.length === 1 && canonicalize(presented[0].buyerIdentityBundle) === reference && saved.contextAcceptance.resolved.scope.buyerBundleHash === hash
+        && canonicalize(savedBody(proposal).body.payload.buyerIdentityBundle) === reference && agreement.parties.find((party) => party.role === 'buyer').bundleHash === hash;
+    };
+    assert.equal(saved.stage, 'agreement-anchored');
+    assert.ok(agrees(saved.buyerBundle, saved.agreement.artifact), 'the saved, presented, proposed and anchored bundles agree');
+    const otherAgreement = { ...saved.agreement.artifact, parties: saved.agreement.artifact.parties.map((party) => (party.role === 'buyer' ? { ...party, bundleHash: OTHER_HASH } : party)) };
+    assert.ok(!agrees(saved.buyerBundle, otherAgreement), 'another buyer bundle hash in the Agreement differs');
+    assert.ok(!agrees({ ...saved.buyerBundle, presentedAt: saved.buyerBundle.presentedAt + 1 }, saved.agreement.artifact), 'another presentation differs');
+  });
+});
+
+test('a signed seller refusal of a delegated proposal is saved and replayed without a new send', async (t) => {
+  const b = await delegatedBuyerWorld(t), { p, signature } = await planned(b), from = b.sent(COMMANDS).length;
+  const replaced = replaceNextProposal(b, () => { throw new Error('TEST the proposal run failed'); });
+  let previous = null;
+  // `proposals` is how many proposal sends `run` makes; each is signed, as each state read is.
+  const checkpoint = async (leg, run, proposals = 0) => {
+    const before = { log: b.sent(COMMANDS).length, signatures: sellerSignatures(b) };
+    await run();
+    const [[x, entry]] = handoffsOn(b, p, PROPOSALS), { refusal } = entry;
+    assert.deepEqual([handoffsOn(b, p, PROPOSALS).length, entry.stage, refusal.status, refusal.error, typeof refusal.message], [1, 'answered', 503, 'operation_uncertain', 'string'], `${leg}: the refusal is saved`);
+    assert.deepEqual([entry.answer.result.answer, protocolOf(b, p).agreementBinding], [{ error: refusal.error, message: refusal.message }, undefined], `${leg}: as the seller's answer, with no binding`);
+    assert.deepEqual([agreementAttempt(b, p).outcome, agreementAttempt(b, p).reason, b.stored(p.id).status], ['indeterminate', `proposal-publication: ${refusal.message}`, 'agreement_pending'], `${leg}: the noted outcome`);
+    assert.deepEqual(routeIds(b, PROPOSALS, from), [x], `${leg}: one proposal send`);
+    const signedSends = routeIds(b, STATE, before.log).length + proposals;
+    assert.deepEqual([commandLog(b, before.log).length, grownBy(sellerSignatures(b), before.signatures)], [signedSends, [signedSends, signedSends]], `${leg}: the sends, each signed`);
+    assert.deepEqual([replaced.runs, b.host.counts.baseCalls.receiveProposal], [1, 1], `${leg}: one seller proposal run`);
+    if (previous !== null) assert.equal(canonicalize(entry), previous, `${leg}: the saved entry is unchanged`);
+    previous = canonicalize(entry);
+  };
+  await checkpoint('the first send', () => p.call('agreementSubmit', signature), 1);
+  await checkpoint('an immediate repeat', () => p.call('agreementSubmit'));
+  await checkpoint('a repeat after a restart', async () => { b.restart(); await p.call('agreementSubmit'); });
+});
