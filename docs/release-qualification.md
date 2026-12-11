@@ -13,6 +13,29 @@ the qualification scripts write.
 - Every file is written to a temporary name, synchronized to disk, and then linked to its final name. A
   final name is never replaced, and a crash leaves either the whole file or nothing under that name.
 
+## Suite definitions
+
+A test run counts only against a reviewed suite definition: one JSON object of at most 1 MiB with no duplicate
+keys and exactly these members. `kind` is `r1`, `r2`, `plugin-regression:http-mcp` or `plugin-regression:stdio`.
+`runner` is `node-test` or `tsx-test`. `files` lists the test files, as relative paths with `/`. `required` lists
+the checks that must pass, each `{"file", "test"}`, where `file` is one of `files` and `test` is the test's full
+path: its suite names and its own name, outermost first, joined by ` > `. A suite that builds adds `build`, one
+`package.json` script name, together with `buildOutput`, the relative folders it writes. No other member is
+accepted, so a suite cannot list known failures, expected skips, name patterns or an authority.
+A suite lists at most 10,000 files, required checks and build folders together.
+
+## Test reports
+
+Run the suite with `node --test --test-reporter=<repository>/scripts/qualification-test-reporter.mjs
+--test-reporter-destination=<report file>` from the folder its paths are relative to. The report is JSON lines, at
+most 32 MiB. It has one `{"file", "test", "outcome"}` line per test, where the outcome is `passed`, `failed`,
+`skipped`, `todo` or `cancelled`. It has one `{"file", "exitCode", "signal"}` line per file. It ends with one
+`{"schema": "dacs-qualification-test-report/v1", "summary": {...}}` line holding the counts. A run passes only
+when its exit code is 0 and the report is complete, with that summary last. No test may have failed or been
+cancelled. Every listed file must have exactly one line with exit code 0 and no signal, and no other file may
+appear. Every required check must appear exactly once as `passed`. A skipped or todo required check fails the run;
+other tests may be skipped. An exit code of 0 alone never passes a run.
+
 ## Before you run a command
 
 Run `npm run build` first: the scripts read the core package's built output. Run every command from the
