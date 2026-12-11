@@ -129,10 +129,14 @@ let jobSequence = 0;
  * `TEST` error and no change, a second, different value for the job; `takeAgreement` also refuses contributions the finalize refuses
  * or an Agreement whose hash is not the plan's. `inputOf(jobId)` resolves with a copy of the job's vetted Agreement input, and
  * `agreementOf(jobId)` is a copy of the Agreement kept for the job, or undefined.
+ *
+ * With `sourceBinding` (`{ network, chainIdentity, transportBinding }`, without `walletSession`) the seller's artifact anchor and its
+ * payment-evidence CREATEs name that network and chain and bind that source, so a buyer whose source has those pins can verify them;
+ * without it the anchor keeps its local-only pins and the evidence CREATEs carry no binding.
  */
 export async function nativePaymentWorld(t, worldOptions = {}) {
   const { directories = null, retained = null, onEvent = () => {}, contextSessionState = null, walletSession = null, startAt = T0, ticking = false,
-    startHost = startSellerHost, listingNotAfterMs, vettedContext = null } = worldOptions;
+    startHost = startSellerHost, listingNotAfterMs, vettedContext = null, sourceBinding = null } = worldOptions;
   const publishSignedCreates = Object.hasOwn(worldOptions, 'publishSignedCreates') ? worldOptions.publishSignedCreates : true;
   let afterPaymentObservation = worldOptions.afterPaymentObservation ?? null;
   const sellerKey = walletSession === null ? walletOf(17) : keyOf(walletSession.signer);
@@ -256,7 +260,8 @@ export async function nativePaymentWorld(t, worldOptions = {}) {
   // Over the production port the port's own anchor does all of this, and none of it is built.
   let anchors, anchorJournals = [], artifactAnchor = null;
   if (walletSession === null) {
-    anchors = await anchorFixture({ writer: { claim: sellerKey.claim, sign: sellerKey.sign }, now: clock,
+    const pinned = sourceBinding === null ? {} : { pins: { network: sourceBinding.network, chainIdentity: sourceBinding.chainIdentity }, transportBinding: sourceBinding.transportBinding };
+    anchors = await anchorFixture({ writer: { claim: sellerKey.claim, sign: sellerKey.sign }, now: clock, ...pinned,
       artifactKinds: ['FinalityCommitmentRecord', 'CompositeVerificationRecord', 'Deliverable', 'SettlementEvidence'],
       signRpc: async () => { counts.rpcSignatures++; return 'TEST rpc authentication'; } });
     // The one resend of an accepted CREATE the node does not show yet: the stored bytes go to the node again, which keeps them once per nonce.
@@ -304,7 +309,7 @@ export async function nativePaymentWorld(t, worldOptions = {}) {
       // A wallet that fails before it signs: nothing is signed and nothing is sent.
       if (faults.walletSignature > 0) { faults.walletSignature--; throw new Error('TEST wallet failed before signing'); }
       counts.walletSignatures++;
-      const signed = node.create(sellerKey, { logicalAddress, artifact, artifactKind }), signedTransaction = JSON.stringify(signed);
+      const signed = node.create(sellerKey, { logicalAddress, artifact, artifactKind }, sourceBinding), signedTransaction = JSON.stringify(signed);
       onEvent('walletSigned', { bytesHash: core.sha256Hex(signedTransaction) });
       await holdHere('walletSignature');
       return { signedTransaction, txHash: signed.hash, nonce: signed.content.nonce };
