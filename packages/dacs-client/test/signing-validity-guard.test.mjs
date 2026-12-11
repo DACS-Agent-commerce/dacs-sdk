@@ -12,6 +12,7 @@ import { PATHS, bodyFor, nonce, storedWorld } from './helpers/stored-request-fix
 import { request, startWorld, world, JOB, T0 } from './helpers/wire-client-fixture.mjs';
 import { answerDiscovery } from './helpers/discovery-connector-loader.mjs';
 import { keylessWorld, sessionDelegationRev } from './helpers/keyless-boundary-world.mjs';
+import { createSourceDemoSellerTransport } from '../src/dacs/source-demo-seller-transport.mjs';
 
 const { obtainEndpointProof } = await import('../src/dacs/endpoint-proof.mjs');
 const { createListingEligibilityReader } = await import('../src/dacs/listing-eligibility-reader.mjs');
@@ -214,6 +215,24 @@ const routeFlow = (t, drive, configOverrides) => sellerFlow(t, 'route', (s, stat
   state.exchange = async ({ seller }) => { await drive(seller, s, state); return { disposition: 'indeterminate', stage: 'proposal', reason: 'TEST-routes' }; };
 }, configOverrides);
 const routeCounts = (s) => ({ reads: s.p.discovery.reads.length, listingReads: s.p.factory.listingVerifier.queries.length, keyCalls: s.w.state.signs.length, posts: s.fetches.length });
+
+test('precommit seller routes never resolve the committed endpoint proof', async (t) => {
+  let committedReads = 0;
+  const paths = [];
+  await routeFlow(t, async (seller) => {
+    for (const path of NEW_PURCHASE_ROUTES) {
+      await seller.request(path, bodyFor(path));
+      paths.push(path);
+    }
+  }, (s) => ({ sellerTransport: createSourceDemoSellerTransport({
+    ...s.p.transport,
+    authority: s.p.transport.declaration.authority,
+    binding: s.w.binding,
+    endpointProofFor: (operation) => { committedReads++; return s.p.transport.endpointProofFor(operation); }
+  }) }));
+  assert.deepEqual(paths, NEW_PURCHASE_ROUTES);
+  assert.equal(committedReads, 0);
+});
 
 test('precommit context challenge, context, proposal, commitment, commitment signature and state each sign through production selection with the discovery session\'s proof, at least one fresh Listing eligibility read and one guarded key call per successful request; an incompatible fixture proof or reverting selection on any one route fails. Expiry at each held final pre-sign await leaves zero key calls and POSTs on that refused pass; exactly one refetch of a ready true proof makes the fresh pass sign and POST once per route. Removing the guard permits a key call on the refused pass; removing the retry or permitting a second refetch fails the counted outcomes.', async (t) => {
   const outcomes = [];
