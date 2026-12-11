@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { ARTIFACT_SEPARATORS, ed25519Sign, paymentEvidenceAddress, privateKeyFromSeed, publicKeyFromSeed, rawPublicKey, signComponentArtifact } from '@kynesyslabs/dacs';
 import { checkNativePaymentEvidence, createNativePaymentEvidenceConsumer } from '../src/dacs/native-payment-evidence-consumer.mjs';
+import { designateCaller } from './helpers/native-payment-caller.mjs';
 import { FIRST_OBSERVATION_MS, offeredCommitmentNode, PINS, signedCreate, writerFromSeed } from './helpers/offered-commitment-node.mjs';
 
 const SCOPE_MISMATCH = { decision: 'fail', reasons: ['native-payment-evidence-scope-mismatch'] };
@@ -104,6 +105,27 @@ test('`readEvidence` keeps the retained payment projection and payment state on 
       assert.equal(result.cause.cause, injected, 'the source read error, whose cause is the injected error');
       assert.equal(result.projectionAttribution, attribution);
     } finally { node.fail('getTxByHash', undefined); }
+  });
+  // The same failures through the payment caller: a paid purchase keeps its
+  // stored payment state and is never offered another payment.
+  for (const [label, change, projection = created] of cases) await t.test(`the payment caller keeps the paid purchase on ${label}`, async (t) => {
+    const world = designateCaller(t, { node, consumer, agreement, sellerWriter, paymentProjection: projection, tx: TX, observedAt: FIRST_OBSERVATION_MS });
+    const block = structuredClone(node.facts.block);
+    change();
+    try {
+      await world.service.recheck(world.operation, { verifiedAt: 'TEST', reportedTxHash: TX.txHash, observation: { observation: { blockNumber: TX.blockNumber } } });
+      const stored = world.ops.get(world.operation.accountId, world.operation.id), before = world.operation.state.protocol;
+      const reads = world.ops.history(world.operation.id).filter((event) => event.type === 'protocol_chain-readback');
+      assert.equal(reads.length, 1, 'the caller reached the payment evidence read once');
+      assert.equal(reads[0].data.outcome, 'indeterminate', 'the failure is indeterminate, not a seller contradiction');
+      assert.equal(stored.status, 'settled_verified', 'the paid purchase keeps its status');
+      assert.equal(stored.state.protocol.stage, 'delivered', 'the verified delivery stage is kept');
+      assert.deepEqual(stored.state.protocol.delivery, before.delivery, 'the verified delivery is kept');
+      assert.deepEqual(stored.state.protocol.paymentEvidence, before.paymentEvidence, 'the verified payment state is kept');
+      assert.deepEqual(stored.state.protocol.chainReadback, before.chainReadback, 'the retained payment projection is kept');
+      assert.equal(world.asked.sessionSigner + world.asked.sessionPolicy + world.asked.endpointProof, 0, 'the seller is not asked again');
+      assert.equal(paymentOffers, 0, 'the wallet is never asked to anchor another payment');
+    } finally { node.facts.tx = restoredTx(); node.facts.block = block; node.fail('getBlockByNumber', undefined); }
   });
   assert.equal(paymentOffers, 0, 'no payment is offered again');
 });
