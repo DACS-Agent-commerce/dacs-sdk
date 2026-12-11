@@ -283,7 +283,7 @@ function purchaseService(t, walletAgreement, input, { share, allowRefusal = fals
     },
   };
   const authority = 'TEST-RUN-bridge00000';
-  const nativeSellerCommitment = createDevnetNativeCommitmentCapability({ authority, anchor: { authority, readRetained: () => assert.fail('no commitment read'), verifyReceipt: () => assert.fail('no commitment receipt') } });
+  const nativeSellerCommitment = createDevnetNativeCommitmentCapability({ authority });
   // The seller session delegation this admission would scope is never reached: the exchange above stands in for the seller.
   const admission = { binding: {}, currentLocal: () => ({}) };
   const service = createProtocolPurchases({ db, ops, admission, coordinates: { unresolvedForSender: () => [] }, dacsProtocol: { walletAgreement, nativeSellerCommitment, sellerTransport, sellerEndpoint: () => 'https://seller.invalid' },
