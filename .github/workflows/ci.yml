@@ -835,6 +835,49 @@ jobs:
           packages/dacs-client/test/sqlite-iterator-own-methods.test.mjs
           packages/dacs-client/test/sqlite-iterator-own-next-refusal.test.mjs
 
+  # The packed seller root, the seller wallet's Node floor and the release import check on Node 20.19.0, the oldest Node
+  # the release range admits. The runner stays on Node 22.22.2; the test starts every child with the Node 20 binary that
+  # DACS_NODE20_BIN names. seller:test never lists this file. This is its own check, outside build-test-result.
+  seller-node20-import:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    name: seller-node20-import
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "20.19.0"
+
+      - name: Record the Node 20 binary
+        run: echo "DACS_NODE20_BIN=$(command -v node)" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22.22.2"
+
+      - name: Install dependencies
+        run: npm ci --no-audit
+
+      - name: Sync DACS-Standard conformance vectors
+        run: npm run conformance:sync
+
+      - name: Build
+        run: npm run build
+
+      - name: Build Node host kit
+        run: npm run host:build
+
+      - name: Prepare locked seller consumer
+        env:
+          DACS_SELLER_SMOKE_DIR: ${{ runner.temp }}/dacs-seller-consumer
+        run: npm run seller:prepare -- "$DACS_SELLER_SMOKE_DIR"
+
+      - name: Import the packed seller root and run the import check on Node 20.19.0
+        env:
+          DACS_SELLER_SMOKE_DIR: ${{ runner.temp }}/dacs-seller-consumer
+        run: npm run seller:node20-root-import
+
   # The seller's Caddy and systemd templates, checked with the programs that run them. The Caddy release pinned in
   # scripts/seller-template-caddy.json is this job's only download besides npm's, checked by SHA-256 before and after
   # extraction. The template test entry runs packages/dacs-seller/test/templates/ with that binary; seller:test never
