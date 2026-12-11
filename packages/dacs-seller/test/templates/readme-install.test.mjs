@@ -714,7 +714,8 @@ test('the README adoption path runs from an empty directory with recorded fixtur
   // The session key is created as the seller account, prints only its path, and is a private file of that account.
   const sessionKeyPath = join(DATA_DIRECTORY, SELLER_SESSION_KEY_FILE);
   assert.equal(await runReadmeLineAsync(readme, LINE.sessionKey, { env: sellerEnv }), `session key: ${sessionKeyPath}\n`);
-  assert.deepEqual([statSync(sessionKeyPath).uid, statSync(sessionKeyPath).mode & 0o777], [seller.uid, 0o600]);
+  // The data directory is closed to this runner, so the seller account reads the file's owner and mode.
+  assert.equal(asSeller('stat', '-c', '%u %a', sessionKeyPath).trim(), `${seller.uid} 600`);
 
   // Step 7: seller.json is init's three fields and the README's JSON block, filled.
   const listenerPort = await freePort(), caddyPorts = { http: await freePort(), https: await freePort() }, domain = `localhost:${caddyPorts.https}`;
