@@ -991,12 +991,10 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     // The seller is reached only at the endpoint of the verified chain Listing this purchase retained.
     const url = operation.state.protocol.listing?.seller?.publicEndpoint;
     if (!url) throw new OperationError('seller_agent_unavailable', 'no seller agent endpoint is known for this seller; nothing was signed or paid');
-    // A new purchase's routes are signed with its discovery proof session; a committed purchase's keep the transport's proof, read
-    // here so that a transport without one refuses every request of this flow before anything is signed.
-    const committedProof = sellerTransport.endpointProofFor(operation);
+    // A new purchase's routes use its discovery proof session; committed routes use the transport's proof.
     const proofForRoute = async (path, options) => {
       const current = holder.get();
-      if (!NEW_PURCHASE_PATHS.has(path) || current.state.protocol.commitment) return { endpointProof: committedProof, session: null };
+      if (!NEW_PURCHASE_PATHS.has(path) || current.state.protocol.commitment) return { endpointProof: sellerTransport.endpointProofFor(current), session: null };
       const session = await proofSessionFor(current, options);
       return { endpointProof: session.proof, session };
     };
