@@ -113,12 +113,12 @@ async function assertReadBack(node, writes) {
 
 // The seller's sign-authorization line for `create` and its linked approved confirmation, with the request in the shape the seller
 // writes: its own action text and its `JSON.stringify` bytes, whose key order is not the canonical one. `kind` replaces the
-// request's artifact kind.
-function approvalLines(create, index, { kind = create.artifactKind } = {}) {
+// request's artifact kind and `action` its action text.
+function approvalLines(create, index, { kind = create.artifactKind, action = SELLER_CREATE_ACTION } = {}) {
   const reservationId = `00000000-0000-4000-8000-${String(index + 1).padStart(12, '0')}`;
   const storageAddress = deriveStorageAddress(create.from, logicalToStorageProgramName(create.logicalAddress), create.nonce);
   const requestBytes = JSON.stringify({ method: 'signTransaction', address: create.from, purpose: 'storage-create', content: { kind: 'TEST-seller-write',
-    action: SELLER_CREATE_ACTION, artifactKind: kind, jobId: 'TEST-job', wallet: create.from, logicalAddress: create.logicalAddress, storageAddress,
+    action, artifactKind: kind, jobId: 'TEST-job', wallet: create.from, logicalAddress: create.logicalAddress, storageAddress,
     nonce: create.nonce, debit: { totalOs: '4' } } });
   const approvalHash = sha256Hex(requestBytes);
   return [{ format: SIGN_FORMAT, reservationId, approvalHash, requestBytes, totalOs: '4', recordedAt: 100 + index },
@@ -216,7 +216,9 @@ test('a held Listing, Agreement or transfer follows the ledger\'s next-nonce rul
   const agreementCreate = (nonce) => storageCreate(buyer, nonce, 'Agreement', { artifact: agreement, logicalAddress: fixedPriceAgreementLogicalAddress(agreement.jobId) });
   assert.throws(() => node.holdAgreement({ agreement, signedTransaction: agreementCreate(3) }), refused('agreement'));
   const heldAgreement = agreementCreate(1);
-  assert.equal(node.holdAgreement({ agreement, signedTransaction: heldAgreement }).blockNumber, 1);
+  const heldAgreementBlock = node.holdAgreement({ agreement, signedTransaction: heldAgreement }).blockNumber;
+  assert.equal(heldAgreementBlock, 2, 'the held Listing is the ledger\'s first block, so the Agreement is its second');
+  assert.equal((await nodeCall(node, 'getTxByHash', { hash: heldAgreement.hash })).response.blockNumber, heldAgreementBlock, 'the held block is the block it reads in');
 
   assert.throws(() => node.holdTransfer({ signedTransaction: nativePayment(buyer, seller, 4) }), refused('transfer'));
   const transfer = nativePayment(buyer, seller, 2), { blockNumber } = node.holdTransfer({ signedTransaction: transfer });
@@ -276,6 +278,26 @@ test('deleting a sign line or its confirmation\'s reservation link fails the CRE
 
   const swapped = pairCreatesWithApprovals(sellerCreates, ledgerRows([...approvalLines(first, 0, { kind: second.artifactKind }), ...approvalLines(second, 1, { kind: first.artifactKind })]));
   assert.deepEqual([swapped.pairs.length, swapped.unpairedCreates.length, swapped.unpairedApprovals.length], [0, 2, 2], 'approvals naming the other CREATE\'s kind pair neither');
+
+  const otherAction = pairCreatesWithApprovals(sellerCreates, ledgerRows([...approvalLines(first, 0, { action: 'native DEM transfer' }), ...approvalLines(second, 1)]));
+  assert.deepEqual(otherAction.pairs.map(({ create }) => create.hash), [second.hash], 'an approval of another action pairs no CREATE even when its identity fields match');
+  assert.deepEqual(otherAction.unpairedCreates.map((create) => create.hash), [first.hash]);
+  assert.equal(otherAction.unpairedApprovals.length, 1, 'and it is left over as an unpaired approval');
+
+  // A policy hold line opens an attempt that decides nothing, whether it is still open (the parser adds a row for it) or released.
+  const attemptId = '00000000-0000-4000-8000-0000000000a1';
+  const hold = { format: EVIDENCE_FORMAT, decision: 'rejected', approvalMode: 'policy', policyReason: 'write-fee-cap', attemptId,
+    approvalHash: signA.approvalHash, requestBytes: signA.requestBytes, recordedAt: 99 };
+  const release = { format: 'dacs-node2-seller-policy-attempt/v1', approvalHash: signA.approvalHash, outcome: 'released', recordedAt: 102, attemptId, reason: 'operator-released' };
+  const openHold = ledgerRows([hold]);
+  assert.equal(openHold.some((row) => row.openAttempt === true), true, 'the parser keeps an open hold as a held row');
+  const alone = pairCreatesWithApprovals([], openHold);
+  assert.deepEqual([alone.pairs, alone.unpairedCreates, alone.unpairedApprovals], [[], [], []], 'an open hold alone is no approval');
+  const beside = pairCreatesWithApprovals(sellerCreates, ledgerRows([hold, ...lines]));
+  assert.equal(beside.pairs.length, 2);
+  assert.deepEqual([beside.unpairedCreates, beside.unpairedApprovals], [[], []], 'and beside paired approvals it leaves none over');
+  const released = pairCreatesWithApprovals([], ledgerRows([hold, release]));
+  assert.deepEqual([released.pairs, released.unpairedCreates, released.unpairedApprovals], [[], [], []], 'a released hold is no approval either');
 });
 
 test('dispositionCounts counts each source and only completed grants', async (t) => {
@@ -311,6 +333,17 @@ test('dispositionCounts counts each source and only completed grants', async (t)
   const oneSign = join(directory, 'one-sign.jsonl'), duplicated = join(directory, 'duplicated.jsonl');
   writeLedger(oneSign, lines.slice(2));
   assert.deepEqual(counted({ sellerLedgerPath: oneSign }), { ...control, sellerApprovals: 1, ledgerDecisions: 1 });
+
+  // The sign line is the decision: it counts once as soon as it is written, before its confirmation and whatever that decides.
+  const [signA, confirmA, ...secondWrite] = lines, unconfirmed = join(directory, 'unconfirmed.jsonl'), refused = join(directory, 'refused.jsonl');
+  writeLedger(unconfirmed, [signA, ...secondWrite]);
+  assert.deepEqual(counted({ sellerLedgerPath: unconfirmed }), control, 'a sign line awaiting its confirmation is one approval and one decision');
+  writeLedger(refused, [signA, { ...confirmA, decision: 'rejected' }, ...secondWrite]);
+  assert.deepEqual(counted({ sellerLedgerPath: refused }), control, 'a sign line whose confirmation did not approve is still one decision');
+  const hold = { format: EVIDENCE_FORMAT, decision: 'rejected', approvalMode: 'policy', policyReason: 'write-fee-cap', attemptId: '00000000-0000-4000-8000-0000000000a1',
+    approvalHash: signA.approvalHash, requestBytes: signA.requestBytes, recordedAt: 99 }, held = join(directory, 'held.jsonl');
+  writeLedger(held, [hold, ...lines]);
+  assert.deepEqual(counted({ sellerLedgerPath: held }), control, 'an open policy hold is no decision');
   writeLedger(duplicated, [...lines, lines[0]]);
   assert.throws(() => counted({ sellerLedgerPath: duplicated }), MALFORMED_LEDGER, 'a repeated sign line is refused, not counted');
 });

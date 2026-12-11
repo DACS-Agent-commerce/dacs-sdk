@@ -524,13 +524,15 @@ function recordingSeller({ reach, node, address, requests }) {
  * `node` is a `sharedPurchaseNode()`; `sellerAuthority` is its seller's TEST-RUN- or approved TP-1 label; `onClose` (an array) receives
  * each object's name once its close ran; `chainFor(composition)` replaces the chain reader. A world without `node` reaches its seller
  * through `sellerAccess = { sellerEndpointProof, sellerRoute }`: the proof is made once at open, and seller requests go to the route.
+ * `sessionWallet` is the seller session key (a new ephemeral wallet by default); a world reopened over the same files passes the
+ * first world's key so the purchases it saved still name the session key it holds.
  * `protocolFor` (the public `createProtocolPurchases` by default) builds the protocol service from its options. Resolves `{ service,
  * protocol, ops, coordinates, wallet, journal, node, approver, events, close() }`. Malformed inputs throw a TypeError before anything
  * opens; a later failure closes what was opened, last to first, and rethrows its own error.
  */
 export async function openCompletedBuyerWorld(options) {
   const { dbPath, journalPath, buyerEventsPath, fixture, now, node = null, buyerRpcEndpoint, sellerRequestTimeoutMs, onClose, sellerAccess,
-    chainFor = (composition) => composition.transport.chainReader(), protocolFor = createProtocolPurchases } = options;
+    sessionWallet = createEphemeralWallet(), chainFor = (composition) => composition.transport.chainReader(), protocolFor = createProtocolPurchases } = options;
   const label = checkWorldInputs({ ...options, node, protocolFor });
   const opened = [], sellerRequests = [];
   const register = (name, close) => opened.push({ name, close: async () => { try { await close(); } finally { onClose?.push(name); } } });
@@ -567,7 +569,7 @@ export async function openCompletedBuyerWorld(options) {
     const endpointProof = sellerAccess ? sellerAccess.sellerEndpointProof : node?.sellerEndpointProof;
     const proof = typeof endpointProof === 'function' ? await endpointProof({ binding, local: owner.currentLocal(), listingPin: fixture.listingPin,
       publicEndpoint: fixture.sellerPublicEndpoint, now: now(), readCommitmentReceipt: receipts.reader }) : null;
-    const session = createEphemeralWallet();
+    const session = sessionWallet;
     const seller = { sessionSignerFor: () => ({ claim: session.claim, sign: (bytes) => session.signBytes(bytes) }), sessionPolicyFor: () => ({ expiresAt: now() + SESSION_LIFETIME_MS }),
       endpointProofFor: (operation) => {
         if (proof === null) throw new TypeError('the buyer world has no seller signer');

@@ -15,6 +15,7 @@ import { fileURLToPath } from "node:url";
 import {
   RELEASE_PACKAGE_LABELS, createBoundedSourceReader, loadPolicy, readBoundedFile, validateArtifactSet, validateFiles,
 } from "./release-checks.mjs";
+import { externalPeers } from "./release-consumer-commands.mjs";
 import { validateReleaseIdentity } from "./release-identity.mjs";
 import { validatePackedContent } from "./release-policy-rules.mjs";
 
@@ -44,8 +45,9 @@ const packageDefinitions = Object.freeze(policy.packages.map((definition) => Obj
   directory: resolve(repoRoot, definition.directory),
 })));
 const INTERNAL_DEPENDENCY_SECTIONS = ["dependencies", "peerDependencies", "optionalDependencies"];
-// Packages whose dependency trees come from the registry. A consumer installs them with
-// `--omit=optional`, so their SBOMs leave out the optional packages that install skips.
+// The SBOM consumers the release set installs the same way the strict consumer does: optional packages left out and
+// every external peer named, so the client and kit archives see a peer graph from their manifests, not from the
+// optional tree of the demos stack.
 const SBOM_OMITS_OPTIONAL = new Set(["core", "client", "seller"]);
 
 const args = process.argv.slice(2);
@@ -122,9 +124,7 @@ async function inspectPackedManifest(definition, artifact, scratch) {
   const packageRoot = join(extracted, "package");
   const manifest = JSON.parse(await readFile(join(packageRoot, "package.json"), "utf8"));
   validateReleaseIdentity(manifest, definition.name);
-  if (definition.requiredFiles === undefined) {
-    validateFiles(definition.policy, manifest, artifact.metadata.files.map((file) => file.path));
-  }
+  validateFiles(definition.policy, manifest, artifact.metadata.files.map((file) => file.path));
   for (const file of definition.requiredFiles ?? []) {
     try {
       const observed = await stat(join(packageRoot, file));
@@ -189,6 +189,13 @@ async function createSbom(definition, artifacts, scratch) {
     item.manifest.name,
     `file:${item.artifact.path}`,
   ]));
+  const omitOptional = SBOM_OMITS_OPTIONAL.has(definition.label);
+  if (omitOptional) {
+    for (const peer of externalPeers(internal, policy.packages.map((item) => item.name))) {
+      const at = peer.lastIndexOf("@");
+      dependencies[peer.slice(0, at)] = peer.slice(at + 1);
+    }
+  }
   const nativeVersion = definition.label === "host"
     ? own.manifest.optionalDependencies?.["better-sqlite3"] : undefined;
   if (nativeVersion !== undefined) dependencies["better-sqlite3"] = nativeVersion;
@@ -200,11 +207,11 @@ async function createSbom(definition, artifacts, scratch) {
   }, null, 2)}\n`);
   run("npm", [
     "install", "--package-lock-only", "--ignore-scripts", "--no-audit", "--no-fund",
-    ...(SBOM_OMITS_OPTIONAL.has(definition.label) ? ["--omit=optional"] : []),
+    ...(omitOptional ? ["--omit=optional"] : []),
   ], { cwd: consumer });
   const raw = run("npm", [
     "sbom", "--package-lock-only", "--sbom-format", "cyclonedx", "--omit=dev",
-    ...(SBOM_OMITS_OPTIONAL.has(definition.label) ? ["--omit=optional"] : []),
+    ...(omitOptional ? ["--omit=optional"] : []),
   ], { cwd: consumer });
   const sbom = JSON.parse(raw);
   if (sbom.bomFormat !== "CycloneDX" || typeof sbom.specVersion !== "string" ||

@@ -67,8 +67,8 @@ export const PROBES: readonly Probe[] = [
   // The control sends through the reopen route, so a route that refuses at once fails it.
   { ...mapped("client-node:broadcast-refusal", NATIVE, REOPEN_START), outcome: true,
     edits: [{ source: "packages/dacs-client/src/wallet/devnet-native-transport.mjs",
-      before: "    const tx=await requireNeverTransmitted(scope,'the retained native broadcast cannot be reopened'), address=tx.content.from;",
-      after: "    throw new Error('the reopen route is closed');\n    const tx=await requireNeverTransmitted(scope,'the retained native broadcast cannot be reopened'), address=tx.content.from;" }],
+      before: "    const tx=held?.tx ?? await requireNeverTransmitted(scope,message), address=tx.content.from;",
+      after: "    throw new Error('the reopen route is closed');\n    const tx=held?.tx ?? await requireNeverTransmitted(scope,message), address=tx.content.from;" }],
     assertion: "assert.equal(sent.error, undefined, 'the unchanged control is sent');" },
   { ...mapped("seller-node:signature-refusal", SELLER_EFFECT_PATHS, "zero signatures and transmissions on every seller inventory path"), counter: "0",
     edits: [{ source: SELLER_BOUNDARY, before: "() => assertTp1Binding(binding, readLocal())", after: "() => undefined" }],

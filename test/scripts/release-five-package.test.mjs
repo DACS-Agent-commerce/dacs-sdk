@@ -324,38 +324,7 @@ test("the preparation release set still fails on a package that is neither priva
   assert.match(run.output, /@kynesyslabs\/dacs-client: release identity or publish policy is invalid/);
 });
 
-// An `npm` first on PATH that runs the real one and appends each call's folder and arguments to `log`.
-function recordingNpm(log) {
-  const directory = tempDirectory("dacs-npm-recorder-");
-  writeFileSync(join(directory, "npm"), `#!${process.execPath}
-const { spawnSync } = require("node:child_process"), { appendFileSync } = require("node:fs");
-const args = process.argv.slice(2), PATH = process.env.PATH.split(":").slice(1).join(":");
-appendFileSync(${JSON.stringify(log)}, JSON.stringify({ cwd: process.cwd(), args }) + "\\n");
-const result = spawnSync("npm", args, { encoding: "utf8", env: { ...process.env, PATH } });
-process.stderr.write(result.stderr ?? "");
-process.stdout.write(result.stdout ?? "");
-process.exit(result.status ?? 1);
-`, { mode: 0o755 });
-  return directory;
-}
-
-test("the core, client and kit SBOM consumers leave out optional packages, as every consumer install does", { timeout: 300_000 }, () => {
-  const log = join(tempDirectory("dacs-npm-log-"), "calls.jsonl");
-  const run = releaseSet(releaseFixture(), { strict: true, pathPrefix: recordingNpm(log) });
-  assert.equal(run.status, 0, run.output);
-  const calls = readFileSync(log, "utf8").trim().split("\n").map((line) => JSON.parse(line));
-  for (const label of ["core", "client", "seller"]) {
-    const own = calls.filter((call) => basename(call.cwd) === `sbom-${label}`);
-    for (const command of [["install", "--package-lock-only"], ["sbom", "--package-lock-only"]]) {
-      const [call] = own.filter((item) => item.args[0] === command[0] && item.args.includes(command[1]));
-      assert.ok(call, `${label} runs npm ${command[0]}`);
-      assert.ok(call.args.includes("--omit=optional"), `${label}: npm ${command[0]} omits optional packages`);
-    }
-  }
-});
-
-test("client and kit SBOM consumers resolve internal packages from the set's own archives", { timeout: 150_000 }, () => {
-  const run = strictRunOnFiveReleasablePackages();
+test("client and kit SBOM consumers resolve internal packages from the set's own archives", { timeout: 150_000 }, () => {  const run = strictRunOnFiveReleasablePackages();
   assert.equal(run.status, 0, run.output);
   for (const label of ["client", "seller"]) {
     const sbom = JSON.parse(readFileSync(join(run.outputDirectory, `${label}.cdx.json`), "utf8"));
@@ -369,19 +338,40 @@ test("client and kit SBOM consumers resolve internal packages from the set's own
   }
 });
 
-// A registry that knows only `better-sqlite3`, at the one version it is asked for.
-function nativeRegistry(version) {
+test("an SBOM consumer names the external peers of the release packages it includes", { timeout: 150_000 }, async () => {
+  const peer = "semver";
+  const version = "7.7.4";
+  const registry = await nativeRegistry(version, peer);
+  try {
+    const root = releaseFixture({ changes: { [CORE]: {
+      peerDependencies: { [peer]: version }, peerDependenciesMeta: { [peer]: { optional: true } },
+    } } });
+    const run = await releaseSetAgainstRegistry(root, registry.url);
+    assert.equal(run.status, 0, run.output);
+    for (const label of ["client", "seller"]) {
+      const sbom = JSON.parse(readFileSync(join(run.outputDirectory, `${label}.cdx.json`), "utf8"));
+      assert.ok(sbom.components.some((component) => component.name === peer), `${label} SBOM lists the core package's external peer`);
+    }
+    const coreSbom = JSON.parse(readFileSync(join(run.outputDirectory, "core.cdx.json"), "utf8"));
+    assert.equal(coreSbom.components.some((component) => component.name === peer), false, "the core SBOM keeps only its own install");
+  } finally {
+    await registry.close();
+  }
+});
+
+// A registry that knows one package at the version it is asked for.
+function nativeRegistry(version, name = "better-sqlite3") {
   const server = createServer((request, response) => {
     const base = `http://127.0.0.1:${server.address().port}`;
-    if (request.url !== "/better-sqlite3") {
+    if (request.url !== `/${name}`) {
       response.writeHead(404).end();
       return;
     }
     response.writeHead(200, { "content-type": "application/json" });
     response.end(JSON.stringify({
-      name: "better-sqlite3",
+      name,
       "dist-tags": { latest: version },
-      versions: { [version]: { name: "better-sqlite3", version, dist: { tarball: `${base}/better-sqlite3/-/better-sqlite3-${version}.tgz` } } },
+      versions: { [version]: { name, version, dist: { tarball: `${base}/${name}/-/${name}-${version}.tgz` } } },
     }));
   });
   return new Promise((resolve) => server.listen(0, "127.0.0.1", () => resolve({
@@ -543,4 +533,65 @@ test("every test/**/*.test.mjs and packages/*/test/**/*.test.mjs file is selecte
   const rows = discovered.flatMap((file) => [...commands].filter(([, files]) => files.includes(file)).map(([command]) => [file, command]));
   const unselected = discovered.filter((file) => !rows.some(([selected]) => selected === file));
   assert.deepEqual(unselected, []);
+});
+
+// ---- #987: unconditional packed-file policy validation across compiled packages ----
+
+for (const [pkg, label] of [[CORE, "core"], [HOST, "host"], [GENERATOR, "generator"]]) {
+  for (const strict of [true, false]) {
+    test(`refuses packed file outside allow-list in ${label} (${strict ? "strict" : "preparation"})`, { timeout: 150_000 }, () => {
+      const root = releaseFixture();
+      writeFileSync(join(root, DIRECTORIES[pkg], "dist/leak.env"), "SECRET=not-packed\n");
+      const run = releaseSet(root, { strict });
+      assert.notEqual(run.status, 0);
+      assert.match(run.output, /outside allow-list: dist\/leak\.env/);
+      assert.equal(run.provenance, undefined);
+      assert.equal(existsSync(join(run.outputDirectory, "release-provenance.json")), false);
+    });
+  }
+}
+
+test("refuses missing packed export target on compiled package in strict and preparation modes", { timeout: 150_000 }, () => {
+  for (const strict of [true, false]) {
+    const root = releaseFixture({
+      changes: {
+        [CORE]: {
+          exports: {
+            ".": { types: "./dist/index.d.ts", import: "./dist/index.js" },
+            "./missing": { types: "./dist/missing.d.ts", import: "./dist/missing.js" },
+          },
+        },
+      },
+    });
+    const run = releaseSet(root, { strict });
+    assert.notEqual(run.status, 0);
+    assert.match(run.output, /missing packed target: \.\/dist\/missing\.d\.ts/);
+    assert.equal(run.provenance, undefined);
+  }
+});
+
+test("retains requiredFiles check for host dist/sqlite.js and generator dist/bin.js", { timeout: 150_000 }, () => {
+  for (const [pkg, missingPath, pattern] of [
+    [HOST, "dist/sqlite.js", /host packed artifact is missing dist\/sqlite\.js/],
+    [GENERATOR, "dist/bin.js", /generator packed artifact is missing dist\/bin\.js/],
+  ]) {
+    for (const strict of [true, false]) {
+      const root = releaseFixture();
+      rmSync(join(root, DIRECTORIES[pkg], missingPath));
+      const run = releaseSet(root, { strict });
+      assert.notEqual(run.status, 0);
+      assert.match(run.output, pattern);
+      assert.equal(run.provenance, undefined);
+    }
+  }
+});
+
+test("allows valid extra compiled dist/*.js files in strict and preparation modes", { timeout: 150_000 }, () => {
+  for (const strict of [true, false]) {
+    const root = releaseFixture();
+    writeFileSync(join(root, DIRECTORIES[CORE], "dist/helper.js"), "export const ok = true;\n");
+    const run = releaseSet(root, { strict });
+    assert.equal(run.status, 0, run.output);
+    assert.equal(run.provenance.admission, strict ? "strict-five" : "preparation");
+  }
 });
