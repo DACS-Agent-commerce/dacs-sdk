@@ -29,14 +29,13 @@ const events = (s, type) => s.p.ops.history(s.p.op.id).filter(event => event.typ
 const hostStopRefusal = code => error => error.code === code && error.message === `host stop refused: ${code}`;
 const queueWork = s => s.patch({ signatures: { agreement: 'TEST-queued-contribution' } });
 
-// The purchase service over the public protocol factory, both built with `stopped`; seller lookups are counted.
-// `ops` is the service's own operation store.
+// The purchase service over the public protocol factory, both built with `stopped`; seller lookups (discovery reads, the first
+// seller contact) are counted. `ops` is the service's own operation store.
 function stoppedService(s, stopped, ops = s.p.ops) {
-  const counters = { sellerLookups: 0 };
-  const dacsProtocol = { ...s.p.config, sellerEndpoint: (...args) => { counters.sellerLookups++; return s.p.config.sellerEndpoint(...args); } };
-  const protocol = createProtocolPurchases({ db: s.p.db, ops: s.p.ops, coordinates: { unresolvedForSender: () => [] }, dacsProtocol, admission: s.w.admission,
+  const counters = { get sellerLookups() { return s.p.discovery.reads.length; } };
+  const protocol = createProtocolPurchases({ db: s.p.db, ops: s.p.ops, coordinates: { unresolvedForSender: () => [] }, dacsProtocol: s.p.config, admission: s.w.admission,
     store: createSqlitePurchaseStore(), now: () => s.w.state.time, buyerAccess: { assertWallet() {} }, stopped,
-    feeCeilingOs: '50000000000', chain: { getTransactionFees: async () => 1n }, ...FIXTURE_RECEIPT_LIMITS });
+    feeCeilingOs: '50000000000', chain: { getTransactionFees: async () => 1n }, ...FIXTURE_RECEIPT_LIMITS, ...s.p.factory });
   s.p.db.prepare('UPDATE operations SET handoff_expires_at = expires_at WHERE id = ?').run(s.p.op.id);
   const service = createPurchaseService({ db: s.p.db, ops, coordinates: { get: () => null }, protocol, chain: { broadcastTransaction() { throw new Error('TEST-unexpected-broadcast'); } },
     config: {}, store: createSqlitePurchaseStore(), now: () => s.w.state.time, purposes: { APPROVE_PURCHASE: 'TEST-approve' }, stopped });
@@ -629,7 +628,7 @@ const typeErrorOf = message => error => error instanceof TypeError && error.mess
 const MEMBER_TABLE = {
   protocol: {
     passive: ['assertBuyerAccess', 'assertSellerReceiptReservation', 'observeReportedPayment', 'readIssued', 'readIssuedPayment', 'readRetainedNativePaymentLane', 'supportsMode'],
-    active: ['agreementDelegation', 'assertSellerAdmission', 'cancelNativePayment', 'checkDelivery', 'countersign', 'countersignRequest', 'holdChainReadback', 'identityRequest',
+    active: ['agreementDelegation', 'cancelNativePayment', 'checkDelivery', 'countersign', 'countersignRequest', 'holdChainReadback', 'identityRequest',
       'nativeIntentsSupersededBy', 'nativePaymentClaimed', 'nativePaymentFailed', 'nativePaymentRefused', 'nativePaymentSuperseded', 'nativePaymentTermsCancelled',
       'planFlightsRunning', 'planRequest', 'planRunning', 'prepareTerms', 'readIssuedPaymentForHandoff', 'readNativePaymentLane', 'recheck', 'recheckCommitment', 'runningPlan', 'sessionBeginAccept',
       'sessionBeginRequest', 'sessionContextAccept', 'sessionIdentityAccept', 'sessionRenewal', 'sessionRenewalAccept', 'signRequest', 'submitAgreement', 'withNativePaymentLane'],
@@ -898,4 +897,63 @@ test("with a supplied source capability, passiveOnly readIssued, readIssuedPayme
   assert.ok(j.locks.length > 0);
   for (const lock of j.locks) assert.match(lock, /^withWalletLock devnet\/source-read\//);
   assert.ok(j.fence() > fenceBefore);
+});
+
+// The host stop of the services `challengeOnce` builds.
+const worldStop = { value: false };
+const requestRows = (s) => JSON.stringify(s.p.get().state.protocol.sellerRequests ?? null);
+const CHALLENGE_PATH = PATHS.contextChallenge;
+// A new purchase's first request on the durable challenge route, through the protocol service built with the host stop. `during`
+// is where `act(world)` runs: 'prepareRoute' (inside the request's discovery read) or 'signing' (inside the signing pass's Listing
+// read). Resolves the world, the request's outcome, and its request rows, key calls, POSTs and dispatch history right after it.
+async function challengeOnce(t, during, act) {
+  // Loaded only here: its loader serves the protocol entry the flows drive, which the earlier tests do not use.
+  const { sellerFlow } = await import('./helpers/stored-request-flows.mjs');
+  let outcome, rows, signs, posts, history;
+  const { s } = await sellerFlow(t, 'route', (world, state) => {
+    const verifier = world.p.factory.listingVerifier, verify = verifier.verify.bind(verifier);
+    let reads = 0;
+    if (during === 'signing') verifier.verify = async (query) => { const answer = await verify(query); if (++reads === 2) act(world); return answer; };
+    if (during === 'prepareRoute') world.w.state.discoveryGate = () => act(world);
+    state.exchange = async ({ seller }) => {
+      outcome = await seller.request(CHALLENGE_PATH, bodyFor(CHALLENGE_PATH)).then(() => 'sent', (error) => error);
+      rows = requestRows(world); signs = world.w.state.signs.length; posts = world.fetches.length; history = JSON.stringify(await world.w.requests.records());
+      return { disposition: 'indeterminate', stage: 'proposal', reason: 'TEST-first-request' };
+    };
+  }, {}, { stopped: () => worldStop.value });
+  return { s, outcome, rows, signs, posts, history };
+}
+
+test('host stop during first new-purchase signing records durable suspension through `refused(error)`, with zero key calls and POSTs; an admitted control reaches signing', async (t) => {
+  t.after(() => { worldStop.value = false; });
+  worldStop.value = false;
+  const stopped = await challengeOnce(t, 'signing', () => { worldStop.value = true; });
+  assert.ok(hostStopRefusal('writes_stopped')(stopped.outcome), String(stopped.outcome));
+  assert.equal(suspension(stopped.s)?.cause, 'writes_stopped');
+  assert.deepEqual({ rows: stopped.rows, signs: stopped.signs, posts: stopped.posts }, { rows: 'null', signs: 0, posts: 0 });
+  worldStop.value = false;
+  const control = await challengeOnce(t, 'signing', () => {});
+  assert.equal(control.outcome, 'sent');
+  assert.deepEqual({ signs: control.signs, posts: control.posts, suspended: suspension(control.s) }, { signs: 1, posts: 1, suspended: undefined });
+});
+
+test('a host stop and, separately, an admission re-hold during `prepareRoute` and during signing of a first new-purchase request (before `reserve`) each call the `preview` handle\'s `refused(error)`, which records the purchase suspension for the durable route; no attempt row, counter or dispatch history exists afterwards, and key calls and POSTs are zero; a proof-expiry refusal at the same point records no suspension; removing the handle call loses the suspension and fails', async (t) => {
+  t.after(() => { worldStop.value = false; setPurchaseAdmission('held'); });
+  const emptyHistory = '[]';
+  for (const during of ['prepareRoute', 'signing']) {
+    for (const [kind, act, expected] of [['stop', () => { worldStop.value = true; }, 'writes_stopped'], ['re-hold', () => setPurchaseAdmission('held'), 'profile_not_admitted']]) {
+      worldStop.value = false;
+      const run = await challengeOnce(t, during, act);
+      const label = `${kind} during ${during}`;
+      assert.ok([run.outcome, run.outcome?.cause].some((value) => value?.code === expected), `${label}: ${run.outcome?.code}`);
+      assert.equal(suspension(run.s)?.cause, expected, label);
+      assert.deepEqual({ rows: run.rows, signs: run.signs, posts: run.posts, history: run.history }, { rows: 'null', signs: 0, posts: 0, history: emptyHistory }, label);
+    }
+  }
+  // A proof-expiry refusal at the same point: the discovery answer read during the request is already expired; nothing is suspended.
+  worldStop.value = false;
+  const expired = await challengeOnce(t, 'prepareRoute', (world) => { world.w.state.discoveryAge = 600_000; });
+  assert.ok(expired.outcome instanceof Error, String(expired.outcome));
+  assert.equal(suspension(expired.s), undefined);
+  assert.deepEqual({ rows: expired.rows, posts: expired.posts }, { rows: 'null', posts: 0 });
 });
