@@ -1127,7 +1127,7 @@ must send the public `Host`, or it is answered 421.
   operation_uncertain` after registration; `401 explicit_resume_invalid`; `409
   explicit_resume_mismatch` on discovery, the challenge, a signed read or the delegated
   command path (`/dacs/v1/sessions/commands`), whose buyer resumes with a scope pointer
-  instead (below). The other effect routes ignore it. An `APPROVE` or policy sign line must match the signed CREATE and fees (else
+  instead (below). The proposal and the two bundle routes ignore it. An `APPROVE` or policy sign line must match the signed CREATE and fees (else
   `approval_bytes_mismatch`) but only names the request: the resume asks for a new approval of
   it (a new `APPROVE` or policy decision in the ledger), and without one answers `503
   seller_stopped` with cause `approval_required`, nothing registered.
