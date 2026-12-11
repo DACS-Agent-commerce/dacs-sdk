@@ -128,14 +128,34 @@ export const requestMembers = ({ path, jobId, agreementHash, buyer }) => ({ path
 
 /**
  * From now on, each seller client the flow's service builds records the route preparations it asks for: `{ path, request,
- * expired }`, where `expired` says whether a session was refreshed. Returns that list.
+ * expired }`, where `expired` says whether a session was refreshed. Returns that list. The one expiry refetch runs inside
+ * the seller client, so the prepared session's own `refresh` is recorded too: both the initial selection and the refetch
+ * name their path and four request members (`expired: true` for the refresh).
  */
 export function recordPreparations(state) {
   const prepared = [];
-  state.authentication = (authentication) => ({ ...authentication, prepareRoute(path, options = {}) {
-    prepared.push({ path, request: options.request, expired: options.expired !== undefined });
-    return authentication.prepareRoute(path, options);
-  } });
+  state.authentication = (authentication) => {
+    let lastRequest;
+    return { ...authentication,
+      committedRequest(path, text) {
+        lastRequest = authentication.committedRequest(path, text);
+        return lastRequest;
+      },
+      prepareRoute(path, options = {}) {
+        const route = authentication.prepareRoute(path, options);
+        if (options.expired !== undefined) return route;
+        return Promise.resolve(route).then((resolved) => {
+          prepared.push({ path, request: options.request, expired: false });
+          const session = resolved?.session;
+          if (typeof session?.refresh !== 'function') return resolved;
+          const { refresh } = session;
+          return { ...resolved, session: Object.freeze({ ...session, refresh: () => {
+            prepared.push({ path, request: lastRequest, expired: true });
+            return refresh();
+          } }) };
+        });
+      } };
+  };
   return prepared;
 }
 

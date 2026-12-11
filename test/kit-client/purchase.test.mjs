@@ -5,8 +5,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { canonicalize, contentHash, finalityCommitmentAddress } from '@kynesyslabs/dacs';
-import { DACS_SELLER_HTTP_DOMAINS, DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
+import { canonicalize, contentHash, finalityCommitmentAddress, sha256Hex } from '@kynesyslabs/dacs';
+import { DACS_SELLER_HTTP_DOMAINS, DACS_SELLER_HTTP_HEADER, DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
 import { DEM_DELIVERY_CONTEXT_SOURCE } from '../../packages/dacs-client/src/index.mjs';
 import { addressForClaim } from '../../packages/dacs-client/src/dacs/read-only-address.mjs';
 import { deliverableAddress } from '../../packages/dacs-client/src/dacs/purchase-protocol.mjs';
@@ -15,10 +15,9 @@ import { DEMOS_SR2_FIXTURE_RECEIPT } from '../../packages/dacs-seller/src/dacs/d
 import { buyer as rawSeedBuyer, seller as rawSeedSeller } from '../../packages/dacs-seller/test/helpers/protocol-fixture.mjs';
 import { captureServers } from '../../packages/dacs-seller/test/helpers/listener-host.mjs';
 import { enrolled } from '../../packages/dacs-seller/test/helpers/kit-wallet-session.mjs';
-import { FIRST_CLAIM_STOP_CODE, NOW, beginCompletedPurchase, buyerCommitmentReceipts, committedKitReads, completedWorld, completedWorldBuyer, completedWorldFixture, drivePurchase, driveCompletedPurchase,
+import { NOW, beginCompletedPurchase, buyerCommitmentReceipts, committedKitReads, completedWorld, completedWorldBuyer, completedWorldFixture, drivePurchase, driveCompletedPurchase,
   fetchThroughNode, openCompletedBuyerWorld, payCompletedPurchase, proofReadsOf, purchaseWorld, savedOperation, sellerAuthorityOf, sellerRequestsOf, signAsBuyer, submitCompletedAgreement,
-  worldPaths } from './client-purchase.mjs';
-import { composedKitHost } from './kit-host.mjs';
+  worldPaths } from './client-purchase.mjs';import { composedKitHost } from './kit-host.mjs';
 import { progressProblems, purchaseCaseOf } from './index-rules.mjs';
 import { sharedPurchaseNode } from './shared-purchase-node.mjs';
 
@@ -186,18 +185,17 @@ test('a purchase through the public entries on the fixture node reaches a verifi
 });
 
 test('on the completed kit world, state and buyer-copy reads of a committed purchase carry its commitment evidence, are answered by the kit seller host after the Listing window ends, and use a newly fetched production proof with no call to the harness endpointProofFor', async (t) => {
-  // The purchase commits and pays at NOW inside a ten-minute Listing window; the reads go out a minute after it ends, still inside the
-  // seller session and the Agreement's settle-by time. The seller host runs on the same clock, so its discovery documents are current.
-  // The node keeps the kit's own clock: it stamps its recorded block when it answers, so on this clock the commitment's block would move.
-  let at = NOW;
+  // The purchase commits and pays inside a ten-minute Listing window; the reads go out a minute after it ends, still inside the
+  // seller session and the Agreement's settle-by time. The seller host, the node and the world share one advancing clock, so the
+  // purchase completes to a verified Deliverable after the reads; the clock returns to the purchase time for the payment and
+  // delivery, and the node keeps each block's own creation time, so the commitment receipt read after the window authenticates.
+  let at = NOW, operationId;
   const clock = { now: () => at };
-  const { world, started } = await completedWorld(t, { clock, node: sharedPurchaseNode(), changes: { listingNotAfter: NOW + 600_000, now: clock.now } });
-  const reads = committedKitReads(world, { beforeReads: () => { at = NOW + 660_000; } });
-  // The drive stops at its first seller claim answer: with the seller host and the node on different clocks, the fixture seller's
-  // delivery after the payment does not complete, which is not what this test checks.
-  const drive = await driveCompletedPurchase(world, { onPrepared: reads.onPrepared, stopAfterFirstClaim: true }).catch((error) => error);
+  const { world, started } = await completedWorld(t, { clock, node: sharedPurchaseNode({ clock }), changes: { listingNotAfter: NOW + 600_000, now: clock.now } });
+  const reads = committedKitReads(world, { beforeReads: () => { at = NOW + 660_000; }, beforePayment: () => { at = NOW; } });
+  const drive = await driveCompletedPurchase(world, { onPrepared: (prepared) => { operationId = prepared.operationId; reads.onPrepared(prepared); } });
   const settled = await reads.settled;
-  assert.ok(drive.checkpoint === 'delivery-ready' || drive.code === FIRST_CLAIM_STOP_CODE, String(drive));
+  assert.equal(drive.checkpoint, 'delivery-ready', 'the purchase completed to a verified Deliverable');
   assert.ok(settled.at > started.seller.listing.validity.notAfter, 'the reads were sent after the Listing window ended');
   assert.deepEqual(settled.requests.map((entry) => entry.path), [DACS_SELLER_HTTP_PATHS.state, DACS_SELLER_HTTP_PATHS.bundleBuyerCopy]);
   for (const entry of settled.requests) assert.equal(entry.signed, true, `the seller host signed its ${entry.path} answer`);
@@ -207,6 +205,17 @@ test('on the completed kit world, state and buyer-copy reads of a committed purc
   for (const code of refusedFor) assert.ok(!/^commitment_|^continuation_commitment_|^discovery_/.test(code), `a read was refused for its commitment or proof: ${code}`);
   assert.equal(settled.discoveryReads, 2, 'each read made its own discovery GET');
   assert.equal(proofReadsOf(world).endpointProofCalls, 0, 'no proof came from endpointProofFor');
+  // Each signed read names the purchase's own job, Agreement, seller-signed Listing pin and buyer: the continuation evidence the
+  // wire authenticated against the retained commitment. The kept commitment tuple hashes to the hash its row stored.
+  const operation = savedOperation(world, operationId), kept = operation.state.protocol;
+  const { listingId, version, contentHash } = operation.terms.listing;
+  const members = { jobId: operation.terms.protocol.jobId, agreementHash: kept.agreement.hash, buyer: kept.sessionDelegation.payload.buyer, listingPin: { listingId, version, contentHash } };
+  assert.equal(sha256Hex(Buffer.from(kept.commitment.anchoredB64, 'base64')), kept.commitment.anchoredHash, 'the reads used the retained commitment tuple');
+  for (const entry of settled.requests) {
+    const { payload } = JSON.parse(Buffer.from(entry.init.headers[DACS_SELLER_HTTP_HEADER], 'base64url'));
+    assert.deepEqual({ path: payload.path, jobId: payload.jobId, agreementHash: payload.agreementHash, buyer: payload.buyer, listingPin: payload.listingPin },
+      { path: entry.path, ...members }, `${entry.path}: the signed read names the purchase's commitment, Agreement and Listing members`);
+  }
   const [payment] = posts(world, 'payments');
   assert.deepEqual({ status: payment?.status, signed: payment?.signed }, { status: 200, signed: true }, 'the committed payment after the window was signed, sent and answered');
 });
