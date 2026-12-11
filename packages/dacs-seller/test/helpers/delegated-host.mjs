@@ -24,8 +24,9 @@ import { FIXTURE_PROFILE, TEST_CONNECTION, authorityReader } from './wire-author
 const DERIVED_HEADER = 'x-dacs-derived-request';
 const { contextChallenge: CHALLENGE, context: CONTEXT, proposals: PROPOSALS, commitments: COMMITMENTS, payments: PAYMENTS, bundleRequest: BUNDLE_REQUEST,
   bundleCountersignature: COUNTERSIGNATURE, bundleBuyerCopy: BUYER_COPY } = DACS_SELLER_HTTP_PATHS;
-// The agent methods the Base effect routes call, each counted in `counts.baseCalls`.
-const BASE_METHODS = ['receiveProposal', 'commit', 'submitPayment', 'bundleRequest', 'countersign', 'confirmBuyerCopy'];
+// The agent methods the Base effect routes call, each counted in `counts.baseCalls`: a payment command reaches the delegated payment
+// entry, the ordinary payment route the direct one.
+const BASE_METHODS = ['receiveProposal', 'commit', 'submitPayment', 'submitDelegatedPayment', 'bundleRequest', 'countersign', 'confirmBuyerCopy'];
 // An attempt file of the host's wire journal: one per operation attempt.
 const JOURNAL_ATTEMPT = /^o-[0-9a-f]+-\d+$/;
 // A countersignature body names a buyer signature; the seller refuses bundle finalization before it reads one.
@@ -37,8 +38,9 @@ const readyOf = (bytes) => JSON.parse(Buffer.from(bytes).toString('utf8')).paylo
  * A paid delegated host world. Options: `publishSignedCreates` (default true) as the native world takes it; `listingNotAfterMs`, the
  * Listing's validity after the clock's start (none by default); `maxReservationUnits`, the host's capacity capability (the host's
  * default when absent); `storeAgreement` (default true), false to leave the finalized Agreement out of the native world;
- * `vettedContext` and `sourceBinding` (none by default) as the native world takes them; and `onAgent(agent)`, called with the
- * agent of every host start before its routes are built, so a test may wrap its methods.
+ * `vettedContext` and `sourceBinding` (none by default) as the native world takes them; `onAgent(agent)`, called with the agent
+ * of every host start before its routes are built, so a test may wrap its methods; and `capabilities(built)` (none by default),
+ * which returns the capabilities each host start takes in place of the world's own `built` ones.
  *
  * Returns:
  * - `session()`: begins, bootstraps and identifies the buyer for the next job; resolves `{ jobId, capability, delegation, scope, bundle,
@@ -55,6 +57,8 @@ const readyOf = (bytes) => JSON.parse(Buffer.from(bytes).toString('utf8')).paylo
  * - `verifyPeer(text, peerHeader)`: resolves once `peerHeader` verifies as the seller's answer to the signed request the world
  *   received with `text`; rejects for a text the world never received with a derived header;
  * - `restart()`, `lookupWith(fn)`, `createsAt(address)`, `advance(ms)`: the native world's;
+ * - `restartOrdinary()`: `restart()` with a host that has no delegated sessions, over the same stores and with the world's `capabilities`
+ *   applied to the native world's; the next restart is delegated again;
  * - `counts`: `proofReads` (discovery reads of the endpoint proof), `discoveryReady` (the last read's `ready`), `delegatedSignatures`,
  *   `responseSignatures` (command answers signed), `contextChallenges` (Base context challenges), `baseCalls` (calls that reached each
  *   agent method of `BASE_METHODS`), `buyerTransfers` (the buyer's transfers the node holds), `evidenceSignatures` (the native world's)
@@ -66,11 +70,13 @@ const readyOf = (bytes) => JSON.parse(Buffer.from(bytes).toString('utf8')).paylo
  * - `interceptNextBaseCall(method, replacement)`: the next call to the agent method `method` of `BASE_METHODS`, on this host or a
  *   restarted one, is counted in `counts.baseCalls` and answered by `replacement(...args)` (a throw propagates) in place of the method;
  *   every later call runs the method;
- * - `native`: the native payment world.
+ * - `native`: the native payment world;
+ * - `agent()`: the seller agent of the host started last.
  * A session of another world is refused with a `TEST` error.
  */
-export async function paidDelegatedHostWorld(t, { publishSignedCreates = true, listingNotAfterMs, maxReservationUnits, storeAgreement = true, vettedContext = null, sourceBinding = null, onAgent } = {}) {
-  let native = null, failing = null, pausing = null, intercepting = null, binding = null, sessionCount = 0;
+export async function paidDelegatedHostWorld(t, { publishSignedCreates = true, listingNotAfterMs, maxReservationUnits, storeAgreement = true, vettedContext = null, sourceBinding = null,
+  onAgent, capabilities = (built) => built } = {}) {
+  let native = null, failing = null, pausing = null, intercepting = null, binding = null, sessionCount = 0, hostAgent = null, ordinary = false;
   const counts = { proofReads: 0, discoveryReady: null, delegatedSignatures: 0, responseSignatures: 0, contextChallenges: 0,
     baseCalls: Object.fromEntries(BASE_METHODS.map((name) => [name, 0])),
     get buyerTransfers() { return native.node.retain().transactions.filter(([, { content }]) => content.type === 'native' && content.from === native.buyerKey.address).length; },
@@ -95,6 +101,7 @@ export async function paidDelegatedHostWorld(t, { publishSignedCreates = true, l
       } };
     },
     handlerOptions: (agent, options) => {
+      hostAgent = agent;
       for (const name of BASE_METHODS) {
         const run = agent[name];
         agent[name] = (...args) => {
@@ -117,12 +124,13 @@ export async function paidDelegatedHostWorld(t, { publishSignedCreates = true, l
     const built = await buildCapabilities(lease), { signer } = built;
     const readOnlyAnswerSigner = async (request) => (request.purpose === 'session-answer' ? Object.freeze({ claim: signer.claim, sign: (bytes) => signer.sign(bytes) })
       : signer.readOnlyAnswerSigner(request));
-    return { ...built, signer: { ...signer, readOnlyAnswerSigner }, ...(maxReservationUnits === undefined ? {} : { maxReservationUnits }) };
+    return capabilities({ ...built, signer: { ...signer, readOnlyAnswerSigner }, ...(maxReservationUnits === undefined ? {} : { maxReservationUnits }) });
   };
   // Every host start is the seamed delegated host. An armed failNextStart closes the started host before it throws, since the native
   // world lists a host only once its start returned.
   const startHost = async ({ dataDirectory, buildCapabilities }) => {
-    const running = await seamed.startSellerHost({ dataDirectory, delegatedSessions: { encryptionKey: Uint8Array.from(KEY) }, buildCapabilities: delegatedCapabilities(buildCapabilities) });
+    const running = ordinary ? await seamed.startSellerHost({ dataDirectory, buildCapabilities: async (lease) => capabilities(await buildCapabilities(lease)) })
+      : await seamed.startSellerHost({ dataDirectory, delegatedSessions: { encryptionKey: Uint8Array.from(KEY) }, buildCapabilities: delegatedCapabilities(buildCapabilities) });
     if (failing === null) return running;
     const armed = failing;
     failing = null;
@@ -257,6 +265,10 @@ export async function paidDelegatedHostWorld(t, { publishSignedCreates = true, l
     return { reached, release: (error) => release(error) };
   };
   const interceptNextBaseCall = (method, replacement) => { intercepting = { method, replacement }; };
-  return { restart: () => native.restart(), session, payload, paymentTransfer, command, verifyPeer, lookupWith: native.lookupWith, createsAt: native.createsAt, counts,
-    advance: native.advance, native, failNextStart, holdAfterCompletion, interceptNextBaseCall };
+  const restartOrdinary = async () => {
+    ordinary = true;
+    try { await native.restart(); } finally { ordinary = false; }
+  };
+  return { restart: () => native.restart(), restartOrdinary, session, payload, paymentTransfer, command, verifyPeer, lookupWith: native.lookupWith, createsAt: native.createsAt, counts,
+    advance: native.advance, native, failNextStart, holdAfterCompletion, interceptNextBaseCall, agent: () => hostAgent };
 }

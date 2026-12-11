@@ -32,13 +32,18 @@ const SETTLEMENT_CREDIT_TIMEOUT_MS = 10000;
 // The effect routes whose completed answer the agent reads again from its retained sources before it is replayed.
 const REVALIDATED_ROUTES = new Set([DACS_SELLER_HTTP_PATHS.proposals, DACS_SELLER_HTTP_PATHS.commitments, DACS_SELLER_HTTP_PATHS.payments]);
 const SCHEMA_ID = 'delegated-command-requests';
-// One row per capability digest and request ID. `envelope` is the signed internal request, stored before it is dispatched; a
-// completed row keeps the exact answer `status` and `text` with its two headers.
+// The most characters of a suspended row's canonical resume scope: the journal id, the job's Deliverable address and a transaction hash.
+const RESUME_SCOPE_MAX_LENGTH = 8192;
+// One row per capability digest and request ID. `envelope` is the signed internal request, stored before it is dispatched; a completed
+// row keeps the exact answer `status` and `text` with its two headers. A payment whose Deliverable CREATE was withheld before any
+// broadcast is `suspended`: it keeps its signed 503 explicit_resume_required answer and its scope as canonical text in `resumeScope`.
 const SCHEMA = `CREATE TABLE IF NOT EXISTS delegated_command_requests (capabilityDigest TEXT NOT NULL, requestId TEXT NOT NULL,
   jobId TEXT NOT NULL, route TEXT NOT NULL, bodyHash TEXT NOT NULL, wireBody TEXT NOT NULL, wireBodyHash TEXT NOT NULL, generation INTEGER NOT NULL,
-  nonce TEXT NOT NULL, expiresAt INTEGER NOT NULL, state TEXT NOT NULL CHECK (state IN ('prepared', 'pending', 'completed')), envelope TEXT,
+  nonce TEXT NOT NULL, expiresAt INTEGER NOT NULL, state TEXT NOT NULL CHECK (state IN ('prepared', 'pending', 'completed', 'suspended')), envelope TEXT,
   status INTEGER, text TEXT, derivedHeader TEXT CHECK (length(derivedHeader) <= ${SELLER_DERIVED_REQUEST_HEADER_MAX_LENGTH}),
-  peerHeader TEXT CHECK (length(peerHeader) <= ${DACS_SELLER_HTTP_LIMITS.maxHeaderLength}), revision INTEGER NOT NULL CHECK (revision >= 1),
+  peerHeader TEXT CHECK (length(peerHeader) <= ${DACS_SELLER_HTTP_LIMITS.maxHeaderLength}),
+  resumeScope TEXT CHECK (resumeScope IS NULL OR (state = 'suspended' AND length(resumeScope) <= ${RESUME_SCOPE_MAX_LENGTH})),
+  revision INTEGER NOT NULL CHECK (revision >= 1),
   PRIMARY KEY (capabilityDigest, requestId))`;
 
 const badRequest = () => refuse('bad_request', 400);
@@ -183,6 +188,10 @@ const PENDING_SQL = `UPDATE delegated_command_requests SET state = 'pending', en
   WHERE capabilityDigest = ? AND requestId = ? AND state = 'prepared' AND revision = ?`;
 const COMPLETE_SQL = `UPDATE delegated_command_requests SET state = 'completed', status = ?, text = ?, derivedHeader = ?, peerHeader = ?, revision = revision + 1
   WHERE capabilityDigest = ? AND requestId = ? AND state = 'pending' AND revision = ?`;
+const SUSPEND_SQL = `UPDATE delegated_command_requests SET state = 'suspended', status = ?, text = ?, derivedHeader = ?, peerHeader = ?, resumeScope = ?, revision = revision + 1
+  WHERE capabilityDigest = ? AND requestId = ? AND state = 'pending' AND revision = ?`;
+// True for a payment answer that is the seller's signed withheld refusal (seller-effect-rows.mjs), which suspends its row.
+const suspends = (route, status, answer) => route === DACS_SELLER_HTTP_PATHS.payments && status === 503 && answer?.cause === 'explicit_resume_required';
 // The stored row of `key` ({ capabilityDigest, requestId }) read through `tx`, or null.
 const readCommand = (tx, { capabilityDigest, requestId }) => tx.db.prepare(ROW_SQL).get(capabilityDigest, requestId) ?? null;
 // Inserts `row` as prepared unless a row of its key exists: one with the same body hash is returned, one with another is a conflict.
@@ -220,7 +229,7 @@ export function mergedCommandRows(contextRows, effectRows) {
  * - `precheck(hookCtx)`, a read that may throw a SellerTransportError before the endpoint proof, the row and the signature;
  * - `afterEffect(hookCtx, { status, text })`, which runs on the Base outcome before the row completes, on the first dispatch and
  *   on every recovery of a pending row, and resolves with the `{ status, text }` stored and answered (a throw leaves it pending);
- *   a proposal's also resolves with the `agreementHash` it bound, which the answer's request carries (null when it bound none).
+ *   a proposal's also resolves with the `agreementHash` it bound, which the answer's request carries (null when it bound none), and a suspended payment's with its `resumeScope`, which its row keeps.
  * `hookCtx` is `{ jobId, scope, generation, capabilityDigest, session, lease, payload, agreementHash, request }`: the gate's job,
  * scope and generation, the capability's digest, the live session, the host lease, the caller's payload, and, for `precheck` the
  * rebuilt and for `afterEffect` the signed Agreement hash, with `request` the signed internal request in `afterEffect` (else null).
@@ -233,6 +242,8 @@ export function mergedCommandRows(contextRows, effectRows) {
  *   `{ envelope: { payload, signature, delegation }, request }`; `peerHeader` is the seller's signature of the Base answer. The
  *   replay of a completed proposal answer that carries the Agreement co-signature resolves with `answerPass` too, whose
  *   `send({ recheck, write })` runs the credit check and the agent's co-signature pass around the mount's write.
+ *   A payment is dispatched inside the agent's delegated admission of its job (`agent.withPaymentResume`). When its row answers the
+ *   signed 503 seller_stopped with cause explicit_resume_required, the row is suspended and a repeat with the same body resolves with it.
  *   It rejects with a SellerTransportError: bad_request (400) for a body that is not the closed canonical command (its delegation
  *   closed too) or whose headers would pass their limits, a row's own `shape`, `rebuild` and `precheck` refusals, the capability
  *   gate's own refusals, session_scope_refused (403) for a supplied scope member that is not the capability's, a capability
@@ -245,7 +256,7 @@ export function mergedCommandRows(contextRows, effectRows) {
  *   cosignature_answer_unavailable (409) when the agent names no co-signature pass for it, operation_uncertain (503) when the credit
  *   check or the pass lookup fails, and, for a payment's, payment_already_recorded (409) when the agent retains another claim's
  *   payment work for the job and the agent's own refusal on a host not assembled for authenticated payment. A Base answer of 408 or
- *   5xx is returned signed and leaves the row pending for the next retry.
+ *   5xx other than the payment's withheld refusal is returned signed and leaves the row pending for the next retry.
  * - `handlers`, keyed by Base path: the state and buyer-copy handlers, each running its Base route once. The host adds the
  *   handlers of its other rows beside them.
  */
@@ -286,21 +297,24 @@ export function createDelegatedCommand({ handle, hostLease, sessions, sessionSto
   // returning it.
   const dispatchStored = async ({ wire, agent, dispatchSellerCommand, signCommandAnswer }, row, hookCtx) => {
     const envelope = JSON.parse(row.envelope);
-    const dispatched = await dispatchSellerCommand({ path: row.route, jobId: row.jobId, requestId: row.requestId, body: JSON.parse(row.wireBody), wire, agent,
+    const dispatch = () => dispatchSellerCommand({ path: row.route, jobId: row.jobId, requestId: row.requestId, body: JSON.parse(row.wireBody), wire, agent,
       request: envelope });
+    // A payment runs inside the delegated admission of its job, which its Deliverable CREATE needs (seller-payment-resume.mjs).
+    const dispatched = row.route === DACS_SELLER_HTTP_PATHS.payments ? await agent.withPaymentResume({ jobId: row.jobId, scope: null }, dispatch) : await dispatch();
     if (dispatched.openedRequest === null) throw unopenedRefusal(dispatched);
     const afterEffect = hookRowOf(row.route)?.afterEffect, signed = envelope.payload;
     const outcome = afterEffect === undefined ? dispatched
       : await afterEffect({ ...hookCtx, agreementHash: signed.agreementHash, request: signed }, { status: dispatched.status, text: dispatched.text });
     // A proposal's answer names the Agreement its afterEffect bound, else null, never the hash its internal request signed.
     const bound = row.route === DACS_SELLER_HTTP_PATHS.proposals ? { agreementHash: outcome.agreementHash ?? null } : {};
-    const request = { ...projectionOf(row, hookCtx.scope), ...bound };
-    const answer = { status: outcome.status, text: canonicalize({ request, result: { answer: withSignedCreateTexts(JSON.parse(outcome.text)) } }),
+    const request = { ...projectionOf(row, hookCtx.scope), ...bound }, baseAnswer = JSON.parse(outcome.text);
+    const answer = { status: outcome.status, text: canonicalize({ request, result: { answer: withSignedCreateTexts(baseAnswer) } }),
       derivedHeader: encoded({ envelope, request }) };
     answer.peerHeader = await signCommandAnswer({ openedRequest: dispatched.openedRequest, status: answer.status, text: answer.text });
+    if (suspends(row.route, answer.status, baseAnswer)) inStore((tx) => updateCommand(tx, row, SUSPEND_SQL, [answer.status, answer.text, answer.derivedHeader, answer.peerHeader, outcome.resumeScope === undefined ? null : canonicalize(outcome.resumeScope)]));
     // A refusal that does not settle the request (an expired request, an unresolved outcome or a Base failure) is answered, signed, and
     // leaves the row pending for the next retry.
-    if (answer.status !== 408 && answer.status < 500) completeCommand(row, answer);
+    else if (answer.status !== 408 && answer.status < 500) completeCommand(row, answer);
     return answer;
   };
   // Stores the answer as the row's completion. A host that stopped before the write withholds the answer and leaves the row pending.
@@ -362,6 +376,8 @@ export function createDelegatedCommand({ handle, hostLease, sessions, sessionSto
     // must still be current when it is written.
     const live = () => { const current = requireCapability(); liveSession(current.jobId, current.generation); };
     if (stored?.state === 'completed') return replayCompleted(ctx.agent, stored, live);
+    // A suspended payment is answered its stored signed refusal again, with nothing dispatched.
+    if (stored?.state === 'suspended') return { status: stored.status, text: stored.text, derivedHeader: stored.derivedHeader, peerHeader: stored.peerHeader };
     const hookCtx = Object.freeze({ jobId: gate.jobId, scope: gate.scope, generation: gate.generation, capabilityDigest: key.capabilityDigest, session,
       lease: hostLease, payload: body.payload, agreementHash: null, request: null });
     const rebuild = rebuildOf(body.route, hookCtx) ?? scopeRefused();
