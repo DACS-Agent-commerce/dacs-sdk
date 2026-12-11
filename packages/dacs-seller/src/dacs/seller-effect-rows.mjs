@@ -44,9 +44,8 @@ const runBase = ({ run }) => run();
  * decorated answer would make the command answer too large to send. A callback that throws refuses signed_create_unavailable (503).
  * The payment's `afterEffect` answers a command for the job's own retained payment claim, while `agent.paymentWithheldNeverInvoked(jobId)`
  * reports a Deliverable CREATE withheld before any broadcast, with 503 `{ error: 'seller_stopped', message,
- * cause: 'explicit_resume_required' }` and the retained resume scope, for the answers a withheld CREATE produces: the route's own
- * refusal or uncertain answer, a 200 whose payment is not final, or the wire's replay refusal of a stored pending request. Any other
- * Base answer, including the live-attempt refusal seller_effect_pending (503), is kept as it is.
+ * cause: 'explicit_resume_required' }` and the retained resume scope, when the Base answer is not final; any other Base answer,
+ * including the live-attempt refusal seller_effect_pending (503), is kept as it is.
  * With `commitOnSignature` true there is a sixth row, `commitmentSignature`, for the commitment signature route, with no
  * `afterEffect`. Its payload carries the buyer's signed CREATE only as `signedProjectionText`, which the row forwards as text so the
  * command's canonical bytes never reorder the CREATE's keys; its `rebuild` refuses bad_request (400) for a payload with a
@@ -75,12 +74,10 @@ export function createEffectCommandRows({ agent, publicSignedCreates, commitOnSi
   const row = (path, rebuild, extra = {}) => Object.freeze({ path, rebuild, handler: runBase, ...extra });
   const { proposals, commitments, commitmentSignature, payments, bundleRequest, bundleCountersignature } = DACS_SELLER_HTTP_PATHS;
   // True for the answers the Base route gives when the journal's withheld CREATE stopped the payment: its own signed 503 seller_stopped
-  // with cause explicit_resume_required, the uncertain answer another assembly classifies it as, a 200 whose payment is not final, or
-  // the wire's replay refusal of a stored pending request, which is the suspension again while the CREATE was never sent.
+  // with cause explicit_resume_required, the uncertain answer another assembly classifies it as, or a 200 whose payment is not final.
   const withheldCreate = (outcome) => {
-    if (outcome.status !== 200 && outcome.status !== 409 && outcome.status !== 503) return false;
+    if (outcome.status !== 200 && outcome.status !== 503) return false;
     try { const answer = JSON.parse(outcome.text); return outcome.status === 200 ? isPendingPaymentAnswer(answer)
-      : outcome.status === 409 ? answer?.error === 'peer_request_replayed'
       : answer?.error === 'operation_uncertain' || (answer?.error === 'seller_stopped' && answer?.cause === 'explicit_resume_required'); } catch { return false; }
   };
   // The job's own retained claim answers the closed seller_stopped refusal while its Deliverable CREATE is withheld and never
