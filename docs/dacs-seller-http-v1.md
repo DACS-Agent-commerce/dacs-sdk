@@ -642,7 +642,9 @@ expiry, and the suspended command's payment body:
   expired (`peer_expired`, 408) after its request expired. When the journal
   proves the CREATE was never sent, it answers the signed 503
   `explicit_resume_required` again and the CREATE can be resumed under a
-  new request ID. Nothing is signed or sent a second time.
+  new request ID once that attempt's 5-minute lease has ended; a new ID
+  before then is refused `seller_effect_pending` (503). Nothing is signed or
+  sent a second time.
 
 ## Discovery document and endpoint proof (new)
 
@@ -1146,7 +1148,7 @@ buyer's own delegation in `signWireRequest` (its code kept, such as
 | `peer_envelope_too_large`, `peer_response_too_large`, `body_too_large` (500) | a signer given a header, response body or request body over the limits: its own input, never the peer's fault; nothing is signed |
 | `explicit_resume_invalid` (401; 500 when signing) | a resume header over the limit, not canonical, failing admission, with other than the proof's members, or with an `expiresAt` outside the lifetime bound; when signing, a signer that is not the buyer or a header over the limit |
 | `explicit_resume_signature_invalid` (401; 500 when signing) | the resume proof's signature is malformed, under another domain, or not the request's buyer's or delegation's key; when signing, the signer returned a malformed signature |
-| `explicit_resume_mismatch` (409) | a resume proof whose buyer, seller, Listing pin, job, effect route, Agreement hash, profile or request hash differs from the request carrying it |
+| `explicit_resume_mismatch` (409) | a resume proof whose buyer, seller, Listing pin, job, effect route, Agreement hash, profile or request hash differs from the request carrying it; a resume proof on `/dacs/v1/sessions/commands`, which takes the unsigned scope pointer instead; or a command under a stored request ID whose pointer is absent, different or newly added (the suspended command's own ID replays its signed 503) |
 | `explicit_resume_expired` (408) | a resume proof whose `expiresAt` is not after the verifier's clock, or not after the latest clock any caller has given the in-memory ledger |
 | `explicit_resume_used` (409) | the ledger already holds this proof |
 | `explicit_resume_ledger_full` (503) | the in-memory ledger holds 4,096 live claims; the verifier throws it unchanged |
