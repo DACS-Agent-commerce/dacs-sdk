@@ -2069,6 +2069,8 @@ while nothing is bound). After the binding every command's scope must carry that
 again, and no second effect. A commitment or payment is refused 409 `session_agreement_unbound` until then, and
 `session_agreement_mismatch` when the seller retains another Agreement. A commitment or payment answer carries the seller's
 `publicSignedCreates` as a direct answer does, stored and signed with it; a lookup that fails refuses 503 `signed_create_unavailable`.
+The command answer is canonical JSON, which sorts object keys, so each of those signed CREATEs, and a payment answer's
+`signedProjection`, travels as its exact signed JSON text: the CREATE's hash covers its content in the key order it was signed in.
 A delegated session asks the seller to open the Agreement context with these two context commands, the challenge first, and the
 seller sends the challenge scope frozen at begin and the identity it stored at the identity step. Their payload must be `{}`, so
 they take no scope or identity from the caller: anything else is refused 400 `bad_request` before the capability is read. The host keeps one row per

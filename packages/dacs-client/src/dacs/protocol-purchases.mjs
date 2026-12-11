@@ -632,6 +632,10 @@ export function createSellerRequestRecords({ db, ops, transaction, holder, now, 
 const EFFECT_ROUTE_PATHS = new Set(DACS_SELLER_HTTP_ROUTES.filter(route => route.auth === 'signed' && route.effect === 'effect').map(route => route.path));
 // The row field that keeps the request ID and body of each delegated context command.
 const CONTEXT_COMMAND_FIELDS = Object.freeze({ [DACS_SELLER_HTTP_PATHS.contextChallenge]: 'contextChallenge', [DACS_SELLER_HTTP_PATHS.context]: 'contextAcceptance' });
+// The delegated commands sent only once the seller has bound the purchase's Agreement: the commitment and the payment.
+const BINDING_GATED_ROUTES = new Set([DACS_SELLER_HTTP_PATHS.commitments, DACS_SELLER_HTTP_PATHS.payments]);
+// The delivery states in which a payment answer points at the Deliverable.
+const DELIVERY_READY = new Set(['delivery-ready', 'delivered']);
 // The Agreement coordinator's proposal identity and a signed state answer's `resumeHint`, each with exactly these members (sorted).
 const TRANSPORT_IDENTITY_NAMES = ['agreementHash', 'buyer', 'jobId', 'planHash', 'proposalHash', 'seller'];
 const RESUME_HINT_NAMES = ['hash', 'lane', 'operationId', 'path'];
@@ -742,18 +746,25 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
   }
   // The command adapter of a delegated purchase, for a flow that already checked the seller declaration: the pinned endpoint and
   // the saved capability and wallet delegation are checked before anything is built. It holds no key and signs nothing. Its
-  // failure members are the seller client's, for the Agreement exchange's notes.
+  // failure members are the seller client's, for the Agreement exchange's notes. Its commitment, payment and bundle methods take the
+  // Base seller client's arguments and answer its unwrapped answers.
   function delegatedCommands(holder) {
     const operation = holder.get(), { endpoint } = checkedDelegatedEndpoint(operation), p = operation.state.protocol;
     if (!p.sessionCommandCapability || !p.sessionDelegation?.signature) throw new OperationError('invalid_state', 'this purchase has no saved seller capability; nothing was sent');
     const { client, requestRecords } = delegatedClientOf(holder, endpoint), pipe = { holder, client, requestRecords, failures: commandFailures() };
-    const send = (route) => contextCommand(pipe, route);
+    const send = (route) => contextCommand(pipe, route), effect = (route, payload) => effectCommand(pipe, route, payload);
+    const { commitments, payments, bundleRequest, bundleCountersignature, bundleBuyerCopy } = DACS_SELLER_HTTP_PATHS;
     return { origin: new URL(endpoint).origin, contextChallenge: () => send(DACS_SELLER_HTTP_PATHS.contextChallenge), request: send,
       propose: (body) => proposalCommand(pipe, body),
       agreementState: async (transportIdentity) => {
         await settleProposal(pipe);
         return runCommand(pipe, admitCommand(pipe, DACS_SELLER_HTTP_PATHS.state, { transportIdentity }));
       },
+      commit: (jobId, { signedProjection } = {}) => effect(commitments, { jobId, ...(signedProjection === undefined ? {} : { signedProjection }) }),
+      submitPayment: (body) => effect(payments, body),
+      bundleRequest: (jobId) => effect(bundleRequest, { jobId }),
+      countersign: (jobId, buyerSignature) => effect(bundleCountersignature, { jobId, buyerSignature }),
+      confirmBuyerCopy: async (jobId) => runCommand(pipe, admitCommand(pipe, bundleBuyerCopy, { jobId })),
       recordFailure: (error) => requestRecords.failure(error),
       get failureCause() { return pipe.failures.cause; },
       get failureDispatched() { return pipe.failures.dispatched; } };
@@ -774,6 +785,25 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     if (selected && pipe.holder.get().state.protocol.delegatedCommandHandoffs[selected].stage === 'pending') return resendProposal(pipe, selected);
     return runCommand(pipe, selected ?? admitCommand(pipe, route, payload));
   }
+  // An effect command on `route` with `payload`, selected as the proposal is. A commitment or payment first needs the seller's
+  // binding of the Agreement on the stored row. A payment with another payload than a retention candidate's answers that
+  // candidate's answer, with nothing sent.
+  async function effectCommand(pipe, route, payload) {
+    const selected = selectedEffectEntry(pipe.holder.get().state.protocol, route, payload);
+    if (BINDING_GATED_ROUTES.has(route)) pipe.failures.unsent(() => assertStoredBinding(pipe.holder.get()));
+    const candidate = route === DACS_SELLER_HTTP_PATHS.payments && !selected ? paymentCandidate(pipe.holder.get().state.protocol) : undefined;
+    return candidate ? savedAnswer(candidate) : runCommand(pipe, selected ?? admitCommand(pipe, route, payload));
+  }
+  // Refuses invalid_state unless the stored purchase row holds the seller's binding of the row's Agreement hash. The stored row is
+  // read, not the caller's copy, so a binding removed or changed since that copy was taken is seen.
+  function assertStoredBinding(operation) {
+    const p = ops.get(operation.accountId, operation.id)?.state.protocol, bound = p?.agreementBinding?.agreementHash;
+    if (typeof bound !== 'string' || bound !== p.agreement?.hash) throw new OperationError('invalid_state', 'the seller has not confirmed the Agreement binding; nothing was sent');
+  }
+  // The answered payment entry that points at a ready delivery and carries the payment evidence's signed projection: the purchase
+  // reads it back from the chain before it relies on it, and while it is kept answered no other payment is sent.
+  const paymentCandidate = (p) => routeEntries(p, DACS_SELLER_HTTP_PATHS.payments).map(([, entry]) => entry).find((entry) => entry.stage === 'answered' && !entry.refusal
+    && DELIVERY_READY.has(savedAnswer(entry).delivery?.status) && isRecord(savedAnswer(entry).signedProjection));
   // Before any other Agreement command: a saved bound proposal answer whose binding was not saved yet saves it, and the latest
   // proposal, when its answer was never saved, is sent again.
   async function settleProposal(pipe) {
