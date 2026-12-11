@@ -74,6 +74,21 @@ export const DELEGATED_COMMAND_REFUSALS = Object.freeze({
   signed_create_unavailable: Object.freeze({ status: 503, message: 'signed_create_unavailable' }),
 });
 
+/**
+ * `answer` with each signed CREATE it carries as its exact signed JSON text: every `publicSignedCreates` value, and a payment
+ * answer's `signedProjection`. A command answer is canonical JSON, which sorts object keys, while a CREATE's hash covers its content
+ * in the key order it was signed in; a string keeps that order. Returns any other answer, and a `null` projection, unchanged.
+ */
+export function withSignedCreateTexts(answer) {
+  if (!isPlainObject(answer)) return answer;
+  const texts = {};
+  if (isPlainObject(answer.publicSignedCreates)) {
+    texts.publicSignedCreates = Object.fromEntries(Object.entries(answer.publicSignedCreates).map(([address, create]) => [address, JSON.stringify(create)]));
+  }
+  if (isPlainObject(answer.signedProjection)) texts.signedProjection = JSON.stringify(answer.signedProjection);
+  return { ...answer, ...texts };
+}
+
 // Refuses bad_request unless `body` is the closed command, with a closed delegation, sent as its own canonical bytes, whose
 // `bodyHash` is the hash of the canonical body without that member.
 function admitCommandForm(rawBody, body) {
@@ -184,6 +199,15 @@ function updateCommand(tx, row, sql, values) {
   return readCommand(tx, row);
 }
 
+/** The delegated command rows by label: each `contextRows` row joined with the `effectRows` row of its label; a member both have is a TypeError. */
+export function mergedCommandRows(contextRows, effectRows) {
+  return Object.fromEntries(Object.keys({ ...contextRows, ...effectRows }).map((label) => {
+    const gates = contextRows[label] ?? {}, effect = effectRows[label] ?? {};
+    if (Object.keys(gates).some((member) => Object.hasOwn(effect, member))) throw new TypeError(`the delegated command row ${label} has a member twice`);
+    return [label, Object.freeze({ ...gates, ...effect })];
+  }));
+}
+
 /**
  * Builds a delegated host's command path over the host's custody: `handle` is its internals handle (`transaction`,
  * `registerSchema`), `hostLease` the lease token, `sessions` its `{ state(jobId) }`, `sessionStore` the host's session store (its
@@ -204,7 +228,8 @@ function updateCommand(tx, row, sql, values) {
  * Returns `{ command, handlers }` for createSellerHttpHandler's `delegatedCommands`:
  * - `command(ctx)`, with the mount's frozen `{ rawBody, body, wire, agent, dispatchSellerCommand, signCommandAnswer }`, resolves with
  *   `{ status, text, derivedHeader, peerHeader }`: `text` is the canonical `{ request, result: { answer } }`, `request` the command's
- *   fifteen-member request and `answer` the Base route's answer; `derivedHeader` is the unpadded base64url of the canonical
+ *   fifteen-member request and `answer` the Base route's answer with its signed CREATEs as text (withSignedCreateTexts);
+ *   `derivedHeader` is the unpadded base64url of the canonical
  *   `{ envelope: { payload, signature, delegation }, request }`; `peerHeader` is the seller's signature of the Base answer. The
  *   replay of a completed proposal answer that carries the Agreement co-signature resolves with `answerPass` too, whose
  *   `send({ recheck, write })` runs the credit check and the agent's co-signature pass around the mount's write.
@@ -270,7 +295,7 @@ export function createDelegatedCommand({ handle, hostLease, sessions, sessionSto
     // A proposal's answer names the Agreement its afterEffect bound, else null, never the hash its internal request signed.
     const bound = row.route === DACS_SELLER_HTTP_PATHS.proposals ? { agreementHash: outcome.agreementHash ?? null } : {};
     const request = { ...projectionOf(row, hookCtx.scope), ...bound };
-    const answer = { status: outcome.status, text: canonicalize({ request, result: { answer: JSON.parse(outcome.text) } }),
+    const answer = { status: outcome.status, text: canonicalize({ request, result: { answer: withSignedCreateTexts(JSON.parse(outcome.text)) } }),
       derivedHeader: encoded({ envelope, request }) };
     answer.peerHeader = await signCommandAnswer({ openedRequest: dispatched.openedRequest, status: answer.status, text: answer.text });
     // A refusal that does not settle the request (an expired request, an unresolved outcome or a Base failure) is answered, signed, and

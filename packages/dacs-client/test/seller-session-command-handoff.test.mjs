@@ -1441,3 +1441,271 @@ test('a signed seller refusal of a delegated proposal is saved and replayed with
   await checkpoint('an immediate repeat', () => p.call('agreementSubmit'));
   await checkpoint('a repeat after a restart', async () => { b.restart(); await p.call('agreementSubmit'); });
 });
+
+// ---- The commitment and payment of a delegated purchase ----
+const { commitments: COMMITMENTS, payments: PAYMENTS } = DACS_SELLER_HTTP_PATHS;
+const UNBOUND = 'the seller has not confirmed the Agreement binding; nothing was sent';
+/** A purchase of a paid world taken through its Agreement and the seller's commitment, which leaves it awaiting the buyer's approval. */
+async function committed(b) {
+  const { p, h, signature } = await planned(b);
+  await p.call('agreementSubmit', signature);
+  assert.deepEqual([b.stored(p.id).status, protocolOf(b, p).stage], ['awaiting_approval', 'seller-committed'], 'the Agreement is anchored and the seller committed');
+  assert.deepEqual(b.anchorCalls, { readRetained: 0, verifyReceipt: 0 }, 'the buyer read the commitment from the chain');
+  return { p, h };
+}
+/** A committed purchase of a paid world the buyer approved; the row waits for the wallet's payment. */
+async function paidPurchase(b) {
+  const { p, h } = await committed(b);
+  await b.handOff(p);
+  return { p, h };
+}
+/** The wallet's transfer for purchase `p`, reported through the public wallet-result call; returns the transfer hash. */
+async function reportPayment(b, p) {
+  const txHash = b.buyerPays(p);
+  await p.call('reportWalletResult', { txHash });
+  return txHash;
+}
+const lastAttempt = (b, p, step) => protocolOf(b, p).attempts.filter((attempt) => attempt.step === step).at(-1);
+/** The data of the purchase's last stored event of protocol step `step`, which keeps the refusal code. */
+const lastEvent = (b, p, step) => b.events(p.id).filter(({ type }) => type === `protocol_${step}`).at(-1)?.data;
+const routesOf = (sends) => sends.map(({ route }) => route);
+/** What a refused or replayed payment must leave as it was: the payment sends, entries, records and seller payment runs. */
+const paymentEffects = (b, p) => ({ sends: b.commandSends(PAYMENTS).length, entries: canonicalize(handoffsOn(b, p, PAYMENTS)), records: recordIds(b, p, PAYMENTS),
+  runs: b.host.counts.baseCalls.submitPayment, suspension: protocolOf(b, p).sellerSuspension });
+/** A planned purchase whose process stopped at the first save after its anchored Agreement, before any commitment; restarted once. */
+async function anchoredAtRest(b) {
+  const { p, h, signature } = await planned(b), commitments = b.commandSends(COMMITMENTS).length;
+  b.failWrites(({ event }) => event === 'protocol_agreement_public_projection_retained');
+  await p.call('agreementSubmit', signature);
+  b.failWrites(null);
+  assert.deepEqual([b.commandSends(COMMITMENTS).length - commitments, protocolOf(b, p).stage], [0, 'agreement-anchored'], 'the process stopped after the anchored Agreement');
+  b.restart();
+  return { p, h };
+}
+/**
+ * Arms `patch(binding)` on the stored binding of a purchase at rest after its anchored Agreement and runs the public recheck; the
+ * edit lands inside the recheck, after its Agreement state read and anchored save and before its commitment. Returns the purchase,
+ * the binding before the edit and the counts before the recheck.
+ */
+async function recheckWithBindingEdit(b, patch) {
+  const { p, h } = await anchoredAtRest(b), binding = protocolOf(b, p).agreementBinding;
+  const before = { sends: b.commandSends().length, commitments: b.commandSends(COMMITMENTS).length, fired: b.bindingEditFired, runs: b.host.counts.baseCalls.commit };
+  b.editBindingAfterAnchor(p.id, patch(binding));
+  await p.call('protocolRecheck');
+  assert.equal(b.bindingEditFired - before.fired, 1, 'the binding edit fired once');
+  const beforeEdit = routesOf(b.commandSends().slice(before.sends, b.bindingEditAt));
+  assert.ok(beforeEdit.includes(STATE) && !beforeEdit.includes(COMMITMENTS), 'the recheck read the Agreement state before the edit and sent no commitment before it');
+  return { p, h, binding, before };
+}
+/** Asserts that the commitment of `p` was refused for its binding before anything was admitted or sent. */
+function assertCommitmentUnbound(b, p, before, leg) {
+  assert.deepEqual([lastAttempt(b, p, 'commit-request')?.outcome, lastAttempt(b, p, 'commit-request')?.reason], ['unavailable', UNBOUND], `${leg}: the refusal is recorded`);
+  assert.deepEqual([b.commandSends(COMMITMENTS).length - before.commitments, recordIds(b, p, COMMITMENTS), b.host.counts.baseCalls.commit - before.runs], [0, [], 0],
+    `${leg}: no commitment was admitted, sent or run`);
+  assert.equal(b.stored(p.id).status, 'agreement_pending', `${leg}: the purchase waits`);
+}
+
+test('the paid drive runs identity, context challenge, context, proposal, binding, commitment and payment in that order, and a missing binding stops it before the commitment', async (t) => {
+  await t.test('the commands go in order and the seller runs each effect once', async (t) => {
+    const b = await delegatedBuyerWorld(t, { paid: true }), { p, h } = await paidPurchase(b);
+    await reportPayment(b, p);
+    assert.deepEqual(routesOf(b.commandSends()).filter((route) => route !== STATE), [CHALLENGE, CONTEXT, PROPOSALS, COMMITMENTS, PAYMENTS]);
+    const { receiveProposal, commit, submitPayment } = b.host.counts.baseCalls;
+    assert.deepEqual([receiveProposal, commit, submitPayment], [1, 1, 1], 'one proposal, commitment and payment effect');
+    assert.equal(protocolOf(b, p).agreementBinding.agreementHash, h, 'the binding was saved from the proposal answer');
+    for (const route of [COMMITMENTS, PAYMENTS]) assert.equal(bodyOf(commandsTo(b, route)[0]).scope.agreementHash, h, `the ${route} command carries the bound Agreement hash`);
+  });
+
+  await t.test('a changed binding stops the commitment before anything is sent', async (t) => {
+    const b = await delegatedBuyerWorld(t, { paid: true });
+    const { p, before } = await recheckWithBindingEdit(b, (binding) => ({ agreementBinding: { ...binding, agreementHash: OTHER_HASH } }));
+    assertCommitmentUnbound(b, p, before, 'changed');
+    assert.equal(protocolOf(b, p).agreementBinding.agreementHash, OTHER_HASH, 'the stored binding is the edited one');
+  });
+
+  await t.test('a deleted binding stops the commitment before anything is sent', async (t) => {
+    const b = await delegatedBuyerWorld(t, { paid: true });
+    const { p, before } = await recheckWithBindingEdit(b, () => ({ agreementBinding: undefined }));
+    assertCommitmentUnbound(b, p, before, 'deleted');
+    assert.equal(protocolOf(b, p).agreementBinding, undefined, 'no recovery restored the binding before the commitment');
+  });
+
+  await t.test('with the binding unchanged the same steps send one commitment', async (t) => {
+    const b = await delegatedBuyerWorld(t, { paid: true });
+    const { p, h, binding, before } = await recheckWithBindingEdit(b, () => ({}));
+    assert.deepEqual(protocolOf(b, p).agreementBinding, binding, 'the binding is unchanged');
+    assert.deepEqual([b.commandSends(COMMITMENTS).length - before.commitments, b.host.counts.baseCalls.commit - before.runs], [1, 1], 'one commitment was sent and run');
+    assert.deepEqual([bodyOf(commandsTo(b, COMMITMENTS).at(-1)).scope.agreementHash, binding.agreementHash], [h, h], 'under the bound and planned Agreement hash');
+    assert.equal(b.stored(p.id).status, 'awaiting_approval');
+  });
+});
+
+test('a payment with another payload is refused while an earlier payment is still pending', async (t) => {
+  const b = await delegatedBuyerWorld(t, { paid: true }), { p } = await paidPurchase(b);
+  b.gate(PAYMENTS, 'lose-request');
+  await reportPayment(b, p);
+  const [[, entry], more] = handoffsOn(b, p, PAYMENTS);
+  assert.deepEqual([entry.stage, more, protocolOf(b, p).sellerSuspension, b.commandSends(PAYMENTS).length], ['pending', undefined, undefined, 1], 'the one payment sent has no known outcome');
+  const before = paymentEffects(b, p);
+  await b.protocol.recheck(b.stored(p.id), { ...b.coordinates(p.id), reportedTxHash: 'e'.repeat(64) }, {});
+  assert.deepEqual([lastEvent(b, p, 'native-evidence').outcome, lastEvent(b, p, 'native-evidence').code], ['held', 'stored_request_mismatch'], 'the other payload is refused');
+  assert.deepEqual(paymentEffects(b, p), before, 'nothing was admitted, saved or sent');
+});
+
+test('a paid delegated purchase asks the wallet for exactly three signatures, in order, and none again after a restart', async (t) => {
+  const b = await delegatedBuyerWorld(t, { paid: true }), p = b.purchase({ agreementContext: DEM_DELIVERY_CONTEXT_SOURCE });
+  const { args } = await runSteps(b, p);
+  assert.deepEqual([b.signatures(), Object.keys(args).filter((step) => Object.values(args[step]).some((value) => typeof value === 'string' && value !== b.address))],
+    [3, ['agreementBeginAccept', 'agreementDelegation', 'agreementIdentityAccept']], 'the begin proof, the delegation and the presentation, once each');
+  const session = () => canonicalize(['sessionBegin', 'sessionDelegation', 'sessionCommandCapability'].map((field) => protocolOf(b, p)[field]));
+  const saved = session();
+  await p.call('agreementContextAccept');
+  const { request } = await p.call('agreementPlan', { signature: args.agreementIdentityAccept.presentationSignature });
+  await p.call('agreementSubmit', { agreementSignature: b.walletSign(request.agreementMessage) });
+  await b.handOff(p);
+  b.restart();
+  await reportPayment(b, p);
+  assert.deepEqual([b.commandSends(PAYMENTS).length, b.host.counts.baseCalls.submitPayment], [1, 1], 'the payment went after the restart');
+  assert.deepEqual([b.signatures() - 1, b.signerCalls(), session()], [3, 0, saved], 'beside the Agreement signature, no step asked the wallet or a session signer again');
+});
+
+test('the saved payment entries equal the authenticated answers and hold no token', async (t) => {
+  const b = await delegatedBuyerWorld(t, { paid: true }), { p } = await paidPurchase(b);
+  await reportPayment(b, p);
+  const saved = protocolOf(b, p), { token } = saved.sessionCommandCapability;
+  const answered = b.commandSends().map(({ route }) => route).filter((route, at, all) => all.indexOf(route) === at).flatMap((route) => b.relayed(route).map(({ answer }) => json(answer.body)));
+  for (const [requestId, entry] of Object.entries(saved.delegatedCommandHandoffs)) {
+    assert.deepEqual([entry.stage, entry.refusal, entry.answer], ['answered', undefined, answered.find((relayed) => relayed.request.requestId === requestId)], `${entry.route}: the saved answer is the authenticated one`);
+    assert.ok(entry.capabilityRef === sha256Hex(token) && !JSON.stringify(entry).includes(token), `${entry.route}: the entry names the token by its hash only`);
+  }
+  const [[, payment]] = handoffsOn(b, p, PAYMENTS), { publicSignedCreates, signedProjection, status, delivery } = payment.answer.result.answer;
+  for (const [address, text] of Object.entries(publicSignedCreates)) {
+    const create = JSON.parse(text);
+    assert.deepEqual([sha256Hex(JSON.stringify(create.content)), typeof create.signature, create.content.data[1].metadata.logicalAddress], [create.hash, 'object', address],
+      `${address}: the signed CREATE as its signed text, whose hash covers its content as written`);
+  }
+  assert.equal(typeof signedProjection, 'string', 'the payment evidence projection is kept as its signed text');
+  const { nativeEvidence } = protocolOf(b, p);
+  assert.deepEqual([nativeEvidence.sellerStatus, nativeEvidence.delivery, nativeEvidence.nativeReadback], [status, delivery.status, 'present'],
+    'the purchase used the unwrapped answer, whose projection read back from the chain');
+  assert.equal(protocolOf(b, p).sellerAnswer, undefined, 'no command wrote the seller answer');
+});
+
+/**
+ * A paid purchase cut after its payment answer was saved and before the purchase retained it: the buyer's first evidence read after
+ * the answer fails once, so the purchase holds. Returns the purchase and the transfer hash.
+ */
+async function paymentAnsweredNotSettled(b) {
+  const { p } = await paidPurchase(b), { script } = b.native.node, fault = { fired: 0 };
+  b.changeNext(PAYMENTS, (answer) => {
+    script.programRead = () => { script.programRead = null; fault.fired++; throw new Error('TEST the node cannot read the storage program'); };
+    return answer;
+  });
+  const txHash = await reportPayment(b, p);
+  assert.equal(fault.fired, 1, 'the evidence read after the payment answer failed once');
+  const [[, entry], more] = handoffsOn(b, p, PAYMENTS), { answer } = entry.answer.result;
+  assert.deepEqual([more, entry.stage, ['delivery-ready', 'delivered'].includes(answer.delivery.status), typeof answer.signedProjection], [undefined, 'answered', true, 'string'],
+    'the payment entry is an answered candidate');
+  assert.deepEqual([protocolOf(b, p).stage, protocolOf(b, p).sellerAnswer, b.commandSends(PAYMENTS).length, b.host.counts.baseCalls.submitPayment],
+    ['native-payment-evidence-held', undefined, 1, 1], 'the purchase holds without the seller answer after one payment');
+  return { p, txHash, answer };
+}
+
+test('no payment is sent while an answered payment candidate exists', async (t) => {
+  const b = await delegatedBuyerWorld(t, { paid: true }), { p, answer } = await paymentAnsweredNotSettled(b), before = paymentEffects(b, p);
+  const recheckWith = async (reportedTxHash, leg) => {
+    await b.protocol.recheck(b.stored(p.id), { ...b.coordinates(p.id), reportedTxHash }, {});
+    const { sellerStatus, delivery } = protocolOf(b, p).nativeEvidence;
+    assert.deepEqual([sellerStatus, delivery], [answer.status, answer.delivery.status], `${leg}: the purchase took the candidate's answer`);
+    assert.deepEqual(paymentEffects(b, p), before, `${leg}: no payment was admitted, saved or sent`);
+  };
+  await recheckWith('e'.repeat(64), 'another transfer hash');
+  b.restart();
+  await recheckWith('d'.repeat(64), 'a third hash after a restart');
+
+  // With the transfer's own payload the saved answer is replayed; the purchase settles, and later rechecks send nothing.
+  await p.call('protocolRecheck');
+  assert.notEqual(protocolOf(b, p).stage, 'native-payment-evidence-held', 'the evidence read back and the purchase settled');
+  await p.call('protocolRecheck');
+  b.restart();
+  await p.call('protocolRecheck');
+  assert.deepEqual(paymentEffects(b, p), before, 'the settled purchase sent nothing more');
+});
+
+test('a payment is refused while the saved binding is missing or different, after a valid commitment', async (t) => {
+  const b = await delegatedBuyerWorld(t, { paid: true }), { p } = await paidPurchase(b), binding = protocolOf(b, p).agreementBinding, txHash = b.buyerPays(p);
+  assert.deepEqual([b.commandSends(COMMITMENTS).length, b.host.counts.baseCalls.commit], [1, 1], 'one commitment was sent and run');
+  const before = paymentEffects(b, p);
+  const refused = (leg) => {
+    const { outcome, code, reason } = lastEvent(b, p, 'native-evidence');
+    assert.deepEqual([outcome, code, reason], ['held', 'invalid_state', UNBOUND], `${leg}: the payment is refused`);
+    assert.deepEqual(paymentEffects(b, p), before, `${leg}: nothing was admitted, saved or sent`);
+  };
+  b.seedProtocol(p.id, { agreementBinding: undefined });
+  await p.call('reportWalletResult', { txHash });
+  refused('missing');
+  b.seedProtocol(p.id, { agreementBinding: { ...binding, agreementHash: OTHER_HASH } });
+  await p.call('protocolRecheck');
+  refused('different');
+  b.seedProtocol(p.id, { agreementBinding: binding });
+  await p.call('protocolRecheck');
+  assert.deepEqual([b.commandSends(PAYMENTS).length, b.host.counts.baseCalls.submitPayment], [1, 1], 'with the binding restored one payment is sent and run');
+});
+
+test('each delegated command is accepted under its own mapped route', async (t) => {
+  const b = await delegatedBuyerWorld(t, { paid: true }), { p } = await paidPurchase(b);
+  await reportPayment(b, p);
+  for (const route of [CHALLENGE, CONTEXT, PROPOSALS, COMMITMENTS, PAYMENTS]) {
+    const [[requestId, entry]] = handoffsOn(b, p, route);
+    assert.deepEqual([entry.request.path, entry.request.route, bodyOf(commandsTo(b, route, requestId)[0]).body.route], [route, route, route], `${route}: the expected request names the route`);
+    assert.deepEqual([entry.stage, entry.refusal], ['answered', undefined], `${route}: the seller's answer was accepted and saved`);
+  }
+});
+
+test('a suspended delegated payment is not sent again until the buyer resumes that suspension', async (t) => {
+  const b = await delegatedBuyerWorld(t, { paid: true }), { p } = await paidPurchase(b), txHash = b.buyerPays(p), from = b.commandSends().length;
+  b.beforeConnect(() => b.setStopped(true));
+  await p.call('reportWalletResult', { txHash }).catch(() => {});
+  const { sellerSuspension } = protocolOf(b, p), [[requestId, entry]] = handoffsOn(b, p, PAYMENTS);
+  assert.ok(sellerSuspension?.id, 'the stop seen before the payment left suspends the purchase');
+  assert.deepEqual([b.commandSends().length - from, entry.stage], [0, 'pending'], 'the payment was saved and not sent');
+  const records = canonicalize(b.records(p.id));
+  const unchanged = (leg) => {
+    assert.deepEqual([b.commandSends().length - from, protocolOf(b, p).sellerSuspension, canonicalize(b.records(p.id))], [0, sellerSuspension, records], `${leg}: nothing was sent`);
+  };
+  b.setStopped(false);
+  await p.call('protocolRecheck');
+  unchanged('a recheck without the suspension');
+  b.service.status(b.stored(p.id).accountId, p.id, p.token);
+  unchanged('a status read');
+  b.restart();
+  await p.call('protocolRecheck');
+  unchanged('a recheck after a restart');
+  await p.call('protocolRecheck', { resumeSuspensionId: `${sellerSuspension.id}-other` });
+  unchanged('a resume naming another suspension');
+  await p.call('protocolRecheck', { resumeSuspensionId: sellerSuspension.id });
+  assert.deepEqual(b.commandSends().slice(from), [{ route: PAYMENTS, requestId }], 'the resume sends the saved payment once');
+  assert.equal(commandsTo(b, PAYMENTS, requestId)[0].body.toString('base64url'), entry.bodyB64, 'with the saved bytes');
+  assert.equal(b.host.counts.baseCalls.submitPayment, 1, 'one seller payment run');
+});
+
+test('a delegated commitment is read back from each signed CREATE as its signed text, and a reordered or object CREATE is not taken', async (t) => {
+  const b = await delegatedBuyerWorld(t, { paid: true });
+  const rewritten = async (rewrite) => {
+    const { p, signature } = await planned(b);
+    b.changeNext(COMMITMENTS, resigned(b, (answer) => ({ ...answer, publicSignedCreates: Object.fromEntries(Object.entries(answer.publicSignedCreates).map(([address, text]) => [address, rewrite(text)])) })));
+    await p.call('agreementSubmit', signature);
+    return p;
+  };
+  const exact = await committed(b), [[, entry]] = handoffsOn(b, exact.p, COMMITMENTS);
+  for (const text of Object.values(entry.answer.result.answer.publicSignedCreates)) assert.notEqual(text, canonicalize(JSON.parse(text)), 'the signed text is not in canonical order');
+
+  const reordered = await rewritten((text) => canonicalize(JSON.parse(text)));
+  assert.deepEqual([b.stored(reordered.id).status, protocolOf(b, reordered).stage], ['agreement_pending', 'agreement-anchored'], 'a reordered CREATE does not read back');
+  assert.notEqual(lastAttempt(b, reordered, 'commitment').outcome, 'verified');
+
+  const parsed = await rewritten((text) => JSON.parse(text));
+  assert.deepEqual([lastAttempt(b, parsed, 'commit-request').reason, handoffsOn(b, parsed, COMMITMENTS)[0][1].stage],
+    ['the seller command answer does not match the saved command', 'pending'], 'a CREATE that is not its signed text is refused and not saved');
+  assert.equal(protocolOf(b, parsed).stage, 'agreement-anchored');
+});
