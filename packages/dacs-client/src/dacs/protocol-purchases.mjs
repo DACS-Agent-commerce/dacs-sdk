@@ -926,21 +926,22 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     proofSessions.set(operation.id, { session, key });
     return session;
   }
-  // Before a wallet message or the delegation's acceptance: a ready proof inside its window and a fresh Listing read. A retained
-  // session that is not ready is read again, so a seller that became ready is seen.
+  // Before a wallet message or the delegation's acceptance: a ready proof inside its window and a fresh Listing read. Every
+  // session is checked the same way, because a proof can expire during the Listing read that verified it; a session that is not
+  // ready is read again first, so a seller that became ready is seen.
   // The wire reads its authority with no deadline of its own, so the whole check ends at the seller request timeout.
   async function readyProofSession(operation) {
     const signal = AbortSignal.timeout(sellerRequestTimeoutMs);
     try {
       const retained = retainedSession(operation);
       let session = retained?.proof.ready ? retained : await proofSessionFor(operation, { signal, expired: retained ?? undefined });
-      if (session === retained) {
+      if (session.proof.ready) {
         try {
-          await settleOnAbort(retained.assertCurrent(), signal);
+          await settleOnAbort(session.assertCurrent(), signal);
         } catch (error) {
           // The proof can expire during the fresh Listing read this check makes; one fresh discovery read then replaces it.
           if (error?.code !== 'discovery_expired') throw error;
-          session = await proofSessionFor(operation, { signal, expired: retained });
+          session = await proofSessionFor(operation, { signal, expired: session });
         }
       }
       if (!session.proof.ready) throw new OperationError('seller_not_ready', 'the seller is not ready; nothing was signed');
