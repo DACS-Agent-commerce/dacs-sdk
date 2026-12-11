@@ -16,7 +16,7 @@ import tls from 'node:tls';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { resolveDacsPublicHostV1 } from '@kynesyslabs/dacs';
-import { DACS_SELLER_DISCOVERY_PATH, DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
+import { DACS_SELLER_DISCOVERY_PATH, DACS_SELLER_HTTP_PATHS, DACS_SELLER_SESSION_PATHS } from '@kynesyslabs/dacs/wire';
 import { sellerFailureCause } from '../src/dacs/seller-http.mjs';
 import { createSellerHttpsConnector, SellerHttpsConnectorError } from '../src/dacs/seller-https-connector.mjs';
 import { createLoopbackTestCa } from './helpers/loopback-test-ca.mjs';
@@ -614,6 +614,44 @@ test('refuses origins that are not public endpoints and requests that are not se
   const refusals = [{ path: '/dacs/v1/other' }, { path: `${PATH}?a=1` }, { method: 'GET' }, { method: 'PUT' }, { body: 'text' }, { body: undefined }, { deadlineMs: 0 }, { maxResponseBytes: Number.NaN }, { maxResponseHeaderBytes: -1 }];
   for (const extra of refusals) await failure(send(connector, ORIGIN, extra), refused('admit', 'other'));
   assert.deepEqual([seen.resolved.length, seen.traces.length], [0, 0]);
+});
+
+test('four session routes use the pinned HTTPS connector with bounded requests', async (t) => {
+  const sessionPaths = ['/dacs/v1/sessions/begin', '/dacs/v1/sessions/bootstrap', '/dacs/v1/sessions/identity', '/dacs/v1/sessions/commands'];
+  assert.deepEqual(Object.values(DACS_SELLER_SESSION_PATHS), sessionPaths);
+  const atCap = new Uint8Array(64 * 1024).fill(0x20);
+  const overCap = new Uint8Array(64 * 1024 + 1).fill(0x20);
+  const seller = await startSeller(t, leaves.valid, (socket) => reply(socket, 200, {}, 'ok'));
+  for (const path of sessionPaths) {
+    const { connector, seen } = rig();
+    const result = await send(connector, originOf(seller), { path, body: atCap });
+    assert.deepEqual([result.status, Buffer.from(result.body).toString()], [200, 'ok'], path);
+    assert.deepEqual(seen.admitted, [`${HOST}=${PUBLIC_A}`]);
+    assert.equal(seen.options[0].servername, HOST);
+    // A body over the route's cap, a GET and a session name outside the four are refused before DNS.
+    const refusedRig = rig();
+    for (const extra of [{ path, body: overCap }, { path, method: 'GET', body: undefined }, { path: '/dacs/v1/sessions/other' }]) {
+      await failure(send(refusedRig.connector, originOf(seller), extra), refused('admit', 'other'));
+    }
+    assert.deepEqual([refusedRig.seen.resolved.length, refusedRig.seen.traces.length], [0, 0]);
+  }
+  assert.deepEqual(seller.seen.requests.map((bytes) => bytes.subarray(0, bytes.indexOf('\r\n')).toString('latin1')), sessionPaths.map((path) => `POST ${path} HTTP/1.1`));
+  assert.ok(seller.seen.requests.every((bytes) => bytes.length - bytes.indexOf('\r\n\r\n') - 4 === atCap.length));
+  // The signed routes keep no route body cap in the connector.
+  assert.equal((await send(rig().connector, originOf(seller), { body: overCap })).status, 200);
+  const [begin, , , commands] = sessionPaths;
+  const privateRig = rig({ resolveHost: async () => ['10.0.0.1'] });
+  await failure(send(privateRig.connector, ORIGIN, { path: begin }), refused('admit', 'address'));
+  assert.equal(privateRig.seen.traces.length, 0);
+  const wrongHost = await startSeller(t, leaves.wrongHost);
+  await failure(send(rig().connector, originOf(wrongHost), { path: commands }), refused('tls', 'tls'));
+  assert.equal(wrongHost.seen.bytes, 0);
+  const elsewhere = await startSeller(t, leaves.valid, (socket) => reply(socket, 200));
+  const redirecting = await startSeller(t, leaves.valid, (socket) => reply(socket, 307, { location: `${originOf(elsewhere)}${commands}` }, 'moved'));
+  const redirected = await send(rig().connector, originOf(redirecting), { path: commands });
+  assert.deepEqual([redirected.status, redirected.body.length, elsewhere.seen.connections], [307, 0, 0]);
+  const oversized = await startSeller(t, leaves.valid, (socket) => reply(socket, 200, {}, 'x'.repeat(LIMITS.maxResponseBytes + 1)));
+  await failure(send(rig().connector, originOf(oversized), { path: commands }), unknown('response-headers', 'oversized'));
 });
 
 test('seller failure causes include address, redirect and oversized', () => {
