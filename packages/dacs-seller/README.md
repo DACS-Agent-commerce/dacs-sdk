@@ -2041,6 +2041,9 @@ The started host then has `sessions`:
 - `sweep()` and `reports(cursor?)`: the host keeps every key. It has no authenticated proof yet that a purchase is over, so the
   sweep records `seller_session_retirement_proof_unavailable` for each key, or `seller_session_retirement_failed` for one that
   does not open. It runs at startup and after each periodic sweep. `reports` pages these records, 100 at a time.
+- `retireNow(jobId)` records the same report for one known job and returns it. It keeps the key, its status, generation and
+  revision. A malformed or unknown job, and a stopped or closed host, are refused before anything is written. It never deletes a
+  key: in this release a key is kept, whether its row is intact or damaged, and key deletion is not available yet.
 
 The keys are sealed with AES-256-GCM in the host's private transport store. Restart with the same encryption key to keep using
 them. Under `KILL` `state` and `reports` still answer while `begin`, `sweep` and signing refuse `seller_stopped`.

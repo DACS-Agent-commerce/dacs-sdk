@@ -105,6 +105,7 @@ import { createContextCommandRows } from './dacs/seller-delegated-context.mjs';
 import { createEffectCommandRows } from './dacs/seller-effect-rows.mjs';
 import { copyDelegatedKey, openDelegatedCustody, sellerSessionStore } from './dacs/seller-delegated-keys.mjs';
 import { createDelegatedSessionRoutes } from './dacs/seller-delegated-sessions.mjs';
+import { createDelegatedRetireNow } from './dacs/seller-delegated-retirement.mjs';
 import { createSellerEndpointProof } from './dacs/seller-endpoint-proof.mjs';
 import { SellerTransportError, createSellerTransportStore, pinValid, sellerStoreInternals } from './dacs/seller-transport-auth.mjs';
 import { createWireContext } from './dacs/seller-wire-requests.mjs';
@@ -347,9 +348,8 @@ function admitListener(listener, listing) {
   return { ...admitted, tls: { cert: listener.tls.cert, key: listener.tls.key } };
 }
 
-// Resolves once the host listens: { url, publicOrigin, listingPin, seller, timeouts, drain(), close(options), idle({ deadlineMs }), phase() }
-// (host-phases.mjs), plus `sessions` { begin, state, sweep, reports } when `delegatedSessions` is given. Once the host is closed
-// every effect refuses `seller_stopped` with `reason` 'host-closed'.
+// Resolves once the host listens: { url, publicOrigin, listingPin, seller, timeouts, drain(), close(options), idle({ deadlineMs }), phase() } (host-phases.mjs),
+// plus `sessions` { begin, state, sweep, reports, retireNow } when `delegatedSessions` is given; `retireNow` records one job's report and deletes no key. Once the host is closed every effect refuses `seller_stopped` with `reason` 'host-closed'.
 // The optional `delegatedSessions: { encryptionKey }`, a seller-supplied Uint8Array of exactly 32 bytes, makes the host the owner of
 // the session keys buyers delegate to (seller-delegated-keys.mjs). Any other value is refused with a TypeError of code
 // `seller_session_key_invalid` before the lock. The host copies the key before it takes the lock, keeps the keys sealed under that
@@ -775,7 +775,7 @@ export async function startSellerHost(options) {
       close,
       idle,
       phase: phases.phase,
-      ...(custody === null ? {} : { sessions: custody.sessions }),
+      ...(custody === null ? {} : { sessions: Object.freeze({ ...custody.sessions, retireNow: createDelegatedRetireNow({ custody, closing: custodyOptions.closing, stopped: custodyOptions.stopped, now }) }) }),
     });
   } catch (error) {
     // No host is returned, so nothing uses the key copy again.

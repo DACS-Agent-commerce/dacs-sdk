@@ -39,6 +39,7 @@ import { createDemosSr2Adapter, createInMemoryDemosSr2Journal } from '../../src/
 import { createAppendOnlyLanes, createEffectHistory } from '../../src/dacs/effect-history.mjs';
 import { createExplicitResume } from '../../src/dacs/explicit-resume.mjs';
 import { createHostOwnership } from '../../src/dacs/host-ownership.mjs';
+import { startSellerHost } from '../../src/host.mjs';
 import { createHostEffectGate } from '../../src/host-effect-gate.mjs';
 import { createOwnedWork } from '../../src/host-owned-work.mjs';
 import { createHostPhases } from '../../src/host-phases.mjs';
@@ -73,6 +74,7 @@ import { createLiveAttemptGate, createReservationAccounting } from '../../src/da
 import { createSellerTransportStore, sellerStoreInternals } from '../../src/dacs/seller-transport-auth.mjs';
 import { sellerCapabilityStore } from '../../src/dacs/seller-delegated-capabilities.mjs';
 import { copyDelegatedKey, openDelegatedCustody, sellerDelegatedKeyInternals, sellerDelegatedKeyProbe, sellerSessionStore } from '../../src/dacs/seller-delegated-keys.mjs';
+import { createDelegatedRetireNow } from '../../src/dacs/seller-delegated-retirement.mjs';
 import { createDelegatedSessionRoutes } from '../../src/dacs/seller-delegated-sessions.mjs';
 import { createDelegatedCommand } from '../../src/dacs/seller-delegated-command.mjs';
 import { createDelegatedCommands } from '../../src/dacs/seller-delegated-commands.mjs';
@@ -231,6 +233,7 @@ export function capabilityBuilders(t) {
     }],
     ['src/dacs/seller-delegated-keys.mjs#sellerSessionStore', () => sellerSessionStore(delegatedCustody().internals)],
     ['src/dacs/seller-delegated-capabilities.mjs#sellerCapabilityStore', () => sellerCapabilityStore(delegatedCustody().internals)],
+    ['src/dacs/seller-delegated-retirement.mjs#createDelegatedRetireNow', () => createDelegatedRetireNow({ custody: delegatedCustody(), closing: () => false, stopped: () => false, now: () => 0 })],
     ['src/dacs/seller-delegated-sessions.mjs#createDelegatedSessionRoutes', (w) => {
       const custody = delegatedCustody();
       return createDelegatedSessionRoutes({ listing: w.context.listing, wire: w.context.wire, store: sellerSessionStore(custody.internals), internals: custody.internals,
@@ -398,7 +401,9 @@ async function sharedWorlds(t) {
   const deliveryAnchor = { authority: 'TEST-inventory', writer: seller.claim, publish: never('publish'), read: async () => ({ status: 'absent' }), readRetained: async () => ({ status: 'absent' }), verifyReceipt: async () => 'valid' };
   const delivery = createDevnetDemoDeliveryCapability({ authority: deliveryAnchor.authority, anchor: deliveryAnchor });
   const demContext = createDemDeliveryContext({ authority: 'TEST-inventory', resolveBuyer: async () => null, resolveSeller: async () => null, ...HOST_CONTEXT_CALLBACKS });
-  const hostWorld = await contextHostFixture(t);
+  // The guard fixture's start passes a top-level `delegatedSessions`, so the host result carries the `sessions` capability the
+  // returned-member classification covers.
+  const hostWorld = await contextHostFixture(t, { startHost: (options) => startSellerHost({ ...options, delegatedSessions: { encryptionKey: new Uint8Array(32) } }) });
   const host = await hostWorld.start();
   const approval = createExactOperatorApproval({ maxTotalOs: '10000000000', evidencePath: join(privateDirectory(t), 'approvals.jsonl'), now: () => 0, sellerApproval: { mode: 'manual' },
     authorize: never('the operator') });
