@@ -49,8 +49,8 @@ Journal errors reach you unchanged. The native transfer lane is a separate lane.
 The package is cleared for TP-1 testnet purchases only; it is not cleared for mainnet or any other network. These conditions came from the package hold and still apply:
 
 - Keep `private: true` and the reviewed public exports. Publishing needs the coordinated release-set admission described above.
-- Run `test/purchase-integrity.test.mjs`, `test/purchase-review-races.test.mjs` and `test/readback-review-decisions.test.mjs` against the host's deployed purchase store, not only this package's SQLite store. Cover both completion orders, same-hash terminal decisions, native supersession and restart. The store must give a synchronous, re-entrant, serializing transaction (`BEGIN IMMEDIATE` or equivalent) in which nested calls join the outer one.
-- Bind the approved, immutable DEC-16 testnet identity record. Refuse missing or fixture pins and non-approved identities before any effect, and rerun the zero-signature and zero-broadcast cases.
+- In the SDK repository, `packages/dacs-client/test/` contains `purchase-integrity.test.mjs`, `purchase-review-races.test.mjs` and `readback-review-decisions.test.mjs`. Run the same cases against the host's deployed purchase store. Cover both completion orders, same-hash terminal decisions, native supersession and restart. The store must give a synchronous, re-entrant, serializing transaction (`BEGIN IMMEDIATE` or equivalent) in which nested calls join the outer one.
+- Bind the approved, immutable testnet identity record whose pins this package checks in `src/wallet/approved-record-pins.mjs`. Refuse missing or fixture pins and non-approved identities before any effect, and rerun the zero-signature and zero-broadcast cases.
 - Finish the independent programme review.
 
 Where the package came from is in `SOURCES.md` in the SDK repository.
