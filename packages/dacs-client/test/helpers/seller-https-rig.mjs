@@ -6,7 +6,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import https from 'node:https';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createSellerHttpsConnector } from '../../src/dacs/seller-https-connector.mjs';
+import { createSellerHttpsConnector, SellerHttpsConnectorError } from '../../src/dacs/seller-https-connector.mjs';
 import { createLoopbackTestCa } from './loopback-test-ca.mjs';
 
 export const SELLER_HOST = 'seller.example.test';
@@ -48,12 +48,25 @@ export const NO_TRANSMIT_GUARDS = Object.freeze({ prepareTransmit: async () => {
 
 /**
  * A stand-in connector that answers each send from `fetchImpl(url, {method, headers, body})`, where `body` is the
- * request text. A fetch Response becomes `{status, headers, body}` the way the real connector returns it.
+ * request text. A fetch Response becomes `{status, headers, body}` the way the real connector returns it. As the real
+ * connector does, a send whose answer has not come by `deadlineMs` fails with its timeout error; an answer that comes
+ * later is dropped.
  */
 export const connectorFromFetch = (fetchImpl) => Object.freeze({
-  async send({ origin, path, method, headers, body }) {
-    const response = await fetchImpl(`${origin}${path}`, { method, headers, body: new TextDecoder().decode(body) });
-    return { status: response.status, headers: Object.fromEntries(response.headers), body: new Uint8Array(await response.arrayBuffer()) };
+  async send({ origin, path, method, headers, body, deadlineMs }) {
+    const answer = (async () => {
+      const response = await fetchImpl(`${origin}${path}`, { method, headers, body: new TextDecoder().decode(body) });
+      return { status: response.status, headers: Object.fromEntries(response.headers), body: new Uint8Array(await response.arrayBuffer()) };
+    })();
+    if (!Number.isFinite(deadlineMs)) return answer;
+    let timer;
+    const expired = new Promise((_resolve, reject) => {
+      timer = setTimeout(() => reject(new SellerHttpsConnectorError('response', 'timeout', 'seller https deadline expired')), deadlineMs);
+    });
+    try { return await Promise.race([answer, expired]); } finally {
+      clearTimeout(timer);
+      answer.catch(() => {});
+    }
   },
 });
 

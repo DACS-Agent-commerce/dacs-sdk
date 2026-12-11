@@ -1,4 +1,5 @@
-// The seller policy's write budget, fee cap and confirmation checks, and its approval ledger across a restart.
+// The seller policy's write budget, fee cap and confirmation checks, and its approval ledger across a restart, and the installed
+// host's delivery evidence under that ledger: a lost answer to the evidence CREATE is read back, never sent twice, and settles once.
 // Two approvers over one approval ledger, as two processes would hold it, spend one budget under the ledger's writer
 // lock. One data directory serves one public host at a time (its state lock); this is the ledger's own guarantee
 // beneath that. The fee rows decide exact writes through the policy approver; the restart rows run the seller's Node
@@ -8,12 +9,15 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { privateDataDirectory, replyTo, spyTransactionSignatures } from './helpers/seller-node-wallet-world.mjs';
+import { nodeConnection, privateDataDirectory, replyTo, spyTransactionSignatures } from './helpers/seller-node-wallet-world.mjs';
 import { ledgerWorld, policyApprovalFor } from './helpers/seller-node-wallet-ledger-world.mjs';
+import { policyHostWorld } from './helpers/seller-policy-host-world.mjs';
 import { address, artifactAuthority, buyer, confirmationFor, deliveredHashFor, JOBS, PAYMENT_TX_REF, pin, requestFor, seller, sourceBinding, T0 } from './helpers/d5-policy-fixtures.mjs';
 
 const { createExactOperatorApproval, heldPolicyBudget, parsePolicyLedger } = await import('../src/devnet-demo/operator-approval.mjs');
 const { SELLER_APPROVAL_LEDGER_FILE } = await import('../src/cli/config.mjs');
+const { createDevnetDemoDeliveryCapability } = await import('../src/devnet-demo/native-delivery.mjs');
+const { nativeDemDeliveryConfig } = await import('../src/dacs/native-dem-delivery-consumer.mjs');
 
 const SIGN_FORMAT = 'dacs-node2-seller-policy-sign-authorization/v1';
 const DEM = 1_000_000_000n;
@@ -180,4 +184,87 @@ test('an unknown seller CREATE is read back on restart and is never sent twice',
   assert.deepEqual(world.node.broadcasts.map((tx) => tx.hash), sent, 'the CREATE was broadcast once');
   assert.equal((await world.ledger.signLines()).length, 1, 'under one authorization');
   assert.deepEqual((await world.ledger.completions(reservationId)).map((line) => line.outcome), ['spent'], 'which settles spent once');
+});
+
+const addressOfTransaction = (transaction) => transaction.content.data[1].metadata.logicalAddress;
+
+// The delivery capability's constructor refuses every authority that is not a token admitted for this connection's own binding.
+async function assertBoundAuthority(policyHost) {
+  const [{ token, binding }] = policyHost.delivery, { artifactAnchor } = policyHost.world.port;
+  const foreign = (await nodeConnection()).admission.binding;
+  const build = (authority, bound) => () => createDevnetDemoDeliveryCapability({ authority, binding: bound, anchor: artifactAnchor, deliveryEvidenceEnabled: true });
+  assert.throws(build(policyHost.label, binding), { code: 'authority_unbound' }, 'a bare TP1- label is refused');
+  assert.throws(build(token, undefined), { code: 'authority_unbound' }, 'a token without its binding is refused');
+  assert.throws(build(token, foreign), { code: 'authority_unbound' }, 'a token with another connection\'s binding is refused');
+  assert.notEqual(nativeDemDeliveryConfig(build(token, binding)()), null, 'the token with its own binding builds the capability');
+}
+
+// A paid job of the policy host whose delivery evidence CREATE the node applies and whose answer is lost. The seller cannot tell whether
+// it was sent, so it holds delivery and never signs or sends that CREATE again.
+async function lostEvidenceAnswer(policyHost) {
+  const { job } = await policyHost.commit();
+  await policyHost.pay([job]);
+  const address = `dacs4:evidence:${job.jobId}`, broadcasts = () => policyHost.node.broadcasts.filter((transaction) => addressOfTransaction(transaction) === address);
+  let lost = false;
+  policyHost.world.addReply((row) => {
+    const call = row.body?.params?.[0];
+    if (call?.extra !== 'broadcastTx' || lost) return undefined;
+    const transaction = call.data.response.data.transaction;
+    if (addressOfTransaction(transaction) !== address) return undefined;
+    lost = true;
+    policyHost.node.applied.set(transaction.hash, structuredClone(transaction));
+    policyHost.node.nonce = transaction.content.nonce;
+    throw new Error('TEST-acknowledgement-lost');
+  });
+  const held = await policyHost.claim(job.jobId);
+  assert.deepEqual([held.status, held.body.delivery?.status, lost], [200, 'delivery-ready', true], 'the answer was lost and the seller holds delivery');
+  assert.equal(broadcasts().length, 1, 'the CREATE was sent once');
+  return { job, address, broadcasts };
+}
+
+// The evidence CREATE's sign lines in the policy ledger and the completions of their reservations.
+async function evidenceAuthorizations(policyHost, address) {
+  const lines = await policyHost.ledger();
+  const signs = lines.filter((line) => line.format === SIGN_FORMAT && JSON.parse(line.requestBytes).content.logicalAddress === address);
+  return { signs, completions: lines.filter((line) => line.outcome && signs.some((sign) => sign.reservationId === line.reservationId)) };
+}
+
+test('lost delivery evidence CREATE response uses fresh authenticated readback without resend', async (t) => {
+  const policyHost = await policyHostWorld(t);
+  await assertBoundAuthority(policyHost);
+  const { job, address, broadcasts } = await lostEvidenceAnswer(policyHost);
+  const [{ hash }] = broadcasts(), held = await evidenceAuthorizations(policyHost, address);
+  assert.deepEqual([held.signs.length, held.completions.length], [1, 0], 'one authorization, still held while the answer is unknown');
+  await policyHost.restart();
+  const readbacks = [];
+  policyHost.world.addReply((row) => { if (row.body?.params?.[0]?.message === 'getTxByHash' && JSON.stringify(row.body).includes(hash)) readbacks.push(hash); return undefined; });
+  const done = await policyHost.claim(job.jobId);
+  assert.deepEqual([done.status, done.body.delivery?.status], [200, 'delivered'], 'the restarted seller delivers');
+  assert.ok(readbacks.length > 0, 'it read the CREATE back from the node');
+  const { evidenceReceipt } = done.body.delivery;
+  assert.deepEqual([evidenceReceipt.logicalAddress, evidenceReceipt.transactionRef.value], [address, hash], 'the receipt is the one CREATE\'s');
+  assert.deepEqual(broadcasts().map((transaction) => transaction.hash), [hash], 'the CREATE was sent once');
+  const settled = await evidenceAuthorizations(policyHost, address);
+  assert.deepEqual([settled.signs.length, settled.completions.map((line) => line.outcome)], [1, ['spent']], 'under one authorization, which settles spent once');
+});
+
+test('repeating delivery evidence readback settles one authorization and sends no second CREATE', async (t) => {
+  const policyHost = await policyHostWorld(t);
+  const { job, address, broadcasts } = await lostEvidenceAnswer(policyHost);
+  const [{ hash }] = broadcasts(), cut = policyHost.cutNextSettlement();
+  // The seller dies after its recovery read the CREATE back and before it appended the settlement.
+  await policyHost.restart();
+  assert.deepEqual(cut.filter(([logicalAddress]) => logicalAddress === address), [[address, true]], 'the recovery read the CREATE back');
+  const cutLines = await evidenceAuthorizations(policyHost, address);
+  assert.deepEqual([cutLines.signs.length, cutLines.completions.length], [1, 0], 'no settlement was appended');
+  await policyHost.restart();
+  const settled = await evidenceAuthorizations(policyHost, address);
+  assert.deepEqual([settled.signs.length, settled.completions.map((line) => line.outcome)], [1, ['spent']], 'the next start settles the one authorization');
+  const answers = [await policyHost.claim(job.jobId), await policyHost.claim(job.jobId)];
+  assert.deepEqual(answers.map((answer) => answer.body.delivery?.status), ['delivered', 'delivered']);
+  const [{ evidenceReceipt }] = answers.map((answer) => answer.body.delivery);
+  assert.deepEqual(answers[1].body.delivery.evidenceReceipt, evidenceReceipt, 'the repeated readback answers the same receipt');
+  assert.deepEqual([evidenceReceipt.logicalAddress, evidenceReceipt.transactionRef.value], [address, hash], 'the exact receipt of the one CREATE');
+  assert.deepEqual(broadcasts().map((transaction) => transaction.hash), [hash], 'one broadcast in all');
+  assert.equal((await evidenceAuthorizations(policyHost, address)).completions.length, 1, 'and still one settlement');
 });
