@@ -453,8 +453,9 @@ test("refuses missing packed export target on compiled package in strict and pre
     const root = releaseFixture({
       changes: {
         [CORE]: {
+          // Keep the core subpaths the staged qualification module imports, so this case fails on its missing target.
           exports: {
-            ".": { types: "./dist/index.d.ts", import: "./dist/index.js" },
+            ...fixtureManifest(CORE, PLANNED).exports,
             "./missing": { types: "./dist/missing.d.ts", import: "./dist/missing.js" },
           },
         },
