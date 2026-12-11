@@ -1110,6 +1110,22 @@ test('the buyer accepts a delegated seller context through two commands', async 
     await p.call('agreementContextAccept');
     assert.deepEqual([commandsTo(b, CONTEXT, protocolOf(b, p).contextAcceptance.requestId).length, entryOf(b, p, 'contextAcceptance').stage], [2, 'answered'], 'the same request is sent again');
   });
+
+  await t.test('a repeated context step replays an unsettled signed answer without sending the command again', async (t) => {
+    const b = await delegatedBuyerWorld(t), { p } = await identified(b);
+    b.changeNext(CONTEXT, resignedAnswer(b, () => ({ error: 'seller_effect_pending', message: 'TEST the seller effect is pending' }), 503));
+    const send = async (leg) => {
+      const error = await refusal(p.call('agreementContextAccept'), 'seller_effect_pending', leg);
+      assert.deepEqual([error.message, error.details], ['TEST the seller effect is pending', { status: 503 }], `${leg}: the saved answer is thrown`);
+    };
+    await send('the first send');
+    const requestId = protocolOf(b, p).contextAcceptance.requestId;
+    assert.deepEqual([entryOf(b, p, 'contextAcceptance').stage, entryOf(b, p, 'contextAcceptance').answerClass], ['answered', 'unknown'], 'the unsettled answer is kept with its class');
+    await send('an immediate repeat');
+    b.restart();
+    await send('a repeat after a restart');
+    assert.equal(commandsTo(b, CONTEXT, requestId).length, 1, 'the saved answer is replayed without a send');
+  });
 });
 
 test('a delegated command survives a crash on either side of its answer save', async (t) => {
