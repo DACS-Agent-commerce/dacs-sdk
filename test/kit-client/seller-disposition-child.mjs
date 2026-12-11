@@ -153,8 +153,10 @@ async function outcomeOf(call) {
  * error }`. Commands: `open { paths?, access, sellerRequestTimeoutMs? }` (access 'installed', 'none', 'wrong-origin' or 'no-reader');
  * `drive` (driveRejectedPurchase, reporting `{ type: 'identifiers', ... }` at its seed point and waiting for `seeded` or `stop`);
  * `replay` (the first answer's request sent again as captured); `variants`; `recheck { variant? }` (variant 'unsigned', 'resigned',
- * 'altered' or 'held', a held reply lasting until the buyer's request deadline or `release`); `release`; `state`; `requests`; `complete` (driveCompletedPurchase, reporting
- * `{ type: 'prepared', operationId, token }` right after prepare); `resume { operationId, token }`; `close`. Resolves 0 after
+ * 'altered' or 'held', a held reply lasting until the buyer's request deadline or `release`); `release`; `state`; `requests`; `complete { stopAfterFirstClaim? }`
+ * (driveCompletedPurchase with that option, reporting `{ type: 'prepared', operationId, token }` right after prepare);
+ * `resume { operationId, token }`; `close`. `state` reads the purchase `drive` made, or the one its `{ operationId, token }` name.
+ * Resolves 0 after
  * `close` or the end of input, with every world closed and the phrase zero-filled.
  */
 export async function runDispositionChild(input, output) {
@@ -225,10 +227,11 @@ export async function runDispositionChild(input, output) {
       return { outcome, paymentsRequests: recorded.slice(from).filter((entry) => entry.path === PAYMENTS_PATH).length, unserved, state: purchaseState(world, drive) };
     },
     async release() { releaseHeld(); await new Promise((resolve) => { setImmediate(resolve); }); return { state: purchaseState(world, drive) }; },
-    async state() { return { state: purchaseState(world, drive) }; },
+    async state({ operationId = drive?.operationId, token = drive?.token }) { return { state: purchaseState(world, { operationId, token }) }; },
     async requests() { return { requests: await Promise.all(recorded.map(checked)) }; },
-    async complete() {
-      const from = recorded.length, outcome = await outcomeOf(() => driveCompletedPurchase(world, { onPrepared: (ids) => say({ type: 'prepared', ...ids }) }));
+    async complete({ stopAfterFirstClaim }) {
+      const from = recorded.length, onPrepared = (ids) => say({ type: 'prepared', ...ids });
+      const outcome = await outcomeOf(() => driveCompletedPurchase(world, { onPrepared, stopAfterFirstClaim }));
       const payments = await Promise.all(recorded.slice(from).filter((entry) => entry.path === PAYMENTS_PATH).map(checked));
       return { mode: 'completed', payments, outcome: outcome.result ?? outcome.error };
     },

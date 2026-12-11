@@ -320,12 +320,15 @@ const capabilities = ({ lease, journal, deliveryJournal, artifactAnchor, walletS
   publishSignedCreates, // optional boolean (default false): put the seller's signed CREATEs of a job's commitment
                         // (commit answer), Deliverable and delivery evidence (payments answer that reports its
                         // delivery) in the answers; true needs an artifactAnchor with retainedSignedCreate
+  commitOnSignature: false, // optional boolean (default false): true mounts commitments/signature (see "Early
+                        // commitment"); give the same value on every start of one data directory; any other
+                        // value refuses the start with commit_on_signature_invalid
   deliverableProducer,  // synchronous, deterministic (input) -> JSON bound to the Agreement and settlement
   deliverySchemaVerifier, // { schemaUrl, verify({ schemaUrl, cleartextPayload }) -> { disposition } }
                           // required when the Listing names a schema; implements that exact schema
   maxJobs: 10000,        // shared agent/store active job cap; checked before challenge consumption
   maxRecords: 10000,     // optional limit on the store's challenge and context records and retained accounting rows
-  maxReservationUnits: 10000, // optional reservation budget, default maxRecords; a purchase allocation is 68 units
+  maxReservationUnits: 10000, // optional reservation budget, default maxRecords; a purchase allocation is 68 units, or 85 with commitOnSignature
   deliveryEvidenceEnabled, // optional boolean (default false): publish settlement evidence with delivery
   listener,              // required: { mode: 'proxy', host: '127.0.0.1' | '::1', port, publicOrigin } or
                          // { mode: 'tls', host: <IP address>, port, publicOrigin, tls: { cert, key } };
@@ -775,6 +778,16 @@ that fee; if the two ceilings together are below it, every Pay is refused.
 The buyer also refuses a receipt above its
 own price plus fee ceilings, or above its mandate cap. Its ceilings need not
 equal the seller's.
+
+### Early commitment
+
+With `commitOnSignature: true` in the factory's result, the host mounts
+`/dacs/v1/commitments/signature`. There the seller signs and publishes its
+commitment CREATE as soon as it holds the buyer's exact signed Agreement
+CREATE, before that CREATE is included. Any buyer the host admits can use the
+route. The agent keeps at most one unresolved early commitment per buyer. With
+the setting off (the default) the route answers an unsigned 404. The setting is
+not stored, so start one data directory with the same value every time.
 
 The HTTP limiter is global (120 requests/minute, eight concurrent requests)
 and includes unauthenticated traffic. Put the host behind a front end with a
@@ -2056,6 +2069,8 @@ while nothing is bound). After the binding every command's scope must carry that
 again, and no second effect. A commitment or payment is refused 409 `session_agreement_unbound` until then, and
 `session_agreement_mismatch` when the seller retains another Agreement. A commitment or payment answer carries the seller's
 `publicSignedCreates` as a direct answer does, stored and signed with it; a lookup that fails refuses 503 `signed_create_unavailable`.
+The command answer is canonical JSON, which sorts object keys, so each of those signed CREATEs, and a payment answer's
+`signedProjection`, travels as its exact signed JSON text: the CREATE's hash covers its content in the key order it was signed in.
 A delegated session asks the seller to open the Agreement context with these two context commands, the challenge first, and the
 seller sends the challenge scope frozen at begin and the identity it stored at the identity step. Their payload must be `{}`, so
 they take no scope or identity from the caller: anything else is refused 400 `bad_request` before the capability is read. The host keeps one row per

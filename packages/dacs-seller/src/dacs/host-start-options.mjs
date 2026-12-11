@@ -15,7 +15,7 @@ const REQUIRED = Object.freeze(['signer', 'listing', 'listener', 'buyerAccess', 
 // The production wallet session builds the payment-evidence pair itself; any other walletSession needs both in the factory's result.
 const PAYMENT_EVIDENCE_PAIR = Object.freeze(['nativePaymentEvidence', 'reconcilePaymentEvidence']);
 const OPTIONAL = Object.freeze([...PAYMENT_EVIDENCE_PAIR, 'afterPaymentObservation', 'observeDemosTransfer', 'resumeDeliverableCreate', 'deliveryEvidenceEnabled', 'deliverySchemaVerifier', 'maxJobs', 'maxRecords',
-  'maxReservationUnits', 'now', 'contextSessionState', 'publishSignedCreates', 'afterFinalize']);
+  'maxReservationUnits', 'now', 'contextSessionState', 'publishSignedCreates', 'commitOnSignature', 'afterFinalize']);
 // The session capabilities an `afterFinalize` hook supplies; beside the production wallet session it also supplies nativeDemDelivery,
 // which that session's anchor backs.
 const SESSION_CAPABILITIES = Object.freeze(['agreementAnchor', 'demDeliveryContext', 'railAuthority', 'sessionAdmission', 'readCommitmentReceipt']);
