@@ -3,7 +3,7 @@
 // incompatibility, as the index's current observation records; the completed world runs a purchase to a verified Deliverable.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { canonicalize, contentHash, finalityCommitmentAddress } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_DOMAINS, DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
@@ -33,13 +33,22 @@ const posts = (world, name) => sellerRequestsOf(world).filter((entry) => entry.p
 const buyerTransfers = (node, buyerAddress) => node.broadcasts.filter((tx) => tx.content.type === 'native' && tx.content.from === buyerAddress);
 const paymentQuestions = (world) => world.approver.contents.filter((content) => content?.action === 'native DEM transfer');
 
-test('a purchase through the public entries on the Base stand-in world still stops at its first incompatibility with no downstream request or effect', async (t) => {
+// The seller's signatures over request answers, apart from the discovery documents it signs.
+const answerSignatures = (fixture) => fixture.signed.filter((text) => !text.startsWith(DACS_SELLER_HTTP_DOMAINS.discovery)).length;
+const discoverySignatures = (fixture) => fixture.signed.filter((text) => text.startsWith(DACS_SELLER_HTTP_DOMAINS.discovery)).map((text) => JSON.parse(text.slice(DACS_SELLER_HTTP_DOMAINS.discovery.length)));
+
+// On the stand-in world a purchase through the public entries still stops at its first incompatibility with no downstream request or effect.
+test('the composed kit host reaches discovery and preserves the existing purchase assertions', async (t) => {
   // One clock for both sides: the client's portal capability also reads the real clock.
   t.mock.method(Date, 'now', () => NOW);
   const { fixture, host } = await composedKitHost(t);
   const world = await purchaseWorld(t, { host, listing: fixture.listing });
-  const sellerSignaturesBefore = fixture.signed.length;
+  const sellerSignaturesBefore = answerSignatures(fixture);
   const { operation, identity, presentation, retained, failure } = await drivePurchase(world);
+
+  // Active control: the Start read the host's own signed discovery document at the Listing's endpoint, apart from the seller POSTs.
+  assert.deepEqual(world.discovery.reads.map(({ method, path, origin }) => ({ method, path, origin })), [{ method: 'GET', path: '/.well-known/dacs-seller.json', origin: fixture.listing.seller.publicEndpoint }]);
+  assert.ok(discoverySignatures(fixture).some((payload) => payload.ready === true), 'the host signed a ready discovery document');
 
   // Control: the delegation and challenge steps ran for real. The wallet signed the returned delegation, the kit host issued the
   // challenge, and the presentation the wallet signed carries the kit's nonce.
@@ -68,8 +77,30 @@ test('a purchase through the public entries on the Base stand-in world still sto
   const requests = Object.fromEntries(REQUEST_COUNTERS.map((name) => [name, world.sellerRequests.filter((path) => path === DACS_SELLER_HTTP_PATHS[name]).length]));
   assert.equal(world.sellerRequests.length, Object.values(requests).reduce((sum, count) => sum + count, 0), 'no seller request outside the counted routes');
   assert.deepEqual({ step: failure.step, code: failure.error.code, failureClass: contextFailure.failureClass, layer: contextFailure.layer,
-    counters: { ...requests, sellerSignatures: fixture.signed.length - sellerSignaturesBefore, walletEffects: world.native.writes.length + world.native.calls.length + world.chain.broadcasts } },
+    counters: { ...requests, sellerSignatures: answerSignatures(fixture) - sellerSignaturesBefore, walletEffects: world.native.writes.length + world.native.calls.length + world.chain.broadcasts } },
   { step: CURRENT.step, code: CURRENT.code, failureClass: CURRENT.failureClass, layer: CURRENT.layer, counters: CURRENT.counters });
+});
+
+test('a seller readiness change gives the next discovery GET newly signed `ready` bytes and refuses a new purchase before signing when false', async (t) => {
+  t.mock.method(Date, 'now', () => NOW);
+  const { fixture, host, dataDirectory } = await composedKitHost(t);
+  // Each buyer world prepares one purchase and asks for its delegation message: `{ error, operation }`.
+  const start = async (world) => {
+    const { operation } = await world.prepare();
+    const error = await world.service.agreementIdentity({ operationId: operation.id, token: world.ops.handoffTokenFor(operation.id), address: rawSeedBuyer.address }).then(() => undefined, (refusal) => refusal);
+    return { error, operation };
+  };
+  const first = await purchaseWorld(t, { host, listing: fixture.listing });
+  assert.equal((await start(first)).error, undefined, 'a ready seller: the purchase reaches its delegation message');
+  // The operator's stop file holds the host's readiness, so its next discovery document is signed again with ready false.
+  writeFileSync(join(dataDirectory, 'KILL'), '');
+  const next = await purchaseWorld(t, { host, listing: fixture.listing });
+  const refused = await start(next);
+  assert.equal(refused.error?.code, 'seller_not_ready');
+  assert.deepEqual([first.discovery.reads.length, next.discovery.reads.length], [1, 1]);
+  assert.deepEqual(discoverySignatures(fixture).map((payload) => payload.ready), [true, false], 'the next read carries newly signed ready:false bytes');
+  assert.equal(next.ops.get('TEST-buyer', refused.operation.id).state.protocol.delegationMessage, undefined, 'no wallet message for the refused purchase');
+  assert.deepEqual(next.sellerRequests, [], 'nothing was signed or sent to the seller');
 });
 
 // The six progress rows of a finished run, as the index records them for its target flip.

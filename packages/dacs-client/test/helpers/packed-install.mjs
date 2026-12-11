@@ -2,8 +2,8 @@
 // directory (no registry, no source-tree import). `copyWithAdmission` packs a temporary,
 // never committed copy of the client whose hold constant is set to a state the test names.
 import { createHash } from 'node:crypto';
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
@@ -65,6 +65,20 @@ export function copyWithAdmission(t, state) {
   assert.equal(declarations.length, 1, `${STATE_MODULE} holds exactly one shipped PURCHASE_ADMISSION declaration`);
   writeFileSync(stateModule, source.replace(declarations[0], `export const PURCHASE_ADMISSION = '${state}';`));
   return directory;
+}
+
+// What the composition world needs besides the installed package.
+const COMPOSITION_FILES = ['test/helpers/public-composition-world.mjs', 'test/helpers/purchase-integrity-operations.mjs',
+  'test/helpers/purchase-integrity-database.mjs', 'test/helpers/passive-native-world.mjs', 'test/helpers/read-only-boundary.mjs', 'test/fixtures/listings.mjs', 'test/fixtures/wallet.mjs',
+  'test/fixtures/tp1-authority-reader.mjs', 'test/helpers/discovery-connector-loader.mjs'];
+
+/** Copies the composition world's files, and any `extra` test files, into the empty `app`. The helpers reach the package as ../../src; here that is the installed copy. */
+export function copyCompositionFiles(app, extra = []) {
+  for (const path of [...COMPOSITION_FILES, ...extra]) {
+    mkdirSync(dirname(join(app, path)), { recursive: true });
+    cpSync(join(packageDir, path), join(app, path));
+  }
+  symlinkSync(join(app, 'node_modules/@kynesyslabs/dacs-client/src'), join(app, 'src'));
 }
 
 /** Installs three archives offline; installedDependencyGraph selects npm's installed lock (including CI's --no-save demosdk version). Returns app, runner and node archive URL. */

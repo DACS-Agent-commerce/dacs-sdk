@@ -48,46 +48,16 @@ import { createListingVerifier, createProtocolPurchases, createSqlitePurchaseSto
 const local = { endpoint: 'https://rpc.example.invalid/', transportAuthority: 'vector-authority', connectionId: 'vector-conn-1' };
 const binding = await bindTp1Profile({ record: TP1_APPROVED_IDENTITY_RECORD, local, readAuthority: async (scope) => ({ local: { ...scope.local },
   chainIdentity: TP1_APPROVED_IDENTITY_RECORD.chainIdentity, provenance: 'TEST-authority', sessionId: scope.sessionId, participants: [] }) });
-let reads = 0;
-const admission = { binding, currentLocal: () => { reads += 1; return { ...local }; } };
+const admission = { binding, currentLocal: () => ({ ...local }) };
 const fee = { feeCeilingOs: '50000000000', chain: { getTransactionFees: async () => 1n } };
-const endpoint = Object.freeze({ TEST: 'endpoint' }), thrown = new Error('TEST-thrown'), rejected = new Error('TEST-rejected');
-const calls = [];
-let answer = () => endpoint;
-const sellerEndpoint = (...args) => { calls.push(args); return answer(); };
-const purchases = createProtocolPurchases({ store: createSqlitePurchaseStore(), admission, dacsProtocol: { sellerEndpoint }, ...fee });
+const purchases = createProtocolPurchases({ store: createSqlitePurchaseStore(), admission, dacsProtocol: {}, ...fee });
 const report = { actionsAdmitted: purchases.actionsAdmitted };
 
-// 35-6: one public call, with the wrapper's own apply observed from this realm for the length of the call.
-const savedApply = Function.prototype.apply, applied = [];
-const observed = async (claim) => {
-  Function.prototype.apply = function recordApply(receiver, args) { applied.push({ fn: this, receiver, args }); return Reflect.apply(savedApply, this, [receiver, args]); };
-  try { return await purchases.assertSellerAdmission(claim); } finally { Function.prototype.apply = savedApply; }
-};
-const claim = Object.freeze({ TEST: 'claim-1' }), otherClaim = Object.freeze({ TEST: 'claim-2' });
-const result = await observed(claim);
-const first = applied.filter((call) => call.args?.[0] === claim);
-const readsOfOne = reads, callsOfOne = calls.length;
-await observed(otherClaim);
-const second = applied.filter((call) => call.args?.[0] === otherClaim);
-report.action = { calls: callsOfOne, sameArgument: calls[0][0] === claim, options: calls[0][1], sameResult: result === endpoint, reads: readsOfOne,
-  applied: first.length, argsLength: first[0]?.args.length, receiverIsPublic: first[0]?.receiver === purchases,
-  receiverOwnsAction: first[0]?.receiver.assertSellerAdmission === first[0]?.fn, sameReceiverAgain: second[0]?.receiver === first[0]?.receiver };
-
-// 35-7: the original's own error, thrown or rejected, is the rejection.
-const identityOf = async (make, error) => { answer = make; return purchases.assertSellerAdmission(claim).then(() => 'resolved', (reason) => reason === error); };
-report.errors = { thrown: await identityOf(() => { throw thrown; }, thrown), rejected: await identityOf(() => Promise.reject(rejected), rejected) };
-answer = () => endpoint;
-
-// 35-8: no caller-supplied profile, record, identity or admission flag is taken, and a copied binding refuses.
+// 35-8: no caller-supplied profile, record, identity or admission flag is taken.
 report.untrusted = Object.fromEntries(['profile', 'record', 'identityRecord', 'actionsAdmitted'].map((name) => {
-  try { createProtocolPurchases({ store: createSqlitePurchaseStore(), admission, dacsProtocol: { sellerEndpoint }, ...fee, [name]: TP1_APPROVED_IDENTITY_RECORD }); return [name, 'built']; }
+  try { createProtocolPurchases({ store: createSqlitePurchaseStore(), admission, dacsProtocol: {}, ...fee, [name]: TP1_APPROVED_IDENTITY_RECORD }); return [name, 'built']; }
   catch (error) { return [name, error.message]; }
 }));
-const before = calls.length;
-const copied = createProtocolPurchases({ store: createSqlitePurchaseStore(), admission: { binding: structuredClone(binding), currentLocal: admission.currentLocal }, dacsProtocol: { sellerEndpoint }, ...fee });
-report.copied = await copied.assertSellerAdmission(claim).then(() => null, (error) => ({ code: error.code, cause: error.cause?.code }));
-report.copiedCalls = calls.length - before;
 
 // The packed Listing verifier over directory and storage-program doubles: a supported fixed-price DEM listing and a control priced in another currency.
 const fixture = JSON.parse(readFileSync(new URL('./listings.json', import.meta.url), 'utf8'));
@@ -126,25 +96,59 @@ function packedApp() {
   return packedReport;
 }
 
-test('admitted, an action through the packed public entry runs once with its receiver and arguments and resolves its result', () => {
-  const { actionsAdmitted, action } = packedApp();
-  assert.equal(actionsAdmitted, true, 'the shipped package admits');
-  assert.deepEqual({ calls: action.calls, sameArgument: action.sameArgument, options: action.options, sameResult: action.sameResult },
-    { calls: 1, sameArgument: true, options: { newPurchase: true }, sameResult: true }, 'the original ran once with the caller\'s own argument and its result is the answer');
-  assert.equal(action.reads, 2, 'the binding check and its synchronous recheck each read the connection once');
-  assert.deepEqual({ applied: action.applied, argsLength: action.argsLength, receiverIsPublic: action.receiverIsPublic, receiverOwnsAction: action.receiverOwnsAction,
-    sameReceiverAgain: action.sameReceiverAgain }, { applied: 1, argsLength: 1, receiverIsPublic: false, receiverOwnsAction: true, sameReceiverAgain: true },
+// The public factory wrapper over a stand-in factory whose one action records each call and returns `answer()`, built with a real
+// binding and a connection read that is counted; purchase actions are admitted in this process.
+async function wrappedAction(t) {
+  setPurchaseAdmission('testnet-tp1');
+  t.after(() => setPurchaseAdmission('held'));
+  const { admitPublicFactory } = await import('../src/public-admission.mjs');
+  const local = { endpoint: 'https://rpc.example.invalid/', transportAuthority: 'vector-authority', connectionId: 'vector-conn-1' };
+  const binding = await wire.bindTp1Profile({ record: wire.TP1_APPROVED_IDENTITY_RECORD, local, readAuthority: async (scope) => ({ local: { ...scope.local },
+    chainIdentity: wire.TP1_APPROVED_IDENTITY_RECORD.chainIdentity, provenance: 'TEST-authority', sessionId: scope.sessionId, participants: [] }) });
+  const stand = { reads: 0, acts: [], answer: () => stand.endpoint, endpoint: Object.freeze({ TEST: 'endpoint' }) };
+  const admission = { binding, currentLocal: () => { stand.reads += 1; return { ...local }; } };
+  function recordingAct(...args) { stand.acts.push({ receiver: this, args }); return stand.answer(); }
+  const admitted = admitPublicFactory(() => ({ act: recordingAct }), { purchase: true });
+  return { stand, binding, admission, admitted, wrapped: admitted({ admission }) };
+}
+
+test('admitted, an action through the public factory wrapper runs once with its receiver and arguments and resolves its result', async (t) => {
+  assert.equal(packedApp().actionsAdmitted, true, 'the shipped package admits');
+  const { stand, wrapped } = await wrappedAction(t);
+  const savedApply = Function.prototype.apply, applied = [];
+  const observed = async (claim) => {
+    Function.prototype.apply = function recordApply(receiver, args) { applied.push({ fn: this, receiver, args }); return Reflect.apply(savedApply, this, [receiver, args]); };
+    try { return await wrapped.act(claim); } finally { Function.prototype.apply = savedApply; }
+  };
+  const claim = Object.freeze({ TEST: 'claim-1' }), otherClaim = Object.freeze({ TEST: 'claim-2' });
+  const result = await observed(claim);
+  const first = applied.filter((call) => call.args?.[0] === claim);
+  const readsOfOne = stand.reads, actsOfOne = stand.acts.length;
+  await observed(otherClaim);
+  const second = applied.filter((call) => call.args?.[0] === otherClaim);
+  assert.deepEqual({ calls: actsOfOne, sameArgument: stand.acts[0].args[0] === claim, sameResult: result === stand.endpoint },
+    { calls: 1, sameArgument: true, sameResult: true }, 'the original ran once with the caller\'s own argument and its result is the answer');
+  assert.equal(readsOfOne, 2, 'the binding check and its synchronous recheck each read the connection once');
+  assert.deepEqual({ applied: first.length, argsLength: first[0]?.args.length, receiverIsPublic: first[0]?.receiver === wrapped, receiverOwnsAction: first[0]?.receiver.act === first[0]?.fn,
+    sameReceiverAgain: second[0]?.receiver === first[0]?.receiver, recordedReceiver: stand.acts[0].receiver === first[0]?.receiver },
+  { applied: 1, argsLength: 1, receiverIsPublic: false, receiverOwnsAction: true, sameReceiverAgain: true, recordedReceiver: true },
   'the wrapper applies the original once to the object that owns it, with the caller\'s arguments');
 });
 
-test('admitted, an action\'s own error is the rejection, with its identity kept', () => {
-  assert.deepEqual(packedApp().errors, { thrown: true, rejected: true });
+test('admitted, an action\'s own error is the rejection, with its identity kept', async (t) => {
+  const { stand, wrapped } = await wrappedAction(t);
+  const thrown = new Error('TEST-thrown'), rejected = new Error('TEST-rejected');
+  const identityOf = async (make, error) => { stand.answer = make; return wrapped.act({ TEST: 'claim-1' }).then(() => 'resolved', (reason) => reason === error); };
+  assert.deepEqual({ thrown: await identityOf(() => { throw thrown; }, thrown), rejected: await identityOf(() => Promise.reject(rejected), rejected) }, { thrown: true, rejected: true });
 });
 
-test('admitted, a caller-supplied profile, record or identity cannot authorize, and a copied binding refuses', () => {
-  const { untrusted, copied, copiedCalls } = packedApp();
+test('admitted, a caller-supplied profile, record or identity cannot authorize, and a copied binding refuses', async (t) => {
+  const { untrusted } = packedApp();
   assert.deepEqual(untrusted, { profile: 'admission_input_untrusted', record: 'admission_input_untrusted', identityRecord: 'admission_input_untrusted', actionsAdmitted: 'admission_input_untrusted' });
-  assert.deepEqual([copied, copiedCalls], [{ code: 'profile_not_admitted', cause: 'tp1_binding_required' }, 0], 'a structured copy of the binding refuses before the original runs');
+  const { stand, binding, admission, admitted } = await wrappedAction(t);
+  const copied = admitted({ admission: { binding: structuredClone(binding), currentLocal: admission.currentLocal } });
+  const refusal = await copied.act({ TEST: 'claim-1' }).then(() => null, (error) => ({ code: error.code, cause: error.cause?.code }));
+  assert.deepEqual([refusal, stand.acts.length], [{ code: 'profile_not_admitted', cause: 'tp1_binding_required' }, 0], 'a structured copy of the binding refuses before the original runs');
 });
 
 test('from the packed admitted client, the Listing verifier\'s v0.1-purchase-support check passes for a supported fixed-price DEM listing', () => {
