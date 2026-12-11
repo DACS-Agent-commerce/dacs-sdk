@@ -2282,11 +2282,10 @@ test('read-only reconciliation of a held payment claim neither signs nor sends: 
   } finally { agent.close(); }
 });
 
-// README (Scope): this package is a fixture-only kit. Nothing in it can read or
-// write a real Demos node, so the capabilities it builds refuse a real node's
-// endpoint, an unregistered source and a non-TEST authority; the claim is pinned
-// here so it cannot drift into one of a seller that runs on a real node.
-test('the package builds capabilities only for the loopback fixture node and TEST authorities: a real node endpoint and an unregistered source are refused', () => {
+// The payment-evidence consumer refuses a bare non-loopback origin; only an exact
+// opaque source capability can authorize its pinned origin. A delivery capability
+// refuses an authority that is not a TEST- label or a bound TP-1 token.
+test('a bare non-loopback node endpoint, an unregistered source and a non-TEST authority are refused', () => {
   for (const rpcUrl of ['https://node2.demos.sh/', 'http://node2.demos.sh/', 'http://localhost:53550/', 'http://127.0.0.1:9/node']) {
     assert.throws(() => createNativePaymentEvidenceConsumer({ rpcUrl }), { name: 'TypeError', message: /owned literal loopback or the exact opaque source/ }, rpcUrl);
   }

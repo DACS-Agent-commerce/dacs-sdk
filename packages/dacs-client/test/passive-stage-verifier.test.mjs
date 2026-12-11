@@ -7,7 +7,7 @@ import assert from 'node:assert/strict';
 import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { installPurchaseAdmissionHook, loadAdmissionDouble } from './helpers/purchase-admission-hook.mjs';
-import { installPackedPair } from './helpers/packed-install.mjs';
+import { copyWithAdmission, installPackedPair } from './helpers/packed-install.mjs';
 
 installPurchaseAdmissionHook();
 const { setPurchaseAdmission } = await loadAdmissionDouble();
@@ -394,7 +394,8 @@ test('held, passive-only and admitted services answer unavailable, unavailable a
 });
 
 test('the installed package binds the passive stage reader to a held service', (t) => {
-  const { app, run } = installPackedPair(t);
+  // The held service is the packed client re-held: a copy whose purchase hold constant is 'held'.
+  const { app, run } = installPackedPair(t, { clientDir: copyWithAdmission(t, 'held') });
   writeFileSync(join(app, 'passive.mjs'), `
     import { DatabaseSync } from 'node:sqlite';
     import { bindTp1Profile, TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/wire';

@@ -13,14 +13,16 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { TP1_APPROVED_IDENTITY_RECORD, TP1_REFUSED_FIXTURE_CHAIN_IDENTITIES } from '@kynesyslabs/dacs/wire';
-import { NetworkBindingError } from '../src/dacs/network-binding.mjs';
-import { nativeWalletLaneKey } from '../src/wallet/devnet-native-transport.mjs';
 import { bindFixture } from './fixtures/tp1-authority-reader.mjs';
 import { createEffectBoundary, cutAppend, flush, refusedAfterContext, setPurchaseAdmission, settleUntil } from './helpers/effect-boundary-fixture.mjs';
-import { boundedCreateWorld } from './helpers/native-create-boundary.mjs';
-import { JOB_IDS } from './helpers/native-create-world.mjs';
-import { CURRENT_PIN, IDENTITY, LANE_PREFIX, PINS, RETIRED_PIN, nativeWorld as world } from './helpers/native-effect-world.mjs';
-import { inPass } from './helpers/pass-context-fixture.mjs';
+
+// Loaded after the admission hook, so everything under test sees the admission double.
+const { NetworkBindingError } = await import('../src/dacs/network-binding.mjs');
+const { nativeWalletLaneKey } = await import('../src/wallet/devnet-native-transport.mjs');
+const { boundedCreateWorld } = await import('./helpers/native-create-boundary.mjs');
+const { JOB_IDS } = await import('./helpers/native-create-world.mjs');
+const { CURRENT_PIN, IDENTITY, LANE_PREFIX, PINS, RETIRED_PIN, nativeWorld: world } = await import('./helpers/native-effect-world.mjs');
+const { inPass } = await import('./helpers/pass-context-fixture.mjs');
 
 const LEASE_MS = 1000;
 const OTHER_PURCHASE = '0x' + '9'.repeat(64);

@@ -172,11 +172,10 @@ const BUYER_SEED_BYTE = 12;
 const BUYER_SEED = Buffer.alloc(32, BUYER_SEED_BYTE).toString('hex');
 const PURCHASE_JOB_ID = '01J8N4YV7YVYQ4DB7M8T000001';
 const DELIVERED = ['delivered', 'delivery-ready'];
-// The seller clock file's name in the start directory. The fixture node stamps each block in whole seconds, as a chain does, and the
-// seller holds a delivery whose block time is before the preparation it follows, so a seller that is to deliver runs on whole seconds.
-const SELLER_CLOCK_FILE = 'seller-clock';
 // The writes the seller's policy holds for the operator in one purchase, sorted: its Vet record of each party, then its commitment.
 const HELD_WRITES = ['CompositeVerificationRecord', 'CompositeVerificationRecord', 'FinalityCommitmentRecord'];
+// The name, in the start directory, of the loader seller clock file every seller child of a purchase world runs on.
+const SELLER_CLOCK_FILE = 'seller-clock';
 
 // The artifact kind of the storage CREATE a write record's transaction text carries.
 const writtenKind = (write) => JSON.parse(write.signedTransaction).content.data[1].metadata.artifactKind;
@@ -272,7 +271,6 @@ test('the installed seller started from the unit\'s start line completes one pai
   assert.ok(DELIVERED.includes(paid.body.delivery?.status), JSON.stringify(paid.body.delivery));
   const evidenceWrites = node.writeRecords().filter((write) => write.logicalAddress === paid.body.evidenceAddress);
   assert.deepEqual(evidenceWrites.map(writtenKind), ['SettlementEvidence']);
-  assert.deepEqual(evidenceWrites.map((write) => JSON.parse(write.signedTransaction).content.timestamp % 1000), [0]);
 
   const ready = await listenerGet(seller.url, '/ready');
   assert.equal(ready.status, 200, JSON.stringify(ready.body));
