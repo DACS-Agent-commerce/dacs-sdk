@@ -9,7 +9,7 @@ import { RELEASE_PACKAGE_LABELS, packages as policyPackages, prepare } from "../
 import { discoverTests } from "../../packages/dacs-client/scripts/test.mjs";
 import { CLIENT, CORE, FIVE, GENERATOR, HOST, PLANNED, SELLER, publish, publisherFixture } from "./fixtures/publisher-harness.mjs";
 import {
-  RELEASE_SET_TEST_TIMEOUT_MS, fixtureManifest, releaseFixture, releaseSet, releaseSetAgainstRegistry, repoRoot, tempDirectory,
+  DIRECTORIES, RELEASE_SET_TEST_TIMEOUT_MS, fixtureManifest, releaseFixture, releaseSet, releaseSetAgainstRegistry, repoRoot, tempDirectory,
 } from "./fixtures/release-set-harness.mjs";
 
 function assertRefusedBeforeNetwork(result, pattern) {
