@@ -34,7 +34,7 @@ async function requestWorld(t, options) {
   const seller = await startHttpsSeller(t, (_req, res) => res.destroy());
   const w = await wireWorld(t, { publicEndpoint: seller.origin, ...options });
   const client = (authentication = w.auth) => createSellerHttpsClient({ publicEndpoint: seller.origin, connector: seller.connector, authentication });
-  const authenticationSigning = sign => w.createSellerWireAuthentication({ ...w.options, sessionSigner: { claim: w.options.sessionSigner.claim, sign } });
+  const authenticationSigning = sign => w.signedPeerAuthentication({ ...w.options, sessionSigner: { claim: w.options.sessionSigner.claim, sign } });
   const change = {
     stop: () => { w.requests.control.stopped = true; },
     hold: () => setPurchaseAdmission('held'),
@@ -322,8 +322,8 @@ test('a signed request whose answer is lost is sent again by a readback replay w
 
 test('a session-key request authentication and a seller transport are refused without an effect boundary', async t => {
   const w = await wireWorld(t);
-  assert.throws(() => w.createSellerWireAuthentication({ ...w.options, effectBoundary: undefined }), { name: 'TypeError', message: /effect_boundary_required/ });
-  assert.throws(() => w.createSellerWireAuthentication({ ...w.options, effectBoundary: {} }), { name: 'TypeError', message: /effect_boundary_required/ });
+  assert.throws(() => w.signedPeerAuthentication({ ...w.options, effectBoundary: undefined }), { name: 'TypeError', message: /effect_boundary_required/ });
+  assert.throws(() => w.signedPeerAuthentication({ ...w.options, effectBoundary: {} }), { name: 'TypeError', message: /effect_boundary_required/ });
   const resolvers = { authority: 'TEST-wire', sessionPolicyFor: () => ({ expiresAt: 1 }), endpointProofFor: () => w.endpointProof };
   assert.throws(() => createSourceDemoSellerTransport(resolvers), { name: 'TypeError', message: /effect boundary/ });
   assert.ok(createSourceDemoSellerTransport({ ...resolvers, effectBoundary: w.options.effectBoundary }));

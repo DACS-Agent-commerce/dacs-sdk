@@ -84,10 +84,10 @@ export async function world(t, { pin: committedPin, agreementHash = sha256Hex('a
       state.signs.push(Buffer.from(bytes));
       return session.sign(bytes);
     } };
-  const { createSellerWireAuthentication } = await import('../../src/dacs/seller-wire-authentication.mjs');
+  const { signedPeerAuthentication } = await import('./signed-peer-authentication.mjs');
   const options = { admission, sessionSigner, delegation, seller: seller.claim, publicEndpoint, endpointProof, job, now: () => state.time, effectBoundary: requests.boundary };
-  const auth = createSellerWireAuthentication(options);
-  return { requests, buyer, seller, session, other, local, state, binding, admission, pin, endpointProof, publicEndpoint, payload, delegation, job, options, auth, createSellerWireAuthentication };
+  const auth = signedPeerAuthentication(options);
+  return { requests, buyer, seller, session, other, local, state, binding, admission, pin, endpointProof, publicEndpoint, payload, delegation, job, options, auth, signedPeerAuthentication };
 }
 /** A world whose endpoint proof names the fixture purchase's own Listing, so the purchase's seller requests can be signed. */
 export const sellerWorld = (t) => {

@@ -17,7 +17,6 @@ export async function resolve(specifier,context,next){
     import { createBuyerChainReadback as actual } from ${JSON.stringify(moduleAt('dacs/buyer-chain-readback.mjs')+'?actual')};
     export const createBuyerChainReadback=(options)=>{const reader=actual(options),state=globalThis[Symbol.for('d15.review.readers')];
       return {...reader,readCommitment:(request)=>state.commitmentReadback?state.commitmentReadback(request):reader.readCommitment(request)};};`);
-  if(specifier.endsWith('/seller-wire-authentication.mjs') && context.parentURL===moduleAt('dacs/protocol-purchases.mjs'))return fake(`export * from ${JSON.stringify(moduleAt('dacs/seller-wire-authentication.mjs')+'?actual')}; export const createSellerWireAuthentication=()=>({});`);
   if(specifier.endsWith('/purchase-protocol.mjs') && context.parentURL===moduleAt('dacs/protocol-purchases.mjs'))return fake(`export * from ${JSON.stringify(moduleAt('dacs/purchase-protocol.mjs')+'?actual')}; export const exchangeAgreement=async()=>globalThis[Symbol.for('d15.review.readers')].anchored;`);
   if(specifier.endsWith('/dacs/chain.mjs') && context.parentURL===moduleAt('wallet/devnet-native-transport.mjs'))return fake(`export * from ${JSON.stringify(moduleAt('dacs/chain.mjs')+'?actual')}; export const createDemosChainReader=()=>({observeTransfer:async hash=>globalThis[Symbol.for('d15.review.readers')].observeTransfer(hash)});`);
   return next(specifier,context);

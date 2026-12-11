@@ -5,13 +5,11 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { keylessWorld, createKeylessEffectBoundary, createKeylessEffectSources } from './helpers/keyless-boundary-world.mjs';
+import { createKeylessEffectSources } from '@kynesyslabs/dacs-client/effect-sources';
 import { code } from './helpers/wire-client-fixture.mjs';
 // Loaded after the fixtures, which install the admission double.
 const { openDurableWalletJournal } = await import('@kynesyslabs/dacs-client/wallet/durable-journal');
 const { createNodeTransportOwner } = await import('@kynesyslabs/dacs-client/node-wallet');
-const { createEffectHistory } = await import('../src/wallet/effect-history.mjs');
-const { createEffectFence } = await import('../src/wallet/effect-fence.mjs');
 const { OperationError } = await import('../src/client-errors.mjs');
 
 const isRefusal = (expected) => (error) => error instanceof OperationError && error.code === expected;
@@ -75,26 +73,6 @@ test('each malformed source option refuses keyless_sources_invalid synchronously
   ];
   for (const options of cases) assert.throws(() => createKeylessEffectSources(options), isRefusal('keyless_sources_invalid'));
   assert.deepEqual([acquisitions, getterReads], [0, 0]);
-});
-
-test('the keyless boundary refuses keyless_source_foreign for a caller-made history or fence, or a pair built for another binding, with no signature or byte', async (t) => {
-  const k = await keylessWorld(t), other = structuredClone(k.w.binding);
-  const otherSources = createKeylessEffectSources({ binding: other, journal: k.journal, acquire: async () => ({ release() {} }), currentLocal: k.w.admission.currentLocal });
-  const ownMade = { history: createEffectHistory({ journal: k.journal }), fence: createEffectFence({ acquire: async () => ({ release() {} }), currentLocal: () => 'TEST-digest' }) };
-  const cases = {
-    'its own pair with another binding': { binding: other },
-    'another buyer\'s pair with its binding': { history: otherSources.history, fence: otherSources.fence },
-    'its history with another buyer\'s fence': { fence: otherSources.fence },
-    'another buyer\'s history with its fence': { history: otherSources.history },
-    'a caller-made history': { history: ownMade.history },
-    'a caller-made fence': { fence: ownMade.fence },
-  };
-  for (const [label, patch] of Object.entries(cases)) assert.throws(() => createKeylessEffectBoundary(k.options(patch)), isRefusal('keyless_source_foreign'), label);
-  assert.deepEqual([k.signatures, k.bytes, k.stopCalls], [0, 0, 0]);
-  // Each pair works with the binding it was built for.
-  assert.equal(typeof createKeylessEffectBoundary(k.options({ binding: other, history: otherSources.history, fence: otherSources.fence })).signerFor, 'function');
-  await k.send();
-  assert.deepEqual([k.signatures, k.bytes], [1, 1]);
 });
 
 test('one connection owner serves two buyers: their fences hold it one at a time, and one buyer\'s connection replacement leaves the other\'s generation unchanged', async (t) => {

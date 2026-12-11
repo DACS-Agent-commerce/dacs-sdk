@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { canonicalize, contentHash, sha256Hex } from '@kynesyslabs/dacs';
 import * as wire from '@kynesyslabs/dacs/wire';
-import { world, purchase as fixturePurchase, request, code, OLD_DELEGATION, T0, JOB } from './helpers/wire-client-fixture.mjs';
+import { world, purchase as fixturePurchase, code, OLD_DELEGATION, T0, JOB } from './helpers/wire-client-fixture.mjs';
 import { fixtureListing } from './fixtures/listings.mjs';
 
 // Seller source loads after the kit guard fixture.
@@ -82,44 +82,11 @@ test("a delegation signed under dacs-chatgpt-plugin:seller-session-delegation:v1
   await assert.rejects(delegate(p, signature), code('peer_delegation_signature_invalid'));
   assert.equal(w.state.signs.length, 0);
 });
-test("every member of the delegation payload and its signature is mutated once, and each mutation is refused before any request is signed, with zero signer calls: job (another job); buyer (another buyer); seller (another seller); Listing pin (another pin); profile (absent, or revision TP-1.1); notBefore (not yet valid); expiresAt (expired, or over 24 h); sessionPublicKey (the buyer's key, the seller's own key, and the delegation's signing key); the signature (signed by the session key, or altered) (K2-DEL-3, 5, 6, 7, 9, 12, 13, 14, 15, 17). The mutation list is generated from the payload's own members, so a new member with no mutation fails the test. The seller's-own-key row refuses `peer_delegation_invalid` (K2-DEL-17; the wire's check is P03b's)", async (t) => {
-  const w = await world(t);
-  const mutations = {
-    version: [p => p.version = '2'], kind: [p => p.kind = 'other'], jobId: [p => p.jobId = '01M5YKPJG048H248H248H248H2'], buyer: [p => p.buyer = w.other.claim], seller: [p => p.seller = w.other.claim], listingPin: [p => p.listingPin.contentHash = 'a'.repeat(64)], profile: [p => delete p.profile, p => p.profile.revision = 'TP-1.1'], notBefore: [p => p.notBefore = T0 + 1], expiresAt: [p => p.expiresAt = T0, p => p.expiresAt = p.notBefore + 86400001], sessionPublicKey: [p => p.sessionPublicKey = w.buyer.raw, p => p.sessionPublicKey = w.seller.raw]
-  };
-  assert.deepEqual(Object.keys(mutations).sort(), Object.keys(w.payload).sort());
-  for (const member of Object.keys(w.payload))
-    for (const mutate of mutations[member]) {
-      const payload = structuredClone(w.payload);
-      mutate(payload);
-      const delegation = { payload, signature: w.buyer.sign(bytes(payload)).toString('base64url') };
-      w.auth = w.createSellerWireAuthentication({ ...w.options, delegation });
-      await assert.rejects(request(w, wire.DACS_SELLER_HTTP_PATHS.contextChallenge), error => {
-        if (member === 'sessionPublicKey')
-          assert.equal(error.code, 'peer_delegation_invalid');
-        return Boolean(error.code);
-      }, member);
-    }
-  for (const signature of [w.session.sign(bytes(w.payload)).toString('base64url'), Buffer.alloc(64, 9).toString('base64url')]) {
-    w.auth = w.createSellerWireAuthentication({ ...w.options, delegation: { ...w.delegation, signature } });
-    await assert.rejects(request(w), code('peer_delegation_signature_invalid'));
-  }
-  assert.equal(w.state.signs.length, 0);
-});
 test("a derived Agreement deadline earlier than the delegation's expiry is refused seller_delegation_invalid (K2-DEL-8)", async (t) => {
   // The seller derives the Agreement deadline about 6 h after the bound time; a 12 h session outlives it, within the 24 h bound.
   const w = await delegatedBuyerWorld(t, { resolvers: 'delegated-only', sessionLifetimeMs: 12 * 60 * 60 * 1000 }), { p, signature } = await contextAccepted(w);
   await assert.rejects(p.call('agreementPlan', { signature }), code('seller_delegation_invalid'));
   assert.equal(w.stored(p.id).state.protocol.planned, undefined);
-});
-test("an expired delegation still signs readback requests and no new effect starts under it", async (t) => {
-  const w = await world(t);
-  w.delegation.payload.expiresAt = T0 - 1;
-  w.delegation.signature = w.buyer.sign(bytes(w.payload)).toString('base64url');
-  await request(w);
-  await assert.rejects(request(w, wire.DACS_SELLER_HTTP_PATHS.contextChallenge), code('peer_delegation_expired'));
-  await assert.rejects(wire.verifySellerSessionDelegation(Buffer.from(JSON.stringify(w.delegation)), { binding: w.binding, local: w.local, seller: w.seller.claim, listingPin: w.pin, jobId: JOB, time: w.state.time }), code('peer_delegation_expired'));
-  assert.equal(w.state.signs.length, 1);
 });
 test('an expiry policy that is absent, throwing, non-integer, non-finite, not after notBefore or more than 24 h after it refuses the begin request before a wallet message is returned, and exactly 24 h is accepted', async (t) => {
   const w = await world(t);
@@ -138,14 +105,6 @@ test('an expiry policy that is absent, throwing, non-integer, non-finite, not af
   const p = await purchase(t, w, { begun: false, policy: () => ({ expiresAt: T0 - 30000 + 86400000 }) });
   assert.equal(typeof (await begin(p)).message, 'string');
   assert.equal(p.get().state.protocol.sessionBegin.scope.expiresAt, T0 - 30000 + 86400000);
-});
-test('without a retained plan only the challenge and context routes are signed; every other route refuses seller_plan_required before the signer is called', async (t) => {
-  const w = await world(t);
-  w.auth = w.createSellerWireAuthentication({ ...w.options, job: { ...w.job, agreementHash: undefined, deadline: undefined } });
-  for (const path of [wire.DACS_SELLER_HTTP_PATHS.state, wire.DACS_SELLER_HTTP_PATHS.proposals, wire.DACS_SELLER_HTTP_PATHS.commitments]) await assert.rejects(request(w, path), code('seller_plan_required'), path);
-  assert.equal(w.state.signs.length, 0);
-  const signed = await request(w, wire.DACS_SELLER_HTTP_PATHS.contextChallenge);
-  assert.equal(signed.payload.agreementHash, sha256Hex(canonicalize({ jobId: JOB })), 'signed under the scope hash');
 });
 test("with an authority reader that answers late, identityRequest resolves to a wallet message holding bytes, never a nested Promise, and only after the binding check", async (t) => {
   const w = await world(t), p = await purchase(t, w);

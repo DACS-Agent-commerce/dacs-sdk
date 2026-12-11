@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 // Seller source loads after the kit guard fixture; every other module loads after both.
 await import('../../dacs-seller/test/helpers/kit-guard-fixture.mjs');
 const { storedWorld, PATHS, bodyFor, errorCode } = await import('./helpers/stored-request-fixture.mjs');
-const { delegatedBuyerWorld } = await import('./helpers/delegated-buyer-world.mjs');
+const { delegatedBuyerWorld, plannedPurchase } = await import('./helpers/delegated-buyer-world.mjs');
 const wire = await import('@kynesyslabs/dacs/wire');
 const { createSqlitePurchaseStore } = await import('../src/seams/purchase-store-not-wired.mjs');
 const { SellerTlsUnusableError } = await import('../src/dacs/seller-http.mjs');
@@ -48,6 +48,25 @@ test('inherited revisions seed progress before record bookkeeping advances the r
   assert.equal(w.stored(p.id).state.protocol.progressGeneration, seeded);
   const saved = await w.internalProtocol.identityRequest(snapshot, w.address);
   assert.ok(saved.operation.state.protocol.progressGeneration > seeded);
+});
+
+test('a delegated purchase keeps stored requests when the next protocol save advances', async (t) => {
+  const w = await delegatedBuyerWorld(t, { paid: true }), { p } = await plannedPurchase(w);
+  const before = w.stored(p.id).state.protocol.sellerRequests;
+  assert.ok(Object.keys(before).length > 0);
+  await p.call('agreementSubmit', { agreementSignature: w.walletSign(w.stored(p.id).state.protocol.planned.agreementMessage) });
+  const after = w.stored(p.id).state.protocol.sellerRequests;
+  for (const key of Object.keys(before)) assert.deepEqual(after[key], before[key], `${key} survives the next save`);
+  // A revision-neutral observation is kept by the next save and does not make it stale.
+  const observation = { at: 'TEST-observation', block: 1 };
+  w.seedProtocol(p.id, { deliveryDeadline: observation });
+  const saved = await w.internalProtocol.recheck(w.stored(p.id), null);
+  assert.deepEqual([w.stored(p.id).state.protocol.deliveryDeadline, saved.status], [observation, 'awaiting_approval']);
+  // A save from a stale snapshot publishes nothing over the newer progress.
+  const snapshot = w.stored(p.id);
+  w.seedProtocol(p.id, { sameStageSave: 'TEST-rival' });
+  await w.internalProtocol.holdChainReadback(snapshot, 'TEST-stale-hold');
+  assert.deepEqual([w.stored(p.id).state.protocol.sameStageSave, w.stored(p.id).state.protocol.chainReadbackHeld], ['TEST-rival', undefined]);
 });
 
 test('failed record and outcome commits never publish an uncommitted holder', async t => {
