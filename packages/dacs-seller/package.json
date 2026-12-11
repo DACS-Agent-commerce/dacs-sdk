@@ -21,7 +21,6 @@
   },
   "exports": {
     ".": "./src/index.mjs",
-    "./src/*": "./src/*",
     "./package.json": "./package.json",
     "./PROFILE.json": "./PROFILE.json"
   },
