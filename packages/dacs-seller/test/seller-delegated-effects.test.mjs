@@ -239,7 +239,7 @@ test('the five effect rows rebuild the Base body and name the hash the wire bind
 
 test('a payment answers the suspension only for the route\'s own withheld CREATE result', async () => {
   const scope = Object.freeze({ operationId: 'TEST-journal', lane: 'dacs4:deliverable:TEST-job', hash: 'ab'.repeat(32) });
-  const agent = { transportAgreementOf: () => null, retainsPaymentClaim: () => true, retainedPaymentCreate: async () => scope };
+  const agent = { transportAgreementOf: () => null, retainsPaymentClaim: () => true, paymentWithheldNeverInvoked: () => true, retainedPaymentCreate: async () => scope };
   const rows = createEffectCommandRows({ agent, publicSignedCreates: null });
   const hookCtx = { jobId: 'TEST-job', payload: { txHash: 'ab'.repeat(32), payerPayingKey: 'TEST-payer' } };
   // A definite Base answer that is not the withheld refusal is kept exactly as the route wrote it.
@@ -254,11 +254,17 @@ test('a payment answers the suspension only for the route\'s own withheld CREATE
   const withheld = { status: 503, text: JSON.stringify({ error: 'seller_stopped', message: 'TEST withheld', cause: 'explicit_resume_required' }) };
   const uncertain = { status: 503, text: JSON.stringify({ error: 'operation_uncertain', message: 'TEST the outcome is unknown' }) };
   const pending = { status: 200, text: JSON.stringify({ status: 'payment-evidenced', delivery: { status: 'held', reason: 'explicit_resume_required: TEST' } }) };
-  for (const outcome of [withheld, uncertain, pending]) {
+  const replayed = { status: 409, text: JSON.stringify({ error: 'peer_request_replayed', message: 'TEST the stored request is a replay' }) };
+  for (const outcome of [withheld, uncertain, pending, replayed]) {
     const answer = await rows.payment.afterEffect(hookCtx, outcome);
     assert.deepEqual([answer.status, answer.resumeScope, JSON.parse(answer.text).cause], [503, scope, 'explicit_resume_required']);
   }
-  // An answer for a claim the seller does not retain is kept as written, withheld refusal included.
+  // An answer for a claim the seller does not retain, or for a CREATE that may already have been broadcast, is kept as written,
+  // withheld refusal included.
   const otherClaim = createEffectCommandRows({ agent: { ...agent, retainsPaymentClaim: () => false }, publicSignedCreates: null });
-  for (const outcome of [withheld, uncertain]) assert.deepEqual(await otherClaim.payment.afterEffect(hookCtx, outcome), outcome);
+  const broadcast = createEffectCommandRows({ agent: { ...agent, paymentWithheldNeverInvoked: () => false }, publicSignedCreates: null });
+  for (const outcome of [withheld, uncertain, pending, replayed]) {
+    assert.deepEqual(await otherClaim.payment.afterEffect(hookCtx, outcome), outcome);
+    assert.deepEqual(await broadcast.payment.afterEffect(hookCtx, outcome), outcome);
+  }
 });
