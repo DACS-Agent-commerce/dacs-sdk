@@ -66,7 +66,7 @@ async function withheldListings(context) {
   return { counts, withheld };
 }
 
-// The finalized session's withheld-broadcast reopen: `register` of the withheld Listing CREATE's scope, and `reopen` on a capability
+// The finalized session's withheld-broadcast reopen: `register` and `registerListingSignedHeld` of the withheld Listing CREATE's scope, and `reopen` on a capability
 // registered while admitted, called as the resume calls it: in a job-resume pass of that operation, on a new approval of its
 // recorded request. The pass checks the guard itself (effectBoundary), so a held reopen opens its pass while the fixture setter
 // admits and sets the guard off inside it, right before the reopen.
@@ -97,6 +97,10 @@ async function withheldReopenGroup(context) {
   return {
     'withheldReopen.register': await target(context, counts, { issued: true, prepare: withheld, call: async ({ w, scope }) => {
       const reopen = sellerWithheldReopen(w.session), capability = reopen.register(registration(scope));
+      return { frozenCapability: Object.isFrozen(capability), eligibility: (await reopen.eligibility(scope)).status };
+    } }),
+    'withheldReopen.registerListingSignedHeld': await target(context, counts, { issued: true, prepare: withheld, call: async ({ w, scope }) => {
+      const reopen = sellerWithheldReopen(w.session), capability = reopen.registerListingSignedHeld({ ...registration(scope), operationClass: 'job-create' });
       return { frozenCapability: Object.isFrozen(capability), eligibility: (await reopen.eligibility(scope)).status };
     } }),
     'withheldReopen.reopen': await target(context, counts, { issued: true, prepare: reopenable, call: async (world) => {
@@ -149,6 +153,6 @@ async function recordedApprovalGroup(context) {
 /** The Vet resume, withheld reopen and recorded approval worlds, each `{ entries, run }` as in ADMITTED_GROUPS. */
 export const WITHHELD_AND_RECORDED_GROUPS = Object.freeze({
   'vet-resume': { entries: ['agreementContextProvider.resumeWithheldVet'], run: vetResumeGroup },
-  'withheld-reopen': { entries: ['withheldReopen.register', 'withheldReopen.reopen'], run: withheldReopenGroup },
+  'withheld-reopen': { entries: ['withheldReopen.register', 'withheldReopen.registerListingSignedHeld', 'withheldReopen.reopen'], run: withheldReopenGroup },
   'recorded-approval': { entries: ['approveRecorded', 'releaseRecordedUnsent'], run: recordedApprovalGroup },
 });

@@ -14,7 +14,6 @@
     "./wallet/devnet-delivery-transport": "./src/wallet/devnet-delivery-transport.mjs",
     "./dacs/sr2-receipts": "./src/dacs/sr2-receipts.mjs",
     "./listing/read-only": "./src/listing/read-only-verifier.mjs",
-    "./effect-boundary": "./src/wallet/keyless-effect-boundary.mjs",
     "./effect-sources": "./src/wallet/keyless-effect-sources.mjs"
   },
   "scripts": {
@@ -24,10 +23,10 @@
   "files": [
     "src/buyer-funding.mjs", "src/client-errors.mjs", "src/host-stop.mjs",
     "src/host/local-account.mjs", "src/host/purchase-challenges.mjs", "src/host/purchase-ops.mjs",
-    "src/dacs/action-admission.mjs", "src/dacs/agreement-context-consumer.mjs", "src/dacs/approval-answer.mjs",
+    "src/dacs/action-admission.mjs", "src/dacs/agreement-context-consumer.mjs",
     "src/dacs/bootstrap-outcome.mjs", "src/dacs/artifact-reference.mjs", "src/dacs/buyer-chain-readback.mjs",
     "src/dacs/chain.mjs", "src/dacs/commit-on-signature.mjs", "src/dacs/continuation-evidence.mjs",
-    "src/dacs/delivery-deadline-watch.mjs", "src/dacs/delivery-evidence.mjs", "src/dacs/keyless-brands.mjs",
+    "src/dacs/delegated-commands.mjs", "src/dacs/delivery-deadline-watch.mjs", "src/dacs/delivery-evidence.mjs", "src/dacs/keyless-brands.mjs",
     "src/dacs/dem-delivery-consumer.mjs", "src/dacs/dem-delivery-context-consumer.mjs",
     "src/dacs/demos-sr2-adapter.mjs", "src/dacs/demos-sr2-wallet-bridge.mjs",
     "src/dacs/directory.mjs", "src/dacs/listing.mjs", "src/dacs/listing-read-only.mjs",
@@ -36,7 +35,7 @@
     "src/dacs/protocol-purchases.mjs", "src/dacs/purchase-admission-state.mjs", "src/dacs/purchase-completion.mjs", "src/dacs/purchase-protocol.mjs", "src/dacs/read-only-address.mjs",
     "src/dacs/retained-native-lane-proof.mjs",
     "src/dacs/seller-http.mjs", "src/dacs/seller-https-connector.mjs", "src/dacs/seller-response-class.mjs",
-    "src/dacs/seller-session-keys.mjs", "src/dacs/seller-session-lifecycle.mjs", "src/dacs/session-delegation-revision.mjs",
+    "src/dacs/seller-session-command-client.mjs","src/dacs/seller-session-lifecycle.mjs", "src/dacs/seller-session-records.mjs", "src/dacs/session-answer-proof.mjs", "src/dacs/session-delegation-revision.mjs",
     "src/dacs/seller-sr2-agreement-consumer.mjs", "src/dacs/seller-wire-authentication.mjs",
     "src/dacs/source-demo-seller-transport.mjs", "src/dacs/sr2-receipts.mjs", "src/dacs/tp1-authority-label.mjs", "src/dacs/tp1-authority-token.mjs", "src/dacs/transaction-signature-domain.mjs", "src/dacs/verification.mjs",
     "src/dacs/wallet-transactions.mjs", "src/devnet-demo/commitment-consumer.mjs",
@@ -55,7 +54,7 @@
     "src/util/immutable-readbacks.mjs", "src/util/purchase-readback-cache.mjs",
     "src/util/text.mjs", "src/wallet/approval-hold.mjs", "src/wallet/approved-record-pins.mjs", "src/wallet/authority-reader.mjs", "src/wallet/chain-identity-read.mjs", "src/wallet/demos-quiet-hooks.mjs", "src/wallet/devnet-delivery-transport.mjs", "src/wallet/devnet-native-transport.mjs",
     "src/wallet/durable-journal.mjs", "src/wallet/effect-boundary.mjs", "src/wallet/effect-fence.mjs", "src/wallet/effect-history.mjs", "src/wallet/effect-history-public.mjs", "src/wallet/journal-identity.mjs",
-    "src/wallet/held-transport-facade.mjs", "src/wallet/holder-incarnation.mjs", "src/wallet/keyless-agreement-transport.mjs", "src/wallet/keyless-effect-boundary.mjs", "src/wallet/keyless-effect-sources.mjs", "src/wallet/keyless-evidence-source.mjs", "src/wallet/keyless-inner-transport.mjs", "src/wallet/keyless-purchase-source.mjs", "src/wallet/keyless-signed-relay.mjs", "src/wallet/keyless-source-brand.mjs", "src/wallet/keystore-file.mjs", "src/wallet/keystore-wallet-opener.mjs", "src/wallet/node-demos-loading.mjs", "src/wallet/node-observer.mjs",
+    "src/wallet/held-transport-facade.mjs", "src/wallet/holder-incarnation.mjs", "src/wallet/keyless-agreement-transport.mjs","src/wallet/keyless-effect-sources.mjs", "src/wallet/keyless-evidence-source.mjs", "src/wallet/keyless-inner-transport.mjs", "src/wallet/keyless-purchase-source.mjs", "src/wallet/keyless-signed-relay.mjs", "src/wallet/keyless-source-brand.mjs", "src/wallet/keystore-file.mjs", "src/wallet/keystore-wallet-opener.mjs", "src/wallet/node-demos-loading.mjs", "src/wallet/node-observer.mjs",
     "src/wallet/native-dispatch-history.mjs", "src/wallet/not-sent-refusal.mjs", "src/wallet/node-address-balance.mjs", "src/wallet/node-wallet-http.mjs", "src/wallet/node-wallet-session.mjs", "src/wallet/node-payment-evidence-adapter.mjs", "src/wallet/paid-approval.mjs", "src/wallet/pass-context.mjs", "src/wallet/read-queue.mjs", "src/wallet/shared-wallet-effect-boundary.mjs", "src/wallet/signer-reservation.mjs", "src/wallet/withheld-reopen-grants.mjs", "src/public/portal/embedded-wallet/sdk-provider.mjs",
     "src/wallet/payload-helpers.mjs", "src/wallet/wallet-lane.mjs",
     "README.md", "LICENSE",

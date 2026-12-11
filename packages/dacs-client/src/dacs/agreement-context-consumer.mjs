@@ -122,6 +122,19 @@ export async function resolveAgreementContext(config, { operation, listing, buye
   }
 }
 
+/**
+ * Reads a delegated seller's authenticated answer to the purchase's context command with the checks a provider answer gets.
+ * No provider is called. The scope it must echo is the seller's: the challenge scope with the buyer's identity bundle hash,
+ * without the local account and operation ids. Returns the present context `{disposition, input, scope, authority}` or a held
+ * one; never throws.
+ */
+export function captureAuthenticatedAgreementContextAnswer(answer, { operation, listing, buyerBundle, generatedAt, authority }) {
+  if (buyerBundle?.presentedBy !== claimForAddress(operation.terms.buyer.wallet)) return held('rejected', 'CONTEXT_SCOPE_MISMATCH: buyer bundle is not the purchase wallet identity');
+  const scope = { ...agreementChallengeScope({ operation, buyer: buyerBundle.presentedBy, generatedAt }), buyerBundleHash: identityBundleHash(buyerBundle) };
+  try { return captureAnswer(answer, { scope, listing, buyerBundle, authority }); }
+  catch { return held('indeterminate', 'CONTEXT_PROVIDER_FAILED: unreadable answer'); }
+}
+
 function captureAnswer(answer, { scope, listing, buyerBundle, authority }) {
   if (!isPlain(answer)) return held('indeterminate', 'CONTEXT_PROVIDER_FAILED: no disposition');
   // Read once: a getter cannot pass a check with one value and reach the result with another.
