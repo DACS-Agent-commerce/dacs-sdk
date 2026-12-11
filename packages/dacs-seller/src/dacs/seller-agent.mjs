@@ -106,6 +106,11 @@ export const isFinalPaymentAnswer = (answer) => ['delivered', 'delivery-ready'].
 export function transportOutcome(path, result = {}, { retained = true, recovering = false, readOnly = false, resumed = false } = {}) {
   const { answer, error, held, cause = error } = result;
   if (isResumeAnswer(error)) return { disposition: 'refused', status: 503, value: { error: error.code, message: error.message, cause: error.cause }, settle: true, retry: false, noEffect: false };
+  // A payment answer whose CREATE send was invoked but whose answer was lost is an unknown outcome, not progress: only a readback can
+  // settle it, so the attempt stays open and the next request reaches the wire again (which answers its replay).
+  if (path === '/dacs/v1/payments' && answer?.delivery?.sendUnresolved === true) {
+    return { disposition: 'indeterminate', reason: 'the payment resume\'s send outcome is unknown', status: 503, value: UNCERTAIN, settle: !recovering, retry: false, noEffect: false };
+  }
   const failed = Object.hasOwn(result, 'error');
   const payment = path === '/dacs/v1/payments', proposal = path === '/dacs/v1/agreements/proposals', bundle = BUNDLE_PATHS.has(path);
   const refusal = error instanceof SellerAgentError && NO_EFFECT_CODES.has(error.code);
@@ -668,7 +673,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     result = await withheldAnswer(transport.path, jobId, result, admission);
     // A fresh delegated payment whose Deliverable CREATE was withheld before its broadcast settles the resume answer, which ends its
     // attempt with no outcome (seller-effect-routes.mjs), so the buyer's resume recovers the operation at once.
-    if (transport.path === '/dacs/v1/payments') result = delegatedWithheldAnswer(jobId, result);
+    if (transport.path === '/dacs/v1/payments') result = delegatedWithheldAnswer(jobId, result, input);
     await transport.settle?.(transportOutcome(transport.path, result, { retained: retainedWork(transport.path, jobId) }));
     if (Object.hasOwn(result, 'error')) throw result.error;
     return result.answer;
@@ -1016,10 +1021,12 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
   }
 
   // A signed state answer's read-only hint, `{ path, operationId, lane, hash }` of the job's one resumable withheld CREATE, or null: one
-  // the artifact anchor withheld, or a delegated payment's Deliverable CREATE that the Deliverable journal kept. Two give no hint.
+  // the artifact anchor withheld, or a delegated payment's Deliverable CREATE that the Deliverable journal kept. The anchor never
+  // names a Deliverable: a payment's Deliverable CREATE is kept by the Deliverable journal, never by the anchor. Two give no hint.
   async function resumeHint(identity) {
     try {
-      const anchored = (await nativeArtifactAnchor.withheldCreates({ jobId: identity?.jobId })).filter((candidate) => resumeRouteOf(candidate.artifactKind) !== null);
+      const anchored = (await nativeArtifactAnchor.withheldCreates({ jobId: identity?.jobId }))
+        .filter((candidate) => candidate.artifactKind !== 'Deliverable' && resumeRouteOf(candidate.artifactKind) !== null);
       const payment = await retainedPaymentCreate(identity?.jobId);
       const [one, ...more] = payment === null ? anchored : [...anchored, { artifactKind: 'Deliverable', ...payment }];
       return one && more.length === 0 ? { path: resumeRouteOf(one.artifactKind), operationId: one.operationId, lane: one.lane, hash: one.hash } : null;
@@ -1629,6 +1636,8 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     // The journal's bounded cause is kept with the held outcome: a refused or
     // timed-out broadcast, or a supersession, is told apart from a lost answer.
     const cause = typeof answer?.reason === 'string' && answer.reason ? `: ${answer.reason.slice(0, 240)}` : '';
+    // `pending` after a broadcast was invoked means its answer was lost: the send's outcome is unknown, and only a readback can settle it.
+    const sendUnresolved = answer?.status === 'pending';
     if (answer?.status === 'unsigned') {
       // A supersession reason is a fact of the chain read that proved the row
       // cannot land; once the row is superseded every later question about it
@@ -1643,7 +1652,8 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
       }
       return { status: 'unsigned', reason };
     }
-    if (['rebroadcast', 'pending', 'applied'].includes(answer?.status)) return { status: 'held', reason: `the kept signed Deliverable CREATE was answered ${answer.status}; its readback is awaited${cause}` };
+    if (['rebroadcast', 'pending', 'applied'].includes(answer?.status)) return { status: 'held', reason: `the kept signed Deliverable CREATE was answered ${answer.status}; its readback is awaited${cause}`,
+      ...(sendUnresolved ? { sendUnresolved: true } : {}) };
     return { status: 'held', reason: 'the wallet journal answered no known status for the Deliverable CREATE' };
   }
 
@@ -1690,7 +1700,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     if (mayPublishAgain(read)) return { status: 'askable' };
     if (read?.status === 'absent' && deliverableJournal) {
       const asked = await resumeDeliverableJournal(session, work, result.fulfilmentId);
-      return asked.status === 'unsigned' ? { status: 'askable' } : { status: 'held', reason: asked.reason };
+      return asked.status === 'unsigned' ? { status: 'askable' } : { status: 'held', reason: asked.reason, ...(asked.sendUnresolved ? { sendUnresolved: true } : {}) };
     }
     if (read?.status !== 'present') return { status: 'held', reason: read?.reason ?? 'original native Deliverable CREATE is not authenticated on fresh readback' };
     const reconciliationId = read.receipt?.transactionRef?.value;
@@ -1916,7 +1926,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
         if (mayPublishAgain(read)) return { status: 'absent', reason: read.reason || 'the reader proved nothing signed for the Deliverable can still land' };
         if (read?.status === 'absent' && deliverableJournal) {
           const asked = await resumeDeliverableJournal(session, work, input.fulfilmentId);
-          return asked.status === 'unsigned' ? { status: 'absent', reason: asked.reason || 'the wallet journal keeps no signed Deliverable CREATE that can still land' } : { status: 'indeterminate', reason: asked.reason };
+          return asked.status === 'unsigned' ? { status: 'absent', reason: asked.reason || 'the wallet journal keeps no signed Deliverable CREATE that can still land' } : { status: 'indeterminate', reason: asked.reason, ...(asked.sendUnresolved ? { sendUnresolved: true } : {}) };
         }
         if (read?.status !== 'present') return { status: 'indeterminate', reason: `a submitted Deliverable CREATE did not read back: ${read?.reason ?? read?.status ?? 'missing'}` };
         if (!reportMatches(read.artifact, session, work.intake.settlementId)) return { status: 'indeterminate', reason: 'canonical delivery bytes differ' };
@@ -2049,7 +2059,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     if (recovery.status === 'held') {
       session.deliveryHold = { reason: recovery.reason, ...(session.deliveryHold?.result ? { result: session.deliveryHold.result } : {}) };
       persist(session);
-      return nativeEvidenceResponse(work, { status: 'held', reason: recovery.reason });
+      return nativeEvidenceResponse(work, { status: 'held', reason: recovery.reason, ...(recovery.sendUnresolved ? { sendUnresolved: true } : {}) });
     }
     const delivery = await runSdkDeliveryReady(session, work, read);
     const resumeRefusal = resumeAdmission.getStore()?.refused;
@@ -2452,12 +2462,19 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     const query = retainedCreateQuery(jobId);
     try { return query !== null && query.expectedJournalId === deliverableJournal.journalId && deliverableJournal.withheldMarkerOf(query) === 'withheld'; } catch { return false; }
   }
-  // The resume answer in place of `result`, an unfinished result of the delegated payment of `jobId` running now, while its Deliverable
-  // CREATE is withheld with its broadcast never invoked; otherwise `result` unchanged.
-  function delegatedWithheldAnswer(jobId, result) {
+  // The resume answer in place of `result`, an unfinished result of the delegated payment of `jobId` running now for the job's own
+  // retained `claim`, while its Deliverable CREATE is withheld with its broadcast never invoked; another claim's refusal, and a
+  // settlement collision, keep their own answers. Otherwise `result` unchanged.
+  function delegatedWithheldAnswer(jobId, result, claim) {
     const finished = Object.hasOwn(result, 'answer') && !isPendingPaymentAnswer(result.answer);
-    if (finished || isResumeAnswer(result.error) || readDelegatedPaymentCreate()?.jobId !== jobId) return result;
+    if (finished || isResumeAnswer(result.error) || result.error?.code === 'settlement_collision'
+      || readDelegatedPaymentCreate()?.jobId !== jobId || !retainsOwnClaim(jobId, claim)) return result;
     return paymentWithheldNeverInvoked(jobId) ? { error: resumeRequired() } : result;
+  }
+  // Whether the seller retains payment work for exactly `claim`; a session it cannot verify keeps the result as it is.
+  function retainsOwnClaim(jobId, claim) {
+    if (claim === null || typeof claim !== 'object') return false;
+    try { return api.retainsPaymentClaim(jobId, claim); } catch { return false; }
   }
   // Runs `work()` as the delegated payment of `jobId`: fresh with a null `scope`, else as the buyer's explicit resume of the retained
   // CREATE `scope` names, which is compared with the journal first (session_scope_refused when it is not that CREATE). `resent` is for
@@ -2517,7 +2534,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
           const scoped = recovery !== undefined && !readOnly && readDelegatedPaymentCreate()?.explicitResumeScope != null;
           const recover = () => recoverTransport({ ...input, readOnly, transport: recovery });
           result = await withheldAnswer(path, jobId, await resumeAdmission.run(admission, scoped ? () => transportAuthority.run(recovery, recover) : recover), admission);
-          if (scoped) result = delegatedWithheldAnswer(jobId, result);
+          if (scoped) result = delegatedWithheldAnswer(jobId, result, input.body);
         }
         const outcome = transportOutcome(path, result, { retained: retainedWork(path, jobId), recovering: true, readOnly });
         if (outcome.settle) await transport?.settle(outcome);

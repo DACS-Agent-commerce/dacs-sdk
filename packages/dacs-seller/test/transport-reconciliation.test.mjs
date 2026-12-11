@@ -118,6 +118,8 @@ test('one outcome classifier: refusals keep their status, releases need proof, r
  assert.deepEqual(pick(transportOutcome(C,{error:new SellerAgentError('not_agreed','TEST')},{retained:false})),['no-effect',422,false,true,true],'its first run keeps the ordinary refusal');
  assert.deepEqual(pick(transportOutcome(PAY,{error:gate},{retained:true,recovering:true})),['retry',503,true,false,true],'a refused payment claim with retained work stays a retry');
  assert.deepEqual(pick(transportOutcome(PAY,{answer:{status:'delivered'}},{retained:true,recovering:true,readOnly:true})),['present',200,false,false,true]);
+ assert.deepEqual(pick(transportOutcome(PAY,{answer:{status:'payment-evidenced',delivery:{status:'held'}}},{retained:true})),['retry',200,true,false,true],'a held delivery with a resolved send is progress');
+ assert.deepEqual(pick(transportOutcome(PAY,{answer:{status:'payment-evidenced',delivery:{status:'held',sendUnresolved:true}}},{retained:true})),['indeterminate',503,false,false,true],'a send whose answer was lost is unknown, not progress');
 });
 test('recovery refuses a request whose authenticated binding differs from its body or retained session',async t=>{
  const f=await proposalAdmissionFixture(t,{assembled:true}),agent=await f.open(),body=await f.proposal(agent),good=command(agent,'/dacs/v1/agreements/proposals',body,body.proposal.plan.agreementHash),signed=f.signed.length;
