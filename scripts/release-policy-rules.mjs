@@ -85,7 +85,8 @@ function definitionDefects(definition, [name, directory], index) {
   if (Object.hasOwn(definition, "exactExports") && typeof definition.exactExports !== "boolean") defects.push(`${label}: exactExports must be a boolean`);
   if (Object.hasOwn(definition, "node20ImportRejections") && !isDeepStrictEqual(definition.node20ImportRejections, NODE20_IMPORT_REJECTIONS[name])) {
     defects.push(`${label}: node20ImportRejections must be ${NODE20_IMPORT_REJECTIONS[name] ? JSON.stringify(NODE20_IMPORT_REJECTIONS[name]) : "absent"}`);
-  } else if (Object.hasOwn(definition, "node20ImportRejections") && !definition.node20ImportRejections.every(subpath => definition.requiredExports?.includes(subpath))) {
+  } else if (Array.isArray(definition.node20ImportRejections) && Array.isArray(definition.requiredExports) &&
+      !definition.node20ImportRejections.every(subpath => definition.requiredExports.includes(subpath))) {
     defects.push(`${label}: node20ImportRejections must name required exports`);
   }
   if (Object.hasOwn(definition, "packedContent")) defects.push(...packedContentDefects(label, definition.packedContent));
@@ -120,8 +121,9 @@ export function validatePolicy(policy) {
  */
 export function validateExactExports(definition, manifest) {
   if (definition.exactExports !== true) return;
-  const exports = manifest.exports;
-  if (!isRecord(exports) || Object.keys(exports).some(key => !key.startsWith("."))) throw new Error("exports must be a map of subpaths");
+  const declared = isRecord(manifest) ? manifest.exports : undefined;
+  if (isRecord(declared) && Object.keys(declared).some(key => !key.startsWith("."))) throw new Error("exports must be a map of subpaths");
+  const exports = isRecord(declared) ? declared : {};
   const keys = Object.keys(exports);
   const missing = definition.requiredExports.filter(key => !keys.includes(key));
   const unlisted = keys.filter(key => key.includes("*") || !definition.requiredExports.includes(key));
