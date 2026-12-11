@@ -273,13 +273,13 @@ function startDispositionBuyer({ work, loader, init }) {
  * buyer, startBuyer(name), signerWork, signerLoader, operator, approving(during) }`: the buyer child is started (its `open` command
  * opens its world); `startBuyer(name)` starts another buyer process over the same paths, phrase and seller authority, whose closer
  * goes to `close` under `name`; and `approving(during)` runs `during()` while the operator approves the seller's held writes
- * (approvingAsks).
+ * (approvingAsks). `beforeReply`, when given, goes to the node (startSharedInstalledPurchaseNode's).
  */
-export async function openRejectionWorld({ close }) {
+export async function openRejectionWorld({ close, beforeReply }) {
   const app = preparedConsumer(), directory = realpathSync(mkdtempSync(join(tmpdir(), 'TEST-disposition-')));
   chmodSync(directory, 0o700);
   close('directory', () => rmSync(directory, { recursive: true, force: true }));
-  const node = await startSharedInstalledPurchaseNode({ directory, stateFile: join(directory, 'ledger.json'), genesisHash: APPROVED_CHAIN });
+  const node = await startSharedInstalledPurchaseNode({ directory, stateFile: join(directory, 'ledger.json'), genesisHash: APPROVED_CHAIN, beforeReply });
   close('node', () => node.close());
   const nodePort = Number(new URL(node.rpcUrl).port);
   const prepareLoader = cliFixtureLoader({ app, work: directory, allowedPorts: [nodePort], nodeCa: node.caFile });
