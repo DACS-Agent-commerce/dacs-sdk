@@ -189,7 +189,7 @@ test('the same Start action given a ready true document reaches the delegation s
   const s = await startWorld(t);
   const { delegation } = await s.start();
   assert.ok(delegation.message.startsWith(wire.DACS_SELLER_HTTP_DOMAINS.delegation));
-  assert.deepEqual(startCounts(s), { reads: 1, listingReads: 1, keyCalls: 0, posts: 0, delegationMessage: true, identity: false });
+  assert.deepEqual(startCounts(s), { reads: 1, listingReads: 2, keyCalls: 0, posts: 0, delegationMessage: true, identity: false });
 });
 
 test('a repeated in-process Start rechecks current Listing eligibility against a still-valid proof without a second GET; a stale-state retry does not fetch twice', async (t) => {
@@ -198,10 +198,10 @@ test('a repeated in-process Start rechecks current Listing eligibility against a
   s.w.state.discoveryGate = () => { s.w.state.discoveryGate = null; moveOn(s); };
   const first = await s.start(s.p.get());
   assert.ok(first.delegation.message);
-  assert.deepEqual({ reads: s.p.discovery.reads.length, listingReads: s.p.factory.listingVerifier.queries.length }, { reads: 1, listingReads: 1 });
+  assert.deepEqual({ reads: s.p.discovery.reads.length, listingReads: s.p.factory.listingVerifier.queries.length }, { reads: 1, listingReads: 2 });
   const again = await s.start();
   assert.equal(again.delegation.message, first.delegation.message);
-  assert.deepEqual({ reads: s.p.discovery.reads.length, listingReads: s.p.factory.listingVerifier.queries.length }, { reads: 1, listingReads: 2 }, 'a fresh Listing read, no second GET');
+  assert.deepEqual({ reads: s.p.discovery.reads.length, listingReads: s.p.factory.listingVerifier.queries.length }, { reads: 1, listingReads: 3 }, 'a fresh Listing read, no second GET');
 });
 
 test('a repeat Start whose fresh Listing read outlives the retained proof reads discovery again once and still returns the delegation message', async (t) => {
@@ -218,7 +218,7 @@ test('a repeat Start whose fresh Listing read outlives the retained proof reads 
   };
   const again = await s.start();
   assert.ok(again.delegation.message);
-  assert.deepEqual({ reads: s.p.discovery.reads.length, listingReads: s.p.factory.listingVerifier.queries.length }, { reads: 2, listingReads: 3 }, 'one fresh discovery GET after the proof expired during the Listing read');
+  assert.deepEqual({ reads: s.p.discovery.reads.length, listingReads: s.p.factory.listingVerifier.queries.length }, { reads: 2, listingReads: 4 }, 'one fresh discovery GET after the proof expired during the Listing read');
 });
 
 test('a repeat acceptance whose fresh Listing read outlives the retained proof reads discovery again once before the challenge request', async (t) => {
@@ -242,7 +242,60 @@ test('a delayed first signature rechecks proof validity and eligibility and refe
   s.w.state.time += PROOF_LIFETIME_MS + 1;
   const { delegation } = await s.start();
   assert.ok(delegation.message);
-  assert.deepEqual({ reads: s.p.discovery.reads.length, listingReads: s.p.factory.listingVerifier.queries.length }, { reads: 2, listingReads: 2 });
+  assert.deepEqual({ reads: s.p.discovery.reads.length, listingReads: s.p.factory.listingVerifier.queries.length }, { reads: 2, listingReads: 4 });
+});
+
+test('a first Start whose discovery verification read outlives the proof reads discovery again once before returning the delegation message', async (t) => {
+  const s = await startWorld(t);
+  // The proof has 1 ms left when its verification's Listing read finishes 2 ms later.
+  let advanced = false;
+  const verify = s.p.factory.listingVerifier.verify.bind(s.p.factory.listingVerifier);
+  s.p.factory.listingVerifier.verify = async (query) => {
+    const result = await verify(query);
+    if (!advanced) { advanced = true; s.w.state.time = T0 + PROOF_LIFETIME_MS + 1; }
+    return result;
+  };
+  const { delegation } = await s.start();
+  assert.ok(delegation.message);
+  assert.deepEqual({ reads: s.p.discovery.reads.length, listingReads: s.p.factory.listingVerifier.queries.length }, { reads: 2, listingReads: 3 },
+    'one fresh discovery GET after the proof expired during its verification read');
+});
+
+test('an acceptance whose retained proof has expired reads discovery again and refuses a refreshed proof that is not current before accepting the delegation', async (t) => {
+  const s = await startWorld(t);
+  const { delegation } = await s.start();
+  // The retained proof is dropped at lookup, so the acceptance reads discovery; that proof has 1 ms left when its
+  // verification's Listing read finishes 2 ms later, and the replacement read finds the seller not ready.
+  s.w.state.time += PROOF_LIFETIME_MS + 1;
+  let advanced = false;
+  const verify = s.p.factory.listingVerifier.verify.bind(s.p.factory.listingVerifier);
+  s.p.factory.listingVerifier.verify = async (query) => {
+    const result = await verify(query);
+    if (!advanced) { advanced = true; s.w.state.time += PROOF_LIFETIME_MS + 1; s.w.state.discoveryReady = false; }
+    return result;
+  };
+  await assert.rejects(s.accept(delegation.message), (error) => error.code === 'seller_not_ready');
+  assert.equal(s.p.get().state.protocol.sessionDelegation?.signature, undefined, 'no delegation was accepted under the expired proof');
+  assert.deepEqual({ reads: s.p.discovery.reads.length, posts: s.posts.length }, { reads: 3, posts: 0 });
+});
+
+test('a Start that reads discovery again because the retained proof was not ready checks the newly ready proof and reads discovery once more when it expired', async (t) => {
+  const s = await startWorld(t);
+  s.w.state.discoveryReady = false;
+  await assert.rejects(s.start(), (error) => error.code === 'seller_not_ready');
+  // The seller is ready now; the refresh's proof has 1 ms left when its verification's Listing read finishes 2 ms later.
+  s.w.state.discoveryReady = true;
+  let advanced = false;
+  const verify = s.p.factory.listingVerifier.verify.bind(s.p.factory.listingVerifier);
+  s.p.factory.listingVerifier.verify = async (query) => {
+    const result = await verify(query);
+    if (!advanced) { advanced = true; s.w.state.time += PROOF_LIFETIME_MS + 1; }
+    return result;
+  };
+  const { delegation } = await s.start();
+  assert.ok(delegation.message);
+  assert.deepEqual({ reads: s.p.discovery.reads.length, listingReads: s.p.factory.listingVerifier.queries.length }, { reads: 3, listingReads: 4 },
+    'one fresh discovery GET after the newly ready proof expired during its verification read');
 });
 
 test('with purchases admitted, the test hook re-holds the client and no discovery fetch occurs', async (t) => {

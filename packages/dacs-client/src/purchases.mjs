@@ -1662,6 +1662,12 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
     return protocol.sessionIdentityAccept(await admitProtocolStart(operationId, token), presentationSignature);
   }
 
+  /** On a delegated purchase whose identity is accepted, sends the seller's context command and saves its authenticated answer for the plan step. */
+  async function agreementContextAccept({ operationId, token }) {
+    assertPurchaseOpen();
+    return protocol.sessionContextAccept(await admitProtocolStart(operationId, token));
+  }
+
   async function admitProtocolStart(operationId, token) {
     const operation = protocolOperation(operationId, token);
     protocol.assertBuyerAccess?.(operation.terms.buyer.wallet);
@@ -1921,8 +1927,8 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
 
   const service = {
     prepare, status, issueApprovalChallenge, approve, prepareHandoff, nativePaymentLane, nativePaymentLaneRead, reportWalletResult, verifyDeal, verifyDealPassive, cancel, portalOperation, portalEvidence,
-    agreementBeginRequest, agreementBeginAccept, agreementIdentity, agreementDelegation, agreementIdentityAccept, sessionRenewal, sessionRenewalAccept, agreementPlan, planRunning,
-    agreementSubmit, completionRequest, completionCountersign, protocolRecheck,
+    agreementBeginRequest, agreementBeginAccept, agreementIdentity, agreementDelegation, agreementIdentityAccept, agreementContextAccept, sessionRenewal, sessionRenewalAccept, agreementPlan,
+    planRunning, agreementSubmit, completionRequest, completionCountersign, protocolRecheck,
   };
   stopRefusalRecorders.set(service, suspendOnStopRefusal);
   return service;
@@ -1930,7 +1936,7 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
 
 // The service actions that authenticate their request with the purchase's handoff token.
 const TOKEN_ACTIONS = new Set(['issueApprovalChallenge', 'approve', 'prepareHandoff', 'nativePaymentLane', 'reportWalletResult',
-  'agreementBeginRequest', 'agreementBeginAccept', 'agreementIdentity', 'agreementDelegation', 'agreementIdentityAccept', 'sessionRenewal', 'sessionRenewalAccept', 'agreementPlan', 'agreementSubmit', 'completionRequest', 'completionCountersign', 'protocolRecheck']);
+  'agreementBeginRequest', 'agreementBeginAccept', 'agreementIdentity', 'agreementDelegation', 'agreementIdentityAccept', 'agreementContextAccept', 'sessionRenewal', 'sessionRenewalAccept', 'agreementPlan', 'agreementSubmit', 'completionRequest', 'completionCountersign', 'protocolRecheck']);
 
 // Each service's recorder for host stop refusals of its actions. Module-private.
 const stopRefusalRecorders = new WeakMap();
