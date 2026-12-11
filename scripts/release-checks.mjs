@@ -455,6 +455,16 @@ export async function prepare(root, scratch, log = console.log, execute = run) {
   return { artifacts, errors, notReady, policy };
 }
 
+// The external peer requirements of the given release manifests, by name. A consumer install names them beside the
+// archives, so the peer graph comes from the manifests rather than from an optional dependency of another package.
+export function externalPeers(manifests, policy) {
+  const peers = new Map();
+  for (const p of manifests) for (const [name, version] of Object.entries(p.peerDependencies ?? {})) {
+    if (!policy.packages.some(d => d.name === name)) peers.set(name, version);
+  }
+  return peers;
+}
+
 // Installs and checks the artifacts in a clean consumer under `options.policy`, else the policy of `options.sourceRoot`,
 // else the repository's own checked-in policy.
 export async function consume(artifacts, scratch, log = console.log, options = {}) {
@@ -462,14 +472,12 @@ export async function consume(artifacts, scratch, log = console.log, options = {
   const execute = options.execute ?? run;
   if (!artifacts.length) fail("no release artifacts to install");
   validateArtifactSet(artifacts, false, policy);
-  const peers = new Map();
+  const peers = externalPeers(artifacts.map(({ manifest }) => manifest), policy);
   const nativeVersion = artifacts.find(a => a.manifest.name === "@kynesyslabs/dacs-node")?.manifest.optionalDependencies?.["better-sqlite3"];
   if (nativeVersion && semver.valid(nativeVersion) !== nativeVersion) fail("native dependency must use an exact version: better-sqlite3");
   for (const { manifest: p } of artifacts) for (const section of ["dependencies", "peerDependencies", "optionalDependencies"]) {
-    for (const [name, version] of Object.entries(p[section] ?? {})) {
-      if (packages.some(d => d.name === name)) {
-        if (!artifacts.some(a => a.manifest.name === name)) fail(`missing packed internal dependency: ${name}`);
-      } else if (section === "peerDependencies") peers.set(name, version);
+    for (const name of Object.keys(p[section] ?? {})) {
+      if (packages.some(d => d.name === name) && !artifacts.some(a => a.manifest.name === name)) fail(`missing packed internal dependency: ${name}`);
     }
   }
   const directory = join(scratch, "consumer"); await mkdir(directory);
@@ -523,11 +531,12 @@ export function expectedNode20Rejection(rejections, subpath, error, node) {
   } catch { return false; }
 }
 
-// Each artifact's Node 20 rejection list from the policy entry of its package (absent means none), checked for every
-// artifact before any import child runs: each listed subpath must be one of that artifact's public entries.
+// Each artifact's Node 20 rejection list from the policy entry of its package, checked for every artifact before any
+// import child runs: each listed subpath must be one of that artifact's public entries. Only an absent key means none.
 function node20Rejections(artifacts, policy) {
   return artifacts.map(({ manifest, files }) => {
-    const list = policy.packages.find(definition => definition.name === manifest.name)?.node20ImportRejections ?? [];
+    const entry = policy.packages.find(definition => definition.name === manifest.name);
+    const list = entry?.node20ImportRejections === undefined ? [] : entry.node20ImportRejections;
     const subpaths = publicEntries(manifest, files).map(entry => entry.subpath);
     for (const item of list) {
       if (!subpaths.includes(item)) fail(`${manifest.name}: node20ImportRejections item ${JSON.stringify(item)} is not a public export`);

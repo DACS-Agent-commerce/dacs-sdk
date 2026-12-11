@@ -13,7 +13,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
-  RELEASE_PACKAGE_LABELS, createBoundedSourceReader, loadPolicy, readBoundedFile, validateArtifactSet, validateFiles,
+  RELEASE_PACKAGE_LABELS, createBoundedSourceReader, externalPeers, loadPolicy, readBoundedFile, validateArtifactSet, validateFiles,
 } from "./release-checks.mjs";
 import { validateReleaseIdentity } from "./release-identity.mjs";
 import { validatePackedContent } from "./release-policy-rules.mjs";
@@ -44,8 +44,9 @@ const packageDefinitions = Object.freeze(policy.packages.map((definition) => Obj
   directory: resolve(repoRoot, definition.directory),
 })));
 const INTERNAL_DEPENDENCY_SECTIONS = ["dependencies", "peerDependencies", "optionalDependencies"];
-// Packages whose dependency trees come from the registry. A consumer installs them with
-// `--omit=optional`, so their SBOMs leave out the optional packages that install skips.
+// The SBOM consumers the release set installs the same way the strict consumer does: optional packages left out and
+// every external peer named, so the client and kit archives see a peer graph from their manifests, not from the
+// optional tree of the demos stack.
 const SBOM_OMITS_OPTIONAL = new Set(["core", "client", "seller"]);
 
 const args = process.argv.slice(2);
@@ -187,6 +188,10 @@ async function createSbom(definition, artifacts, scratch) {
     item.manifest.name,
     `file:${item.artifact.path}`,
   ]));
+  const omitOptional = SBOM_OMITS_OPTIONAL.has(definition.label);
+  if (omitOptional) {
+    for (const [name, version] of externalPeers(internal.map((item) => item.manifest), policy)) dependencies[name] = version;
+  }
   const nativeVersion = definition.label === "host"
     ? own.manifest.optionalDependencies?.["better-sqlite3"] : undefined;
   if (nativeVersion !== undefined) dependencies["better-sqlite3"] = nativeVersion;
@@ -198,11 +203,11 @@ async function createSbom(definition, artifacts, scratch) {
   }, null, 2)}\n`);
   run("npm", [
     "install", "--package-lock-only", "--ignore-scripts", "--no-audit", "--no-fund",
-    ...(SBOM_OMITS_OPTIONAL.has(definition.label) ? ["--omit=optional"] : []),
+    ...(omitOptional ? ["--omit=optional"] : []),
   ], { cwd: consumer });
   const raw = run("npm", [
     "sbom", "--package-lock-only", "--sbom-format", "cyclonedx", "--omit=dev",
-    ...(SBOM_OMITS_OPTIONAL.has(definition.label) ? ["--omit=optional"] : []),
+    ...(omitOptional ? ["--omit=optional"] : []),
   ], { cwd: consumer });
   const sbom = JSON.parse(raw);
   if (sbom.bomFormat !== "CycloneDX" || typeof sbom.specVersion !== "string" ||

@@ -368,6 +368,20 @@ test("client and kit SBOM consumers resolve internal packages from the set's own
   }
 });
 
+test("an SBOM consumer names the external peers of the release packages it includes", { timeout: 150_000 }, () => {
+  const peer = "semver";
+  const run = releaseSet(releaseFixture({ changes: { [CORE]: {
+    peerDependencies: { [peer]: "7.7.4" }, peerDependenciesMeta: { [peer]: { optional: true } },
+  } } }), { strict: true });
+  assert.equal(run.status, 0, run.output);
+  for (const label of ["client", "seller"]) {
+    const sbom = JSON.parse(readFileSync(join(run.outputDirectory, `${label}.cdx.json`), "utf8"));
+    assert.ok(sbom.components.some((component) => component.name === peer), `${label} SBOM lists the core package's external peer`);
+  }
+  const coreSbom = JSON.parse(readFileSync(join(run.outputDirectory, "core.cdx.json"), "utf8"));
+  assert.equal(coreSbom.components.some((component) => component.name === peer), false, "the core SBOM keeps only its own install");
+});
+
 // A registry that knows only `better-sqlite3`, at the one version it is asked for.
 function nativeRegistry(version) {
   const server = createServer((request, response) => {

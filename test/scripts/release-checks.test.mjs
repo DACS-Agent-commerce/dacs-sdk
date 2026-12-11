@@ -10,7 +10,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import * as releaseChecks from "../../scripts/release-checks.mjs";
 import {
   packages, plannedVersion, validateFiles, publicEntries, loadPolicy, readBoundedFile, createBoundedSourceReader,
-  validateLock, prepare, consume, dryRun, release, checkGenerator, expectedNode20Rejection,
+  validateLock, prepare, consume, dryRun, release, checkGenerator, expectedNode20Rejection, externalPeers,
 } from "../../scripts/release-checks.mjs";
 import { MAX_ARCHIVE_BYTES } from "../../scripts/publish-exact-local-registry.mjs";
 import { validatePackedContent, validatePolicy } from "../../scripts/release-policy-rules.mjs";
@@ -50,6 +50,16 @@ const members = (p) => ["package.json", ...Object.values(p.exports).flatMap(v =>
   typeof v === "string" ? [v.slice(2)] : Object.values(v).map(s => s.slice(2)))];
 
 // These assertions exercise the gate with independently damaged package inputs.
+test("the external peers of the release manifests are named, and internal release packages are not", () => {
+  const client = packages.find(p => p.name === "@kynesyslabs/dacs-client");
+  const peers = externalPeers([
+    { name: core.name, peerDependencies: { "@kynesyslabs/dacs-node": "0.1.0-alpha.1", viem: "^2.55.19" } },
+    { name: client.name, peerDependencies: { "@kynesyslabs/dacs": "0.1.0-alpha.1", "@x402/core": "^2.15.0" } },
+  ], repositoryPolicy);
+  assert.deepEqual([...peers], [["viem", "^2.55.19"], ["@x402/core", "^2.15.0"]]);
+  assert.deepEqual([...externalPeers([{ name: core.name, dependencies: { viem: "^2.55.19" } }], repositoryPolicy)], []);
+});
+
 test("the release inventory names all five packages and the next planned version", () => {
   assert.deepEqual(packages.map(p => p.name), [
     "@kynesyslabs/dacs", "@kynesyslabs/dacs-node", "@kynesyslabs/dacs-client",
@@ -450,6 +460,9 @@ test("a malformed rejection list, or a listed subpath the package does not expor
   const withList = list => fixturePolicy(policy => { definitionOf(policy, IMPORT_CHECK_PACKAGE).node20ImportRejections = list; });
   const malformed = [
     ["not-an-array", withList("./wallet/durable-journal"), /release policy refused: invalid: .*node20ImportRejections must be/],
+    ["null", withList(null), /release policy refused: invalid: .*node20ImportRejections must be/],
+    ["false", withList(false), /release policy refused: invalid: .*node20ImportRejections must be/],
+    ["empty-object", withList({}), /release policy refused: invalid: .*node20ImportRejections must be/],
     ["not-a-string", withList([7]), /release policy refused: invalid: .*node20ImportRejections must be/],
     ["no-dot-slash", withList(["wallet/durable-journal"]), /release policy refused: invalid: .*node20ImportRejections must be/],
     ["not-exported", repositoryPolicy, new RegExp(`^${IMPORT_CHECK_PACKAGE}: node20ImportRejections item "\\./wallet/durable-journal" is not a public export`)],
