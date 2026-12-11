@@ -111,7 +111,7 @@ test('packed read-only Listing entry has no write export and root purchase gate 
   assert.deepEqual(result.entry, ['ReadOnlyListingError', 'createReadOnlyListingVerifier']);
   assert.deepEqual(result.verifier, ['verify']);
   assert.equal(result.verifierFrozen, true);
-  // Below the purchase floor the root factory refuses to build; on the floor its verify stays held.
+  // Below the purchase floor the root factory refuses to build; on the floor its verify refuses a binding bindTp1Profile never made.
   assert.equal(result.rootGate, onPurchaseFloor() ? 'profile_not_admitted' : 'runtime_unsupported');
   if (NODE20) assert.equal(result.rootGate, 'runtime_unsupported');
 });

@@ -41,6 +41,7 @@ const PACKAGE_DIRECTORY = fileURLToPath(new URL('../', import.meta.url));
 const BIN = join(PACKAGE_DIRECTORY, 'bin', 'dacs-seller.mjs');
 const NODE_PRELOAD = new URL('./helpers/doctor-node-preload.mjs', import.meta.url).href;
 const GUARD_FIXTURE = new URL('./helpers/kit-guard-fixture.mjs', import.meta.url).href;
+const GUARD_HELD_FIXTURE = new URL('./helpers/kit-guard-fixture-held.mjs', import.meta.url).href;
 const REFUSED_LOADER = new URL('./helpers/doctor-refused-approval-loader.mjs', import.meta.url).href;
 const CHAIN = TP1_APPROVED_IDENTITY_RECORD.chainIdentity;
 const DAY_MS = 86_400_000;
@@ -88,8 +89,8 @@ function treeState(root) {
 
 // Runs the packed-layout bin in a child: `doctor --data-dir <dataDirectory>`, with the scripted node preloaded and, when
 // `guard` is true, the guard fixture too.
-function runCli(dataDirectory, { guard = false } = {}) {
-  const imports = [...(guard ? [GUARD_FIXTURE] : []), NODE_PRELOAD].map((url) => `--import=${url}`).join(' ');
+function runCli(dataDirectory, { guard = false, held = false } = {}) {
+  const imports = [...(guard ? [GUARD_FIXTURE] : []), ...(held ? [GUARD_HELD_FIXTURE] : []), NODE_PRELOAD].map((url) => `--import=${url}`).join(' ');
   return spawnSync(process.execPath, [BIN, 'doctor', '--data-dir', dataDirectory], { encoding: 'utf8', env: { PATH: process.env.PATH, NODE_OPTIONS: imports } });
 }
 
@@ -134,7 +135,7 @@ test('doctor passes every preflight check against the reviewed endpoint and buil
 
 test('doctor reports the operation guard off as a failed check and exits 1', async (t) => {
   const world = await doctorWorld(t);
-  const child = runCli(world.dataDirectory);
+  const child = runCli(world.dataDirectory, { held: true });
   assert.equal(child.status, 1, child.stderr);
   assert.match(child.stdout, /\noperation-guard: FAIL kit_operation_guard_off\n/);
   assert.match(child.stdout, /\nkill: PASS\n/, 'the other checks still run');
