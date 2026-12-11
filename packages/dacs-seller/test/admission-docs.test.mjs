@@ -81,15 +81,22 @@ const README_EXPORTS = {
   createWireContext: '@kynesyslabs/dacs-seller/src/dacs/seller-wire-requests.mjs',
 };
 
+// The number words the README introduction counts its commands with.
+const NUMBER_WORDS = Object.freeze({ zero: 0, one: 1, two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8, nine: 9, ten: 10, eleven: 11, twelve: 12 });
+
 test('the README introduction names exactly the commands the packed dacs-seller --help lists', () => {
   const app = preparedConsumer();
   const help = spawnSync(process.execPath, [join(app, 'node_modules', '.bin', 'dacs-seller'), '--help'], { cwd: app, encoding: 'utf8', timeout: INSTALLED_RUN_TIMEOUT_MS, env: { PATH: process.env.PATH } });
   assert.equal(help.status, 0, help.stderr);
-  const commands = [...help.stdout.split('\nCommands:\n')[1].matchAll(/^ {2}([a-z]+(?: [a-z]+)?) {2,}/gm)].map((match) => match[1]);
+  const commands = [...help.stdout.split('\nCommands:\n')[1].matchAll(/^ {2}([a-z]+(?:-[a-z]+)*(?: [a-z]+)?) {2,}/gm)].map((match) => match[1]);
   assert.ok(commands.length > 0, help.stdout);
   const claim = sentences(readmeOwnedParts(readme()).intro).find((sentence) => sentence.startsWith('The `dacs-seller` command line has'));
   assert.ok(claim, 'the introduction lists the commands');
-  assert.deepEqual([...claim.matchAll(/`([a-z]+(?: [a-z]+)?)`/g)].map((match) => match[1]).sort(), [...commands].sort());
+  // Only the list after the sentence's first `:` names commands; the sentence itself names the `dacs-seller` program.
+  const listed = claim.slice(claim.indexOf(':') + 1);
+  assert.deepEqual([...listed.matchAll(/`([a-z]+(?:-[a-z]+)*(?: [a-z]+)?)`/g)].map((match) => match[1]).sort(), [...commands].sort());
+  const count = /has ([a-z]+) commands/.exec(claim)?.[1];
+  assert.equal(NUMBER_WORDS[count], commands.length, `the introduction's count word matches the ${commands.length} commands --help lists`);
 });
 
 test('the README opening sentence, install heading and packed description say testnet, and the README claims neither package-wide fixture-only status nor mainnet availability', () => {

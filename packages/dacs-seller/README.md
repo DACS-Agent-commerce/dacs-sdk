@@ -7,8 +7,8 @@ of loopback, or its own TLS; see "Listener modes"). Its modules implement
 negotiation (DACS-3), the finalized commitment, `pay-dem` payment intake and
 delivery through the core SDK (`@kynesyslabs/dacs`), with the operator's Vet
 context, native payment evidence and native DEM delivery capabilities, which the
-host requires. The `dacs-seller` command line has seven commands: `init`,
-`doctor`, `listing publish`, `start`, `status`, `approvals` and `backup`. The package also
+host requires. The `dacs-seller` command line has eight commands: `init`,
+`session-key`, `doctor`, `listing publish`, `start`, `status`, `approvals` and `backup`. The package also
 ships a Caddyfile and a systemd unit in `templates/`; "Install a testnet seller"
 below uses both. The kit is ported from the plugin seller kit (see
 [SOURCES.md](SOURCES.md)). It builds its Node wallet through the client's held
@@ -103,11 +103,14 @@ other seller that uses the key; keep no second active copy of it, and never
 replace the key once its address is funded. `init` keeps the key, writes
 `seller.json` and prints the key's `claim` and `address`. In an empty data
 directory `init` generates a new key instead; that key holds no Listing, and
-step 8 then publishes one after your manual approval.
+step 8 then publishes one after your manual approval. `session-key` creates
+`seller-session-key.json`, the key that seals the session keys buyers delegate
+to the seller, or keeps the one already there, and prints only its path.
 
 ```sh
 sudo install -m 0600 -o dacs-seller -g dacs-seller <seller-key-file> /var/lib/dacs-seller/seller-key.json
 sudo -u dacs-seller /opt/dacs-seller/node_modules/.bin/dacs-seller init --data-dir /var/lib/dacs-seller
+sudo -u dacs-seller /opt/dacs-seller/node_modules/.bin/dacs-seller session-key --data-dir /var/lib/dacs-seller
 ```
 
 6. Fund the printed `address` with testnet DEM. Each write the seller makes
@@ -130,7 +133,8 @@ wrote, keeping its `format`, `dataDirectory` and `keyPath`. Replace each quoted
   "service": {"kind": "fixed-text", "text": "<service-text>"},
   "sellerApproval": {"mode": "policy"},
   "enrollmentAttestationKey": "<enrollment-attestation-key>",
-  "receiptFeeCeilings": {"payFeeCeilingOs": "<pay-fee-ceiling-os>", "anchorFeeCeilingOs": "<anchor-fee-ceiling-os>"}
+  "receiptFeeCeilings": {"payFeeCeilingOs": "<pay-fee-ceiling-os>", "anchorFeeCeilingOs": "<anchor-fee-ceiling-os>"},
+  "delegatedSessions": {"encryptionKeyPath": "/var/lib/dacs-seller/seller-session-key.json"}
 }
 ```
 
@@ -2024,9 +2028,35 @@ document it serves at `/.well-known/dacs-seller.json`, each read answer and each
 answer is signed with `sign` inside a short pass of the host's effect boundary, so it waits behind
 any pass that holds the boundary's fence, for up to 10 seconds (`tp1_fence_timeout`).
 
+### Delegated sessions for buyers
+
+A buyer that uses `@kynesyslabs/dacs-client` reaches a seller only through delegated sessions. A seller started without this
+setting serves no session route, so that buyer cannot buy from it.
+
+To turn it on, run `session-key`, add the `delegatedSessions` member to `seller.json` as the install step shows, and restart
+the seller. Without the member, `start` runs as before. The member names only the path; the key is never in `seller.json`.
+
+The key file holds `{ "format": "dacs-seller-session-key/v1", "encryptionKey": "<base64url of 32 bytes>" }` with mode 0600 in
+the private data directory. `start` reads it through the same file loader as the seller key, before it takes the data
+directory's lock. A refusal writes nothing. Its codes are:
+
+- `seller_session_key_missing`: the file is absent.
+- `seller_session_key_unavailable`: the loader refused the file. Check that it is a regular file (not a link), mode 0600,
+  owned by the seller account, not empty and at most 256 bytes, and that it did not change while `start` opened it. The
+  diagnostic does not say which check failed.
+- `seller_session_key_format_invalid`: the file is not the record above, or its key is not canonical base64url of 32 bytes.
+- `seller_session_key_location_invalid`: the path is not this file in this data directory, or the data directory is not
+  private.
+
+The key is never printed and never logged. With the setting on, the host refuses direct requests to its purchase routes with
+403 `seller_session_identity_required`; it serves those routes only to delegated commands. Never replace the key file: stored
+session keys do not open under another key, and a stored key that does not open is refused `seller_session_row_invalid` and
+never replaced. `backup` does not copy the file; keep a copy with the seller key.
+
 ### Delegated session keys
 
-A buyer's wallet can delegate a purchase's requests to a session key that the seller host keeps. Start the host with
+A buyer's wallet can delegate a purchase's requests to a session key that the seller host keeps. `dacs-seller start` passes
+this option from `seller.json` (see "Delegated sessions for buyers" above). Start the host directly with
 `delegatedSessions: { encryptionKey }`, beside `dataDirectory` and `buildCapabilities`. The key is a `Uint8Array` of exactly
 32 bytes that you generate and keep; there is no default. Any other value is refused with a TypeError of code
 `seller_session_key_invalid` before the state lock. The host works on its own copy and zero-fills it when it closes or fails to start.

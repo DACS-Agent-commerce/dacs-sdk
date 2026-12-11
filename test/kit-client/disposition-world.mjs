@@ -27,8 +27,9 @@ import { freePort } from '../../packages/dacs-seller/test/helpers/caddy-harness.
 import { cliFixtureLoader } from '../../packages/dacs-seller/test/helpers/cli-fixture-loader.mjs';
 import { startSharedInstalledPurchaseNode } from '../../packages/dacs-seller/test/helpers/cli-https-fixture-node.mjs';
 import { makeFixtureDeploymentRecord } from '../../packages/dacs-seller/test/helpers/fixture-deployment-record.mjs';
-import { FIXTURE_ENROLLMENT_KEY, approvingAsks, childEnvironment, installedUnitText, preparePaidPurchase, prepareInstalledSeller, rewriteSellerStartConfig, runSellerUserChild,
-  startFromUnit } from '../../packages/dacs-seller/test/helpers/installed-cli-world.mjs';
+import { FIXTURE_ENROLLMENT_KEY, approvingAsks, childEnvironment, installedUnitText, preparePaidPurchase, prepareInstalledSeller, rewriteSellerStartConfig, runInstalledBin,
+  runSellerUserChild, startFromUnit } from '../../packages/dacs-seller/test/helpers/installed-cli-world.mjs';
+import { SELLER_SESSION_KEY_FILE } from '../../packages/dacs-seller/src/cli/config.mjs';
 import { mnemonicSigner } from '../../packages/dacs-seller/test/helpers/seller-wallet-session-world.mjs';
 import { staleSetupReason } from '../../scripts/prepare-seller-consumer.mjs';
 import { startBuyerRpcProxy } from './buyer-rpc-proxy.mjs';
@@ -45,7 +46,7 @@ const READY_TIMEOUT_MS = 60_000;
 const READY_POLL_MS = 250;
 const MAX_REPLY_BYTES = 1024 * 1024;
 const KIT_LOADER_OPTION = `--import=${new URL('./test-loader.mjs', import.meta.url).href}`;
-const DELEGATED_START_PRELOAD = fileURLToPath(new URL('./delegated-seller-start.mjs', import.meta.url));
+const INSTALLED_SELLER_MODULE_PRELOAD = fileURLToPath(new URL('./installed-seller-module-preload.mjs', import.meta.url));
 const BUYER_ENTRY = `import { runDispositionChild } from ${JSON.stringify(new URL('./seller-disposition-child.mjs', import.meta.url).href)};
 process.exit(await runDispositionChild(process.stdin, process.stdout));`;
 const SIGNER_ENTRY = `import { runSignerChild } from ${JSON.stringify(new URL('./disposition-conflict-signer.mjs', import.meta.url).href)};
@@ -104,14 +105,14 @@ const listenerGet = (url, path) => new Promise((resolve, reject) => {
 
 /**
  * Starts the packed unit's start line (startFromUnit) for `dataDirectory` under `loader`, with `faultPreload` (an absolute path)
- * added to the child's `--import`s and, with it, `faultReportPath` in its TEST_FAULT_REPORT_PATH; `delegatedPreload` (an absolute
- * path) is added the same way, and gives the installed seller the delegated sessions a buyer's command path needs. Resolves once
- * the seller wrote its `listening:` line: `{ pid, stdout, signal(name), exited, argv, close() }` (`stdout` the output so far;
- * `close()` stops a running child with SIGTERM and resolves its exit). Throws when the executable is not the installed seller
- * package's or the child exits before it listens.
+ * added to the child's `--import`s and, with it, `faultReportPath` in its TEST_FAULT_REPORT_PATH; `modulePreload` (an absolute
+ * path) is added the same way, and serves the installed session-answer, seller-key and SR-2 adapter lines a delegated buyer's
+ * session answers need. Resolves once the seller wrote its `listening:` line: `{ pid, stdout, stderr, signal(name), exited,
+ * argv, close() }` (`stdout` and `stderr` the output so far; `close()` stops a running child with SIGTERM and resolves its
+ * exit). Throws when the executable is not the installed seller package's or the child exits before it listens.
  */
-export async function startDispositionChild({ unitText, app, work, dataDirectory, loader, faultPreload, faultReportPath, delegatedPreload }) {
-  const preloads = [faultPreload, delegatedPreload].filter((path) => path !== undefined).map((path) => ` --import=${pathToFileURL(path).href}`).join('');
+export async function startDispositionChild({ unitText, app, work, dataDirectory, loader, faultPreload, faultReportPath, modulePreload }) {
+  const preloads = [faultPreload, modulePreload].filter((path) => path !== undefined).map((path) => ` --import=${pathToFileURL(path).href}`).join('');
   const env = preloads === '' ? loader.env : { ...loader.env, NODE_OPTIONS: `${loader.env.NODE_OPTIONS}${preloads}`,
     ...(faultReportPath === undefined ? {} : { [FAULT_REPORT_VARIABLE]: faultReportPath }) };
   const running = await startFromUnit({ unitText, app, work, dataDirectory, loader: { ...loader, env } });
@@ -120,7 +121,7 @@ export async function startDispositionChild({ unitText, app, work, dataDirectory
   if (!running.argv.some((word) => word.startsWith(`${installed}/`))) { await close(); throw new Error('TEST-disposition-child:not-the-installed-seller'); }
   const listening = new Promise((resolve) => { running.child.stdout.on('data', () => { if (LISTENING_LINE.test(running.stdout)) resolve(true); }); });
   if (!(await Promise.race([listening, running.exited.then(() => false, () => false)]))) throw new Error(`TEST-disposition-child:exited:${running.stderr}`);
-  return { pid: running.pid, get stdout() { return running.stdout; }, signal: running.signal, exited: running.exited, argv: running.argv, close };
+  return { pid: running.pid, get stdout() { return running.stdout; }, get stderr() { return running.stderr; }, signal: running.signal, exited: running.exited, argv: running.argv, close };
 }
 
 // Polls the listener's /ready until it answers 200, for at most READY_TIMEOUT_MS; resolves that answer.
@@ -288,9 +289,14 @@ export async function openRejectionWorld({ close }) {
   close('install', () => install.close());
   const { dataDirectory, listing } = install, sellerClaim = listing.seller.identity.presentedBy;
   assert.match(sellerClaim, /^did:demos:agent:[0-9a-f]{64}$/, 'TEST-seller-claim');
+  // The seller's delegated sessions key comes from the shipped command, and seller.json names only its path.
+  const sessionKeyPath = join(dataDirectory, SELLER_SESSION_KEY_FILE);
+  const sessionKey = await runInstalledBin({ app, work: directory, loader: prepareLoader, args: ['session-key', '--data-dir', dataDirectory] });
+  assert.equal(sessionKey.status, 0, sessionKey.stderr);
+  assert.equal(sessionKey.stdout, `session key: ${sessionKeyPath}\n`);
   const listenerPort = await freePort();
-  await runSellerUserChild({ operation: 'writeSellerConfig', input: { dataDirectory, config: { ...install.config, listener: { ...install.config.listener, port: listenerPort } } },
-    env: prepareLoader.env, mode: 'same-user' });
+  await runSellerUserChild({ operation: 'writeSellerConfig', input: { dataDirectory, config: { ...install.config, listener: { ...install.config.listener, port: listenerPort },
+    delegatedSessions: { encryptionKeyPath: sessionKeyPath } } }, env: prepareLoader.env, mode: 'same-user' });
   const startConfig = await rewriteSellerStartConfig({ dataDirectory, loader: prepareLoader, enrollmentAttestationKey: FIXTURE_ENROLLMENT_KEY, receiptFeeCeilings: WORLD_RECEIPT_FEE_CEILINGS });
   const fixtureRecord = makeFixtureDeploymentRecord({ rpcUrl: node.rpcUrl, now: Date.now(), directory: privateDirectory(directory, 'deployment-record') });
   const buyerIdentity = await generateWalletMnemonic().then(async (mnemonic) => {
@@ -302,7 +308,7 @@ export async function openRejectionWorld({ close }) {
   const startWork = privateDirectory(directory, 'start');
   const startLoader = cliFixtureLoader({ app, work: startWork, allowedPorts: [nodePort], nodeCa: node.caFile, fixtureRecord });
   const seller = await startDispositionChild({ unitText: installedUnitText(app), app, work: startWork, dataDirectory, loader: startLoader,
-    delegatedPreload: DELEGATED_START_PRELOAD });
+    modulePreload: INSTALLED_SELLER_MODULE_PRELOAD });
   close('seller', () => seller.close());
   const route = { url: `http://${startConfig.config.listener.host}:${startConfig.config.listener.port}`, publicOrigin: startConfig.config.publicOrigin };
   const ready = await readyAnswer(route.url);

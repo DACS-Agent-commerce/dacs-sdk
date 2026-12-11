@@ -28,7 +28,7 @@ import { FIXTURE_ENROLLMENT_KEY, FIXTURE_START_CEILINGS, closeInReverse, prepare
   sellerChildMode, stagedChildDirectory } from '../helpers/installed-cli-world.mjs';
 import { caddyTestLines, readmeInstallSteps } from '../helpers/readme-steps.mjs';
 
-const { SELLER_CONFIG_FILE, SELLER_CONFIG_FORMAT, SELLER_KEY_FILE, assertConfigBindsDirectory, parseSellerConfig } = await import('../../src/cli/config.mjs');
+const { SELLER_CONFIG_FILE, SELLER_CONFIG_FORMAT, SELLER_KEY_FILE, SELLER_SESSION_KEY_FILE, assertConfigBindsDirectory, parseSellerConfig } = await import('../../src/cli/config.mjs');
 const { SELLER_POLICY_DEFAULTS } = await import('../../src/devnet-demo/operator-approval.mjs');
 const { SELLER_STATE_LOCK_FILE } = await import('../../src/devnet-demo/seller-state-lock.mjs');
 
@@ -284,6 +284,7 @@ const LINE = Object.freeze({
   dataDirectory: `sudo install -d -m 0700 -o ${SELLER} -g ${SELLER} ${DATA_DIRECTORY}`,
   placeKey: `sudo install -m 0600 -o ${SELLER} -g ${SELLER} <seller-key-file> ${DATA_DIRECTORY}/${SELLER_KEY_FILE}`,
   init: `sudo -u ${SELLER} ${BIN} init --data-dir ${DATA_DIRECTORY}`,
+  sessionKey: `sudo -u ${SELLER} ${BIN} session-key --data-dir ${DATA_DIRECTORY}`,
   publish: `sudo -u ${SELLER} ${BIN} listing publish --data-dir ${DATA_DIRECTORY}`,
   unit: `sudo install -m 0644 ${TEMPLATES}/dacs-seller.service ${SYSTEMD_DIRECTORY}/dacs-seller.service`,
   caddyfile: `sudo install -m 0644 ${TEMPLATES}/Caddyfile ${CADDYFILE}`,
@@ -299,7 +300,7 @@ const NOT_RUN = Object.freeze({ 'npm ci --no-audit': 'job-setup', 'npm run build
   [`sudo npm install --prefix ${APP} @kynesyslabs/dacs-seller@next`]: 'release-alternative' });
 const [npmCi, npmBuild, hostBuild, registryInstall] = Object.keys(NOT_RUN);
 const README_ORDER = [LINE.nodeVersion, LINE.sudoNodeVersion, npmCi, npmBuild, hostBuild, LINE.prepare, registryInstall, LINE.useradd, LINE.dataDirectory,
-  LINE.placeKey, LINE.init, LINE.publish, LINE.unit, LINE.caddyfile, LINE.daemonReload, LINE.reloadCaddy, LINE.enable, LINE.start, LINE.ready];
+  LINE.placeKey, LINE.init, LINE.sessionKey, LINE.publish, LINE.unit, LINE.caddyfile, LINE.daemonReload, LINE.reloadCaddy, LINE.enable, LINE.start, LINE.ready];
 
 /**
  * Checks the README's install steps against this test's plan: every shell line in README_ORDER, each line the test runs
@@ -710,6 +711,10 @@ test('the README adoption path runs from an empty directory with recorded fixtur
   const staged = await child('stageAdoptedKey', { dataDirectory: DATA_DIRECTORY });
   assert.deepEqual([Object.keys(staged).sort(), staged.keyStat], [['address', 'claim', 'keyStat'], sellerStat(0o600)]);
   assert.equal(await runReadmeLineAsync(readme, LINE.init, { env: sellerEnv }), `claim: ${staged.claim}\naddress: ${staged.address}\n`);
+  // The session key is created as the seller account, prints only its path, and is a private file of that account.
+  const sessionKeyPath = join(DATA_DIRECTORY, SELLER_SESSION_KEY_FILE);
+  assert.equal(await runReadmeLineAsync(readme, LINE.sessionKey, { env: sellerEnv }), `session key: ${sessionKeyPath}\n`);
+  assert.deepEqual([statSync(sessionKeyPath).uid, statSync(sessionKeyPath).mode & 0o777], [seller.uid, 0o600]);
 
   // Step 7: seller.json is init's three fields and the README's JSON block, filled.
   const listenerPort = await freePort(), caddyPorts = { http: await freePort(), https: await freePort() }, domain = `localhost:${caddyPorts.https}`;

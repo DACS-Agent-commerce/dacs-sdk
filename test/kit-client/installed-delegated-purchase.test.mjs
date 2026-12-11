@@ -1,0 +1,45 @@
+// An installed seller started from its packed unit sells to a buyer built from the delegated-only client through to a verified
+// Deliverable, when seller.json turns delegated sessions on and the key file is created by the shipped `session-key` command.
+// The buyer reaches the seller only through session routes, and neither the seller's output nor the key file leaks the key.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync, statSync } from 'node:fs';
+import { join } from 'node:path';
+import { DACS_SELLER_DISCOVERY_PATH, DACS_SELLER_SESSION_PATHS } from '@kynesyslabs/dacs/wire';
+import { SELLER_CONFIG_FILE, SELLER_SESSION_KEY_FILE } from '../../packages/dacs-seller/src/cli/config.mjs';
+import { disposeInReverse } from './client-purchase.mjs';
+import { openRejectionWorld } from './disposition-world.mjs';
+
+const INSTALLED_TEST_TIMEOUT_MS = 900_000;
+
+test('an installed seller started from its packed unit with delegated sessions turned on in seller.json sells to a delegated buyer through to a verified Deliverable', { timeout: INSTALLED_TEST_TIMEOUT_MS }, async (t) => {
+  const closers = [];
+  t.after(() => disposeInReverse(closers));
+  const world = await openRejectionWorld({ close: (name, close) => closers.push({ name, close }) });
+  const { dataDirectory } = world.install, keyPath = join(dataDirectory, SELLER_SESSION_KEY_FILE);
+  // seller.json on disk names the key file; the key file is a private regular file of this user.
+  const onDisk = JSON.parse(readFileSync(join(dataDirectory, SELLER_CONFIG_FILE), 'utf8'));
+  assert.deepEqual(onDisk.delegatedSessions, { encryptionKeyPath: keyPath });
+  const keyStat = statSync(keyPath);
+  assert.deepEqual([keyStat.mode & 0o777, keyStat.uid, keyStat.isFile()], [0o600, process.getuid(), true]);
+  const key = Buffer.from(JSON.parse(readFileSync(keyPath, 'utf8')).encryptionKey, 'base64url');
+  const forms = [key.toString('hex'), key.toString('base64'), key.toString('base64url')];
+
+  const opened = await world.buyer.call({ type: 'open', access: 'installed' });
+  assert.equal(opened.buyerAddress, world.buyerIdentity.address);
+  const { result, approved } = await world.approving(() => world.buyer.call({ type: 'complete' }));
+  assert.equal(result.outcome.checkpoint, 'delivery-ready', 'the purchase resolved a verified Deliverable');
+  assert.ok(approved.every((approval) => approval.status === 0), 'every held write was approved');
+
+  // Every seller exchange after the discovery read is a session route, and a begin answered 200.
+  const { requests } = await world.buyer.call({ type: 'requests' });
+  assert.equal(requests[0].path, DACS_SELLER_DISCOVERY_PATH);
+  const sessionPaths = new Set(Object.values(DACS_SELLER_SESSION_PATHS));
+  for (const entry of requests.slice(1)) assert.ok(sessionPaths.has(entry.path), `${entry.path} is a session route`);
+  assert.equal(requests.find((entry) => entry.path === DACS_SELLER_SESSION_PATHS.begin)?.response.status, 200);
+
+  for (const form of forms) {
+    assert.ok(!world.seller.stdout.includes(form), 'the seller stdout carries no encoding of the key');
+    assert.ok(!world.seller.stderr.includes(form), 'the seller stderr carries no encoding of the key');
+  }
+});

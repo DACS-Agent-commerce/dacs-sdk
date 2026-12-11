@@ -8,6 +8,7 @@ import { createSellerCapabilityFactory, readPackagedListingEvidence, sellerNodeC
 import { createSellerEnrollmentSource } from './seller-enrollment-source.mjs';
 import { createTestnetAdmission } from './testnet-admission.mjs';
 import { serveApprovalAborts } from './approval-channel.mjs';
+import { readSellerSessionKey } from './session-key.mjs';
 import { createPassiveListingReader } from '../devnet-demo/passive-listing-reader.mjs';
 import { startSellerHost } from '../host.mjs';
 import { assertKitOperationAdmitted } from '../kit-operation-guard.mjs';
@@ -49,7 +50,8 @@ async function stopHost(host) {
 /**
  * Runs the seller in `dataDirectory` until SIGTERM or SIGINT. In order: the kit's operation guard, the Node runtime, seller.json
  * (read bounded, parsed, bound to `dataDirectory` and complete; a null `sellerApproval` resolved to the seller policy
- * defaults), the SIGTERM and SIGINT handlers, the package's rail and deployment
+ * defaults), the wallet identity, the delegated sessions key when seller.json turns them on (read from the one fixed file in
+ * the private data directory), the SIGTERM and SIGINT handlers, the package's rail and deployment
  * evidence, the capability factory, then startSellerHost, which locks the directory and runs the factory. The host always runs
  * with `publishSignedCreates: true`. Before the host listens
  * it delivers the operator's queued abort requests (serveApprovalAborts), and serves new ones until the stop begins; a queue it
@@ -60,7 +62,10 @@ async function stopHost(host) {
  * Resolves when the stop settled, with both handlers removed. Rejects OperationError drain_deadline_exceeded (the close outcome's
  * cause as `cause`) when it did not, and startSellerHost's host_start_unsettled as given; for both the lock stays and the process
  * exits with status 1 at the next turn. Rejects with every other startup refusal unchanged (host_start_aborted after a signal),
- * with both handlers removed. Throws seller_identity_unavailable without `identity`.
+ * with both handlers removed. Throws seller_identity_unavailable without `identity`. A `delegatedSessions` member in
+ * seller.json is read before any handler: its refusals are SellerKeyError `seller_session_key_missing`,
+ * `seller_session_key_unavailable`, `seller_session_key_format_invalid` and `seller_session_key_location_invalid`, and the
+ * CLI zero-fills its own key copy once the host start settles.
  */
 export async function runStart({ dataDirectory, identity, stdout }) {
   assertKitOperationAdmitted('runStart');
@@ -70,6 +75,10 @@ export async function runStart({ dataDirectory, identity, stdout }) {
   // A null approval is the seller policy default, resolved before any handler, lock or key, so every reader sees one mode.
   const config = Object.freeze({ ...bound, sellerApproval: sellerApprovalFromConfig(bound) });
   if (identity === undefined) throw listingRefusal('seller_identity_unavailable');
+  // A seller.json that turns delegated sessions on names the file the key is read from; a refusal here leaves no handler
+  // installed and writes nothing, because nothing before this step writes.
+  const delegatedSessions = config.delegatedSessions === undefined ? undefined
+    : { encryptionKey: await readSellerSessionKey({ filePath: config.delegatedSessions.encryptionKeyPath, dataDirectory }) };
   const startup = new AbortController();
   let requestStop;
   const stopRequested = new Promise((resolve) => { requestStop = resolve; });
@@ -99,12 +108,16 @@ export async function runStart({ dataDirectory, identity, stdout }) {
       register(stopAborts, undefined, { stop: stopAborts });
       await aborts.initial;
     };
-    host = await startSellerHost({ dataDirectory, buildCapabilities, signal: startup.signal, abortDeadlineMs: START_DRAIN_DEADLINE_MS, beforeListen });
+    host = await startSellerHost({ dataDirectory, buildCapabilities, signal: startup.signal, abortDeadlineMs: START_DRAIN_DEADLINE_MS, beforeListen,
+      ...(delegatedSessions === undefined ? {} : { delegatedSessions }) });
   } catch (error) {
     removeHandlers();
     if (error?.code === 'host_start_unsettled') endProcessSoon();
     await stopAborts();
     throw error;
+  } finally {
+    // The host keeps its own copy; this one is the CLI's, zero-filled once the host start settled or anything before it threw.
+    delegatedSessions?.encryptionKey.fill(0);
   }
   stdout.write(`listening: ${host.url}\npublic origin: ${host.publicOrigin}\n`);
   await stopRequested;

@@ -5,7 +5,7 @@
 // is unclassified: the backup counts it and copies nothing. Nothing here reads, walks or checks the disk.
 import { SUSPENSIONS_ROOT } from '../dacs/effect-history.mjs';
 import { SELLER_STATE_LOCK_FILE } from '../devnet-demo/seller-state-lock.mjs';
-import { SELLER_APPROVAL_LEDGER_FILE, SELLER_KEY_FILE } from './config.mjs';
+import { SELLER_APPROVAL_LEDGER_FILE, SELLER_KEY_FILE, SELLER_SESSION_KEY_FILE } from './config.mjs';
 import { START_SOURCE_STORE_INVENTORY } from './start-source-stores.mjs';
 
 // The longest file name a filesystem stores (NAME_MAX); a fenced-store id leaves room for its `.json`.
@@ -77,6 +77,8 @@ const below = (directory) => `${escapeRegExp(directory)}(?:/.*)?`;
 const BACKUP_NEVER_COPIED = Object.freeze([
   // The seller key and every copy or temporary of it.
   `${escapeRegExp(SELLER_KEY_FILE)}(?:\\..*)?`,
+  // The delegated sessions key and every copy or temporary of it.
+  `${escapeRegExp(SELLER_SESSION_KEY_FILE)}(?:\\..*)?`,
   // The host's state lock, and the process leases beside the data directory and the seller state.
   escapeRegExp(SELLER_STATE_LOCK_FILE), below('holders'), below('seller/holders'),
   // The approval ledger's policy lock, and the files of the approval channel, which belong to one host run.

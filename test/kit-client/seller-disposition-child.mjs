@@ -144,7 +144,7 @@ export async function driveRejectedPurchase(world, { beforeFirstCreate }) {
 }
 
 // The JSON form of a captured exchange: bytes as base64.
-const exchangeJson = ({ route, port, host, request, response }, index) => ({ index, route, port, host, request: { header: request.header, body: request.body },
+const exchangeJson = ({ path, route, port, host, request, response }, index) => ({ index, path, route, port, host, request: { header: request.header, body: request.body },
   response: response === null ? null : { status: response.status, header: response.header, derived: response.derived ?? null, body: b64(response.body) } });
 
 // `answer` with one body byte changed: the first 'e' of its text becomes 'f', which keeps the JSON readable.
