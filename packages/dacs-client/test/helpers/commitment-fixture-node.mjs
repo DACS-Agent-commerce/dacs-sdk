@@ -106,9 +106,19 @@ export async function commitmentFixtureNode({ record: given, projection: givenPr
     return answer(message, reply({ result: 200, response: known[message] }));
   };
   const journal = { get: async () => null, put: async () => { throw new Error('TEST read-only journal'); }, entries: async () => [], withWalletLock: (_key, work) => work() };
-  const context = { network: pins.network, endpoint: pins.endpoint, transportAuthority: pins.transportAuthority, connectionId: 'TEST-connection' };
-  const options = { boundary: readOnlyBoundary, expected: pins, journal, now: () => observedAt, fetchImpl,
-    transportOwner: { getContext: () => ({ ...context }), acquireConnectionFence: () => ({ context: { ...context }, release() {} }) } };
+  // The source reads take the production node owner's connection fence, as the buyer's own source does; a test that kept
+  // the precheck fence across a receipt read would then wait on it instead of passing. The fixture's pins carry a TEST
+  // network label, so the owner's approved network is replaced by that label in the context it reports.
+  const { createNodeTransportOwner } = await import('../../src/wallet/node-wallet-session.mjs');
+  const owner = createNodeTransportOwner({ endpoint: pins.endpoint, transportAuthority: pins.transportAuthority, fetchImpl, chainIdentity: pins.chainIdentity });
+  const transportOwner = Object.freeze({
+    getContext: async () => ({ ...(await owner.getContext()), network: pins.network }),
+    acquireConnectionFence: async (claim) => {
+      const lease = await owner.acquireConnectionFence(claim);
+      return { ...lease, context: { ...lease.context, network: pins.network } };
+    },
+  });
+  const options = { boundary: readOnlyBoundary, expected: pins, journal, now: () => observedAt, fetchImpl, transportOwner };
   const authority = stored ? 'TEST-wire' : 'TEST-offered';
   const sourceCapability = settlement
     ? createDevnetSettlementTransport({ ...options, settlementPublication: { policy: DEVNET_SETTLEMENT_POLICY, artifactKind: 'SettlementEvidence', phase: 'pay-dem', railId: 'demos-native:DEM', phaseIndex: 2, authority } })
