@@ -242,20 +242,21 @@ test('a payment answers the suspension only for the route\'s own withheld CREATE
   const agent = { transportAgreementOf: () => null, retainsPaymentClaim: () => true, paymentWithheldNeverInvoked: () => true, retainedPaymentCreate: async () => scope };
   const rows = createEffectCommandRows({ agent, publicSignedCreates: null });
   const hookCtx = { jobId: 'TEST-job', payload: { txHash: 'ab'.repeat(32), payerPayingKey: 'TEST-payer' } };
+  const replayed = { status: 409, text: JSON.stringify({ error: 'peer_request_replayed', message: 'TEST the stored request is a replay' }) };
   // A definite Base answer that is not the withheld refusal is kept exactly as the route wrote it.
   for (const outcome of [
     { status: 409, text: JSON.stringify({ error: 'seller_native_evidence_conflict', message: 'TEST the retained payment differs' }) },
     { status: 503, text: JSON.stringify({ error: 'seller_effect_pending', message: 'TEST the attempt is live' }) },
     { status: 503, text: JSON.stringify({ error: 'seller_source_unavailable', message: 'TEST the source cannot be read' }) },
     { status: 200, text: JSON.stringify({ status: 'delivered' }) },
+    replayed,
   ]) assert.deepEqual(await rows.payment.afterEffect(hookCtx, outcome), outcome);
   // The route's own withheld refusal, the uncertain answer another assembly classifies it as, and the 200 whose payment is not
   // final become the closed suspension.
   const withheld = { status: 503, text: JSON.stringify({ error: 'seller_stopped', message: 'TEST withheld', cause: 'explicit_resume_required' }) };
   const uncertain = { status: 503, text: JSON.stringify({ error: 'operation_uncertain', message: 'TEST the outcome is unknown' }) };
   const pending = { status: 200, text: JSON.stringify({ status: 'payment-evidenced', delivery: { status: 'held', reason: 'explicit_resume_required: TEST' } }) };
-  const replayed = { status: 409, text: JSON.stringify({ error: 'peer_request_replayed', message: 'TEST the stored request is a replay' }) };
-  for (const outcome of [withheld, uncertain, pending, replayed]) {
+  for (const outcome of [withheld, uncertain, pending]) {
     const answer = await rows.payment.afterEffect(hookCtx, outcome);
     assert.deepEqual([answer.status, answer.resumeScope, JSON.parse(answer.text).cause], [503, scope, 'explicit_resume_required']);
   }
@@ -263,7 +264,7 @@ test('a payment answers the suspension only for the route\'s own withheld CREATE
   // withheld refusal included.
   const otherClaim = createEffectCommandRows({ agent: { ...agent, retainsPaymentClaim: () => false }, publicSignedCreates: null });
   const broadcast = createEffectCommandRows({ agent: { ...agent, paymentWithheldNeverInvoked: () => false }, publicSignedCreates: null });
-  for (const outcome of [withheld, uncertain, pending, replayed]) {
+  for (const outcome of [withheld, uncertain, pending]) {
     assert.deepEqual(await otherClaim.payment.afterEffect(hookCtx, outcome), outcome);
     assert.deepEqual(await broadcast.payment.afterEffect(hookCtx, outcome), outcome);
   }
