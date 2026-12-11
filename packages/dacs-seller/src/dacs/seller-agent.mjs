@@ -1820,8 +1820,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
           if(allowed===true&&stage==='signing'&&!release){let open;signingGates.set(work.intake.settlementId,new Promise((resolve)=>{open=resolve;}));release=()=>{signingGates.delete(work.intake.settlementId);open();};}
           return allowed;
         };
-        // Only the journal recorded for this order (runSdkDeliveryReady) signs it, and the journal refuses any other id too. The
-        // admission is the seller's own, of the call running now, set after the delivery input so nothing in it can name one.
+        // Only the journal recorded for this order (runSdkDeliveryReady) signs it, and the journal refuses any other id too; the admission is the seller's own, of the call running now.
         try{answer=await submitNativeDemDelivery(nativeDelivery,{...input,report,receiptContentHash:sha256Hex(canonicalize(report)),deliveryBinding:binding,writer:claim,
           ...(deliverableJournal?{expectedJournalId:session.deliveryWalletJournal,paymentCreateAdmission:readPaymentCreateAdmission()?.mode}:{})},authorize);}
         finally{release?.();}
@@ -2451,10 +2450,8 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     return submitPayment(input);
   }
   // The Deliverable journal question about the job's retained delegated CREATE, asked of the journal recorded for its order.
-  const retainedCreateQuery = (jobId) => {
-    const session = durable?.loadSession(jobId) ?? sessions.get(jobId);
-    return deliverableJournal && session?.deliveryWalletJournal ? { logicalAddress: deliverableAddress(jobId), jobId, expectedJournalId: session.deliveryWalletJournal } : null;
-  };
+  const retainedCreateQuery = (jobId) => { const session = durable?.loadSession(jobId) ?? sessions.get(jobId);
+    return deliverableJournal && session?.deliveryWalletJournal ? { logicalAddress: deliverableAddress(jobId), jobId, expectedJournalId: session.deliveryWalletJournal } : null; };
   // The resume scope of the job's retained delegated Deliverable CREATE that never reached a broadcast, or null.
   async function retainedPaymentCreate(jobId) {
     const query = retainedCreateQuery(jobId);
@@ -2504,8 +2501,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     // transport hands in its store capabilities: claim, inside the job fence
     // before anything is restored or run, and settle, before the fence is
     // released. A trusted direct caller without them only gets the outcome.
-    // The recovery runs under the payment admission it was called in: none (the ordinary route's retry) is direct, a delegated
-    // command's stays delegated, and one of another job is held session_scope_refused. Its inner payment calls take no second fence.
+    // The recovery keeps the payment admission it was called in: none (the ordinary route's retry) is direct, a delegated command's stays delegated, and one of another job is held session_scope_refused; its inner payment calls take no second fence.
     reconcileTransport: durable ? ({ transport, admitResume, ...input } = {}) => durable.withJob(input.request?.jobId, (session) => {
       const admitted = readPaymentCreateAdmission();
       const reconcile = async () => {

@@ -254,8 +254,7 @@ export function mergedCommandRows(contextRows, effectRows) {
  * - `precheck(hookCtx)`, a read that may throw a SellerTransportError before the endpoint proof, the row and the signature;
  * - `afterEffect(hookCtx, { status, text })`, which runs on the Base outcome before the row completes, on the first dispatch and
  *   on every recovery of a pending row, and resolves with the `{ status, text }` stored and answered (a throw leaves it pending);
- *   a proposal's also resolves with the `agreementHash` it bound, which the answer's request carries (null when it bound none), and a
- *   suspended payment's with the `resumeScope` it retained, which its row keeps.
+ *   a proposal's also resolves with the `agreementHash` it bound, which the answer's request carries (null when it bound none), and a suspended payment's with its `resumeScope`, which its row keeps.
  * `hookCtx` is `{ jobId, scope, generation, capabilityDigest, session, lease, payload, agreementHash, request }`: the gate's job,
  * scope and generation, the capability's digest, the live session, the host lease, the caller's payload, and, for `precheck` the
  * rebuilt and for `afterEffect` the signed Agreement hash, with `request` the signed internal request in `afterEffect` (else null).
