@@ -3,7 +3,6 @@
 // and the seller-wire rules that apply only on a keyless boundary.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createHash } from 'node:crypto';
 import { canonicalize } from '@kynesyslabs/dacs';
 import * as wire from '@kynesyslabs/dacs/wire';
 import { keylessWorld, signedDelegation, sessionDelegationRev, createKeylessEffectBoundary, DEADLINE, PATHS, BODY } from './helpers/keyless-boundary-world.mjs';
@@ -31,7 +30,6 @@ const wireOperation = (k, patch = {}) => ({ operationId: 'seller-request:TEST', 
 const wrapperOf = (signer) => brandWireWrapper({ claim: signer.claim, sign: (bytes) => signer.sign(bytes) }, signer);
 // The next authority read never answers.
 const hangNextAuthorityRead = (k) => { k.w.state.gate = () => { k.w.state.gate = null; return new Promise(() => {}); }; };
-const buyerSigns = (w, payload) => w.buyer.sign(Buffer.from(wire.DACS_SELLER_HTTP_DOMAINS.delegation + canonicalize(payload))).toString('base64url');
 const settledStates = async (k, count) => { for (let tries = 0; tries < 20 && (await k.states()).length < count; tries++) await flush(); return k.states(); };
 
 test('the keyless boundary refuses each bad option with its own code and no effect', async (t) => {

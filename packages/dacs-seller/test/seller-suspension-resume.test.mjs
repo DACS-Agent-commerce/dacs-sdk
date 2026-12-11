@@ -6,7 +6,6 @@ import { readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
 import { canonicalize, finalityCommitmentAddress, sha256Hex } from '@kynesyslabs/dacs';
-import { DACS_SELLER_HTTP_PATHS as PATHS, wireRequestHash } from '@kynesyslabs/dacs/wire';
 // First, so that every artifact anchor assembled below records its runCreate inputs and answers.
 import { runCreateAnswers, runCreateHooks } from './helpers/anchor-run-create-spy.mjs';
 
