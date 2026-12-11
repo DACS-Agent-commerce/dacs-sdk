@@ -81,27 +81,51 @@ export function selectedEffectEntry(p, route, payload) {
   return null;
 }
 
+const answerInvalid = () => { throw new OperationError('seller_command_answer_invalid', 'the seller command answer does not match the saved command'); };
+// The signed CREATE that `text`, its exact signed JSON text, holds; JSON.parse keeps the key order it was signed in.
+function signedCreateOf(text) {
+  let create = null;
+  try { create = typeof text === 'string' ? JSON.parse(text) : null; } catch { /* refused below */ }
+  return isRecord(create) ? create : answerInvalid();
+}
+// `answer` with its signed CREATEs read from their text: each `publicSignedCreates` value and a `signedProjection` that is not null.
+// Throws seller_command_answer_invalid when one of them is not the JSON text of an object.
+function withSignedCreates(answer) {
+  if (!isRecord(answer)) return answer;
+  const creates = answer.publicSignedCreates;
+  if (creates !== undefined && !isRecord(creates)) answerInvalid();
+  return { ...answer,
+    ...(creates === undefined ? {} : { publicSignedCreates: Object.fromEntries(Object.entries(creates).map(([address, text]) => [address, signedCreateOf(text)])) }),
+    ...(answer.signedProjection === undefined || answer.signedProjection === null ? {} : { signedProjection: signedCreateOf(answer.signedProjection) }) };
+}
+
 /**
  * `entry` answered: the verified derived `request` and the seller's authenticated `bodyBytes`, kept as `{request, result: {answer}}`.
  * A refusal (any `status` outside 2xx) is kept as well, with `refusal: {status, error, message}`, and must answer exactly a nonempty
- * public code and message. Throws seller_command_answer_invalid when the bytes are not a JSON object with a result answer, or a
- * refusal's answer is not that closed shape.
+ * public code and message. The seller sends each signed CREATE of an answer as its signed JSON text, which is kept as sent.
+ * Throws seller_command_answer_invalid when the bytes are not a JSON object with a result answer, a refusal's answer is not that
+ * closed shape, or a signed CREATE is not the JSON text of an object.
  */
 export function answeredHandoffEntry(entry, request, bodyBytes, status) {
   let outer = null;
   try { outer = JSON.parse(Buffer.from(bodyBytes).toString('utf8')); } catch { /* refused below */ }
   const answer = isRecord(outer?.result) && Object.hasOwn(outer.result, 'answer') ? outer.result.answer : undefined, refused = status < 200 || status > 299;
   const closed = isRecord(answer) && Object.keys(answer).sort().join() === 'error,message' && [answer.error, answer.message].every((text) => typeof text === 'string' && text.length > 0);
-  if (answer === undefined || (refused && !closed)) throw new OperationError('seller_command_answer_invalid', 'the seller command answer does not match the saved command');
+  if (answer === undefined || (refused && !closed)) answerInvalid();
+  withSignedCreates(answer);
   const kept = { ...request, listingPin: { ...request.listingPin } };
   return { ...entry, request: kept, wireBodyHash: kept.wireBodyHash, answer: { request: outer.request, result: { answer } }, ...(refused ? { refusal: { status, error: answer.error, message: answer.message } } : {}),
     stage: 'answered' };
 }
 
-/** The answer saved on answered handoff entry `entry`; a saved seller refusal is thrown as OperationError with its code, message and `{status}`. */
+/**
+ * The answer saved on answered handoff entry `entry`, with each signed CREATE read from its text; a saved seller refusal is thrown
+ * as OperationError with its code, message and `{status}`, and a signed CREATE that is not the JSON text of an object as
+ * seller_command_answer_invalid.
+ */
 export function savedAnswer(entry) {
   if (entry.refusal) throw new OperationError(entry.refusal.error, entry.refusal.message, { status: entry.refusal.status });
-  return entry.answer.result.answer;
+  return withSignedCreates(entry.answer.result.answer);
 }
 
 /**
