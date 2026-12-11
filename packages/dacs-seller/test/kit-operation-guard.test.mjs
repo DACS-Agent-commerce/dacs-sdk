@@ -88,7 +88,7 @@ test('while the guard is off, startSellerHost refuses kit_operation_guard_off be
   assert.deepEqual(fsCalls, [], 'no file was opened, created or inspected');
 });
 
-test('while the guard is off, every directly reachable effect entry under ./src/* refuses before it reads, signs or sends', () => {
+test('while the guard is off, every directly reachable effect entry of the packed source refuses before it reads, signs or sends', () => {
   const answer = runProbe('effectEntries', { guard: 'held' });
   assert.deepEqual(Object.keys(answer.refused).sort(), [...new Set(Object.values(GUARD_SITES).flat())].filter((entry) => !SEPARATELY_PROBED_GUARD_ENTRIES.includes(entry)).sort(), 'every guarded entry was reached');
   for (const [entry, refusal] of Object.entries(answer.refused)) assert.deepEqual({ name: refusal?.name, code: refusal?.code, entry: refusal?.entry }, { name: 'KitOperationGuardError', code: GUARD_CODE, entry }, entry);
