@@ -36,7 +36,7 @@ export const TEST_RUN_INCOMPLETE_REASONS = Object.freeze([
   "exit-nonzero", "report-missing", "report-oversized", "report-malformed", "summary-mismatch", "test-failed",
   "test-cancelled", "file-not-reported", "file-exit-nonzero", "file-unlisted", "required-missing", "required-duplicated",
   "required-not-passed", "retained-file-missing", "retained-file-oversized", "retained-file-digest-mismatch",
-  "suite-kind-mismatch", "counts-mismatch",
+  "retained-suite-invalid", "suite-kind-mismatch", "counts-mismatch",
 ]);
 
 const SUITE_KEYS = ["kind", "runner", "files", "required"];

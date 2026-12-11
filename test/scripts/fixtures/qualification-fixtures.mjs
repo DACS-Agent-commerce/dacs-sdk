@@ -1,7 +1,7 @@
 // A frozen qualification set: strict release provenance, the two consume receipt locks, the two plugin candidate-install
 // receipts, a live node record the node record reader admits, and one passed production result per required kind, each
 // claiming all nine graph identities as the producer computes them. It is written into the evidence file-system model or a
-// real directory.
+// real directory. The suite and report builders make the bytes of a one-file test run for the retained test-run files.
 import { createHash } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -11,6 +11,7 @@ import { encodeNodeQualificationRecord } from "../../../scripts/node-qualificati
 import { nodeEvidenceFs, PLUGIN_NAMES, resultFileName } from "../../../scripts/produce-qualification-manifest.mjs";
 import { REQUIRED_QUALIFICATION_RESULTS } from "../../../scripts/qualification-manifest.mjs";
 import { qualificationGraphIdentities, readFrozenIdentities, recordBindings } from "../../../scripts/qualification-producer.mjs";
+import { QUALIFICATION_TEST_REPORT_SCHEMA } from "../../../scripts/qualification-test-run.mjs";
 import { packages } from "../../../scripts/release-checks.mjs";
 
 const digest = (algorithm, text) => createHash(algorithm).update(text).digest("hex");
@@ -82,4 +83,20 @@ export async function frozenSet({ model, root = "/work" } = {}) {
   const records = Object.fromEntries(REQUIRED_QUALIFICATION_RESULTS.map((kind) => [kind, resultRecord(kind, structuredClone(bindings))]));
   Object.values(records).forEach(writeResult);
   return { ...inputs, archives: identities.archives, fs, graphs, bindings, records, writeResult, writeFile };
+}
+
+/** The one required check of the suites `testRunSuite` describes. */
+export const REQUIRED_TEST_RUN_CHECK = Object.freeze({ file: "test/check.test.mjs", test: "group > required check" });
+
+/** The definition bytes of a one-file suite of result `kind` whose one required check is `REQUIRED_TEST_RUN_CHECK`. */
+export const testRunSuite = (kind) =>
+  Buffer.from(JSON.stringify({ kind, runner: "node-test", files: [REQUIRED_TEST_RUN_CHECK.file], required: [REQUIRED_TEST_RUN_CHECK] }), "utf8");
+
+/** The report bytes of a run of `testRunSuite` with the test lines `tests` (by default the required check passed), a clean
+ * exit of its one file and the summary that counts them. */
+export function testRunReport(tests = [{ ...REQUIRED_TEST_RUN_CHECK, outcome: "passed" }]) {
+  const count = (outcome) => tests.filter((line) => line.outcome === outcome).length;
+  const summary = { files: 1, tests: tests.length, passed: count("passed"), failed: count("failed"), skipped: count("skipped"), todo: count("todo"), cancelled: count("cancelled") };
+  const lines = [...tests, { file: REQUIRED_TEST_RUN_CHECK.file, exitCode: 0, signal: null }, { schema: QUALIFICATION_TEST_REPORT_SCHEMA, summary }];
+  return Buffer.from(lines.map((line) => `${JSON.stringify(line)}\n`).join(""), "utf8");
 }
