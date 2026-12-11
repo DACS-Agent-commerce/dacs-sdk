@@ -39,6 +39,16 @@ const members = (p) => ["package.json", ...Object.values(p.exports).flatMap(v =>
   typeof v === "string" ? [v.slice(2)] : Object.values(v).map(s => s.slice(2)))];
 
 // These assertions exercise the gate with independently damaged package inputs.
+test("the external peers of the release manifests are named, and internal release packages are not", () => {
+  const internalNames = packages.map((p) => p.name);
+  const peers = externalPeers([
+    { manifest: { name: core.name, peerDependencies: { "@kynesyslabs/dacs-node": plannedVersion, viem: "^2.55.19" } } },
+    { manifest: { name: client.name, peerDependencies: { "@kynesyslabs/dacs": plannedVersion, "@x402/core": "^2.15.0" } } },
+  ], internalNames);
+  assert.deepEqual(peers, ["viem@^2.55.19", "@x402/core@^2.15.0"]);
+  assert.deepEqual(externalPeers([{ manifest: { name: core.name, dependencies: { viem: "^2.55.19" } } }], internalNames), []);
+});
+
 test("the release inventory names all five packages and the next planned version", () => {
   assert.deepEqual(packages.map(p => p.name), [
     "@kynesyslabs/dacs", "@kynesyslabs/dacs-node", "@kynesyslabs/dacs-client",
@@ -391,6 +401,9 @@ test("a malformed rejection list, or a listed subpath the package does not expor
   const withList = list => fixturePolicy(policy => { definitionOf(policy, IMPORT_CHECK_PACKAGE).node20ImportRejections = list; });
   const malformed = [
     ["not-an-array", withList("./wallet/durable-journal"), /release policy refused: invalid: .*node20ImportRejections must be/],
+    ["null", withList(null), /release policy refused: invalid: .*node20ImportRejections must be/],
+    ["false", withList(false), /release policy refused: invalid: .*node20ImportRejections must be/],
+    ["empty-object", withList({}), /release policy refused: invalid: .*node20ImportRejections must be/],
     ["not-a-string", withList([7]), /release policy refused: invalid: .*node20ImportRejections must be/],
     ["no-dot-slash", withList(["wallet/durable-journal"]), /release policy refused: invalid: .*node20ImportRejections must be/],
     ["not-exported", repositoryPolicy, new RegExp(`^${IMPORT_CHECK_PACKAGE}: node20ImportRejections item "\\./wallet/durable-journal" is not a public export`)],
