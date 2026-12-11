@@ -168,7 +168,7 @@ test('a payment claim the route refuses keeps its refusal, not the withheld susp
   assert.equal(refusal.json.result.answer.cause, undefined, 'the conflict keeps its own answer');
   await w.verifyPeer(refusal.text, refusal.peerHeader);
   const row = w.rows().find((candidate) => candidate.requestId === requestId);
-  assert.deepEqual([row.state, row.resumeScope], ['completed', null], 'the conflict is stored as a completed answer');
+  assert.deepEqual([row.state, row.scope], ['completed', null], 'the conflict is stored as a completed answer');
   assert.equal(JSON.parse(row.text).result.answer.error, 'seller_native_evidence_conflict', 'the stored answer is the conflict');
   const before = effects(w);
   const again = await command();
@@ -614,18 +614,26 @@ test('a crashed payment resume stays bound to its retained CREATE and authority'
   assert.equal((await send(w, s, PAYMENTS, requestId)).text, suspended.text);
   assert.deepEqual([w.wallet.record.sign, w.wallet.record.broadcast], [1, 0]);
 
-  // The resume's broadcast answer is lost: its CREATE may have reached the node, so it is read back only from now on.
+  // The resume's broadcast answer is lost: its CREATE may have reached the node. The unresolved send is not stored as a final
+  // answer; the resume attempt stays open and the suspended row stays resuming.
   Object.assign(w.wallet.grant, { send: 'open', broadcast: 'lost' });
   const resumeId = `TEST-resume-${s.jobId}`;
-  await payWith(w, s, scope, resumeId, body);
+  const lost = await payWith(w, s, scope, resumeId, body);
+  assert.deepEqual([lost.status, refusalOf(lost)], [503, 'operation_uncertain'], lost.text);
   assert.deepEqual([w.wallet.record.sign, w.wallet.record.broadcast], [1, 1]);
   assert.equal(await w.scopeOf(s.jobId), null, 'no longer resumable');
+  assert.deepEqual([rowOf(w, resumeId).state, rowOf(w, requestId).state], ['pending', 'resuming'], 'the lost answer left the resume unresolved and the suspended row held');
+  assert.deepEqual(wireAttempts(w, s.jobId), [ENDED_WITH_NO_OUTCOME, null], 'the resume\'s attempt stays open');
   const before = effects(w);
   const replayed = await payWith(w, s, scope, resumeId, body);
-  assert.deepEqual([replayed.status, refusalOf(replayed)], [503, 'seller_source_unavailable'], 'the same resume again: its stored 200 is read again from the payment sources, which cannot confirm it yet');
+  assert.deepEqual([replayed.status, refusalOf(replayed)], [409, 'peer_request_replayed'], 'the same resume again: the wire refuses its signed request as a replay');
+  await w.verifyPeer(replayed.text, replayed.peerHeader);
+  assert.deepEqual([effects(w).sign, effects(w).broadcast, effects(w).submitDelegatedPayment], [before.sign, before.broadcast, before.submitDelegatedPayment]);
+  assert.deepEqual([rowOf(w, resumeId).state, rowOf(w, requestId).state], ['completed', 'resuming'], 'the replay answer completes the resume row; the suspended row stays held');
   const second = await payWith(w, s, scope, `TEST-resume-second-${s.jobId}`, body);
   assert.deepEqual([second.status, refusalOf(second)], [403, 'session_scope_refused'], `a second resume ID: ${second.text}`);
-  assert.deepEqual([effects(w).sign, effects(w).broadcast, effects(w).submitDelegatedPayment], [before.sign, before.broadcast, before.submitDelegatedPayment]);
+  assert.deepEqual([effects(w).sign, effects(w).broadcast, effects(w).submitDelegatedPayment], [before.sign, before.broadcast, before.submitDelegatedPayment],
+    'the second resume dispatched, signed and sent nothing');
 
   // A new unscoped command reconciles inside its own delegated admission with a null scope: read back, never sent again.
   w.advance(ATTEMPT_LEASE_MS + 1);
@@ -637,6 +645,19 @@ test('a crashed payment resume stays bound to its retained CREATE and authority'
   assert.ok(reached.length > 0, 'the reconciliation reached the journal');
   assert.deepEqual(reached, reached.map(() => ({ admission: { mode: 'delegated', jobId: s.jobId }, delegated: { jobId: s.jobId, explicitResumeScope: null } })));
   assert.deepEqual([w.wallet.record.sign, w.wallet.record.broadcast, w.counts.baseCalls.submitDelegatedPayment], [1, 1, before.submitDelegatedPayment], 'readback only');
+});
+
+test('a resume whose broadcast answer is lost is refused as expired after its request expires', async (t) => {
+  const w = await controlledDelegatedPaymentWorld(t), { s, requestId, body, scope } = await suspendedPayment(w);
+  Object.assign(w.wallet.grant, { send: 'open', broadcast: 'lost' });
+  const resumeId = `TEST-resume-${s.jobId}`;
+  await payWith(w, s, scope, resumeId, body);
+  assert.deepEqual([rowOf(w, resumeId).state, rowOf(w, requestId).state], ['pending', 'resuming'], 'the lost answer left the resume unresolved and the suspended row held');
+  w.advance(30_001);
+  const expired = await payWith(w, s, scope, resumeId, body);
+  assert.deepEqual([expired.status, refusalOf(expired)], [408, 'peer_expired'], expired.text);
+  assert.deepEqual([w.wallet.record.sign, w.wallet.record.broadcast], [1, 1], 'nothing signed or sent');
+  assert.deepEqual([rowOf(w, resumeId).state, rowOf(w, requestId).state], ['pending', 'resuming'], 'the rows are unchanged');
 });
 
 // The two cuts of a resume's own dispatch at which the host dies: `arm(w, crash)` sets the wallet step at which `crash()` runs, and
