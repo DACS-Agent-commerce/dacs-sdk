@@ -143,8 +143,11 @@ test('the Base verifier\'s non-transactable result throws ListingIneligibleError
   assert.equal(reference.transactable, false);
   const reader = createListingEligibilityReader({ verifier, service: FIXED_TEXT });
   const error = await rejection(reader({ ...world.listing, now: T0 }));
-  assert.ok(ineligible('v0.1-purchase-support')(error));
-  assert.deepEqual(error.checks, reference.checks.filter((check) => !check.ok));
+  // Whichever checks the verifier failed (purchase support only while purchase actions are held), the reader keeps exactly those.
+  const failed = reference.checks.filter((check) => !check.ok);
+  assert.ok(failed.length > 0, 'the verifier names at least one failed check');
+  for (const check of failed) assert.ok(ineligible(check.name)(error), `${check.name} is retained`);
+  assert.deepEqual(error.checks, failed);
 });
 
 test('the timeout remains OutboundError timeout with the Listing message and an omitted timeoutMessage keeps host chain read timed out', async (t) => {

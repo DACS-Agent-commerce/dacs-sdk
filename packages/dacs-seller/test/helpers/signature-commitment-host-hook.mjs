@@ -1,9 +1,9 @@
-// Module-customization hook behind signature-commitment-host.mjs: the host module is loaded with its agent, its purchase capacity,
-// its HTTP handler, its delegated effect rows and its delegated session routes each composed with the options
-// signature-commitment-options.mjs answers at that moment. Unshipped, like the guard hook.
+// Module-customization hook behind signature-commitment-host.mjs: the host module is loaded with its one early commitment setting
+// taken from the options signature-commitment-options.mjs answers at that moment, in place of the factory result's member. Unshipped,
+// like the guard hook.
 const HOST_MODULE = '/src/host.mjs';
-// Each composition call of startSellerHost, which must appear exactly once in the host module.
-const COMPOSITIONS = ['createSellerAgent({ ', 'createPurchaseCapacity({ ', 'createSellerHttpHandler(agent, { ', 'createEffectCommandRows({ ', 'createDelegatedSessionRoutes({ '];
+// Where startSellerHost reads the setting it gives its agent, purchase capacity and HTTP handler; it must appear exactly once.
+const SETTING_READ = 'admitCommitOnSignature(capabilities.commitOnSignature)';
 let optionsUrl = null;
 
 /** Receives the options module's URL from `register(..., { data })`. */
@@ -12,19 +12,16 @@ export async function initialize(data) {
 }
 
 /**
- * The host module `source` with each composition call spreading `signatureCommitmentOptions()` first, imported from `url`. Throws a
- * `TEST` error when a composition call does not appear exactly once.
+ * The host module `source` with its setting read from `signatureCommitmentOptions()`, imported from `url`. Throws a `TEST` error
+ * when the read does not appear exactly once.
  */
 export function withSignatureCommitmentOptions(source, url) {
-  let composed = source;
-  for (const call of COMPOSITIONS) {
-    if (composed.split(call).length !== 2) throw new Error(`TEST the host module no longer composes ${call.slice(0, call.indexOf('('))} exactly once`);
-    composed = composed.replace(call, `${call}...signatureCommitmentOptions(), `);
-  }
-  return `${composed}\nimport { signatureCommitmentOptions } from ${JSON.stringify(url)};\n`;
+  if (source.split(SETTING_READ).length !== 2) throw new Error('TEST the host module no longer reads its early commitment setting exactly once');
+  const hooked = source.replace(SETTING_READ, 'admitCommitOnSignature(signatureCommitmentOptions().commitOnSignature ?? capabilities.commitOnSignature)');
+  return `${hooked}\nimport { signatureCommitmentOptions } from ${JSON.stringify(url)};\n`;
 }
 
-/** Serves the host module composed by `withSignatureCommitmentOptions`; any other module unchanged. */
+/** Serves the host module with its setting read from `signatureCommitmentOptions()` first; any other module unchanged. */
 export async function load(url, context, nextLoad) {
   const loaded = await nextLoad(url, context);
   if (!url.endsWith(HOST_MODULE)) return loaded;

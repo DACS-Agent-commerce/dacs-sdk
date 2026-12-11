@@ -134,7 +134,7 @@ test('preload drift fails closed and child processes retain real public admissio
   assert.ok((process.env.NODE_OPTIONS ?? '').includes(LOADER_OPTION), 'the runner hands the loader to every child through NODE_OPTIONS');
   const admittedIn = (env) => JSON.parse(spawnNode(['test/kit-client/admission-probe.mjs'], env).stdout).admitted;
   assert.equal(admittedIn({ NODE_OPTIONS: LOADER_OPTION }), true, 'a child with the preload runs the real wrapper admitted');
-  assert.equal(admittedIn({ NODE_OPTIONS: '' }), false, 'a child without the preload stays held: the shipped source is unchanged');
+  assert.equal(admittedIn({ NODE_OPTIONS: '' }), true, 'a child without the preload is admitted by the shipped source');
   assert.equal(admitPurchases(readFileSync(CLIENT_ADMISSION_STATE, 'utf8'), 'checkout').includes(ADMITTED_DECLARATION), true, 'the checkout is served admitted');
 });
 

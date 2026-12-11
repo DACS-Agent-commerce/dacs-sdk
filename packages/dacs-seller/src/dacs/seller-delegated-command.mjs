@@ -234,6 +234,18 @@ function updateCommand(tx, row, sql, values) {
 }
 
 /**
+ * The delegated command rows by label, for each label whose route has a row on this host: `contextRows` joined with `effectRows`; a
+ * member both have is a TypeError.
+ */
+export function mergedCommandRows(contextRows, effectRows) {
+  return Object.fromEntries(Object.keys({ ...contextRows, ...effectRows }).filter((label) => typeof (effectRows[label] ?? contextRows[label]).path === 'string').map((label) => {
+    const gates = contextRows[label] ?? {}, effect = effectRows[label] ?? {};
+    if (Object.keys(gates).some((member) => Object.hasOwn(effect, member))) throw new TypeError(`the delegated command row ${label} has a member twice`);
+    return [label, Object.freeze({ ...gates, ...effect })];
+  }));
+}
+
+/**
  * Builds a delegated host's command path over the host's custody: `handle` is its internals handle (`transaction`,
  * `registerSchema`), `hostLease` the lease token, `sessions` its `{ state(jobId) }`, `sessionStore` the host's session store (its
  * `delegatedDigest`), `capabilities` the host's capability store (its `requireDelegatedCapability`), `listing` the host's admitted
