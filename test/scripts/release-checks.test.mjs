@@ -1551,6 +1551,8 @@ test("validateArtifactSet, checkInstalled, consumeImports and validateManifest e
       /release policy refused/);
   }
   await assert.rejects(consume([{ manifest: manifest() }], "/unused", () => {}, { policy: invalid }), /release policy refused/);
+  await assert.rejects(consume([], "/unused", () => {}, { policy: invalid }), /release policy refused/);
+  await assert.rejects(consume([], "/unused", () => {}), /no release artifacts to install/);
   await assert.rejects(consume([{ manifest: manifest() }], "/unused", () => {}, { sourceRoot: "/nonexistent-root" }), /release policy refused: root missing/);
   const generator = { ...manifest(packages[4]), dependencies: { [core.name]: "0.1.0-alpha.0" } };
   await assert.rejects(consume([{ manifest: generator }], "/unused"), /missing packed internal dependency: @kynesyslabs\/dacs/);
@@ -1619,24 +1621,31 @@ test("the final policy has no preparation blockers, and strict admission fails o
 }));
 
 test("for client and kit, an extra literal export, a pattern export or a missing listed export fails strict admission on the source manifest and on the packed manifest each on its own", { timeout: 300_000 }, () => fixture(async root => {
-  // One change adds a literal and a pattern key and drops the last listed key.
-  const damage = exports => ({ ...Object.fromEntries(Object.entries(exports).slice(0, -1)), "./extra": exports["."], "./src/*": "./src/*" });
   const buildSetsExports = exports => `const p=JSON.parse(fs.readFileSync('package.json'));p.exports=${JSON.stringify(exports)};fs.writeFileSync('package.json',JSON.stringify(p));`;
-  for (const side of ["neither", "source", "packed"]) {
-    const caseRoot = join(root, side);
+  const damageExport = (exports, defect) => defect === "literal" ? { ...exports, "./extra": exports["."] }
+    : defect === "pattern" ? { ...exports, "./src/*": "./src/*" }
+    : Object.fromEntries(Object.entries(exports).slice(0, -1));
+  const refusal = (name, exports, defect) => defect === "missing"
+    ? `${name}: export keys differ from the policy: missing [${Object.keys(exports).at(-1)}], unlisted []`
+    : `${name}: export keys differ from the policy: missing [], unlisted [${defect === "literal" ? "./extra" : "./src/*"}]`;
+  const control = join(root, "control");
+  await sourceTree(control);
+  await changeManifest(control, seller, { scripts: { build: "node build.mjs" } });
+  assert.deepEqual((await prepare(control, join(control, "scratch"), () => {})).errors, []);
+  for (const side of ["source", "packed"]) for (const definition of [client, seller]) for (const defect of ["literal", "pattern", "missing"]) {
+    const caseRoot = join(root, `${side}-${definition.name.replace(/[@/]/g, "-")}-${defect}`);
     await sourceTree(caseRoot);
     await changeManifest(caseRoot, seller, { scripts: { build: "node build.mjs" } });
-    const expected = [];
-    for (const definition of [client, seller]) {
-      const { exports } = JSON.parse(await readFile(join(caseRoot, definition.directory, "package.json"), "utf8"));
-      const build = join(caseRoot, definition.directory, "build.mjs");
-      await writeFile(build, (await readFile(build, "utf8")) + buildSetsExports(side === "packed" ? damage(exports) : exports));
-      if (side === "source") await changeManifest(caseRoot, definition, { exports: damage(exports) });
-      expected.push(`${definition.name}: export keys differ from the policy: missing [${Object.keys(exports).at(-1)}], unlisted [./extra, ./src/*]`);
-    }
+    const { exports } = JSON.parse(await readFile(join(caseRoot, definition.directory, "package.json"), "utf8"));
+    const build = join(caseRoot, definition.directory, "build.mjs");
+    // Damage exactly one manifest: the source file itself, or the manifest the build writes before pack.
+    if (side === "source") {
+      await changeManifest(caseRoot, definition, { exports: damageExport(exports, defect) });
+      await writeFile(build, (await readFile(build, "utf8")) + buildSetsExports(exports));
+    } else await writeFile(build, (await readFile(build, "utf8")) + buildSetsExports(damageExport(exports, defect)));
     const result = await prepare(caseRoot, join(caseRoot, "scratch"), () => {});
-    if (side === "neither") assert.deepEqual(result.errors, []);
-    else for (const message of expected) assert.ok(result.errors.includes(message), `${side}: ${message}\n${result.errors.join("\n")}`);
+    const message = refusal(definition.name, exports, defect);
+    assert.ok(result.errors.includes(message), `${side} / ${definition.name} / ${defect}: ${message}\n${result.errors.join("\n")}`);
   }
 }));
 

@@ -470,8 +470,8 @@ export function externalPeers(manifests, policy) {
 export async function consume(artifacts, scratch, log = console.log, options = {}) {
   const policy = options.policy ?? await loadPolicy(options.sourceRoot ?? repositoryRoot);
   const execute = options.execute ?? run;
-  if (!artifacts.length) fail("no release artifacts to install");
   validateArtifactSet(artifacts, false, policy);
+  if (!artifacts.length) fail("no release artifacts to install");
   const peers = externalPeers(artifacts.map(({ manifest }) => manifest), policy);
   const nativeVersion = artifacts.find(a => a.manifest.name === "@kynesyslabs/dacs-node")?.manifest.optionalDependencies?.["better-sqlite3"];
   if (nativeVersion && semver.valid(nativeVersion) !== nativeVersion) fail("native dependency must use an exact version: better-sqlite3");
