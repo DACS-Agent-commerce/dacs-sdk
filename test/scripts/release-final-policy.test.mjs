@@ -88,7 +88,14 @@ test("validateExactExports names every required export as missing when a manifes
     assert.throws(() => validateExactExports(client, { exports }), error => error.message === missing, JSON.stringify(exports));
   }
   assert.throws(() => validateExactExports(client, {}), { message: missing });
-  assert.throws(() => validateExactExports(client, { exports: { "not-a-subpath": "./src/index.mjs" } }), /exports must be a map of subpaths/);
+});
+
+test("validateExactExports names an export key that is not a subpath as unlisted", () => {
+  const client = definitionOf("@kynesyslabs/dacs-client"), manifest = manifestOf(client);
+  const missing = `export keys differ from the policy: missing [${client.requiredExports.join(", ")}], unlisted [bad]`;
+  assert.throws(() => validateExactExports(client, { exports: { bad: "./index.mjs" } }), { message: missing });
+  assert.throws(() => validateExactExports(client, { exports: { ...manifest.exports, bad: "./index.mjs" } }),
+    { message: "export keys differ from the policy: missing [], unlisted [bad]" });
 });
 
 test("workflow tarball names follow package.json, so a version change edits no workflow", () => {
