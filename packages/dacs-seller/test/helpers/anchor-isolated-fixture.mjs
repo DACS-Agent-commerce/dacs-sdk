@@ -16,8 +16,9 @@ export const unreachableReopen=()=>Object.freeze({register:()=>assert.fail('TEST
  eligibility:async()=>assert.fail('TEST withheldReopen.eligibility reached')});
 export function memoryJournal(){const rows=new Map(),tails=new Map();return {rows,get:async key=>structuredClone(rows.get(key)??null),put:async(key,value)=>rows.set(key,structuredClone(value)),entries:async()=>[...rows].map(([k,v])=>[k,structuredClone(v)]),withWalletLock:async(key,work)=>{const previous=tails.get(key)??Promise.resolve();let release;const gate=new Promise(r=>release=r);tails.set(key,gate);await previous;try{return await work();}finally{release();if(tails.get(key)===gate)tails.delete(key);}}};}
 // sleep (optional): replaces the anchor's wait between readbacks of a pending CREATE. pins (optional): the source's network and
-// chain identity, which the anchor's wallet network follows.
-export async function anchorFixture({writer,signRpc=null,artifactKinds=['FinalityCommitmentRecord','CompositeVerificationRecord'],now=()=>1800000000000,vetMode,sleep,pins={network:'local-only',chainIdentity:'local-only'}}={}){
+// chain identity, which the anchor's wallet network follows. transportBinding (optional, none by default): the source's network
+// binding, which the anchor writes into each CREATE's metadata.
+export async function anchorFixture({writer,signRpc=null,artifactKinds=['FinalityCommitmentRecord','CompositeVerificationRecord'],now=()=>1800000000000,vetMode,sleep,pins={network:'local-only',chainIdentity:'local-only'},transportBinding={}}={}){
  writer??={claim:fixtureSeller.claim,sign:fixtureSeller.signBytes};
  const owner='0x'+writer.claim.slice(16),seller=writer.claim,journal=memoryJournal(),sourceJournal=memoryJournal(),captured=[],heldChecks=new WeakMap();
  // The write's own check, when it has one, must answer exactly true; a throw is a refusal.
@@ -26,7 +27,7 @@ export async function anchorFixture({writer,signRpc=null,artifactKinds=['Finalit
  // controls.qualify: the composition's qualification step the anchor preflights; by default it answers one fixed generation.
  // This local-only source has no TP-1 binding, so node qualification itself is tested in node-qualification.test.mjs.
  const controls={nonce:0,request:null,qualify:async()=>'TEST-connection-generation',reader:{read:async()=>({status:'absent'}),verifyReceipt:async()=>'indeterminate'}};
- const source={pins:{...pins,endpoint:'https://unused.invalid'},demoArtifactPublication:{authority:'local',artifactKinds},transportBinding:{},journal:sourceJournal,withWalletNonceLock:({owner,network,chainIdentity},work)=>sourceJournal.withWalletLock(`nonce/${network}/${chainIdentity}/${owner}`,work),readRpc:async()=>({result:200,response:controls.nonce,require_reply:false,extra:null})};
+ const source={pins:{...pins,endpoint:'https://unused.invalid'},demoArtifactPublication:{authority:'local',artifactKinds},transportBinding,journal:sourceJournal,withWalletNonceLock:({owner,network,chainIdentity},work)=>sourceJournal.withWalletLock(`nonce/${network}/${chainIdentity}/${owner}`,work),readRpc:async()=>({result:200,response:controls.nonce,require_reply:false,extra:null})};
  const buyerAccess=createOperatorBuyerAccess({openBuyerAccess:false,custodyBuyer:fixtureBuyer.claim,buyerForJob:()=>controls.accessClosed?null:fixtureBuyer.address});
  // controls.runCreate, controls.stopped and controls.withheldReopen (optional): the runCreate, the host stop check and the
  // wallet's withheld-broadcast reopen of anchors opened after they are set. controls.approvedCreateRequests (optional) is the

@@ -38,8 +38,16 @@ const resumeForbidden = () => new OperationError('keyless_explicit_resume_forbid
  * TypeError(admission_required). Every request then carries `approvalRef` and `needsApproval` (true when it is signed with commitment evidence), `sessionSigner`
  * must come from the boundary's guarded registry, read routes are refused too once the delegation expired, and no explicit resume is signed
  * (`assertResumeAllowed` and `resumeProof` refuse with OperationError(keyless_explicit_resume_forbidden)).
+ * `proofForRoute(path, {signal, expired})` (optional, the protocol service's own) selects each route's proof: it resolves
+ * `{endpointProof, session}`, where `session` is the purchase's discovery proof session (endpoint-proof.mjs) for a new-purchase
+ * route and null for a committed one; given `expired`, it resolves a refreshed session in its place. Only with it does the
+ * authentication have `prepareRoute(path, {signal, checkDeadline})`, which makes that selection under the hold, the host stop and
+ * the caller's deadline; the caller hands its result to `request` as `route`. Without it every route is signed with
+ * `endpointProof`. A route with a session is signed in one
+ * `runSign` pass through the session's guard, right before the key call; a `discovery_expired` refusal refreshes the session once
+ * and signs one new pass, and no other refusal does.
  */
-export function createSellerWireAuthentication({ admission, sessionSigner, delegation, seller, publicEndpoint, endpointProof, job, evidence, effectBoundary, approvalRef, assertNotStopped = () => {}, now = () => Date.now() }) {
+export function createSellerWireAuthentication({ admission, sessionSigner, delegation, seller, publicEndpoint, endpointProof, proofForRoute, job, evidence, effectBoundary, approvalRef, assertNotStopped = () => {}, now = () => Date.now() }) {
   if (typeof effectBoundary?.signerFor !== 'function') throw new TypeError('effect_boundary_required');
   if (!admission?.binding || typeof admission.currentLocal !== 'function') throw new TypeError('admission_required');
   if (!CLAIM.test(sessionSigner?.claim) || typeof sessionSigner?.sign !== 'function' || !CLAIM.test(seller)
@@ -54,22 +62,33 @@ export function createSellerWireAuthentication({ admission, sessionSigner, deleg
   // A caller's deadline stops the signer from being called, and a signature that arrives after it is dropped.
   // A keyless boundary takes only a signer the wire branded over a key of its own guarded registry.
   const branded = (signer) => (keyless ? brandWireWrapper(signer, sessionSigner) : signer);
-  const signerFor = (path, localDigest, retainedDelegation, { signal, checkDeadline }) => branded({ claim: sessionSigner.claim, async sign(bytes) {
+  // A discovery session's guard is the last step before the key call: no await separates them.
+  const signerFor = (path, localDigest, retainedDelegation, { signal, checkDeadline, session }) => branded({ claim: sessionSigner.claim, async sign(bytes) {
     signal?.throwIfAborted(); checkDeadline();
     assertPurchaseActionsAdmitted();
     assertNotStopped(path);
     if (canonicalize(currentLocal()) !== localDigest) throw new OperationError('tp1_local_binding_changed', 'the actor connection changed before signing');
     if ((keyless || !isReadRoute(path)) && now() >= retainedDelegation.payload.expiresAt) throw new WireError('peer_delegation_expired', 500);
     signal?.throwIfAborted(); checkDeadline();
-    const signature = await sessionSigner.sign(bytes);
+    const keySigner = session ? session.guardSigner(sessionSigner, { newPurchase: true }) : sessionSigner;
+    const signature = await keySigner.sign(bytes);
     signal?.throwIfAborted(); checkDeadline();
     return signature;
   } });
+  const assertOpen = (path, { signal, checkDeadline }) => {
+    signal?.throwIfAborted(); checkDeadline();
+    assertPurchaseActionsAdmitted();
+    assertNotStopped(path);
+  };
   return Object.freeze({
-    async request(path, body, text, { signal, checkDeadline = () => {} } = {}) {
-      signal?.throwIfAborted(); checkDeadline();
-      assertPurchaseActionsAdmitted();
-      assertNotStopped(path);
+    ...(proofForRoute ? { async prepareRoute(path, { signal, checkDeadline = () => {} } = {}) {
+      assertOpen(path, { signal, checkDeadline });
+      const route = await proofForRoute(path, { signal });
+      assertOpen(path, { signal, checkDeadline });
+      return route;
+    } } : {}),
+    async request(path, body, text, { signal, checkDeadline = () => {}, route = { endpointProof, session: null } } = {}) {
+      assertOpen(path, { signal, checkDeadline });
       const bootstrap = BOOTSTRAP_PATHS.has(path);
       const jobId = bootstrap ? body.scope?.jobId : body.transportIdentity?.jobId ?? body.jobId;
       if (jobId !== job.jobId) throw new OperationError('peer_job_mismatch', 'request differs from the retained purchase');
@@ -78,16 +97,24 @@ export function createSellerWireAuthentication({ admission, sessionSigner, deleg
       const kept = CONTINUING_PATHS.has(path) || isReadRoute(path) ? await evidence?.() : undefined;
       // The wire treats a read with no commitment as a new purchase; evidence that is supplied but lacks its commitment never drops to that branch.
       if (kept && kept.commitment === undefined) throw new WireError('continuation_commitment_invalid', 500, 'CONTINUATION-EVIDENCE-REQUIRED');
-      signal?.throwIfAborted(); checkDeadline();
-      const local = currentLocal(), retainedDelegation = JSON.parse(JSON.stringify(delegation));
-      // The effect boundary's signer runs the final stop check, then admission and the connection, before it calls the route's session signer.
-      const approval = keyless ? { approvalRef, needsApproval: kept !== undefined } : {};
-      const signer = effectBoundary.signerFor(requestOperation(binding, approval), signerFor(path, canonicalize(local), retainedDelegation, { signal, checkDeadline }), { transient: true });
-      const signed = await signWireRequest({ binding, local, signer, delegation: retainedDelegation, endpointProof, publicEndpoint, path, jobId, text, seller, ...evidenceMembers(kept),
-        job: { listingPin: job.listingPin, agreementHash, profile: job.profile, ...(bootstrap || job.deadline === undefined ? {} : { deadline: job.deadline }) }, now: now() });
-      // The wire builds the expiry from the clock read above, before its awaited authority reads; a slow read can leave the request already expired.
-      if (signed.payload.expiresAt <= now()) throw new WireError('peer_expired', 500);
-      return { ...signed, transmitGuards: signer.guardTransmit() };
+      // One signing pass over `text` with the route's proof; each pass is its own effect operation.
+      const signPass = async ({ endpointProof: proof, session }) => {
+        signal?.throwIfAborted(); checkDeadline();
+        const local = currentLocal(), retainedDelegation = JSON.parse(JSON.stringify(delegation));
+        // The effect boundary's signer runs the final stop check, then admission and the connection, before it calls the route's session signer.
+        const approval = keyless ? { approvalRef, needsApproval: kept !== undefined } : {};
+        const signer = effectBoundary.signerFor(requestOperation(binding, approval), signerFor(path, canonicalize(local), retainedDelegation, { signal, checkDeadline, session }), { transient: true });
+        const signing = () => signWireRequest({ binding, local, signer, delegation: retainedDelegation, endpointProof: proof, publicEndpoint, path, jobId, text, seller, ...evidenceMembers(kept),
+          job: { listingPin: job.listingPin, agreementHash, profile: job.profile, ...(bootstrap || job.deadline === undefined ? {} : { deadline: job.deadline }) }, now: now() });
+        const signed = await (session ? session.runSign(signing) : signing());
+        // The wire builds the expiry from the clock read above, before its awaited authority reads; a slow read can leave the request already expired.
+        if (signed.payload.expiresAt <= now()) throw new WireError('peer_expired', 500);
+        return { ...signed, transmitGuards: signer.guardTransmit() };
+      };
+      try { return await signPass(route); } catch (error) {
+        if (!route.session || error?.code !== 'discovery_expired') throw error;
+        return signPass(await proofForRoute(path, { signal, expired: route.session }));
+      }
     },
     /**
      * Signs the one-use proof of an explicit resume for `signed`, the request `request` just returned, and returns its

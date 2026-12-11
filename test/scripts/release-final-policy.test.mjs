@@ -55,7 +55,7 @@ test("core's packed archive contains both TP-1 documents and the register, byte-
   await checkPackedContent(core, files, packageRoot);
 });
 
-test("the kit's packed archive contains no operator-custody.mjs and no module that switches off the operation guard", { timeout: 120_000 }, async () => {
+test("the kit's packed archive contains no operator-custody.mjs and no guard-bypass module", { timeout: 120_000 }, async () => {
   const seller = definitionOf("@kynesyslabs/dacs-seller");
   const { files, packageRoot } = packed(seller);
   assert.ok(files.includes("src/kit-operation-guard.mjs"), "the shipped guard module is packed");
@@ -194,6 +194,16 @@ test("one table-driven missing-evidence matrix runs validateManifest exports, ch
     assert.deepEqual(result.installCalls, [], `${label}: no install`);
     assert.doesNotMatch(result.output, /all five packages are at/, label);
   }
+});
+
+test("validateExactExports names every required export as missing when a manifest has no export map", () => {
+  const client = definitionOf("@kynesyslabs/dacs-client");
+  const missing = `export keys differ from the policy: missing [${client.requiredExports.join(", ")}], unlisted []`;
+  for (const exports of [undefined, null, [], "./src/index.mjs", 7]) {
+    assert.throws(() => validateExactExports(client, { exports }), error => error.message === missing, JSON.stringify(exports));
+  }
+  assert.throws(() => validateExactExports(client, {}), { message: missing });
+  assert.throws(() => validateExactExports(client, { exports: { "not-a-subpath": "./src/index.mjs" } }), /exports must be a map of subpaths/);
 });
 
 test("workflow tarball names follow package.json, so a version change edits no workflow", () => {
