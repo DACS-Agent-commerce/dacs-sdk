@@ -15,7 +15,7 @@ import { fileURLToPath } from "node:url";
 import {
   RELEASE_PACKAGE_LABELS, createBoundedSourceReader, loadPolicy, readBoundedFile, validateArtifactSet, validateFiles,
 } from "./release-checks.mjs";
-import { runConsumerCommand } from "./release-consumer-commands.mjs";
+import { externalPeers, runConsumerCommand } from "./release-consumer-commands.mjs";
 import { validateReleaseIdentity } from "./release-identity.mjs";
 import { validatePackedContent } from "./release-policy-rules.mjs";
 
@@ -45,8 +45,9 @@ const packageDefinitions = Object.freeze(policy.packages.map((definition) => Obj
   directory: resolve(repoRoot, definition.directory),
 })));
 const INTERNAL_DEPENDENCY_SECTIONS = ["dependencies", "peerDependencies", "optionalDependencies"];
-// Packages whose dependency trees come from the registry. A consumer installs them with
-// `--omit=optional`, so their SBOMs leave out the optional packages that install skips.
+// The SBOM consumers the release set installs the same way the strict consumer does: optional packages left out and
+// every external peer named, so the client and kit archives see a peer graph from their manifests, not from the
+// optional tree of the demos stack.
 const SBOM_OMITS_OPTIONAL = new Set(["core", "client", "seller"]);
 // The largest `npm sbom` answer decoded, in bytes (core's raw JSON admission ceiling).
 const SBOM_RAW_MAX_BYTES = 10_000_000;
@@ -228,6 +229,13 @@ function sbomConsumerManifest(definition, artifacts) {
     item.manifest.name,
     `file:${item.artifact.path}`,
   ]));
+  const omitOptional = SBOM_OMITS_OPTIONAL.has(definition.label);
+  if (omitOptional) {
+    for (const peer of externalPeers(internal, policy.packages.map((item) => item.name))) {
+      const at = peer.lastIndexOf("@");
+      dependencies[peer.slice(0, at)] = peer.slice(at + 1);
+    }
+  }
   const nativeVersion = definition.label === "host"
     ? own.manifest.optionalDependencies?.["better-sqlite3"] : undefined;
   if (nativeVersion !== undefined) dependencies["better-sqlite3"] = nativeVersion;
