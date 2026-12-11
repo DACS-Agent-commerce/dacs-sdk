@@ -512,11 +512,12 @@ async function installPhase(consumer, phase, phaseArtifacts, resolved, args, net
  * before the first install leaves nothing behind. Rejects on the first refusal.
  */
 export async function consume(artifacts, scratch, log = console.log, options = {}) {
-  if (!artifacts.length) fail("no release artifacts to install");
   const { sourceRoot, outputDirectory } = options;
   if (typeof sourceRoot !== "string" || !isAbsolute(sourceRoot)) fail("consume requires an existing absolute sourceRoot");
   const root = await realpath(sourceRoot);
   const policy = options.policy ?? await loadPolicy(root);
+  requirePolicy(policy);
+  if (!artifacts.length) fail("no release artifacts to install");
   validateArtifactSet(artifacts, true, policy);
   for (const artifact of artifacts) await checkPackedBytes(artifact, root, policy);
   const driver = admittedNativeDriver(artifacts);
