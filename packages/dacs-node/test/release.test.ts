@@ -20,7 +20,7 @@ describe("DACS Node release compatibility metadata", () => {
       dacs?: unknown;
     }));
     expect(manifests.map((manifest) => manifest.version))
-      .toEqual(["0.1.0-alpha.0", "0.1.0-alpha.0", "0.1.0-alpha.0"]);
+      .toEqual(["0.1.0-alpha.1", "0.1.0-alpha.1", "0.1.0-alpha.1"]);
     for (const manifest of manifests) {
       expect(manifest.dacs).toEqual(DACS_NODE_RELEASE_METADATA_V1);
     }

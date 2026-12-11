@@ -372,18 +372,26 @@ export async function prepare(root, scratch, log = console.log, execute = run) {
   return { artifacts, errors, notReady };
 }
 
+// The external peer requirements of the given release manifests, by name. A consumer install names them beside the
+// archives, so the peer graph comes from the manifests rather than from an optional dependency of another package.
+export function externalPeers(manifests) {
+  const peers = new Map();
+  for (const p of manifests) for (const [name, version] of Object.entries(p.peerDependencies ?? {})) {
+    if (!packages.some(d => d.name === name)) peers.set(name, version);
+  }
+  return peers;
+}
+
 export async function consume(artifacts, scratch, log = console.log, options = {}) {
   const execute = options.execute ?? run;
   if (!artifacts.length) fail("no release artifacts to install");
   validateArtifactSet(artifacts);
-  const peers = new Map();
+  const peers = externalPeers(artifacts.map(({ manifest }) => manifest));
   const nativeVersion = artifacts.find(a => a.manifest.name === "@kynesyslabs/dacs-node")?.manifest.optionalDependencies?.["better-sqlite3"];
   if (nativeVersion && semver.valid(nativeVersion) !== nativeVersion) fail("native dependency must use an exact version: better-sqlite3");
   for (const { manifest: p } of artifacts) for (const section of ["dependencies", "peerDependencies", "optionalDependencies"]) {
-    for (const [name, version] of Object.entries(p[section] ?? {})) {
-      if (packages.some(d => d.name === name)) {
-        if (!artifacts.some(a => a.manifest.name === name)) fail(`missing packed internal dependency: ${name}`);
-      } else if (section === "peerDependencies") peers.set(name, version);
+    for (const name of Object.keys(p[section] ?? {})) {
+      if (packages.some(d => d.name === name) && !artifacts.some(a => a.manifest.name === name)) fail(`missing packed internal dependency: ${name}`);
     }
   }
   const directory = join(scratch, "consumer"); await mkdir(directory);

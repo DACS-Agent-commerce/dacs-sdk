@@ -28,7 +28,7 @@
     {
       "name": "@kynesyslabs/dacs-client", "directory": "packages/dacs-client",
       "preparationBlockers": ["private package is not releasable"],
-      "preparationManifestSha256": "7aaf5121bf3add99f49d2cf7312c69c6da5896104122fb8dac562e512a808f5e",
+      "preparationManifestSha256": "da5b4f73625476a486db38f60d8889b4a967b69a0403b57696be6f251638b369",
       "preparationSnapshotBlockers": ["@kynesyslabs/dacs-client: release identity or publish policy is invalid"],
       "requiredExports": [".", "./wallet/durable-journal", "./substrate/demos", "./rpc-endpoint", "./purchase/wallet-bridge", "./wallet/devnet-delivery-transport", "./dacs/sr2-receipts", "./listing/read-only", "./effect-sources"],
       "node20ImportRejections": ["./wallet/durable-journal"],
@@ -37,7 +37,7 @@
     {
       "name": "@kynesyslabs/dacs-seller", "directory": "packages/dacs-seller",
       "preparationBlockers": ["private package is not releasable"],
-      "preparationManifestSha256": "0934229a0ddd5ef2c025314177d4acbffbfbc9777f1d1161346da3963f917f3f",
+      "preparationManifestSha256": "0836444c79717c3f0b47176079f844bbb81812c840608f3ce000f7352b40fbe6",
       "preparationSnapshotBlockers": ["@kynesyslabs/dacs-seller: release identity or publish policy is invalid"],
       "requiredExports": ["."],
       "allow": ["package.json", "README.md", "LICENSE", "bin/**/*.mjs", "src/**/*.mjs", "PROFILE.json", "ADMISSION.md", "SOURCES.md",
