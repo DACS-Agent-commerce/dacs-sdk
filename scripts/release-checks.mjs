@@ -576,11 +576,12 @@ export function expectedNode20Rejection(rejections, subpath, error, node) {
   } catch { return false; }
 }
 
-// Each artifact's Node 20 rejection list from the policy entry of its package (absent means none), checked for every
-// artifact before any import child runs: each listed subpath must be one of that artifact's public entries.
+// Each artifact's Node 20 rejection list from the policy entry of its package, checked for every artifact before any
+// import child runs: each listed subpath must be one of that artifact's public entries. Only an absent key means none.
 function node20Rejections(artifacts, policy) {
   return artifacts.map(({ manifest, files }) => {
-    const list = policy.packages.find(definition => definition.name === manifest.name)?.node20ImportRejections ?? [];
+    const entry = policy.packages.find(definition => definition.name === manifest.name);
+    const list = entry?.node20ImportRejections === undefined ? [] : entry.node20ImportRejections;
     const subpaths = publicEntries(manifest, files).map(entry => entry.subpath);
     for (const item of list) {
       if (!subpaths.includes(item)) fail(`${manifest.name}: node20ImportRejections item ${JSON.stringify(item)} is not a public export`);

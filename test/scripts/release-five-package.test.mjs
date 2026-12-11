@@ -324,38 +324,7 @@ test("the preparation release set still fails on a package that is neither priva
   assert.match(run.output, /@kynesyslabs\/dacs-client: release identity or publish policy is invalid/);
 });
 
-// An `npm` first on PATH that runs the real one and appends each call's folder and arguments to `log`.
-function recordingNpm(log) {
-  const directory = tempDirectory("dacs-npm-recorder-");
-  writeFileSync(join(directory, "npm"), `#!${process.execPath}
-const { spawnSync } = require("node:child_process"), { appendFileSync } = require("node:fs");
-const args = process.argv.slice(2), PATH = process.env.PATH.split(":").slice(1).join(":");
-appendFileSync(${JSON.stringify(log)}, JSON.stringify({ cwd: process.cwd(), args }) + "\\n");
-const result = spawnSync("npm", args, { encoding: "utf8", env: { ...process.env, PATH } });
-process.stderr.write(result.stderr ?? "");
-process.stdout.write(result.stdout ?? "");
-process.exit(result.status ?? 1);
-`, { mode: 0o755 });
-  return directory;
-}
-
-test("the core, client and kit SBOM consumers leave out optional packages, as every consumer install does", { timeout: 300_000 }, () => {
-  const log = join(tempDirectory("dacs-npm-log-"), "calls.jsonl");
-  const run = releaseSet(releaseFixture(), { strict: true, pathPrefix: recordingNpm(log) });
-  assert.equal(run.status, 0, run.output);
-  const calls = readFileSync(log, "utf8").trim().split("\n").map((line) => JSON.parse(line));
-  for (const label of ["core", "client", "seller"]) {
-    const own = calls.filter((call) => basename(call.cwd) === `sbom-${label}`);
-    for (const command of [["install", "--package-lock-only"], ["sbom", "--package-lock-only"]]) {
-      const [call] = own.filter((item) => item.args[0] === command[0] && item.args.includes(command[1]));
-      assert.ok(call, `${label} runs npm ${command[0]}`);
-      assert.ok(call.args.includes("--omit=optional"), `${label}: npm ${command[0]} omits optional packages`);
-    }
-  }
-});
-
-test("client and kit SBOM consumers resolve internal packages from the set's own archives", { timeout: 150_000 }, () => {
-  const run = strictRunOnFiveReleasablePackages();
+test("client and kit SBOM consumers resolve internal packages from the set's own archives", { timeout: 150_000 }, () => {  const run = strictRunOnFiveReleasablePackages();
   assert.equal(run.status, 0, run.output);
   for (const label of ["client", "seller"]) {
     const sbom = JSON.parse(readFileSync(join(run.outputDirectory, `${label}.cdx.json`), "utf8"));
@@ -367,6 +336,20 @@ test("client and kit SBOM consumers resolve internal packages from the set's own
       assert.match(distribution.url, /^file:.+\.tgz$/u, `${label} SBOM resolves ${name} from an archive`);
     }
   }
+});
+
+test("an SBOM consumer names the external peers of the release packages it includes", { timeout: 150_000 }, () => {
+  const peer = "semver";
+  const run = releaseSet(releaseFixture({ changes: { [CORE]: {
+    peerDependencies: { [peer]: "7.7.4" }, peerDependenciesMeta: { [peer]: { optional: true } },
+  } } }), { strict: true });
+  assert.equal(run.status, 0, run.output);
+  for (const label of ["client", "seller"]) {
+    const sbom = JSON.parse(readFileSync(join(run.outputDirectory, `${label}.cdx.json`), "utf8"));
+    assert.ok(sbom.components.some((component) => component.name === peer), `${label} SBOM lists the core package's external peer`);
+  }
+  const coreSbom = JSON.parse(readFileSync(join(run.outputDirectory, "core.cdx.json"), "utf8"));
+  assert.equal(coreSbom.components.some((component) => component.name === peer), false, "the core SBOM keeps only its own install");
 });
 
 // A registry that knows only `better-sqlite3`, at the one version it is asked for.
