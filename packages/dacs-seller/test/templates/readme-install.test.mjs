@@ -457,6 +457,13 @@ function removeUnit(name, extra = []) {
   run(['sudo', '-n', 'systemctl', 'reset-failed', name], { allowFailure: true });
 }
 
+// Ends a start that exited non-zero: clears the unit's failed state and start count while it is still loaded (stopping a failed
+// unit unloads it, and `reset-failed` then fails with "not loaded"), then stops it, which also cancels a pending restart.
+function endRefusedStart(name, { reset = sudo, stop = sudo } = {}) {
+  reset('systemctl', 'reset-failed', name);
+  stop('systemctl', 'stop', name);
+}
+
 // The named properties of systemd unit `name`, as `{ property: value }`.
 const unitProperties = (name, properties) => Object.fromEntries(output(['systemctl', 'show', name, ...properties.map((property) => `--property=${property}`)])
   .trim().split('\n').map((line) => [line.slice(0, line.indexOf('=')), line.slice(line.indexOf('=') + 1)]));
@@ -546,6 +553,13 @@ test('the README adoption path runs from an empty directory with recorded fixtur
     assert.throws(() => sudoersDropIn({ runner: 'runner', nodeDir: '/opt/node/bin', securePath: '/usr/bin', ...unsafe }), { message: 'sudoers_node_dir_unsafe' });
   }
   assert.throws(() => sudoersDropIn({ runner: 'runner', nodeDir: '/opt/node/bin', securePath: '' }), { message: 'disposable_runner_required' });
+  // A refused start is ended by resetting its failed state first and stopping second; a reset that fails stops nothing.
+  const calls = [], record = (label) => (...argv) => { calls.push(`${label} ${argv.join(' ')}`); };
+  endRefusedStart('unit-name', { reset: record('reset'), stop: record('stop') });
+  assert.deepEqual(calls, ['reset systemctl reset-failed unit-name', 'stop systemctl stop unit-name']);
+  calls.length = 0;
+  assert.throws(() => endRefusedStart('unit-name', { reset: () => { throw new Error('not loaded'); }, stop: record('stop') }), { message: 'not loaded' });
+  assert.deepEqual(calls, []);
   const gaps = disposableRunnerGaps();
   if (gaps.length > 0) throw Object.assign(new Error(`disposable_runner_required: ${gaps.join(', ')}`), { code: 'disposable_runner_required' });
 
@@ -738,8 +752,7 @@ test('the README adoption path runs from an empty directory with recorded fixtur
   assert.equal(JSON.parse(refusalLine).code, 'deployment_unqualified');
   assert.notEqual((await readyNow()).status, 200);
   assert.equal(node.chainWrites(), 0);
-  sudo('systemctl', 'stop', 'dacs-seller');
-  sudo('systemctl', 'reset-failed', 'dacs-seller');
+  endRefusedStart('dacs-seller');
   sudo('chmod', '0600', installedPaths.digest);
 
   // Steps 10 and 11: the seller starts under systemd as its own user and is ready through Caddy.
