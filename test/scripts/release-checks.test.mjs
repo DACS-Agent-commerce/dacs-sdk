@@ -1660,13 +1660,14 @@ test("for client and kit, an extra literal export, a pattern export or a missing
   }
 }));
 
-test("types-only, empty and null-only packed export trees are each refused by admission and by Node's own resolution", () => fixture(async root => {
+test("types-only, empty and null-only packed export trees are each refused by admission and by Node's own resolution", { timeout: 300_000 }, () => fixture(async root => {
   const subpath = "./rpc-endpoint", refusal = /(runtime target required for|missing) public export \.\/rpc-endpoint/;
+  const trees = [["types-only", { types: "./src/rpc.d.ts" }], ["empty", {}], ["null-only", { import: null, default: null }]];
   const valid = { ...manifest(client), version: plannedVersion };
   const setWith = clientManifest => packages.map(definition =>
     ({ manifest: definition === client ? clientManifest : { ...manifest(definition), version: plannedVersion }, releasable: true }));
   assert.doesNotThrow(() => validateArtifactSet(setWith(valid), true));
-  for (const [label, tree] of [["types-only", { types: "./src/rpc.d.ts" }], ["empty", {}], ["null-only", { import: null, default: null }]]) {
+  for (const [label, tree] of trees) {
     const damaged = { ...valid, exports: { ...valid.exports, [subpath]: tree } };
     assert.throws(() => validateManifest(damaged, client), refusal, label);
     assert.throws(() => validateArtifactSet(setWith(damaged), true), refusal, label);
@@ -1679,9 +1680,42 @@ test("types-only, empty and null-only packed export trees are each refused by ad
     { cwd: consumer, encoding: "utf8" });
     assert.equal(resolved.trim(), "ERR_PACKAGE_PATH_NOT_EXPORTED", label);
   }
+  // The same three trees in a packed archive: prepare must refuse each damaged packed manifest, and admit the valid control.
+  const archivePolicy = fixturePolicy(edit => { definitionOf(edit, client.name).allow.push("src/**/*.d.ts"); });
+  const setPackedTree = tree => `const q=JSON.parse(fs.readFileSync('package.json'));` +
+    `q.exports[${JSON.stringify(subpath)}]=${JSON.stringify(tree)};fs.writeFileSync('package.json',JSON.stringify(q));` +
+    (tree.types ? "fs.writeFileSync('src/rpc.d.ts','export {};');" : "");
+  const control = join(root, "archive-control");
+  await sourceTree(control, "0.1.0-alpha.0", false, archivePolicy);
+  assert.deepEqual((await prepare(control, join(control, "scratch"), () => {})).errors, []);
+  for (const [label, tree] of trees) {
+    const caseRoot = join(root, `archive-${label}`);
+    await sourceTree(caseRoot, "0.1.0-alpha.0", false, archivePolicy);
+    const build = join(caseRoot, client.directory, "build.mjs");
+    await writeFile(build, (await readFile(build, "utf8")) + setPackedTree(tree));
+    const result = await prepare(caseRoot, join(caseRoot, "scratch"), () => {});
+    assert.ok(result.errors.some(error => error.startsWith(`${client.name}: `) && refusal.test(error)), `${label}: ${result.errors.join("\n")}`);
+    assert.ok(!result.artifacts.some(artifact => artifact.manifest.name === client.name), label);
+  }
 }));
 
-test("required packed files must exist and equal their source bytes, and forbidden packed paths, nested ones under a forbidden directory included, must be absent", () => fixture(async root => {
+// Runs prepare's commands, and after extracting an archive replaces one packed member, so it no longer matches its source.
+function exchangeExtractedBytes(member, bytes) {
+  return (command, args, cwd, extraEnv = {}) => {
+    const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/token|auth|password/i.test(key)));
+    Object.assign(env, { NO_COLOR: "1", NODE_PATH: "", npm_config_userconfig: "/dev/null", ...extraEnv });
+    const result = spawnSync(command, args, { cwd, env, encoding: "utf8", timeout: 300_000, maxBuffer: 8 * 1024 * 1024 });
+    if (result.error) throw result.error;
+    if (result.status !== 0) throw new Error(`${command} ${args.join(" ")} failed (${result.status})`);
+    if (command === "tar" && args[0] === "-xzf") {
+      const target = join(args[args.indexOf("-C") + 1], "package", member);
+      if (existsSync(target)) writeFileSync(target, bytes);
+    }
+    return result.stdout;
+  };
+}
+
+test("required packed files must exist and equal their source bytes, and forbidden packed paths, nested ones under a forbidden directory included, must be absent", { timeout: 300_000 }, () => fixture(async root => {
   const source = join(root, "source"), packed = join(root, "packed");
   for (const base of [source, packed]) {
     await mkdir(join(base, "docs"), { recursive: true });
@@ -1696,6 +1730,25 @@ test("required packed files must exist and equal their source bytes, and forbidd
   }
   await writeFile(join(packed, "docs/profile.md"), "Profile\n");
   await assert.rejects(check(["docs/profile.md"]), error => error.message === "packed file differs from source: docs/profile.md");
+  // The same rules on a real archive through prepare: a valid control, then a changed, a missing and a forbidden packed member.
+  const archivePolicy = required => fixturePolicy(edit => { edit.packages[0].packedContent = { required, forbidden: ["dist/forbidden.js"] }; });
+  const prepareArchive = async (label, required, execute) => {
+    const caseRoot = join(root, `prepare-${label}`);
+    await sourceTree(caseRoot, "0.1.0-alpha.0", false, archivePolicy(required));
+    return prepare(caseRoot, join(caseRoot, "scratch"), () => {}, execute);
+  };
+  assert.deepEqual((await prepareArchive("control", ["dist/entry0.js"])).errors, []);
+  assert.deepEqual((await prepareArchive("changed", ["dist/entry0.js"],
+    exchangeExtractedBytes("dist/entry0.js", "export const ready = false;"))).errors,
+  [`${core.name}: packed file differs from source: dist/entry0.js`]);
+  assert.deepEqual((await prepareArchive("missing", ["dist/entry0.js", "dist/absent.js"])).errors,
+    [`${core.name}: missing required packed file: dist/absent.js`]);
+  const forbiddenRoot = join(root, "prepare-forbidden");
+  await sourceTree(forbiddenRoot, "0.1.0-alpha.0", false, archivePolicy(["dist/entry0.js"]));
+  const forbiddenBuild = join(forbiddenRoot, core.directory, "build.mjs");
+  await writeFile(forbiddenBuild, (await readFile(forbiddenBuild, "utf8")) + "fs.writeFileSync('dist/forbidden.js','export const forbidden = true;');");
+  assert.deepEqual((await prepare(forbiddenRoot, join(forbiddenRoot, "scratch"), () => {})).errors,
+    [`${core.name}: forbidden packed file: dist/forbidden.js`]);
 }));
 
 test("the bounded source reader returns the exact bytes of a regular file and refuses an absolute, parent, symlinked, missing, unreadable, non-regular or out-of-artifact path and a file one byte over the limit, each by name", { timeout: 120_000 }, () => fixture(async root => {
