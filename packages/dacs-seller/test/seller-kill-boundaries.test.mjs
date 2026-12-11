@@ -96,7 +96,7 @@ function countedRoles(counts) {
 async function killHost(t) {
   const f = await commitmentFixture(t, { vetMode: ORCHESTRATOR_MODE, publicEndpoint: FIXTURE_ENDPOINT });
   const dataDirectory = realpathSync(await mkdtemp(join(tmpdir(), 'TEST-kill-host-')));
-  // The host builds its own ledger and directory, fixes its Vet mode and has no early commit.
+  // The host builds its own ledger and directory and fixes its Vet mode; without the early commitment setting that route is unmounted.
   const { nativeArtifactAnchor, ...config } = f.config;
   for (const name of ['challengeLedger', 'durableDirectory', 'commitOnSignature', 'vetMode']) delete config[name];
   const counts = { effect: 0, integrity: 0, readOnly: 0 };

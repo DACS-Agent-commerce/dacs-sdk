@@ -3,13 +3,13 @@
 // The real transport and durable journal run in this process against a scripted TEST node.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { nativeWalletLaneKey } from '../src/wallet/devnet-native-transport.mjs';
-import { passContext, runInPassContext } from '../src/wallet/pass-context.mjs';
 import { bindFixture } from './fixtures/tp1-authority-reader.mjs';
 import { cutAppend, flush, refusedAfterContext, setPurchaseAdmission } from './helpers/effect-boundary-fixture.mjs';
-import { LANE_PREFIX, PINS, nativeWorld as world } from './helpers/native-effect-world.mjs';
 
 // Loaded after the admission hook, so the transport under test sees the admission double.
+const { nativeWalletLaneKey } = await import('../src/wallet/devnet-native-transport.mjs');
+const { passContext, runInPassContext } = await import('../src/wallet/pass-context.mjs');
+const { LANE_PREFIX, PINS, nativeWorld: world } = await import('./helpers/native-effect-world.mjs');
 const { createHeldTransportFacade, ...nodeWalletEntry } = await import('../src/wallet/node-wallet-session.mjs');
 
 const states = records => records.map(record => record.state);
