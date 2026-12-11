@@ -1,8 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { storedWorld, PATHS, bodyFor, errorCode } from './helpers/stored-request-fixture.mjs';
-import { createSqlitePurchaseStore } from '../src/seams/purchase-store-not-wired.mjs';
-import { SellerTlsUnusableError } from '../src/dacs/seller-http.mjs';
+// Seller source loads after the kit guard fixture; every other module loads after both.
+await import('../../dacs-seller/test/helpers/kit-guard-fixture.mjs');
+const { storedWorld, PATHS, bodyFor, errorCode } = await import('./helpers/stored-request-fixture.mjs');
+const { delegatedBuyerWorld } = await import('./helpers/delegated-buyer-world.mjs');
+const wire = await import('@kynesyslabs/dacs/wire');
+const { createSqlitePurchaseStore } = await import('../src/seams/purchase-store-not-wired.mjs');
+const { SellerTlsUnusableError } = await import('../src/dacs/seller-http.mjs');
 
 const P = PATHS.proposals;
 test('lossy and unsupported JSON is refused before persistence, signing or transport', async t => {
@@ -22,23 +26,28 @@ test('equivalent reordered input reuses exact stored bytes on restart', async t 
 });
 
 test('neutral deadline observation preserves the in-flight result and the next protocol save', async t => {
-  const s = await storedWorld(t), observation = { overdue: { at: 'TEST-observation' } };
-  await s.client({ respond: init => {
-    const row = s.p.get();
-    s.p.ops.transition(row.id, row.status, row.status, { state: { protocol: { ...row.state.protocol, deliveryDeadline: observation } }, event: 'test_deadline', data: {} });
-    return s.reply(init);
-  } }).propose(bodyFor(P));
-  assert.equal(s.record(P).lastClass, 'result');
-  const saved = await s.p.service.identityRequest(s.holder.get(), s.w.buyer.address);
+  const w = await delegatedBuyerWorld(t, { resolvers: 'delegated-only' }), p = w.purchase(), observation = { overdue: { at: 'TEST-observation' } };
+  const begin = await p.call('agreementBeginRequest', { address: w.address });
+  await p.call('agreementBeginAccept', { buyerProofSignature: w.walletSign(begin.message) });
+  const identity = await p.call('agreementIdentity', { address: w.address });
+  // Another path writes the deadline observation while the bootstrap request is in flight.
+  w.changeNext(wire.DACS_SELLER_SESSION_PATHS.bootstrap, (answer) => { w.seedProtocol(p.id, { deliveryDeadline: observation }); return answer; });
+  await p.call('agreementDelegation', { delegationSignature: w.walletSign(identity.delegation.message) });
+  const record = Object.values(w.stored(p.id).state.protocol.sellerRequests ?? {}).find((candidate) => candidate.path === wire.DACS_SELLER_SESSION_PATHS.bootstrap);
+  assert.equal(record.lastClass, 'result');
+  const saved = await w.internalProtocol.identityRequest(w.stored(p.id), w.address);
   assert.deepEqual(saved.operation.state.protocol.deliveryDeadline, observation);
 });
 
 test('inherited revisions seed progress before record bookkeeping advances the revision', async t => {
-  const s = await storedWorld(t), snapshot = s.p.get(), generation = snapshot.state.protocol.revision ?? 0;
-  s.records().start(P, bodyFor(P));
-  assert.equal(s.p.get().state.protocol.progressGeneration, generation);
-  const saved = await s.p.service.identityRequest(snapshot, s.w.buyer.address);
-  assert.ok(saved.operation.state.protocol.progressGeneration > generation);
+  const w = await delegatedBuyerWorld(t, { resolvers: 'delegated-only' }), p = w.purchase();
+  const begin = await p.call('agreementBeginRequest', { address: w.address });
+  await p.call('agreementBeginAccept', { buyerProofSignature: w.walletSign(begin.message) });
+  const snapshot = w.stored(p.id), seeded = snapshot.state.protocol.progressGeneration ?? snapshot.state.protocol.revision ?? 0;
+  w.requestRecords(p.id).start(PATHS.proposals, bodyFor(PATHS.proposals));
+  assert.equal(w.stored(p.id).state.protocol.progressGeneration, seeded);
+  const saved = await w.internalProtocol.identityRequest(snapshot, w.address);
+  assert.ok(saved.operation.state.protocol.progressGeneration > seeded);
 });
 
 test('failed record and outcome commits never publish an uncommitted holder', async t => {

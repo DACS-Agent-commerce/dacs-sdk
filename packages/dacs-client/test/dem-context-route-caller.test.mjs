@@ -251,22 +251,25 @@ test('a route caller without the protocol route refuses before any effect', asyn
   assert.equal(checks, 0, 'not even the write check runs');
 });
 
-test('a signed indeterminate context answer is kept and given again on each explicit context step with nothing sent, and plans nothing', async (t) => {
+test('an indeterminate context answer recovers only on an explicit same-scope plan call', async (t) => {
   const w = await routeWorld(t);
   const flow = await w.start();
   // The seller did the work, but its signed answer says the outcome is not established.
   const uncertain = { error: 'operation_uncertain', message: 'the context operation did not finish and its outcome is not established' };
   w.changeNext(CONTEXT, resignedAnswer(w, () => uncertain, 503));
-  await assert.rejects(w.plan(flow), code(uncertain.error));
+  await assert.rejects(flow.p.call('agreementContextAccept'), code(uncertain.error));
   const sent = contextSends(w).length;
+  assert.equal(sent, 1, 'the context command was sent once');
   // A passive recheck reads and sends nothing, and the purchase stays pending.
   await flow.p.call('protocolRecheck');
   const rechecked = w.stored(flow.p.id);
   assert.deepEqual([rechecked.status, rechecked.state.protocol.stage, contextSends(w).length], ['agreement_pending', 'identity', sent]);
   assert.deepEqual(await readBackDemDeliveryContext(createDemDeliveryContextRouteCaller({ authority: AUTHORITY }), { jobId: flow.p.jobId, buyer: buyer.claim }),
     { disposition: 'indeterminate', reason: 'DEM delivery context has no readback' });
-  // The explicit context step gives the kept answer again and sends nothing.
-  await assert.rejects(w.plan(flow), code(uncertain.error));
-  assert.equal(contextSends(w).length, sent, 'the kept answer is not asked for again');
-  assertNothingPlanned(w, flow.p, 'explicit step');
+  assertNothingPlanned(w, flow.p, 'recheck');
+  // The explicit same-scope plan call is the context command's readback: it sends the stored bytes once more and plans.
+  const { operation } = await flow.p.call('agreementPlan', { signature: flow.signature });
+  assert.equal(contextSends(w).length, sent + 1, 'the stored context command was sent again');
+  assert.equal(new Set(contextSends(w).map((request) => request.body.toString('utf8'))).size, 1, 'every send carried the same body bytes');
+  assert.ok(operation.state.protocol.planned, 'the Agreement is planned');
 });

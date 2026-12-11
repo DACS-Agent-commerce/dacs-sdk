@@ -46,6 +46,7 @@ const { commandRows } = await import('../../../dacs-seller/test/helpers/delegate
 const { transportPath } = await import('../../../dacs-seller/test/helpers/delegated-custody-fixture.mjs');
 const { INACTIVE_FORK_NETWORK_INFO } = await import('../../../dacs-seller/test/helpers/network-info.mjs');
 const { EXPLICIT_RESUME_SCOPE_HEADER } = await import('../../../dacs-seller/src/dacs/explicit-resume.mjs');
+const { DEM_DELIVERY_CONTEXT_SOURCE } = await import('../../src/dacs/dem-delivery-context-consumer.mjs');
 
 const ACCOUNT_ID = 'TEST-buyer';
 const HANDOFF_SECRET = 'TEST-delegated-buyer-'.repeat(2);
@@ -539,4 +540,22 @@ export async function delegatedBuyerWorld(t, { resolvers = 'both', operatorConte
     restart: () => { current.db.close(); current = open(); },
     post: (path, body) => fetchAsHost({ authority: new URL(endpoint).host })(`${native.host().url}${path}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body }),
   };
+}
+
+/**
+ * Runs a DEM delivery context purchase of `w` through the public service to its saved Agreement plan: the begin and delegation
+ * exchanges, the identity acceptance, the context acceptance and the plan step. Returns `{ p, signature }`, where `signature` is
+ * the wallet presentation signature the plan takes; the purchase then waits for the Agreement signature.
+ */
+export async function plannedPurchase(w) {
+  const p = w.purchase({ agreementContext: DEM_DELIVERY_CONTEXT_SOURCE });
+  const begin = await p.call('agreementBeginRequest', { address: w.address });
+  await p.call('agreementBeginAccept', { buyerProofSignature: w.walletSign(begin.message) });
+  const identity = await p.call('agreementIdentity', { address: w.address });
+  const delegation = await p.call('agreementDelegation', { delegationSignature: w.walletSign(identity.delegation.message) });
+  const signature = w.walletSign(delegation.message);
+  await p.call('agreementIdentityAccept', { presentationSignature: signature });
+  await p.call('agreementContextAccept');
+  await p.call('agreementPlan', { signature });
+  return { p, signature };
 }

@@ -11,13 +11,21 @@ const { delegatedBuyerWorld } = await import('./helpers/delegated-buyer-world.mj
 const { DEM_DELIVERY_CONTEXT_SOURCE } = await import('../src/dacs/dem-delivery-context-consumer.mjs');
 const bytes = p => Buffer.from(wire.DACS_SELLER_HTTP_DOMAINS.delegation + canonicalize(p));
 const BEGIN_EXPIRES_AT = T0 + 1_800_000;
-/** A begin exchange the seller answered for the fixture purchase: its saved scope, challenge scope and the seller's session claim. */
+/**
+ * A begin exchange the seller answered for the fixture purchase: its saved scope, challenge scope and the seller's session claim,
+ * with the wallet's proof and the body it signed. The body binds the saved scope and its proof payload names that scope's hash.
+ */
 function savedBegin(w) {
   const listing = fixtureListing(w.seller, { now: T0 }), listingPin = { listingId: listing.listingId, version: listing.listingVersion, contentHash: contentHash(listing) };
   const challengeScope = { jobId: JOB, buyer: w.buyer.claim, seller: w.seller.claim, listingPin, generatedAt: T0 };
   const scope = { buyer: w.buyer.claim, seller: w.seller.claim, jobId: JOB, listingPin, contextScopeHash: sha256Hex(canonicalize(challengeScope)), agreementHash: null,
     route: wire.DACS_SELLER_SESSION_PATHS.begin, expiresAt: BEGIN_EXPIRES_AT };
-  return { requestId: 'TEST-begin', scope, challengeScope, buyerProofMessage: 'TEST-begin-proof', claim: w.session.claim };
+  const proofPayload = { requestId: 'TEST-begin', jobId: JOB, buyer: w.buyer.claim, seller: w.seller.claim, listingPin,
+    scopeHash: sha256Hex(canonicalize(scope)), expiresAt: BEGIN_EXPIRES_AT };
+  const buyerProofMessage = `dacs-session-begin:v1:${canonicalize(proofPayload)}`;
+  const buyerProofSignature = w.buyer.sign(Buffer.from(buyerProofMessage, 'utf8')).toString('base64url');
+  const body = { requestId: 'TEST-begin', scope, challengeScope, buyerProof: { payload: proofPayload, signature: buyerProofSignature } };
+  return { requestId: 'TEST-begin', scope, challengeScope, proofPayload, buyerProofMessage, buyerProofSignature, body, claim: w.session.claim };
 }
 // A purchase whose transport resolves delegated commands to the fixture's unreachable endpoint; unless `begun` is false, its begin is saved.
 const purchase = (t, w, { begun = true, ...options } = {}) => fixturePurchase(t, w, { delegatedCommandsFor: () => ({ endpoint: w.publicEndpoint }),
@@ -39,6 +47,16 @@ async function contextAccepted(w) {
   await p.call('agreementContextAccept');
   return { p, signature };
 }
+test("the seeded begin exchange carries the wallet proof and the body it signed, both bound to its scope", async (t) => {
+  const w = await world(t), p = await purchase(t, w);
+  const begin = p.get().state.protocol.sessionBegin;
+  assert.equal(begin.body.requestId, begin.requestId);
+  assert.deepEqual(begin.body.scope, begin.scope);
+  assert.deepEqual(begin.body.challengeScope, begin.challengeScope);
+  assert.equal(begin.body.buyerProof.payload.scopeHash, sha256Hex(canonicalize(begin.scope)));
+  assert.equal(begin.body.buyerProof.signature, begin.buyerProofSignature);
+  assert.equal(begin.buyerProofSignature, w.buyer.sign(Buffer.from(begin.buyerProofMessage, 'utf8')).toString('base64url'));
+});
 test("the delegation payload carries the binding's profile and notBefore 30 s before the client clock, and the wallet message is the wire's signing bytes (K2-DEL-1)", async (t) => {
   const w = await world(t), p = await purchase(t, w), r = await identity(p);
   assert.deepEqual(r.delegation.payload.profile, w.binding.profile);

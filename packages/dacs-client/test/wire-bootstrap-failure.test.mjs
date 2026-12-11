@@ -23,13 +23,15 @@ const protocolOf = (w, p) => w.stored(p.id).state.protocol;
 
 /** The seller's signed context answer of a refusal: the rejected context answer the buyer keeps for `code` under `status`. */
 const refusedWith = (code, status, message, cause) => () => ({ disposition: 'rejected', reason: `${code}: ${message}`, code, status, ...(cause ? { cause } : {}) });
+/** The seller's signed command refusal of the context route under `status`: its own error code and message, no context answer. */
+const refusedCommand = (code, status, message) => () => ({ error: code, message });
 const failedBootstrap = (code, cause) => refusedWith(code, 409, `TEST the seller refused ${code}`, cause);
 const vetNonPass = (errorClass = 'counterparty', extra = {}) => () => ({ disposition: 'rejected', reason: 'TEST the buyer Vet did not pass', code: 'party_vet_non_pass', errorClass, ...extra });
 
-/** The delegated world; `contextPurchase()` seeds a purchase that binds the DEM delivery context, and `answer(replace)` changes the next context answer. */
+/** The delegated world; `contextPurchase()` seeds a purchase that binds the DEM delivery context, and `answer(replace, status)` changes the next context answer. */
 async function contextWorld(t) {
   const w = await delegatedBuyerWorld(t, { resolvers: 'delegated-only' });
-  return Object.assign(w, { contextPurchase: () => w.purchase({ agreementContext: DEM_DELIVERY_CONTEXT_SOURCE }), answer: (replace) => w.changeNext(CONTEXT, resignedAnswer(w, replace)) });
+  return Object.assign(w, { contextPurchase: () => w.purchase({ agreementContext: DEM_DELIVERY_CONTEXT_SOURCE }), answer: (replace, status = 200) => w.changeNext(CONTEXT, resignedAnswer(w, replace, status)) });
 }
 
 /** Runs the bootstrap through the seller's challenge and returns the wallet's presentation signature. */
@@ -46,10 +48,11 @@ async function toContextStep(w, p) {
   await p.call('agreementIdentityAccept', { presentationSignature: signature });
   return signature;
 }
-/** Accepts the next context answer `replace` makes and plans: the plan step reads the saved answer. */
-async function planOn(w, p, signature, replace) {
-  w.answer(replace);
-  await p.call('agreementContextAccept');
+/** Accepts the next context answer `replace` makes at `status` and plans: the plan step reads the saved answer, or classifies the
+ * signed command refusal the context step threw. */
+async function planOn(w, p, signature, replace, status = 200) {
+  w.answer(replace, status);
+  await p.call('agreementContextAccept').catch(() => {});
   return p.call('agreementPlan', { signature });
 }
 
@@ -74,7 +77,7 @@ test("a definite failed bootstrap through the real consumer and public service e
   const w = await contextWorld(t), p = w.contextPurchase();
   const signature = await toContextStep(w, p);
   const ended = protocolOf(w, p);
-  await assert.rejects(planOn(w, p, signature, failedBootstrap('context_job_closed')), refusal('context_job_closed'));
+  await assert.rejects(planOn(w, p, signature, refusedCommand('context_job_closed', 409, 'TEST the seller refused context_job_closed'), 409), refusal('context_job_closed'));
 
   const row = w.stored(p.id);
   assert.equal(row.status, 'agreement_rejected');
@@ -204,20 +207,20 @@ test('a terminal transition that loses its compare-and-set to a concurrent stage
 test('no signed refusal on a dispatched context request records "wrote nothing": a table of each failed-bootstrap code, context_challenge_consumed, peer_job_invalid, peer_job_mismatch, another signed 4xx with an error, and a 429; the six context codes and the 429 are a definite failed bootstrap, the others a definite refusal; none sets written: false; earlier dispatches and any compensation or readback decision are preserved', async (t) => {
   const w = await contextWorld(t);
   const rows = [
-    ...FAILED_BOOTSTRAP_CODES.map((code) => ({ code, answer: failedBootstrap(code), ends: { kind: 'failed-bootstrap', code, status: 409 } })),
-    { code: 'seller_rate_limited', answer: refusedWith('seller_rate_limited', 429, 'TEST the seller is busy'), ends: { kind: 'failed-bootstrap', code: 'seller_rate_limited', status: 429 } },
-    { code: 'peer_job_invalid', answer: refusedWith('peer_job_invalid', 400, 'TEST invalid job'), ends: null },
-    { code: 'peer_job_mismatch', answer: refusedWith('peer_job_mismatch', 409, 'TEST another job'), ends: null },
-    { code: 'TEST_other_refusal', answer: refusedWith('TEST_other_refusal', 403, 'TEST refused'), ends: null },
+    ...FAILED_BOOTSTRAP_CODES.map((code) => ({ code, status: 409, message: `TEST the seller refused ${code}`, ends: { kind: 'failed-bootstrap', code, status: 409 } })),
+    { code: 'seller_rate_limited', status: 429, message: 'TEST the seller is busy', ends: { kind: 'failed-bootstrap', code: 'seller_rate_limited', status: 429 } },
+    { code: 'peer_job_invalid', status: 400, message: 'TEST invalid job', ends: null },
+    { code: 'peer_job_mismatch', status: 409, message: 'TEST another job', ends: null },
+    { code: 'TEST_other_refusal', status: 403, message: 'TEST refused', ends: null },
   ];
-  for (const { code, answer, ends } of rows) {
+  for (const { code, status, message, ends } of rows) {
     // The seller limits each buyer's context challenges per hour, so each row starts an hour later.
     w.advanceBoth(CHALLENGE_LIMIT_WINDOW_MS);
     const p = w.contextPurchase(), signature = await toContextStep(w, p);
     w.gate(CONTEXT, 'lose-answer');
     await assert.rejects(p.call('agreementContextAccept'));
     const earlier = protocolOf(w, p).attempts;
-    await assert.rejects(planOn(w, p, signature, answer), refusal(ends ? code : 'agreement_context_held'));
+    await assert.rejects(planOn(w, p, signature, refusedCommand(code, status, message), status), refusal(ends ? code : 'agreement_context_held'));
 
     const row = w.stored(p.id), saved = row.state.protocol, last = saved.attempts.at(-1);
     assert.equal(row.status, ends ? 'agreement_rejected' : 'agreement_pending', code);
