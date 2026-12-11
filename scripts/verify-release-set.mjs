@@ -15,7 +15,7 @@ import { fileURLToPath } from "node:url";
 import {
   RELEASE_PACKAGE_LABELS, SBOM_OMITS_OPTIONAL, createBoundedSourceReader, loadPolicy, readBoundedFile, validateArtifactSet, validateFiles,
 } from "./release-checks.mjs";
-import { runConsumerCommand } from "./release-consumer-commands.mjs";
+import { externalPeers, runConsumerCommand } from "./release-consumer-commands.mjs";
 import { validateReleaseIdentity } from "./release-identity.mjs";
 import { validatePackedContent } from "./release-policy-rules.mjs";
 
@@ -225,6 +225,13 @@ function sbomConsumerManifest(definition, artifacts) {
     item.manifest.name,
     `file:${item.artifact.path}`,
   ]));
+  const omitOptional = SBOM_OMITS_OPTIONAL.has(definition.label);
+  if (omitOptional) {
+    for (const peer of externalPeers(internal, policy.packages.map((item) => item.name))) {
+      const at = peer.lastIndexOf("@");
+      dependencies[peer.slice(0, at)] = peer.slice(at + 1);
+    }
+  }
   const nativeVersion = definition.label === "host"
     ? own.manifest.optionalDependencies?.["better-sqlite3"] : undefined;
   if (nativeVersion !== undefined) dependencies["better-sqlite3"] = nativeVersion;

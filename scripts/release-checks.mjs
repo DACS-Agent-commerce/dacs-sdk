@@ -517,11 +517,12 @@ async function installPhase(consumer, phase, phaseArtifacts, resolved, args, net
  * before the first install leaves nothing behind. Rejects on the first refusal.
  */
 export async function consume(artifacts, scratch, log = console.log, options = {}) {
-  if (!artifacts.length) fail("no release artifacts to install");
   const { sourceRoot, outputDirectory } = options;
   if (typeof sourceRoot !== "string" || !isAbsolute(sourceRoot)) fail("consume requires an existing absolute sourceRoot");
   const root = await realpath(sourceRoot);
   const policy = options.policy ?? await loadPolicy(root);
+  requirePolicy(policy);
+  if (!artifacts.length) fail("no release artifacts to install");
   validateArtifactSet(artifacts, true, policy);
   for (const artifact of artifacts) await checkPackedBytes(artifact, root, policy);
   const driver = admittedNativeDriver(artifacts);
@@ -581,11 +582,12 @@ export function expectedNode20Rejection(rejections, subpath, error, node) {
   } catch { return false; }
 }
 
-// Each artifact's Node 20 rejection list from the policy entry of its package (absent means none), checked for every
-// artifact before any import child runs: each listed subpath must be one of that artifact's public entries.
+// Each artifact's Node 20 rejection list from the policy entry of its package, checked for every artifact before any
+// import child runs: each listed subpath must be one of that artifact's public entries. Only an absent key means none.
 function node20Rejections(artifacts, policy) {
   return artifacts.map(({ manifest, files }) => {
-    const list = policy.packages.find(definition => definition.name === manifest.name)?.node20ImportRejections ?? [];
+    const entry = policy.packages.find(definition => definition.name === manifest.name);
+    const list = entry?.node20ImportRejections === undefined ? [] : entry.node20ImportRejections;
     const subpaths = publicEntries(manifest, files).map(entry => entry.subpath);
     for (const item of list) {
       if (!subpaths.includes(item)) fail(`${manifest.name}: node20ImportRejections item ${JSON.stringify(item)} is not a public export`);

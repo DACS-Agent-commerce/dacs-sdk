@@ -39,6 +39,16 @@ const members = (p) => ["package.json", ...Object.values(p.exports).flatMap(v =>
   typeof v === "string" ? [v.slice(2)] : Object.values(v).map(s => s.slice(2)))];
 
 // These assertions exercise the gate with independently damaged package inputs.
+test("the external peers of the release manifests are named, and internal release packages are not", () => {
+  const internalNames = packages.map((p) => p.name);
+  const peers = externalPeers([
+    { manifest: { name: core.name, peerDependencies: { "@kynesyslabs/dacs-node": plannedVersion, viem: "^2.55.19" } } },
+    { manifest: { name: client.name, peerDependencies: { "@kynesyslabs/dacs": plannedVersion, "@x402/core": "^2.15.0" } } },
+  ], internalNames);
+  assert.deepEqual(peers, ["viem@^2.55.19", "@x402/core@^2.15.0"]);
+  assert.deepEqual(externalPeers([{ manifest: { name: core.name, dependencies: { viem: "^2.55.19" } } }], internalNames), []);
+});
+
 test("the release inventory names all five packages and the next planned version", () => {
   assert.deepEqual(packages.map(p => p.name), [
     "@kynesyslabs/dacs", "@kynesyslabs/dacs-node", "@kynesyslabs/dacs-client",
@@ -391,6 +401,9 @@ test("a malformed rejection list, or a listed subpath the package does not expor
   const withList = list => fixturePolicy(policy => { definitionOf(policy, IMPORT_CHECK_PACKAGE).node20ImportRejections = list; });
   const malformed = [
     ["not-an-array", withList("./wallet/durable-journal"), /release policy refused: invalid: .*node20ImportRejections must be/],
+    ["null", withList(null), /release policy refused: invalid: .*node20ImportRejections must be/],
+    ["false", withList(false), /release policy refused: invalid: .*node20ImportRejections must be/],
+    ["empty-object", withList({}), /release policy refused: invalid: .*node20ImportRejections must be/],
     ["not-a-string", withList([7]), /release policy refused: invalid: .*node20ImportRejections must be/],
     ["no-dot-slash", withList(["wallet/durable-journal"]), /release policy refused: invalid: .*node20ImportRejections must be/],
     ["not-exported", repositoryPolicy, new RegExp(`^${IMPORT_CHECK_PACKAGE}: node20ImportRejections item "\\./wallet/durable-journal" is not a public export`)],
@@ -1442,6 +1455,8 @@ test("validateArtifactSet, checkInstalled, consumeImports and validateManifest e
   const execute = nativeFixtureExecutor();
   await assert.rejects(consume([{ manifest: manifest() }], root, () => {}, { execute }), /consume requires an existing absolute sourceRoot/);
   await assert.rejects(consume([{ manifest: manifest() }], root, () => {}, { policy: invalid, sourceRoot: repositoryRoot, execute }), /release policy refused/);
+  await assert.rejects(consume([], root, () => {}, { policy: invalid, sourceRoot: repositoryRoot, execute }), /release policy refused/);
+  await assert.rejects(consume([], root, () => {}, { sourceRoot: repositoryRoot, execute }), /no release artifacts to install/);
   await assert.rejects(consume([{ manifest: manifest() }], root, () => {}, { sourceRoot: join(root, "nonexistent-root"), execute }), { code: "ENOENT" });
   assert.equal(execute.calls.length, 0);
   assert.deepEqual(await readdir(root), []);
@@ -1510,24 +1525,31 @@ test("the final policy has no preparation blockers, and strict admission fails o
 }));
 
 test("for client and kit, an extra literal export, a pattern export or a missing listed export fails strict admission on the source manifest and on the packed manifest each on its own", { timeout: 300_000 }, () => fixture(async root => {
-  // One change adds a literal and a pattern key and drops the last listed key.
-  const damage = exports => ({ ...Object.fromEntries(Object.entries(exports).slice(0, -1)), "./extra": exports["."], "./src/*": "./src/*" });
   const buildSetsExports = exports => `const p=JSON.parse(fs.readFileSync('package.json'));p.exports=${JSON.stringify(exports)};fs.writeFileSync('package.json',JSON.stringify(p));`;
-  for (const side of ["neither", "source", "packed"]) {
-    const caseRoot = join(root, side);
+  const damageExport = (exports, defect) => defect === "literal" ? { ...exports, "./extra": exports["."] }
+    : defect === "pattern" ? { ...exports, "./src/*": "./src/*" }
+    : Object.fromEntries(Object.entries(exports).slice(0, -1));
+  const refusal = (name, exports, defect) => defect === "missing"
+    ? `${name}: export keys differ from the policy: missing [${Object.keys(exports).at(-1)}], unlisted []`
+    : `${name}: export keys differ from the policy: missing [], unlisted [${defect === "literal" ? "./extra" : "./src/*"}]`;
+  const control = join(root, "control");
+  await sourceTree(control);
+  await changeManifest(control, seller, { scripts: { build: "node build.mjs" } });
+  assert.deepEqual((await prepare(control, join(control, "scratch"), () => {})).errors, []);
+  for (const side of ["source", "packed"]) for (const definition of [client, seller]) for (const defect of ["literal", "pattern", "missing"]) {
+    const caseRoot = join(root, `${side}-${definition.name.replace(/[@/]/g, "-")}-${defect}`);
     await sourceTree(caseRoot);
     await changeManifest(caseRoot, seller, { scripts: { build: "node build.mjs" } });
-    const expected = [];
-    for (const definition of [client, seller]) {
-      const { exports } = JSON.parse(await readFile(join(caseRoot, definition.directory, "package.json"), "utf8"));
-      const build = join(caseRoot, definition.directory, "build.mjs");
-      await writeFile(build, (await readFile(build, "utf8")) + buildSetsExports(side === "packed" ? damage(exports) : exports));
-      if (side === "source") await changeManifest(caseRoot, definition, { exports: damage(exports) });
-      expected.push(`${definition.name}: export keys differ from the policy: missing [${Object.keys(exports).at(-1)}], unlisted [./extra, ./src/*]`);
-    }
+    const { exports } = JSON.parse(await readFile(join(caseRoot, definition.directory, "package.json"), "utf8"));
+    const build = join(caseRoot, definition.directory, "build.mjs");
+    // Damage exactly one manifest: the source file itself, or the manifest the build writes before pack.
+    if (side === "source") {
+      await changeManifest(caseRoot, definition, { exports: damageExport(exports, defect) });
+      await writeFile(build, (await readFile(build, "utf8")) + buildSetsExports(exports));
+    } else await writeFile(build, (await readFile(build, "utf8")) + buildSetsExports(damageExport(exports, defect)));
     const result = await prepare(caseRoot, join(caseRoot, "scratch"), () => {});
-    if (side === "neither") assert.deepEqual(result.errors, []);
-    else for (const message of expected) assert.ok(result.errors.includes(message), `${side}: ${message}\n${result.errors.join("\n")}`);
+    const message = refusal(definition.name, exports, defect);
+    assert.ok(result.errors.includes(message), `${side} / ${definition.name} / ${defect}: ${message}\n${result.errors.join("\n")}`);
   }
 }));
 
