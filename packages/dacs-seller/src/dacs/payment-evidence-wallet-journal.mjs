@@ -476,9 +476,8 @@ export function createSignedCreateJournal({ table, path, signCreate, broadcast, 
     return () => { approvalWait.throwIfAborted(); permit(); return true; };
   }
   const broadcastTimedOut = (txHash) => () => Object.assign(new Error(`broadcasting the kept signed CREATE ${txHash} did not settle in ${readTimeoutMs} ms; its fate is not known`), { code: 'wallet_broadcast_timeout' });
-  // Sends the kept bytes once. `beforeSend` (the caller's awaited re-check) runs right before the send's pass. A journal that
-  // approves ahead first asks the send approval, outside the writer lock and the deadline, and uses it once in the pass.
-  // `marked` (markedSend) records `sending` right before the broadcast is invoked, `withheld` after a refusal that came before it.
+  // Sends the kept bytes once. `beforeSend` (the caller's awaited re-check) runs right before the send's pass; `marked` records
+  // `sending` right before the broadcast and `withheld` after a refusal before it. An approving-ahead journal asks the approval first.
   async function sendSigned(signed, permit = allow, input, beforeSend, marked = null) {
     const retained = { signedTransaction: signed.signedTransaction, txHash: signed.txHash };
     let invoking = false;
@@ -715,13 +714,11 @@ export function createSignedCreateJournal({ table, path, signCreate, broadcast, 
   }
 
   const markers = createPaymentCreateMarkers({ db, table, journalId });
-  // The only wallet operation of a non-evidence (Deliverable) journal. The caller names this journal (else
-  // wallet_journal_changed) and authorize() must answer true, synchronously, under the lease and right before signCreate and
-  // each broadcast, with no await in between (else wallet_not_authorized; a kept row stays). `paymentCreateAdmission`
-  // ('direct' or 'delegated') must be the seller's private admission of this call and job (admittedScope), checked at entry and
-  // before each signature and broadcast. A delegated CREATE's marker decides whether its kept bytes may be sent (sendDecision in
-  // payment-create-markers.mjs). `resume` never signs and answers as reconcileCreate (`pending` for a read-back-only CREATE);
-  // otherwise it answers { status: 'submitted' | 'applied', txHash }, or throws payment_create_unresolved for a read-back-only one.
+  // The only wallet operation of a non-evidence (Deliverable) journal. The caller names this journal (else wallet_journal_changed)
+  // and authorize() must answer true, synchronously, under the lease and before signCreate and each broadcast (else
+  // wallet_not_authorized; a kept row stays). `paymentCreateAdmission` must be the seller's private admission of this call and job
+  // (admittedScope), checked at entry and before each signature and broadcast; a delegated CREATE's marker decides whether its kept
+  // bytes may be sent (payment-create-markers.mjs). `resume` never signs and answers as reconcileCreate, else `payment_create_unresolved`.
   async function guardedCreate({ expectedJournalId, authorize, paymentCreateAdmission: mode, ...input }, { resume }) {
     assertKitOperationAdmitted('guardedCreate');
     if (typeof authorize !== 'function') throw new TypeError('a guarded wallet journal call needs its authorization callback');
