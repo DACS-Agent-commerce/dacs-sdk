@@ -1570,7 +1570,8 @@ test('a paid delegated purchase asks the wallet for exactly three signatures, in
 });
 
 test('the saved payment entries equal the authenticated answers and hold no token', async (t) => {
-  const b = await delegatedBuyerWorld(t, { paid: true }), { p } = await paidPurchase(b);
+  // The production reader rejects the seller's fixture Deliverable, so no recheck retains an answer and only the commands' saves are seen.
+  const b = await delegatedBuyerWorld(t, { paid: true, fixtureReceipts: false }), { p } = await paidPurchase(b);
   await reportPayment(b, p);
   const saved = protocolOf(b, p), { token } = saved.sessionCommandCapability;
   const answered = b.commandSends().map(({ route }) => route).filter((route, at, all) => all.indexOf(route) === at).flatMap((route) => b.relayed(route).map(({ answer }) => json(answer.body)));
@@ -1625,7 +1626,7 @@ test('no payment is sent while an answered payment candidate exists', async (t) 
 
   // With the transfer's own payload the saved answer is replayed; the purchase settles, and later rechecks send nothing.
   await p.call('protocolRecheck');
-  assert.notEqual(protocolOf(b, p).stage, 'native-payment-evidence-held', 'the evidence read back and the purchase settled');
+  assert.deepEqual([b.stored(p.id).status, protocolOf(b, p).stage], ['settled_verified', 'delivered'], 'the evidence read back and the purchase settled');
   await p.call('protocolRecheck');
   b.restart();
   await p.call('protocolRecheck');
