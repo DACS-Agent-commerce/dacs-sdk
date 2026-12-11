@@ -28,6 +28,8 @@ import { checkSeedSignature, flippedSignatureValue, httpsJson, nodeRead, openRej
 import { WORLD_RECEIPT_FEE_CEILINGS } from './shared-purchase-node.mjs';
 
 const INSTALLED_TEST_TIMEOUT_MS = 900_000;
+// The preload of a re-held kit. The kit-client runner's own loader serves the admitted guard, and the two cannot be loaded together.
+const HELD_KIT_PRELOAD_URL = new URL('../../packages/dacs-seller/test/helpers/kit-guard-fixture-held.mjs', import.meta.url).href;
 const PAYMENTS_PATH = DACS_SELLER_HTTP_PATHS.payments;
 const REJECTION = Object.freeze({ status: 'rejected', reason: 'native-payment-evidence-scope-mismatch' });
 // Members that would carry the seller's private error text or code into a public answer.
@@ -35,6 +37,8 @@ const PRIVATE_MEMBERS = ['anchorError', 'reconcileError', 'nativeReadCode', 'mes
 // The stages a buyer reaches only once a payment is settled and its delivery ready.
 const FINAL_STAGES = ['delivery-ready', 'delivered'];
 const OS_PER_DEM = 1_000_000_000n;
+// The buyer's seller request timeout when it rechecks a reply the seller holds back: the shortest the buyer accepts.
+const HELD_REPLY_REQUEST_TIMEOUT_MS = 1000;
 const OVER_CEILINGS = Object.freeze({ payFeeCeilingOs: '4000000000', anchorFeeCeilingOs: '4000000000' });
 // The block whose identity the fixture node signs into every enrollment answer.
 const ENROLLMENT_BLOCK_NUMBER = 1;
@@ -74,8 +78,12 @@ async function rejectPurchase() {
 }
 const rejectedPurchase = () => (shared ??= rejectPurchase());
 
-// Whether a request body the buyer proxy received is the broadcast of a native payment.
-const isPaymentBroadcast = (body) => body?.params?.[0]?.data?.response?.data?.transaction?.content?.type === 'native';
+// Whether a request body the buyer proxy received is the broadcast of a native payment signed by `payer`: a native transaction
+// whose sender is the payer's address.
+const isPaymentBroadcast = (payer) => (body) => {
+  const content = body?.params?.[0]?.data?.response?.data?.transaction?.content;
+  return content?.type === 'native' && content.from === payer;
+};
 let crashed = null;
 
 // A second installed world, shared by the crash tests: the buyer process completes a purchase while the proxy holds the node's
@@ -85,7 +93,7 @@ let crashed = null;
 async function crashAndResume() {
   const world = await openRejectionWorld({ close: (name, close) => sharedClosers.push({ name, close }) }), { buyer, proxy, node } = world;
   await buyer.call({ type: 'open', access: 'installed' });
-  const before = node.snapshot(), holding = proxy.hold({ method: 'broadcastTx', phase: 'response', matches: isPaymentBroadcast });
+  const before = node.snapshot(), holding = proxy.hold({ method: 'broadcastTx', phase: 'response', matches: isPaymentBroadcast(world.buyerIdentity.address) });
   const { result: cut } = await world.approving(async () => {
     const from = buyer.messages.length;
     buyer.send({ type: 'complete' });
@@ -118,8 +126,26 @@ function checkpointOf({ artifactKind, logicalAddress }, { jobId, buyerClaim, sel
 }
 const byRole = (entries) => [...entries].sort((a, b) => String(a.role).localeCompare(String(b.role)));
 
-// The lines of the ledger text `text` that ask for a native transfer or name the payment `paymentHash`.
-const paymentLines = (text, paymentHash) => text.split('\n').filter(Boolean).filter((line) => line.includes(paymentHash) || line.includes('native DEM transfer'));
+// Whether `value`, at any depth, is a native transaction (`type: 'native'`) or a request with the native transfer's action text.
+const isNativeTransfer = (value) => value !== null && typeof value === 'object'
+  && (value.type === 'native' || value.action === 'native DEM transfer' || Object.values(value).some(isNativeTransfer));
+
+// The lines of the ledger text `text` that name the payment `paymentHash` or whose stored request is a native transfer.
+function paymentLines(text, paymentHash) {
+  return text.split('\n').filter(Boolean).filter((line) => line.includes(paymentHash)
+    || isNativeTransfer(JSON.parse(JSON.parse(line).requestBytes ?? 'null')));
+}
+
+// Asserts `paymentLines` finds a line added to `ledger` that names the payment, that carries the transfer's action text, or whose
+// request is a native transaction with neither, at the top of the request or nested.
+function assertPaymentLinesFindInserted(ledger, paymentHash) {
+  const first = JSON.parse(ledger.split('\n')[0]);
+  for (const request of [{ content: { action: 'native DEM transfer' } }, { content: { txHash: paymentHash } }, { content: { type: 'native', amount: 1 } },
+    { transaction: { content: { type: 'native' } } }]) {
+    const inserted = JSON.stringify({ ...first, requestBytes: JSON.stringify(request) });
+    assert.equal(paymentLines(`${ledger}${inserted}\n`, paymentHash).length, 1, JSON.stringify(request));
+  }
+}
 
 // Every entry the fixture node signs for `participantClaim` in the installed seller's Listing, read over HTTPS and verified with the
 // install's own trust pin at the block the node signs at.
@@ -188,18 +214,6 @@ test('Policy mode: a buyer child reaches the installed seller and the receipt ce
   assert.notEqual((await stateOf(buyer)).status, 'agreement_pending');
   assert.deepEqual([drive.paymentsRequests, drive.httpStatus], [1, 200], 'the committed payments request passed the proof check and reached the seller');
 
-  // A world with no seller access refuses the first seller request and sends nothing; one whose route serves another public
-  // origin refuses to open, creating nothing.
-  const controlDirectory = dirname(world.paths.dbPath), sent = (await buyer.call({ type: 'requests' })).requests.length;
-  const controlPaths = (name) => ({ dbPath: join(controlDirectory, `${name}.sqlite`), journalPath: join(controlDirectory, `${name}-wallet.sqlite`), buyerEventsPath: join(controlDirectory, `${name}.bin`) });
-  assert.equal((await buyer.call({ type: 'open', access: 'none', paths: controlPaths('no-access') })).sentAtOpen, 0);
-  await assert.rejects(buyer.call({ type: 'drive' }), /the buyer world has no seller signer/);
-  const otherOrigin = controlPaths('other-origin');
-  await assert.rejects(buyer.call({ type: 'open', access: 'wrong-origin', paths: otherOrigin }), /sellerAccess\.sellerRoute\.publicOrigin must match fixture\.sellerPublicEndpoint/);
-  assert.deepEqual(Object.values(otherOrigin).map(existsSync), [false, false, false]);
-  assert.equal((await buyer.call({ type: 'requests' })).requests.length, sent, 'neither control sent a seller request');
-  await buyer.call({ type: 'open', access: 'installed' });
-
   // The fee arithmetic: the node's fee fits the seller's reservation, the reservation equals the buyer's ceilings and stays under
   // the mandate cap; the ceilings the seller ran with before (4 DEM each) fail the second term.
   const { response: parameters } = await httpsJson(world.proxy.endpoint, world.node.ca, { method: 'nodeCall', params: [{ message: 'getNetworkParameters', data: {} }] });
@@ -215,10 +229,24 @@ test('Policy mode: a buyer child reaches the installed seller and the receipt ce
   assert.ok(run.approved.every(({ status }) => status === 0), 'every held write was approved');
 });
 
-test('Policy mode: without the commitment receipt reader the committed payments request fails locally and is not sent', { timeout: INSTALLED_TEST_TIMEOUT_MS }, async (t) => {
+test('Policy mode: without seller access, on another origin or without the commitment receipt reader, no seller request is sent', { timeout: INSTALLED_TEST_TIMEOUT_MS }, async (t) => {
   const closers = [];
   t.after(() => disposeInReverse(closers));
   const world = await openRejectionWorld({ close: (name, close) => closers.push({ name, close }) }), { buyer } = world;
+
+  // These worlds are opened here, not in the shared one: each open replaces the buyer's world and its session key, and the
+  // purchase's later passive reads need the key of the world that made it.
+  // A world with no seller access refuses the first seller request and sends nothing; one whose route serves another public
+  // origin refuses to open, creating nothing.
+  const controlDirectory = dirname(world.paths.dbPath), sent = (await buyer.call({ type: 'requests' })).requests.length;
+  const controlPaths = (name) => ({ dbPath: join(controlDirectory, `${name}.sqlite`), journalPath: join(controlDirectory, `${name}-wallet.sqlite`), buyerEventsPath: join(controlDirectory, `${name}.bin`) });
+  assert.equal((await buyer.call({ type: 'open', access: 'none', paths: controlPaths('no-access') })).sentAtOpen, 0);
+  await assert.rejects(buyer.call({ type: 'drive' }), /the buyer world has no seller signer/);
+  const otherOrigin = controlPaths('other-origin');
+  await assert.rejects(buyer.call({ type: 'open', access: 'wrong-origin', paths: otherOrigin }), /sellerAccess\.sellerRoute\.publicOrigin must match fixture\.sellerPublicEndpoint/);
+  assert.deepEqual(Object.values(otherOrigin).map(existsSync), [false, false, false]);
+  assert.equal((await buyer.call({ type: 'requests' })).requests.length, sent, 'neither control sent a seller request');
+
   await buyer.call({ type: 'open', access: 'no-reader' });
   const unread = await world.approving(async () => {
     const from = buyer.messages.length, driving = buyer.call({ type: 'drive' }).then(() => null, (error) => error);
@@ -269,10 +297,11 @@ test('Policy mode: the first payments answer comes from the seller for the exact
   assert.deepEqual([seedRead.tx.hash, seedRead.tx.content, seedRead.tx.signature], [seed.hash, seed.signedTransaction.content, seed.signedTransaction.signature]);
   assert.deepEqual([seedRead.program.owner, seedRead.program.data], [addressForClaim(sellerClaim), evidence]);
 
-  // The signer outside the fixture loader's environment is refused by the kit's operation guard before it signs.
+  // The signer under a held kit (its guard served at 'off') is refused by the kit's operation guard before it signs.
   const input = { dataDirectory: world.install.dataDirectory, rpcUrl: node.rpcUrl, caFile: node.caFile, sellerClaim, jobId: ids.jobId, railId: ids.railId, phaseIndex: ids.phaseIndex,
     terms: ids.terms, otherTransferHash: transfer.hash, otherBlockNumber: transfer.blockNumber, nowMs: Date.now() };
-  await assert.rejects(runConflictSigner({ env: { PATH: process.env.PATH, TMPDIR: world.signerWork }, input }, () => assert.fail('nothing is handed off')),
+  const heldEnv = { PATH: process.env.PATH, TMPDIR: world.signerWork, NODE_OPTIONS: `--import=${HELD_KIT_PRELOAD_URL}` };
+  await assert.rejects(runConflictSigner({ env: heldEnv, input }, () => assert.fail('nothing is handed off')),
     { code: 'kit_operation_guard_off' });
 });
 
@@ -327,9 +356,10 @@ test('Policy mode: same-process passive reconciliation keeps the genuine first r
   assert.deepEqual([replay.status, replay.verified, replay.receipt.messageHash], [409, true, drive.receipt.messageHash]);
   assert.deepEqual(JSON.parse(Buffer.from(replay.body, 'base64').toString('utf8')), { error: 'peer_request_replayed', message: 'peer_request_replayed' });
 
-  // The buyer's own recheck reads its stored signed answer without asking the seller, keeps the receipt and settles nothing.
+  // The buyer's own recheck, in the world that made the purchase, sends the seller one new signed payments request, keeps the
+  // receipt and settles nothing.
   const recheck = await buyer.call({ type: 'recheck' });
-  assert.equal(recheck.paymentsRequests, 0);
+  assert.equal(recheck.paymentsRequests, 1);
   assertUnsettled(recheck.state, drive);
   assert.deepEqual(recheck.state, state);
   assert.deepEqual(await stateOf(buyer), state);
@@ -364,8 +394,7 @@ test('Policy mode: same-process passive reconciliation changes no payment, CREAT
   // No ledger line asks for a native transfer or names the buyer's payment; the check finds an inserted one.
   const ledger = readFileSync(ledgerPath, 'utf8');
   assert.deepEqual(paymentLines(ledger, drive.paymentHash), []);
-  const inserted = JSON.stringify({ ...JSON.parse(ledger.split('\n')[0]), requestBytes: canonicalize({ content: { action: 'native DEM transfer', txHash: drive.paymentHash } }) });
-  assert.equal(paymentLines(`${ledger}${inserted}\n`, drive.paymentHash).length, 1);
+  assertPaymentLinesFindInserted(ledger, drive.paymentHash);
 });
 
 test('Policy mode: a passive answer that is not the authenticated signed rejection stays indeterminate and never settles', { timeout: INSTALLED_TEST_TIMEOUT_MS }, async () => {
@@ -377,25 +406,27 @@ test('Policy mode: a passive answer that is not the authenticated signed rejecti
   assert.deepEqual([codes.unsigned.verified, codes.resigned.verified, codes.altered.verified], [false, false, false]);
   assert.deepEqual([codes.unsigned.code, codes.resigned.code, codes.altered.code], ['peer_envelope_invalid', 'peer_signature_invalid', 'peer_response_mismatch']);
 
-  // With each copy ready to be served in place of the seller's answer, the buyer's recheck reads its stored signed answer and
-  // asks the seller nothing, so no copy reaches it; the purchase stays as it was.
+  // Each copy is served in place of the seller's answer to the new signed payments request the recheck sends, in the world that
+  // made the purchase; the purchase stays as it was.
   for (const variant of [undefined, 'unsigned', 'resigned', 'altered']) {
     const recheck = await buyer.call({ type: 'recheck', variant });
-    assert.deepEqual([recheck.paymentsRequests, recheck.unserved], [0, variant === undefined ? 0 : 1], variant ?? 'genuine');
+    assert.deepEqual([recheck.paymentsRequests, recheck.unserved], [1, 0], variant ?? 'genuine');
     assertUnsettled(recheck.state, drive);
     assert.deepEqual(recheck.state, state, variant ?? 'genuine');
   }
 
-  // A world whose seller requests end after 1000 ms, with a reply ready to be held past that deadline, ends the same way, and so
-  // does the held reply's release.
-  await buyer.call({ type: 'open', access: 'installed', sellerRequestTimeoutMs: 1000 });
+  // A reply held past the buyer's own request deadline ends the recheck the same way, with the timeout as its recorded cause, and so
+  // does the held reply's later release. The buyer reopens on the same files with a one second seller request timeout: the purchase
+  // itself waits longer than that for the operator's approvals.
+  await buyer.call({ type: 'open', access: 'installed', sellerRequestTimeoutMs: HELD_REPLY_REQUEST_TIMEOUT_MS });
+  assert.deepEqual(await stateOf(buyer), state, 'the reopened buyer reads the same purchase');
   const held = await buyer.call({ type: 'recheck', variant: 'held' });
-  assert.deepEqual([held.outcome.result?.status, held.paymentsRequests, held.unserved], [state.status, 0, 1]);
+  assert.deepEqual([held.outcome.result?.status, held.paymentsRequests, held.unserved], [state.status, 1, 0]);
+  assert.equal(held.outcome.result?.attempt?.causeCode, 'timeout', 'the recheck ended when the held reply ran into its deadline');
   assert.deepEqual(held.state, state);
   assert.deepEqual((await buyer.call({ type: 'release' })).state, state, 'the late reply changes nothing');
   assert.deepEqual(await stateOf(buyer), state);
   assert.deepEqual(run.counts(), counts);
-  await buyer.call({ type: 'open', access: 'installed' });
 });
 
 test('Policy mode: a failed conflict signing leaves no child process and no open world', { timeout: INSTALLED_TEST_TIMEOUT_MS }, async (t) => {
@@ -469,7 +500,7 @@ test('Policy mode: SIGKILL after payment issue leaves one proven payment before 
 
   // The buyer was killed while its payment broadcast's answer was held, and the node had included that payer-signed transfer.
   assert.deepEqual([cut.prepared?.type, cut.held?.method, cut.killed.signal], ['prepared', 'broadcastTx', 'SIGKILL']);
-  assert.deepEqual([crashTx.content.type, crashTx.content.from, crashTx.content.to, crashTx.content.amount], ['native', buyerIdentity.address, addressForClaim(sellerClaim), String(credit.priceOs)]);
+  assert.deepEqual([cut.held.answer.status, cut.held.answer.body?.result], [200, 200], 'the node accepted the held payment broadcast');  assert.deepEqual([crashTx.content.type, crashTx.content.from, crashTx.content.to, crashTx.content.amount], ['native', buyerIdentity.address, addressForClaim(sellerClaim), String(credit.priceOs)]);
   assert.equal((await nodeRead(node, 'getTransactionStatus', { hash: crashTx.hash })).state, 'included');
   assert.deepEqual(paymentsSince(before, atCrash.snapshot), [crashTx.hash], 'exactly one accepted payment');
 
@@ -580,8 +611,7 @@ test('Policy mode: resumed public statuses and private ledger disclose no seller
   // No ledger line asks for a native transfer or names the buyer's payment; the check finds an inserted one.
   const ledger = readFileSync(ledgerPath, 'utf8');
   assert.deepEqual(paymentLines(ledger, crashTx.hash), []);
-  const inserted = JSON.stringify({ ...JSON.parse(ledger.split('\n')[0]), requestBytes: canonicalize({ content: { action: 'native DEM transfer', txHash: crashTx.hash } }) });
-  assert.equal(paymentLines(`${ledger}${inserted}\n`, crashTx.hash).length, 1);
+  assertPaymentLinesFindInserted(ledger, crashTx.hash);
 
   // Without the commitment's sign decision, or without that decision's confirmation link, its CREATE pairs with nothing.
   const commitment = createsSince(before, world.node.snapshot()).find((create) => create.artifactKind === 'FinalityCommitmentRecord'), rows = ledgerRows();

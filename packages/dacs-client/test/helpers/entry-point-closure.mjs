@@ -34,7 +34,6 @@ export function entryPointClosure() {
   visit('src/wallet/devnet-delivery-transport.mjs');
   visit('src/dacs/sr2-receipts.mjs');
   visit('src/listing/read-only-verifier.mjs');
-  visit('src/wallet/keyless-effect-boundary.mjs');
   visit('src/wallet/keyless-effect-sources.mjs');
   for (const path of PACKED_UNREACHED_MODULES) files.add(path);
   return [...files].sort();

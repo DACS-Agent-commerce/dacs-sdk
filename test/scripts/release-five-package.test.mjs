@@ -425,3 +425,64 @@ test("every test/**/*.test.mjs and packages/*/test/**/*.test.mjs file is selecte
   const unselected = discovered.filter((file) => !rows.some(([selected]) => selected === file));
   assert.deepEqual(unselected, []);
 });
+
+// ---- #987: unconditional packed-file policy validation across compiled packages ----
+
+for (const [pkg, label] of [[CORE, "core"], [HOST, "host"], [GENERATOR, "generator"]]) {
+  for (const strict of [true, false]) {
+    test(`refuses packed file outside allow-list in ${label} (${strict ? "strict" : "preparation"})`, { timeout: 150_000 }, () => {
+      const root = releaseFixture();
+      writeFileSync(join(root, DIRECTORIES[pkg], "dist/leak.env"), "SECRET=not-packed\n");
+      const run = releaseSet(root, { strict });
+      assert.notEqual(run.status, 0);
+      assert.match(run.output, /outside allow-list: dist\/leak\.env/);
+      assert.equal(run.provenance, undefined);
+      assert.equal(existsSync(join(run.outputDirectory, "release-provenance.json")), false);
+    });
+  }
+}
+
+test("refuses missing packed export target on compiled package in strict and preparation modes", { timeout: 150_000 }, () => {
+  for (const strict of [true, false]) {
+    const root = releaseFixture({
+      changes: {
+        [CORE]: {
+          exports: {
+            ".": { types: "./dist/index.d.ts", import: "./dist/index.js" },
+            "./missing": { types: "./dist/missing.d.ts", import: "./dist/missing.js" },
+          },
+        },
+      },
+    });
+    const run = releaseSet(root, { strict });
+    assert.notEqual(run.status, 0);
+    assert.match(run.output, /missing packed target: \.\/dist\/missing\.d\.ts/);
+    assert.equal(run.provenance, undefined);
+  }
+});
+
+test("retains requiredFiles check for host dist/sqlite.js and generator dist/bin.js", { timeout: 150_000 }, () => {
+  for (const [pkg, missingPath, pattern] of [
+    [HOST, "dist/sqlite.js", /host packed artifact is missing dist\/sqlite\.js/],
+    [GENERATOR, "dist/bin.js", /generator packed artifact is missing dist\/bin\.js/],
+  ]) {
+    for (const strict of [true, false]) {
+      const root = releaseFixture();
+      rmSync(join(root, DIRECTORIES[pkg], missingPath));
+      const run = releaseSet(root, { strict });
+      assert.notEqual(run.status, 0);
+      assert.match(run.output, pattern);
+      assert.equal(run.provenance, undefined);
+    }
+  }
+});
+
+test("allows valid extra compiled dist/*.js files in strict and preparation modes", { timeout: 150_000 }, () => {
+  for (const strict of [true, false]) {
+    const root = releaseFixture();
+    writeFileSync(join(root, DIRECTORIES[CORE], "dist/helper.js"), "export const ok = true;\n");
+    const run = releaseSet(root, { strict });
+    assert.equal(run.status, 0, run.output);
+    assert.equal(run.provenance.admission, strict ? "strict-five" : "preparation");
+  }
+});
