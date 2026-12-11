@@ -62,8 +62,8 @@ const GUIDANCE_PROBE = `
   assert.equal(protocolView(operation).historical === true, held);
 `;
 
-test('from the packed archive the three names give held guidance, and from the switched-copy archive (P35\'s one-line diff, DC-CW11) the same names give admitted guidance', (t) => {
-  for (const [guidance, clientDir] of [['held', undefined], ['admitted', copyWithAdmission(t, 'testnet-tp1')]]) {
+test('from the packed archive the three names give admitted guidance, and from a re-held copy the same names give held guidance', (t) => {
+  for (const [guidance, clientDir] of [['admitted', undefined], ['held', copyWithAdmission(t, 'held')]]) {
     const { app, run } = installPackedPair(t, clientDir ? { clientDir } : {});
     writeFileSync(join(app, 'guidance.mjs'), GUIDANCE_PROBE);
     run(process.execPath, ['guidance.mjs', guidance], app);

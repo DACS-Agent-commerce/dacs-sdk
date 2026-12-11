@@ -71,7 +71,7 @@ function requestIdentity(p) {
  * The seller's own checks of an authenticated request's body against the request's payload (the wire leaves them to the
  * seller): the job and identity it names, and the proposal or payment it carries. Returns nothing; throws a SellerTransportError.
  */
-export function validateBody(p, body) {
+export function validateBody(p, body, { retainedCommitmentWork = false } = {}) {
   if (!record(body)) fail('peer_body_invalid', 409);
   if (p.path === PATHS.contextChallenge) {
     if (!keys(body, ['scope']) || !keys(body.scope, SELLER_CONTEXT_SCOPE_KEYS.filter(k => k !== 'buyerBundleHash')) ||
@@ -90,6 +90,11 @@ export function validateBody(p, body) {
   // A body that names its job twice names the signed one both times, whichever field a consumer reads.
   const namedJobs = [identity?.jobId, body.jobId].filter((named) => named !== undefined);
   if (namedJobs.length === 0 || namedJobs.some((named) => named !== p.jobId)) fail('peer_job_mismatch', 409);
+  // The early signature route carries exactly the job, the Agreement and the buyer's signed CREATE. A body that does not is
+  // refused here, before the transport reserves an effect, so every send of it is answered the same way, a repeat included.
+  // A job that retains early commitment work keeps it: the request reaches recovery, which reconciles that work first.
+  if (!retainedCommitmentWork && p.path === PATHS.commitmentSignature &&
+      (!keys(body, ['agreement', 'jobId', 'signedProjection']) || !record(body.agreement))) fail('signature_agreement_invalid', 422);
   if (p.path === PROPOSAL || p.path === STATE) {
     if (!record(identity) || identity.buyer !== p.buyer || identity.seller !== p.seller || identity.agreementHash !== p.agreementHash) fail('peer_agreement_mismatch', 409);
   }
