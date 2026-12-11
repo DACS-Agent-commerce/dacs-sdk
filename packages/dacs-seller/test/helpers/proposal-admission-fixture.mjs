@@ -22,14 +22,15 @@ import {createNativePaymentEvidenceConsumer} from '../../src/dacs/native-payment
 // `vetMode` selects the records and capability the fixture builds: the TP-1 G3
 // orchestrator mode has the seller verify its own record (default: counterparty).
 // `seller` is the seller's `{ claim, signBytes }` (the protocol fixture's by default): it signs the Listing and the agent's records.
+// `notAfter`, when given, is the end of the Listing's window (by default a week after NOW).
 export const ORCHESTRATOR_MODE='tp1-g3-orchestrator';
-export async function proposalAdmissionFixture(t,{assembled=false,maxJobs,expectedSizeBytes=1024,buyerRequirement=null,ledger=null,publicEndpoint=null,vetMode,seller:sellerWallet=seller}={}){
+export async function proposalAdmissionFixture(t,{assembled=false,maxJobs,expectedSizeBytes=1024,buyerRequirement=null,ledger=null,publicEndpoint=null,vetMode,seller:sellerWallet=seller,notAfter}={}){
  const dir=await mkdtemp(join(tmpdir(),'TEST-proposal-admission-'));t.after(()=>rm(dir,{recursive:true,force:true}));let time=NOW;const signed=[];const contexts=new Map();
  let store=null,generations=0;const storeDirectory=await mkdtemp(join(tmpdir(),'TEST-proposal-admission-ledger-'));t.after(()=>rm(storeDirectory,{recursive:true,force:true}));
  const openStore=()=>store=createSellerTransportStore({path:join(storeDirectory,'transport.sqlite'),now:()=>time,generation:'TEST-generation-'+ ++generations});
  if(ledger===null){openStore();t.after(()=>store.close());}
  const unreachable=()=>{throw new Error('TEST external effect');};
- const {signature,...listingDraft}=fixtureListing(sellerWallet,{now:NOW});
+ const {signature,...listingDraft}=fixtureListing(sellerWallet,{now:NOW,notAfter});
  if(publicEndpoint!==null)listingDraft.seller.publicEndpoint=publicEndpoint;
  if(buyerRequirement!==null)listingDraft.buyerRequirement=structuredClone(buyerRequirement);
  if(expectedSizeBytes===null)delete listingDraft.offering.deliverable.expectedSizeBytes;

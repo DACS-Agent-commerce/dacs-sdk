@@ -60,16 +60,21 @@ describe("public TP-1 and wire texts", () => {
   });
 });
 
-// The seller's testnet Listing admission wording: its README section, the three ADMISSION.md rows naming it (by their first
-// cell) and the terminal prompt module. Only the README prose takes the source-file check: the rows cite test files and the
-// module imports its own.
+// The seller approval and testnet Listing admission wording: the two README sections, the ADMISSION.md paragraph that
+// points to the Listing admission, the three ADMISSION.md rows naming it (by their first cell) and the terminal prompt
+// module. Only the prose takes the source-file check: the rows cite test files and the module imports its own.
 const SELLER = "packages/dacs-seller/";
+const README_SECTIONS = ["Seller approval", "Testnet Listing admission"];
+const ADMISSION_PARAGRAPH = "A signed context request proves who asked";
 const ADMISSION_ROWS = ["Fresh authenticated context, seller-issued challenge", "Pre-payment commitment with an open seller record",
   "Listing, or any write in manual mode"];
+const readmeSection = (readme: string, heading: string) => new RegExp(`^### ${heading}\\n[\\s\\S]*?(?=^### )`, "m").exec(readme)?.[0];
 function sellerAdmissionTexts(): Array<{ what: string; text: string; sourceFiles: boolean }> {
-  const section = /^### Testnet Listing admission\n[\s\S]*?(?=^### )/m.exec(read(`${SELLER}README.md`))?.[0];
-  const rows = read(`${SELLER}ADMISSION.md`).split("\n");
-  const texts = [{ what: "the README section", text: section, sourceFiles: true },
+  const readme = read(`${SELLER}README.md`);
+  const admission = read(`${SELLER}ADMISSION.md`);
+  const rows = admission.split("\n");
+  const texts = [...README_SECTIONS.map(heading => ({ what: `the README section "${heading}"`, text: readmeSection(readme, heading), sourceFiles: true })),
+    { what: "the ADMISSION paragraph", text: admission.split("\n\n").find(paragraph => paragraph.startsWith(ADMISSION_PARAGRAPH)), sourceFiles: true },
     ...ADMISSION_ROWS.map(first => ({ what: `the ADMISSION row "${first}"`, text: rows.find(row => row.startsWith(`| ${first}`)), sourceFiles: false })),
     { what: "the terminal prompt", text: read(`${SELLER}src/devnet-demo/${["terminal-approval-prompt", "mjs"].join(".")}`), sourceFiles: false }];
   return texts.map(({ what, text, sourceFiles }) => {
@@ -81,9 +86,18 @@ function sellerAdmissionTexts(): Array<{ what: string; text: string; sourceFiles
 it("public seller text scan catches a planted private term", () => {
   const texts = sellerAdmissionTexts();
   for (const { what, text, sourceFiles } of texts) expect(publicTextFindings(text, { sourceFiles }), what).toEqual([]);
-  const [readme] = texts;
-  if (readme === undefined) throw new Error("the README section is missing");
-  expect(publicTextFindings(`${readme.text} ${["Co", "dex"].join("")}`), "a planted internal name in a copy").toEqual(["an internal name"]);
+  for (const { what, text } of texts.filter(({ sourceFiles }) => sourceFiles)) {
+    expect(publicTextFindings(`${text} ${["Co", "dex"].join("")}`), `a planted internal name in a copy of ${what}`).toEqual(["an internal name"]);
+  }
+});
+
+it("public seller text scan covers the seller approval README section and the ADMISSION paragraph naming the Listing admission", () => {
+  const prose = sellerAdmissionTexts().filter(({ sourceFiles }) => sourceFiles);
+  expect(prose.map(({ what }) => what)).toEqual(['the README section "Seller approval"', 'the README section "Testnet Listing admission"',
+    "the ADMISSION paragraph"]);
+  const [approval, , paragraph] = prose;
+  expect(approval?.text.startsWith("### Seller approval\n")).toBe(true);
+  expect(paragraph?.text).toContain('"Testnet Listing admission"');
 });
 
 it("register local evidence exists at this prefix", () => {

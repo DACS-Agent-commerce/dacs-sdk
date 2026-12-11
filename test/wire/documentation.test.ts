@@ -2,12 +2,14 @@ import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { TESTNET_PROFILE_TP1, TP1_PROFILE_REVISIONS } from "../../src/wire/index.js";
 import { declares, declarationTitles, PROBES, probeProblem, runCheckedPathGate, type EvidenceRow, type Probe } from "./tp1-path-gate.js";
 import * as wording from "./tp1-wording.mjs";
 
-const docs = resolve("docs");
+const root = fileURLToPath(new URL("../../", import.meta.url));
+const docs = resolve(root, "docs");
 const names = readdirSync(docs).filter(name => ["testnet-profile-tp1.md", "about-the-testnet-release.md", "dacs-seller-http-v1.md"].includes(name));
 describe("TP-1 documentation available on this stack prefix", () => {
   it.each(names)("links only to available local evidence in %s", name => {
@@ -21,11 +23,11 @@ describe("TP-1 documentation available on this stack prefix", () => {
   it.each(names)("cites existing local source and tests in %s", name => {
     const text = readFileSync(resolve(docs, name), "utf8");
     for (const [, path] of text.matchAll(/`((?:src|test)\/[A-Za-z0-9_./-]+\.(?:ts|json|mjs))`/g)) {
-      if (path) expect(existsSync(path), `${name}: ${path}`).toBe(true);
+      if (path) expect(existsSync(resolve(root, path)), `${name}: ${path}`).toBe(true);
     }
   });
   it("names the internal profile record until the wire package export exists", () => {
-    const pkg: { exports: Record<string, unknown> } = JSON.parse(readFileSync("package.json", "utf8"));
+    const pkg: { exports: Record<string, unknown> } = JSON.parse(readFileSync(resolve(root, "package.json"), "utf8"));
     if (!pkg.exports["./wire"]) {
       for (const name of names) expect(readFileSync(resolve(docs, name), "utf8")).not.toContain("`@kynesyslabs/dacs/wire`");
     }

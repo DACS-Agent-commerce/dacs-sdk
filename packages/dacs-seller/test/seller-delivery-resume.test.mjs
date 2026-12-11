@@ -78,7 +78,8 @@ test('with a withheld Deliverable, and separately with withheld delivery Settlem
     const pending = await r.payment(jobId);
     assert.deepEqual([pending.status, pending.body.error], [503, 'seller_effect_pending'], `${lane.name}: the withheld answer leaves its attempt open: ${JSON.stringify(pending.body)}`);
     assert.equal((await r.state(jobId)).status, 200, `${lane.name}: a signed state read answers`);
-    await r.world.driver.http.post(DACS_SELLER_DISCOVERY_PATH, { header: 'TEST-unsigned', text: '' });
+    const discovery = await r.world.driver.http.post(DACS_SELLER_DISCOVERY_PATH, { header: 'TEST-unsigned', text: '' });
+    assert.deepEqual([discovery.status, discovery.body.error], [405, 'method_not_allowed'], `${lane.name}: discovery gives its own answer to a POST: ${JSON.stringify(discovery.body)}`);
     assert.equal((await r.payment(otherJob)).status, 200, `${lane.name}: another job's request gives its own answer`);
     r.clock.advance(PAST_LEASE_MS);
     const header = (await mintProof(r, jobId, address)).header;
