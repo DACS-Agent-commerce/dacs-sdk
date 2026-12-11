@@ -942,6 +942,9 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
           // The proof can expire during the fresh Listing read this check makes; one fresh discovery read then replaces it.
           if (error?.code !== 'discovery_expired') throw error;
           session = await proofSessionFor(operation, { signal, expired: session });
+          // The replacement proof is checked the same way under the same deadline; when it expired during its own Listing
+          // read it is refused here, and there is no second read.
+          if (session.proof.ready) await settleOnAbort(session.assertCurrent(), signal);
         }
       }
       if (!session.proof.ready) throw new OperationError('seller_not_ready', 'the seller is not ready; nothing was signed');
