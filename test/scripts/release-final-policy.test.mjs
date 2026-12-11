@@ -196,6 +196,16 @@ test("one table-driven missing-evidence matrix runs validateManifest exports, ch
   }
 });
 
+test("validateExactExports names every required export as missing when a manifest has no export map", () => {
+  const client = definitionOf("@kynesyslabs/dacs-client");
+  const missing = `export keys differ from the policy: missing [${client.requiredExports.join(", ")}], unlisted []`;
+  for (const exports of [undefined, null, [], "./src/index.mjs", 7]) {
+    assert.throws(() => validateExactExports(client, { exports }), error => error.message === missing, JSON.stringify(exports));
+  }
+  assert.throws(() => validateExactExports(client, {}), { message: missing });
+  assert.throws(() => validateExactExports(client, { exports: { "not-a-subpath": "./src/index.mjs" } }), /exports must be a map of subpaths/);
+});
+
 test("workflow tarball names follow package.json, so a version change edits no workflow", () => {
   const ci = parse(readFileSync(join(repositoryRoot, ".github/workflows/ci.yml"), "utf8"));
   const runs = Object.values(ci.jobs).flatMap(job => (job.steps ?? []).map(step => step.run ?? ""));

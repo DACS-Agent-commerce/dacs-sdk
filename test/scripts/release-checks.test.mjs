@@ -1406,6 +1406,8 @@ test("prepare refuses each single policy defect (unknown key, preparation field,
     ["a packed-content shape", policy => { policy.packages[3].packedContent = { allowed: ["x"] }; }, /packedContent must hold required, forbidden or both/],
     ["a widened import rejection list", policy => { policy.packages[2].node20ImportRejections.push("./node-wallet"); },
       /node20ImportRejections must be \["\.\/wallet\/durable-journal"\]/],
+    ["a non-array required export list", policy => { policy.packages[2].requiredExports = 7; },
+      /@kynesyslabs\/dacs-client: requiredExports must be a non-empty array of at most 64 entries/],
   ];
   for (const [label, edit, pattern] of rows) {
     await writePolicy(root, fixturePolicy(edit));
@@ -1416,6 +1418,15 @@ test("prepare refuses each single policy defect (unknown key, preparation field,
     assert.equal(existsSync(join(root, "scratch")), false, label);
   }
 }));
+
+test("validatePolicy names a non-array required export list and a missing or unexpected import rejection list", () => {
+  const numeric = fixturePolicy(policy => { policy.packages[2].requiredExports = 7; });
+  assert.throws(() => validatePolicy(numeric), /@kynesyslabs\/dacs-client: requiredExports must be a non-empty array of at most 64 entries/);
+  const absent = fixturePolicy(policy => { policy.packages[0].node20ImportRejections = undefined; });
+  assert.doesNotThrow(() => validatePolicy(absent));
+  const dropped = fixturePolicy(policy => { policy.packages[2].node20ImportRejections = undefined; });
+  assert.throws(() => validatePolicy(dropped), /@kynesyslabs\/dacs-client: node20ImportRejections must be \["\.\/wallet\/durable-journal"\]/);
+});
 
 test("prepare, the strict set check, the installed check, the import child and release check each use the policy of the root they are given, not the checkout's", { timeout: 240_000 }, () => fixture(async root => {
   const childCode = join(root, "child-code.txt");
