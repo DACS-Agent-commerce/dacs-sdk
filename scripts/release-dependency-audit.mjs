@@ -484,7 +484,8 @@ function auditReportOf(graph, result) {
 async function auditAndEvaluate(admitted, context) {
   const { graph, lock, expectedGraphIdentity } = admitted;
   const omit = omissionsOf(graph);
-  const omitOptional = graph === "consume:with-native" ? context.recipe.omitOptional : omit.has("optional");
+  const omitOptional = graph.startsWith("sbom:") ? RELEASE_PACKAGE_LABELS[graph.slice("sbom:".length)] === "core"
+    : graph === "consume:with-native" ? context.recipe.omitOptional : omit.has("optional");
   const result = await runAudit(admitted, { ...context, omitOptional });
   const report = auditReportOf(graph, result);
   const releases = context.archives.filter(({ name }) => (graph.startsWith("consume:") ? phaseReleases(graph.slice("consume:".length)).includes(name)

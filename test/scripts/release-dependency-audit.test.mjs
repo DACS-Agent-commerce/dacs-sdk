@@ -587,7 +587,7 @@ test("SBOM and audit commands run in their own consumer directory; a spawn failu
   const run = setUp();
   assert.equal((await audit(run)).passed, true);
   const calls = audits(run);
-  const omitsOptional = [true, false, true, true, false, true, true];
+  const omitsOptional = [true, false, false, false, false, true, true];
   assert.deepEqual(calls.map(({ args }) => args), SEVEN.map((graph, index) => ["audit", "--json", "--package-lock-only", "--audit-level=low",
     `--registry=${PUBLIC_REGISTRY}`, "--omit=dev", ...(omitsOptional[index] ? ["--omit=optional"] : [])]));
   assert.equal(new Set(calls.map(({ cwd }) => cwd)).size, SEVEN.length);
@@ -612,6 +612,16 @@ test("SBOM and audit commands run in their own consumer directory; a spawn failu
   const oversized = setUp({ replies: { default: { stdout: " ".repeat(32 * 1024 * 1024 + 1), exitCode: 0 } } });
   await assert.rejects(audit(oversized), (error) => error.code === "audit_command_failed" && error.cause?.code === "output_oversized");
 });
+
+for (const [label, name] of [["client", CLIENT], ["seller", SELLER]]) {
+  test(`${label} SBOM audit includes optional dependencies`, async () => {
+    const run = setUp();
+    assert.equal((await audit(run)).passed, true);
+    const command = audits(run)[SEVEN.indexOf(`sbom:${name}`)];
+    assert.ok(command, `missing audit for ${name}`);
+    assert.ok(!command.args.includes("--omit=optional"));
+  });
+}
 
 test("an audited lock whose graph identity differs from the manifest's refuses before classification, and a lock whose bytes change during the audit refuses", async () => {
   const retainedFile = (graph, file) => (world) => join(world.retained(graph), file);
@@ -805,7 +815,7 @@ test("preparation audits the available SBOM consumers, warns on an npm failure o
   const clean = setUp({ assessed: false });
   const passed = prepare(clean);
   assert.equal(passed.status, 0, passed.stderr);
-  assert.deepEqual(audits(clean).map(({ args }) => args.at(-1) === "--omit=optional"), [true, false, true, true, false]);
+  assert.deepEqual(audits(clean).map(({ args }) => args.at(-1) === "--omit=optional"), [true, false, false, false, false]);
   assert.doesNotMatch(passed.stdout, /passed/);
   const failing = setUp({ replies: { default: { stdout: "", exitCode: 2 } }, assessed: false });
   const warned = prepare(failing);
