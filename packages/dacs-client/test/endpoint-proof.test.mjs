@@ -600,6 +600,8 @@ test('after a restart a committed purchase takes its endpoint and pin from the r
   assert.equal(s.p.discovery.reads.at(-1).origin, listing.seller.publicEndpoint, 'discovery is read at the retained Listing endpoint');
   assert.deepEqual(prepared, [{ path: PATHS.payments, request: requestOf(s, PATHS.payments), expired: false }], 'one proof acquisition for the previewed request');
   assert.ok(receiptChecks(node, from) >= 2, 'the receipt reader authenticated the offered commitment on the node');
+  const readSites = node.trace.slice(from).filter((name) => name !== 'binding');
+  assert.ok(['storage', 'getTxByHash', 'getBlockByNumber'].every((site) => readSites.includes(site)), 'the receipt reader completed its source reads on the production node owner');
   const after = committedCounts(s);
   assert.deepEqual({ reads: after.reads - before.reads, listingReads: after.listingReads, keyCalls: after.keyCalls - before.keyCalls, posts: after.posts - before.posts },
     { reads: 1, listingReads: 0, keyCalls: 1, posts: 1 });

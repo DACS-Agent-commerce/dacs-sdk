@@ -132,11 +132,15 @@ export function sharedPurchaseNode({ clock = { now: () => NOW }, sellerAuthority
   };
   Object.defineProperty(node, 'reply', { enumerable: true, get: () => async (row) => (await testReply?.(row)) ?? laneRefusal(row), set: (value) => { testReply = value; } });
 
-  // The recorded testnet block, holding every applied transaction and stamped with the node's own clock.
+  // The recorded testnet block, holding every applied transaction. A block's timestamp is fixed the first time it is read: a
+  // block already created does not move when the world's clock advances, so a receipt taken at its creation still matches.
+  const blockStamps = new Map();
   const blockAt = (number) => {
     const answer = JSON.parse(recordedReads.reads.find((read) => read.message === 'getBlockByNumber').rawAnswer);
+    const timestamp = blockStamps.get(number) ?? Math.floor(clock.now() / 1000);
+    blockStamps.set(number, timestamp);
     Object.assign(answer.response, { number, hash: 'b'.repeat(64) });
-    Object.assign(answer.response.content, { timestamp: Math.floor(clock.now() / 1000), previousHash: TP1_APPROVED_IDENTITY_RECORD.chainIdentity, ordered_transactions: [...node.applied.keys()] });
+    Object.assign(answer.response.content, { timestamp, previousHash: TP1_APPROVED_IDENTITY_RECORD.chainIdentity, ordered_transactions: [...node.applied.keys()] });
     return answer;
   };
   // The answers the replay node does not give: blocks on the node's clock, each signer's own nonce, a balance and the

@@ -5,17 +5,20 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { sha256Hex } from '@kynesyslabs/dacs';
+import { canonicalize, finalityCommitmentAddress, sha256Hex } from '@kynesyslabs/dacs';
 import * as wire from '@kynesyslabs/dacs/wire';
 import { committedRequests, PAYMENT_RECHECK, recordPreparations, requestMembers, sellerFlow } from './helpers/stored-request-flows.mjs';
 import { PATHS, bodyFor, nonce, storedWorld } from './helpers/stored-request-fixture.mjs';
 import { request, startWorld, world, JOB, T0 } from './helpers/wire-client-fixture.mjs';
+import { commitmentFixtureNode, signedCreate } from './helpers/commitment-fixture-node.mjs';
 import { answerDiscovery } from './helpers/discovery-connector-loader.mjs';
 import { keylessWorld, sessionDelegationRev } from './helpers/keyless-boundary-world.mjs';
 import { createSourceDemoSellerTransport } from '../src/dacs/source-demo-seller-transport.mjs';
 
 const { obtainEndpointProof } = await import('../src/dacs/endpoint-proof.mjs');
 const { createListingEligibilityReader } = await import('../src/dacs/listing-eligibility-reader.mjs');
+const { createBuyerChainReadback } = await import('../src/dacs/buyer-chain-readback.mjs');
+const { createCommitmentReceiptReader } = await import('../src/dacs/commitment-receipt-reader.mjs');
 const root = await import('../src/index.mjs');
 
 const DISCOVERY_LIFETIME_MS = 600_000;
@@ -377,21 +380,42 @@ const effectsAfter = (timeline, from) => timeline.slice(from).filter((step) => s
 
 // The keyless world's committed payment request through the real wire authentication, as the seller client sends it: a released
 // hold, a proof session acquired from the seller's signed discovery document for the request, one guarded signature and the
-// transmit guards. The world has no fixture node, so its receipt reader is a stand-in that counts its calls and answers valid.
-// With `expireFirstPass`, the discovery answers are short-lived and the first signing pass's final authority read moves the clock
-// past them. `seen` records each hold ('hold') and transient signer ('signer') with its operation.
-function keylessCommitted(t, k, { expireFirstPass = false } = {}) {
+// transmit guards. The purchase's receipt reader is the factory-built production reader over a fixture node that serves the
+// purchase's own commitment; its calls and the node reads of each are recorded. With `expireFirstPass`, the discovery answers
+// are short-lived and the first signing pass's final authority read moves the clock past them. `missingProjection` builds the
+// reader without the retained CREATE, which the production reader refuses before any source read. `seen` records each hold
+// ('hold') and transient signer ('signer') with its operation, and the complete source trace of each receipt call.
+async function keylessCommitted(t, k, { expireFirstPass = false, missingProjection = false } = {}) {
   const { w } = k, path = PATHS.payments, body = { transportIdentity: { jobId: JOB } }, text = JSON.stringify(body);
   const discovery = answerDiscovery(t, { binding: w.sellerBinding, local: w.local, signer: w.seller, listingPin: w.pin, publicEndpoint: w.publicEndpoint,
     now: () => w.state.time - (expireFirstPass ? HELD_READ_AGE : 0) });
-  const seen = { kinds: [], operations: [], receiptReads: 0, discoveryReads: () => discovery.reads.length };
+  const seen = { kinds: [], operations: [], receiptReads: 0, trails: [], discoveryReads: () => discovery.reads.length };
   const { holdFence, signerFor } = k.boundary;
   k.boundary.holdFence = (operation) => { seen.kinds.push('hold'); seen.operations.push(operation); return holdFence(operation); };
   k.boundary.signerFor = (operation, inner, options) => { seen.kinds.push('signer'); seen.operations.push(operation); return signerFor(operation, inner, options); };
   t.after(() => { k.boundary.holdFence = holdFence; k.boundary.signerFor = signerFor; });
-  const readCommitmentReceipt = Object.assign(async () => { seen.receiptReads++; return 'valid'; }, { chainIdentity: wire.TP1_APPROVED_IDENTITY_RECORD.chainIdentity });
+  // The purchase's own commitment, served with its source pins by a fixture node, and the production reader built over it.
+  const agreement = JSON.parse(Buffer.from(k.evidence.agreement).toString('utf8'));
+  const listing = JSON.parse(Buffer.from(k.evidence.signedListing).toString('utf8'));
+  const record = JSON.parse(Buffer.from(k.evidence.commitment).toString('utf8')).record;
+  const pins = { network: 'testnet', chainIdentity: w.binding.profile.chainIdentity, pinVersion: w.binding.profile.pinVersion,
+    endpoint: w.local.endpoint, transportAuthority: w.local.transportAuthority };
+  const projection = signedCreate(record, { writer: { owner: w.seller.address, sign: w.seller.sign }, logicalAddress: finalityCommitmentAddress(JOB), pins });
+  const node = await commitmentFixtureNode({ record, projection, pins });
+  const offered = await node.offer();
+  const now = () => w.state.time;
+  const reader = createCommitmentReceiptReader({ chainReadback: createBuyerChainReadback({ sourceCapability: node.sourceCapability, now }), sourceCapability: node.sourceCapability, now,
+    purchase: { agreement, listing, seller: record.signature.signer, jobId: JOB, signedProjection: missingProjection ? undefined : node.projection } });
+  k.evidence = { commitment: Buffer.from(canonicalize(offered)), agreement: k.evidence.agreement, signedListing: k.evidence.signedListing };
+  const readCommitmentReceipt = Object.assign(async (anchored, chain) => {
+    const from = node.trace.length;
+    seen.receiptReads++;
+    const verdict = await reader(anchored, chain);
+    seen.trails.push(node.trace.slice(from).filter((name) => name !== 'binding'));
+    return verdict;
+  }, { chainIdentity: pins.chainIdentity });
   const acquire = (request) => obtainEndpointProof({ listing: { seller: w.seller.claim, publicEndpoint: w.publicEndpoint, listingPin: w.pin }, binding: w.binding, local: w.local,
-    now: () => w.state.time, readListingEligibility: async () => { throw new Error('TEST a committed request asks for no Listing decision'); }, readCommitmentReceipt, request, ...k.evidence });
+    now, readListingEligibility: async () => { throw new Error('TEST a committed request asks for no Listing decision'); }, readCommitmentReceipt, request, ...k.evidence });
   const proofForRoute = async (_path, { request, expired } = {}) => { const session = expired ? await expired.refresh() : await acquire(request); return { endpointProof: session.proof, session }; };
   const auth = k.wire({ evidence: true, proofForRoute, committedRoute: () => true });
   let armed = expireFirstPass;
@@ -401,7 +425,7 @@ function keylessCommitted(t, k, { expireFirstPass = false } = {}) {
     const route = await auth.prepareRoute(path, { request });
     await k.transmit(await auth.request(path, body, text, { route, committed: { operation, request } }));
   });
-  return { send, seen };
+  return { send, seen, node, reader };
 }
 
 test('a continuation whose proof expires while its receipt read is held makes zero key-signer calls, refetches once, and leaves the complete stored request record (including attempts) and dispatch history unchanged on guard refusal', async (t) => {
@@ -423,10 +447,12 @@ test('a continuation whose proof expires while its receipt read is held makes ze
   assert.deepEqual(atRefetch.counts, { reads: 2, keyCalls: 0, posts: 0 }, 'the refused pass made no key call and no POST');
   assert.deepEqual(countsSince(s, before.counts), { reads: 2, keyCalls: 1, posts: 1 }, 'one refetch, then one signature and one POST');
   assert.equal(s.record(PATHS.payments).attempts, 2, 'only the signed pass wrote the next attempt');
-  // The call selects its route once for its own request; the refetch re-reads discovery for that same request (two reads above), and the
-  // one request that is sent names the same four members.
+  // The call selects its route once for its own request; the expiry refetch re-reads discovery for that same request (two reads above)
+  // through `expired.refresh()`. Both selections are recorded, with their path, branch and all four request members, and the one
+  // request that is sent names the same four members.
   const members = { path: PATHS.payments, jobId: JOB, agreementHash: s.made.agreementHash, buyer: s.w.buyer.claim };
-  assert.deepEqual(prepared.map(({ path, expired, request }) => ({ path, expired, request: requestMembers(request) })), [{ path: PATHS.payments, expired: false, request: members }]);
+  assert.deepEqual(prepared.map(({ path, expired, request }) => ({ path, expired, request: requestMembers(request) })),
+    [{ path: PATHS.payments, expired: false, request: members }, { path: PATHS.payments, expired: true, request: members }]);
   assert.deepEqual(requestMembers(nonce(s.fetches.at(-1))), members);
 
   await t.test('a second proof expiry refuses with no further refetch, key call or POST', async (t) => {
@@ -504,14 +530,24 @@ test('a plain committed request succeeds through the real EB transient signer af
 
   await t.test('an approved keyless committed request carries the same operation and approval members at both holds and the signer', async (t) => {
     const k = await keylessWorld(t);
-    const { send, seen } = keylessCommitted(t, k, { expireFirstPass: true });
+    const { send, seen } = await keylessCommitted(t, k, { expireFirstPass: true });
     await send();
     const approvalRef = { purchaseId: k.purchaseId, rev: sessionDelegationRev(k.delegation) };
     assert.deepEqual(seen.kinds, ['hold', 'signer', 'hold', 'signer'], 'the expiry refetch took a second hold');
     assert.ok(seen.receiptReads >= 2, 'the receipt reader authenticated the commitment');
+    const full = ['storage', 'getTxByHash', 'getNetworkInfo', 'getBlockByNumber'];
+    assert.ok(seen.trails.length >= 2 && seen.trails.every((trail) => trail.join() === full.join()), `every receipt call completed the production node reads: ${JSON.stringify(seen.trails)}`);
     assert.equal(new Set(seen.operations.map((operation) => operation.operationId)).size, 1);
     for (const operation of seen.operations) assert.deepEqual({ approvalRef: operation.approvalRef, needsApproval: operation.needsApproval }, { approvalRef, needsApproval: true });
     assert.deepEqual({ keyCalls: k.signatures, sent: k.bytes }, { keyCalls: 1, sent: 1 });
+  });
+
+  await t.test('a keyless committed request with a missing retained CREATE is refused by the factory-built receipt reader before any signature', async (t) => {
+    const k = await keylessWorld(t);
+    const { send, seen } = await keylessCommitted(t, k, { missingProjection: true });
+    await assert.rejects(send(), refusal('commitment_unverified'));
+    assert.deepEqual({ kinds: seen.kinds, receiptReads: seen.receiptReads, trails: seen.trails, keyCalls: k.signatures, sent: k.bytes },
+      { kinds: ['hold'], receiptReads: 1, trails: [[]], keyCalls: 0, sent: 0 }, 'the production reader refused before any node read or signature');
   });
 });
 
@@ -538,7 +574,7 @@ test('a refused committed request through production proofForRoute and a lease-l
     // Never approved, so no approval is open for the reference; or approved and then withdrawn.
     for (const [label, options, change] of [['approval_missing', { approvedAt: null }, () => {}], ['approval_withdrawn', {}, (k) => { k.patch = { withdrawn: true }; }]]) {
       const k = await keylessWorld(t, options);
-      const { send, seen } = keylessCommitted(t, k);
+      const { send, seen } = await keylessCommitted(t, k);
       change(k);
       await assert.rejects(send(), refusal(label), label);
       assert.deepEqual({ kinds: seen.kinds, receiptReads: seen.receiptReads, discoveryReads: seen.discoveryReads(), keyCalls: k.signatures, sent: k.bytes },

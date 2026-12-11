@@ -756,12 +756,14 @@ const READ_PATHS = new Set([DACS_SELLER_HTTP_PATHS.state, DACS_SELLER_HTTP_PATHS
 /**
  * Sends the committed purchase's two read routes on the seller client its own committed payment request uses, right before that
  * request is sent: `agreements/state` with the purchase's full transport identity, then `bundles/buyer-copy`. `onPrepared` is the
- * drive's option that names the purchase, and `beforeReads()` is awaited first. `settled` resolves `{ at, state, buyerCopy, requests,
- * discoveryReads }` once both reads settled: `at` is the world clock when they were sent, each read is `{ answer }` or `{ error }`,
- * and `requests` (the world's recorded requests on the two read routes) and `discoveryReads` (the discovery GETs) are those sent while
- * the two reads ran. Only the first payment request sends them; the world's close clears the tap.
+ * drive's option that names the purchase, and `beforeReads()` is awaited first. `beforePayment()`, when given, is awaited after
+ * both reads settled and before the payment request is sent, so a test may move the clock back to its purchase time for delivery.
+ * `settled` resolves `{ at, state, buyerCopy, requests, discoveryReads }` once both reads settled: `at` is the world clock when
+ * they were sent, each read is `{ answer }` or `{ error }`, and `requests` (the world's recorded requests on the two read routes)
+ * and `discoveryReads` (the discovery GETs) are those sent while the two reads ran. Only the first payment request sends them;
+ * the world's close clears the tap.
  */
-export function committedKitReads(world, { beforeReads }) {
+export function committedKitReads(world, { beforeReads, beforePayment }) {
   const own = privateOf(world), settle = (pending) => pending.then((answer) => ({ answer }), (error) => ({ error }));
   let operationId, fired = false, resolve;
   const settled = new Promise((done) => { resolve = done; });
@@ -775,6 +777,7 @@ export function committedKitReads(world, { beforeReads }) {
         const readsBefore = own.discovery.reads.length, requestsBefore = own.sellerRequests.length;
         const state = await settle(client.agreementState({ jobId, buyer: own.fixture.buyerClaim, seller: row.terms.seller.claim, agreementHash: row.state.protocol.agreement.hash }));
         const buyerCopy = await settle(client.confirmBuyerCopy(jobId));
+        await beforePayment?.();
         delete globalThis[SELLER_CLIENT_TAP];
         resolve({ at, state, buyerCopy, requests: own.sellerRequests.slice(requestsBefore).filter((entry) => READ_PATHS.has(entry.path)), discoveryReads: own.discovery.reads.length - readsBefore });
       }
