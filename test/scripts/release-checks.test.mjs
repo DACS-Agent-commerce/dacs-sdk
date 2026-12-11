@@ -9,7 +9,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import {
   packages, plannedVersion, validateManifest, validateFiles, publicEntries,
   validateLock, checkInstalled, prepare, consume, dryRun, release, checkGenerator, validateArtifactSet,
-  expectedNode20Rejection, consumeImports as runImportCheck,
+  expectedNode20Rejection, consumeImports as runImportCheck, externalPeers,
 } from "../../scripts/release-checks.mjs";
 import { IMPORT_CHECK_PACKAGE, writeImportCheckFixture } from "./helpers/import-check-fixture.mjs";
 
@@ -26,6 +26,16 @@ const members = (p) => ["package.json", ...Object.values(p.exports).flatMap(v =>
   typeof v === "string" ? [v.slice(2)] : Object.values(v).map(s => s.slice(2)))];
 
 // These assertions exercise the gate with independently damaged package inputs.
+test("the external peers of the release manifests are named, and internal release packages are not", () => {
+  const client = packages.find(p => p.name === "@kynesyslabs/dacs-client");
+  const peers = externalPeers([
+    { name: core.name, peerDependencies: { "@kynesyslabs/dacs-node": "0.1.0-alpha.1", viem: "^2.55.19" } },
+    { name: client.name, peerDependencies: { "@kynesyslabs/dacs": "0.1.0-alpha.1", "@x402/core": "^2.15.0" } },
+  ]);
+  assert.deepEqual([...peers], [["viem", "^2.55.19"], ["@x402/core", "^2.15.0"]]);
+  assert.deepEqual([...externalPeers([{ name: core.name, dependencies: { viem: "^2.55.19" } }])], []);
+});
+
 test("the release inventory names all five packages and the next planned version", () => {
   assert.deepEqual(packages.map(p => p.name), [
     "@kynesyslabs/dacs", "@kynesyslabs/dacs-node", "@kynesyslabs/dacs-client",
