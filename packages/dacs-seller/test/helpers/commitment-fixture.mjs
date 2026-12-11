@@ -24,8 +24,9 @@ export const withoutPaymentEvidence=(config)=>Object.fromEntries(Object.entries(
 // `seller` is the seller's `{ claim, signBytes }` (the protocol fixture's by default), passed on to the proposal admission fixture;
 // `publisher`, when given, is the agent's native anchor in place of the local one, and must write as that seller. With
 // `deferPaymentEvidence` the config has no payment-evidence pair and no journal is opened: a host's factory opens one with paymentEvidenceFor.
-export async function commitmentFixture(t,{early=false,publisher=null,publicEndpoint=null,vetMode,seller:sellerWallet=seller,deferPaymentEvidence=false}={}){
- const f=await proposalAdmissionFixture(t,{assembled:true,publicEndpoint,vetMode,seller:sellerWallet}),local=localAnchor({now:()=>NOW}),controls={agreement:null,read:null};
+// `notAfter` is passed on as the end of the Listing's window.
+export async function commitmentFixture(t,{early=false,publisher=null,publicEndpoint=null,vetMode,seller:sellerWallet=seller,deferPaymentEvidence=false,notAfter}={}){
+ const f=await proposalAdmissionFixture(t,{assembled:true,publicEndpoint,vetMode,seller:sellerWallet,notAfter}),local=localAnchor({now:()=>NOW}),controls={agreement:null,read:null};
  if(!deferPaymentEvidence){
   const walletDir=await mkdtemp(join(tmpdir(),'TEST-commitment-wallet-'));
   const journal=paymentJournal(join(walletDir,'journal.sqlite'));t.after(async()=>{journal.close();await rm(walletDir,{recursive:true,force:true});});

@@ -9,10 +9,11 @@ import { syncBuiltinESMExports } from 'node:module';
 const LOOPBACK_HOSTS = ['127.0.0.1', '::1'];
 
 // The destination of a `net.Socket.prototype.connect` call, from any of its argument forms: `(options, cb)`, `(port, host, cb)`
-// or the normalized `[options, cb]` array that net.connect and tls.connect pass.
+// or the normalized `[options, cb]` array that net.connect and tls.connect pass. An options object with no `path` (the http and
+// https agents pass `path: null`) is a TCP connection; any other `path` is a socket path, which has no host.
 function connectTarget(args) {
   const first = Array.isArray(args[0]) ? args[0][0] : args[0];
-  if (first !== null && typeof first === 'object') return { host: first.path === undefined ? first.host ?? 'localhost' : null, port: Number(first.port), path: first.path };
+  if (first !== null && typeof first === 'object') return { host: first.path == null ? first.host ?? 'localhost' : null, port: Number(first.port), path: first.path };
   return { host: typeof args[1] === 'string' ? args[1] : 'localhost', port: Number(first) };
 }
 
