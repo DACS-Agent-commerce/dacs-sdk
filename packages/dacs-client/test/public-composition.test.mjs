@@ -4,7 +4,11 @@
 // already admitted, and this file runs there unchanged (packed-consumer.test.mjs).
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { registerHooks } from 'node:module';
+import { resolve as discoveryConnector } from './helpers/discovery-connector-loader.mjs';
 
+// Before any client source loads: the seller's discovery reads reach the world's stand-in seller.
+registerHooks({ resolve: discoveryConnector });
 const packed = process.env.DACS_PACKED_COMPOSITION === '1';
 let setAdmission = () => {};
 if (!packed) {
@@ -12,7 +16,7 @@ if (!packed) {
   installPurchaseAdmissionHook();
   ({ setPurchaseAdmission: setAdmission } = await loadAdmissionDouble());
 }
-const { compositionWorld, assertComplete, SellerTlsUnusableError, ACCOUNT_ID, SELLER_ENDPOINT } = await import('./helpers/public-composition-world.mjs');
+const { compositionWorld, assertComplete, ACCOUNT_ID } = await import('./helpers/public-composition-world.mjs');
 
 const admitted = (t) => { setAdmission('testnet-tp1'); t.after(() => setAdmission('held')); };
 const settle = () => new Promise((resolve) => setImmediate(resolve));
@@ -36,17 +40,29 @@ test('the public protocol factory composed into the public purchase service prep
   assertComplete(world.ops.get(ACCOUNT_ID, operation.id).terms.protocol, 'saved terms.protocol');
 });
 
-test('a rejected seller admission during prepare creates no purchase row, no coordinates and no event', async (t) => {
+test('a Listing whose seller endpoint is not a public origin refuses prepare and creates no purchase row, no coordinates and no event', async (t) => {
   admitted(t);
-  let lookups = 0;
-  const world = await compositionWorld(t, { sellerEndpoint: () => {
-    if (++lookups > 1) throw new SellerTlsUnusableError('TEST-seller-tls-unusable');
-    return SELLER_ENDPOINT;
-  } });
+  const world = await compositionWorld(t, { publicEndpoint: 'https://seller.example.test/agent' });
   const before = world.tableCounts();
-  await assert.rejects(world.prepare(), { code: new SellerTlsUnusableError('x').code });
-  assert.equal(lookups, 2, 'the service rechecks admission after its own funds read');
+  await assert.rejects(world.prepare(), { code: 'seller_agent_unavailable' });
+  assert.equal(world.counters.sellerLookups, 0, 'prepare reads no discovery');
   assert.deepEqual(world.tableCounts(), before);
+});
+
+test('a new purchase\'s Start reads the seller\'s discovery once, before any wallet message, and a seller that is not ready refuses it with no message', async (t) => {
+  admitted(t);
+  const ready = await compositionWorld(t);
+  const { operation } = await ready.prepare();
+  assert.equal(ready.counters.sellerLookups, 0, 'prepare reads no discovery');
+  const { delegation } = await ready.service.agreementIdentity({ operationId: operation.id, token: ready.ops.handoffTokenFor(operation.id), address: ready.wallet.address });
+  assert.ok(delegation.message, 'a ready seller yields the delegation message');
+  assert.equal(ready.counters.sellerLookups, 1);
+  const notReady = await compositionWorld(t, { ready: () => false });
+  const { operation: held } = await notReady.prepare();
+  await assert.rejects(notReady.service.agreementIdentity({ operationId: held.id, token: notReady.ops.handoffTokenFor(held.id), address: notReady.wallet.address }),
+    (error) => [error, error?.cause].some((value) => value?.code === 'seller_not_ready'));
+  assert.equal(notReady.counters.sellerLookups, 1);
+  assert.equal(notReady.ops.get(ACCOUNT_ID, held.id).state.protocol.delegationMessage, undefined, 'no wallet message was saved');
 });
 
 test('agreementPlan with no running flight (runningPlan resolves null) starts exactly one plan', async (t) => {
