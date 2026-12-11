@@ -819,26 +819,30 @@ test("preparation audits the available SBOM consumers, warns on an npm failure o
   const refused = prepare(broken);
   assert.equal(refused.status, 1);
   assert.match(refused.stderr, /^dependency audit refused: audit_evidence_unreadable/m);
-  const partial = setUp({ assessed: false });
-  rewriteJson(join(partial.world.releaseSet, "release-provenance.json"), (value) => { delete value.packages[CLIENT].sbom; });
-  const refusedPartial = prepare(partial);
-  assert.equal(refusedPartial.status, 1, "a record holding only some SBOM fields refuses");
-  assert.match(refusedPartial.stderr, /^dependency audit refused: audit_evidence_mismatch/m);
-  assert.equal(audits(partial).length, 0, "a partial SBOM record refused before any audit ran");
-  const noSbom = setUp({ assessed: false });
-  rewriteJson(join(noSbom.world.releaseSet, "release-provenance.json"), (value) => {
-    for (const field of ["sbom", "sbomSha256", "sbomSubjectSha512", "sbomGraph"]) delete value.packages[CLIENT][field];
-  });
-  const warnedNoSbom = prepare(noSbom);
-  assert.equal(warnedNoSbom.status, 0, warnedNoSbom.stderr);
-  assert.match(warnedNoSbom.stderr, new RegExp(`^warning: ${CLIENT}: the preparation set holds no SBOM, so its SBOM consumer was not audited$`, "m"));
-  assert.equal(audits(noSbom).length, 4);
-  const noRecord = setUp({ assessed: false });
-  rewriteJson(join(noRecord.world.releaseSet, "release-provenance.json"), (value) => { delete value.packages[CLIENT]; });
-  const warnedNoRecord = prepare(noRecord);
-  assert.equal(warnedNoRecord.status, 0, warnedNoRecord.stderr);
-  assert.match(warnedNoRecord.stderr, new RegExp(`^warning: ${CLIENT}: the preparation set holds no archive, so its SBOM consumer was not audited$`, "m"));
-  assert.equal(audits(noRecord).length, 4);
+  // Every package can be the one the set left without records: each is refused when its record is partial and named
+  // in a warning when its records are wholly absent or its archive was not packed.
+  for (const name of NAMES) {
+    const partial = setUp({ assessed: false });
+    rewriteJson(join(partial.world.releaseSet, "release-provenance.json"), (value) => { delete value.packages[name].sbom; });
+    const refusedPartial = prepare(partial);
+    assert.equal(refusedPartial.status, 1, `a ${name} record holding only some SBOM fields refuses`);
+    assert.match(refusedPartial.stderr, /^dependency audit refused: audit_evidence_mismatch/m);
+    assert.equal(audits(partial).length, 0, `a partial ${name} SBOM record refused before any audit ran`);
+    const noSbom = setUp({ assessed: false });
+    rewriteJson(join(noSbom.world.releaseSet, "release-provenance.json"), (value) => {
+      for (const field of ["sbom", "sbomSha256", "sbomSubjectSha512", "sbomGraph"]) delete value.packages[name][field];
+    });
+    const warnedNoSbom = prepare(noSbom);
+    assert.equal(warnedNoSbom.status, 0, warnedNoSbom.stderr);
+    assert.match(warnedNoSbom.stderr, new RegExp(`^warning: ${name}: the preparation set holds no SBOM, so its SBOM consumer was not audited$`, "m"));
+    assert.equal(audits(noSbom).length, 4, `${name} with no SBOM records`);
+    const noRecord = setUp({ assessed: false });
+    rewriteJson(join(noRecord.world.releaseSet, "release-provenance.json"), (value) => { delete value.packages[name]; });
+    const warnedNoRecord = prepare(noRecord);
+    assert.equal(warnedNoRecord.status, 0, warnedNoRecord.stderr);
+    assert.match(warnedNoRecord.stderr, new RegExp(`^warning: ${name}: the preparation set holds no archive, so its SBOM consumer was not audited$`, "m"));
+    assert.equal(audits(noRecord).length, 4, `${name} with no archive record`);
+  }
   const endpoint = prepare(setUp({ replies: { default: { stdout: JSON.stringify({ message: "audit endpoint returned an error", statusCode: 503 }), exitCode: 1 } }, assessed: false }));
   assert.equal(endpoint.status, 0, endpoint.stderr);
   assert.match(endpoint.stderr, /^warning: sbom:@kynesyslabs\/dacs: .*503/m);
