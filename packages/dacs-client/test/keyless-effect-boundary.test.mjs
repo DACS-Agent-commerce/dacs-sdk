@@ -3,8 +3,6 @@
 // and the seller-wire rules that apply only on a keyless boundary.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { canonicalize } from '@kynesyslabs/dacs';
-import * as wire from '@kynesyslabs/dacs/wire';
 import { keylessWorld, signedDelegation, sessionDelegationRev, createKeylessEffectBoundary, DEADLINE, PATHS, BODY } from './helpers/keyless-boundary-world.mjs';
 import { world, setPurchaseAdmission, code, JOB, T0, PUBLIC_ENDPOINT } from './helpers/wire-client-fixture.mjs';
 import { flush, settleUntil } from './helpers/effect-boundary-fixture.mjs';
