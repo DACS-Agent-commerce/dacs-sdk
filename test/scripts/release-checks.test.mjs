@@ -433,6 +433,9 @@ test("the import child applies the rejection list: a listed subpath that throws 
 test("a malformed rejection list, or a listed subpath the package does not export, fails the import check before any child runs", () => fixture(async root => {
   const malformed = [
     ["not-an-array", "./wallet/durable-journal", /node20ImportRejections must be an array/],
+    ["null", null, /node20ImportRejections must be an array/],
+    ["false", false, /node20ImportRejections must be an array/],
+    ["empty-object", {}, /node20ImportRejections must be an array/],
     ["not-a-string", [7], /node20ImportRejections item 7 is not a \.\/ subpath/],
     ["no-dot-slash", ["wallet/durable-journal"], /node20ImportRejections item "wallet\/durable-journal" is not a \.\/ subpath/],
     ["not-exported", ["./wallet/missing"], /node20ImportRejections item "\.\/wallet\/missing" is not a public export/],

@@ -437,11 +437,11 @@ export function expectedNode20Rejection(rejections, subpath, error, node) {
   } catch { return false; }
 }
 
-// Each artifact's Node 20 rejection list (absent means none), checked for every artifact before any import child runs: an
-// array of "./" subpaths, each one of that artifact's public entries.
+// Each artifact's Node 20 rejection list, checked for every artifact before any import child runs: an array of "./"
+// subpaths, each one of that artifact's public entries. Only an absent key means none; a present non-array is refused.
 function node20Rejections(artifacts) {
   return artifacts.map(({ definition, manifest, files }) => {
-    const list = definition?.node20ImportRejections ?? [];
+    const list = definition?.node20ImportRejections === undefined ? [] : definition.node20ImportRejections;
     if (!Array.isArray(list)) fail(`${manifest.name}: node20ImportRejections must be an array of ./ subpaths`);
     const subpaths = publicEntries(manifest, files).map(entry => entry.subpath);
     for (const item of list) {
