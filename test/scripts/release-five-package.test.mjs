@@ -338,33 +338,40 @@ test("client and kit SBOM consumers resolve internal packages from the set's own
   }
 });
 
-test("an SBOM consumer names the external peers of the release packages it includes", { timeout: 150_000 }, () => {
+test("an SBOM consumer names the external peers of the release packages it includes", { timeout: 150_000 }, async () => {
   const peer = "semver";
-  const run = releaseSet(releaseFixture({ changes: { [CORE]: {
-    peerDependencies: { [peer]: "7.7.4" }, peerDependenciesMeta: { [peer]: { optional: true } },
-  } } }), { strict: true });
-  assert.equal(run.status, 0, run.output);
-  for (const label of ["client", "seller"]) {
-    const sbom = JSON.parse(readFileSync(join(run.outputDirectory, `${label}.cdx.json`), "utf8"));
-    assert.ok(sbom.components.some((component) => component.name === peer), `${label} SBOM lists the core package's external peer`);
+  const version = "7.7.4";
+  const registry = await nativeRegistry(version, peer);
+  try {
+    const root = releaseFixture({ changes: { [CORE]: {
+      peerDependencies: { [peer]: version }, peerDependenciesMeta: { [peer]: { optional: true } },
+    } } });
+    const run = await releaseSetAgainstRegistry(root, registry.url);
+    assert.equal(run.status, 0, run.output);
+    for (const label of ["client", "seller"]) {
+      const sbom = JSON.parse(readFileSync(join(run.outputDirectory, `${label}.cdx.json`), "utf8"));
+      assert.ok(sbom.components.some((component) => component.name === peer), `${label} SBOM lists the core package's external peer`);
+    }
+    const coreSbom = JSON.parse(readFileSync(join(run.outputDirectory, "core.cdx.json"), "utf8"));
+    assert.equal(coreSbom.components.some((component) => component.name === peer), false, "the core SBOM keeps only its own install");
+  } finally {
+    await registry.close();
   }
-  const coreSbom = JSON.parse(readFileSync(join(run.outputDirectory, "core.cdx.json"), "utf8"));
-  assert.equal(coreSbom.components.some((component) => component.name === peer), false, "the core SBOM keeps only its own install");
 });
 
-// A registry that knows only `better-sqlite3`, at the one version it is asked for.
-function nativeRegistry(version) {
+// A registry that knows one package at the version it is asked for.
+function nativeRegistry(version, name = "better-sqlite3") {
   const server = createServer((request, response) => {
     const base = `http://127.0.0.1:${server.address().port}`;
-    if (request.url !== "/better-sqlite3") {
+    if (request.url !== `/${name}`) {
       response.writeHead(404).end();
       return;
     }
     response.writeHead(200, { "content-type": "application/json" });
     response.end(JSON.stringify({
-      name: "better-sqlite3",
+      name,
       "dist-tags": { latest: version },
-      versions: { [version]: { name: "better-sqlite3", version, dist: { tarball: `${base}/better-sqlite3/-/better-sqlite3-${version}.tgz` } } },
+      versions: { [version]: { name, version, dist: { tarball: `${base}/${name}/-/${name}-${version}.tgz` } } },
     }));
   });
   return new Promise((resolve) => server.listen(0, "127.0.0.1", () => resolve({
