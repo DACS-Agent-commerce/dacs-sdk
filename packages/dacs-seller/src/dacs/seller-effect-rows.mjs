@@ -7,6 +7,7 @@ import { canonicalize, contentHash, createFixedPriceAgreementSigningPlan } from 
 import { DACS_SELLER_HTTP_LIMITS, DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
 import { resumeRequired } from './explicit-resume.mjs';
 import { DELEGATED_COMMAND_REFUSALS, withSignedCreateTexts } from './seller-delegated-command.mjs';
+import { isPendingPaymentAnswer } from './seller-agent.mjs';
 import { SELLER_DERIVED_REQUEST_HEADER_MAX_LENGTH } from './seller-delegated-commands.mjs';
 import { SellerTransportError } from './seller-transport-auth.mjs';
 
@@ -40,8 +41,9 @@ const runBase = ({ run }) => run();
  * `commitment` and `payment` also have `afterEffect`, which adds the job's signed CREATEs to a 200 answer through
  * `publicSignedCreates`. The answer stays as the Base wrote it when there is no callback, the callback adds nothing, or the
  * decorated answer would make the command answer too large to send. A callback that throws refuses signed_create_unavailable (503).
- * The payment's `afterEffect` asks `agent.retainedPaymentCreate(jobId)` only for the job's own retained payment claim, and then
- * answers the closed 503 `{ error: 'seller_stopped', message, cause: 'explicit_resume_required' }` with the retained resume scope.
+ * The payment's `afterEffect` answers that closed 503 only for an uncertain Base answer, the route's own withheld refusal, or a 200
+ * whose payment is not final, when the job's own retained payment claim keeps a resumable CREATE: with its retained resume scope.
+ * Every other answer is kept as written.
  */
 export function createEffectCommandRows({ agent, publicSignedCreates }) {
   const retainedHash = (jobId) => { const retained = agent.transportAgreementOf(jobId); return retained === null ? null : contentHash(retained); };
@@ -60,10 +62,17 @@ export function createEffectCommandRows({ agent, publicSignedCreates }) {
   };
   const row = (path, rebuild, extra = {}) => Object.freeze({ path, rebuild, handler: runBase, ...extra });
   const { proposals, commitments, payments, bundleRequest, bundleCountersignature } = DACS_SELLER_HTTP_PATHS;
-  // A command for the job's own retained payment claim answers the closed seller_stopped refusal with cause explicit_resume_required
-  // and the retained resume scope; another claim's answer is stored and replayed as the Base route wrote it.
+  // True for the answers the Base route gives when the journal's withheld CREATE stopped the payment: its own signed 503 seller_stopped
+  // with cause explicit_resume_required, the uncertain answer another assembly classifies it as, or a 200 whose payment is not final.
+  const withheldCreate = (outcome) => {
+    if (outcome.status !== 200 && outcome.status !== 503) return false;
+    try { const answer = JSON.parse(outcome.text); return outcome.status === 200 ? isPendingPaymentAnswer(answer)
+      : answer?.error === 'operation_uncertain' || (answer?.error === 'seller_stopped' && answer?.cause === 'explicit_resume_required'); } catch { return false; }
+  };
+  // The job's own retained payment claim answers the closed seller_stopped refusal with cause explicit_resume_required and the
+  // retained resume scope; any other Base answer, including another claim's, is stored and replayed as the route wrote it.
   const paymentAnswer = async (hookCtx, outcome) => {
-    const resumeScope = agent.retainsPaymentClaim(hookCtx.jobId, hookCtx.payload) ? await agent.retainedPaymentCreate(hookCtx.jobId) : null;
+    const resumeScope = withheldCreate(outcome) && agent.retainsPaymentClaim(hookCtx.jobId, hookCtx.payload) ? await agent.retainedPaymentCreate(hookCtx.jobId) : null;
     if (resumeScope === null) return pointAnswer(payments)(hookCtx, outcome);
     const { code, message, cause } = resumeRequired();
     return { status: 503, text: JSON.stringify({ error: code, message, cause }), resumeScope };

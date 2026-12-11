@@ -33,15 +33,13 @@
 //    'pending' | 'applied', txHash } for the one kept CREATE, broadcast again
 //    unchanged unless it is applied;
 //  - readSignedProjection({ logicalAddress }) is the kept CREATE's public projection;
-//  - readWithheldCreateScope({ logicalAddress, jobId, expectedJournalId }) is the
-//    resume scope { operationId, lane, hash } of a delegated CREATE that never reached a broadcast, or null;
-//    requireWithheldCreateScope({ ..., scope }) refuses any other scope (session_scope_refused);
+//  - readWithheldCreateScope({ logicalAddress, jobId, expectedJournalId }) is the resume scope { operationId, lane, hash } of a
+//    delegated CREATE that never reached a broadcast, or null; requireWithheldCreateScope({ ..., scope }) refuses any other scope.
 //  - clearHeldWrite({ logicalAddress, txHash }) is the operator's step for a kept
 //    CREATE held above the per-write ceiling, as the payment-evidence journal's.
-// input is { logicalAddress, report, writer, jobId, receiptContentHash, deliveryBinding, expectedJournalId,
-// paymentCreateAdmission }, where the last is the seller agent's 'direct' or 'delegated' admission of the payment
-// running now (the shared journal's guardedCreate checks it), writer names an account, receiptContentHash is the
-// SHA-256 of the canonical report, the report, the binding and logicalAddress
+// input is { logicalAddress, report, writer, jobId, receiptContentHash, deliveryBinding, expectedJournalId, paymentCreateAdmission },
+// where the last is the seller agent's 'direct' or 'delegated' admission of the payment running now (the shared journal's guardedCreate checks it); writer names an account,
+// receiptContentHash is the SHA-256 of the canonical report, the report, the binding and logicalAddress
 // (the Deliverable address) must all name jobId, and the binding (version 1,
 // with its fulfilmentId) commits to the report as its payloadHash; anything else
 // is refused (TypeError) before the wallet is asked.

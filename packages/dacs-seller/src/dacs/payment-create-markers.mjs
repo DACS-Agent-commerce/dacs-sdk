@@ -1,7 +1,6 @@
-// The Deliverable journal's admission check and the marker it keeps beside a delegated payment's CREATE
-// (payment-evidence-wallet-journal.mjs#guardedCreate): in the journal's `journal_meta`, keyed by the CREATE's logical address, with
-// `{ jobId, hash, disposition }` — `prepared` (kept, no broadcast invoked), `withheld` (the send stopped before the broadcast), `sending`
-// (the broadcast was about to be invoked, so its fate is read back only) or `applied` (read back applied); it lives as long as that row.
+// The Deliverable journal's admission check and the marker it keeps beside a delegated payment's CREATE in `journal_meta`, keyed by
+// the CREATE's logical address, `{ jobId, hash, disposition }`: `prepared` (kept, no broadcast), `withheld` (the send stopped before
+// it), `sending` (the broadcast was about to be invoked, so its fate is read back only) or `applied`; it lives as long as that row.
 import { paymentScopeRefused, readDelegatedPaymentCreate, readPaymentCreateAdmission } from './seller-payment-resume.mjs';
 const PAYMENT_CREATE_KEY = 'payment-create:';
 const MAX_PAYMENT_CREATE_MARKER_BYTES = 4096;
@@ -13,8 +12,7 @@ const resumeRequired = (txHash) => Object.assign(new Error(`the kept signed CREA
 /** The refusal of a kept CREATE whose broadcast may have reached the node: payment_create_unresolved; it is read back only. */
 export const unresolvedSend = (txHash) => Object.assign(new Error(`the kept signed CREATE ${txHash} may have reached the node; it is read back, never sent again`), { code: 'payment_create_unresolved' });
 /** The explicit resume scope of a Deliverable call naming payment admission `mode` for `jobId`: null for a fresh call. Throws
- * session_scope_refused unless the seller's private admission of the call running now is exactly that mode and job; only a delegated
- * call holds the delegated reader. */
+ * session_scope_refused unless the seller's private admission of this call is exactly that mode and job; only a delegated call holds the delegated reader. */
 export function admittedScope(mode, jobId) {
   const admission = readPaymentCreateAdmission(), delegated = readDelegatedPaymentCreate();
   if (!PAYMENT_MODES.has(mode) || admission?.mode !== mode || admission.jobId !== jobId) throw paymentScopeRefused();
@@ -23,9 +21,7 @@ export function admittedScope(mode, jobId) {
 }
 /** Throws TypeError for a delegated call whose marker could pass its bound, checked with the longest hash and disposition. */
 export function assertMarkerBound(mode, jobId) {
-  if (mode === 'delegated' && (typeof jobId !== 'string' || Buffer.byteLength(markerText(jobId, '0'.repeat(64), 'withheld'), 'utf8') > MAX_PAYMENT_CREATE_MARKER_BYTES)) {
-    throw new TypeError(`a delegated Deliverable CREATE needs a job id whose marker fits ${MAX_PAYMENT_CREATE_MARKER_BYTES} bytes`);
-  }
+  if (mode === 'delegated' && (typeof jobId !== 'string' || Buffer.byteLength(markerText(jobId, '0'.repeat(64), 'withheld'), 'utf8') > MAX_PAYMENT_CREATE_MARKER_BYTES)) throw new TypeError(`a delegated Deliverable CREATE needs a job id whose marker fits ${MAX_PAYMENT_CREATE_MARKER_BYTES} bytes`);
 }
 /** The marker members of the journal open on `db`, whose CREATE rows are in `table` and whose id is `journalId`. */
 export function createPaymentCreateMarkers({ db, table, journalId }) {
@@ -38,16 +34,14 @@ export function createPaymentCreateMarkers({ db, table, journalId }) {
   };
   // Moves a marker on by compare-and-swap of its exact stored value.
   const moveMarker = (logicalAddress, from, disposition) => {
-    if (db.prepare('UPDATE journal_meta SET value = ? WHERE key = ? AND value = ?').run(markerText(from.jobId, from.hash, disposition),
-      PAYMENT_CREATE_KEY + logicalAddress, markerText(from.jobId, from.hash, from.disposition)).changes !== 1) throw Object.assign(new Error('the payment CREATE marker changed while it was sent'), { code: 'wallet_journal_conflict' });
+    const changed = db.prepare('UPDATE journal_meta SET value = ? WHERE key = ? AND value = ?').run(markerText(from.jobId, from.hash, disposition), PAYMENT_CREATE_KEY + logicalAddress, markerText(from.jobId, from.hash, from.disposition));
+    if (changed.changes !== 1) throw Object.assign(new Error('the payment CREATE marker changed while it was sent'), { code: 'wallet_journal_conflict' });
   };
   const scopeFor = (logicalAddress, hash) => Object.freeze({ operationId: journalId, lane: logicalAddress, hash });
-
   // Keeps the `prepared` marker of the CREATE `txHash` just kept for `input`, in the caller's transaction, and returns it.
   const keepPrepared = (input, txHash) => {
     const marker = { jobId: input.jobId, hash: txHash, disposition: 'prepared' };
-    db.prepare('INSERT OR REPLACE INTO journal_meta VALUES (?, ?)').run(PAYMENT_CREATE_KEY + input.logicalAddress, markerText(marker.jobId, marker.hash, marker.disposition));
-    return marker;
+    db.prepare('INSERT OR REPLACE INTO journal_meta VALUES (?, ?)').run(PAYMENT_CREATE_KEY + input.logicalAddress, markerText(marker.jobId, marker.hash, marker.disposition)); return marker;
   };
   // A delegated CREATE's send records, or null without a marker; a failed `withheld` write leaves the marker as it was (never invoked).
   const markedSend = (logicalAddress, marker) => (marker === null ? null : {
@@ -55,8 +49,7 @@ export function createPaymentCreateMarkers({ db, table, journalId }) {
     withheld: () => { try { moveMarker(logicalAddress, marker, 'withheld'); } catch { /* left as it was */ } },
   });
   // Under the writer lock, what a call with resume scope `scope` may do with the live kept CREATE: send it (`{ marker }`), read it
-  // back only (`{ readback: true }`), or complete an applied one's marker. A scope that does not name this resumable CREATE is
-  // refused session_scope_refused; a resumable CREATE without one is refused explicit_resume_required.
+  // back only (`{ readback: true }`), or complete an applied one's marker. A foreign scope or a resumable CREATE without one is refused.
   function sendDecision(input, { live, applied }, scope) {
     const marker = readMarker(input.logicalAddress), own = marker?.hash === live.txHash ? marker : null;
     if (own !== null && own.jobId !== input.jobId) throw paymentScopeRefused();
@@ -67,8 +60,7 @@ export function createPaymentCreateMarkers({ db, table, journalId }) {
     if (resumable && scope === null) throw resumeRequired(live.txHash);
     return { marker: own };
   }
-  // Read only: the resume scope of the live delegated CREATE at `logicalAddress` that never reached a broadcast, or null; refuses
-  // session_scope_refused for another journal or another job's marker.
+  // Read only: the resume scope of the live delegated CREATE at `logicalAddress` that never reached a broadcast, or null; refuses a foreign journal or job.
   async function readWithheldCreateScope({ logicalAddress, jobId, expectedJournalId }) {
     if (expectedJournalId !== journalId) throw paymentScopeRefused();
     const marker = readMarker(logicalAddress);
