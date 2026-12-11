@@ -1,7 +1,7 @@
-// The client's held Node wallet session: the reviewed SDK wallet session on Node demosdk, whose
-// only route to the node is the client's native transport in the same process (no socket of its
-// own, no SDK retry, one RPC-authentication stamp source). Every `wallet.request` is held behind
-// the admission wrapper until the purchase hold is lifted.
+// The client's Node wallet session, held while purchase actions are held: the reviewed SDK wallet
+// session on Node demosdk, whose only route to the node is the client's native transport in the
+// same process (no socket of its own, no SDK retry, one RPC-authentication stamp source). Every
+// `wallet.request` passes the admission wrapper, which refuses it while purchase actions are held.
 //
 // The transport-owner factory is a port of the old operator's `operator-network.mjs`
 // (frontend d6f0e16, lines 197-224), in queued-fence mode.

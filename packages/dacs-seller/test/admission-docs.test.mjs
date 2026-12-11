@@ -4,8 +4,9 @@ import {spawnSync}from'node:child_process';
 import {existsSync,mkdtempSync,readFileSync,realpathSync,rmSync}from'node:fs';
 import {tmpdir}from'node:os';
 import {join}from'node:path';
-import {fileURLToPath}from'node:url';
+import {fileURLToPath,pathToFileURL}from'node:url';
 import {staleSetupReason}from'../../../scripts/prepare-seller-consumer.mjs';
+import {heldNodeOptions}from'./helpers/kit-guard-fixture-register.mjs';
 import {networkTrapLogs,networkTrapNodeOptions}from'./helpers/network-trap-log.mjs';
 import {caddyTestLines,readmeInstallSteps,readmeOwnedParts}from'./helpers/readme-steps.mjs';
 const readme=()=>readFileSync(new URL('../README.md',import.meta.url),'utf8');
@@ -28,15 +29,18 @@ test('directory and minimum-runtime claims match the portable immediate-director
  const text=readme();assert.doesNotMatch(text,/check every ancestor|22\.13 or later \(`node:sqlite`\)/);assert.match(text,/immediate (store )?directories/);assert.ok(text.includes(`Node.js \`${engines}\``),engines);
 });
 
-test('the installed listing publish command refuses with the operation guard code before inspecting an unavailable data directory',t=>{
+test('re-held, the installed listing publish command refuses with the operation guard code before inspecting an unavailable data directory',t=>{
  const consumer=process.env.DACS_SELLER_SMOKE_DIR;
  assert.ok(consumer,'set DACS_SELLER_SMOKE_DIR to a directory made by npm run seller:prepare -- <dir>');
  const app=realpathSync(consumer);assert.equal(staleSetupReason(app),null,'setup must provision these exact sources, lock and runtime');
  const work=realpathSync(mkdtempSync(join(tmpdir(),'TEST-publish-guard-')));t.after(()=>rmSync(work,{recursive:true,force:true}));
  // Its parent does not exist, so any command that inspects the directory first refuses seller_data_directory_unavailable.
  const dataDirectory=join(work,'absent-parent','seller');
+ // The installed guard is served off by the test-only loader, as a re-held build ships it.
+ const installedGuard=pathToFileURL(realpathSync(join(app,'node_modules','@kynesyslabs','dacs-seller','src','kit-operation-guard.mjs'))).href;
+ const nodeOptions=`${networkTrapNodeOptions(work)} ${heldNodeOptions([installedGuard])}`;
  const run=words=>{const child=spawnSync(process.execPath,['--disable-warning=ExperimentalWarning',join(app,'node_modules','.bin','dacs-seller'),...words,'--data-dir',dataDirectory],
-  {cwd:app,encoding:'utf8',timeout:INSTALLED_RUN_TIMEOUT_MS,env:{PATH:process.env.PATH,TMPDIR:work,NODE_OPTIONS:networkTrapNodeOptions(work)}});return{status:child.status,stdout:child.stdout,stderr:child.stderr,pid:child.pid};};
+  {cwd:app,encoding:'utf8',timeout:INSTALLED_RUN_TIMEOUT_MS,env:{PATH:process.env.PATH,TMPDIR:work,NODE_OPTIONS:nodeOptions}});return{status:child.status,stdout:child.stdout,stderr:child.stderr,pid:child.pid};};
  const publish=run(['listing','publish']);
  assert.deepEqual({status:publish.status,stdout:publish.stdout,stderr:publish.stderr},{status:1,stdout:'',stderr:'{"code":"kit_operation_guard_off"}\n'});
  assert.deepEqual(networkTrapLogs(work).map(log=>({pid:log.pid,calls:log.calls})),[{pid:publish.pid,calls:[]}],'the refused publish made no node read');
