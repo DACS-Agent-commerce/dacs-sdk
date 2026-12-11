@@ -83,18 +83,20 @@ function readmeLoaderOptions(app, work, loaderOptions) {
   return `${loaderOptions} --import=${pathToFileURL(registerCapture).href}`;
 }
 
-test('the seller test registry has two entries: every test/*.test.mjs is in seller:test, every test/templates/*.test.mjs is in seller:templates-test, CI runs each exactly once, and the template entry runs only in the seller-templates job',()=>{
+test('the seller test registry has three entries: every test/*.test.mjs except the Node 20 file is in seller:test, the Node 20 file is in seller:node20-root-import, every test/templates/*.test.mjs is in seller:templates-test, and CI runs each once',()=>{
  const testFiles=dir=>readdirSync(join(packageDirectory,dir)).filter(name=>name.endsWith('.test.mjs')).sort();
  const list=script=>JSON.parse(execFileSync(process.execPath,[script,'--list'],{cwd:root,encoding:'utf8'}));
  const actual=testFiles('test').filter(name=>name!==SEPARATE_RUN),listed=list('scripts/run-seller-tests.mjs');
- assert.deepEqual(listed,actual);assert.ok(testFiles('test').includes(SEPARATE_RUN));assert.equal(new Set(listed).size,actual.length);assert.ok(listed.includes('seller-wire-client-auth.test.mjs'));
+ assert.deepEqual(listed,actual);assert.ok(testFiles('test').includes(SEPARATE_RUN));assert.equal(listed.includes(SEPARATE_RUN),false);assert.equal(new Set(listed).size,actual.length);assert.ok(listed.includes('seller-wire-client-auth.test.mjs'));
  const templateTests=testFiles('test/templates'),templateListed=list('scripts/run-seller-template-tests.mjs');
  assert.ok(templateTests.length>0);assert.deepEqual(templateListed,templateTests);assert.deepEqual(listed.filter(name=>templateTests.includes(name)),[]);
  const scripts=JSON.parse(readFileSync(join(root,'package.json'),'utf8')).scripts;
  assert.equal(scripts['seller:test'],'node scripts/run-seller-tests.mjs');assert.equal(scripts['seller:templates-test'],'node scripts/run-seller-template-tests.mjs');
+ assert.equal(scripts['seller:node20-root-import'],'node --test packages/dacs-seller/test/node20-root-import.test.mjs');
  const ci=readFileSync(join(root,'.github/workflows/ci.yml'),'utf8');assert.equal((ci.match(/run: npm run seller:test/g)??[]).length,1);assert.doesNotMatch(ci,/run: node[^\n]+packages\/dacs-seller\/test\/\*/);
  const jobs=parse(ci).jobs,stepsRunning=command=>Object.entries(jobs).flatMap(([id,job])=>(job.steps??[]).filter(step=>(step.run??'').includes(command)).map(step=>({id,job,step})));
  const [seller,...moreSeller]=stepsRunning('npm run seller:test');assert.deepEqual(moreSeller,[]);assert.equal(seller.id,'build-test');
+ const [node20,...moreNode20]=stepsRunning('npm run seller:node20-root-import');assert.deepEqual(moreNode20,[]);assert.equal(node20.id,'seller-node20-import');
  const [templates,...moreTemplates]=stepsRunning('npm run seller:templates-test');assert.deepEqual(moreTemplates,[]);assert.equal(templates.id,'seller-templates');
  assert.match(templates.step.run,/ --caddy /);assert.doesNotMatch(templates.step.run,/--test-name-pattern/);
  for(const field of['if','continue-on-error'])assert.equal(Object.hasOwn(templates.step,field)||Object.hasOwn(templates.job,field),false,field);
