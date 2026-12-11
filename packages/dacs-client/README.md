@@ -466,7 +466,7 @@ A verified `seller_stopped` answer (class `suspended`) durably records `state.pr
 | 409 `peer_request_replayed`; 503 `seller_effect_pending`; 503 `context_attempt_pending`; 408 `peer_expired`; any other signed 408; a signed 429 on any route but context and challenge; any other signed 5xx; a signed 4xx with no `error` code; any other signed 2xx or 3xx; an answer that fails verification; a timeout | `unknown` |
 | 503 `seller_stopped` | `suspended` |
 | 503 `bundle_finalization_unavailable` and 422 `not_delivered` on the bundle routes | `held` |
-| 503 `seller_not_ready` on a request the adapter's own records show to be new: the challenge or the context route, no capability, no accepted context, and no earlier attempt that may have been sent | `not-started` |
+| 503 `seller_not_ready` on a request the adapter's own records show to be new: the challenge or the context route, no capability, no accepted context, and no earlier challenge or context attempt that may have been sent | `not-started` |
 | 503 `seller_not_ready` on any other request | `unknown` |
 | 409 `peer_operation_mismatch` | `definite` |
 | 500 `seller_effect_unresolved` | `held`: needs the seller operator |

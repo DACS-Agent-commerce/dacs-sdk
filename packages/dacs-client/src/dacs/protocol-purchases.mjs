@@ -415,6 +415,17 @@ export function planRunningOf(protocol, operation) {
 // Stored seller requests (DC-CW5): the transport and records share one closed route policy.
 const REPLAY_STAGES = new Set(['agreement-anchored', 'seller-committed', 'payment-observed', 'payment-evidenced', 'native-payment-evidence-held', 'delivery-ready', 'delivery-rejected', 'delivered']);
 const UNSTARTED_CLASSES = new Set([SELLER_ANSWER_CLASS.NOT_STARTED, SELLER_ANSWER_CLASS.NOT_SENT]);
+// A later challenge or context request is a new purchase only when every earlier attempt on both routes is known not to have been sent.
+function bootstrapAttemptsAreClear(protocol) {
+  let attempts = 0, clearAttempts = 0;
+  for (const [route, routePolicy] of Object.entries(SELLER_REQUEST_POLICY)) {
+    if (!routePolicy.bootstrap) continue;
+    const record = protocol.sellerRequests?.[route];
+    attempts += record?.attempts ?? 0;
+    clearAttempts += record?.clearAttempts ?? 0;
+  }
+  return attempts === clearAttempts;
+}
 const MAX_REQUEST_BYTES = DACS_SELLER_HTTP_LIMITS.maxRequestBodyBytes;
 const MAX_STORED_BODY_B64 = Math.ceil(MAX_REQUEST_BYTES / 3) * 4;
 const isCounter = (value) => Number.isSafeInteger(value) && value >= 0;
@@ -615,7 +626,8 @@ export function createSellerRequestRecords({ db, ops, transaction, holder, now, 
         if (prior && !readbackReplay) assertResolved(path, prior);
         const { attempts = 0, clearAttempts = 0 } = prior ?? {}, attemptId = randomUUID();
         // Read from the row this attempt is written against, so of two concurrent first requests only the winner is new.
-        const newPurchase = policy.bootstrap && protocol.planned === undefined && attempts === clearAttempts;
+        // Count earlier attempts on both bootstrap routes: an unknown challenge keeps a later context answer unknown.
+        const newPurchase = policy.bootstrap && protocol.planned === undefined && bootstrapAttemptsAreClear(protocol);
         const saved = write(row, path, { path, stage: prior?.stage ?? protocol.stage, bodyB64: Buffer.from(text).toString('base64url'), bodyHash: sha256Hex(text),
           attemptId, attempts: attempts + 1, clearAttempts, lastClass: SELLER_ANSWER_CLASS.UNKNOWN });
         const finish = (answerClass, cause) => (answerClass === SELLER_ANSWER_CLASS.SUSPENDED ? recordSuspension(cause ?? answerClass, path, { attemptId }) : finishAttempt(path, attemptId, answerClass));

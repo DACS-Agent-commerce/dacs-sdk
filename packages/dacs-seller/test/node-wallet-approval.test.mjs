@@ -735,6 +735,17 @@ test('policy mode refuses a missing buyer binding', async t => {
   await assertPurchaseRefused(t, paid => ({ ...paid, sourceBinding: null }));
 });
 
+test('the seller approval validator approves the adapter signed payment-evidence CREATE and its node confirmation', async t => {
+  const world = await ledgerWorld(t), request = await adapterRequest(world), [signed] = world.node.confirms;
+  const validity = { result: 200, response: { data: { valid: true, reference_block: 1, message: 'TEST-valid', gas_operation: null, transaction: signed } } };
+  const approvedOs = confirmedWriteOs(validity, request);
+  assert.equal(approvedOs, BigInt(request.content.debit.storageFeeOs) + BigInt(request.content.debit.gasOs));
+  const [sign] = await world.ledger.signLines();
+  const [linked] = await world.ledger.linked(sign.reservationId);
+  assert.equal(linked.decision, 'approved');
+  assert.equal(linked.confirmedRemovalsOs, approvedOs.toString());
+});
+
 test('policy confirmation of a payment-evidence CREATE checks network and chain identity', async t => {
   const world = await ledgerWorld(t), request = await adapterRequest(world), [signed] = world.node.confirms;
   const confirmed = content => ({ result: 200, response: { data: { valid: true, reference_block: 1, message: 'TEST-valid', gas_operation: null, transaction: { ...signed, content } } } });
