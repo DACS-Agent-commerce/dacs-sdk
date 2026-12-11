@@ -19,22 +19,33 @@ function methodOf(parsed) {
  * `{ endpoint, requests, hold, close }`: `endpoint` is the https root, `requests` lists `{ method, forwarded }` for each request
  * in arrival order, `hold({ method, phase, matches })` arms one hold of the next request naming `method` whose parsed body
  * `matches(body)` accepts (every such request when `matches` is not given; `phase` 'request' holds it unforwarded, 'response'
- * forwards it and keeps the answer) and resolves `{ method, phase, body }` once it holds one, and `close()` destroys every open
- * connection, held ones included, and stops listening. Throws a TypeError without a key and cert.
+ * forwards it and keeps the answer) and resolves `{ method, phase, body, answer, release }` once it holds one (`answer` is the node's
+ * `{ status, body }` for a held answer; `release()` sends that answer, or drops the connection of an unforwarded request), and
+ * `close()` releases every hold still open, destroys every open connection and stops listening. Throws a TypeError without a key and cert.
  */
 export async function startBuyerRpcProxy({ nodeFetch, key, cert }) {
   if (!key || !cert) throw new TypeError('the buyer proxy needs a TLS key and certificate');
-  const requests = [], armed = [];
+  const requests = [], armed = [], held = new Set();
   const server = createServer({ key, cert }, async (request, response) => {
     const chunks = [];
     for await (const chunk of request) chunks.push(chunk);
     const body = Buffer.concat(chunks).toString('utf8'), parsed = parsedBody(body), method = methodOf(parsed), seen = { method, forwarded: false };
     requests.push(seen);
     const index = armed.findIndex((entry) => entry.method === method && entry.matches(parsed)), hold = index === -1 ? null : armed.splice(index, 1)[0];
-    const report = () => hold.report({ method, phase: hold.phase, body: parsed });
+    // Finishes a held request: a held answer is sent as the node gave it, an unforwarded request just loses its connection.
+    const release = () => {
+      held.delete(release);
+      if (response.destroyed || response.writableEnded) return;
+      if (answer === undefined) response.destroy();
+      else response.writeHead(answer.status, { 'content-type': answer.type }).end(answer.bytes);
+    };
+    const report = () => {
+      held.add(release);
+      hold.report({ method, phase: hold.phase, body: parsed, release, ...(answer === undefined ? {} : { answer: { status: answer.status, body: parsedBody(answer.bytes.toString('utf8')) } }) });
+    };
+    let answer;
     if (hold?.phase === 'request') return report();
     seen.forwarded = true;
-    let answer;
     try {
       const forwarded = await nodeFetch(new URL(request.url, endpoint).href, { method: request.method, headers: { 'content-type': 'application/json' }, ...(body ? { body } : {}) });
       answer = { status: forwarded.status, type: forwarded.headers.get('content-type') ?? 'application/json', bytes: Buffer.from(await forwarded.arrayBuffer()) };
@@ -51,6 +62,7 @@ export async function startBuyerRpcProxy({ nodeFetch, key, cert }) {
     return new Promise((report) => { armed.push({ method, phase, matches, report }); });
   };
   const close = () => new Promise((resolve) => {
+    for (const release of [...held]) release();
     server.closeAllConnections();
     server.close(() => resolve());
   });

@@ -38,7 +38,8 @@ const CLAIM_PREFIX = 'did:demos:agent:';
 const BLOCK_ONE_HASH = sha256Hex('TEST https fixture block one');
 // Enrollment proofs are signed at block one, the block the fixture answers with BLOCK_ONE_HASH.
 const ENROLLMENT_BLOCK = Object.freeze({ height: 1, blockHash: BLOCK_ONE_HASH });
-const ENROLLMENT_REQUEST_FIELDS = ['version', 'sellerClaim', 'participantClaim', 'listingPin', 'nonce'];
+const isNonEmptyString = (value) => typeof value === 'string' && value.length > 0;
+const ENROLLMENT_REQUEST_FIELDS =['version', 'sellerClaim', 'participantClaim', 'listingPin', 'nonce'];
 const ENROLLMENT_ENTRY_FIELDS = ['claim', 'profile', 'modules', 'evidence', 'revoked'];
 // The read a purchase node answers itself: each signer's nonce. Its transactions, their status and their blocks are answered here,
 // each transaction in its own block, so a reader of one transaction's block sees that transaction's time.
@@ -197,7 +198,8 @@ export async function startHttpsCliFixtureNode({ directory, stateFile, genesisHa
   };
   // The signed answer to one enrollment request, after checking it is exactly a request for the held Listing.
   const signFixtureEnrollmentAnswer = (data) => {
-    if (!hasExactFields(data, ENROLLMENT_REQUEST_FIELDS) || data.version !== 1 || !/^[0-9a-f]{64}$/.test(data.nonce)) return enrollmentRefused('malformed');
+    if (!hasExactFields(data, ENROLLMENT_REQUEST_FIELDS) || data.version !== 1 || !isNonEmptyString(data.sellerClaim) || !isNonEmptyString(data.participantClaim)
+      || typeof data.nonce !== 'string' || !/^[0-9a-f]{64}$/.test(data.nonce)) return enrollmentRefused('malformed');
     const held = heldListingPin();
     if (held === null || data.sellerClaim !== held.sellerClaim || canonicalize(data.listingPin) !== canonicalize(held.listingPin)) return enrollmentRefused('not-the-held-listing');
     const { sellerClaim, participantClaim, listingPin: pin, nonce } = data;
@@ -226,15 +228,15 @@ export async function startHttpsCliFixtureNode({ directory, stateFile, genesisHa
   };
   const knownBlock = (number) => Number.isSafeInteger(number) && number >= 1 && number <= Math.max(1, node.applied.size);
   // Applies a held transaction in the next block without touching the account nonce the scripted node answers. On a purchase node
-  // the ledger's lane rule holds: a transaction that is not its signer's next is refused and nothing is held, and its block is the one
-  // that ledger reads every transaction in.
+  // the ledger's lane rule holds: a transaction that is not its signer's next is refused and nothing is held. Its block is the one the
+  // node reads it in, its place in the applied order.
   const hold = (label, signedTransaction) => {
     if (purchaseNode !== undefined && signedTransaction.content.nonce !== purchaseNode.nextNonce(signedTransaction.content.from)) {
       throw new Error(`TEST-held-${label}-refused:TEST-nonce-not-next`);
     }
     node.applied.set(signedTransaction.hash, structuredClone(signedTransaction));
     node.save();
-    return { txHash: signedTransaction.hash, blockNumber: purchaseNode === undefined ? blockNumberOf(signedTransaction.hash) : 1 };
+    return { txHash: signedTransaction.hash, blockNumber: blockNumberOf(signedTransaction.hash) };
   };
   const historyPage = ({ query, options }) => {
     if (options?.offset !== HISTORY_PAGE.offset || options.limit !== HISTORY_PAGE.limit) return unscripted('searchStoragePrograms');
@@ -330,6 +332,7 @@ export async function startHttpsCliFixtureNode({ directory, stateFile, genesisHa
     cutOnBroadcast(action) { cut = action; },
     seedFixtureEnrollment({ participantClaim, entries }) {
       if (heldListingPin() === null) throw new Error('TEST-enrollment-seed:held-listing');
+      if (!isNonEmptyString(participantClaim)) throw new Error('TEST-enrollment-seed:participantClaim');
       if (!Array.isArray(entries) || !entries.every((entry) => hasExactFields(entry, ENROLLMENT_ENTRY_FIELDS))) throw new Error('TEST-enrollment-seed:entries');
       enrollments.set(participantClaim, structuredClone(entries));
       return structuredClone(entries);
