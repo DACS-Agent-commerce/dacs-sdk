@@ -76,10 +76,10 @@ export function createEffectCommandRows({ agent, publicSignedCreates, commitOnSi
   };
   const row = (path, rebuild, extra = {}) => Object.freeze({ path, rebuild, handler: runBase, ...extra });
   const { proposals, commitments, commitmentSignature, payments, bundleRequest, bundleCountersignature } = DACS_SELLER_HTTP_PATHS;
-  // A payment for the job's own retained claim answers the closed seller_stopped refusal with cause explicit_resume_required and the
-  // retained resume scope, while its Deliverable CREATE is withheld before any broadcast; another claim's answer is stored and replayed
-  // as the Base route wrote it. A payment sent while another attempt of the job runs is refused seller_effect_pending and keeps that
-  // answer: the CREATE is not withheld yet, or is being resumed, and a suspension saved now would be resumed against that attempt.
+  // While its Deliverable CREATE is withheld before any broadcast, a payment answers the closed seller_stopped refusal with cause
+  // explicit_resume_required. The job's own retained claim also gets the retained resume scope so its row can be resumed; another
+  // claim's answer is kept as it stands. A payment sent while another attempt of the job runs is refused seller_effect_pending and
+  // keeps that answer: the CREATE is not withheld yet, or is being resumed, and a suspension saved now would be resumed against that attempt.
   const paymentAnswer = async (hookCtx, outcome) => {
     if (isPendingRefusal(outcome) || agent.paymentWithheldNeverInvoked?.(hookCtx.jobId) !== true
         || !agent.retainsPaymentClaim(hookCtx.jobId, hookCtx.payload)) return pointAnswer(payments)(hookCtx, outcome);
