@@ -19,6 +19,7 @@ import { beginCompletedPurchase, driveCompletedPurchase, openCompletedBuyerWorld
 // The discovery read's deadline: the world's open fails when the seller does not serve its document in time.
 const DISCOVERY_TIMEOUT_MS = 10_000;
 const PAYMENTS_PATH = DACS_SELLER_HTTP_PATHS.payments;
+const HELD_REPLY_ATTEMPTS = 3;
 // The recorder of each open world: every seller request it sent, in order.
 const recorders = new WeakMap();
 const b64 = (bytes) => (bytes === null ? null : Buffer.from(bytes).toString('base64'));
@@ -58,16 +59,12 @@ async function verifyAnswer(world, payload, { header, status, body }) {
   } catch (error) { return { verified: false, code: error?.code ?? null }; }
 }
 
-// A promise that rejects with `signal`'s reason once it aborts, and otherwise never settles.
-const abortOf = (signal) => new Promise((resolve, reject) => {
-  if (signal?.aborted) reject(signal.reason);
-  else signal?.addEventListener('abort', () => reject(signal.reason), { once: true });
-});
-
 // A `fetchAsHost` that records each request in `recorded` as `{ path, port, host, request: { headers, header, body }, response:
 // { status, header, body }, verified }`, `verified` being `control.verified(entry)` for a signed request as the answer arrives
-// (null for an unsigned one). `control.next(path)` may give, for that request, `{ reply }` (answer these bytes instead of the
-// seller's) or `{ held }` (keep the seller's own reply until the `held` promise resolves; the caller's abort ends the wait).
+// (null for an unsigned one). `control.next(path)` is asked when the request arrives, so a slow seller answer cannot outlast the
+// buyer's deadline before the change is taken; it may give, for that request, `{ reply }` (answer these bytes instead of the
+// seller's) or `{ held }` (keep the seller's own reply until the `held` promise resolves; the connector the buyer sends through ends
+// its wait at the buyer's own request deadline).
 function recordingFetchAsHost(recorded, control) {
   return ({ authority }) => {
     const send = fetchAsHost({ authority });
@@ -76,11 +73,11 @@ function recordingFetchAsHost(recorded, control) {
       const entry = { path: target.pathname, port: Number(target.port), host: authority, request: { headers, header: headers[DACS_SELLER_HTTP_HEADER.toLowerCase()] ?? null,
         body: init.body ?? null }, response: null };
       recorded.push(entry);
+      const change = control.next(entry.path);
       const response = await send(url, init);
       entry.response = { status: response.status, header: response.headers.get(DACS_SELLER_HTTP_HEADER), body: new Uint8Array(await response.arrayBuffer()) };
       entry.verified = entry.request.header === null ? null : await control.verified(entry);
-      const change = control.next(entry.path);
-      if (change?.held) await Promise.race([change.held, abortOf(init.signal)]);
+      if (change?.held) await change.held;
       const reply = change?.reply ?? entry.response;
       return new Response(reply.body, { status: reply.status, headers: { 'content-type': 'application/json', ...(reply.header === null ? {} : { [DACS_SELLER_HTTP_HEADER]: reply.header }) } });
     };
@@ -156,9 +153,10 @@ async function outcomeOf(call) {
  * error }`. Commands: `open { paths?, access, sellerRequestTimeoutMs? }` (access 'installed', 'none', 'wrong-origin' or 'no-reader');
  * `drive` (driveRejectedPurchase, reporting `{ type: 'identifiers', ... }` at its seed point and waiting for `seeded` or `stop`);
  * `replay` (the first answer's request sent again as captured); `variants`; `recheck { variant? }` (variant 'unsigned', 'resigned',
- * 'altered' or 'held'); `release`; `state`; `requests`; `complete { stopAfterFirstClaim? }` (driveCompletedPurchase with that option,
- * reporting `{ type: 'prepared', operationId, token }` right after prepare); `resume { operationId, token }`; `close`. `state` reads the
- * purchase `drive` made, or the one its `{ operationId, token }` name. Resolves 0 after
+ * 'altered' or 'held', a held reply lasting until the buyer's request deadline or `release`); `release`; `state`; `requests`; `complete { stopAfterFirstClaim? }`
+ * (driveCompletedPurchase with that option, reporting `{ type: 'prepared', operationId, token }` right after prepare);
+ * `resume { operationId, token }`; `close`. `state` reads the purchase `drive` made, or the one its `{ operationId, token }` name.
+ * Resolves 0 after
  * `close` or the end of input, with every world closed and the phrase zero-filled.
  */
 export async function runDispositionChild(input, output) {
@@ -169,6 +167,8 @@ export async function runDispositionChild(input, output) {
   const next = async () => { const { value, done } = await lines.next(); return done ? null : JSON.parse(value); };
   const init = await next(), mnemonic = new Uint8Array(Buffer.from(init.mnemonic, 'base64'));
   const recorded = [], changes = [];
+  // One seller session key for every open: the purchase's saved session approval names it, so a reopened world must hold the same key.
+  const sessionWallet = createEphemeralWallet();
   let world = null, drive = null, releaseHeld = () => {};
   const control = { next: (path) => (path === PAYMENTS_PATH ? changes.shift() ?? null : null),
     verified: async (entry) => (await verifyAnswer(world, payloadOf(entry.request.header), entry.response)).verified };
@@ -186,7 +186,7 @@ export async function runDispositionChild(input, output) {
         'no-reader': { ...installed, sellerEndpointProof: (proofInput) => installed.sellerEndpointProof({ ...proofInput, readCommitmentReceipt: undefined }) } }[access];
       const sent = recorded.length;
       world = await openCompletedBuyerWorld({ dbPath: init.dbPath, journalPath: init.journalPath, buyerEventsPath: init.buyerEventsPath, ...paths, fixture, now: () => Date.now(),
-        buyerRpcEndpoint: init.buyerRpcEndpoint, sellerAuthority: init.sellerAuthority, sellerAccess, ...(sellerRequestTimeoutMs === undefined ? {} : { sellerRequestTimeoutMs }) });
+        buyerRpcEndpoint: init.buyerRpcEndpoint, sellerAuthority: init.sellerAuthority, sellerAccess, sessionWallet, ...(sellerRequestTimeoutMs === undefined ? {} : { sellerRequestTimeoutMs }) });
       recorders.set(world, recorded);
       return { buyerAddress: world.wallet.getPublicAccount().address, sentAtOpen: recorded.length - sent };
     },
@@ -213,11 +213,17 @@ export async function runDispositionChild(input, output) {
       return { codes };
     },
     async recheck({ variant }) {
-      if (variant === 'held') changes.push({ held: new Promise((resolve) => { releaseHeld = resolve; }) });
-      else if (variant !== undefined) changes.push({ reply: answerVariants(drive.wire)[variant] });
       const from = recorded.length, { operationId, token } = drive;
-      const outcome = await outcomeOf(async () => { const result = await world.service.protocolRecheck({ operationId, token }); return { status: result.operation.status }; });
-      const unserved = changes.splice(0).length;
+      let outcome = null, unserved = 0;
+      // The buyer's whole request budget (one second for a held reply) also covers its storage reads and signing. On a slow host it can
+      // run out before the request is dispatched; that attempt sends nothing and the change is unserved, so the recheck is made again.
+      for (let tries = 0; tries < HELD_REPLY_ATTEMPTS; tries += 1) {
+        if (variant === 'held') changes.push({ held: new Promise((resolve) => { releaseHeld = resolve; }) });
+        else if (variant !== undefined) changes.push({ reply: answerVariants(drive.wire)[variant] });
+        outcome = await outcomeOf(async () => { const result = await world.service.protocolRecheck({ operationId, token }); return { status: result.operation.status, attempt: result.operation.state.protocol.attempts?.at(-1) ?? null }; });
+        unserved = changes.splice(0).length;
+        if (variant !== 'held' || unserved === 0 || outcome.result?.attempt?.dispatched !== false) break;
+      }
       return { outcome, paymentsRequests: recorded.slice(from).filter((entry) => entry.path === PAYMENTS_PATH).length, unserved, state: purchaseState(world, drive) };
     },
     async release() { releaseHeld(); await new Promise((resolve) => { setImmediate(resolve); }); return { state: purchaseState(world, drive) }; },
@@ -244,6 +250,7 @@ export async function runDispositionChild(input, output) {
     }
     return 0;
   } finally {
+    releaseHeld();
     await world?.close();
     mnemonic.fill(0);
     say({ type: 'closed' });

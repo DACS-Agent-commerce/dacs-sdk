@@ -140,12 +140,12 @@ for (const [part, { change, status }] of Object.entries(ONE_BYTE_CHANGES)) {
   });
 }
 
-test("a payment answer from the real seller host carries its Deliverable's signed CREATE and not the commitment's", async (t) => {
+test("a payment answer from the real seller host carries the signed CREATEs of its Deliverable and delivery evidence and not the commitment's", async (t) => {
   const world = await nativePaymentWorld(t);
   const p = await world.purchase();
   const paid = await p.send(p.pay());
   assert.equal(paid.status, 200, paid.text);
-  assert.deepEqual(Object.keys(paid.body.publicSignedCreates ?? {}), [`dacs4:deliverable:${p.jobId}`]);
+  assert.deepEqual(Object.keys(paid.body.publicSignedCreates ?? {}), [`dacs4:deliverable:${p.jobId}`, `dacs4:evidence:${p.jobId}`]);
 });
 
 test('a seller host started without the signed CREATE option answers without the entry, also over an artifact anchor that has no lookup', async (t) => {

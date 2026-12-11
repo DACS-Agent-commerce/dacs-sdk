@@ -160,9 +160,7 @@ async function inspectPackedManifest(definition, artifact, scratch) {
   const packageRoot = join(extracted, "package");
   const manifest = JSON.parse(await readFile(join(packageRoot, "package.json"), "utf8"));
   validateReleaseIdentity(manifest, definition.name);
-  if (definition.requiredFiles === undefined) {
-    validateFiles(definition.policy, manifest, artifact.metadata.files.map((file) => file.path));
-  }
+  validateFiles(definition.policy, manifest, artifact.metadata.files.map((file) => file.path));
   for (const file of definition.requiredFiles ?? []) {
     try {
       const observed = await stat(join(packageRoot, file));
