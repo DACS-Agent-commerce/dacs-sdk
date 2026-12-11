@@ -302,9 +302,9 @@ test('packed bin/main and identity/runtime imports avoid SQLite before doctor; o
   const work = realpathSync(mkdtempSync(join(tmpdir(), 'TEST-installed-doctor-')));
   t.after(() => rmSync(work, { recursive: true, force: true }));
   const probe = `import { createRequire } from 'node:module';
-    await import('@kynesyslabs/dacs-seller/src/cli/main.mjs');
-    await import('@kynesyslabs/dacs-seller/src/cli/node-identity.mjs');
-    const { runtimeSupported } = await import('@kynesyslabs/dacs-seller/src/seller-runtime.mjs');
+    await import(${JSON.stringify(installedSellerFile(app, 'src/cli/main.mjs'))});
+    await import(${JSON.stringify(installedSellerFile(app, 'src/cli/node-identity.mjs'))});
+    const { runtimeSupported } = await import(${JSON.stringify(installedSellerFile(app, 'src/seller-runtime.mjs'))});
     const sqlite = [...Object.keys(createRequire(import.meta.url).cache), ...process.moduleLoadList].filter((name) => /sqlite/i.test(name));
     process.stdout.write(JSON.stringify({ sqlite, versions: ['v20.19.0', 'v20.18.0', 'v22.22.2'].map(runtimeSupported) }));`;
   const loaded = spawnSync(process.execPath, ['--input-type=module', '-e', probe], { cwd: app, encoding: 'utf8', timeout: INSTALLED_RUN_TIMEOUT_MS, env: { PATH: process.env.PATH } });
