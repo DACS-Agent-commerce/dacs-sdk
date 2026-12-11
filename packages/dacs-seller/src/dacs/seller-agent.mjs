@@ -103,12 +103,13 @@ export const isFinalPaymentAnswer = (answer) => ['delivered', 'delivery-ready'].
  * settles only what the store accepts (completion, or a proposal/payment retry
  * or release), and under an expired delegation only completion. A resume answer
  * (isResumeAnswer), checked first, is sent as itself and keeps its attempt open. */
-export function transportOutcome(path, result = {}, { retained = true, recovering = false, readOnly = false, resumed = false } = {}) {
+export function transportOutcome(path, result = {}, { retained = true, recovering = false, readOnly = false, resumed = false, scopedResume = false } = {}) {
   const { answer, error, held, cause = error } = result;
   if (isResumeAnswer(error)) return { disposition: 'refused', status: 503, value: { error: error.code, message: error.message, cause: error.cause }, settle: true, retry: false, noEffect: false };
-  // A payment answer whose CREATE send was invoked but whose answer was lost is an unknown outcome, not progress: only a readback can
-  // settle it, so the attempt stays open and the next request reaches the wire again (which answers its replay).
-  if (path === '/dacs/v1/payments' && answer?.delivery?.sendUnresolved === true) {
+  // A delegated payment resume whose CREATE send was invoked but whose answer was lost is an unknown outcome, not progress: only a
+  // readback can settle it, so the attempt stays open and the next request reaches the wire again (which answers its replay). The
+  // ordinary payment answer keeps its progress classification.
+  if (scopedResume && path === '/dacs/v1/payments' && answer?.delivery?.sendUnresolved === true) {
     return { disposition: 'indeterminate', reason: 'the payment resume\'s send outcome is unknown', status: 503, value: UNCERTAIN, settle: !recovering, retry: false, noEffect: false };
   }
   const failed = Object.hasOwn(result, 'error');
@@ -2514,7 +2515,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
       const reconcile = async () => {
         const claimed=transport?.claim();
         const { path, jobId } = input.request, readOnly = input.readOnly === true || claimed?.live===false;
-        let result;
+        let result, scoped = false;
         // A retained context of another mode is held before anything else runs:
         // no replay, adoption, readback or recovery transmission continues it.
         const modeProblem = session && retainedVetModeProblem(session);
@@ -2531,12 +2532,12 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
           const recovery = typeof claimed?.check==='function'?claimed:undefined, admission = readOnly || !recovery ? null : admissionFor(path, admitResume, () => recovery.check());
           // The buyer's explicit resume of a delegated payment runs every heldFor check with the claim's own, and a send that stops
           // again before its broadcast answers the resume answer, which ends this attempt with no outcome.
-          const scoped = recovery !== undefined && !readOnly && readDelegatedPaymentCreate()?.explicitResumeScope != null;
+          scoped = recovery !== undefined && !readOnly && readDelegatedPaymentCreate()?.explicitResumeScope != null;
           const recover = () => recoverTransport({ ...input, readOnly, transport: recovery });
           result = await withheldAnswer(path, jobId, await resumeAdmission.run(admission, scoped ? () => transportAuthority.run(recovery, recover) : recover), admission);
           if (scoped) result = delegatedWithheldAnswer(jobId, result, input.body);
         }
-        const outcome = transportOutcome(path, result, { retained: retainedWork(path, jobId), recovering: true, readOnly });
+        const outcome = transportOutcome(path, result, { retained: retainedWork(path, jobId), recovering: true, readOnly, scopedResume: scoped });
         if (outcome.settle) await transport?.settle(outcome);
         return outcome;
       };
