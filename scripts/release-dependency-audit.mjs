@@ -291,6 +291,8 @@ const AUDIT_BUDGET_SECONDS = { strict: 15 * 60, observation: 15 * 60, preparatio
 const RECORD_KEYS = ["id", "section", "affected"];
 const AFFECTED_KEYS = ["graph", "package", "location", "version"];
 const RECEIPT_KEYS = ["node", "npm", "platform", "arch", "artifacts", "resolved"];
+// A provenance package record carries all of these once its SBOM was generated and bound, and none of them otherwise.
+const SBOM_RECORD_FIELDS = ["sbom", "sbomSha256", "sbomSubjectSha512", "sbomGraph"];
 const MANIFEST_EDGE_FIELDS = ROOT_EDGE_FIELDS.map(([field]) => field);
 const LOCK_LOCATION = /^node_modules\/(?:@[^/]+\/)?[^/@][^/]*(?:\/node_modules\/(?:@[^/]+\/)?[^/@][^/]*)*$/;
 const INPUT_INVALID = "audit_input_invalid";
@@ -545,6 +547,18 @@ async function auditPreparation(releaseSetDirectory, run) {
     warnings.push("no release advisory assessments exist yet, so every finding is unassessed");
   }
   const results = [];
+  // A package the preparation set did not pack, and one whose SBOM generation warned and left no records, are absent
+  // evidence: each is named in a warning and audited by nothing. A record holding only some of the SBOM fields is
+  // malformed available evidence and refuses before any audit runs.
+  const packed = new Set(archives.map(({ name }) => name));
+  for (const name of POLICY_NAMES.filter((candidate) => !packed.has(candidate))) {
+    warnings.push(`${name}: the preparation set holds no archive, so its SBOM consumer was not audited`);
+  }
+  for (const { name, record } of archives) {
+    const held = SBOM_RECORD_FIELDS.filter((field) => record[field] !== undefined);
+    if (held.length > 0 && held.length < SBOM_RECORD_FIELDS.length) refuse(MISMATCH, `the provenance record for ${name} holds only some SBOM fields`);
+    if (held.length === 0) warnings.push(`${name}: the preparation set holds no SBOM, so its SBOM consumer was not audited`);
+  }
   for (const archive of archives.filter(({ record }) => record.sbom !== undefined)) {
     const admitted = await sbomGraph(releaseSetDirectory, archive, admittedArchives);
     try { results.push(await auditAndEvaluate(admitted, { ...run, archives, admittedArchives, assessments, mode: "preparation" })); } catch (error) {
