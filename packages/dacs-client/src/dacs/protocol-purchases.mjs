@@ -34,7 +34,7 @@ import { createSellerHttpsConnector } from './seller-https-connector.mjs';
 import { obtainEndpointProof } from './endpoint-proof.mjs';
 import { createListingEligibilityReader } from './listing-eligibility-reader.mjs';
 import { createDemosSr2WalletBridge, DemosSr2BridgeError, PAID_WRITE_NOT_ISSUED_CODES, SR2_WALLET_KIND } from './demos-sr2-wallet-bridge.mjs';
-import { DemosSr2Error } from './demos-sr2-adapter.mjs';
+import { DemosSr2Error, isDemosSr2Contradiction } from './demos-sr2-adapter.mjs';
 import {
   agreementTerms,
   boundTermsMismatch,
@@ -1932,7 +1932,9 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     const sameRetainedScope = (retained) => retained?.artifactKind === 'Agreement' && retained.jobId === jobId && retained.artifact?.jobId === jobId
       && retained.writer === writer && retained.logicalAddress === logicalAddress && retained.receiptContentHash === agreementHash
       && !boundTermsMismatch(current, retained.artifact) && contentHash(retained.artifact) === agreementHash;
-    const bridgeError = (error) => ({ disposition: ['invalid', 'wrong-writer', 'conflict', 'hash-profile-held'].includes(error?.code) ? 'rejected' : 'indeterminate',
+    // Rejected only for the adapter's authenticated contradiction or the bridge's own wallet refusals; an unmarked
+    // `invalid` (bytes or a node answer that did not authenticate, or local input) proves nothing.
+    const bridgeError = (error) => ({ disposition: isDemosSr2Contradiction(error) || ['wrong-writer', 'conflict', 'hash-profile-held'].includes(error?.code) ? 'rejected' : 'indeterminate',
       reason: `wallet anchor: ${error?.code ?? 'unavailable'}: ${String(error?.message ?? error).slice(0, 180)}` });
     // The bridge proves no wallet handoff was issued, so nothing was signed or sent: drop the retained intent, and the next
     // submission passes the fee check and anchors with a fresh host approval instead of reading back a CREATE that never existed.
@@ -2267,8 +2269,8 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     const paymentRetained = (more) => read?.disposition === 'present' && read.signedProjection ? { [read.ref.anchor.locator]: signedCreateBytes(read.signedProjection), ...more } : more;
     try {
       read = await nativeEvidence.readEvidence({ agreement: operation.state.protocol.agreement.artifact, writer: operation.terms.seller.claim,
-        txHash: coords.reportedTxHash, blockNumber: coords.observation.observation.blockNumber, committedAt: operation.state.protocol.commitment.committedAt, ...(signedProjection ? { signedProjection } : {}),
-         });
+        txHash: coords.reportedTxHash, blockNumber: coords.observation.observation.blockNumber, committedAt: operation.state.protocol.commitment.committedAt,
+        ...(signedProjection ? { signedProjection, projectionAttribution: ownPayment ? 'retained-payment-projection' : 'seller-answer' } : {}) });
     } catch (error) {
       if (holding) return keepVerified(`the payment evidence read failed (${String(error?.message ?? error).slice(0, 120)})`);
       return settle('native-evidence', 'held', error.message, { stage: unavailableStage(), delivery: null, ...marked });

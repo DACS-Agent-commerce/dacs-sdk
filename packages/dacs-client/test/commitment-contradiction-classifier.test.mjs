@@ -49,6 +49,82 @@ test('commitmentContradicted: only a literal true mark counts', () => {
   }
 });
 
+// The wallet bridge over a scripted TEST node that holds the seller's signed payment evidence CREATE. `seedPlan`
+// retains the verified adapter plan for it, as after the CREATE read back once; `wallet.requests` counts sends.
+async function bridgeWorld({ seedPlan }) {
+  const { ARTIFACT_SEPARATORS, canonicalize, contentHash, paymentEvidenceAddress, sha256Hex, signComponentArtifact } = await import('@kynesyslabs/dacs');
+  const { FIRST_OBSERVATION_MS, offeredCommitmentNode, PINS, signedCreate, writerFromSeed } = await import('./helpers/offered-commitment-node.mjs');
+  const { createDemosSr2WalletBridge } = await import('../src/dacs/demos-sr2-wallet-bridge.mjs');
+  const { DEVNET_AGREEMENT_PROFILE, DEVNET_SETTLEMENT_KIND } = await import('../src/wallet/devnet-native-transport.mjs');
+  const job = '01J8N4YV7YVYQ4DB7M8T4C7W0A', seller = writerFromSeed(19), logicalAddress = paymentEvidenceAddress(job, 'demos-native:DEM', 2);
+  const artifact = await signComponentArtifact({ evidenceVersion: '1', jobId: job, phase: 'pay-dem', outcome: 'success', observedAt: 1_780_000_000_000,
+    paymentTxRefs: [{ kind: 'demos', txHash: 'a'.repeat(64), blockNumber: 77 }], paymentAmount: { amount: '2.5', currency: 'DEM' }, settlementFinality: { model: 'bft-final', finalityObservedAt: 1_780_000_000_000 } },
+  ARTIFACT_SEPARATORS.SettlementEvidence, { algorithm: 'ed25519', signer: seller.claim, sign: seller.sign });
+  const created = signedCreate(artifact, { writer: seller, logicalAddress, artifactKind: 'SettlementEvidence' });
+  const node = await offeredCommitmentNode({ record: artifact, projection: created, settlement: true });
+  const entries = new Map();
+  const journal = { get: async (key) => structuredClone(entries.get(key)), put: async (key, value) => { entries.set(key, structuredClone(value)); },
+    entries: async () => [...entries].map(([key, value]) => [key, structuredClone(value)]), withWalletLock: (_key, work) => work() };
+  if (seedPlan) {
+    const scope = canonicalize([new URL(PINS.endpoint).origin, PINS.chainIdentity, node.sourceCapability.transportBinding.bindingId]);
+    const planId = sha256Hex(canonicalize([scope, seller.claim, logicalAddress]));
+    entries.set(`sr2/adapter/${planId}`, { scope, planId, logicalAddress, writer: seller.claim, owner: seller.owner, envelopeHash: sha256Hex(canonicalize(artifact)), hash: contentHash(artifact),
+      artifactKind: 'SettlementEvidence', nativeAddress: created.content.to, nonce: 1, stage: 'verified', transactionHash: created.hash, authorizationMessage: created.hash, payload: { content: created.content } });
+  }
+  const wallet = { requests: 0 };
+  const bridge = createDemosSr2WalletBridge({ rpcUrl: PINS.endpoint, network: PINS.network, journal, sourceCapability: node.sourceCapability, now: () => FIRST_OBSERVATION_MS,
+    walletFactory: () => ({ request: async () => { wallet.requests++; return { success: false }; }, getPublicAccount: () => ({ address: seller.owner }),
+      getWriteProfile: () => ({ profile: DEVNET_AGREEMENT_PROFILE, network: PINS.network, transactionKinds: [DEVNET_SETTLEMENT_KIND] }) }) });
+  const snapshot = () => JSON.stringify([...entries]);
+  return { node, bridge, wallet, created, snapshot, input: { logicalAddress, artifact, writer: seller.claim, artifactKind: 'SettlementEvidence' } };
+}
+
+test('bridge `planned` and `resume` keep an invalid signature or hash, unrelated node transaction, missing or unconfirmed block, and foreign error indeterminate; an injected source lookup error survives by identity as cause with retained-wallet-plan attribution, and retained signed CREATE and plan bytes survive without another wallet send', async (t) => {
+  await t.test('planned: a source lookup error with no retained plan', async () => {
+    const w = await bridgeWorld({ seedPlan: false }), injected = new Error('TEST name index read down');
+    w.node.fail('searchStoragePrograms', injected);
+    const result = await w.bridge.resume(w.input);
+    assert.equal(result.status, 'indeterminate');
+    assert.equal(result.cause.cause, injected, 'the source read error, whose cause is the injected error');
+    assert.equal(result.projectionAttribution, undefined, 'no retained plan is named');
+    assert.equal(w.wallet.requests, 0);
+  });
+  const w = await bridgeWorld({ seedPlan: true }), retained = w.snapshot();
+  assert.equal((await w.bridge.resume(w.input)).status, 'native-read-visible', 'the retained plan reads back');
+  const restore = () => { w.node.facts.tx = { ...structuredClone(w.created), status: 'confirmed', blockNumber: 7 }; };
+  const other = { hash: 'b'.repeat(64) };
+  const cases = [
+    ['an invalid signature', () => { w.node.facts.tx.signature = { type: 'ed25519', data: `0x${'00'.repeat(64)}` }; }],
+    ['a hash that is not of the executed bytes', () => { w.node.facts.tx.content = { ...w.node.facts.tx.content, amount: 1 }; }],
+    ['an unrelated node transaction', () => { w.node.facts.native.createdByTx = other.hash; w.node.facts.native.interactionTxs = [other.hash]; w.node.facts.tx = { ...w.node.facts.tx, hash: other.hash }; }],
+    ['a missing block', () => { w.node.facts.block = null; }],
+    ['an unconfirmed block', () => { w.node.facts.block.status = 'pending'; }],
+    ['a foreign error', () => { w.node.fail('getBlockByNumber', new TypeError('TEST foreign')); }],
+  ];
+  for (const [label, change] of cases) await t.test(`resume: ${label}`, async () => {
+    const native = structuredClone(w.node.facts.native), block = structuredClone(w.node.facts.block);
+    change();
+    try {
+      const result = await w.bridge.resume(w.input);
+      assert.equal(result.status, 'indeterminate', JSON.stringify({ ...result, cause: undefined }));
+      assert.equal(result.projectionAttribution, 'retained-wallet-plan');
+    } finally { restore(); w.node.facts.native = native; w.node.facts.block = block; w.node.fail('getBlockByNumber', undefined); }
+    assert.equal(w.snapshot(), retained, 'the retained plan and signed CREATE bytes are unchanged');
+  });
+  await t.test('resume: an injected source lookup error', async () => {
+    const injected = new Error('TEST transaction read down');
+    w.node.fail('getTxByHash', injected);
+    try {
+      const result = await w.bridge.resume(w.input);
+      assert.equal(result.status, 'indeterminate');
+      assert.equal(result.cause.cause, injected, 'the source read error, whose cause is the injected error');
+      assert.equal(result.projectionAttribution, 'retained-wallet-plan');
+    } finally { w.node.fail('getTxByHash', undefined); }
+    assert.equal(w.snapshot(), retained);
+  });
+  assert.equal(w.wallet.requests, 0, 'no wallet send');
+});
+
 test('isDemosSr2Contradiction: only the adapter\'s marked invalid error', () => {
   assert.equal(isDemosSr2Contradiction(Object.assign(new DemosSr2Error('invalid', 'x'), { contradiction: true })), true);
   for (const value of [new DemosSr2Error('invalid', 'x'), new DemosSr2Error('indeterminate', 'x'), Object.assign(new DemosSr2Error('invalid-chain', 'x'), { contradiction: true }),

@@ -67,3 +67,45 @@ test('a recheck at identity reads nothing while a plan step runs', async (t) => 
   await p.recheck();
   assert.equal(p.calls.readBack.length, 1);
 });
+
+test('`readAgreement` keeps an unauthenticated Agreement signature or hash, unrelated node transaction, missing or unconfirmed block, and foreign error indeterminate; an injected source lookup error survives by identity as cause with supplied-agreement-projection attribution, without consuming Agreement bytes', async (t) => {
+  const { AGREEMENT, BUYER, JOB_ID, FIRST_OBSERVATION_MS, PINS, offeredCommitmentNode, signedCreate } = await import('./helpers/offered-commitment-node.mjs');
+  const { createDemosSr2Adapter, createInMemoryDemosSr2Journal } = await import('../src/dacs/demos-sr2-adapter.mjs');
+  const { createSellerSr2AgreementAnchor } = await import('../src/dacs/seller-sr2-agreement-consumer.mjs');
+  const { contentHash, fixedPriceAgreementLogicalAddress } = await import('@kynesyslabs/dacs');
+  const logicalAddress = fixedPriceAgreementLogicalAddress(JOB_ID), agreementHash = contentHash(AGREEMENT);
+  const created = signedCreate(AGREEMENT, { writer: BUYER, logicalAddress, artifactKind: 'Agreement' });
+  const node = await offeredCommitmentNode({ record: AGREEMENT, projection: created });
+  const reader = createSellerSr2AgreementAnchor({ reader: createDemosSr2Adapter({ rpcUrl: PINS.endpoint, sourceCapability: node.sourceCapability,
+    journal: createInMemoryDemosSr2Journal(), now: () => FIRST_OBSERVATION_MS }) });
+  const read = (signedProjection = created) => reader.readAgreement({ logicalAddress, writer: BUYER.claim, agreementHash, signedProjection });
+  const restoredTx = () => ({ ...structuredClone(created), status: 'confirmed', blockNumber: 7 });
+  const unestablished = (result) => {
+    assert.equal(result.disposition, 'indeterminate', JSON.stringify(result));
+    assert.equal(result.authenticated, undefined);
+    assert.equal(result.artifact, undefined, 'no Agreement bytes are handed on');
+  };
+  assert.equal((await read()).disposition, 'present');
+  const cases = [
+    ['an Agreement signature that does not verify', () => { node.facts.tx.signature = { type: 'ed25519', data: `0x${'00'.repeat(64)}` }; }, { ...structuredClone(created), signature: { type: 'ed25519', data: `0x${'00'.repeat(64)}` } }],
+    ['a hash that is not of the signed bytes', () => {}, { ...structuredClone(created), content: { ...structuredClone(created.content), amount: 1 } }],
+    ['an unrelated node transaction', () => { node.facts.tx = { ...signedCreate({ TEST: 'other' }, { writer: BUYER, logicalAddress, artifactKind: 'Agreement' }), status: 'confirmed', blockNumber: 7 }; }],
+    ['a missing block', () => { node.facts.block = null; }],
+    ['an unconfirmed block', () => { node.facts.block.status = 'pending'; }],
+  ];
+  for (const [label, change, projection] of cases) await t.test(label, async () => {
+    const block = structuredClone(node.facts.block);
+    change();
+    try { unestablished(await read(projection)); } finally { node.facts.tx = restoredTx(); node.facts.block = block; }
+  });
+  await t.test('a foreign error at the source keeps its cause', async () => {
+    const injected = new Error('TEST foreign source error');
+    node.fail('getTxByHash', injected);
+    try {
+      const result = await read();
+      unestablished(result);
+      assert.equal(result.cause.cause, injected, 'the source read error, whose cause is the injected error');
+      assert.equal(result.projectionAttribution, 'supplied-agreement-projection');
+    } finally { node.fail('getTxByHash', undefined); }
+  });
+});

@@ -7,6 +7,11 @@ import { createBuyerChainReadback } from '../src/dacs/buyer-chain-readback.mjs';
 import { DemosSr2Error } from '../src/dacs/demos-sr2-adapter.mjs';
 import { createDevnetAgreementTransport } from '../src/wallet/devnet-native-transport.mjs';
 import { readOnlyBoundary } from './helpers/read-only-boundary.mjs';
+import { deliverableAddress, deliveryEvidenceAddress, listingPin } from '../src/dacs/purchase-protocol.mjs';
+import { AGREEMENT, FIRST_OBSERVATION_MS, JOB_ID, LISTING, offeredCommitmentNode, SELLER, signedCreate } from './helpers/offered-commitment-node.mjs';
+import { committedPurchase } from './helpers/wire-committed-purchase.mjs';
+import { JOB, party, PUBLIC_ENDPOINT, T0 } from './helpers/wire-client-fixture.mjs';
+import { addressForClaim } from '../src/signatures.mjs';
 const sourceCapability=createDevnetAgreementTransport({ boundary: readOnlyBoundary,expected:{network:'testnet',chainIdentity:'f'.repeat(64),pinVersion:'TEST-1',endpoint:'https://rpc.invalid/',transportAuthority:'TEST-owner'},transportOwner:{getContext(){throw Error('unused');},acquireConnectionFence(){throw Error('unused');}},journal:{get:async()=>null,put:async()=>{throw Error('read only');},entries:async()=>[],withWalletLock:(_k,w)=>w()}});
 const seller='did:demos:agent:'+'a'.repeat(64),jobId='01HZY3K8V9Q2W4E6R7T8Y9X0AB',address='dacs4:deliverable:'+jobId;
 const signedProjection={hash:'b'.repeat(64),content:{from:'0x'+'a'.repeat(64),to:'stor-'+'c'.repeat(40),data:['storageProgram',{metadata:{logicalAddress:address,artifactKind:'Deliverable'}}]},signature:{type:'ed25519',data:'00'}};
@@ -22,4 +27,90 @@ test('the source change an SDK permanent error before commitment authentication 
  const chain=createBuyerChainReadback({sourceCapability,reader:{read:async()=>({status:'present',artifact,artifactKind:'FinalityCommitmentRecord',receipt:{writer:seller,logicalAddress,contentHash:contentHash(artifact),transactionRef:{value:projection.hash},nativeAddress:projection.content.to}}),verifyReceipt:async()=> 'valid'}});
  const result=await chain.readCommitment({agreement,listing,seller,signedProjection:projection});
  assert.equal(result.status,'indeterminate',JSON.stringify(result));
+});
+
+const causeChain = (error) => { const chain = []; for (let at = error; at instanceof Error && chain.length < 6; at = at.cause) chain.push(at); return chain; };
+
+// A committed purchase whose chain answers come from an injected reader: `verdict` is the receipt answer and
+// `record` the native commitment the reader returns; `reads` and `receiptChecks` count the reader's calls.
+async function injectedCommitment(sourceCapability, { record } = {}) {
+  const made = await committedPurchase({ jobId: JOB, publicEndpoint: PUBLIC_ENDPOINT });
+  const sellerClaim = made.listing.signature.signer, logicalAddress = `dacs3:commit:${JOB}`;
+  const projection = { hash: 'c'.repeat(64), content: { from: addressForClaim(sellerClaim), to: 'stor-commitment', data: ['storageProgram', { metadata: { logicalAddress, artifactKind: 'FinalityCommitmentRecord' } }] }, signature: { type: 'ed25519', data: '00' } };
+  const artifact = record ?? made.anchored.record;
+  const state = { verdict: 'valid', reads: 0, receiptChecks: 0, now: T0 };
+  const receipt = { ...made.anchored.anchorReceipt, writer: sellerClaim, contentHash: contentHash(artifact), transactionRef: { kind: 'demos-storage-program', value: projection.hash } };
+  const reader = { read: async () => { state.reads++; return { status: 'present', artifact, artifactKind: 'FinalityCommitmentRecord', receipt }; },
+    verifyReceipt: async () => { state.receiptChecks++; return state.verdict; } };
+  const chain = createBuyerChainReadback({ sourceCapability, reader, now: () => state.now });
+  const read = (fresh = false) => chain.readCommitment({ agreement: made.agreement, listing: made.listing, seller: sellerClaim, signedProjection: projection, fresh });
+  return { made, state, read };
+}
+
+test('ordinary commitment, delivery and payment evidence reads retain verified evidence on a foreign fault and evict a receipt cache after failed reauthentication', async (t) => {
+  await t.test('a foreign fault at the source leaves each read indeterminate with its cause', async () => {
+    const node = await offeredCommitmentNode(), injected = new Error('TEST foreign fault');
+    node.fail('searchStoragePrograms', injected);
+    const chain = createBuyerChainReadback({ sourceCapability: node.sourceCapability, now: () => FIRST_OBSERVATION_MS });
+    const agreementHash = 'd'.repeat(64), payloadHash = 'e'.repeat(64);
+    const deliveryBinding = { jobId: JOB_ID, agreementHash, listing: listingPin(LISTING), payloadHash };
+    const reads = {
+      commitment: chain.readCommitment({ agreement: AGREEMENT, listing: LISTING, seller: SELLER.claim, signedProjection: node.projection, fresh: true }),
+      deliverable: chain.readDeliverable({ jobId: JOB_ID, agreementHash, listing: LISTING, seller: SELLER.claim, deliveryBinding, receiptContentHash: payloadHash, settlementId: 'TEST-settlement',
+        signedProjection: signedCreate({ TEST: 'deliverable' }, { logicalAddress: deliverableAddress(JOB_ID), artifactKind: 'Deliverable' }) }),
+      deliveryEvidence: chain.readDeliveryEvidence({ agreement: AGREEMENT, listing: LISTING, seller: SELLER.claim,
+        signedProjection: signedCreate({ TEST: 'evidence' }, { logicalAddress: deliveryEvidenceAddress(JOB_ID), artifactKind: 'SettlementEvidence' }) }),
+    };
+    for (const [name, pending] of Object.entries(reads)) {
+      const result = await pending;
+      assert.equal(result.status, 'indeterminate', name);
+      assert.equal(result.authenticated, undefined, name);
+      assert.ok(causeChain(result.cause).includes(injected), `${name} keeps the source error as its cause`);
+    }
+  });
+  await t.test('a failed fresh receipt reauthentication evicts the cached commitment and keeps no verdict', async () => {
+    const node = await offeredCommitmentNode();
+    const c = await injectedCommitment(node.sourceCapability);
+    const verified = await c.read();
+    assert.equal(verified.status, 'verified', JSON.stringify(verified));
+    assert.deepEqual(await c.read(), verified, 'a second read reuses the verified commitment');
+    assert.equal(c.state.reads, 1);
+    c.state.verdict = 'indeterminate';
+    const failed = await c.read(true);
+    assert.equal(failed.status, 'indeterminate');
+    assert.equal(failed.authenticated, undefined);
+    c.state.verdict = 'valid';
+    assert.equal((await c.read()).status, 'verified');
+    assert.equal(c.state.reads, 3, 'the evicted entry is read again');
+  });
+});
+
+test('readCommitment with malformed local now refuses before resume; a permanent resume error rejects only after authenticated attributable resolution, while an unauthenticated record stays indeterminate', async (t) => {
+  const node = await offeredCommitmentNode();
+  const seller = party(2);
+  const made = await committedPurchase({ jobId: JOB, publicEndpoint: PUBLIC_ENDPOINT });
+  const unsigned = { ...made.anchored.record, agreementHash: 'd'.repeat(64) };
+  delete unsigned.signature;
+  // The seller signed a record that binds another Agreement: an authenticated contradiction of this purchase.
+  const contradicting = { ...unsigned, signature: { algorithm: 'ed25519', signer: seller.claim, value: seller.sign(Buffer.from(`dacs-finality-commitment:v1:${contentHash(unsigned)}`, 'utf8')).toString('base64url') } };
+  for (const now of [Number.NaN, -1, 1.5, '1793102400000']) await t.test(`a local clock of ${String(now)}`, async () => {
+    const c = await injectedCommitment(node.sourceCapability, { record: contradicting });
+    c.state.now = now;
+    const result = await c.read(true);
+    assert.equal(result.status, 'indeterminate', JSON.stringify(result));
+    assert.equal(result.authenticated, undefined);
+    assert.match(result.reason, /local commitment clock/);
+    assert.equal(c.state.receiptChecks, 1, 'only the read\'s own receipt check ran: no resume');
+  });
+  await t.test('an authenticated seller record that contradicts the purchase', async () => {
+    const c = await injectedCommitment(node.sourceCapability, { record: contradicting });
+    const result = await c.read(true);
+    assert.deepEqual({ status: result.status, authenticated: result.authenticated }, { status: 'rejected', authenticated: true });
+  });
+  await t.test('a record whose signature does not verify', async () => {
+    const c = await injectedCommitment(node.sourceCapability, { record: { ...contradicting, signature: { ...contradicting.signature, value: made.anchored.record.signature.value } } });
+    const result = await c.read(true);
+    assert.equal(result.status, 'indeterminate', JSON.stringify(result));
+    assert.equal(result.authenticated, undefined);
+  });
 });
