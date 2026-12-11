@@ -119,7 +119,10 @@ let jobSequence = 0;
  * and `lookupWith` throws. `buyer` (`{ claim, signBytes }`, optional) replaces the fixture's buyer key.
  *
  * Without `walletSession`, `startHost({ dataDirectory, buildCapabilities })` (default `startSellerHost`) starts each host. With
- * `listingNotAfterMs` the Listing's validity ends `listingNotAfterMs` after `startAt`; without it the Listing has no end. A buyer that
+ * `listingNotAfterMs` the Listing's validity ends `listingNotAfterMs` after `startAt`; without it the Listing has no end. With
+ * `vettedContext` (`'seller'` or `'independent'`) the seller's context provider answers a buyer's context request with the full
+ * Agreement input over the presentation the request carries and both parties' Vet records, the seller's own record signed by the seller
+ * or by a separate verifier; without it, with a fixed present answer. A buyer that
  * reaches the host through another route than its direct challenge route hands the identity bundle it presented to
  * `takeBuyerBundle(jobId, bundle)`, and the Agreement it finalized with the seller to `takeAgreement(jobId, plan, contributions)`,
  * which finalizes it as `purchase()` does, keeps it under the job's Agreement address and resolves with a copy. Each refuses, with a
@@ -129,7 +132,7 @@ let jobSequence = 0;
  */
 export async function nativePaymentWorld(t, worldOptions = {}) {
   const { directories = null, retained = null, onEvent = () => {}, contextSessionState = null, walletSession = null, startAt = T0, ticking = false,
-    startHost = startSellerHost, listingNotAfterMs } = worldOptions;
+    startHost = startSellerHost, listingNotAfterMs, vettedContext = null } = worldOptions;
   const publishSignedCreates = Object.hasOwn(worldOptions, 'publishSignedCreates') ? worldOptions.publishSignedCreates : true;
   let afterPaymentObservation = worldOptions.afterPaymentObservation ?? null;
   const sellerKey = walletSession === null ? walletOf(17) : keyOf(walletSession.signer);
@@ -319,14 +322,29 @@ export async function nativePaymentWorld(t, worldOptions = {}) {
     },
     readNetworkInfo: readInactiveForkNetworkInfo });
   let wallet = walletSession === null ? openWallet() : null;
+  // The full derive input over the presentation the buyer's context request carries, with both parties' Vet records; the seller's
+  // own record is signed by the seller, or with `vettedContext: 'independent'` by a separate verifier.
+  // Each job's answer is kept, and a passive read of the job's retained records gives it back, so the seller can read its planned
+  // Agreement for a state read before the proposal.
+  const sellerVerifier = vettedContext === 'independent' ? walletOf(19) : sellerKey, vettedAnswers = new Map();
+  const vettedContextAnswer = async ({ scope, buyerIdentityBundle }) => {
+    const input = seller.agreementInput({ jobId: scope.jobId, listing, buyerBundle: buyerIdentityBundle, generatedAt: scope.generatedAt });
+    const buyerRef = await admission.vetRecord(scope.jobId, buyerKey.claim, buyerIdentityBundle, { requirement: listing.buyerRequirement });
+    const sellerRef = await admission.vetRecord(scope.jobId, sellerKey.claim, listing.seller.identity, { requirement: SELLER_REQUIREMENT, verifier: sellerVerifier });
+    const answer = { disposition: 'present', value: { scope: clone(scope), input: { ...input, buyer: { ...input.buyer, vetRecordRef: buyerRef }, seller: { identityBundle: listing.seller.identity, vetRecordRef: sellerRef } } } };
+    vettedAnswers.set(scope.jobId, answer);
+    return clone(answer);
+  };
   const demDeliveryContext = createDemDeliveryContext({ authority: AUTHORITY, vetMode: KIT_TP1_VET_MODE,
-    resolveBuyer: async (input) => presentContextAnswer(input),
-    recoverBuyer: async () => null, resumableBuyer: async () => null, bindRetainedScope: () => ({ sellerBundlePresentedBy: sellerKey.claim }),
+    resolveBuyer: async (input) => (vettedContext ? vettedContextAnswer(input) : presentContextAnswer(input)),
+    recoverBuyer: async ({ scope }) => (vettedAnswers.has(scope?.jobId) ? clone(vettedAnswers.get(scope.jobId)) : null), resumableBuyer: async () => null,
+    bindRetainedScope: () => ({ sellerBundlePresentedBy: sellerKey.claim }),
+    // A job whose context the provider answered proposes over that answer's input and Vet records.
     resolveSeller: async ({ jobId }) => {
-      const input = await vettedInput(jobId);
+      const vetted = vettedAnswers.has(jobId), input = vetted ? clone(vettedAnswers.get(jobId).value.input) : await vettedInput(jobId);
       const invocation = (party, claim, verifier) => ({ vetRecordRef: input[party].vetRecordRef, evaluatedParty: claim, requirement: clone(party === 'buyer' ? listing.buyerRequirement : SELLER_REQUIREMENT),
         verifier, freshness: [], dealSpecific: [] });
-      return { disposition: 'present', value: { input, vetRequirements: [invocation('buyer', buyerKey.claim, sellerKey.claim), invocation('seller', sellerKey.claim, sellerKey.claim)] } };
+      return { disposition: 'present', value: { input, vetRequirements: [invocation('buyer', buyerKey.claim, sellerKey.claim), invocation('seller', sellerKey.claim, vetted ? sellerVerifier.claim : sellerKey.claim)] } };
     } });
   const readCommitmentReceipt = Object.assign(async (commitment) => artifactAnchor.verifyReceipt({
     logicalAddress: commitment.anchorReceipt.logicalAddress, artifact: commitment.record, artifactKind: 'FinalityCommitmentRecord', receipt: commitment.anchorReceipt,
