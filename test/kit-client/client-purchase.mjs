@@ -179,6 +179,7 @@ const TEST_RUN_LABEL = /^TEST-RUN-[A-Za-z0-9._-]{8,80}$/;
 const FIXTURE_MEMBERS = Object.freeze(['listing', 'listingPin', 'sellerClaim', 'sellerPublicEndpoint', 'buyerClaim', 'buyerFixtureIdentity', 'profileBinding', 'currentLocal', 'fetchAsHost']);
 const PKCS8_ED25519_PREFIX = Buffer.from('302e020100300506032b657004220420', 'hex');
 const SELLER_ACCESS_MEMBERS = ['sellerEndpointProof', 'sellerRoute'], SELLER_ROUTE_MEMBERS = ['url', 'publicOrigin'];
+const NO_SELLER_SIGNER = 'the buyer world has no seller signer';
 // The world's private record: its buyer signer, approver expectations, seller requests, seller authority and wire context, dropped by close().
 const worlds = new WeakMap();
 const refuse = (message) => () => { throw new TypeError(message); };
@@ -585,7 +586,7 @@ export async function openCompletedBuyerWorld(options) {
     const proof = typeof endpointProof === 'function' ? await endpointProof({ binding, local: owner.currentLocal(), listingPin: fixture.listingPin,
       publicEndpoint: fixture.sellerPublicEndpoint, now: now(), readCommitmentReceipt: receipts.reader }) : null;
     // A node whose seller has no endpoint signer can sign no discovery document, so no seller request of this world could be proved.
-    if (node && proof === null) throw new TypeError('the buyer world has no seller signer');
+    if (node && proof === null) throw new TypeError(NO_SELLER_SIGNER);
     const session = sessionWallet, endpointProofCalls = { count: 0 };
     // The client signs each request with a proof it reads from the seller's discovery document; the transport still takes this option.
     const seller = { sessionSignerFor: () => ({ claim: session.claim, sign: (bytes) => session.signBytes(bytes) }), sessionPolicyFor: () => ({ expiresAt: now() + SESSION_LIFETIME_MS }),
@@ -601,8 +602,9 @@ export async function openCompletedBuyerWorld(options) {
         sourceCapability: composition.transport, requestWallet: (walletOptions) => composition.walletFactory(walletOptions) }) }) };
     const fetchSeller = recordingSeller({ reach: reachSellerHost({ node, sellerAccess, fixture }), node, address: () => address, requests: sellerRequests });
     // Discovery reads at the fixture Listing's endpoint reach the seller host's own signed discovery route. The stand-in is taken
-    // down with the world, but it is not one of the world's opened objects, so `onClose` does not name it.
-    const discovery = forwardDiscovery({ after: (close) => opened.push({ name: 'discovery', close }) }, reachSellerHost({ node, sellerAccess, fixture }));
+    // down with the world, but it is not one of the world's opened objects, so `onClose` does not name it. A world with no seller
+    // signer refuses the read with that world's own error, as its first seller request would.
+    const discovery = forwardDiscovery({ after: (close) => opened.push({ name: 'discovery', close }) }, proof === null ? refuse(NO_SELLER_SIGNER) : reachSellerHost({ node, sellerAccess, fixture }));
     const feeCeilingOs = PAID_WRITE_FEE_CEILING_OS, verifier = completedWorldVerifier(fixture);
     const protocol = withSeller(fetchSeller, () => protocolFor({ db, ops, coordinates, store, admission, chain, feeCeilingOs, now, buyerAccess: { assertWallet() {} },
       receiptFeeCeilings: WORLD_RECEIPT_FEE_CEILINGS, buyerMandateCapOs: MANDATE_CAP_OS, listingVerifier: verifier, service: { kind: 'fixed-text' },

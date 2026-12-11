@@ -94,7 +94,7 @@ test('session_gone_reapprove from the commit and replayed-commit paths, which pr
     noSellerTraffic(seen.s);
   }
   const source = readFileSync(new URL('../src/dacs/protocol-purchases.mjs', import.meta.url), 'utf8');
-  assert.equal(source.match(/\bsellerFor\(/g).length, 8, 'a new sellerFor call site needs its catch reviewed for session_gone_reapprove');
+  assert.equal(source.match(/\bsellerFor\(/g).length, 10, 'a new sellerFor call site needs its catch reviewed for session_gone_reapprove');
 });
 
 test('session_gone_reapprove from a plan step\'s DEM context route after a restart is rethrown unchanged and records no note, attempt or seller request', async (t) => {
@@ -346,7 +346,7 @@ test('no renewed delegation is saved without a verified buyer signature, and not
   const files = readdirSync(srcDir, { recursive: true }).filter((name) => name.endsWith('.mjs'));
   const callers = (pattern) => files.filter((name) => pattern.test(readFileSync(join(srcDir, name), 'utf8'))).map((name) => name.replaceAll('\\', '/')).sort();
   assert.deepEqual(callers(/\bsessionRenewalAccept\(/), ['dacs/protocol-purchases.mjs', 'purchases.mjs']);
-  assert.deepEqual(callers(/createSellerSessionKeys|seller-session-keys/), ['dacs/seller-session-keys.mjs', 'index.mjs']);
+  assert.deepEqual(callers(/createSellerSessionKeys|seller-session-keys/), ['dacs/seller-session-keys.mjs']);
 });
 
 test('while purchase actions are held, both renewal methods reject profile_not_admitted before any read', async (t) => {
