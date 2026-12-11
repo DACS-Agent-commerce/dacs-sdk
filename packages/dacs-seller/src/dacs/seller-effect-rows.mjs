@@ -7,6 +7,7 @@ import { canonicalize, contentHash, createFixedPriceAgreementSigningPlan } from 
 import { DACS_SELLER_HTTP_LIMITS, DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
 import { resumeRequired } from './explicit-resume.mjs';
 import { DELEGATED_COMMAND_REFUSALS, withSignedCreateTexts } from './seller-delegated-command.mjs';
+import { isPendingPaymentAnswer } from './seller-agent.mjs';
 import { SELLER_DERIVED_REQUEST_HEADER_MAX_LENGTH } from './seller-delegated-commands.mjs';
 import { SellerTransportError } from './seller-transport-auth.mjs';
 
@@ -25,11 +26,6 @@ function proposedDraft(payload) {
     throw new SellerTransportError('peer_proposal_invalid', 422, { cause });
   }
 }
-// True for the Base route's live-attempt refusal, seller_effect_pending (503).
-function isPendingRefusal({ status, text }) {
-  if (status !== 503) return false;
-  try { return JSON.parse(text)?.error === 'seller_effect_pending'; } catch { return false; }
-}
 // A row's handler: the Base route, run once.
 const runBase = ({ run }) => run();
 
@@ -47,7 +43,8 @@ const runBase = ({ run }) => run();
  * decorated answer would make the command answer too large to send. A callback that throws refuses signed_create_unavailable (503).
  * The payment's `afterEffect` answers a command for the job's own retained payment claim, while `agent.paymentWithheldNeverInvoked(jobId)`
  * reports a Deliverable CREATE withheld before any broadcast, with 503 `{ error: 'seller_stopped', message,
- * cause: 'explicit_resume_required' }` and the retained resume scope; the Base route's own refusal seller_effect_pending (503) is left as it is.
+ * cause: 'explicit_resume_required' }` and the retained resume scope, when the Base answer is not final; any other Base answer,
+ * including the live-attempt refusal seller_effect_pending (503), is kept as it is.
  */
 export function createEffectCommandRows({ agent, publicSignedCreates }) {
   const retainedHash = (jobId) => { const retained = agent.transportAgreementOf(jobId); return retained === null ? null : contentHash(retained); };
@@ -66,15 +63,19 @@ export function createEffectCommandRows({ agent, publicSignedCreates }) {
   };
   const row = (path, rebuild, extra = {}) => Object.freeze({ path, rebuild, handler: runBase, ...extra });
   const { proposals, commitments, payments, bundleRequest, bundleCountersignature } = DACS_SELLER_HTTP_PATHS;
-  // While its Deliverable CREATE is withheld before any broadcast, a payment answers the closed seller_stopped refusal with cause
-  // explicit_resume_required. The job's own retained claim also gets the retained resume scope so its row can be resumed; another
-  // claim's answer is kept as it stands. A payment sent while another attempt of the job runs is refused seller_effect_pending and
-  // keeps that answer: the CREATE is not withheld yet, or is being resumed, and a suspension saved now would be resumed against that attempt.
+  // True for the answers the Base route gives when the journal's withheld CREATE stopped the payment: its own signed 503 seller_stopped
+  // with cause explicit_resume_required, the uncertain answer another assembly classifies it as, or a 200 whose payment is not final.
+  const withheldCreate = (outcome) => {
+    if (outcome.status !== 200 && outcome.status !== 503) return false;
+    try { const answer = JSON.parse(outcome.text); return outcome.status === 200 ? isPendingPaymentAnswer(answer)
+      : answer?.error === 'operation_uncertain' || (answer?.error === 'seller_stopped' && answer?.cause === 'explicit_resume_required'); } catch { return false; }
+  };
+  // The job's own retained claim answers the closed seller_stopped refusal while its Deliverable CREATE is withheld and never
+  // broadcast, with the retained resume scope; any other Base answer, including seller_effect_pending and another claim's, stays as it is.
   const paymentAnswer = async (hookCtx, outcome) => {
-    if (isPendingRefusal(outcome) || agent.paymentWithheldNeverInvoked?.(hookCtx.jobId) !== true
+    if (!withheldCreate(outcome) || agent.paymentWithheldNeverInvoked?.(hookCtx.jobId) !== true
         || !agent.retainsPaymentClaim(hookCtx.jobId, hookCtx.payload)) return pointAnswer(payments)(hookCtx, outcome);
     const resumeScope = await agent.retainedPaymentCreate(hookCtx.jobId);
-    if (resumeScope === null) return pointAnswer(payments)(hookCtx, outcome);
     const { code, message, cause } = resumeRequired();
     return { status: 503, text: JSON.stringify({ error: code, message, cause }), resumeScope };
   };
