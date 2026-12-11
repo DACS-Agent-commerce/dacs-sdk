@@ -346,7 +346,7 @@ test('no renewed delegation is saved without a verified buyer signature, and not
   const files = readdirSync(srcDir, { recursive: true }).filter((name) => name.endsWith('.mjs'));
   const callers = (pattern) => files.filter((name) => pattern.test(readFileSync(join(srcDir, name), 'utf8'))).map((name) => name.replaceAll('\\', '/')).sort();
   assert.deepEqual(callers(/\bsessionRenewalAccept\(/), ['dacs/protocol-purchases.mjs', 'purchases.mjs']);
-  assert.deepEqual(callers(/createSellerSessionKeys|seller-session-keys/), ['dacs/seller-session-keys.mjs', 'index.mjs']);
+  assert.deepEqual(callers(/createSellerSessionKeys|seller-session-keys/), ['dacs/seller-session-keys.mjs']);
 });
 
 test('while purchase actions are held, both renewal methods reject profile_not_admitted before any read', async (t) => {
