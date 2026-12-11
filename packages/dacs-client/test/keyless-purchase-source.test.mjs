@@ -85,8 +85,9 @@ function protocolOver(w, source) {
   const commitment = createDevnetNativeCommitmentCapability({ authority: 'TEST-RUN-keyless-source',
     anchor: { authority: 'TEST-RUN-keyless-source', readRetained() { throw new Error('TEST-not-used'); }, verifyReceipt() { throw new Error('TEST-not-used'); } } });
   return createProtocolPurchases({ store: createSqlitePurchaseStore(), receiptFeeCeilings: { payFeeCeilingOs: '1000', anchorFeeCeilingOs: '2000' }, buyerMandateCapOs: '100000000000', coordinates: { unresolvedForSender: () => [] }, fetchImpl: w.node.fetch, now: () => T0,
+    listingVerifier: { verify() { throw new Error('TEST-not-used'); } }, service: { kind: 'fixed-text' },
     dacsProtocol: { walletAgreement: { sourceCapability: source, network: source.pins.network, rpcUrl: source.pins.endpoint, journal: w.journal(), bridgeFor: () => ({}) },
-      nativeSellerCommitment: commitment, nativeAgreementPayment: source, sellerEndpoint: () => 'https://seller.example.invalid' } });
+      nativeSellerCommitment: commitment, nativeAgreementPayment: source } });
 }
 
 test('a keyless purchase source has exactly the members the purchase flow reads and passes only the Agreement transport check', async t => {

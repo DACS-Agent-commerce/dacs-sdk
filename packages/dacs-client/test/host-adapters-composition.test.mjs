@@ -2,8 +2,12 @@
 // operations, accounts and challenges adapters.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { registerHooks } from 'node:module';
+import { resolve as discoveryConnector } from './helpers/discovery-connector-loader.mjs';
 import { installPurchaseAdmissionHook, loadAdmissionDouble } from './helpers/purchase-admission-hook.mjs';
 
+// Before any client source loads: the seller's discovery reads reach the world's stand-in seller.
+registerHooks({ resolve: discoveryConnector });
 installPurchaseAdmissionHook();
 const { setPurchaseAdmission } = await loadAdmissionDouble();
 const { compositionWorld, NOW, HANDOFF_TTL_MS } = await import('./helpers/public-composition-world.mjs');

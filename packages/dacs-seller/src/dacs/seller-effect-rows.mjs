@@ -5,7 +5,7 @@
 // does, before the command stores and signs it.
 import { canonicalize, contentHash, createFixedPriceAgreementSigningPlan } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_LIMITS, DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
-import { DELEGATED_COMMAND_REFUSALS } from './seller-delegated-command.mjs';
+import { DELEGATED_COMMAND_REFUSALS, withSignedCreateTexts } from './seller-delegated-command.mjs';
 import { SELLER_DERIVED_REQUEST_HEADER_MAX_LENGTH } from './seller-delegated-commands.mjs';
 import { SellerTransportError } from './seller-transport-auth.mjs';
 
@@ -13,7 +13,8 @@ import { SellerTransportError } from './seller-transport-auth.mjs';
 // text plus the request, which the derived request header (base64url, at most SELLER_DERIVED_REQUEST_HEADER_MAX_LENGTH characters)
 // carries, so the request is at most three quarters of that length.
 const ANSWER_WRAP_RESERVE = Math.floor(SELLER_DERIVED_REQUEST_HEADER_MAX_LENGTH * 3 / 4) + 33;
-// The largest decorated answer, in canonical bytes, whose wrapped command answer stays within the response limit.
+// The largest decorated answer, in canonical bytes with its signed CREATEs as text, whose wrapped command answer stays within the
+// response limit.
 const DECORATED_ANSWER_MAX_BYTES = DACS_SELLER_HTTP_LIMITS.maxResponseBodyBytes - ANSWER_WRAP_RESERVE;
 const SIGNED_CREATE_UNAVAILABLE = 'signed_create_unavailable';
 
@@ -51,7 +52,7 @@ export function createEffectCommandRows({ agent, publicSignedCreates }) {
     try { decorated = await publicSignedCreates(jobId, answer, path); } catch (cause) {
       throw new SellerTransportError(SIGNED_CREATE_UNAVAILABLE, DELEGATED_COMMAND_REFUSALS[SIGNED_CREATE_UNAVAILABLE].status, { cause });
     }
-    if (decorated === answer || Buffer.byteLength(canonicalize(decorated)) > DECORATED_ANSWER_MAX_BYTES) return outcome;
+    if (decorated === answer || Buffer.byteLength(canonicalize(withSignedCreateTexts(decorated))) > DECORATED_ANSWER_MAX_BYTES) return outcome;
     return { status: outcome.status, text: JSON.stringify(decorated) };
   };
   const row = (path, rebuild, extra = {}) => Object.freeze({ path, rebuild, handler: runBase, ...extra });

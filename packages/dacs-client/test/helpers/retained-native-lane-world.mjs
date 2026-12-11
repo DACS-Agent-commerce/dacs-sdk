@@ -26,7 +26,6 @@ export { IDENTITY, NOW };
 const HANDOFF_SECRET = 'TEST-'.repeat(8);
 const APPROVAL_ORIGIN = 'https://portal.example.invalid';
 const APPROVAL_PURPOSE = 'approve-purchase';
-const SELLER_ENDPOINT = 'https://seller.example.test';
 const AUTHORITY = 'TEST-RUN-retained-lane0';
 const LISTING_HASH = 'e'.repeat(64);
 const PRICE = { amount: '2.5', amountOs: '2500000000' };
@@ -92,7 +91,12 @@ export async function retainedLaneWorld(t, standIns, { handoffTtlMs = DAY_MS, fi
     try { await closeHandles(); } finally { rmSync(directory, { recursive: true, force: true }); }
   });
   const stopped = () => { counters.stopReads++; return world.stop; };
-  const verifier = { verify: async () => ({ transactable: true, payee: seller.address, price: PRICE, contentHash: LISTING_HASH, checks: [], evidence: { chainMode: 'public-chain-read' } }) };
+  // The host's one Listing verifier, for prepare and the protocol's eligibility reads. A seller is reached only after a fresh
+  // eligibility read and its discovery read, so `sellerLookups` counts the fresh reads.
+  const verifier = { verify: async (query) => {
+    if (query.fresh) counters.sellerLookups++;
+    return { transactable: true, payee: seller.address, price: PRICE, contentHash: LISTING_HASH, checks: [], evidence: { chainMode: 'public-chain-read' } };
+  } };
   const commitment = createDevnetNativeCommitmentCapability({ authority: AUTHORITY,
     anchor: { authority: AUTHORITY, readRetained() { throw new Error('TEST not used'); }, verifyReceipt() { throw new Error('TEST not used'); } } });
 
@@ -149,8 +153,9 @@ export async function retainedLaneWorld(t, standIns, { handoffTtlMs = DAY_MS, fi
     // Both public factories over these stores; `passiveOnly` omits the fee ceiling and the protocol's chain.
     const composeFactories = ({ passiveOnly = false, withStop = true } = {}) => {
       const protocol = client.createProtocolPurchases({ ...factoryOptions({ passiveOnly, withStop }), ...(passiveOnly ? {} : { chain }), ...RECEIPT_LIMITS, buyerAccess: { assertWallet() { counters.buyerAccess++; } },
+        listingVerifier: verifier, service: { kind: 'fixed-text' },
         dacsProtocol: { walletAgreement: { sourceCapability: native.source, network: 'testnet', rpcUrl: native.source.pins.endpoint, journal, bridgeFor: () => ({}) },
-          nativeSellerCommitment: commitment, nativeAgreementPayment: native.source, sellerEndpoint: () => { counters.sellerLookups++; return SELLER_ENDPOINT; } } });
+          nativeSellerCommitment: commitment, nativeAgreementPayment: native.source } });
       return { protocol, service: serviceWith(protocol, { passiveOnly, withStop }) };
     };
     Object.assign(world, { db, ops, coordinates, accountId: accounts.accountId, native, journal, durable, chain, serviceWith, compose: composeFactories }, composeFactories());
