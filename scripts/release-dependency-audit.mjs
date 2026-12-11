@@ -113,10 +113,16 @@ function admittedManifest(release, archive, location, entry) {
 }
 
 // The dependency keys `fields` (a manifest or lock entry) declares, each mapped to the last of `edgeFields` that names
-// it and to whether that edge is optional: by that field, or a peer that peerDependenciesMeta marks optional.
+// it and to whether that edge is optional: by that field, or a peer that peerDependenciesMeta marks optional. Each
+// peerDependenciesMeta entry is a record whose `optional`, when present, is a boolean.
 function declaredEdges(fields, label, edgeFields) {
   const meta = fields.peerDependenciesMeta ?? {};
   if (!isRecord(meta)) throw unevaluated(`${label} has a malformed peerDependenciesMeta`);
+  for (const [name, entry] of Object.entries(meta)) {
+    if (!isRecord(entry) || (entry.optional !== undefined && typeof entry.optional !== "boolean")) {
+      throw unevaluated(`${label} has a malformed peerDependenciesMeta entry for ${JSON.stringify(name)}`);
+    }
+  }
   const edges = new Map();
   for (const [field, optional] of edgeFields) {
     if (fields[field] !== undefined && !isRecord(fields[field])) throw unevaluated(`${label} has a malformed ${field}`);

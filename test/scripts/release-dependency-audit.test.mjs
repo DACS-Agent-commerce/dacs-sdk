@@ -214,6 +214,10 @@ test("preparation mode reports unassessed advisories without failing; strict mod
 
   const renamed = coreGraph({ coreFields: { name: `${CORE}-renamed` } });
   const reversioned = coreGraph({ coreFields: { version: "9.9.9" } });
+  const peerEntries = { "node_modules/peer": { version: "1.0.0", peer: true } };
+  const peerFields = (meta) => ({ peerDependencies: { peer: "*" }, peerDependenciesMeta: meta });
+  const malformedPeerEntry = coreGraph({ coreFields: peerFields({ peer: [] }), entries: peerEntries });
+  const malformedPeerFlag = coreGraph({ coreFields: peerFields({ peer: { optional: "yes" } }), entries: peerEntries });
   const linked = join(scratch, "linked-core.tgz");
   symlinkSync(world.set.tarballs[CORE], linked);
   const oversized = join(scratch, "oversized-core.tgz");
@@ -229,6 +233,9 @@ test("preparation mode reports unassessed advisories without failing; strict mod
   const refusals = {
     "a packed manifest with another name": [renamed, () => {}],
     "a packed manifest with another version": [reversioned, () => {}],
+    "a packed manifest with a peer metadata entry that is not a record": [malformedPeerEntry, () => {}],
+    "a packed manifest with a peer metadata optional flag that is not a boolean": [malformedPeerFlag, () => {}],
+    "a lock entry with a peer metadata entry that is not a record": [world, changeLock(`node_modules/${CORE}`, (packages, location) => { packages[location].peerDependenciesMeta = { peer: [] }; })],
     "a missing tarball path": [world, changeTarball(join(scratch, "absent.tgz"))],
     "a linked tarball path": [world, changeTarball(linked)],
     "an oversized tarball": [world, changeTarball(oversized)],
@@ -251,6 +258,8 @@ test("preparation mode reports unassessed advisories without failing; strict mod
       assert.throws(() => evaluateReleaseGraph(input), UNEVALUATED, `${label} in ${mode} mode`);
     }
   }
+  const optionalFalse = coreGraph({ coreFields: peerFields({ peer: { optional: false } }), entries: peerEntries });
+  assert.equal(evaluateReleaseGraph(graphInput({ ...optionalFalse, audit: auditOf([]) })).passed, true);
   const linkedInput = graphInput({ ...world, audit });
   changeTarball(linked)(linkedInput);
   assert.throws(() => evaluateReleaseGraph(linkedInput), (error) => error.cause?.code === "ELOOP");
