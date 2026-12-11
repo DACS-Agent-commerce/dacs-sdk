@@ -49,10 +49,10 @@ function startSubstitution(app, { digest, publicKeyHex, paths }) {
 }
 
 // The register file's lines for a seller clock file: `Date.now` replaced, before the child's own entry loads, by the real time
-// plus the file's offset, read on every call and never rounded. The offset is a whole number of milliseconds, never
-// negative and never smaller than one already read; a missing or malformed file or a decreasing offset throws
-// TEST-seller-clock:<what> from the call, and the first call is made here, so a child whose file is wrong at start does not start.
-const sellerClockSource = (sellerClockFile) => `import { readFileSync as readSellerClockFile } from 'node:fs';
+// plus the file's offset, read on every call and never rounded, or floored to the whole second with `wholeSecondClock`.
+// The offset is a whole number of milliseconds, never negative and never smaller than one already read; a missing or malformed
+// file or a decreasing offset throws TEST-seller-clock:<what> from the call, and the first call is made here, so a child whose file is wrong at start does not start.
+const sellerClockSource = (sellerClockFile, wholeSecondClock) => `import { readFileSync as readSellerClockFile } from 'node:fs';
 const realNow = Date.now;
 let sellerClockOffset = 0;
 const readSellerClockOffset = () => {
@@ -64,13 +64,13 @@ const readSellerClockOffset = () => {
   return sellerClockOffset;
 };
 readSellerClockOffset();
-Date.now = () => realNow() + readSellerClockOffset();
+Date.now = () => ${wholeSecondClock ? 'Math.floor((realNow() + readSellerClockOffset()) / 1000) * 1000' : 'realNow() + readSellerClockOffset()'};
 `;
 
 // The register file's text: the seller clock when there is one, guard admission, the start children's hook when there is a fixture
 // record, then the recorder (registered last, so it sees what the other hooks served), then the trap, whose calls are appended to
 // the transcript when the child exits.
-const registerSource = ({ guardUrl, transcriptFile, allowedPorts, startHookData, sellerClockFile }) => `${sellerClockFile === undefined ? '' : sellerClockSource(sellerClockFile)}import { appendFileSync } from 'node:fs';
+const registerSource = ({ guardUrl, transcriptFile, allowedPorts, startHookData, sellerClockFile, wholeSecondClock }) => `${sellerClockFile === undefined ? '' : sellerClockSource(sellerClockFile, wholeSecondClock)}import { appendFileSync } from 'node:fs';
 import { register } from 'node:module';
 import { registerKitGuardFixture } from ${JSON.stringify(KIT_GUARD_FIXTURE_URL)};
 import { installNoNetworkTrap } from ${JSON.stringify(NO_NETWORK_TRAP_URL)};
@@ -93,16 +93,17 @@ process.on('exit', () => {
  * not exist yet), the loader makes that file private holding offset 0, every child's `Date.now` runs that many milliseconds ahead
  * (sellerClockSource), and the result also has `advanceSellerClockBy(ms)`, which moves the offset forward by a positive whole `ms`
  * (replacing the file atomically, so a running child reads the old or the new offset, never part of one) and returns the new
- * offset; it throws `TEST-seller-clock:advance` for any other `ms`. Throws `TEST-cli-fixture-loader:unrecognized-layout` for an
- * `app` that is not a prepared consumer, and `TEST-cli-fixture-loader:qualification-source:<what>` or
+ * offset; it throws `TEST-seller-clock:advance` for any other `ms`. With `wholeSecondClock`, that same clock is floored to the whole
+ * second, the resolution of the fixture node's block times. Throws `TEST-cli-fixture-loader:unrecognized-layout` for an `app` that
+ * is not a prepared consumer, and `TEST-cli-fixture-loader:qualification-source:<what>` or
  * `...:purchase-hold-source:declaration` when an installed module cannot take its substitution.
  */
-export function cliFixtureLoader({ app, work, allowedPorts, nodeCa, fixtureRecord, sellerClockFile }) {
+export function cliFixtureLoader({ app, work, allowedPorts, nodeCa, fixtureRecord, sellerClockFile, wholeSecondClock = false }) {
   const guardUrl = installedGuardUrl(app);
   const startHookData = fixtureRecord === undefined ? null : startSubstitution(app, fixtureRecord);
   const transcriptFile = join(work, 'transcript.jsonl'), registerFile = join(work, 'register-cli-fixture.mjs');
   if (sellerClockFile !== undefined) writeFileSync(sellerClockFile, '0', { mode: 0o600, flag: 'wx' });
-  writeFileSync(registerFile, registerSource({ guardUrl, transcriptFile, allowedPorts, startHookData, sellerClockFile }));
+  writeFileSync(registerFile, registerSource({ guardUrl, transcriptFile, allowedPorts, startHookData, sellerClockFile, wholeSecondClock }));
   const env = { NODE_OPTIONS: `--import=${pathToFileURL(registerFile).href}`, DACS_SELLER_APP: app, ...(nodeCa === undefined ? {} : { NODE_EXTRA_CA_CERTS: nodeCa }) };
   const transcript = () => {
     const lines = existsSync(transcriptFile) ? readFileSync(transcriptFile, 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line)) : [];
