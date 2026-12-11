@@ -72,6 +72,10 @@ test('the packed client ships the private keyless brand module, and its installe
   const manifest = JSON.parse(readFileSync(join(packageDir, 'package.json'), 'utf8'));
   assert.ok(entryPointClosure().includes('src/dacs/keyless-brands.mjs'));
   assert.ok(manifest.files.includes('src/dacs/keyless-brands.mjs'));
+  for (const retired of ['src/dacs/seller-wire-authentication.mjs', 'src/dacs/session-delegation-revision.mjs']) {
+    assert.equal(entryPointClosure().includes(retired), false);
+    assert.equal(manifest.files.includes(retired), false);
+  }
   const { app, run } = installPackedPair(t);
   writeFileSync(join(app, 'keyless-brands.mjs'), `
     import assert from 'node:assert/strict';

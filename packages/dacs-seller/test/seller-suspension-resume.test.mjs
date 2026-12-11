@@ -17,7 +17,6 @@ const { createEffectHistoryReader } = await import('@kynesyslabs/dacs-client/wal
 const { openDurableWalletJournal } = await import('@kynesyslabs/dacs-client/wallet/durable-journal');
 const { forkWithheldChild, listingResumeWorld, reopenedWorld } = await import('./helpers/seller-withheld-world.mjs');
 const { PAST_LEASE_MS, forkResumeChild, resumeHostWorld, resumeJob, sharedFiles } = await import('./helpers/seller-resume-host-world.mjs');
-const { resumeBuyer } = await import('./helpers/seller-resume-buyer-world.mjs');
 const { jobPassContext } = await import('../src/dacs/effect-boundary.mjs');
 const { createOperationSuspensions, suspensionState } = await import('../src/dacs/operation-suspension.mjs');
 const { DEFAULT_HISTORY_IO, SUSPENSIONS_ROOT } = await import('../src/dacs/effect-history.mjs');
@@ -304,33 +303,6 @@ test('KILL observed by an EB pass suspends the operation durably; removing KILL 
   const lane = await states(r.files.dataDirectory, operationId);
   assert.deepEqual(lane.map(({ state, of, requestHash }) => [state, of, requestHash]), [['suspended', undefined, undefined], ['resumed', suspended.seq, sent.requestHash]],
     'one resumed record names the explicit request\'s wire hash');
-});
-
-test('a KILL observed after a job CREATE signature leaves a retained, never-transmitted candidate; after restart timers and sweeps send nothing, and a new explicit buyer request resumes that candidate once', RESUME_TEST, async (t) => {
-  const r = await resumeHostWorld(t), jobId = resumeJob(32);
-  await r.agree(jobId);
-  const buyerSide = await resumeBuyer(t, r, jobId);
-  const { operationId, suspended, retained } = await stoppedCommitment(r, jobId, () => buyerSide.service.submitAgreement(buyerSide.get()).catch(() => {}));
-  buyerSide.reload();
-  const before = r.effects();
-  // Timers and sweeps after the restart: the startup sweep ran, and a running sweep interval passes with no send.
-  r.clock.advance(SWEEP_INTERVAL_MS);
-  assert.deepEqual(r.effects(), before, 'timers and sweeps sent nothing');
-  // The stopped attempt answered that its CREATE is withheld; the buyer's named resume reads the hint and sends one proof.
-  const stored = buyerSide.get().state.protocol.sellerSuspension;
-  assert.deepEqual([stored?.cause, stored?.path], ['explicit_resume_required', PATHS.commitments], 'the buyer recorded the withheld answer');
-  await buyerSide.service.recheck(buyerSide.get(), undefined, { resumeSuspensionId: stored.id });
-  const resumed = buyerSide.sent.find((entry) => entry.resumeProof !== null);
-  assert.ok(resumed, `one request carried the explicit resume proof: ${JSON.stringify(buyerSide.sent.map(({ path, status, answer, suspended }) => [path, status, answer?.error, answer?.cause, suspended]))} ${JSON.stringify(buyerSide.get().state.protocol.sellerSuspension)}`);
-  assert.deepEqual([resumed.path, resumed.status, resumed.answer.status], [PATHS.commitments, 200, 'committed'], JSON.stringify(resumed.answer));
-  assert.deepEqual(r.broadcasts(jobId), [retained], 'the retained CREATE is sent once');
-  const requestHash = wireRequestHash(JSON.parse(Buffer.from(resumed.header, 'base64url').toString('utf8')).payload);
-  const lane = await states(r.files.dataDirectory, operationId);
-  assert.deepEqual(lane.map(({ state, of, requestHash: hash }) => [state, of, hash]), [['suspended', undefined, undefined], ['resumed', suspended.seq, requestHash]]);
-  r.clock.advance(PAST_LEASE_MS);
-  const repeat = await r.commit(jobId, { resume: true });
-  assert.equal(repeat.status, 200, 'the commitment reads back committed');
-  assert.deepEqual([r.broadcasts(jobId).length, (await states(r.files.dataDirectory, operationId)).length], [1, 2], 'a repeat sends and appends nothing');
 });
 
 test('a new explicit authorized request resumes a suspended operation once by compare-and-set; a compensated authorization revision is never revived; earlier dispatch history is kept. A stop during a Listing CREATE is recorded under its publication operation id and only the operator\'s explicit publication command resumes it; a buyer request, timer and startup sweep do not. A lost stop response retried through HTTP after both peers restart leaves the suspension intact and makes no registration or transmission with fresh ordinary authentication. Explicit public resume obtains the bound proof and broadcasts once; replayed, mismatched, malformed, oversized and expired proofs register nothing and leave the suspension intact; concurrent consumers have one winner and the loser registers nothing; a pass refusing after registration registers once, sends nothing and keeps the suspension, while replay adds no registration or transmission; and an ordinary retry for work never suspended or withheld still succeeds', RESUME_TEST, async (t) => {

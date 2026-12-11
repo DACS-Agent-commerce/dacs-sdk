@@ -29,7 +29,7 @@ import { isDevnetAgreementTransport, DEVNET_AGREEMENT_KIND } from '../wallet/dev
 import { NotWiredError, OperationError } from '../client-errors.mjs';
 import { verifyDemosSignature, claimForAddress, decodeSignature } from '../signatures.mjs';
 import { attachIdentityPresentation, buildUnsignedIdentityBundle, verifyComponent } from './listing.mjs';
-import { createSellerHttpsClient, EXPLICIT_RESUME_REQUIRED, OPERATION_SUSPENDED, sellerEndpointOrigin, SELLER_REQUEST_POLICY, SellerRefusedError, SellerTlsUnusableError, SellerUnavailableError, sellerFailureCause, sellerFailureAttempt, withheldPaymentError } from './seller-http.mjs';
+import { EXPLICIT_RESUME_REQUIRED, OPERATION_SUSPENDED, sellerEndpointOrigin, SELLER_REQUEST_POLICY, SellerRefusedError, SellerTlsUnusableError, SellerUnavailableError, sellerFailureCause, sellerFailureAttempt, withheldPaymentError } from './seller-http.mjs';
 import { createSellerHttpsConnector } from './seller-https-connector.mjs';
 import { createDemosSr2WalletBridge, DemosSr2BridgeError, PAID_WRITE_NOT_ISSUED_CODES, SR2_WALLET_KIND } from './demos-sr2-wallet-bridge.mjs';
 import { DemosSr2Error } from './demos-sr2-adapter.mjs';
@@ -59,16 +59,14 @@ import { NATIVE_AGREEMENT_PAYMENT, usesNativeAgreementPayment, nativeAgreementPa
 import { NATIVE_PAYMENT_EVIDENCE, nativePaymentEvidenceConfig, usesNativePaymentEvidence } from './native-payment-evidence-consumer.mjs';
 import { assertRetainedProofUnchanged, readRetainedNativeLaneProof } from './retained-native-lane-proof.mjs';
 import { sourceDemoSellerTransportConfig } from './source-demo-seller-transport.mjs';
-import { isKeylessBoundary, stopSessionOfBoundary } from './keyless-brands.mjs';
-import { sessionDelegationRev } from './session-delegation-revision.mjs';
+import { isKeylessBoundary } from './keyless-brands.mjs';
 import { verifySellerSessionDelegation, sellerSessionDelegationSigningBytes, DACS_SELLER_HTTP_LIMITS, DACS_SELLER_HTTP_PATHS, DACS_SELLER_HTTP_ROUTES, DACS_SELLER_SESSION_PATHS } from '@kynesyslabs/dacs/wire';
 import { createSellerSessionCommandClient } from './seller-session-command-client.mjs';
 import { SELLER_ANSWER_CLASS } from './seller-response-class.mjs';
 import { admitNewSessionRequest, sealedSessionAnswer, sessionAnswerFits, sessionRequest, sessionSnapshot, storedSessionReplay } from './seller-session-records.mjs';
-import { createSellerWireAuthentication } from './seller-wire-authentication.mjs';
-import { anchoredTupleMembers, createContinuationEvidence, keepCommitmentTuple, matchesCommitmentSummary } from './continuation-evidence.mjs';
+import { anchoredTupleMembers, matchesCommitmentSummary } from './continuation-evidence.mjs';
 import { readDemDeliveryReady } from './dem-delivery-consumer.mjs';
-import { CHAIN_POINTER_ASK_LIMIT, CHAIN_READBACK_OPERATOR_ACTION, chainPointerAskDue, deliveryPointerDiffers, missingChainPointers, PAYMENT_OPEN, replacementAnswerProblem } from './seller-session-lifecycle.mjs';
+import { CHAIN_POINTER_ASK_LIMIT, CHAIN_READBACK_OPERATOR_ACTION, chainPointerAskDue, deliveryPointerDiffers, missingChainPointers, replacementAnswerProblem } from './seller-session-lifecycle.mjs';
 import { NATIVE_DEM_DELIVERY_SOURCE, nativeDemDeliveryConfig } from './native-dem-delivery-consumer.mjs';
 import { DEVNET_NATIVE_COMMITMENT_MARKER, devnetNativeCommitmentConfig } from '../devnet-demo/commitment-consumer.mjs';
 import { BuyerChainReadbackUnsupported, createBuyerChainReadback, POINTER_MISSING, signedCreateBytes, signedCreateFor } from './buyer-chain-readback.mjs';
@@ -122,14 +120,6 @@ const PLAN_WAIT_MS = 60000;
 const SESSION_CLAIM_PREFIX = 'did:demos:agent:';
 // The seller's challenge nonce: 32 random bytes as lowercase hex.
 const SESSION_NONCE = /^[0-9a-f]{64}$/;
-const SESSION_GONE_CODE = 'session_gone_reapprove';
-// The plugin's own refusal, never a code the seller chose: a refused seller answer is not this.
-const isSessionGone = (error) => error instanceof OperationError && error.code === SESSION_GONE_CODE;
-const sessionGone = () => new OperationError(SESSION_GONE_CODE, 'the seller session key this purchase approved is no longer held; the buyer must approve a new session key; nothing was signed or sent');
-// A retained delegation names the one key the buyer approved. Another key answers the named result before anything is built, signed or recorded.
-function assertDelegationNamesKey(delegation, signer) {
-  if (delegation && `${SESSION_CLAIM_PREFIX}${delegation.payload?.sessionPublicKey}` !== signer.claim) throw sessionGone();
-}
 // The begin proof the buyer's wallet signs: this text, then the canonical JSON of the proof payload.
 const SESSION_BEGIN_PROOF_DOMAIN = 'dacs-session-begin:v1:';
 // The members of the request a seller session answer names, sorted.
@@ -682,7 +672,7 @@ function closedResumeWindow(head) {
 // already-resolved operator capability (null when it has none, so the paths
 // that need one refuse with buyer_access_closed).
 // `stopped` is the host's synchronous stop check (host-stop.mjs): every place that reads the hold also reads it, so
-// while it answers stopped no request is signed with the session key and none is sent.
+// while it answers stopped no seller command is sent.
 // `feeCeilingOs` is the host's per-write fee ceiling and `chain.getTransactionFees()` reads the fee it is compared with;
 // a missing ceiling or fee refuses the buyer's Agreement write.
 // `receiptFeeCeilings` and `buyerMandateCapOs` are the host's explicit seller receipt inputs; a native payment composition needs both.
@@ -737,9 +727,6 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
   const nativePayment = nativeAgreementPaymentConfig(dacsProtocol?.nativeAgreementPayment, { walletConfig, sellerSr2Commitment:sellerCommitmentConfig, coordinates, fetchImpl, now, readbackCache });
   const nativeEvidence = nativePaymentEvidenceConfig(dacsProtocol?.nativePaymentEvidence);
   const sellerTransport = sourceDemoSellerTransportConfig(dacsProtocol?.sellerTransport);
-  // A keyless boundary's session key is stopped, and its seed zero-filled, once the purchase's seller session ends.
-  const stopKeylessSession = stopSessionOfBoundary(sellerTransport?.effectBoundary);
-  if (stopKeylessSession) ops.onTransition?.((changed) => { if (changed.state?.protocol?.sellerSessionFinalAt !== undefined) stopKeylessSession(changed.id); });
   if (nativeEvidence && !nativePayment) throw new TypeError('native payment evidence requires the existing native Agreement/payment capability');
   if (nativeDemDelivery && (!demDeliveryContext || !nativeEvidence)) throw new TypeError('native DEM delivery requires DEM context and native payment evidence');
   if (nativeEvidence && nativeEvidence.rpcOrigin !== new URL(walletConfig.rpcUrl).origin) throw new TypeError('native evidence and the approved native wallet must use the same owned fixture origin');
@@ -1022,8 +1009,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
       return scope;
     };
   }
-  // The readback steps: a recheck, the commit answer replay and a plan step over an unknown context request. Seller clients
-  // built inside one may send a held route's stored bytes again; the seller answers a repeated operation from its own record.
+  // Readback may resend an unanswered delegated command under its saved ID.
   const readbackReplayScope = new AsyncLocalStorage();
   const asReadbackReplay = (work) => readbackReplayScope.run(true, work);
   // holder: the calling flow's `{get(), set(next)}` over its own `current`, so the request records advance the flow's row.
@@ -1034,21 +1020,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     if (isDelegated(operation)) return delegatedCommands(holder);
     const url = dacsProtocol.sellerEndpoint(operation.terms.seller.claim);
     if (!url) throw new OperationError('seller_agent_unavailable', 'no seller agent endpoint is known for this seller; nothing was signed or paid');
-    const requestRecords = createSellerRequestRecords({ db, ops, transaction, holder, now, hostStop, readbackReplay: readbackReplayScope.getStore() === true });
-    // Before a plan exists only the challenge and context routes can be signed: their Agreement hash is their scope's.
-    const p = operation.state.protocol, agreement = p.agreement?.artifact ?? p.planned?.draft;
-    const sessionSigner = sellerTransport.sessionSignerFor(operation);
-    assertDelegationNamesKey(p.sessionDelegation, sessionSigner);
-    // A keyless boundary checks every request against the approval of the retained signed delegation it names.
-    const approvalRef = stopKeylessSession && p.sessionDelegation?.signature !== undefined ? { purchaseId: operation.id, rev: sessionDelegationRev(p.sessionDelegation) } : undefined;
-    const authentication = createSellerWireAuthentication({ admission, effectBoundary: sellerTransport.effectBoundary, sessionSigner, delegation: p.sessionDelegation, approvalRef,
-      seller: operation.terms.seller.claim, publicEndpoint: url, endpointProof: sellerTransport.endpointProofFor(operation), now, evidence: () => continuationEvidence(holder.get()),
-      assertNotStopped: requestRecords.assertNotStopped,
-      job: { jobId: operation.terms.protocol.jobId, listingPin: listingPinFor(operation), profile: operation.terms.protocol.wireProfile,
-        ...(agreement ? { agreementHash: p.agreement?.hash ?? p.planned.plan.agreementHash, deadline: agreement.terms.deadline } : {}) } });
-    const client = createSellerHttpsClient({ publicEndpoint: url, connector: sellerConnector, commitOnSignature, requestRecords, authentication, timeoutMs: sellerRequestTimeoutMs, explicitResume: explicitResumeTaker() });
-    if (client.origin !== operation.terms.protocol.sellerAgent) throw new OperationError('seller_agent_changed', 'the seller agent endpoint changed since this purchase was prepared; nothing was signed or paid');
-    return client;
+    throw new OperationError('seller_agent_unavailable', 'this purchase has no delegated seller command channel; nothing was signed or sent to the seller');
   }
   // fresh: skip any reused native readback (payment-path gates).
   // answer: the seller's commit answer, whose signed CREATE bytes are only a pointer.
@@ -1061,10 +1033,6 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     const summary = operation.state.protocol.commitment, readback = summary ? await readCurrentCommitment(operation, { fresh: true }) : undefined;
     if (!matchesCommitmentSummary(readback, summary)) throw new OperationError('commitment_unverified', 'the seller\'s finalized commitment did not verify on re-read; nothing was sent');
   }
-  // Evidence for continuing requests and committed reads, rebuilt from the row. A verified row with no usable kept
-  // tuple bytes keeps them from one fresh authenticated readback (revision-neutral, so no flow's snapshot goes stale).
-  const continuationEvidence = createContinuationEvidence({ readCommitment: (operation) => readCurrentCommitment(operation, { fresh: true }),
-    keep: (operation, members) => keepCommitmentTuple({ db, ops, transaction }, operation, members) });
 
   // Terms + initial state for prepare (the caller already verified the Listing
   // and bound the network domain). The job id is added by the create path.
@@ -1214,13 +1182,6 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
       throw error;
     }
   };
-  // Session renewal requests: a stale save means another request saved first,
-  // so answer once more from the stored operation (its saved renewal), never
-  // with this unsaved one.
-  const fromStoredIfStale = (operation, error, retry) => {
-    if (!(error instanceof StaleProtocolCheck)) throw error;
-    return retry(ops.get(operation.accountId, operation.id));
-  };
   // Signing requests: a stale save means another request saved first, so the
   // step answers again from the stored operation (its saved signing bytes or
   // plan), never with its unsaved one. A step makes at most this many saves, so
@@ -1249,19 +1210,14 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
   // The wire reads its authority with no deadline of its own: stop waiting for a read after the seller request timeout.
   const withinSellerDeadline = (pending) => settleOnAbort(pending, AbortSignal.timeout(sellerRequestTimeoutMs))
     .catch((error) => { throw error?.name === 'TimeoutError' ? new OperationError('seller_authority_timeout', 'the wire authority read did not finish in time; nothing was signed or sent', undefined, { cause: error }) : error; });
-  // paymentOpen: a transfer for this purchase may already have been sent and is not verified, so the refusal must not invite a second payment.
-  function requireDelegationMargin(operation, step, { paymentOpen = false } = {}) {
+  function requireDelegationMargin(operation, step) {
     if (!operation.terms.protocol?.sellerTransport?.delegation) return;
     const expiresAt = operation.state.protocol?.sessionDelegation?.payload?.expiresAt;
     if (Number.isSafeInteger(expiresAt) && expiresAt - now() >= SELLER_DELEGATION_SAFETY_MARGIN_MS) return;
     const when = Number.isSafeInteger(expiresAt) ? new Date(expiresAt).toISOString() : 'unknown';
     const why = `the seller session delegation expires at ${when}, less than ${SELLER_DELEGATION_SAFETY_MARGIN_MS / 60000} minutes from now, so ${step} would need a seller write it may not finish; nothing was signed or sent.`;
-    if (paymentOpen) throw new OperationError('seller_delegation_expiring_payment_unresolved', `${why} A payment for this purchase may already have been sent and is not verified yet (status ${operation.status}): do not pay again and do not prepare a new purchase. Verify or recover the payment first (verify_deal, given the transaction hash from your wallet history if none was reported); once it is verified, the purchase can renew its seller session until the delegation expires.`);
     throw new OperationError('seller_delegation_expiring', `${why} Prepare a new purchase.`);
   }
-  // A paid purchase whose seller session delegation has expired: the seller takes no renewed key under it, and the buyer must not pay again.
-  const paidDelegationExpired = (expiresAt, options) => new OperationError('seller_delegation_expired', `the seller session delegation of this paid purchase has expired (its expiry is ${Number.isSafeInteger(expiresAt) ? new Date(expiresAt).toISOString() : 'unknown'}), so the seller will not take a renewed key under it; nothing was signed or sent. Do not pay again; keep the transaction hash.`, undefined, options);
-
   // ---- DACS-1 bootstrap: the wallet delegation, the seller's challenge, then the identity presentation ----
   // Each wallet message is saved before it is returned, and a repeat or restart returns the saved bytes.
   // Step 1 returns only the delegation message.
@@ -1287,7 +1243,6 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
       current = save(current, { sessionDelegation: { payload: sessionDelegationPayload(current) } }, { event: 'protocol_seller_session_requested' });
     }
     const delegation = current.state.protocol.sessionDelegation;
-    if (delegation && !delegated) assertDelegationNamesKey(delegation, sellerTransport.sessionSignerFor(current));
     requireDelegationMargin(current, 'the wallet delegation');
     if (current.state.protocol.delegationMessage === undefined) {
       const delegationMessage = await delegationWalletMessage(current.state.protocol.sessionDelegation.payload);
@@ -1304,8 +1259,8 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     throw new OperationError('seller_challenge_unavailable', 'this purchase declares no seller transport, so it cannot ask the seller for the challenge its identity presentation needs; nothing was signed or sent');
   }
 
-  // Step 2: the wallet's delegation is accepted, the session key asks for the seller's challenge, and the presentation message
-  // over the seller's nonce is returned. A repeat returns the saved message; only a session renewal replaces the accepted delegation.
+  // Step 2 accepts the wallet's delegation. A delegated purchase sends the bootstrap command;
+  // only the seller holds a session key. A repeat returns the saved presentation message.
   async function agreementDelegation(operation, delegationSignature) {
     assertPurchaseOpen();
     assertBuyerAccess(operation.terms.buyer.wallet, operation);
@@ -1319,7 +1274,6 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     requireStage(operation, 'identity');
     requireSellerChallenge(operation);
     const p = operation.state.protocol, delegated = isDelegated(operation);
-    if (!delegated) assertDelegationNamesKey(p.sessionDelegation, sellerTransport.sessionSignerFor(operation));
     if (p.identity) {
       requireLiveChallenge(operation);
       return { operation, message: p.identity.message };
@@ -1342,7 +1296,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
   }
 
   // The wire verifies the wallet's delegation over the saved payload; it is saved with the challenge scope it authorizes, in one save.
-  // Without a signature, the one a session renewal saved is used; the wire verifies it again before anything is sent.
+  // The wire verifies the saved wallet signature again before anything is sent.
   async function acceptDelegation(operation, delegationSignature) {
     const saved = operation.state.protocol.sessionDelegation;
     let signature;
@@ -1373,23 +1327,20 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     rejectBootstrap(operation, { kind: 'failed-bootstrap', code: 'context_challenge_expired', local: true }, 'the seller challenge expired before the identity presentation was accepted');
   }
 
-  // The delegation payload the wallet will be asked to sign. The expiry comes from the host's policy and is
-  // bounded before anything is built; the caller saves the payload, and it is never rebuilt after that.
-  // A delegated purchase delegates to the claim its begin exchange saved, until its begin scope's expiry, so the delegation cannot outlive that scope.
+  // The delegation payload uses the claim and expiry saved by the begin exchange.
+  // The caller saves the payload, and it is never rebuilt after that.
   function sessionDelegationPayload(operation) {
-    const begin = isDelegated(operation) ? operation.state.protocol.sessionBegin : null;
-    const claim = begin ? begin.claim : sellerTransport.sessionSignerFor(operation)?.claim;
-    if (typeof claim !== 'string' || !claim.startsWith(SESSION_CLAIM_PREFIX)) throw new OperationError('seller_delegation_invalid', 'the session signer has no claim');
+    const begin = operation.state.protocol.sessionBegin;
+    const claim = begin?.claim;
+    if (typeof claim !== 'string' || !claim.startsWith(SESSION_CLAIM_PREFIX)) throw new OperationError('seller_delegation_invalid', 'no saved begin claim names the seller session');
     const notBefore = now() - DACS_SELLER_HTTP_LIMITS.maxClockSkewMs;
-    const expiresAt = checkedSessionExpiry(operation, begin ? begin.scope.expiresAt : sellerTransport.sessionPolicyFor(operation)?.expiresAt, notBefore);
+    const expiresAt = checkedSessionExpiry(begin?.scope?.expiresAt, notBefore);
     return { version: '1', kind: 'seller-session-delegation', buyer: buyerClaim(operation), sessionPublicKey: claim.slice(SESSION_CLAIM_PREFIX.length),
       seller: operation.terms.seller.claim, listingPin: listingPinFor(operation), jobId: operation.terms.protocol.jobId, notBefore, expiresAt, profile: operation.terms.protocol.wireProfile };
   }
-  // A session expiry from the host's policy, bounded before anything is built from it.
-  function checkedSessionExpiry(operation, expiresAt, notBefore) {
+  // A saved session expiry bounded before anything is built from it.
+  function checkedSessionExpiry(expiresAt, notBefore) {
     if (!Number.isSafeInteger(expiresAt) || expiresAt <= notBefore || expiresAt - notBefore > DACS_SELLER_HTTP_LIMITS.maxDelegationLifetimeMs) throw new OperationError('seller_delegation_invalid', 'the seller session expiry policy is invalid');
-    // A keyless session key ends by the purchase's approval deadline, so its delegation may not name a later expiry.
-    if (stopKeylessSession && !(expiresAt <= Date.parse(operation.expiresAt))) throw new OperationError('seller_delegation_invalid', 'the seller session expiry is later than the purchase approval deadline');
     return expiresAt;
   }
 
@@ -1450,7 +1401,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     if (p.sessionBegin) return { operation, message: p.sessionBegin.buyerProofMessage };
     const buyer = buyerClaim(operation), jobId = operation.terms.protocol.jobId, seller = operation.terms.seller.claim, listingPin = listingPinFor(operation);
     const challengeScope = agreementChallengeScope({ operation, buyer, generatedAt: now() }), contextScopeHash = sha256Hex(canonicalize(challengeScope));
-    const expiresAt = checkedSessionExpiry(operation, sellerTransport.sessionPolicyFor(operation)?.expiresAt, now() - DACS_SELLER_HTTP_LIMITS.maxClockSkewMs);
+    const expiresAt = checkedSessionExpiry(sellerTransport.sessionPolicyFor(operation)?.expiresAt, now() - DACS_SELLER_HTTP_LIMITS.maxClockSkewMs);
     const requestId = randomUUID();
     const scope = { buyer, seller, jobId, listingPin, contextScopeHash, agreementHash: null, route: DACS_SELLER_SESSION_PATHS.begin, expiresAt };
     const proofPayload = { requestId, jobId, buyer, seller, listingPin, scopeHash: sha256Hex(canonicalize(scope)), expiresAt };
@@ -1590,86 +1541,6 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     }
     const current = holder.get();
     return { operation: save(current, { contextAcceptance: { ...current.state.protocol.contextAcceptance, answer, resolved } }, { event: 'protocol_seller_context_accepted' }) };
-  }
-
-  // A purchase whose session key the seller holds has no client session key to renew.
-  function refuseDelegatedRenewal(operation) {
-    if (isDelegated(operation)) throw new OperationError('invalid_state', 'this purchase uses a session key held by the seller, so there is no client session key to renew; nothing was signed or sent');
-  }
-
-  // ---- Re-approving the seller session key after a restart ----
-  // The retained delegation names a key that only the earlier process held. The buyer's wallet signs a new delegation naming the key this
-  // process holds now. Buyer, seller, Listing pin, job, profile and `expiresAt` stay those of the retained delegation: only `sessionPublicKey`
-  // and `notBefore` change, so approving restores the authority approved before and never a longer or wider one. Nothing is signed or sent here.
-  async function sessionRenewal(operation) {
-    assertPurchaseActionsAdmitted();
-    hostStop.assert();
-    assertBuyerAccess(operation.terms.buyer.wallet, operation);
-    try {
-      return await sessionRenewalOnce(operation);
-    } catch (error) {
-      return fromStoredIfStale(operation, error, sessionRenewalOnce);
-    }
-  }
-
-  async function sessionRenewalOnce(operation) {
-    assertSellerDeclaration(operation);
-    refuseDelegatedRenewal(operation);
-    const p = operation.state.protocol, retained = p.sessionDelegation;
-    if (!operation.terms.protocol.sellerTransport?.delegation || !retained) throw new OperationError('invalid_state', 'this purchase has no retained seller session delegation to renew');
-    if (p.sellerSessionFinalAt !== undefined) throw new OperationError('seller_session_ended', 'the seller session of this purchase has ended; there is nothing to renew');
-    // A paid purchase (settled_verified) renews until the delegation itself expires: the renewal is how the seller hears of the payment after a
-    // restart, and the seller still takes a request under a delegation that has not expired. Every other purchase keeps the safety margin; one
-    // whose transfer may already have been sent (PAYMENT_OPEN) is told to verify that payment, never to pay again or prepare a new purchase.
-    if (operation.status !== 'settled_verified') requireDelegationMargin(operation, 'a session renewal', { paymentOpen: PAYMENT_OPEN.has(operation.status) });
-    else if (!Number.isSafeInteger(retained.payload?.expiresAt) || retained.payload.expiresAt <= now()) throw paidDelegationExpired(retained.payload?.expiresAt);
-    let signer;
-    try { signer = sellerTransport.sessionSignerFor(operation); }
-    catch (error) { throw isSessionGone(error) ? new OperationError('session_not_started', 'no seller session key was started in this process; start one before asking for a renewal', undefined, { cause: error }) : error; }
-    const sessionPublicKey = signer.claim.slice(SESSION_CLAIM_PREFIX.length);
-    if (retained.payload.sessionPublicKey === sessionPublicKey) throw new OperationError('session_live', 'the retained delegation names the session key this process holds; there is nothing to renew');
-    let pending = p.pendingSessionDelegation, current = operation;
-    if (pending?.payload.sessionPublicKey !== sessionPublicKey) {
-      pending = { payload: { ...retained.payload, sessionPublicKey, notBefore: now() - DACS_SELLER_HTTP_LIMITS.maxClockSkewMs } };
-      current = save(operation, { pendingSessionDelegation: pending }, { event: 'protocol_seller_session_renewal_requested' });
-    }
-    const message = await delegationWalletMessage(pending.payload);
-    return { operation: current, delegation: { payload: pending.payload, message } };
-  }
-
-  // The buyer's signature over the pending payload is verified against the purchase's own scope before it is saved; nothing else grants a renewed key.
-  async function sessionRenewalAccept(operation, delegationSignature) {
-    assertPurchaseActionsAdmitted();
-    hostStop.assert();
-    assertBuyerAccess(operation.terms.buyer.wallet, operation);
-    try {
-      return await sessionRenewalAcceptOnce(operation, delegationSignature);
-    } catch (error) {
-      return fromStoredIfStale(operation, error, (stored) => sessionRenewalAcceptOnce(stored, delegationSignature));
-    }
-  }
-
-  async function sessionRenewalAcceptOnce(operation, delegationSignature) {
-    assertSellerDeclaration(operation);
-    refuseDelegatedRenewal(operation);
-    const p = operation.state.protocol, pending = p.pendingSessionDelegation;
-    if (!pending) throw sessionGone();
-    assertDelegationNamesKey(pending, sellerTransport.sessionSignerFor(operation));
-    let signature;
-    try { signature = decodeSignature(delegationSignature).toString('base64url'); }
-    catch (cause) { throw new OperationError('bad_signature', 'the wallet delegation signature encoding is invalid', undefined, { cause }); }
-    const delegation = { payload: pending.payload, signature }, agreement = p.agreement?.artifact ?? p.planned?.draft;
-    try { await withinSellerDeadline(verifySellerSessionDelegation(Buffer.from(JSON.stringify(delegation)), { ...delegationScope(operation), ...(agreement ? { deadline: agreement.terms.deadline } : {}) })); }
-    catch (error) {
-      // The delegation of a paid purchase expired after its renewal was prepared: the same refusal sessionRenewal gives, and nothing is saved.
-      if (operation.status === 'settled_verified' && error?.code === 'peer_delegation_expired' && !(pending.payload.expiresAt > now())) throw paidDelegationExpired(pending.payload.expiresAt, { cause: error });
-      throw error;
-    }
-    // The saved wallet message is replaced with the payload, so identityRequest never returns one payload with another's message.
-    const delegationMessage = await delegationWalletMessage(pending.payload);
-    const next = save(operation, { sessionDelegation: delegation, pendingSessionDelegation: undefined, delegationMessage },
-      { event: 'protocol_seller_session_renewed', data: { previousSessionPublicKey: p.sessionDelegation.payload.sessionPublicKey, sessionPublicKey: pending.payload.sessionPublicKey } });
-    return { operation: next };
   }
 
   // ---- DACS-3 plan: the exact Agreement the wallet will sign ----
@@ -2094,7 +1965,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
       }
       commitAnswer = await sellerFor({ get: () => current, set: (next) => { current = next; } }).commit(current.terms.protocol.jobId, signedProjection === undefined ? {} : { signedProjection });
     } catch (error) {
-      if (error instanceof StaleProtocolCheck || isSessionGone(error)) throw error;
+      if (error instanceof StaleProtocolCheck) throw error;
       current = note(current, 'commit-request', error instanceof SellerRefusedError ? 'refused' : 'unavailable', error.message, {}, sellerFailureAttempt(error));
       // A held commit request is settled only by a recheck's replay, whose committed answer carries the seller receipt Pay needs.
       // Reading the chain here could save the commitment without that receipt, and no later step would ask for it again.
@@ -2126,7 +1997,6 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     if (projected && !p.agreement?.signedProjection) return { reason: 'no kept Agreement signed CREATE to repeat the seller commit request unchanged' };
     try { return { answer: await asReadbackReplay(() => sellerFor({ get: () => operation, set: (next) => { operation = next; } }).commit(operation.terms.protocol.jobId, projected ? { signedProjection: p.agreement.signedProjection } : {})) }; }
     catch (error) {
-      if (isSessionGone(error)) throw error;
       return { reason: `the seller's commit answer could not be replayed (${error instanceof SellerRefusedError ? 'refused' : 'unavailable'}: ${String(error?.message ?? error).slice(0, 160)})` };
     }
   }
@@ -2310,7 +2180,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     } catch (error) {
       // A deleted or lost session key never ends the readback: re-read the retained
       // pointer instead, so delivery stays current only on a fresh read.
-      const pointer = !retained && (error?.code === 'seller_session_retired' || isSessionGone(error)) ? retainedSellerAnswer(operation) : null;
+      const pointer = !retained && error?.code === 'seller_session_retired' ? retainedSellerAnswer(operation) : null;
       if (pointer) return advanceNativeEvidence(operation, coords, { retained: pointer, ...({ pointerAsk, sellerProblem: 'the seller session key is retired', sellerGone: true }) });
       if (holding && asking) return withoutSeller(`the seller ${error instanceof SellerRefusedError ? 'refused' : 'could not be asked'} (${String(error?.message ?? error).slice(0, 120)})`);
       // An Agreement readback that is not a definite rejection is indeterminate.
@@ -2569,8 +2439,6 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     agreementDelegation,
     sessionIdentityAccept,
     sessionContextAccept,
-    sessionRenewal,
-    sessionRenewalAccept,
     planRequest,
     runningPlan,
     planRunning,

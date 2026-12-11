@@ -147,13 +147,6 @@ test('without a retained plan only the challenge and context routes are signed; 
   const signed = await request(w, wire.DACS_SELLER_HTTP_PATHS.contextChallenge);
   assert.equal(signed.payload.agreementHash, sha256Hex(canonicalize({ jobId: JOB })), 'signed under the scope hash');
 });
-test('a session signer without a claim refuses before a delegation payload is saved', async (t) => {
-  const w = await world(t);
-  w.options = { ...w.options, sessionSigner: { sign() {} } };
-  const p = await fixturePurchase(t, w);
-  await assert.rejects(identity(p), code('seller_delegation_invalid'));
-  assert.equal(p.get().state.protocol.sessionDelegation, undefined);
-});
 test("with an authority reader that answers late, identityRequest resolves to a wallet message holding bytes, never a nested Promise, and only after the binding check", async (t) => {
   const w = await world(t), p = await purchase(t, w);
   let entered, release, finished = false;

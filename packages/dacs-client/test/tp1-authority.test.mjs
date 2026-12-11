@@ -53,7 +53,7 @@ function admitPurchases(t, state = 'testnet-tp1') {
 /** The four token-taking capability constructors, each built from an authority and an explicit binding. */
 const CONSTRUCTORS = [
   { name: 'source demo seller transport', fixture: 'TEST-fixture-seller',
-    build: (authority, binding) => createSourceDemoSellerTransport({ authority, binding, sessionSignerFor: noop, sessionPolicyFor: noop, endpointProofFor: noop, effectBoundary: readOnlyBoundary }),
+    build: (authority, binding) => createSourceDemoSellerTransport({ authority, binding, sessionPolicyFor: noop, endpointProofFor: noop, effectBoundary: readOnlyBoundary }),
     declared: capability => capability.declaration.authority, configured: sourceDemoSellerTransportConfig },
   { name: 'DEM delivery context', fixture: 'TEST-fixture-context',
     build: (authority, binding) => createDemDeliveryContext({ authority, binding, resolveBuyer: noop, resolveSeller: noop }),

@@ -632,13 +632,13 @@ const MEMBER_TABLE = {
     active: ['agreementDelegation', 'assertSellerAdmission', 'cancelNativePayment', 'checkDelivery', 'countersign', 'countersignRequest', 'holdChainReadback', 'identityRequest',
       'nativeIntentsSupersededBy', 'nativePaymentClaimed', 'nativePaymentFailed', 'nativePaymentRefused', 'nativePaymentSuperseded', 'nativePaymentTermsCancelled',
       'planFlightsRunning', 'planRequest', 'planRunning', 'prepareTerms', 'readIssuedPaymentForHandoff', 'readNativePaymentLane', 'recheck', 'recheckCommitment', 'runningPlan', 'sessionBeginAccept',
-      'sessionBeginRequest', 'sessionContextAccept', 'sessionIdentityAccept', 'sessionRenewal', 'sessionRenewalAccept', 'signRequest', 'submitAgreement', 'withNativePaymentLane'],
+      'sessionBeginRequest', 'sessionContextAccept', 'sessionIdentityAccept', 'signRequest', 'submitAgreement', 'withNativePaymentLane'],
     value: ['actionsAdmitted', 'available', 'chainReadback', 'nativePaymentReadbackAvailable'],
   },
   service: {
     passive: ['nativePaymentLaneRead', 'planRunning', 'portalEvidence', 'portalOperation', 'status', 'verifyDeal', 'verifyDealPassive'],
     active: ['agreementBeginAccept', 'agreementBeginRequest', 'agreementContextAccept', 'agreementDelegation', 'agreementIdentity', 'agreementIdentityAccept', 'agreementPlan', 'agreementSubmit', 'approve', 'cancel', 'completionCountersign', 'completionRequest', 'issueApprovalChallenge',
-      'nativePaymentLane', 'prepare', 'prepareHandoff', 'protocolRecheck', 'reportWalletResult', 'sessionRenewal', 'sessionRenewalAccept'],
+      'nativePaymentLane', 'prepare', 'prepareHandoff', 'protocolRecheck', 'reportWalletResult'],
     value: ['actionsAdmitted'],
   },
 };

@@ -15,7 +15,6 @@ const { keylessWorld, DEADLINE } = await import('./helpers/keyless-boundary-worl
 const { sellerWorld, purchase, T0 } = await import('./helpers/wire-client-fixture.mjs');
 const { testWallet } = await import('../../dacs-seller/test/helpers/protocol-fixture.mjs');
 const { DEMOS_SR2_FIXTURE_CHAIN_IDENTITY } = await import('../../dacs-seller/src/dacs/demos-sr2-adapter.mjs');
-const { sellerFlow } = await import('./helpers/stored-request-flows.mjs');
 const { delegatedBuyerWorld, plannedPurchase } = await import('./helpers/delegated-buyer-world.mjs');
 const { resignedAnswer } = await import('./helpers/resigned-answer.mjs');
 const { createBuyerChainReadback } = await import('../src/dacs/buyer-chain-readback.mjs');
@@ -23,11 +22,8 @@ const { createSourceDemoSellerTransport } = await import('../src/dacs/source-dem
 const OTHER_JOB = generateCanonicalJobId({ timestamp: T0, entropy: Buffer.alloc(10, 0x22) });
 const P = PATHS.proposals;
 const HELD = 'seller_request_readback_required';
-const COORDINATES = { verifiedAt: 'TEST-verified', reportedTxHash: 'a'.repeat(64), observation: { observation: { blockNumber: 1 } } };
 const pending = (s) => (init) => s.reply(init, 503, { error: 'seller_effect_pending' });
-const storedBody = (record) => JSON.parse(Buffer.from(record.bodyB64, 'base64url').toString());
 // The seams of the running seller flow (stored-request-flows.mjs): its fetch, chain readback and payment evidence reader.
-const flowState = () => globalThis[Symbol.for('TEST-stored-request-flows')];
 // Writes `lastClass` on the route's stored record, as an earlier call that ended that way leaves it.
 function recordWith(s, path, lastClass) {
   s.records().start(path, bodyFor(path));
@@ -92,40 +88,6 @@ for (const lastClass of ['unknown', 'suspended']) {
     assert.equal(s.fetches.length, 1, 'the context challenge is asked again');
   });
 }
-
-for (const [kind, answerFirst] of [['lost after the first byte', () => { throw Object.assign(new Error('TEST-answer-lost'), { code: 'ECONNRESET' }); }],
-  ['answered seller_effect_pending', (s, init) => s.reply(init, 503, { error: 'seller_effect_pending' })]]) {
-  test(`a paid purchase whose payment was ${kind} is held for ordinary calls, and recheck sends the stored payment once more and reads its evidence`, async (t) => {
-    let sends = 0;
-    const { s, service } = await sellerFlow(t, 'payment', (world, state) => {
-      state.fetch = async (_url, init) => { world.fetches.push(init); return ++sends === 1 ? answerFirst(world, init) : world.reply(init); };
-    });
-    const record = s.record(PATHS.payments);
-    assert.deepEqual([record.lastClass, s.fetches.length], ['unknown', 1]);
-    s.holder.set(s.p.get());
-    await assert.rejects(s.client().request(PATHS.payments, storedBody(record)), errorCode(HELD));
-    assert.equal(s.fetches.length, 1);
-    flowState().evidence.readEvidence = async () => ({ disposition: 'present', ref: { TEST: 'payment-ref' }, receipt: { TEST: 'payment-receipt' } });
-    const result = await service.recheck(s.p.get(), COORDINATES);
-    assert.equal(s.fetches.length, 2); sameBodies(s.fetches);
-    assert.equal(s.record(PATHS.payments).lastClass, 'result');
-    assert.equal(result.state.protocol.stage, 'payment-evidenced');
-  });
-}
-
-test('a payment answered seller_stopped refuses an ordinary call while suspended, and recheck naming the suspension sends it once', async (t) => {
-  let sends = 0;
-  const { s, service } = await sellerFlow(t, 'payment', (world, state) => {
-    state.fetch = async (_url, init) => { world.fetches.push(init); return ++sends === 1 ? world.reply(init, 503, { error: 'seller_stopped' }) : world.reply(init); };
-  });
-  const held = s.p.get().state.protocol.sellerSuspension, body = storedBody(s.record(PATHS.payments));
-  assert.deepEqual([s.record(PATHS.payments).lastClass, held.cause], ['suspended', 'seller_stopped']);
-  s.holder.set(s.p.get());
-  await assert.rejects(s.client().request(PATHS.payments, body), errorCode('invalid_state'));
-  await service.recheck(s.p.get(), COORDINATES, { resumeSuspensionId: held.id });
-  assert.equal(s.fetches.length, 2); sameBodies(s.fetches);
-  assert.equal(s.record(PATHS.payments).lastClass, 'result');
-});
 
 // The last handoff entry of `p` on `route`, and the seller request record of the command it stands for.
 const handoffOf = (w, p, route) => Object.entries(w.stored(p.id).state.protocol.delegatedCommandHandoffs ?? {}).filter(([, entry]) => entry.route === route).at(-1);
@@ -235,7 +197,7 @@ test('a held commit request is settled by the real readback: a matching record m
 test('on a keyless transport, recheck naming a host-stop suspension clears it, and nothing is signed or sent', async (t) => {
   const k = await keylessWorld(t, { purchaseId: null, base: await sellerWorld(t) });
   k.w.options.effectBoundary = k.boundary;
-  const p = await purchase(t, k.w, { sessionSignerFor: (operation) => k.signer(operation) });
+  const p = await purchase(t, k.w);
   await k.start(p.op.id);
   const row = p.get(), protocol = row.state.protocol;
   const sellerSuspension = { id: 'TEST-suspension', cause: 'writes_stopped', path: null, at: new Date(T0).toISOString() };
@@ -243,28 +205,6 @@ test('on a keyless transport, recheck naming a host-stop suspension clears it, a
   await p.service.recheck(p.get(), null, { resumeSuspensionId: sellerSuspension.id });
   assert.equal(p.get().state.protocol.sellerSuspension, undefined);
   assert.deepEqual([k.signatures, k.bytes], [0, 0]);
-});
-
-// A keyless boundary signs no resume proof, so the explicit resume replays the held route's stored bytes without one.
-test('on a keyless transport, recheck naming the suspension of a payment answered seller_stopped clears it and sends the stored payment once more with no resume proof', async (t) => {
-  let sends = 0, k;
-  const keylessTransport = async (s) => {
-    k = await keylessWorld(t, { purchaseId: null, base: s.w });
-    await k.start(s.p.op.id);
-    return { sellerTransport: createSourceDemoSellerTransport({ authority: 'TEST-wire', sessionSignerFor: (operation) => k.signer(operation),
-      sessionPolicyFor: () => ({ expiresAt: DEADLINE }), endpointProofFor: () => s.w.endpointProof, effectBoundary: k.boundary }) };
-  };
-  const { s, service } = await sellerFlow(t, 'payment', (world, state) => {
-    world.patch({ sessionDelegation: k.delegation });
-    state.fetch = async (_url, init) => { world.fetches.push(init); return ++sends === 1 ? world.reply(init, 503, { error: 'seller_stopped' }) : world.reply(init); };
-  }, keylessTransport);
-  const held = s.p.get().state.protocol.sellerSuspension;
-  assert.deepEqual([s.record(PATHS.payments).lastClass, held.cause, held.path], ['suspended', 'seller_stopped', PATHS.payments]);
-  await service.recheck(s.p.get(), COORDINATES, { resumeSuspensionId: held.id });
-  assert.equal(s.p.get().state.protocol.sellerSuspension, undefined);
-  assert.equal(s.fetches.length, 2); sameBodies(s.fetches);
-  assert.deepEqual(s.fetches.map(init => init.headers[DACS_SELLER_RESUME_HEADER]), [undefined, undefined]);
-  assert.equal(s.record(PATHS.payments).lastClass, 'result');
 });
 
 test('on a keyless transport, a readback replay of an unknown payment route sends the stored bytes once through the guarded signer with a fresh nonce', async (t) => {

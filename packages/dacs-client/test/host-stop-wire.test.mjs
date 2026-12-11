@@ -10,47 +10,11 @@ beforeEach(t => t.mock.method(Date, 'now', () => T0));
 const { OperationError } = await import('../src/client-errors.mjs');
 const { SellerUnavailableError } = await import('../src/dacs/seller-http.mjs');
 const { createHostStop } = await import('../src/host-stop.mjs');
-const { sellerFlow } = await import('./helpers/stored-request-flows.mjs');
 const P = PATHS.proposals;
-const recordOf = (row) => row.state.protocol.sellerRequests?.[P];
 const protocolOf = (s) => s.p.get().state.protocol;
-
-// A stop check that answers `false` until the purchase row holds a request record for the proposal route.
-const stopsOnceRecorded = (flow, { falseReadsAfterRecord = 0 } = {}) => {
-  let reads = 0;
-  return () => {
-    if (!flow.s || !recordOf(flow.s.p.get())) return false;
-    return ++reads > falseReadsAfterRecord;
-  };
-};
-const rememberFlow = (flow) => (s) => { flow.s = s; };
 const isStopRefusal = (error) => error instanceof OperationError && error.code === 'writes_stopped' && error.message === 'host stop refused: writes_stopped'
   && !(error instanceof SellerUnavailableError) && error.answerClass === undefined;
-
-function assertRefusedAtTheWire(flow) {
-  const { s } = flow;
-  assert.equal(s.w.state.signs.length, 0);
-  assert.equal(s.fetches.length, 0);
-  const record = recordOf(s.p.get());
-  assert.equal(record.lastClass, 'not-sent');
-  assert.equal(record.attempts, 1);
-  assert.equal(record.clearAttempts, 1);
-  assert.equal(protocolOf(s).sellerSuspension.cause, 'writes_stopped');
-}
-// Clears the purchase's suspension, as an explicit resume does, so the next call can be sent.
 const resume = (s) => s.records().resume(protocolOf(s).sellerSuspension.id);
-
-test('stopped at request entry: submitAgreement rejects with the OperationError writes_stopped itself, the session signer is called 0 times, nothing is fetched, and the attempt of the proposal route is finished not sent', async (t) => {
-  const flow = {};
-  await assert.rejects(sellerFlow(t, 'agreement', rememberFlow(flow), {}, { stopped: stopsOnceRecorded(flow) }), isStopRefusal);
-  assertRefusedAtTheWire(flow);
-});
-
-test('stopped between the authority read of the wire and the signature: submitAgreement rejects with the OperationError writes_stopped itself, the session signer is called 0 times and the attempt is finished not sent', async (t) => {
-  const flow = {};
-  await assert.rejects(sellerFlow(t, 'agreement', rememberFlow(flow), {}, { stopped: stopsOnceRecorded(flow, { falseReadsAfterRecord: 1 }) }), isStopRefusal);
-  assertRefusedAtTheWire(flow);
-});
 
 for (const [point, signs] of [['before signing', 0], ['after signing', 1]]) {
   test(`a stop after the request is recorded and ${point} finishes the attempt not sent, and after resume the next call sends once`, async (t) => {
