@@ -96,3 +96,27 @@ test("final install lock admission requires all five exact registry entries and 
   const parseError = (() => { try { admit(bytesOf("TEST-not-json")); } catch (error) { return error; } })();
   assert.ok(parseError.cause instanceof Error, "the parse error is kept as the cause");
 });
+
+test("final install lock admission skips the registry check only for an optional entry of an install that omits optional dependencies", () => {
+  // npm records an optional dependency it does not install under --omit=optional, with its own resolution.
+  const optionalGit = { version: "1.0.0", resolved: "git+ssh://git@example.test/test-optional-git.git#0123456", optional: true };
+  const lockWith = (entry) => {
+    const lock = registryLock(receiptsOf(ARCHIVES));
+    lock.packages["node_modules/test-optional-git"] = entry;
+    return lock;
+  };
+  const admit = (lock, recipe = registryRecipe()) => assertFinalInstallLock({ lockBytes: Buffer.from(JSON.stringify(lock)), recipe, archives: ARCHIVES });
+
+  const admitted = lockWith(optionalGit);
+  assert.equal(admit(admitted), dependencyGraphIdentity(admitted, ARCHIVES));
+
+  const required = { ...optionalGit };
+  delete required.optional;
+  const refusals = {
+    "the same entry without optional": () => admit(lockWith(required)),
+    "optional as a string": () => admit(lockWith({ ...optionalGit, optional: "true" })),
+    "an optional link": () => admit(lockWith({ ...optionalGit, link: true })),
+    "a recipe that keeps optional dependencies": () => admit(lockWith(optionalGit), { ...registryRecipe(), omitOptional: false }),
+  };
+  for (const [label, action] of Object.entries(refusals)) assertReleaseRefusal(action, "final_install_lock_invalid", label);
+});

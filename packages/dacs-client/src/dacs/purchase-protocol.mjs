@@ -278,8 +278,7 @@ export function commitmentReader(anchors, orchestrator) {
 // read that names it; it saves the identity with the purchase, and a throw or
 // rejection refuses that call, which then sends nothing.
 // `proposalResultGate` `{verify, save, revalidate}` (required): the anchor, and so commitments/signature, runs only on a
-// saved proposal result that verifies again, or on a verified complete proposal answer once it was saved. An optional
-// `storedAnswer` gives the complete answer a durable seller exchange already saved when this one published no proposal.
+// saved proposal result that verifies again, or on this exchange's own complete answer once it verified and was saved.
 export async function exchangeAgreement({ plan, draft, buyerClaim, buyerBundle, agreementSignature, seller, anchorAdapter, retainTransportIdentity, proposalResultGate, commitOnSignature = false, workerId = 'plugin-buyer' }) {
   assertPurchaseActionsAdmitted();
   if (!anchorAdapter) throw new TypeError('native Agreement anchor adapter is required');
@@ -299,9 +298,8 @@ export async function exchangeAgreement({ plan, draft, buyerClaim, buyerBundle, 
   const anchorRefusal = async (anchorInput) => {
     const saved = await proposalResultGate.revalidate({ anchorInput });
     if (saved.result) return null;
-    const answer = completeAnswer ?? (await proposalResultGate.storedAnswer?.() ?? null);
-    if (!answer) return `no verified proposal result is saved: ${saved.refusal}`;
-    const verified = await proposalResultGate.verify({ answer, stateContribution, anchorInput });
+    if (!completeAnswer) return `no verified proposal result is saved: ${saved.refusal}`;
+    const verified = await proposalResultGate.verify({ answer: completeAnswer, stateContribution, anchorInput });
     return verified.refusal ?? (await proposalResultGate.save({ result: verified.result })).refusal ?? null;
   };
   const gated = (work) => async (input, fence) => {

@@ -878,7 +878,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
           : runCommand(pipe, admitCommand(pipe, DACS_SELLER_HTTP_PATHS.state, { transportIdentity }));
       },
       commit: (jobId, { signedProjection } = {}) => effect(commitments, { jobId, ...(signedProjection === undefined ? {} : { signedProjection }) }),
-      submitPayment: (body) => effect(payments, body),
+      submitPayment: async (body) => { await assertPaymentCommitment(holder.get()); return effect(payments, body); },
       bundleRequest: (jobId) => effect(bundleRequest, { jobId }),
       countersign: (jobId, buyerSignature) => effect(bundleCountersignature, { jobId, buyerSignature }),
       confirmBuyerCopy: async (jobId) => runCommand(pipe, admitCommand(pipe, bundleBuyerCopy, { jobId })),
@@ -905,13 +905,17 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     return runCommand(pipe, selected ?? admitCommand(pipe, route, payload));
   }
   // An effect command on `route` with `payload`, selected as the proposal is. A commitment or payment first needs the seller's
-  // binding of the Agreement on the stored row. A payment with another payload than a retention candidate's answers that
-  // candidate's answer, with nothing sent.
+  // binding of the Agreement on the stored row. A payment answer that is not final (a delivery still pending, or a re-ask left
+  // unanswered) is asked again under a new command ID; a ready delivery, a signed rejection or a saved refusal is reused.
   async function effectCommand(pipe, route, payload) {
     const selected = selectedEffectEntry(pipe.holder.get().state.protocol, route, payload);
     if (BINDING_GATED_ROUTES.has(route)) pipe.failures.unsent(() => assertStoredBinding(pipe.holder.get()));
-    const candidate = route === DACS_SELLER_HTTP_PATHS.payments && !selected ? paymentCandidate(pipe.holder.get().state.protocol) : undefined;
-    return candidate ? savedAnswer(candidate) : runCommand(pipe, selected ?? admitCommand(pipe, route, payload));
+    const payments = route === DACS_SELLER_HTTP_PATHS.payments;
+    const entry = selected === null ? undefined : pipe.holder.get().state.protocol.delegatedCommandHandoffs[selected];
+    const candidate = payments && !selected ? paymentCandidate(pipe.holder.get().state.protocol) : undefined;
+    if (candidate) return savedAnswer(candidate);
+    if (payments && (deliveryPending(entry) || (entry?.stage === 'pending' && entry.reaskOf))) return runCommand(pipe, admitCommand(pipe, route, payload, { members: { reaskOf: entry.reaskOf ?? selected } }));
+    return runCommand(pipe, selected ?? admitCommand(pipe, route, payload));
   }
   // Refuses invalid_state unless the stored purchase row holds the seller's binding of the row's Agreement hash. The stored row is
   // read, not the caller's copy, so a binding removed or changed since that copy was taken is seen.
@@ -943,6 +947,13 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
   // reads it back from the chain before it relies on it, and while it is kept answered no other payment is sent.
   const paymentCandidate = (p) => routeEntries(p, DACS_SELLER_HTTP_PATHS.payments).map(([, entry]) => entry).find((entry) => entry.stage === 'answered' && !entry.refusal
     && DELIVERY_READY.has(savedAnswer(entry).delivery?.status) && isRecord(savedAnswer(entry).signedProjection));
+  // An answered payment entry that is not final: the seller did not reject the payment and its delivery is not ready, so a
+  // recheck asks the seller again. A saved refusal, a signed rejection and a ready delivery are final.
+  function deliveryPending(entry) {
+    if (entry?.stage !== 'answered' || entry.refusal) return false;
+    const answer = savedAnswer(entry);
+    return answer.status !== 'rejected' && !DELIVERY_READY.has(answer.delivery?.status);
+  }
   // Before any other Agreement command: a saved bound proposal answer whose binding was not saved yet saves it, and the latest
   // proposal, when its answer was never saved, is sent again.
   async function settleProposal(pipe) {
@@ -1218,6 +1229,12 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
   const readCurrentCommitment=(operation,{fresh=false,answer}={})=>chainReadback.readCommitment({
     agreement:operation.state.protocol.agreement.artifact,listing:operation.state.protocol.listing,seller:operation.terms.seller.claim,fresh,
     signedProjection:signedCreateFor(finalityCommitmentAddress(operation.terms.protocol.jobId),{retained:operation.state.protocol.chainReadback,answer})});
+  // Before a delegated payments command: the commitment saved with the commit answer must still match a fresh readback from
+  // the buyer's own node. Otherwise nothing is admitted, saved or sent.
+  async function assertPaymentCommitment(operation) {
+    const summary = operation.state.protocol.commitment, readback = summary ? await readCurrentCommitment(operation, { fresh: true }) : undefined;
+    if (!matchesCommitmentSummary(readback, summary)) throw new OperationError('commitment_unverified', 'the seller\'s finalized commitment did not verify on re-read; nothing was sent');
+  }
   // Evidence for continuing requests and committed reads, rebuilt from the row. A verified row with no usable kept
   // tuple bytes keeps them from one fresh authenticated readback (revision-neutral, so no flow's snapshot goes stale).
   const continuationEvidence = createContinuationEvidence({ readCommitment: (operation) => readCurrentCommitment(operation, { fresh: true }),
@@ -2136,15 +2153,6 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
       verify: ({ answer, stateContribution, anchorInput }) => { const { p, storedProposalText } = read(); return verifyProposalResult({ plan: p.planned.plan, buyerSignature: p.signatures.agreement, storedProposalText, answer, stateContribution, anchorInput }); },
       save: ({ result }) => { const { row, p } = read(); return saveProposalResult({ holder, operation: row, result, expectedRevision: p.revision ?? 0, expectedPrior: p.proposalResult ?? null }); },
       revalidate: ({ anchorInput }) => { const { row, storedProposalText } = read(); return revalidateProposalResult({ row, storedProposalText, anchorInput }); },
-      // The latest complete answer a delegated seller session saved on the proposals route. A repeat or restart finds the
-      // seller's proposal already present and publishes nothing, so the durable answer stands for this exchange's.
-      storedAnswer: async () => {
-        const { row } = read(), p = row.state.protocol;
-        if (!p.sessionBegin?.scope) return null;
-        const [latest] = routeEntries(p, DACS_SELLER_HTTP_PATHS.proposals).filter(([, entry]) => entry.answer && !entry.refusal);
-        if (!latest) return null;
-        try { const answer = savedAnswer(latest[1]); return answer?.disposition === 'complete' ? answer : null; } catch { return null; }
-      },
     };
   }
   // Runs before the Agreement coordinator. When the seller holds the proposal, the coordinator reads it from the seller's state and
