@@ -1667,6 +1667,44 @@ test('no payment is sent while an answered payment candidate exists', async (t) 
   assert.deepEqual(paymentEffects(b, p), before, 'the settled purchase sent nothing more');
 });
 
+test('a lost answer to a payment re-ask is asked again under a new command ID with the same payload and no second transfer', async (t) => {
+  const b = await delegatedBuyerWorld(t, { paid: true }), { p } = await paidPurchase(b), { script } = b.native.node;
+  // The seller cannot read back its native payment evidence, so its signed payments answer is not final.
+  script.programRead = (record) => {
+    if (record?.metadata.logicalAddress.startsWith('dacs4:payment:')) throw new Error('TEST node unreachable');
+    return record;
+  };
+  await reportPayment(b, p);
+  const payments = () => handoffsOn(b, p, PAYMENTS).sort(([, older], [, newer]) => older.revision - newer.revision);
+  const payloadOf = (entry) => canonicalize(savedBody(entry).body.payload);
+  const isReady = (entry) => ['delivery-ready', 'delivered'].includes(entry.answer?.result.answer.delivery?.status);
+  const [[firstId, first], ...later] = payments(), { status } = first.answer.result.answer;
+  assert.deepEqual([later, first.stage, ['held', 'indeterminate'].includes(status), isReady(first)], [[], 'answered', true, false], 'one signed answer whose delivery is not ready');
+  assert.deepEqual([b.stored(p.id).status, protocolOf(b, p).delivery ?? null, protocolOf(b, p).stage === 'delivered'], ['settled_verified', null, false],
+    'the purchase holds with no Deliverable');
+  const signed = b.signatures();
+
+  // The recheck asks again; the seller runs the re-ask and its answer is lost.
+  b.gate(PAYMENTS, 'lose-answer');
+  await p.call('protocolRecheck');
+  assert.equal(payments().length, 2, 'the recheck asked again');
+  const [, [lostId, lost]] = payments();
+  assert.deepEqual([lost.stage, lost.reaskOf, payloadOf(lost)], ['pending', firstId, payloadOf(first)], 'the re-ask names the first command and carries its payload');
+
+  // Once the evidence reads again, the lost re-ask is asked again under a new ID and the purchase reaches its Deliverable.
+  script.programRead = null;
+  await p.call('protocolRecheck');
+  const entries = payments(), [newestId, newest] = entries.at(-1);
+  assert.equal(entries.length, 3);
+  assert.deepEqual([newestId === lostId, newest.reaskOf, payloadOf(newest), newest.stage, isReady(newest)], [false, firstId, payloadOf(first), 'answered', true],
+    'the newest re-ask has a new ID, names the first command, carries its payload and was answered with a ready delivery');
+  assert.equal(entries.find(([requestId]) => requestId === lostId)[1].stage, 'pending', 'the lost re-ask stays pending');
+  const sent = b.commandSends(PAYMENTS).map(({ requestId }) => requestId);
+  assert.deepEqual([sent.length, sent.filter((requestId) => requestId === lostId).length], [3, 1], 'three payments commands, the lost one sent once');
+  assert.deepEqual([b.stored(p.id).status, protocolOf(b, p).stage], ['settled_verified', 'delivered'], 'the purchase reached its Deliverable');
+  assert.equal(b.signatures(), signed, 'no wallet call, so no second transfer');
+});
+
 test('a payment is refused while the saved binding is missing or different, after a valid commitment', async (t) => {
   const b = await delegatedBuyerWorld(t, { paid: true }), { p } = await paidPurchase(b), binding = protocolOf(b, p).agreementBinding, txHash = b.buyerPays(p);
   assert.deepEqual([b.commandSends(COMMITMENTS).length, b.host.counts.baseCalls.commit], [1, 1], 'one commitment was sent and run');

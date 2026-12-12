@@ -27,11 +27,13 @@ const FLOW_PATHS = { agreement: PATHS.proposals, commit: PATHS.commitments, sign
  * Every other kind is committed: its purchase keeps the commitment a fixture node (`s.node`, also returned as `node`) serves with the
  * stored world's pins, and the service reads that node through its own buyer chain readback; `state.readCommitment` answers that
  * readback's `readCommitment`. `configOverrides.listingValidity`, when given, is the signed Listing's window, and
- * `configOverrides.effectClock` the effect boundary's clock.
+ * `configOverrides.effectClock` the effect boundary's clock. With `delegated`, the purchase sends its seller commands through the
+ * delegated adapter, keeps its saved Agreement binding, and the seller answers each command `complete` through the command-client
+ * stand-in unless the test sets the flow's `answer(route, payload)`.
  */
-export async function sellerFlow(t, kind, beforeRun = () => {}, configOverrides = {}, factoryOptions = {}, termsPatch = {}) {
+export async function sellerFlow(t, kind, beforeRun = () => {}, configOverrides = {}, factoryOptions = {}, termsPatch = {}, { delegated = false } = {}) {
   const { listingValidity, effectClock, ...overrides } = typeof configOverrides === 'function' ? {} : configOverrides;
-  const s = await storedWorld(t, { paid: true, listingValidity, effectClock, configureTerms(terms, listing) {
+  const s = await storedWorld(t, { paid: true, delegated, listingValidity, effectClock, configureTerms(terms, listing) {
     Object.assign(terms, termsPatch);
     const unsigned = { ...listing };
     delete unsigned.signature;
@@ -40,7 +42,7 @@ export async function sellerFlow(t, kind, beforeRun = () => {}, configOverrides 
     terms.seller.payee = terms.seller.claim.slice('did:demos:agent:'.length);
     if (kind === 'commit') delete terms.protocol.sellerAgreementProjection;
   } });
-  return run(s, kind, beforeRun, typeof configOverrides === 'function' ? configOverrides : overrides, factoryOptions);
+  return run(s, kind, beforeRun, typeof configOverrides === 'function' ? configOverrides : overrides, factoryOptions, delegated);
 }
 
 // The committed purchase's commitment as a fixture node serves it with the stored world's own source pins: the record the stored
@@ -59,7 +61,7 @@ async function seedCommitment(s, { retainCreate }) {
   return { commitment: { ...made.summary, ...anchoredTupleMembers(anchored) }, ...(retainCreate ? { chainReadback: { [finalityCommitmentAddress(JOB)]: node.projection } } : {}) };
 }
 
-async function run(s, kind, beforeRun, configOverrides, factoryOptions) {
+async function run(s, kind, beforeRun, configOverrides, factoryOptions, delegated) {
   const { p, w, made } = s, jobId = w.job.jobId, address = fixedPriceAgreementLogicalAddress(jobId), committed = kind !== 'route';
   const agreement = { artifact: made.agreement, hash: made.agreementHash,
     ref: { anchor: { kind: 'storage-program', locator: address }, contentHash: made.agreementHash },
@@ -69,10 +71,11 @@ async function run(s, kind, beforeRun, configOverrides, factoryOptions) {
   const delegation = { payload, signature: w.buyer.sign(await sellerSessionDelegationSigningBytes(payload, w.binding, w.local)).toString('base64url') };
   s.patch({ planned: { plan: { agreementHash: made.agreementHash }, draft: made.agreement, anchorAddress: address },
     agreement, sessionDelegation: delegation, signatures: { agreement: 'TEST-retained-contribution' }, ...(committed ? await seedCommitment(s, { retainCreate: kind !== 'replay' }) : {}),
-    paymentEvidence: null });
+    paymentEvidence: null, ...(delegated ? { agreementBinding: { agreementHash: made.agreementHash } } : {}) });
   const pendingReadback = async () => ({ status: 'indeterminate', reason: 'TEST-readback-pending' });
   const state = globalThis[Symbol.for('TEST-stored-request-flows')] = {
     signature: null,
+    ...(delegated ? { answer: async () => ({ status: 'complete' }) } : {}),
     payment: { unresolved() {}, withWorkflow: (_op, work) => work(), verifyAgreement: async () => {} },
     evidence: { rpcOrigin: new URL(p.config.walletAgreement.rpcUrl).origin, readEvidence: async () => ({ disposition: 'indeterminate', reason: 'TEST-readback-pending' }) },
     ...(committed ? { readCommitment: pendingReadback } : { chain: { readCommitment: pendingReadback } }),

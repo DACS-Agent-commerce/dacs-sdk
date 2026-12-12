@@ -259,15 +259,15 @@ test('verifyReceipt preserves valid invalid and indeterminate from the SDK verif
 // other than `absent` back. `feeReads()` counts the service's fee reads.
 function purchaseService(t, walletAgreement, input, { share, allowRefusal = false, reconcileFirst = false } = {}) {
   const { artifact, logicalAddress } = input, agreementHash = contentHash(artifact);
-  // The seller client is built but never sends: the exchange below stands in for the seller, and the commit request fails offline.
-  const sessionKey = 'a'.repeat(64), sessionSigner = { claim: 'did:demos:agent:' + sessionKey, sign: () => assert.fail('nothing is signed') };
-  const sellerTransport = createSourceDemoSellerTransport({ authority: 'TEST-wallet-bridge', sessionSignerFor: () => sessionSigner, sessionPolicyFor: () => ({}), endpointProofFor: () => ({}), effectBoundary: readOnlyBoundary });
+  // The exchange below stands in for the seller, and the seller command client answers the commit command offline.
+  const sessionKey = 'a'.repeat(64);
+  const sellerTransport = createSourceDemoSellerTransport({ authority: 'TEST-wallet-bridge', delegatedCommandsFor: () => ({ endpoint: 'https://seller.invalid' }), sessionPolicyFor: () => ({}), endpointProofFor: () => ({}), effectBoundary: readOnlyBoundary });
   const { db, ops, op } = share ?? purchaseRow(t, walletAgreement, input, sellerTransport, sessionKey);
   const handBack = (answer, stage) => ({ disposition: answer.disposition, stage, reason: answer.reason });
   let feeReads = 0;
   globalThis[Symbol.for('TEST-stored-request-flows')] = {
     payment: null, evidence: null, chain: { readCommitment: async () => ({ status: 'indeterminate', reason: 'TEST-readback-pending' }) },
-    fetch: async () => { throw new Error('TEST-seller-offline'); },
+    answer: async () => { throw new Error('TEST-seller-offline'); },
     async exchange({ anchorAdapter }) {
       const anchorInput = { artifact, agreementHash, logicalAddress };
       if (reconcileFirst) {
@@ -308,7 +308,11 @@ function purchaseRow(t, walletAgreement, input, sellerTransport, sessionKey) {
       sellerAgent: 'https://seller.invalid', sellerCommitment: DEVNET_NATIVE_COMMITMENT_MARKER, sellerAgreementProjection: 'public-signed-create', sellerTransport: sellerTransport.declaration } };
   // The retained Listing names the seller endpoint the seller client is built for.
   const protocol = { stage: 'agreement-signing', signatures: { agreement: 'TEST-retained-signature' }, planned: { plan: { agreementHash }, draft: artifact, anchorAddress: logicalAddress },
-    sessionDelegation: { payload: { sessionPublicKey: sessionKey }, signature: 'TEST-delegation' }, listing: { seller: { publicEndpoint: 'https://seller.invalid' } } };
+    sessionDelegation: { payload: { sessionPublicKey: sessionKey }, signature: 'TEST-delegation' },
+    listing: { seller: { publicEndpoint: 'https://seller.invalid' } },
+    sessionCommandCapability: { token: 'TEST-session-capability', scope: {}, generation: 1, expiresAt: T0 + 1_800_000 },
+    sessionBegin: { scope: { jobId: artifact.jobId, buyer: input.writer, seller, listingPin: { ...artifact.listingRef }, contextScopeHash: 'c'.repeat(64),
+      agreementHash: null, route: '/dacs/v1/sessions/begin', expiresAt: T0 + 1_800_000 } }, agreementBinding: { agreementHash } };
   const op = ops.createIdempotent({ accountId: 'TEST-buyer', kind: 'purchase', idempotencyKey: 'TEST', request: {}, status: 'agreement_pending', terms, termsHash: agreementHash,
     state: { protocol }, expiresAt: new Date(T0 + 3600000).toISOString() }).operation;
   return { db, ops, op };
