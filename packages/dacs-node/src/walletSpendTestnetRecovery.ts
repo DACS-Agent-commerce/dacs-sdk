@@ -32,6 +32,13 @@ export const DACS_WALLET_SPEND_TESTNET_MAXIMUM_ANCESTRY_DEPTH = 4_096;
  * declares. On Base Sepolia's 2-second blocks this is about two minutes.
  */
 export const DACS_WALLET_SPEND_TESTNET_RELEASE_FINALITY_BLOCKS = 64;
+/**
+ * The most blocks a rule keeps between checks by default: one deepest walk plus
+ * a margin for the heads above it. A block is kept under its own hash, which
+ * commits to its parent and height, so a retry resumes a walk from the blocks
+ * an earlier attempt already proved.
+ */
+export const DACS_WALLET_SPEND_TESTNET_VERIFIED_BLOCK_LIMIT = DACS_WALLET_SPEND_TESTNET_MAXIMUM_ANCESTRY_DEPTH + 128;
 
 /** What the chain shows for one hold's authorization. */
 export type DacsWalletSpendTestnetChainVerdictV1 =
@@ -114,6 +121,8 @@ export function createDacsWalletSpendTestnetRecoveryV1(input: Readonly<{
   report(line: Readonly<Record<string, string>>): void;
   /** The fewest blocks deep a cancel or an expiry must be before a hold is released; the hold cannot lower it. */
   releaseFinalityBlocks: number;
+  /** The most proved blocks kept between checks, oldest dropped first; defaults to `DACS_WALLET_SPEND_TESTNET_VERIFIED_BLOCK_LIMIT`. */
+  verifiedBlockLimit?: number;
 }>): Readonly<{
   authenticateRecovery: WalletSpendAuthorityDependenciesV1["authenticateRecovery"];
   bindAuthorizationValidBefore: NonNullable<WalletSpendAuthorityDependenciesV1["bindAuthorizationValidBefore"]>;
@@ -127,6 +136,12 @@ export function createDacsWalletSpendTestnetRecoveryV1(input: Readonly<{
   const asset = policy.assets[0]?.asset;
   const walletTopic = topicOf(policy.wallet.toLowerCase());
   const reported = new Set<string>();
+  const verifiedBlockLimit = input.verifiedBlockLimit ?? DACS_WALLET_SPEND_TESTNET_VERIFIED_BLOCK_LIMIT;
+  if (!Number.isSafeInteger(verifiedBlockLimit) || verifiedBlockLimit < 0) {
+    throw new Error("wallet-spend-chain-verified-block-limit-invalid");
+  }
+  /** Blocks read by hash whose hash and height matched, oldest first. */
+  const verifiedBlocks = new Map<string, Readonly<DacsWalletSpendEvmBlockLinkV1>>();
 
   /** Reports a hold the rule keeps refusing, once per hold and reason. */
   function reportForOperator(reservationId: string, reasonCode: string, transactionHash?: string): void {
@@ -164,13 +179,42 @@ export function createDacsWalletSpendTestnetRecoveryV1(input: Readonly<{
     };
   }
 
-  /** The parent walk: follows `parentHash` from a block read by hash down to `toNumber`. */
+  /** Keeps a block whose hash and height were checked, dropping the oldest kept blocks past the limit. */
+  function keepVerified(block: Readonly<DacsWalletSpendEvmBlockLinkV1>): void {
+    if (verifiedBlocks.has(block.hash)) return;
+    verifiedBlocks.set(block.hash, block);
+    for (const oldest of verifiedBlocks.keys()) {
+      if (verifiedBlocks.size <= verifiedBlockLimit) break;
+      verifiedBlocks.delete(oldest);
+    }
+  }
+
+  /**
+   * The block with `hash`, which must be at `expectedNumber`. A kept block is
+   * reused without a request; a block read now is kept only once its hash and
+   * height match.
+   */
+  async function readVerifiedBlockByHash(
+    hash: Parameters<typeof reader.readBlockByHash>[0],
+    expectedNumber: number,
+  ): Promise<Readonly<DacsWalletSpendEvmBlockLinkV1>> {
+    const kept = verifiedBlocks.get(hash);
+    const block = kept === undefined ? await reader.readBlockByHash(hash) : kept;
+    if (block.hash !== hash || block.number !== expectedNumber) stopWith("unavailable", ANCESTRY_UNPROVEN);
+    if (kept === undefined) keepVerified(block);
+    return block;
+  }
+
+  /**
+   * The parent walk: follows `parentHash` from a block read by hash down to
+   * `toNumber`. Proved blocks are kept between checks, so a retry cut off by
+   * a client deadline resumes from the blocks it already proved.
+   */
   async function descend(start: Readonly<DacsWalletSpendEvmBlockLinkV1>, toNumber: number) {
+    keepVerified(start);
     let block = start;
     while (block.number > toNumber) {
-      const parent = await reader.readBlockByHash(block.parentHash);
-      if (parent.number !== block.number - 1) stopWith("unavailable", ANCESTRY_UNPROVEN);
-      block = parent;
+      block = await readVerifiedBlockByHash(block.parentHash, block.number - 1);
     }
     return block;
   }
@@ -179,10 +223,12 @@ export function createDacsWalletSpendTestnetRecoveryV1(input: Readonly<{
   async function finalHead(depth: number) {
     const latest = await reader.readBlock("latest");
     if (latest.number + 1 < depth) stopWith("unavailable");
-    const top = await reader.readBlockByHash(latest.hash);
-    if (top.number !== latest.number || top.timestamp !== latest.timestamp) {
-      stopWith("unavailable", ANCESTRY_UNPROVEN);
+    const cachedTop = verifiedBlocks.get(latest.hash);
+    if (cachedTop !== undefined && (cachedTop.number !== latest.number || cachedTop.timestamp !== latest.timestamp)) {
+      verifiedBlocks.clear();
     }
+    const top = await readVerifiedBlockByHash(latest.hash, latest.number);
+    if (top.timestamp !== latest.timestamp) stopWith("unavailable", ANCESTRY_UNPROVEN);
     return descend(top, latest.number - depth + 1);
   }
 
