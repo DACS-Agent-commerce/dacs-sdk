@@ -1089,6 +1089,29 @@ test('the buyer accepts a delegated seller context through two commands', async 
     }
   });
 
+  await t.test('a saved 5xx refusal of a context command is replayed without a second send', async (t) => {
+    const b = await delegatedBuyerWorld(t), { p } = await identified(b), sends = () => commandsTo(b, CONTEXT, protocolOf(b, p).contextAcceptance.requestId).length;
+    const pending = { error: 'seller_effect_pending', message: 'TEST the effect is pending' };
+    b.changeNext(CONTEXT, resigned(b, () => pending, 503));
+    for (const leg of ['the first send', 'an immediate repeat', 'a repeat after a restart']) {
+      if (leg.endsWith('a restart')) b.restart();
+      const error = await refusal(p.call('agreementContextAccept'), pending.error, leg);
+      assert.deepEqual([error.details, entryOf(b, p, 'contextAcceptance').refusal, sends()], [{ status: 503 }, { status: 503, ...pending }, 1],
+        `${leg}: the saved refusal is thrown from the entry with nothing sent`);
+    }
+  });
+
+  await t.test('a saved context refusal keeps the plan step at invalid_state and records no bootstrap end', async (t) => {
+    const b = await delegatedBuyerWorld(t), { p, args } = await identified(b);
+    b.changeNext(CONTEXT, resigned(b, CLOSED_JOB, 409));
+    await refusal(p.call('agreementContextAccept'), CLOSED_JOB().error, 'the context command');
+    const before = rowBytes(b, p), sent = frontCounts(b);
+    const error = await refusal(p.call('agreementPlan', { signature: args.agreementIdentityAccept.presentationSignature }), 'invalid_state', 'the plan step');
+    assert.equal(error.message, 'accept the seller context first; no Agreement was planned or signed');
+    assert.deepEqual([rowBytes(b, p), protocolOf(b, p).bootstrapEnd, protocolOf(b, p).stage, frontCounts(b)], [before, undefined, 'identity', sent],
+      'the saved refusal ends no bootstrap and changes nothing');
+  });
+
   await t.test('the capability token appears in no view, event or refusal', async (t) => {
     const b = await delegatedBuyerWorld(t), { p, args } = await identified(b), refusals = [];
     const search = (q, leg) => {
