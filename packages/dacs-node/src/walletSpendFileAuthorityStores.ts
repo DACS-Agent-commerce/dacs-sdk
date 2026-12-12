@@ -83,6 +83,18 @@ function stateFilePort(directory: string): DacsWalletSpendContinuitySnapshotPort
   };
 }
 
+/**
+ * Whether the directory holds only the file a first use wrote for `state` before it was
+ * stopped ahead of its first witness record: one file, named for `stateHash`, with the
+ * same content.
+ */
+async function isFirstUseLeftover(directory: string, stateHash: string, state: unknown): Promise<boolean> {
+  const names = await listRecordNames(directory);
+  if (names.length !== 1 || names[0] !== `${stateHash}.json`) return false;
+  const stored = await readRecord(join(directory, names[0]), MAXIMUM_STATE_BYTES).catch(() => undefined);
+  return stored !== undefined && canonicalize(stored) === canonicalize(state);
+}
+
 /** The revision a state file records, or undefined when the file cannot be read as a state. */
 async function stateFileRevision(path: string): Promise<number | undefined> {
   const state = await readRecord(path, MAXIMUM_STATE_BYTES).catch(() => undefined);
@@ -113,13 +125,16 @@ async function removeSupersededStates(
 /**
  * Opens the authority's data directory: `witness/` holds the continuity witness,
  * `states/` holds each state named by its hash. A directory with no witness head
- * and no states is provisioned with the empty state. At open, the state files of
+ * and no states is provisioned with the empty state. A directory with no witness head
+ * whose only state file is that empty state, as a first use stopped before its first
+ * witness record leaves it, is provisioned again. At open, the state files of
  * revisions below the head's are removed.
  *
  * @returns The stores; the seed is copied, so the caller may zero its buffer.
  * @throws Error `wallet-spend-file-directory-unsafe`, `wallet-spend-file-witness-record-damaged`
  *   or `wallet-spend-file-witness-record-foreign` when the directory cannot be trusted;
- *   `wallet-spend-file-store-witness-missing` when states exist but the witness has no head;
+ *   `wallet-spend-file-store-witness-missing` when states other than this policy's empty state
+ *   exist but the witness has no head;
  *   a `wallet-spend-continuity-*` code when the head state is missing, damaged or for another policy.
  */
 export async function openDacsWalletSpendFileAuthorityStoresV1(input: Readonly<{
@@ -143,16 +158,33 @@ export async function openDacsWalletSpendFileAuthorityStoresV1(input: Readonly<{
   const { witness, verificationKey } = await openDacsWalletSpendFileWitnessV1({
     directory: witnessDirectory, authorityId, epoch, lineageKey, seed: Uint8Array.from(input.seed),
   });
-  if (statesInUse && await witness.readCurrent({
+  // States with no witness head: only a first use stopped between its empty state file
+  // and its first witness record may be provisioned again; the first write must match it.
+  let checkLeftover = statesInUse && await witness.readCurrent({
     authorityId, epoch, lineageKey, ...headReadBinding("file-store-first-use"),
-  }) === null) {
-    throw witnessMissing();
-  }
+  }) === null;
+  let leftoverRefused = false;
+  const files = stateFilePort(statesDirectory);
+  const snapshots: DacsWalletSpendContinuitySnapshotPortV1 = {
+    load: (stateHash) => files.load(stateHash),
+    async persist(stateHash, state) {
+      if (checkLeftover) {
+        if (!await isFirstUseLeftover(statesDirectory, stateHash, state)) {
+          leftoverRefused = true;
+          throw witnessMissing();
+        }
+        checkLeftover = false;
+      }
+      return files.persist(stateHash, state);
+    },
+  };
 
   const views = await createDurableDacsWalletSpendContinuityStateStoreV1({
     policy,
     continuity: { authorityId, epoch, verificationKey, witness },
-    snapshots: stateFilePort(statesDirectory),
+    snapshots,
+  }).catch((error: unknown) => {
+    throw leftoverRefused ? witnessMissing() : error;
   });
   const head = await views.bind().attestCurrent(headReadBinding("file-store-clean-up"));
   await removeSupersededStates(statesDirectory, head);
