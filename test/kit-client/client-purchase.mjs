@@ -87,7 +87,7 @@ export function sellerRoutesOf(seen) {
 }
 
 /** The purchase world: the public service, the stores it writes and a count of everything it sends or does. */
-export async function purchaseWorld(t, { host, listing }) {
+export async function purchaseWorld(t, { host, listing, delegatedSessions = true }) {
   // The fixture authority's answer, with every participant it was asked about (the buyer and seller of the session
   // delegation) on the bound profile.
   const authority = createAuthorityFixture();
@@ -116,7 +116,9 @@ export async function purchaseWorld(t, { host, listing }) {
   const sellerClient = signedBuyerClient({ url: host.url, authentication: clientAuthFor(host),
     fetchImpl: async (url, init) => {
       sellerRequests.push({ path: new URL(url).pathname, init });
-      return fetchAsHost()(url, init);
+      const response = await fetchAsHost()(url, init);
+      if (new URL(url).pathname === DACS_SELLER_HTTP_PATHS.context) contextAnswers.push(await rawAnswer(response));
+      return response;
     } });
   // What the seller client reported for each failed context exchange: its error class and transport cause label.
   const contextFailures = [];
@@ -564,13 +566,16 @@ function recordingSeller({ reach, node, address, requests }) {
  * `node` is a `sharedPurchaseNode()`; `sellerAuthority` is its seller's TEST-RUN- or approved TP-1 label; `onClose` (an array) receives
  * each object's name once its close ran; `chainFor(composition)` replaces the chain reader. A world without `node` reaches its seller
  * through `sellerAccess = { sellerEndpointProof, sellerRoute }`: the proof is made once at open, and seller requests go to the route.
+ * `sessionWallet` is the seller session key (a new ephemeral wallet by default); a world reopened over the same files passes the
+ * first world's key so the purchases it saved still name the session key it holds. `delegatedSessions` (true by default) sends the
+ * seller commands over the purchase's session capability; set false for the older session signer.
  * `protocolFor` (the public `createProtocolPurchases` by default) builds the protocol service from its options. Resolves `{ service,
  * protocol, ops, coordinates, wallet, journal, node, approver, events, close() }`. Malformed inputs throw a TypeError before anything
  * opens; a later failure closes what was opened, last to first, and rethrows its own error.
  */
 export async function openCompletedBuyerWorld(options) {
   const { dbPath, journalPath, buyerEventsPath, fixture, now, node = null, buyerRpcEndpoint, sellerRequestTimeoutMs, onClose, sellerAccess,
-    chainFor = (composition) => composition.transport.chainReader(), protocolFor = createProtocolPurchases } = options;
+    delegatedSessions = true, sessionWallet = createEphemeralWallet(), chainFor = (composition) => composition.transport.chainReader(), protocolFor = createProtocolPurchases } = options;
   const label = checkWorldInputs({ ...options, node, protocolFor });
   const opened = [], sellerRequests = [];
   const register = (name, close) => opened.push({ name, close: async () => { try { await close(); } finally { onClose?.push(name); } } });
