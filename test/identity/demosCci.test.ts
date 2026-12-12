@@ -611,6 +611,23 @@ describe("authenticated CCI reputation projection", () => {
       message,
     );
   });
+
+  test("a policy that cannot be captured preserves the snapshot error as its cause", async () => {
+    const result = await authenticated();
+    if (result.status !== "authenticated") throw new Error("authentication failed");
+    const thrown = thrownBy(() => projectCciSupplementarySignals(
+      result.record,
+      { ...VALID_POLICY, evaluatedAt: 1n } as never,
+    ));
+    expect(thrown).toBeInstanceOf(DacsError);
+    expect(thrown).toMatchObject({
+      code: "identity.cci_freshness_policy_invalid",
+      message: "CCI supplementary freshness policy is malformed",
+    });
+    const cause = (thrown as Error).cause;
+    expect(cause).toBeInstanceOf(Error);
+    expect(cause).not.toBe(thrown);
+  });
 });
 
 describe("native CCI TLSN disposition", () => {
