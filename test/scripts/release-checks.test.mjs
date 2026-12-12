@@ -28,6 +28,8 @@ const ENGINES = repositoryPolicy.engines.node;
 function fixturePolicy(edit = () => {}) {
   const policy = structuredClone(repositoryPolicy);
   delete policy.packages[0].packedContent;
+  // Fixture manifests are synthetic, so they carry no pin; the pin check is exercised against a manifest below.
+  for (const definition of policy.packages) delete definition.manifestSha256;
   edit(policy);
   return policy;
 }
@@ -1506,6 +1508,8 @@ test("prepare refuses each single policy defect (unknown key, preparation field,
       /node20ImportRejections must be \["\.\/wallet\/durable-journal"\]/],
     ["a non-array required export list", policy => { policy.packages[2].requiredExports = 7; },
       /@kynesyslabs\/dacs-client: requiredExports must be a non-empty array of at most 64 entries/],
+    ["a malformed manifest pin", policy => { policy.packages[2].manifestSha256 = "not-a-digest"; },
+      /@kynesyslabs\/dacs-client: manifestSha256 must be a lowercase 64-character hex digest/],
   ];
   for (const [label, edit, pattern] of rows) {
     await writePolicy(root, fixturePolicy(edit));
@@ -1515,6 +1519,14 @@ test("prepare refuses each single policy defect (unknown key, preparation field,
     assert.deepEqual(recorded.calls, [], label);
     assert.equal(existsSync(join(root, "scratch")), false, label);
   }
+}));
+
+test("prepare reports a source manifest that does not match its policy pin", { timeout: 120_000 }, () => fixture(async root => {
+  const policy = fixturePolicy(edit => { definitionOf(edit, client.name).manifestSha256 = "0".repeat(64); });
+  await sourceTree(root, "0.1.0-alpha.0", false, policy);
+  const recorded = recordingExecute();
+  const result = await prepare(root, join(root, "scratch"), () => {}, recorded.execute);
+  assert.ok(result.errors.includes(`${client.name}: manifest hash differs from its release policy pin`));
 }));
 
 test("validatePolicy names a non-array required export list and a missing or unexpected import rejection list", () => {
