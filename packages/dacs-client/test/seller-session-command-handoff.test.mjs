@@ -1089,10 +1089,19 @@ test('the buyer accepts a delegated seller context through two commands', async 
     }
   });
 
+  // The host's next answer on a route with its result replaced by `replace(answer)`, signed again under `status` by the seller's own key.
+  const signedRefusalAnswer = (b, replace, status = 200) => async (answer) => {
+    const derived = decode(answer.headers['x-dacs-derived-request']), outer = json(answer.body), { binding } = b.admission, { sellerKey } = b.host.native;
+    const text = canonicalize({ ...outer, result: { answer: replace(outer.result.answer) } });
+    const peer = await signWireResponse(derived.envelope.payload, status, text, { signer: { claim: sellerKey.claim, sign: (bytes) => sellerKey.sign(bytes) }, binding,
+      local: b.admission.currentLocal(), purchaseProfile: binding.profile, now: b.now() });
+    return { status, headers: { ...answer.headers, 'x-dacs-seller-peer': peer }, body: Buffer.from(text) };
+  };
+
   await t.test('a saved 5xx refusal of a context command is replayed without a second send', async (t) => {
     const b = await delegatedBuyerWorld(t), { p } = await identified(b), sends = () => commandsTo(b, CONTEXT, protocolOf(b, p).contextAcceptance.requestId).length;
     const pending = { error: 'seller_effect_pending', message: 'TEST the effect is pending' };
-    b.changeNext(CONTEXT, resigned(b, () => pending, 503));
+    b.changeNext(CONTEXT, signedRefusalAnswer(b, () => pending, 503));
     for (const leg of ['the first send', 'an immediate repeat', 'a repeat after a restart']) {
       if (leg.endsWith('a restart')) b.restart();
       const error = await refusal(p.call('agreementContextAccept'), pending.error, leg);
@@ -1103,7 +1112,7 @@ test('the buyer accepts a delegated seller context through two commands', async 
 
   await t.test('a saved context refusal keeps the plan step at invalid_state and records no bootstrap end', async (t) => {
     const b = await delegatedBuyerWorld(t), { p, args } = await identified(b);
-    b.changeNext(CONTEXT, resigned(b, CLOSED_JOB, 409));
+    b.changeNext(CONTEXT, signedRefusalAnswer(b, CLOSED_JOB, 409));
     await refusal(p.call('agreementContextAccept'), CLOSED_JOB().error, 'the context command');
     const before = rowBytes(b, p), sent = frontCounts(b);
     const error = await refusal(p.call('agreementPlan', { signature: args.agreementIdentityAccept.presentationSignature }), 'invalid_state', 'the plan step');
