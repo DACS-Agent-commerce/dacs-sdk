@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import { canonicalize } from "@kynesyslabs/dacs/canonical";
-import { QUALIFIED_NODE_BUILDS } from "@kynesyslabs/dacs-seller/src/devnet-demo/deployment-qualification.mjs";
+import { QUALIFIED_NODE_BUILDS } from "../../packages/dacs-seller/src/devnet-demo/deployment-qualification.mjs";
 import {
   NODE_QUALIFICATION_RECORD_MAX_BYTES, NODE_QUALIFICATION_RECORD_NAME, parseNodeQualificationRecord, readNodeQualificationRecord,
 } from "../../scripts/node-qualification-record.mjs";

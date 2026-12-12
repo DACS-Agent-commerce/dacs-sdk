@@ -259,9 +259,9 @@ describe("the publication runbook", () => {
 });
 
 describe("code ownership", () => {
-  it("CODEOWNERS covers release-checks, release-policy and release-identity", () => {
+  it("CODEOWNERS covers release-checks, release-policy, release-policy-rules and release-identity", () => {
     const owners = readFileSync(join(repoRoot, ".github/CODEOWNERS"), "utf8").split("\n");
-    for (const path of ["scripts/release-checks.mjs", "scripts/release-policy.json", "scripts/release-identity.mjs"]) {
+    for (const path of ["scripts/release-checks.mjs", "scripts/release-policy.json", "scripts/release-policy-rules.mjs", "scripts/release-identity.mjs"]) {
       expect(owners, path).toContain(`/${path} @randomblocker`);
     }
   });
@@ -349,13 +349,13 @@ describe("every workflow", () => {
     expect(hasCleanTreeAndBuilds(callers[0]?.before ?? [])).toBe(false);
   });
 
-  it("in every workflow job that runs release:test or release:qualification:test, or the release test glob with node --test, a clean-tree check and the three builds run first in that job; package-artifact's release-packages job does so on both matrix legs", () => {
+  it("in every workflow job that runs release:test or release:qualification:test, or the release test glob with node --test, a clean-tree check and the three builds run first in that job; package-artifact's release-packages job does so on all three matrix legs", () => {
     const callers = releaseSuiteCallers(readWorkflows());
     for (const caller of callers) expect(hasCleanTreeAndBuilds(caller.before), caller.name).toBe(true);
     expect(callers.map((caller) => caller.name)).toContain("package-artifact.yml:release-packages");
     expect(callers.map((caller) => caller.name)).toContain("publish-prerelease-gated.yml:verify");
     const legs = readWorkflow(join(workflowsDirectory, "package-artifact.yml")).jobs["release-packages"]?.strategy?.matrix?.["node-version"];
-    expect(legs).toEqual(["22.22.2", "24.15.0"]);
+    expect(legs).toEqual(["20.19.0", "22.22.2", "24.15.0"]);
   });
 
   it("in every workflow, each step that runs the kit's tests is `npm run seller:test` and none runs an inline node command over `packages/dacs-seller/test/*`; `ci.yml` holds exactly one such step; no kit test asserts the removed inline command in a workflow text", () => {
@@ -862,6 +862,23 @@ describe("release admission in the gated publish workflow", () => {
     expect(node?.deadlineMs).toBeLessThanOrEqual(NODE_READ_LIMIT_MS);
     expect(consumed).toEqual({ phase: "consume", outputDirectory: receipts, archives: consumedArchives(reviewed, releaseSetCopy()) });
     expect(graphs).toEqual({ phase: "graphs", receiptsDirectory: receipts });
+  }, RUN_TIMEOUT_MS);
+
+  it("the admission command reads the release policy of the checkout it admitted, and a checkout whose policy is refused stops before strict consume and makes no receipts directory", () => {
+    const hook: HookPlan = { node: "fixture", consume: "record", graphs: "record" };
+    const control = runPublishJob(reviewed, { hook });
+    expectAdmitted(control, reviewed, "the unchanged checkout");
+    expect(control.hook.map((entry) => entry.phase)).toEqual(["node", "consume", "graphs"]);
+    // Only the working copy of the policy changes; the admitted commit, tree and lock stay the same.
+    const policyPath = join(checkout.root, "scripts/release-policy.json"), checkedIn = readFileSync(policyPath, "utf8");
+    writeFileSync(policyPath, JSON.stringify({ ...JSON.parse(checkedIn), preparationBlockers: [] }));
+    try {
+      const run = runPublishJob(reviewed, { hook });
+      expectRefusedBeforeUpload(run, "qualification_consume_failed", "a refused checkout policy");
+      expect(run.stderr.trim().endsWith("cause=Error"), run.stderr).toBe(true);
+      expect(run.hook.map((entry) => entry.phase)).toEqual(["node"]);
+      expect(existsSync(join(releaseSetCopy(), "consumer-receipts"))).toBe(false);
+    } finally { writeFileSync(policyPath, checkedIn); }
   }, RUN_TIMEOUT_MS);
 
   it("the real CLI refuses independently changed workflow SHA, checkout commit, checkout tree, source lock and measured npm before upload and publish", () => {

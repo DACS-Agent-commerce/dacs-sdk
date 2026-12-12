@@ -1,10 +1,11 @@
 import { types as nodeTypes } from "node:util";
-import { Demos } from "@kynesyslabs/demosdk/websdk";
+import type { Demos } from "@kynesyslabs/demosdk/websdk";
+import type { StorageProgramListItem } from "@kynesyslabs/demosdk/storage";
 import {
-  StorageProgram,
-  type StorageProgramListItem,
-} from "@kynesyslabs/demosdk/storage";
-import { Identities } from "@kynesyslabs/demosdk/abstraction";
+  loadDemosConstructor,
+  loadIdentities,
+  loadStorageProgram,
+} from "./demosSdkLoaders.js";
 
 import {
   canonicalize,
@@ -619,7 +620,9 @@ function serializeSignedTransaction(value: unknown): string {
  * `resolveIdentity` and `sign` against it.
  */
 export class DemosAdapter implements SubstrateAdapter {
-  readonly #demos: Demos;
+  #demosClient?: Demos;
+  #initializePromise?: Promise<void>;
+  #connectPromise?: Promise<void>;
   private readonly config: Readonly<Omit<DemosAdapterConfig, "secret">>;
   #pendingWalletSecret?: string;
   #connectionFailed = false;
@@ -627,6 +630,15 @@ export class DemosAdapter implements SubstrateAdapter {
   private chainIdentity?: Readonly<DemosChainIdentity>;
   private activeWriteLease?: DemosWriteJournalLease;
   private activeWriteRecord?: DemosWriteJournalRecord;
+
+  #requireDemos(): Demos {
+    if (this.#demosClient === undefined) {
+      throw new DacsError(
+        "DemosAdapter client is not initialized — call await adapter.initialize() or await adapter.connect() first",
+      );
+    }
+    return this.#demosClient;
+  }
 
   private walletQueueKey(): string {
     return `${normalizeRpcQueueKey(this.config.rpc)}\0${this.getAddress().toLowerCase()}`;
@@ -1079,7 +1091,7 @@ export class DemosAdapter implements SubstrateAdapter {
     }
     return this.config.writeJournal.acquire({
       chainIdentity: await this.resolveChainIdentity(),
-      wallet: this.#demos.getAddress().toLowerCase(),
+      wallet: this.#requireDemos().getAddress().toLowerCase(),
     });
   }
 
@@ -1177,7 +1189,7 @@ export class DemosAdapter implements SubstrateAdapter {
     const maximumFeeOs = this.config.maximumFeeOs;
     if (maximumFeeOs === undefined && !requireConfirmedFee) return undefined;
     const postFork = demosOsDenominationActivated(
-      await this.#demos.getNetworkInfo(),
+      await this.#requireDemos().getNetworkInfo(),
     );
     if (postFork === undefined) {
       throw new SubstrateError(
@@ -1268,12 +1280,45 @@ export class DemosAdapter implements SubstrateAdapter {
       ...(chainIdentity === undefined ? {} : { chainIdentity }),
     });
     this.#pendingWalletSecret = secret;
-    this.#demos = createDemosClient(Demos);
   }
 
-  /** Underlying demosdk instance through a peer-independent escape-hatch type. */
+  /**
+   * Lazily load `@kynesyslabs/demosdk/websdk` and construct `raw` without
+   * opening a network or wallet connection. Safe to call more than once.
+   */
+  async initialize(): Promise<void> {
+    if (this.#connectionFailed) {
+      throw new DacsError(
+        "DemosAdapter initialization previously failed; construct a new adapter",
+      );
+    }
+    if (this.#demosClient !== undefined) return;
+    if (this.#initializePromise !== undefined) return this.#initializePromise;
+    this.#initializePromise = (async () => {
+      try {
+        const DemosCtor = await loadDemosConstructor();
+        if (this.#connectionFailed) {
+          throw new DacsError(
+            "DemosAdapter initialization previously failed; construct a new adapter",
+          );
+        }
+        if (this.#demosClient === undefined) {
+          this.#demosClient = createDemosClient(DemosCtor);
+        }
+      } catch (error) {
+        this.#connectionFailed = true;
+        this.#pendingWalletSecret = undefined;
+        throw error;
+      } finally {
+        this.#initializePromise = undefined;
+      }
+    })();
+    return this.#initializePromise;
+  }
+
+  /** Underlying demosdk instance after `initialize()` or `connect()`. */
   get raw(): DemosRawClient {
-    return this.#demos;
+    return this.#requireDemos();
   }
 
   /**
@@ -1287,7 +1332,7 @@ export class DemosAdapter implements SubstrateAdapter {
     if (!this.connected) {
       throw new Error("DemosAdapter not connected — call connect() first");
     }
-    return createDemosHistoryPageFetcher(this.#demos, expectedOwner);
+    return createDemosHistoryPageFetcher(this.#requireDemos(), expectedOwner);
   }
 
   async connect(): Promise<void> {
@@ -1297,29 +1342,36 @@ export class DemosAdapter implements SubstrateAdapter {
         "DemosAdapter initialization previously failed; construct a new adapter",
       );
     }
-    const walletSecret = this.#pendingWalletSecret;
-    this.#pendingWalletSecret = undefined;
-    try {
-      await this.#demos.connect(this.config.rpc);
-      if (walletSecret !== undefined) {
-        await this.#demos.connectWallet(walletSecret);
-      }
-      this.connected = true;
-    } catch (error) {
-      this.#connectionFailed = true;
-      throw error;
-    } finally {
-      // A failed initialization requires a new adapter. Never retain a wallet
-      // secret indefinitely merely to make a later retry convenient.
+    if (this.#connectPromise !== undefined) return this.#connectPromise;
+    this.#connectPromise = (async () => {
+      const walletSecret = this.#pendingWalletSecret;
       this.#pendingWalletSecret = undefined;
-    }
+      try {
+        await this.initialize();
+        const demos = this.#requireDemos();
+        await demos.connect(this.config.rpc);
+        if (walletSecret !== undefined) {
+          await demos.connectWallet(walletSecret);
+        }
+        this.connected = true;
+      } catch (error) {
+        this.#connectionFailed = true;
+        throw error;
+      } finally {
+        // A failed initialization requires a new adapter. Never retain a wallet
+        // secret indefinitely merely to make a later retry convenient.
+        this.#pendingWalletSecret = undefined;
+        this.#connectPromise = undefined;
+      }
+    })();
+    return this.#connectPromise;
   }
 
   getAddress(): string {
     if (!this.connected) {
       throw new Error("DemosAdapter not connected — call connect() first");
     }
-    return this.#demos.getAddress();
+    return this.#requireDemos().getAddress();
   }
 
   private demosEvidenceMatchesObservations(
@@ -1408,9 +1460,9 @@ export class DemosAdapter implements SubstrateAdapter {
     if (await this.resolveChainIdentity() !== evidence.chainIdentity) return false;
 
     const observations = await Promise.all([
-      this.#demos.getTxByHash(evidence.transactionRef),
-      this.#demos.getBlockByNumber(evidence.blockNumber),
-      this.#demos.storagePrograms.read(evidence.nativeAddress),
+      this.#requireDemos().getTxByHash(evidence.transactionRef),
+      this.#requireDemos().getBlockByNumber(evidence.blockNumber),
+      this.#requireDemos().storagePrograms.read(evidence.nativeAddress),
     ]) as unknown[];
     return this.demosEvidenceMatchesObservations(
       evidence,
@@ -1432,9 +1484,9 @@ export class DemosAdapter implements SubstrateAdapter {
     const nonce = Number(receipt.nonce);
     const blockNumber = Number(receipt.blockRef!.height);
     const observations = await Promise.all([
-      this.#demos.getTxByHash(receipt.transactionRef.value),
-      this.#demos.getBlockByNumber(blockNumber),
-      this.#demos.storagePrograms.read(receipt.nativeAddress),
+      this.#requireDemos().getTxByHash(receipt.transactionRef.value),
+      this.#requireDemos().getBlockByNumber(blockNumber),
+      this.#requireDemos().storagePrograms.read(receipt.nativeAddress),
     ]) as unknown[];
     const transactionResult = observations[0];
     const blockResult = observations[1];
@@ -1515,7 +1567,7 @@ export class DemosAdapter implements SubstrateAdapter {
 
     let nativeObservation: unknown;
     try {
-      nativeObservation = await this.#demos.storagePrograms.read(input.nativeAddress);
+      nativeObservation = await this.#requireDemos().storagePrograms.read(input.nativeAddress);
     } catch (error) {
       if (httpStatus(error) === 404) return null;
       throw new SubstrateError("Demos receipt native read failed", { cause: error });
@@ -1559,7 +1611,7 @@ export class DemosAdapter implements SubstrateAdapter {
     let lastFailure: unknown;
     for (const transactionRef of provenanceCandidates) {
       try {
-        const transactionObservation = await this.#demos.getTxByHash(transactionRef);
+        const transactionObservation = await this.#requireDemos().getTxByHash(transactionRef);
         const transaction = isRecord(transactionObservation) &&
             isRecord(transactionObservation.response)
           ? transactionObservation.response
@@ -1582,7 +1634,7 @@ export class DemosAdapter implements SubstrateAdapter {
           throw new SubstrateError("Demos receipt transaction lacks write provenance");
         }
 
-        const blockObservation = await this.#demos.getBlockByNumber(blockNumber);
+        const blockObservation = await this.#requireDemos().getBlockByNumber(blockNumber);
         const block = isRecord(blockObservation) && isRecord(blockObservation.response)
           ? blockObservation.response : blockObservation;
         const blockContent = isRecord(block) && isRecord(block.content)
@@ -1670,7 +1722,7 @@ export class DemosAdapter implements SubstrateAdapter {
     let firstHash: string | undefined;
     for (let page = 0; page < RECEIPT_HISTORY_MAX_PAGES; page += 1) {
       const start = page * RECEIPT_HISTORY_PAGE_SIZE;
-      const raw = await this.#demos.getTransactionHistory(
+      const raw = await this.#requireDemos().getTransactionHistory(
         ownerAddress,
         "storageProgram",
         { start, limit: RECEIPT_HISTORY_PAGE_SIZE },
@@ -1687,7 +1739,7 @@ export class DemosAdapter implements SubstrateAdapter {
       }
       rows.push(...raw);
       if (raw.length < RECEIPT_HISTORY_PAGE_SIZE) {
-        const lookahead = await this.#demos.getTransactionHistory(
+        const lookahead = await this.#requireDemos().getTransactionHistory(
           ownerAddress,
           "storageProgram",
           { start: start + raw.length, limit: 1 },
@@ -1704,7 +1756,7 @@ export class DemosAdapter implements SubstrateAdapter {
     if (firstHash === undefined) {
       throw new SubstrateError("Demos receipt native provenance is unavailable");
     }
-    const headCheck = await this.#demos.getTransactionHistory(
+    const headCheck = await this.#requireDemos().getTransactionHistory(
       ownerAddress,
       "storageProgram",
       { start: 0, limit: 1 },
@@ -1771,7 +1823,7 @@ export class DemosAdapter implements SubstrateAdapter {
         !sameOptionalJsonObject(latest.metadata ?? undefined, observedMetadata)) {
       throw new SubstrateError("Demos receipt history does not bind the native value");
     }
-    const fresh = await this.#demos.storagePrograms.read(nativeAddress) as unknown;
+    const fresh = await this.#requireDemos().storagePrograms.read(nativeAddress) as unknown;
     if (!isRecord(fresh) || fresh.success !== true ||
         fresh.storageAddress !== nativeAddress ||
         normalizedDemosAddress(fresh.owner) !== owner ||
@@ -1792,7 +1844,7 @@ export class DemosAdapter implements SubstrateAdapter {
       throw new SubstrateError("Demos Ed25519 signer input is invalid");
     }
     if (this.config.expectedIdentity || this.config.chainIdentity !== undefined) await this.resolveChainIdentity();
-    const identity = await (this.#demos as any).crypto.getIdentity("ed25519") as {
+    const identity = await (this.#requireDemos() as any).crypto.getIdentity("ed25519") as {
       privateKey?: unknown;
       publicKey?: unknown;
     };
@@ -1823,7 +1875,7 @@ export class DemosAdapter implements SubstrateAdapter {
   }
 
   async getPublicKey(): Promise<Uint8Array> {
-    const { publicKey } = await (this.#demos as any).crypto.getIdentity(
+    const { publicKey } = await (this.#requireDemos() as any).crypto.getIdentity(
       "ed25519",
     );
     return publicKey as Uint8Array;
@@ -1848,7 +1900,7 @@ export class DemosAdapter implements SubstrateAdapter {
    */
   private async nextAnchorNonce(key = this.walletQueueKey()): Promise<number> {
     const chainNext =
-      (await this.#demos.getAddressNonce(this.#demos.getAddress())) + 1;
+      (await this.#requireDemos().getAddressNonce(this.#requireDemos().getAddress())) + 1;
     void key;
     const confirmed = this.activeWriteLease?.snapshot.records.reduce<number | undefined>(
       (highest, record) =>
@@ -1875,8 +1927,9 @@ export class DemosAdapter implements SubstrateAdapter {
     if (!this.connected) {
       throw new Error("DemosAdapter not connected — call connect() first");
     }
+    const StorageProgram = await loadStorageProgram();
     return StorageProgram.deriveStorageAddress(
-      this.#demos.getAddress(),
+      this.#requireDemos().getAddress(),
       logicalToStorageProgramName(name), // Demos requires colon-free names (§6.3.4)
       await this.nextAnchorNonce(),
       ANCHOR_SALT,
@@ -1889,7 +1942,7 @@ export class DemosAdapter implements SubstrateAdapter {
     name: string,
     data: Record<string, unknown>,
   ) {
-    const owner = this.#demos.getAddress();
+    const owner = this.#requireDemos().getAddress();
     const journalBindings = (this.activeWriteLease?.snapshot.records ?? [])
       .filter((record) =>
         record.kind !== "native-transfer" &&
@@ -1907,6 +1960,7 @@ export class DemosAdapter implements SubstrateAdapter {
     }
     const journalAddress = journalBindings.at(-1)?.nativeAddress;
     const resolution = await this.resolveAnchorByName(name, owner);
+    const StorageProgram = await loadStorageProgram();
     if (resolution.status === "present") {
       if (journalAddress !== undefined && journalAddress !== resolution.address) {
         throw new SubstrateError(
@@ -2198,8 +2252,8 @@ export class DemosAdapter implements SubstrateAdapter {
     const [status, row] = await this.waitFor(
       ctx,
       Promise.allSettled([
-        this.#demos.nodeCall("getTransactionStatus", { hash: txRef }),
-        this.#demos.getTxByHash(txRef),
+        this.#requireDemos().nodeCall("getTransactionStatus", { hash: txRef }),
+        this.#requireDemos().getTxByHash(txRef),
       ]),
       "inclusion",
       deadlineFailure,
@@ -2235,8 +2289,8 @@ export class DemosAdapter implements SubstrateAdapter {
       // answer could only be ignored.
       nonceAnswer = await this.waitFor(
         ctx,
-        () => this.#demos.nodeCall("getAddressNonce", {
-          address: this.#demos.getAddress(),
+        () => this.#requireDemos().nodeCall("getAddressNonce", {
+          address: this.#requireDemos().getAddress(),
         }),
         "account nonce read",
         deadlineFailure,
@@ -2275,7 +2329,7 @@ export class DemosAdapter implements SubstrateAdapter {
     try {
       return demosNonNegativeInteger(await this.waitFor(
         ctx,
-        this.#demos.nodeCall("getLastBlockNumber"),
+        this.#requireDemos().nodeCall("getLastBlockNumber"),
         "last block read",
       ));
     } catch {
@@ -2288,8 +2342,8 @@ export class DemosAdapter implements SubstrateAdapter {
     try {
       return demosNonNegativeInteger(await this.waitFor(
         ctx,
-        this.#demos.nodeCall("getAddressNonce", {
-          address: this.#demos.getAddress(),
+        this.#requireDemos().nodeCall("getAddressNonce", {
+          address: this.#requireDemos().getAddress(),
         }),
         "account nonce read",
       ));
@@ -2332,7 +2386,7 @@ export class DemosAdapter implements SubstrateAdapter {
       try {
         const result = await this.waitFor(
           ctx,
-          this.#demos.storagePrograms.read(record.nativeAddress),
+          this.#requireDemos().storagePrograms.read(record.nativeAddress),
           "authenticated native readback",
           () => timeoutFailure(),
         ) as unknown;
@@ -2525,7 +2579,7 @@ export class DemosAdapter implements SubstrateAdapter {
 
     const observed = await this.waitFor(
       ctx,
-      this.#demos.getBlockByNumber(blockNumber!),
+      this.#requireDemos().getBlockByNumber(blockNumber!),
       "canonical block authentication",
     ) as unknown;
     const block = isRecord(observed) && isRecord(observed.response)
@@ -2669,7 +2723,7 @@ export class DemosAdapter implements SubstrateAdapter {
     }
     const observed = await this.waitFor(
       ctx,
-      this.#demos.getBlockByNumber(blockNumber!),
+      this.#requireDemos().getBlockByNumber(blockNumber!),
       "canonical transfer block authentication",
     ) as unknown;
     const block = isRecord(observed) && isRecord(observed.response)
@@ -2727,7 +2781,7 @@ export class DemosAdapter implements SubstrateAdapter {
       try {
         const observed = await this.waitFor(
           ctx,
-          this.#demos.getAddressNonce(this.#demos.getAddress()),
+          this.#requireDemos().getAddressNonce(this.#requireDemos().getAddress()),
           "wallet nonce visibility",
         ) as unknown;
         if (typeof observed === "number" && Number.isSafeInteger(observed) &&
@@ -2783,7 +2837,7 @@ export class DemosAdapter implements SubstrateAdapter {
     // the subsequently prepared write is still retained under this exact
     // chain/wallet lease before any broadcast is attempted.
     if (lease.snapshot.records.length === 0) return;
-    const wallet = normalizedDemosAddress(this.#demos.getAddress());
+    const wallet = normalizedDemosAddress(this.#requireDemos().getAddress());
     if (!this.connected) throw new DacsError("Demos adapter is not connected");
     if (wallet === undefined) throw new DacsError("Demos wallet address is invalid");
     if (!sameDemosWallet(lease.key.wallet, wallet)) {
@@ -3145,7 +3199,7 @@ export class DemosAdapter implements SubstrateAdapter {
         stage: "prepared",
         logicalName: name,
         programName: prepared.programName,
-        owner: this.#demos.getAddress(),
+        owner: this.#requireDemos().getAddress(),
         nativeAddress: prepared.address,
         valueHash: exactJsonHash(data),
         nonce: prepared.nonce,
@@ -3168,7 +3222,7 @@ export class DemosAdapter implements SubstrateAdapter {
     try {
       signed = await this.waitFor(
         ctx,
-        this.#demos.storagePrograms.sign(
+        this.#requireDemos().storagePrograms.sign(
           prepared.payload,
           { nonce: prepared.nonce },
         ),
@@ -3176,7 +3230,7 @@ export class DemosAdapter implements SubstrateAdapter {
       );
       validity = await this.waitFor(
         ctx,
-        this.#demos.tx.confirm(signed, this.#demos),
+        this.#requireDemos().tx.confirm(signed, this.#requireDemos()),
         "confirmation",
       );
       await this.waitFor(
@@ -3249,9 +3303,9 @@ export class DemosAdapter implements SubstrateAdapter {
 
     await this.putActiveWrite("broadcast-intent");
     await this.activeWriteLease!.assertCurrent();
-    const broadcastPromise = this.#demos.tx.broadcast(
+    const broadcastPromise = this.#requireDemos().tx.broadcast(
       validity,
-      this.#demos,
+      this.#requireDemos(),
     ) as Promise<unknown>;
 
     // For inclusion/read visibility, the signed hash is the authoritative
@@ -3641,7 +3695,7 @@ export class DemosAdapter implements SubstrateAdapter {
     metadata: Record<string, unknown> | null;
   } | null> {
     try {
-      const result = (await this.#demos.storagePrograms.read(address)) as {
+      const result = (await this.#requireDemos().storagePrograms.read(address)) as {
         success?: boolean;
         data?: unknown;
         metadata?: unknown;
@@ -3833,7 +3887,7 @@ export class DemosAdapter implements SubstrateAdapter {
       () => this.withWriteLease<AnchorRef>(async () => {
       const ctx = this.newContext(name, timeoutMs, pollMs, opts);
       await this.reconcilePrevious(ctx);
-      const owner = this.#demos.getAddress();
+      const owner = this.#requireDemos().getAddress();
       const programName = logicalToStorageProgramName(name);
       const metadataLogicalAddress = typeof metadata?.logicalAddress === "string" &&
           metadata.logicalAddress.length > 0 &&
@@ -3912,6 +3966,7 @@ export class DemosAdapter implements SubstrateAdapter {
         this.nextAnchorNonce(key),
         "immutable nonce acquisition",
       );
+      const StorageProgram = await loadStorageProgram();
       const address = StorageProgram.deriveStorageAddress(
         owner,
         programName,
@@ -3950,12 +4005,12 @@ export class DemosAdapter implements SubstrateAdapter {
       await lease.put(preparedRecord);
       const signed = await this.waitFor(
         ctx,
-        this.#demos.storagePrograms.sign(payload, { nonce }),
+        this.#requireDemos().storagePrograms.sign(payload, { nonce }),
         "immutable signing",
       );
       const validity = await this.waitFor(
         ctx,
-        this.#demos.tx.confirm(signed, this.#demos),
+        this.#requireDemos().tx.confirm(signed, this.#requireDemos()),
         "immutable confirmation",
       );
       const confirmedFeeOs = await this.waitFor(
@@ -4020,9 +4075,9 @@ export class DemosAdapter implements SubstrateAdapter {
       ctx.receipt.state = "broadcast-unknown";
       await this.putActiveWrite("broadcast-intent");
       await lease.assertCurrent();
-      const broadcastPromise = this.#demos.tx.broadcast(
+      const broadcastPromise = this.#requireDemos().tx.broadcast(
         validity,
-        this.#demos,
+        this.#requireDemos(),
       ) as Promise<unknown>;
 
       let completionFailure: AnchorWaitError | undefined;
@@ -4193,13 +4248,13 @@ export class DemosAdapter implements SubstrateAdapter {
       };
     }
 
-    const owner = normalizeAnchorOwner(options?.expectedOwner ?? this.#demos.getAddress());
+    const owner = normalizeAnchorOwner(options?.expectedOwner ?? this.#requireDemos().getAddress());
     const anchors: OwnedAnchor[] = [];
     for (const candidate of candidates) {
       if (!candidate.programName.startsWith(programPrefix)) continue;
       try {
         const result = (options === undefined
-          ? await this.#demos.storagePrograms.read(candidate.storageAddress)
+          ? await this.#requireDemos().storagePrograms.read(candidate.storageAddress)
           : await this.readStorageProgram(candidate.storageAddress)) as {
           success?: boolean;
           owner?: string;
@@ -4262,7 +4317,7 @@ export class DemosAdapter implements SubstrateAdapter {
     expectedOwner: string,
   ): Promise<AnchorResolution | null> {
     const journal = this.config.writeJournal;
-    const wallet = this.#demos.getAddress().toLowerCase();
+    const wallet = this.#requireDemos().getAddress().toLowerCase();
     const expectedWallet = expectedOwner.toLowerCase();
     if (
       !journal ||
@@ -4294,7 +4349,7 @@ export class DemosAdapter implements SubstrateAdapter {
         };
       }
       const address = addresses[0]!;
-      const native = await this.#demos.storagePrograms.read(address) as unknown;
+      const native = await this.#requireDemos().storagePrograms.read(address) as unknown;
       const programName = logicalToStorageProgramName(name);
       if (
         !isRecord(native) ||
@@ -4349,7 +4404,7 @@ export class DemosAdapter implements SubstrateAdapter {
     for (const c of candidates) {
       if (c.programName !== programName) continue; // exactMatch is the node's contract, not ours to assume
       try {
-        const res = (await this.#demos.storagePrograms.read(
+        const res = (await this.#requireDemos().storagePrograms.read(
           c.storageAddress,
         )) as {
           success?: boolean;
@@ -4391,7 +4446,7 @@ export class DemosAdapter implements SubstrateAdapter {
 
   async readAnchor(address: string): Promise<Record<string, unknown> | null> {
     try {
-      const res = (await this.#demos.storagePrograms.read(address)) as {
+      const res = (await this.#requireDemos().storagePrograms.read(address)) as {
         success?: boolean;
         data?: Record<string, unknown> | null;
         error?: string;
@@ -4450,7 +4505,7 @@ export class DemosAdapter implements SubstrateAdapter {
     }
     const observed = await this.waitFor(
       ctx,
-      this.#demos.getBlockByNumber(blockNumber!),
+      this.#requireDemos().getBlockByNumber(blockNumber!),
       "DAHR canonical block authentication",
     ) as unknown;
     const block = isRecord(observed) && isRecord(observed.response)
@@ -4491,7 +4546,7 @@ export class DemosAdapter implements SubstrateAdapter {
       (turn) => turn,
       () => this.withWriteLease<ProxyFetchResult>(async () => {
         const result = (async (): Promise<ProxyFetchResult> => {
-          const dahr = await (this.#demos as any).web2.createDahr();
+          const dahr = await (this.#requireDemos() as any).web2.createDahr();
           try {
             // The Demos node's production DAHR layer overwrites Authorization
             // with `Bearer ${options.authorization}`. Passing the secret in raw
@@ -4560,8 +4615,9 @@ export class DemosAdapter implements SubstrateAdapter {
         },
       };
     }
+    const Identities = await loadIdentities();
     const raw = await new Identities().getIdentities(
-      this.#demos,
+      this.#requireDemos(),
       "getIdentities",
       ref,
     );
@@ -4586,7 +4642,6 @@ export class DemosAdapter implements SubstrateAdapter {
         `findSubjectsByClaim: "${claimRef}" is not a reverse-resolvable linked-claim ref`,
       );
     }
-    const identities = new Identities();
     // Guard and call in one branch so `platform` narrows away "domain":
     // demosdk's web2 context has no "domain", which its types enforce once
     // they resolve with NodeNext (4.0.18; 4.0.16's are `any`).
@@ -4597,14 +4652,18 @@ export class DemosAdapter implements SubstrateAdapter {
           "findSubjectsByClaim: domain reverse lookup is not exposed by the current Demos SDK",
         );
       }
+      const Identities = await loadIdentities();
+      const identities = new Identities();
       accounts = await identities.getDemosIdsByWeb2Identity(
-        this.#demos,
+        this.#requireDemos(),
         parsed.platform,
         parsed.handle,
       );
     } else {
+      const Identities = await loadIdentities();
+      const identities = new Identities();
       accounts = await identities.getDemosIdsByWeb3Identity(
-        this.#demos,
+        this.#requireDemos(),
         `${parsed.chainType}.${parsed.subchain}`,
         parsed.address,
       );
