@@ -674,7 +674,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     result = await withheldAnswer(transport.path, jobId, result, admission);
     // A fresh delegated payment whose Deliverable CREATE was withheld before its broadcast settles the resume answer, which ends its
     // attempt with no outcome (seller-effect-routes.mjs), so the buyer's resume recovers the operation at once.
-    if (transport.path === '/dacs/v1/payments') result = delegatedWithheldAnswer(jobId, result, input);
+    if (transport.path === '/dacs/v1/payments') result = delegatedWithheldAnswer(jobId, result);
     await transport.settle?.(transportOutcome(transport.path, result, { retained: retainedWork(transport.path, jobId) }));
     if (Object.hasOwn(result, 'error')) throw result.error;
     return result.answer;
@@ -1820,8 +1820,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
           if(allowed===true&&stage==='signing'&&!release){let open;signingGates.set(work.intake.settlementId,new Promise((resolve)=>{open=resolve;}));release=()=>{signingGates.delete(work.intake.settlementId);open();};}
           return allowed;
         };
-        // Only the journal recorded for this order (runSdkDeliveryReady) signs it, and the journal refuses any other id too. The
-        // admission is the seller's own, of the call running now, set after the delivery input so nothing in it can name one.
+        // Only the journal recorded for this order (runSdkDeliveryReady) signs it, and the journal refuses any other id too; the admission is the seller's own, of the call running now.
         try{answer=await submitNativeDemDelivery(nativeDelivery,{...input,report,receiptContentHash:sha256Hex(canonicalize(report)),deliveryBinding:binding,writer:claim,
           ...(deliverableJournal?{expectedJournalId:session.deliveryWalletJournal,paymentCreateAdmission:readPaymentCreateAdmission()?.mode}:{})},authorize);}
         finally{release?.();}
@@ -2060,7 +2059,10 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     if (recovery.status === 'held') {
       session.deliveryHold = { reason: recovery.reason, ...(session.deliveryHold?.result ? { result: session.deliveryHold.result } : {}) };
       persist(session);
-      return nativeEvidenceResponse(work, { status: 'held', reason: recovery.reason, ...(recovery.sendUnresolved ? { sendUnresolved: true } : {}) });
+      // The unknown-send marker is private to a delegated payment's explicit resume, whose transport answers it as uncertain. The
+      // ordinary payment answer, a fresh delegated payment and a read-only recheck keep their held progress answer.
+      const resumed = readDelegatedPaymentCreate()?.explicitResumeScope != null;
+      return nativeEvidenceResponse(work, { status: 'held', reason: recovery.reason, ...(resumed && recovery.sendUnresolved ? { sendUnresolved: true } : {}) });
     }
     const delivery = await runSdkDeliveryReady(session, work, read);
     const resumeRefusal = resumeAdmission.getStore()?.refused;
@@ -2448,10 +2450,8 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     return submitPayment(input);
   }
   // The Deliverable journal question about the job's retained delegated CREATE, asked of the journal recorded for its order.
-  const retainedCreateQuery = (jobId) => {
-    const session = durable?.loadSession(jobId) ?? sessions.get(jobId);
-    return deliverableJournal && session?.deliveryWalletJournal ? { logicalAddress: deliverableAddress(jobId), jobId, expectedJournalId: session.deliveryWalletJournal } : null;
-  };
+  const retainedCreateQuery = (jobId) => { const session = durable?.loadSession(jobId) ?? sessions.get(jobId);
+    return deliverableJournal && session?.deliveryWalletJournal ? { logicalAddress: deliverableAddress(jobId), jobId, expectedJournalId: session.deliveryWalletJournal } : null; };
   // The resume scope of the job's retained delegated Deliverable CREATE that never reached a broadcast, or null.
   async function retainedPaymentCreate(jobId) {
     const query = retainedCreateQuery(jobId);
@@ -2463,19 +2463,12 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     const query = retainedCreateQuery(jobId);
     try { return query !== null && query.expectedJournalId === deliverableJournal.journalId && deliverableJournal.withheldMarkerOf(query) === 'withheld'; } catch { return false; }
   }
-  // The resume answer in place of `result`, an unfinished result of the delegated payment of `jobId` running now for the job's own
-  // retained `claim`, while its Deliverable CREATE is withheld with its broadcast never invoked; another claim's refusal, and a
-  // settlement collision, keep their own answers. Otherwise `result` unchanged.
-  function delegatedWithheldAnswer(jobId, result, claim) {
+  // The resume answer in place of `result`, an unfinished result of the delegated payment of `jobId` running now, while its
+  // Deliverable CREATE is withheld with its broadcast never invoked; otherwise `result` unchanged.
+  function delegatedWithheldAnswer(jobId, result) {
     const finished = Object.hasOwn(result, 'answer') && !isPendingPaymentAnswer(result.answer);
-    if (finished || isResumeAnswer(result.error) || result.error?.code === 'settlement_collision'
-      || readDelegatedPaymentCreate()?.jobId !== jobId || !retainsOwnClaim(jobId, claim)) return result;
+    if (finished || isResumeAnswer(result.error) || readDelegatedPaymentCreate()?.jobId !== jobId) return result;
     return paymentWithheldNeverInvoked(jobId) ? { error: resumeRequired() } : result;
-  }
-  // Whether the seller retains payment work for exactly `claim`; a session it cannot verify keeps the result as it is.
-  function retainsOwnClaim(jobId, claim) {
-    if (claim === null || typeof claim !== 'object') return false;
-    try { return api.retainsPaymentClaim(jobId, claim); } catch { return false; }
   }
   // Runs `work()` as the delegated payment of `jobId`: fresh with a null `scope`, else as the buyer's explicit resume of the retained
   // CREATE `scope` names, which is compared with the journal first (session_scope_refused when it is not that CREATE). `resent` is for
@@ -2508,8 +2501,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     // transport hands in its store capabilities: claim, inside the job fence
     // before anything is restored or run, and settle, before the fence is
     // released. A trusted direct caller without them only gets the outcome.
-    // The recovery runs under the payment admission it was called in: none (the ordinary route's retry) is direct, a delegated
-    // command's stays delegated, and one of another job is held session_scope_refused. Its inner payment calls take no second fence.
+    // The recovery keeps the payment admission it was called in: none (the ordinary route's retry) is direct, a delegated command's stays delegated, and one of another job is held session_scope_refused; its inner payment calls take no second fence.
     reconcileTransport: durable ? ({ transport, admitResume, ...input } = {}) => durable.withJob(input.request?.jobId, (session) => {
       const admitted = readPaymentCreateAdmission();
       const reconcile = async () => {
@@ -2535,7 +2527,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
           scoped = recovery !== undefined && !readOnly && readDelegatedPaymentCreate()?.explicitResumeScope != null;
           const recover = () => recoverTransport({ ...input, readOnly, transport: recovery });
           result = await withheldAnswer(path, jobId, await resumeAdmission.run(admission, scoped ? () => transportAuthority.run(recovery, recover) : recover), admission);
-          if (scoped) result = delegatedWithheldAnswer(jobId, result, input.body);
+          if (scoped) result = delegatedWithheldAnswer(jobId, result);
         }
         const outcome = transportOutcome(path, result, { retained: retainedWork(path, jobId), recovering: true, readOnly, scopedResume: scoped });
         if (outcome.settle) await transport?.settle(outcome);

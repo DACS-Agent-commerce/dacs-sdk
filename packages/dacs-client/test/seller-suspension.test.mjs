@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 // Seller source loads after the kit guard fixture; every other module loads after both.
 await import('../../dacs-seller/test/helpers/kit-guard-fixture.mjs');
 const { DACS_SELLER_HTTP_HEADER, DACS_SELLER_RESUME_HEADER } = await import('@kynesyslabs/dacs/wire');
-const { storedWorld, PATHS, bodyFor, errorCode } = await import('./helpers/stored-request-fixture.mjs');
+const { storedWorld, PATHS, bodyFor, errorCode, reader, suspension } = await import('./helpers/stored-request-fixture.mjs');
 const { setPurchaseAdmission, T0, FIXTURE_RECEIPT_LIMITS } = await import('./helpers/wire-client-fixture.mjs');
 const { delegatedBuyerWorld, plannedPurchase } = await import('./helpers/delegated-buyer-world.mjs');
 beforeEach(t => t.mock.method(Date, 'now', () => T0));
@@ -13,7 +13,6 @@ const { STAGE_HELP, protocolStageHelp } = await import('../src/dacs/protocol-pur
 const { OperationError } = await import('../src/client-errors.mjs');
 const { createHostStop } = await import('../src/host-stop.mjs');
 const P = PATHS.proposals;
-const suspension = s => s.p.get().state.protocol.sellerSuspension;
 const stopped = s => s.client({ respond: init => s.reply(init, 503, { error: 'seller_stopped' }) });
 const isSuspended = error => error.answerClass === 'suspended';
 // Another flow's suspension: a request-only write, so it advances the revision and keeps the progress generation.
@@ -22,15 +21,6 @@ function stop(s) {
   const row = s.p.get(), protocol = row.state.protocol;
   const sellerSuspension = { id: `TEST-suspension-${++stops}`, cause: 'seller_stopped', path: P, at: new Date(s.w.state.time).toISOString() };
   return s.p.ops.transition(row.id, row.status, row.status, { state: { protocol: { ...protocol, sellerSuspension, revision: (protocol.revision ?? 0) + 1 } }, event: 'test_suspension', data: {} });
-}
-
-// The purchase service over the real public protocol object, which supplies admission and the request guards.
-function reader(s, protocol = s.p.service) {
-  s.p.db.prepare('UPDATE operations SET handoff_expires_at = expires_at WHERE id = ?').run(s.p.op.id);
-  const counters = { broadcasts: 0 };
-  const service = createPurchaseService({ db: s.p.db, ops: s.p.ops, coordinates: { get: () => null }, protocol,
-    chain: { broadcastTransaction() { counters.broadcasts++; } }, config: {}, store: createSqlitePurchaseStore(), now: () => s.w.state.time, purposes: { APPROVE_PURCHASE: 'TEST-approve' } });
-  return { service, counters, request: { accountId: s.p.op.accountId, operationId: s.p.op.id, token: s.p.ops.handoffTokenFor(s.p.op.id), resumeSuspensionId: suspension(s)?.id } };
 }
 
 test('a signed seller_stopped answering a dispatched payment leaves the outcome unknown, never failed, records the suspension and suspends automatic retries (K8-G11)', async t => {
