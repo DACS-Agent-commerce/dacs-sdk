@@ -180,6 +180,14 @@ export interface DacsPayDemBuyerPaymentTrackOptionsV1 {
    * checks and removes that attestation before storing the settlement or
    * publishing its notice. Missing or other execution evidence stays
    * indeterminate without changing wallet accounting or publishing a notice.
+   *
+   * This is not only the first reconciliation read. The track also calls
+   * `reconcile` each time it replays a payment that has already completed,
+   * to re-authenticate the stored settlement, and that replay fence refuses
+   * checkpoints. `reconcile` must therefore only read: it must never write a
+   * checkpoint or perform any other effect through the fence. A reconciler
+   * that writes a checkpoint leaves an already completed payment
+   * indeterminate on every replay.
    */
   reconcile(input: Readonly<{
     payment: Readonly<DacsPayDemBuyerPaymentInputV1>;
