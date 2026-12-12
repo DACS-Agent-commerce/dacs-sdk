@@ -5,6 +5,7 @@ import { lstat, mkdir, mkdtemp, open, readFile, realpath, rm, writeFile } from "
 import { isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
+import { canonicalize, sha256Hex } from "@kynesyslabs/dacs/canonical";
 import npa from "npm-package-arg";
 import semver from "semver";
 import { MAX_ARCHIVE_BYTES, readArchive, readPackedArchive } from "./publish-exact-local-registry.mjs";
@@ -465,6 +466,13 @@ export async function prepare(root, scratch, log = console.log, execute = run) {
   return { artifacts, errors, notReady, policy };
 }
 
+// The canonical SHA-256 digest of a packed manifest: equal manifests share it even when one carries a property, such as
+// an undefined value, that JSON cannot represent.
+function packedManifestDigest(manifest) {
+  try { return sha256Hex(canonicalize(manifest)); }
+  catch (cause) { throw new Error(`packed manifest has no canonical form: ${manifest.name}`, { cause }); }
+}
+
 // Re-reads one archive and checks it against its artifact and the source under `root`: the same members, the same
 // manifest, and the policy's packed-content rule against the source bytes.
 async function checkPackedBytes({ manifest, tarball, files }, root, policy) {
@@ -472,7 +480,7 @@ async function checkPackedBytes({ manifest, tarball, files }, root, policy) {
   const packed = readPackedArchive(readArchive(tarball));
   const members = [...packed.files.keys()].map(path => path.slice("package/".length)).sort();
   if (!isDeepStrictEqual(members, [...files].sort())) fail(`packed members differ from the artifact: ${manifest.name}`);
-  if (!isDeepStrictEqual(packed.manifest, manifest)) fail(`packed manifest differs from the artifact: ${manifest.name}`);
+  if (packedManifestDigest(packed.manifest) !== packedManifestDigest(manifest)) fail(`packed manifest differs from the artifact: ${manifest.name}`);
   const readPacked = async path => packed.files.get(`package/${path}`);
   await validatePackedContent(definition, files, readPacked, createBoundedSourceReader(root, definition));
 }
@@ -481,7 +489,12 @@ async function checkPackedBytes({ manifest, tarball, files }, root, policy) {
 async function readPhaseLock(consumer, phase) {
   const path = join(consumer, "package-lock.json");
   const refuse = () => fail(`${phase} lock is not a regular file within ${RECEIPT_LOCK_MAX_BYTES} bytes`);
-  if (!(await lstat(path)).isFile()) refuse();
+  let stats;
+  try { stats = await lstat(path); } catch (error) {
+    if (error?.code === "ENOENT" || error?.code === "ENOTDIR") refuse();
+    throw error;
+  }
+  if (!stats.isFile()) refuse();
   const handle = await open(path, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);
   try {
     const bytes = await readAtMost(handle, RECEIPT_LOCK_MAX_BYTES);
@@ -518,11 +531,13 @@ async function installPhase(consumer, phase, phaseArtifacts, resolved, args, net
  */
 export async function consume(artifacts, scratch, log = console.log, options = {}) {
   const { sourceRoot, outputDirectory } = options;
+  const supplied = options.policy ?? undefined;
+  if (supplied !== undefined) requirePolicy(supplied);
+  if (!artifacts.length) fail("no release artifacts to install");
   if (typeof sourceRoot !== "string" || !isAbsolute(sourceRoot)) fail("consume requires an existing absolute sourceRoot");
   const root = await realpath(sourceRoot);
-  const policy = options.policy ?? await loadPolicy(root);
+  const policy = supplied ?? await loadPolicy(root);
   requirePolicy(policy);
-  if (!artifacts.length) fail("no release artifacts to install");
   validateArtifactSet(artifacts, true, policy);
   for (const artifact of artifacts) await checkPackedBytes(artifact, root, policy);
   const driver = admittedNativeDriver(artifacts);

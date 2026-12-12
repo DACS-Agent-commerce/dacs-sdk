@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { existsSync, readdirSync, readFileSync, renameSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import * as releaseChecks from "../../scripts/release-checks.mjs";
 import {
   packages, plannedVersion, validateFiles, publicEntries, loadPolicy, readBoundedFile, createBoundedSourceReader,
@@ -44,7 +44,7 @@ test("the external peers of the release manifests are named, and internal releas
   const peers = externalPeers([
     { manifest: { name: core.name, peerDependencies: { "@kynesyslabs/dacs-node": plannedVersion, viem: "^2.55.19" } } },
     // The internal peer is in the set, so it is resolved from the consumer's own archives rather than named as external.
-    { manifest: { name: "@kynesyslabs/dacs-node" } },
+    { manifest: { name: packages[1].name } },
     { manifest: { name: client.name, peerDependencies: { "@kynesyslabs/dacs": plannedVersion, "@x402/core": "^2.15.0" } } },
   ], internalNames);
   assert.deepEqual(peers, ["viem@^2.55.19", "@x402/core@^2.15.0"]);
@@ -1475,6 +1475,15 @@ test("validateArtifactSet, checkInstalled, consumeImports and validateManifest e
   assert.deepEqual(await readdir(root), []);
 }));
 
+test("consume refuses an empty artifact list before it requires a source root, and a supplied invalid policy before either", async () => {
+  const scratch = "/nonexistent-scratch", execute = nativeFixtureExecutor();
+  await assert.rejects(consume([], scratch, () => {}, { execute }), /no release artifacts to install/);
+  await assert.rejects(consume([{ manifest: manifest() }], scratch, () => {}, { execute }), /consume requires an existing absolute sourceRoot/);
+  await assert.rejects(consume([], scratch, () => {}, { policy: { ...repositoryPolicy, preparationBlockers: [] }, execute }), /release policy refused/);
+  await assert.rejects(consume([], scratch, () => {}, { policy: repositoryPolicy, execute }), /no release artifacts to install/);
+  assert.equal(execute.calls.length, 0);
+});
+
 const VALID_PUBLISH = { access: "public", provenance: true };
 const PUBLISH_DAMAGES = [
   ["no publishConfig object", undefined], ["no provenance field", { access: "public" }], ["an array", []],
@@ -2110,6 +2119,25 @@ test("a consumer lock that is not a regular file refuses its phase with no recei
   assert.match(run.outcome?.message ?? "", /without-native lock is not a regular file within/);
   assert.equal(npmCalls(run.execute, "install").length, 1);
   assert.equal(existsSync(join(root, "receipts/without-native")), false);
+}));
+
+test("a consumer install that reports success without writing its lock refuses that phase with the named lock refusal", { timeout: 120_000 }, () => fixture(async root => {
+  const result = await preparedRelease(root);
+  const noLock = cwd => { if (cwd.endsWith(PLAIN)) rmSync(join(cwd, "package-lock.json")); };
+  const run = await consumeRun(root, result.artifacts, { sourceRoot: result.tree, policy: result.policy, outputDirectory: join(root, "no-lock"),
+    execute: nativeFixtureExecutor({ onInstall: noLock }) });
+  assert.match(run.outcome?.message ?? "", new RegExp(`without-native lock is not a regular file within ${CONSUME_RECEIPT_LOCK_MAX_BYTES} bytes`));
+  assert.equal(npmCalls(run.execute, "install").length, 1);
+  assert.equal(existsSync(join(root, "no-lock/without-native")), false);
+}));
+
+test("consume compares the packed manifest by its canonical digest, so an undefined property in the artifact manifest is not a difference", { timeout: 120_000 }, () => fixture(async root => {
+  const result = await preparedRelease(root), options = { sourceRoot: result.tree, policy: result.policy };
+  const [first, ...rest] = result.artifacts;
+  const same = [{ ...first, manifest: { ...first.manifest, unrepresentable: undefined } }, ...rest];
+  assert.equal((await consumeRun(root, same, options)).outcome, undefined);
+  const changed = [{ ...first, manifest: { ...first.manifest, unrepresentable: "value" } }, ...rest];
+  assert.match((await consumeRun(root, changed, options)).outcome?.message ?? "", /packed manifest differs from the artifact/);
 }));
 
 test("an existing consumer directory refuses before any install and leaves no receipt", { timeout: 120_000 }, () => fixture(async root => {
