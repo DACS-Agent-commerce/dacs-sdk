@@ -5,7 +5,6 @@ import { lstat, mkdir, mkdtemp, open, readFile, realpath, rm, writeFile } from "
 import { isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
-import { canonicalize, sha256Hex } from "@kynesyslabs/dacs/canonical";
 import npa from "npm-package-arg";
 import semver from "semver";
 import { MAX_ARCHIVE_BYTES, readArchive, readPackedArchive } from "./publish-exact-local-registry.mjs";
@@ -467,8 +466,10 @@ export async function prepare(root, scratch, log = console.log, execute = run) {
 }
 
 // The canonical SHA-256 digest of a packed manifest: equal manifests share it even when one carries a property, such as
-// an undefined value, that JSON cannot represent.
-function packedManifestDigest(manifest) {
+// an undefined value, that JSON cannot represent. The helpers live in the built package, and a checkout imports this
+// module before its build, so they are loaded at the first comparison.
+async function packedManifestDigest(manifest) {
+  const { canonicalize, sha256Hex } = await import("@kynesyslabs/dacs/canonical");
   try { return sha256Hex(canonicalize(manifest)); }
   catch (cause) { throw new Error(`packed manifest has no canonical form: ${manifest.name}`, { cause }); }
 }
@@ -480,7 +481,9 @@ async function checkPackedBytes({ manifest, tarball, files }, root, policy) {
   const packed = readPackedArchive(readArchive(tarball));
   const members = [...packed.files.keys()].map(path => path.slice("package/".length)).sort();
   if (!isDeepStrictEqual(members, [...files].sort())) fail(`packed members differ from the artifact: ${manifest.name}`);
-  if (packedManifestDigest(packed.manifest) !== packedManifestDigest(manifest)) fail(`packed manifest differs from the artifact: ${manifest.name}`);
+  const packedDigest = await packedManifestDigest(packed.manifest);
+  const artifactDigest = await packedManifestDigest(manifest);
+  if (packedDigest !== artifactDigest) fail(`packed manifest differs from the artifact: ${manifest.name}`);
   const readPacked = async path => packed.files.get(`package/${path}`);
   await validatePackedContent(definition, files, readPacked, createBoundedSourceReader(root, definition));
 }
@@ -532,10 +535,10 @@ async function installPhase(consumer, phase, phaseArtifacts, resolved, args, net
 export async function consume(artifacts, scratch, log = console.log, options = {}) {
   const { sourceRoot, outputDirectory } = options;
   const supplied = options.policy ?? undefined;
-  if (supplied !== undefined) requirePolicy(supplied);
   if (!artifacts.length) fail("no release artifacts to install");
   if (typeof sourceRoot !== "string" || !isAbsolute(sourceRoot)) fail("consume requires an existing absolute sourceRoot");
   const root = await realpath(sourceRoot);
+  if (supplied !== undefined) requirePolicy(supplied);
   const policy = supplied ?? await loadPolicy(root);
   requirePolicy(policy);
   validateArtifactSet(artifacts, true, policy);
