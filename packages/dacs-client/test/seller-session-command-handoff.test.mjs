@@ -1110,15 +1110,16 @@ test('the buyer accepts a delegated seller context through two commands', async 
     }
   });
 
-  await t.test('a saved context refusal keeps the plan step at invalid_state and records no bootstrap end', async (t) => {
+  await t.test('a saved context refusal ends the plan step as the same failed bootstrap', async (t) => {
     const b = await delegatedBuyerWorld(t), { p, args } = await identified(b);
     b.changeNext(CONTEXT, signedRefusalAnswer(b, CLOSED_JOB, 409));
     await refusal(p.call('agreementContextAccept'), CLOSED_JOB().error, 'the context command');
-    const before = rowBytes(b, p), sent = frontCounts(b);
-    const error = await refusal(p.call('agreementPlan', { signature: args.agreementIdentityAccept.presentationSignature }), 'invalid_state', 'the plan step');
-    assert.equal(error.message, 'accept the seller context first; no Agreement was planned or signed');
-    assert.deepEqual([rowBytes(b, p), protocolOf(b, p).bootstrapEnd, protocolOf(b, p).stage, frontCounts(b)], [before, undefined, 'identity', sent],
-      'the saved refusal ends no bootstrap and changes nothing');
+    const sent = frontCounts(b);
+    const error = await refusal(p.call('agreementPlan', { signature: args.agreementIdentityAccept.presentationSignature }), CLOSED_JOB().error, 'the plan step');
+    assert.equal(error.message, `${CLOSED_JOB().error}: ${CLOSED_JOB().message}`);
+    const row = b.stored(p.id);
+    assert.deepEqual([row.status, row.state.protocol.stage, row.state.protocol.bootstrapEnd, frontCounts(b)], ['agreement_rejected', 'bootstrap-failed',
+      { kind: 'failed-bootstrap', code: CLOSED_JOB().error, status: 409 }, sent], 'the saved refusal ends the bootstrap with no further send');
   });
 
   await t.test('the capability token appears in no view, event or refusal', async (t) => {

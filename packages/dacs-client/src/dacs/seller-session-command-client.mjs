@@ -185,10 +185,14 @@ export function createSellerSessionCommandClient({ endpoint, seller, connector, 
   }
 
   // The checked result: the stop and the local binding are read again after the last await, and `finish` stores this exact answer.
+  // `finish(answerClass)` records any other class without an answer snapshot, which leaves the request unanswered for a readback.
   function verified(path, { answer, attempt, replayed }, members) {
     assertNotStopped(path);
     assertLocalUnchanged();
-    const finish = () => { if (!replayed) attempt.finish(SELLER_ANSWER_CLASS.RESULT, { status: answer.status, headers: answer.headers, body: answer.body }); };
+    const finish = (answerClass = SELLER_ANSWER_CLASS.RESULT) => {
+      if (replayed) return;
+      attempt.finish(answerClass, answerClass === SELLER_ANSWER_CLASS.RESULT ? { status: answer.status, headers: answer.headers, body: answer.body } : undefined);
+    };
     return Object.freeze({ status: answer.status, ...members, replayed, finish });
   }
 
@@ -232,7 +236,11 @@ export function createSellerSessionCommandClient({ endpoint, seller, connector, 
       || !isRecord(expected.delegation) || !same(opened.delegation, expected.delegation) || !outerCarries(answer.body, request)) throw commandRefused();
     const result = verified(path, sent, { bodyBytes: Uint8Array.from(answer.body), request: Object.freeze({ ...request, listingPin: Object.freeze({ ...request.listingPin }) }) });
     const finishSuspended = suspendedFinish(route, sent);
-    return Object.freeze({ ...result, finish: (mode) => (mode === undefined ? result.finish() : finishSuspended(mode)) });
+    return Object.freeze({ ...result, finish: (mode) => {
+      if (mode === undefined) return result.finish();
+      if (mode === SELLER_ANSWER_CLASS.UNKNOWN) return result.finish(mode);
+      return finishSuspended(mode);
+    } });
   }
 
   const { begin, bootstrap, identity } = DACS_SELLER_SESSION_PATHS;

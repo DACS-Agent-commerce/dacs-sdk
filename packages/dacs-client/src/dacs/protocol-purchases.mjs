@@ -50,7 +50,7 @@ import {
   protocolSupport,
 } from './purchase-protocol.mjs';
 import { AGREEMENT_CONTEXT_SOURCE, agreementChallengeScope, agreementContextConfig, captureAuthenticatedAgreementContextAnswer, resolveAgreementContext } from './agreement-context-consumer.mjs';
-import { answeredHandoffEntry, assertResumeRoom, commandExpectation, commandFailures, delegatedCommandBody, pendingHandoffEntry, routeEntries, savedAnswer, savedCommandBody, selectedEffectEntry } from './delegated-commands.mjs';
+import { answeredHandoffEntry, assertResumeRoom, commandExpectation, commandFailures, delegatedCommandBody, pendingHandoffEntry, retryableCommandAnswer, routeEntries, savedAnswer, savedCommandBody, selectedEffectEntry } from './delegated-commands.mjs';
 import { readResumeOutcome, resumeHead, sendingAt, suspensionToRestore, unanswered, withheldEntry } from './delegated-payment-resume.mjs';
 import { bootstrapEndPatch, bootstrapOutcomeOf } from './bootstrap-outcome.mjs';
 import { DEM_DELIVERY_CONTEXT_SOURCE, demDeliveryContextConfig, readBackDemDeliveryContext, releaseDemDeliveryContext, resolveDemDeliveryBuyerContext } from './dem-delivery-context-consumer.mjs';
@@ -918,13 +918,15 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     });
   }
   // Sends the command saved on handoff entry `requestId`, or answers from the entry with nothing sent once an answer is saved there.
-  // A verified answer, or a signed refusal, is saved on the entry (with a proposal's Agreement binding after it) before the request
-  // records store the answer; a saved refusal is thrown as OperationError with the seller's code, message and status. The seller's
-  // withheld payment suspends the purchase and is thrown as that suspension, also when it is answered from the entry.
+  // An outcome the seller did not establish (a 5xx or a held answer) is answered to an ordinary call and sent again by a readback
+  // step, which is the only caller that can recover it. A verified answer, or a definite signed refusal, is saved on the entry (with
+  // a proposal's Agreement binding after it) before the request records store the answer; a saved refusal is thrown as OperationError
+  // with the seller's code, message and status. The seller's withheld payment suspends the purchase and is thrown as that
+  // suspension, also when it is answered from the entry.
   async function runCommand({ holder, client, requestRecords, failures }, requestId, timeoutMs) {
     const p = holder.get().state.protocol, entry = p.delegatedCommandHandoffs[requestId];
     if (entry.answer && entry.refusal?.cause === EXPLICIT_RESUME_REQUIRED) { requestRecords.suspend(EXPLICIT_RESUME_REQUIRED, DACS_SELLER_HTTP_PATHS.payments); throw withheldPaymentError(); }
-    if (entry.answer) return savedAnswer(entry);
+    if (entry.answer && !(retryableCommandAnswer(entry) && readbackReplayScope.getStore() === true)) return savedAnswer(entry);
     if (entry.resumeOf && entry.route === DACS_SELLER_HTTP_PATHS.payments) return sendResume({ holder, client, requestRecords, failures }, requestId, entry);
     const body = savedCommandBody(entry);
     const sent = await failures.send(() => client.command({ body, expected: commandExpectation(p, body), ...(timeoutMs === undefined ? {} : { timeoutMs }) }));
@@ -933,10 +935,11 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     return finishAnswer(sent, requestRecords, saved);
   }
   // Lets the request records store the answer of `sent`, saved on entry `saved`; a withheld payment is stored as the suspension
-  // that only the buyer's explicit resume clears, and thrown as it.
+  // that only the buyer's explicit resume clears, and thrown as it. An answer whose outcome is not established is stored without a
+  // snapshot, so a later readback sends the same bytes again.
   function finishAnswer(sent, requestRecords, saved) {
     const withheld = saved.refusal?.cause === EXPLICIT_RESUME_REQUIRED;
-    try { sent.finish(withheld ? SUSPENDED_FINISH : undefined); } catch (error) { requestRecords.failure(error); }
+    try { sent.finish(withheld ? SUSPENDED_FINISH : retryableCommandAnswer(saved) ? SELLER_ANSWER_CLASS.UNKNOWN : undefined); } catch (error) { requestRecords.failure(error); }
     if (withheld) throw withheldPaymentError();
     return savedAnswer(saved);
   }
@@ -1799,9 +1802,13 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
       const send = () => sellerFor({ get: () => operation, set: (next) => { operation = next; } }).request(DACS_SELLER_HTTP_PATHS.context, body);
       return operation.state.protocol.sellerRequests?.[DACS_SELLER_HTTP_PATHS.context]?.lastClass === SELLER_ANSWER_CLASS.UNKNOWN ? asReadbackReplay(send) : send();
     };
-    const resolved = isDelegated(operation) ? acceptedSellerContext(operation)
-      : usesDemDeliveryContext(operation) ? await resolveDemDeliveryBuyerContext(demDeliveryContext, { operation, listing: p.listing, buyerBundle, generatedAt, writable, route })
-        : await resolveAgreementContext(agreementContext, { operation, listing: p.listing, buyerBundle, generatedAt });
+    let resolved;
+    if (isDelegated(operation)) {
+      const accepted = await acceptedSellerContext(operation);
+      operation = accepted.operation;
+      resolved = accepted.resolved;
+    } else resolved = usesDemDeliveryContext(operation) ? await resolveDemDeliveryBuyerContext(demDeliveryContext, { operation, listing: p.listing, buyerBundle, generatedAt, writable, route })
+      : await resolveAgreementContext(agreementContext, { operation, listing: p.listing, buyerBundle, generatedAt });
     // Re-read after the await: an exact plan saved meanwhile is never replaced.
     const current = ops.get(operation.accountId, operation.id);
     const changed = current?.status !== 'agreement_pending' || current.termsHash !== operation.termsHash;
@@ -1843,11 +1850,28 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     if (current.termsHash !== operation.termsHash) return 'purchase terms changed';
     return Date.parse(current.expiresAt) > now() || 'the purchase approval window elapsed';
   };
-  // A delegated purchase plans from the seller context its context step saved: no provider is asked and nothing is sent.
-  function acceptedSellerContext(operation) {
-    const resolved = operation.state.protocol.contextAcceptance?.resolved;
+  // A definite signed refusal of the seller context command kept on its handoff entry, in the shape the context answer has, or
+  // null. The seller's catalogue code and HTTP status are kept, so the bootstrap outcome is classified as the same answer would be;
+  // an outcome the seller did not establish (a 5xx) is answered by a readback instead.
+  function contextCommandRefusal(entry) {
+    const refusal = entry?.refusal;
+    if (!refusal || !Number.isInteger(refusal.status) || refusal.status < 400 || refusal.status >= 500) return null;
+    return { disposition: 'rejected', reason: `${refusal.error}: ${refusal.message}`, code: refusal.error, status: refusal.status };
+  }
+  // A delegated purchase plans from the seller context its context step saved. A definite signed refusal of that command is
+  // classified here as the same answer would be, so a failed bootstrap ends the purchase on this explicit plan step. An outcome the
+  // seller did not establish (a 5xx) is the command's readback: the stored command is sent again and the seller answers its work.
+  async function acceptedSellerContext(operation) {
+    const stored = operation.state.protocol.contextAcceptance?.resolved;
+    if (stored) return { operation, resolved: stored };
+    const requestId = operation.state.protocol.contextAcceptance?.requestId;
+    const entry = requestId === undefined ? undefined : operation.state.protocol.delegatedCommandHandoffs?.[requestId];
+    const refused = contextCommandRefusal(entry);
+    if (refused) return { operation, resolved: refused };
+    if (!retryableCommandAnswer(entry)) throw new OperationError('invalid_state', 'accept the seller context first; no Agreement was planned or signed');
+    const accepted = await asReadbackReplay(() => sessionContextAccept(operation)), resolved = accepted.operation.state.protocol.contextAcceptance?.resolved;
     if (!resolved) throw new OperationError('invalid_state', 'accept the seller context first; no Agreement was planned or signed');
-    return resolved;
+    return { operation: accepted.operation, resolved };
   }
 
   // The Agreement's generation time. The seller's context route requires the context scope to carry the time the saved
