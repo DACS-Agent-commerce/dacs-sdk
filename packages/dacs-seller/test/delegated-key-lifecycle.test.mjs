@@ -10,6 +10,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { sha256Hex } from '@kynesyslabs/dacs';
 import { wireEnvelopeSigningBytes } from '@kynesyslabs/dacs/wire';
 import { staleSetupReason } from '../../../scripts/prepare-seller-consumer.mjs';
+import { heldNodeOptions } from './helpers/kit-guard-fixture-register.mjs';
 import { sellerDelegatedKeyInternals, sellerDelegatedKeyProbe, validateDelegatedSessions } from '../src/dacs/seller-delegated-keys.mjs';
 import { listingPin } from '../src/dacs/purchase-protocol.mjs';
 import { sellerStoreInternals } from '../src/dacs/seller-transport-auth.mjs';
@@ -555,9 +556,10 @@ test('retireNow keeps a live key and durable report without any retirement sourc
     assert.deepEqual(out.reads[after], out.reads[before], `${after} reads nothing`);
   }
 
-  // With the shipped guard on and no fixture loader the installed entry refuses before a directory, lock, session or report.
+  // The installed guard is served off by the test-only loader, as a re-held build ships it, so the installed entry refuses
+  // before a directory, lock, session or report.
   const off = spawnSync(process.execPath, [join(work, 'installed-seller-host.mjs')],
-    { cwd: app, encoding: 'utf8', timeout: INSTALLED_RUN_TIMEOUT_MS, env: { PATH: process.env.PATH, TMPDIR: work } });
+    { cwd: app, encoding: 'utf8', timeout: INSTALLED_RUN_TIMEOUT_MS, env: { PATH: process.env.PATH, TMPDIR: work, NODE_OPTIONS: heldNodeOptions([installedGuard]) } });
   assert.equal(off.status, 0, `the guard-off run failed\n${off.stdout}\n${off.stderr}`);
   assert.deepEqual(JSON.parse(off.stdout.trim().split('\n').at(-1)).guardOff,
     { guard: 'off', start: { name: 'KitOperationGuardError', code: 'kit_operation_guard_off', entry: 'startSellerHost' } });
