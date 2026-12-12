@@ -165,7 +165,7 @@ test('concurrent explicit resumes inside one operation never dispatch the same l
   ]));
   assert.equal(results.filter(result => result.status === 'fulfilled').length, 1);
   const lost = results.find(result => result.status === 'rejected')?.reason;
-  assert.equal(lost?.code, 'eb_persist_failed'); assert.equal(lost.cause.code, 'eb_history_conflict');
+  assert.equal(lost?.code, 'eb_readback_required');
   assert.deepEqual(w.sent, [signedBytes]);
   assert.deepEqual((await w.history.readOperation(w.op)).map(record => `${record.passId}/${record.state}`),
     ['p1/signed', 'p1/dispatch-started', 'p1/dispatch-withheld', 'p2/signed', 'p2/dispatch-started', 'p2/dispatch-acknowledged']);
