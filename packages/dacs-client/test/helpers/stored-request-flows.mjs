@@ -163,3 +163,16 @@ export function recordPreparations(state) {
 export function competingWrite(s) {
   s.records({ get: () => s.p.get(), set() {} }).start(PATHS.bundleCountersignature, bodyFor(PATHS.bundleCountersignature));
 }
+
+/**
+ * Wins a competing reservation of `path` with `body`: the same request-only `preview` and `reserve` a seller client
+ * makes, taken from the row as it is now. `body` may be a different serialization of the same JSON value, as another
+ * caller's request would be, so the stored bytes are that serialization. Returns the winning attempt with its stored
+ * `text`; throws a TypeError when the row moved between the preview and the reserve, so a test's reservation cannot
+ * quietly lose.
+ */
+export function competingReservation(s, path, body) {
+  const records = s.records({ get: () => s.p.get(), set() {} }), reserved = records.reserve(path, body, records.preview(path, body));
+  if (reserved?.conflict) throw new TypeError('the competing reservation did not win the row');
+  return reserved;
+}

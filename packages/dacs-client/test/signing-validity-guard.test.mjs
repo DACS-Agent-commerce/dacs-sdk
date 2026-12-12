@@ -7,7 +7,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { canonicalize, finalityCommitmentAddress, sha256Hex } from '@kynesyslabs/dacs';
 import * as wire from '@kynesyslabs/dacs/wire';
-import { committedRequests, competingWrite, PAYMENT_RECHECK, recordPreparations, requestMembers, sellerFlow } from './helpers/stored-request-flows.mjs';
+import { committedRequests, competingReservation, PAYMENT_RECHECK, recordPreparations, requestMembers, sellerFlow } from './helpers/stored-request-flows.mjs';
 import { controlledClock } from './helpers/effect-boundary-fixture.mjs';
 import { PATHS, bodyFor, nonce, storedWorld } from './helpers/stored-request-fixture.mjs';
 import { request, startWorld, world, JOB, T0 } from './helpers/wire-client-fixture.mjs';
@@ -21,6 +21,8 @@ const { createListingEligibilityReader } = await import('../src/dacs/listing-eli
 const { createBuyerChainReadback } = await import('../src/dacs/buyer-chain-readback.mjs');
 const { createCommitmentReceiptReader } = await import('../src/dacs/commitment-receipt-reader.mjs');
 const root = await import('../src/index.mjs');
+const { claimForAddress } = await import('../src/signatures.mjs');
+const { NATIVE_PAYMENT_EVIDENCE } = await import('../src/dacs/native-payment-evidence-consumer.mjs');
 
 const DISCOVERY_LIFETIME_MS = 600_000;
 // Discovery answers issued this long ago expire 10 s after they are read; one step past that expires them.
@@ -753,6 +755,25 @@ function signerRefusals(t, s) {
   return refusals;
 }
 
+// Records each transient signer's refusals and the exact envelope signing bytes every signing pass hands it.
+function signingProbe(t, s) {
+  const boundary = s.w.options.effectBoundary, { signerFor } = boundary, refusals = [], signed = [];
+  boundary.signerFor = (operation, inner, options) => {
+    const signer = signerFor(operation, inner, options);
+    return { ...signer, sign: (bytes) => { signed.push(Buffer.from(bytes)); return signer.sign(bytes).catch((error) => { refusals.push(error); throw error; }); } };
+  };
+  t.after(() => { boundary.signerFor = signerFor; });
+  return { refusals, signed };
+}
+// The request hash an envelope's signing bytes carry: the wire signs its canonical payload after the request body's hash.
+const signedBodyHash = (bytes) => JSON.parse(Buffer.from(bytes).toString('utf8').slice(wire.DACS_SELLER_HTTP_DOMAINS.request.length)).bodyHash;
+// The exact payment request body the protocol builds for a recheck, in its own member order.
+const paymentRequestBody = (s) => {
+  const operation = s.p.get();
+  return { jobId: operation.terms.protocol.jobId, txHash: PAYMENT_RECHECK.reportedTxHash,
+    payerPayingKey: claimForAddress(operation.terms.buyer.wallet), nativePaymentEvidence: NATIVE_PAYMENT_EVIDENCE };
+};
+
 // Holds the effect boundary's first authority read inside the transient signer: the first connection-only read under a live
 // boundary timer after the wire's final authority read (which names buyer and seller). `reached` resolves with that read's timer.
 function holdSignerAuthorityRead(s, clock) {
@@ -845,20 +866,38 @@ test('a committed request whose local binding changes during the real effect bou
   assert.deepEqual({ rows: requestRows(s), history: await dispatchHistory(s) }, { rows: before.rows, history: before.history });
 });
 
-test('a committed reservation loser whose binding changes after its route check refuses before its re-sign key call', async (t) => {
-  const { s, refusals, probe, send } = await committedPayment(t);
-  const stored = JSON.stringify(s.record(PATHS.payments)), history = await dispatchHistory(s), before = committedCounts(s);
-  // Another route's write moves the row on during the first pass's final authority read, so that pass loses its reservation.
-  let armed = true;
-  s.w.state.gate = async (scope) => { if (armed && scope.participants.length === 2) { armed = false; competingWrite(s); } };
-  probe.changeAt(2);
-  await send();
+test('a committed reservation loser whose binding changes after its route check re-signs the winning same-body reservation\'s exact bytes and refuses before its re-sign key call', async (t) => {
+  const clock = controlledClock(), seen = {};
+  await sellerFlow(t, 'payment', async (s) => {
+    const { refusals, signed } = signingProbe(t, s), probe = connectionProbe(s, clock);
+    // The protocol's own first payment request body, and the same JSON value serialized with another member order, as
+    // another caller's identical request can be. The tested request previews before either reservation is written.
+    const body = paymentRequestBody(s), reordered = Object.fromEntries(Object.entries(body).reverse());
+    assert.notEqual(JSON.stringify(reordered), JSON.stringify(body), 'the two reservations serialize one body differently');
+    // The changed connection lands on the second signing pass, the loser's re-sign, after that pass's own route check.
+    probe.changeAt(2);
+    let reserved = false;
+    s.w.state.gate = async (scope) => {
+      if (reserved || scope.participants.length !== 2) return;
+      reserved = true;
+      // A competing request reserves the same body first: the tested request's later reservation meets this winner.
+      const winner = competingReservation(s, PATHS.payments, reordered);
+      assert.equal(winner.text, JSON.stringify(reordered), 'the competing reservation stored its own serialization');
+    };
+    Object.assign(seen, { s, refusals, signed, probe, body, reordered, before: committedCounts(s), history: await dispatchHistory(s) });
+  }, { effectClock: clock });
+  const { s, refusals, signed, probe, body, reordered, before, history } = seen;
+  const winner = Buffer.from(s.record(PATHS.payments).bodyB64, 'base64url').toString('utf8');
+  assert.equal(winner, JSON.stringify(reordered), 'the winner stored its own serialization of the same body');
+  assert.equal(s.record(PATHS.payments).attempts, 1, 'only the winning reservation wrote an attempt');
   const { keyCalls, posts } = countsSince(s, before);
-  assert.deepEqual({ keyCalls, posts }, { keyCalls: 1, posts: 0 }, 'only the first pass signed');
+  assert.deepEqual({ keyCalls, posts }, { keyCalls: 1, posts: 0 }, 'only the first pass signed, and the refused re-sign posted nothing');
   assert.deepEqual(stepNames(probe.steps), ['route-local', 'guard-local', 'route-local', 'changed', 'guard-local'], 'the loser\'s re-sign pass made its own route check and guard read');
-  assert.ok(refusal('tp1_local_binding_changed')(refusals.at(-1)), String(refusals.at(-1)));
-  assert.equal(JSON.stringify(s.record(PATHS.payments)), stored, 'the winner\'s stored request is unchanged');
-  assert.equal(await dispatchHistory(s), history);
+  assert.ok(refusals.length === 1 && refusal('tp1_local_binding_changed')(refusals[0]), String(refusals));
+  assert.equal(signed.length, 2, 'the first pass and the re-sign pass reached the signer');
+  assert.equal(signedBodyHash(signed[0]), sha256Hex(Buffer.from(JSON.stringify(body))), 'the first pass signed the tested request\'s own serialization');
+  assert.equal(signedBodyHash(signed[1]), sha256Hex(Buffer.from(winner)), 'the re-sign pass signed the winner\'s exact stored bytes');
+  assert.equal(await dispatchHistory(s), history, 'the transient signing passes left no dispatch record');
 });
 
 test('a new-purchase proof session whose binding changes after the route check refuses before its key call', async (t) => {
